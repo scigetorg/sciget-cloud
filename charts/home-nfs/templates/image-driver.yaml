@@ -1,0 +1,79 @@
+# Inline (ephemeral-mode) CSI volumes need no PersistentVolume, provisioner or
+# attacher. The image itself persists in the pool; only the mount is per pod.
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: {{ .Values.imageDriver.name }}
+spec:
+  attachRequired: false
+  # The driver reads the pod namespace and refuses pods outside the Hub's.
+  podInfoOnMount: true
+  # Ownership is set once when the image is formatted. A recursive chown on
+  # every start would walk the whole home.
+  fsGroupPolicy: None
+  volumeLifecycleModes: [Ephemeral]
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: home-image-csi
+  labels:
+    app.kubernetes.io/name: home-image-csi
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: home-image-csi
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: home-image-csi
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imageDriver.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      # The driver enters the host mount namespace through PID 1, so its
+      # mounts survive a driver restart.
+      hostPID: true
+      priorityClassName: system-node-critical
+      nodeSelector:
+        kubernetes.io/os: linux
+      containers:
+      - name: driver
+        image: {{ required "imageDriver.image must be set" .Values.imageDriver.image | quote }}
+        securityContext:
+          privileged: true
+        env:
+        - { name: DRIVER_NAME, value: {{ .Values.imageDriver.name | quote }} }
+        - { name: POOL_SERVER, value: {{ required "clusterIP must be set" .Values.clusterIP | quote }} }
+        - { name: POOL_MOUNT_OPTIONS, value: {{ .Values.imageDriver.mountOptions | quote }} }
+        - { name: HOME_NAMESPACE, value: {{ .Values.jupyterNamespace | quote }} }
+        - { name: MAX_QUOTA_GIB, value: {{ default 500 .Values.imageDriver.maxQuotaGiB | quote }} }
+        - name: NODE_NAME
+          valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+        volumeMounts:
+        - { name: plugin, mountPath: /csi }
+        resources:
+          requests: { cpu: 10m, memory: 64Mi }
+      - name: registrar
+        image: {{ .Values.images.csiRegistrar | quote }}
+        args:
+        - --csi-address=/csi/csi.sock
+        - --kubelet-registration-path=/var/lib/kubelet/plugins/{{ .Values.imageDriver.name }}/csi.sock
+        volumeMounts:
+        - { name: plugin, mountPath: /csi }
+        - { name: registration, mountPath: /registration }
+        resources:
+          requests: { cpu: 5m, memory: 16Mi }
+      volumes:
+      - name: plugin
+        hostPath:
+          path: /var/lib/kubelet/plugins/{{ .Values.imageDriver.name }}
+          type: DirectoryOrCreate
+      - name: registration
+        hostPath:
+          path: /var/lib/kubelet/plugins_registry
+          type: Directory

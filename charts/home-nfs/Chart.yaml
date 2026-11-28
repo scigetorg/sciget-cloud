@@ -1,0 +1,7 @@
+apiVersion: v2
+name: home-nfs
+version: 0.1.0
+description: >-
+  In-cluster NFS server for JupyterHub home directories. Reuses the container
+  images and mounted-files/quota-enforcer-config.py of the 2i2c
+  jupyterhub-home-nfs chart v1.2.0, with a dynamically provisioned XFS volume.

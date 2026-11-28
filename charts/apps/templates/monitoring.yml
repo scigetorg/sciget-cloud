@@ -1,0 +1,120 @@
+{{- define "auth" }}
+{{ omit .GrafanaGH "client_secret" | toYaml }}
+role_attribute_path: contains(`{{ toJson .GrafanaAdmins }}`, login) && 'Admin' || 'Viewer'
+{{- end }}
+{{- define "config" }}
+{{- $domain := .global.domain }}
+{{- $mon := default (dict) .monitoring }}
+{{- $smarthost := default "smtp.gmail.com:587" (($mon.alertmanager).smarthost) }}
+grafana:
+  ingress:
+    hosts: [{{ $domain }}]
+    # Omit secretName because jupyter-tls lives in the jupyter namespace;
+    # Traefik still enables TLS for this host using the shared certificate
+    # store without logging missing-secret errors.
+    tls:
+    - hosts: [{{ $domain }}]
+  grafana.ini:
+    server: { domain: {{ $domain }} }
+    auth.github: {{ include "auth" . | indent 6 }}
+  datasources:
+    jupyter-analytics-datasource.yaml:
+      apiVersion: 1
+      datasources:
+      - name: Jupyter Analytics
+        uid: jupyter-analytics
+        type: prometheus
+        access: proxy
+        url: http://jupyter-analytics:9090
+        isDefault: false
+        editable: false
+        jsonData:
+          httpMethod: POST
+          timeInterval: 15m
+prometheus:
+  prometheusSpec:
+{{- with ($mon.prometheus).retentionSize }}
+    retentionSize: {{ . | quote }}
+{{- end }}
+    secrets:
+    - prometheus-hub-scrape-token
+    additionalScrapeConfigs:
+    - job_name: hub
+      scheme: https
+      authorization:
+        credentials_file: /etc/prometheus/secrets/prometheus-hub-scrape-token/token
+      static_configs:
+      - targets: [{{ $domain }}]
+alertmanager:
+  alertmanagerSpec:
+    secrets:
+    - alertmanager-smtp-secret
+  config:
+    receivers:
+    - name: "null"
+    - name: email
+      email_configs:
+      - to: {{ default .email .alertEmail | quote }}
+        from: {{ .email }}
+        smarthost: {{ $smarthost | quote }}
+        auth_username: {{ .email }}
+        auth_password_file: /etc/alertmanager/secrets/alertmanager-smtp-secret/smtp-password
+        require_tls: true
+        send_resolved: true
+        headers:
+          Subject: "{{ $domain }} {{"[{{ toUpper .CommonLabels.severity }}] {{ .GroupLabels.alertname }}: {{ .CommonAnnotations.summary }}"}}"
+        text: "Server: {{ $domain }}\n{{"{{ range .Alerts }}{{ .Annotations.description }}\n{{ end }}"}}"
+additionalPrometheusRules:
+- name: &name custom-alerts
+  groups:
+  - name: *name
+    rules: {{ merge (pick . "Template") .rules | tpl .rules.main | nindent 6 -}}
+{{- end }}
+{{- define "grafVals" }}
+sources:
+- repoURL: {{ .configUrl }}
+  targetRevision: {{ .configRev }}
+  ref: config
+- helm:
+    releaseName: monitor
+    {{- if .useSecretsFile }}
+    valueFiles:
+    - $config/{{ .clusterPath }}/secrets/monitoring.yaml
+    {{- end }}
+    values: |
+      {{- if hasKey (.root.Values.monitoring | default dict) "networkPolicy" }}
+      networkPolicy:
+        {{- toYaml .root.Values.monitoring.networkPolicy | nindent 8 }}
+      {{- end }}
+      jupyterAnalytics:
+        enabled: true
+        hub:
+          target: {{ .root.Values.global.domain | quote }}
+          credentialsSecretName: prometheus-hub-scrape-token
+          credentialsSecretKey: token
+        {{- if and .root.Values.cvmfsServer .root.Values.cvmfsProxy ((.root.Values.cvmfsSquid).usageStats).enabled }}
+        cvmfsUsageTarget: cvmfs-squid.mounts.svc.cluster.local:9100
+        {{- end }}
+      kube-prometheus-stack: {{ merge (pick .root "Template") .root.Values | include "config" | indent 8 }}
+  path: charts/monitoring
+  repoURL: {{ .platform.url }}
+  targetRevision: {{ .platform.branch }}
+- directory: # dashboards
+    recurse: true
+  repoURL: {{ .platform.url }}
+  targetRevision: {{ .platform.branch }}
+  path: charts/monitoring/dashboards
+{{- end }}
+{{- if (.Values.security).logging }}
+{{- $platform := dict "url" (include "platformRepo" .) "branch" (include "platformRev" .) -}}
+{{- $configUrl := include "configRepoUrl" . -}}
+{{- $configRev := include "configRepoRev" . -}}
+{{- $clusterPath := include "clusterPath" . -}}
+{{- $autoSync := eq (include "appAutoSync" (dict "root" . "name" "monitoring")) "true" -}}
+{{- $project := include "appProject" (dict "root" . "name" "monitoring" "defaultProject" ((.Values.appProjects).workloads | default "default")) -}}
+{{- $monCfgTop := default (dict) .Values.monitoring -}}
+{{- $useSecrets := true -}}
+{{- if hasKey $monCfgTop "useSecretsFile" }}{{- $useSecrets = $monCfgTop.useSecretsFile }}{{- end -}}
+{{- $ctx := dict "root" . "platform" $platform "configUrl" $configUrl "configRev" $configRev "clusterPath" $clusterPath "useSecretsFile" $useSecrets -}}
+{{- dict "name" "monitoring" "namespace" "monitoring" "project" $project "pruneProtection" true "autoSync" $autoSync "extra" (include "grafVals" $ctx) | include "app" -}}
+{{- end }}

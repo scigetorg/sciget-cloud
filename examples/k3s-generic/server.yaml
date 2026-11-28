@@ -1,0 +1,40 @@
+# Minimal example for a generic Kubernetes / k3s cluster (standard CNI, built-in Traefik).
+platform:
+  repo: https://github.com/scigetorg/sciget-cloud
+  revision: v1.1.0
+
+configRepo:
+  url: https://github.com/your-org/your-deployments
+  revision: main
+  clusterPath: clusters/example-k3s
+
+global:
+  domain: k3s.example.org
+
+network:
+  cni: standard
+
+argo:
+  sopsSecret: argocd-sops-age
+  ingressEnabled: false
+  adminEnabled: false
+  useSecretsFile: false
+  networkPolicy:
+    create: true
+
+# k3s bundles Traefik; disable the chart-managed Traefik Application.
+traefik:
+  enabled: false
+
+GitHubOAuth:
+  client_id: REPLACE_WITH_GITHUB_OAUTH_CLIENT_ID
+GrafanaGH:
+  client_id: REPLACE_WITH_GRAFANA_OAUTH_CLIENT_ID
+
+jupyter:
+  enabled: true
+  useSecretsFile: false
+  storageClassName: local-path
+  hubStorageClassName: local-path
+
+cvmfsServer: "http://cvmfs-sydney.neurodesk.org/cvmfs/@fqrn@"

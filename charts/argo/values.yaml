@@ -1,0 +1,52 @@
+sopsSecret: &keys argocd-sops-age
+legacySopsKeySecret: false
+legacyRepoSecret: false
+
+projects:
+  enabled: false
+  platformRepo: ""
+  configRepo: ""
+
+argo-cd:
+  global:
+    image:
+      tag: v3.4.15@sha256:97e0bb4fa9bf296b9507fb41ba6c4e6b8812beaacda41ab006a431df89bb38d2
+    networkPolicy:
+      create: true
+  configs:
+    params:
+      server.basehref: &path /argo
+      server.rootpath: *path
+      server.insecure: true
+      controller.diff.server.side: "true"
+    cm:
+      admin.enabled: false
+      helm.valuesFileSchemes: https, secrets
+      resource.customizations.ignoreDifferences.admissionregistration.k8s.io_MutatingWebhookConfiguration: |
+        jqPathExpressions: [".webhooks[]?.clientConfig.caBundle"]
+  dex: { enabled: false }
+  redis: &metrics { metrics: { enabled: true, serviceMonitor: { enabled: true } } }
+  notifications: *metrics
+  applicationSet: *metrics
+  repoServer:
+    image:
+      repository: ghcr.io/scigetorg/sciget-cloud/argocd-repo-server
+      tag: a2089e9ca865b1766b2f5f3d71b7c5ca5bc5aa5c@sha256:4c64e7c482e17d4918adbca38c12f589c5608acb68c7f069dd4bfaf452d19dc8
+    env:
+    - { name: SOPS_AGE_KEY_FILE, value: /etc/keys.txt }
+    - { name: HELM_SECRETS_WRAPPER_ENABLED, value: "true" }
+    - { name: HELM_SECRETS_ALLOWED_BACKENDS, value: "sops" }
+    - { name: HELM_SECRETS_DECRYPT_SECRETS_IN_TMP_DIR, value: "true" }
+    - { name: HELM_SECRETS_QUIET, value: "true" }
+    volumeMounts: [{ mountPath: /etc/keys.txt, name: *keys, subPath: keys.txt }]
+    volumes: [{ name: *keys, secret: { secretName: *keys, items: [{ key: key, path: keys.txt }] } }]
+    <<: *metrics
+  controller: { <<: [ *metrics, { metrics: { rules: { enabled: true } } } ] }
+  server:
+    ingress: { enabled: false, path: *path }
+    <<: *metrics
+
+cert-manager:
+  namespace: cert-manager
+  fullnameOverride: cert-manager
+  crds: { enabled: true }

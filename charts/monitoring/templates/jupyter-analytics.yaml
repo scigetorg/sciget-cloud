@@ -1,0 +1,122 @@
+{{- if .Values.jupyterAnalytics.enabled -}}
+{{- $cfg := .Values.jupyterAnalytics -}}
+{{- $hub := $cfg.hub -}}
+{{- $name := default "jupyter-analytics" $cfg.name -}}
+{{- $selectorLabels := dict "neurocloud.io/jupyter-analytics" "true" -}}
+{{- $credSecret := default "" $hub.credentialsSecretName -}}
+{{- $credKey := default "token" $hub.credentialsSecretKey -}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}-scrape-config
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    app.kubernetes.io/component: prometheus
+    app.kubernetes.io/part-of: monitoring
+type: Opaque
+stringData:
+  additional-scrape-configs.yaml: |
+    - job_name: jupyter-analytics
+      scheme: {{ default "https" $hub.scheme }}
+      metrics_path: {{ default "/hub/metrics" $hub.metricsPath }}
+      scrape_interval: {{ default "15m" $cfg.scrapeInterval }}
+      scrape_timeout: {{ default "30s" $cfg.scrapeTimeout }}
+      authorization:
+        {{- if $credSecret }}
+        credentials_file: /etc/prometheus/secrets/{{ $credSecret }}/{{ $credKey }}
+        {{- else }}
+        credentials: {{ required "jupyterAnalytics.hub.bearerToken or credentialsSecretName is required when jupyterAnalytics.enabled=true" $hub.bearerToken | quote }}
+        {{- end }}
+      static_configs:
+      - targets:
+        - {{ required "jupyterAnalytics.hub.target is required when jupyterAnalytics.enabled=true" $hub.target | quote }}
+      metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: {{ join "|" $cfg.keepMetrics | quote }}
+        action: keep
+    {{- with $cfg.cvmfsUsageTarget }}
+    - job_name: cvmfs-container-usage
+      static_configs:
+      - targets: [ {{ . | quote }} ]
+    {{- end }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    app.kubernetes.io/component: prometheus
+    app.kubernetes.io/part-of: monitoring
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    app.kubernetes.io/component: prometheus
+    app.kubernetes.io/part-of: monitoring
+spec:
+  type: ClusterIP
+  ports:
+  - name: http-web
+    port: 9090
+    protocol: TCP
+    targetPort: web
+  selector:
+    app.kubernetes.io/name: prometheus
+    operator.prometheus.io/name: {{ $name }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Prometheus
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    app.kubernetes.io/component: prometheus
+    app.kubernetes.io/part-of: monitoring
+spec:
+  replicas: 1
+  retention: {{ default "1095d" $cfg.retention | quote }}
+  scrapeInterval: {{ default "15m" $cfg.scrapeInterval }}
+  scrapeTimeout: {{ default "30s" $cfg.scrapeTimeout }}
+  evaluationInterval: {{ default "15m" $cfg.scrapeInterval }}
+  serviceAccountName: {{ $name }}
+  automountServiceAccountToken: false
+  {{- if $credSecret }}
+  secrets:
+  - {{ $credSecret }}
+  {{- end }}
+  additionalScrapeConfigs:
+    name: {{ $name }}-scrape-config
+    key: additional-scrape-configs.yaml
+  serviceMonitorSelector:
+    matchLabels: {{ toYaml $selectorLabels | nindent 6 }}
+  podMonitorSelector:
+    matchLabels: {{ toYaml $selectorLabels | nindent 6 }}
+  probeSelector:
+    matchLabels: {{ toYaml $selectorLabels | nindent 6 }}
+  scrapeConfigSelector:
+    matchLabels: {{ toYaml $selectorLabels | nindent 6 }}
+  ruleSelector:
+    matchLabels: {{ toYaml $selectorLabels | nindent 6 }}
+  resources: {{ toYaml $cfg.resources | nindent 4 }}
+  securityContext:
+    fsGroup: 2000
+    runAsGroup: 2000
+    runAsNonRoot: true
+    runAsUser: 1000
+    seccompProfile: { type: RuntimeDefault }
+  storage:
+    volumeClaimTemplate:
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with $cfg.storage.storageClassName }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ default "10Gi" $cfg.storage.size }}
+{{- end }}

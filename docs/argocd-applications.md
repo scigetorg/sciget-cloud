@@ -1,0 +1,59 @@
+# ArgoCD Applications
+
+The app-of-apps chart in `charts/apps/templates/` defines nine ArgoCD Applications.
+
+| Application | File | Enable Condition | Notes |
+|---|---|---|---|
+| `argo` | `argo.yml` | Always | Passes `server.yaml` and `secrets.yaml`. |
+| `apps` | `apps.yml` | Always | Self-referential app-of-apps; generates `jupyterToken`. |
+| `jupyter` | `jupyter.yml` | `.Values.jupyterToken` set | Optional NetworkPolicy, fluent-bit sidecar, AppArmor, Seccomp profiles, and optional OpenNeuro mount. |
+| `monitoring` | `monitoring.yml` | `security.logging: true` | Multi-source app using kube-prometheus-stack, a long-retention JupyterHub analytics Prometheus, and repo-local dashboards under `charts/monitoring/dashboards/`. |
+| `mounts` | `mounts.yml` | `.Values.cvmfsServer` set | Passes the CVMFS server URL plus Squid and optional OpenNeuro toggles inline. |
+| `home-nfs` | `home-nfs.yml` | `.Values.homeNfs.enabled` true | Passes pool size, home image size, driver image, fixed ClusterIP, backup settings and optional overrides inline. See `docs/home-nfs.md`. |
+| `security` | `security.yml` | Any `security.*` flag true | Multi-source app using DNS values and the upstream `kubernetes-sigs/security-profiles-operator` chart (pinned to `v1.0.0`), deployed into the upstream `security-profiles-operator` namespace. |
+| `traefik` | `traefik.yml` | `traefik` set in `config/server.yaml` | Upstream Traefik ingress behind an Octavia load balancer, using `traefik.loadBalancerIP` from `config/server.yaml`. |
+| `cryptnono` | `cryptnono.yml` | `security.cryptnono: true` | Uses the upstream chart and external CryptoNetPol values. |
+
+## Security Flags
+
+`config/config.yaml` and `charts/apps/config/config.yaml` both expose a
+`security:` block. Those flags are consumed by the app-of-apps chart and map to
+separate controls rather than a single profile.
+
+- `security.cryptnono`: creates the separate `cryptnono` ArgoCD Application and installs the upstream `cryptnono` chart with the repo-local detector set from `charts/security/assets/cryptonetpol/cryptnono.yml`. This optional application is disabled by default; when enabled, it detects mining-like binaries, command strings, pool names, and protocols.
+- `security.DNSFilter`: enables the `charts/security/templates/DNSFilter.yml` manifest, which writes a `coredns-custom` ConfigMap in `kube-system`. CoreDNS then returns `NXDOMAIN` for the regex-defined mining domains listed in `charts/security/assets/cryptonetpol/DNS.yml`.
+- `security.appArmor`: installs the upstream `kubernetes-sigs/security-profiles-operator` (pinned to `v1.0.0`) and enables the local `AppArmorProfile` named `notebook` from `charts/security/templates/AppArmor.yml`, attaching it to Jupyter single-user containers. The profile is written entirely with the operator's structured `abstract` fields (no fork-only `spec.abstract.extra` raw-rule injection). It permits broad file/exec access, including both `/` and `/**`; the explicit `/` entry is required because rootless Singularity/Apptainer opens the disconnected root directory while entering its shared mount namespace, and AppArmor's `/**` pattern does not match `/` itself. The profile also includes `sys_rawio` in `allowedCapabilities`, which is the upstream switch that emits `mount`/`umount` rules — required so unprivileged Singularity/Apptainer can set up its overlay/bind mounts inside the notebook. AppArmor does not perform crypto-miner detection; when `security.cryptnono` is enabled, Cryptnono's execwhacker provides that separate cluster-wide control.
+- `security.seccomp`: enables the local `SeccompProfile` named `log` from `charts/security/templates/SecComp.yml` and attaches it to Jupyter single-user containers as `operator/log.json`. The profile uses `SCMP_ACT_LOG` as the default action, so unexpected syscalls are logged rather than denied.
+- `security.logging`: enables the `monitoring` ArgoCD Application, the Jupyter fluent-bit sidecar, and the Security Profiles Operator log-enricher settings. In practice this turns on the repo's monitoring/log shipping path for these components instead of only the hardening primitives.
+- `security.netpol`: changes the `jupyter` Application source configuration so it also loads `charts/security/assets/cryptonetpol/NetworkPolicy.yml`. That overlay keeps JupyterHub's built-in single-user NetworkPolicy enabled but replaces the broad default egress shortcuts with a stricter CryptoNetPol-managed port/IP allow+deny set.
+
+The `security` Application must target the `security-profiles-operator`
+namespace while using the upstream SPO chart. The chart's bundled CRDs and
+webhook CA injection annotations hardcode that namespace; installing it into a
+different namespace leaves the conversion and admission webhooks pointing at a
+missing service or an invalid CA bundle.
+
+## Sync Details
+
+All Applications have the `resources-finalizer.argocd.argoproj.io` finalizer. Deleting an Application cascade-deletes its child resources.
+
+Default sync options:
+
+- `CreateNamespace=true`
+- `PruneLast=true`
+- `ApplyOutOfSyncOnly=true`
+- `ServerSideApply=true`
+
+The `jupyter` Application uses `RespectIgnoreDifferences=true` so ArgoCD does
+not overwrite generated JupyterHub proxy tokens that are intentionally ignored.
+It also adds a stable Hub pod annotation derived from the OAuth configuration so
+GitHub OAuth client rotations restart the Hub without rotating the proxy token.
+
+## External Repositories
+
+Some Applications fetch external repositories or charts at sync time:
+
+- `kubernetes-sigs/security-profiles-operator`, tag `v1.0.0` (stock upstream, installed into `security-profiles-operator`; the previous `neurodesk/security-profiles-operator` fork is no longer required)
+- `https://cryptnono.github.io/cryptnono/`
+
+Repo-local security overlays now live under `charts/security/assets/cryptonetpol/`, and repo-local Grafana dashboard manifests live under `charts/monitoring/dashboards/`. When changing these integrations, update `charts/apps/templates/*.yml` rather than hardcoding values in child charts.

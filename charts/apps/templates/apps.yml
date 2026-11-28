@@ -1,0 +1,27 @@
+{{- define "appsExtra" }}
+sources:
+- repoURL: {{ .configUrl }}
+  targetRevision: {{ .configRev }}
+  ref: config
+- repoURL: {{ .platform.url }}
+  targetRevision: {{ .platform.branch }}
+  path: charts/apps
+  helm:
+    valueFiles:
+    - $config/{{ .clusterPath }}/config.yaml
+    - $config/{{ .clusterPath }}/org.yaml
+    - $config/{{ .clusterPath }}/server.yaml
+    - $config/{{ .clusterPath }}/alerts.yaml
+{{- end -}}
+{{- $appsCfg := default (dict) .Values.apps -}}
+{{- $selfManage := true -}}
+{{- if hasKey $appsCfg "selfManage" }}{{- $selfManage = $appsCfg.selfManage }}{{- end -}}
+{{- if $selfManage -}}
+{{- $platform := dict "url" (include "platformRepo" .) "branch" (include "platformRev" .) -}}
+{{- $configUrl := include "configRepoUrl" . -}}
+{{- $configRev := include "configRepoRev" . -}}
+{{- $clusterPath := include "clusterPath" . -}}
+{{- $autoSync := eq (include "appAutoSync" (dict "root" . "name" "apps")) "true" -}}
+{{- $project := include "appProject" (dict "root" . "name" "apps" "defaultProject" ((.Values.appProjects).platform | default "default")) -}}
+{{ dict "name" "apps" "namespace" "argo" "project" $project "pruneProtection" true "autoSync" $autoSync "extra" (include "appsExtra" (dict "platform" $platform "configUrl" $configUrl "configRev" $configRev "clusterPath" $clusterPath)) | include "app" }}
+{{- end }}

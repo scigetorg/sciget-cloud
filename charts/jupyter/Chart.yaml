@@ -1,0 +1,10 @@
+apiVersion: v2
+
+name: jupyter
+description: A flexible and scalable data analysis environment for reproducible neuroimaging with Neurodesk.
+version: 0.1.1
+
+dependencies:
+- name: jupyterhub
+  version: ~4.4
+  repository: https://jupyterhub.github.io/helm-chart

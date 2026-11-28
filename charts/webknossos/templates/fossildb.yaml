@@ -1,0 +1,74 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fossildb
+  labels:
+    app: webknossos-fossildb
+    {{- include "webknossos.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: webknossos-fossildb
+  template:
+    metadata:
+      labels:
+        app: webknossos-fossildb
+        {{- include "webknossos.labels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: fossildb
+          image: {{ .Values.images.fossildb | quote }}
+          command:
+            - fossildb
+            - -c
+            - skeletons,skeletonTreeBodies,volumes,volumeData,volumeSegmentIndex,editableMappingsInfo,editableMappingsAgglomerateToGraph,editableMappingsSegmentToAgglomerate,annotations,annotationUpdates
+          ports:
+            - name: fossildb
+              containerPort: 7155
+          readinessProbe:
+            tcpSocket:
+              port: fossildb
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: fossildb
+            initialDelaySeconds: 20
+            periodSeconds: 15
+          resources:
+            {{- toYaml .Values.resources.fossildb | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /fossildb/data
+            - name: backup
+              mountPath: /fossildb/backup
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: webknossos-fossildb-data
+        - name: backup
+          persistentVolumeClaim:
+            claimName: webknossos-fossildb-backup
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fossildb
+  labels:
+    app: webknossos-fossildb
+    {{- include "webknossos.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: webknossos-fossildb
+  ports:
+    - name: fossildb
+      port: 7155
+      targetPort: fossildb

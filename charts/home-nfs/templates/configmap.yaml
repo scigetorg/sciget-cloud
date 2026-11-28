@@ -1,0 +1,31 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: home-nfs-ganesha
+data:
+  ganesha.conf: |
+    EXPORT
+    {
+        Export_Id = 1;
+        Path = /export;
+        Pseudo = /;
+
+        CLIENT
+        {
+            Clients = *;
+            Anonymous_uid = 1000;
+            Anonymous_gid = 1000;
+            Access_Type = RW;
+            Squash = All_Squash;
+            SecType = "sys";
+        }
+
+        Transports = TCP;
+        Protocols = 3, 4;
+
+        SecType = "sys";
+
+        FSAL {
+            Name = VFS;
+        }
+    }

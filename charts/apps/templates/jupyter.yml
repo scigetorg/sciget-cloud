@@ -1,0 +1,398 @@
+{{- define "profileItem" -}}
+- display_name: "{{ .displayName }}"
+  description: "{{ .description }}"
+  {{- with .images }}
+  profile_options:
+    image:
+      display_name: Notebook environment
+      choices:
+        {{- range $name, $image := . }}
+        {{ $name }}:
+          display_name: {{ $image.displayName | quote }}
+          default: {{ default false $image.default }}
+          kubespawner_override: {{ toYaml $image.kubespawnerOverride | nindent 12 }}
+        {{- end }}
+  {{- end }}
+  kubespawner_override:
+    start_timeout: {{ default 600 .resources.startTimeout }}
+    http_timeout: {{ default 120 .resources.httpTimeout }}
+    {{- if .resources.limits }}
+    extra_resource_limits: {{ toYaml .resources.limits | nindent 6 }}
+    {{- end }}
+    {{- if .resources.guarantees }}
+    extra_resource_guarantees: {{ toYaml .resources.guarantees | nindent 6 }}
+    {{- end }}
+    {{- with .resources.nodeSelector }}
+    node_selector: {{ toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .resources.tolerations }}
+    tolerations: {{ toYaml . | nindent 6 }}
+    {{- end }}
+    extra_container_config:
+      securityContext:
+        allowPrivilegeEscalation: false
+        privileged: false
+        runAsUser: 1000
+        runAsGroup: 100
+        {{- if ((.security).dropCapabilities) }}
+        capabilities:
+          drop: [ ALL ]
+        {{- end }}
+        {{- if .security.seccomp }}
+        seccompProfile: { type: Localhost, localhostProfile: operator/log.json }
+        {{- end }}
+        {{- if .security.appArmor }}
+        appArmorProfile: { type: Localhost, localhostProfile: notebook }
+        {{- end }}
+{{- end }}
+{{- define "profileDescription" -}}
+{{- $limits := default (dict) .limits -}}
+{{- $parts := list -}}
+{{- if hasKey $limits "cpu" -}}
+{{- $parts = append $parts (printf "CPU %v" (index $limits "cpu")) -}}
+{{- end -}}
+{{- if hasKey $limits "memory" -}}
+{{- $parts = append $parts (printf "Memory %v" (index $limits "memory")) -}}
+{{- end -}}
+{{- if hasKey $limits "nvidia.com/gpu" -}}
+{{- $parts = append $parts (printf "NVIDIA GPU %v" (index $limits "nvidia.com/gpu")) -}}
+{{- end -}}
+{{- if gt (len $parts) 0 -}}
+{{- printf "Resource limits: %s." (join ", " $parts) -}}
+{{- else -}}
+{{- "Standard environment with CPUs only." -}}
+{{- end -}}
+{{- end }}
+{{- define "JHVals" }}
+{{- $root := . -}}
+{{- $profiles := default (dict) .resources.profiles -}}
+{{- $startTimeout := 600 -}}
+{{- range $profile := $profiles -}}
+{{- $startTimeout = max $startTimeout (default 600 $profile.startTimeout) -}}
+{{- end -}}
+{{- $defaultResources := omit .resources "storage" "profiles" -}}
+{{- $hubConfig := dict -}}
+{{- $ga4MeasurementId := "" -}}
+{{- $approval := default (dict) .userApproval -}}
+{{- $approvalAdminEmail := default .email (get $approval "adminEmail") -}}
+{{- $imageReleases := dict -}}
+{{- range $name, $image := (default (dict) .notebookImages) -}}
+{{- with $image.githubReleases -}}
+{{- $_ := set $imageReleases $name . -}}
+{{- end -}}
+{{- end -}}
+{{- with .jupyterhubGoogleAnalytics -}}
+{{- $ga4MeasurementId = default "" .measurementId -}}
+{{- end -}}
+{{- $wk := default (dict) .webknossos -}}
+{{- $wkIngress := default (dict) (get $wk "ingress") -}}
+{{- $wkAuth := default (dict) (get $wk "jupyterhubAuth") -}}
+{{- $wkAuthEnabled := and (default false (get $wk "enabled")) (default false (get $wkIngress "enabled")) (default false (get $wkAuth "enabled")) -}}
+{{- $wkDomain := default (printf "webknossos.%s" .global.domain) (get $wk "domain") -}}
+{{- $wkPathPrefix := default "/jh-auth" (get $wkAuth "pathPrefix") -}}
+{{- $wkClientId := default "service-webknossos" (get $wkAuth "clientId") -}}
+{{- $wkHubSecretName := default "webknossos-oauth-secret" (get $wkAuth "hubSecretName") -}}
+{{- $wkRedirectUri := printf "https://%s%s/callback" $wkDomain $wkPathPrefix -}}
+{{- $wkLoginUrl := printf "https://%s%s/login" $wkDomain $wkPathPrefix -}}
+{{- with .jupyterhub -}}
+{{- with .hub -}}
+{{- with .config -}}
+{{- $hubConfig = . -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if hasKey $profiles "small" -}}
+{{- $defaultResources = omit (index $profiles "small") "displayName" "description" "nodeSelector" "tolerations" "startTimeout" "httpTimeout" -}}
+{{- else if hasKey $profiles "medium" -}}
+{{- $defaultResources = omit (index $profiles "medium") "displayName" "description" "nodeSelector" "tolerations" "startTimeout" "httpTimeout" -}}
+{{- else if hasKey $profiles "large" -}}
+{{- $defaultResources = omit (index $profiles "large") "displayName" "description" "nodeSelector" "tolerations" "startTimeout" "httpTimeout" -}}
+{{- else if gt (len $profiles) 0 -}}
+{{- $firstProfileName := first (keys $profiles | sortAlpha) -}}
+{{- $defaultResources = omit (index $profiles $firstProfileName) "displayName" "description" "nodeSelector" "tolerations" "startTimeout" "httpTimeout" -}}
+{{- end -}}
+{{- $cni := ((.network).cni) | default "standard" -}}
+{{- $jupyterCfg := default (dict) .jupyter -}}
+{{- $loggerImage := default "fluent/fluent-bit:4.2.3-debug@sha256:6d44cfdd0c37dffd33699fd379c41603a25ce8da2c241a82e30e9e75ed293680" $jupyterCfg.loggerImage -}}
+values: |
+  domain: {{ .global.domain }}
+  email: {{ .email }}
+  cni: {{ $cni | quote }}
+  userApproval:
+{{ omit $approval "adminEmail" "smtpPassword" "tokenSecret" | toYaml | nindent 4 }}
+    adminEmail: {{ $approvalAdminEmail | quote }}
+    smtpUsername: {{ .email | quote }}
+  homeResize: {{ toYaml .homeResize | nindent 4 }}
+  {{- with .openneuro }}
+  openneuro: {{ toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .homeNfs }}
+  homeNfs: {{ toYaml (pick . "enabled" "allUsers" "quotaGiB" "pilotUsers" "imageDriverName") | nindent 4 }}
+  {{- end }}
+  {{- with .jupyterTls }}
+  jupyterTls: {{ toYaml . | nindent 4 }}
+  {{- end }}
+  {{- if $wkAuthEnabled }}
+  webknossosOAuth:
+    enabled: true
+    serviceName: webknossos
+    clientId: {{ $wkClientId | quote }}
+    redirectUri: {{ $wkRedirectUri | quote }}
+    allowedNamespace: webknossos
+    allowedPodApp: webknossos-jh-auth
+  {{- end }}
+  jupyterhub:
+    custom:
+      userApproval:
+{{ omit $approval "adminEmail" "smtpPassword" "tokenSecret" | toYaml | nindent 8 }}
+        adminEmail: {{ $approvalAdminEmail | quote }}
+        smtpUsername: {{ .email | quote }}
+        publicUrl: {{ printf "https://%s" .global.domain | quote }}
+      homeResize: {{ toYaml .homeResize | nindent 8 }}
+      imageReleases: {{ toJson $imageReleases }}
+      {{- with .openneuro }}
+      openneuro: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .homeNfs }}
+      homeNfs: {{ toYaml (pick . "enabled" "allUsers" "quotaGiB" "pilotUsers" "imageDriverName") | nindent 8 }}
+      {{- end }}
+      {{- if $wkAuthEnabled }}
+      webknossosOAuth:
+        enabled: true
+        serviceName: webknossos
+        clientId: {{ $wkClientId | quote }}
+        redirectUri: {{ $wkRedirectUri | quote }}
+        oauthNoConfirm: true
+      {{- end }}
+      {{- $lxcfs := default (dict) .lxcfs }}
+      {{- if and .cvmfsServer $lxcfs.enabled $lxcfs.mountInNotebooks }}
+      lxcfs:
+        enabled: true
+        {{- with $lxcfs.mountPath }}
+        mountPath: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+    ingress: { tls: [{ secretName: jupyter-tls, hosts: [{{ .global.domain }}] }] }
+    {{- with .userPlaceholder }}
+    scheduling:
+      podPriority:
+        enabled: true
+      userPlaceholder:
+        enabled: true
+        replicas: {{ default 0 .replicas }}
+        resources:
+          requests:
+            cpu: {{ default 2 (get (default (dict) (get $defaultResources "guarantees")) "cpu") }}
+            memory: {{ default "8G" (get (default (dict) (get $defaultResources "guarantees")) "memory") }}
+            ephemeral-storage: {{ default "3Gi" (get (default (dict) (get $defaultResources "limits")) "ephemeral-storage") }}
+    {{- end }}
+    {{- if hasKey . "prePullNotebookImages" }}
+    prePuller:
+      pullProfileListImages: false
+      {{- $choices := .prePullNotebookImages }}
+      {{- $pullAll := and (kindIs "string" $choices) (eq $choices "all") }}
+      {{- $notebookImages := default (dict) .notebookImages }}
+      {{- if $pullAll }}
+        {{- $choices = keys $notebookImages }}
+      {{- end }}
+      {{- $defaultImage := printf "%s:%v" .image.name .image.tag }}
+      {{- $extraImages := dict }}
+      {{- $taggedImage := "^((.*/)?[^:/@]+):([^:/@]+(@[^/]+)?)$" }}
+      {{- range $choice := $choices }}
+        {{- $image := dig $choice "kubespawnerOverride" "image" "" $notebookImages }}
+        {{- if or (not $pullAll) (ne $image $defaultImage) }}
+          {{- if not (regexMatch $taggedImage $image) }}
+            {{- fail (printf "prePullNotebookImages choice %q must have a tagged image" $choice) }}
+          {{- end }}
+          {{- $name := regexReplaceAll $taggedImage $image "${1}" }}
+          {{- $tag := regexReplaceAll $taggedImage $image "${3}" }}
+          {{- $_ := set $extraImages $choice (dict "name" $name "tag" $tag) }}
+        {{- end }}
+      {{- end }}
+      {{- with $extraImages }}
+      extraImages:{{ toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    singleuser:
+      image: {{ toJson .image }}
+      {{- with $jupyterCfg.singleuserNodeSelector }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      storage:
+        capacity: {{ .resources.storage }}
+        {{- with $jupyterCfg.storageClassName }}
+        dynamic: { storageClass: {{ . | quote }} }
+        {{- end }}
+      extraResource: {{ $defaultResources | toYaml | nindent 8 }}
+      {{- if $wkAuthEnabled }}
+      extraEnv:
+        SCIDESKTOP_WEBKNOSSOS_URL: {{ $wkLoginUrl | quote }}
+      {{- end }}
+      profileList:
+      {{- if gt (len $profiles) 0 }}
+      {{- $knownProfiles := list "small" "medium" "large" -}}
+{{- range $profileName := $knownProfiles }}
+      {{- if hasKey $profiles $profileName }}
+      {{- $displayName := printf "%s Environment" (title $profileName) -}}
+      {{- if eq $profileName "small" -}}
+      {{- $displayName = "Default Environment" -}}
+      {{- end }}
+{{ include "profileItem" (dict "displayName" $displayName "description" (include "profileDescription" (index $profiles $profileName) | trim) "resources" (index $profiles $profileName) "security" $root.security "images" $root.notebookImages) | nindent 6 }}
+      {{- end }}
+      {{- end }}
+      {{- range $profileName := keys $profiles | sortAlpha }}
+      {{- if not (has $profileName $knownProfiles) }}
+      {{- $profile := index $profiles $profileName }}
+      {{- $displayName := default (printf "%s Environment" (title $profileName)) (get $profile "displayName") }}
+      {{- $description := default (include "profileDescription" $profile | trim) (get $profile "description") }}
+{{ include "profileItem" (dict "displayName" $displayName "description" $description "resources" $profile "security" $root.security "images" $root.notebookImages) | nindent 6 }}
+      {{- end }}
+      {{- end }}
+      {{- else }}
+{{ include "profileItem" (dict "displayName" "Default Environment" "description" "Standard environment with CPUs only." "security" $root.security "images" $root.notebookImages) | nindent 6 }}
+      {{- end }}
+      {{- if (.security).logging }}
+      extraContainers:
+      - name: logger
+        image: {{ $loggerImage | quote }}
+        command: [/fluent-bit/bin/fluent-bit]
+        args: [-c, /cfg/fluent-bit.yml]
+        securityContext: { runAsUser: 0 }
+        volumeMounts:
+        - { name: logger-conf, mountPath: /cfg }
+        - { name: logs, mountPath: /var/log, readOnly: true }
+      {{- end }}
+    hub:
+      {{- with $jupyterCfg.hubStorageClassName }}
+      db: { pvc: { storageClassName: {{ . | quote }} } }
+      {{- end }}
+      annotations:
+        neurocloud.neurodesk.org/oauth-config-checksum: {{ toJson (dict "oauth" .OAuth "githubOAuth" (default (dict) .GitHubOAuth)) | sha256sum | quote }}
+        neurocloud.neurodesk.org/user-approval-checksum: {{ toJson $approval | sha256sum | quote }}
+        {{- with $approval.secretRevision }}
+        neurocloud.neurodesk.org/user-approval-secrets-revision: {{ . | quote }}
+        {{- end }}
+{{- if $wkAuthEnabled }}
+      extraEnv:
+        WEBKNOSSOS_OAUTH_CLIENT_SECRET:
+          valueFrom:
+            secretKeyRef:
+              name: {{ $wkHubSecretName | quote }}
+              key: client-secret
+{{- end }}
+{{- if or $ga4MeasurementId $wkAuthEnabled }}
+      templatePaths:
+      - /usr/local/etc/jupyterhub/templates
+      extraFiles:
+        custom-page.html:
+          mountPath: /usr/local/etc/jupyterhub/templates/page.html
+          stringData: |
+            {% extends "templates/page.html" %}
+{{- if $wkAuthEnabled }}
+            {% block nav_bar_left_items %}
+              {{ "{{ super() }}" }}
+              <li class="nav-item">
+                <a class="nav-link" href="{{ $wkLoginUrl }}" target="_blank" rel="noopener noreferrer">WEBKNOSSOS</a>
+              </li>
+            {% endblock nav_bar_left_items %}
+{{- end }}
+{{- if $ga4MeasurementId }}
+            {% block scripts %}
+              {{ "{{ super() }}" }}
+              <script>
+                (function () {
+                  var dnt = navigator.doNotTrack || window.doNotTrack || navigator.msDoNotTrack;
+                  if (dnt === "1" || dnt === "yes") {
+                    return;
+                  }
+                  window.dataLayer = window.dataLayer || [];
+                  window.gtag = window.gtag || function () {
+                    window.dataLayer.push(arguments);
+                  };
+                  var script = document.createElement("script");
+                  script.async = true;
+                  script.src = "https://www.googletagmanager.com/gtag/js?id={{ $ga4MeasurementId }}";
+                  document.head.appendChild(script);
+                  window.gtag("js", new Date());
+                  window.gtag("config", "{{ $ga4MeasurementId }}", {
+                    cookie_domain: "auto"
+                  });
+                })();
+              </script>
+            {% endblock scripts %}
+{{- end }}
+{{- end }}
+      config:
+        # JupyterHub captures this deadline before KubeSpawner loads the
+        # selected profile. Cover every profile's startup window here.
+        {{- $kubeSpawnerConfig := deepCopy (default (dict) (get $hubConfig "KubeSpawner")) }}
+        {{- $_ := set $kubeSpawnerConfig "start_timeout" (max $startTimeout (default 0 (get $kubeSpawnerConfig "start_timeout"))) }}
+        KubeSpawner:
+{{ toYaml $kubeSpawnerConfig | nindent 10 }}
+        {{- $authCfg := deepCopy (default (dict) (get $hubConfig "Authenticator")) }}
+        {{- $_ := set $authCfg "admin_users" (concat .admins (default (list) .githubAdmins) | uniq) }}
+        {{- $_ := set $authCfg "blocked_users" (default (list) .jupyterBlockedUsers) }}
+        Authenticator:
+{{ toYaml $authCfg | nindent 10 }}
+        {{- if .OAuth }}
+        GenericOAuthenticator:
+{{ toYaml (omit .OAuth "client_secret") | nindent 10 }}
+          oauth_callback_url: https://{{ .global.domain }}/hub/oauth_callback
+        {{- end }}
+        {{- if .GitHubOAuth }}
+        GitHubOAuthenticator:
+{{ toYaml (omit .GitHubOAuth "client_secret") | nindent 10 }}
+          oauth_callback_url: https://{{ .global.domain }}/hub/github/oauth_callback
+        {{- end }}
+{{- end -}}
+{{- define "JHExtra" }}
+sources:
+- repoURL: {{ .configUrl }}
+  targetRevision: {{ .configRev }}
+  ref: config
+- repoURL: {{ .platform.url }}
+  targetRevision: {{ .platform.branch }}
+  ref: platform
+- helm:
+    valueFiles:
+    {{- if .root.security.netpol }}
+    - $platform/charts/security/assets/cryptonetpol/NetworkPolicy.yml
+    {{- end }}
+    {{- if .useSecretsFile }}
+    - $config/{{ .clusterPath }}/secrets/jupyter.yaml
+    {{- end }}
+    {{ include "JHVals" .root | nindent 4 }}
+  path: charts/jupyter
+  repoURL: {{ .platform.url }}
+  targetRevision: {{ .platform.branch }}
+{{- end -}}
+{{- define "JHIgnoreDiff" -}}
+- group: ""
+  kind: Secret
+  name: hub
+  jsonPointers:
+  - /data/hub.config.ConfigurableHTTPProxy.auth_token
+  - /data/hub.config.CryptKeeper.keys
+  - /data/hub.config.JupyterHub.cookie_secret
+  - /data/hub.services.user-cull.apiToken
+- group: apps
+  kind: Deployment
+  name: proxy
+  jqPathExpressions:
+  - .spec.template.metadata.annotations."kubectl.kubernetes.io/restartedAt"
+{{- end -}}
+{{- $jupyterCfgTop := default (dict) .Values.jupyter -}}
+{{- $jupyterEnabled := true -}}
+{{- if hasKey $jupyterCfgTop "enabled" }}{{- $jupyterEnabled = $jupyterCfgTop.enabled }}{{- end -}}
+{{- if $jupyterEnabled }}
+{{- $platform := dict "url" (include "platformRepo" .) "branch" (include "platformRev" .) -}}
+{{- $configUrl := include "configRepoUrl" . -}}
+{{- $configRev := include "configRepoRev" . -}}
+{{- $clusterPath := include "clusterPath" . -}}
+{{- $autoSync := eq (include "appAutoSync" (dict "root" . "name" "jupyter")) "true" -}}
+{{- $project := include "appProject" (dict "root" . "name" "jupyter" "defaultProject" ((.Values.appProjects).workloads | default "default")) -}}
+{{- $useSecrets := true -}}
+{{- if hasKey $jupyterCfgTop "useSecretsFile" }}{{- $useSecrets = $jupyterCfgTop.useSecretsFile }}{{- end -}}
+{{- $ctx := dict "root" .Values "platform" $platform "configUrl" $configUrl "configRev" $configRev "clusterPath" $clusterPath "useSecretsFile" $useSecrets -}}
+{{- dict "name" "jupyter" "namespace" "jupyter" "project" $project "pruneProtection" true "autoSync" $autoSync "extra" (include "JHExtra" $ctx) "ignoreDifferences" (include "JHIgnoreDiff" .) "syncOpts" (list "RespectIgnoreDifferences") | include "app" -}}
+{{- end }}

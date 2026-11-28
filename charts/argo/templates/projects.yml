@@ -1,0 +1,86 @@
+{{- if (.Values.projects).enabled }}
+{{- $platformRepo := required "projects.platformRepo must be set when projects.enabled=true" .Values.projects.platformRepo -}}
+{{- $configRepo := required "projects.configRepo must be set when projects.enabled=true" .Values.projects.configRepo -}}
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: platform-admin
+  namespace: argo
+spec:
+  description: Control-plane and node-level platform Applications (argo, apps, mounts, security, cryptnono)
+  sourceRepos:
+  - {{ $platformRepo | quote }}
+  - {{ $configRepo | quote }}
+  - https://github.com/kubernetes-sigs/security-profiles-operator
+  - https://cryptnono.github.io/cryptnono/
+  destinations:
+  - namespace: argo
+    name: in-cluster
+  - namespace: cert-manager
+    name: in-cluster
+  - namespace: mounts
+    name: in-cluster
+  - namespace: jupyter
+    name: in-cluster
+  - namespace: security-profiles-operator
+    name: in-cluster
+  - namespace: cryptnono
+    name: in-cluster
+  - namespace: kube-system
+    name: in-cluster
+  clusterResourceWhitelist:
+  - group: "*"
+    kind: "*"
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: workloads
+  namespace: argo
+spec:
+  description: Tenant and observability Applications (jupyter, home-nfs, webknossos, monitoring, traefik)
+  sourceRepos:
+  - {{ $platformRepo | quote }}
+  - {{ $configRepo | quote }}
+  - https://traefik.github.io/charts
+  destinations:
+  - namespace: jupyter
+    name: in-cluster
+  - namespace: home-nfs
+    name: in-cluster
+  - namespace: webknossos
+    name: in-cluster
+  - namespace: monitoring
+    name: in-cluster
+  - namespace: traefik
+    name: in-cluster
+  - namespace: kube-system
+    name: in-cluster
+  clusterResourceWhitelist:
+  - group: ""
+    kind: Namespace
+  - group: ""
+    kind: PersistentVolume
+  - group: rbac.authorization.k8s.io
+    kind: ClusterRole
+  - group: rbac.authorization.k8s.io
+    kind: ClusterRoleBinding
+  - group: storage.k8s.io
+    kind: StorageClass
+  - group: storage.k8s.io
+    kind: CSIDriver
+  - group: networking.k8s.io
+    kind: IngressClass
+  - group: scheduling.k8s.io
+    kind: PriorityClass
+  - group: apiextensions.k8s.io
+    kind: CustomResourceDefinition
+  - group: admissionregistration.k8s.io
+    kind: MutatingWebhookConfiguration
+  - group: admissionregistration.k8s.io
+    kind: ValidatingWebhookConfiguration
+  - group: apiregistration.k8s.io
+    kind: APIService
+  - group: monitoring.coreos.com
+    kind: "*"
+{{- end }}

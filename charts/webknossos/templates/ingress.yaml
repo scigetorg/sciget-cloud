@@ -1,0 +1,39 @@
+{{- if .Values.ingress.enabled }}
+{{- $secretName := default "webknossos-tls" (get (.Values.tls | default dict) "secretName") -}}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: webknossos
+  labels:
+    {{- include "webknossos.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  tls:
+    - hosts:
+        - {{ required "webknossos domain must be set" .Values.domain }}
+      secretName: {{ $secretName }}
+  rules:
+    - host: {{ required "webknossos domain must be set" .Values.domain }}
+      http:
+        paths:
+          {{- if (.Values.jupyterhubAuth).enabled }}
+          - path: {{ default "/jh-auth" .Values.jupyterhubAuth.pathPrefix }}
+            pathType: Prefix
+            backend:
+              service:
+                name: webknossos-jh-auth
+                port:
+                  number: 8080
+          {{- end }}
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: webknossos
+                port:
+                  number: 9000
+{{- end }}

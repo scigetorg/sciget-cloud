@@ -1,0 +1,12 @@
+apiVersion: v2
+
+name: argo
+version: 0.0.4
+
+dependencies:
+- name: argo-cd
+  version: ~9.5
+  repository: https://argoproj.github.io/argo-helm
+- name: cert-manager
+  version: ~1.20
+  repository: https://charts.jetstack.io

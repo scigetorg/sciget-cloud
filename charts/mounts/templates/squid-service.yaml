@@ -1,0 +1,40 @@
+{{- if .Values.squid.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: cvmfs-squid
+  labels:
+    app: cvmfs-squid
+spec:
+  type: ClusterIP
+  selector:
+    app: cvmfs-squid
+  ports:
+    - name: proxy
+      port: 3128
+      targetPort: 3128
+      protocol: TCP
+    {{- if .Values.squid.usageStats.enabled }}
+    - name: metrics
+      port: 9100
+      targetPort: 9100
+      protocol: TCP
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: cvmfs-squid
+  labels:
+    app: cvmfs-squid
+spec:
+  selector:
+    matchLabels:
+      app: cvmfs-squid
+  endpoints:
+    - port: metrics
+      interval: 30s
+      scrapeTimeout: 10s
+      # Keep the exporter's container label; the target's would rename it.
+      honorLabels: true
+    {{- end }}
+{{- end }}

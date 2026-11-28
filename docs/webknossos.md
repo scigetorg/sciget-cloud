@@ -1,0 +1,295 @@
+# WEBKNOSSOS on Play Australia (`play.example.org`)
+
+This guide covers deploying [WEBKNOSSOS](https://github.com/scalableminds/webknossos)
+alongside JupyterHub on the Play Australia SciGet cluster (`sciget-play-australia`).
+
+## Why a standalone ArgoCD application
+
+WEBKNOSSOS is a multi-service web platform (Play/Scala JVM backend + datastore +
+tracingstore, PostgreSQL, Redis, and FossilDB) that expects to be served at `/`
+of its own hostname and recommends 4+ CPUs and 16 GiB RAM. Running it as its own
+ArgoCD-managed service (`charts/webknossos`) next to JupyterHub gives users native
+browser WebGL performance and persistent team annotation storage, while keeping
+single-user notebook pods lightweight. Notebook users interact with the server
+programmatically via the `webknossos` Python CLI/library container.
+
+## Prerequisites before enabling
+
+1. **DNS A record**: Point `webknossos.example.org` at the cluster's
+   Traefik Octavia floating IP (`203.0.113.10`, matching `traefik.loadBalancerIP`
+   in `config/server.yaml`) before enabling public ingress so Let's Encrypt HTTP-01
+   validation succeeds immediately.
+2. **Capacity on `default-worker`**: Ensure the `default-worker` node group has
+   headroom for the service pods (~3.1 CPU / ~10.25 GiB requests; ~8.5 CPU / ~25 GiB
+   limits across `webknossos`, `postgres`, `fossildb`, and `redis`) and Cinder
+   volume quota for the four PVCs (`290 GiB` total by default).
+3. **Durable external Secret (required)**: The chart requires a separately managed
+   Kubernetes Secret (`webknossos.existingSecret`, configured as `webknossos-secrets`
+   in `config/server.yaml`) so ArgoCD syncs or temporary disable/re-enable cycles
+   never regenerate credentials out from under the retained PostgreSQL PVC.
+   Create the namespace and Secret before enabling the ArgoCD application:
+
+   ```bash
+   kubectl create namespace webknossos --dry-run=client -o yaml | kubectl apply -f -
+   kubectl -n webknossos create secret generic webknossos-secrets \
+     --from-literal=postgres-password="$(openssl rand -hex 24)" \
+     --from-literal=play-http-secret="$(openssl rand -hex 32)" \
+     --from-literal=silhouette-signer-secret="$(openssl rand -hex 32)" \
+     --from-literal=datastore-key="$(openssl rand -hex 24)" \
+     --from-literal=tracingstore-key="$(openssl rand -hex 24)"
+   ```
+
+   Sensitive values are injected via environment variables referenced from a
+   mounted `application.local.conf` HOCON overlay rather than JVM command-line
+   arguments.
+
+## Enabling and onboarding safely (two-step procedure)
+
+WEBKNOSSOS allows the first account created on a fresh instance to claim
+organization administrator privileges. Keep public ingress **disabled** until
+initial admin onboarding is complete.
+
+### Step 1: Bootstrap privately (`ingress.enabled: false`)
+
+In `config/server.yaml` (mirrored automatically via the `charts/apps/config`
+symlink), set `webknossos.enabled: true` while keeping `ingress.enabled: false`:
+
+```yaml
+webknossos:
+  enabled: true
+  domain: webknossos.example.org
+  existingSecret: webknossos-secrets
+  ingress:
+    enabled: false
+```
+
+Commit and push to `sciget-play-australia`. ArgoCD will provision the four Cinder
+PVCs (`Prune=false,Delete=false`), start PostgreSQL, Redis, and FossilDB with
+namespace-scoped `NetworkPolicy` isolation (restricting TCP 5432, 6379, and 7155
+to `app: webknossos` pods only, and applying a default-deny ingress
+`NetworkPolicy` to `app: webknossos` pods while `ingress.enabled: false` so no
+other cluster workload can reach the initial onboarding endpoint), run the
+idempotent `ensure-and-migrate-db` initContainer (`dbtool.js ensure-db` followed
+by `dbtool.js apply-evolutions`), and bring up the `webknossos` pod once
+`/api/buildinfo` reports healthy.
+
+Before opening public ingress:
+
+1. Verify `/webknossos/binaryData` is writable under UID/GID 1000:
+   ```bash
+   kubectl -n webknossos exec deploy/webknossos -- sh -c \
+     'touch /webknossos/binaryData/.write-check && rm /webknossos/binaryData/.write-check'
+   ```
+2. Complete initial organization/admin onboarding over a private port-forward
+   (open `http://localhost:9000` in your browser):
+   ```bash
+   kubectl -n webknossos port-forward svc/webknossos 9000:9000
+   ```
+
+### Step 2: Publish HTTPS ingress (`ingress.enabled: true`)
+
+If `webknossos.jupyterhubAuth.enabled` is `true`, **complete the secrets and bridge account
+setup in [Required secrets and one-time bridge account setup](#required-secrets-and-one-time-bridge-account-setup)
+first** (before setting `webknossos.ingress.enabled: true`). Enabling ingress when
+`jupyterhubAuth.enabled: true` wires `webknossos-oauth-secret` into the JupyterHub `hub`
+Deployment as a required Secret reference and starts `webknossos-jh-auth` against
+`webknossos-secrets`; missing secrets will prevent the replacement Hub or bridge pod from
+starting.
+
+Once the initial administrator account, organization, public registration setting, and
+(if enabled) JupyterHub OAuth2 secrets and bridge account are in place, flip
+`webknossos.ingress.enabled` to `true` in `config/server.yaml`, commit, and push. This creates
+the cert-manager Let's Encrypt `Issuer`/`Certificate`, publishes the Traefik `Ingress` at
+`https://webknossos.example.org`, and sets
+`silhouette.cookieAuthenticator.secureCookie=true`.
+
+## Linking JupyterHub accounts (OAuth2 login bridge)
+
+Play Australia JupyterHub authenticates users via AAF Central (`username_claim: email`)
+and exposes a built-in OAuth2 provider. Rather than forking WEBKNOSSOS or purchasing an
+Enterprise OIDC certificate, `webknossos.jupyterhubAuth.enabled: true` deploys a lightweight
+stdlib-only Python login bridge (`webknossos-jh-auth`) alongside unmodified
+`scalableminds/webknossos`:
+
+1. Users click **WEBKNOSSOS** in the Play Australia JupyterHub navigation bar (or open
+   `https://webknossos.example.org/jh-auth/login`).
+2. The bridge sets an HMAC-signed `__Host-wk_jh_oauth_state` (`Path=/; HttpOnly; Secure; SameSite=Lax`)
+   cookie and redirects to `https://play.example.org/hub/api/oauth2/authorize` as
+   confidential client `service-webknossos` (`oauth_no_confirm: true`, minimal scopes).
+3. On callback (`/jh-auth/callback`), the bridge exchanges the code in-cluster against
+   `http://hub.jupyter.svc.cluster.local:8081/hub/api/oauth2/token` and reads the authenticated
+   username from `/hub/api/user`:
+   - Email-based AAF usernames (e.g. `alice.researcher@example.org`) are validated directly.
+   - When `jupyterhubAuth.usernameEmailDomain` is configured (e.g. `github.sciget.org`),
+     non-email GitHub logins (e.g. `example-admin`) are mapped deterministically to
+     `<username>@<usernameEmailDomain>`. Direct email usernames in that synthetic domain are
+     rejected (`403`) so AAF and GitHub account namespaces remain strictly disjoint.
+   - When `userApproval.enabled: true` on JupyterHub, `/hub/api/oauth2/authorize` also enforces
+     approval status so unapproved GitHub users cannot authorize external services such as
+     WEBKNOSSOS before an administrator approves their account.
+4. Using a dedicated non-human WEBKNOSSOS superuser service account (`jh-sso-bridge@sciget.org`)
+   and forwarding the browser's Silhouette fingerprint headers (`User-Agent`, `Accept-Language`,
+   `Accept-Charset`), the bridge checks `/api/users` in `Scigetorg`:
+   - If the account does not exist yet, it calls `POST /api/auth/createUserInOrganization/Scigetorg`
+     with `autoActivate: true` and no password (creating a password-less SSO user).
+   - If the account exists and is deactivated (`isActive: false`), or is privileged (`isAdmin` /
+     `isOrganizationOwner` / `isSuperUser`) without being explicitly listed in
+     `jupyterhubAuth.allowPrivilegedEmails`, login is rejected (`403`).
+   - Otherwise it calls `GET /api/auth/switch?to=<email>`, immediately revokes the stateless
+     bridge superuser cookie server-side via `POST /api/auth/logoutEverywhere`, verifies the
+     minted `id` cookie via `GET /api/user` (confirming matching email, organization `Scigetorg`,
+     active status, and browser fingerprint), and redirects to `/dashboard`.
+
+> **Note on identifier stability**: Play Australia JupyterHub authenticates via AAF Central
+> (`username_claim: email`) and approved GitHub accounts (mapped to `@github.sciget.org`).
+> Privileged WEBKNOSSOS accounts therefore require explicit opt-in via
+> `jupyterhubAuth.allowPrivilegedEmails` so institutional email reassignment or GitHub username
+> changes cannot grant admin access automatically.
+
+### Required secrets and one-time bridge account setup
+
+1. Create the shared OAuth client secret in the `jupyter` namespace and add the three bridge
+   keys (`jh-oauth-client-secret`, `jh-bridge-state-secret`, `jh-bridge-wk-password`) to
+   `webknossos-secrets` in the `webknossos` namespace:
+
+   ```bash
+   export OAUTH_SECRET="$(openssl rand -hex 32)"
+   export STATE_SECRET="$(openssl rand -hex 32)"
+   export BRIDGE_PW="$(openssl rand -base64 32 | tr -d '\n')"
+
+   kubectl -n jupyter create secret generic webknossos-oauth-secret \
+     --from-literal=client-secret="$OAUTH_SECRET"
+
+   kubectl -n webknossos patch secret webknossos-secrets --type=merge -p "$(python3 -c '
+   import base64, json, os
+   print(json.dumps({"data": {
+     "jh-oauth-client-secret": base64.b64encode(os.environ["OAUTH_SECRET"].encode()).decode(),
+     "jh-bridge-state-secret": base64.b64encode(os.environ["STATE_SECRET"].encode()).decode(),
+     "jh-bridge-wk-password": base64.b64encode(os.environ["BRIDGE_PW"].encode()).decode(),
+   }}))
+   ')"
+   unset OAUTH_SECRET STATE_SECRET BRIDGE_PW
+   ```
+
+2. Create the dedicated WEBKNOSSOS service account (`jh-sso-bridge@sciget.org`) in `Scigetorg`
+   with its password set to the exact value stored in `jh-bridge-wk-password`, and grant it
+   `isAdmin = true`, `isunlisted = true`, and `issuperuser = true`. Retrieve the stored
+   password when needed via:
+
+   ```bash
+   kubectl -n webknossos get secret webknossos-secrets \
+     -o jsonpath='{.data.jh-bridge-wk-password}' | base64 -d
+   ```
+
+   Create the account using either:
+   - **Admin invite path (recommended when no superuser exists yet)**: invite
+     `jh-sso-bridge@sciget.org` from the WEBKNOSSOS admin UI (**Users → Invite**) and
+     complete the invite registration using the stored `jh-bridge-wk-password` (or register
+     directly at `/register` during private bootstrap before setting
+     `disablePublicRegistration: true`).
+   - **Superuser API path (requires an existing WEBKNOSSOS superuser)**: call
+     `POST /api/auth/createUserInOrganization/Scigetorg` with `"autoActivate": true` and
+     `"password"` set to the stored `jh-bridge-wk-password`.
+
+   Then promote the service account in PostgreSQL:
+
+   ```sql
+   UPDATE webknossos.multiusers
+      SET issuperuser = true, isemailverified = true
+    WHERE email = 'jh-sso-bridge@sciget.org';
+
+   UPDATE webknossos.users
+      SET isadmin = true, isdeactivated = false, isunlisted = true
+    WHERE _multiuser = (
+      SELECT _id FROM webknossos.multiusers WHERE email = 'jh-sso-bridge@sciget.org'
+    );
+   ```
+
+   Complete both steps 1 and 2 **before** enabling `webknossos.ingress.enabled: true` with
+   `webknossos.jupyterhubAuth.enabled: true`.
+
+3. Setting `webknossos.disablePublicRegistration: true` disables unauthenticated `/register`
+   signups (`features.registerToDefaultOrgaEnabled = false`) while keeping JupyterHub OAuth2
+   auto-provisioning and local admin `/login` working.
+
+## Production operations: backups, volume retention, and alerts
+
+- **PersistentVolume reclaim policy (`Retain`)**: StorageClass `standard` defaults to
+  `reclaimPolicy: Delete`. After the PVCs bind, patch every `webknossos` PersistentVolume to
+  `Retain` so an accidental namespace or PVC deletion cannot destroy Cinder volumes:
+  ```bash
+  for pv in $(kubectl get pv -o jsonpath='{range .items[?(@.spec.claimRef.namespace=="webknossos")]}{.metadata.name}{"\n"}{end}'); do
+    kubectl patch pv "$pv" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+  done
+  ```
+- **Daily PostgreSQL backups (`postgresBackup.enabled: true`)**: Runs `CronJob/webknossos-postgres-backup`
+  daily (`15 16 * * *` UTC / 02:15 AEST), prunes abandoned `.tmp` files and dumps older than
+  `retentionDays` (default 14) before dumping, writes a compressed custom-format dump to the
+  retained `webknossos-postgres-backup` PVC, and verifies the full payload via
+  `pg_restore --file=/dev/null` before promoting it. Trigger an ad-hoc backup with:
+  ```bash
+  kubectl -n webknossos create job --from=cronjob/webknossos-postgres-backup manual-backup-$(date +%s)
+  ```
+  To restore a dump into PostgreSQL safely without ArgoCD self-heal restarting WEBKNOSSOS mid-restore:
+  1. Pause automated sync on both `apps` and `webknossos` ArgoCD Applications so ArgoCD does
+     not re-enable self-heal or scale `deploy/webknossos` back up while restoring, then scale
+     `deploy/webknossos` to `0` and wait for the pod to terminate:
+     ```bash
+     kubectl -n argo patch app apps --type=merge -p '{"spec":{"syncPolicy":{"automated":null}}}'
+     kubectl -n argo patch app webknossos --type=merge -p '{"spec":{"syncPolicy":{"automated":null}}}'
+     kubectl -n webknossos scale deploy/webknossos --replicas=0
+     kubectl -n webknossos wait --for=delete pod -l app=webknossos --timeout=120s
+     ```
+  2. Run a one-off restore pod labeled `app=webknossos-postgres-backup` (explicitly allowed by
+     `NetworkPolicy/webknossos-postgres-ingress` to reach `postgres:5432`) mounting
+     `webknossos-postgres-backup` and injecting `PGPASSWORD` from `webknossos-secrets`, and run:
+     ```bash
+     pg_restore --clean --if-exists --no-owner --no-privileges \
+       -h postgres -U postgres -d webknossos /backups/<file>.dump
+     ```
+  3. Delete the restore pod, re-enable automated sync on `apps` (which restores `webknossos`
+     auto-sync and scales `deploy/webknossos` back to `1`), and verify `deploy/webknossos`
+     starts cleanly:
+     ```bash
+     kubectl -n argo patch app apps --type=merge -p '{"spec":{"syncPolicy":{"automated":{"prune":true,"selfHeal":true}}}}'
+     ```
+- **Monitoring alerts (`config/alerts.yaml`)**: `monitor-custom-alerts` tracks
+  `WebknossosDeploymentUnavailable`, `WebknossosPodCrashLooping`, `WebknossosPVCLowSpace`
+  (<15% free on any `webknossos` PVC), `WebknossosPostgresBackupFailed`, and
+  `WebknossosPostgresBackupStale` (>36h without a successful backup).
+- **External secret backup**: Keep an offline backup of `webknossos/webknossos-secrets` and
+  `jupyter/webknossos-oauth-secret` in your password manager / SOPS vault so a rebuild can
+  reattach the retained PVCs cleanly.
+
+## Note on OpenID Connect (OIDC) SSO
+
+The stock open-source `scalableminds/webknossos` image ships a default
+`CERTIFICATE` environment variable with `openIdConnectEnabled: false`. Enabling
+native WEBKNOSSOS OIDC SSO requires an entitled certificate (or custom build with OIDC
+enabled), `-Dfeatures.openIdConnectEnabled=true`, and callback URL
+`https://webknossos.example.org/api/auth/oidc/callback`. Native OIDC
+configuration is therefore intentionally omitted in favor of the JupyterHub OAuth2 bridge
+above.
+
+## Validation
+
+```bash
+helm lint charts/webknossos --set domain=webknossos.example.org --set email=admin@neurodesk.org --set existingSecret=webknossos-secrets
+
+helm template webknossos charts/webknossos -n webknossos \
+  --set domain=webknossos.example.org \
+  --set email=admin@neurodesk.org \
+  --set existingSecret=webknossos-secrets \
+  --set ingress.enabled=true >/tmp/webknossos.yaml
+
+helm template apps charts/apps -n argo \
+  -f config/config.yaml -f config/org.yaml -f config/server.yaml -f config/alerts.yaml \
+  --set webknossos.enabled=true -s templates/webknossos.yml >/tmp/apps-webknossos.yaml
+```
+
+## Licensing note
+
+WEBKNOSSOS is licensed under **AGPL-3.0**. Running unmodified upstream container
+images (`scalableminds/webknossos` and `scalableminds/fossildb`) complies with
+AGPL-3.0; if you fork or modify WEBKNOSSOS itself, publish the corresponding
+source under AGPL-3.0.

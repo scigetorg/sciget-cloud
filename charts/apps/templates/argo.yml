@@ -1,0 +1,75 @@
+{{- $platform := dict "url" (include "platformRepo" .) "branch" (include "platformRev" .) -}}
+{{- $configUrl := include "configRepoUrl" . -}}
+{{- $configRev := include "configRepoRev" . -}}
+{{- $clusterPath := include "clusterPath" . -}}
+{{- $autoSync := eq (include "appAutoSync" (dict "root" . "name" "argo")) "true" -}}
+{{- $project := include "appProject" (dict "root" . "name" "argo" "defaultProject" ((.Values.appProjects).platform | default "default")) -}}
+{{- $argoCfg := default (dict) .Values.argo -}}
+{{- define "argoExtra" }}
+sources:
+- repoURL: {{ .configUrl }}
+  targetRevision: {{ .configRev }}
+  ref: config
+- repoURL: {{ .platform.url }}
+  targetRevision: {{ .platform.branch }}
+  path: charts/argo
+  helm:
+    valueFiles:
+    - $config/{{ .clusterPath }}/server.yaml
+    {{- if .useSecretsFile }}
+    - $config/{{ .clusterPath }}/secrets/argo.yaml
+    {{- end }}
+    values: |
+      {{- with .sopsSecret }}
+      sopsSecret: {{ . | quote }}
+      {{- end }}
+      {{- if hasKey .argoCfg "projects" }}
+      projects:
+        {{- toYaml .argoCfg.projects | nindent 8 }}
+      {{- end }}
+      argo-cd:
+        {{- if or (hasKey .argoCfg "networkPolicy") (hasKey .argoCfg "imagePullSecrets") }}
+        global:
+          {{- if hasKey .argoCfg "networkPolicy" }}
+          networkPolicy:
+            {{- toYaml .argoCfg.networkPolicy | nindent 12 }}
+          {{- end }}
+          {{- with .argoCfg.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        {{- end }}
+        {{- if hasKey .argoCfg "adminEnabled" }}
+        configs:
+          cm:
+            admin.enabled: {{ .argoCfg.adminEnabled }}
+        {{- end }}
+        {{- if .ingressEnabled }}
+        server:
+          ingress:
+            enabled: true
+            extraTls:
+            - hosts: [{{ .domain }}]
+        {{- else }}
+        server:
+          ingress:
+            enabled: false
+        {{- end }}
+      cert-manager: { prometheus: { servicemonitor: { enabled: true } } }
+{{- end -}}
+{{- $ingressEnabled := false -}}
+{{- if hasKey $argoCfg "ingressEnabled" -}}
+  {{- $ingressEnabled = $argoCfg.ingressEnabled -}}
+{{- end -}}
+{{- $ctx := dict
+  "platform" $platform
+  "configUrl" $configUrl
+  "configRev" $configRev
+  "clusterPath" $clusterPath
+  "domain" .Values.global.domain
+  "argoCfg" $argoCfg
+  "sopsSecret" ($argoCfg.sopsSecret | default "")
+  "ingressEnabled" $ingressEnabled
+  "useSecretsFile" (default false $argoCfg.useSecretsFile)
+-}}
+{{ dict "name" "argo" "namespace" "argo" "project" $project "pruneProtection" true "autoSync" $autoSync "extra" (include "argoExtra" $ctx) | include "app" }}

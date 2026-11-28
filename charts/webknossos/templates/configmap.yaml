@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: webknossos-local-conf
+  labels:
+    app: webknossos
+    {{- include "webknossos.labels" . | nindent 4 }}
+data:
+  application.local.conf: |
+    # Included automatically by upstream conf/application.conf.
+    # Reads sensitive values from environment variables instead of JVM -D args.
+    play.http.secret.key = ${PLAY_HTTP_SECRET_KEY}
+    silhouette.cookieAuthenticator.signerSecret = ${SILHOUETTE_SIGNER_SECRET}
+    datastore.key = ${DATASTORE_KEY}
+    tracingstore.key = ${TRACINGSTORE_KEY}
+    {{- if .Values.disablePublicRegistration }}
+    features.registerToDefaultOrgaEnabled = false
+    {{- end }}

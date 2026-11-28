@@ -1,0 +1,33 @@
+# Bumps inotify limits on every node. Fluent-bit logger sidecars call
+# inotify_init() at startup and fail with EMFILE (errno 24) when the
+# kernel default fs.inotify.max_user_instances is exhausted by kubelet,
+# containerd, and the sidecars themselves on nodes running many pods.
+# This DaemonSet sets the limits on every node, including autoscaled ones,
+# and reapplies them on every pod restart.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: { name: node-sysctl-tuning }
+spec:
+  selector: { matchLabels: { app: node-sysctl-tuning } }
+  template:
+    metadata: { labels: { app: node-sysctl-tuning } }
+    spec:
+      automountServiceAccountToken: false
+      hostPID: true
+      tolerations: [{ operator: Exists }]
+      initContainers:
+      - name: sysctl
+        image: busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+        securityContext: { privileged: true }
+        command: [sh, -c]
+        args:
+        - |
+          sysctl -w fs.inotify.max_user_instances=8192
+          sysctl -w fs.inotify.max_user_watches=1048576
+          sysctl -w fs.inotify.max_queued_events=1048576
+      containers:
+      - name: pause
+        image: registry.k8s.io/pause:3.10@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a
+        resources:
+          requests: { cpu: 1m, memory: 4Mi }
+          limits: { memory: 16Mi }

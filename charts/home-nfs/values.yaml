@@ -1,0 +1,59 @@
+# Size of the backing pool volume. Raising it expands the volume online and the
+# auto-xfs-resizer sidecar grows XFS within five minutes. Never lower it.
+size: 100Gi
+# Size of each home image in GiB. The server-side XFS project quota of each
+# home directory is one GiB larger, so a full image never hits the quota.
+quotaGiB: 50
+# Per-directory quota overrides in GiB, keyed by directory name under /export.
+quotaOverrides: {}
+# Directory names under /export that get no quota.
+exclude: []
+# Fixed ClusterIP of the NFS Service. Node DNS cannot resolve Service names, so
+# the static PV mounts this address. Pick an unused address in the Service CIDR.
+clusterIP: ""
+
+# CNI mode: "cilium" uses CiliumNetworkPolicy (host/remote-node entities);
+# "standard" requires explicit networkPolicy.allowCidrs (node CIDRs).
+cni: standard
+networkPolicy:
+  allowCidrs: []
+
+# Daily copies of every home image on a second volume.
+backup:
+  enabled: false
+  size: 100Gi
+  schedule: "0 2 * * *"
+  timeZone: UTC
+  keep: 2
+  forgetAfterDays: 14
+
+nodeSelector: {}
+
+storageClass:
+  create: true
+  name: home-nfs-xfs
+  provisioner: cinder.csi.openstack.org
+  type: standard
+  availability: ""
+  parameters: {}
+  volumeBindingMode: WaitForFirstConsumer
+
+# Only pods in this namespace may mount home images.
+jupyterNamespace: jupyter
+
+imageDriver:
+  name: home-image.csi.sciget.org
+  # Built by .github/workflows/home-image-csi-image.yml and pinned by digest.
+  image: ""
+  mountOptions: nfsvers=4.2,hard,noatime,nconnect=8
+  maxQuotaGiB: 500
+
+images:
+  nfsServer: ghcr.io/2i2c-org/nfs-ganesha:1.2.0@sha256:44425576850bbc54912240baf0d1adefb8684aa7f17bbeb1d875bcd2d633b793
+  quotaEnforcer: ghcr.io/2i2c-org/jupyterhub-home-nfs:1.2.0@sha256:1b69b0ca2ca5a202536c9eb21f7732261a444532b47d95177cacefac296de613
+  metricsExporter: quay.io/prometheus/node-exporter:v1.8.2@sha256:4032c6d5bfd752342c3e631c2f1de93ba6b86c41db6b167b9a35372c139e7706
+  csiRegistrar: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.13.0@sha256:d7138bcc3aa5f267403d45ad4292c95397e421ea17a0035888850f424c7de25d
+
+prometheusNamespace: monitoring
+serviceMonitor:
+  enabled: true

@@ -1,0 +1,22 @@
+# NeuroCloud Documentation
+
+This directory contains operator and architecture documentation for NeuroCloud. Keep durable reference material here and keep `AGENTS.md` limited to agent-facing workflow rules.
+
+## Index
+
+- `architecture.md`: chart layout, value layering, branch/environment model, and key paths.
+- `argocd-applications.md`: app-of-apps wiring, generated Applications, sync options, and external repositories.
+- `install.md`: bootstrap flow, OAuth/webhook setup, `server.yaml`, SOPS key setup, and first Argo sync.
+- `secrets.md`: SOPS and `helm-secrets` workflow.
+- `networking.md`: exposed services, ingress, TLS, and DNS override.
+- `storage.md`: Cinder volumes, CVMFS, and OpenNeuro storage overview.
+- `home-nfs.md`: in-cluster NFS home pilot, migration, gates and rollback.
+- `monitoring.md`: Prometheus/Grafana/Loki layout and long-retention JupyterHub analytics.
+- `cvmfs.md`: CVMFS CSI, health probe, Squid proxy, and proxy rollout notes.
+- `cvmfs-cache-stats.md`: CVMFS local cache, Squid cache, and probe inspection commands.
+- `runbooks/operator-maintenance.md`: cluster access, teardown, and common operator inspection commands.
+- `jupyterhub-oom-notifications.md`: user-facing OOM notification behavior and alerts.
+- `jupyterhub-spawn-failures.md`: spawn failure handling and Hub restart policy.
+- `jupyterhub-home-autoresize.md`: automatic user home PVC expansion and next-start warning behavior.
+
+- `runbooks/matlab-apparmor-sockets.md`: scoped MATLAB mutex socket permissions and branch-compatible deployment.

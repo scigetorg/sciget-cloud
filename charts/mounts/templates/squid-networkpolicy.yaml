@@ -1,0 +1,30 @@
+{{- if .Values.squid.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cvmfs-squid-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: cvmfs-squid
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: cvmfs-csi
+          component: nodeplugin
+    ports:
+    - { port: 3128, protocol: TCP }
+  {{- if (.Values.squid.usageStats).enabled }}
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: prometheus
+    ports:
+    - { port: 9100, protocol: TCP }
+  {{- end }}
+{{- end }}

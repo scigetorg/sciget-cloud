@@ -1,0 +1,44 @@
+image:
+  name: ghcr.io/scigetorg/scidesktop
+  tag: "4678c43@sha256:87b695eecdc830bfacb52d54c6c8896a48503c38cfca74ff283674e8fe49b751"
+
+userApproval:
+  enabled: false
+
+cvmfsProxy: false
+
+security:
+  glycinSandbox: false
+  cryptnono: false
+  DNSFilter: false
+  appArmor: false
+  cudaUnixSockets: false
+  matlabUnixSockets: false
+  seccomp: false
+  logging: true
+  netpol: true
+  dropCapabilities: true
+
+resources:
+  storage: 20Gi
+  profiles:
+    small:
+      startTimeout: 600
+      limits:     { cpu: 4, memory: 8G, smarter-devices/fuse: 1, ephemeral-storage: 3Gi }
+      guarantees: { cpu: 2, memory: 8G, smarter-devices/fuse: 1 }
+
+homeNfs:
+  enabled: false
+
+monitoring:
+  useSecretsFile: false
+  networkPolicy:
+    enabled: true
+  prometheus:
+    retentionSize: 15GB
+
+homeResize:
+  enabled: false
+
+lxcfs:
+  enabled: false

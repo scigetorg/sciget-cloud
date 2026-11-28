@@ -1,0 +1,40 @@
+{{- $platform := dict "url" (include "platformRepo" .) "branch" (include "platformRev" .) -}}
+{{- $autoSync := eq (include "appAutoSync" (dict "root" . "name" "security")) "true" -}}
+{{- $project := include "appProject" (dict "root" . "name" "security" "defaultProject" ((.Values.appProjects).platform | default "default")) -}}
+{{- define "secFlags" }}
+sources:
+- repoURL: {{ .repo.url }}
+  targetRevision: {{ .repo.branch }}
+  ref: cryptonetpol
+- helm:
+    valueFiles: [ $cryptonetpol/charts/security/assets/cryptonetpol/DNS.yml ]
+    values: |
+      enableComponent: {{ toYaml .flags | nindent 8 }}
+  path: charts/security
+  repoURL: {{ .repo.url }}
+  targetRevision: {{ .repo.branch }}
+{{- if or .flags.appArmor .flags.seccomp }}
+- path: deploy/helm
+  repoURL: https://github.com/kubernetes-sigs/security-profiles-operator
+  targetRevision: v1.1.2
+  helm:
+    values: |
+      replicaCount: 1
+      # With a single operator replica, upstream's default minAvailable: 1 PDB
+      # blocks voluntary node drains.
+      podDisruptionBudget:
+        enabled: false
+      spoImage:
+        registry: registry.k8s.io
+        repository: security-profiles-operator/security-profiles-operator
+        tag: v1.1.2
+      enableAppArmor: {{ .flags.appArmor }}
+      {{- if .flags.logging }}
+      enableLogEnricher: true
+      enableJsonEnricher: true
+      {{- end }}
+{{- end }}
+{{- end }}
+{{- if .Values.security | default dict | values | has true }}
+{{ dict "repo" $platform "name" "security" "namespace" "security-profiles-operator" "project" $project "autoSync" $autoSync "extra" (include "secFlags" (dict "flags" .Values.security "repo" $platform)) | include "app" }}
+{{- end }}

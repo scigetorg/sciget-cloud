@@ -1,0 +1,143 @@
+# Domain served at `/` behind Traefik. WEBKNOSSOS assumes a root host rather
+# than a URL subpath. Point its DNS A record at the cluster's Traefik LB IP
+# before enabling public ingress so HTTP-01 TLS issuance succeeds.
+domain: ""
+
+# ACME contact email for Let's Encrypt certificate issuance (supplied from config/org.yaml).
+email: ""
+
+# Keep stateful service pods off autoscaled notebook worker pools (set per-cluster).
+nodeSelector: {}
+
+storageClassName: standard
+
+images:
+  webknossos: scalableminds/webknossos:26.11.1@sha256:76eb8df839bc550a7a601e070285c2600656db83fabba58274d9c2410ffc8229
+  postgres: postgres:15-bullseye@sha256:4ce70bcb2c05817a09b9919fc440878cf893cfb5623cd05023778a67644ea81d
+  fossildb: scalableminds/fossildb:master__529@sha256:50a7ba937466174824597ae5e93ad80c6961c669b09ad397f16c27eeb07813d8
+  redis: redis:7@sha256:20c18657015dfb6c5527c3d7a20930460e06ab305f69da147a554fb21e962c7d
+
+persistence:
+  binaryData:
+    size: 200Gi
+  postgres:
+    size: 20Gi
+  fossildbData:
+    size: 50Gi
+  fossildbBackup:
+    size: 20Gi
+
+# Upstream recommends 4+ CPUs and 16 GiB RAM for production lab instances.
+resources:
+  webknossos:
+    requests:
+      cpu: "2"
+      memory: 8Gi
+    limits:
+      cpu: "4"
+      memory: 16Gi
+  postgres:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 4Gi
+  fossildb:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 4Gi
+  redis:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
+# JVM heap setting passed via JAVA_OPTS to the Play/Scala webknossos process.
+javaOpts: "-Xmx8g"
+
+sampleOrganization:
+  enabled: false
+
+# Set true to disable unauthenticated email/password self-registration at
+# /register once admin onboarding is complete (recommended when using
+# jupyterhubAuth so only authenticated JupyterHub users get accounts).
+disablePublicRegistration: true
+
+# Required pre-existing / externally managed Kubernetes Secret in the webknossos
+# namespace containing keys: postgres-password, play-http-secret,
+# silhouette-signer-secret, datastore-key, tracingstore-key.
+# When jupyterhubAuth.enabled is true, the same Secret must also contain:
+# jh-oauth-client-secret, jh-bridge-state-secret, jh-bridge-wk-password.
+# Requiring an external Secret prevents ArgoCD syncs or disables/re-enables from
+# regenerating credentials out from under the retained PostgreSQL PVC.
+existingSecret: ""
+
+# Optional JupyterHub OAuth2 login bridge (Option 2: unmodified stock
+# scalableminds/webknossos image). Authenticates users against JupyterHub's
+# OAuth2 provider, auto-provisions activated password-less WEBKNOSSOS accounts
+# in organizationId, and mints a Silhouette session cookie via /api/auth/switch.
+jupyterhubAuth:
+  enabled: false
+  image: python:3.12-slim@sha256:a0e2dd78cc679ddfffea960fe45ecfcff9ac2f68d67917a0edfcde5c2100151b
+  pathPrefix: /jh-auth
+  hubPublicUrl: ""
+  hubInternalUrl: http://hub.jupyter.svc.cluster.local:8081
+  hubNamespace: jupyter
+  clientId: service-webknossos
+  organizationId: ""
+  bridgeUserEmail: jh-sso-bridge@sciget.org
+  authCookieName: id
+  allowProvisionDomains: ""
+  # Comma-separated emails of existing privileged accounts (isAdmin /
+  # isOrganizationOwner / isSuperUser) explicitly permitted to link via SSO.
+  allowPrivilegedEmails: ""
+  # Optional synthetic email domain for non-email JupyterHub usernames (such as
+  # GitHub logins, mapped to <username>@<usernameEmailDomain>). Leave empty to
+  # accept only email-formatted JupyterHub usernames.
+  usernameEmailDomain: ""
+  defaultNext: /dashboard
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
+# Scheduled PostgreSQL logical backups (pg_dump custom format verified with
+# pg_restore --list) stored on a dedicated retained PVC.
+postgresBackup:
+  enabled: false
+  # 16:15 UTC = 02:15 AEST / 03:15 AEDT.
+  schedule: "15 16 * * *"
+  retentionDays: 14
+  size: 20Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
+networkPolicy:
+  enabled: true
+  ingressNamespace: traefik
+
+tls:
+  issuerName: letsencrypt
+  acmeServer: https://acme-v02.api.letsencrypt.org/directory
+  secretName: webknossos-tls
+
+# Keep public ingress disabled until initial organization/admin onboarding is
+# completed privately via kubectl port-forward (see docs/webknossos.md).
+ingress:
+  enabled: false
+  className: traefik
+  annotations: {}

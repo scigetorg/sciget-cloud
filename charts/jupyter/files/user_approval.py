@@ -1,0 +1,1220 @@
+"""Manual access approval for SciGet / JupyterHub.
+
+GitHub remains the authentication provider. This module adds a separate,
+durable authorization decision before a non-admin user can start a server.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import html
+import ipaddress
+import json
+import os
+import secrets
+import smtplib
+import sqlite3
+import ssl
+import threading
+import time
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from pathlib import Path
+from urllib.parse import quote, urlencode
+
+
+VALID_STATUSES = {"unapproved", "pending", "approved", "rejected", "banned"}
+VALID_ACTIONS = {"approve", "reject", "ban", "unban"}
+
+
+def utcnow():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def normalize_username(username):
+    return (username or "").strip().lower()
+
+
+def approval_page_title(config):
+    site_name = str(config.get("siteName") or "SciGet").strip()
+    return f"{site_name} access approvals"
+
+
+def _b64encode(data):
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _b64decode(value):
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+class ApprovalError(RuntimeError):
+    """A safe, user-displayable approval error."""
+
+
+class DecisionAlreadyApplied(ApprovalError):
+    """The requested one-time decision has already been applied."""
+
+
+class ApprovalStore:
+    """Small SQLite store with transactional decisions and audit history."""
+
+    def __init__(self, path):
+        self.path = str(path)
+        self._lock = threading.RLock()
+
+    def _connect(self):
+        conn = sqlite3.connect(self.path, timeout=10)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 10000")
+        return conn
+
+    def initialize(self):
+        path = Path(self.path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock, self._connect() as conn:
+            conn.executescript(
+                """
+                PRAGMA journal_mode = WAL;
+                CREATE TABLE IF NOT EXISTS approval_users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    github_id TEXT UNIQUE,
+                    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    status TEXT NOT NULL DEFAULT 'unapproved'
+                        CHECK(status IN ('unapproved','pending','approved','rejected','banned')),
+                    email TEXT,
+                    university TEXT,
+                    reason TEXT,
+                    request_ip TEXT,
+                    request_ip_source TEXT,
+                    location_city TEXT,
+                    location_region TEXT,
+                    location_country TEXT,
+                    location_country_code TEXT,
+                    location_source TEXT,
+                    requested_at TEXT,
+                    decided_at TEXT,
+                    decided_by TEXT,
+                    revision INTEGER NOT NULL DEFAULT 0,
+                    last_notified_at INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS approval_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS decision_tokens (
+                    nonce_hash TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES approval_users(id) ON DELETE CASCADE,
+                    revision INTEGER NOT NULL,
+                    action TEXT NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    used_at INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS approval_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER,
+                    username TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    details_json TEXT
+                );
+                CREATE INDEX IF NOT EXISTS approval_users_status_idx
+                    ON approval_users(status);
+                """
+            )
+        os.chmod(path, 0o600)
+
+    @staticmethod
+    def _row(row):
+        return dict(row) if row is not None else None
+
+    @staticmethod
+    def _audit(conn, user_id, username, action, actor, details=None):
+        conn.execute(
+            "INSERT INTO approval_audit "
+            "(user_id, username, action, actor, created_at, details_json) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                user_id,
+                username,
+                action,
+                actor,
+                utcnow(),
+                json.dumps(details or {}, sort_keys=True),
+            ),
+        )
+
+    def is_empty(self):
+        with self._lock, self._connect() as conn:
+            return conn.execute("SELECT COUNT(*) FROM approval_users").fetchone()[0] == 0
+
+    def grandfather(self, usernames, blocked_users=()):
+        """Approve the pre-rollout Hub population exactly once."""
+
+        blocked = {normalize_username(name) for name in blocked_users}
+        names = sorted(
+            {normalize_username(name) for name in usernames if normalize_username(name)}
+            - blocked
+        )
+        with self._lock, self._connect() as conn:
+            if conn.execute(
+                "SELECT 1 FROM approval_meta WHERE key = 'existing-users-grandfathered'"
+            ).fetchone():
+                return 0
+            inserted = 0
+            for username in names:
+                cursor = conn.execute(
+                    "INSERT OR IGNORE INTO approval_users "
+                    "(username, status, decided_at, decided_by) "
+                    "VALUES (?, 'approved', ?, 'rollout-migration')",
+                    (username, utcnow()),
+                )
+                if cursor.rowcount != 1:
+                    continue
+                inserted += 1
+                self._audit(
+                    conn,
+                    cursor.lastrowid,
+                    username,
+                    "grandfather-approved",
+                    "rollout-migration",
+                )
+            conn.execute(
+                "INSERT INTO approval_meta (key, value) VALUES "
+                "('existing-users-grandfathered', ?)",
+                (utcnow(),),
+            )
+            return inserted
+
+    def record_identity(self, github_id, username):
+        """Attach the stable GitHub id and track a renamed GitHub login."""
+
+        github_id = str(github_id or "").strip()
+        username = normalize_username(username)
+        if not github_id or not username:
+            raise ApprovalError("The identity provider did not return a stable account identifier.")
+        with self._lock, self._connect() as conn:
+            by_id = conn.execute(
+                "SELECT * FROM approval_users WHERE github_id = ?", (github_id,)
+            ).fetchone()
+            by_name = conn.execute(
+                "SELECT * FROM approval_users WHERE username = ? COLLATE NOCASE",
+                (username,),
+            ).fetchone()
+            if by_id:
+                if by_name and by_name["id"] != by_id["id"]:
+                    raise ApprovalError("This GitHub login conflicts with an existing approval record.")
+                if by_id["username"] != username:
+                    conn.execute(
+                        "UPDATE approval_users SET username = ? WHERE id = ?",
+                        (username, by_id["id"]),
+                    )
+                    self._audit(
+                        conn,
+                        by_id["id"],
+                        username,
+                        "github-username-updated",
+                        "github",
+                        {"previous": by_id["username"]},
+                    )
+                user_id = by_id["id"]
+            elif by_name:
+                if by_name["github_id"] and by_name["github_id"] != github_id:
+                    raise ApprovalError("This username belongs to a different GitHub account.")
+                conn.execute(
+                    "UPDATE approval_users SET github_id = ? WHERE id = ?",
+                    (github_id, by_name["id"]),
+                )
+                self._audit(
+                    conn,
+                    by_name["id"],
+                    username,
+                    "github-identity-attached",
+                    "github",
+                    {"github_id": github_id},
+                )
+                user_id = by_name["id"]
+            else:
+                cursor = conn.execute(
+                    "INSERT INTO approval_users (github_id, username) VALUES (?, ?)",
+                    (github_id, username),
+                )
+                user_id = cursor.lastrowid
+                self._audit(conn, user_id, username, "identity-created", "github")
+            return self.get_by_id(user_id, conn=conn)
+
+    def get_by_id(self, user_id, conn=None):
+        owns_conn = conn is None
+        conn = conn or self._connect()
+        try:
+            return self._row(
+                conn.execute(
+                    "SELECT * FROM approval_users WHERE id = ?", (int(user_id),)
+                ).fetchone()
+            )
+        finally:
+            if owns_conn:
+                conn.close()
+
+    def get_by_username(self, username):
+        with self._lock, self._connect() as conn:
+            return self._row(
+                conn.execute(
+                    "SELECT * FROM approval_users WHERE username = ? COLLATE NOCASE",
+                    (normalize_username(username),),
+                ).fetchone()
+            )
+
+    def status(self, username):
+        record = self.get_by_username(username)
+        return record["status"] if record else "unapproved"
+
+    def revoke_for_hub_deletion(self, username):
+        """Require a fresh request after the Hub user record is deleted.
+
+        Keep bans durable so deleting a Hub user cannot be used to bypass one.
+        Other records retain the stable GitHub identity and audit history, but
+        personal request fields and the approval decision are cleared.
+        """
+
+        username = normalize_username(username)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM approval_users WHERE username = ? COLLATE NOCASE",
+                (username,),
+            ).fetchone()
+            if row is None or row["status"] == "banned":
+                return False
+            conn.execute(
+                """UPDATE approval_users SET
+                    status = 'unapproved', email = NULL, university = NULL,
+                    reason = NULL, request_ip = NULL, request_ip_source = NULL,
+                    location_city = NULL, location_region = NULL,
+                    location_country = NULL, location_country_code = NULL,
+                    location_source = NULL, requested_at = NULL,
+                    decided_at = NULL, decided_by = NULL,
+                    revision = revision + 1, last_notified_at = NULL
+                   WHERE id = ?""",
+                (row["id"],),
+            )
+            self._audit(
+                conn,
+                row["id"],
+                username,
+                "approval-revoked",
+                "hub-user-deletion",
+                {"from": row["status"], "to": "unapproved"},
+            )
+            return True
+
+    def count_users(self):
+        with self._lock, self._connect() as conn:
+            return conn.execute("SELECT COUNT(*) FROM approval_users").fetchone()[0]
+
+    def list_users(self, limit=None, offset=0):
+        query = (
+            "SELECT * FROM approval_users "
+            "ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'unapproved' THEN 1 "
+            "WHEN 'approved' THEN 2 WHEN 'rejected' THEN 3 ELSE 4 END, "
+            "COALESCE(requested_at, '') DESC, username"
+        )
+        params = ()
+        if limit is not None:
+            query += " LIMIT ? OFFSET ?"
+            params = (max(1, int(limit)), max(0, int(offset)))
+        with self._lock, self._connect() as conn:
+            return [dict(row) for row in conn.execute(query, params)]
+
+    def submit(self, username, *, email, university, reason, request, cooldown_seconds):
+        username = normalize_username(username)
+        now_epoch = int(time.time())
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM approval_users WHERE username = ? COLLATE NOCASE",
+                (username,),
+            ).fetchone()
+            if row is None or not row["github_id"]:
+                raise ApprovalError("Please sign in with GitHub before requesting access.")
+            if row["status"] == "approved":
+                raise ApprovalError("This account is already approved.")
+            if row["status"] == "banned":
+                raise ApprovalError("This account is banned. Contact the administrator.")
+            should_notify = (
+                row["status"] != "pending"
+                or row["last_notified_at"] is None
+                or now_epoch - int(row["last_notified_at"]) >= int(cooldown_seconds)
+            )
+            # Keep the revision stable for a rapid pending-request edit so the
+            # most recent emailed links continue to work. A newly notified or
+            # previously decided request gets a new revision, invalidating all
+            # older links.
+            revision = int(row["revision"]) + (1 if should_notify else 0)
+            conn.execute(
+                """UPDATE approval_users SET
+                    status = 'pending', email = ?, university = ?, reason = ?,
+                    request_ip = ?, request_ip_source = ?, location_city = ?,
+                    location_region = ?, location_country = ?, location_country_code = ?,
+                    location_source = ?, requested_at = ?, decided_at = NULL,
+                    decided_by = NULL, revision = ?, last_notified_at = ?
+                   WHERE id = ?""",
+                (
+                    email,
+                    university,
+                    reason,
+                    request.get("ip"),
+                    request.get("ip_source"),
+                    request.get("city"),
+                    request.get("region"),
+                    request.get("country"),
+                    request.get("country_code"),
+                    request.get("location_source"),
+                    utcnow(),
+                    revision,
+                    now_epoch if should_notify else row["last_notified_at"],
+                    row["id"],
+                ),
+            )
+            self._audit(
+                conn,
+                row["id"],
+                username,
+                "request-submitted",
+                username,
+                {"revision": revision, "admin_notified": should_notify},
+            )
+            record = self.get_by_id(row["id"], conn=conn)
+            return record, should_notify
+
+    def add_token(self, nonce_hash, user_id, revision, action, expires_at):
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO decision_tokens "
+                "(nonce_hash, user_id, revision, action, expires_at) VALUES (?, ?, ?, ?, ?)",
+                (nonce_hash, int(user_id), int(revision), action, int(expires_at)),
+            )
+
+    @staticmethod
+    def _new_status(action):
+        return {
+            "approve": "approved",
+            "reject": "rejected",
+            "ban": "banned",
+            "unban": "approved",
+        }[action]
+
+    def inspect_token(self, nonce_hash, user_id, revision, action, now=None):
+        now = int(now or time.time())
+        with self._lock, self._connect() as conn:
+            token = conn.execute(
+                "SELECT * FROM decision_tokens WHERE nonce_hash = ?", (nonce_hash,)
+            ).fetchone()
+            if (
+                token is None
+                or token["expires_at"] < now
+                or token["user_id"] != int(user_id)
+                or token["revision"] != int(revision)
+                or token["action"] != action
+            ):
+                raise ApprovalError("This decision link is invalid, expired, or already used.")
+            if token["used_at"] is not None:
+                raise DecisionAlreadyApplied("This decision has already been applied.")
+            user = self.get_by_id(user_id, conn=conn)
+            if user is None or int(user["revision"]) != int(revision):
+                raise ApprovalError("This request has changed since the email was sent.")
+            return user
+
+    def decide_with_token(self, nonce_hash, user_id, revision, action, actor, now=None):
+        now = int(now or time.time())
+        if action not in {"approve", "reject", "ban"}:
+            raise ApprovalError("Invalid email decision.")
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            token = conn.execute(
+                "SELECT * FROM decision_tokens WHERE nonce_hash = ?", (nonce_hash,)
+            ).fetchone()
+            if (
+                token is None
+                or token["expires_at"] < now
+                or token["user_id"] != int(user_id)
+                or token["revision"] != int(revision)
+                or token["action"] != action
+            ):
+                raise ApprovalError("This decision link is invalid, expired, or already used.")
+            if token["used_at"] is not None:
+                raise DecisionAlreadyApplied("This decision has already been applied.")
+            user = conn.execute(
+                "SELECT * FROM approval_users WHERE id = ?", (int(user_id),)
+            ).fetchone()
+            if user is None or int(user["revision"]) != int(revision):
+                raise ApprovalError("This request has changed since the email was sent.")
+            conn.execute(
+                "UPDATE decision_tokens SET used_at = ? WHERE nonce_hash = ?",
+                (now, nonce_hash),
+            )
+            return self._decide(conn, user, action, actor)
+
+    def decide(self, user_id, revision, action, actor):
+        if action not in VALID_ACTIONS:
+            raise ApprovalError("Invalid approval action.")
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            user = conn.execute(
+                "SELECT * FROM approval_users WHERE id = ?", (int(user_id),)
+            ).fetchone()
+            if user is None:
+                raise ApprovalError("The approval record no longer exists.")
+            if int(user["revision"]) != int(revision):
+                raise ApprovalError("The approval record changed; reload and try again.")
+            return self._decide(conn, user, action, actor)
+
+    def _decide(self, conn, user, action, actor):
+        old_status = user["status"]
+        if action == "unban" and old_status != "banned":
+            raise ApprovalError("Only a banned account can be unbanned.")
+        if action == "approve" and old_status == "banned":
+            raise ApprovalError("Use unban for a banned account.")
+        if action == "reject" and old_status not in {"unapproved", "pending"}:
+            raise ApprovalError("Only an unapproved or pending request can be rejected.")
+        new_status = self._new_status(action)
+        new_revision = int(user["revision"]) + 1
+        conn.execute(
+            "UPDATE approval_users SET status = ?, decided_at = ?, decided_by = ?, "
+            "revision = ? WHERE id = ?",
+            (new_status, utcnow(), actor, new_revision, user["id"]),
+        )
+        self._audit(
+            conn,
+            user["id"],
+            user["username"],
+            action,
+            actor,
+            {"from": old_status, "to": new_status},
+        )
+        return self.get_by_id(user["id"], conn=conn)
+
+
+class DecisionTokens:
+    def __init__(self, secret, store, ttl_seconds=604800):
+        if not secret or len(secret) < 32:
+            raise ValueError("approval_token_secret must contain at least 32 characters")
+        self.secret = secret.encode("utf-8")
+        self.store = store
+        self.ttl_seconds = int(ttl_seconds)
+
+    @staticmethod
+    def _nonce_hash(nonce):
+        return hashlib.sha256(nonce.encode("ascii")).hexdigest()
+
+    def issue(self, record, action, now=None):
+        if action not in {"approve", "reject", "ban"}:
+            raise ValueError("unsupported email decision action")
+        now = int(now or time.time())
+        nonce = secrets.token_urlsafe(24)
+        payload = {
+            "u": int(record["id"]),
+            "r": int(record["revision"]),
+            "a": action,
+            "e": now + self.ttl_seconds,
+            "n": nonce,
+        }
+        encoded = _b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+        signature = _b64encode(hmac.new(self.secret, encoded.encode("ascii"), hashlib.sha256).digest())
+        self.store.add_token(
+            self._nonce_hash(nonce),
+            record["id"],
+            record["revision"],
+            action,
+            payload["e"],
+        )
+        return f"{encoded}.{signature}"
+
+    def parse(self, token):
+        try:
+            encoded, supplied = token.split(".", 1)
+            expected = _b64encode(
+                hmac.new(self.secret, encoded.encode("ascii"), hashlib.sha256).digest()
+            )
+            if not hmac.compare_digest(expected, supplied):
+                raise ValueError
+            payload = json.loads(_b64decode(encoded).decode("utf-8"))
+            if payload["a"] not in {"approve", "reject", "ban"}:
+                raise ValueError
+            return payload, self._nonce_hash(payload["n"])
+        except (KeyError, TypeError, ValueError, UnicodeError, json.JSONDecodeError):
+            raise ApprovalError("This decision link is invalid, expired, or already used.")
+
+    def inspect(self, token, now=None):
+        payload, nonce_hash = self.parse(token)
+        record = self.store.inspect_token(
+            nonce_hash, payload["u"], payload["r"], payload["a"], now=now
+        )
+        return payload, nonce_hash, record
+
+    def review(self, token, now=None):
+        try:
+            return self.inspect(token, now=now)
+        except DecisionAlreadyApplied:
+            return None
+
+    def consume(self, token, actor, now=None):
+        payload, nonce_hash = self.parse(token)
+        return self.store.decide_with_token(
+            nonce_hash,
+            payload["u"],
+            payload["r"],
+            payload["a"],
+            actor,
+            now=now,
+        )
+
+
+def normalized_ip(value):
+    """Parse an IP address and collapse IPv4-mapped IPv6 to canonical IPv4."""
+
+    address = ipaddress.ip_address((value or "").strip())
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return address.ipv4_mapped
+    return address
+
+
+def client_ip(remote_ip, headers, trusted_proxy_cidrs):
+    """Return a non-spoofable client IP and how it was obtained."""
+
+    try:
+        peer = normalized_ip(remote_ip)
+    except ValueError:
+        return None, "unavailable"
+    networks = [ipaddress.ip_network(item, strict=False) for item in trusted_proxy_cidrs]
+    trusted_peer = any(peer in network for network in networks)
+    if trusted_peer:
+        forwarded = headers.get("X-Forwarded-For", "")
+        candidates = [part.strip() for part in forwarded.split(",") if part.strip()]
+        candidates.append(str(peer))
+        for candidate in reversed(candidates):
+            try:
+                address = normalized_ip(candidate)
+            except ValueError:
+                continue
+            if not any(address in network for network in networks):
+                return str(address), "x-forwarded-for"
+        real_ip = headers.get("X-Real-IP", "").strip()
+        try:
+            address = normalized_ip(real_ip)
+            if not any(address in network for network in networks):
+                return str(address), "x-real-ip"
+        except ValueError:
+            pass
+    return str(peer), "remote-peer"
+
+
+def public_ip(value):
+    try:
+        address = normalized_ip(value)
+    except ValueError:
+        return False
+    return address.is_global
+
+
+def validate_form(email, university, reason):
+    values = {
+        "email": (email or "").strip(),
+        "university": (university or "").strip(),
+        "reason": (reason or "").strip(),
+    }
+    if not values["email"]:
+        raise ApprovalError("Contact email is required.")
+    if any(char in values["email"] for char in "\r\n") or len(values["email"]) > 254:
+        raise ApprovalError("Contact email is too long or contains a line break.")
+    if not values["university"] or len(values["university"]) > 200:
+        raise ApprovalError("University or organisation is required (maximum 200 characters).")
+    if not values["reason"] or len(values["reason"]) > 4000:
+        raise ApprovalError("Reason for access is required (maximum 4000 characters).")
+    return values
+
+
+def rough_location(record):
+    parts = [
+        record.get("location_city") or record.get("city"),
+        record.get("location_region") or record.get("region"),
+        record.get("location_country") or record.get("country"),
+    ]
+    return ", ".join(part for part in parts if part) or "Unknown"
+
+
+def partition_admin_records(records):
+    """Separate submitted applications from identities created by login alone."""
+
+    applications = []
+    login_only = []
+    for record in records:
+        target = (
+            login_only
+            if record["status"] == "unapproved" and not record.get("requested_at")
+            else applications
+        )
+        target.append(record)
+    return applications, login_only
+
+
+def admin_status(record):
+    if record["status"] == "unapproved" and not record.get("requested_at"):
+        return "not submitted"
+    return record["status"]
+
+
+class ApprovalRuntime:
+    def __init__(self, config, store, tokens, log):
+        self.config = config
+        self.store = store
+        self.tokens = tokens
+        self.log = log
+
+    @property
+    def hub_url(self):
+        return self.config["publicUrl"].rstrip("/") + "/hub"
+
+    @property
+    def site_name(self):
+        return str(self.config.get("siteName") or "SciGet").strip()
+
+    async def geolocate(self, ip):
+        result = {
+            "ip": ip,
+            "city": None,
+            "region": None,
+            "country": None,
+            "country_code": None,
+            "location_source": "not-looked-up",
+        }
+        template = self.config.get("geoIpUrl", "").strip()
+        if not template or not ip or not public_ip(ip):
+            return result
+        try:
+            from tornado.httpclient import AsyncHTTPClient, HTTPRequest
+
+            url = template.format(ip=quote(ip, safe=""))
+            response = await AsyncHTTPClient().fetch(
+                HTTPRequest(
+                    url,
+                    method="GET",
+                    request_timeout=float(self.config.get("geoIpTimeoutSeconds", 5)),
+                    connect_timeout=float(self.config.get("geoIpTimeoutSeconds", 5)),
+                    headers={"Accept": "application/json", "User-Agent": "Neurodesk-Play-Approval/1"},
+                ),
+                raise_error=True,
+            )
+            data = json.loads(response.body.decode("utf-8"))
+            if data.get("success", True) is False:
+                raise ValueError(data.get("message", "GeoIP provider rejected the lookup"))
+            result.update(
+                city=str(data.get("city") or "")[:120] or None,
+                region=str(data.get("region") or "")[:120] or None,
+                country=str(data.get("country") or "")[:120] or None,
+                country_code=str(data.get("country_code") or "")[:8] or None,
+                location_source=template.split("/", 3)[2],
+            )
+        except Exception as exc:
+            self.log.warning("Approval GeoIP lookup failed for %s: %s", ip, exc)
+            result["location_source"] = "lookup-failed"
+        return result
+
+    def _send_email_sync(self, recipient, subject, body):
+        message = EmailMessage()
+        message["From"] = self.config["smtpUsername"]
+        message["To"] = recipient
+        message["Subject"] = subject
+        message.set_content(body)
+        context = ssl.create_default_context()
+        with smtplib.SMTP(
+            self.config.get("smtpHost", "smtp.gmail.com"),
+            int(self.config.get("smtpPort", 587)),
+            timeout=float(self.config.get("smtpTimeoutSeconds", 15)),
+        ) as smtp:
+            smtp.ehlo()
+            smtp.starttls(context=context)
+            smtp.ehlo()
+            smtp.login(self.config["smtpUsername"], self.config["smtpPassword"])
+            smtp.send_message(message)
+
+    async def send_email(self, recipient, subject, body):
+        try:
+            await asyncio.to_thread(self._send_email_sync, recipient, subject, body)
+            return True
+        except Exception:
+            self.log.exception("Approval email delivery failed for %s", recipient)
+            return False
+
+    async def notify_admin(self, record):
+        links = {}
+        for action in ("approve", "reject", "ban"):
+            token = self.tokens.issue(record, action)
+            links[action] = f"{self.hub_url}/approval/review?{urlencode({'token': token})}"
+        body = f"""A {self.site_name} access request is awaiting review.
+
+GitHub username: {record['username']}
+GitHub account id: {record['github_id']}
+Contact email: {record['email']}
+University/organisation: {record['university']}
+Reason:
+{record['reason']}
+
+Request IP: {record['request_ip'] or 'Unknown'} ({record['request_ip_source'] or 'unknown source'})
+Rough location: {rough_location(record)}
+Location source: {record['location_source'] or 'not available'}
+
+Approve: {links['approve']}
+Reject: {links['reject']}
+Ban: {links['ban']}
+
+Each link expires, is single-use, and requires a logged-in JupyterHub administrator
+to confirm the decision.
+"""
+        return await self.send_email(
+            self.config["adminEmail"],
+            f"{self.site_name} access request: {record['username']}",
+            body,
+        )
+
+    async def notify_user(self, record, action):
+        if not record.get("email"):
+            return False
+        if action in {"approve", "unban"}:
+            subject = f"Your {self.site_name} account is approved"
+            body = f"Your {self.site_name} account @{record['username']} is approved.\n\nStart here: {self.hub_url}/spawn\n"
+        elif action == "reject":
+            subject = f"Your {self.site_name} access request"
+            body = f"Your access request for @{record['username']} was not approved. Contact {self.config['adminEmail']} if you need clarification.\n"
+        else:
+            subject = f"Your {self.site_name} access has been revoked"
+            body = f"Access for @{record['username']} has been revoked. Contact {self.config['adminEmail']} if you believe this is an error.\n"
+        return await self.send_email(record["email"], subject, body)
+
+
+def _page(title, body):
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html.escape(title)}</title>
+<style>
+body{{font:16px/1.5 system-ui,sans-serif;margin:0;background:#f5f7fa;color:#17202a}}
+main{{max-width:900px;margin:3rem auto;padding:2rem;background:white;border-radius:12px;box-shadow:0 2px 16px #0001}}
+label{{display:block;font-weight:600;margin-top:1rem}} input,textarea{{box-sizing:border-box;width:100%;padding:.7rem;margin-top:.3rem}}
+textarea{{min-height:9rem}} button,.button{{display:inline-block;margin-top:1rem;padding:.65rem 1rem;border:0;border-radius:5px;background:#2463a5;color:white;text-decoration:none;cursor:pointer}}
+.danger{{background:#a52a2a}} .muted{{color:#58636f}} .notice{{padding:.8rem;background:#eef5fc;border-left:4px solid #2463a5}}
+table{{border-collapse:collapse;width:100%;font-size:.9rem}} th,td{{border-bottom:1px solid #ddd;padding:.6rem;text-align:left;vertical-align:top}} form.inline{{display:inline}}
+</style></head><body><main><h1>{html.escape(title)}</h1>{body}</main></body></html>"""
+
+
+def _field(value):
+    return html.escape(str(value or ""), quote=True)
+
+
+def install(c, get_config):
+    """Install the feature from a Zero-to-JupyterHub extraConfig snippet."""
+
+    config = dict(get_config("custom.userApproval", {}) or {})
+    if not config.get("enabled", False):
+        return None
+
+    from oauthenticator.github import GitHubOAuthenticator
+    from oauthenticator.generic import GenericOAuthenticator
+
+    # Subclass whichever authenticator the chart configured so this module works
+    # under GitHub and under OIDC providers such as AAF. GitHub stays the
+    # default because most environments still authenticate that way.
+    _AUTHENTICATOR_BASES = {
+        "github": GitHubOAuthenticator,
+        "generic": GenericOAuthenticator,
+        "generic-oauth": GenericOAuthenticator,
+    }
+    _configured_authenticator = c.JupyterHub.authenticator_class
+    if isinstance(_configured_authenticator, type):
+        _base_authenticator = _configured_authenticator
+    elif isinstance(_configured_authenticator, str):
+        _base_authenticator = _AUTHENTICATOR_BASES.get(
+            _configured_authenticator, GitHubOAuthenticator
+        )
+    else:
+        _base_authenticator = GitHubOAuthenticator
+    from tornado import web
+    from tornado.log import app_log
+    from jupyterhub.handlers.base import BaseHandler
+    from jupyterhub.utils import maybe_future, url_path_join
+
+    config["smtpPassword"] = os.environ.get("USER_APPROVAL_SMTP_PASSWORD", "")
+    token_secret = os.environ.get("USER_APPROVAL_TOKEN_SECRET", "")
+    required = ("databasePath", "adminEmail", "smtpUsername", "publicUrl")
+    missing = [key for key in required if not config.get(key)]
+    if missing or not config["smtpPassword"] or not token_secret:
+        raise RuntimeError(
+            "userApproval is enabled but required configuration is missing: "
+            + ", ".join(missing + (["smtpPassword"] if not config["smtpPassword"] else []) + (["tokenSecret"] if not token_secret else []))
+        )
+
+    store = ApprovalStore(config["databasePath"])
+    store.initialize()
+    tokens = DecisionTokens(token_secret, store, config.get("tokenTtlSeconds", 604800))
+    runtime = ApprovalRuntime(config, store, tokens, app_log)
+
+    class ApprovalBaseHandler(BaseHandler):
+        @property
+        def approval(self):
+            return self.authenticator.approval_runtime
+
+        def require_admin(self):
+            if not self.current_user or not self.current_user.admin:
+                raise web.HTTPError(403, "Administrator access is required.")
+
+        def xsrf(self):
+            value = self.xsrf_token
+            return value.decode("utf-8") if isinstance(value, bytes) else value
+
+    def uses_aaf(username):
+        normalized = normalize_username(username)
+        return config.get("aafLoginEnabled", False) and (
+            normalized.startswith("aaf_") or "@" in normalized
+        )
+
+    class SignupHandler(ApprovalBaseHandler):
+        @web.authenticated
+        async def get(self):
+            username = normalize_username(self.current_user.name)
+            if uses_aaf(username):
+                self.redirect(url_path_join(self.hub.base_url, "spawn"))
+                return
+            record = self.approval.store.get_by_username(username)
+            status = record["status"] if record else "unapproved"
+            if self.current_user.admin or status == "approved":
+                self.redirect(url_path_join(self.hub.base_url, "spawn"))
+                return
+            if status == "banned":
+                raise web.HTTPError(403, "This account is banned. Contact the administrator.")
+            notice = ""
+            if status == "pending":
+                notice = '<p class="notice">Your request is pending review. You may update and resubmit it below.</p>'
+            elif status == "rejected":
+                notice = '<p class="notice">Your previous request was not approved. You may submit updated information.</p>'
+            body = f"""{notice}<p>Signed in as <strong>@{_field(username)}</strong>. Tell us how you plan to use the shared research resources.</p>
+<form method="post">
+<input type="hidden" name="_xsrf" value="{_field(self.xsrf())}">
+<label>Contact email<input required type="email" maxlength="254" name="email" value="{_field(record and record.get('email'))}"></label>
+<label>University or organisation<input required maxlength="200" name="university" value="{_field(record and record.get('university'))}"></label>
+<label>Reason for access<textarea required maxlength="4000" name="reason">{_field(record and record.get('reason'))}</textarea></label>
+<p class="muted">To help review and prevent abuse, this request records your IP address and a city/region/country estimate from the configured GeoIP provider. It does not collect GPS coordinates.</p>
+<button type="submit">Submit request</button></form>"""
+            self.finish(_page(f"Request {self.approval.site_name} access", body))
+
+        @web.authenticated
+        async def post(self):
+            username = normalize_username(self.current_user.name)
+            if uses_aaf(username):
+                self.redirect(url_path_join(self.hub.base_url, "spawn"))
+                return
+            try:
+                values = validate_form(
+                    self.get_body_argument("email", ""),
+                    self.get_body_argument("university", ""),
+                    self.get_body_argument("reason", ""),
+                )
+                ip, source = client_ip(
+                    self.request.remote_ip,
+                    self.request.headers,
+                    self.approval.config.get("trustedProxyCidrs", []),
+                )
+                request = await self.approval.geolocate(ip)
+                request["ip_source"] = source
+                record, should_notify = self.approval.store.submit(
+                    username,
+                    request=request,
+                    cooldown_seconds=self.approval.config.get("notificationCooldownSeconds", 3600),
+                    **values,
+                )
+                delivered = True
+                if should_notify:
+                    delivered = await self.approval.notify_admin(record)
+                message = "Your request was saved and is pending administrator review."
+                if should_notify and not delivered:
+                    message += " The notification email failed, but the request is visible on the administrator review page."
+                self.finish(_page("Request received", f'<p class="notice">{html.escape(message)}</p><p><a class="button" href="{url_path_join(self.hub.base_url, "signup")}">View request status</a></p>'))
+            except ApprovalError as exc:
+                raise web.HTTPError(400, str(exc))
+
+    class ApprovalAdminHandler(ApprovalBaseHandler):
+        @web.authenticated
+        async def get(self):
+            self.require_admin()
+            self.set_header("Cache-Control", "no-store")
+
+            page_size = max(
+                1, min(int(self.approval.config.get("adminPageSize", 25)), 100)
+            )
+            try:
+                page = max(1, int(self.get_query_argument("page", "1")))
+            except ValueError:
+                raise web.HTTPError(400, "Invalid page number.")
+            total = self.approval.store.count_users()
+            offset = (page - 1) * page_size
+            if total and offset >= total:
+                page = (total - 1) // page_size + 1
+                offset = (page - 1) * page_size
+            records = self.approval.store.list_users(limit=page_size, offset=offset)
+
+            def table(records):
+                rows = []
+                for record in records:
+                    actions = []
+                    if record["status"] not in {"approved", "banned"}:
+                        actions.append(("approve", "Approve", ""))
+                    if record["status"] in {"unapproved", "pending"}:
+                        actions.append(("reject", "Reject", ""))
+                    if record["status"] != "banned":
+                        actions.append(("ban", "Ban", "danger"))
+                    else:
+                        actions.append(("unban", "Unban", ""))
+                    buttons = "".join(
+                        f'<form class="inline" method="post"><input type="hidden" name="_xsrf" value="{_field(self.xsrf())}"><input type="hidden" name="user_id" value="{record["id"]}"><input type="hidden" name="revision" value="{record["revision"]}"><input type="hidden" name="action" value="{action}"><button class="{css}" type="submit">{label}</button></form> '
+                        for action, label, css in actions
+                    )
+                    details = f"{_field(record['university'])}<br>{_field(record['email'])}<br><span class=\"muted\">{_field(record['reason'])}</span>"
+                    origin = f"{_field(record['request_ip'])}<br>{_field(rough_location(record))}<br><span class=\"muted\">{_field(record['location_source'])}</span>"
+                    rows.append(f"<tr><td>@{_field(record['username'])}<br><span class=\"muted\">GitHub {_field(record['github_id'])}</span></td><td>{_field(admin_status(record))}</td><td>{details}</td><td>{origin}</td><td>{buttons}</td></tr>")
+                return '<table><thead><tr><th>User</th><th>Status</th><th>Request</th><th>IP / rough location</th><th>Decision</th></tr></thead><tbody>' + "".join(rows) + "</tbody></table>"
+
+            applications, login_only = partition_admin_records(records)
+            shown_from = offset + 1 if records else 0
+            shown_to = offset + len(records)
+            body = (
+                '<p><a href="'
+                + url_path_join(self.hub.base_url, "home")
+                + '">Hub home</a></p>'
+                + f'<p class="muted">Showing {shown_from}-{shown_to} of {total} accounts. Pending requests appear first.</p>'
+                + "<h2>Applications</h2>"
+                + table(applications)
+            )
+            if login_only:
+                body += (
+                    "<h2>Signed in without submitting an application</h2>"
+                    '<p class="muted">These GitHub identities have authenticated, but no request form was submitted and no administrator email was sent.</p>'
+                    + table(login_only)
+                )
+            page_links = []
+            approval_url = url_path_join(self.hub.base_url, "approval")
+            if page > 1:
+                page_links.append(
+                    f'<a class="button" href="{approval_url}?{urlencode({"page": page - 1})}">Previous</a>'
+                )
+            if shown_to < total:
+                page_links.append(
+                    f'<a class="button" href="{approval_url}?{urlencode({"page": page + 1})}">Next</a>'
+                )
+            if page_links:
+                body += '<nav aria-label="Approval pages">' + " ".join(page_links) + "</nav>"
+            self.finish(_page(approval_page_title(self.approval.config), body))
+
+        @web.authenticated
+        async def post(self):
+            self.require_admin()
+            action = self.get_body_argument("action")
+            try:
+                record = self.approval.store.decide(
+                    self.get_body_argument("user_id"),
+                    self.get_body_argument("revision"),
+                    action,
+                    normalize_username(self.current_user.name),
+                )
+                await _apply_decision(self.authenticator.approval_app, self.approval, record, action)
+            except (ApprovalError, ValueError) as exc:
+                raise web.HTTPError(400, str(exc))
+            self.redirect(url_path_join(self.hub.base_url, "approval"))
+
+    class ApprovalReviewHandler(ApprovalBaseHandler):
+        @web.authenticated
+        async def get(self):
+            self.require_admin()
+            self.set_header("Cache-Control", "no-store")
+            token = self.get_query_argument("token", "")
+            try:
+                review = self.approval.tokens.review(token)
+            except ApprovalError as exc:
+                raise web.HTTPError(400, str(exc))
+            if review is None:
+                self.redirect(url_path_join(self.hub.base_url, "approval"))
+                return
+            payload, _, record = review
+            action = payload["a"]
+            body = f"""<p>Confirm <strong>{_field(action)}</strong> for <strong>@{_field(record['username'])}</strong>.</p>
+<dl><dt>University/organisation</dt><dd>{_field(record['university'])}</dd><dt>Email</dt><dd>{_field(record['email'])}</dd><dt>Reason</dt><dd>{_field(record['reason'])}</dd><dt>IP and rough location</dt><dd>{_field(record['request_ip'])} — {_field(rough_location(record))}</dd></dl>
+<form method="post" action="{url_path_join(self.hub.base_url, 'approval/decide')}"><input type="hidden" name="_xsrf" value="{_field(self.xsrf())}"><input type="hidden" name="token" value="{_field(token)}"><button class="{'danger' if action == 'ban' else ''}" type="submit">Confirm {_field(action)}</button></form>"""
+            self.finish(_page("Confirm access decision", body))
+
+    class ApprovalDecisionHandler(ApprovalBaseHandler):
+        @web.authenticated
+        async def post(self):
+            self.require_admin()
+            token = self.get_body_argument("token", "")
+            try:
+                payload, _ = self.approval.tokens.parse(token)
+                action = payload["a"]
+                record = self.approval.tokens.consume(
+                    token, normalize_username(self.current_user.name)
+                )
+                await _apply_decision(self.authenticator.approval_app, self.approval, record, action)
+            except DecisionAlreadyApplied:
+                self.redirect(url_path_join(self.hub.base_url, "approval"))
+                return
+            except ApprovalError as exc:
+                raise web.HTTPError(400, str(exc))
+            self.redirect(url_path_join(self.hub.base_url, "approval"))
+
+    async def _apply_decision(app, approval, record, action):
+        if action == "ban":
+            from hub_access_control import revoke_user_access
+
+            await revoke_user_access(app, record["username"])
+        await approval.notify_user(record, action)
+
+    class ApprovalOAuthenticator(_base_authenticator):
+        approval_runtime = runtime
+        approval_app = None
+
+        async def update_auth_model(self, auth_model):
+            auth_model = await super().update_auth_model(auth_model)
+            auth_state = auth_model.get("auth_state") or {}
+            # GitHub exposes a numeric account id; OIDC providers such as AAF
+            # expose the stable subject claim. Either is a durable account key.
+            github_user = auth_state.get("github_user") or {}
+            oauth_user = auth_state.get("oauth_user") or {}
+            provider_id = github_user.get("id") or oauth_user.get("sub")
+            self.approval_runtime.store.record_identity(
+                provider_id, auth_model.get("name")
+            )
+            return auth_model
+
+        def check_blocked_users(self, username, authentication=None):
+            if not super().check_blocked_users(username, authentication):
+                return False
+            try:
+                return self.approval_runtime.store.status(username) != "banned"
+            except Exception:
+                self.log.exception("Approval state is unavailable; refusing login for %s", username)
+                return False
+
+        def delete_user(self, user):
+            # JupyterHub calls this hook before deleting a user through its
+            # admin UI or API. Fail closed: an approval-store failure aborts
+            # the Hub deletion instead of leaving an approved orphan record.
+            revoked = self.approval_runtime.store.revoke_for_hub_deletion(user.name)
+            if revoked:
+                self.log.info(
+                    "Revoked approval for %s because the Hub user was deleted",
+                    user.name,
+                )
+            return super().delete_user(user)
+
+        def get_handlers(self, app):
+            self.approval_app = app
+            return super().get_handlers(app) + [
+                (r"/signup", SignupHandler),
+                (r"/approval", ApprovalAdminHandler),
+                (r"/approval/review", ApprovalReviewHandler),
+                (r"/approval/decide", ApprovalDecisionHandler),
+            ]
+
+    c.JupyterHub.authenticator_class = ApprovalOAuthenticator
+    c.Authenticator.allow_all = True
+    c.Authenticator.allow_existing_users = False
+    c.Authenticator.auto_login = not config.get("aafLoginEnabled", False)
+
+    def approval_default_url(handler):
+        user = handler.current_user
+        if not user:
+            return url_path_join(handler.hub.base_url, "login")
+        if user.admin:
+            return url_path_join(handler.hub.base_url, "home")
+        try:
+            approved = uses_aaf(user.name) or runtime.store.status(user.name) == "approved"
+        except Exception:
+            app_log.exception("Approval state unavailable while routing %s", user.name)
+            approved = False
+        target = "spawn" if approved else "signup"
+        return url_path_join(handler.hub.base_url, target)
+
+    c.JupyterHub.default_url = approval_default_url
+
+    def _require_approved_user(user, context):
+        if user is None or user.admin or uses_aaf(user.name):
+            return
+        try:
+            approved = runtime.store.status(user.name) == "approved"
+        except Exception:
+            app_log.exception("Approval state unavailable during %s for %s", context, user.name)
+            raise web.HTTPError(503, "Approval state is temporarily unavailable.")
+        if not approved:
+            raise web.HTTPError(
+                403,
+                f"Your {runtime.site_name} account is not approved. Visit /hub/signup to request access.",
+            )
+
+    previous_pre_spawn_hook = c.Spawner.get("pre_spawn_hook", None)
+
+    async def approval_pre_spawn_hook(spawner):
+        _require_approved_user(spawner.user, "spawn")
+        if previous_pre_spawn_hook:
+            await maybe_future(previous_pre_spawn_hook(spawner))
+
+    c.Spawner.pre_spawn_hook = approval_pre_spawn_hook
+
+    # Also gate JupyterHub's OAuth2 authorization endpoint (e.g. external
+    # services such as WEBKNOSSOS) so unapproved GitHub users cannot mint
+    # service sessions before an administrator approves their account.
+    from jupyterhub.apihandlers.auth import OAuthAuthorizeHandler
+
+    orig_oauth_get = getattr(
+        OAuthAuthorizeHandler, "_neurocloud_orig_get", OAuthAuthorizeHandler.get
+    )
+    orig_oauth_post = getattr(
+        OAuthAuthorizeHandler, "_neurocloud_orig_post", OAuthAuthorizeHandler.post
+    )
+    OAuthAuthorizeHandler._neurocloud_orig_get = orig_oauth_get
+    OAuthAuthorizeHandler._neurocloud_orig_post = orig_oauth_post
+
+    async def approval_oauth_authorize_get(self, *args, **kwargs):
+        _require_approved_user(self.current_user, "OAuth authorization")
+        return await maybe_future(orig_oauth_get(self, *args, **kwargs))
+
+    def approval_oauth_authorize_post(self, *args, **kwargs):
+        _require_approved_user(self.current_user, "OAuth authorization")
+        return orig_oauth_post(self, *args, **kwargs)
+
+    OAuthAuthorizeHandler.get = approval_oauth_authorize_get
+    OAuthAuthorizeHandler.post = approval_oauth_authorize_post
+
+    from jupyterhub.app import JupyterHub
+
+    original_init_spawners = JupyterHub.init_spawners
+
+    async def init_spawners_with_approval(self, *args, **kwargs):
+        result = await original_init_spawners(self, *args, **kwargs)
+        if config.get("grandfatherExistingUsers", True):
+            from jupyterhub import orm
+
+            count = runtime.store.grandfather(
+                (user.name for user in self.db.query(orm.User).all() if not uses_aaf(user.name)),
+                getattr(self.authenticator, "blocked_users", set()),
+            )
+            if count:
+                self.log.warning("Grandfather-approved %d existing Hub users", count)
+        for record in runtime.store.list_users():
+            if record["status"] == "banned" and record["username"] in self.users:
+                from hub_access_control import revoke_user_access
+
+                await revoke_user_access(self, record["username"])
+        return result
+
+    JupyterHub.init_spawners = init_spawners_with_approval
+    app_log.info("%s user approval is enabled; database=%s", runtime.site_name, config["databasePath"])
+    return runtime

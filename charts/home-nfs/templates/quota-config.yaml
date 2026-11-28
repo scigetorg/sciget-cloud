@@ -1,0 +1,17 @@
+kind: Secret
+apiVersion: v1
+metadata:
+  name: home-nfs-quota-enforcer
+type: Opaque
+stringData:
+  chart-config.yaml: |
+    {{- dict "config" (dict "QuotaManager" (dict
+      "paths" (list "/export")
+      "hard_quota" (add .Values.quotaGiB 1)
+      "wait_time" 30
+      "min_projid" 1000
+      "exclude" .Values.exclude
+      "quota_overrides" .Values.quotaOverrides
+      "uid" 1000
+      "gid" 1000)) "extraConfig" (dict) | toYaml | nindent 4 }}
+  {{- (.Files.Glob "mounted-files/*").AsConfig | nindent 2 }}

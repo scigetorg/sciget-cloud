@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: jupyter
+  labels: { spo.x-k8s.io/enable-recording: "" }
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false

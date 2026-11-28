@@ -1,0 +1,1578 @@
+homeResize:
+  enabled: false
+  thresholdPercent: 95
+  increment: 20Gi
+  maxSize: 500Gi
+  checkIntervalSeconds: 300
+  perPvcCooldownSeconds: 21600
+  storageClassName: standard
+  pvcNameRegex: "^claim-.+"
+  prometheusUrl: http://monitor-prometheus.monitoring.svc:9090
+
+userApproval:
+  enabled: false
+  smtpPassword: ""
+  tokenSecret: ""
+
+openneuro:
+  enabled: false
+  claimName: openneuro
+  mountPath: /data/openneuro
+
+homeNfs:
+  enabled: false
+  allUsers: false
+  claimName: home-nfs
+  pilotUsers: []
+
+jupyterTls:
+  issuerName: letsencrypt
+  acmeServer: https://acme-v02.api.letsencrypt.org/directory
+
+webknossosOAuth:
+  enabled: false
+  serviceName: webknossos
+  clientId: service-webknossos
+  redirectUri: ""
+  allowedNamespace: webknossos
+  allowedPodApp: webknossos-jh-auth
+
+jupyterhub:
+  custom:
+    # Bump when editing files/image_releases.py. The module is mounted from a
+    # ConfigMap, so only a hub config change restarts the hub to load it.
+    imageReleasesModuleRevision: "1"
+    # Kept in sync with sha256(files/webknossos_oauth.py)[:12] (verified by unit
+    # tests) so edits to webknossos_oauth.py update the Hub Secret and roll the Hub.
+    webknossosOAuthModuleSha256: "e38bed1fe7f5"
+    homeResize:
+      enabled: false
+      thresholdPercent: 95
+      increment: 20Gi
+      maxSize: 500Gi
+      checkIntervalSeconds: 300
+      perPvcCooldownSeconds: 21600
+      storageClassName: standard
+      pvcNameRegex: "^claim-.+"
+      prometheusUrl: http://monitor-prometheus.monitoring.svc:9090
+    openneuro:
+      enabled: false
+      claimName: openneuro
+      mountPath: /data/openneuro
+    homeNfs:
+      enabled: false
+      allUsers: false
+      claimName: home-nfs
+      pilotUsers: []
+    lxcfs:
+      enabled: false
+      mountPath: /var/lib/neurocloud-lxcfs/mnt
+  cull: { enabled: true, timeout: 10800 }
+
+  # continuous-image-puller pulls images on every notebook worker. Disable the
+  # PreSync hook-image-puller so ArgoCD syncs never deadlock when podPriority
+  # PriorityClasses are created in the main sync wave.
+  prePuller:
+    hook:
+      enabled: false
+
+  ingress: { enabled: true }
+  proxy:
+    service: { type: ClusterIP }
+
+  singleuser:
+    defaultUrl: /lab
+    extraPodConfig:
+      restartPolicy: Never
+      securityContext:
+        fsGroup: 100
+        fsGroupChangePolicy: OnRootMismatch
+    # Optional nodeSelector for singleuser pods; set per-cluster in your fleet repo.
+    nodeSelector: {}
+    storage:
+      dynamic: { storageClass: standard }
+      extraVolumes:
+      - { name: cvmfs, persistentVolumeClaim: { claimName: cvmfs } }
+      - { name: shm-volume, emptyDir: { medium: Memory } }
+      - { name: logger-conf, configMap: { name: fluent-bit } }
+      - { name: logs, emptyDir: {} }
+      extraVolumeMounts:
+      - { name: cvmfs, mountPath: /cvmfs, mountPropagation: HostToContainer, readOnly: true }
+      - { name: shm-volume, mountPath: /dev/shm }
+      - { name: logs, mountPath: /var/log }
+    networkPolicy: { egressAllowRules: { dnsPortsCloudMetadataServer: false, dnsPortsPrivateIPs: false } }
+
+  hub:
+    db:
+      pvc:
+        storageClassName: standard
+        annotations:
+          argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    # User pod spawn failures should not restart the Hub control plane. The
+    # failing single-user pods are covered by the Jupyter pod alerts instead.
+    consecutiveFailureLimit: 0
+    shutdownOnLogout: true
+    networkPolicy:
+      egress:
+      - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+        ports:
+        - { port: 9090, protocol: TCP }
+    extraVolumes:
+    - name: user-approval-code
+      configMap:
+        name: user-approval-code
+    extraVolumeMounts:
+    - name: user-approval-code
+      mountPath: /opt/neurocloud
+      readOnly: true
+    extraEnv:
+      USER_APPROVAL_SMTP_PASSWORD:
+        valueFrom:
+          secretKeyRef:
+            name: user-approval-secrets
+            key: smtp-password
+      USER_APPROVAL_TOKEN_SECRET:
+        valueFrom:
+          secretKeyRef:
+            name: user-approval-secrets
+            key: token-secret
+    extraConfig:
+      friendly-errors: |
+        import asyncio
+        import inspect
+        import json
+        import math
+        import re
+        import time
+        import uuid
+        from datetime import datetime, timezone
+        from html import escape
+        from urllib.parse import urlencode
+
+        from kubernetes_asyncio import client as kube_client, config as kube_config
+        from kubernetes_asyncio.client.exceptions import ApiException
+        from kubespawner import KubeSpawner
+        from prometheus_client import Counter, Gauge, REGISTRY
+        from tornado.httpclient import AsyncHTTPClient, HTTPRequest
+        from tornado.ioloop import IOLoop
+        from tornado.log import app_log
+
+        def _get_or_create_metric(metric_cls, name, documentation, labelnames):
+            collectors = getattr(REGISTRY, "_names_to_collectors", {})
+            registered_names = (name, f"{name}_total") if metric_cls is Counter else (name,)
+            for registered_name in registered_names:
+                if registered_name in collectors:
+                    return collectors[registered_name]
+            return metric_cls(name, documentation, labelnames)
+
+        def _get_or_create_counter(name, documentation, labelnames):
+            return _get_or_create_metric(Counter, name, documentation, labelnames)
+
+        def _get_or_create_gauge(name, documentation, labelnames):
+            return _get_or_create_metric(Gauge, name, documentation, labelnames)
+
+        SINGLEUSER_OOM_KILLS = _get_or_create_counter(
+            "neurocloud_jupyterhub_singleuser_oom_kills",
+            "Notebook container OOM kills detected by JupyterHub before pod cleanup.",
+            ["namespace", "user", "pod", "container", "reason", "exit_code"],
+        )
+
+        HOME_RESIZE_ATTEMPTS = _get_or_create_counter(
+            "neurocloud_jupyterhub_home_resize_attempts",
+            "Jupyter home PVC automatic resize attempts observed by JupyterHub.",
+            ["namespace", "pvc", "result"],
+        )
+        HOME_RESIZE_LAST_SUCCESS = _get_or_create_gauge(
+            "neurocloud_jupyterhub_home_resize_last_success_timestamp_seconds",
+            "Unix timestamp of the last successful automatic Jupyter home PVC resize.",
+            ["namespace", "pvc"],
+        )
+        HOME_RESIZE_NOTICE_PENDING = _get_or_create_gauge(
+            "neurocloud_jupyterhub_home_resize_notice_pending",
+            "Whether a Jupyter home PVC resize notice is pending for the user.",
+            ["namespace", "pvc"],
+        )
+
+        HOME_RESIZE_CONFIG = get_config("custom.homeResize", {}) or get_config("homeResize", {}) or {}
+        HOME_RESIZE_ENABLED = bool(HOME_RESIZE_CONFIG.get("enabled", False))
+
+        OPENNEURO_CONFIG = get_config("custom.openneuro", {}) or get_config("openneuro", {}) or {}
+        OPENNEURO_ENABLED = bool(OPENNEURO_CONFIG.get("enabled", False))
+        OPENNEURO_CLAIM = OPENNEURO_CONFIG.get("claimName", "openneuro")
+        OPENNEURO_MOUNT_PATH = OPENNEURO_CONFIG.get("mountPath", "/data/openneuro")
+
+        HOME_NFS_CONFIG = get_config("custom.homeNfs", {}) or {}
+        HOME_NFS_ENABLED = bool(HOME_NFS_CONFIG.get("enabled", False))
+        HOME_NFS_ALL_USERS = bool(HOME_NFS_CONFIG.get("allUsers", False))
+        HOME_NFS_QUOTA_GIB = int(HOME_NFS_CONFIG.get("quotaGiB", 50))
+        # Must match imageDriver.name in charts/home-nfs/values.yaml.
+        HOME_NFS_DRIVER = str(HOME_NFS_CONFIG.get("imageDriverName") or "home-image.csi.neurodesk.org")
+        HOME_NFS_PILOT_USERS = frozenset(HOME_NFS_CONFIG.get("pilotUsers") or [])
+        HOME_NFS_HOME_PATH = "/home/jovyan"
+
+        def _home_nfs_is_pilot(spawner):
+            return HOME_NFS_ENABLED and (
+                HOME_NFS_ALL_USERS or spawner.user.name in HOME_NFS_PILOT_USERS
+            )
+
+        def _home_nfs_name(claim_name):
+            # The pool holds one directory per home, named after the old claim.
+            # Refuse to spawn on a name that could address anything else.
+            prefix = "claim-"
+            name = claim_name[len(prefix):] if isinstance(claim_name, str) and claim_name.startswith(prefix) else ""
+            if not name or "/" in name or name.startswith("."):
+                raise ValueError(f"Cannot derive a home image name from claim {claim_name!r}")
+            return name
+
+        HOME_RESIZE_NAMESPACE = c.KubeSpawner.namespace
+        HOME_RESIZE_THRESHOLD = float(HOME_RESIZE_CONFIG.get("thresholdPercent", 95))
+        HOME_RESIZE_INCREMENT = HOME_RESIZE_CONFIG.get("increment", "20Gi")
+        HOME_RESIZE_MAX_SIZE = HOME_RESIZE_CONFIG.get("maxSize", "500Gi")
+        HOME_RESIZE_CHECK_INTERVAL = int(HOME_RESIZE_CONFIG.get("checkIntervalSeconds", 300))
+        HOME_RESIZE_COOLDOWN = int(HOME_RESIZE_CONFIG.get("perPvcCooldownSeconds", 21600))
+        _home_resize_sc_raw = HOME_RESIZE_CONFIG.get("storageClassName", "standard")
+        if isinstance(_home_resize_sc_raw, (list, tuple, set)):
+            HOME_RESIZE_STORAGE_CLASSES = {str(s) for s in _home_resize_sc_raw if s}
+        else:
+            HOME_RESIZE_STORAGE_CLASSES = {str(_home_resize_sc_raw)}
+        HOME_RESIZE_PVC_REGEX = HOME_RESIZE_CONFIG.get("pvcNameRegex", r"^claim-.+")
+        HOME_RESIZE_PROMETHEUS_URL = (
+            HOME_RESIZE_CONFIG.get(
+                "prometheusUrl",
+                "http://monitor-prometheus.monitoring.svc:9090",
+            ).rstrip("/")
+        )
+        HOME_RESIZE_ANNOTATION_PREFIX = "neurocloud.neurodesk.org"
+        HOME_RESIZE_NOTICE_PENDING_ANNOTATION = (
+            f"{HOME_RESIZE_ANNOTATION_PREFIX}/home-resize-notice-pending"
+        )
+        HOME_RESIZE_NOTICE_ID_ANNOTATION = f"{HOME_RESIZE_ANNOTATION_PREFIX}/home-resize-notice-id"
+        HOME_RESIZE_NOTICE_ACK_ANNOTATION = (
+            f"{HOME_RESIZE_ANNOTATION_PREFIX}/home-resize-notice-acknowledged-id"
+        )
+        HOME_RESIZE_PREVIOUS_SIZE_ANNOTATION = (
+            f"{HOME_RESIZE_ANNOTATION_PREFIX}/home-resize-previous-size"
+        )
+        HOME_RESIZE_NEW_SIZE_ANNOTATION = f"{HOME_RESIZE_ANNOTATION_PREFIX}/home-resize-new-size"
+        HOME_RESIZE_USAGE_ANNOTATION = f"{HOME_RESIZE_ANNOTATION_PREFIX}/home-resize-usage-percent"
+        HOME_RESIZE_TIMESTAMP_ANNOTATION = f"{HOME_RESIZE_ANNOTATION_PREFIX}/home-resize-timestamp"
+        HOME_RESIZE_LAST_RESIZE_ANNOTATION = (
+            f"{HOME_RESIZE_ANNOTATION_PREFIX}/home-resize-last-resize-timestamp"
+        )
+        HOME_RESIZE_GIB = 1024 ** 3
+        HOME_RESIZE_K8S_CORE = None
+        HOME_RESIZE_TASK_STARTED = False
+
+        def _home_resize_parse_quantity(value):
+            if value is None:
+                return None
+            if isinstance(value, (int, float)):
+                return int(value)
+            text = str(value).strip()
+            match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([A-Za-z]+)?", text)
+            if not match:
+                raise ValueError(f"Unsupported Kubernetes quantity: {value}")
+            number = float(match.group(1))
+            suffix = match.group(2) or ""
+            factors = {
+                "": 1,
+                "Ki": 1024,
+                "Mi": 1024 ** 2,
+                "Gi": HOME_RESIZE_GIB,
+                "Ti": 1024 ** 4,
+                "Pi": 1024 ** 5,
+                "K": 1000,
+                "M": 1000 ** 2,
+                "G": 1000 ** 3,
+                "T": 1000 ** 4,
+                "P": 1000 ** 5,
+            }
+            if suffix not in factors:
+                raise ValueError(f"Unsupported Kubernetes quantity suffix: {value}")
+            return int(number * factors[suffix])
+
+        def _home_resize_format_gi(value_bytes):
+            return f"{math.ceil(value_bytes / HOME_RESIZE_GIB)}Gi"
+
+        def _home_resize_prometheus_escape(value):
+            return str(value).replace("\\", "\\\\").replace('"', '\\"')
+
+        def _home_resize_emit_attempt(pvc_name, result):
+            try:
+                HOME_RESIZE_ATTEMPTS.labels(
+                    namespace=HOME_RESIZE_NAMESPACE,
+                    pvc=pvc_name or "unknown",
+                    result=result,
+                ).inc()
+            except Exception as e:
+                app_log.warning(f"Could not emit home resize metric: {e}")
+
+        async def _home_resize_core_v1():
+            global HOME_RESIZE_K8S_CORE
+            if HOME_RESIZE_K8S_CORE is None:
+                try:
+                    loaded = kube_config.load_incluster_config()
+                    if inspect.isawaitable(loaded):
+                        await loaded
+                except Exception:
+                    loaded = kube_config.load_kube_config()
+                    if inspect.isawaitable(loaded):
+                        await loaded
+                HOME_RESIZE_K8S_CORE = kube_client.CoreV1Api()
+            return HOME_RESIZE_K8S_CORE
+
+        async def _home_resize_prometheus_query(query):
+            url = f"{HOME_RESIZE_PROMETHEUS_URL}/api/v1/query?{urlencode({'query': query})}"
+            response = await AsyncHTTPClient().fetch(
+                HTTPRequest(url=url, method="GET", request_timeout=20)
+            )
+            payload = json.loads(response.body.decode("utf-8"))
+            if payload.get("status") != "success":
+                raise RuntimeError(f"Prometheus query failed: {payload}")
+            return payload.get("data", {}).get("result", [])
+
+        async def _home_resize_usage_by_pvc():
+            selector = (
+                f'namespace="{_home_resize_prometheus_escape(HOME_RESIZE_NAMESPACE)}",'
+                f'persistentvolumeclaim=~"{_home_resize_prometheus_escape(HOME_RESIZE_PVC_REGEX)}"'
+            )
+            used_query = f"kubelet_volume_stats_used_bytes{{{selector}}}"
+            capacity_query = f"kubelet_volume_stats_capacity_bytes{{{selector}}}"
+            used_results, capacity_results = await asyncio.gather(
+                _home_resize_prometheus_query(used_query),
+                _home_resize_prometheus_query(capacity_query),
+            )
+            used = {
+                item.get("metric", {}).get("persistentvolumeclaim"): float(item["value"][1])
+                for item in used_results
+                if item.get("metric", {}).get("persistentvolumeclaim")
+            }
+            capacity = {
+                item.get("metric", {}).get("persistentvolumeclaim"): float(item["value"][1])
+                for item in capacity_results
+                if item.get("metric", {}).get("persistentvolumeclaim")
+            }
+            usage = {}
+            for pvc_name, used_bytes in used.items():
+                capacity_bytes = capacity.get(pvc_name)
+                if not capacity_bytes:
+                    continue
+                usage[pvc_name] = {
+                    "used_bytes": used_bytes,
+                    "capacity_bytes": capacity_bytes,
+                    "percent": 100 * used_bytes / capacity_bytes,
+                }
+            return usage
+
+        async def _home_resize_patch_notice(pvc_name, annotations):
+            core = await _home_resize_core_v1()
+            await core.patch_namespaced_persistent_volume_claim(
+                name=pvc_name,
+                namespace=HOME_RESIZE_NAMESPACE,
+                body={"metadata": {"annotations": annotations}},
+            )
+
+        async def _home_resize_maybe_expand_pvc(core, pvc, stats):
+            pvc_name = pvc.metadata.name
+            annotations = dict(pvc.metadata.annotations or {})
+
+            if not re.match(HOME_RESIZE_PVC_REGEX, pvc_name):
+                _home_resize_emit_attempt(pvc_name, "skipped_name")
+                return False
+
+            if pvc.spec.storage_class_name not in HOME_RESIZE_STORAGE_CLASSES:
+                _home_resize_emit_attempt(pvc_name, "skipped_storage_class")
+                return False
+
+            try:
+                requested_quantity = pvc.spec.resources.requests.get("storage")
+                status_quantity = (pvc.status.capacity or {}).get("storage")
+                requested_bytes = _home_resize_parse_quantity(requested_quantity)
+                status_bytes = _home_resize_parse_quantity(status_quantity)
+                increment_bytes = _home_resize_parse_quantity(HOME_RESIZE_INCREMENT)
+                max_bytes = _home_resize_parse_quantity(HOME_RESIZE_MAX_SIZE)
+            except Exception as e:
+                app_log.warning(f"home_resize invalid_size pvc={pvc_name} error={e}")
+                _home_resize_emit_attempt(pvc_name, "invalid_size")
+                return False
+
+            if status_bytes and requested_bytes != status_bytes:
+                app_log.info(
+                    "home_resize skipped_pending pvc=%s requested=%s status=%s",
+                    pvc_name,
+                    requested_quantity,
+                    status_quantity,
+                )
+                _home_resize_emit_attempt(pvc_name, "skipped_pending")
+                return False
+
+            now = time.time()
+            try:
+                last_resize = float(annotations.get(HOME_RESIZE_LAST_RESIZE_ANNOTATION, "0") or 0)
+            except ValueError:
+                last_resize = 0
+            if last_resize and now - last_resize < HOME_RESIZE_COOLDOWN:
+                app_log.info("home_resize skipped_cooldown pvc=%s", pvc_name)
+                _home_resize_emit_attempt(pvc_name, "skipped_cooldown")
+                return False
+
+            if requested_bytes >= max_bytes:
+                app_log.warning(
+                    "home_resize max_size pvc=%s requested=%s usage_percent=%.2f",
+                    pvc_name,
+                    requested_quantity,
+                    stats["percent"],
+                )
+                _home_resize_emit_attempt(pvc_name, "max_size")
+                return False
+
+            target_bytes = min(requested_bytes + increment_bytes, max_bytes)
+            if target_bytes <= requested_bytes:
+                _home_resize_emit_attempt(pvc_name, "max_size")
+                return False
+
+            previous_size = str(requested_quantity)
+            new_size = _home_resize_format_gi(target_bytes)
+            notice_id = f"{pvc_name}:{int(now)}:{uuid.uuid4().hex[:8]}"
+            timestamp = datetime.now(timezone.utc).isoformat()
+            resize_annotations = {
+                HOME_RESIZE_PREVIOUS_SIZE_ANNOTATION: previous_size,
+                HOME_RESIZE_NEW_SIZE_ANNOTATION: new_size,
+                HOME_RESIZE_USAGE_ANNOTATION: f"{stats['percent']:.2f}",
+                HOME_RESIZE_TIMESTAMP_ANNOTATION: timestamp,
+                HOME_RESIZE_LAST_RESIZE_ANNOTATION: str(now),
+                HOME_RESIZE_NOTICE_ID_ANNOTATION: notice_id,
+                HOME_RESIZE_NOTICE_PENDING_ANNOTATION: "true",
+            }
+            patch = {
+                "metadata": {"annotations": resize_annotations},
+                "spec": {"resources": {"requests": {"storage": new_size}}},
+            }
+
+            try:
+                await core.patch_namespaced_persistent_volume_claim(
+                    name=pvc_name,
+                    namespace=HOME_RESIZE_NAMESPACE,
+                    body=patch,
+                )
+            except ApiException as e:
+                app_log.warning(
+                    "home_resize patch_failed pvc=%s status=%s reason=%s",
+                    pvc_name,
+                    getattr(e, "status", "unknown"),
+                    getattr(e, "reason", "unknown"),
+                )
+                _home_resize_emit_attempt(pvc_name, "patch_failed")
+                return False
+
+            app_log.warning(
+                "home_resize resized pvc=%s previous=%s new=%s usage_percent=%.2f",
+                pvc_name,
+                previous_size,
+                new_size,
+                stats["percent"],
+            )
+            HOME_RESIZE_LAST_SUCCESS.labels(
+                namespace=HOME_RESIZE_NAMESPACE,
+                pvc=pvc_name,
+            ).set(now)
+            HOME_RESIZE_NOTICE_PENDING.labels(
+                namespace=HOME_RESIZE_NAMESPACE,
+                pvc=pvc_name,
+            ).set(1)
+            _home_resize_emit_attempt(pvc_name, "resized")
+            return True
+
+        async def _home_resize_reconcile_once():
+            if not HOME_RESIZE_ENABLED:
+                return
+
+            try:
+                usage = await _home_resize_usage_by_pvc()
+            except Exception as e:
+                app_log.warning(f"home_resize prometheus_failed error={e}")
+                _home_resize_emit_attempt("all", "prometheus_failed")
+                return
+
+            candidates = [
+                (pvc_name, stats)
+                for pvc_name, stats in usage.items()
+                if stats["percent"] >= HOME_RESIZE_THRESHOLD
+            ]
+            candidates.sort(key=lambda item: item[1]["percent"], reverse=True)
+            if not candidates:
+                return
+
+            core = await _home_resize_core_v1()
+            for pvc_name, stats in candidates:
+                try:
+                    pvc = await core.read_namespaced_persistent_volume_claim(
+                        name=pvc_name,
+                        namespace=HOME_RESIZE_NAMESPACE,
+                    )
+                except ApiException as e:
+                    app_log.warning(
+                        "home_resize read_failed pvc=%s status=%s reason=%s",
+                        pvc_name,
+                        getattr(e, "status", "unknown"),
+                        getattr(e, "reason", "unknown"),
+                    )
+                    _home_resize_emit_attempt(pvc_name, "read_failed")
+                    continue
+
+                resized = await _home_resize_maybe_expand_pvc(core, pvc, stats)
+                if resized:
+                    return
+
+        async def _home_resize_reconcile_forever():
+            while True:
+                try:
+                    await _home_resize_reconcile_once()
+                except Exception as e:
+                    app_log.warning(f"home_resize unexpected_error error={e}")
+                    _home_resize_emit_attempt("all", "unexpected_error")
+                await asyncio.sleep(HOME_RESIZE_CHECK_INTERVAL)
+
+        def _home_resize_start_task():
+            # Must be called from within the running asyncio event loop. At
+            # extraConfig-exec time JupyterHub has not yet called asyncio.run(),
+            # so IOLoop.current()/call_later would schedule on a loop that is
+            # later discarded. We defer by no-op'ing until a running loop exists
+            # and re-invoke this from FriendlyKubeSpawner.__init__ (which runs
+            # inside the real loop via init_spawners / spawner creation).
+            global HOME_RESIZE_TASK_STARTED
+            if not HOME_RESIZE_ENABLED or HOME_RESIZE_TASK_STARTED:
+                return
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            HOME_RESIZE_TASK_STARTED = True
+            async def _kickoff():
+                await asyncio.sleep(30)
+                await _home_resize_reconcile_forever()
+            loop.create_task(_kickoff())
+            app_log.info(
+                "home_resize enabled threshold=%s increment=%s max_size=%s interval=%s",
+                HOME_RESIZE_THRESHOLD,
+                HOME_RESIZE_INCREMENT,
+                HOME_RESIZE_MAX_SIZE,
+                HOME_RESIZE_CHECK_INTERVAL,
+            )
+
+        class FriendlyKubeSpawner(KubeSpawner):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._last_session_oom = False
+                self._last_seen_oom_key = None
+                # Ensure the home-resize background task is scheduled on the
+                # running asyncio loop; no-op after first successful start.
+                _home_resize_start_task()
+
+            def get_state(self):
+                """Save OOM state to JupyterHub database"""
+                state = super().get_state()
+                state['last_session_oom'] = getattr(self, '_last_session_oom', False)
+                state['last_seen_oom_key'] = getattr(self, '_last_seen_oom_key', None)
+                return state
+
+            def load_state(self, state):
+                """Restore OOM state from JupyterHub database"""
+                super().load_state(state)
+                self._last_session_oom = state.get('last_session_oom', False)
+                self._last_seen_oom_key = state.get('last_seen_oom_key')
+
+            def _emit_oom_metric(self, container, reason, exit_code):
+                """Expose JupyterHub-observed OOM kills for Prometheus alerting"""
+                try:
+                    SINGLEUSER_OOM_KILLS.labels(
+                        namespace=self.namespace,
+                        user=self.user.name,
+                        pod=self.pod_name,
+                        container=container.get("name", "notebook"),
+                        reason=reason or "unknown",
+                        exit_code=str(exit_code) if exit_code is not None else "unknown",
+                    ).inc()
+                except Exception as e:
+                    self.log.warning(f"Could not emit OOM metric: {e}")
+
+            async def _record_oom_from_pod_reflector(self):
+                """Record whether the notebook container terminated because of OOM"""
+                if getattr(self, '_last_session_oom', False) or not self.pod_name:
+                    return
+
+                await self._start_watching_pods()
+                pod = self.pod_reflector.pods.get(f"{self.namespace}/{self.pod_name}")
+                if not pod:
+                    return
+
+                container_statuses = pod.get("status", {}).get("containerStatuses") or []
+                for container in container_statuses:
+                    if container.get("name") != "notebook":
+                        continue
+
+                    terminated = container.get("state", {}).get("terminated")
+                    termination_source = "state"
+                    if not terminated:
+                        terminated = container.get("lastState", {}).get("terminated")
+                        termination_source = "lastState"
+                    if not terminated:
+                        return
+
+                    exit_code = terminated.get("exitCode")
+                    reason = terminated.get("reason") or ''
+
+                    # OOM detection: exit code 137 (128 + SIGKILL 9)
+                    # or reason contains 'OOMKilled'.
+                    is_oom = exit_code == 137 or 'oom' in reason.lower()
+
+                    if is_oom:
+                        oom_key = (
+                            f"{self.pod_name}:"
+                            f"{container.get('restartCount', 0)}:"
+                            f"{terminated.get('finishedAt', '')}:"
+                            f"{reason}:"
+                            f"{exit_code}"
+                        )
+                        if oom_key == getattr(self, '_last_seen_oom_key', None):
+                            return
+
+                        self.log.warning(
+                            f"User {self.user.name} pod was OOM killed. "
+                            f"Reason: {reason}, Exit code: {exit_code}, "
+                            f"Source: {termination_source}"
+                        )
+                        self._last_seen_oom_key = oom_key
+                        self._last_session_oom = True
+                        self._emit_oom_metric(container, reason, exit_code)
+                    return
+
+            async def poll(self):
+                """Check pod status and detect OOM kills"""
+                try:
+                    await self._record_oom_from_pod_reflector()
+                except Exception as e:
+                    self.log.warning(f"Could not check pod termination reason: {e}")
+
+                return await super().poll()
+
+            async def _home_resize_pvc_name(self):
+                method = getattr(self, "get_pvc_name", None)
+                if callable(method):
+                    value = method()
+                    if inspect.isawaitable(value):
+                        value = await value
+                    if value:
+                        return value
+
+                value = getattr(self, "pvc_name", None)
+                if isinstance(value, str) and value:
+                    return value
+
+                template = getattr(self, "pvc_name_template", None)
+                if template:
+                    for method_name in ("_expand_user_properties", "_expand_all"):
+                        expander = getattr(self, method_name, None)
+                        if callable(expander):
+                            try:
+                                return expander(template)
+                            except Exception:
+                                pass
+
+                server_name = getattr(self, "name", "") or ""
+                suffix = f"--{server_name}" if server_name else ""
+                return f"claim-{self.user.name}{suffix}"
+
+            async def _home_resize_notice(self):
+                if not HOME_RESIZE_ENABLED:
+                    return None
+                pvc_name = await self._home_resize_pvc_name()
+                try:
+                    core = await _home_resize_core_v1()
+                    pvc = await core.read_namespaced_persistent_volume_claim(
+                        name=pvc_name,
+                        namespace=self.namespace,
+                    )
+                except Exception as e:
+                    self.log.warning(f"Could not read home resize notice for PVC {pvc_name}: {e}")
+                    return None
+
+                annotations = pvc.metadata.annotations or {}
+                if annotations.get(HOME_RESIZE_NOTICE_PENDING_ANNOTATION) != "true":
+                    HOME_RESIZE_NOTICE_PENDING.labels(
+                        namespace=self.namespace,
+                        pvc=pvc_name,
+                    ).set(0)
+                    return None
+
+                return {
+                    "pvc_name": pvc_name,
+                    "notice_id": annotations.get(HOME_RESIZE_NOTICE_ID_ANNOTATION, ""),
+                    "previous_size": annotations.get(HOME_RESIZE_PREVIOUS_SIZE_ANNOTATION, "the previous size"),
+                    "new_size": annotations.get(HOME_RESIZE_NEW_SIZE_ANNOTATION, "the new size"),
+                    "usage_percent": annotations.get(HOME_RESIZE_USAGE_ANNOTATION, ""),
+                    "timestamp": annotations.get(HOME_RESIZE_TIMESTAMP_ANNOTATION, ""),
+                }
+
+            async def _ack_home_resize_notice(self):
+                if not HOME_RESIZE_ENABLED:
+                    return
+                notice = await self._home_resize_notice()
+                if not notice:
+                    return
+                annotations = {
+                    HOME_RESIZE_NOTICE_PENDING_ANNOTATION: "false",
+                    HOME_RESIZE_NOTICE_ACK_ANNOTATION: notice["notice_id"],
+                }
+                await _home_resize_patch_notice(notice["pvc_name"], annotations)
+                HOME_RESIZE_NOTICE_PENDING.labels(
+                    namespace=self.namespace,
+                    pvc=notice["pvc_name"],
+                ).set(0)
+
+            async def _resolved_profile_list(self):
+                profiles = self.profile_list
+                if callable(profiles):
+                    profiles = profiles(self)
+                    if inspect.isawaitable(profiles):
+                        profiles = await profiles
+                return profiles
+
+            async def load_user_options(self):
+                profiles = await self._resolved_profile_list()
+                if isinstance(profiles, list) and len(profiles) == 1 and not profiles[0].get("profile_options"):
+                    # Hub remembers previous choices. Retired profiles must
+                    # not block automatic startup of the only environment.
+                    self.user_options = {
+                        key: value for key, value in self.user_options.items()
+                        if key != "profile" and not key.startswith("profile-option-")
+                    }
+                await super().load_user_options()
+
+            async def get_options_form(self):
+                """Generate spawn form with optional storage and OOM warnings"""
+                profiles = await self._resolved_profile_list()
+                if isinstance(profiles, list) and len(profiles) == 1 and not profiles[0].get("profile_options"):
+                    # KubeSpawner loads the only profile automatically. Keep
+                    # storage/OOM notices below, but skip the profile chooser.
+                    base_form = ""
+                else:
+                    base_form = await super().get_options_form()
+                warnings = []
+
+                if getattr(self, '_last_session_oom', False):
+                    warnings.append('''
+                    <div style="
+                        background-color: #fff3cd;
+                        border: 1px solid #ffc107;
+                        border-radius: 4px;
+                        color: #856404;
+                        padding: 12px 20px;
+                        margin-bottom: 20px;
+                    ">
+                        <strong>Previous Session Ended Due to Out of Memory</strong><br>
+                        Your last session was terminated because it exceeded the available memory limit.
+                        Close unused applications or reduce the amount of data loaded into memory.
+                    </div>
+                    ''')
+
+                notice = await self._home_resize_notice()
+                if notice:
+                    previous_size = escape(notice["previous_size"])
+                    new_size = escape(notice["new_size"])
+                    usage_text = ""
+                    if notice["usage_percent"]:
+                        usage_text = f" ({escape(notice['usage_percent'])}% used)"
+                    warnings.append(f'''
+                    <div style="
+                        background-color: #fff3cd;
+                        border: 1px solid #ffc107;
+                        border-radius: 4px;
+                        color: #856404;
+                        padding: 12px 20px;
+                        margin-bottom: 20px;
+                    ">
+                        <strong>Home Directory Storage Increased Automatically</strong><br>
+                        Your home directory was nearly full{usage_text}, so its storage volume was increased
+                        from {previous_size} to {new_size}.
+                    </div>
+                    ''')
+
+                return ''.join(warnings) + (base_form or '')
+
+            async def start(self, *args, **kwargs):
+                """Start the server and clear one-shot warning flags"""
+                if _home_nfs_is_pilot(self):
+                    self.storage_pvc_ensure = False
+                # Clear the OOM flag so it only shows once
+                self._last_session_oom = False
+                result = await super().start(*args, **kwargs)
+                try:
+                    await self._ack_home_resize_notice()
+                except Exception as e:
+                    self.log.warning(f"Could not acknowledge home resize notice: {e}")
+                return result
+
+            async def stop(self, *args, **kwargs):
+                """Check for restarted notebook OOM before deleting the pod"""
+                try:
+                    await self._record_oom_from_pod_reflector()
+                except Exception as e:
+                    self.log.warning(f"Could not check pod termination reason before stop: {e}")
+
+                return await super().stop(*args, **kwargs)
+
+            async def progress(self):
+                async for event in super().progress():
+                    event['message'] = self._friendly_message(event.get('message', ''))
+                    if 'html_message' in event:
+                        event['html_message'] = self._friendly_message(event['html_message'])
+                    yield event
+
+            def _friendly_message(self, msg):
+                if not msg:
+                    return msg
+                lower = msg.lower()
+                if 'insufficient cpu' in lower or 'insufficient memory' in lower or 'nodes are available' in lower:
+                    return (
+                        'We are starting a machine for your session. '
+                        'This can take up to 20 minutes. '
+                        'Your session will start automatically when the machine is ready.'
+                    )
+                if 'unschedulable' in lower:
+                    return (
+                        'The cluster is temporarily unable to start new sessions. '
+                        'Please try again in a few minutes.'
+                    )
+                if 'failedmount' in lower or 'mountvolume' in lower:
+                    return (
+                        'There was an issue attaching your storage. '
+                        'This usually resolves itself — please wait a moment.'
+                    )
+                if 'oomkilled' in lower or 'out of memory' in lower:
+                    return (
+                        'Your session ran out of memory. '
+                        'Close unused applications or load less data before trying again.'
+                    )
+                if 'imagepullbackoff' in lower or 'errimagepull' in lower:
+                    return (
+                        'The server image is temporarily unavailable. '
+                        'This is usually a transient issue — please try again shortly.'
+                    )
+                return msg
+
+        c.JupyterHub.spawner_class = FriendlyKubeSpawner
+
+        # Attach optional storage mounts after the singleuser pod has been fully
+        # rendered so we can mutate kubernetes V1Pod objects directly. This is
+        # also the safest place to override any stale spawner volume state that
+        # may have been restored from the Hub database.
+        def _prune_notebook_mounts(pod, match):
+            pod.spec.volumes = [
+                volume
+                for volume in list(pod.spec.volumes or [])
+                if not match(getattr(volume, "name", None))
+            ]
+            for container in (pod.spec.containers or []):
+                if container.name != "notebook":
+                    continue
+                container.volume_mounts = [
+                    mount
+                    for mount in list(container.volume_mounts or [])
+                    if not match(getattr(mount, "name", None))
+                ]
+
+        def _ensure_notebook_pvc_mount(pod, vol_name, claim_name, mount_path, read_only):
+            from kubernetes_asyncio import client as _k8s
+            _prune_notebook_mounts(pod, lambda name: name == vol_name)
+            volumes = list(pod.spec.volumes or [])
+            volumes.append(_k8s.V1Volume(
+                name=vol_name,
+                persistent_volume_claim=_k8s.V1PersistentVolumeClaimVolumeSource(
+                    claim_name=claim_name,
+                    read_only=read_only,
+                ),
+            ))
+            pod.spec.volumes = volumes
+            for container in (pod.spec.containers or []):
+                if container.name == "notebook":
+                    mounts = list(container.volume_mounts or [])
+                    mounts.append(_k8s.V1VolumeMount(
+                        name=vol_name,
+                        mount_path=mount_path,
+                        read_only=read_only,
+                    ))
+                    container.volume_mounts = mounts
+
+        def _home_nfs_repoint_home(spawner, pod):
+            notebook = next((ct for ct in (pod.spec.containers or []) if ct.name == "notebook"), None)
+            mount = next(
+                (m for m in (notebook.volume_mounts or []) if m.mount_path == HOME_NFS_HOME_PATH),
+                None,
+            ) if notebook else None
+            volume = next(
+                (v for v in (pod.spec.volumes or []) if mount is not None and v.name == mount.name),
+                None,
+            )
+            source = getattr(volume, "persistent_volume_claim", None)
+            if source is None:
+                raise ValueError(f"No home PVC volume at {HOME_NFS_HOME_PATH} for {spawner.user.name}")
+            # KubeSpawner converts the volume but can leave its PVC source as a dict.
+            claim = source.get("claimName") if isinstance(source, dict) else source.claim_name
+            # The node driver loop-mounts this home's image file from the NFS
+            # pool, so the pod never sees the NFS export itself.
+            volume.csi = {
+                "driver": HOME_NFS_DRIVER,
+                "volumeAttributes": {"name": _home_nfs_name(claim), "sizeGiB": str(HOME_NFS_QUOTA_GIB)},
+            }
+            volume.persistent_volume_claim = None
+
+        async def _neurocloud_modify_pod(spawner, pod):
+            if _home_nfs_is_pilot(spawner):
+                _home_nfs_repoint_home(spawner, pod)
+            if OPENNEURO_ENABLED:
+                _ensure_notebook_pvc_mount(
+                    pod,
+                    "openneuro",
+                    OPENNEURO_CLAIM,
+                    OPENNEURO_MOUNT_PATH,
+                    True,
+                )
+            return pod
+
+        c.KubeSpawner.modify_pod_hook = _neurocloud_modify_pod
+        # Kick off the home-resize background task from inside the running
+        # asyncio loop by wrapping JupyterHub.init_spawners (which is awaited
+        # during hub startup). A direct call here would schedule on a loop
+        # that gets discarded before asyncio.run() creates the real one.
+        from jupyterhub.app import JupyterHub as _JH
+        _orig_init_spawners = _JH.init_spawners
+        async def _init_spawners_with_home_resize(self, *a, **kw):
+            result = await _orig_init_spawners(self, *a, **kw)
+            try:
+                _home_resize_start_task()
+            except Exception as e:
+                app_log.warning(f"home_resize start failed: {e}")
+            return result
+        _JH.init_spawners = _init_spawners_with_home_resize
+      image-releases: |
+        # Adds GitHub release versions (and an optional manual tag field) to
+        # the image choices configured in notebookImages[*].githubReleases.
+        import sys
+
+        from tornado.log import app_log
+
+        if "/opt/neurocloud" not in sys.path:
+            sys.path.insert(0, "/opt/neurocloud")
+        try:
+            from image_releases import install as _install_image_releases
+
+            _install_image_releases(c, get_config, log=app_log)
+        except Exception as e:
+            # Keep the static profile list if the module fails to load.
+            app_log.exception(f"image_releases install failed: {e}")
+      lxcfs.py: |
+        # Bind-mount LXCFS virtualized procfs/sysfs files into notebook pods
+        # so tools reading /proc/meminfo, /proc/cpuinfo, /proc/stat, or
+        # /sys/devices/system/cpu/online see the pod's cgroup CPU/memory limits
+        # rather than the host node's hardware totals.
+        _lxcfs = get_config("custom.lxcfs", {}) or {}
+        if _lxcfs.get("enabled"):
+            _lxcfs_root = (_lxcfs.get("mountPath") or "/var/lib/neurocloud-lxcfs/mnt").rstrip("/")
+            _lxcfs_mounts = [
+                ("lxcfs-proc-meminfo", "/proc/meminfo"),
+                ("lxcfs-proc-cpuinfo", "/proc/cpuinfo"),
+                ("lxcfs-proc-stat", "/proc/stat"),
+                ("lxcfs-sys-cpu-online", "/sys/devices/system/cpu/online"),
+            ]
+            _volumes = c.KubeSpawner.volumes
+            _vol_is_dict = isinstance(_volumes, dict)
+            if not _vol_is_dict:
+                _volumes = list(_volumes or [])
+            _existing_vol_keys = set(_volumes.keys()) if _vol_is_dict else set()
+            _existing_vol_names = {
+                v.get("name")
+                for v in (_volumes.values() if _vol_is_dict else _volumes)
+                if isinstance(v, dict)
+            } | _existing_vol_keys
+
+            _volume_mounts = c.KubeSpawner.volume_mounts
+            _mount_is_dict = isinstance(_volume_mounts, dict)
+            if not _mount_is_dict:
+                _volume_mounts = list(_volume_mounts or [])
+            _existing_mount_keys = set(_volume_mounts.keys()) if _mount_is_dict else set()
+            _existing_mount_paths = {
+                m.get("mountPath") or m.get("mount_path")
+                for m in (_volume_mounts.values() if _mount_is_dict else _volume_mounts)
+                if isinstance(m, dict)
+            }
+
+            # Pair every volume and mount atomically so a collision on either
+            # side never emits a dangling mount or binds an unrelated volume
+            # over /proc or /sys.
+            for _name, _mount_path in _lxcfs_mounts:
+                if (
+                    _name in _existing_vol_names
+                    or _name in _existing_mount_keys
+                    or _mount_path in _existing_mount_paths
+                ):
+                    continue
+                _vol_spec = {
+                    "name": _name,
+                    "hostPath": {"path": _lxcfs_root + _mount_path, "type": "File"},
+                }
+                _mount_spec = {
+                    "name": _name,
+                    "mountPath": _mount_path,
+                    "readOnly": True,
+                }
+                if _vol_is_dict:
+                    _volumes[_name] = _vol_spec
+                else:
+                    _volumes.append(_vol_spec)
+                if _mount_is_dict:
+                    _volume_mounts[_name] = _mount_spec
+                else:
+                    _volume_mounts.append(_mount_spec)
+                _existing_vol_names.add(_name)
+                _existing_mount_keys.add(_name)
+                _existing_mount_paths.add(_mount_path)
+
+            c.KubeSpawner.volumes = _volumes
+            c.KubeSpawner.volume_mounts = _volume_mounts
+      user-approval: |
+        import sys
+
+        if "/opt/neurocloud" not in sys.path:
+            sys.path.insert(0, "/opt/neurocloud")
+        from user_approval import install as _install_user_approval
+
+        _install_user_approval(c, get_config)
+        _approval_cfg = get_config("custom.userApproval", {}) or {}
+        if bool(_approval_cfg.get("aafLoginEnabled", False)):
+            from dual_auth import install as _install_dual_auth
+
+            _install_dual_auth(c)
+      webknossos-oauth: |
+        import sys
+
+        if "/opt/neurocloud" not in sys.path:
+            sys.path.insert(0, "/opt/neurocloud")
+        from webknossos_oauth import install as _install_webknossos_oauth
+
+        _install_webknossos_oauth(c, get_config)
+      zz-node-readiness.py: |
+        import asyncio
+        import inspect
+        import re
+
+        from kubernetes_asyncio import client as _nr_kube_client, config as _nr_kube_config
+        from tornado.log import app_log as _nr_log
+
+        _NR_K8S_CORE = None
+        _NR_K8S_STORAGE = None
+        _NR_TIMEOUT_SECONDS = 5.0
+        _NR_BIN_UNITS = {
+            "Ki": 1024,
+            "Mi": 1024 ** 2,
+            "Gi": 1024 ** 3,
+            "Ti": 1024 ** 4,
+            "Pi": 1024 ** 5,
+            "Ei": 1024 ** 6,
+        }
+        _NR_DEC_UNITS = {
+            "k": 1000,
+            "K": 1000,
+            "M": 1000 ** 2,
+            "G": 1000 ** 3,
+            "T": 1000 ** 4,
+            "P": 1000 ** 5,
+            "E": 1000 ** 6,
+        }
+        _NR_QTY_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]*)\s*$")
+
+
+        def _nr_get(obj, *names, default=None):
+            if obj is None:
+                return default
+            if isinstance(obj, dict):
+                for name in names:
+                    if name in obj and obj[name] is not None:
+                        return obj[name]
+                return default
+            for name in names:
+                val = getattr(obj, name, None)
+                if val is not None:
+                    return val
+            return default
+
+
+        def _nr_parse_cpu_millicores(value):
+            if value is None:
+                return 0
+            if isinstance(value, (int, float)):
+                return int(round(float(value) * 1000))
+            match = _NR_QTY_RE.match(str(value))
+            if not match:
+                return 0
+            num = float(match.group(1))
+            unit = match.group(2)
+            if unit == "":
+                return int(round(num * 1000))
+            if unit == "m":
+                return int(round(num))
+            if unit == "u":
+                return int(round(num / 1000))
+            if unit == "n":
+                return int(round(num / 1_000_000))
+            return 0
+
+
+        def _nr_parse_quantity_int(value):
+            if value is None:
+                return 0
+            if isinstance(value, (int, float)):
+                return int(value)
+            match = _NR_QTY_RE.match(str(value))
+            if not match:
+                return 0
+            num = float(match.group(1))
+            unit = match.group(2)
+            if unit == "":
+                return int(num)
+            if unit in _NR_BIN_UNITS:
+                return int(num * _NR_BIN_UNITS[unit])
+            if unit in _NR_DEC_UNITS:
+                return int(num * _NR_DEC_UNITS[unit])
+            if unit == "m":
+                return int(num / 1000)
+            return 0
+
+
+        def _nr_pod_required_csi_drivers(pod):
+            spec = _nr_get(pod, "spec")
+            drivers = set()
+            for vol in _nr_get(spec, "volumes") or []:
+                csi = _nr_get(vol, "csi")
+                driver = _nr_get(csi, "driver")
+                if driver:
+                    drivers.add(driver)
+                pvc = _nr_get(vol, "persistent_volume_claim", "persistentVolumeClaim")
+                claim_name = _nr_get(pvc, "claim_name", "claimName")
+                if claim_name == "cvmfs" or (pvc is not None and _nr_get(vol, "name") == "cvmfs"):
+                    drivers.add("cvmfs.csi.cern.ch")
+            return drivers
+
+
+        def _nr_pod_notebook_image(pod):
+            spec = _nr_get(pod, "spec")
+            containers = _nr_get(spec, "containers") or []
+            for ct in containers:
+                if _nr_get(ct, "name") == "notebook":
+                    return _nr_get(ct, "image") or ""
+            return (_nr_get(containers[0], "image") or "") if containers else ""
+
+
+        def _nr_pod_requests(pod):
+            spec = _nr_get(pod, "spec")
+            totals = {"cpu": 0, "memory": 0}
+            for ct in _nr_get(spec, "containers") or []:
+                reqs = _nr_get(_nr_get(ct, "resources"), "requests") or {}
+                for key, raw in reqs.items():
+                    if key == "cpu":
+                        totals["cpu"] += _nr_parse_cpu_millicores(raw)
+                    else:
+                        totals[key] = totals.get(key, 0) + _nr_parse_quantity_int(raw)
+            for ct in _nr_get(spec, "init_containers", "initContainers") or []:
+                reqs = _nr_get(_nr_get(ct, "resources"), "requests") or {}
+                for key, raw in reqs.items():
+                    val = _nr_parse_cpu_millicores(raw) if key == "cpu" else _nr_parse_quantity_int(raw)
+                    if val > totals.get(key, 0):
+                        totals[key] = val
+            return totals
+
+
+        def _nr_node_is_schedulable_ready(node):
+            spec = _nr_get(node, "spec")
+            if _nr_get(spec, "unschedulable", default=False):
+                return False
+            status = _nr_get(node, "status")
+            for cond in _nr_get(status, "conditions") or []:
+                if _nr_get(cond, "type") == "Ready":
+                    return _nr_get(cond, "status") == "True"
+            return False
+
+
+        def _nr_node_matches_selector(node, selector):
+            if not selector:
+                return True
+            labels = _nr_get(_nr_get(node, "metadata"), "labels") or {}
+            return all(labels.get(k) == v for k, v in selector.items())
+
+
+        def _nr_taint_is_tolerated(taint, tolerations):
+            effect = _nr_get(taint, "effect") or ""
+            if effect not in ("NoSchedule", "NoExecute"):
+                return True
+            tkey = _nr_get(taint, "key") or ""
+            tval = _nr_get(taint, "value") or ""
+            for tol in tolerations or []:
+                teff = _nr_get(tol, "effect") or ""
+                if teff and teff != effect:
+                    continue
+                op = _nr_get(tol, "operator") or "Equal"
+                k = _nr_get(tol, "key") or ""
+                if op == "Exists":
+                    if not k or k == tkey:
+                        return True
+                elif op == "Equal":
+                    v = _nr_get(tol, "value") or ""
+                    if k == tkey and v == tval:
+                        return True
+            return False
+
+
+        def _nr_node_tolerates_taints(node, tolerations):
+            taints = _nr_get(_nr_get(node, "spec"), "taints") or []
+            return all(_nr_taint_is_tolerated(t, tolerations) for t in taints)
+
+
+        def _nr_node_matches_required_affinity(node, pod):
+            affinity = _nr_get(_nr_get(pod, "spec"), "affinity")
+            node_aff = _nr_get(affinity, "node_affinity", "nodeAffinity")
+            req = _nr_get(
+                node_aff,
+                "required_during_scheduling_ignored_during_execution",
+                "requiredDuringSchedulingIgnoredDuringExecution",
+            )
+            terms = _nr_get(req, "node_selector_terms", "nodeSelectorTerms") or []
+            if not terms:
+                return True
+            labels = _nr_get(_nr_get(node, "metadata"), "labels") or {}
+            for term in terms:
+                exprs = _nr_get(term, "match_expressions", "matchExpressions") or []
+                matched = True
+                for expr in exprs:
+                    key = _nr_get(expr, "key")
+                    op = _nr_get(expr, "operator")
+                    vals = _nr_get(expr, "values") or []
+                    present = key in labels
+                    val = labels.get(key)
+                    if op == "In" and (not present or val not in vals):
+                        matched = False
+                        break
+                    if op == "NotIn" and present and val in vals:
+                        matched = False
+                        break
+                    if op == "Exists" and not present:
+                        matched = False
+                        break
+                    if op == "DoesNotExist" and present:
+                        matched = False
+                        break
+                if matched:
+                    return True
+            return False
+
+
+        def _nr_canonical_digest_ref(image):
+            if not image or "@sha256:" not in image:
+                return ""
+            repo_and_tag, digest = image.split("@", 1)
+            last_slash = repo_and_tag.rfind("/")
+            last_colon = repo_and_tag.rfind(":")
+            repo = repo_and_tag[:last_colon] if last_colon > last_slash else repo_and_tag
+            return f"{repo}@{digest}"
+
+
+        def _nr_image_ref_matches(requested, cached):
+            if not requested or not cached:
+                return False
+            if requested == cached:
+                return True
+            req_digest = _nr_canonical_digest_ref(requested)
+            if req_digest and req_digest == _nr_canonical_digest_ref(cached):
+                return True
+            return False
+
+
+        def _nr_pod_is_ready(pod):
+            for cond in _nr_get(_nr_get(pod, "status"), "conditions") or []:
+                if _nr_get(cond, "type") == "Ready":
+                    return _nr_get(cond, "status") == "True"
+            return False
+
+
+        def _nr_node_has_image(node, image, puller_pod):
+            if not image or puller_pod is None:
+                return True
+            if _nr_pod_is_ready(puller_pod):
+                return True
+            init_specs = {
+                _nr_get(ct, "name"): (_nr_get(ct, "image") or "")
+                for ct in (_nr_get(_nr_get(puller_pod, "spec"), "init_containers", "initContainers") or [])
+            }
+            for st in _nr_get(_nr_get(puller_pod, "status"), "init_container_statuses", "initContainerStatuses") or []:
+                ct_name = _nr_get(st, "name")
+                ct_image = _nr_get(st, "image") or init_specs.get(ct_name, "")
+                term = _nr_get(_nr_get(st, "state"), "terminated")
+                if term is not None and _nr_get(term, "exit_code", "exitCode") == 0:
+                    if _nr_image_ref_matches(image, ct_image) or _nr_image_ref_matches(image, init_specs.get(ct_name, "")):
+                        return True
+            for img in _nr_get(_nr_get(node, "status"), "images") or []:
+                for cached in _nr_get(img, "names") or []:
+                    if _nr_image_ref_matches(image, cached):
+                        return True
+            return False
+
+
+        def _nr_node_can_fit_pod(node, pod_reqs, ns_pods_on_node):
+            alloc = _nr_get(_nr_get(node, "status"), "allocatable") or {}
+            alloc_cpu = _nr_parse_cpu_millicores(alloc.get("cpu"))
+            alloc_mem = _nr_parse_quantity_int(alloc.get("memory"))
+
+            placeholder_cpu = 0
+            placeholder_mem = 0
+            used_non_ph = {"cpu": 0, "memory": 0}
+            for existing in ns_pods_on_node:
+                phase = _nr_get(_nr_get(existing, "status"), "phase") or ""
+                if phase in ("Succeeded", "Failed"):
+                    continue
+                labels = _nr_get(_nr_get(existing, "metadata"), "labels") or {}
+                reqs = _nr_pod_requests(existing)
+                if labels.get("component") == "user-placeholder":
+                    if phase == "Running":
+                        placeholder_cpu += reqs.get("cpu", 0)
+                        placeholder_mem += reqs.get("memory", 0)
+                else:
+                    for key, val in reqs.items():
+                        used_non_ph[key] = used_non_ph.get(key, 0) + val
+
+            for key, needed in pod_reqs.items():
+                if key in ("cpu", "memory", "ephemeral-storage") or needed <= 0:
+                    continue
+                avail = _nr_parse_quantity_int(alloc.get(key)) - used_non_ph.get(key, 0)
+                if avail < needed:
+                    return False
+
+            req_cpu = pod_reqs.get("cpu", 0)
+            req_mem = pod_reqs.get("memory", 0)
+            if placeholder_cpu >= req_cpu and placeholder_mem >= req_mem and (placeholder_cpu > 0 or placeholder_mem > 0):
+                return True
+
+            headroom_cpu = min(2000, int(alloc_cpu * 0.15))
+            headroom_mem = min(4 * 1024 ** 3, int(alloc_mem * 0.15))
+            return (
+                alloc_cpu - used_non_ph.get("cpu", 0) - headroom_cpu >= req_cpu
+                and alloc_mem - used_non_ph.get("memory", 0) - headroom_mem >= req_mem
+            )
+
+
+        def _nr_select_cold_nodes_to_exclude(nodes, csi_drivers_by_node, ns_pods, pod):
+            spec = _nr_get(pod, "spec")
+            node_selector = _nr_get(spec, "node_selector", "nodeSelector") or {}
+            tolerations = _nr_get(spec, "tolerations") or []
+            candidates = {}
+            for node in nodes or []:
+                name = _nr_get(_nr_get(node, "metadata"), "name")
+                if not name:
+                    continue
+                if not _nr_node_is_schedulable_ready(node):
+                    continue
+                if not _nr_node_matches_selector(node, node_selector):
+                    continue
+                if not _nr_node_tolerates_taints(node, tolerations):
+                    continue
+                if not _nr_node_matches_required_affinity(node, pod):
+                    continue
+                candidates[name] = node
+
+            if len(candidates) <= 1:
+                return []
+
+            pods_by_node = {name: [] for name in candidates}
+            puller_by_node = {}
+            for existing in ns_pods or []:
+                node_name = _nr_get(_nr_get(existing, "spec"), "node_name", "nodeName")
+                if node_name not in pods_by_node:
+                    continue
+                phase = _nr_get(_nr_get(existing, "status"), "phase") or ""
+                if phase in ("Succeeded", "Failed"):
+                    continue
+                pods_by_node[node_name].append(existing)
+                labels = _nr_get(_nr_get(existing, "metadata"), "labels") or {}
+                if labels.get("component") == "continuous-image-puller":
+                    puller_by_node[node_name] = existing
+
+            required_csi = _nr_pod_required_csi_drivers(pod)
+            notebook_image = _nr_pod_notebook_image(pod)
+            pod_reqs = _nr_pod_requests(pod)
+
+            csi_ready = {}
+            warm = {}
+            fits = {}
+            for name, node in candidates.items():
+                node_drivers = set(csi_drivers_by_node.get(name) or ())
+                is_csi_ok = required_csi.issubset(node_drivers)
+                csi_ready[name] = is_csi_ok
+                warm[name] = is_csi_ok and _nr_node_has_image(node, notebook_image, puller_by_node.get(name))
+                fits[name] = _nr_node_can_fit_pod(node, pod_reqs, pods_by_node[name])
+
+            not_warm = sorted(name for name in candidates if not warm[name])
+            if not_warm and any(warm[name] and fits[name] for name in candidates):
+                return not_warm
+
+            not_csi = sorted(name for name in candidates if not csi_ready[name])
+            if not_csi and any(csi_ready[name] and fits[name] for name in candidates):
+                return not_csi
+
+            return []
+
+
+        def _nr_exclude_nodes_in_pod_affinity(pod, excluded_nodes):
+            if not excluded_nodes:
+                return pod
+            spec = _nr_get(pod, "spec")
+            if spec is None:
+                return pod
+            expr_dict = {
+                "key": "kubernetes.io/hostname",
+                "operator": "NotIn",
+                "values": list(excluded_nodes),
+            }
+            affinity = _nr_get(spec, "affinity")
+            if isinstance(spec, dict) or isinstance(affinity, dict):
+                if affinity is None:
+                    affinity = {}
+                    if isinstance(spec, dict):
+                        spec["affinity"] = affinity
+                    else:
+                        spec.affinity = affinity
+                node_aff = affinity.setdefault("nodeAffinity", {})
+                req = node_aff.setdefault("requiredDuringSchedulingIgnoredDuringExecution", {})
+                terms = req.setdefault("nodeSelectorTerms", [])
+                if not terms:
+                    terms.append({"matchExpressions": [expr_dict]})
+                else:
+                    for term in terms:
+                        term.setdefault("matchExpressions", []).append(dict(expr_dict))
+                return pod
+
+            req_expr = _nr_kube_client.V1NodeSelectorRequirement(
+                key="kubernetes.io/hostname",
+                operator="NotIn",
+                values=list(excluded_nodes),
+            )
+            if affinity is None:
+                affinity = _nr_kube_client.V1Affinity()
+                spec.affinity = affinity
+            if affinity.node_affinity is None:
+                affinity.node_affinity = _nr_kube_client.V1NodeAffinity()
+            if affinity.node_affinity.required_during_scheduling_ignored_during_execution is None:
+                affinity.node_affinity.required_during_scheduling_ignored_during_execution = (
+                    _nr_kube_client.V1NodeSelector(
+                        node_selector_terms=[
+                            _nr_kube_client.V1NodeSelectorTerm(match_expressions=[req_expr])
+                        ]
+                    )
+                )
+            else:
+                terms = affinity.node_affinity.required_during_scheduling_ignored_during_execution.node_selector_terms
+                if not terms:
+                    affinity.node_affinity.required_during_scheduling_ignored_during_execution.node_selector_terms = [
+                        _nr_kube_client.V1NodeSelectorTerm(match_expressions=[req_expr])
+                    ]
+                else:
+                    for term in terms:
+                        if term.match_expressions is None:
+                            term.match_expressions = [req_expr]
+                        else:
+                            term.match_expressions.append(req_expr)
+            return pod
+
+
+        async def _nr_kube_apis():
+            global _NR_K8S_CORE, _NR_K8S_STORAGE
+            if _NR_K8S_CORE is None or _NR_K8S_STORAGE is None:
+                try:
+                    loaded = _nr_kube_config.load_incluster_config()
+                    if inspect.isawaitable(loaded):
+                        await loaded
+                except Exception:
+                    loaded = _nr_kube_config.load_kube_config()
+                    if inspect.isawaitable(loaded):
+                        await loaded
+                _NR_K8S_CORE = _nr_kube_client.CoreV1Api()
+                _NR_K8S_STORAGE = _nr_kube_client.StorageV1Api()
+            return _NR_K8S_CORE, _NR_K8S_STORAGE
+
+
+        async def _nr_avoid_unready_nodes(spawner, pod):
+            try:
+                core_v1, storage_v1 = await _nr_kube_apis()
+                namespace = getattr(spawner, "namespace", None) or "jupyter"
+                node_selector = _nr_get(_nr_get(pod, "spec"), "node_selector", "nodeSelector") or {}
+                label_selector = ",".join(f"{k}={v}" for k, v in sorted(node_selector.items()))
+                nodes_resp, csi_resp, pods_resp = await asyncio.wait_for(
+                    asyncio.gather(
+                        core_v1.list_node(label_selector=label_selector) if label_selector else core_v1.list_node(),
+                        storage_v1.list_csi_node(),
+                        core_v1.list_namespaced_pod(namespace=namespace),
+                    ),
+                    timeout=_NR_TIMEOUT_SECONDS,
+                )
+                csi_by_node = {
+                    _nr_get(_nr_get(item, "metadata"), "name"): [
+                        _nr_get(drv, "name")
+                        for drv in (_nr_get(_nr_get(item, "spec"), "drivers") or [])
+                        if _nr_get(drv, "name")
+                    ]
+                    for item in (_nr_get(csi_resp, "items") or [])
+                }
+                excluded = _nr_select_cold_nodes_to_exclude(
+                    _nr_get(nodes_resp, "items") or [],
+                    csi_by_node,
+                    _nr_get(pods_resp, "items") or [],
+                    pod,
+                )
+                if excluded:
+                    _nr_exclude_nodes_in_pod_affinity(pod, excluded)
+                    user_name = getattr(getattr(spawner, "user", None), "name", "unknown")
+                    _nr_log.info(
+                        "Excluding cold/unready node(s) %s for %s because warm ready node(s) have capacity",
+                        ", ".join(excluded),
+                        user_name,
+                    )
+            except Exception as err:
+                _nr_log.warning("Node readiness pre-check skipped (failing open): %s", err)
+            return pod
+
+
+        _nr_prev_modify_pod_hook = getattr(c.KubeSpawner, "modify_pod_hook", None)
+        if not callable(_nr_prev_modify_pod_hook):
+            _nr_prev_modify_pod_hook = None
+
+
+        async def _nr_modify_pod_hook(spawner, pod):
+            if _nr_prev_modify_pod_hook is not None:
+                pod = _nr_prev_modify_pod_hook(spawner, pod)
+                if inspect.isawaitable(pod):
+                    pod = await pod
+            return await _nr_avoid_unready_nodes(spawner, pod)
+
+
+        c.KubeSpawner.modify_pod_hook = _nr_modify_pod_hook
+    config:
+      # Preserve persistent homes when a Hub account is deleted.
+      KubeSpawner: { delete_pvc: false }
+      JupyterHub: { authenticator_class: github }
+      # Fail closed by default; enable allow_all only via userApproval or explicit cluster override.
+      Authenticator: { allow_all: false, allow_existing_users: true, auto_login: false }
+    loadRoles:
+      prometheus: { scopes: [read:metrics], services: [prometheus] }
+      user-cull: { scopes: [list:users,read:users:activity,read:servers,delete:servers,admin:users], services: [user-cull] }
+    services:
+      user-cull: { command: [ python3, -m, jupyterhub_idle_culler, --timeout=2629746, --cull-every=86400, --cull-users, --url=http://localhost:8081/hub/api ] }

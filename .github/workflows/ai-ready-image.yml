@@ -1,0 +1,68 @@
+name: Build AI Ready Notebook Image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - images/ai-ready/**
+      - tests/test_ai_ready_mlflow_loopback.py
+      - tests/test_ai_ready_start.py
+      - .github/workflows/ai-ready-image.yml
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Unit tests
+        run: |
+          python3 -m unittest tests/test_ai_ready_mlflow_loopback.py tests/test_ai_ready_start.py
+      - name: Build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: images/ai-ready
+          platforms: linux/amd64
+          load: true
+          tags: ghcr.io/scigetorg/sciget-cloud/ai-ready:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test
+        env:
+          IMAGE: ghcr.io/scigetorg/sciget-cloud/ai-ready:${{ github.sha }}
+        run: |
+          docker volume create ai-ready-smoke-home
+          docker run -d --name ai-ready-smoke --memory=4000000000 --cpus=2 \
+            -p 127.0.0.1:18888:8888 -v ai-ready-smoke-home:/home/jovyan \
+            -e JUPYTERHUB_SERVICE_PREFIX=/user/ai-ready-smoke/ \
+            -e AI_READY_PUBLIC_ORIGIN=http://ai-ready.test:18888 \
+            "$IMAGE" start-ai-ready jupyter-lab \
+            --ServerApp.ip=0.0.0.0 --ServerApp.base_url=/user/ai-ready-smoke/ \
+            --IdentityProvider.token=ai-ready-smoke
+          AI_READY_TEST_URL=http://ai-ready.test:18888/user/ai-ready-smoke/ python3 images/ai-ready/smoke.py
+          docker exec -i -e AI_READY_TEST_URL=http://ai-ready.test:18888/user/ai-ready-smoke/ \
+            ai-ready-smoke python3 - --kernel-check < images/ai-ready/smoke.py
+          docker restart --time=40 ai-ready-smoke
+          AI_READY_TEST_URL=http://ai-ready.test:18888/user/ai-ready-smoke/ python3 images/ai-ready/smoke.py
+      - name: Publish
+        run: docker push ghcr.io/scigetorg/sciget-cloud/ai-ready:${{ github.sha }}
+      - name: Clean up
+        if: always()
+        run: |
+          docker rm -f ai-ready-smoke || true
+          docker volume rm ai-ready-smoke-home || true

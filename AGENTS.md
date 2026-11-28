@@ -1,0 +1,58 @@
+# AGENTS.md
+
+## Repository Overview
+
+`scigetorg/sciget-cloud` is the public open-source platform repository for
+SciGet Cloud. It uses a single `main` branch + release tags (`v1.x.y`).
+Cluster-specific configurations, personal admin lists, floating IPs, and
+SOPS-encrypted secrets belong in a separate private fleet repository (e.g.,
+`scigetorg/sciget-deployments`), **never** in this repository.
+
+## Safety Rules
+
+- **Never commit production secrets, SOPS files, personal emails, or internal
+  cluster IPs/hostnames** to this repository.
+- **Keep `apps` secret-free:** `charts/apps` must never read SOPS files or
+  inline plaintext secrets into ArgoCD `Application` CRs. Secret-bearing child
+  charts (`jupyter`, `monitoring`, `argo`) consume per-app encrypted files via
+  `helm-secrets` wrapper mode and must keep their `sops-guard.yml` templates.
+- **Keep stateful resources prune-protected:** Preserve
+  `argocd.argoproj.io/sync-options: Prune=false` on stateful `Application` CRs
+  and `Prune=false,Delete=false` on `jupyter` Namespace, `hub.db.pvc`, and
+  `home-nfs` PVCs/StorageClass. Never gate `jupyter` Application on a secret
+  token.
+- **Keep defaults fail-closed and infrastructure-agnostic:**
+  - `charts/argo`: `server.ingress.enabled: false`, `admin.enabled: false`,
+    `legacySopsKeySecret: false`, `legacyRepoSecret: false`.
+  - `charts/jupyter`: `Authenticator.allow_all: false`,
+    `allow_existing_users: true`, empty default `nodeSelector: {}`, no
+    hardcoded AAF/OIDC endpoints in chart defaults.
+  - `charts/mounts`: Keep `http_access deny CONNECT` and private/metadata IP
+    denies **above** `http_access allow Clients` in `squid-configmap.yaml`.
+    Preserve `OnDelete` strategy on CVMFS nodeplugin and `lxcfs` DaemonSet.
+  - `charts/home-nfs`: Keep `cni` gated; fail closed on non-Cilium CNIs unless
+    explicit `allowCidrs` are configured.
+- **Pin container images by immutable `@sha256:` digest**, especially for
+  privileged DaemonSets, init containers, and `charts/argo/Dockerfile`
+  downloads.
+- **Preserve `zz-node-readiness.py` fail-open and Cluster-Autoscaler-safe
+  behavior** and run `charts/jupyter/tests/test_node_readiness.py` before
+  changing it.
+
+## Validation
+
+Run before committing chart or script changes:
+
+```bash
+helm dep up charts/argo
+helm dep up charts/jupyter
+helm dep up charts/monitoring
+helm dep up charts/mounts
+
+python3 -m unittest discover -s charts/jupyter/tests -p 'test_*.py'
+python3 -m unittest discover -s charts/mounts/tests -p 'test_*.py'
+python3 -m unittest discover -s charts/security/tests -p 'test_*.py'
+python3 -m unittest discover -s charts/webknossos/tests -p 'test_*.py'
+python3 -m unittest discover -s images/home-image-csi -p 'test_*.py'
+python3 -m unittest discover -s tests -p 'test_*.py'
+```

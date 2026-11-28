@@ -1,0 +1,96 @@
+detectors:
+  execwhacker:
+    configs:
+      algos:
+        bannedCommandStrings:
+          - solidity-sha3
+          - scrypt-ld
+          - sha-256csm
+          - sha256dt
+          - cuckoocycle
+          - cuckatoo32
+          - cuckatoo31
+          - cuckaroo29s
+          - curvehash
+          - cryptonightstc
+          - cryptonightconceal
+          - cryptonightfastv2
+          - cryptonightgpu
+          - cryptonighthaven
+          - cryptonightupx2
+          - cryptonightzls
+          - cryptonightarto
+          - cryptonightr
+          - cryptonighttalleo
+          - chukwa
+          - cpupower
+          - beamhashiii
+          - bmw512
+          - zhash
+          - eaglesong
+          - etchash
+          - ethash-b3
+          - equihash+scrypt
+          - autolykos2
+          - astrobwtv2
+          - allium
+          - kawpow
+          - karlsenhash
+          - kheavyhash
+          - keccak-c
+          - lyra2rev2
+          - lyra2z
+          - lbry
+          - x16rt
+          - x16rv2
+          - x16s
+          - x13
+          - x17
+          - x11gost
+          - x21s
+          - x25x
+          - xevan
+          - xelishash
+          - ghostrider
+          - wildkeccak
+          - honeycomb
+          - handshake
+          - heavyhash-pyrin
+          - hmq1725
+          - megabtx
+          - meowpow
+          - myr-groestl
+          - m7m
+          - octopus
+          - odocrypt
+          - yescryptr32
+          - yescryptr16
+          - yescryptr8
+          - yescryptr24
+          - yespowerr16
+          - dynexsolve
+          - randomxdag
+          - randomsfx
+          - randomhash2
+          - randomarq
+          - firopow
+          - neoscrypt
+          - nexapow
+          - ironfish
+          - power2b
+          - phi1612
+          - progpowz
+          - progpowsero
+          - tribus
+          - ubqhash
+          - verthash
+          - verushash
+          - vprogpow
+      pools:
+        bannedCommandStrings:
+          - "pool."
+          - "mine."
+          - ".mine"
+      protocols:
+        bannedCommandStrings:
+          - "stratum+"

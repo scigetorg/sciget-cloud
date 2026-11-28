@@ -1,0 +1,85 @@
+{{ if .Values.enableComponent.appArmor }}
+# Stock-upstream security-profiles-operator profile (no neurodesk fork required).
+# Everything is expressed through SPO's structured `abstract` fields; the old
+# `spec.abstract.extra` raw-rule injection (a fork-only field) is gone.
+apiVersion: security-profiles-operator.x-k8s.io/v1
+kind: AppArmorProfile
+metadata: { name: notebook }
+spec:
+  # Enforce mode. Upstream additionally injects hardening denies for /proc/*,
+  # /proc/sys, /proc/{mem,kmem,kcore,sysrq-trigger} and efivars. Those denies
+  # leave /proc/<pid>/{uid_map,gid_map,setgroups} writable, so unprivileged
+  # Apptainer/Singularity userns setup still works.
+  mode: Enforce
+  abstract:
+    # Broad file access, equivalent to the old raw `file,` rule.
+    # Execute uses `ix` (inherit) so binaries launched by notebooks - including
+    # processes spawned inside Singularity/Apptainer - stay confined under this
+    # same `notebook` profile rather than transitioning to a missing one.
+    executable:
+      allowedExecutables: [ "/**" ]   # -> /** ixr,
+      allowedLibraries:   [ "/**" ]   # -> /** mr,   (mmap shared libraries)
+    filesystem:
+      # Keep "/" explicit. AppArmor's "/**" rule does not match the root
+      # directory itself, and rootless Apptainer opens that disconnected root
+      # while entering its shared mount namespace.
+      readWritePaths:     [ "/", "/**" ]   # -> / rwlk, and /** rwlk,
+    # Listing sys_rawio is the documented upstream switch that makes the
+    # generator emit `mount, remount, umount,` - required by unprivileged
+    # Singularity/Apptainer for its overlay/bind mounts. The remaining entries
+    # reproduce the previous blanket `capability,` rule; effective capabilities
+    # are still bounded by the (unprivileged, privileged:false) pod's cap set.
+    capability:
+      allowedCapabilities:
+        - sys_rawio          # REQUIRED: triggers mount/remount/umount emission
+        - sys_admin
+        - sys_chroot
+        - sys_ptrace
+        - setuid
+        - setgid
+        - setpcap
+        - setfcap
+        - dac_override
+        - dac_read_search
+        - chown
+        - fowner
+        - fsetid
+        - mknod
+        - kill
+        - net_admin
+        - net_bind_service
+        - net_raw
+        - net_broadcast
+        - ipc_lock
+        - ipc_owner
+        - sys_nice
+        - sys_resource
+        - sys_time
+        - sys_module
+        - sys_boot
+        - sys_pacct
+        - sys_tty_config
+        - linux_immutable
+        - lease
+        - audit_write
+        - audit_control
+        - audit_read
+        - mac_override
+        - mac_admin
+        - syslog
+        - wake_alarm
+        - block_suspend
+        - perfmon
+        - bpf
+        - checkpoint_restore
+    network:
+      allowRaw: true
+      allowedProtocols:
+        allowTcp: true
+        allowUdp: true
+# NOTE: the crypto-miner exec denylist (deny /**miner* x, ...) that used to live
+# in spec.abstract.extra has been removed. Mining detection/termination is now
+# handled by cryptnono (security.cryptnono), whose execwhacker matches mining
+# algorithm and command strings cluster-wide - broader coverage than the old
+# binary-name globs, and it does not depend on a forked operator.
+{{ end }}

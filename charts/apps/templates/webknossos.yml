@@ -1,0 +1,66 @@
+{{- $platform := dict "url" (include "platformRepo" .) "branch" (include "platformRev" .) -}}
+{{- $autoSync := eq (include "appAutoSync" (dict "root" . "name" "webknossos")) "true" -}}
+{{- $project := include "appProject" (dict "root" . "name" "webknossos" "defaultProject" ((.Values.appProjects).workloads | default "default")) -}}
+{{- define "WebknossosConf" }}
+values: |
+  domain: {{ default (printf "webknossos.%s" $.Values.global.domain) .domain | quote }}
+  email: {{ $.Values.email | quote }}
+  {{- with .nodeSelector }}
+  nodeSelector:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  {{- with .images }}
+  images:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .persistence }}
+  persistence:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .resources }}
+  resources:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .javaOpts }}
+  javaOpts: {{ . | quote }}
+  {{- end }}
+  {{- with .sampleOrganization }}
+  sampleOrganization:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- if hasKey . "disablePublicRegistration" }}
+  disablePublicRegistration: {{ .disablePublicRegistration }}
+  {{- end }}
+  {{- with .existingSecret }}
+  existingSecret: {{ . | quote }}
+  {{- end }}
+  {{- with .jupyterhubAuth }}
+  jupyterhubAuth:
+    {{- $auth := merge (deepCopy .) (dict "hubPublicUrl" (printf "https://%s" $.Values.global.domain)) }}
+    {{- toYaml (omit $auth "hubSecretName") | nindent 4 }}
+  {{- end }}
+  {{- with .postgresBackup }}
+  postgresBackup:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .networkPolicy }}
+  networkPolicy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .ingress }}
+  ingress:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- with .Values.webknossos }}
+{{- if .enabled }}
+{{- dict "repo" $platform "name" "webknossos" "namespace" "webknossos" "project" $project "pruneProtection" true "autoSync" $autoSync "helm" (include "WebknossosConf" (merge (dict "Values" $.Values) .)) | include "app" -}}
+{{- end }}
+{{- end }}

@@ -1,0 +1,32 @@
+{{- $sc := default (dict) .Values.storageClass -}}
+{{- $scCreate := true -}}
+{{- if hasKey $sc "create" }}{{- $scCreate = $sc.create }}{{- end -}}
+{{- if $scCreate }}
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ default "home-nfs-xfs" $sc.name }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+provisioner: {{ required "storageClass.provisioner must be set when storageClass.create=true" $sc.provisioner }}
+parameters:
+  {{- if $sc.parameters }}
+  {{- toYaml $sc.parameters | nindent 2 }}
+  {{- else }}
+  {{- with $sc.type }}
+  type: {{ . | quote }}
+  {{- end }}
+  {{- with $sc.availability }}
+  availability: {{ . | quote }}
+  {{- end }}
+  csi.storage.k8s.io/fstype: xfs
+  {{- end }}
+# pquota is only honoured at the first mount of an XFS filesystem.
+mountOptions:
+{{- range (default (list "rw" "relatime" "nouuid" "attr2" "inode64" "logbufs=8" "logbsize=32k" "pquota") $sc.mountOptions) }}
+  - {{ . }}
+{{- end }}
+reclaimPolicy: Retain
+allowVolumeExpansion: true
+volumeBindingMode: {{ default "WaitForFirstConsumer" $sc.volumeBindingMode }}
+{{- end }}

@@ -1,0 +1,91 @@
+# Example cluster configuration for OpenStack Magnum (Cilium CNI + Cinder CSI).
+# Copy this directory into your private fleet repository under clusters/<name>/
+# and replace all placeholder values.
+
+platform:
+  repo: https://github.com/scigetorg/sciget-cloud
+  revision: v1.1.0
+
+configRepo:
+  url: https://github.com/your-org/your-deployments
+  revision: main
+  clusterPath: clusters/example-magnum
+
+global:
+  domain: play.example.org
+
+network:
+  cni: cilium
+
+argo:
+  sopsSecret: argocd-sops-age
+  ingressEnabled: false
+  adminEnabled: false
+  useSecretsFile: false
+  networkPolicy:
+    create: true
+  projects:
+    enabled: true
+    platformRepo: https://github.com/scigetorg/sciget-cloud
+    configRepo: https://github.com/your-org/your-deployments
+
+appProjects:
+  platform: platform-admin
+  workloads: workloads
+
+traefik:
+  enabled: true
+  serviceAnnotations:
+    loadbalancer.openstack.org/keep-floatingip: "true"
+  loadBalancerIP: 203.0.113.10
+  externalTrafficPolicy: Cluster
+
+prePullNotebookImages: all
+
+notebookImages:
+  scidesktop:
+    displayName: SciDesktop (All Domains)
+    default: true
+    kubespawnerOverride:
+      image: ghcr.io/scigetorg/scidesktop:4678c43@sha256:87b695eecdc830bfacb52d54c6c8896a48503c38cfca74ff283674e8fe49b751
+      cmd: null
+  ai-ready:
+    displayName: AI Ready (JupyterLab, Airflow, MLflow)
+    kubespawnerOverride:
+      image: ghcr.io/neurodesk/ai-ready:581f571725f57f5b762fababac68b5a790549fd3@sha256:6398352d1a619958a43418d461beb56de4ecec5dee02bf5c2ebef3ea60d22544
+      cmd: [start-ai-ready]
+      working_dir: /home/jovyan
+      environment:
+        AI_READY_PUBLIC_ORIGIN: https://play.example.org
+
+GitHubOAuth:
+  client_id: REPLACE_WITH_GITHUB_OAUTH_CLIENT_ID
+GrafanaGH:
+  client_id: REPLACE_WITH_GRAFANA_OAUTH_CLIENT_ID
+
+jupyter:
+  enabled: true
+  useSecretsFile: false
+  singleuserNodeSelector:
+    workload: notebooks
+  storageClassName: standard
+  hubStorageClassName: standard
+
+cvmfsServer: "http://cvmfs-sydney.neurodesk.org/cvmfs/@fqrn@"
+cvmfsSquid:
+  nodeSelector:
+    workload: core
+  clientCidrs:
+    - 172.16.0.0/13
+    - 10.0.0.0/24
+  usageStats:
+    enabled: true
+
+webknossos:
+  enabled: false
+  domain: webknossos.example.org
+  existingSecret: webknossos-secrets
+  disablePublicRegistration: true
+  nodeSelector:
+    workload: core
+  storageClassName: standard

@@ -1,0 +1,27 @@
+{{- $hub := .Subcharts.jupyterhub -}}
+{{- if $hub.Values.rbac.create }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "jupyterhub.hub.fullname" $hub }}-node-readiness
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list]
+  - apiGroups: [storage.k8s.io]
+    resources: [csinodes]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "jupyterhub.hub.fullname" $hub }}-node-readiness
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "jupyterhub.hub.fullname" $hub }}-node-readiness
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "jupyterhub.hub-serviceaccount.fullname" $hub }}
+    namespace: {{ .Release.Namespace | quote }}
+{{- end }}

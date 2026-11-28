@@ -1,0 +1,15 @@
+{{- if .Values.legacyRepoSecret }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ default "platform-repo" .Values.legacyRepoSecretName }}
+  labels:
+    argocd.argoproj.io/secret-type: repository
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false
+stringData:
+  type: git
+  username: token
+  password: {{ .Values.repo.token }}
+  url: {{ .Values.repo.url }}
+{{- end }}

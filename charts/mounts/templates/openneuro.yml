@@ -1,0 +1,29 @@
+{{- if .Values.openneuro.enabled }}
+apiVersion: v1
+kind: List
+items:
+- apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: &name {{ .Values.openneuro.claimName | default "openneuro" | quote }}
+  spec:
+    storageClassName: ""
+    capacity: { storage: {{ .Values.openneuro.size | default "100Gi" | quote }} }
+    accessModes: [ ReadOnlyMany ]
+    claimRef: { namespace: jupyter, name: *name }
+    csi:
+      driver: s3.csi.aws.com
+      volumeHandle: {{ .Values.openneuro.volumeHandle | default "openneuro" | quote }}
+      volumeAttributes: { bucketName: {{ .Values.openneuro.bucketName | default "openneuro.org" | quote }} }
+    mountOptions:
+    - no-sign-request
+    - allow-other
+- apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata: { name: *name, namespace: jupyter }
+  spec:
+    accessModes: [ ReadOnlyMany ]
+    resources: { requests: { storage: {{ .Values.openneuro.size | default "100Gi" | quote }} } }
+    storageClassName: ""
+    volumeName: *name
+{{- end }}

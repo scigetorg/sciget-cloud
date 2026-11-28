@@ -1,0 +1,38 @@
+SciGet Cloud
+Copyright 2026 SciGet Contributors
+
+This repository is derived from and builds upon Neurodesk NeuroCloud
+(https://github.com/neurodesk/neurocloud). Before changing repository
+visibility to public, ensure copyright-holder clearance for the Apache-2.0
+license has been confirmed for all derived files.
+
+Third-Party Components and Notices
+----------------------------------
+
+1. 2i2c jupyterhub-home-nfs (BSD-3-Clause)
+   Portions of charts/home-nfs/ (including quota-enforcer configuration and
+   container image integration for ghcr.io/2i2c-org/nfs-ganesha and
+   ghcr.io/2i2c-org/jupyterhub-home-nfs) derive from
+   https://github.com/2i2c-org/jupyterhub-home-nfs under the BSD 3-Clause
+   License.
+
+2. CryptoNetPol / cryptnono (BSD-3-Clause)
+   Network policy and DNS blocklist overlays under
+   charts/security/assets/cryptonetpol/ derive from
+   https://github.com/yuvipanda/cryptnono and Neurodesk CryptoNetPol overlays.
+
+3. Kubernetes SIGs Security Profiles Operator (Apache-2.0)
+   Deployed via upstream Helm chart from
+   https://github.com/kubernetes-sigs/security-profiles-operator.
+
+4. WEBKNOSSOS (AGPL-3.0)
+   charts/webknossos/ deploys upstream container images published by
+   scalable minds (https://github.com/scalableminds/webknossos), which are
+   licensed under GNU AGPLv3. Operators modifying or redistributing WEBKNOSSOS
+   container images must comply with AGPLv3 source-availability terms.
+
+5. Upstream Helm Charts & Tools
+   This platform references upstream charts from Argo Project (Apache-2.0),
+   cert-manager (Apache-2.0), Zero to JupyterHub (BSD-3-Clause),
+   prometheus-community (Apache-2.0), Grafana Labs (AGPL-3.0 / Apache-2.0),
+   CERN CVMFS CSI (BSD-3-Clause), Traefik (MIT), and LXCFS (Apache-2.0).

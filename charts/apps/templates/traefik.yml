@@ -1,0 +1,42 @@
+{{- $platform := dict "url" (include "platformRepo" .) "branch" (include "platformRev" .) -}}
+{{- $autoSync := eq (include "appAutoSync" (dict "root" . "name" "traefik")) "true" -}}
+{{- $project := include "appProject" (dict "root" . "name" "traefik" "defaultProject" ((.Values.appProjects).workloads | default "default")) -}}
+{{- define "TraefikSource" }}
+source:
+  repoURL: https://traefik.github.io/charts
+  chart: traefik
+  targetRevision: {{ default "42.4.1" .chartVersion }}
+  helm:
+    values: |
+      ingressClass: { enabled: true, isDefaultClass: true, name: traefik }
+      providers:
+        kubernetesIngress: { publishedService: { enabled: true } }
+      {{- with .ports }}
+      ports:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .additionalArguments }}
+      additionalArguments:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      service:
+        {{- with .serviceAnnotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        spec:
+          {{- with .loadBalancerIP }}
+          loadBalancerIP: {{ . }}
+          {{- end }}
+          externalTrafficPolicy: {{ default "Cluster" .externalTrafficPolicy }}
+          {{- with .serviceSpec }}
+          {{- toYaml . | nindent 10 }}
+          {{- end }}
+{{- end }}
+{{- with .Values.traefik }}
+{{- $enabled := true }}
+{{- if hasKey . "enabled" }}{{- $enabled = .enabled }}{{- end }}
+{{- if $enabled }}
+{{ dict "repo" $platform "name" "traefik" "project" $project "pruneProtection" true "autoSync" $autoSync "extra" (include "TraefikSource" .) | include "app" }}
+{{- end }}
+{{- end }}

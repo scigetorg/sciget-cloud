@@ -1,0 +1,14 @@
+{{- if .Values.squid.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: cvmfs-squid-cache
+  labels:
+    app: cvmfs-squid
+spec:
+  accessModes: [ ReadWriteOnce ]
+  storageClassName: {{ .Values.squid.storageClassName }}
+  resources:
+    requests:
+      storage: {{ .Values.squid.cacheSize }}
+{{- end }}

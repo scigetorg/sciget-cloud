@@ -1,0 +1,99 @@
+image:
+  name: ghcr.io/scigetorg/scidesktop
+  tag: "4678c43@sha256:87b695eecdc830bfacb52d54c6c8896a48503c38cfca74ff283674e8fe49b751"
+
+userApproval:
+  enabled: true
+  moduleRevision: "10"
+  aafLoginEnabled: false
+  siteName: SciGet Example
+  adminPageSize: 25
+  adminEmail: ""
+  databasePath: /srv/jupyterhub/user-approval.sqlite3
+  grandfatherExistingUsers: false
+  notificationCooldownSeconds: 3600
+  tokenTtlSeconds: 604800
+  smtpHost: smtp.example.org
+  smtpPort: 587
+  smtpTimeoutSeconds: 15
+  geoIpUrl: ""
+  trustedProxyCidrs:
+    - 172.16.0.0/13
+    - 10.0.0.0/24
+    - 127.0.0.0/8
+    - ::1/128
+
+cvmfsProxy: true
+
+security:
+  glycinSandbox: true
+  cryptnono: false
+  DNSFilter: false
+  appArmor: true
+  cudaUnixSockets: true
+  matlabUnixSockets: true
+  seccomp: false
+  logging: true
+  netpol: true
+  dropCapabilities: true
+
+resources:
+  storage: 50Gi
+  profiles:
+    small:
+      startTimeout: 900
+      limits:     { cpu: 4, memory: 8G, smarter-devices/fuse: 1, ephemeral-storage: 3Gi }
+      guarantees: { cpu: 2, memory: 8G, smarter-devices/fuse: 1 }
+    medium:
+      startTimeout: 900
+      limits:     { cpu: 8, memory: 16G, smarter-devices/fuse: 1, ephemeral-storage: 3Gi }
+      guarantees: { cpu: 4, memory: 16G, smarter-devices/fuse: 1 }
+
+userPlaceholder:
+  replicas: 0
+
+openneuro:
+  enabled: false
+
+homeNfs:
+  enabled: true
+  allUsers: true
+  size: 200Gi
+  quotaGiB: 50
+  maxQuotaGiB: 200
+  imageDriverName: home-image.csi.sciget.org
+  imageDriverImage: ghcr.io/scigetorg/sciget-cloud/home-image-csi:2a6f79599ee7c4b880a15af54c4659ca80f17269@sha256:7fa6dd4bf249da255fbd2e1bd1b36484cd2b94842066e54494d12e1ad5fe551c
+  mountOptions: nfsvers=4.2,hard,noatime,nconnect=8
+  clusterIP: 10.43.0.49
+  nodeSelector:
+    workload: core
+  storageClass:
+    create: true
+    name: home-nfs-xfs
+    provisioner: cinder.csi.openstack.org
+    type: standard
+    availability: nova
+  backup:
+    enabled: true
+    size: 200Gi
+    schedule: "0 2 * * *"
+    timeZone: UTC
+    keep: 2
+    forgetAfterDays: 14
+
+monitoring:
+  useSecretsFile: false
+  networkPolicy:
+    enabled: true
+  prometheus:
+    retentionSize: 35GB
+
+homeResize:
+  enabled: false
+
+lxcfs:
+  enabled: true
+  mountInNotebooks: true
+  mountPath: /var/lib/sciget-lxcfs/mnt
+  nodeSelector:
+    workload: notebooks

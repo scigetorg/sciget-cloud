@@ -1,0 +1,38 @@
+{{- if .Values.ingress.enabled }}
+{{- $tls := .Values.tls | default dict -}}
+{{- $issuer := default "letsencrypt" (get $tls "issuerName") -}}
+{{- $acmeServer := default "https://acme-v02.api.letsencrypt.org/directory" (get $tls "acmeServer") -}}
+{{- $secretName := default "webknossos-tls" (get $tls "secretName") -}}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $issuer }}
+  labels:
+    {{- include "webknossos.labels" . | nindent 4 }}
+spec:
+  acme:
+    server: {{ $acmeServer }}
+    email: {{ required "email must be set for cert-manager ACME issuer" .Values.email }}
+    privateKeySecretRef:
+      name: {{ $issuer }}
+    solvers:
+      - http01:
+          ingress:
+            class: {{ .Values.ingress.className }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $secretName }}
+  labels:
+    {{- include "webknossos.labels" . | nindent 4 }}
+  annotations:
+    cert-manager.io/issue-temporary-certificate: "true"
+spec:
+  secretName: {{ $secretName }}
+  issuerRef:
+    name: {{ $issuer }}
+    kind: Issuer
+  dnsNames:
+    - {{ required "webknossos domain must be set" .Values.domain }}
+{{- end }}

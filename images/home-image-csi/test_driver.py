@@ -1,0 +1,201 @@
+"""Drive ImageMounter against a simulated host. No root, mounts or gRPC needed."""
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+sys.path.insert(0, str(Path(__file__).parent))
+from driver import GIB, ImageMounter, PublishError
+
+POOL = '/var/lib/home-image/pool'
+TARGET = '/var/lib/kubelet/pods/p1/volumes/kubernetes.io~csi/home/mount'
+CONTEXT = {'name': 'alice', 'sizeGiB': '50', 'csi.storage.k8s.io/pod.namespace': 'jupyter'}
+
+
+class Host:
+    """Just enough of a node to observe what the driver did to it."""
+
+    def __init__(self):
+        self.mounts = {}      # path -> (fstype, source)
+        self.files = {}       # path -> size
+        self.loops = {}       # device -> image
+        self.symlinks = set()
+        self.steal_device = False
+        self.formatted = []
+        self.resized = []
+        self.fail_mount = False
+        self.pool_fstype = 'nfs4'
+
+    def __call__(self, argv, check=True):
+        code, out = self.execute(argv)
+        if check and code:
+            raise PublishError('INTERNAL', ' '.join(argv))
+        return NS(returncode=code, stdout=out, stderr='simulated failure' if code else '')
+
+    def execute(self, argv):
+        cmd, args = argv[0], argv[1:]
+        if cmd == 'findmnt':
+            mount = self.mounts.get(args[-1])
+            return (0, ' '.join(mount)) if mount else (1, '')
+        if cmd == 'mount':
+            fstype, source, path = args[1], args[-2], args[-1]
+            if fstype == 'nfs':
+                self.mounts[path] = (self.pool_fstype, source)
+            elif self.fail_mount:
+                return 32, ''
+            else:
+                if self.steal_device:
+                    self.loops[source] = '/var/lib/home-image/pool/bob/home.img'
+                self.mounts[path] = ('ext4', source)
+        elif cmd == 'umount':
+            del self.mounts[args[0]]
+        elif cmd == 'test':
+            if args[0] == '-L':
+                return (0 if args[1] in self.symlinks else 1), ''
+            return (0 if args[1] in self.files else 1), ''
+        elif cmd == 'truncate':
+            self.files[args[2]] = int(args[1])
+        elif cmd == 'mkfs.ext4':
+            assert 'mmp' in args, 'images must carry multi-mount protection'
+            self.formatted.append(args[-1])
+        elif cmd == 'ln':
+            if args[1] in self.files:
+                return 1, ''
+            self.files[args[1]] = self.files[args[0]]
+        elif cmd == 'rm':
+            self.files.pop(args[-1], None)
+        elif cmd == 'stat':
+            return 0, str(self.files[args[-1]])
+        elif cmd == 'losetup':
+            if args[0] == '-j':
+                return 0, '\n'.join(d for d, image in self.loops.items() if image == args[1])
+            if args[0] == '--find':
+                assert '--direct-io=on' in args, 'buffered loop devices would defeat multi-mount protection'
+                device = f'/dev/loop{len(self.loops)}'
+                self.loops[device] = args[-1]
+                return 0, device
+            if args[0] == '-n':
+                return 0, self.loops.get(args[-1], '')
+            if args[0] == '-d':
+                self.loops.pop(args[1], None)
+        elif cmd == 'resize2fs':
+            self.resized.append(args[0])
+        return 0, ''
+
+
+def mounter(host):
+    return ImageMounter(host, node='node-a', server='10.43.0.49', pool_dir=POOL,
+                        pool_options='nfsvers=4.2,hard,noatime', namespace='jupyter',
+                        kubelet_dir='/var/lib/kubelet', owner='1000:100')
+
+
+class ImageMounterTests(unittest.TestCase):
+    def setUp(self):
+        self.host = Host()
+        self.mounter = mounter(self.host)
+        self.image = f'{POOL}/alice/home.img'
+
+    def test_first_publish_creates_formats_and_mounts(self):
+        self.mounter.publish(TARGET, CONTEXT)
+        self.assertEqual(self.host.mounts[POOL], ('nfs4', '10.43.0.49:/'))
+        self.assertEqual(self.host.files, {self.image: 50 * GIB})
+        self.assertEqual(len(self.host.formatted), 1)
+        self.assertEqual(self.host.mounts[TARGET], ('ext4', '/dev/loop0'))
+
+    def test_publish_is_idempotent(self):
+        self.mounter.publish(TARGET, CONTEXT)
+        self.mounter.publish(TARGET, CONTEXT)
+        self.assertEqual(len(self.host.formatted), 1)
+        self.assertEqual(len(self.host.loops), 1)
+
+    def test_existing_image_is_never_reformatted(self):
+        self.mounter.publish(TARGET, CONTEXT)
+        self.mounter.unpublish(TARGET)
+        self.mounter.publish(TARGET, CONTEXT)
+        self.assertEqual(len(self.host.formatted), 1)
+
+    def test_image_created_by_another_node_wins(self):
+        original_execute = self.host.execute
+
+        def racing(argv):
+            if argv[0] == 'ln':
+                self.host.files[argv[2]] = 50 * GIB
+            return original_execute(argv)
+
+        self.host.execute = racing
+        self.mounter.publish(TARGET, CONTEXT)
+        self.assertEqual(self.host.files, {self.image: 50 * GIB})
+        self.assertIn(TARGET, self.host.mounts)
+
+    def test_larger_size_grows_the_image(self):
+        self.mounter.publish(TARGET, CONTEXT)
+        self.mounter.unpublish(TARGET)
+        self.mounter.publish(TARGET, dict(CONTEXT, sizeGiB='80'))
+        self.assertEqual(self.host.files[self.image], 80 * GIB)
+
+    def test_every_mount_resizes_so_a_failed_grow_is_retried(self):
+        self.mounter.publish(TARGET, CONTEXT)
+        self.mounter.unpublish(TARGET)
+        self.mounter.publish(TARGET, CONTEXT)
+        self.assertEqual(self.host.resized, ['/dev/loop0', '/dev/loop0'])
+
+    def test_device_that_changed_hands_is_never_handed_to_the_pod(self):
+        self.host.steal_device = True
+        with self.assertRaises(PublishError):
+            self.mounter.publish(TARGET, CONTEXT)
+        self.assertNotIn(TARGET, self.host.mounts)
+
+    def test_symlinked_image_is_refused(self):
+        self.host.symlinks.add(self.image)
+        with self.assertRaises(PublishError):
+            self.mounter.publish(TARGET, CONTEXT)
+        self.assertEqual(self.host.loops, {})
+
+    def test_smaller_size_never_shrinks_the_image(self):
+        self.mounter.publish(TARGET, CONTEXT)
+        self.mounter.unpublish(TARGET)
+        self.mounter.publish(TARGET, dict(CONTEXT, sizeGiB='10'))
+        self.assertEqual(self.host.files[self.image], 50 * GIB)
+
+    def test_unpublish_unmounts_and_detaches(self):
+        self.mounter.publish(TARGET, CONTEXT)
+        self.mounter.unpublish(TARGET)
+        self.assertNotIn(TARGET, self.host.mounts)
+        self.assertEqual(self.host.loops, {})
+        self.assertIn(self.image, self.host.files)
+        self.mounter.unpublish(TARGET)
+
+    def test_failed_mount_detaches_and_reports(self):
+        self.host.fail_mount = True
+        with self.assertRaises(PublishError) as raised:
+            self.mounter.publish(TARGET, CONTEXT)
+        self.assertEqual(raised.exception.code, 'FAILED_PRECONDITION')
+        self.assertEqual(self.host.loops, {})
+
+    def test_pool_that_is_not_nfs_creates_nothing(self):
+        self.host.pool_fstype = 'ext4'
+        with self.assertRaises(PublishError):
+            self.mounter.publish(TARGET, CONTEXT)
+        self.assertEqual(self.host.files, {})
+
+    def test_bad_requests_are_refused_before_touching_the_host(self):
+        cases = [
+            (TARGET, dict(CONTEXT, name='../etc')),
+            (TARGET, dict(CONTEXT, name='')),
+            (TARGET, dict(CONTEXT, name='.hidden')),
+            (TARGET, dict(CONTEXT, name='alice\n')),
+            (TARGET, dict(CONTEXT, sizeGiB='lots')),
+            (TARGET, dict(CONTEXT, sizeGiB='0')),
+            (TARGET, {k: v for k, v in CONTEXT.items() if k != 'sizeGiB'}),
+            (TARGET, {**CONTEXT, 'csi.storage.k8s.io/pod.namespace': 'default'}),
+            ('/etc/target', CONTEXT),
+            ('/var/lib/kubelet/../../etc', CONTEXT),
+        ]
+        for target, context in cases:
+            with self.subTest(target=target, context=context), self.assertRaises(PublishError):
+                self.mounter.publish(target, context)
+        self.assertEqual((self.host.mounts, self.host.files, self.host.loops), ({}, {}, {}))
+
+
+if __name__ == '__main__':
+    unittest.main()

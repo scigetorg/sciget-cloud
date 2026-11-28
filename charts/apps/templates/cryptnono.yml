@@ -1,0 +1,19 @@
+{{- $platform := dict "url" (include "platformRepo" .) "branch" (include "platformRev" .) -}}
+{{- $autoSync := eq (include "appAutoSync" (dict "root" . "name" "cryptnono")) "true" -}}
+{{- $project := include "appProject" (dict "root" . "name" "cryptnono" "defaultProject" ((.Values.appProjects).platform | default "default")) -}}
+{{- define "cryptnono" }}
+spec:
+  sources:
+  - repoURL: {{ .url }}
+    targetRevision: {{ .branch }}
+    ref: cryptonetpol
+  - repoURL: https://cryptnono.github.io/cryptnono/
+    chart: cryptnono
+    targetRevision: ~0.3.1-0
+    helm:
+      valueFiles:
+      - $cryptonetpol/charts/security/assets/cryptonetpol/cryptnono.yml
+{{- end }}
+{{- if (.Values.security).cryptnono }}
+{{ dict "name" "cryptnono" "repo" $platform "project" $project "autoSync" $autoSync | include "app" | fromYaml | merge (fromYaml (include "cryptnono" $platform)) | toYaml }}
+{{- end }}

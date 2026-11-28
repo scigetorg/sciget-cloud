@@ -1,0 +1,61 @@
+{{- if and .Values.enableComponent.appArmor .Values.enableComponent.cudaUnixSockets }}
+# Stock SPO cannot express socket-address rules. Ubuntu's base.d abstraction
+# supplies the scoped rule without changing the generated notebook profile.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: cuda-unix-sockets
+spec:
+  selector:
+    matchLabels: { app: cuda-unix-sockets }
+  template:
+    metadata:
+      labels: { app: cuda-unix-sockets }
+    spec:
+      automountServiceAccountToken: false
+      hostPID: true
+      tolerations:
+      - { operator: Exists }
+      containers:
+      - name: configure
+        image: ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
+        securityContext: { privileged: true }
+        command:
+        - bash
+        - -euc
+        - |
+          nsenter -t 1 -m -u -i -n -p -- bash -euc '
+            fragment=/etc/apparmor.d/abstractions/base.d/neurocloud-cuda-uvm
+            grep -q "abstractions/base.d" /etc/apparmor.d/abstractions/base
+            mkdir -p "$(dirname "$fragment")"
+            printf "%s\n" \
+              "# Managed by NeuroCloud for CUDA UVM sockets." \
+              "unix (bind, listen) type=seqpacket addr=\"@cuda-uvmfd-[0-9a-f]*\"," \
+              > "$fragment"
+            chmod 0644 "$fragment"
+            until test -f /etc/apparmor.d/notebook; do sleep 2; done
+            grep -Eq "^[[:space:]]*#?include[[:space:]]+<abstractions/base>" /etc/apparmor.d/notebook
+            apparmor_parser --skip-cache -r /etc/apparmor.d/notebook
+          '
+          touch /tmp/cuda-unix-ready
+          echo "CUDA UVM bind/listen permission installed"
+          exec sleep infinity
+        readinessProbe:
+          exec:
+            command: [ bash, -euc, "test -f /tmp/cuda-unix-ready" ]
+          initialDelaySeconds: 1
+          periodSeconds: 5
+        startupProbe:
+          exec:
+            command: [ bash, -euc, "test -f /tmp/cuda-unix-ready" ]
+          periodSeconds: 5
+          failureThreshold: 240
+        livenessProbe:
+          exec:
+            command: [ bash, -euc, "test -f /tmp/cuda-unix-ready" ]
+          initialDelaySeconds: 30
+          periodSeconds: 30
+        resources:
+          requests: { cpu: 10m, memory: 32Mi }
+          limits: { cpu: 200m, memory: 128Mi }
+{{- end }}

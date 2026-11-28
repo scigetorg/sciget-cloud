@@ -1,0 +1,30 @@
+{{- $wk := default (dict) .Values.webknossosOAuth -}}
+{{- if $wk.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hub-webknossos-oauth-ingress
+  namespace: jupyter
+  labels:
+    app.kubernetes.io/name: jupyterhub
+    app.kubernetes.io/component: hub
+spec:
+  podSelector:
+    matchLabels:
+      app: jupyterhub
+      component: hub
+      release: jupyter
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ default "webknossos" $wk.allowedNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app: {{ default "webknossos-jh-auth" $wk.allowedPodApp | quote }}
+      ports:
+        - protocol: TCP
+          port: 8081
+{{- end }}

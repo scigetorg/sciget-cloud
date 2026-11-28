@@ -1,0 +1,60 @@
+{{- if eq (default "standard" .Values.cni) "cilium" }}
+# Cilium identifies kubelet NFS mounts as host/remote-node entities and does
+# not apply ipBlock rules to node traffic with this routing mode, so a plain
+# NetworkPolicy cannot admit the nodes. Notebook pods are not host entities and
+# stay denied. Cilium enforces default deny once any ingress rule selects the pod.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: home-nfs-ingress
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: home-nfs
+  ingress:
+  - fromEntities: [host, remote-node]
+    toPorts:
+    - ports:
+      - { port: "2049", protocol: TCP }
+  - fromEndpoints:
+    - matchLabels:
+        io.kubernetes.pod.namespace: {{ .Values.prometheusNamespace | quote }}
+        app.kubernetes.io/name: prometheus
+    toPorts:
+    - ports:
+      - { port: "9100", protocol: TCP }
+{{- else }}
+# Non-Cilium CNIs cannot distinguish host kubelet NFS mounts from pod traffic
+# via entities. Fail closed unless networkPolicy.allowCidrs (e.g., node subnet
+# CIDRs excluding pod CIDRs) is explicitly supplied.
+{{- $allowCidrs := default (list) (.Values.networkPolicy).allowCidrs }}
+{{- if eq (len $allowCidrs) 0 }}
+{{- fail "charts/home-nfs requires cni=cilium or explicit networkPolicy.allowCidrs (node CIDRs) so notebook pods cannot mount NFS directly" }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: home-nfs-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: home-nfs
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    {{- range $cidr := $allowCidrs }}
+    - ipBlock:
+        cidr: {{ $cidr | quote }}
+    {{- end }}
+    ports:
+    - { port: 2049, protocol: TCP }
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: {{ .Values.prometheusNamespace | quote }}
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: prometheus
+    ports:
+    - { port: 9100, protocol: TCP }
+{{- end }}

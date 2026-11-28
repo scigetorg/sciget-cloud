@@ -1,0 +1,6 @@
+# Set non-text as binary
+* text=auto
+*.png binary
+
+# Forcing UNIX LF line endings for shell scripts
+*.sh text eol=lf

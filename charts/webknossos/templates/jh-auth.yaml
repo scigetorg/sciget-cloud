@@ -1,0 +1,157 @@
+{{- if and .Values.ingress.enabled (.Values.jupyterhubAuth).enabled }}
+{{- $auth := .Values.jupyterhubAuth -}}
+{{- $domain := required "webknossos domain must be set when jupyterhubAuth.enabled is true" .Values.domain -}}
+{{- $hubPublicUrl := required "webknossos.jupyterhubAuth.hubPublicUrl must be set" $auth.hubPublicUrl -}}
+{{- $orgId := required "webknossos.jupyterhubAuth.organizationId must be set" $auth.organizationId -}}
+{{- $pathPrefix := default "/jh-auth" $auth.pathPrefix -}}
+{{- $bridgeScript := .Files.Get "files/jh_auth_bridge.py" -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: webknossos-jh-auth-code
+  labels:
+    app: webknossos-jh-auth
+    {{- include "webknossos.labels" . | nindent 4 }}
+data:
+  jh_auth_bridge.py: |
+{{ $bridgeScript | indent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: webknossos-jh-auth
+  labels:
+    app: webknossos-jh-auth
+    {{- include "webknossos.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  # Recreate prevents two bridge pods from overlapping during rollouts and
+  # invalidating each other's in-flight bridge session via logoutEverywhere.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: webknossos-jh-auth
+  template:
+    metadata:
+      labels:
+        app: webknossos-jh-auth
+        {{- include "webknossos.labels" . | nindent 8 }}
+      annotations:
+        checksum/bridge-code: {{ $bridgeScript | sha256sum | quote }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: jh-auth-bridge
+          image: {{ $auth.image | quote }}
+          command:
+            - python3
+            - -u
+            - /opt/bridge/jh_auth_bridge.py
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: LISTEN_HOST
+              value: "0.0.0.0"
+            - name: LISTEN_PORT
+              value: "8080"
+            - name: PATH_PREFIX
+              value: {{ $pathPrefix | quote }}
+            - name: WK_PUBLIC_ORIGIN
+              value: {{ printf "https://%s" $domain | quote }}
+            - name: WK_INTERNAL_URL
+              value: "http://webknossos:9000"
+            - name: WK_ORGANIZATION_ID
+              value: {{ $orgId | quote }}
+            - name: WK_BRIDGE_EMAIL
+              value: {{ default "jh-sso-bridge@sciget.org" $auth.bridgeUserEmail | quote }}
+            - name: WK_BRIDGE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "webknossos.secretName" . }}
+                  key: jh-bridge-wk-password
+            - name: HUB_PUBLIC_URL
+              value: {{ $hubPublicUrl | quote }}
+            - name: HUB_INTERNAL_URL
+              value: {{ default "http://hub.jupyter.svc.cluster.local:8081" $auth.hubInternalUrl | quote }}
+            - name: OAUTH_CLIENT_ID
+              value: {{ default "service-webknossos" $auth.clientId | quote }}
+            - name: OAUTH_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "webknossos.secretName" . }}
+                  key: jh-oauth-client-secret
+            - name: STATE_COOKIE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "webknossos.secretName" . }}
+                  key: jh-bridge-state-secret
+            - name: WK_AUTH_COOKIE_NAME
+              value: {{ default "id" $auth.authCookieName | quote }}
+            - name: ALLOW_PROVISION_DOMAINS
+              value: {{ default "" $auth.allowProvisionDomains | quote }}
+            - name: WK_ALLOW_PRIVILEGED_EMAILS
+              value: {{ default "" $auth.allowPrivilegedEmails | quote }}
+            - name: WK_USERNAME_EMAIL_DOMAIN
+              value: {{ default "" $auth.usernameEmailDomain | quote }}
+            - name: WK_DEFAULT_NEXT
+              value: {{ default "/dashboard" $auth.defaultNext | quote }}
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+          readinessProbe:
+            httpGet:
+              path: {{ printf "%s/healthz" $pathPrefix | quote }}
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: {{ printf "%s/healthz" $pathPrefix | quote }}
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 20
+            timeoutSeconds: 3
+          resources:
+            {{- toYaml $auth.resources | nindent 12 }}
+          volumeMounts:
+            - name: bridge-code
+              mountPath: /opt/bridge
+              readOnly: true
+      volumes:
+        - name: bridge-code
+          configMap:
+            name: webknossos-jh-auth-code
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: webknossos-jh-auth
+  labels:
+    app: webknossos-jh-auth
+    {{- include "webknossos.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: webknossos-jh-auth
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+{{- end }}

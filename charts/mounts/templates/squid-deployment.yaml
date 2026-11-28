@@ -1,0 +1,114 @@
+{{- if .Values.squid.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cvmfs-squid
+  labels:
+    app: cvmfs-squid
+spec:
+  # Single replica is enough — CVMFS_HTTP_PROXY uses "...;DIRECT" so a Squid
+  # outage falls through to direct WAN fetches.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: cvmfs-squid
+  template:
+    metadata:
+      labels:
+        app: cvmfs-squid
+      annotations:
+        # Roll the pod when the Squid config or usage script changes.
+        checksum/config: {{ include (print $.Template.BasePath "/squid-configmap.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.squid.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        fsGroup: 13
+      initContainers:
+        - name: init-cache
+          image: {{ .Values.squid.image }}
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              if [ ! -d /var/spool/squid/00 ]; then
+                echo "Initializing squid cache directory…"
+                squid -N -z -f /etc/squid/squid.conf
+              fi
+          volumeMounts:
+            - { name: config, mountPath: /etc/squid/squid.conf, subPath: squid.conf }
+            - { name: config, mountPath: /etc/squid/storeid.conf, subPath: storeid.conf }
+            - { name: cache,  mountPath: /var/spool/squid }
+      containers:
+        - name: squid
+          image: {{ .Values.squid.image }}
+          command: [ squid, -N, -f, /etc/squid/squid.conf ]
+          ports:
+            - { containerPort: 3128, name: proxy }
+          volumeMounts:
+            - { name: config, mountPath: /etc/squid/squid.conf, subPath: squid.conf }
+            - { name: config, mountPath: /etc/squid/storeid.conf, subPath: storeid.conf }
+            - { name: cache,  mountPath: /var/spool/squid }
+            - { name: run,    mountPath: /var/run }
+            - { name: logs,   mountPath: /var/log/squid }
+          readinessProbe:
+            tcpSocket: { port: 3128 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: 3128 }
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          resources:
+{{ toYaml .Values.squid.resources | indent 12 }}
+        - name: log-tail
+          image: busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+          command:
+            - sh
+            - -c
+            - |
+              # Wait for squid to create its log files, then stream to stdout.
+              while ! [ -f /var/log/squid/access.log ]; do sleep 1; done
+              exec tail -F /var/log/squid/access.log /var/log/squid/cache.log
+          volumeMounts:
+            - { name: logs, mountPath: /var/log/squid, readOnly: true }
+          resources:
+            requests: { memory: 16Mi, cpu: 10m }
+            limits:   { memory: 64Mi, cpu: 100m }
+        {{- with .Values.squid.usageStats }}
+        {{- if .enabled }}
+        # No probes: an unready sidecar would take Squid out of its Service.
+        - name: usage-stats
+          image: {{ .image }}
+          command: [ python3, /opt/usage/cvmfs_usage.py ]
+          env:
+            - name: CVMFS_REPO_URL
+              value: {{ index $.Values "cvmfs-csi" "server" | required "cvmfs-csi.server is required for squid.usageStats" | splitList ";" | first | replace "@fqrn@" .repo | quote }}
+          ports:
+            - { containerPort: 9100, name: metrics }
+          volumeMounts:
+            - { name: config, mountPath: /opt/usage/cvmfs_usage.py, subPath: cvmfs_usage.py }
+            - { name: logs,   mountPath: /var/log/squid, readOnly: true }
+          resources:
+            requests: { memory: 48Mi, cpu: 10m }
+            limits:   { memory: 192Mi, cpu: 200m }
+        {{- end }}
+        {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: cvmfs-squid-config
+        - name: cache
+          persistentVolumeClaim:
+            claimName: cvmfs-squid-cache
+        - name: run
+          emptyDir: {}
+        - name: logs
+          emptyDir: {}
+{{- end }}

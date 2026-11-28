@@ -1,0 +1,51 @@
+{{- $platform := dict "url" (include "platformRepo" .) "branch" (include "platformRev" .) -}}
+{{- $autoSync := eq (include "appAutoSync" (dict "root" . "name" "home-nfs")) "true" -}}
+{{- $project := include "appProject" (dict "root" . "name" "home-nfs" "defaultProject" ((.Values.appProjects).workloads | default "default")) -}}
+{{- define "HomeNfsConf" }}
+values: |
+  size: {{ .cfg.size | quote }}
+  quotaGiB: {{ .cfg.quotaGiB }}
+  clusterIP: {{ .cfg.clusterIP | quote }}
+  cni: {{ default "standard" .cni | quote }}
+  imageDriver:
+    {{- with .cfg.imageDriverName }}
+    name: {{ . | quote }}
+    {{- end }}
+    image: {{ .cfg.imageDriverImage | quote }}
+    {{- with .cfg.mountOptions }}
+    mountOptions: {{ . | quote }}
+    {{- end }}
+    {{- with .cfg.maxQuotaGiB }}
+    maxQuotaGiB: {{ . }}
+    {{- end }}
+    {{- with .cfg.imagePullSecrets }}
+    imagePullSecrets:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+  {{- with .cfg.storageClass }}
+  storageClass:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .cfg.networkPolicy }}
+  networkPolicy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .cfg.backup }}
+  backup:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .cfg.quotaOverrides }}
+  quotaOverrides:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .cfg.nodeSelector }}
+  nodeSelector:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- with .Values.homeNfs }}
+{{- if .enabled }}
+{{- $cni := (((($.Values.network).cni)) | default "standard") -}}
+{{- include "HomeNfsConf" (dict "cfg" . "cni" $cni) | dict "repo" $platform "name" "home-nfs" "project" $project "pruneProtection" true "autoSync" $autoSync "helm" | include "app" -}}
+{{- end }}
+{{- end }}

@@ -1,0 +1,129 @@
+cvmfs-csi:
+  automountStorageClass: { create: true }
+  cache:
+    local:
+      cvmfsQuotaLimit: 40000
+      location: /cvmfs-localcache
+      volumeSpec:
+        hostPath:
+          path: /mnt/cvmfs-cache
+          type: DirectoryOrCreate
+  # Prevent "Transport endpoint not connected" errors by never unmounting
+  automountDaemonUnmountTimeout: 0
+  # Squid toggle is mirrored from the parent chart so the templated
+  # default.local ConfigMap below can switch CVMFS_HTTP_PROXY accordingly.
+  squid:
+    enabled: false
+  extraConfigMaps:
+    cvmfs-csi-config-d:
+      neurodesk.ardc.edu.au.conf: |
+        CVMFS_SERVER_URL="{{.Values.server}}"
+        # This directory-mounted file updates live, unlike default.local's subPath.
+        CVMFS_HTTP_PROXY="{{- if .Values.squid.enabled -}}http://cvmfs-squid.mounts.svc.cluster.local:3128;DIRECT{{- else -}}DIRECT{{- end -}}"
+        CVMFS_PUBLIC_KEY='/etc/cvmfs/config.d/neurodesk.ardc.edu.au.pub'
+      neurodesk.ardc.edu.au.pub: |
+        -----BEGIN PUBLIC KEY-----
+        MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwUPEmxDp217SAtZxaBep
+        Bi2TQcLoh5AJ//HSIz68ypjOGFjwExGlHb95Frhu1SpcH5OASbV+jJ60oEBLi3sD
+        qA6rGYt9kVi90lWvEjQnhBkPb0uWcp1gNqQAUocybCzHvoiG3fUzAe259CrK09qR
+        pX8sZhgK3eHlfx4ycyMiIQeg66AHlgVCJ2fKa6fl1vnh6adJEPULmn6vZnevvUke
+        I6U1VcYTKm5dPMrOlY/fGimKlyWvivzVv1laa5TAR2Dt4CfdQncOz+rkXmWjLjkD
+        87WMiTgtKybsmMLb2yCGSgLSArlSWhbMA0MaZSzAwE9PJKCCMvTANo5644zc8jBe
+        NQIDAQAB
+        -----END PUBLIC KEY-----
+    cvmfs-csi-default-local:
+      default.local: |
+        CVMFS_USE_GEOAPI=no
+        CVMFS_HTTP_PROXY="{{- if .Values.squid.enabled -}}http://cvmfs-squid.mounts.svc.cluster.local:3128;DIRECT{{- else -}}DIRECT{{- end -}}"
+        CVMFS_QUOTA_LIMIT={{ .Values.cache.local.cvmfsQuotaLimit }}
+        CVMFS_CACHE_BASE={{ .Values.cache.local.location }}
+
+        # Connection tuning
+        CVMFS_MAX_RETRIES=2
+        CVMFS_TIMEOUT=30
+        CVMFS_TIMEOUT_DIRECT=30
+        CVMFS_HOST_RESET_AFTER=1800
+
+        CVMFS_MAX_PARALLEL_DOWNLOADS=6
+        CVMFS_LOW_SPEED_LIMIT=1024
+
+        # Resilience settings to prevent "Transport endpoint not connected" errors
+        CVMFS_SHARED_CACHE=no
+        CVMFS_RELOAD_SOCKETS=/var/run/cvmfs
+        CVMFS_NFILES=130560
+        CVMFS_MAX_TTL=120
+        CVMFS_KCACHE_TIMEOUT=60
+
+        # Disable telemetry and trace buffer to reduce I/O overhead
+        CVMFS_TELEMETRY_SEND=OFF
+        CVMFS_TRACEBUFFER=0
+
+smarter-device-manager:
+  # Every untainted Magnum node, so autoscaled workers get fuse without manual labels.
+  nodeSelector: { kubernetes.io/os: linux }
+  config: [{ devicematch: ^fuse$, nummaxdevices: 150 }]
+
+# Optional read-only mount of the public OpenNeuro bucket into the jupyter
+# namespace. Disabled by default so clusters that do not need it do not ship
+# the S3 CSI driver or the static PV/PVC.
+openneuro:
+  enabled: false
+  claimName: openneuro
+  bucketName: openneuro.org
+  size: 100Gi
+  volumeHandle: openneuro
+
+# In-cluster Squid proxy that fronts the upstream CVMFS Stratum-1 mirrors.
+# Per-node local caches still serve hot reads; Squid dedupes WAN fetches across
+# nodes so the first node to pull a blob warms it for the rest at LAN speed.
+squid:
+  enabled: false
+  image: ubuntu/squid:6.6-24.04_beta@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029
+  storageClassName: standard
+  cacheSize: 60Gi
+  cacheDirSizeMB: 50000
+  cacheMemMB: 256
+  maxObjectSizeMB: 1024
+  # k3s default CIDRs on this cluster (10.42.0.0/16 pods, 10.43.0.0/16 svcs).
+  clientCidrs:
+    - 10.42.0.0/16
+    - 10.43.0.0/16
+  resources:
+    requests: { memory: 512Mi, cpu: 200m }
+    limits: { memory: 1Gi, cpu: "1" }
+  # Sidecar that reads the access log and exports
+  # cvmfs_container_catalog_fetches_total per /containers/<name> catalog.
+  # Catalog hashes are resolved against the first cvmfs-csi server URL.
+  usageStats:
+    enabled: false
+    image: python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
+    repo: neurodesk.ardc.edu.au
+
+# Per-node CVMFS health probe DaemonSet. Detection-only: each pod listdir's
+# every repo in `cvmfsProbe.repos` through a CVMFS CSI volume mount (same
+# visibility user pods get) and exposes Prometheus gauge
+# `cvmfs_mount_healthy{repo,node}` for alerting. No auto-recovery — that
+# requires host-namespace mount control which a CSI volume doesn't provide;
+# manual recovery procedure is in docs/cvmfs.md.
+cvmfsProbe:
+  enabled: true
+  image: python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
+  intervalSeconds: 30
+  repos:
+    - neurodesk.ardc.edu.au
+
+# Optional LXCFS DaemonSet that virtualizes /proc/{meminfo,cpuinfo,stat}
+# and /sys/devices/system/cpu/online for notebook pods. See
+# docs/container-resource-virtualization.md.
+lxcfs:
+  enabled: false
+  image: ghcr.io/neurodesk/neurocloud/lxcfs:6.0.6@sha256:c70f2316f38ec3421362479fe478a6cf125a59ecd01adcd2e6e38341fc0eebca
+  pullPolicy: IfNotPresent
+  # FUSE endpoint lives beneath a dedicated host parent directory
+  # (`/var/lib/neurocloud-lxcfs`) so kubelet's DirectoryOrCreate check never
+  # stats a potentially stale FUSE mountpoint and never collides with a host
+  # distro lxcfs service at /var/lib/lxcfs.
+  mountPath: /var/lib/neurocloud-lxcfs/mnt
+  nodeSelector: {}
+  affinity: {}
+  tolerations: []

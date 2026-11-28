@@ -1,0 +1,3 @@
+{{- if .Values.sops }}
+{{- fail "SOPS-encrypted values file was not decrypted by helm-secrets before rendering charts/monitoring!" }}
+{{- end }}

@@ -1,0 +1,14 @@
+{{ if .Values.enableComponent.DNSFilter }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns-custom
+  namespace: kube-system
+data:
+  BlockCrypto.override: |
+    template ANY ANY {
+      match {{ .Values.dnsFilter }}
+      rcode NXDOMAIN
+      fallthrough
+    }
+{{end}}

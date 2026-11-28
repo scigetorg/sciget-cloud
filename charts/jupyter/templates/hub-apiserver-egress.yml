@@ -1,0 +1,16 @@
+{{- if eq (default "standard" .Values.cni) "cilium" }}
+# Cilium identifies the kube-apiserver as a cluster entity, so the hub
+# NetworkPolicy's private-IP ipBlocks never match it and KubeSpawner cannot
+# create user pods or PVCs. Cilium unions this with the NetworkPolicy.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: hub-kube-apiserver-egress
+spec:
+  endpointSelector:
+    matchLabels:
+      app: jupyterhub
+      component: hub
+  egress:
+  - toEntities: [kube-apiserver]
+{{- end }}

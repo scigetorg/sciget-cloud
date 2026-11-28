@@ -1,0 +1,181 @@
+{{- $publicUri := printf "https://%s" (required "webknossos domain must be set" .Values.domain) -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: webknossos
+  labels:
+    app: webknossos
+    {{- include "webknossos.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: webknossos
+  template:
+    metadata:
+      labels:
+        app: webknossos
+        {{- include "webknossos.labels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      initContainers:
+        - name: wait-dependencies
+          image: {{ .Values.images.postgres | quote }}
+          command:
+            - bash
+            - -ec
+            - |
+              until pg_isready -h postgres -p 5432 -U postgres -d webknossos; do
+                echo "Waiting for postgres..."
+                sleep 2
+              done
+              until bash -c 'exec 3<>/dev/tcp/redis/6379 && printf "PING\r\n" >&3 && head -n 1 <&3 | grep -q PONG' 2>/dev/null; do
+                echo "Waiting for redis..."
+                sleep 2
+              done
+              until bash -c 'exec 3<>/dev/tcp/fossildb/7155' 2>/dev/null; do
+                echo "Waiting for fossildb..."
+                sleep 2
+              done
+        - name: ensure-and-migrate-db
+          image: {{ .Values.images.webknossos | quote }}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+          command:
+            - sh
+            - -ec
+            - |
+              node tools/postgres/dbtool.js ensure-db
+              node tools/postgres/dbtool.js apply-evolutions
+          env:
+            - name: POSTGRES_URL
+              value: jdbc:postgresql://postgres/webknossos
+            - name: PGUSER
+              value: postgres
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "webknossos.secretName" . }}
+                  key: postgres-password
+          volumeMounts:
+            - name: db-refresh-stamp
+              mountPath: /webknossos/schema/refreshStamp
+      containers:
+        - name: webknossos
+          image: {{ .Values.images.webknossos | quote }}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+          args:
+            - -Dconfig.file=conf/application.conf
+            - -Djava.net.preferIPv4Stack=true
+            - -Dhttp.uri={{ $publicUri }}
+            - -Dtracingstore.publicUri={{ $publicUri }}
+            - -Ddatastore.publicUri={{ $publicUri }}
+            - -Dtracingstore.fossildb.address=fossildb
+            - -Dtracingstore.fossildb.port=7155
+            - -Dtracingstore.redis.address=redis
+            - -Ddatastore.redis.address=redis
+            - -DwebKnossos.sampleOrganization.enabled={{ .Values.sampleOrganization.enabled }}
+            - -Dsilhouette.cookieAuthenticator.secureCookie={{ .Values.ingress.enabled }}
+          ports:
+            - name: http
+              containerPort: 9000
+          env:
+            - name: JAVA_OPTS
+              value: {{ .Values.javaOpts | quote }}
+            - name: POSTGRES_URL
+              value: jdbc:postgresql://postgres/webknossos
+            - name: POSTGRES_USER
+              value: postgres
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "webknossos.secretName" . }}
+                  key: postgres-password
+            - name: PLAY_HTTP_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "webknossos.secretName" . }}
+                  key: play-http-secret
+            - name: SILHOUETTE_SIGNER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "webknossos.secretName" . }}
+                  key: silhouette-signer-secret
+            - name: DATASTORE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "webknossos.secretName" . }}
+                  key: datastore-key
+            - name: TRACINGSTORE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "webknossos.secretName" . }}
+                  key: tracingstore-key
+          startupProbe:
+            httpGet:
+              path: /api/buildinfo
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /api/buildinfo
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api/buildinfo
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 5
+          resources:
+            {{- toYaml .Values.resources.webknossos | nindent 12 }}
+          volumeMounts:
+            - name: binary-data
+              mountPath: /webknossos/binaryData
+            - name: local-conf
+              mountPath: /webknossos/conf/application.local.conf
+              subPath: application.local.conf
+              readOnly: true
+      volumes:
+        - name: binary-data
+          persistentVolumeClaim:
+            claimName: webknossos-binary-data
+        - name: local-conf
+          configMap:
+            name: webknossos-local-conf
+        - name: db-refresh-stamp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: webknossos
+  labels:
+    app: webknossos
+    {{- include "webknossos.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: webknossos
+  ports:
+    - name: http
+      port: 9000
+      targetPort: http

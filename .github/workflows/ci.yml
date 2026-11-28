@@ -1,0 +1,64 @@
+name: CI Validation
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: v3.19.4
+      - name: Install Python test dependencies
+        run: python3 -m pip install --no-cache-dir pyyaml pytest pytest-asyncio kubernetes-asyncio tornado
+      - name: Update Helm chart dependencies
+        run: |
+          helm dep up charts/argo
+          helm dep up charts/jupyter
+          helm dep up charts/monitoring
+          helm dep up charts/mounts
+      - name: Run Python unit and hardening tests
+        run: |
+          python3 -m pytest \
+            charts/jupyter/tests \
+            charts/mounts/tests \
+            charts/security/tests \
+            charts/webknossos/tests \
+            images/home-image-csi/test_driver.py \
+            scripts/test_glycin_policy.py \
+            scripts/test_home_nfs.py \
+            scripts/test_home_nfs_backup.py \
+            tests
+      - name: Verify Helm renders for all example clusters
+        run: |
+          for ex in examples/openstack-magnum examples/k3s-generic; do
+            echo "Rendering $ex"
+            helm template apps charts/apps -n argo \
+              -f "$ex/config.yaml" \
+              -f "$ex/org.yaml" \
+              -f "$ex/server.yaml" \
+              -f "$ex/alerts.yaml" > /tmp/apps.yaml
+          done
+      - name: Check no secrets, private keys, or production identifiers exist in platform repo
+        run: |
+          if git grep -n "AGE-SECRET-KEY-\|BEGIN OPENSSH PRIVATE KEY\|ENC\[AES256_GCM" -- ':!tests/' ':!docs/' ':!SECURITY.md' ':!AGENTS.md' ':!.github/workflows/ci.yml'; then
+            echo "ERROR: Secret material found in public platform repo!" >&2
+            exit 1
+          fi
+          if git grep -niE "160\.250\.232\.|172\.24\.20\.49|s\.bollmann|@uq\.edu\.au|intersect\.org\.au|play-australia\.sciget\.org|microscopy-|ssdsorg|ardc-syd-1" -- ':!.github/workflows/ci.yml'; then
+            echo "ERROR: Production identifier or personal data found in public platform repo!" >&2
+            exit 1
+          fi

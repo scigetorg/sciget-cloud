@@ -1,0 +1,196 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: webknossos-app-ingress
+  labels:
+    {{- include "webknossos.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: webknossos
+  policyTypes:
+    - Ingress
+  {{- if .Values.ingress.enabled }}
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ default "traefik" .Values.networkPolicy.ingressNamespace | quote }}
+        {{- if (.Values.jupyterhubAuth).enabled }}
+        - podSelector:
+            matchLabels:
+              app: webknossos-jh-auth
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 9000
+  {{- else }}
+  # Default-deny all cluster ingress during private bootstrap/onboarding.
+  # Operators reach the pod via `kubectl -n webknossos port-forward svc/webknossos 9000:9000`.
+  ingress: []
+  {{- end }}
+{{- if and .Values.ingress.enabled (.Values.jupyterhubAuth).enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: webknossos-jh-auth
+  labels:
+    {{- include "webknossos.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: webknossos-jh-auth
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ default "traefik" .Values.networkPolicy.ingressNamespace | quote }}
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    # Cluster DNS resolution (CoreDNS in kube-system only)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Internal WEBKNOSSOS API calls (/api/auth/login, /api/users, /api/auth/createUserInOrganization, /api/auth/switch)
+    - to:
+        - podSelector:
+            matchLabels:
+              app: webknossos
+      ports:
+        - protocol: TCP
+          port: 9000
+    # Internal JupyterHub OAuth2 token exchange & /hub/api/user identity check
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ default "jupyter" .Values.jupyterhubAuth.hubNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app: jupyterhub
+              component: hub
+      ports:
+        - protocol: TCP
+          port: 8081
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: webknossos-postgres-ingress
+  labels:
+    {{- include "webknossos.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: webknossos-postgres
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: webknossos
+        {{- if (.Values.postgresBackup).enabled }}
+        - podSelector:
+            matchLabels:
+              app: webknossos-postgres-backup
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 5432
+{{- if (.Values.postgresBackup).enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: webknossos-postgres-backup
+  labels:
+    {{- include "webknossos.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: webknossos-postgres-backup
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app: webknossos-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: webknossos-redis-ingress
+  labels:
+    {{- include "webknossos.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: webknossos-redis
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: webknossos
+      ports:
+        - protocol: TCP
+          port: 6379
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: webknossos-fossildb-ingress
+  labels:
+    {{- include "webknossos.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: webknossos-fossildb
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: webknossos
+      ports:
+        - protocol: TCP
+          port: 7155
+{{- end }}

@@ -1,0 +1,31 @@
+- title: Workshop dashboard
+  catalog: AI Ready
+  type: url
+  source: ${JUPYTERHUB_SERVICE_PREFIX}ai-ready/
+  icon: ai_ready_workshop.svg
+  args:
+    createNewWindow: true
+
+- title: JupyterLab
+  catalog: AI Ready
+  type: url
+  source: ${JUPYTERHUB_SERVICE_PREFIX}lab
+  icon: jupyterlab.svg
+  args:
+    createNewWindow: true
+
+- title: Airflow
+  catalog: AI Ready
+  type: url
+  source: ${JUPYTERHUB_SERVICE_PREFIX}airflow/
+  icon: airflow.svg
+  args:
+    createNewWindow: true
+
+- title: MLflow
+  catalog: AI Ready
+  type: url
+  source: ${JUPYTERHUB_SERVICE_PREFIX}mlflow/
+  icon: mlflow.svg
+  args:
+    createNewWindow: true

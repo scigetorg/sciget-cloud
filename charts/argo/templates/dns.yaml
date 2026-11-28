@@ -1,0 +1,28 @@
+{{ if .Values.DNSOverride }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns
+  namespace: kube-system
+  annotations: { argocd.argoproj.io/sync-options: ServerSideApply=true }
+data:
+  Corefile: |-
+    .:53 {
+        errors
+        health {
+            lameduck 10s
+        }
+        ready
+        kubernetes cluster.local in-addr.arpa ip6.arpa {
+            pods insecure
+            fallthrough in-addr.arpa ip6.arpa
+            ttl 30
+        }
+        prometheus 0.0.0.0:9153
+        forward . {{.Values.DNSOverride}}
+        cache 30
+        loop
+        reload
+        loadbalance
+    }
+{{ end }}

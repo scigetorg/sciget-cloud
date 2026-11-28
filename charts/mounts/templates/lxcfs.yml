@@ -1,0 +1,109 @@
+{{- if .Values.lxcfs.enabled }}
+{{- $mountPath := (.Values.lxcfs.mountPath | default "/var/lib/neurocloud-lxcfs/mnt") | trimSuffix "/" -}}
+{{- $mountParent := dir $mountPath -}}
+{{- if or (not (hasPrefix "/" $mountPath)) (ne $mountPath (clean $mountPath)) (contains ".." $mountPath) (not (regexMatch "^/[A-Za-z0-9._/-]+$" $mountPath)) (eq $mountParent "/") (eq $mountParent ".") (eq $mountParent $mountPath) -}}
+{{- fail (printf "lxcfs.mountPath must be a clean absolute path under a dedicated parent directory (got %q)" $mountPath) -}}
+{{- end -}}
+# Virtualize /proc/meminfo, /proc/cpuinfo, /proc/stat, and
+# /sys/devices/system/cpu/online inside notebook containers so tools that read
+# procfs/sysfs (e.g. mriqc, fmriprep, nipype, psutil, os.cpu_count) see the
+# pod's cgroup CPU/memory limits instead of the host worker node's totals.
+#
+# Safety invariants:
+# - Preserve updateStrategy: OnDelete. Replacing a running lxcfs pod drops the
+#   host FUSE mount and breaks existing bind mounts (ENOTCONN) in active
+#   notebook pods until they restart.
+# - Do NOT add a livenessProbe. An automatic restart under transient load would
+#   disconnect FUSE mounts across every active notebook on the node; use the
+#   readinessProbe + LxcfsDaemonUnavailable alert instead.
+# - Mount the stable parent directory (`$mountParent`) with Bidirectional
+#   propagation and place the FUSE endpoint beneath it (`$mountPath`), so a
+#   stale FUSE mount after an unclean exit never blocks kubelet's hostPath
+#   DirectoryOrCreate check before the replacement entrypoint can detach it.
+# - Separate daemon lifecycle (`lxcfs.enabled`) from notebook mount injection
+#   (`lxcfs.mountInNotebooks`) so rollouts verify daemon readiness before
+#   attaching consumers and rollbacks drain consumers before pruning the daemon.
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: lxcfs
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: lxcfs
+spec:
+  selector:
+    matchLabels:
+      app: lxcfs
+  updateStrategy:
+    type: OnDelete
+  template:
+    metadata:
+      labels:
+        app: lxcfs
+    spec:
+      automountServiceAccountToken: false
+      hostPID: true
+      priorityClassName: system-node-critical
+      {{- with .Values.lxcfs.tolerations }}
+      tolerations: {{ toYaml . | nindent 6 }}
+      {{- else }}
+      tolerations:
+      - operator: Exists
+      {{- end }}
+      {{- with .Values.lxcfs.nodeSelector }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.lxcfs.affinity }}
+      affinity: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+      - name: lxcfs
+        image: {{ required "Set lxcfs.image to a pinned prebuilt LXCFS image" .Values.lxcfs.image | quote }}
+        imagePullPolicy: {{ .Values.lxcfs.pullPolicy | default "IfNotPresent" | quote }}
+        securityContext:
+          privileged: true
+        env:
+        - name: LXCFS_MOUNT_PATH
+          value: {{ $mountPath | quote }}
+        readinessProbe:
+          exec:
+            command:
+            - bash
+            - -euo
+            - pipefail
+            - -c
+            - |
+              mount_path="${LXCFS_MOUNT_PATH%/}"
+              awk -v target="${mount_path}" '$5 == target && index($0, " - fuse.lxcfs ") > 0 { found=1 } END { exit !found }' /proc/self/mountinfo
+              grep -q "^MemTotal:" "${mount_path}/proc/meminfo"
+              grep -q "^processor" "${mount_path}/proc/cpuinfo"
+              grep -q "^cpu " "${mount_path}/proc/stat"
+              grep -Eq '^[0-9]+([-,][0-9]+)*$' "${mount_path}/sys/devices/system/cpu/online"
+          initialDelaySeconds: 2
+          periodSeconds: 10
+          timeoutSeconds: 5
+        resources:
+          requests:
+            cpu: 20m
+            memory: 32Mi
+          limits:
+            cpu: 500m
+            memory: 256Mi
+        volumeMounts:
+        - name: cgroup
+          mountPath: /sys/fs/cgroup
+          readOnly: true
+        - name: lxcfs-root
+          mountPath: {{ $mountParent | quote }}
+          mountPropagation: Bidirectional
+      volumes:
+      - name: cgroup
+        hostPath:
+          path: /sys/fs/cgroup
+          type: Directory
+      - name: lxcfs-root
+        hostPath:
+          path: {{ $mountParent | quote }}
+          type: DirectoryOrCreate
+{{- end }}

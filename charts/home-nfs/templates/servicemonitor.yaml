@@ -1,0 +1,13 @@
+{{- if .Values.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: home-nfs
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: home-nfs
+  endpoints:
+  - port: metrics
+    interval: 60s
+{{- end }}

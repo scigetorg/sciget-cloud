@@ -1,0 +1,51 @@
+{{- if and .Values.enableComponent.appArmor .Values.enableComponent.matlabUnixSockets }}
+# Stock SPO cannot express socket-address rules. Ubuntu's base.d abstraction
+# supplies the scoped rule without changing the generated notebook profile.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: matlab-unix-sockets
+spec:
+  selector:
+    matchLabels: { app: matlab-unix-sockets }
+  template:
+    metadata:
+      labels: { app: matlab-unix-sockets }
+    spec:
+      automountServiceAccountToken: false
+      hostPID: true
+      tolerations:
+      - { operator: Exists }
+      containers:
+      - name: configure
+        image: ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
+        securityContext: { privileged: true }
+        command:
+        - bash
+        - -euc
+        - |
+          nsenter -t 1 -m -u -i -n -p -- bash -euc '
+            fragment=/etc/apparmor.d/abstractions/base.d/neurocloud-matlab-mutex
+            grep -q "abstractions/base.d" /etc/apparmor.d/abstractions/base
+            mkdir -p "$(dirname "$fragment")"
+            printf "%s\n" \
+              "# Managed by NeuroCloud for MathWorks Service Host mutex sockets." \
+              "unix (bind, listen) addr=\"@mw-mutex::1000::*\"," \
+              > "$fragment"
+            chmod 0644 "$fragment"
+            until test -f /etc/apparmor.d/notebook; do sleep 2; done
+            grep -Eq "^[[:space:]]*#?include[[:space:]]+<abstractions/base>" /etc/apparmor.d/notebook
+            apparmor_parser --skip-cache -r /etc/apparmor.d/notebook
+          '
+          touch /tmp/matlab-unix-ready
+          echo "MathWorks mutex bind/listen permission installed"
+          exec sleep infinity
+        readinessProbe:
+          exec:
+            command: [ bash, -euc, "test -f /tmp/matlab-unix-ready" ]
+          initialDelaySeconds: 1
+          periodSeconds: 5
+        resources:
+          requests: { cpu: 10m, memory: 32Mi }
+          limits: { cpu: 200m, memory: 128Mi }
+{{- end }}

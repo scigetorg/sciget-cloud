@@ -1,0 +1,7 @@
+email: ops@example.org
+alertEmail: alerts@example.org
+GrafanaAdmins: [ example-admin ]
+admins: []
+githubAdmins: [ example-admin ]
+GrafanaGH:
+  allowed_organizations: [ "example-org" ]

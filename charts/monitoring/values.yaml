@@ -1,0 +1,309 @@
+networkPolicy:
+  enabled: true
+
+kube-prometheus-stack:
+  cleanPrometheusOperatorObjectNames: true
+  nameOverride: monitor
+
+  prometheusOperator:
+    admissionWebhooks:
+      deployment: { enabled: true }
+      certManager: { enabled: true }
+
+  prometheus:
+    prometheusSpec:
+      serviceMonitorSelectorNilUsesHelmValues: false
+      serviceMonitorSelector: {}
+      serviceMonitorNamespaceSelector: {}
+      retentionSize: 35GB
+      storageSpec:
+        volumeClaimTemplate:
+          spec:
+            accessModes: [ReadWriteOnce]
+            resources: { requests: { storage: 50Gi } }
+
+  grafana:
+    sidecar:
+      dashboards:
+        folderAnnotation: subdir
+        provider: { foldersFromFilesStructure: true }
+      datasources: { enabled: false }
+    assertNoLeakedSecrets: true
+    envValueFrom:
+      GF_AUTH_GITHUB_CLIENT_SECRET:
+        secretKeyRef:
+          name: grafana-github-oauth
+          key: client-secret
+    defaultDashboardsEnabled: false
+    ingress:
+      enabled: true
+      path: /grafana
+    grafana.ini:
+      security: { disable_initial_admin_creation: true }
+      server:
+        enable_gzip: true
+        serve_from_sub_path: true
+        root_url: https://%(domain)s/grafana/
+      auth.github:
+        enabled: true
+        auto_login: true
+        scopes: user:email,read:org
+    datasources:
+      datasource.yaml:
+        apiVersion: 1
+        datasources:
+        - name: Prometheus
+          type: prometheus
+          uid: prometheus
+          url: http://monitor-prometheus.monitoring:9090/
+          access: proxy
+          isDefault: true
+          jsonData:
+            httpMethod: POST
+            timeInterval: 30s
+        - name: Alertmanager
+          type: alertmanager
+          uid: alertmanager
+          url: http://monitor-alertmanager.monitoring:9093/
+          access: proxy
+          jsonData:
+            handleGrafanaManagedAlerts: false
+            implementation: prometheus
+        - uid: loki
+          name: loki
+          type: loki
+          version: 1
+          access: proxy
+          url: &loki http://loki:3100
+
+  kube-state-metrics:
+    metricLabelsAllowlist:
+    - pods=[app,component,hub.jupyter.org/username]
+    - nodes=[*]
+
+  alertmanager:
+    config:
+      route:
+        receiver: email
+        group_by: [alertname]
+        repeat_interval: 1d
+
+  defaultRules:
+    create: false
+
+jupyterAnalytics:
+  enabled: false
+  name: jupyter-analytics
+  retention: 1095d
+  scrapeInterval: 15m
+  scrapeTimeout: 30s
+  storage:
+    size: 10Gi
+    storageClassName: standard
+  resources:
+    requests: { cpu: 50m, memory: 256Mi }
+    limits: { cpu: 500m, memory: 1Gi }
+  keepMetrics:
+  - jupyterhub_active_users
+  - jupyterhub_running_servers
+  - jupyterhub_total_users
+  # host:port of the cvmfs-squid usage exporter; empty disables the job.
+  cvmfsUsageTarget: ""
+  hub:
+    target: ""
+    scheme: https
+    metricsPath: /hub/metrics
+    bearerToken: ""
+
+loki:
+  fullnameOverride: loki
+  deploymentMode: SingleBinary
+  singleBinary:
+    persistence: { storageClass: standard }
+    # Bound Loki memory on the 8Gi default-worker node so workshop log bursts
+    # cannot starve home-nfs, Hub, or Prometheus.
+    resources:
+      requests: { cpu: 100m, memory: 256Mi }
+      limits: { cpu: 1, memory: 768Mi }
+    extraEnv:
+      - name: GOMEMLIMIT
+        value: 600MiB
+
+  # Loki's chunks-cache memcached defaults to ~8Gi allocated which starves a
+  # small control/core worker node. Keep both caches compact for our log volume.
+  chunksCache:
+    allocatedMemory: 128
+  resultsCache:
+    allocatedMemory: 64
+
+  read:    { replicas: 0 }
+  write:   { replicas: 0 }
+  backend: { replicas: 0 }
+  test: { enabled: false }
+  lokiCanary: { enabled: false }
+  gateway: { enabled: false }
+  loki:
+    auth_enabled: false
+    pattern_ingester: { enabled: true }
+    storage: { type: &store filesystem }
+    commonConfig: { replication_factor: 1 }
+    schemaConfig:
+      configs:
+      - from: 2024-11-12
+        object_store: *store
+        store: tsdb
+        schema: v13
+        index: { prefix: index_, period: 24h }
+    compactor:
+      retention_enabled: true
+      delete_request_store: filesystem
+      compaction_interval: 1h
+      retention_delete_delay: 168h
+  monitoring:
+    rules: { enabled: true }
+    serviceMonitor: { enabled: true }
+
+alloy:
+  templates:
+    url: *loki
+    line: '{{ default .Value .msg }}'
+    level: '{{ with ToLower .Value }}{{if eq . "i"}}info{{else}}{{if eq . "e"}}error{{else}}{{if eq . "w"}}warning{{else}}.{{end}}{{end}}{{end}}{{ end }}'
+    regex: ^(\[?(?P<level>[A-Z]+)((\d{4})? (?P<ts>(\d+-\d\d-\d\d )?\d\d:\d\d:\d\d\.\d{3,6}) +(?P<process>\d+|\w+) ?|([a-z0-9.-]/)+)(?P<file>\w+(\.\w*)?:\d+):?\]?)? ?(?P<msg>.*)
+    auditRegex: ^type=(?P<type>[^ ]+) msg=audit\((?P<time>[^:]+)[^ ]+ (?P<msg>.*)
+    timestamp: |
+      stage.timestamp {
+        source="time"
+        format="RFC3339Nano"
+        fallback_formats=["2006-02-01 15:04:05.999999"]
+      }
+    journal:
+      service: _transport
+      unit: _systemd_unit
+      node: _hostname
+      level: priority_keyword
+  serviceMonitor: { enabled: true }
+  alloy:
+    securityContext:
+      privileged: true
+      runAsUser: 0
+    mounts: { varlog: true }
+    configMap:
+      content: |
+        {{ with .Values.templates }}
+        loki.write "cluster" { endpoint { url = "{{.url}}/loki/api/v1/push" } }
+        
+        loki.relabel "job" {
+          forward_to = [loki.write.cluster.receiver]
+          rule {
+            action = "replace"
+            source_labels = ["job"]
+            regex = `loki\.source.*\.(.*)`
+            target_label = "job"
+          }
+        }
+        
+        loki.process "common" {
+          forward_to = [loki.relabel.job.receiver]
+          stage.drop {
+            source = "container"
+            value = "alloy"
+          }
+          stage.cri {}
+          stage.json { expressions = { time="", msg="", level="", info="exc_info" } }
+          stage.regex { expression = `{{.regex}}` }
+          stage.logfmt { mapping = { msg="" } }
+          stage.replace {
+            source = "level"
+            expression = "(.)"
+            replace = `{{.level}}`
+          }
+          {{.timestamp | nindent 2}}
+          stage.template {
+            source = "msg"
+            template = `{{.line}}`
+          }
+          stage.output { source = "msg" }
+          stage.labels { values = { level="" } }
+          stage.label_drop { values = [ "instance" ] }
+          stage.static_labels { values = { job = "pod" } }
+        }
+        
+        loki.relabel "kubernetes" {
+          forward_to = [loki.relabel.job.receiver]
+          rule {
+            source_labels = ["type"]
+            target_label = "level"
+          }
+          rule {
+            replacement = "kubernetes_events"
+            target_label = "job"
+          }
+        }
+
+        loki.source.kubernetes_events "kubernetes" { forward_to = [loki.relabel.kubernetes.receiver] }
+        
+        loki.relabel "journal" {
+          forward_to = []
+          {{ range $k,$v := .journal }}
+          rule {
+            source_labels = ["__journal_{{$v}}"]
+            target_label = "{{$k}}"
+          }
+          {{ end }}
+        }
+        
+        loki.process "journal" {
+          forward_to = [loki.relabel.job.receiver]
+          stage.static_labels { values = { job = "journal" } }
+        }
+
+        loki.source.journal "journal" {
+          forward_to = [loki.process.journal.receiver]
+          relabel_rules = loki.relabel.journal.rules
+          path = "/var/log/journal"
+        }
+        
+        discovery.kubernetes "pods" { role = "pod" }
+        
+        discovery.relabel "pods" {
+          targets = discovery.kubernetes.pods.targets
+          rule {
+            action = "labelmap"
+            regex = "__meta_kubernetes_((?<name>namespace)|pod_(?<name>node|name|container(_image)?)(_name)?)"
+            replacement = "$name"
+          }
+          rule {
+            action = "labelmap"
+            regex = "(service)_name"
+          }
+          rule {
+            action = "labelmap"
+            regex = "name$"
+            replacement = "pod"
+          }
+          rule {
+            action = "labeldrop"
+            regex = "container_image"
+          }
+        }
+        
+        loki.source.kubernetes "pod" {
+          targets = discovery.relabel.pods.output
+          forward_to = [loki.process.common.receiver]
+        }
+        
+        loki.process "auditd" {
+          forward_to = [loki.relabel.job.receiver]
+          stage.regex { expression = `{{.auditRegex}}` }
+          {{.timestamp | nindent 2}}
+          stage.output { source = "msg" }
+          stage.labels { values = { type="" } }
+          stage.static_labels { values = { job = "audit" } }
+          stage.label_drop { values = [ "service_name", "filename" ] }
+        }
+        
+        loki.source.file "auditd" {
+          targets = [{__path__="/var/log/audit/audit.log"}]
+          forward_to = [loki.process.auditd.receiver]
+        }
+        {{ end }}

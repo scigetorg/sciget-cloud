@@ -1,0 +1,70 @@
+{{- if and .Values.enableComponent.appArmor .Values.enableComponent.glycinSandbox }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: glycin-sandbox
+data:
+  apply-glycin-profile.sh: |
+{{ .Files.Get "files/apply-glycin-profile.sh" | indent 4 }}
+---
+# Upstream SPO has no pivot_root field. Load an augmented copy of notebook
+# without changing its generated source or any shared base abstraction.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: glycin-sandbox
+spec:
+  selector:
+    matchLabels: { app: glycin-sandbox }
+  template:
+    metadata:
+      labels: { app: glycin-sandbox }
+      annotations:
+        checksum/script: {{ .Files.Get "files/apply-glycin-profile.sh" | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      hostPID: true
+      tolerations:
+      - { operator: Exists }
+      containers:
+      - name: configure
+        image: ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
+        # Host policy loading requires the same access as the existing SPO loaders.
+        securityContext: { privileged: true }
+        command:
+        - bash
+        - -euc
+        - |
+          while true; do
+            if timeout 30s nsenter -t 1 -m -u -i -n -p -- bash -s < /scripts/apply-glycin-profile.sh; then
+              touch /tmp/glycin-ready
+            else
+              rm -f /tmp/glycin-ready
+              echo "Waiting for notebook profile, policy hashes, and host apparmor_parser" >&2
+            fi
+            sleep 10
+          done
+        volumeMounts:
+        - { name: script, mountPath: /scripts, readOnly: true }
+        readinessProbe:
+          exec:
+            command: [ bash, -euc, "test -f /tmp/glycin-ready" ]
+          initialDelaySeconds: 1
+          periodSeconds: 5
+        livenessProbe:
+          exec:
+            command: [ bash, -euc, "test -f /tmp/glycin-ready" ]
+          initialDelaySeconds: 30
+          periodSeconds: 30
+        startupProbe:
+          exec:
+            command: [ bash, -euc, "test -f /tmp/glycin-ready" ]
+          periodSeconds: 5
+          failureThreshold: 240
+        resources:
+          requests: { cpu: 10m, memory: 32Mi }
+          limits: { cpu: 200m, memory: 128Mi }
+      volumes:
+      - name: script
+        configMap: { name: glycin-sandbox }
+{{- end }}

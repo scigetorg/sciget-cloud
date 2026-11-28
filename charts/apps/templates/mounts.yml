@@ -1,0 +1,27 @@
+{{- $platform := dict "url" (include "platformRepo" .) "branch" (include "platformRev" .) -}}
+{{- $autoSync := eq (include "appAutoSync" (dict "root" . "name" "mounts")) "true" -}}
+{{- $project := include "appProject" (dict "root" . "name" "mounts" "defaultProject" ((.Values.appProjects).platform | default "default")) -}}
+{{- define "CVMFSconf" }}
+values: |
+  cvmfs-csi:
+    server: {{ .server }}
+    squid:
+      enabled: {{ .squid }}
+  squid:
+    enabled: {{ .squid }}
+    {{- with .squidSettings }}
+    {{- omit . "enabled" | toYaml | nindent 4 }}
+    {{- end }}
+  {{- with .openneuro }}
+  openneuro:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .lxcfs }}
+  lxcfs:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- if .Values.cvmfsServer }}
+{{- $params := dict "server" .Values.cvmfsServer "squid" (default false .Values.cvmfsProxy) "openneuro" .Values.openneuro "squidSettings" (default (dict) .Values.cvmfsSquid) "lxcfs" .Values.lxcfs -}}
+{{- include "CVMFSconf" $params | dict "repo" $platform "name" "mounts" "project" $project "pruneProtection" true "autoSync" $autoSync "helm" | include "app" -}}
+{{- end }}
