@@ -271,6 +271,26 @@ enabled), `-Dfeatures.openIdConnectEnabled=true`, and callback URL
 configuration is therefore intentionally omitted in favor of the JupyterHub OAuth2 bridge
 above.
 
+## Automated image updates (Renovate)
+
+[`renovate.json`](../renovate.json) tracks the digest-pinned container images in
+`charts/webknossos/values.yaml` via the organization Renovate GitHub App (scheduled
+weekly before 6am Monday `Australia/Brisbane`, with a Dependency Dashboard issue):
+
+- **`scalableminds/webknossos`**: Tracks CalVer release tags (`YY.MM.PATCH`) only,
+  ignoring Docker Hub branch/PR builds, and refreshes the `@sha256` digest automatically.
+  Database evolutions run automatically on startup via the `ensure-and-migrate-db`
+  initContainer.
+- **`scalableminds/fossildb`**: Tracks `master__<N>` builds behind Dependency Dashboard
+  approval so bumps can be coordinated with the version referenced in upstream
+  `scalableminds/webknossos` `tools/hosting/docker-compose.yml`.
+- **`postgres:15-bullseye`, `redis:7`, `python:3.12-slim`**: Held on their pinned tag
+  series (major/minor/patch tag bumps disabled so PostgreSQL never jumps major versions
+  against retained PVCs) with grouped digest refreshes.
+
+After merging a WEBKNOSSOS update PR and tagging a new `sciget-cloud` release, bump
+`platform.revision` in your fleet deployment repository to roll it out.
+
 ## Validation
 
 ```bash

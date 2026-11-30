@@ -1,0 +1,91 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":dependencyDashboard",
+    ":semanticCommitsDisabled"
+  ],
+  "timezone": "Australia/Brisbane",
+  "schedule": [
+    "before 6am on monday"
+  ],
+  "prConcurrentLimit": 5,
+  "labels": [
+    "dependencies"
+  ],
+  "enabledManagers": [
+    "custom.regex"
+  ],
+  "customManagers": [
+    {
+      "description": "Track pinned container images in charts/webknossos/values.yaml (preserving @sha256 digests).",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^charts/webknossos/values\\.yaml$/"
+      ],
+      "matchStrings": [
+        "\\n\\s+(?:webknossos|postgres|fossildb|redis|image):\\s+[\"']?(?<depName>[a-z0-9./_-]+):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?"
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Track WEBKNOSSOS CalVer releases (YY.MM.PATCH) only; ignore branch/PR/master Docker tags.",
+      "matchPackageNames": [
+        "scalableminds/webknossos"
+      ],
+      "sourceUrl": "https://github.com/scalableminds/webknossos",
+      "versioning": "regex:^(?<major>\\d{2})\\.(?<minor>\\d{2})\\.(?<patch>\\d+)$",
+      "allowedVersions": "/^\\d{2}\\.\\d{2}\\.\\d+$/",
+      "pinDigests": true,
+      "addLabels": [
+        "webknossos"
+      ]
+    },
+    {
+      "description": "Track FossilDB master__<N> builds via the Dependency Dashboard so bumps are coordinated with WEBKNOSSOS releases.",
+      "matchPackageNames": [
+        "scalableminds/fossildb"
+      ],
+      "sourceUrl": "https://github.com/scalableminds/fossildb",
+      "versioning": "regex:^master__(?<major>\\d+)$",
+      "allowedVersions": "/^master__\\d+$/",
+      "pinDigests": true,
+      "dependencyDashboardApproval": true,
+      "addLabels": [
+        "webknossos"
+      ]
+    },
+    {
+      "description": "Hold PostgreSQL, Redis, and Python bridge images on their pinned tag series (never auto-bump Postgres major version against retained PVCs).",
+      "matchPackageNames": [
+        "postgres",
+        "redis",
+        "python"
+      ],
+      "matchUpdateTypes": [
+        "major",
+        "minor",
+        "patch"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Group WEBKNOSSOS runtime base image digest refreshes (Postgres 15, Redis 7, Python 3.12-slim) into one PR.",
+      "matchPackageNames": [
+        "postgres",
+        "redis",
+        "python"
+      ],
+      "matchUpdateTypes": [
+        "digest"
+      ],
+      "pinDigests": true,
+      "groupName": "webknossos base image digests",
+      "addLabels": [
+        "webknossos"
+      ]
+    }
+  ]
+}
