@@ -13,48 +13,43 @@
   "labels": [
     "dependencies"
   ],
+  "includePaths": [
+    "charts/webknossos/values.yaml"
+  ],
   "enabledManagers": [
     "custom.regex"
   ],
   "customManagers": [
     {
-      "description": "Track pinned container images in charts/webknossos/values.yaml (preserving @sha256 digests).",
+      "description": "Track explicitly allowlisted digest-pinned images in charts/webknossos/values.yaml (excluding fossildb, which is paired with WEBKNOSSOS via CI).",
       "customType": "regex",
       "managerFilePatterns": [
         "/^charts/webknossos/values\\.yaml$/"
       ],
       "matchStrings": [
-        "\\n\\s+(?:webknossos|postgres|fossildb|redis|image):\\s+[\"']?(?<depName>[a-z0-9./_-]+):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?"
+        "(?:^|\\r?\\n)  webknossos:[ \\t]+[\"']?(?<depName>scalableminds/webknossos):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
+        "(?:^|\\r?\\n)  postgres:[ \\t]+[\"']?(?<depName>postgres):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
+        "(?:^|\\r?\\n)  redis:[ \\t]+[\"']?(?<depName>redis):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
+        "(?:^|\\r?\\n)  image:[ \\t]+[\"']?(?<depName>python):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)"
       ],
       "datasourceTemplate": "docker"
     }
   ],
   "packageRules": [
     {
-      "description": "Track WEBKNOSSOS CalVer releases (YY.MM.PATCH) only; ignore branch/PR/master Docker tags.",
+      "description": "Track WEBKNOSSOS CalVer releases (YY.MM.PATCH) only; ignore branch/PR/master and zero-padded patch Docker tags.",
       "matchPackageNames": [
         "scalableminds/webknossos"
       ],
       "sourceUrl": "https://github.com/scalableminds/webknossos",
-      "versioning": "regex:^(?<major>\\d{2})\\.(?<minor>\\d{2})\\.(?<patch>\\d+)$",
-      "allowedVersions": "/^\\d{2}\\.\\d{2}\\.\\d+$/",
+      "versioning": "regex:^(?<major>\\d{2})\\.(?<minor>\\d{2})\\.(?<patch>0|[1-9]\\d*)$",
+      "allowedVersions": "/^\\d{2}\\.\\d{2}\\.(0|[1-9]\\d*)$/",
       "pinDigests": true,
       "addLabels": [
         "webknossos"
-      ]
-    },
-    {
-      "description": "Track FossilDB master__<N> builds via the Dependency Dashboard so bumps are coordinated with WEBKNOSSOS releases.",
-      "matchPackageNames": [
-        "scalableminds/fossildb"
       ],
-      "sourceUrl": "https://github.com/scalableminds/fossildb",
-      "versioning": "regex:^master__(?<major>\\d+)$",
-      "allowedVersions": "/^master__\\d+$/",
-      "pinDigests": true,
-      "dependencyDashboardApproval": true,
-      "addLabels": [
-        "webknossos"
+      "prBodyNotes": [
+        "Before merging, check upstream `MIGRATIONS.released.md` and `tools/hosting/docker-compose.yml` for this WEBKNOSSOS tag. If upstream changed the paired `scalableminds/fossildb` tag, CI will fail until `images.fossildb` in `charts/webknossos/values.yaml` is updated in the same PR."
       ]
     },
     {
@@ -72,7 +67,7 @@
       "enabled": false
     },
     {
-      "description": "Group WEBKNOSSOS runtime base image digest refreshes (Postgres 15, Redis 7, Python 3.12-slim) into one PR.",
+      "description": "Group WEBKNOSSOS runtime base image digest refreshes into one PR.",
       "matchPackageNames": [
         "postgres",
         "redis",

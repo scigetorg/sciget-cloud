@@ -1,0 +1,96 @@
+"""Unit tests for scripts/check_webknossos_pairing.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+SCRIPT_PATH = REPO_ROOT / "scripts" / "check_webknossos_pairing.py"
+
+_SPEC = importlib.util.spec_from_file_location("check_webknossos_pairing", SCRIPT_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+pairing = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(pairing)
+
+FAKE_DIGEST_A = "sha256:" + "a" * 64
+FAKE_DIGEST_B = "sha256:" + "b" * 64
+
+SAMPLE_COMPOSE = """
+services:
+  webknossos:
+    image: scalableminds/webknossos:${DOCKER_TAG:-26.08.0}
+  fossildb:
+    image: scalableminds/fossildb:master__529
+  postgres:
+    image: postgres:15-bullseye
+"""
+
+
+class WebknossosPairingTests(unittest.TestCase):
+    def _write_values(self, wk_image: str, fossil_image: str) -> Path:
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False)
+        self.addCleanup(lambda: Path(tmp.name).unlink(missing_ok=True))
+        tmp.write(
+            f"images:\n  webknossos: {wk_image}\n  fossildb: {fossil_image}\n"
+        )
+        tmp.close()
+        return Path(tmp.name)
+
+    def test_matching_pair_succeeds(self) -> None:
+        values = self._write_values(
+            f"scalableminds/webknossos:26.11.1@{FAKE_DIGEST_A}",
+            f"scalableminds/fossildb:master__529@{FAKE_DIGEST_B}",
+        )
+        wk_tag, chart_fossil, upstream_fossil = pairing.verify_pairing(
+            values, compose_text=SAMPLE_COMPOSE
+        )
+        self.assertEqual(wk_tag, "26.11.1")
+        self.assertEqual(chart_fossil, "master__529")
+        self.assertEqual(upstream_fossil, "master__529")
+
+    def test_mismatched_fossildb_fails(self) -> None:
+        values = self._write_values(
+            f"scalableminds/webknossos:26.11.1@{FAKE_DIGEST_A}",
+            f"scalableminds/fossildb:master__566@{FAKE_DIGEST_B}",
+        )
+        with self.assertRaisesRegex(ValueError, "expects scalableminds/fossildb:master__529"):
+            pairing.verify_pairing(values, compose_text=SAMPLE_COMPOSE)
+
+    def test_rejects_unpinned_digest(self) -> None:
+        values = self._write_values(
+            "scalableminds/webknossos:26.11.1",
+            f"scalableminds/fossildb:master__529@{FAKE_DIGEST_B}",
+        )
+        with self.assertRaisesRegex(ValueError, "must be pinned"):
+            pairing.verify_pairing(values, compose_text=SAMPLE_COMPOSE)
+
+    def test_rejects_zero_padded_patch_tag(self) -> None:
+        values = self._write_values(
+            f"scalableminds/webknossos:26.07.03@{FAKE_DIGEST_A}",
+            f"scalableminds/fossildb:master__529@{FAKE_DIGEST_B}",
+        )
+        with self.assertRaisesRegex(ValueError, "CalVer release format"):
+            pairing.verify_pairing(values, compose_text=SAMPLE_COMPOSE)
+
+    def test_extracts_fossildb_with_optional_digest(self) -> None:
+        compose = f"services:\n  fossildb:\n    image: scalableminds/fossildb:master__566@{FAKE_DIGEST_B}\n"
+        self.assertEqual(pairing.extract_upstream_fossildb_tag(compose), "master__566")
+
+    def test_rejects_missing_fossildb_in_compose(self) -> None:
+        compose = "services:\n  redis:\n    image: redis:7\n"
+        with self.assertRaisesRegex(ValueError, "Could not find"):
+            pairing.extract_upstream_fossildb_tag(compose)
+
+    def test_real_chart_values_parse_cleanly(self) -> None:
+        wk_tag, fossil_tag = pairing.load_chart_tags(
+            REPO_ROOT / "charts" / "webknossos" / "values.yaml"
+        )
+        self.assertRegex(wk_tag, r"^\d{2}\.\d{2}\.(?:0|[1-9]\d*)$")
+        self.assertTrue(fossil_tag)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -273,20 +273,30 @@ above.
 
 ## Automated image updates (Renovate)
 
-[`renovate.json`](../renovate.json) tracks the digest-pinned container images in
-`charts/webknossos/values.yaml` via the organization Renovate GitHub App (scheduled
-weekly before 6am Monday `Australia/Brisbane`, with a Dependency Dashboard issue):
+[`renovate.json`](../renovate.json) is scoped exclusively to
+`charts/webknossos/values.yaml` (via `includePaths` and
+`enabledManagers: ["custom.regex"]`, leaving other charts and GitHub Actions
+workflows untouched) and runs via the organization Renovate GitHub App weekly
+before 6am Monday `Australia/Brisbane` with a Dependency Dashboard issue:
 
 - **`scalableminds/webknossos`**: Tracks CalVer release tags (`YY.MM.PATCH`) only,
-  ignoring Docker Hub branch/PR builds, and refreshes the `@sha256` digest automatically.
-  Database evolutions run automatically on startup via the `ensure-and-migrate-db`
-  initContainer.
-- **`scalableminds/fossildb`**: Tracks `master__<N>` builds behind Dependency Dashboard
-  approval so bumps can be coordinated with the version referenced in upstream
-  `scalableminds/webknossos` `tools/hosting/docker-compose.yml`.
-- **`postgres:15-bullseye`, `redis:7`, `python:3.12-slim`**: Held on their pinned tag
-  series (major/minor/patch tag bumps disabled so PostgreSQL never jumps major versions
-  against retained PVCs) with grouped digest refreshes.
+  ignoring Docker Hub branch/PR builds and zero-padded patch tags, and refreshes
+  the `@sha256` digest automatically. Database evolutions run automatically on
+  startup via the `ensure-and-migrate-db` initContainer.
+- **`scalableminds/fossildb`**: Intentionally excluded from independent Renovate
+  bumps so it stays paired with WEBKNOSSOS. CI runs
+  `scripts/check_webknossos_pairing.py` against upstream
+  `scalableminds/webknossos` `tools/hosting/docker-compose.yml` for the pinned
+  WEBKNOSSOS tag and fails any PR where `images.fossildb` diverges, prompting
+  maintainers to update both pins together.
+- **`redis:7` and `python:3.12-slim`**: Held on their pinned tag series
+  (major/minor/patch tag bumps disabled) with grouped digest refreshes.
+- **`postgres:15-bullseye`**: Held on its pinned tag series (major/minor/patch
+  tag bumps disabled so PostgreSQL never jumps major versions against retained
+  PVCs). Note that Docker Hub stopped publishing updates to the `15-bullseye`
+  tag in July 2025, so it will not receive digest refreshes until migrated to
+  `postgres:15-bookworm` in a dedicated follow-up (verify text indexes with
+  `pg_amcheck` / reindex after the glibc change).
 
 After merging a WEBKNOSSOS update PR and tagging a new `sciget-cloud` release, bump
 `platform.revision` in your fleet deployment repository to roll it out.
