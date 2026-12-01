@@ -286,17 +286,40 @@ before 6am Monday `Australia/Brisbane` with a Dependency Dashboard issue:
 - **`scalableminds/fossildb`**: Intentionally excluded from independent Renovate
   bumps so it stays paired with WEBKNOSSOS. CI runs
   `scripts/check_webknossos_pairing.py` against upstream
-  `scalableminds/webknossos` `tools/hosting/docker-compose.yml` for the pinned
-  WEBKNOSSOS tag and fails any PR where `images.fossildb` diverges, prompting
+  `scalableminds/webknossos` `tools/hosting/docker-compose.yml` and Docker Hub
+  manifest digests (use `--skip-digest-check` for offline fixture runs) and fails
+  any PR where `images.fossildb` or either `@sha256` digest diverges, prompting
   maintainers to update both pins together.
-- **`redis:7` and `python:3.12-slim`**: Held on their pinned tag series
-  (major/minor/patch tag bumps disabled) with grouped digest refreshes.
-- **`postgres:15-bullseye`**: Held on its pinned tag series (major/minor/patch
-  tag bumps disabled so PostgreSQL never jumps major versions against retained
-  PVCs). Note that Docker Hub stopped publishing updates to the `15-bullseye`
-  tag in July 2025, so it will not receive digest refreshes until migrated to
-  `postgres:15-bookworm` in a dedicated follow-up (verify text indexes with
-  `pg_amcheck` / reindex after the glibc change).
+- **`postgres:15-bookworm`, `redis:7`, and `python:3.12-slim`**: Held on their
+  pinned tag series (major/minor/patch tag bumps disabled so PostgreSQL never
+  jumps major versions against retained PVCs) with grouped digest refreshes.
+
+### Upgrading existing clusters from `postgres:15-bullseye` to `postgres:15-bookworm`
+
+`postgres:15-bullseye` stopped receiving Docker Hub updates in July 2025; the
+chart now pins `postgres:15-bookworm` (same PostgreSQL 15 on-disk format, UID/GID
+`999`). Because Debian Bullseye (`glibc 2.31`) → Bookworm (`glibc 2.36`) updates
+OS collation definitions, follow these steps when rolling this change out to an
+existing cluster with a retained PostgreSQL PVC:
+
+1. Trigger and verify a fresh logical backup before rolling out:
+   ```bash
+   kubectl -n webknossos create job --from=cronjob/webknossos-postgres-backup pre-bookworm-$(date +%s)
+   ```
+2. Roll out the new `sciget-cloud` platform revision (Argo CD restarts
+   `deploy/postgres` using `Recreate`).
+3. Rebuild all indexes and refresh PostgreSQL's recorded collation versions so
+   text/B-tree indexes match `glibc 2.36` and clear collation mismatch warnings
+   (scale `deploy/webknossos` to `0` during the reindex if you want zero lock
+   contention with active sessions):
+   ```bash
+   for db in webknossos postgres template1; do
+     kubectl -n webknossos exec deploy/postgres -- \
+       psql -v ON_ERROR_STOP=1 -U postgres -d "$db" \
+         -c "REINDEX DATABASE \"$db\";" \
+         -c "ALTER DATABASE \"$db\" REFRESH COLLATION VERSION;"
+   done
+   ```
 
 After merging a WEBKNOSSOS update PR and tagging a new `sciget-cloud` release, bump
 `platform.revision` in your fleet deployment repository to roll it out.
