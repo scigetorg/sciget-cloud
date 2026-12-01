@@ -304,12 +304,30 @@ from before the PostgreSQL rollout until all databases are reindexed and
 verified (otherwise `ensure-and-migrate-db` or live writes can run against
 Bullseye-collated text indexes):
 
-1. **Take and verify a fresh logical backup before rolling out**:
-   - If `postgresBackup.enabled: true`, verify no scheduled backup Job is active
-     (its script deletes `*.dump.tmp` files on startup), then run and wait for a
-     manual backup Job:
+1. **Pause Argo CD auto-sync (wait for idle) and quiesce WEBKNOSSOS**:
+   Record whether `apps` and `webknossos` currently use automated sync, pause
+   both, wait until neither Application has an in-flight `Running` sync
+   operation (so a parent sync cannot restore the child's policy or scale
+   `deploy/webknossos` back up), confirm both policies remain empty, then scale
+   `deploy/webknossos` to `0`:
+   ```bash
+   kubectl -n argo get app apps webknossos -o jsonpath='{range .items[*]}{.metadata.name}: automated={.spec.syncPolicy.automated} op={.status.operationState.phase}{"\n"}{end}'
+   kubectl -n argo patch app apps --type=merge -p '{"spec":{"syncPolicy":{"automated":null}}}'
+   kubectl -n argo patch app webknossos --type=merge -p '{"spec":{"syncPolicy":{"automated":null}}}'
+   # Wait until op != Running for both apps, then re-verify automated is empty on both:
+   kubectl -n argo get app apps webknossos -o jsonpath='{range .items[*]}{.metadata.name}: automated={.spec.syncPolicy.automated} op={.status.operationState.phase}{"\n"}{end}'
+   kubectl -n webknossos scale deploy/webknossos --replicas=0
+   kubectl -n webknossos wait --for=delete pod -l app=webknossos --timeout=120s || true
+   test -z "$(kubectl -n webknossos get pods -l app=webknossos -o name)"
+   ```
+2. **Take and verify a fresh logical backup**:
+   - If `postgresBackup.enabled: true`, suspend the CronJob first so no
+     scheduled Job can start and delete an in-progress `*.dump.tmp` file on the
+     shared PVC, verify no backup Job is active, then trigger and wait on the
+     specific manual Job:
      ```bash
-     kubectl -n webknossos get jobs -l app=webknossos-postgres-backup
+     kubectl -n webknossos patch cronjob webknossos-postgres-backup -p '{"spec":{"suspend":true}}'
+     test -z "$(kubectl -n webknossos get jobs -l app=webknossos-postgres-backup -o jsonpath='{.items[?(@.status.active)].metadata.name}')"
      JOB="pre-bookworm-$(date +%s)"
      kubectl -n webknossos create job --from=cronjob/webknossos-postgres-backup "$JOB"
      kubectl -n webknossos wait --for=condition=complete "job/${JOB}" --timeout=600s
@@ -322,30 +340,26 @@ Bullseye-collated text indexes):
      kubectl -n webknossos exec -i deploy/postgres -- \
        pg_restore --file=/dev/null < webknossos-pre-bookworm.dump
      ```
-2. **Pause Argo CD auto-sync and quiesce WEBKNOSSOS before updating PostgreSQL**
-   (preventing Argo CD self-heal from restarting `deploy/webknossos` during the
-   migration):
+3. **Roll out `postgres:15-bookworm` directly and verify Bookworm is running**:
+   Update `deploy/postgres` directly to the exact pinned
+   `postgres:15-bookworm@sha256:...` value from `charts/webknossos/values.yaml`
+   (matching the chart pin ensures Step 5's Argo CD sync makes no further change
+   to `deploy/postgres`), wait for rollout, and confirm the running pod is on
+   Debian 12 (Bookworm) before reindexing:
    ```bash
-   kubectl -n argo patch app apps --type=merge -p '{"spec":{"syncPolicy":{"automated":null}}}'
-   kubectl -n argo patch app webknossos --type=merge -p '{"spec":{"syncPolicy":{"automated":null}}}'
-   kubectl -n webknossos scale deploy/webknossos --replicas=0
-   kubectl -n webknossos wait --for=delete pod -l app=webknossos --timeout=120s
-   ```
-3. **Roll out `postgres:15-bookworm` while `deploy/webknossos` stays at `0`**:
-   Bump `platform.revision` in your fleet repository, then roll out only
-   `deploy/postgres` first (either via targeted Argo CD sync
-   `argocd app sync webknossos --resource apps:Deployment:postgres` or by
-   updating the `postgres` Deployment image to the exact pinned
-   `postgres:15-bookworm@sha256:...` value in `charts/webknossos/values.yaml`)
-   and wait for PostgreSQL to become ready:
-   ```bash
+   # Copy the exact images.postgres pin from charts/webknossos/values.yaml at your target release:
+   TARGET_PG_IMAGE="postgres:15-bookworm@sha256:<digest-from-values.yaml>"
+   kubectl -n webknossos set image deploy/postgres "postgres=${TARGET_PG_IMAGE}"
    kubectl -n webknossos rollout status deploy/postgres --timeout=180s
+   kubectl -n webknossos get pod -l app=webknossos-postgres -o jsonpath='{.items[0].spec.containers[0].image}{"\n"}'
+   kubectl -n webknossos exec deploy/postgres -- cat /etc/debian_version | grep -q '^12\.'
    ```
-4. **Reindex every connectable database, refresh collation versions, and verify**
-   (`template0` is skipped automatically because `datallowconn` is `false`;
-   `set -euo pipefail` stops immediately on any failure):
+4. **Reindex every connectable database, refresh collation versions, and verify**:
+   Run inside a subshell (`bash -euo pipefail`) so any error stops immediately
+   without closing an interactive SSH session (`template0` is skipped
+   automatically because `datallowconn` is `false`):
    ```bash
-   set -euo pipefail
+   bash -euo pipefail <<'EOF'
    dbs="$(kubectl -n webknossos exec deploy/postgres -- \
      psql -v ON_ERROR_STOP=1 -U postgres -d postgres -Atc \
        "SELECT datname FROM pg_database WHERE datallowconn ORDER BY datname;")"
@@ -360,14 +374,19 @@ Bullseye-collated text indexes):
      psql -v ON_ERROR_STOP=1 -U postgres -d postgres -Atc \
        "SELECT datname FROM pg_database WHERE datallowconn AND datcollversion IS DISTINCT FROM pg_database_collation_actual_version(oid);")"
    test -z "$mismatches"
+   EOF
    ```
-5. **Re-enable Argo CD automated sync and verify WEBKNOSSOS starts cleanly**
-   (Argo CD syncs the remaining `webknossos` resources, including
-   `wait-dependencies` and `webknossos-postgres-backup`, and scales
-   `deploy/webknossos` back to `1`):
+5. **Bump `platform.revision`, restore Argo CD sync, and verify WEBKNOSSOS**:
+   Update `platform.revision` in your fleet repository to the release containing
+   this change, then restore `apps` automated sync (if your fleet uses
+   `autoSync: true`; otherwise sync `apps` and `webknossos` manually, which also
+   unsuspends `webknossos-postgres-backup` if enabled and updates
+   `wait-dependencies`). Verify `app/webknossos` is `Synced`/`Healthy` at the
+   target revision and `deploy/webknossos` has 1 available replica:
    ```bash
    kubectl -n argo patch app apps --type=merge -p '{"spec":{"syncPolicy":{"automated":{"prune":true,"selfHeal":true}}}}'
-   kubectl -n webknossos rollout status deploy/webknossos --timeout=300s
+   kubectl -n argo get app webknossos -o jsonpath='sync={.status.sync.status} health={.status.health.status} rev={.status.sync.revision} automated={.spec.syncPolicy.automated}{"\n"}'
+   kubectl -n webknossos wait --for=jsonpath='{.status.availableReplicas}'=1 deploy/webknossos --timeout=300s
    ```
 
 After merging a WEBKNOSSOS update PR and tagging a new `sciget-cloud` release, bump
