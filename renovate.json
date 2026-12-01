@@ -1,0 +1,86 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":dependencyDashboard",
+    ":semanticCommitsDisabled"
+  ],
+  "timezone": "Australia/Brisbane",
+  "schedule": [
+    "before 6am on monday"
+  ],
+  "prConcurrentLimit": 5,
+  "labels": [
+    "dependencies"
+  ],
+  "includePaths": [
+    "charts/webknossos/values.yaml"
+  ],
+  "enabledManagers": [
+    "custom.regex"
+  ],
+  "customManagers": [
+    {
+      "description": "Track explicitly allowlisted digest-pinned images in charts/webknossos/values.yaml (excluding fossildb, which is paired with WEBKNOSSOS via CI).",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^charts/webknossos/values\\.yaml$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\r?\\n)  webknossos:[ \\t]+[\"']?(?<depName>scalableminds/webknossos):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
+        "(?:^|\\r?\\n)  postgres:[ \\t]+[\"']?(?<depName>postgres):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
+        "(?:^|\\r?\\n)  redis:[ \\t]+[\"']?(?<depName>redis):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
+        "(?:^|\\r?\\n)  image:[ \\t]+[\"']?(?<depName>python):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Track WEBKNOSSOS CalVer releases (YY.MM.PATCH) only; ignore branch/PR/master and zero-padded patch Docker tags.",
+      "matchPackageNames": [
+        "scalableminds/webknossos"
+      ],
+      "sourceUrl": "https://github.com/scalableminds/webknossos",
+      "versioning": "regex:^(?<major>\\d{2})\\.(?<minor>\\d{2})\\.(?<patch>0|[1-9]\\d*)$",
+      "allowedVersions": "/^\\d{2}\\.\\d{2}\\.(0|[1-9]\\d*)$/",
+      "pinDigests": true,
+      "addLabels": [
+        "webknossos"
+      ],
+      "prBodyNotes": [
+        "Before merging, check upstream `MIGRATIONS.released.md` and `tools/hosting/docker-compose.yml` for this WEBKNOSSOS tag. If upstream changed the paired `scalableminds/fossildb` tag, CI will fail until `images.fossildb` in `charts/webknossos/values.yaml` is updated in the same PR."
+      ]
+    },
+    {
+      "description": "Hold PostgreSQL, Redis, and Python bridge images on their pinned tag series (never auto-bump Postgres major version against retained PVCs).",
+      "matchPackageNames": [
+        "postgres",
+        "redis",
+        "python"
+      ],
+      "matchUpdateTypes": [
+        "major",
+        "minor",
+        "patch"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Group WEBKNOSSOS runtime base image digest refreshes into one PR.",
+      "matchPackageNames": [
+        "postgres",
+        "redis",
+        "python"
+      ],
+      "matchUpdateTypes": [
+        "digest"
+      ],
+      "pinDigests": true,
+      "groupName": "webknossos base image digests",
+      "addLabels": [
+        "webknossos"
+      ]
+    }
+  ]
+}
