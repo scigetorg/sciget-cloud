@@ -307,35 +307,31 @@ Bullseye-collated text indexes):
 1. **Record sync policies, pause Argo CD auto-sync (wait for idle), and quiesce WEBKNOSSOS**:
    Record each Application's current `spec.syncPolicy.automated` setting (since
    `apps` and `webknossos` can have independent `appAutoSync` policies), pause
-   both, wait until neither Application has a queued `.operation` or a `Running`
-   `.status.operationState.phase`, re-verify both `automated` policies remain
-   empty, then scale `deploy/webknossos` to `0` and fail closed if any pod
-   remains:
+   both inside a guarded subshell, wait until neither Application has a queued
+   `.operation` or a `Running` `.status.operationState.phase`, re-read and
+   confirm BOTH Applications are idle AND still have empty `automated` policies,
+   then scale `deploy/webknossos` to `0` and fail closed if any pod remains:
    ```bash
    # Record original policies before pausing (keep output for Step 5):
    kubectl -n argo get app apps webknossos -o jsonpath='{range .items[*]}{.metadata.name}: automated={.spec.syncPolicy.automated}{"\n"}{end}'
-   kubectl -n argo patch app apps --type=merge -p '{"spec":{"syncPolicy":{"automated":null}}}'
-   kubectl -n argo patch app webknossos --type=merge -p '{"spec":{"syncPolicy":{"automated":null}}}'
 
    bash -euo pipefail <<'EOF'
+   kubectl -n argo patch app apps --type=merge -p '{"spec":{"syncPolicy":{"automated":null}}}'
+   kubectl -n argo patch app webknossos --type=merge -p '{"spec":{"syncPolicy":{"automated":null}}}'
    for app in apps webknossos; do
      for _ in $(seq 1 60); do
        op="$(kubectl -n argo get app "$app" -o jsonpath='{.operation}')"
        phase="$(kubectl -n argo get app "$app" -o jsonpath='{.status.operationState.phase}')"
-       auto="$(kubectl -n argo get app "$app" -o jsonpath='{.spec.syncPolicy.automated}')"
        if [ -z "$op" ] && [ "$phase" != "Running" ]; then
-         if [ -n "$auto" ]; then
-           echo "ABORT: $app automated syncPolicy was restored ($auto); re-pause and re-check" >&2
-           exit 1
-         fi
          break
        fi
        sleep 2
      done
      op="$(kubectl -n argo get app "$app" -o jsonpath='{.operation}')"
      phase="$(kubectl -n argo get app "$app" -o jsonpath='{.status.operationState.phase}')"
-     if [ -n "$op" ] || [ "$phase" = "Running" ]; then
-       echo "ABORT: $app still has an active/queued sync (phase=$phase)" >&2
+     auto="$(kubectl -n argo get app "$app" -o jsonpath='{.spec.syncPolicy.automated}')"
+     if [ -n "$op" ] || [ "$phase" = "Running" ] || [ -n "$auto" ]; then
+       echo "ABORT: $app not safely paused (op=${op:+set} phase=$phase automated=${auto:-none})" >&2
        exit 1
      fi
    done
@@ -350,22 +346,40 @@ Bullseye-collated text indexes):
    ```
 2. **Take and verify a fresh logical backup**:
    - If `postgresBackup.enabled: true`, record `cronjob/webknossos-postgres-backup`'s
-     original `spec.suspend` value, suspend it so no scheduled Job can start and
-     delete an in-progress `*.dump.tmp` file on the shared PVC, check for active
-     Jobs owned by the CronJob (by owner UID, since `spec.jobTemplate.metadata`
-     carries no labels) and active `app=webknossos-postgres-backup` pods, then
-     trigger and wait on the specific manual Job:
+     original `spec.suspend` value, then inside a guarded subshell suspend the
+     CronJob, read back `spec.suspend=true`, verify no CronJob-owned Job is
+     non-terminal (neither `Complete=True` nor `Failed=True`, catching even newly
+     created Jobs before a pod starts) and no `app=webknossos-postgres-backup`
+     pod is active, then trigger and wait on the specific manual Job:
      ```bash
      # Record original suspend state (keep output for Step 5):
      kubectl -n webknossos get cronjob webknossos-postgres-backup -o jsonpath='orig_suspend={.spec.suspend}{"\n"}'
-     kubectl -n webknossos patch cronjob webknossos-postgres-backup -p '{"spec":{"suspend":true}}'
 
      bash -euo pipefail <<'EOF'
+     kubectl -n webknossos patch cronjob webknossos-postgres-backup -p '{"spec":{"suspend":true}}'
+     suspended="$(kubectl -n webknossos get cronjob webknossos-postgres-backup -o jsonpath='{.spec.suspend}')"
+     if [ "$suspended" != "true" ]; then
+       echo "ABORT: cronjob/webknossos-postgres-backup is not suspended (spec.suspend=${suspended})" >&2
+       exit 1
+     fi
      cron_uid="$(kubectl -n webknossos get cronjob webknossos-postgres-backup -o jsonpath='{.metadata.uid}')"
-     active_jobs="$(kubectl -n webknossos get jobs -o jsonpath="{.items[?(@.status.active)].metadata.ownerReferences[?(@.uid=='${cron_uid}')].uid}")"
+     unfinished_jobs="$(kubectl -n webknossos get jobs -o json | python3 -c '
+     import json, sys
+     uid = sys.argv[1]
+     data = json.load(sys.stdin)
+     out = []
+     for j in data.get("items", []):
+         owners = [r.get("uid") for r in j.get("metadata", {}).get("ownerReferences", [])]
+         if uid not in owners:
+             continue
+         conds = {c.get("type"): c.get("status") for c in j.get("status", {}).get("conditions", [])}
+         if conds.get("Complete") != "True" and conds.get("Failed") != "True":
+             out.append(j["metadata"]["name"])
+     print(" ".join(out))
+     ' "$cron_uid")"
      active_pods="$(kubectl -n webknossos get pods -l app=webknossos-postgres-backup --field-selector=status.phase!=Succeeded,status.phase!=Failed -o name)"
-     if [ -n "$active_jobs" ] || [ -n "$active_pods" ]; then
-       echo "ABORT: wait for active backup job/pods to finish first (${active_pods:-cronjob active})" >&2
+     if [ -n "$unfinished_jobs" ] || [ -n "$active_pods" ]; then
+       echo "ABORT: wait for active backup job/pods to finish first (jobs=${unfinished_jobs:-none} pods=${active_pods:-none})" >&2
        exit 1
      fi
      job="pre-bookworm-$(date +%s)"
@@ -394,6 +408,10 @@ Bullseye-collated text indexes):
    TARGET_PG_IMAGE="postgres:15-bookworm@sha256:<digest-from-values.yaml>"
    bash -euo pipefail -s "$TARGET_PG_IMAGE" <<'EOF'
    target="$1"
+   if [[ ! "$target" =~ ^postgres:15-bookworm@sha256:[a-f0-9]{64}$ ]]; then
+     echo "ABORT: set TARGET_PG_IMAGE to the exact postgres:15-bookworm@sha256:<64-hex> pin" >&2
+     exit 1
+   fi
    kubectl -n webknossos set image deploy/postgres "postgres=${target}"
    kubectl -n webknossos rollout status deploy/postgres --timeout=180s
    live_image="$(kubectl -n webknossos get pod -l app=webknossos-postgres -o jsonpath='{.items[0].spec.containers[0].image}')"
@@ -434,28 +452,43 @@ Bullseye-collated text indexes):
    fi
    EOF
    ```
-5. **Bump `platform.revision`, restore Argo CD sync and backup CronJob, and verify WEBKNOSSOS**:
+5. **Bump `platform.revision`, sync parent first, restore backup CronJob, and verify WEBKNOSSOS**:
    Update `platform.revision` in your fleet repository to the release containing
-   this change, then restore each Application's recorded automated sync policy
-   from Step 1 (or manually sync `apps` and/or `webknossos` for any Application
-   whose effective `appAutoSync` policy is `false`). Because the CronJob
-   manifest omits `spec.suspend` and Argo CD uses ServerSideApply, explicitly
-   restore `cronjob/webknossos-postgres-backup` `spec.suspend` to its recorded
-   Step 2 value (`false` normally) when `postgresBackup.enabled: true`. Repeat
-   the status check until `app/webknossos` is `Synced`/`Healthy` at the new
-   revision, and wait for `deploy/webknossos` to report 1 available replica:
+   this change. Always reconcile **`apps` first** so `app/webknossos`'s live
+   `spec.source.targetRevision` advances to the new revision *before*
+   `webknossos` syncs (syncing `webknossos` early would roll PostgreSQL back to
+   `15-bullseye`):
+   - If `apps` had automated sync in Step 1, restore it (if `appAutoSync.webknossos`
+     is also `true`, `apps` sync restores `webknossos`'s automated sync too; if
+     `appAutoSync.webknossos` is `false`, wait until `app/webknossos`
+     `.spec.source.targetRevision` matches the new `platform.revision`, then
+     sync `webknossos` manually).
+   - If `apps` had manual sync in Step 1, sync `apps` manually first, confirm
+     `app/webknossos` `.spec.source.targetRevision` updated to the new
+     `platform.revision`, then sync `webknossos` manually (or restore its
+     recorded `automated` policy if `appAutoSync.webknossos` is `true`).
+   - Because the CronJob manifest omits `spec.suspend` and Argo CD uses
+     ServerSideApply, explicitly restore `cronjob/webknossos-postgres-backup`
+     `spec.suspend` to the Step 2 `orig_suspend` value (`false` normally) when
+     `postgresBackup.enabled: true`.
+   - Repeat the status check until `app/webknossos` is `Synced`/`Healthy` and
+     `.status.sync.revision` matches the target commit SHA (when
+     `platform.revision` is a release tag, compare against the commit SHA that
+     the tag resolves to), then wait for 1 available WEBKNOSSOS replica:
    ```bash
-   # Restore only the Applications that had automated sync enabled in Step 1:
+   # If apps had automated sync enabled in Step 1:
    kubectl -n argo patch app apps --type=merge -p '{"spec":{"syncPolicy":{"automated":{"prune":true,"selfHeal":true}}}}'
-   # If appAutoSync.webknossos is true (default), apps sync restores webknossos.spec.syncPolicy.automated.
-   # If appAutoSync.apps or appAutoSync.webknossos is false, sync the corresponding Application(s) manually instead.
 
-   # If postgresBackup.enabled: true, restore the recorded Step 2 suspend value (normally false) and verify:
-   kubectl -n webknossos patch cronjob webknossos-postgres-backup -p '{"spec":{"suspend":false}}'
+   # Wait until app/webknossos spec.source.targetRevision reflects the new platform.revision
+   # (required before running any manual sync of webknossos):
+   kubectl -n argo get app webknossos -o jsonpath='targetRev={.spec.source.targetRevision} sync={.status.sync.status} health={.status.health.status} resolvedRev={.status.sync.revision} automated={.spec.syncPolicy.automated}{"\n"}'
+
+   # If postgresBackup.enabled: true, restore the Step 2 orig_suspend value (normally false) and verify:
+   ORIG_SUSPEND="false"  # set to true if Step 2 recorded orig_suspend=true
+   kubectl -n webknossos patch cronjob webknossos-postgres-backup -p "{\"spec\":{\"suspend\":${ORIG_SUSPEND}}}"
    kubectl -n webknossos get cronjob webknossos-postgres-backup -o jsonpath='suspend={.spec.suspend}{"\n"}'
 
-   # Repeat until sync=Synced, health=Healthy, and rev matches your new platform.revision:
-   kubectl -n argo get app webknossos -o jsonpath='sync={.status.sync.status} health={.status.health.status} rev={.status.sync.revision} automated={.spec.syncPolicy.automated}{"\n"}'
+   # Wait until app/webknossos is Synced/Healthy at the resolved commit SHA and WEBKNOSSOS is available:
    kubectl -n webknossos wait --for=jsonpath='{.status.availableReplicas}'=1 deploy/webknossos --timeout=300s
    ```
 
