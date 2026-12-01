@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import http.client
 import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "check_webknossos_pairing.py"
@@ -133,6 +135,32 @@ class WebknossosPairingTests(unittest.TestCase):
         self.assertRegex(wk_digest, r"^sha256:[a-f0-9]{64}$")
         self.assertTrue(fossil_tag)
         self.assertRegex(fossil_digest, r"^sha256:[a-f0-9]{64}$")
+
+    def test_urlopen_retries_remote_disconnected(self) -> None:
+        class _FakeResp:
+            headers = {"Docker-Content-Digest": FAKE_DIGEST_A}
+
+            def read(self) -> bytes:
+                return b"ok"
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        req = pairing.urllib.request.Request("https://example.invalid/test")
+        calls = [
+            http.client.RemoteDisconnected("closed"),
+            http.client.RemoteDisconnected("closed again"),
+            _FakeResp(),
+        ]
+        with mock.patch.object(pairing.urllib.request, "urlopen", side_effect=calls) as mocked, \
+             mock.patch.object(pairing.time, "sleep"):
+            headers, body = pairing._urlopen_with_retries(req, retries=3)
+        self.assertEqual(mocked.call_count, 3)
+        self.assertEqual(headers["docker-content-digest"], FAKE_DIGEST_A)
+        self.assertEqual(body, b"ok")
 
 
 if __name__ == "__main__":
