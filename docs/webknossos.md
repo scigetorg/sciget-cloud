@@ -454,7 +454,10 @@ Bullseye-collated text indexes):
    ```
 5. **Bump `platform.revision`, sync parent first, restore backup CronJob, and verify WEBKNOSSOS**:
    Update `platform.revision` in your fleet repository to the release containing
-   this change. Always reconcile **`apps` first** so `app/webknossos`'s live
+   this change, and update or remove any cluster-level `webknossos.images.postgres`
+   override in the same fleet commit (otherwise `charts/apps` passes the old
+   `15-bullseye` override through and rolls PostgreSQL back after reindexing).
+   Always reconcile **`apps` first** so `app/webknossos`'s live
    `spec.source.targetRevision` advances to the new revision *before*
    `webknossos` syncs (syncing `webknossos` early would roll PostgreSQL back to
    `15-bullseye`):
@@ -474,7 +477,8 @@ Bullseye-collated text indexes):
    - Repeat the status check until `app/webknossos` is `Synced`/`Healthy` and
      `.status.sync.revision` matches the target commit SHA (when
      `platform.revision` is a release tag, compare against the commit SHA that
-     the tag resolves to), then wait for 1 available WEBKNOSSOS replica:
+     the tag resolves to), confirm `deploy/postgres` still runs `TARGET_PG_IMAGE`,
+     and wait for 1 available WEBKNOSSOS replica:
    ```bash
    # If apps had automated sync enabled in Step 1:
    kubectl -n argo patch app apps --type=merge -p '{"spec":{"syncPolicy":{"automated":{"prune":true,"selfHeal":true}}}}'
@@ -488,7 +492,8 @@ Bullseye-collated text indexes):
    kubectl -n webknossos patch cronjob webknossos-postgres-backup -p "{\"spec\":{\"suspend\":${ORIG_SUSPEND}}}"
    kubectl -n webknossos get cronjob webknossos-postgres-backup -o jsonpath='suspend={.spec.suspend}{"\n"}'
 
-   # Wait until app/webknossos is Synced/Healthy at the resolved commit SHA and WEBKNOSSOS is available:
+   # Confirm deploy/postgres was not reverted by a fleet image override, and WEBKNOSSOS is available:
+   kubectl -n webknossos get deploy postgres -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
    kubectl -n webknossos wait --for=jsonpath='{.status.availableReplicas}'=1 deploy/webknossos --timeout=300s
    ```
 
