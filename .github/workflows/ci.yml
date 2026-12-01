@@ -26,10 +26,19 @@ jobs:
         run: python3 -m pip install --no-cache-dir pyyaml pytest pytest-asyncio kubernetes-asyncio tornado
       - name: Update Helm chart dependencies
         run: |
-          helm dep up charts/argo
-          helm dep up charts/jupyter
-          helm dep up charts/monitoring
-          helm dep up charts/mounts
+          for chart in charts/argo charts/jupyter charts/monitoring charts/mounts; do
+            attempt=1
+            until helm dep up "$chart"; do
+              if [ "$attempt" -ge 4 ]; then
+                echo "ERROR: helm dep up $chart failed after $attempt attempts" >&2
+                exit 1
+              fi
+              delay=$((attempt * 5))
+              echo "WARN: helm dep up $chart failed (attempt $attempt); retrying in ${delay}s..." >&2
+              sleep "$delay"
+              attempt=$((attempt + 1))
+            done
+          done
       - name: Run Python unit and hardening tests
         run: |
           python3 -m pytest \

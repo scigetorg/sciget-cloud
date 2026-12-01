@@ -14,6 +14,7 @@ pairing and the Docker Hub manifest digests in CI ensures:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import re
 import sys
@@ -127,7 +128,7 @@ def _urlopen_with_retries(
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 headers = {k.lower(): v for k, v in resp.headers.items()}
                 return headers, resp.read()
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError) as exc:
             last_err = exc
             if isinstance(exc, urllib.error.HTTPError):
                 if 400 <= exc.code < 500 and exc.code != 429:
