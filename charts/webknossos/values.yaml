@@ -15,7 +15,7 @@ images:
   webknossos: scalableminds/webknossos:26.11.1@sha256:76eb8df839bc550a7a601e070285c2600656db83fabba58274d9c2410ffc8229
   postgres: postgres:15-bookworm@sha256:0cb925629e7eb35c77276f3165440d1670c35c2ddbe92b346c579299b75a520f
   fossildb: scalableminds/fossildb:master__529@sha256:50a7ba937466174824597ae5e93ad80c6961c669b09ad397f16c27eeb07813d8
-  redis: redis:7@sha256:20c18657015dfb6c5527c3d7a20930460e06ab305f69da147a554fb21e962c7d
+  redis: redis:7@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738
 
 persistence:
   binaryData:
@@ -84,7 +84,7 @@ existingSecret: ""
 # in organizationId, and mints a Silhouette session cookie via /api/auth/switch.
 jupyterhubAuth:
   enabled: false
-  image: python:3.12-slim@sha256:a0e2dd78cc679ddfffea960fe45ecfcff9ac2f68d67917a0edfcde5c2100151b
+  image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
   pathPrefix: /jh-auth
   hubPublicUrl: ""
   hubInternalUrl: http://hub.jupyter.svc.cluster.local:8081
