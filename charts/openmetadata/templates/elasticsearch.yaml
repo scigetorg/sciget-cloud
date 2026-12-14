@@ -1,0 +1,115 @@
+{{- $es := .Values.elasticsearch | default dict -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: elasticsearch
+  labels:
+    app: openmetadata-elasticsearch
+    {{- include "openmetadata.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: openmetadata-elasticsearch
+  template:
+    metadata:
+      labels:
+        app: openmetadata-elasticsearch
+        {{- include "openmetadata.labels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: elasticsearch
+          image: {{ .Values.images.elasticsearch | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: http
+              containerPort: 9200
+          env:
+            - name: discovery.type
+              value: single-node
+            # NetworkPolicy restricts TCP 9200 to the openmetadata pod only.
+            - name: xpack.security.enabled
+              value: "false"
+            - name: ES_JAVA_OPTS
+              value: {{ default "-Xms1g -Xmx2g" .Values.elasticsearchJavaOpts | quote }}
+            # Egress is blocked by NetworkPolicy, so disable background GeoIP downloads.
+            - name: ingest.geoip.downloader.enabled
+              value: "false"
+            {{- if not (default false $es.allowMmap) }}
+            # Avoid requiring elevated host vm.max_map_count on standard worker nodes.
+            - name: node.store.allow_mmap
+              value: "false"
+            {{- end }}
+          startupProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -ec
+                - 'curl -fsS "http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=5s" | grep -qE "\"status\":\"(green|yellow)\""'
+            periodSeconds: 10
+            timeoutSeconds: 8
+            failureThreshold: 30
+          readinessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -ec
+                - 'curl -fsS "http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=5s" | grep -qE "\"status\":\"(green|yellow)\""'
+            periodSeconds: 10
+            timeoutSeconds: 8
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /_cluster/health
+              port: http
+            initialDelaySeconds: 60
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            {{- toYaml .Values.resources.elasticsearch | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/elasticsearch/data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: openmetadata-elasticsearch-data
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: elasticsearch
+  labels:
+    app: openmetadata-elasticsearch
+    {{- include "openmetadata.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: openmetadata-elasticsearch
+  ports:
+    - name: http
+      port: 9200
+      targetPort: http

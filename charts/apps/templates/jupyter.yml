@@ -94,6 +94,17 @@
 {{- $wkHubSecretName := default "webknossos-oauth-secret" (get $wkAuth "hubSecretName") -}}
 {{- $wkRedirectUri := printf "https://%s%s/callback" $wkDomain $wkPathPrefix -}}
 {{- $wkLoginUrl := printf "https://%s%s/login" $wkDomain $wkPathPrefix -}}
+{{- $om := default (dict) .openmetadata -}}
+{{- $omIngress := default (dict) (get $om "ingress") -}}
+{{- $omAuth := default (dict) (get $om "jupyterhubAuth") -}}
+{{- $omIngressEnabled := and (default false (get $om "enabled")) (default false (get $omIngress "enabled")) -}}
+{{- $omAuthEnabled := and $omIngressEnabled (default false (get $omAuth "enabled")) -}}
+{{- $omDomain := default (printf "openmetadata.%s" .global.domain) (get $om "domain") -}}
+{{- $omPathPrefix := trimSuffix "/" (default "/jh-auth" (get $omAuth "pathPrefix")) -}}
+{{- $omClientId := default "service-openmetadata" (get $omAuth "clientId") -}}
+{{- $omHubSecretName := default "openmetadata-oauth-secret" (get $omAuth "hubSecretName") -}}
+{{- $omRedirectUri := printf "https://%s%s/callback" $omDomain $omPathPrefix -}}
+{{- $omPublicUrl := ternary (printf "https://%s" $omDomain) "" $omIngressEnabled -}}
 {{- with .jupyterhub -}}
 {{- with .hub -}}
 {{- with .config -}}
@@ -141,6 +152,15 @@ values: |
     allowedNamespace: webknossos
     allowedPodApp: webknossos-jh-auth
   {{- end }}
+  {{- if $omAuthEnabled }}
+  openmetadataOAuth:
+    enabled: true
+    serviceName: openmetadata
+    clientId: {{ $omClientId | quote }}
+    redirectUri: {{ $omRedirectUri | quote }}
+    allowedNamespace: openmetadata
+    allowedPodApp: openmetadata-jh-auth
+  {{- end }}
   jupyterhub:
     custom:
       userApproval:
@@ -162,6 +182,14 @@ values: |
         serviceName: webknossos
         clientId: {{ $wkClientId | quote }}
         redirectUri: {{ $wkRedirectUri | quote }}
+        oauthNoConfirm: true
+      {{- end }}
+      {{- if $omAuthEnabled }}
+      openmetadataOAuth:
+        enabled: true
+        serviceName: openmetadata
+        clientId: {{ $omClientId | quote }}
+        redirectUri: {{ $omRedirectUri | quote }}
         oauthNoConfirm: true
       {{- end }}
       {{- $lxcfs := default (dict) .lxcfs }}
@@ -224,9 +252,14 @@ values: |
         dynamic: { storageClass: {{ . | quote }} }
         {{- end }}
       extraResource: {{ $defaultResources | toYaml | nindent 8 }}
-      {{- if $wkAuthEnabled }}
+      {{- if or $wkAuthEnabled $omPublicUrl }}
       extraEnv:
+        {{- if $wkAuthEnabled }}
         SCIDESKTOP_WEBKNOSSOS_URL: {{ $wkLoginUrl | quote }}
+        {{- end }}
+        {{- if $omPublicUrl }}
+        SCIDESKTOP_OPENMETADATA_URL: {{ $omPublicUrl | quote }}
+        {{- end }}
       {{- end }}
       profileList:
       {{- if gt (len $profiles) 0 }}
@@ -272,15 +305,24 @@ values: |
         {{- with $approval.secretRevision }}
         neurocloud.neurodesk.org/user-approval-secrets-revision: {{ . | quote }}
         {{- end }}
-{{- if $wkAuthEnabled }}
+{{- if or $wkAuthEnabled $omAuthEnabled }}
       extraEnv:
+{{- if $wkAuthEnabled }}
         WEBKNOSSOS_OAUTH_CLIENT_SECRET:
           valueFrom:
             secretKeyRef:
               name: {{ $wkHubSecretName | quote }}
               key: client-secret
 {{- end }}
-{{- if or $ga4MeasurementId $wkAuthEnabled }}
+{{- if $omAuthEnabled }}
+        OPENMETADATA_OAUTH_CLIENT_SECRET:
+          valueFrom:
+            secretKeyRef:
+              name: {{ $omHubSecretName | quote }}
+              key: client-secret
+{{- end }}
+{{- end }}
+{{- if or $ga4MeasurementId $wkAuthEnabled $omPublicUrl }}
       templatePaths:
       - /usr/local/etc/jupyterhub/templates
       extraFiles:
@@ -288,12 +330,19 @@ values: |
           mountPath: /usr/local/etc/jupyterhub/templates/page.html
           stringData: |
             {% extends "templates/page.html" %}
-{{- if $wkAuthEnabled }}
+{{- if or $wkAuthEnabled $omPublicUrl }}
             {% block nav_bar_left_items %}
               {{ "{{ super() }}" }}
+{{- if $wkAuthEnabled }}
               <li class="nav-item">
                 <a class="nav-link" href="{{ $wkLoginUrl }}" target="_blank" rel="noopener noreferrer">WEBKNOSSOS</a>
               </li>
+{{- end }}
+{{- if $omPublicUrl }}
+              <li class="nav-item">
+                <a class="nav-link" href="{{ $omPublicUrl }}" target="_blank" rel="noopener noreferrer">OpenMetadata</a>
+              </li>
+{{- end }}
             {% endblock nav_bar_left_items %}
 {{- end }}
 {{- if $ga4MeasurementId }}

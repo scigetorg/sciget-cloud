@@ -53,6 +53,7 @@ python3 -m unittest discover -s charts/jupyter/tests -p 'test_*.py'
 python3 -m unittest discover -s charts/mounts/tests -p 'test_*.py'
 python3 -m unittest discover -s charts/security/tests -p 'test_*.py'
 python3 -m unittest discover -s charts/webknossos/tests -p 'test_*.py'
+python3 -m unittest discover -s charts/openmetadata/tests -p 'test_*.py'
 python3 -m unittest discover -s images/home-image-csi -p 'test_*.py'
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```

@@ -1,0 +1,85 @@
+{{- if .Values.ingress.enabled }}
+{{- $authCfg := .Values.auth | default dict -}}
+{{- $jh := .Values.jupyterhubAuth | default dict -}}
+{{- if and (not $jh.enabled) (not (default false $authCfg.allowPublicBasicAuth)) -}}
+{{- fail "openmetadata.ingress.enabled=true requires jupyterhubAuth.enabled=true (set auth.allowPublicBasicAuth=true only if you explicitly accept public basic auth)" -}}
+{{- end -}}
+{{- $internalOidc := true -}}
+{{- if hasKey $jh "internalOidcEndpoints" -}}
+{{- $internalOidc = $jh.internalOidcEndpoints -}}
+{{- end -}}
+{{- if and $jh.enabled (not $internalOidc) (not (default false $jh.exposeOidcDiscovery)) -}}
+{{- fail "openmetadata.jupyterhubAuth.internalOidcEndpoints=false requires exposeOidcDiscovery=true so OpenMetadata can fetch discovery, JWKS, and token endpoints over HTTPS" -}}
+{{- end -}}
+{{- $secretName := default "openmetadata-tls" (get (.Values.tls | default dict) "secretName") -}}
+{{- $auth := $jh -}}
+{{- $pathPrefix := trimSuffix "/" (default "/jh-auth" $auth.pathPrefix) -}}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: openmetadata
+  labels:
+    {{- include "openmetadata.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  tls:
+    - hosts:
+        - {{ required "openmetadata domain must be set" .Values.domain }}
+      secretName: {{ $secretName }}
+  rules:
+    - host: {{ required "openmetadata domain must be set" .Values.domain }}
+      http:
+        paths:
+          {{- if $auth.enabled }}
+          # Expose only browser-facing OAuth/OIDC endpoints publicly; keep
+          # /token, /.well-known/*, and /healthz internal unless explicitly enabled.
+          - path: {{ printf "%s/authorize" $pathPrefix }}
+            pathType: Exact
+            backend:
+              service:
+                name: openmetadata-jh-auth
+                port:
+                  number: 8080
+          - path: {{ printf "%s/callback" $pathPrefix }}
+            pathType: Exact
+            backend:
+              service:
+                name: openmetadata-jh-auth
+                port:
+                  number: 8080
+          {{- if $auth.exposeOidcDiscovery }}
+          - path: {{ printf "%s/.well-known/openid-configuration" $pathPrefix }}
+            pathType: Exact
+            backend:
+              service:
+                name: openmetadata-jh-auth
+                port:
+                  number: 8080
+          - path: {{ printf "%s/.well-known/jwks.json" $pathPrefix }}
+            pathType: Exact
+            backend:
+              service:
+                name: openmetadata-jh-auth
+                port:
+                  number: 8080
+          - path: {{ printf "%s/token" $pathPrefix }}
+            pathType: Exact
+            backend:
+              service:
+                name: openmetadata-jh-auth
+                port:
+                  number: 8080
+          {{- end }}
+          {{- end }}
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: openmetadata
+                port:
+                  number: 8585
+{{- end }}

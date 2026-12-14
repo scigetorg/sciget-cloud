@@ -1,0 +1,236 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $ingressNs := default "traefik" .Values.networkPolicy.ingressNamespace -}}
+{{- $jh := .Values.jupyterhubAuth | default dict -}}
+{{- $hubNs := default "jupyter" $jh.hubNamespace -}}
+{{- $oidcEnabled := and .Values.ingress.enabled $jh.enabled -}}
+{{- $internalOidc := true -}}
+{{- if hasKey $jh "internalOidcEndpoints" -}}
+{{- $internalOidc = $jh.internalOidcEndpoints -}}
+{{- end -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openmetadata-app
+  labels:
+    {{- include "openmetadata.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: openmetadata
+  policyTypes:
+    - Ingress
+    - Egress
+  {{- if .Values.ingress.enabled }}
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ingressNs | quote }}
+        {{- if .Values.networkPolicy.allowJupyterNotebooks }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $hubNs | quote }}
+          podSelector:
+            matchLabels:
+              app: jupyterhub
+              component: singleuser-server
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 8585
+  {{- else }}
+  # Default-deny all cluster ingress during private bootstrap/verification.
+  # Operators reach the pod via `kubectl -n openmetadata port-forward svc/openmetadata 8585:8585`.
+  ingress: []
+  {{- end }}
+  egress:
+    # Cluster DNS resolution (CoreDNS in kube-system only)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Internal PostgreSQL
+    - to:
+        - podSelector:
+            matchLabels:
+              app: openmetadata-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    # Internal Elasticsearch
+    - to:
+        - podSelector:
+            matchLabels:
+              app: openmetadata-elasticsearch
+      ports:
+        - protocol: TCP
+          port: 9200
+    {{- if $oidcEnabled }}
+    # Internal JupyterHub -> OIDC broker (discovery, JWKS, token exchange/refresh)
+    - to:
+        - podSelector:
+            matchLabels:
+              app: openmetadata-jh-auth
+      ports:
+        - protocol: TCP
+          port: 8080
+    {{- if not $internalOidc }}
+    # Allow HTTPS via Traefik if operator switches OIDC server-to-server calls to public HTTPS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ingressNs | quote }}
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
+    {{- end }}
+{{- if $oidcEnabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openmetadata-jh-auth
+  labels:
+    {{- include "openmetadata.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: openmetadata-jh-auth
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ingressNs | quote }}
+        - podSelector:
+            matchLabels:
+              app: openmetadata
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Internal JupyterHub OAuth2 token exchange & /hub/api/user identity check
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $hubNs | quote }}
+          podSelector:
+            matchLabels:
+              app: jupyterhub
+              component: hub
+      ports:
+        - protocol: TCP
+          port: 8081
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openmetadata-postgres
+  labels:
+    {{- include "openmetadata.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: openmetadata-postgres
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: openmetadata
+        {{- if (.Values.postgresBackup).enabled }}
+        - podSelector:
+            matchLabels:
+              app: openmetadata-postgres-backup
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 5432
+  egress: []
+{{- if (.Values.postgresBackup).enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openmetadata-postgres-backup
+  labels:
+    {{- include "openmetadata.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: openmetadata-postgres-backup
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app: openmetadata-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openmetadata-elasticsearch
+  labels:
+    {{- include "openmetadata.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: openmetadata-elasticsearch
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: openmetadata
+      ports:
+        - protocol: TCP
+          port: 9200
+  egress: []
+{{- end }}

@@ -1,0 +1,306 @@
+{{- $secretName := include "openmetadata.secretName" . -}}
+{{- $auth := .Values.auth | default dict -}}
+{{- $jh := .Values.jupyterhubAuth | default dict -}}
+{{- if and .Values.ingress.enabled (not $jh.enabled) (not (default false $auth.allowPublicBasicAuth)) -}}
+{{- fail "openmetadata.ingress.enabled=true requires jupyterhubAuth.enabled=true (set auth.allowPublicBasicAuth=true only if you explicitly accept public basic auth)" -}}
+{{- end -}}
+{{- $oidcEnabled := and .Values.ingress.enabled $jh.enabled -}}
+{{- $pathPrefix := trimSuffix "/" (default "/jh-auth" $jh.pathPrefix) -}}
+{{- $domain := "" -}}
+{{- if $oidcEnabled -}}
+{{- $domain = required "openmetadata domain must be set when ingress.enabled and jupyterhubAuth.enabled are true" .Values.domain -}}
+{{- end -}}
+{{- $internalOidc := true -}}
+{{- if hasKey $jh "internalOidcEndpoints" -}}
+{{- $internalOidc = $jh.internalOidcEndpoints -}}
+{{- end -}}
+{{- $enableSelfSignup := true -}}
+{{- if hasKey $auth "enableSelfSignup" -}}
+{{- $enableSelfSignup = $auth.enableSelfSignup -}}
+{{- end -}}
+{{- $oidcIssuer := printf "https://%s%s" $domain $pathPrefix -}}
+{{- $oidcBaseInternal := printf "http://openmetadata-jh-auth:8080%s" $pathPrefix -}}
+{{- $oidcDiscoveryUri := ternary (printf "%s/.well-known/openid-configuration" $oidcBaseInternal) (printf "%s/.well-known/openid-configuration" $oidcIssuer) $internalOidc -}}
+{{- $oidcJwksUri := ternary (printf "%s/.well-known/jwks.json" $oidcBaseInternal) (printf "%s/.well-known/jwks.json" $oidcIssuer) $internalOidc -}}
+{{- $publicKeys := list "http://localhost:8585/api/v1/system/config/jwks" -}}
+{{- if $oidcEnabled -}}
+{{- $publicKeys = append $publicKeys $oidcJwksUri -}}
+{{- end -}}
+{{- $sharedEnv := list
+  (dict "name" "OPENMETADATA_OPTS" "value" (default "-Xms1g -Xmx2g" .Values.serverJavaOpts))
+  (dict "name" "SERVER_PORT" "value" "8585")
+  (dict "name" "SERVER_ADMIN_PORT" "value" "8586")
+  (dict "name" "DB_DRIVER_CLASS" "value" "org.postgresql.Driver")
+  (dict "name" "DB_SCHEME" "value" "postgresql")
+  (dict "name" "DB_HOST" "value" "postgres")
+  (dict "name" "DB_PORT" "value" "5432")
+  (dict "name" "OM_DATABASE" "value" "openmetadata_db")
+  (dict "name" "DB_USER" "value" "openmetadata_user")
+  (dict "name" "DB_PARAMS" "value" "sslmode=disable")
+  (dict "name" "SEARCH_TYPE" "value" "elasticsearch")
+  (dict "name" "ELASTICSEARCH_HOST" "value" "elasticsearch")
+  (dict "name" "ELASTICSEARCH_PORT" "value" "9200")
+  (dict "name" "ELASTICSEARCH_SCHEME" "value" "http")
+  (dict "name" "PIPELINE_SERVICE_CLIENT_ENABLED" "value" "false")
+  (dict "name" "SECURITY_CONFIG_SOURCE" "value" "ENV")
+  (dict "name" "RSA_PRIVATE_KEY_FILE_PATH" "value" "/etc/openmetadata/keys/private_key.der")
+  (dict "name" "RSA_PUBLIC_KEY_FILE_PATH" "value" "/etc/openmetadata/keys/public_key.der")
+  (dict "name" "JWT_ISSUER" "value" (default "openmetadata.example.org" $auth.jwtIssuer))
+  (dict "name" "JWT_KEY_ID" "value" (default "openmetadata-jwt-v1" $auth.jwtKeyId))
+  (dict "name" "AUTHORIZER_CLASS_NAME" "value" "org.openmetadata.service.security.DefaultAuthorizer")
+  (dict "name" "AUTHORIZER_REQUEST_FILTER" "value" "org.openmetadata.service.security.JwtFilter")
+  (dict "name" "AUTHORIZER_ADMIN_PRINCIPALS" "value" "[]")
+  (dict "name" "AUTHORIZER_ADMIN_EMAILS" "value" (($auth.adminEmails | default list) | toJson))
+  (dict "name" "AUTHORIZER_BOT_DOMAIN" "value" (default "bots.openmetadata.sciget.org" $auth.botDomain))
+  (dict "name" "AUTHORIZER_USE_ROLES_FROM_PROVIDER" "value" "false")
+  (dict "name" "AUTHORIZER_ENFORCE_PRINCIPAL_DOMAIN" "value" "false")
+  (dict "name" "AUTHENTICATION_EMAIL_CLAIM" "value" "email")
+  (dict "name" "AUTHENTICATION_DISPLAY_NAME_CLAIM" "value" "name")
+  (dict "name" "AUTHENTICATION_JWT_PRINCIPAL_CLAIMS_MAPPING" "value" "[]")
+  (dict "name" "AUTHENTICATION_PUBLIC_KEYS" "value" ($publicKeys | toJson))
+  (dict "name" "AUTHENTICATION_SESSION_EXPIRY" "value" (toString (default 86400 $auth.sessionExpirySeconds)))
+  (dict "name" "FORCE_SECURE_SESSION_COOKIE" "value" (ternary "true" "false" .Values.ingress.enabled))
+-}}
+{{- if $oidcEnabled -}}
+{{- $sharedEnv = concat $sharedEnv (list
+  (dict "name" "AUTHENTICATION_PROVIDER" "value" "custom-oidc")
+  (dict "name" "AUTHENTICATION_CLIENT_TYPE" "value" "confidential")
+  (dict "name" "AUTHENTICATION_RESPONSE_TYPE" "value" "code")
+  (dict "name" "CUSTOM_OIDC_AUTHENTICATION_PROVIDER_NAME" "value" (default "JupyterHub" $jh.providerName))
+  (dict "name" "AUTHENTICATION_AUTHORITY" "value" $oidcIssuer)
+  (dict "name" "AUTHENTICATION_CLIENT_ID" "value" (default "openmetadata-server" $jh.oidcClientId))
+  (dict "name" "AUTHENTICATION_ENABLE_SELF_SIGNUP" "value" (ternary "true" "false" $enableSelfSignup))
+  (dict "name" "AUTHENTICATION_ENABLE_AUTO_REDIRECT" "value" "true")
+  (dict "name" "OIDC_TYPE" "value" "custom-oidc")
+  (dict "name" "OIDC_CLIENT_ID" "value" (default "openmetadata-server" $jh.oidcClientId))
+  (dict "name" "OIDC_SCOPE" "value" "openid email profile")
+  (dict "name" "OIDC_DISCOVERY_URI" "value" $oidcDiscoveryUri)
+  (dict "name" "OIDC_USE_NONCE" "value" "true")
+  (dict "name" "OIDC_PREFERRED_JWS" "value" "RS256")
+  (dict "name" "OIDC_RESPONSE_TYPE" "value" "code")
+  (dict "name" "OIDC_DISABLE_PKCE" "value" "false")
+  (dict "name" "OIDC_CALLBACK" "value" (printf "https://%s/callback" $domain))
+  (dict "name" "OIDC_SERVER_URL" "value" (printf "https://%s" $domain))
+  (dict "name" "OIDC_CLIENT_AUTH_METHOD" "value" "client_secret_post")
+) -}}
+{{- else -}}
+{{- $sharedEnv = concat $sharedEnv (list
+  (dict "name" "AUTHENTICATION_PROVIDER" "value" "basic")
+  (dict "name" "AUTHENTICATION_CLIENT_TYPE" "value" "public")
+  (dict "name" "AUTHENTICATION_ENABLE_SELF_SIGNUP" "value" "false")
+  (dict "name" "AUTHENTICATION_ENABLE_AUTO_REDIRECT" "value" "false")
+) -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openmetadata
+  labels:
+    app: openmetadata
+    {{- include "openmetadata.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: openmetadata
+  template:
+    metadata:
+      labels:
+        app: openmetadata
+        {{- include "openmetadata.labels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: wait-for-deps
+          image: {{ .Values.jupyterhubAuth.image | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          command:
+            - python3
+            - -c
+            - |
+              import socket, sys, time, urllib.request
+              def wait_tcp(host, port):
+                  for _ in range(120):
+                      try:
+                          with socket.create_connection((host, port), timeout=2):
+                              print(f"{host}:{port} ready", flush=True)
+                              return
+                      except OSError:
+                          time.sleep(2)
+                  raise SystemExit(f"Timed out waiting for {host}:{port}")
+              def wait_http(url):
+                  for _ in range(120):
+                      try:
+                          with urllib.request.urlopen(url, timeout=3) as resp:
+                              if 200 <= resp.status < 300:
+                                  print(f"{url} ready ({resp.status})", flush=True)
+                                  return
+                      except Exception:
+                          time.sleep(2)
+                  raise SystemExit(f"Timed out waiting for {url}")
+              wait_tcp("postgres", 5432)
+              wait_http("http://elasticsearch:9200/_cluster/health?wait_for_status=yellow&timeout=5s")
+              if sys.argv[1:]:
+                  wait_http(sys.argv[1])
+            {{- if $oidcEnabled }}
+            - {{ printf "%s/healthz" $oidcBaseInternal | quote }}
+            {{- end }}
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+        - name: migrate-db
+          image: {{ .Values.images.openmetadata | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          command:
+            - /bin/bash
+            - ./bootstrap/openmetadata-ops.sh
+            - migrate
+          env:
+            {{- toYaml $sharedEnv | nindent 12 }}
+            - name: DB_USER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: postgres-password
+            - name: FERNET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: fernet-key
+            {{- if $oidcEnabled }}
+            - name: OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: oidc-client-secret
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources.openmetadata | nindent 12 }}
+          volumeMounts:
+            - name: rsa-keys
+              mountPath: /etc/openmetadata/keys
+              readOnly: true
+            - name: logs
+              mountPath: /opt/openmetadata/logs
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: openmetadata
+          image: {{ .Values.images.openmetadata | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: http
+              containerPort: 8585
+            - name: admin
+              containerPort: 8586
+          env:
+            {{- toYaml $sharedEnv | nindent 12 }}
+            - name: DB_USER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: postgres-password
+            - name: FERNET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: fernet-key
+            {{- if $oidcEnabled }}
+            - name: OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: oidc-client-secret
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /healthcheck
+              port: admin
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /api/v1/system/health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /healthcheck
+              port: admin
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            {{- toYaml .Values.resources.openmetadata | nindent 12 }}
+          volumeMounts:
+            - name: rsa-keys
+              mountPath: /etc/openmetadata/keys
+              readOnly: true
+            - name: logs
+              mountPath: /opt/openmetadata/logs
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: rsa-keys
+          secret:
+            secretName: {{ $secretName }}
+            defaultMode: 0440
+            items:
+              - key: rsa-private-key-der
+                path: private_key.der
+              - key: rsa-public-key-der
+                path: public_key.der
+        - name: logs
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openmetadata
+  labels:
+    app: openmetadata
+    {{- include "openmetadata.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: openmetadata
+  ports:
+    - name: http
+      port: 8585
+      targetPort: http

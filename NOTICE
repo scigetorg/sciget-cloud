@@ -31,7 +31,12 @@ Third-Party Components and Notices
    licensed under GNU AGPLv3. Operators modifying or redistributing WEBKNOSSOS
    container images must comply with AGPLv3 source-availability terms.
 
-5. Upstream Helm Charts & Tools
+5. OpenMetadata (Apache-2.0) and Elasticsearch (Elastic License 2.0 / SSPL-1.0 / AGPL-3.0)
+   charts/openmetadata/ deploys upstream OpenMetadata server images published by
+   OpenMetadata (https://github.com/open-metadata/OpenMetadata) under Apache-2.0
+   and paired Elasticsearch images from Elastic (https://www.elastic.co/).
+
+6. Upstream Helm Charts & Tools
    This platform references upstream charts from Argo Project (Apache-2.0),
    cert-manager (Apache-2.0), Zero to JupyterHub (BSD-3-Clause),
    prometheus-community (Apache-2.0), Grafana Labs (AGPL-3.0 / Apache-2.0),

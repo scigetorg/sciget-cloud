@@ -46,6 +46,7 @@ jobs:
             charts/mounts/tests \
             charts/security/tests \
             charts/webknossos/tests \
+            charts/openmetadata/tests \
             images/home-image-csi/test_driver.py \
             scripts/test_glycin_policy.py \
             scripts/test_home_nfs.py \
@@ -53,6 +54,8 @@ jobs:
             tests
       - name: Verify WEBKNOSSOS and FossilDB image pairing
         run: python3 scripts/check_webknossos_pairing.py
+      - name: Verify OpenMetadata and Elasticsearch image pairing
+        run: python3 scripts/check_openmetadata_pairing.py
       - name: Verify Helm renders for all example clusters
         run: |
           for ex in examples/openstack-magnum examples/k3s-generic; do
@@ -65,7 +68,7 @@ jobs:
           done
       - name: Check no secrets, private keys, or production identifiers exist in platform repo
         run: |
-          if git grep -n "AGE-SECRET-KEY-\|BEGIN OPENSSH PRIVATE KEY\|ENC\[AES256_GCM" -- ':!tests/' ':!docs/' ':!SECURITY.md' ':!AGENTS.md' ':!.github/workflows/ci.yml'; then
+          if git grep -nE "AGE-SECRET-KEY-|BEGIN (OPENSSH |RSA |EC |ENCRYPTED )?PRIVATE KEY|ENC\[AES256_GCM" -- ':!tests/' ':!docs/' ':!SECURITY.md' ':!AGENTS.md' ':!.github/workflows/ci.yml'; then
             echo "ERROR: Secret material found in public platform repo!" >&2
             exit 1
           fi

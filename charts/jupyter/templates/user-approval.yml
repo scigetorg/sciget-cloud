@@ -16,6 +16,8 @@ data:
 {{ .Files.Get "files/image_releases.py" | indent 4 }}
   webknossos_oauth.py: |
 {{ .Files.Get "files/webknossos_oauth.py" | indent 4 }}
+  openmetadata_oauth.py: |
+{{ .Files.Get "files/openmetadata_oauth.py" | indent 4 }}
   dual_auth.py: |
 {{ .Files.Get "files/dual_auth.py" | indent 4 }}
 ---

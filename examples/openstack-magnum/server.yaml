@@ -89,3 +89,17 @@ webknossos:
   nodeSelector:
     workload: core
   storageClassName: standard
+
+openmetadata:
+  enabled: false
+  domain: openmetadata.example.org
+  existingSecret: openmetadata-secrets
+  auth:
+    adminEmails: []
+    jwtIssuer: openmetadata.example.org
+  jupyterhubAuth:
+    enabled: false
+    usernameEmailDomain: github.example.org
+  nodeSelector:
+    workload: core
+  storageClassName: standard

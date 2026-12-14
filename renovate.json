@@ -14,7 +14,8 @@
     "dependencies"
   ],
   "includePaths": [
-    "charts/webknossos/values.yaml"
+    "charts/webknossos/values.yaml",
+    "charts/openmetadata/values.yaml"
   ],
   "enabledManagers": [
     "custom.regex"
@@ -30,6 +31,19 @@
         "(?:^|\\r?\\n)  webknossos:[ \\t]+[\"']?(?<depName>scalableminds/webknossos):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
         "(?:^|\\r?\\n)  postgres:[ \\t]+[\"']?(?<depName>postgres):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
         "(?:^|\\r?\\n)  redis:[ \\t]+[\"']?(?<depName>redis):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
+        "(?:^|\\r?\\n)  image:[ \\t]+[\"']?(?<depName>python):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "description": "Track explicitly allowlisted digest-pinned images in charts/openmetadata/values.yaml (excluding elasticsearch, which is paired with OpenMetadata via CI).",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^charts/openmetadata/values\\.yaml$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\r?\\n)  openmetadata:[ \\t]+[\"']?(?<depName>openmetadata/server):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
+        "(?:^|\\r?\\n)  postgres:[ \\t]+[\"']?(?<depName>postgres):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
         "(?:^|\\r?\\n)  image:[ \\t]+[\"']?(?<depName>python):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)"
       ],
       "datasourceTemplate": "docker"
@@ -53,6 +67,22 @@
       ]
     },
     {
+      "description": "Track OpenMetadata SemVer releases (X.Y.Z) only; ignore RC/snapshot tags.",
+      "matchPackageNames": [
+        "openmetadata/server"
+      ],
+      "sourceUrl": "https://github.com/open-metadata/OpenMetadata",
+      "versioning": "semver",
+      "allowedVersions": "/^\\d+\\.\\d+\\.\\d+$/",
+      "pinDigests": true,
+      "addLabels": [
+        "openmetadata"
+      ],
+      "prBodyNotes": [
+        "Before merging, review upstream release notes and `docker/docker-compose-quickstart/docker-compose-postgres.yml` for this OpenMetadata tag. If upstream changed the paired Elasticsearch tag, CI will fail until `images.elasticsearch` in `charts/openmetadata/values.yaml` is updated in the same PR."
+      ]
+    },
+    {
       "description": "Hold PostgreSQL, Redis, and Python bridge images on their pinned tag series (never auto-bump Postgres major version against retained PVCs).",
       "matchPackageNames": [
         "postgres",
@@ -68,6 +98,9 @@
     },
     {
       "description": "Group WEBKNOSSOS runtime base image digest refreshes into one PR.",
+      "matchFileNames": [
+        "charts/webknossos/values.yaml"
+      ],
       "matchPackageNames": [
         "postgres",
         "redis",
@@ -80,6 +113,24 @@
       "groupName": "webknossos base image digests",
       "addLabels": [
         "webknossos"
+      ]
+    },
+    {
+      "description": "Group OpenMetadata runtime base image digest refreshes into one PR.",
+      "matchFileNames": [
+        "charts/openmetadata/values.yaml"
+      ],
+      "matchPackageNames": [
+        "postgres",
+        "python"
+      ],
+      "matchUpdateTypes": [
+        "digest"
+      ],
+      "pinDigests": true,
+      "groupName": "openmetadata base image digests",
+      "addLabels": [
+        "openmetadata"
       ]
     }
   ]
