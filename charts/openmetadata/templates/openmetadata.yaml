@@ -69,6 +69,7 @@
   (dict "name" "CUSTOM_OIDC_AUTHENTICATION_PROVIDER_NAME" "value" (default "JupyterHub" $jh.providerName))
   (dict "name" "AUTHENTICATION_AUTHORITY" "value" $oidcIssuer)
   (dict "name" "AUTHENTICATION_CLIENT_ID" "value" (default "openmetadata-server" $jh.oidcClientId))
+  (dict "name" "AUTHENTICATION_CALLBACK_URL" "value" (printf "https://%s/callback" $domain))
   (dict "name" "AUTHENTICATION_ENABLE_SELF_SIGNUP" "value" (ternary "true" "false" $enableSelfSignup))
   (dict "name" "AUTHENTICATION_ENABLE_AUTO_REDIRECT" "value" "true")
   (dict "name" "OIDC_TYPE" "value" "custom-oidc")

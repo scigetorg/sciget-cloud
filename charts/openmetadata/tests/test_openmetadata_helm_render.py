@@ -125,6 +125,10 @@ class OpenMetadataHelmRenderTest(unittest.TestCase):
         env = {e["name"]: e for e in om_ctr["env"]}
         self.assertEqual(env["AUTHENTICATION_PROVIDER"]["value"], "custom-oidc")
         self.assertEqual(env["AUTHENTICATION_CLIENT_TYPE"]["value"], "confidential")
+        self.assertEqual(
+            env["AUTHENTICATION_CALLBACK_URL"]["value"],
+            "https://openmetadata.example.org/callback",
+        )
         self.assertEqual(env["OIDC_DISABLE_PKCE"]["value"], "false")
         self.assertEqual(env["OIDC_USE_NONCE"]["value"], "true")
         self.assertEqual(env["FORCE_SECURE_SESSION_COOKIE"]["value"], "true")
@@ -238,7 +242,10 @@ class OpenMetadataHelmRenderTest(unittest.TestCase):
             om_env["OIDC_DISCOVERY_URI"],
             "https://openmetadata.example.org/jh-auth/.well-known/openid-configuration",
         )
-        self.assertNotIn("AUTHENTICATION_CALLBACK_URL", om_env)
+        self.assertEqual(
+            om_env["AUTHENTICATION_CALLBACK_URL"],
+            "https://openmetadata.example.org/callback",
+        )
         jh_env = {
             e["name"]: e["value"]
             for e in by_kind_name[("Deployment", "openmetadata-jh-auth")]["spec"]["template"]["spec"]["containers"][0]["env"]
