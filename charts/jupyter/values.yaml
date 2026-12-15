@@ -37,6 +37,14 @@ webknossosOAuth:
   allowedNamespace: webknossos
   allowedPodApp: webknossos-jh-auth
 
+openmetadataOAuth:
+  enabled: false
+  serviceName: openmetadata
+  clientId: service-openmetadata
+  redirectUri: ""
+  allowedNamespace: openmetadata
+  allowedPodApp: openmetadata-jh-auth
+
 jupyterhub:
   custom:
     # Bump when editing files/image_releases.py. The module is mounted from a
@@ -45,6 +53,9 @@ jupyterhub:
     # Kept in sync with sha256(files/webknossos_oauth.py)[:12] (verified by unit
     # tests) so edits to webknossos_oauth.py update the Hub Secret and roll the Hub.
     webknossosOAuthModuleSha256: "e38bed1fe7f5"
+    # Kept in sync with sha256(files/openmetadata_oauth.py)[:12] (verified by unit
+    # tests) so edits to openmetadata_oauth.py update the Hub Secret and roll the Hub.
+    openmetadataOAuthModuleSha256: "2caba7329caf"
     homeResize:
       enabled: false
       thresholdPercent: 95
@@ -1064,6 +1075,14 @@ jupyterhub:
         from webknossos_oauth import install as _install_webknossos_oauth
 
         _install_webknossos_oauth(c, get_config)
+      openmetadata-oauth: |
+        import sys
+
+        if "/opt/neurocloud" not in sys.path:
+            sys.path.insert(0, "/opt/neurocloud")
+        from openmetadata_oauth import install as _install_openmetadata_oauth
+
+        _install_openmetadata_oauth(c, get_config)
       zz-node-readiness.py: |
         import asyncio
         import inspect

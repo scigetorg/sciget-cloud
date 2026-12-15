@@ -38,7 +38,7 @@ metadata:
   name: workloads
   namespace: argo
 spec:
-  description: Tenant and observability Applications (jupyter, home-nfs, webknossos, monitoring, traefik)
+  description: Tenant and observability Applications (jupyter, home-nfs, webknossos, openmetadata, monitoring, traefik)
   sourceRepos:
   - {{ $platformRepo | quote }}
   - {{ $configRepo | quote }}
@@ -49,6 +49,8 @@ spec:
   - namespace: home-nfs
     name: in-cluster
   - namespace: webknossos
+    name: in-cluster
+  - namespace: openmetadata
     name: in-cluster
   - namespace: monitoring
     name: in-cluster

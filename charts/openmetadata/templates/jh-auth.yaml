@@ -1,0 +1,180 @@
+{{- if and .Values.ingress.enabled (.Values.jupyterhubAuth).enabled }}
+{{- $secretName := include "openmetadata.secretName" . -}}
+{{- $auth := .Values.jupyterhubAuth -}}
+{{- $domain := required "openmetadata domain must be set when jupyterhubAuth.enabled is true" .Values.domain -}}
+{{- $hubPublicUrl := required "openmetadata.jupyterhubAuth.hubPublicUrl must be set" $auth.hubPublicUrl -}}
+{{- $pathPrefix := trimSuffix "/" (default "/jh-auth" $auth.pathPrefix) -}}
+{{- $internalOidc := true -}}
+{{- if hasKey $auth "internalOidcEndpoints" -}}
+{{- $internalOidc = $auth.internalOidcEndpoints -}}
+{{- end -}}
+{{- $bridgeScript := .Files.Get "files/jh_oidc_bridge.py" -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openmetadata-jh-auth-code
+  labels:
+    app: openmetadata-jh-auth
+    {{- include "openmetadata.labels" . | nindent 4 }}
+data:
+  jh_oidc_bridge.py: |
+{{ $bridgeScript | indent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openmetadata-jh-auth
+  labels:
+    app: openmetadata-jh-auth
+    {{- include "openmetadata.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  # Recreate keeps the single in-memory auth-code and refresh-family store coherent.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: openmetadata-jh-auth
+  template:
+    metadata:
+      labels:
+        app: openmetadata-jh-auth
+        {{- include "openmetadata.labels" . | nindent 8 }}
+      annotations:
+        checksum/bridge-code: {{ $bridgeScript | sha256sum | quote }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: jh-oidc-bridge
+          image: {{ $auth.image | quote }}
+          command:
+            - python3
+            - -u
+            - /opt/bridge/jh_oidc_bridge.py
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: LISTEN_HOST
+              value: "0.0.0.0"
+            - name: LISTEN_PORT
+              value: "8080"
+            - name: PATH_PREFIX
+              value: {{ $pathPrefix | quote }}
+            - name: PUBLIC_ORIGIN
+              value: {{ printf "https://%s" $domain | quote }}
+            - name: INTERNAL_ORIGIN
+              value: "http://openmetadata-jh-auth:8080"
+            - name: INTERNAL_OIDC_ENDPOINTS
+              value: {{ ternary "true" "false" $internalOidc | quote }}
+            - name: OIDC_CLIENT_ID
+              value: {{ default "openmetadata-server" $auth.oidcClientId | quote }}
+            - name: OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: oidc-client-secret
+            - name: OIDC_REDIRECT_URI
+              value: {{ printf "https://%s/callback" $domain | quote }}
+            - name: OIDC_SIGNING_KEY_PATH
+              value: /etc/oidc-keys/signing_key.pem
+            - name: HUB_PUBLIC_URL
+              value: {{ $hubPublicUrl | quote }}
+            - name: HUB_INTERNAL_URL
+              value: {{ default "http://hub.jupyter.svc.cluster.local:8081" $auth.hubInternalUrl | quote }}
+            - name: HUB_OAUTH_CLIENT_ID
+              value: {{ default "service-openmetadata" $auth.clientId | quote }}
+            - name: HUB_OAUTH_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: jh-oauth-client-secret
+            - name: STATE_COOKIE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: jh-bridge-state-secret
+            - name: ALLOW_PROVISION_DOMAINS
+              value: {{ default "" $auth.allowProvisionDomains | quote }}
+            - name: USERNAME_EMAIL_DOMAIN
+              value: {{ default "" $auth.usernameEmailDomain | quote }}
+            - name: ID_TOKEN_TTL_SECONDS
+              value: {{ toString (default 900 $auth.idTokenTtlSeconds) | quote }}
+            - name: REFRESH_IDLE_TTL_SECONDS
+              value: {{ toString (default 28800 $auth.refreshIdleTtlSeconds) | quote }}
+            - name: REFRESH_ABSOLUTE_TTL_SECONDS
+              value: {{ toString (default 86400 $auth.refreshAbsoluteTtlSeconds) | quote }}
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+          readinessProbe:
+            httpGet:
+              path: {{ printf "%s/healthz" $pathPrefix | quote }}
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: {{ printf "%s/healthz" $pathPrefix | quote }}
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 20
+            timeoutSeconds: 3
+          resources:
+            {{- toYaml $auth.resources | nindent 12 }}
+          volumeMounts:
+            - name: bridge-code
+              mountPath: /opt/bridge
+              readOnly: true
+            - name: signing-key
+              mountPath: /etc/oidc-keys
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: bridge-code
+          configMap:
+            name: openmetadata-jh-auth-code
+        - name: signing-key
+          secret:
+            secretName: {{ $secretName }}
+            defaultMode: 0440
+            items:
+              - key: oidc-signing-key-pem
+                path: signing_key.pem
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openmetadata-jh-auth
+  labels:
+    app: openmetadata-jh-auth
+    {{- include "openmetadata.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: openmetadata-jh-auth
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+{{- end }}

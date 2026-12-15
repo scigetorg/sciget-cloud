@@ -1,0 +1,158 @@
+# Domain served at `/` behind Traefik. OpenMetadata assumes a root host
+# rather than a URL subpath. Point its DNS A record at the cluster's Traefik LB
+# IP before enabling public ingress so HTTP-01 TLS issuance succeeds.
+domain: ""
+
+# ACME contact email for Let's Encrypt certificate issuance (supplied from config/org.yaml).
+email: ""
+
+# Keep stateful service pods off autoscaled notebook worker pools (set per-cluster).
+nodeSelector: {}
+
+storageClassName: standard
+
+images:
+  # Pulled directly from Docker Hub (same digest as docker.getcollate.io/openmetadata/server,
+  # avoiding getcollate's shared-NAT proxy 429 rate limits).
+  openmetadata: openmetadata/server:2.1.1@sha256:ea4869d6f36129ede1d33f2090c011bd436181718d70e8bbc061c075dd61d0bc
+  elasticsearch: docker.elastic.co/elasticsearch/elasticsearch:9.3.0@sha256:4f6bdcb742e892539c6ac49b0dd3e4e182e90218546e8c6a22db378c344acb60
+  postgres: postgres:15-bookworm@sha256:0cb925629e7eb35c77276f3165440d1670c35c2ddbe92b346c579299b75a520f
+
+persistence:
+  postgres:
+    size: 20Gi
+  elasticsearch:
+    size: 30Gi
+
+# Pilot-sized defaults; confirm allocatable headroom on the target node group
+# before enabling alongside WEBKNOSSOS (see docs/openmetadata.md).
+resources:
+  openmetadata:
+    requests:
+      cpu: "1"
+      memory: 3Gi
+    limits:
+      cpu: "2"
+      memory: 5Gi
+  elasticsearch:
+    requests:
+      cpu: "1"
+      memory: 3Gi
+    limits:
+      cpu: "2"
+      memory: 5Gi
+  postgres:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+# JVM heap settings. Keep heaps well below container memory limits to leave
+# headroom for off-heap JVM memory, native allocations, and page cache.
+serverJavaOpts: "-Xms1g -Xmx2g"
+elasticsearchJavaOpts: "-Xms1g -Xmx2g"
+
+# Elasticsearch single-node configuration.
+# allowMmap=false avoids requiring elevated host vm.max_map_count on standard
+# worker nodes; set true if nodes are tuned with vm.max_map_count >= 1048576.
+elasticsearch:
+  allowMmap: false
+
+# OpenMetadata identity & authorization policy.
+# Admin privileges are granted ONLY via full email addresses in adminEmails;
+# legacy adminPrincipals is forced empty so local-part collisions (such as a
+# GitHub user named `admin`) cannot escalate to administrator.
+auth:
+  adminEmails: []
+  botDomain: bots.openmetadata.sciget.org
+  enableSelfSignup: true
+  allowPublicBasicAuth: false
+  jwtIssuer: openmetadata.example.org
+  jwtKeyId: openmetadata-jwt-v1
+  sessionExpirySeconds: 86400
+
+# Required pre-existing / externally managed Kubernetes Secret in the
+# openmetadata namespace containing keys:
+#   postgres-admin-password, postgres-password, fernet-key,
+#   rsa-private-key-der, rsa-public-key-der.
+# When jupyterhubAuth.enabled is true, the same Secret must also contain:
+#   jh-oauth-client-secret, jh-bridge-state-secret,
+#   oidc-client-secret, oidc-signing-key-pem.
+# Requiring an external Secret prevents ArgoCD syncs or disables/re-enables from
+# regenerating credentials or encryption keys out from under retained PVCs.
+existingSecret: ""
+
+# Optional JupyterHub OAuth2 -> OIDC confidential broker. Authenticates users
+# against JupyterHub's OAuth2 provider (covering both AAF and approved GitHub
+# accounts), issues short-lived RS256 ID tokens + rotating refresh tokens that
+# re-check /hub/api/user on renewal, and keeps OpenMetadata unmodified.
+jupyterhubAuth:
+  enabled: false
+  image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+  pathPrefix: /jh-auth
+  providerName: JupyterHub
+  hubPublicUrl: ""
+  hubInternalUrl: http://hub.jupyter.svc.cluster.local:8081
+  hubNamespace: jupyter
+  clientId: service-openmetadata
+  oidcClientId: openmetadata-server
+  # When true, discovery advertises ClusterIP HTTP URLs for server-to-server
+  # token/JWKS fetches while keeping canonical public HTTPS issuer and browser
+  # authorization_endpoint. Set false (and configure exposeOidcDiscovery: true)
+  # if your cluster prefers routing server-to-server calls via public HTTPS.
+  internalOidcEndpoints: true
+  exposeOidcDiscovery: false
+  allowProvisionDomains: ""
+  # Optional synthetic email domain for non-email JupyterHub usernames (such as
+  # GitHub logins, mapped to <username>@<usernameEmailDomain>). Leave empty to
+  # accept only email-formatted JupyterHub usernames.
+  usernameEmailDomain: ""
+  # Short-lived ID token (seconds; must exceed OpenMetadata's 60s renewal margin).
+  idTokenTtlSeconds: 900
+  # Rotating refresh session limits (seconds).
+  refreshIdleTtlSeconds: 28800
+  refreshAbsoluteTtlSeconds: 86400
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
+# Scheduled PostgreSQL logical backups (pg_dump custom format verified with
+# pg_restore --file=/dev/null) stored on a dedicated retained PVC.
+postgresBackup:
+  enabled: false
+  # 16:45 UTC = 02:45 AEST / 03:45 AEDT (staggered 30 min after WEBKNOSSOS).
+  schedule: "45 16 * * *"
+  retentionDays: 14
+  size: 20Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
+networkPolicy:
+  enabled: true
+  ingressNamespace: traefik
+  # Optional: allow singleuser notebook pods in jupyter namespace to reach
+  # OpenMetadata's HTTP API directly via http://openmetadata.openmetadata.svc:8585.
+  allowJupyterNotebooks: false
+
+tls:
+  issuerName: letsencrypt
+  acmeServer: https://acme-v02.api.letsencrypt.org/directory
+  secretName: openmetadata-tls
+
+# Keep public ingress disabled until secrets, DNS, and initial bootstrap are
+# verified privately via kubectl port-forward (see docs/openmetadata.md).
+ingress:
+  enabled: false
+  className: traefik
+  annotations: {}

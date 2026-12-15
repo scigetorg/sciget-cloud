@@ -1,0 +1,98 @@
+{{- if (.Values.postgresBackup).enabled }}
+{{- $backup := .Values.postgresBackup -}}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openmetadata-postgres-backup
+  labels:
+    app: openmetadata-postgres-backup
+    {{- include "openmetadata.labels" . | nindent 4 }}
+spec:
+  schedule: {{ default "45 16 * * *" $backup.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  startingDeadlineSeconds: 3600
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels:
+            app: openmetadata-postgres-backup
+            {{- include "openmetadata.labels" . | nindent 12 }}
+        spec:
+          restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          {{- with .Values.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            fsGroup: 999
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: pg-dump
+              image: {{ .Values.images.postgres | quote }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              command:
+                - bash
+                - -ec
+                - |
+                  set -o pipefail
+                  umask 077
+                  RETENTION_DAYS="{{ default 14 $backup.retentionDays }}"
+                  TS="$(date -u +%Y%m%dT%H%M%SZ)"
+                  OUT="/backups/openmetadata-${TS}.dump"
+                  TMP="${OUT}.tmp"
+                  trap 'rm -f "${TMP}"' EXIT
+                  # Remove only abandoned temp files prior to dumping; prune expired
+                  # dumps only AFTER the new backup is verified and published.
+                  find /backups -maxdepth 1 -type f -name 'openmetadata-*.dump.tmp' -delete
+                  pg_dump \
+                    --host=postgres \
+                    --port=5432 \
+                    --username=openmetadata_user \
+                    --dbname=openmetadata_db \
+                    --format=custom \
+                    --compress=6 \
+                    --no-owner \
+                    --no-privileges \
+                    --file="${TMP}"
+                  # Read the entire archive payload (not just TOC) to catch truncated dumps.
+                  pg_restore --file=/dev/null "${TMP}"
+                  mv "${TMP}" "${OUT}"
+                  find /backups -maxdepth 1 -type f -name 'openmetadata-*.dump' -mtime "+${RETENTION_DAYS}" -delete
+                  BYTES="$(wc -c < "${OUT}")"
+                  echo "Backup written and verified: ${OUT} (${BYTES} bytes)"
+              env:
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "openmetadata.secretName" . }}
+                      key: postgres-password
+              resources:
+                {{- toYaml $backup.resources | nindent 16 }}
+              volumeMounts:
+                - name: postgres-backup
+                  mountPath: /backups
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: postgres-backup
+              persistentVolumeClaim:
+                claimName: openmetadata-postgres-backup
+            - name: tmp
+              emptyDir: {}
+{{- end }}
