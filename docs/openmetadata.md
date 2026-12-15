@@ -30,9 +30,9 @@ ephemeral notebook sessions.
   `/hub/api/user` on every renewal and revoke the entire token family on replay.
 - **Desktop integration:** When `openmetadata.enabled` and
   `openmetadata.ingress.enabled` are true, `charts/apps/templates/jupyter.yml`
-  injects `SCIDESKTOP_OPENMETADATA_URL` into singleuser pods (enabling the
-  **OpenMetadata** launcher tile in `datadesktop`) and adds an **OpenMetadata**
-  link to JupyterHub's navigation bar.
+  injects `SCIDESKTOP_OPENMETADATA_URL` into singleuser pods, enabling the
+  **OpenMetadata** launcher tile inside `datadesktop` (ignored by other
+  `scidesktop` flavours; not added to JupyterHub's top navigation bar).
 
 ## Prerequisites before enabling
 
