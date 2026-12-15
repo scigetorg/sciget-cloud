@@ -322,7 +322,7 @@ values: |
               key: client-secret
 {{- end }}
 {{- end }}
-{{- if or $ga4MeasurementId $wkAuthEnabled $omPublicUrl }}
+{{- if $ga4MeasurementId }}
       templatePaths:
       - /usr/local/etc/jupyterhub/templates
       extraFiles:
@@ -330,22 +330,6 @@ values: |
           mountPath: /usr/local/etc/jupyterhub/templates/page.html
           stringData: |
             {% extends "templates/page.html" %}
-{{- if or $wkAuthEnabled $omPublicUrl }}
-            {% block nav_bar_left_items %}
-              {{ "{{ super() }}" }}
-{{- if $wkAuthEnabled }}
-              <li class="nav-item">
-                <a class="nav-link" href="{{ $wkLoginUrl }}" target="_blank" rel="noopener noreferrer">WEBKNOSSOS</a>
-              </li>
-{{- end }}
-{{- if $omPublicUrl }}
-              <li class="nav-item">
-                <a class="nav-link" href="{{ $omPublicUrl }}" target="_blank" rel="noopener noreferrer">OpenMetadata</a>
-              </li>
-{{- end }}
-            {% endblock nav_bar_left_items %}
-{{- end }}
-{{- if $ga4MeasurementId }}
             {% block scripts %}
               {{ "{{ super() }}" }}
               <script>
@@ -369,7 +353,6 @@ values: |
                 })();
               </script>
             {% endblock scripts %}
-{{- end }}
 {{- end }}
       config:
         # JupyterHub captures this deadline before KubeSpawner loads the

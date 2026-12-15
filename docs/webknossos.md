@@ -111,8 +111,10 @@ Enterprise OIDC certificate, `webknossos.jupyterhubAuth.enabled: true` deploys a
 stdlib-only Python login bridge (`webknossos-jh-auth`) alongside unmodified
 `scalableminds/webknossos`:
 
-1. Users click **WEBKNOSSOS** in the Play Australia JupyterHub navigation bar (or open
-   `https://webknossos.example.org/jh-auth/login`).
+1. Users click the **WEBKNOSSOS** launcher tile inside `microdesktop` (enabled via
+   `SCIDESKTOP_WEBKNOSSOS_URL`, ignored by other `scidesktop` flavours; not added to
+   JupyterHub's top navigation bar), which opens
+   `https://webknossos.example.org/jh-auth/login`.
 2. The bridge sets an HMAC-signed `__Host-wk_jh_oauth_state` (`Path=/; HttpOnly; Secure; SameSite=Lax`)
    cookie and redirects to `https://play.example.org/hub/api/oauth2/authorize` as
    confidential client `service-webknossos` (`oauth_no_confirm: true`, minimal scopes).
