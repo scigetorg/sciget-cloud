@@ -15,6 +15,22 @@ after a notebook starts become visible in that notebook.
 
 smarter-device-manager runs on every untainted node, so no node label is needed for fuse device allocation.
 
+## Image Mirroring and Digest Pinning
+
+`charts/mounts/values.yaml` overrides every `cvmfs-csi` container image (nodeplugin, automount, automount-reconciler, singlemount, prefetcher, and controllerplugin) to pull from our multi-arch (`linux/amd64` + `linux/arm64`) GHCR mirror `ghcr.io/scigetorg/sciget-cloud/cvmfs-csi` pinned by immutable `@sha256:` digest, and pins the `registry.k8s.io` CSI sidecars (`csi-node-driver-registrar`, `csi-provisioner`) by digest as well.
+
+This prevents worker replacements and autoscaling from stalling in `ImagePullBackOff` when `registry.cern.ch` is slow or unavailable. Because the upstream `cvmfs-csi` Helm chart does not configure `imagePullSecrets`, the GHCR mirror package must remain **Public** (verify unauthenticated pulls before updating chart pins).
+
+When upgrading `cvmfs-csi`:
+
+1. Update `UPSTREAM_TAG` and `UPSTREAM_DIGEST` in `.github/workflows/cvmfs-csi-mirror.yml` and merge to `main`.
+2. Run the `Mirror CVMFS CSI Image` workflow (`workflow_dispatch`) to copy the multi-arch index with preserved digests via `skopeo copy --all --preserve-digests`.
+3. Verify anonymous pull of the new digest (both `linux/amd64` and `linux/arm64`), then update the digest pins in `charts/mounts/values.yaml` and `charts/mounts/tests/test_cvmfs_csi_render.py`.
+
+> **Warning:** Never bulk-delete "untagged" versions of `sciget-cloud/cvmfs-csi` in GHCR. The `linux/amd64` and `linux/arm64` child manifests appear as untagged entries in GitHub Packages, and deleting them breaks the pinned multi-arch index.
+
+Note: `charts/mounts/Chart.yaml` still pulls the `cvmfs-csi` Helm chart archive itself from `oci://registry.cern.ch/kubernetes/charts` during `helm dep up` and ArgoCD manifest generation. For runtime pod images, newly scheduled pods pull from GHCR; existing `cvmfs-csi-nodeplugin` pods retain their previous image reference under `OnDelete` until those pods are recreated or their nodes are replaced.
+
 ## Health Probe
 
 `charts/mounts/templates/cvmfs-probe*.yaml` defines a per-node DaemonSet (`cvmfs-probe`) that detects stale CVMFS mounts and surfaces them as a Prometheus gauge. Detection-only — no auto-recovery (see "Why detection-only" below).

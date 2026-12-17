@@ -1,0 +1,141 @@
+name: Mirror CVMFS CSI Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      allow_overwrite_mismatch:
+        description: Allow overwriting an existing destination tag whose digest differs from the pinned upstream digest
+        type: boolean
+        required: false
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SKOPEO_IMAGE: quay.io/skopeo/stable:v1.25.1@sha256:63a9cf9cc299bcf108647972be36e78afb5db09318382e6c9117966a5a315391
+  UPSTREAM_REPO: registry.cern.ch/kubernetes/cvmfs-csi
+  UPSTREAM_TAG: v2.6.0
+  UPSTREAM_DIGEST: sha256:144460ffa61507d47804a886915090319700b753897a49b5b844a30c31ab85ac
+  DEST_REPO: ghcr.io/scigetorg/sciget-cloud/cvmfs-csi
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      packages: write
+    steps:
+      - name: Prepare GHCR authfile
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          install -d -m 0700 "${RUNNER_TEMP}/skopeo"
+          python3 - <<'PY'
+          import base64, json, os, pathlib
+          user = os.environ["GHCR_USER"]
+          token = os.environ["GHCR_TOKEN"]
+          auth = base64.b64encode(f"{user}:{token}".encode()).decode()
+          path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "skopeo" / "auth.json"
+          path.write_text(json.dumps({"auths": {"ghcr.io": {"auth": auth}}}) + "\n")
+          path.chmod(0o600)
+          PY
+
+      - name: Mirror multi-arch image with preserved digests
+        env:
+          ALLOW_OVERWRITE_MISMATCH: ${{ inputs.allow_overwrite_mismatch }}
+        run: |
+          set -euo pipefail
+          AUTH_DIR="${RUNNER_TEMP}/skopeo"
+          DST_REF="docker://${DEST_REPO}:${UPSTREAM_TAG}"
+          SRC_REF="docker://${UPSTREAM_REPO}@${UPSTREAM_DIGEST}"
+
+          EXISTING_FILE="${RUNNER_TEMP}/existing-manifest.json"
+          existing_digest=""
+          rc=0
+          docker run --rm -v "${AUTH_DIR}:/auth:ro" "${SKOPEO_IMAGE}" \
+            inspect --raw --authfile /auth/auth.json "${DST_REF}" > "${EXISTING_FILE}" || rc=$?
+          case "${rc}" in
+            0) existing_digest="sha256:$(sha256sum "${EXISTING_FILE}" | awk '{print $1}')" ;;
+            2) echo "Destination tag does not exist yet." ;;
+            *) echo "ERROR: cannot determine destination tag state (skopeo exit ${rc})." >&2; exit 1 ;;
+          esac
+
+          if [ "${existing_digest}" = "${UPSTREAM_DIGEST}" ]; then
+            echo "Destination ${DEST_REPO}:${UPSTREAM_TAG} already matches ${UPSTREAM_DIGEST}; skipping copy."
+          elif [ -n "${existing_digest}" ] && [ "${ALLOW_OVERWRITE_MISMATCH}" != "true" ]; then
+            echo "ERROR: ${DEST_REPO}:${UPSTREAM_TAG} already exists with digest ${existing_digest} (expected ${UPSTREAM_DIGEST})." >&2
+            echo "Re-run with allow_overwrite_mismatch=true only after auditing the existing tag." >&2
+            exit 1
+          else
+            docker run --rm -v "${AUTH_DIR}:/auth:ro" "${SKOPEO_IMAGE}" \
+              copy --all --preserve-digests --retry-times 5 \
+              --dest-authfile /auth/auth.json \
+              "${SRC_REF}" "${DST_REF}"
+          fi
+
+      - name: Verify mirrored index digest and platforms
+        run: |
+          set -euo pipefail
+          AUTH_DIR="${RUNNER_TEMP}/skopeo"
+          DST_REF="docker://${DEST_REPO}:${UPSTREAM_TAG}"
+          MANIFEST_FILE="${RUNNER_TEMP}/dest-manifest.json"
+
+          docker run --rm -v "${AUTH_DIR}:/auth:ro" "${SKOPEO_IMAGE}" \
+            inspect --raw --authfile /auth/auth.json "${DST_REF}" > "${MANIFEST_FILE}"
+
+          DEST_DIGEST="sha256:$(sha256sum "${MANIFEST_FILE}" | awk '{print $1}')"
+          if [ "${DEST_DIGEST}" != "${UPSTREAM_DIGEST}" ]; then
+            echo "ERROR: Destination digest ${DEST_DIGEST} != expected ${UPSTREAM_DIGEST}" >&2
+            exit 1
+          fi
+
+          python3 - "${MANIFEST_FILE}" "${DEST_DIGEST}" <<'PY'
+          import json, os, sys
+          manifest_path, dest_digest = sys.argv[1], sys.argv[2]
+          doc = json.loads(open(manifest_path, "rb").read())
+          platforms = {
+              f"{m['platform']['os']}/{m['platform']['architecture']}": m["digest"]
+              for m in doc.get("manifests", [])
+              if "platform" in m
+          }
+          required = ("linux/amd64", "linux/arm64")
+          missing = [p for p in required if p not in platforms]
+          if missing:
+              raise SystemExit(f"ERROR: Missing required platforms in mirrored index: {missing}")
+
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          lines = [
+              "### CVMFS CSI Mirror Verification",
+              f"- **Source:** `{os.environ['UPSTREAM_REPO']}:{os.environ['UPSTREAM_TAG']}@{os.environ['UPSTREAM_DIGEST']}`",
+              f"- **Destination:** `{os.environ['DEST_REPO']}:{os.environ['UPSTREAM_TAG']}@{dest_digest}`",
+          ]
+          for p in required:
+              lines.append(f"- **{p}:** `{platforms[p]}`")
+          text = "\n".join(lines) + "\n"
+          print(text)
+          if summary:
+              with open(summary, "a", encoding="utf-8") as fh:
+                  fh.write(text)
+          PY
+
+      - name: Verify anonymous public pullability
+        run: |
+          set -euo pipefail
+          ANON_FILE="${RUNNER_TEMP}/anon-manifest.json"
+          docker run --rm "${SKOPEO_IMAGE}" \
+            inspect --raw --no-creds "docker://${DEST_REPO}@${UPSTREAM_DIGEST}" > "${ANON_FILE}"
+          ANON_DIGEST="sha256:$(sha256sum "${ANON_FILE}" | awk '{print $1}')"
+          if [ "${ANON_DIGEST}" != "${UPSTREAM_DIGEST}" ]; then
+            echo "ERROR: Anonymous manifest digest ${ANON_DIGEST} != expected ${UPSTREAM_DIGEST}" >&2
+            exit 1
+          fi
+
+      - name: Clean up authfile
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/skopeo" "${RUNNER_TEMP}/existing-manifest.json" "${RUNNER_TEMP}/dest-manifest.json" "${RUNNER_TEMP}/anon-manifest.json"
