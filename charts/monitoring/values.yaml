@@ -27,8 +27,14 @@ kube-prometheus-stack:
       dashboards:
         folderAnnotation: subdir
         provider: { foldersFromFilesStructure: true }
+        skipReload: true
       datasources: { enabled: false }
     assertNoLeakedSecrets: true
+    # Disable initial admin creation via env (not only grafana.ini) so the
+    # Grafana chart skips rendering an unused randAlphaNum admin-password
+    # Secret whose checksum would rotate on every Argo CD Helm re-render.
+    env:
+      GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION: "true"
     envValueFrom:
       GF_AUTH_GITHUB_CLIENT_SECRET:
         secretKeyRef:
