@@ -23,13 +23,14 @@ This prevents worker replacements and autoscaling from stalling in `ImagePullBac
 
 When upgrading `cvmfs-csi`:
 
-1. Update `UPSTREAM_TAG` and `UPSTREAM_DIGEST` in `.github/workflows/cvmfs-csi-mirror.yml` and merge to `main`.
-2. Run the `Mirror CVMFS CSI Image` workflow (`workflow_dispatch`) to copy the multi-arch index with preserved digests via `skopeo copy --all --preserve-digests`.
-3. Verify anonymous pull of the new digest (both `linux/amd64` and `linux/arm64`), then update the digest pins in `charts/mounts/values.yaml` and `charts/mounts/tests/test_cvmfs_csi_render.py`.
+1. Update the vendored Helm chart in `charts/mounts/vendor/cvmfs-csi` (following `charts/mounts/vendor/cvmfs-csi/UPSTREAM.md`) and `version` in `charts/mounts/Chart.yaml`.
+2. Update `UPSTREAM_TAG` and `UPSTREAM_DIGEST` in `.github/workflows/cvmfs-csi-mirror.yml` and merge to `main`.
+3. Run the `Mirror CVMFS CSI Image` workflow (`workflow_dispatch`) to copy the multi-arch index with preserved digests via `skopeo copy --all --preserve-digests`.
+4. Verify anonymous pull of the new digest (both `linux/amd64` and `linux/arm64`), then update the digest pins in `charts/mounts/values.yaml` and `charts/mounts/tests/test_cvmfs_csi_render.py`.
 
 > **Warning:** Never bulk-delete "untagged" versions of `sciget-cloud/cvmfs-csi` in GHCR. The `linux/amd64` and `linux/arm64` child manifests appear as untagged entries in GitHub Packages, and deleting them breaks the pinned multi-arch index.
 
-Note: `charts/mounts/Chart.yaml` still pulls the `cvmfs-csi` Helm chart archive itself from `oci://registry.cern.ch/kubernetes/charts` during `helm dep up` and ArgoCD manifest generation. For runtime pod images, newly scheduled pods pull from GHCR; existing `cvmfs-csi-nodeplugin` pods retain their previous image reference under `OnDelete` until those pods are recreated or their nodes are replaced.
+The upstream `cvmfs-csi` Helm chart itself is vendored under `charts/mounts/vendor/cvmfs-csi` (`repository: file://./vendor/cvmfs-csi` in `charts/mounts/Chart.yaml`), so neither `helm dep up`/Argo CD manifest generation nor newly scheduled runtime pod pulls depend on `registry.cern.ch`. Existing `cvmfs-csi-nodeplugin` pods retain their previous image reference under `OnDelete` until those pods are recreated or their nodes are replaced.
 
 ## Health Probe
 

@@ -225,6 +225,44 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIn("runAsGroup: 100", vals)
         self.assertIn("drop: [ ALL ]", vals)
 
+    def test_monitoring_grafana_renders_deterministically_without_random_admin_secret(self):
+        first = helm_template("monitor", "charts/monitoring", "-n", "monitoring")
+        second = helm_template("monitor", "charts/monitoring", "-n", "monitoring")
+
+        def extract_grafana(rendered):
+            docs = [d for d in yaml.safe_load_all(rendered) if d]
+            secrets = [
+                d["metadata"]["name"]
+                for d in docs
+                if d["kind"] == "Secret" and d["metadata"]["name"] == "monitor-grafana"
+            ]
+            deploy = next(
+                d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "monitor-grafana"
+            )
+            return secrets, deploy
+
+        secrets1, deploy1 = extract_grafana(first)
+        secrets2, deploy2 = extract_grafana(second)
+        self.assertEqual(secrets1, [], "Grafana should not render an unused random admin-password Secret")
+        self.assertEqual(secrets2, [])
+        self.assertEqual(deploy1, deploy2, "Grafana Deployment must be deterministic across Helm renders")
+
+        annotations = deploy1["spec"]["template"]["metadata"].get("annotations", {})
+        self.assertNotIn("checksum/secret", annotations)
+
+        containers = {c["name"]: c for c in deploy1["spec"]["template"]["spec"]["containers"]}
+        grafana_env = {e["name"]: e for e in containers["grafana"].get("env", [])}
+        self.assertEqual(grafana_env["GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION"]["value"], "true")
+        self.assertEqual(
+            grafana_env["GF_AUTH_GITHUB_CLIENT_SECRET"]["valueFrom"]["secretKeyRef"],
+            {"name": "grafana-github-oauth", "key": "client-secret"},
+        )
+        self.assertNotIn("GF_SECURITY_ADMIN_PASSWORD", grafana_env)
+
+        sidecar_env = {e["name"] for e in containers["grafana-sc-dashboard"].get("env", [])}
+        for key in ("REQ_USERNAME", "REQ_PASSWORD", "REQ_URL"):
+            self.assertNotIn(key, sidecar_env)
+
 
 if __name__ == "__main__":
     unittest.main()

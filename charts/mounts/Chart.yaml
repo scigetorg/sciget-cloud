@@ -6,7 +6,7 @@ version: 0.0.2
 dependencies:
 - name: cvmfs-csi
   version: 2.6.0
-  repository: oci://registry.cern.ch/kubernetes/charts
+  repository: file://./vendor/cvmfs-csi
 - name: smarter-device-manager
   version: 0.0.10
   repository: https://smarter-project.github.io/smarter-device-manager

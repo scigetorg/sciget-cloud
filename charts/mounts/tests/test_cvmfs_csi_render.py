@@ -136,6 +136,17 @@ class CvmfsCsiRenderTests(unittest.TestCase):
         self.assertIn("prefetcher-warm-repo", containers)
         self.assertEqual(containers["prefetcher-warm-repo"]["image"], EXPECTED_CVMFS_IMAGE)
 
+    def test_cvmfs_csi_chart_is_vendored_without_cern_registry_dependency(self):
+        chart_yaml = yaml.safe_load((ROOT / "charts/mounts/Chart.yaml").read_text(encoding="utf-8"))
+        deps = {d["name"]: d for d in chart_yaml.get("dependencies", ())}
+        self.assertIn("cvmfs-csi", deps)
+        self.assertEqual(deps["cvmfs-csi"]["repository"], "file://./vendor/cvmfs-csi")
+        for dep in deps.values():
+            self.assertNotIn("registry.cern.ch", dep.get("repository", ""))
+        vendor_dir = ROOT / "charts/mounts/vendor/cvmfs-csi"
+        self.assertTrue((vendor_dir / "Chart.yaml").is_file())
+        self.assertTrue((vendor_dir / "LICENSE").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
