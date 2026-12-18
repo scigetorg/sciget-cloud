@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: scigethub-branding
+  namespace: jupyter
+  labels:
+    app.kubernetes.io/name: jupyterhub
+    app.kubernetes.io/component: branding
+data:
+  scigethub-logo.svg: |
+{{ .Files.Get "files/branding/scigethub-logo.svg" | indent 4 }}
+  scigethub-favicon.svg: |
+{{ .Files.Get "files/branding/scigethub-favicon.svg" | indent 4 }}
+  scigethub_page.html: |
+{{ .Files.Get "files/branding/scigethub_page.html" | indent 4 }}
+  page.html: |
+{{ .Files.Get "files/branding/page.html" | indent 4 }}

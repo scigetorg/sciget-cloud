@@ -1,0 +1,68 @@
+"""Configure SciGetHub branding (logo, title, favicon, and page template) for JupyterHub."""
+
+from __future__ import annotations
+
+import base64
+import pathlib
+
+
+DEFAULT_ASSETS_DIR = "/opt/scigethub-branding"
+DEFAULT_TITLE = "SciGetHub"
+LOGO_FILENAME = "scigethub-logo.svg"
+FAVICON_FILENAME = "scigethub-favicon.svg"
+
+
+def _get_configured_attr(section, name):
+    """Read a configured value from either traitlets.Config (dict) or a SimpleNamespace."""
+    if isinstance(section, dict):
+        return section.get(name)
+    return getattr(section, name, None)
+
+
+def _load_favicon_data_uri(assets_path: pathlib.Path) -> str:
+    favicon_file = assets_path / FAVICON_FILENAME
+    if not favicon_file.is_file():
+        return ""
+    encoded = base64.b64encode(favicon_file.read_bytes()).decode("ascii")
+    return f"data:image/svg+xml;base64,{encoded}"
+
+
+def install(c, get_config, assets_dir: str = DEFAULT_ASSETS_DIR):
+    cfg = get_config("custom.branding", {}) or {}
+    enabled = bool(cfg.get("enabled", True))
+    title = str(cfg.get("title") or DEFAULT_TITLE).strip() or DEFAULT_TITLE
+
+    assets_path = pathlib.Path(assets_dir)
+    if assets_path.is_dir():
+        existing_paths = _get_configured_attr(c.JupyterHub, "template_paths")
+        if isinstance(existing_paths, (list, tuple)):
+            template_paths = list(existing_paths)
+        else:
+            template_paths = []
+        assets_str = str(assets_path)
+        if assets_str not in template_paths:
+            template_paths.append(assets_str)
+        c.JupyterHub.template_paths = template_paths
+
+    existing_vars = _get_configured_attr(c.JupyterHub, "template_vars")
+    template_vars = dict(existing_vars) if isinstance(existing_vars, dict) else {}
+    template_vars["branding_enabled"] = enabled
+    template_vars["branding_title"] = title
+    if enabled:
+        favicon_uri = _load_favicon_data_uri(assets_path)
+        if favicon_uri:
+            template_vars["branding_favicon_href"] = favicon_uri
+    else:
+        template_vars.pop("branding_favicon_href", None)
+    c.JupyterHub.template_vars = template_vars
+
+    if not enabled:
+        return
+
+    existing_logo = _get_configured_attr(c.JupyterHub, "logo_file")
+    if isinstance(existing_logo, str) and existing_logo.strip():
+        return
+
+    logo_file = assets_path / LOGO_FILENAME
+    if logo_file.is_file():
+        c.JupyterHub.logo_file = str(logo_file)
