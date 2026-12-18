@@ -56,6 +56,12 @@ jupyterhub:
     # Kept in sync with sha256(files/openmetadata_oauth.py)[:12] (verified by unit
     # tests) so edits to openmetadata_oauth.py update the Hub Secret and roll the Hub.
     openmetadataOAuthModuleSha256: "2caba7329caf"
+    # Kept in sync with sha256 of files/branding.py + files/branding/* (verified
+    # by unit tests) so branding edits update the Hub Secret and roll the Hub.
+    brandingAssetsSha256: "1420fe46f392"
+    branding:
+      enabled: true
+      title: SciGetHub
     homeResize:
       enabled: false
       thresholdPercent: 95
@@ -135,9 +141,15 @@ jupyterhub:
     - name: user-approval-code
       configMap:
         name: user-approval-code
+    - name: scigethub-branding
+      configMap:
+        name: scigethub-branding
     extraVolumeMounts:
     - name: user-approval-code
       mountPath: /opt/neurocloud
+      readOnly: true
+    - name: scigethub-branding
+      mountPath: /opt/scigethub-branding
       readOnly: true
     extraEnv:
       USER_APPROVAL_SMTP_PASSWORD:
@@ -1083,6 +1095,14 @@ jupyterhub:
         from openmetadata_oauth import install as _install_openmetadata_oauth
 
         _install_openmetadata_oauth(c, get_config)
+      branding: |
+        import sys
+
+        if "/opt/neurocloud" not in sys.path:
+            sys.path.insert(0, "/opt/neurocloud")
+        from branding import install as _install_branding
+
+        _install_branding(c, get_config)
       zz-node-readiness.py: |
         import asyncio
         import inspect

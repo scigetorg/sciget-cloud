@@ -1,0 +1,52 @@
+{% extends "templates/page.html" %}
+{% block title %}
+  {%- if branding_enabled -%}
+    {{ branding_title | default("SciGetHub") }}
+  {%- else -%}
+    {{ super() }}
+  {%- endif -%}
+{% endblock title %}
+{% block stylesheet %}
+  {{ super() }}
+  {% if branding_enabled %}
+    <style>
+      #jupyterhub-logo .jpy-logo {
+        height: 30px;
+        width: auto;
+        vertical-align: middle;
+      }
+      [data-bs-theme="dark"] #jupyterhub-logo .jpy-logo {
+        filter: brightness(1.08);
+      }
+    </style>
+  {% endif %}
+{% endblock stylesheet %}
+{% block favicon %}
+  {% if branding_enabled and branding_favicon_href %}
+    <link rel="icon" href="{{ branding_favicon_href }}" type="image/svg+xml">
+  {% else %}
+    {{ super() }}
+  {% endif %}
+{% endblock favicon %}
+{% block meta %}
+  {% if branding_enabled %}
+    <meta name="description" content="{{ branding_title | default('SciGetHub') }}">
+    <meta name="keywords" content="SciGet, {{ branding_title | default('SciGetHub') }}, JupyterHub">
+  {% else %}
+    {{ super() }}
+  {% endif %}
+{% endblock meta %}
+{% block logo %}
+  {% if branding_enabled %}
+    <span id="jupyterhub-logo" class="navbar-brand">
+      <a href="{{ logo_url or base_url }}">
+        <img src="{{ base_url }}logo"
+             alt="{{ branding_title | default('SciGetHub') }} logo"
+             class="jpy-logo"
+             title="Home" />
+      </a>
+    </span>
+  {% else %}
+    {{ super() }}
+  {% endif %}
+{% endblock logo %}

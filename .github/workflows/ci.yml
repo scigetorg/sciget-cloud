@@ -23,7 +23,7 @@ jobs:
         with:
           version: v3.19.4
       - name: Install Python test dependencies
-        run: python3 -m pip install --no-cache-dir pyyaml pytest pytest-asyncio kubernetes-asyncio tornado
+        run: python3 -m pip install --no-cache-dir pyyaml pytest pytest-asyncio kubernetes-asyncio tornado jinja2
       - name: Update Helm chart dependencies
         run: |
           for chart in charts/argo charts/jupyter charts/monitoring charts/mounts; do
