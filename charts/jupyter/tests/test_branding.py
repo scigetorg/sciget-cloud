@@ -11,8 +11,12 @@ import types
 import unittest
 import xml.etree.ElementTree as ET
 
-import jinja2
 import yaml
+
+try:
+    import jinja2
+except ImportError:  # pragma: no cover - optional when running without Jinja2
+    jinja2 = None
 
 
 CHART_DIR = pathlib.Path(__file__).resolve().parents[1]
@@ -140,6 +144,7 @@ class BrandingInstallTest(unittest.TestCase):
         self.assertNotIn("branding_favicon_href", c.JupyterHub["template_vars"])
 
 
+@unittest.skipUnless(jinja2 is not None, "jinja2 is required for template rendering tests")
 class BrandingTemplatesTest(unittest.TestCase):
     def _render(self, extra_templates=None, **context):
         templates = {
