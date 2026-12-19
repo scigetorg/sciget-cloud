@@ -6,7 +6,7 @@ NeuroCloud is deployed as a set of Helm charts under `charts/`, roughly aligned 
 
 - `charts/argo`: ArgoCD bootstrap, cert-manager, repo credentials, SOPS key secret, and optional CoreDNS override. The `traefik` Argo app installs the ingress controller.
 - `charts/apps`: app-of-apps chart that renders ArgoCD `Application` resources for every managed chart.
-- `charts/jupyter`: JupyterHub, ingress/certs, fluent-bit sidecar config, and node sysctl helper.
+- `charts/jupyter`: JupyterHub, ingress/certs, user approval hooks, branding, and node sysctl helper.
 - `charts/monitoring`: Prometheus, long-retention JupyterHub analytics Prometheus, Alertmanager, Grafana, Loki, and Alloy.
 - `charts/security`: AppArmor/Seccomp resources, DNS filter config, and metrics resources.
 - `charts/mounts`: CVMFS CSI, smarter-device-manager, CVMFS health probe, optional Squid proxy, and an optional OpenNeuro S3 mount.
@@ -24,7 +24,7 @@ The `apps` chart is self-referential. After it is installed, ArgoCD manages upda
 
 Value layering is recursive:
 
-1. Argo loads values from `config/`, including `secrets://config/secrets.yaml`.
+1. Argo loads per-cluster values from the private fleet repo (`$config/<clusterPath>/...`), and secret-bearing child charts decrypt `$config/<clusterPath>/secrets/*.yaml` via `helm-secrets` wrapper mode.
 2. The generated Applications pass merged values into child charts.
 3. Child charts consume the relevant values and render Kubernetes resources.
 

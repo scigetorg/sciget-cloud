@@ -124,7 +124,6 @@
 {{- end -}}
 {{- $cni := ((.network).cni) | default "standard" -}}
 {{- $jupyterCfg := default (dict) .jupyter -}}
-{{- $loggerImage := default "fluent/fluent-bit:4.2.3-debug@sha256:6d44cfdd0c37dffd33699fd379c41603a25ce8da2c241a82e30e9e75ed293680" $jupyterCfg.loggerImage -}}
 values: |
   domain: {{ .global.domain }}
   email: {{ .email }}
@@ -287,24 +286,13 @@ values: |
       {{- else }}
 {{ include "profileItem" (dict "displayName" "Default Environment" "description" "Standard environment with CPUs only." "security" $root.security "images" $root.notebookImages) | nindent 6 }}
       {{- end }}
-      {{- if (.security).logging }}
-      extraContainers:
-      - name: logger
-        image: {{ $loggerImage | quote }}
-        command: [/fluent-bit/bin/fluent-bit]
-        args: [-c, /cfg/fluent-bit.yml]
-        securityContext: { runAsUser: 0 }
-        volumeMounts:
-        - { name: logger-conf, mountPath: /cfg }
-        - { name: logs, mountPath: /var/log, readOnly: true }
-      {{- end }}
     hub:
       {{- with $jupyterCfg.hubStorageClassName }}
       db: { pvc: { storageClassName: {{ . | quote }} } }
       {{- end }}
       annotations:
-        neurocloud.neurodesk.org/oauth-config-checksum: {{ toJson (dict "oauth" .OAuth "githubOAuth" (default (dict) .GitHubOAuth)) | sha256sum | quote }}
-        neurocloud.neurodesk.org/user-approval-checksum: {{ toJson $approval | sha256sum | quote }}
+        neurocloud.neurodesk.org/oauth-config-checksum: {{ toJson (dict "oauth" (omit (default (dict) .OAuth) "client_secret") "githubOAuth" (omit (default (dict) .GitHubOAuth) "client_secret")) | sha256sum | quote }}
+        neurocloud.neurodesk.org/user-approval-checksum: {{ toJson (omit $approval "smtpPassword" "tokenSecret") | sha256sum | quote }}
         {{- with $approval.secretRevision }}
         neurocloud.neurodesk.org/user-approval-secrets-revision: {{ . | quote }}
         {{- end }}

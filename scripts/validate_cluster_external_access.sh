@@ -75,16 +75,16 @@ github_authorize_ok() {
   local name="$2"
   local page title
 
-  page=$(curl -fsSL --max-time 30 "$location" 2>&1) || {
+  page=$(curl -fsSL --proto '=https' --max-time 30 "$location" 2>&1) || {
     fail "$name GitHub OAuth authorize URL was rejected or unreachable: $page"
     return
   }
 
-  title=$(python3 - "$page" <<'PY'
+  title=$(python3 - <<'PY' <<<"$page"
 import re
 import sys
 
-match = re.search(r"<title>([^<]+)</title>", sys.argv[1], re.IGNORECASE | re.DOTALL)
+match = re.search(r"<title>([^<]+)</title>", sys.stdin.read(), re.IGNORECASE | re.DOTALL)
 print(match.group(1) if match else "")
 PY
 )
@@ -111,7 +111,7 @@ check_redirect() {
 
   while true; do
     headers=$(mktemp)
-    if curl -ksS -D "$headers" -o /dev/null --max-time 30 "https://${DOMAIN}${path}"; then
+    if curl -sS -D "$headers" -o /dev/null --max-time 30 "https://${DOMAIN}${path}"; then
       location=$(tr -d '\r' < "$headers" | awk 'tolower($1) == "location:" {print $2; exit}')
     else
       location=""
@@ -132,24 +132,28 @@ check_redirect() {
     elapsed=$((elapsed + interval))
   done
 
-  encoded_callback=$(urlencode "$callback")
-  case "$location" in
-    https://github.com/login/oauth/authorize*) ;;
-    *)
-      fail "$name OAuth endpoint redirected somewhere other than GitHub: $location"
-      return
-      ;;
-  esac
+  if ! python3 - "$location" "$client_id" "$callback" <<'PY'
+import sys
+from urllib.parse import parse_qs, urlsplit
 
-  if [[ "$location" != *"client_id=${client_id}"* ]]; then
-    fail "$name OAuth redirect does not contain expected client_id"
+location, expected_client_id, expected_callback = sys.argv[1:4]
+parts = urlsplit(location)
+if parts.scheme != "https" or parts.hostname != "github.com" or parts.path != "/login/oauth/authorize":
+    print(f"redirected somewhere other than GitHub: {location}", file=sys.stderr)
+    sys.exit(1)
+qs = parse_qs(parts.query)
+if qs.get("client_id") != [expected_client_id]:
+    print("OAuth redirect does not contain expected client_id", file=sys.stderr)
+    sys.exit(1)
+if qs.get("redirect_uri") != [expected_callback]:
+    print(f"OAuth redirect_uri mismatch. Expected {expected_callback}", file=sys.stderr)
+    sys.exit(1)
+PY
+  then
+    fail "$name OAuth redirect validation failed"
+    return
   fi
-
-  if [[ "$location" != *"redirect_uri=${encoded_callback}"* ]]; then
-    fail "$name OAuth redirect_uri mismatch. Expected $callback"
-  else
-    echo "$name OAuth redirect_uri is $callback"
-  fi
+  echo "$name OAuth redirect_uri is $callback"
 
   github_authorize_ok "$location" "$name"
 }

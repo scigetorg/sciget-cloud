@@ -1,6 +1,1 @@
-dnsFilter: >-
-  (.*\.)?(minergate|nicehash|nanopool|ethermine|flypool|dwarfpool|
-  suprnova|coinmine|litecoinpool|give-me-coins|crypto-pool|
-  moneropool|monero\.crypto-pool|hashvault|supportxmr|xmrpool|
-  minexmr|pool\.minergate|coinhive|coin-hive|jsecoin|cryptoloot|
-  minero\.cc|ppxxmr|minecrunch|webmine|authedmine)\.(com|org|net|io|cc|fr|de)$
+dnsFilter: '(.*\.)?(minergate|nicehash|nanopool|ethermine|flypool|dwarfpool|suprnova|coinmine|litecoinpool|give-me-coins|crypto-pool|moneropool|monero\.crypto-pool|hashvault|supportxmr|xmrpool|minexmr|pool\.minergate|coinhive|coin-hive|jsecoin|cryptoloot|minero\.cc|ppxxmr|minecrunch|webmine|authedmine)\.(com|org|net|io|cc|fr|de)\.?$'

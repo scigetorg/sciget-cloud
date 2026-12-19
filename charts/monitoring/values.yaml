@@ -45,7 +45,10 @@ kube-prometheus-stack:
       enabled: true
       path: /grafana
     grafana.ini:
-      security: { disable_initial_admin_creation: true }
+      security:
+        disable_initial_admin_creation: true
+        cookie_secure: true
+        cookie_samesite: lax
       server:
         enable_gzip: true
         serve_from_sub_path: true
@@ -173,7 +176,7 @@ alloy:
   templates:
     url: *loki
     line: '{{ default .Value .msg }}'
-    level: '{{ with ToLower .Value }}{{if eq . "i"}}info{{else}}{{if eq . "e"}}error{{else}}{{if eq . "w"}}warning{{else}}.{{end}}{{end}}{{end}}{{ end }}'
+    level: '{{ $l := ToLower .Value }}{{if or (eq $l "i") (eq $l "info")}}info{{else if or (eq $l "e") (eq $l "err") (eq $l "error")}}error{{else if or (eq $l "w") (eq $l "warn") (eq $l "warning")}}warning{{else if or (eq $l "d") (eq $l "debug")}}debug{{else if or (eq $l "f") (eq $l "fatal") (eq $l "critical") (eq $l "crit")}}fatal{{else}}unknown{{end}}'
     regex: ^(\[?(?P<level>[A-Z]+)((\d{4})? (?P<ts>(\d+-\d\d-\d\d )?\d\d:\d\d:\d\d\.\d{3,6}) +(?P<process>\d+|\w+) ?|([a-z0-9.-]/)+)(?P<file>\w+(\.\w*)?:\d+):?\]?)? ?(?P<msg>.*)
     auditRegex: ^type=(?P<type>[^ ]+) msg=audit\((?P<time>[^:]+)[^ ]+ (?P<msg>.*)
     timestamp: |
@@ -220,8 +223,16 @@ alloy:
           stage.logfmt { mapping = { msg="" } }
           stage.replace {
             source = "level"
-            expression = "(.)"
+            expression = "(.+)"
             replace = `{{.level}}`
+          }
+          stage.replace {
+            expression = "(?i)Authorization:\\s*Bearer\\s+([^\\s\"']+)"
+            replace = "[REDACTED]"
+          }
+          stage.replace {
+            expression = "[?&](?:token|code|access_token|id_token|client_secret)=([^&\\s\"']+)"
+            replace = "[REDACTED]"
           }
           {{.timestamp | nindent 2}}
           stage.template {

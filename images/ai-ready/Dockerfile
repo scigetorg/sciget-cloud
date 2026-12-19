@@ -1,7 +1,8 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 
 ARG UPSTREAM_REVISION=26250b89d323c9981fc1a88c9fe2c0f69993b58d
-LABEL org.opencontainers.image.source="https://github.com/neurodesk/neurocloud" \
+ARG UPSTREAM_SHA256=1d56fd33eaaa535b0ba812c6b909f8a15a5636ab772d2738e8615ef96c4b835a
+LABEL org.opencontainers.image.source="https://github.com/scigetorg/sciget-cloud" \
       org.opencontainers.image.description="Intersect AI Ready workshop stack for JupyterHub" \
       org.opencontainers.image.licenses="Apache-2.0"
 
@@ -15,7 +16,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 1000 --shell /bin/bash jovyan
 RUN curl -fsSL "https://codeload.github.com/IntersectAustralia/ai-ready-containers/tar.gz/${UPSTREAM_REVISION}" \
-      | tar -xz -C /opt \
+      -o /tmp/ai-ready-upstream.tar.gz \
+    && echo "${UPSTREAM_SHA256}  /tmp/ai-ready-upstream.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/ai-ready-upstream.tar.gz -C /opt \
+    && rm -f /tmp/ai-ready-upstream.tar.gz \
     && mv "/opt/ai-ready-containers-${UPSTREAM_REVISION}" /opt/ai-ready-upstream \
     && printf '%s\n' "$UPSTREAM_REVISION" > /opt/ai-ready-upstream/REVISION
 

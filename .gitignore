@@ -16,5 +16,4 @@ __pycache__/
 charts/*/charts
 Chart.lock
 !charts/jupyter/Chart.lock
-!secrets.yaml
 keys*.txt

@@ -4,7 +4,7 @@
 
 `charts/argo/Dockerfile` builds a custom ArgoCD image that adds the tools the repo-server needs to render our charts:
 
-- `sops` — decrypting `secrets://config/secrets.yaml`
+- `sops` — decrypting SOPS-encrypted `$config/<clusterPath>/secrets/*.yaml` files via `helm-secrets` wrapper mode
 - `helm-secrets` plugin — invoking `sops` during `helm template`
 - `kubectl` — occasionally used by chart hooks
 

@@ -30,13 +30,27 @@ class PublishError(Exception):
         self.code = code
 
 
+HOST_CMD_TIMEOUT_SECONDS = int(os.environ.get('HOST_CMD_TIMEOUT_SECONDS', '300'))
+
+
 def host_run(argv, check=True):
     """Run a command in the host mount and network namespaces.
 
     The NFS mount must leave from the node's own address: the server only
     admits nodes, and a mount keeps the network namespace it was made in.
     """
-    result = subprocess.run(['nsenter', '-t', '1', '-m', '-n', '--', *argv], capture_output=True, text=True)
+    try:
+        result = subprocess.run(
+            ['nsenter', '-t', '1', '-m', '-n', '--', *argv],
+            capture_output=True,
+            text=True,
+            timeout=HOST_CMD_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise PublishError(
+            'DEADLINE_EXCEEDED',
+            f'{" ".join(argv)} timed out after {HOST_CMD_TIMEOUT_SECONDS}s',
+        ) from exc
     if check and result.returncode != 0:
         raise PublishError('INTERNAL', f'{" ".join(argv)}: {result.stderr.strip()[-400:]}')
     return result
@@ -78,7 +92,7 @@ class ImageMounter:
                 mount = self._mount_source(self.pool_dir)
             # Creating an image on anything but the expected pool export would hand out an empty or wrong home.
             expected_prefix = f'{self.server}:'
-            if mount is None or mount[0] != 'nfs4' or (len(mount) > 1 and not mount[1].startswith(expected_prefix)):
+            if mount is None or mount[0] != 'nfs4' or len(mount) < 2 or not mount[1].startswith(expected_prefix):
                 raise PublishError('INTERNAL', f'{self.pool_dir} is not mounted from {expected_prefix}: {mount}')
 
     def _create_image(self, directory, image, size):
@@ -123,6 +137,8 @@ class ImageMounter:
                     raise PublishError('FAILED_PRECONDITION', f'target {target} already mounted from unexpected source {existing}')
                 return
             self.ensure_pool()
+            if self.run(['test', '-L', directory], check=False).returncode == 0:
+                raise PublishError('FAILED_PRECONDITION', f'{directory} is a symbolic link')
             self.run(['mkdir', '-p', directory])
             if self.run(['test', '-L', image], check=False).returncode == 0:
                 raise PublishError('FAILED_PRECONDITION', f'{image} is a symbolic link')
@@ -163,16 +179,17 @@ class ImageMounter:
         mount = self._mount_source(target)
         # Take the same lock as publish for this home, so a publish that
         # reuses the loop device cannot interleave with its detach.
-        backing = self._backing_file(mount[1]) if mount else ''
+        backing = self._backing_file(mount[1]) if (mount and len(mount) >= 2) else ''
         key = os.path.basename(os.path.dirname(backing)) or target
         with self._lock(key):
             mount = self._mount_source(target)
             if mount:
+                if len(mount) < 2 or mount[0] != 'ext4' or not mount[1].startswith('/dev/loop'):
+                    raise PublishError('FAILED_PRECONDITION', f'refusing to unmount unexpected source at {target}: {mount}')
                 self.run(['umount', target])
-                if mount[1].startswith('/dev/loop'):
-                    # Fails harmlessly when the same image is still mounted
-                    # for another pod or the device is already gone.
-                    self.run(['losetup', '-d', mount[1]], check=False)
+                # Fails harmlessly when the same image is still mounted
+                # for another pod or the device is already gone.
+                self.run(['losetup', '-d', mount[1]], check=False)
                 log.info('unmounted %s', target)
             self.run(['rmdir', target], check=False)
 

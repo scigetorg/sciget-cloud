@@ -568,6 +568,9 @@ class OidcBrokerFlowTest(unittest.TestCase):
             with self.assertRaises(HTTPError) as auth_resp:
                 opener.open(f"http://127.0.0.1:{port}/jh-auth/authorize?{auth_q}")
             self.assertEqual(auth_resp.exception.code, 302)
+            self.assertEqual(auth_resp.exception.headers.get("Referrer-Policy"), "no-referrer")
+            self.assertEqual(auth_resp.exception.headers.get("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(auth_resp.exception.headers.get("X-Frame-Options"), "DENY")
             set_cookie = auth_resp.exception.headers.get("Set-Cookie", "")
             self.assertIn("__Host-om_jh_oauth_state=", set_cookie)
             self.assertIn("Path=/", set_cookie)
@@ -576,6 +579,21 @@ class OidcBrokerFlowTest(unittest.TestCase):
             cookie_pair = set_cookie.split(";", 1)[0]
             hub_state = parse_qs(urlsplit(auth_resp.exception.headers["Location"]).query)["state"][0]
 
+            # Flooding unauthenticated /authorize calls must NOT evict the legitimate pending login
+            for i in range(1100):
+                broker.start_authorize(
+                    {
+                        "client_id": [cfg.oidc_client_id],
+                        "redirect_uri": [cfg.oidc_redirect_uri],
+                        "response_type": ["code"],
+                        "scope": ["openid"],
+                        "state": [f"flood-{i}"],
+                        "nonce": [f"nonce-{i}"],
+                        "code_challenge": [challenge],
+                        "code_challenge_method": ["S256"],
+                    }
+                )
+
             cb_req = Request(
                 f"http://127.0.0.1:{port}/jh-auth/callback?{urlencode({'code': 'hub-code-1', 'state': hub_state})}",
                 headers={"Cookie": cookie_pair},
@@ -583,7 +601,13 @@ class OidcBrokerFlowTest(unittest.TestCase):
             with self.assertRaises(HTTPError) as cb_resp:
                 opener.open(cb_req)
             self.assertEqual(cb_resp.exception.code, 302)
+            self.assertEqual(cb_resp.exception.headers.get("Referrer-Policy"), "no-referrer")
             oidc_code = parse_qs(urlsplit(cb_resp.exception.headers["Location"]).query)["code"][0]
+
+            # Replaying the same callback state must be rejected
+            with self.assertRaises(HTTPError) as replay_resp:
+                opener.open(cb_req)
+            self.assertEqual(replay_resp.exception.code, 400)
 
             tok_req = Request(
                 f"http://127.0.0.1:{port}/jh-auth/token",

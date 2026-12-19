@@ -196,6 +196,37 @@ class ImageMounterTests(unittest.TestCase):
                 self.mounter.publish(target, context)
         self.assertEqual((self.host.mounts, self.host.files, self.host.loops), ({}, {}, {}))
 
+    def test_ensure_pool_rejects_missing_source_field(self):
+        class FakeProc:
+            def __init__(self, rc=0, stdout="", stderr=""):
+                self.returncode, self.stdout, self.stderr = rc, stdout, stderr
+
+        def fake_run(argv, check=True):
+            if argv[:4] == ['findmnt', '-n', '-o', 'FSTYPE,SOURCE']:
+                return FakeProc(0, 'nfs4\n')
+            return FakeProc(0, '')
+
+        m = ImageMounter(
+            fake_run,
+            node='n1',
+            server='10.43.0.49',
+            pool_dir='/var/lib/home-image/pool',
+            pool_options='nfsvers=4.2',
+            namespace='jupyter',
+            kubelet_dir='/var/lib/kubelet',
+            owner='1000:100',
+        )
+        with self.assertRaises(PublishError) as ctx:
+            m.ensure_pool()
+        self.assertEqual(ctx.exception.code, 'INTERNAL')
+
+    def test_unpublish_refuses_non_loop_mount(self):
+        self.host.mounts[TARGET] = ('tmpfs', 'tmpfs')
+        with self.assertRaises(PublishError) as ctx:
+            self.mounter.unpublish(TARGET)
+        self.assertEqual(ctx.exception.code, 'FAILED_PRECONDITION')
+        self.assertIn(TARGET, self.host.mounts)
+
 
 if __name__ == '__main__':
     unittest.main()

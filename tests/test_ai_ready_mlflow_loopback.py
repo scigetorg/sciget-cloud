@@ -69,6 +69,28 @@ class RewriteMlflowUrlTests(unittest.TestCase):
             "https://play.example.org/anything",
         )
 
+    def test_rejects_path_traversal_and_non_loopback_targets(self) -> None:
+        traversal = f"{self.PUBLIC}/../../hub/api"
+        self.assertEqual(
+            loopback.rewrite_mlflow_url(traversal, self.PUBLIC, self.LOCAL),
+            traversal,
+        )
+        encoded_traversal = f"{self.PUBLIC}/%2e%2e/%2e%2e/hub/api"
+        self.assertEqual(
+            loopback.rewrite_mlflow_url(encoded_traversal, self.PUBLIC, self.LOCAL),
+            encoded_traversal,
+        )
+        url = f"{self.PUBLIC}/api/2.0/mlflow/runs/search"
+        self.assertEqual(
+            loopback.rewrite_mlflow_url(url, self.PUBLIC, "http://evil.example.org:5000"),
+            url,
+        )
+        malformed = "https://play.example.org:notaport/user/alice/mlflow"
+        self.assertEqual(
+            loopback.rewrite_mlflow_url(malformed, self.PUBLIC, self.LOCAL),
+            malformed,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

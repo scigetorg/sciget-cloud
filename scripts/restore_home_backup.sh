@@ -11,7 +11,9 @@ set -euo pipefail
 
 NAMESPACE=home-nfs
 HUB_NAMESPACE=${HUB_NAMESPACE:-jupyter}
-DRIVER=${DRIVER:-home-image.csi.neurodesk.org}
+# Match any home-image CSI driver by default (both home-image.csi.sciget.org
+# and legacy home-image.csi.neurodesk.org); set DRIVER explicitly only if needed.
+DRIVER=${DRIVER:-}
 NODE_PREFIX=${NODE_PREFIX:-cluster-}
 TIMEOUT=${TIMEOUT:-3600}
 
@@ -31,13 +33,20 @@ if $list; then
   command=$(printf '"sh","-c",%s,"sh"%s' "$(printf %s "$script" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')" "${home:+,\"$home\"}")
 else
   # A mounted image must never be replaced: the node would keep writing the old one.
+  # Match on CSI volumeAttributes.name regardless of driver name so both legacy
+  # (home-image.csi.neurodesk.org) and current (home-image.csi.sciget.org) clusters
+  # fail closed if any pod holds this home image mounted.
   using=$(kubectl -n "$HUB_NAMESPACE" get pods -o json | python3 -c '
 import json, sys
 driver, home = sys.argv[1:]
 for pod in json.load(sys.stdin)["items"]:
     for volume in pod["spec"].get("volumes", []):
         csi = volume.get("csi") or {}
-        if csi.get("driver") == driver and csi.get("volumeAttributes", {}).get("name") == home:
+        vol_driver = csi.get("driver") or ""
+        if csi.get("volumeAttributes", {}).get("name") == home and (
+            (driver and vol_driver == driver)
+            or (not driver and vol_driver.startswith("home-image.csi."))
+        ):
             print(pod["metadata"]["name"])' "$DRIVER" "$home")
   [[ -z $using ]] || { echo "error: pod $using has this home mounted. Stop the user's server first." >&2; exit 1; }
   command=$(printf '"python3","/scripts/backup_homes.py","restore","%s"%s' "$home" "${version:+,\"$version\"}")

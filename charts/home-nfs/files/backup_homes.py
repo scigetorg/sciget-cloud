@@ -16,6 +16,7 @@ import time
 
 IMAGE_FILE = 'home.img'
 PARTIAL = '.partial'
+NAME_RE = re.compile(r'^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
 VERSION_RE = re.compile(r'\d{4}-\d{2}-\d{2}T\d{6}Z')
 CHUNK = 4 * 2 ** 20
 PUNCH_HOLE_KEEP_SIZE = 0x03
@@ -83,12 +84,16 @@ def versions(home_dir):
 
 def homes(pool):
     for entry in sorted(os.scandir(pool), key=lambda e: e.name):
+        if not NAME_RE.fullmatch(entry.name):
+            continue
         image = os.path.join(entry.path, IMAGE_FILE)
         if entry.is_dir(follow_symlinks=False) and os.path.isfile(image) and not os.path.islink(image):
             yield entry.name
 
 
 def backup_home(pool, dest, name, keep, stamp, reflink):
+    if not NAME_RE.fullmatch(name):
+        raise BackupError(f'invalid home name: {name!r}')
     # A file at the top of the pool carries no project quota, so the snapshot
     # cannot push the home over its quota.
     snapshot = os.path.join(pool, f'.backup-snapshot-{name}.img')
@@ -97,7 +102,7 @@ def backup_home(pool, dest, name, keep, stamp, reflink):
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work)
     try:
-        run(['cp', f'--reflink={reflink}', '--remove-destination',
+        run(['cp', '-P', f'--reflink={reflink}', '--remove-destination',
              os.path.join(pool, name, IMAGE_FILE), snapshot])
         target = os.path.join(work, IMAGE_FILE)
         previous = versions(home_dir)
@@ -166,6 +171,8 @@ def backup_all(pool, dest, keep, reflink='always', stamp=None, forget_after_days
 
 def restore(pool, dest, name, version=None, stamp=None):
     """Replace a home image with a backup version. The home must not be mounted."""
+    if not NAME_RE.fullmatch(name):
+        raise BackupError(f'invalid home name: {name!r}')
     stamp = stamp or time.strftime('%Y-%m-%dT%H%M%SZ', time.gmtime())
     home_dir = os.path.join(dest, name)
     available = versions(home_dir)
@@ -175,6 +182,8 @@ def restore(pool, dest, name, version=None, stamp=None):
     directory = os.path.join(pool, name)
     image = os.path.join(directory, IMAGE_FILE)
     incoming = os.path.join(directory, f'.{IMAGE_FILE}.restore')
+    if os.path.islink(directory) or os.path.islink(image) or os.path.islink(incoming):
+        raise BackupError(f'refusing to restore across symbolic link in {directory}')
     os.makedirs(directory, exist_ok=True)
     owner = os.stat(image if os.path.exists(image) else directory)
     if os.path.exists(image):
@@ -182,11 +191,11 @@ def restore(pool, dest, name, version=None, stamp=None):
         # home has no room for two images. It stays on the backup volume.
         saved = os.path.join(home_dir, f'pre-restore-{stamp}')
         os.makedirs(saved)
-        run(['cp', '--sparse=always', image, os.path.join(saved, IMAGE_FILE)])
+        run(['cp', '-P', '--sparse=always', image, os.path.join(saved, IMAGE_FILE)])
         run(['sync', os.path.join(saved, IMAGE_FILE)])
         os.unlink(image)
         print(f'saved the replaced image as {saved}', flush=True)
-    run(['cp', '--sparse=always', '--remove-destination', os.path.join(home_dir, version, IMAGE_FILE), incoming])
+    run(['cp', '-P', '--sparse=always', '--remove-destination', os.path.join(home_dir, version, IMAGE_FILE), incoming])
     os.chown(incoming, owner.st_uid, owner.st_gid)
     run(['sync', incoming])
     os.rename(incoming, image)

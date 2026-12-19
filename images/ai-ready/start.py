@@ -127,14 +127,21 @@ def main():
             "api": secrets.token_hex(32),
             "fernet": Fernet.generate_key().decode(),
         }))
+    os.chmod(credentials_file, 0o600)
     credentials = json.loads(credentials_file.read_text())
     password_file = state / "postgres-password"
-    password_file.write_text(credentials["postgres"])
     pgdata = state / "postgres"
     if not (pgdata / "PG_VERSION").exists():
-        subprocess.run(["initdb", "-D", str(pgdata), "-U", "aiready",
-                        "--auth-local=trust", "--auth-host=scram-sha-256",
-                        f"--pwfile={password_file}"], check=True)
+        password_file.write_text(credentials["postgres"])
+        os.chmod(password_file, 0o600)
+        try:
+            subprocess.run(["initdb", "-D", str(pgdata), "-U", "aiready",
+                            "--auth-local=trust", "--auth-host=scram-sha-256",
+                            f"--pwfile={password_file}"], check=True)
+        finally:
+            password_file.unlink(missing_ok=True)
+    elif password_file.exists():
+        password_file.unlink(missing_ok=True)
 
     prefix = os.environ.get("JUPYTERHUB_SERVICE_PREFIX", "/").rstrip("/") + "/"
     origin = os.environ.get("AI_READY_PUBLIC_ORIGIN", "http://127.0.0.1:8888").rstrip("/")
@@ -185,26 +192,35 @@ def main():
             subprocess.run([AIRFLOW, "variables", "import",
                             str(UPSTREAM / "docker/airflow/variables.json")], env=env, check=True)
             defaults_marker.touch()
+        service_secret_keys = {
+            "AIRFLOW__CORE__FERNET_KEY",
+            "AIRFLOW__DATABASE__SQL_ALCHEMY_CONN",
+            "AIRFLOW__API__SECRET_KEY",
+            "AIRFLOW__API_AUTH__JWT_SECRET",
+        }
         mlflow_env = {
             k: v for k, v in env.items()
-            if k not in ("MLFLOW_TRACKING_URI", "AI_READY_MLFLOW_LOCAL_URI")
+            if k not in ({"MLFLOW_TRACKING_URI", "AI_READY_MLFLOW_LOCAL_URI"} | service_secret_keys)
         }
+        mlflow_env["MLFLOW_BACKEND_STORE_URI"] = (
+            f"postgresql+psycopg2://aiready:{credentials['postgres']}@127.0.0.1:5432/mlflow"
+        )
         start("MLflow", ["mlflow", "server", "--host", "127.0.0.1", "--port", "5000",
                          "--workers", "1", "--static-prefix", mlflow_path,
                          "--allowed-hosts", f"127.0.0.1:5000,localhost:5000,{urlsplit(origin).netloc}",
                          # Browser POST requests (e.g. runs/search and writes) send Origin,
                          # which MLflow validates separately from --allowed-hosts.
                          "--cors-allowed-origins", origin,
-                         "--backend-store-uri", f"postgresql+psycopg2://aiready:{credentials['postgres']}@127.0.0.1:5432/mlflow",
                          "--artifacts-destination", str(state / "mlflow-artifacts")], mlflow_env)
         start("Airflow API", [AIRFLOW, "api-server", "--host", "127.0.0.1",
                               "--port", "8080", "--workers", "1", "--proxy-headers"], env)
         for service in ("scheduler", "dag-processor", "triggerer"):
             start(f"Airflow {service}", [AIRFLOW, service], env)
-        # Export the same endpoints into notebook kernels and terminals.
+        # Export the same endpoints into notebook kernels and terminals, without
+        # leaking internal Airflow/PostgreSQL service secrets into kernel env.
         command = sys.argv[1:] or ["jupyterhub-singleuser"]
         jupyter_env = {
-            **env,
+            **{k: v for k, v in env.items() if k not in service_secret_keys},
             "PYTHONPATH": f"/opt/ai-ready:{env['PYTHONPATH']}",
             "JUPYTERHUB_SERVICE_PREFIX": prefix,
         }

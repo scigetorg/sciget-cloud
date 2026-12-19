@@ -9,12 +9,15 @@ data:
   probe.py: |
     #!/usr/bin/env python3
     import os, time, threading
-    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     REPOS = [r for r in os.environ.get("CVMFS_REPOS", "neurodesk.ardc.edu.au").split(",") if r]
     NODE = os.environ.get("NODE_NAME", "unknown")
     INTERVAL = int(os.environ.get("PROBE_INTERVAL_SECONDS", "30"))
     MOUNT = os.environ.get("CVMFS_MOUNT", "/cvmfs")
+
+    def escape_label(val):
+        return str(val).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
     state = {repo: 0 for repo in REPOS}
     last_check_ts = {repo: 0.0 for repo in REPOS}
@@ -44,6 +47,7 @@ data:
             time.sleep(INTERVAL)
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 5
         def log_message(self, *_): pass
         def do_GET(self):
             if self.path != "/metrics":
@@ -52,18 +56,19 @@ data:
             # opening brace from an f-string requires doubling it, but doubled
             # braces collide with Helm template directives. %-formatting keeps
             # the source single-brace so Helm leaves it alone.
+            node_lbl = escape_label(NODE)
             lines = [
                 "# HELP cvmfs_mount_healthy 1 if /cvmfs/<repo> is accessible, 0 otherwise.",
                 "# TYPE cvmfs_mount_healthy gauge",
             ]
             for repo, v in state.items():
-                lines.append('cvmfs_mount_healthy{repo="%s",node="%s"} %d' % (repo, NODE, v))
+                lines.append('cvmfs_mount_healthy{repo="%s",node="%s"} %d' % (escape_label(repo), node_lbl, v))
             lines += [
                 "# HELP cvmfs_mount_last_probe_timestamp_seconds Unix timestamp of the most recent probe.",
                 "# TYPE cvmfs_mount_last_probe_timestamp_seconds gauge",
             ]
             for repo, ts in last_check_ts.items():
-                lines.append('cvmfs_mount_last_probe_timestamp_seconds{repo="%s",node="%s"} %f' % (repo, NODE, ts))
+                lines.append('cvmfs_mount_last_probe_timestamp_seconds{repo="%s",node="%s"} %f' % (escape_label(repo), node_lbl, ts))
             body = ("\n".join(lines) + "\n").encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4")
@@ -71,8 +76,12 @@ data:
             self.end_headers()
             self.wfile.write(body)
 
+    class ProbeServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
     if __name__ == "__main__":
         log("starting cvmfs-probe (detection-only): repos=%s node=%s mount=%s interval=%ss" % (REPOS, NODE, MOUNT, INTERVAL))
         threading.Thread(target=probe_loop, daemon=True).start()
-        HTTPServer(("0.0.0.0", 9100), Handler).serve_forever()
+        ProbeServer(("0.0.0.0", 9100), Handler).serve_forever()
 {{- end }}

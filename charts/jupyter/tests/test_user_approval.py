@@ -272,6 +272,9 @@ def test_signup_form_has_no_reason_minlength():
     [
         ("", "University", "Research"),
         ("a@example.edu\nBcc: attacker@example.org", "University", "Research"),
+        ("a@example.edu, victim@example.org", "University", "Research"),
+        ("a@example.edu; victim@example.org", "University", "Research"),
+        ("Victim <a@example.edu>", "University", "Research"),
         ("a@example.edu", "", "Research"),
         ("a@example.edu", "University", ""),
     ],

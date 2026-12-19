@@ -11,6 +11,7 @@ spec:
       app: webknossos
   policyTypes:
     - Ingress
+    - Egress
   {{- if .Values.ingress.enabled }}
   ingress:
     - from:
@@ -30,6 +31,62 @@ spec:
   # Operators reach the pod via `kubectl -n webknossos port-forward svc/webknossos 9000:9000`.
   ingress: []
   {{- end }}
+  egress:
+    # Cluster DNS resolution (CoreDNS in kube-system only)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Internal WEBKNOSSOS backing stores
+    - to:
+        - podSelector:
+            matchLabels:
+              app: webknossos-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - podSelector:
+            matchLabels:
+              app: webknossos-redis
+      ports:
+        - protocol: TCP
+          port: 6379
+    - to:
+        - podSelector:
+            matchLabels:
+              app: webknossos-fossildb
+      ports:
+        - protocol: TCP
+          port: 7155
+    # Public HTTPS/HTTP for remote datasets; block cloud metadata & RFC1918/private CIDRs
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443
+    {{- with .Values.networkPolicy.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 {{- if and .Values.ingress.enabled (.Values.jupyterhubAuth).enabled }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -101,6 +158,7 @@ spec:
       app: webknossos-postgres
   policyTypes:
     - Ingress
+    - Egress
   ingress:
     - from:
         - podSelector:
@@ -114,6 +172,7 @@ spec:
       ports:
         - protocol: TCP
           port: 5432
+  egress: []
 {{- if (.Values.postgresBackup).enabled }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -164,6 +223,7 @@ spec:
       app: webknossos-redis
   policyTypes:
     - Ingress
+    - Egress
   ingress:
     - from:
         - podSelector:
@@ -172,6 +232,7 @@ spec:
       ports:
         - protocol: TCP
           port: 6379
+  egress: []
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -185,6 +246,7 @@ spec:
       app: webknossos-fossildb
   policyTypes:
     - Ingress
+    - Egress
   ingress:
     - from:
         - podSelector:
@@ -193,4 +255,5 @@ spec:
       ports:
         - protocol: TCP
           port: 7155
+  egress: []
 {{- end }}

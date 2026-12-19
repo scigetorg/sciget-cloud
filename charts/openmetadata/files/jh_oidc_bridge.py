@@ -64,9 +64,10 @@ PLAIN_STATE_COOKIE_NAME = "om_jh_oauth_state"
 HOST_STATE_COOKIE_NAME = "__Host-om_jh_oauth_state"
 
 MAX_PENDING_TXNS = 1024
+MAX_CONSUMED_STATES = 4096
 MAX_AUTH_CODES = 1024
 MAX_REFRESH_SESSIONS = 4096
-MAX_REPLAY_TOKENS_PER_FAMILY = 64
+MAX_REPLAY_TOKENS_PER_FAMILY = 128
 MAX_CONCURRENT_REQUESTS = 64
 AUTH_CODE_TTL_SECONDS = 60
 MIN_ID_TOKEN_TTL_SECONDS = 120
@@ -578,6 +579,56 @@ def verify_state_cookie(cookie_value: str, expected_hub_state: str, secret: str)
     return _const_eq(sig_part, expected_sig)
 
 
+def sign_pending_txn_cookie(txn: "PendingTxn", secret: str) -> str:
+    payload = b64url_encode(
+        json.dumps(
+            {
+                "h": txn.hub_state,
+                "s": txn.oidc_state,
+                "n": txn.oidc_nonce,
+                "c": txn.code_challenge,
+                "r": txn.redirect_uri,
+                "i": txn.client_id,
+                "e": txn.expires_at,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    sig = hmac.new(secret.encode("utf-8"), payload.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def verify_pending_txn_cookie(
+    cookie_value: str, expected_hub_state: str, secret: str
+) -> "PendingTxn | None":
+    if not cookie_value or "." not in cookie_value:
+        return None
+    payload, sig_part = cookie_value.rsplit(".", 1)
+    expected_sig = hmac.new(
+        secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    if not _const_eq(sig_part, expected_sig):
+        return None
+    try:
+        data = json.loads(b64url_decode(payload).decode("utf-8"))
+        if not isinstance(data, dict):
+            return None
+        hub_state = data["h"]
+        if not isinstance(hub_state, str) or not _const_eq(hub_state, expected_hub_state):
+            return None
+        return PendingTxn(
+            hub_state=hub_state,
+            oidc_state=str(data["s"]),
+            oidc_nonce=str(data["n"]),
+            code_challenge=str(data["c"]),
+            redirect_uri=str(data["r"]),
+            client_id=str(data["i"]),
+            expires_at=float(data["e"]),
+        )
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
 @dataclass
 class PendingTxn:
     hub_state: str
@@ -708,7 +759,7 @@ class OidcBroker:
         self.hub_client = hub_client
         self._clock = clock
         self._lock = threading.Lock()
-        self._pending: dict[str, PendingTxn] = {}
+        self._consumed_states: dict[str, float] = {}
         self._codes: dict[str, AuthCodeRecord] = {}
         self._refresh_by_token: dict[str, str] = {}
         self._refresh_families: dict[str, RefreshSession] = {}
@@ -748,7 +799,9 @@ class OidcBroker:
         return {"keys": [self.signer.jwk()]}
 
     def _sweep_locked(self, now: float) -> None:
-        self._pending = {k: v for k, v in self._pending.items() if v.expires_at > now}
+        self._consumed_states = {
+            k: exp for k, exp in self._consumed_states.items() if exp > now
+        }
         self._codes = {k: v for k, v in self._codes.items() if v.expires_at > now}
         expired_families = [
             fid
@@ -814,12 +867,6 @@ class OidcBroker:
             client_id=client_id,
             expires_at=now + self.config.state_ttl_seconds,
         )
-        with self._lock:
-            self._sweep_locked(now)
-            if len(self._pending) >= MAX_PENDING_TXNS:
-                oldest = min(self._pending.items(), key=lambda item: item[1].expires_at)[0]
-                self._pending.pop(oldest, None)
-            self._pending[hub_state] = txn
 
         hub_auth_query = urlencode(
             {
@@ -830,7 +877,9 @@ class OidcBroker:
             }
         )
         hub_redirect = f"{self.config.hub_public_url}/hub/api/oauth2/authorize?{hub_auth_query}"
-        cookie_val = sign_state_cookie(hub_state, self.config.state_cookie_secret)
+        # Store the pending transaction statelessly in the HMAC-signed __Host- cookie so
+        # unauthenticated /authorize traffic cannot exhaust or evict server-side login state.
+        cookie_val = sign_pending_txn_cookie(txn, self.config.state_cookie_secret)
         return hub_redirect, cookie_val
 
     def handle_hub_callback(
@@ -847,9 +896,10 @@ class OidcBroker:
 
         if not hub_state:
             raise BridgeError(HTTPStatus.BAD_REQUEST, "Missing OAuth state parameter.")
-        if not verify_state_cookie(
+        txn = verify_pending_txn_cookie(
             state_cookie_value or "", hub_state, self.config.state_cookie_secret
-        ):
+        )
+        if txn is None:
             raise BridgeError(
                 HTTPStatus.BAD_REQUEST,
                 "Login state check failed. Please retry signing in from OpenMetadata.",
@@ -857,16 +907,24 @@ class OidcBroker:
             )
 
         now = self._clock()
-        with self._lock:
-            self._sweep_locked(now)
-            txn = self._pending.pop(hub_state, None)
-
-        if txn is None or txn.expires_at <= now:
+        if txn.expires_at <= now:
             raise BridgeError(
                 HTTPStatus.BAD_REQUEST,
                 "Your login request expired. Please retry signing in.",
-                "Missing or expired pending OIDC transaction",
+                "Expired pending OIDC transaction",
             )
+        with self._lock:
+            self._sweep_locked(now)
+            if hub_state in self._consumed_states:
+                raise BridgeError(
+                    HTTPStatus.BAD_REQUEST,
+                    "Your login request expired. Please retry signing in.",
+                    "Replayed pending OIDC transaction",
+                )
+            if len(self._consumed_states) >= MAX_CONSUMED_STATES:
+                oldest = min(self._consumed_states.items(), key=lambda item: item[1])[0]
+                self._consumed_states.pop(oldest, None)
+            self._consumed_states[hub_state] = txn.expires_at
 
         if hub_error:
             return self._oidc_error_redirect(txn.redirect_uri, "access_denied", txn.oidc_state)
@@ -1203,6 +1261,11 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
             path_only = urlsplit(self.path).path
             LOG.info("%s %s", self.command, path_only)
 
+        def _send_security_headers(self) -> None:
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+
         def _send_json(
             self,
             status: int,
@@ -1216,6 +1279,7 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", cache)
             self.send_header("Pragma", "no-cache")
+            self._send_security_headers()
             if close:
                 self.send_header("Connection", "close")
                 self.close_connection = True
@@ -1233,6 +1297,7 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1297,6 +1362,7 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
                 self.send_response(HTTPStatus.FOUND)
                 self.send_header("Location", redirect_url)
                 self.send_header("Cache-Control", "no-store")
+                self._send_security_headers()
                 if cookie_val is not None:
                     self.send_header(
                         "Set-Cookie",
@@ -1319,6 +1385,7 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
                 self.send_response(HTTPStatus.FOUND)
                 self.send_header("Location", redirect_url)
                 self.send_header("Cache-Control", "no-store")
+                self._send_security_headers()
                 self.send_header("Set-Cookie", self._format_state_cookie("", max_age=0))
                 self.send_header("Content-Length", "0")
                 self.end_headers()

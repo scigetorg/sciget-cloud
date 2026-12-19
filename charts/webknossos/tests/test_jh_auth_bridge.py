@@ -1066,6 +1066,21 @@ class HttpServerIntegrationTest(unittest.TestCase):
             self.assertIn("Max-Age=0", cleared)
             self.assertIn("Path=/", cleared)
             self.assertIn("Sign-in could not be completed", body)
+
+            # Duplicate state cookies fail closed
+            self.assertIsNone(
+                bridge_mod.parse_request_cookie(
+                    "__Host-wk_jh_oauth_state=a; __Host-wk_jh_oauth_state=b",
+                    "__Host-wk_jh_oauth_state",
+                )
+            )
+            # Unsafe error query param is normalized to access_denied (no log/message injection)
+            conn.request("GET", "/jh-auth/callback?error=bad%0D%0Aforged%20line")
+            resp = conn.getresponse()
+            err_body = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 403)
+            self.assertIn("(access_denied)", err_body)
+            self.assertNotIn("forged", err_body)
             conn.close()
         finally:
             server.shutdown()

@@ -1,5 +1,7 @@
 """Security and open-source hardening regression tests for SciGet Cloud."""
+import ipaddress
 import pathlib
+import re
 import subprocess
 import sys
 import unittest
@@ -262,6 +264,168 @@ class SecurityHardeningTests(unittest.TestCase):
         sidecar_env = {e["name"] for e in containers["grafana-sc-dashboard"].get("env", [])}
         for key in ("REQ_USERNAME", "REQ_PASSWORD", "REQ_URL"):
             self.assertNotIn(key, sidecar_env)
+
+    def test_cryptonetpol_excludes_private_and_metadata_cidrs_and_allows_traefik(self):
+        doc = yaml.safe_load((ROOT / "charts/security/assets/cryptonetpol/NetworkPolicy.yml").read_text())
+        egress = doc["jupyterhub"]["singleuser"]["networkPolicy"]["egress"]
+        except_list = egress[0]["to"][0]["ipBlock"]["except"]
+        required_private = {
+            "0.0.0.0/8",
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+        }
+        self.assertTrue(required_private.issubset(set(except_list)))
+        private_nets = [ipaddress.ip_network(c) for c in required_private]
+        for cidr in except_list:
+            if cidr in required_private:
+                continue
+            net = ipaddress.ip_network(cidr)
+            self.assertFalse(
+                any(net.subnet_of(p) for p in private_nets),
+                f"Redundant private CIDR subset {cidr} in NetworkPolicy.yml except list",
+            )
+        traefik_rules = [
+            rule for rule in egress
+            if any(
+                (t.get("namespaceSelector") or {}).get("matchLabels", {}).get("kubernetes.io/metadata.name") == "traefik"
+                for t in rule.get("to", [])
+            )
+        ]
+        self.assertEqual(len(traefik_rules), 1)
+
+    def test_dns_filter_regex_is_single_token_and_matches_trailing_dot(self):
+        doc = yaml.safe_load((ROOT / "charts/security/assets/cryptonetpol/DNS.yml").read_text())
+        pattern = doc["dnsFilter"]
+        self.assertNotRegex(pattern, r"\s", "DNSFilter regex must not contain whitespace (CoreDNS token boundary)")
+        compiled = re.compile(pattern)
+        self.assertIsNotNone(compiled.match("pool.minexmr.com."))
+        self.assertIsNotNone(compiled.match("minergate.com"))
+        self.assertIsNone(compiled.match("github.com."))
+
+    def test_argo_disables_remote_values_file_schemes(self):
+        vals = yaml.safe_load((ROOT / "charts/argo/values.yaml").read_text())
+        self.assertEqual(vals["argo-cd"]["configs"]["cm"]["helm.valuesFileSchemes"], "")
+
+    def test_singleuser_has_no_root_logger_sidecar(self):
+        jh_vals = yaml.safe_load((ROOT / "charts/jupyter/values.yaml").read_text())
+        vol_names = {v["name"] for v in jh_vals["jupyterhub"]["singleuser"]["storage"]["extraVolumes"]}
+        self.assertNotIn("logger-conf", vol_names)
+        self.assertIn("logs", vol_names)
+        self.assertFalse((ROOT / "charts/jupyter/templates/fluent-bit.yml").exists())
+        ex = ROOT / "examples/openstack-magnum"
+        rendered = helm_template(
+            "apps",
+            "charts/apps",
+            "-n",
+            "argo",
+            "-f",
+            str(ex / "config.yaml"),
+            "-f",
+            str(ex / "org.yaml"),
+            "-f",
+            str(ex / "server.yaml"),
+            "-f",
+            str(ex / "alerts.yaml"),
+        )
+        docs = [d for d in yaml.safe_load_all(rendered) if d]
+        jh = next(d for d in docs if d["metadata"]["name"] == "jupyter")
+        vals = next(s["helm"]["values"] for s in jh["spec"]["sources"] if s.get("path") == "charts/jupyter")
+        self.assertNotIn("fluent/fluent-bit", vals)
+        self.assertNotIn("runAsUser: 0", vals)
+
+    def test_grafana_sets_secure_cookies_and_supports_dedicated_host(self):
+        mon_vals = yaml.safe_load((ROOT / "charts/monitoring/values.yaml").read_text())
+        sec = mon_vals["kube-prometheus-stack"]["grafana"]["grafana.ini"]["security"]
+        self.assertIs(sec["cookie_secure"], True)
+        self.assertEqual(sec["cookie_samesite"], "lax")
+        ex = ROOT / "examples/openstack-magnum"
+        rendered = helm_template(
+            "apps",
+            "charts/apps",
+            "-n",
+            "argo",
+            "-f",
+            str(ex / "config.yaml"),
+            "-f",
+            str(ex / "org.yaml"),
+            "-f",
+            str(ex / "server.yaml"),
+            "-f",
+            str(ex / "alerts.yaml"),
+            "--set",
+            "monitoring.grafanaDomain=grafana.example.org",
+            "--set",
+            "monitoring.strictRoleMapping=true",
+        )
+        docs = [d for d in yaml.safe_load_all(rendered) if d]
+        mon = next(d for d in docs if d["metadata"]["name"] == "monitoring")
+        vals = next(s["helm"]["values"] for s in mon["spec"]["sources"] if s.get("path") == "charts/monitoring")
+        self.assertIn("grafana.example.org", vals)
+        self.assertIn("serve_from_sub_path: false", vals)
+        self.assertIn("role_attribute_strict: true", vals)
+
+    def test_squid_blocks_methods_traversal_and_extended_localnet(self):
+        rendered = helm_template(
+            "mounts",
+            "charts/mounts",
+            "--set",
+            "squid.enabled=true",
+            "--set",
+            "squid.clientCidrs[0]=172.16.0.0/13",
+        )
+        docs = [d for d in yaml.safe_load_all(rendered) if d]
+        cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "cvmfs-squid-config")
+        conf = cm["data"]["squid.conf"]
+        self.assertIn("acl Safe_methods method GET HEAD", conf)
+        self.assertIn("http_access deny !Safe_methods", conf)
+        self.assertIn("http_access deny bad_path", conf)
+        self.assertIn("0.0.0.0/8", conf)
+        self.assertIn("::ffff:0:0/96", conf)
+
+    def test_webknossos_enforces_egress_policies_and_hardened_app_security_context(self):
+        rendered = helm_template(
+            "webknossos",
+            "charts/webknossos",
+            "--set",
+            "domain=wk.example.org",
+        )
+        docs = [d for d in yaml.safe_load_all(rendered) if d]
+        netpols = {d["metadata"]["name"]: d["spec"] for d in docs if d["kind"] == "NetworkPolicy"}
+        for name in ("webknossos-app-ingress", "webknossos-postgres-ingress", "webknossos-redis-ingress", "webknossos-fossildb-ingress"):
+            self.assertIn("Egress", netpols[name]["policyTypes"], f"{name} must enforce Egress")
+        for db_np in ("webknossos-postgres-ingress", "webknossos-redis-ingress", "webknossos-fossildb-ingress"):
+            self.assertEqual(netpols[db_np]["egress"], [])
+        app_deploy = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "webknossos")
+        app_sc = app_deploy["spec"]["template"]["spec"]["containers"][0]["securityContext"]
+        self.assertIs(app_sc["runAsNonRoot"], True)
+        self.assertIs(app_sc["allowPrivilegeEscalation"], False)
+        self.assertEqual(app_sc["capabilities"]["drop"], ["ALL"])
+        self.assertEqual(app_sc["seccompProfile"]["type"], "RuntimeDefault")
+
+    def test_supply_chain_pins_spo_cryptnono_dockerfiles_and_workflows(self):
+        sec_tpl = (ROOT / "charts/apps/templates/security.yml").read_text()
+        self.assertIn("digest: sha256:", sec_tpl)
+        self.assertRegex(sec_tpl, r"targetRevision:\s+[0-9a-f]{40}")
+        cryptnono_tpl = (ROOT / "charts/apps/templates/cryptnono.yml").read_text()
+        self.assertNotIn("~0.3", cryptnono_tpl)
+        for df in ("images/lxcfs/Dockerfile", "images/ai-ready/Dockerfile"):
+            for line in (ROOT / df).read_text().splitlines():
+                if line.strip().startswith("FROM "):
+                    self.assertIn("@sha256:", line, f"Unpinned base image in {df}: {line}")
+        for wf in (
+            ".github/workflows/argo-image.yml",
+            ".github/workflows/ai-ready-image.yml",
+            ".github/workflows/home-image-csi-image.yml",
+            ".github/workflows/lxcfs-image.yml",
+        ):
+            text = (ROOT / wf).read_text()
+            self.assertIn("persist-credentials: false", text, f"Missing persist-credentials: false in {wf}")
+            self.assertIn("github.ref == 'refs/heads/main'", text, f"Missing main-only publish guard in {wf}")
+        self.assertNotIn("!secrets.yaml", (ROOT / ".gitignore").read_text())
 
 
 if __name__ == "__main__":

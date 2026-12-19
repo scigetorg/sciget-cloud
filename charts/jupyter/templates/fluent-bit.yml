@@ -1,4 +1,0 @@
-apiVersion: v1
-kind: ConfigMap
-metadata: { name: fluent-bit }
-data: {{ nindent 2 (.Files.Glob "fluent-bit.yml").AsConfig }}

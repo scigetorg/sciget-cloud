@@ -9,7 +9,7 @@ spec:
     ref: cryptonetpol
   - repoURL: https://cryptnono.github.io/cryptnono/
     chart: cryptnono
-    targetRevision: ~0.3.1-0
+    targetRevision: 0.3.1
     helm:
       valueFiles:
       - $cryptonetpol/charts/security/assets/cryptonetpol/cryptnono.yml
