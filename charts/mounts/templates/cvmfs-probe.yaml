@@ -36,9 +36,21 @@ spec:
         # Roll when probe.py changes
         checksum/script: {{ include (print $.Template.BasePath "/cvmfs-probe-configmap.yaml") . | sha256sum }}
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: probe
           image: {{ .Values.cvmfsProbe.image }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ ALL ]
           command: [ python3, /opt/probe/probe.py ]
           env:
             - name: NODE_NAME

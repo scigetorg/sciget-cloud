@@ -19,6 +19,9 @@ spec:
         {{- include "webknossos.labels" . | nindent 8 }}
     spec:
       automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -26,6 +29,11 @@ spec:
       containers:
         - name: postgres
           image: {{ .Values.images.postgres | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
           ports:
             - name: postgres
               containerPort: 5432

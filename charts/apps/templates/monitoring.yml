@@ -100,6 +100,7 @@ sources:
     - $config/{{ .clusterPath }}/secrets/monitoring.yaml
     {{- end }}
     values: |
+      cni: {{ ((((.root.Values.network).cni)) | default "standard") | quote }}
       {{- if hasKey (.root.Values.monitoring | default dict) "networkPolicy" }}
       networkPolicy:
         {{- toYaml .root.Values.monitoring.networkPolicy | nindent 8 }}

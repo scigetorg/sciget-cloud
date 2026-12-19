@@ -67,6 +67,24 @@ spec:
       ports:
         - protocol: TCP
           port: 7155
+    # Cluster ingress controller (allows datastore/tracingstore loopback calls
+    # via the public WEBKNOSSOS hostname when Cilium socket-LB DNATs to Traefik)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ default "traefik" .Values.networkPolicy.ingressNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 8000
+        - protocol: TCP
+          port: 8443
     # Public HTTPS/HTTP for remote datasets; block cloud metadata & RFC1918/private CIDRs
     - to:
         - ipBlock:

@@ -1,3 +1,4 @@
+cni: standard
 networkPolicy:
   enabled: true
 
@@ -191,6 +192,21 @@ alloy:
       node: _hostname
       level: priority_keyword
   serviceMonitor: { enabled: true }
+  image:
+    digest: sha256:579582bce40049f2e27bd1e445000689c907a41f0495cb0d0c7f65609316ba7c
+  configReloader:
+    image:
+      digest: sha256:959d47672fbff2776a04ec62b8afcec89e8c036af84dc5fade50019dab212746
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 65534
+      runAsGroup: 65534
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: [ ALL ]
+      seccompProfile:
+        type: RuntimeDefault
   controller:
     volumes:
       extra:
@@ -235,20 +251,18 @@ alloy:
           }
           stage.cri {}
           stage.json { expressions = { time="", msg="", level="", info="exc_info" } }
-          stage.regex { expression = `{{.regex}}` }
-          stage.logfmt { mapping = { msg="" } }
+          stage.match {
+            selector = `{container!=""} !~ "^\\{"`
+            stage.regex { expression = `{{.regex}}` }
+          }
+          stage.match {
+            selector = `{container!=""} |~ "^[A-Za-z_][A-Za-z0-9_]*="`
+            stage.logfmt { mapping = { msg="", level="" } }
+          }
           stage.replace {
             source = "level"
             expression = "(.+)"
             replace = `{{.level}}`
-          }
-          stage.replace {
-            expression = "(?i)Authorization:\\s*Bearer\\s+([^\\s\"']+)"
-            replace = "[REDACTED]"
-          }
-          stage.replace {
-            expression = "[?&](?:token|code|access_token|id_token|client_secret)=([^&\\s\"']+)"
-            replace = "[REDACTED]"
           }
           {{.timestamp | nindent 2}}
           stage.template {
@@ -256,6 +270,18 @@ alloy:
             template = `{{.line}}`
           }
           stage.output { source = "msg" }
+          stage.replace {
+            expression = "(?i)Authorization:\\s*Bearer\\s+([^\\s\"']+)"
+            replace = "[REDACTED]"
+          }
+          stage.replace {
+            expression = "[?&](?:token|code|access_token|id_token|refresh_token|client_secret)=([^&\\s\"']+)"
+            replace = "[REDACTED]"
+          }
+          stage.replace {
+            expression = "\"(?:access_token|id_token|refresh_token|client_secret)\"\\s*:\\s*\"([^\"]+)\""
+            replace = "[REDACTED]"
+          }
           stage.labels { values = { level="" } }
           stage.label_drop { values = [ "instance" ] }
           stage.static_labels { values = { job = "pod" } }

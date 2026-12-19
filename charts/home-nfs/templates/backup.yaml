@@ -43,7 +43,11 @@ spec:
           labels:
             app.kubernetes.io/name: home-nfs-backup
         spec:
+          automountServiceAccountToken: false
           restartPolicy: Never
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
           # The pool volume is ReadWriteOnce, so the job must share the
           # server's node.
           affinity:
@@ -57,6 +61,11 @@ spec:
           - name: backup
             # Reused for its python, cp and e2fsck; the node already has it.
             image: {{ .Values.images.quotaEnforcer | quote }}
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: [ ALL ]
+                add: [ CHOWN, DAC_OVERRIDE, FOWNER ]
             command:
             - python3
             - /scripts/backup_homes.py
