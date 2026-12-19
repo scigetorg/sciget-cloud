@@ -1,0 +1,9 @@
+dependencies:
+- name: argo-cd
+  repository: https://argoproj.github.io/argo-helm
+  version: 9.5.22
+- name: cert-manager
+  repository: https://charts.jetstack.io
+  version: v1.20.5
+digest: sha256:5d075b3a61208672a0fa8685f5a51306109f3c121e9a831caee40b82015a5a29
+generated: "2026-12-19T04:35:23.903165155Z"

@@ -1,0 +1,12 @@
+dependencies:
+- name: cvmfs-csi
+  repository: file://./vendor/cvmfs-csi
+  version: 2.6.0
+- name: smarter-device-manager
+  repository: https://smarter-project.github.io/smarter-device-manager
+  version: 0.0.10
+- name: aws-mountpoint-s3-csi-driver
+  repository: https://awslabs.github.io/mountpoint-s3-csi-driver
+  version: 2.5.0
+digest: sha256:734cee4a5d6f1c33cabafb82ea6d6bd771151ad205c4f3f5395bf56ca0577b8a
+generated: "2026-12-19T04:36:08.906634331Z"
