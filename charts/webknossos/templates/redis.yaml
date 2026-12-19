@@ -19,6 +19,9 @@ spec:
         {{- include "webknossos.labels" . | nindent 8 }}
     spec:
       automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -26,6 +29,11 @@ spec:
       containers:
         - name: redis
           image: {{ .Values.images.redis | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
           args: ["redis-server"]
           ports:
             - name: redis

@@ -524,6 +524,136 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIn("helm dep build", ci)
         self.assertNotIn("helm dep up", ci)
 
+    def test_webknossos_allows_traefik_egress_and_hardens_db_containers(self):
+        rendered = helm_template(
+            "webknossos",
+            "charts/webknossos",
+            "--set",
+            "domain=wk.example.org",
+            "--set",
+            "existingSecret=wk-secrets",
+        )
+        docs = [d for d in yaml.safe_load_all(rendered) if d]
+        app_np = next(d for d in docs if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "webknossos-app-ingress")
+        traefik_egress = [
+            r for r in app_np["spec"]["egress"]
+            if any(
+                (t.get("namespaceSelector") or {}).get("matchLabels", {}).get("kubernetes.io/metadata.name") == "traefik"
+                and (t.get("podSelector") or {}).get("matchLabels", {}).get("app.kubernetes.io/name") == "traefik"
+                for t in r.get("to", [])
+            )
+        ]
+        self.assertEqual(len(traefik_egress), 1)
+        ports = {p["port"] for p in traefik_egress[0]["ports"]}
+        self.assertTrue({80, 443, 8000, 8443}.issubset(ports))
+        for dep_name in ("postgres", "redis", "fossildb"):
+            dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == dep_name)
+            pod_sc = dep["spec"]["template"]["spec"]["securityContext"]
+            self.assertEqual(pod_sc["seccompProfile"]["type"], "RuntimeDefault")
+            c_sc = dep["spec"]["template"]["spec"]["containers"][0]["securityContext"]
+            self.assertIs(c_sc["allowPrivilegeEscalation"], False)
+            if dep_name in ("postgres", "redis"):
+                self.assertEqual(c_sc["capabilities"]["drop"], ["ALL"])
+
+    def test_alloy_redaction_runs_after_stage_output_and_pins_digests(self):
+        rendered = helm_template("monitor", "charts/monitoring", "-n", "monitoring")
+        docs = [d for d in yaml.safe_load_all(rendered) if d]
+        cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "monitor-alloy")
+        cfg = cm["data"]["config.alloy"]
+        out_pos = cfg.index('stage.output { source = "msg" }')
+        bearer_pos = cfg.index("Authorization:")
+        query_pos = cfg.index("client_secret)=")
+        json_pos = cfg.index("refresh_token")
+        self.assertGreater(bearer_pos, out_pos, "Bearer redaction must run after stage.output")
+        self.assertGreater(query_pos, out_pos, "Query secret redaction must run after stage.output")
+        self.assertGreater(json_pos, out_pos, "JSON secret redaction must run after stage.output")
+        ds = next(d for d in docs if d["kind"] == "DaemonSet" and d["metadata"]["name"] == "monitor-alloy")
+        containers = {c["name"]: c for c in ds["spec"]["template"]["spec"]["containers"]}
+        self.assertIn("@sha256:", containers["alloy"]["image"])
+        self.assertIn("@sha256:", containers["config-reloader"]["image"])
+        rc_sc = containers["config-reloader"]["securityContext"]
+        self.assertIs(rc_sc["runAsNonRoot"], True)
+        self.assertIs(rc_sc["allowPrivilegeEscalation"], False)
+        self.assertIs(rc_sc["readOnlyRootFilesystem"], True)
+        self.assertEqual(rc_sc["capabilities"]["drop"], ["ALL"])
+
+    def test_grafana_egress_policy_and_cilium_apiserver_rule_on_cilium(self):
+        rendered = helm_template("monitor", "charts/monitoring", "-n", "monitoring", "--set", "cni=cilium")
+        docs = [d for d in yaml.safe_load_all(rendered) if d]
+        egress_np = next(d for d in docs if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "monitoring-grafana-egress")
+        self.assertEqual(egress_np["spec"]["policyTypes"], ["Egress"])
+        cnp = next(d for d in docs if d["kind"] == "CiliumNetworkPolicy" and d["metadata"]["name"] == "monitoring-grafana-apiserver-egress")
+        self.assertEqual(cnp["spec"]["egress"][0]["toEntities"], ["kube-apiserver"])
+
+    def test_cvmfs_probe_home_nfs_backup_and_traefik_hardening(self):
+        mounts_rendered = helm_template("mounts", "charts/mounts", "-n", "mounts")
+        mounts_docs = [d for d in yaml.safe_load_all(mounts_rendered) if d]
+        probe_ds = next(d for d in mounts_docs if d["kind"] == "DaemonSet" and d["metadata"]["name"] == "cvmfs-probe")
+        self.assertIs(probe_ds["spec"]["template"]["spec"]["automountServiceAccountToken"], False)
+        self.assertIs(probe_ds["spec"]["template"]["spec"]["securityContext"]["runAsNonRoot"], True)
+        probe_sc = probe_ds["spec"]["template"]["spec"]["containers"][0]["securityContext"]
+        self.assertIs(probe_sc["allowPrivilegeEscalation"], False)
+        self.assertIs(probe_sc["readOnlyRootFilesystem"], True)
+        self.assertEqual(probe_sc["capabilities"]["drop"], ["ALL"])
+
+        hnfs_rendered = helm_template(
+            "home-nfs",
+            "charts/home-nfs",
+            "--set",
+            "cni=cilium",
+            "--set",
+            "clusterIP=10.43.0.49",
+            "--set",
+            "imageDriver.image=example/csi:1@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "--set",
+            "backup.enabled=true",
+        )
+        hnfs_docs = [d for d in yaml.safe_load_all(hnfs_rendered) if d]
+        cj = next(d for d in hnfs_docs if d["kind"] == "CronJob" and d["metadata"]["name"] == "home-nfs-backup")
+        cj_pod = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+        self.assertIs(cj_pod["automountServiceAccountToken"], False)
+        self.assertEqual(cj_pod["securityContext"]["seccompProfile"]["type"], "RuntimeDefault")
+        self.assertIs(cj_pod["containers"][0]["securityContext"]["allowPrivilegeEscalation"], False)
+
+        ex = ROOT / "examples/openstack-magnum"
+        apps_rendered = helm_template(
+            "apps",
+            "charts/apps",
+            "-n",
+            "argo",
+            "-f",
+            str(ex / "config.yaml"),
+            "-f",
+            str(ex / "org.yaml"),
+            "-f",
+            str(ex / "server.yaml"),
+            "-f",
+            str(ex / "alerts.yaml"),
+        )
+        apps_docs = [d for d in yaml.safe_load_all(apps_rendered) if d]
+        traefik_app = next(d for d in apps_docs if d["metadata"]["name"] == "traefik")
+        tvals = yaml.safe_load(traefik_app["spec"]["source"]["helm"]["values"])
+        self.assertTrue(tvals["image"]["digest"].startswith("sha256:"))
+        self.assertIn("traefik-hsts@kubernetescrd", tvals["ports"]["websecure"]["http"]["middlewares"])
+        extra_kinds = {(o["kind"], o["metadata"]["name"]) for o in tvals["extraObjects"]}
+        self.assertIn(("Middleware", "hsts"), extra_kinds)
+        self.assertIn(("NetworkPolicy", "traefik-ingress"), extra_kinds)
+
+        # Cryptonetpol Traefik rule must scope to Traefik pods specifically
+        cnp_doc = yaml.safe_load((ROOT / "charts/security/assets/cryptonetpol/NetworkPolicy.yml").read_text())
+        traefik_rule = next(
+            r for r in cnp_doc["jupyterhub"]["singleuser"]["networkPolicy"]["egress"]
+            if any((t.get("namespaceSelector") or {}).get("matchLabels", {}).get("kubernetes.io/metadata.name") == "traefik" for t in r.get("to", []))
+        )
+        self.assertEqual(traefik_rule["to"][0]["podSelector"]["matchLabels"]["app.kubernetes.io/name"], "traefik")
+
+        # Argo redis and cert-manager images pinned by digest
+        argo_vals = yaml.safe_load((ROOT / "charts/argo/values.yaml").read_text())
+        self.assertIn("@sha256:", argo_vals["argo-cd"]["redis"]["image"]["tag"])
+        self.assertTrue(argo_vals["cert-manager"]["image"]["digest"].startswith("sha256:"))
+        self.assertTrue(argo_vals["cert-manager"]["webhook"]["image"]["digest"].startswith("sha256:"))
+        self.assertTrue(argo_vals["cert-manager"]["cainjector"]["image"]["digest"].startswith("sha256:"))
+
 
 if __name__ == "__main__":
     unittest.main()

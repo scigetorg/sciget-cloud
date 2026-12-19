@@ -64,6 +64,8 @@ jobs:
         run: python3 scripts/check_webknossos_pairing.py
       - name: Verify OpenMetadata and Elasticsearch image pairing
         run: python3 scripts/check_openmetadata_pairing.py
+      - name: Verify Alloy log pipeline and secret redaction
+        run: python3 tests/verify_alloy_pipeline.py
       - name: Verify Helm renders for all example clusters
         run: |
           for ex in examples/openstack-magnum examples/k3s-generic; do

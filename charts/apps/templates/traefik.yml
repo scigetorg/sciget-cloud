@@ -2,16 +2,40 @@
 {{- $autoSync := eq (include "appAutoSync" (dict "root" . "name" "traefik")) "true" -}}
 {{- $project := include "appProject" (dict "root" . "name" "traefik" "defaultProject" ((.Values.appProjects).workloads | default "default")) -}}
 {{- define "TraefikSource" }}
+{{- $hsts := default (dict) .hsts -}}
+{{- $hstsEnabled := true -}}
+{{- if hasKey $hsts "enabled" }}{{- $hstsEnabled = $hsts.enabled }}{{- end -}}
+{{- $hstsSeconds := default 86400 $hsts.stsSeconds -}}
+{{- $netpol := default (dict) .networkPolicy -}}
+{{- $netpolEnabled := true -}}
+{{- if hasKey $netpol "enabled" }}{{- $netpolEnabled = $netpol.enabled }}{{- end -}}
+{{- $ports := deepCopy (default (dict) .ports) -}}
+{{- if $hstsEnabled -}}
+  {{- $ws := deepCopy (default (dict) (get $ports "websecure")) -}}
+  {{- $wsHttp := deepCopy (default (dict) (get $ws "http")) -}}
+  {{- $mws := default (list) (get $wsHttp "middlewares") -}}
+  {{- if not (has "traefik-hsts@kubernetescrd" $mws) -}}
+    {{- $mws = append $mws "traefik-hsts@kubernetescrd" -}}
+  {{- end -}}
+  {{- $_ := set $wsHttp "middlewares" $mws -}}
+  {{- $_ := set $ws "http" $wsHttp -}}
+  {{- $_ := set $ports "websecure" $ws -}}
+{{- end -}}
 source:
   repoURL: https://traefik.github.io/charts
   chart: traefik
   targetRevision: {{ default "42.4.1" .chartVersion }}
   helm:
     values: |
+      {{- if or (not .chartVersion) (eq .chartVersion "42.4.1") }}
+      versionOverride: "v3.7.19"
+      image:
+        digest: sha256:a6c0194dda77bcb804824580f36fa7edc56e315b1acfe933366c8b52844a78a4
+      {{- end }}
       ingressClass: { enabled: true, isDefaultClass: true, name: traefik }
       providers:
         kubernetesIngress: { publishedService: { enabled: true } }
-      {{- with .ports }}
+      {{- with $ports }}
       ports:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -32,6 +56,47 @@ source:
           {{- with .serviceSpec }}
           {{- toYaml . | nindent 10 }}
           {{- end }}
+      {{- if or $hstsEnabled $netpolEnabled }}
+      extraObjects:
+        {{- if $hstsEnabled }}
+        - apiVersion: traefik.io/v1alpha1
+          kind: Middleware
+          metadata:
+            name: hsts
+            namespace: traefik
+          spec:
+            headers:
+              stsSeconds: {{ $hstsSeconds }}
+              stsIncludeSubdomains: false
+              stsPreload: false
+              forceSTSHeader: true
+        {{- end }}
+        {{- if $netpolEnabled }}
+        - apiVersion: networking.k8s.io/v1
+          kind: NetworkPolicy
+          metadata:
+            name: traefik-ingress
+            namespace: traefik
+          spec:
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: traefik
+            policyTypes: [Ingress]
+            ingress:
+              - ports:
+                  - { port: 8000, protocol: TCP }
+                  - { port: 8443, protocol: TCP }
+              - from:
+                  - namespaceSelector:
+                      matchLabels:
+                        kubernetes.io/metadata.name: monitoring
+                    podSelector:
+                      matchLabels:
+                        app.kubernetes.io/name: prometheus
+                ports:
+                  - { port: 9100, protocol: TCP }
+        {{- end }}
+      {{- end }}
 {{- end }}
 {{- with .Values.traefik }}
 {{- $enabled := true }}
