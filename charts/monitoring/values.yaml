@@ -191,11 +191,27 @@ alloy:
       node: _hostname
       level: priority_keyword
   serviceMonitor: { enabled: true }
+  controller:
+    volumes:
+      extra:
+        - name: alloy-tmp
+          emptyDir: {}
   alloy:
     securityContext:
-      privileged: true
+      privileged: false
       runAsUser: 0
-    mounts: { varlog: true }
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: [ ALL ]
+        add: [ DAC_READ_SEARCH ]
+      seccompProfile:
+        type: RuntimeDefault
+    mounts:
+      varlog: true
+      extra:
+        - name: alloy-tmp
+          mountPath: /tmp
     configMap:
       content: |
         {{ with .Values.templates }}

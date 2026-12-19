@@ -1611,6 +1611,6 @@ jupyterhub:
       Authenticator: { allow_all: false, allow_existing_users: true, auto_login: false }
     loadRoles:
       prometheus: { scopes: [read:metrics], services: [prometheus] }
-      user-cull: { scopes: [list:users,read:users:activity,read:servers,delete:servers,admin:users], services: [user-cull] }
+      user-cull: { scopes: [list:users,read:users:activity,read:servers,delete:servers,delete:users], services: [user-cull] }
     services:
       user-cull: { command: [ python3, -m, jupyterhub_idle_culler, --timeout=2629746, --cull-every=86400, --cull-users, --url=http://localhost:8081/hub/api ] }

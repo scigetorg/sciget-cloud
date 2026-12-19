@@ -14,6 +14,4 @@ cdk.out
 .DS_Store
 __pycache__/
 charts/*/charts
-Chart.lock
-!charts/jupyter/Chart.lock
 keys*.txt

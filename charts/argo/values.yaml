@@ -31,7 +31,7 @@ argo-cd:
   repoServer:
     image:
       repository: ghcr.io/scigetorg/sciget-cloud/argocd-repo-server
-      tag: a2089e9ca865b1766b2f5f3d71b7c5ca5bc5aa5c@sha256:4c64e7c482e17d4918adbca38c12f589c5608acb68c7f069dd4bfaf452d19dc8
+      tag: 2590e16b135bbb35b90c6a9d0bfa3e2f7ac7a1dd@sha256:cf614abe1f6d9a078f1b6bf01aa268931b9c2370d69af3b15465ba76ccc3ccba
     env:
     - { name: SOPS_AGE_KEY_FILE, value: /etc/keys.txt }
     - { name: HELM_SECRETS_WRAPPER_ENABLED, value: "true" }

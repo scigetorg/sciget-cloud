@@ -11,6 +11,6 @@ dependencies:
   version: 0.0.10
   repository: https://smarter-project.github.io/smarter-device-manager
 - name: aws-mountpoint-s3-csi-driver
-  version: ~2.5
+  version: 2.5.0
   repository: https://awslabs.github.io/mountpoint-s3-csi-driver
   condition: openneuro.enabled

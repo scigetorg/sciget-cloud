@@ -429,6 +429,101 @@ class SecurityHardeningTests(unittest.TestCase):
             self.assertIn("github.ref == 'refs/heads/main'", text, f"Missing main-only publish guard in {wf}")
         self.assertNotIn("!secrets.yaml", (ROOT / ".gitignore").read_text())
 
+    def test_alloy_runs_unprivileged_with_dac_read_search_and_tmp_emptydir(self):
+        rendered = helm_template("monitor", "charts/monitoring", "-n", "monitoring")
+        docs = [d for d in yaml.safe_load_all(rendered) if d]
+        ds = next(d for d in docs if d["kind"] == "DaemonSet" and d["metadata"]["name"] == "monitor-alloy")
+        pod_spec = ds["spec"]["template"]["spec"]
+        alloy_c = next(c for c in pod_spec["containers"] if c["name"] == "alloy")
+        sc = alloy_c["securityContext"]
+        self.assertIs(sc["privileged"], False)
+        self.assertIs(sc["allowPrivilegeEscalation"], False)
+        self.assertIs(sc["readOnlyRootFilesystem"], True)
+        self.assertEqual(sc["capabilities"]["drop"], ["ALL"])
+        self.assertEqual(sc["capabilities"]["add"], ["DAC_READ_SEARCH"])
+        self.assertEqual(sc["seccompProfile"]["type"], "RuntimeDefault")
+        mount_paths = {m["mountPath"]: m["name"] for m in alloy_c["volumeMounts"]}
+        self.assertEqual(mount_paths.get("/tmp"), "alloy-tmp")
+        vol_names = {v["name"] for v in pod_spec["volumes"]}
+        self.assertIn("alloy-tmp", vol_names)
+
+    def test_monitoring_networkpolicies_cover_alloy_grafana_memcached_ksm_and_alertmanager(self):
+        rendered = helm_template("monitor", "charts/monitoring", "-n", "monitoring")
+        docs = [d for d in yaml.safe_load_all(rendered) if d]
+        netpols = {d["metadata"]["name"]: d["spec"] for d in docs if d["kind"] == "NetworkPolicy"}
+        for name in (
+            "monitoring-prometheus-ingress",
+            "monitoring-alertmanager-ingress",
+            "monitoring-loki-ingress",
+            "monitoring-loki-memcached-ingress",
+            "monitoring-alloy-ingress",
+            "monitoring-grafana-ingress",
+            "monitoring-kube-state-metrics-ingress",
+        ):
+            self.assertIn(name, netpols, f"Missing monitoring NetworkPolicy {name}")
+        # Loki single-binary selector must not swallow memcached pods
+        self.assertEqual(
+            netpols["monitoring-loki-ingress"]["podSelector"]["matchLabels"].get("app.kubernetes.io/component"),
+            "single-binary",
+        )
+        mc_ports = {p["port"] for r in netpols["monitoring-loki-memcached-ingress"]["ingress"] for p in r["ports"]}
+        self.assertTrue({11211, 9150}.issubset(mc_ports))
+        am_ports = {p["port"] for r in netpols["monitoring-alertmanager-ingress"]["ingress"] for p in r["ports"]}
+        self.assertIn(8080, am_ports)
+
+    def test_squid_enforces_egress_policy_and_runs_nonroot(self):
+        rendered = helm_template(
+            "mounts",
+            "charts/mounts",
+            "--set",
+            "squid.enabled=true",
+            "--set",
+            "squid.clientCidrs[0]=172.16.0.0/13",
+            "--set",
+            "squid.usageStats.enabled=true",
+            "--set",
+            "cvmfs-csi.server=http://cvmfs-sydney.neurodesk.org/cvmfs/@fqrn@",
+        )
+        docs = [d for d in yaml.safe_load_all(rendered) if d]
+        np = next(d for d in docs if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "cvmfs-squid-ingress")
+        self.assertEqual(np["spec"]["policyTypes"], ["Ingress", "Egress"])
+        egress = np["spec"]["egress"]
+        ip_blocks = [t["ipBlock"] for r in egress for t in r.get("to", []) if "ipBlock" in t]
+        self.assertEqual(len(ip_blocks), 1)
+        self.assertIn("169.254.0.0/16", ip_blocks[0]["except"])
+        self.assertIn("10.0.0.0/8", ip_blocks[0]["except"])
+        deploy = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cvmfs-squid")
+        pod_sc = deploy["spec"]["template"]["spec"]["securityContext"]
+        self.assertIs(pod_sc["runAsNonRoot"], True)
+        self.assertEqual(pod_sc["runAsUser"], 13)
+        self.assertEqual(pod_sc["runAsGroup"], 13)
+        for c in deploy["spec"]["template"]["spec"]["initContainers"] + deploy["spec"]["template"]["spec"]["containers"]:
+            sc = c["securityContext"]
+            self.assertIs(sc["allowPrivilegeEscalation"], False)
+            self.assertEqual(sc["capabilities"]["drop"], ["ALL"])
+        cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "cvmfs-squid-config")
+        self.assertIn("pinger_enable off", cm["data"]["squid.conf"])
+
+    def test_user_cull_uses_delete_users_instead_of_admin_users(self):
+        jh_vals = yaml.safe_load((ROOT / "charts/jupyter/values.yaml").read_text())
+        scopes = jh_vals["jupyterhub"]["hub"]["loadRoles"]["user-cull"]["scopes"]
+        self.assertIn("delete:users", scopes)
+        self.assertNotIn("admin:users", scopes)
+
+    def test_charts_pin_exact_dependency_versions_with_lockfiles_and_ci_dep_build(self):
+        for chart in ("charts/argo", "charts/jupyter", "charts/monitoring", "charts/mounts"):
+            chart_yaml = yaml.safe_load((ROOT / chart / "Chart.yaml").read_text())
+            for dep in chart_yaml.get("dependencies", []):
+                ver = str(dep["version"])
+                self.assertFalse(
+                    ver.startswith(("~", "^", ">", "<", "*")),
+                    f"Non-exact dependency version {ver} for {dep['name']} in {chart}/Chart.yaml",
+                )
+            self.assertTrue((ROOT / chart / "Chart.lock").is_file(), f"Missing {chart}/Chart.lock")
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn("helm dep build", ci)
+        self.assertNotIn("helm dep up", ci)
+
 
 if __name__ == "__main__":
     unittest.main()

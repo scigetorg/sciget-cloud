@@ -64,6 +64,7 @@ data:
 
     pid_filename /var/run/squid.pid
     coredump_dir /var/spool/squid
+    pinger_enable off
 
     # Forwarded-for stripping: we are an internal cache, no need to leak
     # client IPs upstream.
