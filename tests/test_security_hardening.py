@@ -392,6 +392,8 @@ class SecurityHardeningTests(unittest.TestCase):
             "charts/webknossos",
             "--set",
             "domain=wk.example.org",
+            "--set",
+            "existingSecret=wk-secrets",
         )
         docs = [d for d in yaml.safe_load_all(rendered) if d]
         netpols = {d["metadata"]["name"]: d["spec"] for d in docs if d["kind"] == "NetworkPolicy"}
