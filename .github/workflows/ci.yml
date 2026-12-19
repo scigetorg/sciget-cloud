@@ -66,13 +66,17 @@ jobs:
               -f "$ex/server.yaml" \
               -f "$ex/alerts.yaml" > /tmp/apps.yaml
           done
-      - name: Check no secrets, private keys, or production identifiers exist in platform repo
+      - name: Check no secrets or private keys exist in platform repo
+        env:
+          FORBIDDEN_IDENTIFIER_REGEX: ${{ vars.FORBIDDEN_IDENTIFIER_REGEX }}
         run: |
           if git grep -nE "AGE-SECRET-KEY-|BEGIN (OPENSSH |RSA |EC |ENCRYPTED )?PRIVATE KEY|ENC\[AES256_GCM" -- ':!tests/' ':!docs/' ':!SECURITY.md' ':!AGENTS.md' ':!.github/workflows/ci.yml'; then
             echo "ERROR: Secret material found in public platform repo!" >&2
             exit 1
           fi
-          if git grep -niE "160\.250\.232\.|172\.24\.20\.49|s\.bollmann|@uq\.edu\.au|intersect\.org\.au|play-australia\.sciget\.org|microscopy-|ssdsorg|ardc-syd-1" -- ':!.github/workflows/ci.yml'; then
-            echo "ERROR: Production identifier or personal data found in public platform repo!" >&2
-            exit 1
+          if [ -n "${FORBIDDEN_IDENTIFIER_REGEX:-}" ]; then
+            if git grep -niE "$FORBIDDEN_IDENTIFIER_REGEX" -- ':!.github/workflows/ci.yml'; then
+              echo "ERROR: Forbidden fleet identifier or personal data found in public platform repo!" >&2
+              exit 1
+            fi
           fi

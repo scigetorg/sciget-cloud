@@ -39,17 +39,32 @@ sources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
         {{- end }}
-        {{- if hasKey .argoCfg "adminEnabled" }}
+        {{- $dedicatedArgoHost := and .ingressEnabled (ne .argoDomain .domain) }}
+        {{- if or (hasKey .argoCfg "adminEnabled") $dedicatedArgoHost }}
         configs:
+          {{- if hasKey .argoCfg "adminEnabled" }}
           cm:
             admin.enabled: {{ .argoCfg.adminEnabled }}
+          {{- end }}
+          {{- if $dedicatedArgoHost }}
+          params:
+            server.basehref: /
+            server.rootpath: ""
+          {{- end }}
         {{- end }}
         {{- if .ingressEnabled }}
         server:
           ingress:
             enabled: true
+            hostname: {{ .argoDomain | quote }}
+            {{- if $dedicatedArgoHost }}
+            path: /
+            {{- end }}
             extraTls:
-            - hosts: [{{ .domain }}]
+            - hosts: [{{ .argoDomain }}]
+              {{- with .argoCfg.tlsSecretName }}
+              secretName: {{ . | quote }}
+              {{- end }}
         {{- else }}
         server:
           ingress:
@@ -67,6 +82,7 @@ sources:
   "configRev" $configRev
   "clusterPath" $clusterPath
   "domain" .Values.global.domain
+  "argoDomain" (default .Values.global.domain $argoCfg.domain)
   "argoCfg" $argoCfg
   "sopsSecret" ($argoCfg.sopsSecret | default "")
   "ingressEnabled" $ingressEnabled

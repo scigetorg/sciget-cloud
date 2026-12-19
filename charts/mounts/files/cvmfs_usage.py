@@ -12,6 +12,23 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CATALOG_URL = re.compile(r"/cvmfs/([^/]+)/data/([0-9a-f]{2})/([^/?]+)C$")
 CONTAINERS = "/containers/"
+MAX_CATALOG_BYTES = 64 * 1024 * 1024
+MAX_PENDING = 10_000
+
+
+def _escape_prom_label(value):
+    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def _decompress_bounded(data, max_bytes=MAX_CATALOG_BYTES):
+    dec = zlib.decompressobj()
+    out = dec.decompress(data, max_bytes + 1)
+    if len(out) > max_bytes or dec.unconsumed_tail:
+        raise ValueError(f"decompressed catalog exceeds {max_bytes} bytes")
+    tail = dec.flush()
+    if len(out) + len(tail) > max_bytes:
+        raise ValueError(f"decompressed catalog exceeds {max_bytes} bytes")
+    return out + tail
 
 
 def parse_line(line):
@@ -27,7 +44,7 @@ def fetch_catalog_paths(get, base):
     """Map catalog hash to path for the root, /containers and its children."""
     def nested(h):
         db = sqlite3.connect(":memory:")
-        db.deserialize(zlib.decompress(get(f"{base}/data/{h[:2]}/{h[2:]}C")))
+        db.deserialize(_decompress_bounded(get(f"{base}/data/{h[:2]}/{h[2:]}C")))
         return db.execute("SELECT path, sha1 FROM nested_catalogs").fetchall()
 
     manifest = get(f"{base}/.cvmfspublished").split(b"\n--", 1)[0].decode()
@@ -57,8 +74,10 @@ class Usage:
         with self.lock:
             if catalog_hash in self.paths:
                 self._count(catalog_hash, 1)
-            else:
+            elif len(self.pending) < MAX_PENDING:
                 self.pending.append((catalog_hash, when))
+            else:
+                self.unresolved += 1
 
     def apply_lookup(self, paths, when):
         """Merge a fresh lookup and settle the pending hashes it resolves.
@@ -88,11 +107,11 @@ class Usage:
 
     def render(self):
         with self.lock:
-            r = self.repo
+            r = _escape_prom_label(self.repo)
             lines = [
                 "# HELP cvmfs_container_catalog_fetches_total Successful Squid fetches of a container's CVMFS catalog.",
                 "# TYPE cvmfs_container_catalog_fetches_total counter",
-                *(f'cvmfs_container_catalog_fetches_total{{repo="{r}",container="{c}"}} {n}'
+                *(f'cvmfs_container_catalog_fetches_total{{repo="{r}",container="{_escape_prom_label(c)}"}} {n}'
                   for c, n in sorted(self.fetches.items()) if self.last_lookup),
                 "# HELP cvmfs_container_catalog_unresolved_total Catalog fetches whose hash no lookup resolved.",
                 "# TYPE cvmfs_container_catalog_unresolved_total counter",
@@ -143,6 +162,8 @@ def main():
     usage = Usage(repo)
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 10
+
         def log_message(self, *_):
             pass
 

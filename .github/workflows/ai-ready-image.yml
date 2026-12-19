@@ -24,8 +24,11 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        if: github.ref == 'refs/heads/main'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -41,7 +44,7 @@ jobs:
           load: true
           tags: ghcr.io/scigetorg/sciget-cloud/ai-ready:${{ github.sha }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
       - name: Smoke test
         env:
           IMAGE: ghcr.io/scigetorg/sciget-cloud/ai-ready:${{ github.sha }}
@@ -60,6 +63,7 @@ jobs:
           docker restart --time=40 ai-ready-smoke
           AI_READY_TEST_URL=http://ai-ready.test:18888/user/ai-ready-smoke/ python3 images/ai-ready/smoke.py
       - name: Publish
+        if: github.ref == 'refs/heads/main'
         run: docker push ghcr.io/scigetorg/sciget-cloud/ai-ready:${{ github.sha }}
       - name: Clean up
         if: always()

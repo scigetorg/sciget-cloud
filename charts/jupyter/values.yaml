@@ -111,7 +111,6 @@ jupyterhub:
       extraVolumes:
       - { name: cvmfs, persistentVolumeClaim: { claimName: cvmfs } }
       - { name: shm-volume, emptyDir: { medium: Memory } }
-      - { name: logger-conf, configMap: { name: fluent-bit } }
       - { name: logs, emptyDir: {} }
       extraVolumeMounts:
       - { name: cvmfs, mountPath: /cvmfs, mountPropagation: HostToContainer, readOnly: true }

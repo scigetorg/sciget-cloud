@@ -1,21 +1,39 @@
 {{- define "auth" }}
+{{- $mon := default (dict) .monitoring }}
 {{ omit .GrafanaGH "client_secret" | toYaml }}
+{{- if $mon.strictRoleMapping }}
+role_attribute_strict: true
+role_attribute_path: contains(`{{ toJson .GrafanaAdmins }}`, login) && 'Admin' || ''
+{{- else }}
 role_attribute_path: contains(`{{ toJson .GrafanaAdmins }}`, login) && 'Admin' || 'Viewer'
+{{- end }}
 {{- end }}
 {{- define "config" }}
 {{- $domain := .global.domain }}
 {{- $mon := default (dict) .monitoring }}
+{{- $grafanaDomain := default $domain $mon.grafanaDomain }}
+{{- $grafanaDedicatedHost := ne $grafanaDomain $domain }}
 {{- $smarthost := default "smtp.gmail.com:587" (($mon.alertmanager).smarthost) }}
 grafana:
   ingress:
-    hosts: [{{ $domain }}]
-    # Omit secretName because jupyter-tls lives in the jupyter namespace;
-    # Traefik still enables TLS for this host using the shared certificate
-    # store without logging missing-secret errors.
+    hosts: [{{ $grafanaDomain }}]
+    {{- if $grafanaDedicatedHost }}
+    path: /
+    {{- end }}
+    # Omit secretName when sharing jupyter-tls in the jupyter namespace;
+    # Traefik resolves TLS by SNI from its certificate store.
     tls:
-    - hosts: [{{ $domain }}]
+    - hosts: [{{ $grafanaDomain }}]
+      {{- with $mon.grafanaTlsSecretName }}
+      secretName: {{ . | quote }}
+      {{- end }}
   grafana.ini:
-    server: { domain: {{ $domain }} }
+    server:
+      domain: {{ $grafanaDomain }}
+      {{- if $grafanaDedicatedHost }}
+      serve_from_sub_path: false
+      root_url: https://%(domain)s/
+      {{- end }}
     auth.github: {{ include "auth" . | indent 6 }}
   datasources:
     jupyter-analytics-datasource.yaml:

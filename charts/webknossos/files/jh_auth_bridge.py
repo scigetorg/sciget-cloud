@@ -48,6 +48,8 @@ PLAIN_STATE_COOKIE_NAME = "wk_jh_oauth_state"
 HOST_STATE_COOKIE_NAME = "__Host-wk_jh_oauth_state"
 DEFAULT_WK_AUTH_COOKIE_NAME = "id"
 MAX_FINGERPRINT_HEADER_LEN = 512
+MAX_CONCURRENT_REQUESTS = 64
+OAUTH_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 class BridgeError(RuntimeError):
@@ -481,17 +483,23 @@ def derive_names_from_email(email: str) -> tuple[str, str]:
 
 
 def parse_request_cookie(cookie_header: str | None, name: str) -> str | None:
-    """Extract a single cookie value from a raw Cookie header safely."""
+    """Extract a single cookie value from a raw Cookie header safely.
+
+    Fails closed (returns None) if multiple cookies share `name` (ambiguous header).
+    """
     if not cookie_header:
         return None
+    matches: list[str] = []
     for part in cookie_header.split(";"):
         chunk = part.strip()
         if not chunk or "=" not in chunk:
             continue
         k, v = chunk.split("=", 1)
         if k.strip() == name:
-            return v.strip().strip('"')
-    return None
+            matches.append(v.strip().strip('"'))
+    if len(matches) != 1:
+        return None
+    return matches[0]
 
 
 def extract_single_auth_set_cookie(
@@ -1100,7 +1108,8 @@ class AuthBridge:
         fingerprint: BrowserFingerprint | None = None,
     ) -> tuple[str, list[str]]:
         if "error" in query_params:
-            err = query_params["error"][0] if query_params["error"] else "access_denied"
+            raw_err = (query_params["error"][0] if query_params["error"] else "").strip()
+            err = raw_err if OAUTH_ERROR_CODE_RE.fullmatch(raw_err) else "access_denied"
             raise BridgeError(
                 HTTPStatus.FORBIDDEN,
                 f"JupyterHub login was cancelled or denied ({err}).",
@@ -1285,6 +1294,41 @@ def make_handler(bridge: AuthBridge) -> type[BaseHTTPRequestHandler]:
 class BridgeHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 32
+
+    def __init__(self, server_address: tuple[str, int], handler_cls: type[BaseHTTPRequestHandler]):
+        self._concurrency = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
+        super().__init__(server_address, handler_cls)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._concurrency.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: text/plain; charset=utf-8\r\n"
+                    b"Content-Length: 19\r\n"
+                    b"Connection: close\r\n\r\n"
+                    b"service unavailable"
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._concurrency.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            try:
+                request.settimeout(30)
+            except OSError:
+                pass
+            super().process_request_thread(request, client_address)
+        finally:
+            self._concurrency.release()
 
 
 def main() -> None:

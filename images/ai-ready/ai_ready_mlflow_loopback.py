@@ -9,17 +9,23 @@ through external ingress or JupyterHub authentication.
 
 from importlib.abc import Loader, MetaPathFinder
 import os
+import posixpath
 import sys
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _INSTALLED = False
 
 
 def _effective_port(parts):
-    if parts.port is not None:
-        return parts.port
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port is not None:
+        return port
     return _DEFAULT_PORTS.get(parts.scheme.lower())
 
 
@@ -45,14 +51,19 @@ def rewrite_mlflow_url(url, public_uri=None, local_uri=None):
     ):
         return url
 
-    pub_path = unquote(pub.path).rstrip("/")
+    pub_path = posixpath.normpath(unquote(pub.path)).rstrip("/")
     if not pub_path:
         return url
-    req_path = unquote(req.path)
+    req_decoded = unquote(req.path)
+    if ".." in req_decoded.split("/") or "\\" in req_decoded:
+        return url
+    req_path = posixpath.normpath(req_decoded)
     if req_path != pub_path and not req_path.startswith(pub_path + "/"):
         return url
 
     local = urlsplit(local_uri)
+    if (local.hostname or "").lower() not in _LOOPBACK_HOSTS:
+        return url
     return urlunsplit((local.scheme, local.netloc, req.path, req.query, req.fragment))
 
 

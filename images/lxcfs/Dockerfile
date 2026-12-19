@@ -1,4 +1,4 @@
-FROM debian:trixie-slim AS builder
+FROM debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747 AS builder
 
 ARG LXCFS_VERSION=6.0.6
 ARG LXCFS_SHA256=386339ba4cde289b0f6df4fe7a614caa1e45dd91bc0200b4aff6c51bf9d5ef9e
@@ -24,10 +24,10 @@ RUN curl -fsSL "https://github.com/lxc/lxcfs/releases/download/v${LXCFS_VERSION}
     ninja -C build && \
     DESTDIR=/out ninja -C build install
 
-FROM debian:trixie-slim
+FROM debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747
 
-LABEL org.opencontainers.image.source="https://github.com/neurodesk/neurocloud"
-LABEL org.opencontainers.image.description="Prebuilt LXCFS 6.0.6 LTS daemon for NeuroCloud container resource virtualization"
+LABEL org.opencontainers.image.source="https://github.com/scigetorg/sciget-cloud"
+LABEL org.opencontainers.image.description="Prebuilt LXCFS 6.0.6 LTS daemon for SciGet Cloud container resource virtualization"
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \

@@ -51,8 +51,14 @@ spec:
         - name: ensure-and-migrate-db
           image: {{ .Values.images.webknossos | quote }}
           securityContext:
+            runAsNonRoot: true
             runAsUser: 1000
             runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
           command:
             - sh
             - -ec
@@ -76,8 +82,14 @@ spec:
         - name: webknossos
           image: {{ .Values.images.webknossos | quote }}
           securityContext:
+            runAsNonRoot: true
             runAsUser: 1000
             runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
           args:
             - -Dconfig.file=conf/application.conf
             - -Djava.net.preferIPv4Stack=true

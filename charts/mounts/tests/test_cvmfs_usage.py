@@ -140,6 +140,19 @@ class UsageTest(unittest.TestCase):
         usage.observe(CONN, 0.0)
         self.assertEqual(metrics(usage)[fetches("fsl_6.0.3_20200905")], 2)
 
+    def test_decompress_bounded_rejects_oversized_payload(self):
+        payload = zlib.compress(b"A" * 2048)
+        self.assertEqual(len(usage_mod._decompress_bounded(payload, max_bytes=2048)), 2048)
+        with self.assertRaises(ValueError):
+            usage_mod._decompress_bounded(payload, max_bytes=1024)
+
+    def test_render_escapes_prometheus_labels(self):
+        usage = usage_mod.Usage(REPO)
+        usage.apply_lookup({FSL: '/containers/bad"name\nfake_metric 1'}, 1000.0)
+        rendered = usage.render()
+        self.assertNotIn("\nfake_metric 1", rendered)
+        self.assertIn(r'container="bad\"name\nfake_metric 1"', rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

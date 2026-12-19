@@ -126,14 +126,12 @@ export KUBECONFIG=~/.kube/cluster/config SOPS_AGE_KEY_FILE=keys.txt
 ./install.sh
 ```
 
-Retrieve the initial Argo password:
+By default, public ArgoCD ingress (`argo.ingressEnabled`) and the built-in `admin` account (`argo.adminEnabled`) are disabled. Access ArgoCD via port-forward or SSO/OIDC:
 
 ```bash
-kubectl -n argo get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d
+kubectl -n argo port-forward svc/argo-argocd-server 8080:80
 ```
 
-Open `https://DOMAIN/argo`, log in as `admin`, and sync the apps. If a sync fails during bootstrap, retry after dependencies settle.
+## Access Control
 
-## Access Warning
-
-This instance is open to anyone who can log in through AAF. To limit access, review the authenticator configuration in `charts/jupyter/values.yaml`.
+By default, JupyterHub fails closed (`Authenticator.allow_all: false`, `allow_existing_users: true`). Configure your OAuth/OIDC provider and optional `userApproval` gate in your private fleet repository before opening the cluster.

@@ -21,7 +21,7 @@ argo-cd:
       controller.diff.server.side: "true"
     cm:
       admin.enabled: false
-      helm.valuesFileSchemes: https, secrets
+      helm.valuesFileSchemes: ""
       resource.customizations.ignoreDifferences.admissionregistration.k8s.io_MutatingWebhookConfiguration: |
         jqPathExpressions: [".webhooks[]?.clientConfig.caBundle"]
   dex: { enabled: false }

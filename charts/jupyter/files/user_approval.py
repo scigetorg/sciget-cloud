@@ -628,8 +628,12 @@ def validate_form(email, university, reason):
     }
     if not values["email"]:
         raise ApprovalError("Contact email is required.")
-    if any(char in values["email"] for char in "\r\n") or len(values["email"]) > 254:
-        raise ApprovalError("Contact email is too long or contains a line break.")
+    if (
+        any(char in values["email"] for char in "\r\n,;<>\t \"'\\")
+        or any(ord(char) < 32 or ord(char) == 127 for char in values["email"])
+        or len(values["email"]) > 254
+    ):
+        raise ApprovalError("Contact email must be a single valid address without separators or line breaks.")
     if not values["university"] or len(values["university"]) > 200:
         raise ApprovalError("University or organisation is required (maximum 200 characters).")
     if not values["reason"] or len(values["reason"]) > 4000:
@@ -724,9 +728,17 @@ class ApprovalRuntime:
         return result
 
     def _send_email_sync(self, recipient, subject, body):
+        clean_recipient = (recipient or "").strip()
+        if (
+            not clean_recipient
+            or any(char in clean_recipient for char in "\r\n,;<>\t \"'\\")
+            or any(ord(char) < 32 or ord(char) == 127 for char in clean_recipient)
+            or len(clean_recipient) > 254
+        ):
+            raise ValueError("Refusing to send approval email to invalid recipient address.")
         message = EmailMessage()
         message["From"] = self.config["smtpUsername"]
-        message["To"] = recipient
+        message["To"] = clean_recipient
         message["Subject"] = subject
         message.set_content(body)
         context = ssl.create_default_context()
@@ -739,7 +751,7 @@ class ApprovalRuntime:
             smtp.starttls(context=context)
             smtp.ehlo()
             smtp.login(self.config["smtpUsername"], self.config["smtpPassword"])
-            smtp.send_message(message)
+            smtp.send_message(message, to_addrs=[clean_recipient])
 
     async def send_email(self, recipient, subject, body):
         try:
@@ -861,6 +873,12 @@ def install(c, get_config):
     runtime = ApprovalRuntime(config, store, tokens, app_log)
 
     class ApprovalBaseHandler(BaseHandler):
+        def set_default_headers(self):
+            super().set_default_headers()
+            self.set_header("Referrer-Policy", "no-referrer")
+            self.set_header("X-Content-Type-Options", "nosniff")
+            self.set_header("X-Frame-Options", "DENY")
+
         @property
         def approval(self):
             return self.authenticator.approval_runtime

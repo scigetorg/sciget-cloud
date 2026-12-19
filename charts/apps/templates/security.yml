@@ -16,7 +16,7 @@ sources:
 {{- if or .flags.appArmor .flags.seccomp }}
 - path: deploy/helm
   repoURL: https://github.com/kubernetes-sigs/security-profiles-operator
-  targetRevision: v1.1.2
+  targetRevision: 62d0e5b818e461e1c9772f4938501699be5d3cb6 # v1.1.2
   helm:
     values: |
       replicaCount: 1
@@ -28,6 +28,7 @@ sources:
         registry: registry.k8s.io
         repository: security-profiles-operator/security-profiles-operator
         tag: v1.1.2
+        digest: sha256:f6ee4402e841e7d5a37d4888b612cf333528820d3a2b1e08101557123d7c5e87
       enableAppArmor: {{ .flags.appArmor }}
       {{- if .flags.logging }}
       enableLogEnricher: true

@@ -14,13 +14,22 @@ global:
 network:
   cni: standard
 
+appProjects:
+  platform: platform-admin
+  workloads: workloads
+
 argo:
   sopsSecret: argocd-sops-age
   ingressEnabled: false
   adminEnabled: false
+  # Set to true in production once secrets/argo.yaml is SOPS-encrypted in configRepo.
   useSecretsFile: false
   networkPolicy:
     create: true
+  projects:
+    enabled: true
+    platformRepo: https://github.com/scigetorg/sciget-cloud
+    configRepo: https://github.com/your-org/your-deployments
 
 # k3s bundles Traefik; disable the chart-managed Traefik Application.
 traefik:
