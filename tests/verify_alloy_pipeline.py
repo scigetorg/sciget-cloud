@@ -3,6 +3,7 @@
 and verify Bearer/query/JSON secret redaction and JSON/logfmt/glog level parsing."""
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -101,11 +102,14 @@ def main() -> int:
         if "failed to decode logfmt" in out:
             print("ERROR: Alloy emitted logfmt decode error on non-logfmt line", file=sys.stderr)
             return 1
-        if out.count("[REDACTED]") < 4:
-            print("ERROR: Expected >= 4 redacted log lines in Alloy output", file=sys.stderr)
+        if "Authorization: Bearer [REDACTED]" not in out:
+            print("ERROR: Expected Bearer token redaction in Alloy output", file=sys.stderr)
+            return 1
+        if out.count("[REDACTED]") < 6:
+            print("ERROR: Expected >= 6 redacted tokens in Alloy output", file=sys.stderr)
             return 1
         for expected_level in ("info", "warning", "error"):
-            if f'level="{expected_level}"' not in out and f"level={expected_level}" not in out:
+            if not re.search(rf'level=\\?"{expected_level}\\?"', out):
                 print(f"ERROR: Expected normalized level {expected_level} in Alloy output", file=sys.stderr)
                 return 1
         print("OK: Alloy redaction and JSON/logfmt/glog pipeline verified.")
