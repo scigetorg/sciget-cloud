@@ -1,0 +1,44 @@
+{{- $lock := default (dict) .Values.egressLockdown -}}
+{{- if and $lock.enabled (or (default false $lock.allowTraefik) (gt (len ($lock.allowedMirrorCidrs | default list)) 0)) }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: singleuser-egress-lockdown-allowlist
+  namespace: jupyter
+  labels:
+    app.kubernetes.io/name: jupyterhub
+    app.kubernetes.io/component: singleuser
+spec:
+  podSelector:
+    matchLabels:
+      app: jupyterhub
+      component: singleuser-server
+      release: jupyter
+  policyTypes:
+    - Egress
+  egress:
+    {{- if default false $lock.allowTraefik }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ default "traefik" $lock.ingressNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 8443
+    {{- end }}
+    {{- range $cidr := ($lock.allowedMirrorCidrs | default list) }}
+    - to:
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 80
+    {{- end }}
+{{- end }}

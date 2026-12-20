@@ -105,6 +105,52 @@
 {{- $omHubSecretName := default "openmetadata-oauth-secret" (get $omAuth "hubSecretName") -}}
 {{- $omRedirectUri := printf "https://%s%s/callback" $omDomain $omPathPrefix -}}
 {{- $omPublicUrl := ternary (printf "https://%s" $omDomain) "" $omIngressEnabled -}}
+{{- $omop := default (dict) .omop -}}
+{{- $omopEnabled := default false (get $omop "enabled") -}}
+{{- $omopDomain := default (printf "omop.%s" .global.domain) (get $omop "domain") -}}
+{{- $omopAtlas := default (dict) (get $omop "atlas") -}}
+{{- $omopAtlasEnabled := true -}}
+{{- if hasKey $omopAtlas "enabled" }}{{- $omopAtlasEnabled = $omopAtlas.enabled }}{{- end -}}
+{{- $omopIngress := default (dict) (get $omop "ingress") -}}
+{{- $omopIngressEnabled := and $omopEnabled $omopAtlasEnabled (default false (get $omopIngress "enabled")) -}}
+{{- $omopAres := default (dict) (get $omop "ares") -}}
+{{- $omopAresEnabled := true -}}
+{{- if hasKey $omopAres "enabled" }}{{- $omopAresEnabled = $omopAres.enabled }}{{- end -}}
+{{- $omopAresIngress := default (dict) (get $omopAres "ingress") -}}
+{{- $omopAresPublic := and $omopEnabled $omopAresEnabled (default false (get $omopAresIngress "enabled")) -}}
+{{- $omopAuth := default (dict) (get $omop "jupyterhubAuth") -}}
+{{- $omopAuthEnabled := and $omopEnabled (or $omopIngressEnabled $omopAresPublic) (default false (get $omopAuth "enabled")) -}}
+{{- $omopPathPrefix := trimSuffix "/" (default "/jh-auth" (get $omopAuth "pathPrefix")) -}}
+{{- $omopClientId := default "service-omop" (get $omopAuth "clientId") -}}
+{{- $omopHubSecretName := default "omop-oauth-secret" (get $omopAuth "hubSecretName") -}}
+{{- $omopRedirectUri := printf "https://%s%s/callback" $omopDomain $omopPathPrefix -}}
+{{- $omopAtlasUrl := ternary (printf "https://%s/atlas/" $omopDomain) "" $omopIngressEnabled -}}
+{{- $omopAresUrl := ternary (printf "https://%s/ares/" $omopDomain) "" $omopAresPublic -}}
+{{- $omopCdm := default (dict) (get $omop "cdmPostgres") -}}
+{{- $omopCdmEnabled := true -}}
+{{- if hasKey $omopCdm "enabled" }}{{- $omopCdmEnabled = $omopCdm.enabled }}{{- end -}}
+{{- $omopCdmForNotebooks := and $omopEnabled $omopCdmEnabled (default false (get $omopCdm "allowJupyterNotebooks")) -}}
+{{- $omopCdmDb := default "omop_cdm" (get $omopCdm "database") -}}
+{{- $omopCdmCredSecret := trim (default "" (get $omopCdm "jupyterCredentialsSecretName")) -}}
+{{- $omopWebapiDirect := and $omopEnabled $omopAtlasEnabled (default false (get $omopAtlas "allowJupyterNotebooks")) -}}
+{{- $d2e := default (dict) .data2evidence -}}
+{{- $d2eIngress := default (dict) (get $d2e "ingress") -}}
+{{- $d2eDomain := default (printf "d2e.%s" .global.domain) (get $d2e "domain") -}}
+{{- $d2ePublicUrl := trim (default "" (get $d2e "externalUrl")) -}}
+{{- if and (not $d2ePublicUrl) (default false (get $d2e "enabled")) (default false (get $d2eIngress "enabled")) -}}
+{{- $d2ePublicUrl = printf "https://%s/" $d2eDomain -}}
+{{- end -}}
+{{- $omopStorage := default (dict) .omopStorage -}}
+{{- $usagiCfg := default (dict) (get $omopStorage "usagiIndex") -}}
+{{- $etlDataCfg := default (dict) (get $omopStorage "etlData") -}}
+{{- $jdbcCfg := default (dict) (get $omopStorage "jdbcDrivers") -}}
+{{- $usagiEnabled := default false (get $usagiCfg "enabled") -}}
+{{- $usagiMountPath := default "/data/omop/usagi-index" (get $usagiCfg "mountPath") -}}
+{{- $etlDataEnabled := default false (get $etlDataCfg "enabled") -}}
+{{- $etlDataMountPath := default "/data/omop/etl-source" (get $etlDataCfg "mountPath") -}}
+{{- $jdbcEnabled := default false (get $jdbcCfg "enabled") -}}
+{{- $jdbcMountPath := default "/data/omop/jdbc-drivers" (get $jdbcCfg "mountPath") -}}
+{{- $omopStorageAny := or $usagiEnabled $etlDataEnabled $jdbcEnabled -}}
 {{- with .jupyterhub -}}
 {{- with .hub -}}
 {{- with .config -}}
@@ -124,6 +170,10 @@
 {{- end -}}
 {{- $cni := ((.network).cni) | default "standard" -}}
 {{- $jupyterCfg := default (dict) .jupyter -}}
+{{- $egressLockdown := default (dict) (get $jupyterCfg "egressLockdown") -}}
+{{- $egressLockdownEnabled := default false (get $egressLockdown "enabled") -}}
+{{- $disableDownloadUI := default (dict) (get $jupyterCfg "disableDownloadUI") -}}
+{{- $disableDownloadUIEnabled := default false (get $disableDownloadUI "enabled") -}}
 values: |
   domain: {{ .global.domain }}
   email: {{ .email }}
@@ -160,6 +210,56 @@ values: |
     allowedNamespace: openmetadata
     allowedPodApp: openmetadata-jh-auth
   {{- end }}
+  {{- if $omopAuthEnabled }}
+  omopOAuth:
+    enabled: true
+    serviceName: omop
+    clientId: {{ $omopClientId | quote }}
+    redirectUri: {{ $omopRedirectUri | quote }}
+    allowedNamespace: omop
+    allowedPodApp: omop-jh-auth
+    {{- with (get $omopAuth "roleName") }}
+    roleName: {{ . | quote }}
+    {{- end }}
+    {{- with (get $omopAuth "roleGroups") }}
+    roleGroups: {{ toYaml . | nindent 6 }}
+    {{- end }}
+  {{- end }}
+  {{- if or $omopCdmForNotebooks $omopWebapiDirect }}
+  omopCdmAccess:
+    enabled: {{ $omopCdmForNotebooks }}
+    namespace: omop
+    port: 5432
+    allowWebapiDirect: {{ $omopWebapiDirect }}
+    {{- with (get $omopCdm "jupyterPodLabels") }}
+    requiredPodLabels: {{ toYaml . | nindent 6 }}
+    {{- end }}
+  {{- end }}
+  {{- if $egressLockdownEnabled }}
+  egressLockdown: {{ toYaml $egressLockdown | nindent 4 }}
+  {{- end }}
+  {{- if $disableDownloadUIEnabled }}
+  disableDownloadUI:
+    enabled: true
+  {{- end }}
+  {{- if $omopStorageAny }}
+  omopStorage:
+    {{- with (get $omopStorage "onlyForImages") }}
+    onlyForImages: {{ toYaml . | nindent 6 }}
+    {{- end }}
+    usagiIndex:
+      enabled: {{ $usagiEnabled }}
+      claimName: {{ default "omop-usagi-index" (get $usagiCfg "claimName") | quote }}
+      mountPath: {{ $usagiMountPath | quote }}
+    etlData:
+      enabled: {{ $etlDataEnabled }}
+      claimName: {{ default "omop-etl-data" (get $etlDataCfg "claimName") | quote }}
+      mountPath: {{ $etlDataMountPath | quote }}
+    jdbcDrivers:
+      enabled: {{ $jdbcEnabled }}
+      claimName: {{ default "omop-jdbc-drivers" (get $jdbcCfg "claimName") | quote }}
+      mountPath: {{ $jdbcMountPath | quote }}
+  {{- end }}
   jupyterhub:
     custom:
       userApproval:
@@ -190,6 +290,42 @@ values: |
         clientId: {{ $omClientId | quote }}
         redirectUri: {{ $omRedirectUri | quote }}
         oauthNoConfirm: true
+      {{- end }}
+      {{- if $omopAuthEnabled }}
+      omopOAuth:
+        enabled: true
+        serviceName: omop
+        clientId: {{ $omopClientId | quote }}
+        redirectUri: {{ $omopRedirectUri | quote }}
+        oauthNoConfirm: true
+        {{- with (get $omopAuth "roleName") }}
+        roleName: {{ . | quote }}
+        {{- end }}
+        {{- with (get $omopAuth "roleGroups") }}
+        roleGroups: {{ toYaml . | nindent 10 }}
+        {{- end }}
+      {{- end }}
+      {{- if $omopStorageAny }}
+      omopStorage:
+        {{- with (get $omopStorage "onlyForImages") }}
+        onlyForImages: {{ toYaml . | nindent 10 }}
+        {{- end }}
+        usagiIndex:
+          enabled: {{ $usagiEnabled }}
+          claimName: {{ default "omop-usagi-index" (get $usagiCfg "claimName") | quote }}
+          mountPath: {{ $usagiMountPath | quote }}
+        etlData:
+          enabled: {{ $etlDataEnabled }}
+          claimName: {{ default "omop-etl-data" (get $etlDataCfg "claimName") | quote }}
+          mountPath: {{ $etlDataMountPath | quote }}
+        jdbcDrivers:
+          enabled: {{ $jdbcEnabled }}
+          claimName: {{ default "omop-jdbc-drivers" (get $jdbcCfg "claimName") | quote }}
+          mountPath: {{ $jdbcMountPath | quote }}
+      {{- end }}
+      {{- if $disableDownloadUIEnabled }}
+      disableDownloadUI:
+        enabled: true
       {{- end }}
       {{- $lxcfs := default (dict) .lxcfs }}
       {{- if and .cvmfsServer $lxcfs.enabled $lxcfs.mountInNotebooks }}
@@ -254,13 +390,61 @@ values: |
         dynamic: { storageClass: {{ . | quote }} }
         {{- end }}
       extraResource: {{ $defaultResources | toYaml | nindent 8 }}
-      {{- if or $wkAuthEnabled $omPublicUrl }}
+      {{- if $egressLockdownEnabled }}
+      networkPolicy:
+        enabled: true
+        egressAllowRules:
+          cloudMetadataServer: false
+          dnsPortsCloudMetadataServer: false
+          dnsPortsPrivateIPs: false
+          nonPrivateIPs: false
+          privateIPs: false
+        egress: []
+      {{- end }}
+      {{- $hasSingleuserEnv := or $wkAuthEnabled $omPublicUrl $omopAtlasUrl $omopAresUrl $d2ePublicUrl $omopStorageAny $omopCdmForNotebooks $disableDownloadUIEnabled }}
+      {{- if $hasSingleuserEnv }}
       extraEnv:
         {{- if $wkAuthEnabled }}
         SCIDESKTOP_WEBKNOSSOS_URL: {{ $wkLoginUrl | quote }}
         {{- end }}
         {{- if $omPublicUrl }}
         SCIDESKTOP_OPENMETADATA_URL: {{ $omPublicUrl | quote }}
+        {{- end }}
+        {{- if $omopAtlasUrl }}
+        SCIDESKTOP_ATLAS_URL: {{ $omopAtlasUrl | quote }}
+        {{- end }}
+        {{- if $omopAresUrl }}
+        SCIDESKTOP_ARES_URL: {{ $omopAresUrl | quote }}
+        {{- end }}
+        {{- if $d2ePublicUrl }}
+        SCIDESKTOP_DATA2EVIDENCE_URL: {{ $d2ePublicUrl | quote }}
+        {{- end }}
+        {{- if $usagiEnabled }}
+        USAGI_INDEX_DIR: {{ $usagiMountPath | quote }}
+        {{- end }}
+        {{- if $etlDataEnabled }}
+        OMOP_ETL_DATA_DIR: {{ $etlDataMountPath | quote }}
+        {{- end }}
+        {{- if $jdbcEnabled }}
+        WHITERABBIT_EXTRA_JDBC_DIR: {{ $jdbcMountPath | quote }}
+        {{- end }}
+        {{- if $omopCdmForNotebooks }}
+        PGHOST: "omop-cdm-postgres.omop.svc.cluster.local"
+        PGPORT: "5432"
+        PGDATABASE: {{ $omopCdmDb | quote }}
+        PGUSER: "omop_reader"
+        {{- if $omopCdmCredSecret }}
+        PGPASSWORD:
+          valueFrom:
+            secretKeyRef:
+              name: {{ $omopCdmCredSecret | quote }}
+              key: cdm-reader-password
+              optional: true
+        {{- end }}
+        {{- end }}
+        {{- if $disableDownloadUIEnabled }}
+        SCIDESKTOP_DISABLE_DOWNLOADS: "true"
+        NEURODESKTOP_DISABLE_DOWNLOADS: "true"
         {{- end }}
       {{- end }}
       profileList:
@@ -296,7 +480,7 @@ values: |
         {{- with $approval.secretRevision }}
         neurocloud.neurodesk.org/user-approval-secrets-revision: {{ . | quote }}
         {{- end }}
-{{- if or $wkAuthEnabled $omAuthEnabled }}
+{{- if or $wkAuthEnabled $omAuthEnabled $omopAuthEnabled }}
       extraEnv:
 {{- if $wkAuthEnabled }}
         WEBKNOSSOS_OAUTH_CLIENT_SECRET:
@@ -310,6 +494,13 @@ values: |
           valueFrom:
             secretKeyRef:
               name: {{ $omHubSecretName | quote }}
+              key: client-secret
+{{- end }}
+{{- if $omopAuthEnabled }}
+        OMOP_OAUTH_CLIENT_SECRET:
+          valueFrom:
+            secretKeyRef:
+              name: {{ $omopHubSecretName | quote }}
               key: client-secret
 {{- end }}
 {{- end }}
@@ -377,12 +568,15 @@ sources:
   targetRevision: {{ .platform.branch }}
   ref: platform
 - helm:
+    {{- $includeNetpolFile := and .root.security.netpol (not .egressLockdownEnabled) }}
+    {{- if or $includeNetpolFile .useSecretsFile }}
     valueFiles:
-    {{- if .root.security.netpol }}
+    {{- if $includeNetpolFile }}
     - $platform/charts/security/assets/cryptonetpol/NetworkPolicy.yml
     {{- end }}
     {{- if .useSecretsFile }}
     - $config/{{ .clusterPath }}/secrets/jupyter.yaml
+    {{- end }}
     {{- end }}
     {{ include "JHVals" .root | nindent 4 }}
   path: charts/jupyter
@@ -416,6 +610,7 @@ sources:
 {{- $project := include "appProject" (dict "root" . "name" "jupyter" "defaultProject" ((.Values.appProjects).workloads | default "default")) -}}
 {{- $useSecrets := true -}}
 {{- if hasKey $jupyterCfgTop "useSecretsFile" }}{{- $useSecrets = $jupyterCfgTop.useSecretsFile }}{{- end -}}
-{{- $ctx := dict "root" .Values "platform" $platform "configUrl" $configUrl "configRev" $configRev "clusterPath" $clusterPath "useSecretsFile" $useSecrets -}}
+{{- $egressLockdownEnabledTop := default false ((get $jupyterCfgTop "egressLockdown") | default dict).enabled -}}
+{{- $ctx := dict "root" .Values "platform" $platform "configUrl" $configUrl "configRev" $configRev "clusterPath" $clusterPath "useSecretsFile" $useSecrets "egressLockdownEnabled" $egressLockdownEnabledTop -}}
 {{- dict "name" "jupyter" "namespace" "jupyter" "project" $project "pruneProtection" true "autoSync" $autoSync "extra" (include "JHExtra" $ctx) "ignoreDifferences" (include "JHIgnoreDiff" .) "syncOpts" (list "RespectIgnoreDifferences") | include "app" -}}
 {{- end }}

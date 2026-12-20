@@ -1,0 +1,163 @@
+# Example OMOP VRE cluster overlay (OpenStack Magnum / Nectar, Cilium CNI).
+# Copy this directory into your private fleet repository under clusters/<name>/
+# and replace all placeholder values. See docs/omop-vre.md for secret setup and
+# two-step rollout instructions.
+
+platform:
+  repo: https://github.com/scigetorg/sciget-cloud
+  revision: v1.2.0
+
+configRepo:
+  url: https://github.com/your-org/your-deployments
+  revision: main
+  clusterPath: clusters/example-omop-vre
+
+global:
+  domain: omop-vre.example.org
+
+network:
+  cni: cilium
+
+argo:
+  sopsSecret: argocd-sops-age
+  ingressEnabled: false
+  adminEnabled: false
+  useSecretsFile: false
+  networkPolicy:
+    create: true
+  projects:
+    enabled: true
+    platformRepo: https://github.com/scigetorg/sciget-cloud
+    configRepo: https://github.com/your-org/your-deployments
+
+appProjects:
+  platform: platform-admin
+  workloads: workloads
+
+prePullNotebookImages: all
+
+notebookImages:
+  omopdesktop:
+    displayName: OMOP Desktop (WhiteRabbit, Usagi, Synthea, dbt, HADES, RStudio)
+    default: true
+    kubespawnerOverride:
+      # Replace with ghcr.io/scigetorg/omopdesktop:<commit>@sha256:... once published.
+      image: ghcr.io/scigetorg/datadesktop:latest@sha256:f1726265ec395a0dec0cd1a57453c78af7904243722827b8dd29895f7d7ca271
+      cmd: null
+  datadesktop:
+    displayName: Data Desktop (General Analytics)
+    kubespawnerOverride:
+      image: ghcr.io/scigetorg/datadesktop:latest@sha256:f1726265ec395a0dec0cd1a57453c78af7904243722827b8dd29895f7d7ca271
+      cmd: null
+
+GitHubOAuth:
+  client_id: REPLACE_WITH_GITHUB_OAUTH_CLIENT_ID
+GrafanaGH:
+  client_id: REPLACE_WITH_GRAFANA_OAUTH_CLIENT_ID
+
+traefik:
+  enabled: true
+  serviceAnnotations:
+    loadbalancer.openstack.org/keep-floatingip: "true"
+  loadBalancerIP: 203.0.113.20
+  externalTrafficPolicy: Cluster
+
+jupyter:
+  enabled: true
+  useSecretsFile: false
+  singleuserNodeSelector:
+    workload: notebooks
+  storageClassName: standard
+  hubStorageClassName: standard
+  # Phase 1 synthetic training egress lockdown: blocks all direct internet egress
+  # (0.0.0.0/0) from singleuser pods. Only DNS, Hub/Proxy, omop-cdm-postgres:5432,
+  # cluster Traefik HTTPS (for ATLAS/Ares browser sessions), and optional internal
+  # CRAN/GitHub mirror CIDRs are permitted.
+  egressLockdown:
+    enabled: true
+    allowTraefik: true
+    allowedMirrorCidrs: []
+  # Phase 1 casual-download UI hardening (disables JupyterLab filebrowser download
+  # extension and sets SCIDESKTOP_DISABLE_DOWNLOADS=true; see docs/omop-vre.md for
+  # residual transfer paths and Phase 2 perimeter controls).
+  disableDownloadUI:
+    enabled: true
+
+cvmfsServer: "http://cvmfs-sydney.neurodesk.org/cvmfs/@fqrn@"
+cvmfsSquid:
+  nodeSelector:
+    workload: core
+  clientCidrs:
+    - 172.16.0.0/13
+    - 10.0.0.0/24
+  usageStats:
+    enabled: true
+
+# Shared OMOP VRE services: CDM v5.5 PostgreSQL, ATLAS 3, WebAPI 3, Ares, and
+# JupyterHub OIDC / ForwardAuth broker on dedicated host omop.example.org.
+#
+# Secret management: this example uses `existingSecret: omop-secrets`. To use
+# SOPS-encrypted `secrets/omop.yaml` via helm-secrets wrapper mode instead,
+# remove `existingSecret` and set `useSecretsFile: true`.
+omop:
+  enabled: true
+  domain: omop.example.org
+  cdmVersion: "5.5"
+  existingSecret: omop-secrets
+  nodeSelector:
+    workload: core
+  storageClassName: standard
+  cdmPostgres:
+    enabled: true
+    database: omop_cdm
+    sourceKey: OMOP_CDM_V55
+    sourceName: "OMOP CDM v5.5 (Synthetic Training)"
+    allowJupyterNotebooks: true
+    allowData2Evidence: false
+    allowReaderScratchWrite: false
+    # Optional Secret in namespace `jupyter` containing key `cdm-reader-password`
+    # so notebooks receive read-only PGPASSWORD via optional secretKeyRef.
+    jupyterCredentialsSecretName: omop-cdm-reader-secret
+  atlas:
+    enabled: true
+    allowJupyterNotebooks: false
+  auth:
+    # Namespaced OIDC principals (`aaf:<email>` or `github:<username>`).
+    adminLogins: []
+    defaultGlobalReadPermissions: false
+    allowPublicDbAuth: false
+  ares:
+    enabled: true
+    # Phase 1: keep false so Ares requires JupyterHub ForwardAuth.
+    allowPublicReadOnly: false
+    ingress:
+      enabled: true
+  jupyterhubAuth:
+    enabled: true
+    usernameEmailDomain: github.example.org
+    hubSecretName: omop-oauth-secret
+  postgresBackup:
+    enabled: true
+  # Set ingress.enabled=false for initial private port-forward bootstrap; flip
+  # to true once DNS, secrets, and CDM seed data are verified (docs/omop-vre.md).
+  ingress:
+    enabled: true
+
+# Optional low-code pathway (Data2Evidence).
+# Option A (recommended today): keep `enabled: false` and point `externalUrl` at
+# an externally hosted `d2e` instance so SciDesktop shows the Data2Evidence tile.
+# Option B (experimental in-cluster beta): set `enabled: true`, keep
+# `ingress.enabled: false` for private port-forward evaluation, and set
+# `omop.cdmPostgres.allowData2Evidence: true` to share the CDM database.
+data2evidence:
+  enabled: false
+  # externalUrl: https://d2e.example.org/
+  domain: d2e.example.org
+  existingSecret: data2evidence-secrets
+  nodeSelector:
+    workload: core
+  storageClassName: standard
+  cdmDatabase:
+    enabled: true
+  ingress:
+    enabled: false

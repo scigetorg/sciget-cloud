@@ -103,3 +103,26 @@ openmetadata:
   nodeSelector:
     workload: core
   storageClassName: standard
+
+omop:
+  enabled: false
+  domain: omop.example.org
+  cdmVersion: "5.5"
+  existingSecret: omop-secrets
+  auth:
+    adminLogins: []
+    defaultGlobalReadPermissions: false
+  jupyterhubAuth:
+    enabled: false
+    usernameEmailDomain: github.example.org
+  nodeSelector:
+    workload: core
+  storageClassName: standard
+
+data2evidence:
+  enabled: false
+  domain: d2e.example.org
+  existingSecret: data2evidence-secrets
+  nodeSelector:
+    workload: core
+  storageClassName: standard

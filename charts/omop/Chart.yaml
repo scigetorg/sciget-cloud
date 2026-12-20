@@ -1,0 +1,6 @@
+apiVersion: v2
+name: omop
+description: Shared OMOP VRE services (CDM v5.5 PostgreSQL, OHDSI ATLAS 3, WebAPI 3, Ares, and JupyterHub OIDC broker) for SciGet Cloud
+type: application
+version: 0.1.0
+appVersion: "3.0.2"

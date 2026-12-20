@@ -1,0 +1,502 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $ingressNs := default "traefik" .Values.networkPolicy.ingressNamespace -}}
+{{- $d2eNs := default "data2evidence" .Values.networkPolicy.data2evidenceNamespace -}}
+{{- $jh := .Values.jupyterhubAuth | default dict -}}
+{{- $hubNs := default "jupyter" $jh.hubNamespace -}}
+{{- $oidcActive := eq (include "omop.oidcActive" .) "true" -}}
+{{- $internalOidc := true -}}
+{{- if hasKey $jh "internalOidcEndpoints" -}}
+{{- $internalOidc = $jh.internalOidcEndpoints -}}
+{{- end -}}
+{{- $cdmEnabled := default false (.Values.cdmPostgres).enabled -}}
+{{- $atlasEnabled := default false (.Values.atlas).enabled -}}
+{{- $aresEnabled := default false (.Values.ares).enabled -}}
+{{- $aresIngressEnabled := and $aresEnabled (default false ((.Values.ares).ingress).enabled) -}}
+
+{{- if $atlasEnabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-atlas3
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: omop-atlas3
+  policyTypes:
+    - Ingress
+    - Egress
+  {{- if .Values.ingress.enabled }}
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ingressNs | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8080
+  {{- else }}
+  ingress: []
+  {{- end }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app: omop-webapi
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-webapi
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: omop-webapi
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: omop-atlas3
+        {{- if .Values.ingress.enabled }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ingressNs | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+        {{- end }}
+        {{- if .Values.atlas.allowJupyterNotebooks }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $hubNs | quote }}
+          podSelector:
+            matchLabels:
+              app: jupyterhub
+              component: singleuser-server
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app: omop-webapi-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    {{- if $cdmEnabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: omop-cdm-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    {{- end }}
+    {{- if $oidcActive }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: omop-jh-auth
+      ports:
+        - protocol: TCP
+          port: 8080
+    {{- if not $internalOidc }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ingressNs | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 8443
+    {{- end }}
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-webapi-postgres
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: omop-webapi-postgres
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: omop-webapi
+        - podSelector:
+            matchLabels:
+              app: omop-webapi-bootstrap
+        {{- if (.Values.postgresBackup).enabled }}
+        - podSelector:
+            matchLabels:
+              app: omop-postgres-backup
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 5432
+  egress: []
+{{- end }}
+
+{{- if $cdmEnabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-cdm-postgres
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: omop-cdm-postgres
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        {{- if $atlasEnabled }}
+        - podSelector:
+            matchLabels:
+              app: omop-webapi
+        {{- end }}
+        - podSelector:
+            matchLabels:
+              app: omop-cdm-bootstrap
+        {{- if ((.Values.ares).indexerJob).enabled }}
+        - podSelector:
+            matchLabels:
+              app: omop-ares-indexer
+        {{- end }}
+        {{- if (.Values.postgresBackup).enabled }}
+        - podSelector:
+            matchLabels:
+              app: omop-postgres-backup
+        {{- end }}
+        {{- if .Values.cdmPostgres.allowJupyterNotebooks }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $hubNs | quote }}
+          podSelector:
+            matchLabels:
+              app: jupyterhub
+              component: singleuser-server
+              {{- with .Values.cdmPostgres.jupyterPodLabels }}
+              {{- toYaml . | nindent 14 }}
+              {{- end }}
+        {{- end }}
+        {{- if .Values.cdmPostgres.allowData2Evidence }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $d2eNs | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: data2evidence
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 5432
+  egress: []
+{{- end }}
+
+{{- if $aresEnabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-ares
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: omop-ares
+  policyTypes:
+    - Ingress
+    - Egress
+  {{- if $aresIngressEnabled }}
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ingressNs | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8080
+  {{- else }}
+  ingress: []
+  {{- end }}
+  egress: []
+{{- end }}
+
+{{- if $oidcActive }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-jh-auth
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: omop-jh-auth
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ingressNs | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+        {{- if $atlasEnabled }}
+        - podSelector:
+            matchLabels:
+              app: omop-webapi
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $hubNs | quote }}
+          podSelector:
+            matchLabels:
+              app: jupyterhub
+              component: hub
+      ports:
+        - protocol: TCP
+          port: 8081
+{{- end }}
+
+{{- if (.Values.postgresBackup).enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-postgres-backup
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: omop-postgres-backup
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- if $atlasEnabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: omop-webapi-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    {{- end }}
+    {{- if $cdmEnabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: omop-cdm-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    {{- end }}
+{{- end }}
+
+{{- if and $cdmEnabled ((.Values.cdmPostgres).bootstrapJob).enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-cdm-bootstrap
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: omop-cdm-bootstrap
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app: omop-cdm-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+{{- end }}
+{{- if and $atlasEnabled $cdmEnabled ((.Values.atlas).sourceRegisterJob).enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-webapi-bootstrap
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: omop-webapi-bootstrap
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app: omop-webapi-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+{{- end }}
+{{- if and $aresEnabled ((.Values.ares).indexerJob).enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-ares-indexer
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: omop-ares-indexer
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- if $cdmEnabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: omop-cdm-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    {{- end }}
+{{- end }}
+{{- end }}

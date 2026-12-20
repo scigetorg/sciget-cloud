@@ -1,0 +1,127 @@
+{{- if (.Values.postgresBackup).enabled }}
+{{- $secretName := include "omop.secretName" . -}}
+{{- $backup := .Values.postgresBackup -}}
+{{- $cdmEnabled := default false (.Values.cdmPostgres).enabled -}}
+{{- $atlasEnabled := default false (.Values.atlas).enabled -}}
+{{- $cdmDb := default "omop_cdm" (.Values.cdmPostgres).database -}}
+{{- if or $cdmEnabled $atlasEnabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: omop-postgres-backup
+  labels:
+    app: omop-postgres-backup
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  schedule: {{ default "15 17 * * *" $backup.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  startingDeadlineSeconds: 3600
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app: omop-postgres-backup
+            {{- include "omop.labels" . | nindent 12 }}
+        spec:
+          restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          {{- with .Values.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            fsGroup: 999
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: pg-dump
+              image: {{ .Values.images.postgres | quote }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              command:
+                - bash
+                - -ec
+                - |
+                  set -o pipefail
+                  umask 077
+                  RETENTION_DAYS="{{ default 14 $backup.retentionDays }}"
+                  TS="$(date -u +%Y%m%dT%H%M%SZ)"
+                  TMP_FILES=()
+                  cleanup() {
+                    for f in "${TMP_FILES[@]:-}"; do
+                      rm -f "$f"
+                    done
+                  }
+                  trap cleanup EXIT
+
+                  dump_and_verify() {
+                    local prefix="$1" host="$2" user="$3" dbname="$4" pw="$5"
+                    local out="/backups/${prefix}-${TS}.dump"
+                    local tmp="${out}.tmp"
+                    TMP_FILES+=("${tmp}")
+                    find /backups -maxdepth 1 -type f -name "${prefix}-*.dump.tmp" -delete
+                    PGPASSWORD="${pw}" pg_dump \
+                      --host="${host}" \
+                      --port=5432 \
+                      --username="${user}" \
+                      --dbname="${dbname}" \
+                      --format=custom \
+                      --compress=6 \
+                      --no-owner \
+                      --no-privileges \
+                      --file="${tmp}"
+                    pg_restore --file=/dev/null "${tmp}"
+                    mv "${tmp}" "${out}"
+                    find /backups -maxdepth 1 -type f -name "${prefix}-*.dump" -mtime "+${RETENTION_DAYS}" -delete
+                    echo "Backup written and verified: ${out} ($(wc -c < "${out}") bytes)"
+                  }
+
+                  {{- if $atlasEnabled }}
+                  dump_and_verify "omop-webapi" "omop-webapi-postgres" "postgres" "webapi" "${WEBAPI_POSTGRES_ADMIN_PASSWORD}"
+                  {{- end }}
+                  {{- if $cdmEnabled }}
+                  dump_and_verify "omop-cdm" "omop-cdm-postgres" "postgres" {{ $cdmDb | quote }} "${CDM_POSTGRES_ADMIN_PASSWORD}"
+                  {{- end }}
+              env:
+                {{- if $atlasEnabled }}
+                - name: WEBAPI_POSTGRES_ADMIN_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $secretName }}
+                      key: webapi-postgres-admin-password
+                {{- end }}
+                {{- if $cdmEnabled }}
+                - name: CDM_POSTGRES_ADMIN_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $secretName }}
+                      key: cdm-postgres-admin-password
+                {{- end }}
+              resources:
+                {{- toYaml $backup.resources | nindent 16 }}
+              volumeMounts:
+                - name: postgres-backup
+                  mountPath: /backups
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: postgres-backup
+              persistentVolumeClaim:
+                claimName: omop-postgres-backup
+            - name: tmp
+              emptyDir: {}
+{{- end }}
+{{- end }}

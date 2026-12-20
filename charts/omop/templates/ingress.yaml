@@ -1,0 +1,199 @@
+{{- $authCfg := .Values.auth | default dict -}}
+{{- $jh := .Values.jupyterhubAuth | default dict -}}
+{{- $ares := .Values.ares | default dict -}}
+{{- $aresIngress := $ares.ingress | default dict -}}
+{{- $atlasPublic := and (.Values.atlas).enabled (.Values.ingress).enabled -}}
+{{- $aresPublic := and $ares.enabled $aresIngress.enabled -}}
+{{- $oidcActive := eq (include "omop.oidcActive" .) "true" -}}
+{{- $aresForwardAuth := eq (include "omop.aresForwardAuthActive" .) "true" -}}
+{{- $secretName := default "omop-tls" (get (.Values.tls | default dict) "secretName") -}}
+{{- $pathPrefix := trimSuffix "/" (default "/jh-auth" $jh.pathPrefix) -}}
+{{- $ingressClass := default "traefik" (.Values.ingress).className -}}
+
+{{- if $atlasPublic }}
+{{- if and (not $jh.enabled) (not (default false $authCfg.allowPublicDbAuth)) -}}
+{{- fail "omop.ingress.enabled=true requires jupyterhubAuth.enabled=true (set auth.allowPublicDbAuth=true only if you explicitly accept public DB auth)" -}}
+{{- end -}}
+{{- $internalOidc := true -}}
+{{- if hasKey $jh "internalOidcEndpoints" -}}
+{{- $internalOidc = $jh.internalOidcEndpoints -}}
+{{- end -}}
+{{- if and $jh.enabled (not $internalOidc) (not (default false $jh.exposeOidcDiscovery)) -}}
+{{- fail "omop.jupyterhubAuth.internalOidcEndpoints=false requires exposeOidcDiscovery=true" -}}
+{{- end -}}
+{{- end -}}
+
+{{- if $aresPublic }}
+{{- if and (not $jh.enabled) (not (default false $ares.allowPublicReadOnly)) -}}
+{{- fail "omop.ares.ingress.enabled=true requires jupyterhubAuth.enabled=true (set ares.allowPublicReadOnly=true only if you explicitly accept unauthenticated read-only Ares)" -}}
+{{- end -}}
+{{- if and $aresForwardAuth (ne $ingressClass "traefik") -}}
+{{- fail "omop.ares.ingress.enabled=true with JupyterHub ForwardAuth requires ingress.className=traefik" -}}
+{{- end -}}
+{{- end -}}
+
+{{- if $oidcActive }}
+{{- $domain := required "omop.domain must be set" .Values.domain }}
+# Dedicated unprotected Ingress for browser-facing OIDC & Ares login endpoints.
+# Kept separate from omop-ares so ForwardAuth middleware never wraps /callback or /ares-login.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: omop-jh-auth
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ $ingressClass }}
+  tls:
+    - hosts:
+        - {{ $domain }}
+      secretName: {{ $secretName }}
+  rules:
+    - host: {{ $domain }}
+      http:
+        paths:
+          {{- if $atlasPublic }}
+          - path: {{ printf "%s/authorize" $pathPrefix }}
+            pathType: Exact
+            backend:
+              service:
+                name: omop-jh-auth
+                port:
+                  number: 8080
+          {{- end }}
+          - path: {{ printf "%s/callback" $pathPrefix }}
+            pathType: Exact
+            backend:
+              service:
+                name: omop-jh-auth
+                port:
+                  number: 8080
+          {{- if $aresForwardAuth }}
+          - path: {{ printf "%s/ares-login" $pathPrefix }}
+            pathType: Exact
+            backend:
+              service:
+                name: omop-jh-auth
+                port:
+                  number: 8080
+          {{- end }}
+          {{- if $jh.exposeOidcDiscovery }}
+          - path: {{ printf "%s/.well-known/openid-configuration" $pathPrefix }}
+            pathType: Exact
+            backend:
+              service:
+                name: omop-jh-auth
+                port:
+                  number: 8080
+          - path: {{ printf "%s/.well-known/jwks.json" $pathPrefix }}
+            pathType: Exact
+            backend:
+              service:
+                name: omop-jh-auth
+                port:
+                  number: 8080
+          - path: {{ printf "%s/token" $pathPrefix }}
+            pathType: Exact
+            backend:
+              service:
+                name: omop-jh-auth
+                port:
+                  number: 8080
+          {{- end }}
+{{- end }}
+
+{{- if $atlasPublic }}
+{{- $domain := required "omop.domain must be set" .Values.domain }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: omop
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ $ingressClass }}
+  tls:
+    - hosts:
+        - {{ $domain }}
+      secretName: {{ $secretName }}
+  rules:
+    - host: {{ $domain }}
+      http:
+        paths:
+          - path: /WebAPI
+            pathType: Prefix
+            backend:
+              service:
+                name: omop-webapi
+                port:
+                  number: 8080
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: omop-atlas3
+                port:
+                  number: 8080
+{{- end }}
+
+{{- if $aresPublic }}
+{{- $domain := required "omop.domain must be set" .Values.domain }}
+{{- if $aresForwardAuth }}
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: omop-ares-auth
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  forwardAuth:
+    address: {{ printf "http://omop-jh-auth.%s.svc.cluster.local:8080%s/verify" .Release.Namespace $pathPrefix | quote }}
+    trustForwardHeader: false
+    authResponseHeaders:
+      - X-Forwarded-User
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: omop-ares
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+  {{- $aresAnnotations := deepCopy (.Values.ingress.annotations | default dict) }}
+  {{- if $aresForwardAuth }}
+  {{- $mw := printf "%s-omop-ares-auth@kubernetescrd" .Release.Namespace }}
+  {{- $existingMw := get $aresAnnotations "traefik.ingress.kubernetes.io/router.middlewares" }}
+  {{- $_ := set $aresAnnotations "traefik.ingress.kubernetes.io/router.middlewares" (ternary (printf "%s,%s" $existingMw $mw) $mw (not (empty $existingMw))) }}
+  {{- end }}
+  {{- with $aresAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ $ingressClass }}
+  tls:
+    - hosts:
+        - {{ $domain }}
+      secretName: {{ $secretName }}
+  rules:
+    - host: {{ $domain }}
+      http:
+        paths:
+          - path: /ares
+            pathType: Prefix
+            backend:
+              service:
+                name: omop-ares
+                port:
+                  number: 8080
+{{- end }}

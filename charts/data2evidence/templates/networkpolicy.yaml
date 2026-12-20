@@ -1,0 +1,103 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $ingressNs := default "traefik" .Values.networkPolicy.ingressNamespace -}}
+{{- $cdm := .Values.cdmDatabase | default dict -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: d2e-trex
+  labels:
+    {{- include "d2e.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: d2e-trex
+  policyTypes:
+    - Ingress
+    - Egress
+  {{- if .Values.ingress.enabled }}
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ingressNs | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 33001
+  {{- else }}
+  ingress: []
+  {{- end }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app: d2e-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    {{- if $cdm.enabled }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ default "omop" $cdm.namespace | quote }}
+          podSelector:
+            matchLabels:
+              app: omop-cdm-postgres
+      ports:
+        - protocol: TCP
+          port: {{ default 5432 $cdm.port }}
+    {{- end }}
+    {{- if .Values.networkPolicy.allowExternalEgress }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: d2e-postgres
+  labels:
+    {{- include "d2e.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: d2e-postgres
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: d2e-trex
+      ports:
+        - protocol: TCP
+          port: 5432
+  egress: []
+{{- end }}

@@ -1,0 +1,78 @@
+{{- $platform := dict "url" (include "platformRepo" .) "branch" (include "platformRev" .) -}}
+{{- $configUrl := include "configRepoUrl" . -}}
+{{- $configRev := include "configRepoRev" . -}}
+{{- $clusterPath := include "clusterPath" . -}}
+{{- $autoSync := eq (include "appAutoSync" (dict "root" . "name" "data2evidence")) "true" -}}
+{{- $project := include "appProject" (dict "root" . "name" "data2evidence" "defaultProject" ((.Values.appProjects).workloads | default "default")) -}}
+{{- define "D2EConf" }}
+values: |
+  domain: {{ default (printf "d2e.%s" $.Values.global.domain) .domain | quote }}
+  email: {{ $.Values.email | quote }}
+  {{- with .nodeSelector }}
+  nodeSelector:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  {{- with .images }}
+  images:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .existingSecret }}
+  existingSecret: {{ . | quote }}
+  {{- end }}
+  {{- with .cdmDatabase }}
+  cdmDatabase:
+    {{- toYaml (pick . "enabled" "namespace" "host" "port" "database" "username" "credentialsSecretName") | nindent 4 }}
+  {{- end }}
+  {{- with .persistence }}
+  persistence:
+    {{- toYaml (pick . "postgres" "trex") | nindent 4 }}
+  {{- end }}
+  {{- with .resources }}
+  resources:
+    {{- toYaml (pick . "trex" "postgres") | nindent 4 }}
+  {{- end }}
+  {{- with .experimental }}
+  experimental:
+    {{- toYaml (pick . "acknowledgeBetaPublicIngress") | nindent 4 }}
+  {{- end }}
+  {{- with .networkPolicy }}
+  networkPolicy:
+    {{- toYaml (pick . "enabled" "ingressNamespace" "allowExternalEgress") | nindent 4 }}
+  {{- end }}
+  {{- with .tls }}
+  tls:
+    {{- toYaml (pick . "issuerName" "acmeServer" "secretName") | nindent 4 }}
+  {{- end }}
+  {{- with .ingress }}
+  ingress:
+    {{- toYaml (pick . "enabled" "className" "annotations") | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- define "D2EExtra" }}
+sources:
+- repoURL: {{ .configUrl }}
+  targetRevision: {{ .configRev }}
+  ref: config
+- helm:
+    {{- if .useSecretsFile }}
+    valueFiles:
+    - $config/{{ .clusterPath }}/secrets/data2evidence.yaml
+    {{- end }}
+    {{ include "D2EConf" (merge (dict "Values" .root.Values) .d2e) | nindent 4 }}
+  path: charts/data2evidence
+  repoURL: {{ .platform.url }}
+  targetRevision: {{ .platform.branch }}
+{{- end }}
+{{- with .Values.data2evidence }}
+{{- if .enabled }}
+{{- $useSecrets := default false .useSecretsFile -}}
+{{- if and $useSecrets (trim (default "" .existingSecret)) -}}
+{{- fail "data2evidence: set EITHER data2evidence.useSecretsFile=true OR data2evidence.existingSecret, never both" -}}
+{{- end -}}
+{{- $ctx := dict "root" $ "d2e" . "platform" $platform "configUrl" $configUrl "configRev" $configRev "clusterPath" $clusterPath "useSecretsFile" $useSecrets -}}
+{{- dict "name" "data2evidence" "namespace" "data2evidence" "project" $project "pruneProtection" true "autoSync" $autoSync "extra" (include "D2EExtra" $ctx) | include "app" -}}
+{{- end }}
+{{- end }}

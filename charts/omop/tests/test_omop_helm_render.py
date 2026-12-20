@@ -1,0 +1,442 @@
+"""Helm render validation tests for charts/omop and charts/apps OMOP VRE wiring."""
+
+from __future__ import annotations
+
+import itertools
+import json
+import pathlib
+import shutil
+import subprocess
+import unittest
+
+import yaml
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
+HELM = shutil.which("helm")
+
+
+def _helm_template(args: list[str]) -> list[dict]:
+    proc = subprocess.run(
+        ["helm", "template", *args],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(f"helm template failed: {proc.stderr}\n{proc.stdout}")
+    return [doc for doc in yaml.safe_load_all(proc.stdout) if doc is not None]
+
+
+@unittest.skipUnless(HELM, "helm binary not available on PATH")
+class OmopHelmRenderTest(unittest.TestCase):
+    def test_private_bootstrap_enforces_isolation_roles_and_retention(self):
+        docs = _helm_template(
+            [
+                "omop",
+                "charts/omop",
+                "-n",
+                "omop",
+                "--set",
+                "existingSecret=omop-secrets",
+                "--set",
+                "domain=omop.example.org",
+                "--set",
+                "email=ops@example.org",
+                "--set",
+                "ingress.enabled=false",
+                "--set",
+                "ares.ingress.enabled=false",
+            ]
+        )
+        by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+        self.assertNotIn(("Ingress", "omop"), by_kn)
+        self.assertNotIn(("Ingress", "omop-ares"), by_kn)
+        self.assertNotIn(("Ingress", "omop-jh-auth"), by_kn)
+        self.assertNotIn(("Deployment", "omop-jh-auth"), by_kn)
+        self.assertNotIn(("Secret", "omop-secrets"), by_kn)
+
+        # Private bootstrap: atlas3 and ares default-deny all cluster ingress.
+        self.assertEqual(by_kn[("NetworkPolicy", "omop-atlas3")]["spec"]["ingress"], [])
+        self.assertEqual(by_kn[("NetworkPolicy", "omop-ares")]["spec"]["ingress"], [])
+        self.assertEqual(by_kn[("NetworkPolicy", "omop-ares")]["spec"]["egress"], [])
+
+        # Two separate PostgreSQL Deployments with zero egress and Recreate strategy.
+        for pg in ("omop-webapi-postgres", "omop-cdm-postgres"):
+            dep = by_kn[("Deployment", pg)]
+            self.assertEqual(dep["spec"]["strategy"]["type"], "Recreate")
+            pod_spec = dep["spec"]["template"]["spec"]
+            self.assertFalse(pod_spec["automountServiceAccountToken"])
+            self.assertTrue(pod_spec["securityContext"]["runAsNonRoot"])
+            self.assertEqual(by_kn[("NetworkPolicy", pg)]["spec"]["egress"], [])
+
+        # WebAPI fails closed on anonymous access & global read permissions.
+        webapi = by_kn[("Deployment", "omop-webapi")]
+        self.assertEqual(webapi["spec"]["strategy"]["type"], "Recreate")
+        webapi_pod = webapi["spec"]["template"]["spec"]
+        self.assertFalse(webapi_pod["automountServiceAccountToken"])
+        self.assertTrue(webapi_pod["securityContext"]["runAsNonRoot"])
+        self.assertEqual(webapi_pod["securityContext"]["runAsUser"], 101)
+        webapi_ctr = webapi_pod["containers"][0]
+        self.assertTrue(webapi_ctr["securityContext"]["readOnlyRootFilesystem"])
+        env = {e["name"]: e for e in webapi_ctr["env"]}
+        self.assertEqual(env["SECURITY_ALLOWANONYMOUSACCESS"]["value"], "false")
+        self.assertEqual(env["SECURITY_DEFAULTGLOBALREADPERMISSIONS"]["value"], "false")
+        self.assertEqual(
+            env["SECURITY_JWT_SECRET"]["valueFrom"]["secretKeyRef"]["key"],
+            "webapi-jwt-secret",
+        )
+        self.assertEqual(env["SERVER_FORWARD_HEADERS_STRATEGY"]["value"], "NATIVE")
+
+        # ATLAS 3 runs non-root with admin off and auto_https off.
+        atlas = by_kn[("Deployment", "omop-atlas3")]
+        atlas_pod = atlas["spec"]["template"]["spec"]
+        self.assertTrue(atlas_pod["securityContext"]["runAsNonRoot"])
+        self.assertEqual(atlas_pod["securityContext"]["runAsUser"], 65532)
+        self.assertTrue(atlas_pod["containers"][0]["securityContext"]["readOnlyRootFilesystem"])
+        atlas_cm = by_kn[("ConfigMap", "omop-atlas3-config")]["data"]
+        self.assertIn("admin off", atlas_cm["Caddyfile"])
+        self.assertIn("auto_https off", atlas_cm["Caddyfile"])
+        cfg = json.loads(atlas_cm["config-local.json"])
+        self.assertTrue(cfg["userAuthenticationEnabled"])
+        self.assertFalse(cfg["enableSkipLogin"])
+
+        # All PVCs are prune/delete protected.
+        for pvc_name in (
+            "omop-cdm-postgres-data",
+            "omop-webapi-postgres-data",
+            "omop-webapi-cache",
+            "omop-ares-data",
+        ):
+            pvc = by_kn[("PersistentVolumeClaim", pvc_name)]
+            self.assertEqual(
+                pvc["metadata"]["annotations"]["argocd.argoproj.io/sync-options"],
+                "Prune=false,Delete=false",
+            )
+
+        # CDM init script provisions distinct roles, revokes TEMP, and excludes results by default.
+        cdm_init = by_kn[("ConfigMap", "omop-cdm-postgres-init")]["data"]["01-init-cdm.sh"]
+        for role in ("omop_etl", "omop_webapi", "omop_reader"):
+            self.assertIn(role, cdm_init)
+        self.assertIn("REVOKE TEMP ON DATABASE omop_cdm FROM PUBLIC;", cdm_init)
+        self.assertIn("REVOKE USAGE ON SCHEMA results FROM omop_reader;", cdm_init)
+        self.assertIn("'target_cdm_version', '5.5'", cdm_init)
+
+        # Ares Deployment uses Recreate strategy and JSON-only data handler with repeated security headers.
+        self.assertEqual(by_kn[("Deployment", "omop-ares")]["spec"]["strategy"]["type"], "Recreate")
+        ares_nginx = by_kn[("ConfigMap", "omop-ares-config")]["data"]["nginx.conf"]
+        self.assertIn("disable_symlinks on;", ares_nginx)
+        self.assertIn('Cache-Control "private, no-store"', ares_nginx)
+        self.assertIn("location ~ ^/ares/data/(.+\\.json)$", ares_nginx)
+
+    def test_public_oidc_and_ares_forwardauth_render_cleanly(self):
+        docs = _helm_template(
+            [
+                "omop",
+                "charts/omop",
+                "-n",
+                "omop",
+                "--set",
+                "existingSecret=omop-secrets",
+                "--set",
+                "domain=omop.example.org",
+                "--set",
+                "email=ops@example.org",
+                "--set",
+                "ingress.enabled=true",
+                "--set",
+                "ares.ingress.enabled=true",
+                "--set",
+                "jupyterhubAuth.enabled=true",
+                "--set",
+                "jupyterhubAuth.hubPublicUrl=https://omop-vre.example.org",
+                "--set",
+                "auth.adminLogins[0]=aaf:admin@uni.example.org",
+                "--set",
+                "auth.adminLogins[1]=github:example-admin",
+                "--set",
+                "cdmPostgres.allowJupyterNotebooks=true",
+                "--set",
+                "cdmPostgres.allowData2Evidence=true",
+                "--set",
+                "postgresBackup.enabled=true",
+            ]
+        )
+        by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+
+        # Three separate Ingresses avoid ForwardAuth redirect loops.
+        jh_ing = by_kn[("Ingress", "omop-jh-auth")]
+        jh_paths = [p["path"] for p in jh_ing["spec"]["rules"][0]["http"]["paths"]]
+        self.assertEqual(
+            jh_paths,
+            ["/jh-auth/authorize", "/jh-auth/callback", "/jh-auth/ares-login"],
+        )
+        # /verify must NEVER be exposed on public Ingress.
+        for ing_name in ("omop-jh-auth", "omop", "omop-ares"):
+            ing = by_kn[("Ingress", ing_name)]
+            paths = [p["path"] for p in ing["spec"]["rules"][0]["http"]["paths"]]
+            self.assertNotIn("/jh-auth/verify", paths)
+
+        ares_ing = by_kn[("Ingress", "omop-ares")]
+        self.assertEqual(
+            ares_ing["metadata"]["annotations"]["traefik.ingress.kubernetes.io/router.middlewares"],
+            "omop-omop-ares-auth@kubernetescrd",
+        )
+        mw = by_kn[("Middleware", "omop-ares-auth")]
+        self.assertEqual(
+            mw["spec"]["forwardAuth"]["address"],
+            "http://omop-jh-auth.omop.svc.cluster.local:8080/jh-auth/verify",
+        )
+        self.assertIs(mw["spec"]["forwardAuth"]["trustForwardHeader"], False)
+
+        # WebAPI uses native split-horizon internalUrl and disables DB auth under OIDC.
+        webapi_env = {
+            e["name"]: e.get("value")
+            for e in by_kn[("Deployment", "omop-webapi")]["spec"]["template"]["spec"]["containers"][0]["env"]
+        }
+        self.assertEqual(webapi_env["SECURITY_AUTH_OIDC_ENABLED"], "true")
+        self.assertEqual(webapi_env["SECURITY_AUTH_DB_ENABLED"], "false")
+        self.assertEqual(webapi_env["SECURITY_AUTH_OIDC_URL"], "https://omop.example.org/jh-auth")
+        self.assertEqual(
+            webapi_env["SECURITY_AUTH_OIDC_INTERNALURL"],
+            "http://omop-jh-auth:8080/jh-auth",
+        )
+        self.assertEqual(
+            webapi_env["SECURITY_AUTH_OAUTH_CALLBACK_UI"],
+            "https://omop.example.org/atlas/#/oauth/callback",
+        )
+        self.assertEqual(
+            webapi_env["SECURITY_ADMIN_LOGIN"],
+            "aaf:admin@uni.example.org,github:example-admin",
+        )
+
+        # CDM Postgres allows notebooks + D2E using combined namespaceSelector+podSelector in ONE peer;
+        # WebAPI Postgres NEVER allows notebooks.
+        cdm_from = by_kn[("NetworkPolicy", "omop-cdm-postgres")]["spec"]["ingress"][0]["from"]
+        nb_peers = [
+            p for p in cdm_from
+            if (p.get("namespaceSelector") or {}).get("matchLabels", {}).get("kubernetes.io/metadata.name") == "jupyter"
+        ]
+        self.assertEqual(len(nb_peers), 1)
+        self.assertEqual(
+            nb_peers[0]["podSelector"]["matchLabels"],
+            {"app": "jupyterhub", "component": "singleuser-server"},
+        )
+        webapi_db_from = by_kn[("NetworkPolicy", "omop-webapi-postgres")]["spec"]["ingress"][0]["from"]
+        self.assertFalse(any("namespaceSelector" in p for p in webapi_db_from))
+
+        # Broker mounts signing key with 0440 and matching fsGroup.
+        broker_pod = by_kn[("Deployment", "omop-jh-auth")]["spec"]["template"]["spec"]
+        self.assertEqual(broker_pod["securityContext"]["fsGroup"], 65532)
+        key_vol = next(v for v in broker_pod["volumes"] if v["name"] == "signing-key")
+        self.assertEqual(key_vol["secret"]["defaultMode"], 0o440)
+
+        self.assertIn(("CronJob", "omop-postgres-backup"), by_kn)
+
+    def test_fail_closed_guards_and_secret_xor_validation(self):
+        base = ["omop", "charts/omop", "-n", "omop", "--set", "domain=omop.example.org", "--set", "email=ops@example.org"]
+
+        # 1. Neither existingSecret nor secrets.* -> must fail.
+        with self.assertRaises(AssertionError):
+            _helm_template(base)
+
+        # 2. Both existingSecret and secrets.* -> must fail.
+        with self.assertRaises(AssertionError):
+            _helm_template(base + ["--set", "existingSecret=omop-secrets", "--set", "secrets.webapiJwtSecret=abc"])
+
+        # 3. Public ATLAS ingress without SSO -> must fail.
+        with self.assertRaises(AssertionError):
+            _helm_template(base + ["--set", "existingSecret=omop-secrets", "--set", "ingress.enabled=true"])
+
+        # 4. Public Ares ingress without SSO -> must fail.
+        with self.assertRaises(AssertionError):
+            _helm_template(base + ["--set", "existingSecret=omop-secrets", "--set", "ares.ingress.enabled=true"])
+
+        # 5. Bare adminLogin (missing aaf:/github: prefix) -> must fail.
+        with self.assertRaises(AssertionError):
+            _helm_template(base + ["--set", "existingSecret=omop-secrets", "--set", "auth.adminLogins[0]=admin"])
+
+        # 6. Ares ForwardAuth with non-Traefik ingressClass -> must fail.
+        with self.assertRaises(AssertionError):
+            _helm_template(
+                base
+                + [
+                    "--set", "existingSecret=omop-secrets",
+                    "--set", "ares.ingress.enabled=true",
+                    "--set", "jupyterhubAuth.enabled=true",
+                    "--set", "jupyterhubAuth.hubPublicUrl=https://hub.example.org",
+                    "--set", "ingress.className=nginx",
+                ]
+            )
+
+        # 7. Chart-managed SOPS secrets mode renders Secret + checksum annotation.
+        docs = _helm_template(
+            base
+            + [
+                "--set", "secrets.cdmPostgresAdminPassword=p1",
+                "--set", "secrets.cdmEtlPassword=p2",
+                "--set", "secrets.cdmWebapiPassword=p3",
+                "--set", "secrets.cdmReaderPassword=p4",
+                "--set", "secrets.webapiPostgresAdminPassword=p5",
+                "--set", "secrets.webapiAdminPassword=p6",
+                "--set", "secrets.webapiAppPassword=p7",
+                "--set", "secrets.webapiJwtSecret=p8",
+            ]
+        )
+        by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+        self.assertIn(("Secret", "omop-secrets"), by_kn)
+        self.assertIn(
+            "checksum/secret",
+            by_kn[("Deployment", "omop-webapi")]["spec"]["template"]["metadata"]["annotations"],
+        )
+
+    def test_apps_omop_and_d2e_feature_toggle_matrix(self):
+        ex = REPO_ROOT / "examples" / "openstack-magnum"
+        for omop_on, d2e_on in itertools.product((False, True), repeat=2):
+            args = [
+                "apps",
+                "charts/apps",
+                "-n",
+                "argo",
+                "-f", str(ex / "config.yaml"),
+                "-f", str(ex / "org.yaml"),
+                "-f", str(ex / "server.yaml"),
+                "-f", str(ex / "alerts.yaml"),
+                "--set", f"omop.enabled={'true' if omop_on else 'false'}",
+                "--set", f"omop.ingress.enabled={'true' if omop_on else 'false'}",
+                "--set", f"omop.ares.ingress.enabled={'true' if omop_on else 'false'}",
+                "--set", f"omop.jupyterhubAuth.enabled={'true' if omop_on else 'false'}",
+                "--set", f"omop.cdmPostgres.allowJupyterNotebooks={'true' if omop_on else 'false'}",
+                "--set", f"data2evidence.enabled={'true' if d2e_on else 'false'}",
+                "--set", f"data2evidence.externalUrl={'https://d2e.example.org/' if d2e_on else ''}",
+            ]
+            docs = _helm_template(args)
+            names = {d["metadata"]["name"] for d in docs}
+            self.assertEqual("omop" in names, omop_on)
+            self.assertEqual("data2evidence" in names, d2e_on)
+
+            jup = next(d for d in docs if d["metadata"]["name"] == "jupyter")
+            jup_vals = yaml.safe_load(
+                next(s["helm"]["values"] for s in jup["spec"]["sources"] if s.get("path") == "charts/jupyter")
+            )
+            su_env = jup_vals["jupyterhub"]["singleuser"].get("extraEnv") or {}
+            self.assertEqual("SCIDESKTOP_ATLAS_URL" in su_env, omop_on)
+            self.assertEqual("SCIDESKTOP_ARES_URL" in su_env, omop_on)
+            self.assertEqual("PGHOST" in su_env, omop_on)
+            self.assertEqual("SCIDESKTOP_DATA2EVIDENCE_URL" in su_env, d2e_on)
+            hub_env = jup_vals["jupyterhub"]["hub"].get("extraEnv") or {}
+            self.assertEqual("OMOP_OAUTH_CLIENT_SECRET" in hub_env, omop_on)
+
+    def test_full_feature_render_preserves_all_services_jobs_and_isolation(self):
+        docs = _helm_template(
+            [
+                "omop",
+                "charts/omop",
+                "-n",
+                "omop",
+                "--set", "existingSecret=omop-secrets",
+                "--set", "domain=omop.example.org",
+                "--set", "email=ops@example.org",
+                "--set", "ingress.enabled=true",
+                "--set", "ares.ingress.enabled=true",
+                "--set", "jupyterhubAuth.enabled=true",
+                "--set", "jupyterhubAuth.hubPublicUrl=https://omop-vre.example.org",
+                "--set", "cdmPostgres.bootstrapJob.enabled=true",
+                "--set", "atlas.sourceRegisterJob.enabled=true",
+                "--set", "ares.indexerJob.enabled=true",
+                "--set", "ares.indexerJob.image=ohdsi/broadsea-hades:1.19.0@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "--set", "postgresBackup.enabled=true",
+            ]
+        )
+        by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+        for required_obj in (
+            ("Service", "omop-ares"),
+            ("Service", "omop-atlas3"),
+            ("Service", "omop-webapi"),
+            ("Service", "omop-webapi-postgres"),
+            ("Service", "omop-cdm-postgres"),
+            ("Service", "omop-jh-auth"),
+            ("Job", "omop-cdm-bootstrap-1"),
+            ("Job", "omop-webapi-source-register-1"),
+            ("Job", "omop-ares-indexer-1"),
+            ("CronJob", "omop-postgres-backup"),
+            ("NetworkPolicy", "omop-ares-indexer"),
+            ("NetworkPolicy", "omop-cdm-bootstrap"),
+            ("NetworkPolicy", "omop-webapi-bootstrap"),
+        ):
+            self.assertIn(required_obj, by_kn, f"Missing {required_obj} in full-feature render")
+
+        # Quoted boolean string "false" must be rejected by values.schema.json.
+        with self.assertRaises(AssertionError):
+            _helm_template(
+                [
+                    "omop", "charts/omop", "-n", "omop",
+                    "--set", "existingSecret=omop-secrets",
+                    "--set", "domain=omop.example.org",
+                    "--set", "email=ops@example.org",
+                    "--set-string", "ares.allowPublicReadOnly=false",
+                ]
+            )
+
+        # omop-webapi-postgres must NOT admit omop-ares-indexer or omop-cdm-bootstrap.
+        webapi_pg_apps = [
+            (p.get("podSelector") or {}).get("matchLabels", {}).get("app")
+            for p in by_kn[("NetworkPolicy", "omop-webapi-postgres")]["spec"]["ingress"][0]["from"]
+        ]
+        self.assertNotIn("omop-ares-indexer", webapi_pg_apps)
+        self.assertNotIn("omop-cdm-bootstrap", webapi_pg_apps)
+        self.assertIn("omop-webapi-bootstrap", webapi_pg_apps)
+
+        # omop-ares-indexer runs with readOnlyRootFilesystem=true.
+        idx_ctr = by_kn[("Job", "omop-ares-indexer-1")]["spec"]["template"]["spec"]["containers"][0]
+        self.assertTrue(idx_ctr["securityContext"]["readOnlyRootFilesystem"])
+
+        # Source registration uses WebAPI Hibernate sequences, not MAX()+1.
+        reg_cmd = "\n".join(
+            by_kn[("Job", "omop-webapi-source-register-1")]["spec"]["template"]["spec"]["containers"][0]["command"]
+        )
+        self.assertIn("nextval('webapi.source_sequence')", reg_cmd)
+        self.assertIn("nextval('webapi.source_daimon_sequence')", reg_cmd)
+        self.assertNotIn("MAX(source_id)", reg_cmd)
+
+        # Backup CronJob dumps as postgres superuser so non-omop_etl tables succeed.
+        backup_cmd = "\n".join(
+            by_kn[("CronJob", "omop-postgres-backup")]["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["command"]
+        )
+        self.assertIn('"omop-cdm" "omop-cdm-postgres" "postgres"', backup_cmd)
+        self.assertIn('"omop-webapi" "omop-webapi-postgres" "postgres"', backup_cmd)
+
+        # Ares indexer NetworkPolicy reaches ONLY DNS and omop-cdm-postgres (never omop-webapi-postgres).
+        idx_egress = by_kn[("NetworkPolicy", "omop-ares-indexer")]["spec"]["egress"]
+        targets = [
+            (p.get("podSelector") or {}).get("matchLabels", {}).get("app")
+            for r in idx_egress
+            for p in r.get("to", [])
+        ]
+        self.assertIn("omop-cdm-postgres", targets)
+        self.assertNotIn("omop-webapi-postgres", targets)
+
+        # atlas.enabled=false with ingress.enabled=true must NOT deploy omop-jh-auth when ares.ingress=false.
+        docs_no_atlas = _helm_template(
+            [
+                "omop",
+                "charts/omop",
+                "-n",
+                "omop",
+                "--set", "existingSecret=omop-secrets",
+                "--set", "domain=omop.example.org",
+                "--set", "email=ops@example.org",
+                "--set", "atlas.enabled=false",
+                "--set", "ingress.enabled=true",
+                "--set", "ares.ingress.enabled=false",
+                "--set", "jupyterhubAuth.enabled=true",
+                "--set", "jupyterhubAuth.hubPublicUrl=https://omop-vre.example.org",
+            ]
+        )
+        no_atlas_kn = {(d["kind"], d["metadata"]["name"]) for d in docs_no_atlas}
+        self.assertNotIn(("Deployment", "omop-jh-auth"), no_atlas_kn)
+
+
+if __name__ == "__main__":
+    unittest.main()

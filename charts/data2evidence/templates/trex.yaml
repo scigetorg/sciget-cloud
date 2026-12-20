@@ -1,0 +1,143 @@
+{{- $secretName := include "d2e.secretName" . -}}
+{{- $secretChecksum := include "d2e.secretChecksum" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: d2e-trex
+  labels:
+    app: d2e-trex
+    {{- include "d2e.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: d2e-trex
+  template:
+    metadata:
+      labels:
+        app: d2e-trex
+        {{- include "d2e.labels" . | nindent 8 }}
+      {{- if $secretChecksum }}
+      annotations:
+        checksum/secret: {{ $secretChecksum | quote }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: trex
+          image: {{ .Values.images.trex | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: http
+              containerPort: 33001
+          env:
+            - name: PG__HOST
+              value: d2e-postgres
+            - name: PG__PORT
+              value: "5432"
+            - name: PG__DB_NAME
+              value: alp
+            - name: PG__USER
+              value: d2e_user
+            - name: PG__PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: postgres-password
+            - name: PG__DIALECT
+              value: postgresql
+            - name: PG__SSL
+              value: "false"
+            - name: TREX__SQL__HOST
+              value: "127.0.0.1"
+            - name: TREX__SQL__PORT
+              value: "5433"
+            - name: TREX__SQL__USER
+              value: postgres
+            - name: TREX__SQL__PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: trex-sql-password
+            - name: DB_CREDENTIALS__PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: db-credentials-private-key
+            {{- if (.Values.cdmDatabase).enabled }}
+            - name: OMOP_CDM_PGHOST
+              value: {{ .Values.cdmDatabase.host | quote }}
+            - name: OMOP_CDM_PGPORT
+              value: {{ toString (default 5432 .Values.cdmDatabase.port) | quote }}
+            - name: OMOP_CDM_PGDATABASE
+              value: {{ default "omop_cdm" .Values.cdmDatabase.database | quote }}
+            - name: OMOP_CDM_PGUSER
+              value: {{ default "omop_d2e" .Values.cdmDatabase.username | quote }}
+            {{- with .Values.cdmDatabase.credentialsSecretName }}
+            - name: OMOP_CDM_PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: cdm-password
+            {{- end }}
+            {{- end }}
+          readinessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.resources.trex | nindent 12 }}
+          volumeMounts:
+            - name: trex-data
+              mountPath: /var/lib/trex
+            - name: cert-dir
+              mountPath: /usr/src/cert
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: trex-data
+          persistentVolumeClaim:
+            claimName: d2e-trex-data
+        - name: cert-dir
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: d2e-trex
+  labels:
+    app: d2e-trex
+    {{- include "d2e.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: d2e-trex
+  ports:
+    - name: http
+      port: 33001
+      targetPort: http

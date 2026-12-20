@@ -55,6 +55,8 @@ jobs:
             charts/security/tests \
             charts/webknossos/tests \
             charts/openmetadata/tests \
+            charts/omop/tests \
+            charts/data2evidence/tests \
             images/home-image-csi/test_driver.py \
             scripts/test_glycin_policy.py \
             scripts/test_home_nfs.py \
@@ -68,7 +70,7 @@ jobs:
         run: python3 tests/verify_alloy_pipeline.py
       - name: Verify Helm renders for all example clusters
         run: |
-          for ex in examples/openstack-magnum examples/k3s-generic; do
+          for ex in examples/openstack-magnum examples/k3s-generic examples/omop-vre; do
             echo "Rendering $ex"
             helm template apps charts/apps -n argo \
               -f "$ex/config.yaml" \

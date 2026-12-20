@@ -1,0 +1,280 @@
+{{- if (.Values.ares).enabled }}
+{{- $ares := .Values.ares -}}
+{{- $nginxConf := `
+worker_processes auto;
+pid /tmp/nginx.pid;
+error_log /dev/stderr warn;
+
+events {
+  worker_connections 512;
+}
+
+http {
+  include /etc/nginx/mime.types;
+  default_type application/octet-stream;
+  sendfile on;
+  server_tokens off;
+  client_body_temp_path /tmp/client_temp;
+  proxy_temp_path /tmp/proxy_temp;
+  fastcgi_temp_path /tmp/fastcgi_temp;
+  uwsgi_temp_path /tmp/uwsgi_temp;
+  scgi_temp_path /tmp/scgi_temp;
+
+  server {
+    listen 8080;
+    server_name _;
+
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Content-Security-Policy "frame-ancestors 'self'" always;
+
+    location = /healthz {
+      access_log off;
+      return 200 "ok\n";
+    }
+
+    location = /ares {
+      return 301 /ares/;
+    }
+
+    # Serve ONLY compiled Achilles + DataQualityDashboard + AresIndexer JSON files
+    # from the retained omop-ares-data PVC. Repeat all security headers here because
+    # Nginx location-level add_header overrides server-level add_header inheritance.
+    location ~ ^/ares/data/(.+\.json)$ {
+      alias /var/lib/ares-data/$1;
+      disable_symlinks on;
+      autoindex off;
+      default_type application/json;
+      add_header X-Content-Type-Options "nosniff" always;
+      add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+      add_header X-Frame-Options "SAMEORIGIN" always;
+      add_header Content-Security-Policy "frame-ancestors 'self'" always;
+      add_header Cache-Control "private, no-store" always;
+    }
+
+    location /ares/data/ {
+      return 403;
+    }
+
+    # Serve the compiled OHDSI Ares Vue SPA (from images/ares/Dockerfile).
+    # Trailing =404 avoids an internal rewrite 500 loop when using stock nginx.
+    location /ares/ {
+      alias /usr/share/nginx/html/ares/;
+      autoindex off;
+      try_files $uri $uri/ /ares/index.html =404;
+    }
+
+    location / {
+      return 302 /ares/;
+    }
+  }
+}
+` -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: omop-ares-config
+  labels:
+    app: omop-ares
+    {{- include "omop.labels" . | nindent 4 }}
+data:
+  nginx.conf: |
+{{ $nginxConf | indent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omop-ares
+  labels:
+    app: omop-ares
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  # Recreate prevents multi-attach stalls on the ReadWriteOnce omop-ares-data PVC.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: omop-ares
+  template:
+    metadata:
+      labels:
+        app: omop-ares
+        {{- include "omop.labels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ $nginxConf | sha256sum | quote }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        fsGroup: 101
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ares
+          image: {{ .Values.images.ares | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          resources:
+            {{- toYaml $ares.resources | nindent 12 }}
+          volumeMounts:
+            - name: nginx-config
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+              readOnly: true
+            - name: ares-data
+              mountPath: /var/lib/ares-data
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: cache
+              mountPath: /var/cache/nginx
+      volumes:
+        - name: nginx-config
+          configMap:
+            name: omop-ares-config
+        - name: ares-data
+          persistentVolumeClaim:
+            claimName: omop-ares-data
+        - name: tmp
+          emptyDir: {}
+        - name: cache
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: omop-ares
+  labels:
+    app: omop-ares
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: omop-ares
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+{{- if ($ares.indexerJob).enabled }}
+{{- $idx := $ares.indexerJob -}}
+{{- $idxImage := required "ares.indexerJob.image must be set to a digest-pinned image when ares.indexerJob.enabled=true" $idx.image -}}
+{{- if not (contains "@sha256:" $idxImage) -}}
+{{- fail "ares.indexerJob.image must be pinned by @sha256: digest" -}}
+{{- end -}}
+{{- $secretName := include "omop.secretName" . -}}
+{{- $rev := toString (default "1" $idx.revision) -}}
+{{- $cdmDb := default "omop_cdm" (.Values.cdmPostgres).database }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ printf "omop-ares-indexer-%s" $rev | quote }}
+  labels:
+    app: omop-ares-indexer
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 7200
+  template:
+    metadata:
+      labels:
+        app: omop-ares-indexer
+        {{- include "omop.labels" . | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      # Co-locate with omop-ares so both can mount the ReadWriteOnce omop-ares-data PVC.
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: omop-ares
+              topologyKey: kubernetes.io/hostname
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ares-indexer
+          image: {{ $idxImage | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          {{- with $idx.command }}
+          command:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            - name: PGHOST
+              value: omop-cdm-postgres
+            - name: PGPORT
+              value: "5432"
+            - name: PGDATABASE
+              value: {{ $cdmDb | quote }}
+            - name: PGUSER
+              value: omop_webapi
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-webapi-password
+            - name: ARES_DATA_DIR
+              value: /var/lib/ares-data
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              cpu: "4"
+              memory: 8Gi
+          volumeMounts:
+            - name: ares-data
+              mountPath: /var/lib/ares-data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: ares-data
+          persistentVolumeClaim:
+            claimName: omop-ares-data
+        - name: tmp
+          emptyDir: {}
+{{- end }}
+{{- end }}

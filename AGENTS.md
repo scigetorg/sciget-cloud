@@ -14,8 +14,9 @@ SOPS-encrypted secrets belong in a separate private fleet repository (e.g.,
   cluster IPs/hostnames** to this repository.
 - **Keep `apps` secret-free:** `charts/apps` must never read SOPS files or
   inline plaintext secrets into ArgoCD `Application` CRs. Secret-bearing child
-  charts (`jupyter`, `monitoring`, `argo`) consume per-app encrypted files via
-  `helm-secrets` wrapper mode and must keep their `sops-guard.yml` templates.
+  charts (`jupyter`, `monitoring`, `argo`, `omop`, `data2evidence`) consume
+  per-app encrypted files via `helm-secrets` wrapper mode (or pre-existing
+  external Secrets) and must keep their `sops-guard.yml` templates.
 - **Keep stateful resources prune-protected:** Preserve
   `argocd.argoproj.io/sync-options: Prune=false` on stateful `Application` CRs
   and `Prune=false,Delete=false` on `jupyter` Namespace, `hub.db.pvc`, and
@@ -54,6 +55,8 @@ python3 -m unittest discover -s charts/mounts/tests -p 'test_*.py'
 python3 -m unittest discover -s charts/security/tests -p 'test_*.py'
 python3 -m unittest discover -s charts/webknossos/tests -p 'test_*.py'
 python3 -m unittest discover -s charts/openmetadata/tests -p 'test_*.py'
+python3 -m unittest discover -s charts/omop/tests -p 'test_*.py'
+python3 -m unittest discover -s charts/data2evidence/tests -p 'test_*.py'
 python3 -m unittest discover -s images/home-image-csi -p 'test_*.py'
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```

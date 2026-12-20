@@ -1,0 +1,254 @@
+{{- $secretName := include "omop.secretName" . -}}
+{{- if and (.Values.cdmPostgres).enabled ((.Values.cdmPostgres).bootstrapJob).enabled }}
+{{- $rev := toString (default "1" .Values.cdmPostgres.bootstrapJob.revision) -}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ printf "omop-cdm-bootstrap-%s" $rev | quote }}
+  labels:
+    app: omop-cdm-bootstrap
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        app: omop-cdm-bootstrap
+        {{- include "omop.labels" . | nindent 8 }}
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: bootstrap-cdm
+          image: {{ .Values.images.postgres | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          command:
+            - bash
+            - /scripts/01-init-cdm.sh
+          env:
+            - name: PGHOST
+              value: omop-cdm-postgres
+            - name: PGPORT
+              value: "5432"
+            - name: POSTGRES_USER
+              value: postgres
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-postgres-admin-password
+            - name: CDM_ETL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-etl-password
+            - name: CDM_WEBAPI_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-webapi-password
+            - name: CDM_READER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-reader-password
+            {{- if (.Values.cdmPostgres).allowData2Evidence }}
+            - name: CDM_D2E_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-d2e-password
+            {{- end }}
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: scripts
+          configMap:
+            name: omop-cdm-postgres-init
+            defaultMode: 0555
+        - name: tmp
+          emptyDir: {}
+{{- end }}
+{{- if and (.Values.atlas).enabled (.Values.cdmPostgres).enabled ((.Values.atlas).sourceRegisterJob).enabled }}
+{{- $rev := toString (default "1" .Values.atlas.sourceRegisterJob.revision) -}}
+{{- $cdm := .Values.cdmPostgres -}}
+{{- $db := default "omop_cdm" $cdm.database -}}
+{{- $schemas := $cdm.schemas | default dict -}}
+{{- $cdmSchema := default "cdm" $schemas.cdm -}}
+{{- $vocabSchema := default "vocab" $schemas.vocab -}}
+{{- $resultsSchema := default "results" $schemas.results -}}
+{{- $scratchSchema := default "scratch" $schemas.scratch -}}
+{{- $sourceKey := default "OMOP_CDM_V55" $cdm.sourceKey -}}
+{{- if not (regexMatch "^[A-Za-z0-9_-]+$" $sourceKey) -}}
+{{- fail (printf "charts/omop: invalid cdmPostgres.sourceKey %q (must match ^[A-Za-z0-9_-]+$)" $sourceKey) -}}
+{{- end -}}
+{{- $sourceName := default "OMOP CDM v5.5 (Synthetic Training)" $cdm.sourceName }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ printf "omop-webapi-source-register-%s" $rev | quote }}
+  labels:
+    app: omop-webapi-bootstrap
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  backoffLimit: 5
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        app: omop-webapi-bootstrap
+        {{- include "omop.labels" . | nindent 8 }}
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: register-source
+          image: {{ .Values.images.postgres | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          command:
+            - bash
+            - -ec
+            - |
+              set -o pipefail
+              : "${CDM_WEBAPI_PASSWORD:?CDM_WEBAPI_PASSWORD must be set}"
+              psql -v ON_ERROR_STOP=1 \
+                --host=omop-webapi-postgres \
+                --port=5432 \
+                --username=ohdsi_admin_user \
+                --dbname=webapi \
+                -v source_key="$SOURCE_KEY" \
+                -v source_name="$SOURCE_NAME" \
+                -v jdbc_url="$JDBC_URL" \
+                -v cdm_user="omop_webapi" \
+                -v cdm_pw="$CDM_WEBAPI_PASSWORD" \
+                -v cdm_schema="$CDM_SCHEMA" \
+                -v vocab_schema="$VOCAB_SCHEMA" \
+                -v results_schema="$RESULTS_SCHEMA" \
+                -v temp_schema="$TEMP_SCHEMA" <<'SQL'
+              BEGIN;
+              INSERT INTO webapi.source (source_id, source_name, source_key, source_connection, source_dialect, username, password)
+              SELECT
+                nextval('webapi.source_sequence'),
+                :'source_name',
+                :'source_key',
+                :'jdbc_url',
+                'postgresql',
+                :'cdm_user',
+                :'cdm_pw'
+              WHERE NOT EXISTS (SELECT 1 FROM webapi.source WHERE source_key = :'source_key');
+
+              UPDATE webapi.source
+              SET source_name = :'source_name',
+                  source_connection = :'jdbc_url',
+                  source_dialect = 'postgresql',
+                  username = :'cdm_user',
+                  password = :'cdm_pw',
+                  deleted_date = NULL
+              WHERE source_key = :'source_key';
+
+              WITH src AS (SELECT source_id FROM webapi.source WHERE source_key = :'source_key')
+              INSERT INTO webapi.source_daimon (source_daimon_id, source_id, daimon_type, table_qualifier, priority)
+              SELECT
+                nextval('webapi.source_daimon_sequence'),
+                src.source_id,
+                v.daimon_type,
+                v.qualifier,
+                v.priority
+              FROM src
+              CROSS JOIN (
+                VALUES
+                  (0, :'cdm_schema', 0),
+                  (1, :'vocab_schema', 1),
+                  (2, :'results_schema', 1),
+                  (5, :'temp_schema', 0)
+              ) AS v(daimon_type, qualifier, priority)
+              WHERE NOT EXISTS (
+                SELECT 1 FROM webapi.source_daimon sd
+                WHERE sd.source_id = src.source_id AND sd.daimon_type = v.daimon_type
+              );
+              COMMIT;
+              SQL
+          env:
+            - name: SOURCE_KEY
+              value: {{ $sourceKey | quote }}
+            - name: SOURCE_NAME
+              value: {{ $sourceName | quote }}
+            - name: JDBC_URL
+              value: {{ printf "jdbc:postgresql://omop-cdm-postgres:5432/%s" $db | quote }}
+            - name: CDM_SCHEMA
+              value: {{ $cdmSchema | quote }}
+            - name: VOCAB_SCHEMA
+              value: {{ $vocabSchema | quote }}
+            - name: RESULTS_SCHEMA
+              value: {{ $resultsSchema | quote }}
+            - name: TEMP_SCHEMA
+              value: {{ $scratchSchema | quote }}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: webapi-admin-password
+            - name: CDM_WEBAPI_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-webapi-password
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}

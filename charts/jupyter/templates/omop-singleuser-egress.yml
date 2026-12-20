@@ -1,0 +1,48 @@
+{{- $access := default (dict) .Values.omopCdmAccess -}}
+{{- if or $access.enabled $access.allowWebapiDirect }}
+{{- $omopNs := default "omop" $access.namespace -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: singleuser-omop-egress
+  namespace: jupyter
+  labels:
+    app.kubernetes.io/name: jupyterhub
+    app.kubernetes.io/component: singleuser
+spec:
+  podSelector:
+    matchLabels:
+      app: jupyterhub
+      component: singleuser-server
+      release: jupyter
+      {{- with $access.requiredPodLabels }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
+  policyTypes:
+    - Egress
+  egress:
+    {{- if $access.enabled }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $omopNs | quote }}
+          podSelector:
+            matchLabels:
+              app: omop-cdm-postgres
+      ports:
+        - protocol: TCP
+          port: {{ default 5432 $access.port }}
+    {{- end }}
+    {{- if $access.allowWebapiDirect }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $omopNs | quote }}
+          podSelector:
+            matchLabels:
+              app: omop-webapi
+      ports:
+        - protocol: TCP
+          port: 8080
+    {{- end }}
+{{- end }}
