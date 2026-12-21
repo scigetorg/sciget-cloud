@@ -189,7 +189,7 @@ cvmfsProbe:
 # docs/container-resource-virtualization.md.
 lxcfs:
   enabled: false
-  image: ghcr.io/neurodesk/neurocloud/lxcfs:6.0.6@sha256:c70f2316f38ec3421362479fe478a6cf125a59ecd01adcd2e6e38341fc0eebca
+  image: ghcr.io/scigetorg/sciget-cloud/lxcfs:2590e16b135bbb35b90c6a9d0bfa3e2f7ac7a1dd@sha256:14ebeb7e7455c34422382ff6ed693645035761376931d8c5ca44748267f4fff7
   pullPolicy: IfNotPresent
   # FUSE endpoint lives beneath a dedicated host parent directory
   # (`/var/lib/neurocloud-lxcfs`) so kubelet's DirectoryOrCreate check never

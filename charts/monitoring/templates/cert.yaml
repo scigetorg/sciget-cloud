@@ -1,0 +1,35 @@
+{{- $tls := .Values.grafanaTls | default dict -}}
+{{- if $tls.enabled }}
+{{- $issuer := default "letsencrypt" (get $tls "issuerName") -}}
+{{- $acmeServer := default "https://acme-v02.api.letsencrypt.org/directory" (get $tls "acmeServer") -}}
+{{- $secretName := default "grafana-tls" (get $tls "secretName") -}}
+{{- $ingressClass := default "traefik" (get $tls "ingressClassName") -}}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $issuer }}
+spec:
+  acme:
+    server: {{ $acmeServer }}
+    email: {{ required "grafanaTls.email must be set for cert-manager ACME issuer" $tls.email }}
+    privateKeySecretRef:
+      name: {{ $issuer }}
+    solvers:
+      - http01:
+          ingress:
+            class: {{ $ingressClass }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $secretName }}
+  annotations:
+    cert-manager.io/issue-temporary-certificate: "true"
+spec:
+  secretName: {{ $secretName }}
+  issuerRef:
+    name: {{ $issuer }}
+    kind: Issuer
+  dnsNames:
+    - {{ required "grafanaTls.domain must be set" $tls.domain }}
+{{- end }}

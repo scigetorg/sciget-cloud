@@ -1,6 +1,14 @@
 cni: standard
 networkPolicy:
   enabled: true
+grafanaTls:
+  enabled: false
+  domain: ""
+  email: ""
+  secretName: grafana-tls
+  issuerName: letsencrypt
+  acmeServer: https://acme-v02.api.letsencrypt.org/directory
+  ingressClassName: traefik
 
 kube-prometheus-stack:
   cleanPrometheusOperatorObjectNames: true
@@ -164,11 +172,13 @@ loki:
         store: tsdb
         schema: v13
         index: { prefix: index_, period: 24h }
+    limits_config:
+      retention_period: 336h
     compactor:
       retention_enabled: true
       delete_request_store: filesystem
       compaction_interval: 1h
-      retention_delete_delay: 168h
+      retention_delete_delay: 2h
   monitoring:
     rules: { enabled: true }
     serviceMonitor: { enabled: true }

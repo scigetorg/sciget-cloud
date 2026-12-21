@@ -52,7 +52,7 @@ notebookImages:
   ai-ready:
     displayName: AI Ready (JupyterLab, Airflow, MLflow)
     kubespawnerOverride:
-      image: ghcr.io/neurodesk/ai-ready:581f571725f57f5b762fababac68b5a790549fd3@sha256:6398352d1a619958a43418d461beb56de4ecec5dee02bf5c2ebef3ea60d22544
+      image: ghcr.io/scigetorg/sciget-cloud/ai-ready:2590e16b135bbb35b90c6a9d0bfa3e2f7ac7a1dd@sha256:5511b41a4e1629fec94c85923d31cd1aac439f5ce64e6274b94f98c94305ea2d
       cmd: [start-ai-ready]
       working_dir: /home/jovyan
       environment:
