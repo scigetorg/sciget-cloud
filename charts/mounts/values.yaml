@@ -105,6 +105,46 @@ openneuro:
   size: 100Gi
   volumeHandle: openneuro
 
+# Optional shared read-only OMOP VRE mounts in the jupyter namespace:
+#   - usagiIndex: pre-built Usagi Athena vocabulary index (USAGI_INDEX_DIR)
+#   - etlData: read-only ETL teaching source datasets (OMOP_ETL_DATA_DIR)
+#   - jdbcDrivers: optional third-party JDBC drivers (WHITERABBIT_EXTRA_JDBC_DIR)
+#
+# Multi-node clusters MUST back shared mounts with an NFS export (`nfs.server` +
+# `nfs.path`), an S3 CSI volume (`s3.bucketName`), a multi-node ROX/RWX
+# `storageClassName`, or a pre-provisioned PVC (`createPvc: false`).
+omopStorage:
+  usagiIndex:
+    enabled: false
+    createPvc: true
+    claimName: omop-usagi-index
+    mountPath: /data/omop/usagi-index
+    size: 20Gi
+    storageClassName: ""
+    accessModes: [ ReadOnlyMany ]
+    nfs: {}
+    s3: {}
+  etlData:
+    enabled: false
+    createPvc: true
+    claimName: omop-etl-data
+    mountPath: /data/omop/etl-source
+    size: 50Gi
+    storageClassName: ""
+    accessModes: [ ReadOnlyMany ]
+    nfs: {}
+    s3: {}
+  jdbcDrivers:
+    enabled: false
+    createPvc: true
+    claimName: omop-jdbc-drivers
+    mountPath: /data/omop/jdbc-drivers
+    size: 2Gi
+    storageClassName: ""
+    accessModes: [ ReadOnlyMany ]
+    nfs: {}
+    s3: {}
+
 # In-cluster Squid proxy that fronts the upstream CVMFS Stratum-1 mirrors.
 # Per-node local caches still serve hot reads; Squid dedupes WAN fetches across
 # nodes so the first node to pull a blob warms it for the rest at LAN speed.

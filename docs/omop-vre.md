@@ -1,0 +1,295 @@
+# OMOP Virtual Research Environment (VRE) on SciGet Cloud
+
+This guide covers deploying the shared OMOP VRE services alongside JupyterHub
+and SciDesktop (`omopdesktop` / `datadesktop`) on SciGet Cloud via
+`charts/omop`, optional `charts/data2evidence`, `charts/mounts`, and
+`charts/jupyter`.
+
+> **Data classification (Phase 1):** This deployment is designed exclusively for
+> **synthetic and open data** (such as the open-access 100-patient MIMIC-IV demo
+> in OMOP format, Eunomia, CSIRO Synthea synthetic Queensland data, and the
+> approved low-fidelity Queensland synthetic dataset). Do not load real or
+> sensitive clinical data into a Phase 1 training deployment.
+
+## Architecture
+
+Per-user OMOP tools (`whiterabbit` 1.0.0, `usagi` 1.4.3, `synthea` 4.0.0, `dbt`
+1.12.8, `ohdsihades` 1.23.0, `postgresanalytics`, `rstudio`) run as
+NeuroContainers inside each user's ephemeral `scidesktop` session. Long-lived
+multi-user web applications, shared databases, and shared reference storage run
+centrally in dedicated cluster namespaces:
+
+```mermaid
+flowchart LR
+  subgraph Users["Browser & SciDesktop Sessions (namespace: jupyter)"]
+    Browser["User Browser"]
+    Desktop["omopdesktop / datadesktop Pod\n(WhiteRabbit, Usagi, Synthea, dbt, HADES)"]
+    RO["Shared Read-Only Mounts\n/data/omop/{usagi-index,etl-source,jdbc-drivers}"]
+    Desktop --- RO
+  end
+
+  subgraph Edge["Traefik Ingress (TLS / HTTP-01)"]
+    Traefik["omop.example.org"]
+  end
+
+  subgraph OMOP["Shared OMOP Services (namespace: omop)"]
+    Auth["omop-jh-auth\n(OIDC Broker + Ares ForwardAuth)"]
+    Atlas["omop-atlas3\n(/atlas/)"]
+    WebAPI["omop-webapi\n(/WebAPI/)"]
+    Ares["omop-ares\n(/ares/)"]
+    WebAPIDB["omop-webapi-postgres\n(WebAPI metadata & users)"]
+    CDMDB["omop-cdm-postgres\n(OMOP CDM v5.5 synthetic DB)"]
+  end
+
+  subgraph D2E["Optional Low-Code Pathway (namespace: data2evidence)"]
+    Trex["d2e-trex (v0.19-beta, experimental)"]
+    D2EDB["d2e-postgres"]
+  end
+
+  Browser -->|HTTPS| Traefik
+  Traefik -->|"/jh-auth/{authorize,callback,ares-login}"| Auth
+  Traefik -->|"/atlas/"| Atlas
+  Traefik -->|"/WebAPI/"| WebAPI
+  Traefik -->|"/ares/ (ForwardAuth -> /verify)"| Ares
+  Atlas --> WebAPI
+  WebAPI --> WebAPIDB
+  WebAPI -->|omop_webapi| CDMDB
+  WebAPI -.->|split-horizon OIDC| Auth
+  Auth -->|OAuth2 /hub/api/user| Hub["JupyterHub (jupyter/hub:8081)"]
+  Desktop -->|TCP 5432 read-only omop_reader| CDMDB
+  Trex --> D2EDB
+  Trex -.->|optional shared CDM| CDMDB
+```
+
+### Key architectural choices
+
+1. **Two isolated PostgreSQL instances (`omop-webapi-postgres` vs `omop-cdm-postgres`):**
+   - `omop-webapi-postgres` holds WebAPI users, roles, sessions, and `source_daimon`
+     credentials. Its NetworkPolicy allows ingress **only** from `omop-webapi`,
+     bootstrap Jobs, and the backup CronJob. Notebook pods can never reach it.
+   - `omop-cdm-postgres` holds the shared OMOP CDM v5.5 database (`omop_cdm`,
+     schemas `cdm`, `vocab`, `results`, `scratch`) with `REVOKE TEMP ON DATABASE`
+     from `PUBLIC` and four least-privilege roles:
+     - `omop_etl`: schema owner for operator seeding, DDL, and ETL jobs only.
+     - `omop_webapi`: read-only on `cdm`/`vocab`, write on `results`/`scratch`
+       (with `temp_file_limit` and connection caps; note `statement_timeout` is a
+       session default that a role can raise via `SET statement_timeout`, so pair
+       with monitoring/watchdog if untrusted queries are expected).
+     - `omop_d2e` (created when `cdmPostgres.allowData2Evidence: true`):
+       read-only on `cdm`/`vocab` with its own isolated `d2e` schema so
+       Data2Evidence never shares credentials or sessions with WebAPI.
+     - `omop_reader`: read-only via PostgreSQL `GRANT`/`REVOKE` (no `INSERT`,
+       `UPDATE`, `DELETE`, `CREATE`, or `TEMP` grants; `default_transaction_read_only = on`
+       is only a convenience safeguard) on `cdm` and `vocab` (excluding `results`
+       by default unless `cdmPostgres.allowReaderResults: true`). Because
+       PostgreSQL allows ordinary roles to run `ALTER ROLE CURRENT_USER PASSWORD`
+       and inspect sibling sessions under the same login, shared `omop_reader`
+       is intended for trusted synthetic-data training cohorts only—use
+       per-user roles or a credential broker if stricter multi-tenant isolation
+       is required. On shared multi-domain clusters, set
+       `cdmPostgres.jupyterPodLabels` to restrict DB NetworkPolicy reachability
+       to OMOP-labelled notebook pods.
+2. **Single dedicated host (`omop.<global.domain>`):**
+   - ATLAS 3 (`/atlas/`), WebAPI 3 (`/WebAPI/`), Ares (`/ares/`), and the
+     JupyterHub OIDC broker (`/jh-auth/`) share one dedicated hostname (never
+     the JupyterHub root host).
+   - Separate Ingress objects (`omop-jh-auth`, `omop`, `omop-ares`) ensure
+     Traefik's `ForwardAuth` middleware protects `/ares/` without wrapping
+     `/jh-auth/callback` or `/jh-auth/ares-login`.
+   - WebAPI 3.0.2 uses native split-horizon discovery
+     (`SECURITY_AUTH_OIDC_URL` = public issuer, `SECURITY_AUTH_OIDC_INTERNALURL`
+     = ClusterIP `http://omop-jh-auth:8080/jh-auth`), keeping `/token`,
+     `/.well-known/*`, and `/verify` off public Ingress by default.
+   - WebAPI 3.0.2 exchanges OIDC logins into a short-lived One-Time Code (OTC)
+     redirect (`?code=<uuid>`) rather than placing a JWT in URL fragments/logs.
+3. **Training-pathway feature toggles (Broadsea/ATLAS 3, Data2Evidence, or both):**
+   - `omop.enabled`: deploys `charts/omop` (with per-component toggles
+     `cdmPostgres.enabled`, `atlas.enabled`, `ares.enabled`).
+   - `data2evidence.externalUrl`: recommended today when hosting Data2Evidence
+     via the official `d2e` CLI on a dedicated VM—injects
+     `SCIDESKTOP_DATA2EVIDENCE_URL` into user desktops without running beta
+     containers inside Kubernetes.
+   - `data2evidence.enabled`: experimental opt-in `charts/data2evidence` chart
+     targeting Data2Evidence `v0.19.0-beta` (Trex-native IdP, excluding legacy
+     Logto and Docker-socket dataflow workers). Public Ingress is hard-blocked
+     until `experimental.acknowledgeBetaPublicIngress: true` is explicitly set
+     after private port-forward verification.
+4. **Shared read-only storage mounts (`charts/mounts` + `charts/jupyter`):**
+   - `omopStorage.usagiIndex` -> `USAGI_INDEX_DIR=/data/omop/usagi-index`
+   - `omopStorage.etlData` -> `OMOP_ETL_DATA_DIR=/data/omop/etl-source`
+   - `omopStorage.jdbcDrivers` -> `WHITERABBIT_EXTRA_JDBC_DIR=/data/omop/jdbc-drivers`
+   - Always mounted `readOnly: true`. Multi-node clusters MUST back these with
+     NFS (`nfs.server`/`nfs.path`), S3 CSI, an RWX/ROX StorageClass, or a
+     pre-provisioned `existingClaim` (`createPvc: false`). Single-node RWO block
+     storage (such as Cinder `standard`) cannot be attached across multiple
+     notebook nodes.
+   - On multi-domain clusters, set `omopStorage.onlyForImages` (for example
+     `["ghcr.io/scigetorg/omopdesktop"]`) so a missing OMOP PVC never blocks
+     non-OMOP users from spawning.
+
+## Secrets setup (SOPS wrapper mode OR external Secret)
+
+`charts/apps/templates/omop.yml` and `charts/apps/templates/data2evidence.yml`
+never inline plaintext secrets into ArgoCD `Application` CRs. Choose **exactly
+one** secret source (setting both or neither fails Helm render):
+
+- **Mode A (SOPS / `helm-secrets` wrapper mode):** Set `useSecretsFile: true`
+  and leave `existingSecret: ""`. Encrypt `clusters/<name>/secrets/omop.yaml`
+  in your private fleet repository with SOPS. `charts/omop/templates/sops-guard.yml`
+  aborts rendering if an undecrypted `sops:` block reaches Helm.
+- **Mode B (Externally managed Secret):** Set `existingSecret: omop-secrets`
+  and leave `useSecretsFile: false` (default). Apply Secrets out of band before
+  enabling the chart.
+
+### Required Secret keys
+
+1. **Namespace `omop` (`omop-secrets`):**
+   - CDM DB (`cdmPostgres.enabled`): `cdm-postgres-admin-password`,
+     `cdm-etl-password`, `cdm-webapi-password`, `cdm-reader-password`
+   - WebAPI/ATLAS (`atlas.enabled`): `webapi-postgres-admin-password`,
+     `webapi-admin-password`, `webapi-app-password`, `webapi-jwt-secret`
+     (>= 32 random bytes; never use WebAPI's upstream dev default)
+   - JupyterHub OIDC/ForwardAuth (`jupyterhubAuth.enabled`):
+     `jh-oauth-client-secret`, `jh-bridge-state-secret`, `oidc-client-secret`,
+     `oidc-signing-key-pem` (unencrypted RSA-2048+ PEM private key; all four
+     secrets must be distinct)
+2. **Namespace `jupyter` (`omop-oauth-secret`):**
+   - Key `client-secret` matching `omop/omop-secrets` key `jh-oauth-client-secret`.
+   - **Ordering requirement:** Apply `jupyter/omop-oauth-secret` **before**
+     enabling `omop.jupyterhubAuth.enabled: true`, otherwise the JupyterHub Hub
+     pod will fail to start (matching `webknossos` and `openmetadata` OAuth
+     behavior—do not enable `omop.jupyterhubAuth.enabled` in git until the
+     Secret is present in `jupyter`).
+3. **Namespace `jupyter` (optional `omop-cdm-reader-secret`):**
+   - Key `cdm-reader-password` matching `omop/omop-secrets` key
+     `cdm-reader-password` (referenced with `optional: true` so a missing secret
+     never blocks notebook spawns).
+
+Generate signing keys and random secrets on a trusted operator workstation:
+
+```bash
+# RS256 OIDC broker signing key (standard RSA-2048+ PEM)
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048
+
+# Random 32-byte secrets (run separately for each password/secret key)
+python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
+```
+
+### Secret rotation on existing PVCs
+
+PostgreSQL entrypoint scripts (`/docker-entrypoint-initdb.d/`) run only on an
+empty PVC. When rotating database passwords on existing volumes:
+1. Update the Secret(s) (`omop/omop-secrets`, `jupyter/omop-cdm-reader-secret`,
+   `data2evidence/data2evidence-secrets`).
+2. For `omop-cdm-postgres`, bump `cdmPostgres.bootstrapJob.revision` with
+   `bootstrapJob.enabled: true` (idempotently runs `ALTER ROLE ... PASSWORD`)
+   and bump `atlas.sourceRegisterJob.revision` if `cdm-webapi-password` rotated.
+3. For `omop-webapi-postgres` and `d2e-postgres`, apply `ALTER ROLE ... PASSWORD`
+   via `kubectl exec` as `postgres`, then roll affected Deployments
+   (`omop-webapi`, `omop-jh-auth`, `d2e-trex`, `jupyter/hub`).
+
+## Safe two-step rollout
+
+### Step 1: Private bootstrap (`ingress.enabled: false`, `ares.ingress.enabled: false`)
+
+1. Ensure `charts/argo` has synced the updated `workloads` `AppProject`
+   (including `omop` and `data2evidence` destinations).
+2. Provision Secrets in `omop` (and `jupyter/omop-oauth-secret` before Step 2).
+3. Enable `omop.enabled: true` with `ingress.enabled: false` and
+   `ares.ingress.enabled: false`. All workload NetworkPolicies default-deny
+   cluster ingress.
+4. Verify WebAPI and ATLAS privately over `kubectl port-forward`:
+   ```bash
+   kubectl -n omop port-forward svc/omop-webapi 8080:8080
+   curl -fsS http://127.0.0.1:8080/WebAPI/info
+   ```
+5. Load OMOP CDM v5.5 DDL + synthetic training data (MIMIC-IV demo in OMOP or
+   Eunomia) as `omop_etl`, run `cdmPostgres.bootstrapJob.enabled: true` (if
+   reconciling roles on an existing PVC), and run
+   `atlas.sourceRegisterJob.enabled: true` to register `OMOP_CDM_V55` in WebAPI.
+
+### Step 2: Publish HTTPS ingress + JupyterHub SSO
+
+1. Point DNS A record for `omop.example.org` at the Traefik LoadBalancer IP.
+2. Confirm `jupyter/omop-oauth-secret` exists in namespace `jupyter`.
+3. Set `omop.ingress.enabled: true`, `omop.ares.ingress.enabled: true`,
+   `omop.jupyterhubAuth.enabled: true`, and `omop.auth.adminLogins` using exact
+   namespaced principals (`aaf:<email>` or `github:<username>`).
+4. Verify:
+   - Unauthenticated `GET https://omop.example.org/WebAPI/source/sources` fails
+     closed (`401`).
+   - Unauthenticated `GET https://omop.example.org/ares/` redirects to
+     `/jh-auth/ares-login`, and XHR requests (`Accept: application/json`) receive
+     `401`.
+   - ATLAS 3 OIDC sign-in works for AAF and approved GitHub users, rejects
+     unapproved/revoked Hub users, and isolates user cohorts/concept sets when
+     `auth.defaultGlobalReadPermissions: false`.
+
+## Building shared reference assets & Ares outputs
+
+- **Pre-built Usagi Athena vocabulary index:** Download only licensed/approved
+  vocabularies from Athena (confirm licensing with Adelaide University for
+  SNOMED CT-AU, AMT, ICD-10-AM/ACHI; for ETL teaching use open ICD-10/PBS/AMT
+  proxies per briefing). Build the Usagi index once on an operator staging
+  machine and publish it to the read-only `omop-usagi-index` share so user
+  sessions read `$USAGI_INDEX_DIR` directly instead of rebuilding per session.
+- **Ares UI & Achilles/DQD outputs:** Build and pin the static Ares SPA image
+  from `images/ares/Dockerfile` (published via `.github/workflows/ares-image.yml`),
+  then run Achilles, DataQualityDashboard, and AresIndexer via
+  `ares.indexerJob` (inside namespace `omop` with write access to
+  `omop-ares-data`). `omop-ares` mounts `omop-ares-data` read-only at
+  `/var/lib/ares-data` and serves it under `/ares/data/`.
+
+## Phase 1 egress lockdown & download-blocking boundaries
+
+Per the OMOP VRE briefing, downloads are blocked until Phase 2 security
+controls (local transfer agents, provenance tracking, perimeter governance)
+arrive in early 2027. Be explicit about what Phase 1 Kubernetes controls do and
+do **not** enforce:
+
+- **`jupyter.egressLockdown.enabled: true` (enforced by CNI NetworkPolicy):**
+  - Requires a NetworkPolicy-enforcing CNI (`cilium` or `calico`; fails closed
+    otherwise).
+  - Omits `charts/security/assets/cryptonetpol/NetworkPolicy.yml` and enforces
+    `nonPrivateIPs: false`, `privateIPs: false`, `cloudMetadataServer: false`,
+    and zero `0.0.0.0/0` egress rules on `singleuser-server` pods.
+  - Allows only CoreDNS, Hub/Proxy, `omop-cdm-postgres:5432`, optional Traefik
+    HTTPS (`allowTraefik: true` for reaching cluster-hosted ATLAS/Ares from the
+    desktop browser—note this also permits reaching other apps exposed on the
+    same Traefik instance), and optional internal package mirror CIDRs
+    (`allowedMirrorCidrs` for an approved internal CRAN/GitHub mirror—never
+    allowlist public GitHub IPs, which are an upload channel).
+  - Residual network risk: DNS exfiltration via CoreDNS remains possible unless
+    paired with DNS inspection/RPZ in Phase 2.
+- **`jupyter.disableDownloadUI.enabled: true` (casual-download UI friction):**
+  - Disables `@jupyterlab/filebrowser-extension:download` via a read-only
+    `page_config.json` mount and exports `SCIDESKTOP_DISABLE_DOWNLOADS=true` and
+    `NEURODESKTOP_DISABLE_DOWNLOADS=true` (honoured by `omopdesktop` image
+    VNC/Guacamole clipboard/file-transfer configuration).
+  - **Limitation:** This is **UI friction, not an airtight DLP boundary**.
+    JupyterLab requires `/api/contents` to operate, terminals and R/Python
+    kernels print output to the browser, and browser copy/paste or screen
+    capture cannot be prevented by pod config alone. Keep Phase 1 strictly
+    limited to synthetic and open data until Phase 2 perimeter controls land.
+
+## Backups and recovery
+
+When `omop.postgresBackup.enabled: true`, the daily `omop-postgres-backup`
+CronJob (`15 17 * * *` UTC) dumps both `omop-webapi-postgres` (`webapi`) and
+`omop-cdm-postgres` (`omop_cdm`) as the `postgres` superuser in PostgreSQL
+custom format (`--format=custom`), verifies every dump end-to-end with
+`pg_restore --file=/dev/null`, publishes atomically, and prunes dumps older
+than `retentionDays` only after verification succeeds.
+
+> **Off-site durability:** `omop-postgres-backup` stores dumps on a cluster PVC
+> (`omop-postgres-backup`). Replicate this volume off-site if you require
+> disaster recovery beyond the cluster storage backend.
+
+To inspect or test-restore a backup (mount the `omop-postgres-backup` PVC in an
+ephemeral pod, since PostgreSQL pods themselves do not mount `/backups`):
+
+```bash
+kubectl -n omop run pg-restore-check --rm -it --restart=Never \
+  --image=postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa \
+  --overrides='{"spec":{"containers":[{"name":"pg-restore-check","image":"postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa","command":["bash","-c","ls -lh /backups && pg_restore --list $(ls -t /backups/omop-webapi-*.dump | head -n1)"],"volumeMounts":[{"name":"b","mountPath":"/backups","readOnly":true}]}],"volumes":[{"name":"b","persistentVolumeClaim":{"claimName":"omop-postgres-backup"}}]}}'
+```

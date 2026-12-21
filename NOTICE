@@ -36,7 +36,13 @@ Third-Party Components and Notices
    OpenMetadata (https://github.com/open-metadata/OpenMetadata) under Apache-2.0
    and paired Elasticsearch images from Elastic (https://www.elastic.co/).
 
-6. Upstream Helm Charts & Tools
+6. OHDSI ATLAS 3, WebAPI 3, Ares, and Data2Evidence (Apache-2.0)
+   charts/omop/, charts/data2evidence/, and images/ares/ reference and deploy
+   upstream OHDSI open-source components (https://github.com/OHDSI/Atlas3,
+   https://github.com/OHDSI/WebAPI, https://github.com/OHDSI/Ares, and
+   https://github.com/OHDSI/Data2Evidence) under the Apache-2.0 License.
+
+7. Upstream Helm Charts & Tools
    This platform references upstream charts from Argo Project (Apache-2.0),
    cert-manager (Apache-2.0), Zero to JupyterHub (BSD-3-Clause),
    prometheus-community (Apache-2.0), Grafana Labs (AGPL-3.0 / Apache-2.0),

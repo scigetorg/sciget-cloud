@@ -1,0 +1,308 @@
+{{- if (.Values.cdmPostgres).enabled }}
+{{- $secretName := include "omop.secretName" . -}}
+{{- $secretChecksum := include "omop.secretChecksum" . -}}
+{{- $cdm := .Values.cdmPostgres -}}
+{{- $db := default "omop_cdm" $cdm.database -}}
+{{- $schemas := $cdm.schemas | default dict -}}
+{{- $cdmSchema := default "cdm" $schemas.cdm -}}
+{{- $vocabSchema := default "vocab" $schemas.vocab -}}
+{{- $resultsSchema := default "results" $schemas.results -}}
+{{- $scratchSchema := default "scratch" $schemas.scratch -}}
+{{- range $ident := list $db $cdmSchema $vocabSchema $resultsSchema $scratchSchema }}
+{{- if not (regexMatch "^[a-z_][a-z0-9_]*$" $ident) }}
+{{- fail (printf "charts/omop: invalid PostgreSQL identifier %q in cdmPostgres configuration" $ident) }}
+{{- end }}
+{{- end }}
+{{- $limits := $cdm.roleLimits | default dict -}}
+{{- $readerConn := default 40 $limits.readerConnectionLimit -}}
+{{- $readerTimeout := default "5min" $limits.readerStatementTimeout -}}
+{{- $readerTemp := default "2GB" $limits.readerTempFileLimit -}}
+{{- $webapiConn := default 30 $limits.webapiConnectionLimit -}}
+{{- $webapiTimeout := default "15min" $limits.webapiStatementTimeout -}}
+{{- $webapiTemp := default "4GB" $limits.webapiTempFileLimit -}}
+{{- $allowReaderResults := default false $cdm.allowReaderResults -}}
+{{- $allowScratchWrite := default false $cdm.allowReaderScratchWrite -}}
+{{- $allowD2e := default false $cdm.allowData2Evidence -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: omop-cdm-postgres-init
+  labels:
+    app: omop-cdm-postgres
+    {{- include "omop.labels" . | nindent 4 }}
+data:
+  01-init-cdm.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+    : "${CDM_ETL_PASSWORD:?CDM_ETL_PASSWORD must be set}"
+    : "${CDM_WEBAPI_PASSWORD:?CDM_WEBAPI_PASSWORD must be set}"
+    : "${CDM_READER_PASSWORD:?CDM_READER_PASSWORD must be set}"
+    {{- if $allowD2e }}
+    : "${CDM_D2E_PASSWORD:?CDM_D2E_PASSWORD must be set when allowData2Evidence=true}"
+    {{- end }}
+    PG_CONN_ARGS=(--username "${POSTGRES_USER:-postgres}")
+    if [[ -n "${PGHOST:-}" ]]; then
+      PG_CONN_ARGS+=(--host "$PGHOST" --port "${PGPORT:-5432}")
+    fi
+    psql -v ON_ERROR_STOP=1 "${PG_CONN_ARGS[@]}" --dbname postgres \
+      -v etl_pw="$CDM_ETL_PASSWORD" \
+      -v webapi_pw="$CDM_WEBAPI_PASSWORD" \
+      -v reader_pw="$CDM_READER_PASSWORD" \
+      {{- if $allowD2e }}
+      -v d2e_pw="$CDM_D2E_PASSWORD" \
+      {{- end }}
+      <<'SQL'
+    SELECT format('CREATE ROLE omop_etl LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', :'etl_pw')
+    WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'omop_etl')\gexec
+    SELECT format('ALTER ROLE omop_etl WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', :'etl_pw')\gexec
+
+    SELECT format('CREATE ROLE omop_webapi LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE CONNECTION LIMIT {{ $webapiConn }} PASSWORD %L', :'webapi_pw')
+    WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'omop_webapi')\gexec
+    SELECT format('ALTER ROLE omop_webapi WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE CONNECTION LIMIT {{ $webapiConn }} PASSWORD %L', :'webapi_pw')\gexec
+    ALTER ROLE omop_webapi SET statement_timeout = {{ $webapiTimeout | squote }};
+    ALTER ROLE omop_webapi SET temp_file_limit = {{ $webapiTemp | squote }};
+
+    SELECT format('CREATE ROLE omop_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE CONNECTION LIMIT {{ $readerConn }} PASSWORD %L', :'reader_pw')
+    WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'omop_reader')\gexec
+    SELECT format('ALTER ROLE omop_reader WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE CONNECTION LIMIT {{ $readerConn }} PASSWORD %L', :'reader_pw')\gexec
+    ALTER ROLE omop_reader SET statement_timeout = {{ $readerTimeout | squote }};
+    ALTER ROLE omop_reader SET temp_file_limit = {{ $readerTemp | squote }};
+    ALTER ROLE omop_reader SET default_transaction_read_only = {{ ternary "off" "on" $allowScratchWrite }};
+
+    {{- if $allowD2e }}
+    SELECT format('CREATE ROLE omop_d2e LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE CONNECTION LIMIT {{ $webapiConn }} PASSWORD %L', :'d2e_pw')
+    WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'omop_d2e')\gexec
+    SELECT format('ALTER ROLE omop_d2e WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE CONNECTION LIMIT {{ $webapiConn }} PASSWORD %L', :'d2e_pw')\gexec
+    ALTER ROLE omop_d2e SET statement_timeout = {{ $webapiTimeout | squote }};
+    ALTER ROLE omop_d2e SET temp_file_limit = {{ $webapiTemp | squote }};
+    {{- end }}
+
+    SELECT 'CREATE DATABASE {{ $db }} OWNER omop_etl'
+    WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = '{{ $db }}')\gexec
+    ALTER DATABASE {{ $db }} OWNER TO omop_etl;
+    SQL
+
+    psql -v ON_ERROR_STOP=1 "${PG_CONN_ARGS[@]}" --dbname {{ $db }} <<'SQL'
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+    REVOKE TEMP ON DATABASE {{ $db }} FROM PUBLIC;
+    GRANT TEMP ON DATABASE {{ $db }} TO omop_etl, omop_webapi;
+
+    CREATE SCHEMA IF NOT EXISTS {{ $cdmSchema }} AUTHORIZATION omop_etl;
+    CREATE SCHEMA IF NOT EXISTS {{ $vocabSchema }} AUTHORIZATION omop_etl;
+    CREATE SCHEMA IF NOT EXISTS {{ $resultsSchema }} AUTHORIZATION omop_etl;
+    CREATE SCHEMA IF NOT EXISTS {{ $scratchSchema }} AUTHORIZATION omop_etl;
+
+    GRANT CONNECT ON DATABASE {{ $db }} TO omop_webapi, omop_reader;
+
+    -- WebAPI CDM connection role: read-only on cdm & vocab, write on results & scratch.
+    GRANT USAGE ON SCHEMA {{ $cdmSchema }}, {{ $vocabSchema }} TO omop_webapi;
+    GRANT SELECT ON ALL TABLES IN SCHEMA {{ $cdmSchema }}, {{ $vocabSchema }} TO omop_webapi;
+    GRANT USAGE, CREATE ON SCHEMA {{ $resultsSchema }}, {{ $scratchSchema }} TO omop_webapi;
+    GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA {{ $resultsSchema }}, {{ $scratchSchema }} TO omop_webapi;
+    GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA {{ $resultsSchema }}, {{ $scratchSchema }} TO omop_webapi;
+
+    -- Notebook reader role: strictly read-only via GRANT/REVOKE on cdm & vocab
+    -- (and results ONLY when allowReaderResults=true).
+    GRANT USAGE ON SCHEMA {{ $cdmSchema }}, {{ $vocabSchema }} TO omop_reader;
+    GRANT SELECT ON ALL TABLES IN SCHEMA {{ $cdmSchema }}, {{ $vocabSchema }} TO omop_reader;
+    {{- if $allowReaderResults }}
+    GRANT USAGE ON SCHEMA {{ $resultsSchema }} TO omop_reader;
+    GRANT SELECT ON ALL TABLES IN SCHEMA {{ $resultsSchema }} TO omop_reader;
+    {{- else }}
+    REVOKE ALL ON ALL TABLES IN SCHEMA {{ $resultsSchema }} FROM omop_reader;
+    REVOKE USAGE ON SCHEMA {{ $resultsSchema }} FROM omop_reader;
+    {{- end }}
+    {{- if $allowScratchWrite }}
+    GRANT USAGE, CREATE ON SCHEMA {{ $scratchSchema }} TO omop_reader;
+    {{- else }}
+    REVOKE ALL ON SCHEMA {{ $scratchSchema }} FROM omop_reader;
+    {{- end }}
+
+    {{- if $allowD2e }}
+    -- Dedicated Data2Evidence role: read-only on cdm & vocab, isolated d2e schema.
+    GRANT CONNECT, TEMP ON DATABASE {{ $db }} TO omop_d2e;
+    CREATE SCHEMA IF NOT EXISTS d2e AUTHORIZATION omop_d2e;
+    GRANT USAGE ON SCHEMA {{ $cdmSchema }}, {{ $vocabSchema }} TO omop_d2e;
+    GRANT SELECT ON ALL TABLES IN SCHEMA {{ $cdmSchema }}, {{ $vocabSchema }} TO omop_d2e;
+    ALTER DEFAULT PRIVILEGES FOR ROLE omop_etl IN SCHEMA {{ $cdmSchema }}, {{ $vocabSchema }}
+      GRANT SELECT ON TABLES TO omop_d2e;
+    ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA {{ $cdmSchema }}, {{ $vocabSchema }}
+      GRANT SELECT ON TABLES TO omop_d2e;
+    {{- end }}
+
+    -- Default privileges for tables created by either omop_etl or postgres.
+    ALTER DEFAULT PRIVILEGES FOR ROLE omop_etl IN SCHEMA {{ $cdmSchema }}, {{ $vocabSchema }}
+      GRANT SELECT ON TABLES TO omop_webapi, omop_reader;
+    ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA {{ $cdmSchema }}, {{ $vocabSchema }}
+      GRANT SELECT ON TABLES TO omop_webapi, omop_reader;
+    ALTER DEFAULT PRIVILEGES FOR ROLE omop_etl IN SCHEMA {{ $resultsSchema }}
+      GRANT ALL PRIVILEGES ON TABLES TO omop_webapi;
+    {{- if $allowReaderResults }}
+    ALTER DEFAULT PRIVILEGES FOR ROLE omop_etl IN SCHEMA {{ $resultsSchema }}
+      GRANT SELECT ON TABLES TO omop_reader;
+    ALTER DEFAULT PRIVILEGES FOR ROLE omop_webapi IN SCHEMA {{ $resultsSchema }}
+      GRANT SELECT ON TABLES TO omop_reader;
+    {{- else }}
+    ALTER DEFAULT PRIVILEGES FOR ROLE omop_etl IN SCHEMA {{ $resultsSchema }}
+      REVOKE SELECT ON TABLES FROM omop_reader;
+    ALTER DEFAULT PRIVILEGES FOR ROLE omop_webapi IN SCHEMA {{ $resultsSchema }}
+      REVOKE SELECT ON TABLES FROM omop_reader;
+    {{- end }}
+    ALTER DEFAULT PRIVILEGES FOR ROLE omop_etl IN SCHEMA {{ $scratchSchema }}
+      GRANT ALL PRIVILEGES ON TABLES TO omop_webapi;
+
+    -- Target OMOP CDM version metadata table (idempotent).
+    CREATE TABLE IF NOT EXISTS {{ $cdmSchema }}.sciget_vre_metadata (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    ALTER TABLE {{ $cdmSchema }}.sciget_vre_metadata OWNER TO omop_etl;
+    INSERT INTO {{ $cdmSchema }}.sciget_vre_metadata (key, value)
+    VALUES
+      ('target_cdm_version', {{ default "5.5" .Values.cdmVersion | squote }}),
+      ('data_classification', 'synthetic-and-open-only')
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();
+    GRANT SELECT ON TABLE {{ $cdmSchema }}.sciget_vre_metadata TO omop_webapi, omop_reader;
+    {{- if $allowD2e }}
+    GRANT SELECT ON TABLE {{ $cdmSchema }}.sciget_vre_metadata TO omop_d2e;
+    {{- end }}
+    SQL
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omop-cdm-postgres
+  labels:
+    app: omop-cdm-postgres
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: omop-cdm-postgres
+  template:
+    metadata:
+      labels:
+        app: omop-cdm-postgres
+        {{- include "omop.labels" . | nindent 8 }}
+      {{- if $secretChecksum }}
+      annotations:
+        checksum/secret: {{ $secretChecksum | quote }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: {{ .Values.images.postgres | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: postgres
+            - name: POSTGRES_USER
+              value: postgres
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-postgres-admin-password
+            - name: CDM_ETL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-etl-password
+            - name: CDM_WEBAPI_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-webapi-password
+            - name: CDM_READER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-reader-password
+            {{- if $allowD2e }}
+            - name: CDM_D2E_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-d2e-password
+            {{- end }}
+          startupProbe:
+            exec:
+              command: ["pg_isready", "-U", "omop_reader", "-d", {{ $db | quote }}, "-h", "127.0.0.1", "-p", "5432"]
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "omop_reader", "-d", {{ $db | quote }}, "-h", "127.0.0.1", "-p", "5432"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres", "-d", "postgres", "-h", "127.0.0.1", "-p", "5432"]
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          resources:
+            {{- toYaml $cdm.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: init-scripts
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: omop-cdm-postgres-data
+        - name: init-scripts
+          configMap:
+            name: omop-cdm-postgres-init
+            defaultMode: 0555
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: omop-cdm-postgres
+  labels:
+    app: omop-cdm-postgres
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: omop-cdm-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+{{- end }}

@@ -1,0 +1,50 @@
+{{- $lock := default (dict) .Values.egressLockdown -}}
+{{- if hasKey $lock "enabled" }}
+{{- if not (kindIs "bool" $lock.enabled) }}
+{{- fail "egressLockdown.enabled must be a boolean" }}
+{{- end }}
+{{- end }}
+{{- if $lock.enabled }}
+{{- $cni := lower (trim (default "standard" .Values.cni)) -}}
+{{- if and (not (has $cni (list "cilium" "calico"))) (not (default false $lock.allowUnverifiedCni)) -}}
+{{- fail (printf "egressLockdown.enabled=true requires a NetworkPolicy-enforcing CNI ('cilium' or 'calico', got %q); set egressLockdown.allowUnverifiedCni=true only if you have independently verified CNI egress enforcement" $cni) -}}
+{{- end }}
+{{- $np := (((.Values.jupyterhub).singleuser).networkPolicy) | default dict -}}
+{{- if not (and (hasKey $np "enabled") (kindIs "bool" $np.enabled) $np.enabled) -}}
+{{- fail "egressLockdown.enabled=true requires jupyterhub.singleuser.networkPolicy.enabled=true" -}}
+{{- end }}
+{{- $rules := $np.egressAllowRules | default dict -}}
+{{- range $flag := list "nonPrivateIPs" "privateIPs" "cloudMetadataServer" "dnsPortsCloudMetadataServer" "dnsPortsPrivateIPs" }}
+{{- if not (hasKey $rules $flag) -}}
+{{- fail (printf "egressLockdown.enabled=true requires jupyterhub.singleuser.networkPolicy.egressAllowRules.%s to be explicitly set to false" $flag) -}}
+{{- end }}
+{{- $val := get $rules $flag -}}
+{{- if or (not (kindIs "bool" $val)) $val -}}
+{{- fail (printf "egressLockdown.enabled=true forbids jupyterhub.singleuser.networkPolicy.egressAllowRules.%s=%v (must be boolean false)" $flag $val) -}}
+{{- end }}
+{{- end }}
+{{- $upstreamEgress := $np.egress | default list -}}
+{{- if gt (len $upstreamEgress) 0 -}}
+{{- fail "egressLockdown.enabled=true requires jupyterhub.singleuser.networkPolicy.egress to be empty (do not combine with CryptoNetPol NetworkPolicy.yml or custom catch-all rules; use egressLockdown.allowedMirrorCidrs instead)" -}}
+{{- end }}
+{{- range $cidr := ($lock.allowedMirrorCidrs | default list) }}
+{{- $c := trim (toString $cidr) -}}
+{{- $isV4 := regexMatch "^([0-9]{1,3}\\.){3}[0-9]{1,3}/([0-9]|[1-2][0-9]|3[0-2])$" $c -}}
+{{- $isV6 := regexMatch "^[0-9a-fA-F:]+/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$" $c -}}
+{{- if and (not $isV4) (not $isV6) -}}
+{{- fail (printf "egressLockdown.allowedMirrorCidrs contains invalid CIDR %q" $c) -}}
+{{- end }}
+{{- $parts := splitList "/" $c -}}
+{{- $ip := index $parts 0 -}}
+{{- $prefix := int (index $parts 1) -}}
+{{- if and $isV4 (lt $prefix 8) -}}
+{{- fail (printf "egressLockdown.allowedMirrorCidrs CIDR %q is too broad (IPv4 prefix must be >= /8)" $c) -}}
+{{- end }}
+{{- if and $isV6 (lt $prefix 16) -}}
+{{- fail (printf "egressLockdown.allowedMirrorCidrs CIDR %q is too broad (IPv6 prefix must be >= /16)" $c) -}}
+{{- end }}
+{{- if or (hasPrefix "169.254." $ip) (hasPrefix "127." $ip) (hasPrefix "0." $ip) (hasPrefix "fe80:" (lower $ip)) (eq (lower $ip) "::1") (eq (lower $ip) "::") -}}
+{{- fail (printf "egressLockdown.allowedMirrorCidrs forbids loopback/link-local/metadata CIDR %q" $c) -}}
+{{- end }}
+{{- end }}
+{{- end }}

@@ -45,6 +45,48 @@ openmetadataOAuth:
   allowedNamespace: openmetadata
   allowedPodApp: openmetadata-jh-auth
 
+omopOAuth:
+  enabled: false
+  serviceName: omop
+  clientId: service-omop
+  redirectUri: ""
+  allowedNamespace: omop
+  allowedPodApp: omop-jh-auth
+  roleName: user
+  roleGroups: []
+
+omopCdmAccess:
+  enabled: false
+  namespace: omop
+  port: 5432
+  allowWebapiDirect: false
+  requiredPodLabels: {}
+
+egressLockdown:
+  enabled: false
+  allowTraefik: false
+  ingressNamespace: traefik
+  allowedMirrorCidrs: []
+  allowUnverifiedCni: false
+
+disableDownloadUI:
+  enabled: false
+
+omopStorage:
+  onlyForImages: []
+  usagiIndex:
+    enabled: false
+    claimName: omop-usagi-index
+    mountPath: /data/omop/usagi-index
+  etlData:
+    enabled: false
+    claimName: omop-etl-data
+    mountPath: /data/omop/etl-source
+  jdbcDrivers:
+    enabled: false
+    claimName: omop-jdbc-drivers
+    mountPath: /data/omop/jdbc-drivers
+
 jupyterhub:
   custom:
     # Bump when editing files/image_releases.py. The module is mounted from a
@@ -56,6 +98,9 @@ jupyterhub:
     # Kept in sync with sha256(files/openmetadata_oauth.py)[:12] (verified by unit
     # tests) so edits to openmetadata_oauth.py update the Hub Secret and roll the Hub.
     openmetadataOAuthModuleSha256: "2caba7329caf"
+    # Kept in sync with sha256(files/omop_oauth.py)[:12] (verified by unit
+    # tests) so edits to omop_oauth.py update the Hub Secret and roll the Hub.
+    omopOAuthModuleSha256: "51addda8ec38"
     # Kept in sync with sha256 of files/branding.py + files/branding/* (verified
     # by unit tests) so branding edits update the Hub Secret and roll the Hub.
     brandingAssetsSha256: "1420fe46f392"
@@ -1094,6 +1139,127 @@ jupyterhub:
         from openmetadata_oauth import install as _install_openmetadata_oauth
 
         _install_openmetadata_oauth(c, get_config)
+      omop-oauth: |
+        import sys
+
+        if "/opt/neurocloud" not in sys.path:
+            sys.path.insert(0, "/opt/neurocloud")
+        from omop_oauth import install as _install_omop_oauth
+
+        _install_omop_oauth(c, get_config)
+      omop-mounts: |
+        # Attach optional OMOP VRE read-only PVCs and Phase 1 download-UI ConfigMap
+        # by chaining onto KubeSpawner.modify_pod_hook (after friendly-errors and
+        # before zz-node-readiness.py).
+        import inspect as _omop_inspect
+
+        _OMOP_STORAGE_CFG = get_config("custom.omopStorage", {}) or get_config("omopStorage", {}) or {}
+        _OMOP_ONLY_IMAGES = tuple(
+            str(p).strip()
+            for p in (_OMOP_STORAGE_CFG.get("onlyForImages") or [])
+            if str(p).strip()
+        )
+        _OMOP_MOUNT_SPECS = (
+            ("omop-usagi-index", "usagiIndex", "omop-usagi-index", "/data/omop/usagi-index"),
+            ("omop-etl-data", "etlData", "omop-etl-data", "/data/omop/etl-source"),
+            ("omop-jdbc-drivers", "jdbcDrivers", "omop-jdbc-drivers", "/data/omop/jdbc-drivers"),
+        )
+        _DISABLE_DOWNLOAD_UI = bool(
+            (get_config("custom.disableDownloadUI", {}) or get_config("disableDownloadUI", {}) or {}).get("enabled", False)
+        )
+
+        def _omop_prune(pod, vol_name):
+            pod.spec.volumes = [
+                v for v in list(pod.spec.volumes or [])
+                if getattr(v, "name", None) != vol_name
+            ]
+            for ct in (pod.spec.containers or []):
+                if ct.name == "notebook":
+                    ct.volume_mounts = [
+                        m for m in list(ct.volume_mounts or [])
+                        if getattr(m, "name", None) != vol_name
+                    ]
+
+        def _omop_attach_ro_pvc(pod, vol_name, claim_name, mount_path):
+            from kubernetes_asyncio import client as _k8s
+            _omop_prune(pod, vol_name)
+            vols = list(pod.spec.volumes or [])
+            vols.append(_k8s.V1Volume(
+                name=vol_name,
+                persistent_volume_claim=_k8s.V1PersistentVolumeClaimVolumeSource(
+                    claim_name=claim_name,
+                    read_only=True,
+                ),
+            ))
+            pod.spec.volumes = vols
+            for ct in (pod.spec.containers or []):
+                if ct.name == "notebook":
+                    mounts = list(ct.volume_mounts or [])
+                    mounts.append(_k8s.V1VolumeMount(
+                        name=vol_name,
+                        mount_path=mount_path,
+                        read_only=True,
+                    ))
+                    ct.volume_mounts = mounts
+
+        def _omop_attach_ro_cm_file(pod, vol_name, cm_name, key, mount_path):
+            from kubernetes_asyncio import client as _k8s
+            _omop_prune(pod, vol_name)
+            vols = list(pod.spec.volumes or [])
+            vols.append(_k8s.V1Volume(
+                name=vol_name,
+                config_map=_k8s.V1ConfigMapVolumeSource(name=cm_name),
+            ))
+            pod.spec.volumes = vols
+            for ct in (pod.spec.containers or []):
+                if ct.name == "notebook":
+                    mounts = list(ct.volume_mounts or [])
+                    mounts.append(_k8s.V1VolumeMount(
+                        name=vol_name,
+                        mount_path=mount_path,
+                        sub_path=key,
+                        read_only=True,
+                    ))
+                    ct.volume_mounts = mounts
+
+        def _omop_matches_images(pod):
+            if not _OMOP_ONLY_IMAGES:
+                return True
+            notebook = next((ct for ct in (pod.spec.containers or []) if ct.name == "notebook"), None)
+            img = getattr(notebook, "image", "") or ""
+            return any(img.startswith(p) for p in _OMOP_ONLY_IMAGES)
+
+        _omop_prev_hook = getattr(c.KubeSpawner, "modify_pod_hook", None)
+        if not callable(_omop_prev_hook):
+            _omop_prev_hook = None
+
+        async def _omop_modify_pod_hook(spawner, pod):
+            if _omop_prev_hook is not None:
+                pod = _omop_prev_hook(spawner, pod)
+                if _omop_inspect.isawaitable(pod):
+                    pod = await pod
+            if _omop_matches_images(pod):
+                for vol_name, cfg_key, default_claim, default_path in _OMOP_MOUNT_SPECS:
+                    mount_cfg = _OMOP_STORAGE_CFG.get(cfg_key) or {}
+                    if bool(mount_cfg.get("enabled", False)):
+                        _omop_attach_ro_pvc(
+                            pod,
+                            vol_name,
+                            mount_cfg.get("claimName") or default_claim,
+                            mount_cfg.get("mountPath") or default_path,
+                        )
+            if _DISABLE_DOWNLOAD_UI:
+                _omop_attach_ro_cm_file(
+                    pod,
+                    "disable-download-ui",
+                    "jupyter-disable-download-ui",
+                    "page_config.json",
+                    "/etc/jupyter/labconfig/page_config.json",
+                )
+            return pod
+
+        if any(bool((_OMOP_STORAGE_CFG.get(k) or {}).get("enabled", False)) for _, k, _, _ in _OMOP_MOUNT_SPECS) or _DISABLE_DOWNLOAD_UI:
+            c.KubeSpawner.modify_pod_hook = _omop_modify_pod_hook
       branding: |
         import sys
 

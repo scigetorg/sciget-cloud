@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "domain": { "type": "string" },
+    "email": { "type": "string" },
+    "cdmVersion": { "type": "string" },
+    "existingSecret": { "type": "string" },
+    "cdmPostgres": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "allowJupyterNotebooks": { "type": "boolean" },
+        "allowData2Evidence": { "type": "boolean" },
+        "allowReaderResults": { "type": "boolean" },
+        "allowReaderScratchWrite": { "type": "boolean" },
+        "bootstrapJob": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "atlas": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "trexsqlEnabled": { "type": "boolean" },
+        "allowJupyterNotebooks": { "type": "boolean" },
+        "sourceRegisterJob": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "auth": {
+      "type": "object",
+      "properties": {
+        "defaultGlobalReadPermissions": { "type": "boolean" },
+        "allowPublicDbAuth": { "type": "boolean" },
+        "adminLogins": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "ares": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "allowPublicReadOnly": { "type": "boolean" },
+        "ingress": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" }
+          }
+        },
+        "indexerJob": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "jupyterhubAuth": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "internalOidcEndpoints": { "type": "boolean" },
+        "exposeOidcDiscovery": { "type": "boolean" },
+        "allowConfidentialNoPkce": { "type": "boolean" }
+      }
+    },
+    "postgresBackup": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    }
+  }
+}

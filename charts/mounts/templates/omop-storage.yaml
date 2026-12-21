@@ -1,0 +1,77 @@
+{{- $storage := .Values.omopStorage | default dict -}}
+{{- range $key := list "usagiIndex" "etlData" "jdbcDrivers" }}
+{{- $cfg := get $storage $key | default dict }}
+{{- $createPvc := true }}
+{{- if hasKey $cfg "createPvc" }}{{- $createPvc = $cfg.createPvc }}{{- end }}
+{{- if and (default false $cfg.enabled) $createPvc }}
+{{- $claim := required (printf "omopStorage.%s.claimName must be set" $key) $cfg.claimName }}
+{{- $size := default "20Gi" $cfg.size }}
+{{- $accessModes := default (list "ReadOnlyMany") $cfg.accessModes }}
+{{- $sc := default "" $cfg.storageClassName }}
+{{- $nfs := $cfg.nfs | default dict }}
+{{- $s3 := $cfg.s3 | default dict }}
+{{- $hasNfs := and (not (empty $nfs.server)) (not (empty $nfs.path)) }}
+{{- $hasS3 := not (empty $s3.bucketName) }}
+{{- if and $hasNfs $hasS3 }}
+{{- fail (printf "omopStorage.%s: configure EITHER nfs OR s3, not both" $key) }}
+{{- end }}
+{{- if and (not $hasNfs) (not $hasS3) (empty $sc) }}
+{{- fail (printf "omopStorage.%s: when createPvc=true without nfs or s3, set a multi-node ROX/RWX storageClassName (or set createPvc=false to use an existingClaim)" $key) }}
+{{- end }}
+{{- if or $hasNfs $hasS3 }}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: {{ $claim | quote }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  storageClassName: ""
+  persistentVolumeReclaimPolicy: Retain
+  capacity:
+    storage: {{ $size | quote }}
+  accessModes:
+    {{- toYaml $accessModes | nindent 4 }}
+  claimRef:
+    namespace: jupyter
+    name: {{ $claim | quote }}
+  {{- if $hasNfs }}
+  nfs:
+    server: {{ $nfs.server | quote }}
+    path: {{ $nfs.path | quote }}
+    readOnly: true
+  {{- else if $hasS3 }}
+  csi:
+    driver: s3.csi.aws.com
+    volumeHandle: {{ default $claim $s3.volumeHandle | quote }}
+    volumeAttributes:
+      bucketName: {{ $s3.bucketName | quote }}
+  mountOptions:
+    {{- range (default (list "no-sign-request" "allow-other") $s3.mountOptions) }}
+    - {{ . | quote }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $claim | quote }}
+  namespace: jupyter
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes:
+    {{- toYaml $accessModes | nindent 4 }}
+  resources:
+    requests:
+      storage: {{ $size | quote }}
+  {{- if or $hasNfs $hasS3 }}
+  storageClassName: ""
+  volumeName: {{ $claim | quote }}
+  {{- else }}
+  storageClassName: {{ $sc | quote }}
+  {{- end }}
+{{- end }}
+{{- end }}

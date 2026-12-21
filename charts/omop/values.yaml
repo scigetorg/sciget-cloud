@@ -1,0 +1,246 @@
+# Dedicated host served behind Traefik (e.g. omop.example.org).
+# Never share the JupyterHub root host: ATLAS 3 (/atlas/), WebAPI 3 (/WebAPI/),
+# Ares (/ares/), and the JupyterHub OIDC broker (/jh-auth/) share this host so
+# __Host- cookies and OIDC redirects remain single-origin.
+domain: ""
+
+# ACME contact email for Let's Encrypt certificate issuance (supplied from config/org.yaml).
+email: ""
+
+# Keep stateful OMOP service pods off autoscaled notebook worker pools (set per-cluster).
+nodeSelector: {}
+
+storageClassName: standard
+
+# Target OMOP Common Data Model version (briefing default: v5.5).
+cdmVersion: "5.5"
+
+# All container images pinned by immutable @sha256: digest.
+images:
+  atlas3: ghcr.io/ohdsi/atlas3:3.0.2@sha256:103ebf2ab9f2a38ccb7a74925b417b2bc0ec27afe01e42c72388e91421521e74
+  webapi: ohdsi/webapi:3.0.2@sha256:2725c110150d85c7946a31cd1a7fd889cdea315aac93610b8afbd2160026903a
+  postgres: postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
+  # Replace with ghcr.io/scigetorg/sciget-cloud/ares:<tag>@sha256:... (built from images/ares/Dockerfile)
+  # once published to serve the compiled OHDSI Ares Vue SPA alongside Achilles/DQD JSON outputs.
+  ares: nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0
+
+# Secret source (XOR: configure EITHER existingSecret OR SOPS-decrypted `secrets.*`,
+# never both and never neither).
+#
+# Required keys in the Secret:
+#   - When cdmPostgres.enabled:
+#       cdm-postgres-admin-password, cdm-etl-password, cdm-webapi-password, cdm-reader-password
+#   - When atlas.enabled:
+#       webapi-postgres-admin-password, webapi-admin-password, webapi-app-password, webapi-jwt-secret
+#   - When jupyterhubAuth.enabled (and any public ingress is enabled):
+#       jh-oauth-client-secret, jh-bridge-state-secret, oidc-client-secret, oidc-signing-key-pem
+existingSecret: ""
+
+# Populated ONLY from a SOPS-encrypted secrets/omop.yaml file decrypted by
+# ArgoCD helm-secrets wrapper mode. Never commit plaintext values here or pass
+# them through charts/apps.
+secrets: {}
+
+# Shared OMOP CDM PostgreSQL database (isolated from WebAPI's auth/metadata DB
+# so notebook pods never have network reachability to WebAPI credentials).
+cdmPostgres:
+  enabled: true
+  database: omop_cdm
+  sourceKey: OMOP_CDM_V55
+  sourceName: "OMOP CDM v5.5 (Synthetic Training)"
+  schemas:
+    cdm: cdm
+    vocab: vocab
+    results: results
+    scratch: scratch
+  # Allow singleuser notebook pods in jupyter namespace to reach omop-cdm-postgres:5432.
+  allowJupyterNotebooks: false
+  # Optional extra pod labels required on singleuser-server pods to access CDM Postgres
+  # (e.g. { omop-access: "true" } to scope DB reachability on shared multi-domain clusters).
+  jupyterPodLabels: {}
+  # Allow Data2Evidence pods in data2evidence namespace to reach omop-cdm-postgres:5432
+  # using the dedicated least-privilege `omop_d2e` role (never reusing `omop_webapi`).
+  allowData2Evidence: false
+  # Keep omop_reader excluded from `results` by default so ATLAS cohort outputs
+  # are not shared across notebook users unless explicitly opted in.
+  allowReaderResults: false
+  # Keep omop_reader read-only on cdm/vocab; opt-in scratch CREATE only if needed.
+  allowReaderScratchWrite: false
+  # Per-role safety bounds to prevent runaway training queries from exhausting the DB.
+  roleLimits:
+    readerConnectionLimit: 40
+    readerStatementTimeout: "5min"
+    readerTempFileLimit: "2GB"
+    webapiConnectionLimit: 30
+    webapiStatementTimeout: "15min"
+    webapiTempFileLimit: "4GB"
+  persistence:
+    size: 50Gi
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 4Gi
+  # Opt-in idempotent bootstrap Job that reconciles roles, grants, default
+  # privileges, and CDM metadata on existing PVCs (since entrypoint initdb only
+  # runs on an empty PVC).
+  bootstrapJob:
+    enabled: false
+    revision: "1"
+
+# OHDSI ATLAS 3 + WebAPI 3 + dedicated WebAPI PostgreSQL database.
+atlas:
+  enabled: true
+  webapiJavaOpts: "-Xms1g -Xmx2g"
+  # Keep false for offline/air-gapped Phase 1 training unless TrexSQL plugin is needed.
+  trexsqlEnabled: false
+  # Allow singleuser notebooks direct ClusterIP access to WebAPI (default false:
+  # with SERVER_FORWARD_HEADERS_STRATEGY=NATIVE, route browser/API traffic via Traefik).
+  allowJupyterNotebooks: false
+  # Opt-in idempotent Job to register the shared OMOP CDM v5.5 source and
+  # source_daimon rows in omop-webapi-postgres after WebAPI Flyway migrations run.
+  sourceRegisterJob:
+    enabled: false
+    revision: "1"
+  persistence:
+    webapiPostgres:
+      size: 20Gi
+    webapiCache:
+      size: 10Gi
+  resources:
+    atlas3:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+    webapi:
+      requests:
+        cpu: "1"
+        memory: 2Gi
+      limits:
+        cpu: "2"
+        memory: 4Gi
+    webapiPostgres:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        cpu: "1"
+        memory: 2Gi
+
+# WebAPI 3 identity & authorization policy (fail-closed defaults).
+auth:
+  # Exact namespaced OIDC `sub` principals granted WebAPI admin role, e.g.:
+  #   - aaf:admin@uni.example.org
+  #   - github:example-admin
+  # Bare usernames without `aaf:` or `github:` prefix are rejected to prevent
+  # cross-provider local-part collisions.
+  adminLogins: []
+  # Fail-closed: prevent training users from reading each other's cohorts and
+  # concept sets by default. Set true only for shared collaborative courses.
+  defaultGlobalReadPermissions: false
+  # Keep false so public ingress requires JupyterHub OIDC SSO.
+  allowPublicDbAuth: false
+  # WebAPI JWT signing algorithm (HS256 backed by Secret webapi-jwt-secret).
+  jwtAlgorithm: HS256
+  sessionExpiration: "30m"
+
+# OHDSI Ares static web UI serving Achilles + DataQualityDashboard + AresIndexer
+# JSON outputs at https://<domain>/ares/.
+ares:
+  enabled: true
+  # Fail-closed: never expose Ares publicly without JupyterHub ForwardAuth
+  # unless explicitly opted into allowPublicReadOnly (NOT recommended for Phase 1).
+  allowPublicReadOnly: false
+  persistence:
+    size: 10Gi
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+  ingress:
+    enabled: false
+  # Optional in-cluster AresIndexer / Achilles / DQD refresh Job (operator-triggered;
+  # writes static JSON directly into the omop-ares-data PVC inside the omop namespace).
+  indexerJob:
+    enabled: false
+    revision: "1"
+    # Operator must provide a digest-pinned HADES/AresIndexer image when enabled.
+    image: ""
+    command: []
+
+# Optional JupyterHub OAuth2 -> OIDC confidential broker + Ares ForwardAuth
+# verifier. Authenticates users against JupyterHub (covering both AAF and
+# approved GitHub accounts) and issues short-lived RS256 ID tokens for WebAPI 3.
+jupyterhubAuth:
+  enabled: false
+  image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+  pathPrefix: /jh-auth
+  hubPublicUrl: ""
+  hubInternalUrl: http://hub.jupyter.svc.cluster.local:8081
+  hubNamespace: jupyter
+  clientId: service-omop
+  oidcClientId: omop-webapi
+  # Leverage WebAPI 3.0.2's native split-horizon security.auth.oidc.internalUrl so
+  # discovery, JWKS, and token exchange stay on ClusterIP HTTP while issuer and
+  # browser redirects stay on public HTTPS.
+  internalOidcEndpoints: true
+  exposeOidcDiscovery: false
+  # WebAPI 3.0.2's Spring Security confidential oauth2Login client does not send
+  # PKCE code_challenge by default; broker still enforces PKCE whenever sent and
+  # always validates confidential client_secret + exact redirect_uri + nonce.
+  allowConfidentialNoPkce: true
+  allowProvisionDomains: ""
+  usernameEmailDomain: ""
+  idTokenTtlSeconds: 900
+  refreshIdleTtlSeconds: 28800
+  refreshAbsoluteTtlSeconds: 86400
+  aresSessionTtlSeconds: 28800
+  aresRevalidateSeconds: 300
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
+# Scheduled logical backups (pg_dump custom format verified with pg_restore)
+# for both omop-webapi-postgres and omop-cdm-postgres on a retained PVC.
+postgresBackup:
+  enabled: false
+  # 17:15 UTC = 03:15 AEST / 04:15 AEDT (staggered 30 min after OpenMetadata).
+  schedule: "15 17 * * *"
+  retentionDays: 7
+  size: 100Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
+networkPolicy:
+  enabled: true
+  ingressNamespace: traefik
+  data2evidenceNamespace: data2evidence
+
+tls:
+  issuerName: letsencrypt
+  acmeServer: https://acme-v02.api.letsencrypt.org/directory
+  secretName: omop-tls
+
+# Keep public ingress disabled until secrets, DNS, and private bootstrap are
+# verified via kubectl port-forward (see docs/omop-vre.md).
+ingress:
+  enabled: false
+  className: traefik
+  annotations: {}

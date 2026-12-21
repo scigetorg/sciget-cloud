@@ -1,0 +1,30 @@
+{{- $omop := default (dict) .Values.omopOAuth -}}
+{{- if $omop.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hub-omop-oauth-ingress
+  namespace: jupyter
+  labels:
+    app.kubernetes.io/name: jupyterhub
+    app.kubernetes.io/component: hub
+spec:
+  podSelector:
+    matchLabels:
+      app: jupyterhub
+      component: hub
+      release: jupyter
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ default "omop" $omop.allowedNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app: {{ default "omop-jh-auth" $omop.allowedPodApp | quote }}
+      ports:
+        - protocol: TCP
+          port: 8081
+{{- end }}

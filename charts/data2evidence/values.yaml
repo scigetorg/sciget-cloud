@@ -1,0 +1,92 @@
+# EXPERIMENTAL opt-in chart for OHDSI Data2Evidence (v0.19.0-beta, Trex-native IdP).
+# Upstream Data2Evidence is beta software primarily distributed via the `d2e` CLI
+# and Docker Compose. For production/training deployments today, operators can
+# alternatively host Data2Evidence externally and set `data2evidence.externalUrl`
+# so SciDesktop exposes `SCIDESKTOP_DATA2EVIDENCE_URL` without enabling this chart.
+#
+# Dedicated host served behind Traefik (e.g. d2e.example.org).
+domain: ""
+
+# ACME contact email for Let's Encrypt certificate issuance (supplied from config/org.yaml).
+email: ""
+
+# Keep stateful pods off autoscaled notebook worker pools (set per-cluster).
+nodeSelector: {}
+
+storageClassName: standard
+
+# Pinned container images (v0.19.0-beta uses Trex as its unified gateway, portal,
+# database bootstrapper, and identity provider; legacy Logto and Docker-socket
+# dataflow workers are intentionally excluded).
+images:
+  trex: ghcr.io/ohdsi/d2e-trex:0.19.0-beta@sha256:0c3794407205d35ab8e528b9fc1c48104dcdb0f97b3275bfadf89ab59b3a53ee
+  postgres: postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
+
+# Secret source (XOR: configure EITHER existingSecret OR SOPS-decrypted `secrets.*`,
+# never both and never neither).
+#
+# Required keys:
+#   - postgres-admin-password
+#   - postgres-password
+#   - trex-sql-password
+#   - db-credentials-private-key
+existingSecret: ""
+secrets: {}
+
+# Optional connection to an existing shared OMOP CDM PostgreSQL database
+# (for example omop-cdm-postgres.omop.svc.cluster.local when charts/omop is enabled).
+cdmDatabase:
+  enabled: false
+  namespace: omop
+  host: omop-cdm-postgres.omop.svc.cluster.local
+  port: 5432
+  database: omop_cdm
+  username: omop_d2e
+  # Optional Secret in namespace `data2evidence` containing key `cdm-password`
+  # matching `cdm-d2e-password` in omop/omop-secrets.
+  credentialsSecretName: ""
+
+persistence:
+  postgres:
+    size: 30Gi
+  trex:
+    size: 20Gi
+
+resources:
+  trex:
+    requests:
+      cpu: "1"
+      memory: 2Gi
+    limits:
+      cpu: "4"
+      memory: 6Gi
+  postgres:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+# Explicit beta gate: public Ingress is hard-blocked until an operator
+# validates v0.19+ Trex IdP auth/sign-out privately via kubectl port-forward
+# and explicitly sets experimental.acknowledgeBetaPublicIngress=true.
+experimental:
+  acknowledgeBetaPublicIngress: false
+
+networkPolicy:
+  enabled: true
+  ingressNamespace: traefik
+  # Trex may need plugin registry access during initial bootstrap; keep false
+  # (zero internet egress) by default for Phase 1 synthetic training.
+  allowExternalEgress: false
+
+tls:
+  issuerName: letsencrypt
+  acmeServer: https://acme-v02.api.letsencrypt.org/directory
+  secretName: data2evidence-tls
+
+ingress:
+  enabled: false
+  className: traefik
+  annotations: {}

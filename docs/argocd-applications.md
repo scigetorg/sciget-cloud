@@ -13,6 +13,10 @@ The app-of-apps chart in `charts/apps/templates/` defines nine ArgoCD Applicatio
 | `security` | `security.yml` | Any `security.*` flag true | Multi-source app using DNS values and the upstream `kubernetes-sigs/security-profiles-operator` chart (pinned to `v1.0.0`), deployed into the upstream `security-profiles-operator` namespace. |
 | `traefik` | `traefik.yml` | `traefik` set in `config/server.yaml` | Upstream Traefik ingress behind an Octavia load balancer, using `traefik.loadBalancerIP` from `config/server.yaml`. |
 | `cryptnono` | `cryptnono.yml` | `security.cryptnono: true` | Uses the upstream chart and external CryptoNetPol values. |
+| `webknossos` | `webknossos.yml` | `webknossos.enabled: true` | Optional standalone WEBKNOSSOS deployment with JupyterHub OAuth2 bridge. See `docs/webknossos.md`. |
+| `openmetadata` | `openmetadata.yml` | `openmetadata.enabled: true` | Optional OpenMetadata deployment with JupyterHub OIDC broker. See `docs/openmetadata.md`. |
+| `omop` | `omop.yml` | `omop.enabled: true` | Optional shared OMOP VRE services (CDM v5.5 PostgreSQL, ATLAS 3, WebAPI 3, Ares, JupyterHub OIDC/ForwardAuth broker) with `Prune=false` and SOPS/external-secret XOR support. See `docs/omop-vre.md`. |
+| `data2evidence` | `data2evidence.yml` | `data2evidence.enabled: true` | Experimental opt-in OHDSI Data2Evidence v0.19-beta deployment (Trex-native IdP, hard-blocked public ingress until acknowledged). See `docs/omop-vre.md`. |
 
 ## Security Flags
 

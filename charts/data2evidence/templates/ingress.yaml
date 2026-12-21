@@ -1,0 +1,33 @@
+{{- if .Values.ingress.enabled }}
+{{- if not (default false (.Values.experimental).acknowledgeBetaPublicIngress) -}}
+{{- fail "charts/data2evidence is experimental (Data2Evidence v0.19.0-beta): keep ingress.enabled=false and verify privately via kubectl port-forward, or explicitly set experimental.acknowledgeBetaPublicIngress=true after validating Trex IdP auth" -}}
+{{- end -}}
+{{- $secretName := default "data2evidence-tls" (get (.Values.tls | default dict) "secretName") -}}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: data2evidence
+  labels:
+    {{- include "d2e.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  tls:
+    - hosts:
+        - {{ required "data2evidence.domain must be set" .Values.domain }}
+      secretName: {{ $secretName }}
+  rules:
+    - host: {{ required "data2evidence.domain must be set" .Values.domain }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: d2e-trex
+                port:
+                  number: 33001
+{{- end }}

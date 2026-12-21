@@ -18,6 +18,8 @@ data:
 {{ .Files.Get "files/webknossos_oauth.py" | indent 4 }}
   openmetadata_oauth.py: |
 {{ .Files.Get "files/openmetadata_oauth.py" | indent 4 }}
+  omop_oauth.py: |
+{{ .Files.Get "files/omop_oauth.py" | indent 4 }}
   dual_auth.py: |
 {{ .Files.Get "files/dual_auth.py" | indent 4 }}
   branding.py: |

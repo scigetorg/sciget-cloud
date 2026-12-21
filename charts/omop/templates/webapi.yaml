@@ -1,0 +1,253 @@
+{{- if (.Values.atlas).enabled }}
+{{- include "omop.validateAdminLogins" . -}}
+{{- $secretName := include "omop.secretName" . -}}
+{{- $secretChecksum := include "omop.secretChecksum" . -}}
+{{- $auth := .Values.auth | default dict -}}
+{{- $jh := .Values.jupyterhubAuth | default dict -}}
+{{- $oidcEnabled := and .Values.ingress.enabled $jh.enabled -}}
+{{- $dbAuthEnabled := or (not .Values.ingress.enabled) (default false $auth.allowPublicDbAuth) -}}
+{{- if $oidcEnabled -}}
+{{- $dbAuthEnabled = false -}}
+{{- end -}}
+{{- $domain := default "localhost" .Values.domain -}}
+{{- $origin := ternary (printf "https://%s" $domain) "http://localhost:8080" .Values.ingress.enabled -}}
+{{- $pathPrefix := trimSuffix "/" (default "/jh-auth" $jh.pathPrefix) -}}
+{{- $internalOidc := true -}}
+{{- if hasKey $jh "internalOidcEndpoints" -}}
+{{- $internalOidc = $jh.internalOidcEndpoints -}}
+{{- end -}}
+{{- $adminLogins := list -}}
+{{- range $login := ($auth.adminLogins | default list) -}}
+{{- $adminLogins = append $adminLogins (lower (trim $login)) -}}
+{{- end -}}
+{{- $globalRead := false -}}
+{{- if hasKey $auth "defaultGlobalReadPermissions" -}}
+{{- $globalRead = $auth.defaultGlobalReadPermissions -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omop-webapi
+  labels:
+    app: omop-webapi
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  # Recreate ensures single-writer Flyway schema migrations on startup.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: omop-webapi
+  template:
+    metadata:
+      labels:
+        app: omop-webapi
+        {{- include "omop.labels" . | nindent 8 }}
+      {{- if $secretChecksum }}
+      annotations:
+        checksum/secret: {{ $secretChecksum | quote }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        fsGroup: 101
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: webapi
+          image: {{ .Values.images.webapi | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: JAVA_OPTS
+              value: {{ default "-Xms1g -Xmx2g" .Values.atlas.webapiJavaOpts | quote }}
+            - name: HOME
+              value: /data
+            - name: DATASOURCE_DRIVERCLASSNAME
+              value: org.postgresql.Driver
+            - name: DATASOURCE_URL
+              value: jdbc:postgresql://omop-webapi-postgres:5432/webapi?currentSchema=webapi
+            - name: DATASOURCE_USERNAME
+              value: ohdsi_app_user
+            - name: DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: webapi-app-password
+            - name: DATASOURCE_OHDSI_SCHEMA
+              value: webapi
+            - name: SPRING_JPA_PROPERTIES_HIBERNATE_DEFAULT_SCHEMA
+              value: webapi
+            - name: SPRING_BATCH_REPOSITORY_TABLEPREFIX
+              value: webapi.batch_
+            - name: SPRING_FLYWAY_URL
+              value: jdbc:postgresql://omop-webapi-postgres:5432/webapi?currentSchema=webapi
+            - name: SPRING_FLYWAY_USER
+              value: ohdsi_admin_user
+            - name: SPRING_FLYWAY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: webapi-admin-password
+            - name: FLYWAY_DATASOURCE_USERNAME
+              value: ohdsi_admin_user
+            - name: FLYWAY_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: webapi-admin-password
+            - name: SPRING_FLYWAY_SCHEMAS
+              value: webapi
+            - name: SPRING_FLYWAY_TABLE
+              value: flyway_schema_history
+            - name: SPRING_FLYWAY_BASELINE_VERSION
+              value: "3.0.0"
+            - name: FLYWAY_BASELINE_VERSION
+              value: "3.0.0"
+            - name: SPRING_FLYWAY_PLACEHOLDERS_OHDSISCHEMA
+              value: webapi
+            - name: SERVER_FORWARD_HEADERS_STRATEGY
+              value: NATIVE
+            - name: SECURITY_CORS_ENABLED
+              value: "true"
+            - name: SECURITY_CORS_ALLOWED_ORIGINS
+              value: {{ $origin | quote }}
+            # Fail closed: require authenticated JWT for all non-bootstrap API calls.
+            - name: SECURITY_ALLOWANONYMOUSACCESS
+              value: "false"
+            - name: SECURITY_DEFAULTGLOBALREADPERMISSIONS
+              value: {{ ternary "true" "false" $globalRead | quote }}
+            - name: SECURITY_ADMIN_LOGIN
+              value: {{ join "," $adminLogins | quote }}
+            - name: SECURITY_JWT_ALGORITHM
+              value: {{ default "HS256" $auth.jwtAlgorithm | quote }}
+            - name: SECURITY_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: webapi-jwt-secret
+            - name: SECURITY_SESSIONS_EXPIRATION
+              value: {{ default "30m" $auth.sessionExpiration | quote }}
+            # Explicitly disable all unused authentication providers.
+            - name: SECURITY_AUTH_WINDOWS_ENABLED
+              value: "false"
+            - name: SECURITY_AUTH_KERBEROS_ENABLED
+              value: "false"
+            - name: SECURITY_AUTH_LDAP_ENABLED
+              value: "false"
+            - name: SECURITY_AUTH_AD_ENABLED
+              value: "false"
+            - name: SECURITY_AUTH_CAS_ENABLED
+              value: "false"
+            - name: SECURITY_AUTH_SAML_ENABLED
+              value: "false"
+            - name: SECURITY_AUTH_OAUTH_FACEBOOK_ENABLED
+              value: "false"
+            - name: SECURITY_AUTH_OAUTH_GITHUB_ENABLED
+              value: "false"
+            - name: SECURITY_AUTH_OAUTH_GOOGLE_ENABLED
+              value: "false"
+            - name: SECURITY_AUTH_DB_ENABLED
+              value: {{ ternary "true" "false" $dbAuthEnabled | quote }}
+            {{- if $dbAuthEnabled }}
+            - name: SECURITY_AUTH_DB_DATASOURCE_DRIVER_CLASS_NAME
+              value: org.postgresql.Driver
+            - name: SECURITY_AUTH_DB_DATASOURCE_URL
+              value: jdbc:postgresql://omop-webapi-postgres:5432/webapi?currentSchema=webapi
+            - name: SECURITY_AUTH_DB_DATASOURCE_USERNAME
+              value: ohdsi_app_user
+            - name: SECURITY_AUTH_DB_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: webapi-app-password
+            - name: SECURITY_AUTH_DB_DATASOURCE_SCHEMA
+              value: webapi
+            {{- end }}
+            - name: SECURITY_AUTH_OIDC_ENABLED
+              value: {{ ternary "true" "false" $oidcEnabled | quote }}
+            {{- if $oidcEnabled }}
+            - name: SECURITY_AUTH_OIDC_CLIENTID
+              value: {{ default "omop-webapi" $jh.oidcClientId | quote }}
+            - name: SECURITY_AUTH_OIDC_APISECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: oidc-client-secret
+            - name: SECURITY_AUTH_OIDC_URL
+              value: {{ printf "https://%s%s" $domain $pathPrefix | quote }}
+            {{- if $internalOidc }}
+            - name: SECURITY_AUTH_OIDC_INTERNALURL
+              value: {{ printf "http://omop-jh-auth:8080%s" $pathPrefix | quote }}
+            {{- end }}
+            - name: SECURITY_AUTH_OAUTH_CALLBACK_UI
+              value: {{ printf "https://%s/atlas/#/oauth/callback" $domain | quote }}
+            {{- end }}
+            - name: TREXSQL_ENABLED
+              value: {{ ternary "true" "false" (default false .Values.atlas.trexsqlEnabled) | quote }}
+            - name: TREXSQL_CACHE_PATH
+              value: /data/cache
+          startupProbe:
+            httpGet:
+              path: /WebAPI/info
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            failureThreshold: 36
+          readinessProbe:
+            httpGet:
+              path: /WebAPI/info
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /WebAPI/info
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml .Values.atlas.resources.webapi | nindent 12 }}
+          volumeMounts:
+            - name: cache
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: cache
+          persistentVolumeClaim:
+            claimName: omop-webapi-cache
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: omop-webapi
+  labels:
+    app: omop-webapi
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: omop-webapi
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+{{- end }}

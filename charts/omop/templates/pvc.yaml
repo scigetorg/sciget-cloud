@@ -1,0 +1,82 @@
+{{- if (.Values.cdmPostgres).enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: omop-cdm-postgres-data
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: {{ .Values.storageClassName | quote }}
+  resources:
+    requests:
+      storage: {{ default "50Gi" ((.Values.cdmPostgres).persistence).size | quote }}
+{{- end }}
+{{- if (.Values.atlas).enabled }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: omop-webapi-postgres-data
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: {{ .Values.storageClassName | quote }}
+  resources:
+    requests:
+      storage: {{ default "20Gi" (((.Values.atlas).persistence).webapiPostgres).size | quote }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: omop-webapi-cache
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: {{ .Values.storageClassName | quote }}
+  resources:
+    requests:
+      storage: {{ default "10Gi" (((.Values.atlas).persistence).webapiCache).size | quote }}
+{{- end }}
+{{- if (.Values.ares).enabled }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: omop-ares-data
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: {{ .Values.storageClassName | quote }}
+  resources:
+    requests:
+      storage: {{ default "10Gi" ((.Values.ares).persistence).size | quote }}
+{{- end }}
+{{- if (.Values.postgresBackup).enabled }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: omop-postgres-backup
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: {{ .Values.storageClassName | quote }}
+  resources:
+    requests:
+      storage: {{ default "40Gi" (.Values.postgresBackup).size | quote }}
+{{- end }}

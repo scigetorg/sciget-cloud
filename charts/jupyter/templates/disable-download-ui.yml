@@ -1,0 +1,22 @@
+{{- $ui := default (dict) .Values.disableDownloadUI -}}
+{{- if $ui.enabled }}
+# Phase 1 casual-download UI friction for JupyterLab singleuser sessions.
+# NOTE: Disabling JupyterLab's download UI extension is NOT an airtight DLP
+# control (the Contents API, terminals, and browser channels remain open until
+# Phase 2 perimeter/agent controls are deployed). See docs/omop-vre.md.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jupyter-disable-download-ui
+  namespace: jupyter
+  labels:
+    app.kubernetes.io/name: jupyterhub
+    app.kubernetes.io/component: singleuser
+data:
+  page_config.json: |
+    {
+      "disabledExtensions": {
+        "@jupyterlab/filebrowser-extension:download": true
+      }
+    }
+{{- end }}

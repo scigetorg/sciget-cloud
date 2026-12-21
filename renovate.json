@@ -15,7 +15,9 @@
   ],
   "includePaths": [
     "charts/webknossos/values.yaml",
-    "charts/openmetadata/values.yaml"
+    "charts/openmetadata/values.yaml",
+    "charts/omop/values.yaml",
+    "charts/data2evidence/values.yaml"
   ],
   "enabledManagers": [
     "custom.regex"
@@ -45,6 +47,33 @@
         "(?:^|\\r?\\n)  openmetadata:[ \\t]+[\"']?(?<depName>openmetadata/server):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
         "(?:^|\\r?\\n)  postgres:[ \\t]+[\"']?(?<depName>postgres):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
         "(?:^|\\r?\\n)  image:[ \\t]+[\"']?(?<depName>python):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "description": "Track digest-pinned images in charts/omop/values.yaml.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^charts/omop/values\\.yaml$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\r?\\n)  atlas3:[ \\t]+[\"']?(?<depName>ghcr\\.io/ohdsi/atlas3):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
+        "(?:^|\\r?\\n)  webapi:[ \\t]+[\"']?(?<depName>ohdsi/webapi):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
+        "(?:^|\\r?\\n)  postgres:[ \\t]+[\"']?(?<depName>postgres):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
+        "(?:^|\\r?\\n)  ares:[ \\t]+[\"']?(?<depName>nginxinc/nginx-unprivileged):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
+        "(?:^|\\r?\\n)  image:[ \\t]+[\"']?(?<depName>python):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "description": "Track digest-pinned images in charts/data2evidence/values.yaml.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^charts/data2evidence/values\\.yaml$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\r?\\n)  trex:[ \\t]+[\"']?(?<depName>ghcr\\.io/ohdsi/d2e-trex):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
+        "(?:^|\\r?\\n)  postgres:[ \\t]+[\"']?(?<depName>postgres):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)"
       ],
       "datasourceTemplate": "docker"
     }
@@ -87,7 +116,8 @@
       "matchPackageNames": [
         "postgres",
         "redis",
-        "python"
+        "python",
+        "nginxinc/nginx-unprivileged"
       ],
       "matchUpdateTypes": [
         "major",
@@ -104,7 +134,8 @@
       "matchPackageNames": [
         "postgres",
         "redis",
-        "python"
+        "python",
+        "nginxinc/nginx-unprivileged"
       ],
       "matchUpdateTypes": [
         "digest"
@@ -114,6 +145,31 @@
       "addLabels": [
         "webknossos"
       ]
+    },
+    {
+      "description": "Hold OHDSI ATLAS 3 and WebAPI 3 on the 3.x SemVer line; require manual review before any major bump.",
+      "matchPackageNames": [
+        "ghcr.io/ohdsi/atlas3",
+        "ohdsi/webapi"
+      ],
+      "versioning": "semver",
+      "allowedVersions": "/^3\\.\\d+\\.\\d+$/",
+      "pinDigests": true,
+      "addLabels": [
+        "omop"
+      ]
+    },
+    {
+      "description": "Hold Data2Evidence Trex on digest refreshes until stable SemVer tags are adopted.",
+      "matchPackageNames": [
+        "ghcr.io/ohdsi/d2e-trex"
+      ],
+      "matchUpdateTypes": [
+        "major",
+        "minor",
+        "patch"
+      ],
+      "enabled": false
     },
     {
       "description": "Group OpenMetadata runtime base image digest refreshes into one PR.",

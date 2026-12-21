@@ -62,7 +62,7 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIs(vals["argo-cd"]["global"]["networkPolicy"]["create"], True)
 
     def test_sops_guards_reject_undecrypted_values(self):
-        for chart in ("charts/argo", "charts/jupyter", "charts/monitoring"):
+        for chart in ("charts/argo", "charts/jupyter", "charts/monitoring", "charts/omop", "charts/data2evidence"):
             res = subprocess.run(
                 ["helm", "template", "guard-test", str(ROOT / chart), "--set", "sops.version=3.13.3"],
                 capture_output=True,
@@ -107,7 +107,7 @@ class SecurityHardeningTests(unittest.TestCase):
                     self.assertIn("@sha256:", stripped, f"Unpinned image in {rel}: {stripped}")
 
     def test_examples_render_without_secrets_in_apps(self):
-        for example in ("examples/openstack-magnum", "examples/k3s-generic"):
+        for example in ("examples/openstack-magnum", "examples/k3s-generic", "examples/omop-vre"):
             ex = ROOT / example
             rendered = helm_template(
                 "apps",
@@ -128,11 +128,20 @@ class SecurityHardeningTests(unittest.TestCase):
             self.assertIn("jupyter", names)
             self.assertIn("argo", names)
             self.assertIn("apps", names)
+            if example == "examples/omop-vre":
+                self.assertIn("omop", names)
             for d in docs:
                 spec = dict(d["spec"])
                 spec.pop("ignoreDifferences", None)
                 blob = yaml.safe_dump(spec)
-                for forbidden in ("client_secret", "smtp_password", "cookie_secret", "auth_token", "ENC[AES256_GCM"):
+                for forbidden in (
+                    "client_secret",
+                    "smtp_password",
+                    "cookie_secret",
+                    "auth_token",
+                    "SECURITY_JWT_SECRET",
+                    "ENC[AES256_GCM",
+                ):
                     self.assertNotIn(forbidden, blob, f"Secret key {forbidden} leaked in {example} app {d['metadata']['name']}")
 
     def test_home_image_csi_quota_and_pool_bounds(self):
@@ -414,7 +423,7 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertRegex(sec_tpl, r"targetRevision:\s+[0-9a-f]{40}")
         cryptnono_tpl = (ROOT / "charts/apps/templates/cryptnono.yml").read_text()
         self.assertNotIn("~0.3", cryptnono_tpl)
-        for df in ("images/lxcfs/Dockerfile", "images/ai-ready/Dockerfile"):
+        for df in ("images/lxcfs/Dockerfile", "images/ai-ready/Dockerfile", "images/ares/Dockerfile"):
             for line in (ROOT / df).read_text().splitlines():
                 if line.strip().startswith("FROM "):
                     self.assertIn("@sha256:", line, f"Unpinned base image in {df}: {line}")
@@ -423,6 +432,7 @@ class SecurityHardeningTests(unittest.TestCase):
             ".github/workflows/ai-ready-image.yml",
             ".github/workflows/home-image-csi-image.yml",
             ".github/workflows/lxcfs-image.yml",
+            ".github/workflows/ares-image.yml",
         ):
             text = (ROOT / wf).read_text()
             self.assertIn("persist-credentials: false", text, f"Missing persist-credentials: false in {wf}")
@@ -653,6 +663,129 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertTrue(argo_vals["cert-manager"]["image"]["digest"].startswith("sha256:"))
         self.assertTrue(argo_vals["cert-manager"]["webhook"]["image"]["digest"].startswith("sha256:"))
         self.assertTrue(argo_vals["cert-manager"]["cainjector"]["image"]["digest"].startswith("sha256:"))
+
+    def test_omop_vre_phase1_egress_lockdown_blocks_all_internet_egress(self):
+        import tempfile
+
+        ex = ROOT / "examples/omop-vre"
+        apps_rendered = helm_template(
+            "apps",
+            "charts/apps",
+            "-n",
+            "argo",
+            "-f", str(ex / "config.yaml"),
+            "-f", str(ex / "org.yaml"),
+            "-f", str(ex / "server.yaml"),
+            "-f", str(ex / "alerts.yaml"),
+        )
+        apps_docs = [d for d in yaml.safe_load_all(apps_rendered) if d]
+        jup_app = next(d for d in apps_docs if d["metadata"]["name"] == "jupyter")
+        jup_src = next(s for s in jup_app["spec"]["sources"] if s.get("path") == "charts/jupyter")
+        # Must NOT include internet-allowing NetworkPolicy.yml under egressLockdown.
+        self.assertNotIn(
+            "$platform/charts/security/assets/cryptonetpol/NetworkPolicy.yml",
+            jup_src["helm"].get("valueFiles", []),
+        )
+
+        # Render the full charts/jupyter (including upstream z2jh subchart) with the emitted values.
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml") as tf:
+            tf.write(jup_src["helm"]["values"])
+            tf.flush()
+            jup_rendered = helm_template("jupyter", "charts/jupyter", "-n", "jupyter", "-f", tf.name)
+
+        jup_docs = [d for d in yaml.safe_load_all(jup_rendered) if d]
+        singleuser_nps = [
+            d for d in jup_docs
+            if d.get("kind") == "NetworkPolicy"
+            and (d.get("spec", {}).get("podSelector", {}).get("matchLabels") or {}).get("component") == "singleuser-server"
+        ]
+        self.assertGreaterEqual(len(singleuser_nps), 2)
+        for np in singleuser_nps:
+            for rule in np["spec"].get("egress", []):
+                # Every egress rule must specify explicit `to` peers (no empty `{}` or port-only catch-all).
+                peers = rule.get("to")
+                self.assertTrue(peers, f"NetworkPolicy {np['metadata']['name']} has unrestricted egress rule {rule}")
+                for peer in peers:
+                    cidr = (peer.get("ipBlock") or {}).get("cidr", "")
+                    self.assertNotIn(
+                        cidr,
+                        ("0.0.0.0/0", "::/0"),
+                        f"NetworkPolicy {np['metadata']['name']} leaks unrestricted internet egress {cidr}",
+                    )
+
+        # Guard must reject egressLockdown combined with internet-allowing NetworkPolicy.yml.
+        res_bad = subprocess.run(
+            [
+                "helm", "template", "jupyter", str(ROOT / "charts/jupyter"), "-n", "jupyter",
+                "-f", str(ROOT / "charts/security/assets/cryptonetpol/NetworkPolicy.yml"),
+                "--set", "cni=cilium",
+                "--set", "egressLockdown.enabled=true",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_bad.returncode, 0)
+        self.assertIn("egress to be empty", res_bad.stderr)
+
+        # Guard must reject empty `{}` catch-all egress rules, missing nonPrivateIPs, and metadata CIDRs.
+        for bad_args in (
+            [
+                "--set", "cni=cilium",
+                "--set", "egressLockdown.enabled=true",
+                "--set", "jupyterhub.singleuser.networkPolicy.enabled=true",
+                "--set", "jupyterhub.singleuser.networkPolicy.egressAllowRules.nonPrivateIPs=false",
+                "--set", "jupyterhub.singleuser.networkPolicy.egressAllowRules.privateIPs=false",
+                "--set", "jupyterhub.singleuser.networkPolicy.egressAllowRules.cloudMetadataServer=false",
+                "--set-json", "jupyterhub.singleuser.networkPolicy.egress=[{}]",
+            ],
+            [
+                "--set", "cni=cilium",
+                "--set", "egressLockdown.enabled=true",
+                "--set", "jupyterhub.singleuser.networkPolicy.enabled=true",
+            ],
+            [
+                "--set", "cni=cilium",
+                "--set", "egressLockdown.enabled=true",
+                "--set", "jupyterhub.singleuser.networkPolicy.enabled=true",
+                "--set", "jupyterhub.singleuser.networkPolicy.egressAllowRules.nonPrivateIPs=false",
+                "--set", "jupyterhub.singleuser.networkPolicy.egressAllowRules.privateIPs=false",
+                "--set", "jupyterhub.singleuser.networkPolicy.egressAllowRules.cloudMetadataServer=false",
+                "--set", "egressLockdown.allowedMirrorCidrs[0]=169.254.169.254/32",
+            ],
+        ):
+            res_x = subprocess.run(
+                ["helm", "template", "jupyter", str(ROOT / "charts/jupyter"), "-n", "jupyter", *bad_args],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_x.returncode, 0, f"Expected failure for {bad_args}")
+
+        # Guard must reject egressLockdown on unverified/standard CNI without explicit override.
+        res_cni = subprocess.run(
+            [
+                "helm", "template", "jupyter", str(ROOT / "charts/jupyter"), "-n", "jupyter",
+                "--set", "cni=standard",
+                "--set", "egressLockdown.enabled=true",
+                "--set", "jupyterhub.singleuser.networkPolicy.enabled=true",
+                "--set", "jupyterhub.singleuser.networkPolicy.egressAllowRules.nonPrivateIPs=false",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_cni.returncode, 0)
+        self.assertIn("NetworkPolicy-enforcing CNI", res_cni.stderr)
+
+    def test_omop_and_data2evidence_images_are_digest_pinned(self):
+        for rel in ("charts/omop/values.yaml", "charts/data2evidence/values.yaml"):
+            vals = yaml.safe_load((ROOT / rel).read_text())
+            for name, img in (vals.get("images") or {}).items():
+                self.assertIn("@sha256:", img, f"Unpinned image {name} in {rel}: {img}")
+            jh_img = (vals.get("jupyterhubAuth") or {}).get("image")
+            if jh_img:
+                self.assertIn("@sha256:", jh_img, f"Unpinned jupyterhubAuth.image in {rel}: {jh_img}")
 
 
 if __name__ == "__main__":

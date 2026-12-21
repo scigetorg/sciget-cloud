@@ -1,0 +1,92 @@
+rules:
+  error: []
+  latency: []
+  eq_zero: []
+  threshold: []
+
+  custom:
+    NodeFSLowSpace:
+      expr: '100 * node_filesystem_avail_bytes{mountpoint=~"/|/storage|/mnt",fstype!=""} / node_filesystem_size_bytes{mountpoint=~"/|/storage|/mnt",fstype!=""} < 10 and on(instance,device,mountpoint) node_filesystem_readonly{mountpoint=~"/|/storage|/mnt",fstype!=""} == 0'
+      for: 5m
+      desc: Node {{$labels.instance}} mount {{$labels.mountpoint}} has {{$value}}% remaining disk space
+      sum: Node filesystem low on free space
+    OOMKilled:
+      expr: (sum by (namespace, pod, container) (increase(neurocloud_jupyterhub_singleuser_oom_kills_total{namespace="jupyter"}[10m])) or sum by (namespace, pod, container) (increase(container_oom_events_total{namespace="jupyter", container!=""}[10m])) or max by (namespace, pod, container) (max_over_time(kube_pod_container_status_last_terminated_reason{namespace="jupyter", reason="OOMKilled"}[10m]))) > 0
+      desc: Notebook container {{$labels.container}} in pod {{$labels.pod}} was OOM killed
+      sum: Jupyter pod OOM killed
+    CvmfsMountStale:
+      expr: cvmfs_mount_healthy == 0
+      for: 2m
+      desc: 'CVMFS repo {{$labels.repo}} on node {{$labels.node}} is unreachable from a probe pod. See docs/cvmfs.md.'
+      sum: CVMFS mount stale on a node
+    OmopDeploymentUnavailable:
+      expr: 'kube_deployment_status_replicas_available{namespace="omop"} < 1'
+      for: 5m
+      desc: OMOP deployment {{$labels.deployment}} has no available replicas. Check pods and logs in the omop namespace.
+      sum: OMOP deployment unavailable
+    OmopPodCrashLooping:
+      expr: 'increase(kube_pod_container_status_restarts_total{namespace="omop"}[15m]) >= 3'
+      for: 5m
+      desc: OMOP container {{$labels.container}} in pod {{$labels.pod}} restarted {{$value}} times in the last 15 minutes.
+      sum: OMOP pod restarting repeatedly
+    OmopPVCLowSpace:
+      expr: '100 - 100 * kubelet_volume_stats_used_bytes{namespace="omop"} / kubelet_volume_stats_capacity_bytes{namespace="omop"} < 15'
+      for: 15m
+      desc: 'OMOP PVC {{$labels.persistentvolumeclaim}} has {{$value}}% remaining disk space. Expand the PVC size in server.yaml.'
+      sum: OMOP PVC low on free space
+    OmopPostgresBackupFailed:
+      expr: 'max by (namespace, job_name) (kube_job_failed{namespace="omop",job_name=~"omop-postgres-backup-.*",condition="true"}) > 0'
+      for: 5m
+      desc: OMOP PostgreSQL backup job {{$labels.job_name}} failed. Inspect logs with `kubectl -n omop logs job/{{$labels.job_name}}`.
+      sum: OMOP PostgreSQL backup job failed
+    OmopPostgresBackupStale:
+      expr: '(((time() - kube_cronjob_status_last_successful_time{namespace="omop",cronjob="omop-postgres-backup"}) > 129600) and (kube_cronjob_status_last_successful_time{namespace="omop",cronjob="omop-postgres-backup"} > 0)) or (((time() - kube_cronjob_created{namespace="omop",cronjob="omop-postgres-backup"}) > 129600) unless on(namespace, cronjob) (kube_cronjob_status_last_successful_time{namespace="omop",cronjob="omop-postgres-backup"} > 0))'
+      for: 15m
+      desc: OMOP PostgreSQL backup CronJob has not completed successfully in over 36 hours. Check `kubectl -n omop get cronjob,jobs`.
+      sum: OMOP PostgreSQL backup overdue
+
+  templates:
+    custom: |
+      - alert: {{.name}}
+        expr: {{.expr}}
+        {{ if .for  -}}for: {{.for}}{{ end }}
+        {{ if .desc }}
+        annotations:
+          summary: {{ default .desc .sum }}
+          description: {{.desc}}
+        {{ end }}
+    threshold: |
+      {{ $title := (
+        regexReplaceAll ".*:(.*):.*|.*(^| )(\\w+).*?" .data "$1$3" |
+        trimSuffix " used" | trimSuffix " total" | trimSuffix " bytes" | trimSuffix " length"
+      ) -}}
+      {{ $parts := regexSplit " " .data 2 -}}
+      - alert: {{ $title | replace "_" " " | title | replace " " "" }}
+        expr: {{ first $parts }} * 100 > 85 * {{ last $parts }}
+        annotations:
+          summary: High {{ $title | replace "_" " " }} usage
+          description: "Resource exhaustion: {{ title $title | replace "_" " " }} at {{"{{$value}}"}}% capacity"
+    generic: |
+      {{ $title := regexReplaceAll "(.*?\\()?(\\w*?)\\W.*" .expr "$2" |
+        trimSuffix "_total" | trimSuffix "_count" | trimSuffix "_bucket" | trimSuffix "_seconds"
+      -}}
+      - alert: {{ $title | replace "_" " " | title | replace " " "" }}
+        expr: {{.expr}}
+        annotations:
+          summary: {{ title $title | replace "_" " " }}
+          description: "{{"{{$value}}"}} {{ replace "_" " " $title }}"
+    queries:
+      error:   'increase({{.metric}}[5m]) > 0'
+      eq_zero: '{{.metric}} != 0'
+      latency: 'rate({{.metric}}[5m]) > 1'
+
+  main: |
+    {{ $ctx := . -}}
+    {{ range $name,$tpl := .templates.queries -}}
+    {{ range (get $ctx $name) -}}
+    {{ set $ctx "metric" . | tpl $tpl | set $ctx "expr" | tpl $ctx.templates.generic -}}
+    {{ end -}}
+    {{ end -}}
+
+    {{ range $name,$data := $ctx.custom -}}{{ set $ctx "name" $name | merge $data | tpl $ctx.templates.custom    -}}{{ end }}
+    {{ range             $ctx.threshold -}}{{ set $ctx "data" .                   | tpl $ctx.templates.threshold -}}{{ end }}

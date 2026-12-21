@@ -1,0 +1,165 @@
+{{- if (.Values.atlas).enabled }}
+{{- $secretName := include "omop.secretName" . -}}
+{{- $secretChecksum := include "omop.secretChecksum" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: omop-webapi-postgres-init
+  labels:
+    app: omop-webapi-postgres
+    {{- include "omop.labels" . | nindent 4 }}
+data:
+  01-init-webapi.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+    : "${WEBAPI_ADMIN_PASSWORD:?WEBAPI_ADMIN_PASSWORD must be set}"
+    : "${WEBAPI_APP_PASSWORD:?WEBAPI_APP_PASSWORD must be set}"
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres \
+      -v admin_pw="$WEBAPI_ADMIN_PASSWORD" \
+      -v app_pw="$WEBAPI_APP_PASSWORD" <<'SQL'
+    SELECT format('CREATE ROLE ohdsi_admin_user LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', :'admin_pw')
+    WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ohdsi_admin_user')\gexec
+    SELECT format('CREATE ROLE ohdsi_app_user LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', :'app_pw')
+    WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ohdsi_app_user')\gexec
+    SELECT 'CREATE DATABASE webapi OWNER ohdsi_admin_user'
+    WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'webapi')\gexec
+    ALTER DATABASE webapi OWNER TO ohdsi_admin_user;
+    SQL
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname webapi <<'SQL'
+    CREATE SCHEMA IF NOT EXISTS webapi AUTHORIZATION ohdsi_admin_user;
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+    GRANT CONNECT ON DATABASE webapi TO ohdsi_app_user;
+    GRANT USAGE ON SCHEMA webapi TO ohdsi_app_user;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA webapi TO ohdsi_app_user;
+    GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA webapi TO ohdsi_app_user;
+    ALTER DEFAULT PRIVILEGES FOR ROLE ohdsi_admin_user IN SCHEMA webapi
+      GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ohdsi_app_user;
+    ALTER DEFAULT PRIVILEGES FOR ROLE ohdsi_admin_user IN SCHEMA webapi
+      GRANT USAGE, SELECT ON SEQUENCES TO ohdsi_app_user;
+    SQL
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omop-webapi-postgres
+  labels:
+    app: omop-webapi-postgres
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: omop-webapi-postgres
+  template:
+    metadata:
+      labels:
+        app: omop-webapi-postgres
+        {{- include "omop.labels" . | nindent 8 }}
+      {{- if $secretChecksum }}
+      annotations:
+        checksum/secret: {{ $secretChecksum | quote }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: {{ .Values.images.postgres | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: postgres
+            - name: POSTGRES_USER
+              value: postgres
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: webapi-postgres-admin-password
+            - name: WEBAPI_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: webapi-admin-password
+            - name: WEBAPI_APP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: webapi-app-password
+          startupProbe:
+            exec:
+              command: ["pg_isready", "-U", "ohdsi_app_user", "-d", "webapi", "-h", "127.0.0.1", "-p", "5432"]
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "ohdsi_app_user", "-d", "webapi", "-h", "127.0.0.1", "-p", "5432"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres", "-d", "postgres", "-h", "127.0.0.1", "-p", "5432"]
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          resources:
+            {{- toYaml .Values.atlas.resources.webapiPostgres | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: init-scripts
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: omop-webapi-postgres-data
+        - name: init-scripts
+          configMap:
+            name: omop-webapi-postgres-init
+            defaultMode: 0555
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: omop-webapi-postgres
+  labels:
+    app: omop-webapi-postgres
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: omop-webapi-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+{{- end }}

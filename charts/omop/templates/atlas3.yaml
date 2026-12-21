@@ -1,0 +1,184 @@
+{{- if (.Values.atlas).enabled }}
+{{- $jh := .Values.jupyterhubAuth | default dict -}}
+{{- $auth := .Values.auth | default dict -}}
+{{- $oidcEnabled := and .Values.ingress.enabled $jh.enabled -}}
+{{- $dbAuthEnabled := and (not $oidcEnabled) (or (not .Values.ingress.enabled) (default false $auth.allowPublicDbAuth)) -}}
+{{- $caddyfile := `
+{
+	admin off
+	auto_https off
+}
+
+:8080 {
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		X-Frame-Options "SAMEORIGIN"
+		Content-Security-Policy "frame-ancestors 'self'"
+		-Server
+	}
+
+	handle /healthz {
+		respond "ok" 200
+	}
+
+	redir / /atlas/ permanent
+	redir /atlas /atlas/ permanent
+` -}}
+{{- if not .Values.ingress.enabled -}}
+{{- $caddyfile = printf "%s\n\thandle /WebAPI/* {\n\t\treverse_proxy omop-webapi:8080\n\t}\n" $caddyfile -}}
+{{- end -}}
+{{- $caddyfile = printf "%s%s" $caddyfile `
+	handle_path /atlas/* {
+		root * /srv/atlas
+
+		@asset {
+			path /assets/*
+			file
+		}
+		handle @asset {
+			header Cache-Control "public, max-age=31536000, immutable"
+			file_server
+		}
+
+		@code path /assets/* *.js *.mjs *.css
+		handle @code {
+			header Cache-Control "no-cache"
+			file_server
+		}
+
+		handle {
+			header Cache-Control "no-cache"
+			try_files {path} /index.html
+			file_server
+		}
+	}
+}
+` -}}
+{{- $providers := list -}}
+{{- if $oidcEnabled -}}
+{{- $providers = append $providers (dict "name" "JupyterHub" "url" "user/login/openid" "ajax" false "icon" "mdi-openid" "isUseCredentialsForm" false) -}}
+{{- end -}}
+{{- if $dbAuthEnabled -}}
+{{- $providers = append $providers (dict "name" "Database" "url" "user/login/db" "ajax" true "icon" "mdi-database" "isUseCredentialsForm" true) -}}
+{{- end -}}
+{{- $atlasConfig := dict "api" (dict "url" "/WebAPI") "userAuthenticationEnabled" true "enableSkipLogin" false "enablePermissionManagement" true "authProviders" $providers -}}
+{{- $atlasConfigJson := toPrettyJson $atlasConfig -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: omop-atlas3-config
+  labels:
+    app: omop-atlas3
+    {{- include "omop.labels" . | nindent 4 }}
+data:
+  Caddyfile: |
+{{ $caddyfile | indent 4 }}
+  config-local.json: |
+{{ $atlasConfigJson | indent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omop-atlas3
+  labels:
+    app: omop-atlas3
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: omop-atlas3
+  template:
+    metadata:
+      labels:
+        app: omop-atlas3
+        {{- include "omop.labels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ printf "%s\n%s" $caddyfile $atlasConfigJson | sha256sum | quote }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: atlas3
+          image: {{ .Values.images.atlas3 | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: XDG_CONFIG_HOME
+              value: /config
+            - name: XDG_DATA_HOME
+              value: /data
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.atlas.resources.atlas3 | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/caddy/Caddyfile
+              subPath: Caddyfile
+              readOnly: true
+            - name: config
+              mountPath: /srv/atlas/config-local.json
+              subPath: config-local.json
+              readOnly: true
+            - name: caddy-config
+              mountPath: /config
+            - name: caddy-data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: omop-atlas3-config
+        - name: caddy-config
+          emptyDir: {}
+        - name: caddy-data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: omop-atlas3
+  labels:
+    app: omop-atlas3
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: omop-atlas3
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+{{- end }}
