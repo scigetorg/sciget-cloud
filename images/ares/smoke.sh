@@ -1,0 +1,268 @@
+#!/usr/bin/env bash
+# Smoke-test a built OHDSI Ares image with the real rendered charts/omop nginx.conf
+# against both empty and populated /var/lib/ares-data fixtures, plus an optional
+# headless browser check when Playwright/Chromium is available.
+set -euo pipefail
+
+IMAGE="${1:?usage: smoke.sh <ares-image-ref>}"
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+
+tmp="$(mktemp -d)"
+cid=""
+cleanup() {
+  if [ -n "${cid}" ]; then
+    docker rm -f "${cid}" >/dev/null 2>&1 || true
+  fi
+  rm -rf "${tmp}"
+}
+trap cleanup EXIT
+
+# Render the real nginx.conf from charts/omop so nginx config and SPA stay tested together.
+python3 - "${REPO_ROOT}" "${tmp}/nginx.conf" <<'PY'
+import pathlib, subprocess, sys, yaml
+
+repo, out_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+proc = subprocess.run(
+    [
+        "helm", "template", "omop", "charts/omop", "-n", "omop",
+        "--set", "existingSecret=omop-secrets",
+        "--set", "domain=omop.example.org",
+        "--set", "email=ops@example.org",
+    ],
+    cwd=repo,
+    capture_output=True,
+    text=True,
+    check=True,
+)
+for doc in yaml.safe_load_all(proc.stdout):
+    if doc and doc.get("kind") == "ConfigMap" and doc["metadata"]["name"] == "omop-ares-config":
+        out_path.write_text(doc["data"]["nginx.conf"], encoding="utf-8")
+        break
+else:
+    raise SystemExit("omop-ares-config not found in rendered chart")
+PY
+
+mkdir -p "${tmp}/empty-data" "${tmp}/fixture-data/CDM1/20260101"
+cat > "${tmp}/fixture-data/index.json" <<'JSON'
+{"sources":[{"cdm_source_key":"CDM1","cdm_source_name":"Test CDM","cdm_source_abbreviation":"CDM1","releases":[{"release_id":"20260101","release_name":"2026-01-01","count_person":100}]}]}
+JSON
+printf 'a,b\n1,2\n' > "${tmp}/fixture-data/network-performance.csv"
+printf 'x,y\n3,4\n' > "${tmp}/fixture-data/CDM1/20260101/cdmsource.csv"
+printf 'secret\n' > "${tmp}/fixture-data/secret.txt"
+ln -s /etc/passwd "${tmp}/fixture-data/escape.json"
+chmod -R a+rX "${tmp}"
+
+# Validate nginx.conf syntax directly inside the built image.
+docker run --rm --entrypoint nginx \
+  -v "${tmp}/nginx.conf:/etc/nginx/nginx.conf:ro" \
+  -v "${tmp}/empty-data:/var/lib/ares-data:ro" \
+  "${IMAGE}" -t
+
+start_container() {
+  local data_dir="$1"
+  if [ -n "${cid}" ]; then
+    docker rm -f "${cid}" >/dev/null 2>&1 || true
+    cid=""
+  fi
+  cid="$(docker run -d -p 127.0.0.1::8080 \
+    --read-only \
+    --tmpfs /tmp:rw,nosuid,nodev \
+    --tmpfs /var/cache/nginx:rw,nosuid,nodev \
+    -v "${tmp}/nginx.conf:/etc/nginx/nginx.conf:ro" \
+    -v "${data_dir}:/var/lib/ares-data:ro" \
+    "${IMAGE}")"
+  local port
+  port="$(docker port "${cid}" 8080/tcp | head -n 1 | awk -F: '{print $NF}')"
+  for _ in $(seq 1 40); do
+    if curl -fsS "http://127.0.0.1:${port}/healthz" >/dev/null 2>&1; then
+      printf '%s\n' "${port}"
+      return 0
+    fi
+    sleep 0.25
+  done
+  docker logs "${cid}" >&2 || true
+  return 1
+}
+
+assert_status() {
+  local url="$1" expected="$2"
+  local got
+  got="$(curl -s -o /dev/null -w '%{http_code}' "${url}")"
+  if [ "${got}" != "${expected}" ]; then
+    echo "FAIL: ${url} returned HTTP ${got}, expected ${expected}" >&2
+    exit 1
+  fi
+}
+
+# 1. Empty PVC checks
+port="$(start_container "${tmp}/empty-data")"
+base="http://127.0.0.1:${port}"
+assert_status "${base}/ares/" 200
+assert_status "${base}/ares/data/index.json" 404
+assert_status "${base}/ares/assets/does-not-exist.js" 404
+
+shell_headers="$(curl -fsSI "${base}/ares/")"
+grep -qi '^cache-control:.*no-cache' <<<"${shell_headers}"
+grep -qi '^x-content-type-options:.*nosniff' <<<"${shell_headers}"
+grep -qi '^x-frame-options:.*SAMEORIGIN' <<<"${shell_headers}"
+grep -qi "^content-security-policy:.*frame-ancestors 'self'" <<<"${shell_headers}"
+grep -qi "^content-security-policy:.*connect-src 'self'" <<<"${shell_headers}"
+
+env_json="$(curl -fsS "${base}/ares/env/env.json")"
+python3 - "${env_json}" <<'PY'
+import json, sys
+cfg = json.loads(sys.argv[1])
+assert cfg["USE_ANNOTATIONS_API"] is False, cfg
+assert cfg["ARES_API_URL"] == "", cfg
+assert cfg["DUCKDB_ENABLED"] is False, cfg
+assert cfg["WEB_API_ENABLED"] is False, cfg
+PY
+
+# Optional headless browser verification against empty PVC (must not crash or load wasm).
+# Set ARES_BROWSER_CHECK=1 (as CI does) to require Chrome + Node instead of skipping.
+chrome="$(command -v chromium || command -v google-chrome || true)"
+if [ "${ARES_BROWSER_CHECK:-0}" = "1" ]; then
+  if [ -z "${chrome}" ] || ! command -v node >/dev/null 2>&1; then
+    echo "FAIL: ARES_BROWSER_CHECK=1 requires chromium/google-chrome and node on PATH" >&2
+    exit 1
+  fi
+fi
+if [ -n "${chrome}" ] && command -v node >/dev/null 2>&1; then
+  echo "Running headless Chromium crash check against empty Ares PVC..."
+  node - "${base}/ares/" "${chrome}" "${tmp}/chrome-profile" <<'NODE'
+const { spawn } = require("child_process");
+
+const url = process.argv[2];
+const chromeBin = process.argv[3];
+const userDataDir = process.argv[4];
+const proc = spawn(chromeBin, [
+  "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-gpu-sandbox",
+  "--disable-dev-shm-usage", "--no-first-run", "--no-default-browser-check",
+  "--remote-debugging-port=0",
+  `--user-data-dir=${userDataDir}`,
+  "about:blank",
+], { stdio: ["ignore", "ignore", "pipe"] });
+
+async function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+async function run() {
+  let stderr = "";
+  const wsUrl = await new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error("Chromium CDP endpoint did not start:\n" + stderr.slice(-800))),
+      30000,
+    );
+    proc.stderr.on("data", (chunk) => {
+      stderr += chunk.toString();
+      const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (m) { clearTimeout(timer); resolve(m[1]); }
+    });
+    proc.on("error", (err) => { clearTimeout(timer); reject(err); });
+    proc.on("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Chrome exited early (${code}):\n${stderr.slice(-800)}`));
+    });
+  });
+
+  const ws = new WebSocket(wsUrl);
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+  let nextId = 1;
+  const pending = new Map();
+  const requests = [];
+  const exceptions = [];
+  let crashed = false;
+  let sessionId = null;
+
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data.toString());
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) reject(new Error(msg.error.message));
+      else resolve(msg.result);
+    } else if (msg.sessionId === sessionId) {
+      if (msg.method === "Network.requestWillBeSent") {
+        requests.push(msg.params.request.url);
+      } else if (msg.method === "Runtime.exceptionThrown") {
+        exceptions.push(msg.params.exceptionDetails?.text || "exception");
+      } else if (msg.method === "Inspector.targetCrashed") {
+        crashed = true;
+      }
+    }
+  };
+  const send = (method, params = {}, sid = undefined) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    const payload = { id, method, params };
+    if (sid) payload.sessionId = sid;
+    ws.send(JSON.stringify(payload));
+  });
+
+  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+  ({ sessionId } = await send("Target.attachToTarget", { targetId, flatten: true }));
+
+  await send("Page.enable", {}, sessionId);
+  await send("Network.enable", {}, sessionId);
+  await send("Runtime.enable", {}, sessionId);
+  await send("Page.navigate", { url }, sessionId);
+
+  // Poll up to 20s for the clean missing-index UI, then hold 2s to ensure stability.
+  let text = "";
+  const deadline = Date.now() + 20000;
+  while (Date.now() < deadline) {
+    if (crashed) throw new Error("Browser renderer crashed (targetCrashed)!");
+    const evalRes = await send("Runtime.evaluate", {
+      expression: "document.body ? document.body.innerText : ''",
+      returnByValue: true,
+    }, sessionId);
+    text = evalRes.result.value || "";
+    if (text.includes("Index file is missing")) break;
+    await sleep(250);
+  }
+  await sleep(2000);
+
+  if (crashed) throw new Error("Browser renderer crashed (targetCrashed)!");
+  if (!text.includes("Index file is missing")) {
+    throw new Error("Expected 'Index file is missing' UI message within 20s, got: " + JSON.stringify(text));
+  }
+  const wasmReqs = requests.filter((u) => u.includes(".wasm"));
+  if (wasmReqs.length) throw new Error("Unexpected DuckDB WASM download: " + wasmReqs.join(", "));
+  const localhostReqs = requests.filter((u) => u.includes("localhost:3000"));
+  if (localhostReqs.length) throw new Error("Unexpected localhost:3000 request: " + localhostReqs.join(", "));
+  if (exceptions.length) throw new Error("Uncaught page exceptions: " + exceptions.join("; "));
+  ws.close();
+  console.log("Headless Chromium empty-PVC check passed (no crash, no wasm, clean error UI).");
+}
+
+run().catch((err) => {
+  console.error("FAIL:", err.message);
+  process.exitCode = 1;
+}).finally(() => {
+  proc.kill("SIGKILL");
+});
+NODE
+fi
+
+# 2. Populated fixture checks (JSON + CSV + deny rules)
+port="$(start_container "${tmp}/fixture-data")"
+base="http://127.0.0.1:${port}"
+assert_status "${base}/ares/data/index.json" 200
+assert_status "${base}/ares/data/network-performance.csv" 200
+assert_status "${base}/ares/data/CDM1/20260101/cdmsource.csv" 200
+assert_status "${base}/ares/data/secret.txt" 403
+assert_status "${base}/ares/data/" 403
+assert_status "${base}/ares/data/CDM1/" 403
+
+# Symlink must be rejected (403 or 404).
+sym_code="$(curl -s -o /dev/null -w '%{http_code}' "${base}/ares/data/escape.json")"
+case "${sym_code}" in
+  403|404) ;;
+  *) echo "FAIL: symlink escape.json returned ${sym_code}" >&2; exit 1 ;;
+esac
+
+json_ct="$(curl -fsSI "${base}/ares/data/index.json" | tr -d '\r' | grep -i '^content-type:')"
+csv_ct="$(curl -fsSI "${base}/ares/data/network-performance.csv" | tr -d '\r' | grep -i '^content-type:')"
+grep -qi 'application/json' <<<"${json_ct}"
+grep -qi 'text/csv' <<<"${csv_ct}"
+
+echo "Ares smoke checks passed."

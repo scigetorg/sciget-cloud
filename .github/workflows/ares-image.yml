@@ -4,11 +4,13 @@ on:
   pull_request:
     paths:
       - images/ares/**
+      - charts/omop/**
       - .github/workflows/ares-image.yml
   push:
     branches: [main]
     paths:
       - images/ares/**
+      - charts/omop/**
       - .github/workflows/ares-image.yml
   workflow_dispatch:
 
@@ -37,9 +39,19 @@ jobs:
           tags: ghcr.io/scigetorg/sciget-cloud/ares:${{ github.sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/scigetorg/sciget-cloud
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: v3.19.4
       - name: Smoke test
         run: |
-          docker run --rm --entrypoint /bin/sh ghcr.io/scigetorg/sciget-cloud/ares:${{ github.sha }} -c 'test -f /usr/share/nginx/html/ares/index.html'
+          python3 -m pip install --no-cache-dir pyyaml
+          ARES_BROWSER_CHECK=1 bash images/ares/smoke.sh "ghcr.io/scigetorg/sciget-cloud/ares:${{ github.sha }}"
 
   publish:
     needs: build-and-test

@@ -1,0 +1,55 @@
+diff --git a/frontend/src/processes/exploreReports/model/store/data.module.ts b/frontend/src/processes/exploreReports/model/store/data.module.ts
+index cad9caf..ec8ed76 100644
+--- a/frontend/src/processes/exploreReports/model/store/data.module.ts
++++ b/frontend/src/processes/exploreReports/model/store/data.module.ts
+@@ -13,7 +13,7 @@ import {
+ } from "./actions.type";
+ 
+ import { errorActions } from "@/widgets/error";
+-import db from "@/shared/api/duckdb/instance";
++import getDb from "@/shared/api/duckdb/instance";
+ import getDuckDBFilePath from "@/shared/api/duckdb/files";
+ import environment from "@/shared/api/environment";
+ import getFilesByView from "@/processes/exploreReports/config/dataLoadConfig";
+@@ -85,7 +85,7 @@ function compareDefaultAvailableSources(availableSources, defaultSources) {
+ }
+ 
+ async function fetchDuckDBData(file, payload, path, filter) {
+-  const c = await db.connect();
++  const c = await (await getDb()).connect();
+   return c
+     .query(
+       `SELECT * FROM read_parquet('${
+diff --git a/frontend/src/shared/api/duckdb/instance.ts b/frontend/src/shared/api/duckdb/instance.ts
+index d43c4c0..da93286 100644
+--- a/frontend/src/shared/api/duckdb/instance.ts
++++ b/frontend/src/shared/api/duckdb/instance.ts
+@@ -14,11 +14,21 @@ const MANUAL_BUNDLES: duckdb.DuckDBBundles = {
+     mainWorker: eh_worker,
+   },
+ };
+-const bundle = await duckdb.selectBundle(MANUAL_BUNDLES);
++let dbPromise: Promise<duckdb.AsyncDuckDB> | null = null;
+ 
+-const worker = new Worker(bundle.mainWorker!);
+-const logger = new duckdb.ConsoleLogger();
+-const db = new duckdb.AsyncDuckDB(logger, worker);
+-await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
+-
+-export default db;
++export default function getDb(): Promise<duckdb.AsyncDuckDB> {
++  if (!dbPromise) {
++    dbPromise = (async () => {
++      const bundle = await duckdb.selectBundle(MANUAL_BUNDLES);
++      const worker = new Worker(bundle.mainWorker!);
++      const logger = new duckdb.ConsoleLogger();
++      const db = new duckdb.AsyncDuckDB(logger, worker);
++      await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
++      return db;
++    })().catch((err) => {
++      dbPromise = null;
++      throw err;
++    });
++  }
++  return dbPromise;
++}
