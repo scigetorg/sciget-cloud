@@ -227,12 +227,16 @@ spec:
           volumeMounts:
             - name: cache
               mountPath: /data
+            - name: logs
+              mountPath: /var/lib/ohdsi/webapi/logs
             - name: tmp
               mountPath: /tmp
       volumes:
         - name: cache
           persistentVolumeClaim:
             claimName: omop-webapi-cache
+        - name: logs
+          emptyDir: {}
         - name: tmp
           emptyDir: {}
 ---

@@ -437,6 +437,26 @@ class OmopHelmRenderTest(unittest.TestCase):
         no_atlas_kn = {(d["kind"], d["metadata"]["name"]) for d in docs_no_atlas}
         self.assertNotIn(("Deployment", "omop-jh-auth"), no_atlas_kn)
 
+    def test_webapi_mounts_writable_logs_emptydir(self) -> None:
+        docs = _helm_template(
+            [
+                "omop",
+                "charts/omop",
+                "-n",
+                "omop",
+                "--set", "existingSecret=omop-secrets",
+            ]
+        )
+        by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+        webapi = by_kn[("Deployment", "omop-webapi")]
+        container = webapi["spec"]["template"]["spec"]["containers"][0]
+        self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
+        mounts = {m["mountPath"]: m["name"] for m in container["volumeMounts"]}
+        self.assertIn("/var/lib/ohdsi/webapi/logs", mounts)
+        vol_name = mounts["/var/lib/ohdsi/webapi/logs"]
+        vols = {v["name"]: v for v in webapi["spec"]["template"]["spec"]["volumes"]}
+        self.assertIn("emptyDir", vols[vol_name])
+
 
 if __name__ == "__main__":
     unittest.main()
