@@ -54,7 +54,7 @@ def test_lxcfs_daemonset_preserves_safety_invariants_and_node_selector(tmp_path)
     assert pod["nodeSelector"] == {"capi.stackhpc.com/node-group": "app-worker-200g"}
 
     container = pod["containers"][0]
-    assert container["image"].startswith("ghcr.io/neurodesk/neurocloud/lxcfs:")
+    assert container["image"].startswith("ghcr.io/scigetorg/sciget-cloud/lxcfs:")
     assert "@sha256:" in container["image"]
     assert container["imagePullPolicy"] == "IfNotPresent"
     assert container["securityContext"]["privileged"] is True

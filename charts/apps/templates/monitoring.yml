@@ -24,7 +24,11 @@ grafana:
     # Traefik resolves TLS by SNI from its certificate store.
     tls:
     - hosts: [{{ $grafanaDomain }}]
-      {{- with $mon.grafanaTlsSecretName }}
+      {{- $tlsSecret := $mon.grafanaTlsSecretName }}
+      {{- if and (not $tlsSecret) $grafanaDedicatedHost }}
+        {{- $tlsSecret = "grafana-tls" }}
+      {{- end }}
+      {{- with $tlsSecret }}
       secretName: {{ . | quote }}
       {{- end }}
   grafana.ini:
@@ -101,6 +105,29 @@ sources:
     {{- end }}
     values: |
       cni: {{ ((((.root.Values.network).cni)) | default "standard") | quote }}
+      {{- $monTop := default (dict) .root.Values.monitoring }}
+      {{- $gDomain := default .root.Values.global.domain $monTop.grafanaDomain }}
+      {{- if ne $gDomain .root.Values.global.domain }}
+      {{- $gTls := default (dict) $monTop.grafanaTls }}
+      {{- $gTlsEnabled := true }}
+      {{- if hasKey $gTls "enabled" }}{{- $gTlsEnabled = $gTls.enabled }}{{- end }}
+      {{- if $gTlsEnabled }}
+      grafanaTls:
+        enabled: true
+        domain: {{ $gDomain | quote }}
+        email: {{ .root.Values.email | quote }}
+        secretName: {{ default "grafana-tls" (default $monTop.grafanaTlsSecretName $gTls.secretName) | quote }}
+        {{- with $gTls.issuerName }}
+        issuerName: {{ . | quote }}
+        {{- end }}
+        {{- with $gTls.acmeServer }}
+        acmeServer: {{ . | quote }}
+        {{- end }}
+        {{- with $gTls.ingressClassName }}
+        ingressClassName: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      {{- end }}
       {{- if hasKey (.root.Values.monitoring | default dict) "networkPolicy" }}
       networkPolicy:
         {{- toYaml .root.Values.monitoring.networkPolicy | nindent 8 }}

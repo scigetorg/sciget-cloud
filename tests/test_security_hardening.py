@@ -664,6 +664,69 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertTrue(argo_vals["cert-manager"]["webhook"]["image"]["digest"].startswith("sha256:"))
         self.assertTrue(argo_vals["cert-manager"]["cainjector"]["image"]["digest"].startswith("sha256:"))
 
+        # HSTS ramped to 1 year without includeSubDomains/preload
+        hsts_mw = next(o for o in tvals["extraObjects"] if o["kind"] == "Middleware" and o["metadata"]["name"] == "hsts")
+        self.assertEqual(hsts_mw["spec"]["headers"]["stsSeconds"], 31536000)
+        self.assertIs(hsts_mw["spec"]["headers"]["stsIncludeSubdomains"], False)
+        self.assertIs(hsts_mw["spec"]["headers"]["stsPreload"], False)
+
+    def test_grafana_tls_cert_loki_14d_retention_and_public_ghcr_pins(self):
+        # 1. Dedicated Grafana domain auto-wires grafanaTls in apps and renders cert-manager Issuer + Certificate
+        ex = ROOT / "examples/openstack-magnum"
+        apps_rendered = helm_template(
+            "apps",
+            "charts/apps",
+            "-n",
+            "argo",
+            "-f", str(ex / "config.yaml"),
+            "-f", str(ex / "org.yaml"),
+            "-f", str(ex / "server.yaml"),
+            "-f", str(ex / "alerts.yaml"),
+            "--set", "monitoring.grafanaDomain=grafana.example.org",
+            "--set", "monitoring.strictRoleMapping=true",
+        )
+        apps_docs = [d for d in yaml.safe_load_all(apps_rendered) if d]
+        mon_app = next(d for d in apps_docs if d["metadata"]["name"] == "monitoring")
+        mon_vals_str = next(s["helm"]["values"] for s in mon_app["spec"]["sources"] if s.get("path") == "charts/monitoring")
+        mon_vals = yaml.safe_load(mon_vals_str)
+        self.assertIs(mon_vals["grafanaTls"]["enabled"], True)
+        self.assertEqual(mon_vals["grafanaTls"]["domain"], "grafana.example.org")
+        self.assertEqual(mon_vals["grafanaTls"]["secretName"], "grafana-tls")
+        self.assertEqual(
+            mon_vals["kube-prometheus-stack"]["grafana"]["ingress"]["tls"][0]["secretName"],
+            "grafana-tls",
+        )
+
+        mon_rendered = helm_template(
+            "monitor",
+            "charts/monitoring",
+            "-n",
+            "monitoring",
+            "--set", "grafanaTls.enabled=true",
+            "--set", "grafanaTls.domain=grafana.example.org",
+            "--set", "grafanaTls.email=ops@example.org",
+        )
+        mon_docs = [d for d in yaml.safe_load_all(mon_rendered) if d]
+        issuer = next(d for d in mon_docs if d["kind"] == "Issuer" and d["metadata"]["name"] == "letsencrypt")
+        cert = next(d for d in mon_docs if d["kind"] == "Certificate" and d["metadata"]["name"] == "grafana-tls")
+        self.assertEqual(issuer["spec"]["acme"]["email"], "ops@example.org")
+        self.assertEqual(cert["spec"]["dnsNames"], ["grafana.example.org"])
+        self.assertEqual(cert["spec"]["secretName"], "grafana-tls")
+
+        # 2. Loki 14-day retention
+        mon_defaults = yaml.safe_load((ROOT / "charts/monitoring/values.yaml").read_text())
+        self.assertEqual(mon_defaults["loki"]["loki"]["limits_config"]["retention_period"], "336h")
+        self.assertIs(mon_defaults["loki"]["loki"]["compactor"]["retention_enabled"], True)
+
+        # 3. Public sciget-cloud GHCR digest pins for lxcfs and ai-ready
+        mounts_defaults = yaml.safe_load((ROOT / "charts/mounts/values.yaml").read_text())
+        self.assertTrue(mounts_defaults["lxcfs"]["image"].startswith("ghcr.io/scigetorg/sciget-cloud/lxcfs:"))
+        self.assertIn("@sha256:", mounts_defaults["lxcfs"]["image"])
+        srv_ex = yaml.safe_load((ROOT / "examples/openstack-magnum/server.yaml").read_text())
+        ai_img = srv_ex["notebookImages"]["ai-ready"]["kubespawnerOverride"]["image"]
+        self.assertTrue(ai_img.startswith("ghcr.io/scigetorg/sciget-cloud/ai-ready:"))
+        self.assertIn("@sha256:", ai_img)
+
     def test_omop_vre_phase1_egress_lockdown_blocks_all_internet_egress(self):
         import tempfile
 
