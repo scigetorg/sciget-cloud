@@ -124,7 +124,11 @@
 {{- $omopClientId := default "service-omop" (get $omopAuth "clientId") -}}
 {{- $omopHubSecretName := default "omop-oauth-secret" (get $omopAuth "hubSecretName") -}}
 {{- $omopRedirectUri := printf "https://%s%s/callback" $omopDomain $omopPathPrefix -}}
-{{- $omopAtlasUrl := ternary (printf "https://%s/atlas/" $omopDomain) "" $omopIngressEnabled -}}
+{{- $omopAtlasSso := and $omopIngressEnabled (default false (get $omopAuth "enabled")) -}}
+{{- $omopAtlasUrl := "" -}}
+{{- if $omopIngressEnabled -}}
+{{- $omopAtlasUrl = ternary (printf "https://%s/WebAPI/user/login/openid" $omopDomain) (printf "https://%s/atlas/" $omopDomain) $omopAtlasSso -}}
+{{- end -}}
 {{- $omopAresUrl := ternary (printf "https://%s/ares/" $omopDomain) "" $omopAresPublic -}}
 {{- $omopCdm := default (dict) (get $omop "cdmPostgres") -}}
 {{- $omopCdmEnabled := true -}}

@@ -1,0 +1,155 @@
+diff --git a/frontend/src/main.ts b/frontend/src/main.ts
+index 33fd8f1..ea65b42 100644
+--- a/frontend/src/main.ts
++++ b/frontend/src/main.ts
+@@ -26,12 +26,20 @@ environment.load().then(() => {
+   store.dispatch(settingsActions.LOAD_SETTINGS_FROM_STORAGE).then(() => {
+     const app = createApp(App);
+     app.config.errorHandler = (err) => {
++      const existing = store.getters.getErrors;
++      if (
++        Array.isArray(existing) &&
++        (existing.some((e) => e?.type === "unexpected") || existing.length >= 5)
++      ) {
++        console.error(err);
++        return;
++      }
+       // Handle the error globally
+       store.dispatch(errorActions.NEW_ERROR, {
+         userMessage: errorMessages.technicalError.codeError,
+-        name: err.name,
+-        details: err.message,
+-        stack: err.stack,
++        name: err?.name || "Error",
++        details: err?.message || String(err),
++        stack: err?.stack || "",
+         type: "unexpected",
+       });
+     };
+diff --git a/frontend/src/processes/exploreReports/ui/ReportsView.vue b/frontend/src/processes/exploreReports/ui/ReportsView.vue
+index d0ebb41..63497b7 100644
+--- a/frontend/src/processes/exploreReports/ui/ReportsView.vue
++++ b/frontend/src/processes/exploreReports/ui/ReportsView.vue
+@@ -100,7 +100,8 @@ onMounted(() => {
+   });
+   store
+     .dispatch(explorerActions.FETCH_INDEX, { route: route.params })
+-    .then(() => {
++    .then((loaded) => {
++      if (!loaded) return;
+       loadViewData();
+       if (!useAnnotationsBackend) {
+         store.dispatch(LOAD_NOTES);
+diff --git a/frontend/src/widgets/error/ui/Error.vue b/frontend/src/widgets/error/ui/Error.vue
+index e169b29..e599908 100644
+--- a/frontend/src/widgets/error/ui/Error.vue
++++ b/frontend/src/widgets/error/ui/Error.vue
+@@ -57,20 +57,20 @@
+             </ul>
+           </div>
+         </div>
+-        <Accordion>
++        <Accordion v-if="technicalDetails.length || technicalMessageText">
+           <AccordionTab header="See technical details">
+-            <div v-if="errorDetails.technicalMessage.errorDetails[0].url">
++            <div v-if="technicalDetails.length">
+               <div
+-                v-for="detail in errorDetails.technicalMessage.errorDetails"
+-                :key="detail.url"
++                v-for="(detail, index) in technicalDetails"
++                :key="detail.url || index"
+               >
+                 <span>Path: </span><span>{{ detail.url }}</span
+                 >, <span>Error code: </span> <span>{{ detail.errorCode }}</span>
+               </div>
+             </div>
+-            <div v-if="errorDetails.technicalMessage.message">
++            <div v-if="technicalMessageText">
+               <span>Message: </span>
+-              <span>{{ errorDetails.technicalMessage.message }}</span>
++              <span>{{ technicalMessageText }}</span>
+             </div>
+           </AccordionTab>
+         </Accordion>
+@@ -103,16 +103,34 @@ function getStackTraceWithoutURL(stack) {
+     .join("\n");
+ }
+ 
++const errorDetails = computed(() => {
++  return errors.value?.[0] ?? null;
++});
++
+ const isUnexpectedError = computed(() => {
+-  return errors.value[0].type === "unexpected";
++  return errorDetails.value?.type === "unexpected";
+ });
+ 
+-const errorDetails = computed(() => {
+-  return errors.value[0];
++const technicalDetails = computed(() => {
++  const tm = errorDetails.value?.technicalMessage;
++  if (!tm) return [];
++  if (Array.isArray(tm.errorDetails)) {
++    return tm.errorDetails.filter((detail) => detail && detail.url);
++  }
++  if (tm.url) {
++    return [{ url: tm.url, errorCode: tm.errorCode }];
++  }
++  return [];
++});
++
++const technicalMessageText = computed(() => {
++  return errorDetails.value?.technicalMessage?.message || "";
+ });
+ 
+ const callStackRows = computed(() => {
+-  return errorDetails.value.stack.split("\n");
++  return typeof errorDetails.value?.stack === "string"
++    ? errorDetails.value.stack.split("\n")
++    : [];
+ });
+ 
+ function redirectToGithub() {
+diff --git a/frontend/src/widgets/explorer/model/store/explorer.module.ts b/frontend/src/widgets/explorer/model/store/explorer.module.ts
+index 0681d0f..55f7f01 100644
+--- a/frontend/src/widgets/explorer/model/store/explorer.module.ts
++++ b/frontend/src/widgets/explorer/model/store/explorer.module.ts
+@@ -104,25 +104,31 @@ const actions = {
+       .then((response) => {
+         commit(SOURCES, response.data.sources);
+         commit(EXPLORER_LOADED);
++        return true;
+       })
+       .catch((error) => {
+         const errorMessage = errorMessages.reportsMissingFiles.index;
+-        const url = error.config.url;
+-        const errorCode = error.response.status;
++        const url = error?.config?.url || getFilePath(params)[INDEX];
++        const errorCode = error?.response?.status ?? "network";
+ 
+         dispatch(errorActions.NEW_ERROR, {
+           userMessage: errorMessage,
+-          technicalMessage: { errorCode, url },
++          technicalMessage: { errorCode, errorDetails: [{ url, errorCode }] },
+           details: url,
+         });
++        return false;
+       });
+   },
+-  [FETCH_QUERY_INDEX]({ commit, dispatch }, params) {
++  [FETCH_QUERY_INDEX]({ commit }, params) {
+     return apiService(getFilePath(params)[EXPORT_QUERY_INDEX], {
+       required: false,
+-    }).then((response) => {
+-      commit(LOAD_QUERY_INDEX, response.data);
+-    });
++    })
++      .then((response) => {
++        commit(LOAD_QUERY_INDEX, response.data);
++      })
++      .catch(() => {
++        // Optional query index may be absent before AresIndexer runs.
++      });
+   },
+ };
+ 

@@ -1,6 +1,10 @@
 {{- if (.Values.ares).enabled }}
 {{- $ares := .Values.ares -}}
-{{- $nginxConf := `
+{{- $secHeaders := `add_header X-Content-Type-Options "nosniff" always;
+      add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+      add_header X-Frame-Options "SAMEORIGIN" always;
+      add_header Content-Security-Policy "frame-ancestors 'self'; connect-src 'self'" always;` -}}
+{{- $nginxTemplate := `
 worker_processes auto;
 pid /tmp/nginx.pid;
 error_log /dev/stderr warn;
@@ -27,7 +31,7 @@ http {
     add_header X-Content-Type-Options "nosniff" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
     add_header X-Frame-Options "SAMEORIGIN" always;
-    add_header Content-Security-Policy "frame-ancestors 'self'" always;
+    add_header Content-Security-Policy "frame-ancestors 'self'; connect-src 'self'" always;
 
     location = /healthz {
       access_log off;
@@ -38,18 +42,19 @@ http {
       return 301 /ares/;
     }
 
-    # Serve ONLY compiled Achilles + DataQualityDashboard + AresIndexer JSON files
-    # from the retained omop-ares-data PVC. Repeat all security headers here because
-    # Nginx location-level add_header overrides server-level add_header inheritance.
-    location ~ ^/ares/data/(.+\.json)$ {
+    # Serve ONLY compiled Achilles + DataQualityDashboard + AresIndexer JSON and CSV
+    # outputs from the retained omop-ares-data PVC. Repeat all security headers in every
+    # location that sets add_header because Nginx drops server-level inheritance.
+    location ~ ^/ares/data/(.+\.(?:json|csv))$ {
       alias /var/lib/ares-data/$1;
       disable_symlinks on;
       autoindex off;
-      default_type application/json;
-      add_header X-Content-Type-Options "nosniff" always;
-      add_header Referrer-Policy "strict-origin-when-cross-origin" always;
-      add_header X-Frame-Options "SAMEORIGIN" always;
-      add_header Content-Security-Policy "frame-ancestors 'self'" always;
+      types {
+        application/json json;
+        text/csv csv;
+      }
+      default_type application/octet-stream;
+      __SEC_HEADERS__
       add_header Cache-Control "private, no-store" always;
     }
 
@@ -57,12 +62,23 @@ http {
       return 403;
     }
 
-    # Serve the compiled OHDSI Ares Vue SPA (from images/ares/Dockerfile).
-    # Trailing =404 avoids an internal rewrite 500 loop when using stock nginx.
+    # Missing hashed assets must 404 rather than falling back to index.html.
+    location /ares/assets/ {
+      alias /usr/share/nginx/html/ares/assets/;
+      autoindex off;
+      try_files $uri =404;
+      __SEC_HEADERS__
+      add_header Cache-Control "public, max-age=31536000, immutable" always;
+    }
+
+    # Serve the compiled OHDSI Ares Vue SPA (hash-routed, from images/ares/Dockerfile).
+    # Revalidate the shell on every load so image swaps pick up new asset hashes.
     location /ares/ {
       alias /usr/share/nginx/html/ares/;
       autoindex off;
       try_files $uri $uri/ /ares/index.html =404;
+      __SEC_HEADERS__
+      add_header Cache-Control "no-cache" always;
     }
 
     location / {
@@ -71,6 +87,7 @@ http {
   }
 }
 ` -}}
+{{- $nginxConf := replace "__SEC_HEADERS__" $secHeaders $nginxTemplate -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:

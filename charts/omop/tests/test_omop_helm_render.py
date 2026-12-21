@@ -123,12 +123,22 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertIn("REVOKE USAGE ON SCHEMA results FROM omop_reader;", cdm_init)
         self.assertIn("'target_cdm_version', '5.5'", cdm_init)
 
-        # Ares Deployment uses Recreate strategy and JSON-only data handler with repeated security headers.
+        # Ares Deployment uses Recreate strategy, JSON+CSV data allowlist, explicit MIME
+        # types, asset 404s, shell no-cache, and repeated security headers.
         self.assertEqual(by_kn[("Deployment", "omop-ares")]["spec"]["strategy"]["type"], "Recreate")
         ares_nginx = by_kn[("ConfigMap", "omop-ares-config")]["data"]["nginx.conf"]
         self.assertIn("disable_symlinks on;", ares_nginx)
         self.assertIn('Cache-Control "private, no-store"', ares_nginx)
-        self.assertIn("location ~ ^/ares/data/(.+\\.json)$", ares_nginx)
+        self.assertIn('Cache-Control "no-cache"', ares_nginx)
+        self.assertIn("location ~ ^/ares/data/(.+\\.(?:json|csv))$", ares_nginx)
+        self.assertIn("application/json json;", ares_nginx)
+        self.assertIn("text/csv csv;", ares_nginx)
+        self.assertIn("location /ares/assets/", ares_nginx)
+        self.assertIn("try_files $uri =404;", ares_nginx)
+        self.assertIn("connect-src 'self'", ares_nginx)
+        # Every location block that defines add_header must repeat all four security headers.
+        self.assertEqual(ares_nginx.count('X-Content-Type-Options "nosniff"'), 4)
+        self.assertEqual(ares_nginx.count('X-Frame-Options "SAMEORIGIN"'), 4)
 
     def test_public_oidc_and_ares_forwardauth_render_cleanly(self):
         docs = _helm_template(
@@ -322,11 +332,83 @@ class OmopHelmRenderTest(unittest.TestCase):
             )
             su_env = jup_vals["jupyterhub"]["singleuser"].get("extraEnv") or {}
             self.assertEqual("SCIDESKTOP_ATLAS_URL" in su_env, omop_on)
+            if omop_on:
+                self.assertEqual(
+                    su_env["SCIDESKTOP_ATLAS_URL"],
+                    "https://omop.example.org/WebAPI/user/login/openid",
+                )
+                self.assertEqual(
+                    su_env["SCIDESKTOP_ARES_URL"],
+                    "https://omop.example.org/ares/",
+                )
             self.assertEqual("SCIDESKTOP_ARES_URL" in su_env, omop_on)
             self.assertEqual("PGHOST" in su_env, omop_on)
             self.assertEqual("SCIDESKTOP_DATA2EVIDENCE_URL" in su_env, d2e_on)
             hub_env = jup_vals["jupyterhub"]["hub"].get("extraEnv") or {}
             self.assertEqual("OMOP_OAUTH_CLIENT_SECRET" in hub_env, omop_on)
+
+    def test_apps_atlas_url_matches_auth_mode_and_atlas_provider(self):
+        ex = REPO_ROOT / "examples" / "openstack-magnum"
+        base = [
+            "apps", "charts/apps", "-n", "argo",
+            "-f", str(ex / "config.yaml"),
+            "-f", str(ex / "org.yaml"),
+            "-f", str(ex / "server.yaml"),
+            "-f", str(ex / "alerts.yaml"),
+            "--set", "omop.enabled=true",
+        ]
+
+        def render_su_env(extra: list[str]) -> dict:
+            docs = _helm_template(base + extra)
+            jup = next(d for d in docs if d["metadata"]["name"] == "jupyter")
+            jup_vals = yaml.safe_load(
+                next(s["helm"]["values"] for s in jup["spec"]["sources"] if s.get("path") == "charts/jupyter")
+            )
+            return jup_vals["jupyterhub"]["singleuser"].get("extraEnv") or {}
+
+        # 1. Public ATLAS + JupyterHub SSO -> direct WebAPI OIDC login URL matching atlas3 config-local.json.
+        oidc_env = render_su_env([
+            "--set", "omop.ingress.enabled=true",
+            "--set", "omop.jupyterhubAuth.enabled=true",
+        ])
+        self.assertEqual(
+            oidc_env["SCIDESKTOP_ATLAS_URL"],
+            "https://omop.example.org/WebAPI/user/login/openid",
+        )
+        omop_docs = _helm_template([
+            "omop", "charts/omop", "-n", "omop",
+            "--set", "existingSecret=omop-secrets",
+            "--set", "domain=omop.example.org",
+            "--set", "email=ops@example.org",
+            "--set", "ingress.enabled=true",
+            "--set", "jupyterhubAuth.enabled=true",
+            "--set", "jupyterhubAuth.hubPublicUrl=https://hub.example.org",
+        ])
+        atlas_cm = next(
+            d for d in omop_docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "omop-atlas3-config"
+        )
+        atlas_cfg = json.loads(atlas_cm["data"]["config-local.json"])
+        self.assertEqual(
+            oidc_env["SCIDESKTOP_ATLAS_URL"],
+            f"https://omop.example.org{atlas_cfg['api']['url']}/{atlas_cfg['authProviders'][0]['url']}",
+        )
+
+        # 2. Public ATLAS with DB auth (no JupyterHub SSO) -> plain /atlas/.
+        db_env = render_su_env([
+            "--set", "omop.ingress.enabled=true",
+            "--set", "omop.jupyterhubAuth.enabled=false",
+            "--set", "omop.auth.allowPublicDbAuth=true",
+        ])
+        self.assertEqual(db_env["SCIDESKTOP_ATLAS_URL"], "https://omop.example.org/atlas/")
+
+        # 3. Public Ares only (ATLAS ingress off) -> no SCIDESKTOP_ATLAS_URL even with jupyterhubAuth=true.
+        ares_only_env = render_su_env([
+            "--set", "omop.ingress.enabled=false",
+            "--set", "omop.ares.ingress.enabled=true",
+            "--set", "omop.jupyterhubAuth.enabled=true",
+        ])
+        self.assertNotIn("SCIDESKTOP_ATLAS_URL", ares_only_env)
+        self.assertEqual(ares_only_env["SCIDESKTOP_ARES_URL"], "https://omop.example.org/ares/")
 
     def test_full_feature_render_preserves_all_services_jobs_and_isolation(self):
         docs = _helm_template(
