@@ -135,35 +135,34 @@ const { spawn } = require("child_process");
 const url = process.argv[2];
 const chromeBin = process.argv[3];
 const userDataDir = process.argv[4];
-const port = 19222 + Math.floor(Math.random() * 1000);
-const stderrChunks = [];
 const proc = spawn(chromeBin, [
-  "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
-  "--no-first-run", "--no-default-browser-check",
+  "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-gpu-sandbox",
+  "--disable-dev-shm-usage", "--no-first-run", "--no-default-browser-check",
+  "--remote-debugging-port=0",
   `--user-data-dir=${userDataDir}`,
-  "--remote-debugging-address=127.0.0.1",
-  `--remote-debugging-port=${port}`, "about:blank",
+  "about:blank",
 ], { stdio: ["ignore", "ignore", "pipe"] });
-proc.stderr.on("data", (c) => {
-  if (stderrChunks.length < 32) stderrChunks.push(c.toString());
-});
 
 async function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
 async function run() {
-  let wsUrl;
-  for (let i = 0; i < 60; i++) {
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/json/list`);
-      const list = await res.json();
-      const page = list.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
-      if (page) { wsUrl = page.webSocketDebuggerUrl; break; }
-    } catch {}
-    await sleep(250);
-  }
-  if (!wsUrl) {
-    throw new Error("Chromium CDP endpoint did not start: " + stderrChunks.join("").slice(-600));
-  }
+  let stderr = "";
+  const wsUrl = await new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error("Chromium CDP endpoint did not start:\n" + stderr.slice(-800))),
+      30000,
+    );
+    proc.stderr.on("data", (chunk) => {
+      stderr += chunk.toString();
+      const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (m) { clearTimeout(timer); resolve(m[1]); }
+    });
+    proc.on("error", (err) => { clearTimeout(timer); reject(err); });
+    proc.on("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Chrome exited early (${code}):\n${stderr.slice(-800)}`));
+    });
+  });
 
   const ws = new WebSocket(wsUrl);
   await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
@@ -172,32 +171,40 @@ async function run() {
   const requests = [];
   const exceptions = [];
   let crashed = false;
+  let sessionId = null;
 
   ws.onmessage = (ev) => {
-    const msg = JSON.parse(ev.data);
+    const msg = JSON.parse(ev.data.toString());
     if (msg.id && pending.has(msg.id)) {
       const { resolve, reject } = pending.get(msg.id);
       pending.delete(msg.id);
       if (msg.error) reject(new Error(msg.error.message));
       else resolve(msg.result);
-    } else if (msg.method === "Network.requestWillBeSent") {
-      requests.push(msg.params.request.url);
-    } else if (msg.method === "Runtime.exceptionThrown") {
-      exceptions.push(msg.params.exceptionDetails?.text || "exception");
-    } else if (msg.method === "Inspector.targetCrashed") {
-      crashed = true;
+    } else if (msg.sessionId === sessionId) {
+      if (msg.method === "Network.requestWillBeSent") {
+        requests.push(msg.params.request.url);
+      } else if (msg.method === "Runtime.exceptionThrown") {
+        exceptions.push(msg.params.exceptionDetails?.text || "exception");
+      } else if (msg.method === "Inspector.targetCrashed") {
+        crashed = true;
+      }
     }
   };
-  const send = (method, params = {}) => new Promise((resolve, reject) => {
+  const send = (method, params = {}, sid = undefined) => new Promise((resolve, reject) => {
     const id = nextId++;
     pending.set(id, { resolve, reject });
-    ws.send(JSON.stringify({ id, method, params }));
+    const payload = { id, method, params };
+    if (sid) payload.sessionId = sid;
+    ws.send(JSON.stringify(payload));
   });
 
-  await send("Page.enable");
-  await send("Network.enable");
-  await send("Runtime.enable");
-  await send("Page.navigate", { url });
+  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+  ({ sessionId } = await send("Target.attachToTarget", { targetId, flatten: true }));
+
+  await send("Page.enable", {}, sessionId);
+  await send("Network.enable", {}, sessionId);
+  await send("Runtime.enable", {}, sessionId);
+  await send("Page.navigate", { url }, sessionId);
 
   // Poll up to 20s for the clean missing-index UI, then hold 2s to ensure stability.
   let text = "";
@@ -207,7 +214,7 @@ async function run() {
     const evalRes = await send("Runtime.evaluate", {
       expression: "document.body ? document.body.innerText : ''",
       returnByValue: true,
-    });
+    }, sessionId);
     text = evalRes.result.value || "";
     if (text.includes("Index file is missing")) break;
     await sleep(250);
