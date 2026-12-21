@@ -1591,7 +1591,7 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
                 forwarded_uri = sanitize_ares_next_path(
                     self.headers.get("X-Forwarded-Uri")
                 )
-                login_url = f"{prefix}/ares-login?{urlencode({'next': forwarded_uri})}"
+                login_url = f"{broker.config.issuer.rstrip('/')}/ares-login?{urlencode({'next': forwarded_uri})}"
                 self.send_response(HTTPStatus.FOUND)
                 self.send_header("Location", login_url)
                 self.send_header("Cache-Control", "no-store")

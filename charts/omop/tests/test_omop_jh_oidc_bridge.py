@@ -340,6 +340,40 @@ class OmopOidcBridgeTest(unittest.TestCase):
         with self.assertRaises(bridge.TokenError):
             broker.handle_token({"grant_type": ["refresh_token"], "refresh_token": [rt2]}, f"Basic {good_basic}")
 
+    def test_verify_redirects_browser_to_absolute_public_ares_login_url(self):
+        import http.client
+        import threading
+
+        cfg = self._make_config(listen_port=0)
+        broker = bridge.OidcBroker(cfg, self.signer, FakeHubClient())
+        handler_cls = bridge.make_handler(broker)
+        server = bridge.BoundedThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "GET",
+                "/jh-auth/verify",
+                headers={
+                    "Accept": "text/html",
+                    "X-Forwarded-Method": "GET",
+                    "X-Forwarded-Uri": "/ares/",
+                },
+            )
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 302)
+            self.assertEqual(
+                resp.getheader("Location"),
+                "https://omop.example.org/jh-auth/ares-login?next=%2Fares%2F",
+            )
+            conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
