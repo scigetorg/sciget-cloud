@@ -129,31 +129,41 @@ if [ "${ARES_BROWSER_CHECK:-0}" = "1" ]; then
 fi
 if [ -n "${chrome}" ] && command -v node >/dev/null 2>&1; then
   echo "Running headless Chromium crash check against empty Ares PVC..."
-  node - "${base}/ares/" "${chrome}" <<'NODE'
+  node - "${base}/ares/" "${chrome}" "${tmp}/chrome-profile" <<'NODE'
 const { spawn } = require("child_process");
 
 const url = process.argv[2];
 const chromeBin = process.argv[3];
+const userDataDir = process.argv[4];
 const port = 19222 + Math.floor(Math.random() * 1000);
+const stderrChunks = [];
 const proc = spawn(chromeBin, [
   "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+  "--no-first-run", "--no-default-browser-check",
+  `--user-data-dir=${userDataDir}`,
+  "--remote-debugging-address=127.0.0.1",
   `--remote-debugging-port=${port}`, "about:blank",
-], { stdio: "ignore" });
+], { stdio: ["ignore", "ignore", "pipe"] });
+proc.stderr.on("data", (c) => {
+  if (stderrChunks.length < 32) stderrChunks.push(c.toString());
+});
 
 async function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
 async function run() {
   let wsUrl;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 60; i++) {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/json/list`);
       const list = await res.json();
       const page = list.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
       if (page) { wsUrl = page.webSocketDebuggerUrl; break; }
     } catch {}
-    await sleep(200);
+    await sleep(250);
   }
-  if (!wsUrl) throw new Error("Chromium CDP endpoint did not start");
+  if (!wsUrl) {
+    throw new Error("Chromium CDP endpoint did not start: " + stderrChunks.join("").slice(-600));
+  }
 
   const ws = new WebSocket(wsUrl);
   await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
