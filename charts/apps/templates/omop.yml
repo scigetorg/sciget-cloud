@@ -28,7 +28,7 @@ values: |
   {{- end }}
   {{- with .cdmPostgres }}
   cdmPostgres:
-    {{- toYaml (pick . "enabled" "database" "sourceKey" "sourceName" "schemas" "allowJupyterNotebooks" "jupyterPodLabels" "allowData2Evidence" "allowReaderResults" "allowReaderScratchWrite" "roleLimits" "persistence" "resources" "bootstrapJob") | nindent 4 }}
+    {{- toYaml (pick . "enabled" "database" "sourceKey" "sourceName" "schemas" "allowJupyterNotebooks" "jupyterPodLabels" "allowData2Evidence" "allowAresReporter" "allowReaderResults" "allowReaderScratchWrite" "roleLimits" "persistence" "resources" "bootstrapJob" "seedJob") | nindent 4 }}
   {{- end }}
   {{- with .atlas }}
   atlas:
@@ -55,6 +55,10 @@ values: |
   {{- with .sharedNfs }}
   sharedNfs:
     {{- toYaml (pick . "enabled" "clusterIP" "size" "storageClassName" "priorityClassName" "allowCidrs" "resources") | nindent 4 }}
+  {{- end }}
+  {{- with .usagiIndexJob }}
+  usagiIndexJob:
+    {{- toYaml (pick . "enabled" "revision" "useSharedNfs" "vocabPvcName" "indexPvcName" "heap" "smokeQuery" "runAsUser" "runAsGroup" "resources") | nindent 4 }}
   {{- end }}
   {{- with .networkPolicy }}
   networkPolicy:

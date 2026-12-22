@@ -654,6 +654,8 @@ class OmopHelmRenderTest(unittest.TestCase):
         ct = pod_spec["containers"][0]
         self.assertEqual(ct["command"], ["Rscript", "/scripts/ares_index.R"])
         env_map = {e["name"]: e for e in ct["env"]}
+        self.assertEqual(env_map["PGUSER"]["value"], "omop_ares")
+        self.assertEqual(env_map["PGPASSWORD"]["valueFrom"]["secretKeyRef"]["key"], "cdm-ares-password")
         self.assertEqual(env_map["SEED_EUNOMIA"]["value"], "false")
         # Least privilege: cdm-etl-password is NOT exposed unless seedEunomia=true.
         self.assertNotIn("ETL_PASSWORD", env_map)
@@ -678,6 +680,271 @@ class OmopHelmRenderTest(unittest.TestCase):
         env_seed = {e["name"]: e for e in ct_seed["env"]}
         self.assertEqual(env_seed["SEED_EUNOMIA"]["value"], "true")
         self.assertEqual(env_seed["ETL_PASSWORD"]["valueFrom"]["secretKeyRef"]["key"], "cdm-etl-password")
+
+    def test_operator_jobs_seed_usagi_and_ares_indexer_with_dedicated_role(self) -> None:
+        docs = _helm_template(
+            [
+                "omop",
+                "charts/omop",
+                "-n",
+                "omop",
+                "--set", "cni=cilium",
+                "--set", "sharedNfs.enabled=true",
+                "--set", "sharedNfs.clusterIP=172.24.20.50",
+                "--set", "secrets.cdmPostgresAdminPassword=p1",
+                "--set", "secrets.cdmEtlPassword=p2",
+                "--set", "secrets.cdmWebapiPassword=p3",
+                "--set", "secrets.cdmReaderPassword=p4",
+                "--set", "secrets.cdmAresPassword=p-ares",
+                "--set", "secrets.webapiPostgresAdminPassword=p5",
+                "--set", "secrets.webapiAdminPassword=p6",
+                "--set", "secrets.webapiAppPassword=p7",
+                "--set", "secrets.webapiJwtSecret=p8",
+                "--set", "cdmPostgres.bootstrapJob.enabled=true",
+                "--set", "cdmPostgres.seedJob.enabled=true",
+                "--set", "cdmPostgres.seedJob.revision=2",
+                "--set", "cdmPostgres.seedJob.dataset=vocab-from-shared-nfs",
+                "--set", "usagiIndexJob.enabled=true",
+                "--set", "usagiIndexJob.revision=3",
+                "--set", "usagiIndexJob.useSharedNfs=true",
+                "--set", "ares.indexerJob.enabled=true",
+                "--set", "ares.indexerJob.revision=4",
+            ]
+        )
+        by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+
+        # Dedicated omop_ares role + pg_trgm extension in init script and Secret.
+        sec = by_kn[("Secret", "omop-secrets")]
+        self.assertEqual(sec["stringData"]["cdm-ares-password"], "p-ares")
+        init_sh = by_kn[("ConfigMap", "omop-cdm-postgres-init")]["data"]["01-init-cdm.sh"]
+        self.assertIn("CREATE EXTENSION IF NOT EXISTS pg_trgm;", init_sh)
+        self.assertIn("CREATE ROLE omop_ares", init_sh)
+        self.assertIn("GRANT SELECT ON ALL TABLES IN SCHEMA cdm, vocab TO omop_ares;", init_sh)
+        self.assertIn("FOR ROLE omop_ares IN SCHEMA results, scratch", init_sh)
+        self.assertIn("OWNER TO omop_ares", init_sh)
+        self.assertIn("REVOKE SELECT ON TABLES FROM omop_reader;", init_sh)
+
+        # CDM Postgres Deployment marks CDM_ARES_PASSWORD optional=true so enabling
+        # allowAresReporter before rotating existingSecret never crashes the DB pod.
+        cdm_dep_env = {
+            e["name"]: e
+            for e in by_kn[("Deployment", "omop-cdm-postgres")]["spec"]["template"]["spec"]["containers"][0]["env"]
+        }
+        self.assertTrue(cdm_dep_env["CDM_ARES_PASSWORD"]["valueFrom"]["secretKeyRef"]["optional"])
+
+        # Nginx blocks dot-directories (.staging-*, .prev-*) under /ares/data/.
+        ares_nginx = by_kn[("ConfigMap", "omop-ares-config")]["data"]["nginx.conf"]
+        self.assertIn("location ~ ^/ares/data/(?:.*/)?\\.", ares_nginx)
+
+        # Bootstrap Job receives CDM_ARES_PASSWORD so it can reconcile existing PVCs.
+        bs_env = {
+            e["name"]: e
+            for e in by_kn[("Job", "omop-cdm-bootstrap-1")]["spec"]["template"]["spec"]["containers"][0]["env"]
+        }
+        self.assertEqual(bs_env["CDM_ARES_PASSWORD"]["valueFrom"]["secretKeyRef"]["key"], "cdm-ares-password")
+
+        # Production ares.indexerJob uses pinned ohdsihades + omop_ares + atomic R entrypoint.
+        ares_job = by_kn[("Job", "omop-ares-indexer-4")]
+        ares_ct = ares_job["spec"]["template"]["spec"]["containers"][0]
+        self.assertIn("ohdsihades", ares_ct["image"])
+        self.assertIn("@sha256:", ares_ct["image"])
+        self.assertEqual(ares_ct["command"], ["Rscript", "/scripts/ares_index.R"])
+        ares_env = {e["name"]: e for e in ares_ct["env"]}
+        self.assertEqual(ares_env["PGUSER"]["value"], "omop_ares")
+        self.assertEqual(ares_env["PGPASSWORD"]["valueFrom"]["secretKeyRef"]["key"], "cdm-ares-password")
+        r_script = by_kn[("ConfigMap", "omop-ares-indexer-script")]["data"]["ares_index.R"]
+        self.assertIn("Achilles::achilles", r_script)
+        self.assertIn("Achilles::exportToAres", r_script)
+        self.assertIn("DataQualityDashboard::executeDqChecks", r_script)
+        self.assertIn("AresIndexer::buildNetworkIndex", r_script)
+        self.assertIn('tempfile(pattern = ".staging-"', r_script)
+        self.assertIn("main <- function()", r_script)
+
+        # Seed scripts create standard vocab PK/B-tree + pg_trgm indexes and valid CDM 5.5 cdm_source row.
+        seed_cm = by_kn[("ConfigMap", "omop-cdm-seed-scripts")]["data"]
+        self.assertIn("source_release_date", seed_cm["run-ddl-and-seed.R"])
+        self.assertIn("cdm_version_concept_id", seed_cm["run-ddl-and-seed.R"])
+        self.assertIn("RSQLite::SQLite()", seed_cm["run-ddl-and-seed.R"])
+        self.assertIn("idx_concept_concept_id", seed_cm["load-vocab-and-index.sh"])
+        self.assertIn("idx_concept_name_trgm", seed_cm["load-vocab-and-index.sh"])
+
+        # Idempotent cdmPostgres.seedJob runs as omop_etl, co-located for sharedNfs vocab.
+        seed_job = by_kn[("Job", "omop-cdm-seed-2")]
+        seed_spec = seed_job["spec"]["template"]["spec"]
+        self.assertFalse(seed_spec["automountServiceAccountToken"])
+        self.assertEqual(
+            seed_spec["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]
+            ["labelSelector"]["matchLabels"],
+            {"app": "omop-shared-nfs"},
+        )
+        seed_init = seed_spec["initContainers"][0]
+        seed_init_env = {e["name"]: e for e in seed_init["env"]}
+        self.assertEqual(seed_init_env["PGUSER"]["value"], "omop_etl")
+        self.assertEqual(seed_init_env["PGPASSWORD"]["valueFrom"]["secretKeyRef"]["key"], "cdm-etl-password")
+        seed_np = by_kn[("NetworkPolicy", "omop-cdm-seed")]
+        # Default allowExternalDownload=false -> DNS + omop-cdm-postgres only (no ipBlock).
+        self.assertFalse(any("ipBlock" in peer for rule in seed_np["spec"]["egress"] for peer in rule["to"]))
+
+        # CDM Postgres allows ingress from omop-cdm-seed and omop-ares-indexer.
+        cdm_from = by_kn[("NetworkPolicy", "omop-cdm-postgres")]["spec"]["ingress"][0]["from"]
+        allowed_apps = {p.get("podSelector", {}).get("matchLabels", {}).get("app") for p in cdm_from}
+        self.assertIn("omop-cdm-seed", allowed_apps)
+        self.assertIn("omop-ares-indexer", allowed_apps)
+
+        # Repeatable usagiIndexJob is air-gapped (ingress=[], egress=[]).
+        usagi_job = by_kn[("Job", "omop-usagi-index-3")]
+        usagi_ct = usagi_job["spec"]["template"]["spec"]["containers"][0]
+        self.assertIn("usagi", usagi_ct["image"])
+        self.assertIn("@sha256:", usagi_ct["image"])
+        usagi_np = by_kn[("NetworkPolicy", "omop-usagi-indexer")]
+        self.assertEqual(usagi_np["spec"]["ingress"], [])
+        self.assertEqual(usagi_np["spec"]["egress"], [])
+
+        # sharedNfs init-dirs creates agent-assets and sciget-catalog subdirectories.
+        nfs_init_cmd = by_kn[("Deployment", "omop-shared-nfs")]["spec"]["template"]["spec"]["initContainers"][0]["command"][2]
+        self.assertIn("agent-assets", nfs_init_cmd)
+        self.assertIn("sciget-catalog", nfs_init_cmd)
+
+    def test_operator_jobs_fail_closed_guards(self) -> None:
+        base = [
+            "helm", "template", "omop", "charts/omop", "-n", "omop",
+            "--set", "existingSecret=omop-secrets",
+        ]
+        for bad_args in (
+            # vocab-from-shared-nfs without sharedNfs.enabled
+            ["--set", "cdmPostgres.seedJob.enabled=true", "--set", "cdmPostgres.seedJob.dataset=vocab-from-shared-nfs"],
+            # vocab-from-pvc without vocabPvcName
+            ["--set", "cdmPostgres.seedJob.enabled=true", "--set", "cdmPostgres.seedJob.dataset=vocab-from-pvc"],
+            # usagiIndexJob with useSharedNfs=true without sharedNfs.enabled
+            ["--set", "usagiIndexJob.enabled=true", "--set", "usagiIndexJob.useSharedNfs=true"],
+            # usagiIndexJob with invalid heap string
+            ["--set", "usagiIndexJob.enabled=true", "--set", "usagiIndexJob.useSharedNfs=false", "--set", "usagiIndexJob.heap=2g;rm -rf /"],
+            # ares.indexerJob with unpinned image override
+            ["--set", "ares.indexerJob.enabled=true", "--set", "ares.indexerJob.image=ohdsi/hades:latest"],
+        ):
+            proc = subprocess.run(
+                base + bad_args, cwd=REPO_ROOT, capture_output=True, text=True, check=False
+            )
+            self.assertNotEqual(proc.returncode, 0, f"Expected failure for {bad_args}")
+
+    def test_agent_assets_oa_config_and_offline_sciget_catalog_wiring(self) -> None:
+        ex = REPO_ROOT / "examples" / "openstack-magnum"
+        # 1. Valid wiring through charts/apps -> charts/mounts + charts/jupyter.
+        apps_docs = _helm_template(
+            [
+                "apps", "charts/apps", "-n", "argo",
+                "-f", str(ex / "config.yaml"),
+                "-f", str(ex / "org.yaml"),
+                "-f", str(ex / "server.yaml"),
+                "-f", str(ex / "alerts.yaml"),
+                "--set", "omop.enabled=true",
+                "--set", "omopStorage.onlyForImages[0]=ghcr.io/scigetorg/omopdesktop",
+                "--set", "omopStorage.agentAssets.enabled=true",
+                "--set", "omopStorage.agentAssets.nfs.server=172.24.20.50",
+                "--set", "omopStorage.agentAssets.nfs.path=/agent-assets",
+                "--set", "omopStorage.agentAssets.oaConfigPath=/omop/agent-assets/omop-config.toml",
+                "--set", "omopStorage.scigetCatalog.enabled=true",
+                "--set", "omopStorage.scigetCatalog.nfs.server=172.24.20.50",
+                "--set", "omopStorage.scigetCatalog.nfs.path=/sciget-catalog",
+                "--set", "omop.agents.enabled=true",
+                "--set", "omop.agents.groundworkersTransport=stdio",
+                "--set", "omop.agents.groundworkersVersion=0.19.1",
+                "--set", "jupyter.offlineScigetCatalog.enabled=true",
+                "--set", "jupyter.offlineScigetCatalog.existingClaim=omop-sciget-catalog",
+            ]
+        )
+        mounts_app = next(d for d in apps_docs if d["metadata"]["name"] == "mounts")
+        mounts_vals = mounts_app["spec"]["source"]["helm"]["values"]
+        jup_app = next(d for d in apps_docs if d["metadata"]["name"] == "jupyter")
+        jup_vals_str = next(s["helm"]["values"] for s in jup_app["spec"]["sources"] if s.get("path") == "charts/jupyter")
+        jup_vals = yaml.safe_load(jup_vals_str)
+
+        # Agent opt-in is scoped under custom.omopAgents (never leaked into global singleuser.extraEnv).
+        su_env = jup_vals["jupyterhub"]["singleuser"].get("extraEnv") or {}
+        self.assertNotIn("OMOP_AGENTS_ENABLE", su_env)
+        self.assertNotIn("OA_CONFIG_PATH", su_env)
+        custom = jup_vals["jupyterhub"]["custom"]
+        self.assertTrue(custom["omopStorage"]["agentAssets"]["enabled"])
+        self.assertEqual(custom["omopStorage"]["agentAssets"]["oaConfigPath"], "/omop/agent-assets/omop-config.toml")
+        self.assertTrue(custom["omopAgents"]["enabled"])
+        self.assertEqual(custom["omopAgents"]["groundworkersTransport"], "stdio")
+        self.assertEqual(custom["omopAgents"]["groundworkersVersion"], "0.19.1")
+        self.assertEqual(custom["omopAgents"]["onlyForImages"], ["ghcr.io/scigetorg/omopdesktop"])
+        self.assertTrue(custom["offlineScigetCatalog"]["enabled"])
+        self.assertEqual(custom["offlineScigetCatalog"]["existingClaim"], "omop-sciget-catalog")
+
+        # Render charts/mounts and verify omop-agent-assets & omop-sciget-catalog ROX PVs/PVCs.
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml") as mf:
+            mf.write(mounts_vals)
+            mf.flush()
+            m_docs = _helm_template(["mounts", "charts/mounts", "-n", "jupyter", "-f", mf.name])
+        m_kn = {(d["kind"], d["metadata"]["name"]): d for d in m_docs}
+        for name, expected_path in (("omop-agent-assets", "/agent-assets"), ("omop-sciget-catalog", "/sciget-catalog")):
+            pv = m_kn[("PersistentVolume", name)]
+            self.assertEqual(pv["spec"]["nfs"]["path"], expected_path)
+            self.assertTrue(pv["spec"]["nfs"]["readOnly"])
+            self.assertIn(("PersistentVolumeClaim", name), m_kn)
+
+        # Render charts/jupyter offline-sciget-catalog ConfigMap.
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml") as jf:
+            jf.write(jup_vals_str)
+            jf.flush()
+            j_docs = _helm_template(["jupyter", "charts/jupyter", "-n", "jupyter", "-f", jf.name])
+        cm = next(d for d in j_docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "jupyter-offline-sciget-catalogs")
+        cats = json.loads(cm["data"]["catalogs.json"])
+        self.assertEqual([c["name"] for c in cats], ["omop", "datascience"])
+        self.assertEqual(cats[0]["url"], "/etc/sciget/offline-catalog/domains.json")
+
+        # 2. Fail-closed checks: stdio without agentAssets, OA_CONFIG_PATH escaping dir, offlineCatalog missing source.
+        for bad_args in (
+            ["--set", "omop.enabled=true", "--set", "omop.agents.enabled=true", "--set", "omop.agents.groundworkersTransport=stdio"],
+            [
+                "--set", "omop.enabled=true",
+                "--set", "omopStorage.agentAssets.enabled=true",
+                "--set", "omopStorage.agentAssets.nfs.server=172.24.20.50",
+                "--set", "omopStorage.agentAssets.nfs.path=/agent-assets",
+                "--set", "omopStorage.agentAssets.oaConfigPath=/tmp/evil.toml",
+            ],
+            ["--set", "omop.enabled=true", "--set", "omop.agents.enabled=true", "--set", "omop.agents.groundworkersTransport=http"],
+        ):
+            proc = subprocess.run(
+                [
+                    "helm", "template", "apps", "charts/apps", "-n", "argo",
+                    "-f", str(ex / "config.yaml"),
+                    "-f", str(ex / "org.yaml"),
+                    "-f", str(ex / "server.yaml"),
+                    "-f", str(ex / "alerts.yaml"),
+                    *bad_args,
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, f"Expected failure for {bad_args}")
+
+        for bad_jup in (
+            ["--set", "offlineScigetCatalog.enabled=true"],
+            [
+                "--set", "offlineScigetCatalog.enabled=true",
+                "--set", "offlineScigetCatalog.existingClaim=a",
+                "--set", "offlineScigetCatalog.existingConfigMap=b",
+            ],
+            [
+                "--set", "offlineScigetCatalog.enabled=true",
+                "--set", "offlineScigetCatalog.existingClaim=a",
+                "--set", "offlineScigetCatalog.mountPath=/etc/sciget",
+            ],
+        ):
+            proc = subprocess.run(
+                ["helm", "template", "jupyter", "charts/jupyter", "-n", "jupyter", *bad_jup],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, f"Expected failure for {bad_jup}")
 
 
 if __name__ == "__main__":

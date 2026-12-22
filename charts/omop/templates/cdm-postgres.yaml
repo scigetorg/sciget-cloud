@@ -20,9 +20,13 @@
 {{- $webapiConn := default 30 $limits.webapiConnectionLimit -}}
 {{- $webapiTimeout := default "15min" $limits.webapiStatementTimeout -}}
 {{- $webapiTemp := default "4GB" $limits.webapiTempFileLimit -}}
+{{- $aresConn := default 10 $limits.aresConnectionLimit -}}
+{{- $aresTimeout := default "30min" $limits.aresStatementTimeout -}}
+{{- $aresTemp := default "8GB" $limits.aresTempFileLimit -}}
 {{- $allowReaderResults := default false $cdm.allowReaderResults -}}
 {{- $allowScratchWrite := default false $cdm.allowReaderScratchWrite -}}
 {{- $allowD2e := default false $cdm.allowData2Evidence -}}
+{{- $allowAres := or (default false $cdm.allowAresReporter) (default false ((.Values.ares).indexerJob).enabled) -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -40,6 +44,9 @@ data:
     {{- if $allowD2e }}
     : "${CDM_D2E_PASSWORD:?CDM_D2E_PASSWORD must be set when allowData2Evidence=true}"
     {{- end }}
+    {{- if $allowAres }}
+    : "${CDM_ARES_PASSWORD:?CDM_ARES_PASSWORD must be set when allowAresReporter=true or ares.indexerJob.enabled=true}"
+    {{- end }}
     PG_CONN_ARGS=(--username "${POSTGRES_USER:-postgres}")
     if [[ -n "${PGHOST:-}" ]]; then
       PG_CONN_ARGS+=(--host "$PGHOST" --port "${PGPORT:-5432}")
@@ -50,6 +57,9 @@ data:
       -v reader_pw="$CDM_READER_PASSWORD" \
       {{- if $allowD2e }}
       -v d2e_pw="$CDM_D2E_PASSWORD" \
+      {{- end }}
+      {{- if $allowAres }}
+      -v ares_pw="$CDM_ARES_PASSWORD" \
       {{- end }}
       <<'SQL'
     SELECT format('CREATE ROLE omop_etl LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', :'etl_pw')
@@ -77,12 +87,21 @@ data:
     ALTER ROLE omop_d2e SET temp_file_limit = {{ $webapiTemp | squote }};
     {{- end }}
 
+    {{- if $allowAres }}
+    SELECT format('CREATE ROLE omop_ares LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE CONNECTION LIMIT {{ $aresConn }} PASSWORD %L', :'ares_pw')
+    WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'omop_ares')\gexec
+    SELECT format('ALTER ROLE omop_ares WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE CONNECTION LIMIT {{ $aresConn }} PASSWORD %L', :'ares_pw')\gexec
+    ALTER ROLE omop_ares SET statement_timeout = {{ $aresTimeout | squote }};
+    ALTER ROLE omop_ares SET temp_file_limit = {{ $aresTemp | squote }};
+    {{- end }}
+
     SELECT 'CREATE DATABASE {{ $db }} OWNER omop_etl'
     WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = '{{ $db }}')\gexec
     ALTER DATABASE {{ $db }} OWNER TO omop_etl;
     SQL
 
     psql -v ON_ERROR_STOP=1 "${PG_CONN_ARGS[@]}" --dbname {{ $db }} <<'SQL'
+    CREATE EXTENSION IF NOT EXISTS pg_trgm;
     REVOKE CREATE ON SCHEMA public FROM PUBLIC;
     REVOKE TEMP ON DATABASE {{ $db }} FROM PUBLIC;
     GRANT TEMP ON DATABASE {{ $db }} TO omop_etl, omop_webapi;
@@ -130,6 +149,49 @@ data:
       GRANT SELECT ON TABLES TO omop_d2e;
     {{- end }}
 
+    {{- if $allowAres }}
+    -- Dedicated Ares/Achilles/DQD reporting role: read-only on cdm & vocab,
+    -- write on results & scratch (never reusing omop_etl or omop_webapi).
+    GRANT CONNECT, TEMP ON DATABASE {{ $db }} TO omop_ares;
+    GRANT USAGE ON SCHEMA {{ $cdmSchema }}, {{ $vocabSchema }} TO omop_ares;
+    GRANT SELECT ON ALL TABLES IN SCHEMA {{ $cdmSchema }}, {{ $vocabSchema }} TO omop_ares;
+    GRANT USAGE, CREATE ON SCHEMA {{ $resultsSchema }}, {{ $scratchSchema }} TO omop_ares;
+    GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA {{ $resultsSchema }}, {{ $scratchSchema }} TO omop_ares;
+    GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA {{ $resultsSchema }}, {{ $scratchSchema }} TO omop_ares;
+    ALTER DEFAULT PRIVILEGES FOR ROLE omop_etl IN SCHEMA {{ $cdmSchema }}, {{ $vocabSchema }}
+      GRANT SELECT ON TABLES TO omop_ares;
+    ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA {{ $cdmSchema }}, {{ $vocabSchema }}
+      GRANT SELECT ON TABLES TO omop_ares;
+    ALTER DEFAULT PRIVILEGES FOR ROLE omop_etl IN SCHEMA {{ $resultsSchema }}, {{ $scratchSchema }}
+      GRANT ALL PRIVILEGES ON TABLES TO omop_ares;
+    ALTER DEFAULT PRIVILEGES FOR ROLE omop_webapi IN SCHEMA {{ $resultsSchema }}, {{ $scratchSchema }}
+      GRANT ALL PRIVILEGES ON TABLES TO omop_ares;
+    ALTER DEFAULT PRIVILEGES FOR ROLE omop_ares IN SCHEMA {{ $resultsSchema }}, {{ $scratchSchema }}
+      GRANT ALL PRIVILEGES ON TABLES TO omop_webapi;
+    -- Transfer existing Achilles/DQD tables in results to omop_ares on upgrade so
+    -- omop_ares can DROP/recreate them while omop_webapi retains full SELECT/DML access.
+    DO $$
+    DECLARE r RECORD;
+    BEGIN
+      FOR r IN
+        SELECT tablename FROM pg_tables
+        WHERE schemaname = {{ $resultsSchema | squote }}
+          AND (tablename LIKE 'achilles_%' OR tablename = 'dqdashboard_results')
+      LOOP
+        EXECUTE format('ALTER TABLE %I.%I OWNER TO omop_ares', {{ $resultsSchema | squote }}, r.tablename);
+        EXECUTE format('GRANT ALL PRIVILEGES ON TABLE %I.%I TO omop_webapi', {{ $resultsSchema | squote }}, r.tablename);
+      END LOOP;
+    END
+    $$;
+    {{- if $allowReaderResults }}
+    ALTER DEFAULT PRIVILEGES FOR ROLE omop_ares IN SCHEMA {{ $resultsSchema }}
+      GRANT SELECT ON TABLES TO omop_reader;
+    {{- else }}
+    ALTER DEFAULT PRIVILEGES FOR ROLE omop_ares IN SCHEMA {{ $resultsSchema }}
+      REVOKE SELECT ON TABLES FROM omop_reader;
+    {{- end }}
+    {{- end }}
+
     -- Default privileges for tables created by either omop_etl or postgres.
     ALTER DEFAULT PRIVILEGES FOR ROLE omop_etl IN SCHEMA {{ $cdmSchema }}, {{ $vocabSchema }}
       GRANT SELECT ON TABLES TO omop_webapi, omop_reader;
@@ -166,6 +228,9 @@ data:
     GRANT SELECT ON TABLE {{ $cdmSchema }}.sciget_vre_metadata TO omop_webapi, omop_reader;
     {{- if $allowD2e }}
     GRANT SELECT ON TABLE {{ $cdmSchema }}.sciget_vre_metadata TO omop_d2e;
+    {{- end }}
+    {{- if $allowAres }}
+    GRANT SELECT ON TABLE {{ $cdmSchema }}.sciget_vre_metadata TO omop_ares;
     {{- end }}
     SQL
 ---
@@ -250,6 +315,15 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: cdm-d2e-password
+                  optional: true
+            {{- end }}
+            {{- if $allowAres }}
+            - name: CDM_ARES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-ares-password
+                  optional: true
             {{- end }}
           startupProbe:
             exec:

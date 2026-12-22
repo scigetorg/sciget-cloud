@@ -1,0 +1,213 @@
+{{- $job := .Values.usagiIndexJob | default dict -}}
+{{- $enabled := false -}}
+{{- if hasKey $job "enabled" -}}
+{{- if not (kindIs "bool" $job.enabled) -}}
+{{- fail "charts/omop: usagiIndexJob.enabled must be a boolean" -}}
+{{- end -}}
+{{- $enabled = $job.enabled -}}
+{{- end -}}
+{{- if $enabled }}
+{{- $usagiImage := .Values.images.usagi -}}
+{{- if not (contains "@sha256:" $usagiImage) -}}
+{{- fail "charts/omop: images.usagi must be pinned by @sha256: digest" -}}
+{{- end -}}
+{{- $rev := toString (default "1" $job.revision) -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $rev) -}}
+{{- fail (printf "charts/omop: invalid usagiIndexJob.revision %q (must be DNS-1123 lowercase alphanumeric)" $rev) -}}
+{{- end -}}
+{{- $useSharedNfs := true -}}
+{{- if hasKey $job "useSharedNfs" -}}
+{{- if not (kindIs "bool" $job.useSharedNfs) -}}
+{{- fail "charts/omop: usagiIndexJob.useSharedNfs must be a boolean" -}}
+{{- end -}}
+{{- $useSharedNfs = $job.useSharedNfs -}}
+{{- end -}}
+{{- if and $useSharedNfs (not (default false (.Values.sharedNfs).enabled)) -}}
+{{- fail "charts/omop: usagiIndexJob.useSharedNfs=true requires sharedNfs.enabled=true (or set useSharedNfs=false with vocabPvcName and indexPvcName)" -}}
+{{- end -}}
+{{- $vocabPvc := trim (default "omop-vocabularies-rw" $job.vocabPvcName) -}}
+{{- $indexPvc := trim (default "omop-usagi-index-rw" $job.indexPvcName) -}}
+{{- if and (not $useSharedNfs) (or (empty $vocabPvc) (empty $indexPvc)) -}}
+{{- fail "charts/omop: usagiIndexJob.vocabPvcName and usagiIndexJob.indexPvcName must be set when useSharedNfs=false" -}}
+{{- end -}}
+{{- $heap := trim (default "2g" $job.heap) -}}
+{{- if not (regexMatch "^[0-9]+[mMgG]$" $heap) -}}
+{{- fail (printf "charts/omop: invalid usagiIndexJob.heap %q (expected e.g. '2g' or '4096m')" $heap) -}}
+{{- end -}}
+{{- $smokeQuery := trim (default "hemorrhage" $job.smokeQuery) -}}
+{{- $uid := int (default 0 $job.runAsUser) -}}
+{{- $gid := int (default 0 $job.runAsGroup) -}}
+{{- $resources := $job.resources | default (dict "requests" (dict "cpu" "500m" "memory" "1Gi") "limits" (dict "cpu" "2" "memory" "3Gi")) }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ printf "omop-usagi-index-%s" $rev | quote }}
+  labels:
+    app: omop-usagi-indexer
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 3600
+  template:
+    metadata:
+      labels:
+        app: omop-usagi-indexer
+        {{- include "omop.labels" . | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $useSharedNfs }}
+      # Co-locate with omop-shared-nfs so both can mount the ReadWriteOnce omop-shared-nfs-data PVC.
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: omop-shared-nfs
+              topologyKey: kubernetes.io/hostname
+      {{- end }}
+      securityContext:
+        runAsUser: {{ $uid }}
+        runAsGroup: {{ $gid }}
+        {{- if ne $uid 0 }}
+        runAsNonRoot: true
+        {{- end }}
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: usagi-build-index
+          image: {{ $usagiImage | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+              {{- if eq $uid 0 }}
+              add:
+                - CHOWN
+                - FOWNER
+                - DAC_OVERRIDE
+              {{- end }}
+          env:
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+            - name: USAGI_HEAP
+              value: {{ $heap | quote }}
+            - name: SMOKE_QUERY
+              value: {{ $smokeQuery | quote }}
+            - name: JOB_REV
+              value: {{ $rev | quote }}
+            {{- if $useSharedNfs }}
+            - name: VOCAB_DIR
+              value: /export/vocabularies
+            - name: TARGET_INDEX_DIR
+              value: /export/usagi-index
+            - name: STAGING_PARENT
+              value: /export
+            {{- else }}
+            - name: VOCAB_DIR
+              value: /vocabularies
+            - name: TARGET_INDEX_DIR
+              value: /usagi-index
+            - name: STAGING_PARENT
+              value: /usagi-index
+            {{- end }}
+          command:
+            - /bin/bash
+            - -euo
+            - pipefail
+            - -c
+            - |
+              if [ ! -f "${VOCAB_DIR}/CONCEPT.csv" ]; then
+                echo "[usagi-indexer] ERROR: ${VOCAB_DIR}/CONCEPT.csv not found" >&2
+                exit 1
+              fi
+              staging="${STAGING_PARENT}/.usagi-index-staging-${JOB_REV}-$$"
+              backup="${STAGING_PARENT}/.usagi-index-prev-${JOB_REV}-$$"
+              cleanup() {
+                rm -rf "$staging"
+              }
+              trap cleanup EXIT
+              mkdir -p "$staging"
+              echo "[usagi-indexer] Building Usagi index from ${VOCAB_DIR} into ${staging} (heap=${USAGI_HEAP})..."
+              usagi-build-index "$VOCAB_DIR" "$staging"
+              if [ ! -d "${staging}/mainIndex" ] || [ ! -d "${staging}/sleepyCat" ]; then
+                echo "[usagi-indexer] ERROR: mainIndex or sleepyCat missing after build" >&2
+                exit 1
+              fi
+              if [ -n "${SMOKE_QUERY}" ]; then
+                echo "[usagi-indexer] Smoke-testing index with query '${SMOKE_QUERY}'..."
+                hit="$(usagi-build-index --search "$staging" "$SMOKE_QUERY" 5)"
+                echo "$hit"
+                if ! printf '%s\n' "$hit" | grep -q $'\t'; then
+                  echo "[usagi-indexer] ERROR: smoke search returned no structured concept hits" >&2
+                  exit 1
+                fi
+              fi
+              if [ "$(id -u)" -eq 0 ]; then
+                chown -R 0:0 "$staging"
+              fi
+              chmod -R a+rX,go-w "$staging"
+              # Always preserve TARGET_INDEX_DIR's directory inode so active NFSv4
+              # mounts on server:/usagi-index never hit ESTALE. Swap each index entry
+              # in place on the same filesystem.
+              mkdir -p "$TARGET_INDEX_DIR"
+              if [ "$(id -u)" -eq 0 ]; then
+                chown 0:0 "$TARGET_INDEX_DIR"
+              fi
+              chmod 0755 "$TARGET_INDEX_DIR"
+              for item in mainIndex sleepyCat ConceptClassIds.txt DomainIds.txt VocabularyIds.txt vocabularyVersion.txt; do
+                if [ -e "${staging}/${item}" ]; then
+                  prev="${TARGET_INDEX_DIR}/.${item}.prev-$$"
+                  rm -rf "$prev"
+                  if [ -e "${TARGET_INDEX_DIR}/${item}" ]; then
+                    mv "${TARGET_INDEX_DIR}/${item}" "$prev"
+                  fi
+                  if ! mv "${staging}/${item}" "${TARGET_INDEX_DIR}/${item}"; then
+                    [ -e "$prev" ] && mv "$prev" "${TARGET_INDEX_DIR}/${item}"
+                    exit 1
+                  fi
+                  rm -rf "$prev"
+                fi
+              done
+              echo "[usagi-indexer] Published Usagi index at ${TARGET_INDEX_DIR}:"
+              ls -la "$TARGET_INDEX_DIR"
+          resources:
+            {{- toYaml $resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if $useSharedNfs }}
+            - name: shared-nfs
+              mountPath: /export
+            {{- else }}
+            - name: vocab-source
+              mountPath: /vocabularies
+              readOnly: true
+            - name: index-target
+              mountPath: /usagi-index
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if $useSharedNfs }}
+        - name: shared-nfs
+          persistentVolumeClaim:
+            claimName: omop-shared-nfs-data
+        {{- else }}
+        - name: vocab-source
+          persistentVolumeClaim:
+            claimName: {{ $vocabPvc | quote }}
+            readOnly: true
+        - name: index-target
+          persistentVolumeClaim:
+            claimName: {{ $indexPvc | quote }}
+        {{- end }}
+{{- end }}

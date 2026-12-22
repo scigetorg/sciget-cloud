@@ -119,6 +119,14 @@ flowchart LR
    - `omopStorage.usagiIndex` -> `USAGI_INDEX_DIR=/data/omop/usagi-index`
    - `omopStorage.etlData` -> `OMOP_ETL_DATA_DIR=/data/omop/etl-source`
    - `omopStorage.jdbcDrivers` -> `WHITERABBIT_EXTRA_JDBC_DIR=/data/omop/jdbc-drivers`
+   - `omopStorage.agentAssets` -> `OMOP_AGENT_ASSETS_DIR=/omop/agent-assets`
+     (strict RO mount, owned `0:0`, `go-w`; `39-omop-runtime.sh` auto-discovers
+     `omop-config.toml` or validates an explicit `oaConfigPath` `.toml` inside
+     this directory; pair with opt-in `omop.agents.enabled: true` +
+     `groundworkersTransport: stdio` + optional `groundworkersVersion` when
+     enabling the Phase 2 Groundworkers stdio MCP pilot—default OFF)
+   - `omopStorage.scigetCatalog` -> optional `omop-sciget-catalog` ROX PVC
+     consumed by `jupyter.offlineScigetCatalog` for `egressLockdown` sessions
    - Always mounted `readOnly: true` (enforcing `ST_RDONLY` as required by
      `omopdesktop`'s `39-omop-runtime.sh`). Multi-node clusters MUST back these
      with NFS (`nfs.server`/`nfs.path`), S3 CSI (`s3.bucketName`, which
@@ -285,29 +293,74 @@ empty PVC. When rotating database passwords on existing volumes:
      unapproved/revoked Hub users, and isolates user cohorts/concept sets when
      `auth.defaultGlobalReadPermissions: false`.
 
-## Building shared reference assets & Ares outputs
+## Building shared reference assets, repeatable operator Jobs & benchmarking
 
-- **Pre-built Usagi Athena vocabulary index:** Download only licensed/approved
-  vocabularies from Athena (confirm licensing with Adelaide University for
-  SNOMED CT-AU, AMT, ICD-10-AM/ACHI; for ETL teaching use open ICD-10/PBS/AMT
-  proxies per briefing). Build the Usagi index once on an operator staging
-  machine and publish it to the read-only `omop-usagi-index` share so user
-  sessions read `$USAGI_INDEX_DIR` directly instead of rebuilding per session.
-- **Ares UI & Achilles/DQD outputs:** Build and pin the static Ares SPA image
-  from `images/ares/Dockerfile` (published via `.github/workflows/ares-image.yml`),
-  then run Achilles, DataQualityDashboard, and AresIndexer via
-  `ares.indexerJob` (inside namespace `omop` with write access to
-  `omop-ares-data`). When `ares.indexerJob.command` is omitted, the Job executes
-  the bundled `charts/omop/files/ares_index.R` script against a digest-pinned
-  HADES image (for example `ghcr.io/neurodesk/ohdsihades:1.23.0@sha256:...`).
-  Set `ares.indexerJob.seedEunomia: true` on an empty training cluster to
-  idempotently seed Eunomia `GiBleed` v5.5 before indexing (leaving it `false`
-  keeps `cdm-etl-password` out of the indexer Job). After indexing, initialize
-  WebAPI's cohort and concept-count tables in `results` using `/WebAPI/ddl/results`
-  and `/WebAPI/ddl/achilles` (applied as `omop_webapi`) and call
-  `/WebAPI/source/refresh` so ATLAS Data Sources, Vocabulary counts, and Cohort
-  Generation all work immediately. `omop-ares` mounts `omop-ares-data` read-only
-  at `/var/lib/ares-data` and serves it under `/ares/data/`.
+- **Idempotent CDM DDL / vocabulary / fixture seeding (`cdmPostgres.seedJob`):**
+  Runs as `omop_etl` (`cdm-etl-password`), creates pinned OMOP CDM v5.5 DDL via
+  `CommonDataModel::executeDdl`, optionally loads Athena TSV vocabularies
+  (`dataset: vocab-from-shared-nfs` or `vocab-from-pvc`) or the pre-baked open
+  Eunomia `GiBleed` fixture (`dataset: eunomia-gibleed`), builds standard OMOP
+  vocabulary PK/B-tree and `pg_trgm` GIN search indexes
+  (`idx_concept_name_trgm`, `idx_concept_code_trgm`,
+  `idx_concept_synonym_name_trgm`), and records `seed_revision` in
+  `cdm.sciget_vre_metadata`. Bump `cdmPostgres.seedJob.revision` to re-run.
+- **Repeatable Usagi index builder (`usagiIndexJob`):**
+  Air-gapped Job (`ingress: []`, `egress: []`) using digest-pinned
+  `ghcr.io/neurodesk/usagi:1.4.3`. Builds the Usagi BerkeleyDB/Lucene index
+  into a sibling staging directory, smoke-tests it with
+  `usagi-build-index --search`, applies `0:0` + `a+rX,go-w`, and swaps entries
+  in-place into `omop-shared-nfs-data:/export/usagi-index` (`useSharedNfs: true`)
+  or an external NFS `writerPvc` (`useSharedNfs: false`) without replacing the
+  mounted directory inode. Download only licensed/approved vocabularies from
+  Athena (confirm licensing with Adelaide University for SNOMED CT-AU, AMT,
+  ICD-10-AM/ACHI).
+- **Production Ares reporting Job (`ares.indexerJob` + `omop_ares` role):**
+  Build and pin the static Ares SPA image from `images/ares/Dockerfile`
+  (published via `.github/workflows/ares-image.yml`), then run Achilles,
+  DataQualityDashboard, and AresIndexer via `ares.indexerJob` (inside namespace
+  `omop` with write access to `omop-ares-data`). The Job authenticates as the
+  dedicated least-privilege `omop_ares` role (`cdm-ares-password` in
+  `omop-secrets`, read-only on `cdm`/`vocab`, write on `results`/`scratch`) and
+  runs the bundled `charts/omop/files/ares_index.R` atomic reporting entrypoint
+  against digest-pinned `images.ohdsihades`. Set `ares.indexerJob.seedEunomia: true`
+  on an empty training cluster to idempotently seed Eunomia `GiBleed` v5.5 before
+  indexing (leaving it `false` keeps `cdm-etl-password` out of the indexer Job).
+  When enabling on an existing PVC, first add `cdm-ares-password` to
+  `omop-secrets` and bump `cdmPostgres.bootstrapJob.revision` so `omop_ares`,
+  `pg_trgm`, and `results.achilles_*` ownership are reconciled. After indexing,
+  initialize WebAPI's cohort/concept-count tables via `/WebAPI/ddl/results` and
+  `/WebAPI/ddl/achilles` (applied as `omop_webapi`) and call
+  `/WebAPI/source/refresh`. `omop-ares` mounts `omop-ares-data` read-only at
+  `/var/lib/ares-data` and serves it under `/ares/data/` (blocking dot-paths).
+- **WebAPI vocabulary search benchmark (`scripts/omop/bench_vocab_search.py`):**
+  Benchmarks WebAPI `/vocabulary/<sourceKey>/search` (or direct PostgreSQL
+  `pg_trgm` queries) across workshop concurrency levels and evaluates the
+  `p95 > 2000 ms` trigger before deciding whether Solr or Hecate is needed:
+  ```bash
+  WEBAPI_BEARER_TOKEN="<jwt>" python3 scripts/omop/bench_vocab_search.py \
+    --base-url https://omop.example.org/WebAPI \
+    --source-key OMOP_CDM_V55 \
+    --concurrency 1,5,10,25 --requests-per-worker 10
+  ```
+- **Offline `sciget` catalog mirror (`jupyter.offlineScigetCatalog`):**
+  For `egressLockdown` sessions (where singleuser pods cannot reach
+  `apps-catalog.scigetorg.workers.dev`), build a flat offline mirror with
+  `scripts/omop/sync_sciget_catalog_mirror.py`:
+  ```bash
+  python3 scripts/omop/sync_sciget_catalog_mirror.py \
+    --domains omop,datascience \
+    --output-configmap /tmp/omop-sciget-catalog.yaml
+  kubectl apply -f /tmp/omop-sciget-catalog.yaml
+  ```
+  Then enable `jupyter.offlineScigetCatalog` (`existingConfigMap: omop-sciget-catalog`
+  or `existingClaim: omop-sciget-catalog` backed by `omop-shared-nfs:/sciget-catalog`).
+  On multi-domain clusters, set `jupyter.offlineScigetCatalog.onlyForImages`
+  (e.g. `["ghcr.io/scigetorg/omopdesktop"]`) so non-OMOP desktop profiles keep
+  their own `/etc/sciget/catalogs.json`.
+  The KubeSpawner hook mounts the catalog read-only at
+  `/etc/sciget/offline-catalog` and overrides `/etc/sciget/catalogs.json` via
+  `subPath` so `sciget refresh`, `sciget find`, and CVMFS container launches
+  work with zero pod egress.
 
 ## Phase 1 egress lockdown & download-blocking boundaries
 

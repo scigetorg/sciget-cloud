@@ -166,6 +166,24 @@ class OmopOAuthInstallTest(unittest.TestCase):
                 "onlyForImages": ["ghcr.io/scigetorg/omopdesktop"],
                 "vocabularies": {"enabled": True, "claimName": "omop-vocabularies", "mountPath": "/omop/vocabularies"},
                 "usagiIndex": {"enabled": True, "claimName": "omop-usagi-index", "mountPath": "/data/omop/usagi-index"},
+                "agentAssets": {
+                    "enabled": True,
+                    "claimName": "omop-agent-assets",
+                    "mountPath": "/omop/agent-assets",
+                    "oaConfigPath": "/omop/agent-assets/omop-config.toml",
+                },
+            },
+            "custom.omopAgents": {
+                "enabled": True,
+                "onlyForImages": ["ghcr.io/scigetorg/omopdesktop"],
+                "groundworkersTransport": "stdio",
+                "groundworkersVersion": "0.19.1",
+            },
+            "custom.offlineScigetCatalog": {
+                "enabled": True,
+                "existingClaim": "omop-sciget-catalog",
+                "mountPath": "/etc/sciget/offline-catalog",
+                "onlyForImages": ["ghcr.io/scigetorg/omopdesktop"],
             },
             "custom.omopCdmAccess": {
                 "enabled": True,
@@ -212,6 +230,9 @@ class OmopOAuthInstallTest(unittest.TestCase):
             vnames1 = [v.name for v in p1.spec.volumes]
             self.assertIn("omop-vocabularies", vnames1)
             self.assertIn("omop-usagi-index", vnames1)
+            self.assertIn("omop-agent-assets", vnames1)
+            self.assertIn("offline-sciget-catalog-data", vnames1)
+            self.assertIn("offline-sciget-catalogs-json", vnames1)
             self.assertIn("omop-pgpass", vnames1)
             self.assertIn("omop-cdm-reader-secret", vnames1)
             self.assertIn("disable-download-ui", vnames1)
@@ -220,6 +241,11 @@ class OmopOAuthInstallTest(unittest.TestCase):
             nb1_envs = {e.name: e.value for e in nb1.env}
             self.assertEqual(nb1_envs["OMOP_VOCAB_DIR"], "/omop/vocabularies")
             self.assertEqual(nb1_envs["USAGI_INDEX_DIR"], "/data/omop/usagi-index")
+            self.assertEqual(nb1_envs["OMOP_AGENT_ASSETS_DIR"], "/omop/agent-assets")
+            self.assertEqual(nb1_envs["OA_CONFIG_PATH"], "/omop/agent-assets/omop-config.toml")
+            self.assertEqual(nb1_envs["OMOP_AGENTS_ENABLE"], "1")
+            self.assertEqual(nb1_envs["OMOP_GROUNDWORKERS_TRANSPORT"], "stdio")
+            self.assertEqual(nb1_envs["OMOP_GROUNDWORKERS_VERSION"], "0.19.1")
             self.assertEqual(nb1_envs["PGHOST"], "omop-cdm-postgres.omop.svc.cluster.local")
             self.assertEqual(nb1_envs["PGPORT"], "5432")
             self.assertEqual(nb1_envs["PGDATABASE"], "omop_cdm")
@@ -227,9 +253,16 @@ class OmopOAuthInstallTest(unittest.TestCase):
             self.assertEqual(nb1_envs["PGPASSFILE"], "/run/omop-pgpass/pgpass")
             self.assertNotIn("PGPASSWORD", nb1_envs)
 
-            # Notebook container mounts omop-pgpass read-only, never the raw Secret volume.
+            # Notebook container mounts omop-pgpass, agent-assets, and offline catalog read-only.
             nb1_mounts = {m.name: m for m in nb1.volume_mounts}
             self.assertTrue(nb1_mounts["omop-pgpass"].read_only)
+            self.assertTrue(nb1_mounts["omop-agent-assets"].read_only)
+            self.assertEqual(nb1_mounts["omop-agent-assets"].mount_path, "/omop/agent-assets")
+            self.assertTrue(nb1_mounts["offline-sciget-catalog-data"].read_only)
+            self.assertEqual(nb1_mounts["offline-sciget-catalog-data"].mount_path, "/etc/sciget/offline-catalog")
+            self.assertTrue(nb1_mounts["offline-sciget-catalogs-json"].read_only)
+            self.assertEqual(nb1_mounts["offline-sciget-catalogs-json"].mount_path, "/etc/sciget/catalogs.json")
+            self.assertEqual(nb1_mounts["offline-sciget-catalogs-json"].sub_path, "catalogs.json")
             self.assertNotIn("omop-cdm-reader-secret", nb1_mounts)
 
             # Hardened non-root initContainer creates 0600 PGPASSFILE.
@@ -258,6 +291,9 @@ class OmopOAuthInstallTest(unittest.TestCase):
                 vnames2 = [v.name for v in p2.spec.volumes]
                 self.assertNotIn("omop-vocabularies", vnames2)
                 self.assertNotIn("omop-usagi-index", vnames2)
+                self.assertNotIn("omop-agent-assets", vnames2)
+                self.assertNotIn("offline-sciget-catalog-data", vnames2)
+                self.assertNotIn("offline-sciget-catalogs-json", vnames2)
                 self.assertNotIn("omop-pgpass", vnames2)
                 self.assertNotIn("omop-cdm-reader-secret", vnames2)
                 self.assertIn("disable-download-ui", vnames2)

@@ -180,6 +180,36 @@ omopStorage:
       namespace: omop
       claimName: omop-jdbc-drivers-rw
       accessModes: [ ReadWriteMany ]
+  agentAssets:
+    enabled: false
+    createPvc: true
+    claimName: omop-agent-assets
+    mountPath: /omop/agent-assets
+    size: 20Gi
+    storageClassName: ""
+    accessModes: [ ReadOnlyMany ]
+    nfs: {}
+    s3: {}
+    writerPvc:
+      enabled: false
+      namespace: omop
+      claimName: omop-agent-assets-rw
+      accessModes: [ ReadWriteMany ]
+  scigetCatalog:
+    enabled: false
+    createPvc: true
+    claimName: omop-sciget-catalog
+    mountPath: /etc/sciget/offline-catalog
+    size: 1Gi
+    storageClassName: ""
+    accessModes: [ ReadOnlyMany ]
+    nfs: {}
+    s3: {}
+    writerPvc:
+      enabled: false
+      namespace: omop
+      claimName: omop-sciget-catalog-rw
+      accessModes: [ ReadWriteMany ]
 
 # In-cluster Squid proxy that fronts the upstream CVMFS Stratum-1 mirrors.
 # Per-node local caches still serve hot reads; Squid dedupes WAN fetches across
