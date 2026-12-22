@@ -47,11 +47,14 @@ UNCHANGED_GRACE_SECONDS = 60
 BACKUP_LOW_FREE_PERCENT = 15.0
 BACKUP_EMERGENCY_FREE_PERCENT = 10.0
 CMD_TIMEOUT_SECONDS = int(os.environ.get('BACKUP_CMD_TIMEOUT_SECONDS', '3600'))
-# ext4 superblock sits at offset 1024: s_magic (0xEF53 LE) at +0x38, s_uuid (16 B) at +0x68.
+# ext4 superblock sits at offset 1024: s_magic (0xEF53 LE) at +0x38,
+# s_feature_incompat at +0x60, s_uuid (16 B) at +0x68.
 EXT4_SUPERBLOCK_OFFSET = 1024
 EXT4_MAGIC_OFFSET = EXT4_SUPERBLOCK_OFFSET + 0x38
+EXT4_FEATURE_INCOMPAT_OFFSET = EXT4_SUPERBLOCK_OFFSET + 0x60
 EXT4_UUID_OFFSET = EXT4_SUPERBLOCK_OFFSET + 0x68
 EXT4_MAGIC = b'\x53\xef'
+EXT4_FEATURE_INCOMPAT_MMP = 0x0100
 
 _libc = ctypes.CDLL(None, use_errno=True)
 _libc.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_longlong, ctypes.c_longlong]
@@ -224,6 +227,44 @@ def _ext4_uuid(image_path):
             return raw.hex()
     except OSError:
         return None
+
+
+def _has_ext4_mmp(image_path):
+    """Return True if `image_path` is an ext4 image with the MMP feature enabled."""
+    try:
+        with open(image_path, 'rb') as f:
+            magic = os.pread(f.fileno(), 2, EXT4_MAGIC_OFFSET)
+            if magic != EXT4_MAGIC:
+                return False
+            raw = os.pread(f.fileno(), 4, EXT4_FEATURE_INCOMPAT_OFFSET)
+            if len(raw) != 4:
+                return False
+            return bool(int.from_bytes(raw, 'little') & EXT4_FEATURE_INCOMPAT_MMP)
+    except OSError:
+        return False
+
+
+def _fsck_offline_backup(target):
+    """Replay the journal and verify an offline backup copy without MMP sleep.
+
+    `target` lives inside `.partial.<pid>/` on the backup volume, so no node can
+    mount it. With ext4 MMP enabled, `e2fsck -f -y` sleeps 11-65s watching the
+    MMP block for concurrent writers. Temporarily clearing and disabling MMP on
+    the offline copy removes that idle wait while preserving MMP on the stored
+    backup.
+    """
+    disabled_mmp = False
+    if _has_ext4_mmp(target):
+        try:
+            run(['tune2fs', '-f', '-E', 'clear_mmp', target])
+            run(['tune2fs', '-f', '-O', '^mmp', target])
+            disabled_mmp = True
+        except BackupError:
+            # Superblock may need e2fsck repair first; fall back to plain fsck.
+            disabled_mmp = False
+    run(['e2fsck', '-f', '-y', target], ok=(0, 1))
+    if disabled_mmp:
+        run(['tune2fs', '-f', '-O', 'mmp', target])
 
 
 def _stat_signature(st):
@@ -474,7 +515,7 @@ def _backup_home(pool, dest, name, keep, stamp, reflink,
             written = sync_blocks(snapshot, target)
             # The snapshot is what a power cut would leave. e2fsck replays the
             # journal, so a stored version is clean, and proves it is restorable.
-            run(['e2fsck', '-f', '-y', target], ok=(0, 1))
+            _fsck_offline_backup(target)
             if post_sig == pre_sig:
                 _write_source_stat(work, pre_sig)
             os.rename(work, os.path.join(home_dir, stamp))
