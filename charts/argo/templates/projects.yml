@@ -22,6 +22,8 @@ spec:
     name: in-cluster
   - namespace: jupyter
     name: in-cluster
+  - namespace: omop
+    name: in-cluster
   - namespace: security-profiles-operator
     name: in-cluster
   - namespace: cryptnono

@@ -18,7 +18,16 @@ values: |
   {{- end }}
   {{- with .omopStorage }}
   omopStorage:
-    {{- toYaml . | nindent 4 }}
+    {{- $omopStorageOut := deepCopy . }}
+    {{- $needsS3Csi := default false (get (default (dict) $.openneuro) "enabled") }}
+    {{- range $k := list "vocabularies" "usagiIndex" "etlData" "jdbcDrivers" }}
+      {{- $c := default (dict) (get $omopStorageOut $k) }}
+      {{- if and (default false (get $c "enabled")) (not (empty (dig "s3" "bucketName" "" $c))) }}
+        {{- $needsS3Csi = true }}
+      {{- end }}
+    {{- end }}
+    {{- $_ := set $omopStorageOut "s3CsiEnabled" $needsS3Csi }}
+    {{- toYaml $omopStorageOut | nindent 4 }}
   {{- end }}
   {{- with .lxcfs }}
   lxcfs:
@@ -27,16 +36,23 @@ values: |
 {{- end }}
 {{- $omopStorage := default (dict) .Values.omopStorage -}}
 {{- $omopCreatesPvc := false -}}
-{{- range $k := list "usagiIndex" "etlData" "jdbcDrivers" -}}
+{{- $omopWriterPvc := false -}}
+{{- range $k := list "vocabularies" "usagiIndex" "etlData" "jdbcDrivers" -}}
 {{- $c := default (dict) (get $omopStorage $k) -}}
 {{- $cCreate := true -}}
 {{- if hasKey $c "createPvc" }}{{- $cCreate = $c.createPvc }}{{- end -}}
 {{- if and (default false $c.enabled) $cCreate -}}
 {{- $omopCreatesPvc = true -}}
+{{- if default false (dig "writerPvc" "enabled" false $c) -}}
+{{- $omopWriterPvc = true -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- if and $omopCreatesPvc (not .Values.cvmfsServer) -}}
 {{- fail "omopStorage.*.createPvc=true requires cvmfsServer (charts/mounts); for clusters without CVMFS, pre-provision the PVC in namespace jupyter and set createPvc: false" -}}
+{{- end -}}
+{{- if and $omopWriterPvc (not (default false ((.Values.omop).enabled))) -}}
+{{- fail "omopStorage.*.writerPvc.enabled=true targets namespace omop and requires omop.enabled=true" -}}
 {{- end -}}
 {{- if .Values.cvmfsServer }}
 {{- $params := dict "server" .Values.cvmfsServer "squid" (default false .Values.cvmfsProxy) "openneuro" .Values.openneuro "omopStorage" .Values.omopStorage "squidSettings" (default (dict) .Values.cvmfsSquid) "lxcfs" .Values.lxcfs -}}

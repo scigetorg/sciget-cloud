@@ -8,5 +8,5 @@ dependencies:
 - name: aws-mountpoint-s3-csi-driver
   repository: https://awslabs.github.io/mountpoint-s3-csi-driver
   version: 2.5.0
-digest: sha256:734cee4a5d6f1c33cabafb82ea6d6bd771151ad205c4f3f5395bf56ca0577b8a
-generated: "2026-12-19T04:36:08.906634331Z"
+digest: sha256:6aec4029b2f58bddb341b4fdb0c22d4a8567afcf75be40983674d30df59db8c5
+generated: "2026-12-22T02:53:31.869998644Z"

@@ -16,7 +16,9 @@ spec:
       component: singleuser-server
       release: jupyter
       {{- with $access.requiredPodLabels }}
-      {{- toYaml . | nindent 6 }}
+      {{- range $lk, $lv := . }}
+      {{ $lk | quote }}: {{ toString $lv | quote }}
+      {{- end }}
       {{- end }}
   policyTypes:
     - Egress

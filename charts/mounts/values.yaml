@@ -106,6 +106,7 @@ openneuro:
   volumeHandle: openneuro
 
 # Optional shared read-only OMOP VRE mounts in the jupyter namespace:
+#   - vocabularies: shared Athena vocabulary CSV/reference files (OMOP_VOCAB_DIR)
 #   - usagiIndex: pre-built Usagi Athena vocabulary index (USAGI_INDEX_DIR)
 #   - etlData: read-only ETL teaching source datasets (OMOP_ETL_DATA_DIR)
 #   - jdbcDrivers: optional third-party JDBC drivers (WHITERABBIT_EXTRA_JDBC_DIR)
@@ -113,7 +114,27 @@ openneuro:
 # Multi-node clusters MUST back shared mounts with an NFS export (`nfs.server` +
 # `nfs.path`), an S3 CSI volume (`s3.bucketName`), a multi-node ROX/RWX
 # `storageClassName`, or a pre-provisioned PVC (`createPvc: false`).
+#
+# For NFS-backed mounts (`nfs.server` + `nfs.path`), optionally enable
+# `writerPvc.enabled: true` to provision a separate read-write producer PV/PVC
+# on the same NFS export in namespace `omop` (never `jupyter`) for operator Jobs
+# (`usagi-build-index`, Athena/ETL staging).
 omopStorage:
+  vocabularies:
+    enabled: false
+    createPvc: true
+    claimName: omop-vocabularies
+    mountPath: /omop/vocabularies
+    size: 50Gi
+    storageClassName: ""
+    accessModes: [ ReadOnlyMany ]
+    nfs: {}
+    s3: {}
+    writerPvc:
+      enabled: false
+      namespace: omop
+      claimName: omop-vocabularies-rw
+      accessModes: [ ReadWriteMany ]
   usagiIndex:
     enabled: false
     createPvc: true
@@ -124,6 +145,11 @@ omopStorage:
     accessModes: [ ReadOnlyMany ]
     nfs: {}
     s3: {}
+    writerPvc:
+      enabled: false
+      namespace: omop
+      claimName: omop-usagi-index-rw
+      accessModes: [ ReadWriteMany ]
   etlData:
     enabled: false
     createPvc: true
@@ -134,6 +160,11 @@ omopStorage:
     accessModes: [ ReadOnlyMany ]
     nfs: {}
     s3: {}
+    writerPvc:
+      enabled: false
+      namespace: omop
+      claimName: omop-etl-data-rw
+      accessModes: [ ReadWriteMany ]
   jdbcDrivers:
     enabled: false
     createPvc: true
@@ -144,6 +175,11 @@ omopStorage:
     accessModes: [ ReadOnlyMany ]
     nfs: {}
     s3: {}
+    writerPvc:
+      enabled: false
+      namespace: omop
+      claimName: omop-jdbc-drivers-rw
+      accessModes: [ ReadWriteMany ]
 
 # In-cluster Squid proxy that fronts the upstream CVMFS Stratum-1 mirrors.
 # Per-node local caches still serve hot reads; Squid dedupes WAN fetches across

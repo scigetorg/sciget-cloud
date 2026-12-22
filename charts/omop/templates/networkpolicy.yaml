@@ -230,7 +230,9 @@ spec:
               app: jupyterhub
               component: singleuser-server
               {{- with .Values.cdmPostgres.jupyterPodLabels }}
-              {{- toYaml . | nindent 14 }}
+              {{- range $lk, $lv := . }}
+              {{ $lk | quote }}: {{ toString $lv | quote }}
+              {{- end }}
               {{- end }}
         {{- end }}
         {{- if .Values.cdmPostgres.allowData2Evidence }}

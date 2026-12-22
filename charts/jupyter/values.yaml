@@ -58,9 +58,15 @@ omopOAuth:
 omopCdmAccess:
   enabled: false
   namespace: omop
+  host: omop-cdm-postgres.omop.svc.cluster.local
   port: 5432
+  database: omop_cdm
+  user: omop_reader
+  credentialsSecretName: ""
+  onlyForImages: []
   allowWebapiDirect: false
   requiredPodLabels: {}
+  pgpassInitImage: python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
 
 egressLockdown:
   enabled: false
@@ -74,6 +80,10 @@ disableDownloadUI:
 
 omopStorage:
   onlyForImages: []
+  vocabularies:
+    enabled: false
+    claimName: omop-vocabularies
+    mountPath: /omop/vocabularies
   usagiIndex:
     enabled: false
     claimName: omop-usagi-index
@@ -1148,9 +1158,10 @@ jupyterhub:
 
         _install_omop_oauth(c, get_config)
       omop-mounts: |
-        # Attach optional OMOP VRE read-only PVCs and Phase 1 download-UI ConfigMap
-        # by chaining onto KubeSpawner.modify_pod_hook (after friendly-errors and
-        # before zz-node-readiness.py).
+        # Attach optional OMOP VRE read-only PVCs, scoped CDM PGPASSFILE + pod
+        # labels, and Phase 1 download-UI ConfigMap by chaining onto
+        # KubeSpawner.modify_pod_hook (after friendly-errors and before
+        # zz-node-readiness.py).
         import inspect as _omop_inspect
 
         _OMOP_STORAGE_CFG = get_config("custom.omopStorage", {}) or get_config("omopStorage", {}) or {}
@@ -1160,9 +1171,51 @@ jupyterhub:
             if str(p).strip()
         )
         _OMOP_MOUNT_SPECS = (
-            ("omop-usagi-index", "usagiIndex", "omop-usagi-index", "/data/omop/usagi-index"),
-            ("omop-etl-data", "etlData", "omop-etl-data", "/data/omop/etl-source"),
-            ("omop-jdbc-drivers", "jdbcDrivers", "omop-jdbc-drivers", "/data/omop/jdbc-drivers"),
+            ("omop-vocabularies", "vocabularies", "omop-vocabularies", "/omop/vocabularies", "OMOP_VOCAB_DIR"),
+            ("omop-usagi-index", "usagiIndex", "omop-usagi-index", "/data/omop/usagi-index", "USAGI_INDEX_DIR"),
+            ("omop-etl-data", "etlData", "omop-etl-data", "/data/omop/etl-source", "OMOP_ETL_DATA_DIR"),
+            ("omop-jdbc-drivers", "jdbcDrivers", "omop-jdbc-drivers", "/data/omop/jdbc-drivers", "WHITERABBIT_EXTRA_JDBC_DIR"),
+        )
+        _OMOP_CDM_CFG = get_config("custom.omopCdmAccess", {}) or get_config("omopCdmAccess", {}) or {}
+        _OMOP_CDM_ENABLED = bool(_OMOP_CDM_CFG.get("enabled", False))
+        _OMOP_CDM_ONLY_IMAGES = tuple(
+            str(p).strip()
+            for p in (_OMOP_CDM_CFG.get("onlyForImages") or [])
+            if str(p).strip()
+        )
+        _OMOP_CDM_LABELS = {
+            str(k).strip(): str(v).strip()
+            for k, v in ((_OMOP_CDM_CFG.get("requiredPodLabels") or {}).items())
+            if str(k).strip()
+            and str(v).strip()
+            and str(k).strip() not in {"app", "component", "release"}
+            and not str(k).strip().startswith("hub.jupyter.org/")
+        }
+        _OMOP_CDM_HOST = str(_OMOP_CDM_CFG.get("host") or "omop-cdm-postgres.omop.svc.cluster.local").strip()
+        _OMOP_CDM_PORT = str(_OMOP_CDM_CFG.get("port") or 5432).strip()
+        _OMOP_CDM_DB = str(_OMOP_CDM_CFG.get("database") or "omop_cdm").strip()
+        _OMOP_CDM_USER = str(_OMOP_CDM_CFG.get("user") or "omop_reader").strip()
+        _OMOP_CDM_CRED_SECRET = str(_OMOP_CDM_CFG.get("credentialsSecretName") or "").strip()
+        _OMOP_PGPASS_INIT_IMAGE = str(
+            _OMOP_CDM_CFG.get("pgpassInitImage")
+            or "python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89"
+        ).strip()
+        _OMOP_PGPASS_SCRIPT = (
+            "import os, pathlib\n"
+            "def esc(s): return s.replace('\\\\', '\\\\\\\\').replace(':', '\\\\:')\n"
+            "out = pathlib.Path('/run/omop-pgpass/pgpass')\n"
+            "sec = pathlib.Path('/var/run/omop-secret/cdm-reader-password')\n"
+            "os.umask(0o177)\n"
+            "pw = sec.read_text(encoding='utf-8').rstrip('\\r\\n') if sec.is_file() else ''\n"
+            "if '\\n' in pw or '\\r' in pw or '\\x00' in pw:\n"
+            "    raise SystemExit('invalid characters in cdm-reader-password')\n"
+            "line = ''\n"
+            "if pw:\n"
+            "    line = ':'.join(esc(os.environ[k]) for k in ('PGHOST','PGPORT','PGDATABASE','PGUSER')) + ':' + esc(pw) + '\\n'\n"
+            "fd = os.open(str(out), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+            "with os.fdopen(fd, 'w', encoding='utf-8') as f:\n"
+            "    f.write(line)\n"
+            "os.chmod(str(out), 0o600)\n"
         )
         _DISABLE_DOWNLOAD_UI = bool(
             (get_config("custom.disableDownloadUI", {}) or get_config("disableDownloadUI", {}) or {}).get("enabled", False)
@@ -1179,6 +1232,14 @@ jupyterhub:
                         m for m in list(ct.volume_mounts or [])
                         if getattr(m, "name", None) != vol_name
                     ]
+
+        def _omop_set_env(pod, name, value):
+            from kubernetes_asyncio import client as _k8s
+            for ct in (pod.spec.containers or []):
+                if ct.name == "notebook":
+                    envs = [e for e in list(ct.env or []) if getattr(e, "name", None) != name]
+                    envs.append(_k8s.V1EnvVar(name=name, value=str(value)))
+                    ct.env = envs
 
         def _omop_attach_ro_pvc(pod, vol_name, claim_name, mount_path):
             from kubernetes_asyncio import client as _k8s
@@ -1222,12 +1283,110 @@ jupyterhub:
                     ))
                     ct.volume_mounts = mounts
 
-        def _omop_matches_images(pod):
-            if not _OMOP_ONLY_IMAGES:
+        def _omop_get(obj, *names, default=None):
+            if obj is None:
+                return default
+            if isinstance(obj, dict):
+                for name in names:
+                    if name in obj and obj[name] is not None:
+                        return obj[name]
+                return default
+            for name in names:
+                val = getattr(obj, name, None)
+                if val is not None:
+                    return val
+            return default
+
+        def _omop_attach_pgpass(pod):
+            from kubernetes_asyncio import client as _k8s
+            _omop_prune(pod, "omop-pgpass")
+            _omop_prune(pod, "omop-cdm-reader-secret")
+            notebook = next((ct for ct in (pod.spec.containers or []) if ct.name == "notebook"), None)
+            nb_sc = _omop_get(notebook, "security_context", "securityContext")
+            pod_sc = _omop_get(pod.spec, "security_context", "securityContext")
+            nb_uid = _omop_get(nb_sc, "run_as_user", "runAsUser")
+            if nb_uid is None:
+                nb_uid = _omop_get(pod_sc, "run_as_user", "runAsUser")
+            if nb_uid is None or int(nb_uid) == 0:
+                nb_uid = 1000
+            nb_gid = _omop_get(nb_sc, "run_as_group", "runAsGroup")
+            if nb_gid is None:
+                nb_gid = _omop_get(pod_sc, "fs_group", "fsGroup")
+            if nb_gid is None:
+                nb_gid = 100
+
+            vols = list(pod.spec.volumes or [])
+            vols.append(_k8s.V1Volume(
+                name="omop-pgpass",
+                empty_dir=_k8s.V1EmptyDirVolumeSource(medium="Memory", size_limit="1Mi"),
+            ))
+            vols.append(_k8s.V1Volume(
+                name="omop-cdm-reader-secret",
+                secret=_k8s.V1SecretVolumeSource(
+                    secret_name=_OMOP_CDM_CRED_SECRET,
+                    default_mode=0o440,
+                    optional=True,
+                ),
+            ))
+            pod.spec.volumes = vols
+
+            init_cts = [
+                c for c in list(pod.spec.init_containers or [])
+                if getattr(c, "name", None) != "omop-pgpass-init"
+            ]
+            init_cts.append(_k8s.V1Container(
+                name="omop-pgpass-init",
+                image=_OMOP_PGPASS_INIT_IMAGE,
+                command=["python3", "-I", "-c", _OMOP_PGPASS_SCRIPT],
+                env=[
+                    _k8s.V1EnvVar(name="PGHOST", value=_OMOP_CDM_HOST),
+                    _k8s.V1EnvVar(name="PGPORT", value=_OMOP_CDM_PORT),
+                    _k8s.V1EnvVar(name="PGDATABASE", value=_OMOP_CDM_DB),
+                    _k8s.V1EnvVar(name="PGUSER", value=_OMOP_CDM_USER),
+                ],
+                volume_mounts=[
+                    _k8s.V1VolumeMount(name="omop-pgpass", mount_path="/run/omop-pgpass", read_only=False),
+                    _k8s.V1VolumeMount(name="omop-cdm-reader-secret", mount_path="/var/run/omop-secret", read_only=True),
+                ],
+                security_context=_k8s.V1SecurityContext(
+                    run_as_non_root=True,
+                    run_as_user=int(nb_uid),
+                    run_as_group=int(nb_gid),
+                    allow_privilege_escalation=False,
+                    read_only_root_filesystem=True,
+                    capabilities=_k8s.V1Capabilities(drop=["ALL"]),
+                    seccomp_profile=_k8s.V1SeccompProfile(type="RuntimeDefault"),
+                ),
+                resources=_k8s.V1ResourceRequirements(
+                    requests={"cpu": "10m", "memory": "16Mi"},
+                    limits={"cpu": "100m", "memory": "64Mi"},
+                ),
+            ))
+            pod.spec.init_containers = init_cts
+
+            for ct in (pod.spec.containers or []):
+                if ct.name == "notebook":
+                    mounts = list(ct.volume_mounts or [])
+                    mounts.append(_k8s.V1VolumeMount(
+                        name="omop-pgpass",
+                        mount_path="/run/omop-pgpass",
+                        read_only=True,
+                    ))
+                    ct.volume_mounts = mounts
+
+        def _omop_image_matches(img, prefix):
+            if not img or not prefix:
+                return False
+            if prefix.endswith((":", "@", "/")) or ":" in prefix.rsplit("/", 1)[-1] or "@" in prefix:
+                return img.startswith(prefix)
+            return img == prefix or img.startswith(prefix + ":") or img.startswith(prefix + "@")
+
+        def _omop_matches_prefixes(pod, prefixes):
+            if not prefixes:
                 return True
             notebook = next((ct for ct in (pod.spec.containers or []) if ct.name == "notebook"), None)
             img = getattr(notebook, "image", "") or ""
-            return any(img.startswith(p) for p in _OMOP_ONLY_IMAGES)
+            return any(_omop_image_matches(img, p) for p in prefixes)
 
         _omop_prev_hook = getattr(c.KubeSpawner, "modify_pod_hook", None)
         if not callable(_omop_prev_hook):
@@ -1238,16 +1397,32 @@ jupyterhub:
                 pod = _omop_prev_hook(spawner, pod)
                 if _omop_inspect.isawaitable(pod):
                     pod = await pod
-            if _omop_matches_images(pod):
-                for vol_name, cfg_key, default_claim, default_path in _OMOP_MOUNT_SPECS:
+            if _omop_matches_prefixes(pod, _OMOP_ONLY_IMAGES):
+                for vol_name, cfg_key, default_claim, default_path, env_var in _OMOP_MOUNT_SPECS:
                     mount_cfg = _OMOP_STORAGE_CFG.get(cfg_key) or {}
                     if bool(mount_cfg.get("enabled", False)):
+                        mount_path = mount_cfg.get("mountPath") or default_path
                         _omop_attach_ro_pvc(
                             pod,
                             vol_name,
                             mount_cfg.get("claimName") or default_claim,
-                            mount_cfg.get("mountPath") or default_path,
+                            mount_path,
                         )
+                        _omop_set_env(pod, env_var, mount_path)
+            if _OMOP_CDM_ENABLED and _omop_matches_prefixes(pod, _OMOP_CDM_ONLY_IMAGES):
+                if _OMOP_CDM_LABELS:
+                    meta = getattr(pod, "metadata", None)
+                    if meta is not None:
+                        labels = dict(getattr(meta, "labels", None) or {})
+                        labels.update(_OMOP_CDM_LABELS)
+                        meta.labels = labels
+                _omop_set_env(pod, "PGHOST", _OMOP_CDM_HOST)
+                _omop_set_env(pod, "PGPORT", _OMOP_CDM_PORT)
+                _omop_set_env(pod, "PGDATABASE", _OMOP_CDM_DB)
+                _omop_set_env(pod, "PGUSER", _OMOP_CDM_USER)
+                if _OMOP_CDM_CRED_SECRET:
+                    _omop_attach_pgpass(pod)
+                    _omop_set_env(pod, "PGPASSFILE", "/run/omop-pgpass/pgpass")
             if _DISABLE_DOWNLOAD_UI:
                 _omop_attach_ro_cm_file(
                     pod,
@@ -1258,7 +1433,11 @@ jupyterhub:
                 )
             return pod
 
-        if any(bool((_OMOP_STORAGE_CFG.get(k) or {}).get("enabled", False)) for _, k, _, _ in _OMOP_MOUNT_SPECS) or _DISABLE_DOWNLOAD_UI:
+        if (
+            any(bool((_OMOP_STORAGE_CFG.get(k) or {}).get("enabled", False)) for _, k, _, _, _ in _OMOP_MOUNT_SPECS)
+            or _OMOP_CDM_ENABLED
+            or _DISABLE_DOWNLOAD_UI
+        ):
             c.KubeSpawner.modify_pod_hook = _omop_modify_pod_hook
       branding: |
         import sys

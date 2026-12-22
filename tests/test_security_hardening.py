@@ -849,6 +849,106 @@ class SecurityHardeningTests(unittest.TestCase):
             jh_img = (vals.get("jupyterhubAuth") or {}).get("image")
             if jh_img:
                 self.assertIn("@sha256:", jh_img, f"Unpinned jupyterhubAuth.image in {rel}: {jh_img}")
+        jup_vals = yaml.safe_load((ROOT / "charts/jupyter/values.yaml").read_text())
+        pgpass_img = (jup_vals.get("omopCdmAccess") or {}).get("pgpassInitImage", "")
+        self.assertIn("@sha256:", pgpass_img, f"Unpinned omopCdmAccess.pgpassInitImage: {pgpass_img}")
+        # Verify the hook's embedded default matches top-level omopCdmAccess.pgpassInitImage.
+        hook_code = jup_vals["jupyterhub"]["hub"]["extraConfig"]["omop-mounts"]
+        self.assertIn(pgpass_img, hook_code)
+
+    def test_omop_apps_wiring_uses_scoped_pgpass_and_omop_runtime_contract(self):
+        ex = ROOT / "examples" / "omop-vre"
+        apps_rendered = helm_template(
+            "apps",
+            "charts/apps",
+            "-n",
+            "argo",
+            "-f", str(ex / "config.yaml"),
+            "-f", str(ex / "org.yaml"),
+            "-f", str(ex / "server.yaml"),
+            "-f", str(ex / "alerts.yaml"),
+            "--set", "omop.hecateUrl=https://hecate.example.org/",
+            "--set", "omop.shinyUrl=https://shiny.example.org/",
+            "--set", "omop.cdmPostgres.onlyForImages[0]=ghcr.io/scigetorg/omopdesktop",
+            "--set-string", "omop.cdmPostgres.jupyterPodLabels.omop-access=true",
+            "--set", "omopStorage.vocabularies.enabled=true",
+            "--set", "omopStorage.vocabularies.s3.bucketName=example-omop-vocab",
+        )
+        apps_docs = [d for d in yaml.safe_load_all(apps_rendered) if d]
+        jup_app = next(d for d in apps_docs if d["metadata"]["name"] == "jupyter")
+        jup_src = next(s for s in jup_app["spec"]["sources"] if s.get("path") == "charts/jupyter")
+        jup_vals = yaml.safe_load(jup_src["helm"]["values"])
+
+        extra_env = jup_vals["jupyterhub"]["singleuser"]["extraEnv"]
+        self.assertEqual(extra_env["WEBAPI_URL"], "https://omop.example.org/WebAPI")
+        self.assertEqual(extra_env["OMOP_CDM_VERSION"], "5.5")
+        self.assertEqual(extra_env["SCIDESKTOP_HECATE_URL"], "https://hecate.example.org/")
+        self.assertEqual(extra_env["SCIDESKTOP_SHINY_URL"], "https://shiny.example.org/")
+        # PGPASSWORD and unscoped PG*/mount env vars must NOT leak into global singleuser.extraEnv.
+        for forbidden in ("PGPASSWORD", "PGHOST", "OMOP_VOCAB_DIR", "USAGI_INDEX_DIR", "OMOP_ETL_DATA_DIR", "WHITERABBIT_EXTRA_JDBC_DIR"):
+            self.assertNotIn(forbidden, extra_env)
+
+        cdm_custom = jup_vals["jupyterhub"]["custom"]["omopCdmAccess"]
+        self.assertTrue(cdm_custom["enabled"])
+        self.assertEqual(cdm_custom["credentialsSecretName"], "omop-cdm-reader-secret")
+        self.assertEqual(cdm_custom["onlyForImages"], ["ghcr.io/scigetorg/omopdesktop"])
+        self.assertEqual(cdm_custom["requiredPodLabels"], {"omop-access": "true"})
+
+        storage_custom = jup_vals["jupyterhub"]["custom"]["omopStorage"]
+        self.assertTrue(storage_custom["vocabularies"]["enabled"])
+        self.assertEqual(storage_custom["vocabularies"]["mountPath"], "/omop/vocabularies")
+
+        # S3-backed omopStorage automatically enables aws-mountpoint-s3-csi-driver in charts/mounts.
+        mounts_app = next(d for d in apps_docs if d["metadata"]["name"] == "mounts")
+        mounts_vals = yaml.safe_load(mounts_app["spec"]["source"]["helm"]["values"])
+        self.assertTrue(mounts_vals["omopStorage"]["s3CsiEnabled"])
+
+        # OpenNeuro enabled alongside non-S3 omopStorage must keep s3CsiEnabled=true.
+        apps_on = helm_template(
+            "apps",
+            "charts/apps",
+            "-n",
+            "argo",
+            "-f", str(ex / "config.yaml"),
+            "-f", str(ex / "org.yaml"),
+            "-f", str(ex / "server.yaml"),
+            "-f", str(ex / "alerts.yaml"),
+            "--set", "openneuro.enabled=true",
+            "--set", "omopStorage.vocabularies.enabled=true",
+            "--set", "omopStorage.vocabularies.nfs.server=198.51.100.10",
+            "--set", "omopStorage.vocabularies.nfs.path=/exports/vocab",
+        )
+        apps_on_docs = [d for d in yaml.safe_load_all(apps_on) if d]
+        mounts_on = next(d for d in apps_on_docs if d["metadata"]["name"] == "mounts")
+        mounts_on_vals = yaml.safe_load(mounts_on["spec"]["source"]["helm"]["values"])
+        self.assertTrue(mounts_on_vals["omopStorage"]["s3CsiEnabled"])
+
+        # Fail-closed guards: reserved jupyterPodLabels, non-https hecateUrl, writerPvc without omop.enabled.
+        for bad_args in (
+            ["--set", "omop.cdmPostgres.jupyterPodLabels.component=spoof"],
+            ["--set", "omop.hecateUrl=http://insecure.example.org/"],
+            [
+                "--set", "omop.enabled=false",
+                "--set", "omopStorage.vocabularies.enabled=true",
+                "--set", "omopStorage.vocabularies.nfs.server=198.51.100.10",
+                "--set", "omopStorage.vocabularies.nfs.path=/exports/vocab",
+                "--set", "omopStorage.vocabularies.writerPvc.enabled=true",
+            ],
+        ):
+            res = subprocess.run(
+                [
+                    "helm", "template", "apps", str(ROOT / "charts/apps"), "-n", "argo",
+                    "-f", str(ex / "config.yaml"),
+                    "-f", str(ex / "org.yaml"),
+                    "-f", str(ex / "server.yaml"),
+                    "-f", str(ex / "alerts.yaml"),
+                    *bad_args,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0, f"Expected failure for {bad_args}")
 
 
 if __name__ == "__main__":

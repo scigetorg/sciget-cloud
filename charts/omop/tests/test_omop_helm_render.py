@@ -342,7 +342,11 @@ class OmopHelmRenderTest(unittest.TestCase):
                     "https://omop.example.org/ares/",
                 )
             self.assertEqual("SCIDESKTOP_ARES_URL" in su_env, omop_on)
-            self.assertEqual("PGHOST" in su_env, omop_on)
+            self.assertEqual("WEBAPI_URL" in su_env, omop_on)
+            self.assertNotIn("PGHOST", su_env)
+            self.assertNotIn("PGPASSWORD", su_env)
+            custom_cdm = (jup_vals["jupyterhub"].get("custom") or {}).get("omopCdmAccess") or {}
+            self.assertEqual(bool(custom_cdm.get("enabled")), omop_on)
             self.assertEqual("SCIDESKTOP_DATA2EVIDENCE_URL" in su_env, d2e_on)
             hub_env = jup_vals["jupyterhub"]["hub"].get("extraEnv") or {}
             self.assertEqual("OMOP_OAUTH_CLIENT_SECRET" in hub_env, omop_on)
