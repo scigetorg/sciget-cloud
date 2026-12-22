@@ -824,6 +824,7 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertIn("RSQLite::SQLite()", seed_cm["run-ddl-and-seed.R"])
         self.assertNotIn("s = schema_name", seed_cm["run-ddl-and-seed.R"])
         self.assertIn("sql = ", seed_cm["run-ddl-and-seed.R"])
+        self.assertIn("errorReportFileLocation = tempdir()", seed_cm["run-ddl-and-seed.R"])
         self.assertIn("idx_concept_concept_id", seed_cm["load-vocab-and-index.sh"])
         self.assertIn("idx_concept_name_trgm", seed_cm["load-vocab-and-index.sh"])
 
