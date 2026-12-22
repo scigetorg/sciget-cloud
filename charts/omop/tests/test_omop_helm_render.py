@@ -543,6 +543,93 @@ class OmopHelmRenderTest(unittest.TestCase):
         vols = {v["name"]: v for v in webapi["spec"]["template"]["spec"]["volumes"]}
         self.assertIn("emptyDir", vols[vol_name])
 
+    def test_shared_nfs_renders_ro_ganesha_and_cilium_node_only_policy(self) -> None:
+        docs = _helm_template(
+            [
+                "omop",
+                "charts/omop",
+                "-n",
+                "omop",
+                "--set", "existingSecret=omop-secrets",
+                "--set", "cni=cilium",
+                "--set", "sharedNfs.enabled=true",
+                "--set", "sharedNfs.clusterIP=172.24.20.50",
+            ]
+        )
+        by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+        pvc = by_kn[("PersistentVolumeClaim", "omop-shared-nfs-data")]
+        self.assertEqual(
+            pvc["metadata"]["annotations"]["argocd.argoproj.io/sync-options"],
+            "Prune=false,Delete=false",
+        )
+        svc = by_kn[("Service", "omop-shared-nfs")]
+        self.assertEqual(svc["spec"]["clusterIP"], "172.24.20.50")
+
+        cm = by_kn[("ConfigMap", "omop-shared-nfs-ganesha")]
+        conf = cm["data"]["ganesha.conf"]
+        self.assertIn("Only_Numeric_Owners = true;", conf)
+        self.assertIn("Graceless = true;", conf)
+        self.assertIn("Access_Type = RO;", conf)
+        self.assertIn("Squash = Root_Squash;", conf)
+        self.assertIn("Protocols = 4;", conf)
+
+        dep = by_kn[("Deployment", "omop-shared-nfs")]
+        self.assertEqual(dep["spec"]["strategy"]["type"], "Recreate")
+        self.assertFalse(dep["spec"]["template"]["spec"]["automountServiceAccountToken"])
+        self.assertEqual(
+            dep["spec"]["template"]["metadata"]["annotations"]["cluster-autoscaler.kubernetes.io/safe-to-evict"],
+            "false",
+        )
+        nfs_ct = dep["spec"]["template"]["spec"]["containers"][0]
+        export_mount = next(m for m in nfs_ct["volumeMounts"] if m["mountPath"] == "/export")
+        self.assertTrue(export_mount["readOnly"])
+
+        cnp = by_kn[("CiliumNetworkPolicy", "omop-shared-nfs-ingress")]
+        self.assertEqual(cnp["spec"]["ingress"][0]["fromEntities"], ["host", "remote-node"])
+        eg_np = by_kn[("NetworkPolicy", "omop-shared-nfs-egress")]
+        self.assertEqual(eg_np["spec"]["policyTypes"], ["Egress"])
+        self.assertEqual(eg_np["spec"]["egress"], [])
+
+        # NetworkPolicy for sharedNfs must still render even when networkPolicy.enabled=false.
+        docs_np_off = _helm_template(
+            [
+                "omop",
+                "charts/omop",
+                "-n",
+                "omop",
+                "--set", "existingSecret=omop-secrets",
+                "--set", "networkPolicy.enabled=false",
+                "--set", "cni=cilium",
+                "--set", "sharedNfs.enabled=true",
+                "--set", "sharedNfs.clusterIP=172.24.20.50",
+            ]
+        )
+        np_off_kn = {(d["kind"], d["metadata"]["name"]) for d in docs_np_off}
+        self.assertIn(("CiliumNetworkPolicy", "omop-shared-nfs-ingress"), np_off_kn)
+        self.assertIn(("NetworkPolicy", "omop-shared-nfs-egress"), np_off_kn)
+
+    def test_shared_nfs_fails_closed_without_cluster_ip_or_cilium_allow_cidrs(self) -> None:
+        for bad_args in (
+            ["--set", "cni=cilium", "--set", "sharedNfs.enabled=true"],
+            ["--set", "cni=cilium", "--set", "sharedNfs.enabled=true", "--set", "sharedNfs.clusterIP=999.1.1.1"],
+            ["--set", "cni=cilium", "--set", "sharedNfs.enabled=true", "--set", "sharedNfs.clusterIP=dead"],
+            ["--set", "cni=standard", "--set", "sharedNfs.enabled=true", "--set", "sharedNfs.clusterIP=172.24.20.50"],
+            ["--set", "networkPolicy.enabled=false", "--set", "cni=standard", "--set", "sharedNfs.enabled=true", "--set", "sharedNfs.clusterIP=172.24.20.50"],
+            ["--set-string", "sharedNfs.enabled=false"],
+        ):
+            proc = subprocess.run(
+                [
+                    "helm", "template", "omop", "charts/omop", "-n", "omop",
+                    "--set", "existingSecret=omop-secrets",
+                    *bad_args,
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, f"Expected failure for {bad_args}")
+
 
 if __name__ == "__main__":
     unittest.main()

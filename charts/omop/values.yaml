@@ -12,6 +12,11 @@ nodeSelector: {}
 
 storageClassName: standard
 
+# Cluster CNI (forwarded from network.cni by charts/apps). Used to select
+# CiliumNetworkPolicy for omop-shared-nfs (fails closed on non-Cilium CNIs
+# unless sharedNfs.allowCidrs is explicitly configured).
+cni: standard
+
 # Target OMOP Common Data Model version (briefing default: v5.5).
 cdmVersion: "5.5"
 
@@ -23,6 +28,8 @@ images:
   # Replace with ghcr.io/scigetorg/sciget-cloud/ares:<tag>@sha256:... (built from images/ares/Dockerfile)
   # once published to serve the compiled OHDSI Ares Vue SPA alongside Achilles/DQD JSON outputs.
   ares: nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0
+  # Read-only NFSv4 server for optional in-cluster shared OMOP reference data (omop-shared-nfs).
+  nfsServer: ghcr.io/2i2c-org/nfs-ganesha:1.2.0@sha256:44425576850bbc54912240baf0d1adefb8684aa7f17bbeb1d875bcd2d633b793
 
 # Secret source (XOR: configure EITHER existingSecret OR SOPS-decrypted `secrets.*`,
 # never both and never neither).
@@ -211,6 +218,28 @@ jupyterhubAuth:
     limits:
       cpu: 250m
       memory: 256Mi
+
+# Optional in-cluster read-only NFSv4 server for shared OMOP reference data
+# (/vocabularies, /usagi-index, /etl-source, /jdbc-drivers) consumed by
+# omopStorage in charts/mounts. Exports are server-side Read-Only (Access_Type=RO,
+# Root_Squash, NFSv4 only), the Ganesha container mounts /export readOnly=true,
+# and ingress is restricted to kubelet/node traffic via CiliumNetworkPolicy
+# (failing closed on non-Cilium CNIs unless allowCidrs is explicitly configured).
+sharedNfs:
+  enabled: false
+  # Fixed unused address in the cluster Service CIDR (required when enabled).
+  clusterIP: ""
+  size: 100Gi
+  storageClassName: ""
+  priorityClassName: ""
+  allowCidrs: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
 
 # Scheduled logical backups (pg_dump custom format verified with pg_restore)
 # for both omop-webapi-postgres and omop-cdm-postgres on a retained PVC.
