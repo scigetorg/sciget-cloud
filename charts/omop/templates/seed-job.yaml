@@ -64,10 +64,14 @@ data:
   run-ddl-and-seed.R: |
     #!/usr/bin/env Rscript
     # Idempotent OMOP CDM DDL & synthetic fixture seeder running as `omop_etl`.
-    options(error = function() {
-      traceback(2)
-      quit(save = "no", status = 1)
-    })
+    setwd(tempdir())
+    options(
+      error = function() {
+        traceback(2)
+        quit(save = "no", status = 1)
+      },
+      errorReportFileLocation = tempdir()
+    )
 
     req_env <- function(name, default = NULL) {
       val <- Sys.getenv(name, unset = "")
