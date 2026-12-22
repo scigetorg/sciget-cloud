@@ -765,6 +765,8 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertIn("source_release_date", seed_cm["run-ddl-and-seed.R"])
         self.assertIn("cdm_version_concept_id", seed_cm["run-ddl-and-seed.R"])
         self.assertIn("RSQLite::SQLite()", seed_cm["run-ddl-and-seed.R"])
+        self.assertNotIn("s = schema_name", seed_cm["run-ddl-and-seed.R"])
+        self.assertIn("sql = ", seed_cm["run-ddl-and-seed.R"])
         self.assertIn("idx_concept_concept_id", seed_cm["load-vocab-and-index.sh"])
         self.assertIn("idx_concept_name_trgm", seed_cm["load-vocab-and-index.sh"])
 
@@ -796,6 +798,7 @@ class OmopHelmRenderTest(unittest.TestCase):
         usagi_ct = usagi_job["spec"]["template"]["spec"]["containers"][0]
         self.assertIn("usagi", usagi_ct["image"])
         self.assertIn("@sha256:", usagi_ct["image"])
+        self.assertNotIn("$$", usagi_ct["command"][3])
         usagi_np = by_kn[("NetworkPolicy", "omop-usagi-indexer")]
         self.assertEqual(usagi_np["spec"]["ingress"], [])
         self.assertEqual(usagi_np["spec"]["egress"], [])

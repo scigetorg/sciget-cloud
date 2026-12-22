@@ -108,11 +108,12 @@ data:
 
     table_exists <- function(schema_name, tbl_name) {
       q <- SqlRender::render(
-        "SELECT COUNT(*) AS cnt FROM information_schema.tables WHERE table_schema = '@s' AND table_name = '@t';",
-        s = schema_name, t = tbl_name
+        sql = "SELECT COUNT(*) AS cnt FROM information_schema.tables WHERE table_schema = '@schema_name' AND table_name = '@tbl_name';",
+        schema_name = schema_name,
+        tbl_name = tbl_name
       )
       res <- DatabaseConnector::querySql(conn, q)
-      as.integer(res$CNT[1]) > 0
+      as.integer(res[[1]][1]) > 0
     }
 
     if (!table_exists(cdm_schema, "person")) {
@@ -140,8 +141,10 @@ data:
       for (vt in vocab_tables) {
         if (!table_exists(vocab_schema, vt) && table_exists(cdm_schema, vt)) {
           sql <- SqlRender::render(
-            "CREATE TABLE IF NOT EXISTS @v.@t (LIKE @c.@t INCLUDING ALL);",
-            v = vocab_schema, c = cdm_schema, t = vt
+            sql = "CREATE TABLE IF NOT EXISTS @vocab_schema.@tbl_name (LIKE @cdm_schema.@tbl_name INCLUDING ALL);",
+            vocab_schema = vocab_schema,
+            cdm_schema = cdm_schema,
+            tbl_name = vt
           )
           DatabaseConnector::executeSql(conn, sql, progressBar = FALSE, reportOverallTime = FALSE)
         }
@@ -152,8 +155,8 @@ data:
 
     if (dataset == "eunomia-gibleed") {
       person_cnt <- as.integer(DatabaseConnector::querySql(
-        conn, SqlRender::render("SELECT COUNT(*) AS cnt FROM @c.person;", c = cdm_schema)
-      )$CNT[1])
+        conn, SqlRender::render(sql = "SELECT COUNT(*) AS cnt FROM @cdm_schema.person;", cdm_schema = cdm_schema)
+      )[[1]][1])
       if (person_cnt > 0 && !force_seed) {
         cat(sprintf("[cdm-seed] %s.person already has %d rows and SEED_FORCE=false; skipping Eunomia load.\n",
                     cdm_schema, person_cnt))
@@ -197,8 +200,13 @@ data:
           target_schema <- if (tbl %in% vocab_tables) vocab_schema else cdm_schema
           if (!table_exists(target_schema, tbl)) next
           existing_rows <- as.integer(DatabaseConnector::querySql(
-            conn, SqlRender::render("SELECT COUNT(*) AS cnt FROM @s.@t;", s = target_schema, t = tbl)
-          )$CNT[1])
+            conn,
+            SqlRender::render(
+              sql = "SELECT COUNT(*) AS cnt FROM @target_schema.@tbl_name;",
+              target_schema = target_schema,
+              tbl_name = tbl
+            )
+          )[[1]][1])
           if (existing_rows > 0 && !force_seed) {
             next
           }
@@ -234,7 +242,11 @@ data:
           if (force_seed) {
             DatabaseConnector::executeSql(
               conn,
-              SqlRender::render("TRUNCATE TABLE @s.@t;", s = target_schema, t = tbl),
+              SqlRender::render(
+                sql = "TRUNCATE TABLE @target_schema.@tbl_name;",
+                target_schema = target_schema,
+                tbl_name = tbl
+              ),
               progressBar = FALSE, reportOverallTime = FALSE
             )
           }
@@ -253,15 +265,15 @@ data:
 
     # Ensure cdm_source has at least one valid row so Achilles::exportToAres & WebAPI succeed.
     src_cnt <- as.integer(DatabaseConnector::querySql(
-      conn, SqlRender::render("SELECT COUNT(*) AS cnt FROM @c.cdm_source;", c = cdm_schema)
-    )$CNT[1])
+      conn, SqlRender::render(sql = "SELECT COUNT(*) AS cnt FROM @cdm_schema.cdm_source;", cdm_schema = cdm_schema)
+    )[[1]][1])
     if (src_cnt == 0) {
       cdm_ver_concept <- if (cdm_version == "5.5") 798878L else if (cdm_version == "5.4") 756265L else 1147638L
       abbrev <- substr(source_key, 1, 25)
       sql <- SqlRender::render(
-        "INSERT INTO @c.cdm_source (cdm_source_name, cdm_source_abbreviation, cdm_holder, source_description, source_release_date, cdm_release_date, cdm_version, cdm_version_concept_id, vocabulary_version)
+        sql = "INSERT INTO @cdm_schema.cdm_source (cdm_source_name, cdm_source_abbreviation, cdm_holder, source_description, source_release_date, cdm_release_date, cdm_version, cdm_version_concept_id, vocabulary_version)
          VALUES ('@sname', '@skey', 'SciGet Cloud', 'Synthetic OMOP CDM training database', CURRENT_DATE, CURRENT_DATE, 'v@cver', @ver_cid, 'v5.0');",
-        c = cdm_schema,
+        cdm_schema = cdm_schema,
         sname = gsub("'", "''", source_name),
         skey = gsub("'", "''", abbrev),
         cver = gsub("'", "''", cdm_version),
@@ -272,12 +284,12 @@ data:
 
     # Record idempotent seed metadata.
     meta_sql <- SqlRender::render(
-      "INSERT INTO @c.sciget_vre_metadata (key, value) VALUES
+      sql = "INSERT INTO @cdm_schema.sciget_vre_metadata (key, value) VALUES
          ('seed_revision', '@rev'),
          ('seed_dataset', '@ds'),
          ('seed_cdm_version', '@cver')
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();",
-      c = cdm_schema,
+      cdm_schema = cdm_schema,
       rev = gsub("'", "''", seed_rev),
       ds = gsub("'", "''", dataset),
       cver = gsub("'", "''", cdm_version)
@@ -372,7 +384,7 @@ metadata:
     app: omop-cdm-seed
     {{- include "omop.labels" . | nindent 4 }}
 spec:
-  backoffLimit: 1
+  backoffLimit: 3
   activeDeadlineSeconds: 14400
   template:
     metadata:
