@@ -619,6 +619,98 @@ class BackupTests(unittest.TestCase):
             backup_homes._fsck_offline_backup(str(self.image))
         self.assertEqual(calls, ['tune2fs', 'e2fsck'])
 
+    def test_mounted_idle_mmp_heartbeat_skips_scan_and_fails_closed_on_changes(self):
+        import struct
+
+        def write_mmp(path, seq, ts, node=b'worker-1', bdev=b'loop0'):
+            with open(path, 'r+b') as f:
+                f.seek(1024)
+                sb = f.read(1024)
+                bs = 1024 << struct.unpack_from('<I', sb, 0x18)[0]
+                mmp_block = struct.unpack_from('<Q', sb, 0x168)[0]
+                f.seek(mmp_block * bs)
+                mmp = bytearray(f.read(bs))
+                struct.pack_into('<IIQ', mmp, 0, 0x004D4D50, seq, ts)
+                mmp[16:80] = node.ljust(64, b'\x00')[:64]
+                mmp[80:112] = bdev.ljust(32, b'\x00')[:32]
+                f.seek(mmp_block * bs)
+                f.write(mmp)
+            os.utime(path, (ts, ts))
+
+        mmp_img = self.pool / 'mounteduser' / 'home.img'
+        mmp_img.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(['truncate', '-s', '64M', mmp_img], check=True)
+        subprocess.run(['mkfs.ext4', '-q', '-F', '-O', 'mmp', mmp_img], check=True)
+        write_mmp(mmp_img, seq=10, ts=int(time.time()) - 5)
+
+        # Day 1: full initial backup records .mounted-state.json.
+        self.assertEqual(backup_all(self.pool, self.dest, keep=3, reflink='auto', stamp='2026-01-01T020000Z'), [])
+        self.assertEqual(versions(self.dest / 'mounteduser'), ['2026-01-01T020000Z'])
+        state_file = self.dest / 'mounteduser' / '2026-01-01T020000Z' / backup_homes.MOUNTED_STATE_FILE
+        self.assertTrue(state_file.is_file())
+
+        # Day 2: only kmmpd heartbeat advances mmp_seq, mmp_time, and file mtime -> MUST skip sync_blocks.
+        write_mmp(mmp_img, seq=500, ts=int(time.time()))
+        with mock.patch('backup_homes.sync_blocks', side_effect=AssertionError('should have skipped mounted-idle home')):
+            self.assertEqual(
+                backup_all(
+                    self.pool, self.dest, keep=3, reflink='auto',
+                    stamp='2026-01-02T020000Z', unchanged_grace=0,
+                ),
+                [],
+            )
+        self.assertEqual(versions(self.dest / 'mounteduser'), ['2026-01-01T020000Z'])
+
+        # Day 3: simulate a jbd2 journal commit -> MUST NOT skip!
+        fake_logdump = subprocess.CompletedProcess(
+            ['debugfs'], 0,
+            stdout='Journal sequence: 0x00000009\nJournal start: 1\nJournal starts at block 1, transaction 9\n',
+            stderr='',
+        )
+        orig_run = subprocess.run
+
+        def fake_subprocess_run(argv, *a, **kw):
+            if argv and argv[0] == 'debugfs' and 'logdump -S' in argv:
+                return fake_logdump
+            return orig_run(argv, *a, **kw)
+
+        write_mmp(mmp_img, seq=600, ts=int(time.time()) + 1)
+        with mock.patch('backup_homes.subprocess.run', side_effect=fake_subprocess_run):
+            self.assertEqual(
+                backup_all(self.pool, self.dest, keep=3, reflink='auto', stamp='2026-01-03T020000Z'),
+                [],
+            )
+        self.assertEqual(versions(self.dest / 'mounteduser'), ['2026-01-01T020000Z', '2026-01-03T020000Z'])
+
+        # Day 4: home unmounts (mmp_seq -> CLEAN) -> MUST NOT skip!
+        write_mmp(mmp_img, seq=backup_homes.EXT4_MMP_SEQ_CLEAN, ts=int(time.time()) + 2)
+        self.assertEqual(
+            backup_all(self.pool, self.dest, keep=3, reflink='auto', stamp='2026-01-04T020000Z'),
+            [],
+        )
+        self.assertEqual(
+            versions(self.dest / 'mounteduser'),
+            ['2026-01-01T020000Z', '2026-01-03T020000Z', '2026-01-04T020000Z'],
+        )
+
+    def test_sync_blocks_paces_io_when_bwlimit_set_and_lowers_priority_safely(self):
+        d = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        src, dst = d / 'src', d / 'dst'
+        src.write_bytes(os.urandom(8 * MIB))
+        dst.write_bytes(b'\x00' * (8 * MIB))
+        sleeps = []
+        with mock.patch('backup_homes.time.sleep', side_effect=sleeps.append):
+            written = sync_blocks(src, dst, bwlimit_mib=1)
+        self.assertEqual(written, 8 * MIB)
+        self.assertEqual(dst.read_bytes(), src.read_bytes())
+        self.assertTrue(sleeps, 'expected bwlimit pacing to sleep')
+        self.assertGreater(sum(sleeps), 10.0)
+
+        # _lower_io_priority must not raise even if os.nice or ionice fails.
+        with mock.patch('backup_homes.os.nice', side_effect=PermissionError), \
+             mock.patch('backup_homes.shutil.which', return_value=None):
+            backup_homes._lower_io_priority()
+
 
 if __name__ == '__main__':
     unittest.main()

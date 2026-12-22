@@ -32,6 +32,9 @@ backup:
   keepMonthly: 3
   forgetAfterDays: 14
   workers: 1
+  # Cap aggregate backup scan I/O in MiB/s across pool + backup volumes so
+  # nightly backups leave headroom for live NFS users (0 disables pacing).
+  bwlimitMiB: 80
   uid: 1000
   gid: 1000
 
