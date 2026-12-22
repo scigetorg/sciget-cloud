@@ -8,6 +8,7 @@
 values: |
   domain: {{ default (printf "omop.%s" $.Values.global.domain) .domain | quote }}
   email: {{ $.Values.email | quote }}
+  cni: {{ default "standard" (($.Values.network).cni) | quote }}
   {{- with .cdmVersion }}
   cdmVersion: {{ . | quote }}
   {{- end }}
@@ -50,6 +51,10 @@ values: |
   {{- with .postgresBackup }}
   postgresBackup:
     {{- toYaml (pick . "enabled" "schedule" "retentionDays" "size" "resources") | nindent 4 }}
+  {{- end }}
+  {{- with .sharedNfs }}
+  sharedNfs:
+    {{- toYaml (pick . "enabled" "clusterIP" "size" "storageClassName" "priorityClassName" "allowCidrs" "resources") | nindent 4 }}
   {{- end }}
   {{- with .networkPolicy }}
   networkPolicy:

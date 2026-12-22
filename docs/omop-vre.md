@@ -126,7 +126,38 @@ flowchart LR
      an RWX/ROX StorageClass, or a pre-provisioned `existingClaim`
      (`createPvc: false`). Single-node RWO block storage (such as Cinder
      `standard`) cannot be attached across multiple notebook nodes.
-   - For NFS-backed mounts (`nfs.server`/`nfs.path`), set `writerPvc.enabled: true`
+   - For clusters without an external NFS appliance or S3 bucket, enable
+     `omop.sharedNfs.enabled: true` (with a fixed unused `sharedNfs.clusterIP`)
+     to run an in-cluster read-only NFSv4 Ganesha server (`Only_Numeric_Owners = true`,
+     `Graceless = true`, `Access_Type = RO`, `Root_Squash`, `nfs-server`
+     mounting `/export` read-only, node-only `CiliumNetworkPolicy` on TCP 2049,
+     and zero egress—always enforced regardless of `networkPolicy.enabled`)
+     backed by a retained `omop-shared-nfs-data` PVC. Because Ganesha sets
+     `Pseudo = /` over `/export`, wire `omopStorage` paths relative to `/` (never
+     `/export/...`) and do **not** enable `writerPvc` against this read-only
+     export:
+     ```yaml
+     omopStorage:
+       onlyForImages: ["ghcr.io/scigetorg/omopdesktop"]
+       vocabularies:
+         enabled: true
+         nfs: { server: 172.24.20.50, path: /vocabularies }   # not /export/vocabularies
+       usagiIndex:
+         enabled: true
+         nfs: { server: 172.24.20.50, path: /usagi-index }
+       etlData:
+         enabled: true
+         nfs: { server: 172.24.20.50, path: /etl-source }
+       jdbcDrivers:
+         enabled: true
+         nfs: { server: 172.24.20.50, path: /jdbc-drivers }
+     ```
+     To seed or update data, run a root operator Job in namespace `omop`
+     co-located on the same node via `podAffinity` (`app: omop-shared-nfs`)
+     mounting `omop-shared-nfs-data` directly, and ensure all published files
+     are owned by `0:0` and world-readable (`chmod -R a+rX`, no symlinks under
+     `/jdbc-drivers`) so `Root_Squash` and `39-omop-runtime.sh` checks pass.
+   - For external NFS-backed mounts (`nfs.server`/`nfs.path`), set `writerPvc.enabled: true`
      to provision a separate read-write producer PV/PVC on the same NFS export in
      namespace `omop` (`<claimName>-rw`, never in `jupyter`, requires
      `omop.enabled: true`) for operator staging Jobs (`usagi-build-index`, Athena

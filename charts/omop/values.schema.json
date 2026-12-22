@@ -4,8 +4,23 @@
   "properties": {
     "domain": { "type": "string" },
     "email": { "type": "string" },
+    "cni": { "type": "string" },
     "cdmVersion": { "type": "string" },
     "existingSecret": { "type": "string" },
+    "sharedNfs": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "clusterIP": { "type": "string" },
+        "size": { "type": "string" },
+        "storageClassName": { "type": "string" },
+        "priorityClassName": { "type": "string" },
+        "allowCidrs": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
     "cdmPostgres": {
       "type": "object",
       "properties": {

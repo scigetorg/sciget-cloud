@@ -1,0 +1,262 @@
+{{- $nfs := .Values.sharedNfs | default dict -}}
+{{- $nfsEnabled := false -}}
+{{- if hasKey $nfs "enabled" -}}
+{{- if not (kindIs "bool" $nfs.enabled) -}}
+{{- fail "charts/omop: sharedNfs.enabled must be a boolean" -}}
+{{- end -}}
+{{- $nfsEnabled = $nfs.enabled -}}
+{{- end -}}
+{{- if $nfsEnabled }}
+{{- $clusterIP := required "charts/omop: sharedNfs.clusterIP must be set to an unused address in the cluster Service CIDR when sharedNfs.enabled=true" (trim (default "" $nfs.clusterIP)) -}}
+{{- $ipv4Re := "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$" -}}
+{{- $ipv6Re := "^[0-9a-fA-F:]*:[0-9a-fA-F:]*$" -}}
+{{- if not (or (regexMatch $ipv4Re $clusterIP) (regexMatch $ipv6Re $clusterIP)) -}}
+{{- fail (printf "charts/omop: sharedNfs.clusterIP %q is not a valid IPv4 or IPv6 address" $clusterIP) -}}
+{{- end -}}
+{{- $cni := default "standard" .Values.cni -}}
+{{- $allowCidrs := default (list) $nfs.allowCidrs -}}
+{{- if and (ne $cni "cilium") (eq (len $allowCidrs) 0) -}}
+{{- fail "charts/omop: sharedNfs requires cni=cilium or explicit sharedNfs.allowCidrs (node CIDRs) so notebook pods cannot mount NFS directly" -}}
+{{- end -}}
+{{- $sc := default .Values.storageClassName $nfs.storageClassName -}}
+{{- $size := default "100Gi" $nfs.size -}}
+{{- $ganeshaConf := `NFSV4
+{
+    Only_Numeric_Owners = true;
+    Graceless = true;
+}
+
+EXPORT
+{
+    Export_Id = 1;
+    Path = /export;
+    Pseudo = /;
+
+    CLIENT
+    {
+        Clients = *;
+        Access_Type = RO;
+        Squash = Root_Squash;
+        SecType = "sys";
+    }
+
+    Transports = TCP;
+    Protocols = 4;
+
+    SecType = "sys";
+
+    FSAL {
+        Name = VFS;
+    }
+}
+` -}}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: omop-shared-nfs-data
+  labels:
+    app: omop-shared-nfs
+    {{- include "omop.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- if $sc }}
+  storageClassName: {{ $sc | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $size | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: omop-shared-nfs-ganesha
+  labels:
+    app: omop-shared-nfs
+    {{- include "omop.labels" . | nindent 4 }}
+data:
+  ganesha.conf: |
+{{ $ganeshaConf | indent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omop-shared-nfs
+  labels:
+    app: omop-shared-nfs
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  # Data PVC is ReadWriteOnce, so the old pod must release it before a new pod starts.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: omop-shared-nfs
+  template:
+    metadata:
+      labels:
+        app: omop-shared-nfs
+        {{- include "omop.labels" . | nindent 8 }}
+      annotations:
+        checksum/ganesha-config: {{ $ganeshaConf | sha256sum | quote }}
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+    spec:
+      automountServiceAccountToken: false
+      {{- with $nfs.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        - name: init-dirs
+          image: {{ .Values.images.nfsServer | quote }}
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              install -d -m 0755 -o 0 -g 0 /export
+              for d in vocabularies usagi-index etl-source jdbc-drivers; do
+                install -d -m 0755 -o 0 -g 0 "/export/$d"
+              done
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - CHOWN
+                - FOWNER
+                - DAC_OVERRIDE
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 128Mi
+          volumeMounts:
+            - name: data
+              mountPath: /export
+      containers:
+        - name: nfs-server
+          image: {{ .Values.images.nfsServer | quote }}
+          ports:
+            - name: nfs
+              containerPort: 2049
+          securityContext:
+            privileged: true
+          readinessProbe:
+            tcpSocket:
+              port: nfs
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: nfs
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            {{- toYaml $nfs.resources | nindent 12 }}
+          volumeMounts:
+            # Defense-in-depth: Ganesha serves Access_Type=RO AND mounts /export readOnly.
+            - name: data
+              mountPath: /export
+              readOnly: true
+            - name: ganesha-config
+              mountPath: /etc/ganesha/ganesha.conf
+              subPath: ganesha.conf
+              readOnly: true
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: omop-shared-nfs-data
+        - name: ganesha-config
+          configMap:
+            name: omop-shared-nfs-ganesha
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: omop-shared-nfs
+  labels:
+    app: omop-shared-nfs
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  clusterIP: {{ $clusterIP | quote }}
+  selector:
+    app: omop-shared-nfs
+  ports:
+    - name: nfs
+      port: 2049
+      targetPort: nfs
+{{- if eq $cni "cilium" }}
+---
+# Cilium identifies kubelet NFS mounts as host/remote-node entities. Notebook pods
+# are not host entities and remain denied on TCP 2049. Always rendered regardless
+# of networkPolicy.enabled so NFS exports stay fail-closed.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: omop-shared-nfs-ingress
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels:
+      app: omop-shared-nfs
+  ingress:
+    - fromEntities:
+        - host
+        - remote-node
+      toPorts:
+        - ports:
+            - port: "2049"
+              protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-shared-nfs-egress
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: omop-shared-nfs
+  policyTypes:
+    - Egress
+  egress: []
+{{- else }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-shared-nfs
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: omop-shared-nfs
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        {{- range $cidr := $allowCidrs }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 2049
+  egress: []
+{{- end }}
+{{- end }}
