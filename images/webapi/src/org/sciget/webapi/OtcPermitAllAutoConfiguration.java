@@ -26,7 +26,9 @@ public class OtcPermitAllAutoConfiguration {
     httpSecurityShared.configureDefaults(http);
     http
         .securityMatcher("/user/login/otc")
-        .authorizeHttpRequests(auth -> auth.anyRequest().permitAll());
+        .authorizeHttpRequests(auth -> auth
+            .requestMatchers(req -> "GET".equals(req.getMethod())).permitAll()
+            .anyRequest().denyAll());
     return http.build();
   }
 }

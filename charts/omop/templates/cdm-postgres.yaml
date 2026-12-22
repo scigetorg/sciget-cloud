@@ -276,6 +276,7 @@ spec:
           image: {{ .Values.images.postgres | quote }}
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop:
                 - ALL

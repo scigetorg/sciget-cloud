@@ -124,6 +124,14 @@ spec:
               value: webapi
             - name: SERVER_FORWARD_HEADERS_STRATEGY
               value: NATIVE
+            - name: SERVER_SERVLET_SESSION_COOKIE_SAMESITE
+              value: lax
+            - name: SERVER_SERVLET_SESSION_COOKIE_HTTPONLY
+              value: "true"
+            {{- if .Values.ingress.enabled }}
+            - name: SERVER_SERVLET_SESSION_COOKIE_SECURE
+              value: "true"
+            {{- end }}
             - name: SECURITY_CORS_ENABLED
               value: "true"
             - name: SECURITY_CORS_ALLOWED_ORIGINS

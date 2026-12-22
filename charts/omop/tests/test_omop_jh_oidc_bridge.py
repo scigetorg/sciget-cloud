@@ -369,10 +369,165 @@ class OmopOidcBridgeTest(unittest.TestCase):
                 resp.getheader("Location"),
                 "https://omop.example.org/jh-auth/ares-login?next=%2Fares%2F",
             )
+            self.assertEqual(resp.getheader("Server"), "omop-jh-auth")
+            self.assertNotIn("Python", resp.getheader("Server") or "")
+            self.assertEqual(
+                resp.getheader("Content-Security-Policy"),
+                "default-src 'none'; frame-ancestors 'none'",
+            )
             conn.close()
+
+            # Unhandled HTTP methods (e.g. HEAD/DELETE) must keep security headers & hide Python version.
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("HEAD", "/jh-auth/callback")
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 501)
+            self.assertEqual(resp.getheader("Server"), "omop-jh-auth")
+            self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(resp.getheader("X-Frame-Options"), "DENY")
+            self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+            self.assertEqual(
+                resp.getheader("Content-Security-Policy"),
+                "default-src 'none'; frame-ancestors 'none'",
+            )
+            conn.close()
+
+            # Duplicate OAuth query parameters (including blank+non-blank) must be rejected.
+            for q in ("client_id=a&client_id=b", "client_id=&client_id=b"):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", f"/jh-auth/authorize?{q}")
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 400)
+                conn.close()
+
+            # Duplicate callback parameters must be rejected.
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/jh-auth/callback?state=a&state=b&code=x")
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 400)
+            conn.close()
+
+            # Duplicate Content-Length header on /token must be rejected.
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.putrequest("POST", "/jh-auth/token")
+            conn.putheader("Content-Length", "0")
+            conn.putheader("Content-Length", "0")
+            conn.endheaders()
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 400)
+            conn.close()
+
+            # Duplicate form parameter on /token must be rejected.
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            body = (
+                f"grant_type=authorization_code&grant_type=refresh_token"
+                f"&client_id={broker.config.oidc_client_id}"
+                f"&client_secret={broker.config.oidc_client_secret}"
+            ).encode("utf-8")
+            conn.request(
+                "POST",
+                "/jh-auth/token",
+                body=body,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 400)
+            conn.close()
+
+            # H1 raw-socket smuggling check: GET with non-zero Content-Length & smuggled second request
+            # must be rejected with 400 + Connection: close and NEVER parse the smuggled bytes.
+            import socket
+
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                smuggled = (
+                    b"GET /jh-auth/ares-login HTTP/1.1\r\n"
+                    b"Host: omop.example.org\r\n\r\n"
+                )
+                req_bytes = (
+                    b"GET /jh-auth/healthz HTTP/1.1\r\n"
+                    b"Host: omop.example.org\r\n"
+                    + f"Content-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                    + smuggled
+                )
+                sock.sendall(req_bytes)
+                raw_resp = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    raw_resp += chunk
+                self.assertTrue(raw_resp.startswith(b"HTTP/1.1 400 "))
+                self.assertIn(b"Connection: close", raw_resp)
+                # Server closed after one response — smuggled /ares-login must NOT appear.
+                self.assertNotIn(b"HTTP/1.1 302", raw_resp)
+
+            # L3: malformed request line must still return a response with security headers.
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(b"BADREQUEST\r\n\r\n")
+                raw_bad = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    raw_bad += chunk
+                self.assertTrue(raw_bad.startswith(b"HTTP/1.1 400 "))
+                self.assertIn(b"X-Content-Type-Options: nosniff", raw_bad)
+
+            # L4: incomplete POST body must be rejected with 400.
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(
+                    b"POST /jh-auth/token HTTP/1.1\r\n"
+                    b"Host: omop.example.org\r\n"
+                    b"Content-Length: 50\r\n\r\n"
+                    b"short"
+                )
+                sock.shutdown(socket.SHUT_WR)
+                raw_short = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    raw_short += chunk
+                self.assertTrue(raw_short.startswith(b"HTTP/1.1 400 "))
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_no_redirect_handler_rejects_3xx(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        class RedirectServer(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:1/steal")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, fmt: str, *args) -> None:
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), RedirectServer)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            req = bridge.Request(
+                f"http://127.0.0.1:{port}/hub/api/user",
+                headers={"Authorization": "token secret-token"},
+            )
+            with self.assertRaises(bridge.HTTPError) as ctx:
+                bridge._NO_REDIRECT_OPENER.open(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 302)
+            ctx.exception.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":
