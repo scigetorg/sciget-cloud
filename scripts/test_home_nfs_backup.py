@@ -565,6 +565,60 @@ class BackupTests(unittest.TestCase):
             res = subprocess.run(bad_argv, env=env, capture_output=True, text=True)
             self.assertEqual(res.returncode, 2, f'expected exit 2 for {bad_argv}, got {res.returncode}')
 
+    def test_backup_clears_mmp_sleep_on_offline_copy_and_preserves_mmp(self):
+        import struct
+        mmp_img = self.pool / 'mmpuser' / 'home.img'
+        mmp_img.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(['truncate', '-s', '64M', mmp_img], check=True)
+        subprocess.run(['mkfs.ext4', '-q', '-F', '-O', 'mmp', mmp_img], check=True)
+        uuid_before = backup_homes._ext4_uuid(mmp_img)
+        self.assertTrue(backup_homes._has_ext4_mmp(mmp_img))
+
+        # Dirty the MMP block to simulate a live mounted ext4 image (active seq + 30s interval).
+        with open(mmp_img, 'r+b') as f:
+            f.seek(1024)
+            sb = f.read(1024)
+            bs = 1024 << struct.unpack_from('<I', sb, 0x18)[0]
+            mmp_block = struct.unpack_from('<Q', sb, 0x168)[0]
+            f.seek(mmp_block * bs)
+            mmp = bytearray(f.read(bs))
+            struct.pack_into('<II', mmp, 0, 0x004D4D50, 42)
+            struct.pack_into('<H', mmp, 112, 30)
+            f.seek(mmp_block * bs)
+            f.write(mmp)
+        src_stat_before = os.stat(mmp_img)
+
+        t0 = time.monotonic()
+        failed = backup_all(self.pool, self.dest, keep=2, reflink='auto', stamp='2026-01-01T000000Z')
+        elapsed = time.monotonic() - t0
+        self.assertEqual(failed, [])
+        # Without clearing/disabling MMP on the offline copy, e2fsck sleeps 11-65s.
+        self.assertLess(elapsed, 5.0, f'backup stalled on MMP wait: {elapsed:.2f}s')
+
+        stored = self.dest / 'mmpuser' / '2026-01-01T000000Z' / 'home.img'
+        self.assertTrue(backup_homes._has_ext4_mmp(stored))
+        self.assertEqual(backup_homes._ext4_uuid(stored), uuid_before)
+        # Source image must never be modified by tune2fs.
+        src_stat_after = os.stat(mmp_img)
+        self.assertEqual(src_stat_after.st_mtime_ns, src_stat_before.st_mtime_ns)
+        # Stored backup passes read-only verification.
+        self.assertEqual(backup_homes.verify_all(self.dest, names=['mmpuser']), [])
+
+    def test_fsck_offline_backup_falls_back_if_tune2fs_fails(self):
+        real_run = backup_homes.run
+        calls = []
+
+        def flaky_run(argv, **kw):
+            calls.append(argv[0])
+            if argv[0] == 'tune2fs':
+                raise BackupError('simulated superblock checksum error')
+            return real_run(argv, **kw)
+
+        with mock.patch('backup_homes._has_ext4_mmp', return_value=True), \
+             mock.patch('backup_homes.run', side_effect=flaky_run):
+            backup_homes._fsck_offline_backup(str(self.image))
+        self.assertEqual(calls, ['tune2fs', 'e2fsck'])
+
 
 if __name__ == '__main__':
     unittest.main()
