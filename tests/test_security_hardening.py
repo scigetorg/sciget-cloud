@@ -630,6 +630,8 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIs(cj_pod["automountServiceAccountToken"], False)
         self.assertEqual(cj_pod["securityContext"]["seccompProfile"]["type"], "RuntimeDefault")
         self.assertIs(cj_pod["containers"][0]["securityContext"]["allowPrivilegeEscalation"], False)
+        self.assertIn("--keep-weekly=4", cj_pod["containers"][0]["command"])
+        self.assertIn("--keep-monthly=3", cj_pod["containers"][0]["command"])
         dep = next(d for d in hnfs_docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "home-nfs")
         self.assertNotIn("checksum/quota-config", dep["spec"]["template"]["metadata"]["annotations"])
         for pvc_name in ("home-nfs-data", "home-nfs-backup"):

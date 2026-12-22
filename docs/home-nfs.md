@@ -19,17 +19,18 @@ small-file work in the node's memory. See "Measured performance" below.
 
 Every night at 02:00 UTC (configurable via `backup.schedule` / `backup.timeZone`)
 the CronJob `home-nfs-backup` copies every changed home image to a second
-Cinder volume, the `home-nfs-backup` PVC. By default it keeps the 7 newest
-versions of each home.
+Cinder volume, the `home-nfs-backup` PVC. By default it retains tiered GFS
+snapshots: **7 daily** (`keep`), **4 weekly** (`keepWeekly`), and **3 monthly**
+(`keepMonthly`) versions per home.
 
 - **Unchanged skip.** Idle unmounted homes whose stat metadata (`size`, `mtime`,
   `ctime`, `ino`, `blocks`) has not changed since the latest verified backup
   skip the block scan and `e2fsck`, recording a `.last-seen` marker instead.
 - **Snapshot.** Changed or mounted homes are cloned with an XFS reflink. The
   clone is instant and frozen, even while the home is mounted.
-- **Sync.** It copies the previous version on the backup volume as a reflink
-  and writes only 128 KiB chunks that differ (keeping copy-on-write
-  amplification low).
+- **Sync.** It copies the previous version on the backup volume as a reflink,
+  reads in 4 MiB chunks for Cinder sequential throughput, and writes only the
+  64 KiB slices that differ (keeping copy-on-write amplification minimal).
 - **Check.** `e2fsck` replays the journal of the new version and checks it. A
   version that fails the check is discarded, and the older versions stay.
 - **Recreate guard & rotate.** If a home image's ext4 filesystem UUID changes
@@ -68,13 +69,36 @@ Run a backup now:
 kubectl -n home-nfs create job backup-manual-$(date +%s) --from=cronjob/home-nfs-backup
 ```
 
-### Restore a home
+### Restore or verify homes
 
 ```bash
-scripts/restore_home_backup.sh --list                # every home, versions and sizes
+scripts/restore_home_backup.sh --list                       # every home, versions and sizes
 scripts/restore_home_backup.sh --list <home>
-scripts/restore_home_backup.sh <home> [<version>]    # newest version when left out
+scripts/restore_home_backup.sh --verify --sample 5          # read-only e2fsck drill on 5 homes
+scripts/restore_home_backup.sh --verify --all               # read-only e2fsck drill on every home
+scripts/restore_home_backup.sh <home> [<version>]           # single-home restore (newest when omitted)
+scripts/restore_home_backup.sh --restore-all --dry-run      # preview full-pool recovery (skips existing by default)
+scripts/restore_home_backup.sh --restore-all --standalone   # full-pool DR while deploy/home-nfs is scaled to 0
 ```
+
+During a full-pool recovery with `--standalone`, pause ArgoCD auto-sync on
+`apps` and `home-nfs` first (otherwise `selfHeal: true` will scale
+`deploy/home-nfs` back to `1`) and suspend `cronjob/home-nfs-backup` so nightly
+runs do not overlap or forget unrestored homes:
+
+```bash
+kubectl -n argo patch app apps     --type=merge -p '{"spec":{"syncPolicy":{"automated":null}}}'
+kubectl -n argo patch app home-nfs --type=merge -p '{"spec":{"syncPolicy":{"automated":null}}}'
+kubectl -n home-nfs patch cronjob home-nfs-backup -p '{"spec":{"suspend":true}}'
+kubectl -n home-nfs scale deploy/home-nfs --replicas=0
+scripts/restore_home_backup.sh --restore-all --standalone
+kubectl -n home-nfs patch cronjob home-nfs-backup -p '{"spec":{"suspend":false}}'
+kubectl -n argo patch app apps     --type=merge -p '{"spec":{"syncPolicy":{"automated":{"prune":true,"selfHeal":true}}}}'
+```
+
+`--restore-all` skips homes that already exist in the pool by default (safe to
+resume after a timeout); pass `--overwrite` only if you intentionally want to
+replace existing homes too.
 
 `<home>` is the directory name in the pool. Stop the user's server first; the
 script refuses while a pod has the home mounted. The user must not start a
@@ -212,9 +236,10 @@ homeNfs:
   now render `storageClassName` from `storageClass.name`. Keep
   `storageClass.name` matching your existing bound PVCs (default
   `home-nfs-xfs`).
-- **Backup retention default:** `backup.keep` defaults to `7` (up from `2`).
-  Size `backup.size` at ≥1.5× `size` before increasing retention on clusters
-  with high daily churn.
+- **Backup retention defaults:** `backup.keep` defaults to `7` daily, plus
+  `backup.keepWeekly: 4` and `backup.keepMonthly: 3` (up to ~14 retained
+  versions per home spanning ~3 months). Size `backup.size` at ≥1.5× `size`
+  before enabling tiered retention on clusters with high daily churn.
 - **Pool mount options on existing nodes:** `home-image-csi` preserves existing
   host NFS mounts across DaemonSet restarts. Nodes already running before
   enabling `lookupcache=positive` need a drain and pool remount (or node

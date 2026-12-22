@@ -49,6 +49,21 @@ rules:
       for: 15m
       desc: The home-nfs-backup PVC finished its latest backup window with {{$value}}% free space. Raise homeNfs.backup.size; clears on the next backup run after expansion. See docs/home-nfs.md.
       sum: NFS home backup volume low on free space
+    JupyterHubDbBackupFailed:
+      expr: 'max by (namespace, job_name) (kube_job_failed{namespace="jupyter",job_name=~"hub-db-backup-.*",condition="true"} > 0 and on(namespace, job_name) (kube_job_created{namespace="jupyter"} > on(namespace) group_left() (max by (namespace) (kube_cronjob_status_last_successful_time{namespace="jupyter",cronjob="hub-db-backup"}) or (0 * max by (namespace) (kube_job_created{namespace="jupyter"})))))'
+      for: 5m
+      desc: JupyterHub SQLite database backup job {{$labels.job_name}} failed. Inspect logs with `kubectl -n jupyter logs job/{{$labels.job_name}}`.
+      sum: JupyterHub DB backup job failed
+    JupyterHubDbBackupStale:
+      expr: '(((time() - kube_cronjob_status_last_successful_time{namespace="jupyter",cronjob="hub-db-backup"}) > 129600) and (kube_cronjob_status_last_successful_time{namespace="jupyter",cronjob="hub-db-backup"} > 0)) or (((time() - kube_cronjob_created{namespace="jupyter",cronjob="hub-db-backup"}) > 129600) unless on(namespace, cronjob) (kube_cronjob_status_last_successful_time{namespace="jupyter",cronjob="hub-db-backup"} > 0))'
+      for: 15m
+      desc: JupyterHub SQLite database backup CronJob has not succeeded in over 36 hours. Check `kubectl -n jupyter get cronjob,jobs`.
+      sum: JupyterHub DB backups are stale
+    JupyterHubDbBackupLowSpace:
+      expr: 'last_over_time((100 * kubelet_volume_stats_available_bytes{namespace="jupyter",persistentvolumeclaim="hub-db-backup"} / kubelet_volume_stats_capacity_bytes{namespace="jupyter",persistentvolumeclaim="hub-db-backup"})[25h:1m]) < 15'
+      for: 15m
+      desc: The hub-db-backup PVC finished its latest backup window with {{$value}}% free space. Raise jupyter.hubDbBackup.size.
+      sum: JupyterHub DB backup volume low on free space
     OmopDeploymentUnavailable:
       expr: 'kube_deployment_status_replicas_available{namespace="omop"} < 1'
       for: 5m

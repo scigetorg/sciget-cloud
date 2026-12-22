@@ -432,6 +432,139 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(note(self.version('2026-01-02T160000Z', name='yara')), 'yara')
         self.assertEqual(note(self.version('2026-01-02T160000Z', name='zoe')), 'zoe')
 
+    def test_gfs_tiered_retention_keeps_daily_weekly_and_monthly_versions(self):
+        stamps = [
+            '2026-01-05T020000Z',  # Jan W02
+            '2026-01-20T020000Z',  # Jan W04 (newest Jan -> monthly #3)
+            '2026-02-02T020000Z',  # Feb W06
+            '2026-02-25T020000Z',  # Feb W09 (newest Feb -> monthly #2)
+            '2026-03-02T020000Z',  # Mar W10 (weekly #4)
+            '2026-03-09T020000Z',  # Mar W11 (weekly #3)
+            '2026-03-16T020000Z',  # Mar W12 (weekly #2)
+            '2026-03-23T020000Z',  # Mar W13 (daily #2)
+            '2026-03-24T020000Z',  # Mar W13 (daily #1, weekly #1, monthly #1)
+        ]
+        kept = backup_homes.select_versions_to_keep(stamps, keep_daily=2, keep_weekly=4, keep_monthly=3)
+        self.assertEqual(kept, [
+            '2026-01-20T020000Z',
+            '2026-02-25T020000Z',
+            '2026-03-02T020000Z',
+            '2026-03-09T020000Z',
+            '2026-03-16T020000Z',
+            '2026-03-23T020000Z',
+            '2026-03-24T020000Z',
+        ])
+        # End-to-end backup with GFS keeps monthly anchor even when keep=1.
+        for stamp, text in [
+            ('2026-01-20T020000Z', 'jan'),
+            ('2026-02-10T020000Z', 'feb-early'),
+            ('2026-02-25T020000Z', 'feb-late'),
+            ('2026-03-10T020000Z', 'mar'),
+        ]:
+            set_note(self.image, text)
+            self.assertEqual(
+                backup_all(str(self.pool), str(self.dest), keep=1, reflink='auto',
+                           stamp=stamp, keep_weekly=0, keep_monthly=3),
+                [],
+            )
+        self.assertEqual(
+            versions(str(self.dest / 'alice')),
+            ['2026-01-20T020000Z', '2026-02-25T020000Z', '2026-03-10T020000Z'],
+        )
+
+    def test_verify_all_passes_clean_backups_and_catches_corruption(self):
+        make_image(self.pool / 'bob' / 'home.img', 'bob')
+        self.assertEqual(self.backup('2026-01-01T160000Z'), [])
+        self.assertEqual(backup_homes.verify_all(str(self.dest)), [])
+        self.assertEqual(backup_homes.verify_all(str(self.dest), sample=1), [])
+        # Corrupt alice's backup copy in place and ensure verify catches it.
+        with open(self.version('2026-01-01T160000Z', name='alice'), 'r+b') as f:
+            f.write(os.urandom(4 * MIB))
+        self.assertEqual(backup_homes.verify_all(str(self.dest)), ['alice'])
+
+    def test_restore_all_rebuilds_empty_pool_and_supports_overwrite_and_dry_run(self):
+        make_image(self.pool / 'bob' / 'home.img', 'bob-v1')
+        self.assertEqual(self.backup('2026-01-01T160000Z'), [])
+        # Wipe alice completely; modify bob so default restore_all leaves bob untouched.
+        shutil.rmtree(self.pool / 'alice')
+        set_note(self.pool / 'bob' / 'home.img', 'bob-newer')
+        # Dry run must not recreate alice.
+        self.assertEqual(backup_homes.restore_all(str(self.pool), str(self.dest), dry_run=True), [])
+        self.assertFalse((self.pool / 'alice').exists())
+        # Default (overwrite=False) restores alice while keeping bob-newer.
+        self.assertEqual(backup_homes.restore_all(str(self.pool), str(self.dest)), [])
+        self.assertEqual(note(self.image), 'monday')
+        self.assertEqual(note(self.pool / 'bob' / 'home.img'), 'bob-newer')
+        # Explicit overwrite=True restores bob to bob-v1 as well.
+        self.assertEqual(backup_homes.restore_all(str(self.pool), str(self.dest), overwrite=True), [])
+        self.assertEqual(note(self.pool / 'bob' / 'home.img'), 'bob-v1')
+
+    def test_restore_rejects_zero_byte_or_non_ext4_backup_image(self):
+        self.assertEqual(self.backup('2026-01-01T160000Z'), [])
+        os.truncate(self.version('2026-01-01T160000Z'), 0)
+        with self.assertRaises(BackupError):
+            restore(str(self.pool), str(self.dest), 'alice', '2026-01-01T160000Z')
+        self.assertEqual(note(self.image), 'monday')
+
+    def test_restore_home_backup_script_modes_and_flag_validation(self):
+        # Exercise scripts/restore_home_backup.sh end-to-end with a stubbed kubectl.
+        import json
+        stub_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        created_jobs = stub_dir / 'created.jsonl'
+        kubectl = stub_dir / 'kubectl'
+        kubectl.write_text(
+            '#!/usr/bin/env python3\n'
+            'import json, sys\n'
+            'args = sys.argv[1:]\n'
+            'if args[:3] == ["get", "nodes", "-o"]:\n'
+            '    print("node/cluster-worker-1")\n'
+            'elif "pods" in args and "-o" in args and "json" in args:\n'
+            '    print(json.dumps({"items": []}))\n'
+            'elif "cronjob" in args and "home-nfs-backup" in args:\n'
+            '    print(json.dumps({"spec": {"jobTemplate": {"spec": {"template": {"spec": {\n'
+            '        "affinity": {"podAffinity": {}},\n'
+            '        "volumes": [{"name": "pool"}, {"name": "backup"}],\n'
+            '        "containers": [{"command": [], "volumeMounts": [{"name": "pool"}, {"name": "backup"}]}]\n'
+            '    }}}}}}))\n'
+            'elif "create" in args:\n'
+            '    with open(' + repr(str(created_jobs)) + ', "a") as fh:\n'
+            '        fh.write(sys.stdin.read().strip() + "\\n")\n'
+            'elif "get" in args and "job" in args:\n'
+            '    print("Complete ")\n'
+            'elif "logs" in args:\n'
+            '    print("ok")\n'
+        )
+        kubectl.chmod(0o755)
+        env = dict(os.environ, PATH=f'{stub_dir}:{os.environ["PATH"]}')
+        script = str(Path(__file__).resolve().parent / 'restore_home_backup.sh')
+
+        for argv in (
+            [script, 'alice'],
+            [script, '--verify', '--sample', '3', '--standalone'],
+            [script, '--restore-all', '--dry-run'],
+            [script, '--restore-all', '--overwrite', '--standalone'],
+        ):
+            res = subprocess.run(argv, env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f'{argv} failed: {res.stderr}')
+
+        jobs = [json.loads(line) for line in created_jobs.read_text().splitlines()]
+        self.assertEqual(len(jobs), 4)
+        self.assertEqual(jobs[0]['spec']['template']['spec']['containers'][0]['command'][-1], 'alice')
+        self.assertNotIn('affinity', jobs[1]['spec']['template']['spec'])
+        self.assertEqual([v['name'] for v in jobs[1]['spec']['template']['spec']['volumes']], ['backup'])
+        self.assertEqual(jobs[2]['spec']['activeDeadlineSeconds'], 21600)
+        self.assertIn('--overwrite', jobs[3]['spec']['template']['spec']['containers'][0]['command'])
+
+        # Mismatched flags must fail closed with exit 2 without creating a Job.
+        for bad_argv in (
+            [script, '--dry-run', 'alice'],
+            [script, '--overwrite', 'alice'],
+            [script, '--verify', '--all', 'alice'],
+            [script, '--list', 'alice', '2026-01-01T000000Z'],
+        ):
+            res = subprocess.run(bad_argv, env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 2, f'expected exit 2 for {bad_argv}, got {res.returncode}')
+
 
 if __name__ == '__main__':
     unittest.main()

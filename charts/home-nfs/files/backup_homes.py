@@ -1,4 +1,4 @@
-"""Back up and restore home images. Runs on the NFS server node; see docs/home-nfs.md.
+"""Back up, verify, and restore home images. Runs on the NFS server node; see docs/home-nfs.md.
 
 A backup takes a reflink snapshot of each image, which is instant and frozen
 even while the home is mounted, and syncs it into a reflink copy of the
@@ -9,10 +9,12 @@ import calendar
 from concurrent import futures
 from contextlib import contextmanager
 import ctypes
+from datetime import datetime, timezone
 import errno
 import fcntl
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -33,9 +35,11 @@ SNAPSHOT_SUFFIX = '.img'
 NAME_RE = re.compile(r'^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
 VERSION_RE = re.compile(r'\d{4}-\d{2}-\d{2}T\d{6}Z')
 SPECIAL_VERSION_RE = re.compile(r'pre-(?:restore|recreate)-\d{4}-\d{2}-\d{2}T\d{6}Z')
-# 128 KiB limits copy-on-write reflink write amplification on small ext4 updates
-# while keeping syscall overhead low during sequential scans.
-CHUNK = 128 * 1024
+# Read in 4 MiB chunks for Cinder sequential throughput, then sub-diff and
+# write only differing 64 KiB slices to minimize XFS reflink CoW amplification.
+READ_CHUNK = 4 * 2 ** 20
+WRITE_CHUNK = 64 * 1024
+CHUNK = WRITE_CHUNK
 PUNCH_HOLE_KEEP_SIZE = 0x03
 DEFAULT_UID = int(os.environ.get('HOME_UID', '1000'))
 DEFAULT_GID = int(os.environ.get('HOME_GID', '1000'))
@@ -108,7 +112,7 @@ def _pwrite_all(fd, data, offset):
 
 
 def sync_blocks(source, target):
-    """Make `target` read the same as `source`, writing only what differs."""
+    """Make `target` read the same as `source`, writing only differing sub-chunks."""
     written = 0
     with open(source, 'rb') as src, open(target, 'r+b') as dst:
         size = os.fstat(src.fileno()).st_size
@@ -125,11 +129,15 @@ def sync_blocks(source, target):
                 hole = min(_seek(dst.fileno(), stale, os.SEEK_HOLE, size), data)
                 _punch(dst.fileno(), stale, hole)
             end = _seek(src.fileno(), data, os.SEEK_HOLE, size) if data < size else size
-            for position in range(data, end, CHUNK):
-                length = min(CHUNK, end - position)
+            for position in range(data, end, READ_CHUNK):
+                length = min(READ_CHUNK, end - position)
                 wanted = _pread_exact(src.fileno(), length, position)
-                if _pread_exact(dst.fileno(), length, position) != wanted:
-                    written += _pwrite_all(dst.fileno(), wanted, position)
+                current = _pread_exact(dst.fileno(), length, position)
+                if current != wanted:
+                    for sub in range(0, length, WRITE_CHUNK):
+                        sub_wanted = wanted[sub:sub + WRITE_CHUNK]
+                        if current[sub:sub + WRITE_CHUNK] != sub_wanted:
+                            written += _pwrite_all(dst.fileno(), sub_wanted, position + sub)
             offset = end
         os.fsync(dst.fileno())
     return written
@@ -150,6 +158,38 @@ def restorable_versions(home_dir):
         v for v in os.listdir(home_dir)
         if VERSION_RE.fullmatch(v) or SPECIAL_VERSION_RE.fullmatch(v)
     )
+
+
+def select_versions_to_keep(all_versions, keep_daily, keep_weekly=0, keep_monthly=0):
+    """Return the subset of `all_versions` (oldest first) retained under GFS policy.
+
+    Always keeps the `keep_daily` newest versions, plus the newest version from
+    each of the `keep_weekly` most recent ISO weeks and `keep_monthly` most
+    recent calendar months.
+    """
+    if not all_versions:
+        return []
+    ordered = sorted(all_versions)
+    kept = set(ordered[-keep_daily:]) if keep_daily > 0 else set()
+    if keep_weekly <= 0 and keep_monthly <= 0:
+        return [v for v in ordered if v in kept]
+
+    weekly_buckets = set()
+    monthly_buckets = set()
+    for version in reversed(ordered):
+        dt = datetime.strptime(version, '%Y-%m-%dT%H%M%SZ').replace(tzinfo=timezone.utc)
+        if keep_weekly > 0 and len(weekly_buckets) < keep_weekly:
+            iso_year, iso_week, _ = dt.isocalendar()
+            wk = (iso_year, iso_week)
+            if wk not in weekly_buckets:
+                weekly_buckets.add(wk)
+                kept.add(version)
+        if keep_monthly > 0 and len(monthly_buckets) < keep_monthly:
+            mo = (dt.year, dt.month)
+            if mo not in monthly_buckets:
+                monthly_buckets.add(mo)
+                kept.add(version)
+    return [v for v in ordered if v in kept]
 
 
 def homes(pool):
@@ -280,30 +320,32 @@ def _home_lock(home_dir, name):
 
 
 def _cleanup_stale_partials(home_dir):
-    for entry in os.scandir(home_dir):
-        if (
-            entry.name == PARTIAL
-            or entry.name.startswith(f'{PARTIAL}.')
-            or entry.name.startswith('.pre-restore-')
-            or entry.name.startswith('.pre-recreate-')
-        ):
-            shutil.rmtree(entry.path, ignore_errors=True)
+    with os.scandir(home_dir) as entries:
+        for entry in entries:
+            if (
+                entry.name == PARTIAL
+                or entry.name.startswith(f'{PARTIAL}.')
+                or entry.name.startswith('.pre-restore-')
+                or entry.name.startswith('.pre-recreate-')
+            ):
+                shutil.rmtree(entry.path, ignore_errors=True)
 
 
 def _cleanup_stale_snapshots(pool):
     """Remove leftover pool-root snapshot files left behind by SIGKILLed backup runs."""
     removed = 0
-    for entry in os.scandir(pool):
-        if (
-            entry.name.startswith(SNAPSHOT_PREFIX)
-            and entry.name.endswith(SNAPSHOT_SUFFIX)
-            and entry.is_file(follow_symlinks=False)
-        ):
-            try:
-                os.unlink(entry.path)
-                removed += 1
-            except OSError as err:
-                print(f'WARNING could not remove stale snapshot {entry.name}: {err}', flush=True)
+    with os.scandir(pool) as entries:
+        for entry in entries:
+            if (
+                entry.name.startswith(SNAPSHOT_PREFIX)
+                and entry.name.endswith(SNAPSHOT_SUFFIX)
+                and entry.is_file(follow_symlinks=False)
+            ):
+                try:
+                    os.unlink(entry.path)
+                    removed += 1
+                except OSError as err:
+                    print(f'WARNING could not remove stale snapshot {entry.name}: {err}', flush=True)
     if removed:
         print(f'cleaned up {removed} stale snapshot file(s) from pool', flush=True)
 
@@ -313,6 +355,19 @@ def _dest_free_percent(dest):
     if usage.total <= 0:
         return 100.0
     return 100.0 * usage.free / usage.total
+
+
+def _remove_version_dir(version_dir):
+    """Hide version atomically, then truncate home.img before rmtree so XFS frees extents synchronously."""
+    parent = os.path.dirname(version_dir)
+    base = os.path.basename(version_dir)
+    tombstone = os.path.join(parent, f'{PARTIAL}.prune.{base}.{os.getpid()}')
+    os.rename(version_dir, tombstone)
+    try:
+        os.truncate(os.path.join(tombstone, IMAGE_FILE), 0)
+    except OSError:
+        pass
+    shutil.rmtree(tombstone)
 
 
 def _maybe_preserve_recreated(home_dir, previous_version, snapshot, stamp):
@@ -361,7 +416,9 @@ def _maybe_preserve_recreated(home_dir, previous_version, snapshot, stamp):
           f'as {os.path.basename(preserved)}', flush=True)
 
 
-def _backup_home(pool, dest, name, keep, stamp, reflink, unchanged_grace=UNCHANGED_GRACE_SECONDS):
+def _backup_home(pool, dest, name, keep, stamp, reflink,
+                 unchanged_grace=UNCHANGED_GRACE_SECONDS,
+                 keep_weekly=0, keep_monthly=0):
     if not NAME_RE.fullmatch(name):
         raise BackupError(f'invalid home name: {name!r}')
     pool_home = os.path.join(pool, name)
@@ -393,16 +450,9 @@ def _backup_home(pool, dest, name, keep, stamp, reflink, unchanged_grace=UNCHANG
         # If the backup volume is critically low on free space, prune oldest
         # versions one at a time until space recovers (always keeping at least
         # one version), regardless of whether len(previous) has reached `keep`.
-        # Truncate home.img first so XFS releases extents synchronously before
-        # the next statvfs check instead of over-pruning due to lazy reclaim.
         while len(previous) > 1 and _dest_free_percent(dest) < BACKUP_EMERGENCY_FREE_PERCENT:
             oldest = previous.pop(0)
-            oldest_dir = os.path.join(home_dir, oldest)
-            try:
-                os.truncate(os.path.join(oldest_dir, IMAGE_FILE), 0)
-            except OSError:
-                pass
-            shutil.rmtree(oldest_dir)
+            _remove_version_dir(os.path.join(home_dir, oldest))
             print(f'pre-rotated {name}/{oldest} due to low backup volume space', flush=True)
 
         # A file at the top of the pool carries no project quota, so the snapshot
@@ -434,23 +484,37 @@ def _backup_home(pool, dest, name, keep, stamp, reflink, unchanged_grace=UNCHANG
             shutil.rmtree(work, ignore_errors=True)
             if os.path.lexists(snapshot):
                 os.unlink(snapshot)
-        for old in versions(home_dir)[:-keep]:
-            shutil.rmtree(os.path.join(home_dir, old))
+        all_versions = versions(home_dir)
+        keep_set = set(select_versions_to_keep(all_versions, keep, keep_weekly, keep_monthly))
+        for old in all_versions:
+            if old not in keep_set:
+                _remove_version_dir(os.path.join(home_dir, old))
         return written, False
 
 
-def backup_home(pool, dest, name, keep, stamp, reflink, unchanged_grace=UNCHANGED_GRACE_SECONDS):
-    written, _ = _backup_home(pool, dest, name, keep, stamp, reflink, unchanged_grace=unchanged_grace)
+def backup_home(pool, dest, name, keep, stamp, reflink,
+                unchanged_grace=UNCHANGED_GRACE_SECONDS,
+                keep_weekly=0, keep_monthly=0):
+    written, _ = _backup_home(
+        pool, dest, name, keep, stamp, reflink,
+        unchanged_grace=unchanged_grace,
+        keep_weekly=keep_weekly,
+        keep_monthly=keep_monthly,
+    )
     return written
 
 
-def _backed_up_homes(dest):
+def _backed_up_homes(dest, normal_only=False):
     found = []
     if not os.path.isdir(dest):
         return found
-    for entry in os.scandir(dest):
-        if entry.is_dir(follow_symlinks=False) and NAME_RE.fullmatch(entry.name) and restorable_versions(entry.path):
-            found.append(entry.name)
+    with os.scandir(dest) as entries:
+        for entry in entries:
+            if not entry.is_dir(follow_symlinks=False) or not NAME_RE.fullmatch(entry.name):
+                continue
+            avail = versions(entry.path) if normal_only else restorable_versions(entry.path)
+            if avail:
+                found.append(entry.name)
     return sorted(found)
 
 
@@ -466,7 +530,9 @@ def forget_removed(pool, dest, days, now):
         # An empty pool is more likely a wrong mount than every home removed.
         print('the pool holds no homes, so no backups are forgotten', flush=True)
         return
-    for entry in sorted(os.scandir(dest), key=lambda e: e.name):
+    with os.scandir(dest) as entries:
+        dest_entries = sorted(entries, key=lambda e: e.name)
+    for entry in dest_entries:
         if not entry.is_dir(follow_symlinks=False) or not NAME_RE.fullmatch(entry.name) or entry.name in present:
             continue
         kept = versions(entry.path)
@@ -520,7 +586,8 @@ def _check_dest_space(dest):
 
 
 def backup_all(pool, dest, keep, reflink='always', stamp=None, forget_after_days=None,
-               workers=1, unchanged_grace=UNCHANGED_GRACE_SECONDS):
+               workers=1, unchanged_grace=UNCHANGED_GRACE_SECONDS,
+               keep_weekly=0, keep_monthly=0):
     """Back up every home. Returns the names that failed."""
     now = time.time()
     stamp = stamp or time.strftime('%Y-%m-%dT%H%M%SZ', time.gmtime(now))
@@ -562,7 +629,10 @@ def backup_all(pool, dest, keep, reflink='always', stamp=None, forget_after_days
                 if not os.path.isfile(os.path.join(pool_home, IMAGE_FILE)):
                     raise BackupError(f'{name} is missing {IMAGE_FILE}')
                 written, unchanged = _backup_home(
-                    pool, dest, name, keep, stamp, reflink, unchanged_grace=unchanged_grace
+                    pool, dest, name, keep, stamp, reflink,
+                    unchanged_grace=unchanged_grace,
+                    keep_weekly=keep_weekly,
+                    keep_monthly=keep_monthly,
                 )
                 return name, written, unchanged, None, time.monotonic() - started
             except (BackupError, OSError) as error:
@@ -609,6 +679,55 @@ def backup_all(pool, dest, keep, reflink='always', stamp=None, forget_after_days
         return failed
 
 
+def verify_home(dest, name, version=None):
+    """Run a strictly read-only integrity check (superblock + e2fsck -f -n) on one backup."""
+    if not NAME_RE.fullmatch(name):
+        raise BackupError(f'invalid home name: {name!r}')
+    home_dir = os.path.join(dest, name)
+    normal = versions(home_dir)
+    all_available = restorable_versions(home_dir)
+    if version is None:
+        version = normal[-1] if normal else (all_available[-1] if all_available else None)
+    if version not in all_available:
+        raise BackupError(f'{name} has no backup version {version}; available: {all_available}')
+    image = os.path.join(home_dir, version, IMAGE_FILE)
+    if not os.path.isfile(image) or os.path.islink(image):
+        raise BackupError(f'{name}/{version} is missing {IMAGE_FILE}')
+    size = os.path.getsize(image)
+    if size <= 0:
+        raise BackupError(f'{name}/{version}/{IMAGE_FILE} is empty')
+    fs_uuid = _ext4_uuid(image)
+    if not fs_uuid:
+        raise BackupError(f'{name}/{version}/{IMAGE_FILE} does not have a valid ext4 superblock')
+    run(['e2fsck', '-f', '-n', image], ok=(0,))
+    return version, fs_uuid, size
+
+
+def verify_all(dest, names=None, version=None, sample=None):
+    """Verify backed-up homes read-only. Returns the names that failed."""
+    if names is not None:
+        targets = list(names)
+    else:
+        targets = _backed_up_homes(dest)
+        if sample is not None and sample < len(targets):
+            targets = sorted(random.sample(targets, sample))
+    if not targets:
+        raise BackupError('no backed-up homes found to verify')
+    failed = []
+    for name in targets:
+        started = time.monotonic()
+        try:
+            ver, fs_uuid, size = verify_home(dest, name, version=version if names and len(names) == 1 else None)
+        except (BackupError, OSError) as error:
+            failed.append(name)
+            print(f'FAILED verify {name}: {error}', flush=True)
+        else:
+            print(f'ok verify {name}: version {ver}, uuid={fs_uuid[:8]}, '
+                  f'size={size // (2 ** 20)} MiB, {time.monotonic() - started:.0f}s', flush=True)
+    print(f'verify summary: total={len(targets)} ok={len(targets) - len(failed)} failed={len(failed)}', flush=True)
+    return failed
+
+
 def _chown_owner(path, uid, gid):
     try:
         os.chown(path, uid, gid)
@@ -634,6 +753,8 @@ def restore(pool, dest, name, version=None, stamp=None, uid=DEFAULT_UID, gid=DEF
     source_image = os.path.join(home_dir, version, IMAGE_FILE)
     if not os.path.isfile(source_image) or os.path.islink(source_image):
         raise BackupError(f'backup version {version} for {name} is missing {IMAGE_FILE}')
+    if os.path.getsize(source_image) <= 0 or _ext4_uuid(source_image) is None:
+        raise BackupError(f'backup version {version} for {name} is empty or not a valid ext4 image')
 
     directory = os.path.join(pool, name)
     image = os.path.join(directory, IMAGE_FILE)
@@ -720,6 +841,48 @@ def restore(pool, dest, name, version=None, stamp=None, uid=DEFAULT_UID, gid=DEF
         print(f'restored {name} from version {version}', flush=True)
 
 
+def restore_all(pool, dest, *, overwrite=False, dry_run=False, stamp=None,
+                uid=DEFAULT_UID, gid=DEFAULT_GID, mmp_check_seconds=0):
+    """Restore backed-up homes from their newest version. Skips existing homes unless overwrite=True."""
+    stamp = stamp or time.strftime('%Y-%m-%dT%H%M%SZ', time.gmtime())
+    with _file_lock(
+        os.path.join(dest, GLOBAL_RUN_LOCK_FILE),
+        'another backup or restore-all run is already active',
+    ):
+        targets = _backed_up_homes(dest, normal_only=True)
+        if not targets:
+            raise BackupError('no backed-up homes found to restore')
+        failed = []
+        restored = 0
+        skipped = 0
+        for name in targets:
+            pool_home = os.path.join(pool, name)
+            if (
+                not overwrite
+                and os.path.isfile(os.path.join(pool_home, IMAGE_FILE))
+                and not os.path.exists(os.path.join(pool_home, RESTORE_MARKER))
+            ):
+                skipped += 1
+                print(f'skipped {name}: {IMAGE_FILE} already exists (pass --overwrite to replace)', flush=True)
+                continue
+            newest = versions(os.path.join(dest, name))[-1]
+            if dry_run:
+                print(f'dry-run {name}: would restore from {newest}', flush=True)
+                continue
+            try:
+                restore(
+                    pool, dest, name, version=newest, stamp=stamp,
+                    uid=uid, gid=gid, mmp_check_seconds=mmp_check_seconds,
+                )
+                restored += 1
+            except (BackupError, OSError) as error:
+                failed.append(name)
+                print(f'FAILED restore {name}: {error}', flush=True)
+        print(f'restore-all summary: total={len(targets)} restored={restored} '
+              f'skipped={skipped} failed={len(failed)} dry_run={dry_run}', flush=True)
+        return failed
+
+
 def _install_signal_handlers():
     def _on_term(signum, _frame):
         raise SystemExit(128 + signum)
@@ -733,10 +896,14 @@ def main(argv=None):
     parser.add_argument('--pool', default='/export')
     parser.add_argument('--dest', default='/backup')
     commands = parser.add_subparsers(dest='command', required=True)
+
     backup = commands.add_parser('backup')
     backup.add_argument('--keep', type=int, default=7)
+    backup.add_argument('--keep-weekly', type=int, default=0)
+    backup.add_argument('--keep-monthly', type=int, default=0)
     backup.add_argument('--forget-after-days', type=int, help='delete backups of homes gone from the pool this long')
     backup.add_argument('--workers', type=int, default=1, help='number of homes to back up concurrently')
+
     restoring = commands.add_parser('restore')
     restoring.add_argument('name')
     restoring.add_argument('version', nargs='?')
@@ -744,14 +911,33 @@ def main(argv=None):
     restoring.add_argument('--gid', type=int, default=DEFAULT_GID)
     restoring.add_argument('--mmp-check-seconds', type=int, default=12,
                            help='wait seconds after writing restore marker to verify no active writer')
+
+    restoring_all = commands.add_parser('restore-all')
+    restoring_all.add_argument('--overwrite', action='store_true',
+                               help='replace homes that already have a home.img in the pool (default skips existing)')
+    restoring_all.add_argument('--dry-run', action='store_true',
+                               help='list homes and versions that would be restored without modifying the pool')
+    restoring_all.add_argument('--uid', type=int, default=DEFAULT_UID)
+    restoring_all.add_argument('--gid', type=int, default=DEFAULT_GID)
+    restoring_all.add_argument('--mmp-check-seconds', type=int, default=12)
+
+    verifying = commands.add_parser('verify')
+    verifying.add_argument('name', nargs='?')
+    verifying.add_argument('version', nargs='?')
+    verifying.add_argument('--all', action='store_true', dest='verify_all_homes')
+    verifying.add_argument('--sample', type=int, help='randomly verify N homes')
+
     args = parser.parse_args(argv)
-    if not os.path.ismount(args.pool):
-        sys.exit(f'{args.pool} is not a mounted volume')
     if not os.path.ismount(args.dest):
         sys.exit(f'{args.dest} is not a mounted volume')
+    if args.command in ('backup', 'restore', 'restore-all') and not os.path.ismount(args.pool):
+        sys.exit(f'{args.pool} is not a mounted volume')
+
     if args.command == 'backup':
         if args.keep < 1:
             sys.exit('--keep must be at least 1')
+        if args.keep_weekly < 0 or args.keep_monthly < 0:
+            sys.exit('--keep-weekly and --keep-monthly must be non-negative')
         if args.workers < 1:
             sys.exit('--workers must be at least 1')
         if args.forget_after_days is not None and args.forget_after_days < 1:
@@ -763,12 +949,14 @@ def main(argv=None):
                 args.keep,
                 forget_after_days=args.forget_after_days,
                 workers=args.workers,
+                keep_weekly=args.keep_weekly,
+                keep_monthly=args.keep_monthly,
             )
         except BackupError as error:
             sys.exit(str(error))
         if failed:
             sys.exit(f'{len(failed)} home(s) failed: {", ".join(failed)}')
-    else:
+    elif args.command == 'restore':
         try:
             restore(
                 args.pool,
@@ -781,6 +969,37 @@ def main(argv=None):
             )
         except BackupError as error:
             sys.exit(str(error))
+    elif args.command == 'restore-all':
+        try:
+            failed = restore_all(
+                args.pool,
+                args.dest,
+                overwrite=args.overwrite,
+                dry_run=args.dry_run,
+                uid=args.uid,
+                gid=args.gid,
+                mmp_check_seconds=args.mmp_check_seconds,
+            )
+        except BackupError as error:
+            sys.exit(str(error))
+        if failed:
+            sys.exit(f'{len(failed)} home(s) failed restore: {", ".join(failed)}')
+    else:
+        if args.sample is not None and args.sample < 1:
+            sys.exit('--sample must be at least 1')
+        if not args.name and not args.verify_all_homes and args.sample is None:
+            sys.exit('specify a home name, --all, or --sample N')
+        try:
+            failed = verify_all(
+                args.dest,
+                names=[args.name] if args.name else None,
+                version=args.version,
+                sample=args.sample,
+            )
+        except BackupError as error:
+            sys.exit(str(error))
+        if failed:
+            sys.exit(f'{len(failed)} home(s) failed verification: {", ".join(failed)}')
 
 
 if __name__ == '__main__':

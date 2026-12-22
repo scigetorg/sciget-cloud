@@ -28,6 +28,8 @@ backup:
   schedule: "0 2 * * *"
   timeZone: UTC
   keep: 7
+  keepWeekly: 4
+  keepMonthly: 3
   forgetAfterDays: 14
   workers: 1
   uid: 1000
