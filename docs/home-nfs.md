@@ -17,18 +17,26 @@ small-file work in the node's memory. See "Measured performance" below.
 
 ## Backups
 
-Every night at 02:00 Brisbane time the CronJob `home-nfs-backup` copies every
-home image to a second Cinder volume, the `home-nfs-backup` PVC. It keeps the
-two newest versions of each home.
+Every night at 02:00 UTC (configurable via `backup.schedule` / `backup.timeZone`)
+the CronJob `home-nfs-backup` copies every changed home image to a second
+Cinder volume, the `home-nfs-backup` PVC. By default it keeps the 7 newest
+versions of each home.
 
-- **Snapshot.** The job clones each image with an XFS reflink. The clone is
-  instant and frozen, even while the home is mounted.
-- **Sync.** It copies the previous version on the backup volume, also as a
-  reflink, and writes only the blocks that differ. Two versions of an
-  unchanged home therefore use the space of one.
+- **Unchanged skip.** Idle unmounted homes whose stat metadata (`size`, `mtime`,
+  `ctime`, `ino`, `blocks`) has not changed since the latest verified backup
+  skip the block scan and `e2fsck`, recording a `.last-seen` marker instead.
+- **Snapshot.** Changed or mounted homes are cloned with an XFS reflink. The
+  clone is instant and frozen, even while the home is mounted.
+- **Sync.** It copies the previous version on the backup volume as a reflink
+  and writes only 128 KiB chunks that differ (keeping copy-on-write
+  amplification low).
 - **Check.** `e2fsck` replays the journal of the new version and checks it. A
   version that fails the check is discarded, and the older versions stay.
-- **Rotate.** Only then does the job delete versions beyond `backup.keep`.
+- **Recreate guard & rotate.** If a home image's ext4 filesystem UUID changes
+  compared to the latest backup (for example after an accidental delete and
+  recreation), the previous good version is pinned as `pre-recreate-<time>`
+  before rotation deletes versions beyond `backup.keep`. Both `pre-restore-*`
+  and `pre-recreate-*` copies can be restored explicitly by name.
 
 Limits to know:
 
@@ -36,19 +44,23 @@ Limits to know:
   was being written at that moment can be incomplete or end in zero bytes.
 - Both volumes are Cinder volumes in the same availability zone. The backup
   protects against a lost or corrupted pool volume and against user mistakes,
-  not against the loss of the zone.
+  not against the loss of the zone. For disaster recovery beyond a single AZ,
+  replicate backups off-cluster to encrypted, immutable object storage.
 - A manual run also creates a version and rotates out the oldest one.
 - When a home leaves the pool, its backups stay for `backup.forgetAfterDays`
-  (14) days after its last backup, then the nightly job deletes them,
+  (14) days after it was last seen, then the nightly job deletes them,
   `pre-restore-*` copies included. The wait is the only protection for a home
   deleted by mistake, so restore within it. A home that returns in time keeps
-  its backups. Nothing is forgotten while the pool holds no homes at all.
-- The job reads every image in full. Measured here: about one minute per home
-  of 2G, of which 12 s is the `e2fsck` wait for multi-mount protection.
+  its backups. An empty pool fails the backup run if prior backups exist and
+  forgets nothing.
+- Homes are processed oldest-backup-first so a deadline hit cannot starve the
+  same users every night. For active/changed homes, measured runtime is about
+  one minute per 2G home (including ~12 s for `e2fsck` MMP check).
 
-Alert `HomeNfsBackupStale` fires when no run has succeeded for 36 hours. A run
-fails when any single home fails; its log names the home. Read it with
-`kubectl -n home-nfs logs job/<newest home-nfs-backup job>`.
+Alerts `HomeNfsBackupFailed` (immediate on job failure), `HomeNfsBackupStale`
+(36 hours without a successful run), and `HomeNfsBackupLowSpace` (< 15% free on
+the backup PVC during the last backup window) monitor backup health. Read logs
+with `kubectl -n home-nfs logs job/<newest home-nfs-backup job>`.
 
 Run a backup now:
 
@@ -68,11 +80,27 @@ scripts/restore_home_backup.sh <home> [<version>]    # newest version when left 
 script refuses while a pod has the home mounted. The user must not start a
 server until the script reports success.
 
-The restore first copies the current image to
-`/backup/<home>/pre-restore-<time>/`, then replaces it with the chosen version.
-Rotation never deletes `pre-restore-*` directories. Delete them by hand once
-the user confirms the restore. If the Job fails after it removed the image,
-rerun the script; the replaced image is still in `pre-restore-*`.
+The restore first saves the current image to
+`/backup/<home>/pre-restore-<time>/` (via an atomic staging rename), writes a
+`.restore-in-progress` marker in `/export/<home>/` (refused by `home-image-csi`
+and reported as failed by nightly backups so backups are never pruned while a
+restore is incomplete), waits briefly to verify the image is not actively being
+written, and then replaces it with the chosen version. You can also pass an
+explicit `pre-restore-<time>` or `pre-recreate-<time>` version name to
+`scripts/restore_home_backup.sh`. Rotation never deletes `pre-restore-*` or
+`pre-recreate-*` directories. Delete them by hand once the user confirms the
+restore.
+
+- If a restore fails **before** removing the current image (for example, the
+  backup volume is full during the `pre-restore` copy), the original image is
+  untouched and the `.restore-in-progress` marker is removed automatically.
+- If a restore fails **after** removing the current image (or is killed by
+  `SIGKILL`), `.restore-in-progress` remains in `/export/<home>/` so a spawning
+  pod cannot silently format a blank replacement image. Rerun
+  `scripts/restore_home_backup.sh <home> [<version>]` to finish the restore and
+  clear the marker. Only remove `/export/<home>/.restore-in-progress` manually
+  (from the `enforce-xfs-quota` container) after confirming `/export/<home>/home.img`
+  is intact.
 
 Settings live under `homeNfs.backup` in `config/config.yaml`: `enabled`, `size`
 (raise to grow, never lower), `schedule`, `timeZone`, `keep` and
@@ -86,19 +114,23 @@ StorageClass `home-nfs-xfs`, because the job needs reflinks.
   Deployment with four containers: NFS Ganesha, the XFS quota enforcer, an XFS
   auto-resizer and a Prometheus filesystem exporter. The images and the quota
   config file come from the 2i2c `jupyterhub-home-nfs` chart v1.2.0.
-- The data volume is the PVC `home-nfs-data` in StorageClass `home-nfs-xfs`.
-  Cinder CSI creates an XFS volume with `pquota`. The class and the PVC are
-  annotated `Prune=false,Delete=false`. The class reclaim policy is `Retain`.
+- The data volume is the PVC `home-nfs-data` in the configured StorageClass
+  (default `home-nfs-xfs`). Cinder CSI creates an XFS volume with `pquota`. The
+  class and the PVC are annotated `Prune=false,Delete=false`. The class reclaim
+  policy is `Retain`.
 - The Service `home-nfs` has the fixed ClusterIP from `homeNfs.clusterIP`,
   because node DNS cannot resolve Service names.
 - `CiliumNetworkPolicy` `home-nfs-ingress` admits only the `host` and
   `remote-node` entities on TCP 2049 and Prometheus on TCP 9100. Plain
   `ipBlock` rules never match node traffic under this Cilium routing mode.
-- The DaemonSet `home-image-csi` runs the CSI node driver
-  `home-image.csi.neurodesk.org` on every worker node. Its source is
+- The DaemonSet `home-image-csi` runs the CSI node driver (default
+  `home-image.csi.sciget.org`; legacy clusters may set
+  `home-image.csi.neurodesk.org`) on every worker node. Its source is
   `images/home-image-csi`. It runs storage commands in the host mount and
   network namespaces, so mounts survive a driver restart and NFS traffic
-  leaves from the node address that the policy admits.
+  leaves from the node address that the policy admits. The driver also
+  implements `NodeGetVolumeStats` (exposed via kubelet `/stats/summary`;
+  kubelet does not emit PVC Prometheus metrics for inline CSI volumes).
 - Each home is the file `<name>/home.img` in the pool: a sparse ext4 image.
   `<name>` is the user's PVC name without `claim-`, for example
   `alice-example-org---12345678`.
@@ -130,8 +162,8 @@ homeNfs:
   allUsers: true
   size: 300Gi
   quotaGiB: 50
-  mountOptions: nfsvers=4.2,hard,noatime,nconnect=8
-  imageDriverImage: ghcr.io/neurodesk/home-image-csi:<commit>
+  mountOptions: nfsvers=4.2,hard,noatime,nconnect=8,lookupcache=positive
+  imageDriverImage: ghcr.io/scigetorg/sciget-cloud/home-image-csi:<commit>@sha256:<digest>
   clusterIP: 10.43.0.49
   pilotUsers: []
 ```
@@ -145,27 +177,55 @@ homeNfs:
 - `quotaGiB` is the size of each home image. Raise it to grow every image at
   its next mount. The driver never shrinks an image.
 - `mountOptions` sets the NFS pool mount options in `home-image-csi` (default
-  `nfsvers=4.2,hard,noatime,nconnect=8` so multiple loop-mounted homes on one
-  worker node do not serialize on a single TCP connection).
+  `nfsvers=4.2,hard,noatime,nconnect=8,lookupcache=positive` so multiple
+  loop-mounted homes on one worker node do not serialize on a single TCP
+  connection and negative lookup caching cannot hide a newly written
+  `.restore-in-progress` marker).
 - `imageDriverImage` is the driver image.
   `.github/workflows/home-image-csi-image.yml` builds it on every change under
-  `images/home-image-csi` and tags it with the commit. The GHCR package must
-  be public, because the cluster has no pull secret.
+  `images/home-image-csi` and tags it with the commit. Pin by immutable
+  `@sha256:` digest; after changing `images/home-image-csi/driver.py`, build
+  and pin the new digest to roll out driver-side fixes. The GHCR package must
+  be public unless `imagePullSecrets` is set.
 - `clusterIP` must be an unused address in the Service CIDR. Do not change it
   while any home is mounted.
 - `pilotUsers` lists Hub usernames when `allUsers` is `false`. Only these users
   mount a home image.
-- Optional keys: `nodeSelector` (default
-  `capi.stackhpc.com/node-group: default-worker`) and `quotaOverrides` (a map
-  of directory name to GiB). An override only changes the server-side quota,
-  not the image size. Never set one below `quotaGiB` plus one.
+- Optional keys: `nodeSelector`, `priorityClassName`, `userQuotaGiB` (a map of
+  home directory slug to per-user image size in GiB — positive integers up to
+  `maxQuotaGiB`, automatically raising both the pod CSI `sizeGiB` and the
+  server-side XFS quota to `max(size + 1, quotaGiB + 1)` without restarting
+  Ganesha; **never lower or remove an entry once the user's image has grown**,
+  because images never shrink and lowering the XFS quota below the image size
+  causes writes to fail and ext4 to remount read-only), and `quotaOverrides`
+  (a map of directory name to server-side XFS quota in GiB). Never set
+  `quotaOverrides` below the home's image size plus one.
+
+### Upgrade notes
+
+- **Ganesha rollout:** Changing the `home-nfs` Deployment pod template (for
+  example adopting the live-reloading `enforce-xfs-quota` container) triggers a
+  one-time `Recreate` restart of `home-nfs` (~2 minute notebook I/O stall).
+  Schedule during a maintenance window; subsequent quota edits will reload
+  without restarting Ganesha.
+- **Immutable PVC `storageClassName`:** `home-nfs-data` and `home-nfs-backup`
+  now render `storageClassName` from `storageClass.name`. Keep
+  `storageClass.name` matching your existing bound PVCs (default
+  `home-nfs-xfs`).
+- **Backup retention default:** `backup.keep` defaults to `7` (up from `2`).
+  Size `backup.size` at ≥1.5× `size` before increasing retention on clusters
+  with high daily churn.
+- **Pool mount options on existing nodes:** `home-image-csi` preserves existing
+  host NFS mounts across DaemonSet restarts. Nodes already running before
+  enabling `lookupcache=positive` need a drain and pool remount (or node
+  replacement) to pick up the new mount option.
 
 ## Grow the pool
 
 Raise `homeNfs.size` and push. Cinder CSI expands the volume online. The
 `auto-xfs-resizer` container runs `xfs_growfs` every five minutes. Never lower
-the size. The `HomeNfsPoolLowSpace` alert fires when less than 15% is free for
-15 minutes.
+the size. `HomeNfsPoolLowSpace` fires when less than 20% is free for 5 minutes,
+and `HomeNfsPoolCriticalSpace` fires when less than 10% is free for 2 minutes.
 
 Images are sparse, so the pool is overcommitted on purpose. If the pool fills,
 writes inside every image fail and ext4 remounts those homes read-only. Treat

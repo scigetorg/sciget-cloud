@@ -4,18 +4,20 @@ Small-file work stays in the node's page cache and reaches NFS as a few large
 writes. The driver runs every storage command in the host mount namespace, so
 its mounts outlive a driver restart. See docs/home-nfs.md.
 """
+from concurrent import futures
+from contextlib import contextmanager
 import logging
 import os
 import re
 import subprocess
 import threading
-from concurrent import futures
 
 log = logging.getLogger('home-image-csi')
 
 NAME_RE = re.compile(r'^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
 GIB = 2 ** 30
 IMAGE_FILE = 'home.img'
+RESTORE_MARKER = '.restore-in-progress'
 # ext4 multi-mount protection makes a second node refuse the image while a
 # first node has it mounted. Mounting one image twice would corrupt it.
 MKFS = ['mkfs.ext4', '-q', '-F', '-O', 'mmp', '-m', '0', '-e', 'remount-ro']
@@ -31,6 +33,7 @@ class PublishError(Exception):
 
 
 HOST_CMD_TIMEOUT_SECONDS = int(os.environ.get('HOST_CMD_TIMEOUT_SECONDS', '300'))
+HOST_CMD_REAP_GRACE_SECONDS = 5
 
 
 def host_run(argv, check=True):
@@ -39,18 +42,28 @@ def host_run(argv, check=True):
     The NFS mount must leave from the node's own address: the server only
     admits nodes, and a mount keeps the network namespace it was made in.
     """
+    proc = subprocess.Popen(
+        ['nsenter', '-t', '1', '-m', '-n', '--', *argv],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
     try:
-        result = subprocess.run(
-            ['nsenter', '-t', '1', '-m', '-n', '--', *argv],
-            capture_output=True,
-            text=True,
-            timeout=HOST_CMD_TIMEOUT_SECONDS,
-        )
+        stdout, stderr = proc.communicate(timeout=HOST_CMD_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired as exc:
+        proc.kill()
+        try:
+            proc.communicate(timeout=HOST_CMD_REAP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            # A process blocked in Linux uninterruptible sleep (D state) on a
+            # hard NFS mount cannot be reaped until the server returns. Reap it
+            # asynchronously so this gRPC worker thread is not wedged forever.
+            threading.Thread(target=proc.wait, daemon=True).start()
         raise PublishError(
             'DEADLINE_EXCEEDED',
             f'{" ".join(argv)} timed out after {HOST_CMD_TIMEOUT_SECONDS}s',
         ) from exc
+    result = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
     if check and result.returncode != 0:
         raise PublishError('INTERNAL', f'{" ".join(argv)}: {result.stderr.strip()[-400:]}')
     return result
@@ -67,12 +80,29 @@ class ImageMounter:
         self.kubelet_dir = kubelet_dir.rstrip('/') + '/'
         self.owner = owner
         self.max_quota_gib = max_quota_gib
+        # Dedicated lock for the shared NFS pool mount, kept strictly separate
+        # from per-home locks so a home named "pool" cannot self-deadlock.
+        self._pool_lock = threading.Lock()
         self._locks = {}
         self._locks_guard = threading.Lock()
 
+    @contextmanager
     def _lock(self, key):
         with self._locks_guard:
-            return self._locks.setdefault(key, threading.Lock())
+            entry = self._locks.get(key)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                self._locks[key] = entry
+            entry[1] += 1
+        entry[0].acquire()
+        try:
+            yield
+        finally:
+            entry[0].release()
+            with self._locks_guard:
+                entry[1] -= 1
+                if entry[1] == 0:
+                    self._locks.pop(key, None)
 
     def _mount_source(self, path):
         """Return 'fstype source' of the mount at exactly `path`, or None."""
@@ -84,7 +114,7 @@ class ImageMounter:
             raise PublishError('INVALID_ARGUMENT', f'target path {target!r} is outside {self.kubelet_dir}')
 
     def ensure_pool(self):
-        with self._lock('pool'):
+        with self._pool_lock:
             mount = self._mount_source(self.pool_dir)
             if mount is None:
                 self.run(['mkdir', '-p', self.pool_dir])
@@ -139,6 +169,8 @@ class ImageMounter:
             self.ensure_pool()
             if self.run(['test', '-L', directory], check=False).returncode == 0:
                 raise PublishError('FAILED_PRECONDITION', f'{directory} is a symbolic link')
+            if self.run(['test', '-e', f'{directory}/{RESTORE_MARKER}'], check=False).returncode == 0:
+                raise PublishError('FAILED_PRECONDITION', f'{name} is currently being restored; try again shortly')
             self.run(['mkdir', '-p', directory])
             if self.run(['test', '-L', image], check=False).returncode == 0:
                 raise PublishError('FAILED_PRECONDITION', f'{image} is a symbolic link')
@@ -154,6 +186,8 @@ class ImageMounter:
                 ['losetup', '--find', '--show', '--direct-io=on', image]).stdout.strip()
             try:
                 self.run(['losetup', '-c', device])
+                if self.run(['test', '-e', f'{directory}/{RESTORE_MARKER}'], check=False).returncode == 0:
+                    raise PublishError('FAILED_PRECONDITION', f'{name} is currently being restored; try again shortly')
                 self.run(['mkdir', '-p', target])
                 self.run(['mount', '-t', 'ext4', '-o', MOUNT_OPTIONS, device, target])
                 # Loop device numbers are reused. Never hand a pod a device
@@ -173,6 +207,24 @@ class ImageMounter:
 
     def _backing_file(self, device):
         return self.run(['losetup', '-n', '-O', 'BACK-FILE', device], check=False).stdout.strip()
+
+    def volume_stats(self, target):
+        self._check_target(target)
+        mount = self._mount_source(target)
+        if not mount or mount[0] != 'ext4':
+            raise PublishError('NOT_FOUND', f'{target} is not a mounted home volume')
+        out = self.run(['stat', '-f', '-c', '%S %b %a %c %d', target]).stdout.split()
+        if len(out) != 5:
+            raise PublishError('INTERNAL', f'unexpected stat output for {target}: {out!r}')
+        bsize, blocks, bavail, files, ffree = (int(v) for v in out)
+        total_bytes = bsize * blocks
+        avail_bytes = bsize * bavail
+        used_bytes = max(0, total_bytes - avail_bytes)
+        used_inodes = max(0, files - ffree)
+        return {
+            'bytes': (avail_bytes, total_bytes, used_bytes),
+            'inodes': (ffree, files, used_inodes),
+        }
 
     def unpublish(self, target):
         self._check_target(target)
@@ -194,7 +246,7 @@ class ImageMounter:
             self.run(['rmdir', target], check=False)
 
 
-def serve(mounter, driver_name, node, endpoint):
+def serve(mounter, driver_name, node, endpoint, *, max_workers=16):
     import grpc
     import csi_pb2
     import csi_pb2_grpc
@@ -202,11 +254,11 @@ def serve(mounter, driver_name, node, endpoint):
     def guarded(fn, reply):
         def call(self, request, context):
             try:
-                fn(request)
+                result = fn(request)
             except PublishError as error:
                 log.error('%s', error)
                 context.abort(getattr(grpc.StatusCode, error.code), str(error))
-            return reply()
+            return reply(result)
         return call
 
     class Identity(csi_pb2_grpc.IdentityServicer):
@@ -224,16 +276,38 @@ def serve(mounter, driver_name, node, endpoint):
             return csi_pb2.NodeGetInfoResponse(node_id=node)
 
         def NodeGetCapabilities(self, request, context):
-            return csi_pb2.NodeGetCapabilitiesResponse()
+            return csi_pb2.NodeGetCapabilitiesResponse(capabilities=[
+                csi_pb2.NodeServiceCapability(
+                    rpc=csi_pb2.NodeServiceCapability.RPC(
+                        type=csi_pb2.NodeServiceCapability.RPC.GET_VOLUME_STATS
+                    )
+                )
+            ])
 
         NodePublishVolume = guarded(
             lambda request: mounter.publish(request.target_path, dict(request.volume_context)),
-            lambda: csi_pb2.NodePublishVolumeResponse())
+            lambda _: csi_pb2.NodePublishVolumeResponse())
         NodeUnpublishVolume = guarded(
             lambda request: mounter.unpublish(request.target_path),
-            lambda: csi_pb2.NodeUnpublishVolumeResponse())
+            lambda _: csi_pb2.NodeUnpublishVolumeResponse())
+        NodeGetVolumeStats = guarded(
+            lambda request: mounter.volume_stats(request.volume_path),
+            lambda stats: csi_pb2.NodeGetVolumeStatsResponse(usage=[
+                csi_pb2.VolumeUsage(
+                    available=stats['bytes'][0],
+                    total=stats['bytes'][1],
+                    used=stats['bytes'][2],
+                    unit=csi_pb2.VolumeUsage.BYTES,
+                ),
+                csi_pb2.VolumeUsage(
+                    available=stats['inodes'][0],
+                    total=stats['inodes'][1],
+                    used=stats['inodes'][2],
+                    unit=csi_pb2.VolumeUsage.INODES,
+                ),
+            ]))
 
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=max_workers))
     csi_pb2_grpc.add_IdentityServicer_to_server(Identity(), server)
     csi_pb2_grpc.add_NodeServicer_to_server(Node(), server)
     if endpoint.startswith('unix://') and os.path.exists(endpoint[len('unix://'):]):
@@ -258,7 +332,13 @@ def main():
         owner=env.get('HOME_OWNER', '1000:100'),
         max_quota_gib=int(env.get('MAX_QUOTA_GIB', '500')),
     )
-    serve(mounter, env['DRIVER_NAME'], env['NODE_NAME'], env.get('CSI_ENDPOINT', 'unix:///csi/csi.sock'))
+    serve(
+        mounter,
+        env['DRIVER_NAME'],
+        env['NODE_NAME'],
+        env.get('CSI_ENDPOINT', 'unix:///csi/csi.sock'),
+        max_workers=int(env.get('GRPC_MAX_WORKERS', '16')),
+    )
 
 
 if __name__ == '__main__':

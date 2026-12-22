@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Back up and restore real ext4 images in a temporary directory. Needs e2fsprogs, not root."""
+import errno
+import fcntl
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # A cache directory inside the chart would be invisible to Argo and fail the render check.
 sys.dont_write_bytecode = True
@@ -74,6 +79,35 @@ class SyncBlocksTests(unittest.TestCase):
         self.assertEqual(sync_blocks(self.source, self.target), backup_homes.CHUNK)
         self.assertEqual(self.target.read_bytes(), self.source.read_bytes())
 
+    def test_seek_propagates_io_errors_instead_of_treating_as_hole(self):
+        with mock.patch('backup_homes.os.lseek', side_effect=OSError(errno.EIO, 'I/O error')):
+            with self.assertRaises(OSError) as ctx:
+                backup_homes._seek(0, 0, os.SEEK_DATA, 1024)
+            self.assertEqual(ctx.exception.errno, errno.EIO)
+
+    def test_pwrite_all_loops_on_short_writes(self):
+        real_pwrite = os.pwrite
+        calls = []
+
+        def partial_pwrite(fd, data, offset):
+            calls.append(len(data))
+            return real_pwrite(fd, bytes(data[:3]), offset)
+
+        self.source.write_bytes(b'0123456789abcdef')
+        self.target.write_bytes(b'\x00' * 16)
+        with mock.patch('backup_homes.os.pwrite', side_effect=partial_pwrite):
+            written = sync_blocks(self.source, self.target)
+        self.assertEqual(written, 16)
+        self.assertGreater(len(calls), 1)
+        self.assertEqual(self.target.read_bytes(), self.source.read_bytes())
+
+    def test_pwrite_all_fails_on_zero_progress(self):
+        self.source.write_bytes(b'abcdef')
+        self.target.write_bytes(b'\x00' * 6)
+        with mock.patch('backup_homes.os.pwrite', return_value=0):
+            with self.assertRaises(BackupError):
+                sync_blocks(self.source, self.target)
+
 
 class BackupTests(unittest.TestCase):
     def setUp(self):
@@ -116,7 +150,8 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(versions(str(self.dest / 'alice')), ['2026-01-01T160000Z', '2026-01-02T160000Z'])
         self.assertEqual(note(self.version('2026-01-02T160000Z')), 'monday')
         self.assertEqual(versions(str(self.dest / 'bob')), ['2026-01-02T160000Z', '2026-01-03T160000Z'])
-        self.assertEqual(sorted(p.name for p in (self.dest / 'alice').iterdir()),
+        self.assertEqual(sorted(p.name for p in (self.dest / 'alice').iterdir()
+                                if not p.name.startswith('.')),
                          ['2026-01-01T160000Z', '2026-01-02T160000Z'])
 
     def test_directories_without_an_image_are_skipped(self):
@@ -125,7 +160,7 @@ class BackupTests(unittest.TestCase):
         (self.pool / 'linked').mkdir()
         (self.pool / 'linked' / 'home.img').symlink_to(self.image)
         self.backup('2026-01-01T160000Z')
-        self.assertEqual(sorted(p.name for p in self.dest.iterdir()), ['alice'])
+        self.assertEqual(sorted(p.name for p in self.dest.iterdir() if not p.name.startswith('.')), ['alice'])
 
     def test_backups_of_a_removed_home_survive_the_waiting_period_then_go(self):
         make_image(self.pool / 'bob' / 'home.img', 'bob')
@@ -135,7 +170,7 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(self.backup('2026-01-15T160000Z', forget_after_days=14), [])
         self.assertEqual(note(self.version('2026-01-01T160000Z')), 'monday')
         self.backup('2026-01-16T160000Z', forget_after_days=14)
-        self.assertEqual(sorted(p.name for p in self.dest.iterdir()), ['bob'])
+        self.assertEqual(sorted(p.name for p in self.dest.iterdir() if not p.name.startswith('.')), ['bob'])
         self.assertEqual(versions(str(self.dest / 'bob')), ['2026-01-15T160000Z', '2026-01-16T160000Z'])
 
     def test_a_home_that_returns_keeps_its_backups(self):
@@ -186,6 +221,216 @@ class BackupTests(unittest.TestCase):
             restore(str(self.pool), str(self.dest), 'nobody')
         self.assertEqual(note(self.image), 'monday')
         self.assertFalse((self.pool / 'nobody').exists())
+
+    def test_empty_pool_with_prior_backups_fails_and_forgets_nothing(self):
+        self.backup('2026-01-01T160000Z', forget_after_days=14)
+        self.image.unlink()
+        failed = self.backup('2026-01-02T160000Z', forget_after_days=14)
+        self.assertEqual(failed, ['<empty-pool>'])
+        self.assertEqual(note(self.version('2026-01-01T160000Z')), 'monday')
+
+    def test_idle_unchanged_home_skips_full_scan_and_preserves_versions(self):
+        self.backup('2026-01-01T160000Z')
+        old_time = time.time() - 3600
+        os.utime(self.image, (old_time, old_time))
+        # Re-record backup with aged mtime so the next run sees matching stat older than grace.
+        self.backup('2026-01-02T160000Z')
+        with mock.patch('backup_homes.sync_blocks', side_effect=AssertionError('should not rescan')):
+            failed = self.backup('2026-01-03T160000Z')
+        self.assertEqual(failed, [])
+        self.assertEqual(versions(str(self.dest / 'alice')), ['2026-01-01T160000Z', '2026-01-02T160000Z'])
+        self.assertEqual((self.dest / 'alice' / backup_homes.LAST_SEEN_FILE).read_text(), '2026-01-03T160000Z')
+
+    def test_restore_sets_explicit_uid_gid_when_home_directory_was_deleted(self):
+        self.backup('2026-01-01T160000Z')
+        shutil.rmtree(self.pool / 'alice')
+        chown_calls = []
+
+        def fake_chown(path, uid, gid):
+            chown_calls.append((str(path), uid, gid))
+
+        with mock.patch('backup_homes.os.chown', side_effect=fake_chown):
+            restore(str(self.pool), str(self.dest), 'alice', uid=1000, gid=1000)
+        self.assertTrue(any(uid == 1000 and gid == 1000 for _, uid, gid in chown_calls))
+        self.assertFalse((self.pool / 'alice' / backup_homes.RESTORE_MARKER).exists())
+        self.assertEqual(note(self.image), 'monday')
+
+    def test_restore_leaves_marker_on_mid_restore_failure_and_blocks_backup(self):
+        make_image(self.pool / 'bob' / 'home.img', 'bob')
+        self.backup('2026-01-01T160000Z', forget_after_days=14)
+        real_run = backup_homes.run
+
+        def fail_on_restore_copy(argv, ok=(0,), timeout=backup_homes.CMD_TIMEOUT_SECONDS):
+            if argv[0] == 'cp' and '.home.img.restore.' in argv[-1]:
+                raise BackupError('simulated copy failure')
+            return real_run(argv, ok=ok, timeout=timeout)
+
+        with mock.patch('backup_homes.run', side_effect=fail_on_restore_copy):
+            with self.assertRaises(BackupError):
+                restore(str(self.pool), str(self.dest), 'alice', stamp='2026-01-02T000000Z')
+            # A second consecutive failure while home.img is already missing must
+            # keep .restore-in-progress intact so forget_removed never purges backups.
+            with self.assertRaises(BackupError):
+                restore(str(self.pool), str(self.dest), 'alice', stamp='2026-01-02T010000Z')
+        self.assertTrue((self.pool / 'alice' / backup_homes.RESTORE_MARKER).exists())
+        self.assertFalse(self.image.exists())
+        # Even 30 days later, backup_all must report alice as FAILED and NEVER forget its backups.
+        failed = self.backup('2026-02-15T160000Z', forget_after_days=14)
+        self.assertEqual(failed, ['alice'])
+        self.assertTrue((self.dest / 'alice' / '2026-01-01T160000Z' / 'home.img').is_file())
+        self.assertTrue((self.dest / 'alice' / 'pre-restore-2026-01-02T000000Z' / 'home.img').is_file())
+        # Completing restore later succeeds and clears the marker.
+        restore(str(self.pool), str(self.dest), 'alice')
+        self.assertFalse((self.pool / 'alice' / backup_homes.RESTORE_MARKER).exists())
+        self.assertEqual(note(self.image), 'monday')
+
+    def test_restore_sigterm_during_pre_restore_cleans_up_marker_and_temp(self):
+        self.backup('2026-01-01T160000Z')
+        set_note(self.image, 'current-intact')
+        real_run = backup_homes.run
+
+        def sigterm_on_pre_restore(argv, ok=(0,), timeout=backup_homes.CMD_TIMEOUT_SECONDS):
+            if argv[0] == 'cp' and '.pre-restore-' in argv[-1]:
+                raise SystemExit(143)
+            return real_run(argv, ok=ok, timeout=timeout)
+
+        with mock.patch('backup_homes.run', side_effect=sigterm_on_pre_restore):
+            with self.assertRaises(SystemExit) as ctx:
+                restore(str(self.pool), str(self.dest), 'alice', stamp='2026-01-02T000000Z')
+            self.assertEqual(ctx.exception.code, 143)
+        self.assertEqual(note(self.image), 'current-intact')
+        self.assertFalse((self.pool / 'alice' / backup_homes.RESTORE_MARKER).exists())
+        self.assertFalse(any(p.name.startswith(('pre-restore-', '.pre-restore-'))
+                             for p in (self.dest / 'alice').iterdir()))
+
+    def test_restore_failure_during_pre_restore_save_cleans_up_marker_and_temp(self):
+        self.backup('2026-01-01T160000Z')
+        set_note(self.image, 'current-intact')
+        real_run = backup_homes.run
+
+        def fail_on_pre_restore(argv, ok=(0,), timeout=backup_homes.CMD_TIMEOUT_SECONDS):
+            if argv[0] == 'cp' and '.pre-restore-' in argv[-1]:
+                raise BackupError('no space left on backup volume')
+            return real_run(argv, ok=ok, timeout=timeout)
+
+        with mock.patch('backup_homes.run', side_effect=fail_on_pre_restore):
+            with self.assertRaises(BackupError):
+                restore(str(self.pool), str(self.dest), 'alice', stamp='2026-01-02T000000Z')
+        # Original image is intact, marker is cleared, and no partial pre-restore dir remains.
+        self.assertEqual(note(self.image), 'current-intact')
+        self.assertFalse((self.pool / 'alice' / backup_homes.RESTORE_MARKER).exists())
+        self.assertFalse(any(p.name.startswith(('pre-restore-', '.pre-restore-'))
+                             for p in (self.dest / 'alice').iterdir()))
+
+    def test_concurrent_home_lock_rejects_overlapping_operations(self):
+        self.backup('2026-01-01T160000Z')
+        lock_path = self.dest / 'alice' / backup_homes.OP_LOCK_FILE
+        with open(lock_path, 'a+b') as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                self.assertEqual(self.backup('2026-01-02T160000Z'), ['alice'])
+                with self.assertRaises(BackupError):
+                    restore(str(self.pool), str(self.dest), 'alice')
+            finally:
+                fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+
+    def test_real_delete_and_recreate_pins_previous_version_and_is_restorable(self):
+        self.backup('2026-01-01T160000Z')
+        # Real delete + mkfs.ext4 recreate (even if filesystem reuses the inode).
+        self.image.unlink()
+        make_image(self.image, 'fresh-empty-recreated')
+        # Simulate a failing run first, then a second run: must pin only once per old UUID.
+        real_run = backup_homes.run
+
+        def fail_e2fsck(argv, ok=(0,), timeout=backup_homes.CMD_TIMEOUT_SECONDS):
+            if argv[0] == 'e2fsck':
+                raise BackupError('transient e2fsck failure')
+            return real_run(argv, ok=ok, timeout=timeout)
+
+        with mock.patch('backup_homes.run', side_effect=fail_e2fsck):
+            self.assertEqual(self.backup('2026-01-02T150000Z'), ['alice'])
+        self.assertEqual(self.backup('2026-01-02T160000Z'), [])
+        pins = sorted(p.name for p in (self.dest / 'alice').iterdir() if p.name.startswith('pre-recreate-'))
+        self.assertEqual(pins, ['pre-recreate-2026-01-02T150000Z'])
+        preserved_version = pins[0]
+        self.assertEqual(note(self.dest / 'alice' / preserved_version / 'home.img'), 'monday')
+        # Verify pre-recreate-* can be restored directly by name.
+        restore(str(self.pool), str(self.dest), 'alice', preserved_version, stamp='2026-01-03T000000Z')
+        self.assertEqual(note(self.image), 'monday')
+        # Verify pre-restore-* can also be restored directly by name.
+        restore(str(self.pool), str(self.dest), 'alice', 'pre-restore-2026-01-03T000000Z')
+        self.assertEqual(note(self.image), 'fresh-empty-recreated')
+        # Restoring the old UUID, doing new work (new version), and deleting/recreating
+        # again must pin the newer version instead of being suppressed by the old pin.
+        restore(str(self.pool), str(self.dest), 'alice', preserved_version, stamp='2026-01-04T000000Z')
+        set_note(self.image, 'weeks-of-new-work')
+        self.assertEqual(self.backup('2026-01-10T160000Z'), [])
+        self.image.unlink()
+        make_image(self.image, 'recreated-second-time')
+        self.assertEqual(self.backup('2026-01-11T160000Z'), [])
+        self.assertEqual(note(self.dest / 'alice' / 'pre-recreate-2026-01-11T160000Z' / 'home.img'),
+                         'weeks-of-new-work')
+
+    def test_stale_snapshots_are_cleaned_up_even_when_all_homes_unchanged(self):
+        old_time = time.time() - 3600
+        os.utime(self.image, (old_time, old_time))
+        self.backup('2026-01-01T160000Z')
+        stale_old = self.pool / '.backup-snapshot-alice.img'
+        stale_pid = self.pool / '.backup-snapshot-alice.99999.img'
+        stale_old.write_bytes(b'leftover')
+        stale_pid.write_bytes(b'leftover')
+        with mock.patch('backup_homes.sync_blocks', side_effect=AssertionError('should not rescan')):
+            self.assertEqual(self.backup('2026-01-02T160000Z'), [])
+        self.assertFalse(stale_old.exists())
+        self.assertFalse(stale_pid.exists())
+
+    def test_failing_home_rotates_behind_unattempted_homes(self):
+        make_image(self.pool / 'bob' / 'home.img', 'bob')
+        # Corrupt alice so it fails on day 1; bob succeeds.
+        with open(self.image, 'r+b') as f:
+            f.write(os.urandom(4 * MIB))
+        self.assertEqual(self.backup('2026-01-01T160000Z'), ['alice'])
+        # Add carol (never attempted); carol must come ahead of failing alice.
+        make_image(self.pool / 'carol' / 'home.img', 'carol')
+        order = sorted(backup_homes.homes(str(self.pool)),
+                       key=lambda n: backup_homes._backup_priority(str(self.dest), n))
+        self.assertEqual(order[0], 'carol')
+
+    def test_low_backup_space_prerotates_even_below_keep_limit(self):
+        for day, text in enumerate(['d1', 'd2', 'd3', 'd4'], start=1):
+            set_note(self.image, text)
+            self.backup(f'2026-01-0{day}T160000Z', keep=7)
+        self.assertEqual(len(versions(str(self.dest / 'alice'))), 4)
+        set_note(self.image, 'd5')
+        # Simulate space freeing up after pruning 2 oldest versions (5% -> 8% -> 20%).
+        with mock.patch('backup_homes._dest_free_percent', side_effect=[5.0, 8.0, 20.0]):
+            self.assertEqual(self.backup('2026-01-05T160000Z', keep=7), [])
+        self.assertEqual(versions(str(self.dest / 'alice')),
+                         ['2026-01-03T160000Z', '2026-01-04T160000Z', '2026-01-05T160000Z'])
+
+    def test_low_backup_space_always_keeps_at_least_one_previous_version(self):
+        for day, text in enumerate(['d1', 'd2', 'd3'], start=1):
+            set_note(self.image, text)
+            self.backup(f'2026-01-0{day}T160000Z', keep=7)
+        set_note(self.image, 'd4')
+        with mock.patch('backup_homes._dest_free_percent', return_value=1.0):
+            self.assertEqual(self.backup('2026-01-04T160000Z', keep=7), [])
+        self.assertEqual(versions(str(self.dest / 'alice')),
+                         ['2026-01-03T160000Z', '2026-01-04T160000Z'])
+
+    def test_oldest_backup_first_and_parallel_workers(self):
+        make_image(self.pool / 'zoe' / 'home.img', 'zoe')
+        self.backup('2026-01-01T160000Z')
+        # Add a brand-new home 'yara' with no backup yet; it should be prioritized ahead of 'alice' and 'zoe'.
+        make_image(self.pool / 'yara' / 'home.img', 'yara')
+        order = sorted(backup_homes.homes(str(self.pool)),
+                       key=lambda n: backup_homes._backup_priority(str(self.dest), n))
+        self.assertEqual(order[0], 'yara')
+        failed = backup_all(str(self.pool), str(self.dest), keep=2, reflink='auto',
+                            stamp='2026-01-02T160000Z', workers=2)
+        self.assertEqual(failed, [])
+        self.assertEqual(note(self.version('2026-01-02T160000Z', name='yara')), 'yara')
+        self.assertEqual(note(self.version('2026-01-02T160000Z', name='zoe')), 'zoe')
 
 
 if __name__ == '__main__':

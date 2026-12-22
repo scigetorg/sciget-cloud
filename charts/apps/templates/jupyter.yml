@@ -210,7 +210,7 @@ values: |
   openneuro: {{ toYaml . | nindent 4 }}
   {{- end }}
   {{- with .homeNfs }}
-  homeNfs: {{ toYaml (pick . "enabled" "allUsers" "quotaGiB" "pilotUsers" "imageDriverName") | nindent 4 }}
+  homeNfs: {{ toYaml (pick . "enabled" "allUsers" "quotaGiB" "userQuotaGiB" "pilotUsers" "imageDriverName") | nindent 4 }}
   {{- end }}
   {{- with .jupyterTls }}
   jupyterTls: {{ toYaml . | nindent 4 }}
@@ -315,7 +315,7 @@ values: |
       openneuro: {{ toYaml . | nindent 8 }}
       {{- end }}
       {{- with .homeNfs }}
-      homeNfs: {{ toYaml (pick . "enabled" "allUsers" "quotaGiB" "pilotUsers" "imageDriverName") | nindent 8 }}
+      homeNfs: {{ toYaml (pick . "enabled" "allUsers" "quotaGiB" "userQuotaGiB" "pilotUsers" "imageDriverName") | nindent 8 }}
       {{- end }}
       {{- if $wkAuthEnabled }}
       webknossosOAuth:

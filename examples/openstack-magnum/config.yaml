@@ -63,7 +63,7 @@ homeNfs:
   maxQuotaGiB: 200
   imageDriverName: home-image.csi.sciget.org
   imageDriverImage: ghcr.io/scigetorg/sciget-cloud/home-image-csi:2590e16b135bbb35b90c6a9d0bfa3e2f7ac7a1dd@sha256:360fdebffff289b5959d29194df9e3ac72fe5a1374e815bfedfb80f4dfd8d193
-  mountOptions: nfsvers=4.2,hard,noatime,nconnect=8
+  mountOptions: nfsvers=4.2,hard,noatime,nconnect=8,lookupcache=positive
   clusterIP: 10.43.0.49
   nodeSelector:
     workload: core
@@ -75,10 +75,10 @@ homeNfs:
     availability: nova
   backup:
     enabled: true
-    size: 200Gi
+    size: 300Gi
     schedule: "0 2 * * *"
     timeZone: UTC
-    keep: 2
+    keep: 7
     forgetAfterDays: 14
 
 monitoring:

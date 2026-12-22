@@ -24,21 +24,6 @@ rules:
       for: 10m
       desc: '"{{$labels.persistentvolumeclaim}} has {{$value}}% remaining disk space"'
       sum: Pod home directory out of space
-    HomeNfsPoolLowSpace:
-      expr: '100 * node_filesystem_avail_bytes{namespace="home-nfs",mountpoint="/shared-volume"} / node_filesystem_size_bytes{namespace="home-nfs",mountpoint="/shared-volume"} < 15'
-      for: 15m
-      desc: The shared NFS home pool has {{$value}}% remaining space. Raise homeNfs.size in config/config.yaml; see docs/home-nfs.md.
-      sum: NFS home pool low on free space
-    HomeNfsServerDown:
-      expr: 'kube_deployment_status_replicas_available{namespace="home-nfs",deployment="home-nfs"} < 1'
-      for: 5m
-      desc: The NFS home server has no available replica, so pilot notebooks cannot read or write their homes. See docs/home-nfs.md.
-      sum: NFS home server down
-    HomeNfsBackupStale:
-      expr: 'time() - max(kube_cronjob_status_last_successful_time{namespace="home-nfs",cronjob="home-nfs-backup"}) > 36 * 3600 or (absent(kube_cronjob_status_last_successful_time{namespace="home-nfs",cronjob="home-nfs-backup"}) and on() time() - max(kube_cronjob_created{namespace="home-nfs",cronjob="home-nfs-backup"}) > 36 * 3600)'
-      for: 15m
-      desc: No home backup run has succeeded for 36 hours. Read the log of the newest home-nfs-backup Job; see docs/home-nfs.md.
-      sum: NFS home backups are stale
     JupyterHomePVCResizeMaxed:
       expr: increase(neurocloud_jupyterhub_home_resize_attempts_total{namespace="jupyter",result="max_size"}[30m]) > 0
       desc: User home PVC {{$labels.pvc}} is still above the automatic resize threshold but has reached the configured cap

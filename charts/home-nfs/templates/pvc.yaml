@@ -7,7 +7,7 @@ metadata:
 spec:
   accessModes: [ReadWriteOnce]
   volumeMode: Filesystem
-  storageClassName: home-nfs-xfs
+  storageClassName: {{ default "home-nfs-xfs" (.Values.storageClass).name | quote }}
   resources:
     requests:
       storage: {{ .Values.size | quote }}

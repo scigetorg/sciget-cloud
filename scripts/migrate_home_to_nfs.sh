@@ -12,10 +12,9 @@
 set -euo pipefail
 
 NAMESPACE=jupyter
-DRIVER=${DRIVER:-home-image.csi.neurodesk.org}
+DRIVER=${DRIVER:-home-image.csi.sciget.org}
 # The image size must match what the Hub requests, or the first start grows it.
-SIZE_GIB=${SIZE_GIB:-$(sed -n '/^homeNfs:/,/^[^ #]/s/^  quotaGiB: *\([0-9]*\).*/\1/p' "$(dirname "$0")/../config/config.yaml")}
-[[ $SIZE_GIB =~ ^[0-9]+$ ]] || { echo "error: could not read homeNfs.quotaGiB; set SIZE_GIB" >&2; exit 2; }
+CONFIG_FILE=${CONFIG_FILE:-$(dirname "$0")/../config/config.yaml}
 NODE_PREFIX=${NODE_PREFIX:-cluster-}
 TIMEOUT=${TIMEOUT:-3600}
 # instrumentisto/rsync-ssh alpine3.20 manifest list, pinned by digest.
@@ -40,6 +39,17 @@ if [[ ! $slug =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]]; then
   echo "error: '$slug' is not a valid home slug" >&2
   exit 2
 fi
+if [[ -z ${SIZE_GIB:-} ]]; then
+  SIZE_GIB=$(python3 -c '
+import sys, yaml
+cfg = (yaml.safe_load(open(sys.argv[1])) or {}).get("homeNfs") or {}
+default_q = int(cfg.get("quotaGiB") or 0)
+user_q = (cfg.get("userQuotaGiB") or {}).get(sys.argv[2])
+q = max(int(user_q), default_q) if isinstance(user_q, int) and not isinstance(user_q, bool) and user_q > 0 else default_q
+print(q if q > 0 else "")
+' "$CONFIG_FILE" "$slug" 2>/dev/null || true)
+fi
+[[ ${SIZE_GIB:-} =~ ^[0-9]+$ ]] || { echo "error: could not read homeNfs.quotaGiB (or userQuotaGiB.$slug); set SIZE_GIB" >&2; exit 2; }
 claim=claim-$slug
 suffix=$(printf %s "$slug" | cksum | cut -d' ' -f1)
 job=migrate-home-${slug:0:36}-$suffix

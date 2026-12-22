@@ -9,10 +9,10 @@ import unittest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-FUNCTIONS = {'_home_nfs_is_pilot', '_home_nfs_name', '_home_nfs_repoint_home',
-             '_neurocloud_modify_pod'}
+FUNCTIONS = {'_home_nfs_is_pilot', '_home_nfs_name', '_home_nfs_parse_user_quotas',
+             '_home_nfs_repoint_home', '_neurocloud_modify_pod'}
 CONSTANTS = {'HOME_NFS_CONFIG', 'HOME_NFS_ENABLED', 'HOME_NFS_ALL_USERS', 'HOME_NFS_QUOTA_GIB',
-             'HOME_NFS_DRIVER', 'HOME_NFS_PILOT_USERS', 'HOME_NFS_HOME_PATH'}
+             'HOME_NFS_USER_QUOTA_GIB', 'HOME_NFS_DRIVER', 'HOME_NFS_PILOT_USERS', 'HOME_NFS_HOME_PATH'}
 
 
 def load(custom):
@@ -22,8 +22,13 @@ def load(custom):
             if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in FUNCTIONS)
             or (isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', None) in CONSTANTS)]
     module = ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
-    namespace = {'get_config': lambda key, default=None: custom if key == 'custom.homeNfs' else default,
-                 'OPENNEURO_ENABLED': False}
+    warnings = []
+    namespace = {
+        'get_config': lambda key, default=None: custom if key == 'custom.homeNfs' else default,
+        'OPENNEURO_ENABLED': False,
+        'app_log': NS(warning=lambda msg, *args: warnings.append(msg % args if args else msg)),
+        '_warnings': warnings,
+    }
     exec(compile(module, 'friendly-errors', 'exec'), namespace)
     return namespace
 
@@ -92,10 +97,41 @@ class HomeNfsTests(unittest.TestCase):
         p = modify(load(PILOT), 'alice', pod())
         volumes, mounts = snapshot(p)
         self.assertEqual(volumes[0], ('volume-alice', None, {
-            'driver': 'home-image.csi.neurodesk.org',
+            'driver': 'home-image.csi.sciget.org',
             'volumeAttributes': {'name': 'alice-example-org---12345678', 'sizeGiB': '60'},
         }))
         self.assertEqual(mounts[0][0], ('volume-alice', '/home/jovyan', None))
+
+    def test_per_user_quota_override_and_custom_driver_name(self):
+        custom = dict(
+            PILOT,
+            imageDriverName='home-image.csi.neurodesk.org',
+            userQuotaGiB={'alice-example-org---12345678': 150},
+        )
+        p = modify(load(custom), 'alice', pod())
+        volumes, _ = snapshot(p)
+        self.assertEqual(volumes[0], ('volume-alice', None, {
+            'driver': 'home-image.csi.neurodesk.org',
+            'volumeAttributes': {'name': 'alice-example-org---12345678', 'sizeGiB': '150'},
+        }))
+
+    def test_malformed_or_lower_user_quota_never_crashes_or_shrinks(self):
+        custom = dict(
+            PILOT,
+            userQuotaGiB={
+                'alice-example-org---12345678': '150Gi',
+                'bob': True,
+                'carol': -10,
+                'dave': 20,
+            },
+        )
+        ns = load(custom)
+        self.assertEqual(len(ns['_warnings']), 3)
+        # Malformed entry falls back to default quotaGiB (60).
+        p_alice = modify(ns, 'alice', pod())
+        self.assertEqual(snapshot(p_alice)[0][0][2]['volumeAttributes']['sizeGiB'], '60')
+        # Entry smaller than default (20 < 60) is clamped up to default (60).
+        self.assertEqual(ns['HOME_NFS_USER_QUOTA_GIB']['dave'], 60)
 
     def test_pilot_reads_kubespawner_volume_dictionary(self):
         p = pod()
@@ -154,7 +190,7 @@ class HomeNfsTests(unittest.TestCase):
         p = modify(load(custom), 'any-workshop-user', pod('claim-any-workshop-user'))
         volumes, _ = snapshot(p)
         self.assertEqual(volumes[0], ('volume-alice', None, {
-            'driver': 'home-image.csi.neurodesk.org',
+            'driver': 'home-image.csi.sciget.org',
             'volumeAttributes': {'name': 'any-workshop-user', 'sizeGiB': '50'},
         }))
         self.assertFalse(self.start(custom, 'any-workshop-user'))

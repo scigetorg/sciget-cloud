@@ -285,8 +285,27 @@ jupyterhub:
         HOME_NFS_ENABLED = bool(HOME_NFS_CONFIG.get("enabled", False))
         HOME_NFS_ALL_USERS = bool(HOME_NFS_CONFIG.get("allUsers", False))
         HOME_NFS_QUOTA_GIB = int(HOME_NFS_CONFIG.get("quotaGiB", 50))
+
+        def _home_nfs_parse_user_quotas(raw, default_gib):
+            parsed = {}
+            if not isinstance(raw, dict):
+                return parsed
+            for key, val in raw.items():
+                if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                    app_log.warning(
+                        "Ignoring invalid homeNfs.userQuotaGiB[%r]=%r (must be positive int)",
+                        key,
+                        val,
+                    )
+                    continue
+                parsed[str(key)] = max(val, default_gib)
+            return parsed
+
+        HOME_NFS_USER_QUOTA_GIB = _home_nfs_parse_user_quotas(
+            HOME_NFS_CONFIG.get("userQuotaGiB"), HOME_NFS_QUOTA_GIB
+        )
         # Must match imageDriver.name in charts/home-nfs/values.yaml.
-        HOME_NFS_DRIVER = str(HOME_NFS_CONFIG.get("imageDriverName") or "home-image.csi.neurodesk.org")
+        HOME_NFS_DRIVER = str(HOME_NFS_CONFIG.get("imageDriverName") or "home-image.csi.sciget.org")
         HOME_NFS_PILOT_USERS = frozenset(HOME_NFS_CONFIG.get("pilotUsers") or [])
         HOME_NFS_HOME_PATH = "/home/jovyan"
 
@@ -1001,9 +1020,11 @@ jupyterhub:
             claim = source.get("claimName") if isinstance(source, dict) else source.claim_name
             # The node driver loop-mounts this home's image file from the NFS
             # pool, so the pod never sees the NFS export itself.
+            home_name = _home_nfs_name(claim)
+            quota_gib = HOME_NFS_USER_QUOTA_GIB.get(home_name, HOME_NFS_QUOTA_GIB)
             volume.csi = {
                 "driver": HOME_NFS_DRIVER,
-                "volumeAttributes": {"name": _home_nfs_name(claim), "sizeGiB": str(HOME_NFS_QUOTA_GIB)},
+                "volumeAttributes": {"name": home_name, "sizeGiB": str(quota_gib)},
             }
             volume.persistent_volume_claim = None
 

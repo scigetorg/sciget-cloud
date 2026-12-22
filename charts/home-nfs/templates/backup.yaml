@@ -10,7 +10,7 @@ spec:
   accessModes: [ReadWriteOnce]
   volumeMode: Filesystem
   # XFS with reflinks stores blocks shared by two versions once.
-  storageClassName: home-nfs-xfs
+  storageClassName: {{ default "home-nfs-xfs" (.Values.storageClass).name | quote }}
   resources:
     requests:
       storage: {{ .Values.backup.size | quote }}
@@ -66,11 +66,15 @@ spec:
               capabilities:
                 drop: [ ALL ]
                 add: [ CHOWN, DAC_OVERRIDE, FOWNER ]
+            env:
+            - { name: HOME_UID, value: {{ default 1000 .Values.backup.uid | quote }} }
+            - { name: HOME_GID, value: {{ default 1000 .Values.backup.gid | quote }} }
             command:
             - python3
             - /scripts/backup_homes.py
             - backup
             - --keep={{ .Values.backup.keep }}
+            - --workers={{ default 1 .Values.backup.workers }}
             {{- with .Values.backup.forgetAfterDays }}
             - --forget-after-days={{ . }}
             {{- end }}
