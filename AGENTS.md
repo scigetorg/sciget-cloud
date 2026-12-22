@@ -60,3 +60,10 @@ python3 -m unittest discover -s charts/data2evidence/tests -p 'test_*.py'
 python3 -m unittest discover -s images/home-image-csi -p 'test_*.py'
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
+
+### Live Deployment Verification
+
+- After deploying chart or image changes to a cluster, verify the full end-to-end user flow live (never stop at unit tests, `helm template`, static diff reviews, first-hop `302` redirects, pod readiness, or empty-state error screens):
+  - **Auth/SSO changes:** Walk the full post-callback chain (callback route, token/OTC redemption, `/me` or session check, authenticated API calls, and rendered logged-in UI with no login modal), and confirm unauthenticated protected routes still fail closed (`401`).
+  - **Data-backed web apps:** Confirm backing databases/PVCs are populated and real report/data views render cleanly in a browser (zero crashes, zero CSP/MIME errors)—or explicitly surface missing data and confirm with the user before claiming the fix works.
+  - **Multi-agent reviews:** Delegated plans and diff reviews do not replace running live end-to-end verification against the deployed environment yourself.
