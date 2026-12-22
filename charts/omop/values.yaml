@@ -175,12 +175,18 @@ ares:
   ingress:
     enabled: false
   # Optional in-cluster AresIndexer / Achilles / DQD refresh Job (operator-triggered;
-  # writes static JSON directly into the omop-ares-data PVC inside the omop namespace).
+  # writes static JSON/CSV directly into the omop-ares-data PVC inside the omop namespace).
+  # When command is empty, runs the bundled charts/omop/files/ares_index.R script.
   indexerJob:
     enabled: false
     revision: "1"
-    # Operator must provide a digest-pinned HADES/AresIndexer image when enabled.
+    # Operator must provide a digest-pinned HADES/AresIndexer image when enabled
+    # (e.g. ghcr.io/neurodesk/ohdsihades:1.23.0@sha256:...).
     image: ""
+    # Opt-in idempotent seeding of Eunomia GiBleed v5.5 into an empty cdm schema
+    # before running Achilles/DQD/AresIndexer (grants cdm-etl-password to the Job
+    # only when true).
+    seedEunomia: false
     command: []
 
 # Optional JupyterHub OAuth2 -> OIDC confidential broker + Ares ForwardAuth

@@ -1,8 +1,9 @@
 # OHDSI WebAPI 3.0.2 with a minimal Spring Boot auto-configuration plugin in
 # /opt/webapi/plugins/otc-permit-all.jar that permits /user/login/otc when
-# security.allowAnonymousAccess=false (working around an upstream WebAPI 3.0.2
-# omission in JwtAuthConfig.apiChain where OIDC one-time code redemption returns
-# HTTP 401 Unauthorized before reaching LoginController.OTC).
+# security.allowAnonymousAccess=false (working around upstream OHDSI/WebAPI#2597
+# in JwtAuthConfig.apiChain where OIDC one-time code redemption returns
+# HTTP 401 Unauthorized before reaching LoginController.OTC). Retire this wrapper
+# once an upstream WebAPI release fixes OHDSI/WebAPI#2597.
 
 FROM ohdsi/webapi:3.0.2@sha256:2725c110150d85c7946a31cd1a7fd889cdea315aac93610b8afbd2160026903a AS upstream
 

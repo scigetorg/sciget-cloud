@@ -630,6 +630,55 @@ class OmopHelmRenderTest(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0, f"Expected failure for {bad_args}")
 
+    def test_ares_indexer_job_bundled_script_and_least_privilege(self) -> None:
+        hades_img = "ghcr.io/neurodesk/ohdsihades:1.23.0@sha256:" + "a" * 64
+        docs = _helm_template(
+            [
+                "omop",
+                "charts/omop",
+                "-n",
+                "omop",
+                "--set", "existingSecret=omop-secrets",
+                "--set", "ares.indexerJob.enabled=true",
+                "--set", f"ares.indexerJob.image={hades_img}",
+            ]
+        )
+        by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+        self.assertIn(("ConfigMap", "omop-ares-indexer-script"), by_kn)
+        self.assertIn("AresIndexer::buildNetworkIndex", by_kn[("ConfigMap", "omop-ares-indexer-script")]["data"]["ares_index.R"])
+
+        job = by_kn[("Job", "omop-ares-indexer-1")]
+        pod_spec = job["spec"]["template"]["spec"]
+        self.assertEqual(pod_spec["securityContext"]["runAsGroup"], 101)
+        self.assertEqual(pod_spec["securityContext"]["fsGroup"], 101)
+        ct = pod_spec["containers"][0]
+        self.assertEqual(ct["command"], ["Rscript", "/scripts/ares_index.R"])
+        env_map = {e["name"]: e for e in ct["env"]}
+        self.assertEqual(env_map["SEED_EUNOMIA"]["value"], "false")
+        # Least privilege: cdm-etl-password is NOT exposed unless seedEunomia=true.
+        self.assertNotIn("ETL_PASSWORD", env_map)
+
+        # With seedEunomia=true + custom command override.
+        docs_seed = _helm_template(
+            [
+                "omop",
+                "charts/omop",
+                "-n",
+                "omop",
+                "--set", "existingSecret=omop-secrets",
+                "--set", "ares.indexerJob.enabled=true",
+                "--set", f"ares.indexerJob.image={hades_img}",
+                "--set", "ares.indexerJob.seedEunomia=true",
+                "--set", "ares.indexerJob.command[0]=/bin/true",
+            ]
+        )
+        by_kn_seed = {(d["kind"], d["metadata"]["name"]): d for d in docs_seed}
+        ct_seed = by_kn_seed[("Job", "omop-ares-indexer-1")]["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(ct_seed["command"], ["/bin/true"])
+        env_seed = {e["name"]: e for e in ct_seed["env"]}
+        self.assertEqual(env_seed["SEED_EUNOMIA"]["value"], "true")
+        self.assertEqual(env_seed["ETL_PASSWORD"]["valueFrom"]["secretKeyRef"]["key"], "cdm-etl-password")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -297,8 +297,17 @@ empty PVC. When rotating database passwords on existing volumes:
   from `images/ares/Dockerfile` (published via `.github/workflows/ares-image.yml`),
   then run Achilles, DataQualityDashboard, and AresIndexer via
   `ares.indexerJob` (inside namespace `omop` with write access to
-  `omop-ares-data`). `omop-ares` mounts `omop-ares-data` read-only at
-  `/var/lib/ares-data` and serves it under `/ares/data/`.
+  `omop-ares-data`). When `ares.indexerJob.command` is omitted, the Job executes
+  the bundled `charts/omop/files/ares_index.R` script against a digest-pinned
+  HADES image (for example `ghcr.io/neurodesk/ohdsihades:1.23.0@sha256:...`).
+  Set `ares.indexerJob.seedEunomia: true` on an empty training cluster to
+  idempotently seed Eunomia `GiBleed` v5.5 before indexing (leaving it `false`
+  keeps `cdm-etl-password` out of the indexer Job). After indexing, initialize
+  WebAPI's cohort and concept-count tables in `results` using `/WebAPI/ddl/results`
+  and `/WebAPI/ddl/achilles` (applied as `omop_webapi`) and call
+  `/WebAPI/source/refresh` so ATLAS Data Sources, Vocabulary counts, and Cohort
+  Generation all work immediately. `omop-ares` mounts `omop-ares-data` read-only
+  at `/var/lib/ares-data` and serves it under `/ares/data/`.
 
 ## Phase 1 egress lockdown & download-blocking boundaries
 
