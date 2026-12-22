@@ -207,7 +207,21 @@ spec:
 {{- end -}}
 {{- $secretName := include "omop.secretName" . -}}
 {{- $rev := toString (default "1" $idx.revision) -}}
-{{- $cdmDb := default "omop_cdm" (.Values.cdmPostgres).database }}
+{{- $cdm := .Values.cdmPostgres | default dict -}}
+{{- $cdmDb := default "omop_cdm" $cdm.database -}}
+{{- $schemas := $cdm.schemas | default dict -}}
+{{- $seedEunomia := default false $idx.seedEunomia }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: omop-ares-indexer-script
+  labels:
+    app: omop-ares-indexer
+    {{- include "omop.labels" . | nindent 4 }}
+data:
+  ares_index.R: |
+{{ .Files.Get "files/ares_index.R" | indent 4 }}
 ---
 apiVersion: batch/v1
 kind: Job
@@ -242,7 +256,7 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
-        runAsGroup: 1000
+        runAsGroup: 101
         fsGroup: 101
         seccompProfile:
           type: RuntimeDefault
@@ -255,11 +269,19 @@ spec:
             capabilities:
               drop:
                 - ALL
-          {{- with $idx.command }}
+          {{- if $idx.command }}
           command:
-            {{- toYaml . | nindent 12 }}
+            {{- toYaml $idx.command | nindent 12 }}
+          {{- else }}
+          command:
+            - Rscript
+            - /scripts/ares_index.R
           {{- end }}
           env:
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
             - name: PGHOST
               value: omop-cdm-postgres
             - name: PGPORT
@@ -273,8 +295,29 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: cdm-webapi-password
+            - name: CDM_SCHEMA
+              value: {{ default "cdm" $schemas.cdm | quote }}
+            - name: VOCAB_SCHEMA
+              value: {{ default "vocab" $schemas.vocab | quote }}
+            - name: RESULTS_SCHEMA
+              value: {{ default "results" $schemas.results | quote }}
+            - name: CDM_SOURCE_NAME
+              value: {{ default "OMOP CDM v5.5 (Synthetic Training)" $cdm.sourceName | quote }}
+            - name: CDM_SOURCE_KEY
+              value: {{ default "OMOP_CDM_V55" $cdm.sourceKey | quote }}
             - name: ARES_DATA_DIR
               value: /var/lib/ares-data
+            - name: SEED_EUNOMIA
+              value: {{ ternary "true" "false" $seedEunomia | quote }}
+            {{- if $seedEunomia }}
+            - name: ETL_USER
+              value: omop_etl
+            - name: ETL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-etl-password
+            {{- end }}
           resources:
             requests:
               cpu: "1"
@@ -285,12 +328,19 @@ spec:
           volumeMounts:
             - name: ares-data
               mountPath: /var/lib/ares-data
+            - name: script
+              mountPath: /scripts
+              readOnly: true
             - name: tmp
               mountPath: /tmp
       volumes:
         - name: ares-data
           persistentVolumeClaim:
             claimName: omop-ares-data
+        - name: script
+          configMap:
+            name: omop-ares-indexer-script
+            defaultMode: 0555
         - name: tmp
           emptyDir: {}
 {{- end }}
