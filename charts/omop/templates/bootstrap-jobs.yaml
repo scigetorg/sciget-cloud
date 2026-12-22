@@ -76,6 +76,13 @@ spec:
                   name: {{ $secretName }}
                   key: cdm-d2e-password
             {{- end }}
+            {{- if or (.Values.cdmPostgres).allowAresReporter ((.Values.ares).indexerJob).enabled }}
+            - name: CDM_ARES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-ares-password
+            {{- end }}
           resources:
             requests:
               cpu: 100m

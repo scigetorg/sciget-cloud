@@ -42,6 +42,11 @@ http {
       return 301 /ares/;
     }
 
+    # Block dotfiles/dot-directories (e.g. .staging-*, .prev-*) under /ares/data/.
+    location ~ ^/ares/data/(?:.*/)?\. {
+      return 403;
+    }
+
     # Serve ONLY compiled Achilles + DataQualityDashboard + AresIndexer JSON and CSV
     # outputs from the retained omop-ares-data PVC. Repeat all security headers in every
     # location that sets add_header because Nginx drops server-level inheritance.
@@ -201,16 +206,30 @@ spec:
       targetPort: http
 {{- if ($ares.indexerJob).enabled }}
 {{- $idx := $ares.indexerJob -}}
-{{- $idxImage := required "ares.indexerJob.image must be set to a digest-pinned image when ares.indexerJob.enabled=true" $idx.image -}}
+{{- if not (.Values.cdmPostgres).enabled -}}
+{{- fail "charts/omop: ares.indexerJob.enabled=true requires cdmPostgres.enabled=true" -}}
+{{- end -}}
+{{- $idxImage := default .Values.images.ohdsihades $idx.image -}}
 {{- if not (contains "@sha256:" $idxImage) -}}
 {{- fail "ares.indexerJob.image must be pinned by @sha256: digest" -}}
 {{- end -}}
 {{- $secretName := include "omop.secretName" . -}}
 {{- $rev := toString (default "1" $idx.revision) -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $rev) -}}
+{{- fail (printf "charts/omop: invalid ares.indexerJob.revision %q (must be DNS-1123 lowercase alphanumeric)" $rev) -}}
+{{- end -}}
 {{- $cdm := .Values.cdmPostgres | default dict -}}
 {{- $cdmDb := default "omop_cdm" $cdm.database -}}
 {{- $schemas := $cdm.schemas | default dict -}}
-{{- $seedEunomia := default false $idx.seedEunomia }}
+{{- $seedEunomia := default false $idx.seedEunomia -}}
+{{- $runAchilles := true -}}
+{{- if hasKey $idx "runAchilles" }}{{- $runAchilles = $idx.runAchilles }}{{- end -}}
+{{- $runDqd := true -}}
+{{- if hasKey $idx "runDqd" }}{{- $runDqd = $idx.runDqd }}{{- end -}}
+{{- $smallCellCount := 5 -}}
+{{- if hasKey $idx "smallCellCount" }}{{- $smallCellCount = int $idx.smallCellCount }}{{- end -}}
+{{- $numThreads := default 1 $idx.numThreads -}}
+{{- $idxResources := $idx.resources | default (dict "requests" (dict "cpu" "1" "memory" "2Gi") "limits" (dict "cpu" "4" "memory" "8Gi")) }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -258,6 +277,7 @@ spec:
         runAsUser: 1000
         runAsGroup: 101
         fsGroup: 101
+        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -282,6 +302,8 @@ spec:
               value: /tmp
             - name: TMPDIR
               value: /tmp
+            - name: R_USER_CACHE_DIR
+              value: /tmp/r-cache
             - name: PGHOST
               value: omop-cdm-postgres
             - name: PGPORT
@@ -289,22 +311,34 @@ spec:
             - name: PGDATABASE
               value: {{ $cdmDb | quote }}
             - name: PGUSER
-              value: omop_webapi
+              value: omop_ares
             - name: PGPASSWORD
               valueFrom:
                 secretKeyRef:
                   name: {{ $secretName }}
-                  key: cdm-webapi-password
+                  key: cdm-ares-password
             - name: CDM_SCHEMA
               value: {{ default "cdm" $schemas.cdm | quote }}
             - name: VOCAB_SCHEMA
               value: {{ default "vocab" $schemas.vocab | quote }}
             - name: RESULTS_SCHEMA
               value: {{ default "results" $schemas.results | quote }}
+            - name: SCRATCH_SCHEMA
+              value: {{ default "scratch" $schemas.scratch | quote }}
             - name: CDM_SOURCE_NAME
               value: {{ default "OMOP CDM v5.5 (Synthetic Training)" $cdm.sourceName | quote }}
             - name: CDM_SOURCE_KEY
               value: {{ default "OMOP_CDM_V55" $cdm.sourceKey | quote }}
+            - name: CDM_VERSION
+              value: {{ default "5.5" .Values.cdmVersion | quote }}
+            - name: RUN_ACHILLES
+              value: {{ ternary "true" "false" $runAchilles | quote }}
+            - name: RUN_DQD
+              value: {{ ternary "true" "false" $runDqd | quote }}
+            - name: SMALL_CELL_COUNT
+              value: {{ $smallCellCount | quote }}
+            - name: NUM_THREADS
+              value: {{ $numThreads | quote }}
             - name: ARES_DATA_DIR
               value: /var/lib/ares-data
             - name: SEED_EUNOMIA
@@ -319,12 +353,7 @@ spec:
                   key: cdm-etl-password
             {{- end }}
           resources:
-            requests:
-              cpu: "1"
-              memory: 2Gi
-            limits:
-              cpu: "4"
-              memory: 8Gi
+            {{- toYaml $idxResources | nindent 12 }}
           volumeMounts:
             - name: ares-data
               mountPath: /var/lib/ares-data

@@ -165,6 +165,7 @@
 {{- $usagiCfg := default (dict) (get $omopStorage "usagiIndex") -}}
 {{- $etlDataCfg := default (dict) (get $omopStorage "etlData") -}}
 {{- $jdbcCfg := default (dict) (get $omopStorage "jdbcDrivers") -}}
+{{- $agentAssetsCfg := default (dict) (get $omopStorage "agentAssets") -}}
 {{- $vocabEnabled := default false (get $vocabCfg "enabled") -}}
 {{- $vocabMountPath := default "/omop/vocabularies" (get $vocabCfg "mountPath") -}}
 {{- $usagiEnabled := default false (get $usagiCfg "enabled") -}}
@@ -173,7 +174,41 @@
 {{- $etlDataMountPath := default "/data/omop/etl-source" (get $etlDataCfg "mountPath") -}}
 {{- $jdbcEnabled := default false (get $jdbcCfg "enabled") -}}
 {{- $jdbcMountPath := default "/data/omop/jdbc-drivers" (get $jdbcCfg "mountPath") -}}
-{{- $omopStorageAny := or $vocabEnabled $usagiEnabled $etlDataEnabled $jdbcEnabled -}}
+{{- $agentAssetsEnabled := default false (get $agentAssetsCfg "enabled") -}}
+{{- $agentAssetsMountPath := trimSuffix "/" (default "/omop/agent-assets" (get $agentAssetsCfg "mountPath")) -}}
+{{- $agentAssetsOaConfig := trim (default "" (get $agentAssetsCfg "oaConfigPath")) -}}
+{{- $omopAgents := default (dict) (get $omop "agents") -}}
+{{- $omopAgentsEnabled := false -}}
+{{- if hasKey $omopAgents "enabled" -}}
+{{- if not (kindIs "bool" $omopAgents.enabled) -}}
+{{- fail "omop.agents.enabled must be a boolean" -}}
+{{- end -}}
+{{- $omopAgentsEnabled = $omopAgents.enabled -}}
+{{- end -}}
+{{- $omopGwTransport := trim (default "" (get $omopAgents "groundworkersTransport")) -}}
+{{- $omopGwVersion := trim (default "" (get $omopAgents "groundworkersVersion")) -}}
+{{- $omopAgentsOaConfig := trim (default "" (get $omopAgents "oaConfigPath")) -}}
+{{- $effectiveOaConfig := default $agentAssetsOaConfig $omopAgentsOaConfig -}}
+{{- if $effectiveOaConfig -}}
+{{- if not $agentAssetsEnabled -}}
+{{- fail "OA_CONFIG_PATH (omopStorage.agentAssets.oaConfigPath / omop.agents.oaConfigPath) requires omopStorage.agentAssets.enabled=true" -}}
+{{- end -}}
+{{- if or (not (regexMatch "^/[A-Za-z0-9._/@+-]+\\.toml$" $effectiveOaConfig)) (contains "/../" (printf "%s/" $effectiveOaConfig)) (not (hasPrefix (printf "%s/" $agentAssetsMountPath) $effectiveOaConfig)) -}}
+{{- fail (printf "OA_CONFIG_PATH %q must be a safe .toml file inside omopStorage.agentAssets.mountPath %q" $effectiveOaConfig $agentAssetsMountPath) -}}
+{{- end -}}
+{{- end -}}
+{{- if $omopAgentsEnabled -}}
+{{- if and $omopGwTransport (ne $omopGwTransport "stdio") -}}
+{{- fail (printf "omop.agents.groundworkersTransport %q is unsupported (use 'stdio' or omit)" $omopGwTransport) -}}
+{{- end -}}
+{{- if and (eq $omopGwTransport "stdio") (not $agentAssetsEnabled) -}}
+{{- fail "omop.agents.groundworkersTransport=stdio requires omopStorage.agentAssets.enabled=true" -}}
+{{- end -}}
+{{- if and $omopGwVersion (not (regexMatch "^[0-9]+(\\.[0-9]+){1,3}([._+-][A-Za-z0-9._+-]+)?$" $omopGwVersion)) -}}
+{{- fail (printf "omop.agents.groundworkersVersion %q is invalid" $omopGwVersion) -}}
+{{- end -}}
+{{- end -}}
+{{- $omopStorageAny := or $vocabEnabled $usagiEnabled $etlDataEnabled $jdbcEnabled $agentAssetsEnabled -}}
 {{- with .jupyterhub -}}
 {{- with .hub -}}
 {{- with .config -}}
@@ -197,6 +232,14 @@
 {{- $egressLockdownEnabled := default false (get $egressLockdown "enabled") -}}
 {{- $disableDownloadUI := default (dict) (get $jupyterCfg "disableDownloadUI") -}}
 {{- $disableDownloadUIEnabled := default false (get $disableDownloadUI "enabled") -}}
+{{- $offlineCatalog := default (dict) (get $jupyterCfg "offlineScigetCatalog") -}}
+{{- $offlineCatalogEnabled := false -}}
+{{- if hasKey $offlineCatalog "enabled" -}}
+{{- if not (kindIs "bool" $offlineCatalog.enabled) -}}
+{{- fail "jupyter.offlineScigetCatalog.enabled must be a boolean" -}}
+{{- end -}}
+{{- $offlineCatalogEnabled = $offlineCatalog.enabled -}}
+{{- end -}}
 values: |
   domain: {{ .global.domain }}
   email: {{ .email }}
@@ -304,6 +347,33 @@ values: |
       enabled: {{ $jdbcEnabled }}
       claimName: {{ default "omop-jdbc-drivers" (get $jdbcCfg "claimName") | quote }}
       mountPath: {{ $jdbcMountPath | quote }}
+    agentAssets:
+      enabled: {{ $agentAssetsEnabled }}
+      claimName: {{ default "omop-agent-assets" (get $agentAssetsCfg "claimName") | quote }}
+      mountPath: {{ $agentAssetsMountPath | quote }}
+      {{- if $agentAssetsOaConfig }}
+      oaConfigPath: {{ $agentAssetsOaConfig | quote }}
+      {{- end }}
+  {{- end }}
+  {{- if $omopAgentsEnabled }}
+  omopAgents:
+    enabled: true
+    {{- with (default (get $omopStorage "onlyForImages") (get $omopAgents "onlyForImages")) }}
+    onlyForImages: {{ toYaml . | nindent 6 }}
+    {{- end }}
+    {{- if $omopGwTransport }}
+    groundworkersTransport: {{ $omopGwTransport | quote }}
+    {{- end }}
+    {{- if $omopGwVersion }}
+    groundworkersVersion: {{ $omopGwVersion | quote }}
+    {{- end }}
+    {{- if $effectiveOaConfig }}
+    oaConfigPath: {{ $effectiveOaConfig | quote }}
+    {{- end }}
+  {{- end }}
+  {{- if $offlineCatalogEnabled }}
+  offlineScigetCatalog:
+    {{- toYaml (pick $offlineCatalog "enabled" "existingClaim" "existingConfigMap" "mountPath" "onlyForImages" "catalogs") | nindent 4 }}
   {{- end }}
   jupyterhub:
     custom:
@@ -394,6 +464,33 @@ values: |
           enabled: {{ $jdbcEnabled }}
           claimName: {{ default "omop-jdbc-drivers" (get $jdbcCfg "claimName") | quote }}
           mountPath: {{ $jdbcMountPath | quote }}
+        agentAssets:
+          enabled: {{ $agentAssetsEnabled }}
+          claimName: {{ default "omop-agent-assets" (get $agentAssetsCfg "claimName") | quote }}
+          mountPath: {{ $agentAssetsMountPath | quote }}
+          {{- if $agentAssetsOaConfig }}
+          oaConfigPath: {{ $agentAssetsOaConfig | quote }}
+          {{- end }}
+      {{- end }}
+      {{- if $omopAgentsEnabled }}
+      omopAgents:
+        enabled: true
+        {{- with (default (get $omopStorage "onlyForImages") (get $omopAgents "onlyForImages")) }}
+        onlyForImages: {{ toYaml . | nindent 10 }}
+        {{- end }}
+        {{- if $omopGwTransport }}
+        groundworkersTransport: {{ $omopGwTransport | quote }}
+        {{- end }}
+        {{- if $omopGwVersion }}
+        groundworkersVersion: {{ $omopGwVersion | quote }}
+        {{- end }}
+        {{- if $effectiveOaConfig }}
+        oaConfigPath: {{ $effectiveOaConfig | quote }}
+        {{- end }}
+      {{- end }}
+      {{- if $offlineCatalogEnabled }}
+      offlineScigetCatalog:
+        {{- toYaml (pick $offlineCatalog "enabled" "existingClaim" "existingConfigMap" "mountPath" "onlyForImages" "catalogs") | nindent 8 }}
       {{- end }}
       {{- if $disableDownloadUIEnabled }}
       disableDownloadUI:

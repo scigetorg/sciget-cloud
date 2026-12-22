@@ -20,7 +20,7 @@ values: |
   omopStorage:
     {{- $omopStorageOut := deepCopy . }}
     {{- $needsS3Csi := default false (get (default (dict) $.openneuro) "enabled") }}
-    {{- range $k := list "vocabularies" "usagiIndex" "etlData" "jdbcDrivers" }}
+    {{- range $k := list "vocabularies" "usagiIndex" "etlData" "jdbcDrivers" "agentAssets" "scigetCatalog" }}
       {{- $c := default (dict) (get $omopStorageOut $k) }}
       {{- if and (default false (get $c "enabled")) (not (empty (dig "s3" "bucketName" "" $c))) }}
         {{- $needsS3Csi = true }}
@@ -37,7 +37,7 @@ values: |
 {{- $omopStorage := default (dict) .Values.omopStorage -}}
 {{- $omopCreatesPvc := false -}}
 {{- $omopWriterPvc := false -}}
-{{- range $k := list "vocabularies" "usagiIndex" "etlData" "jdbcDrivers" -}}
+{{- range $k := list "vocabularies" "usagiIndex" "etlData" "jdbcDrivers" "agentAssets" "scigetCatalog" -}}
 {{- $c := default (dict) (get $omopStorage $k) -}}
 {{- $cCreate := true -}}
 {{- if hasKey $c "createPvc" }}{{- $cCreate = $c.createPvc }}{{- end -}}

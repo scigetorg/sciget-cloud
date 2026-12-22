@@ -1,7 +1,7 @@
 {{- $storage := .Values.omopStorage | default dict -}}
 {{- $openneuroOn := default false ((.Values.openneuro).enabled) -}}
 {{- $s3CsiFlag := default false (get $storage "s3CsiEnabled") -}}
-{{- range $key := list "vocabularies" "usagiIndex" "etlData" "jdbcDrivers" }}
+{{- range $key := list "vocabularies" "usagiIndex" "etlData" "jdbcDrivers" "agentAssets" "scigetCatalog" }}
 {{- $cfg := get $storage $key | default dict }}
 {{- $createPvc := true }}
 {{- if hasKey $cfg "createPvc" }}

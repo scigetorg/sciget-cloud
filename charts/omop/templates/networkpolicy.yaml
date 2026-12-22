@@ -211,6 +211,11 @@ spec:
         - podSelector:
             matchLabels:
               app: omop-cdm-bootstrap
+        {{- if (.Values.cdmPostgres.seedJob).enabled }}
+        - podSelector:
+            matchLabels:
+              app: omop-cdm-seed
+        {{- end }}
         {{- if ((.Values.ares).indexerJob).enabled }}
         - podSelector:
             matchLabels:
@@ -500,5 +505,74 @@ spec:
         - protocol: TCP
           port: 5432
     {{- end }}
+{{- end }}
+{{- if and $cdmEnabled ((.Values.cdmPostgres).seedJob).enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-cdm-seed
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: omop-cdm-seed
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app: omop-cdm-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    {{- if ((.Values.cdmPostgres).seedJob).allowExternalDownload }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 100.64.0.0/10
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
+{{- end }}
+{{- if (.Values.usagiIndexJob).enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-usagi-indexer
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: omop-usagi-indexer
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress: []
 {{- end }}
 {{- end }}

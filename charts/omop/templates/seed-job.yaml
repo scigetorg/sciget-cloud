@@ -1,0 +1,543 @@
+{{- $cdm := .Values.cdmPostgres | default dict -}}
+{{- $seed := $cdm.seedJob | default dict -}}
+{{- $seedEnabled := false -}}
+{{- if hasKey $seed "enabled" -}}
+{{- if not (kindIs "bool" $seed.enabled) -}}
+{{- fail "charts/omop: cdmPostgres.seedJob.enabled must be a boolean" -}}
+{{- end -}}
+{{- $seedEnabled = $seed.enabled -}}
+{{- end -}}
+{{- if and $cdm.enabled $seedEnabled }}
+{{- $secretName := include "omop.secretName" . -}}
+{{- $rev := toString (default "1" $seed.revision) -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $rev) -}}
+{{- fail (printf "charts/omop: invalid cdmPostgres.seedJob.revision %q (must be DNS-1123 lowercase alphanumeric)" $rev) -}}
+{{- end -}}
+{{- $dataset := default "ddl-only" $seed.dataset -}}
+{{- if not (has $dataset (list "ddl-only" "vocab-from-shared-nfs" "vocab-from-pvc" "eunomia-gibleed")) -}}
+{{- fail (printf "charts/omop: unsupported cdmPostgres.seedJob.dataset %q" $dataset) -}}
+{{- end -}}
+{{- $force := default false $seed.force -}}
+{{- if not (kindIs "bool" $force) -}}
+{{- fail "charts/omop: cdmPostgres.seedJob.force must be a boolean" -}}
+{{- end -}}
+{{- $allowExt := default false $seed.allowExternalDownload -}}
+{{- if not (kindIs "bool" $allowExt) -}}
+{{- fail "charts/omop: cdmPostgres.seedJob.allowExternalDownload must be a boolean" -}}
+{{- end -}}
+{{- $useSharedNfs := eq $dataset "vocab-from-shared-nfs" -}}
+{{- if and $useSharedNfs (not (default false (.Values.sharedNfs).enabled)) -}}
+{{- fail "charts/omop: cdmPostgres.seedJob.dataset=vocab-from-shared-nfs requires sharedNfs.enabled=true" -}}
+{{- end -}}
+{{- $vocabPvc := trim (default "" $seed.vocabPvcName) -}}
+{{- $vocabSubPath := trimPrefix "/" (trim (default "" $seed.vocabSubPath)) -}}
+{{- if and (eq $dataset "vocab-from-pvc") (empty $vocabPvc) -}}
+{{- fail "charts/omop: cdmPostgres.seedJob.vocabPvcName is required when dataset=vocab-from-pvc" -}}
+{{- end -}}
+{{- if or (contains ".." $vocabSubPath) (and (not (empty $vocabSubPath)) (not (regexMatch "^[A-Za-z0-9._/-]+$" $vocabSubPath))) -}}
+{{- fail (printf "charts/omop: cdmPostgres.seedJob.vocabSubPath %q must contain only safe path characters without '..'" $vocabSubPath) -}}
+{{- end -}}
+{{- $hadesImage := .Values.images.ohdsihades -}}
+{{- if not (contains "@sha256:" $hadesImage) -}}
+{{- fail "charts/omop: images.ohdsihades must be pinned by @sha256: digest" -}}
+{{- end -}}
+{{- $pgImage := .Values.images.postgres -}}
+{{- if not (contains "@sha256:" $pgImage) -}}
+{{- fail "charts/omop: images.postgres must be pinned by @sha256: digest" -}}
+{{- end -}}
+{{- $db := default "omop_cdm" $cdm.database -}}
+{{- $schemas := $cdm.schemas | default dict -}}
+{{- $cdmSchema := default "cdm" $schemas.cdm -}}
+{{- $vocabSchema := default "vocab" $schemas.vocab -}}
+{{- $sourceKey := default "OMOP_CDM_V55" $cdm.sourceKey -}}
+{{- $sourceName := default "OMOP CDM v5.5 (Synthetic Training)" $cdm.sourceName -}}
+{{- $cdmVersion := default "5.5" .Values.cdmVersion -}}
+{{- $seedResources := $seed.resources | default (dict "requests" (dict "cpu" "500m" "memory" "1Gi") "limits" (dict "cpu" "2" "memory" "4Gi")) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: omop-cdm-seed-scripts
+  labels:
+    app: omop-cdm-seed
+    {{- include "omop.labels" . | nindent 4 }}
+data:
+  run-ddl-and-seed.R: |
+    #!/usr/bin/env Rscript
+    # Idempotent OMOP CDM DDL & synthetic fixture seeder running as `omop_etl`.
+    options(error = function() {
+      traceback(2)
+      quit(save = "no", status = 1)
+    })
+
+    req_env <- function(name, default = NULL) {
+      val <- Sys.getenv(name, unset = "")
+      if (!nzchar(val)) {
+        if (!is.null(default)) return(default)
+        stop(sprintf("Required env var %s is empty", name))
+      }
+      val
+    }
+
+    pghost <- req_env("PGHOST")
+    pgport <- as.integer(req_env("PGPORT", "5432"))
+    pgdb <- req_env("PGDATABASE")
+    pguser <- req_env("PGUSER")
+    pgpass <- req_env("PGPASSWORD")
+    cdm_schema <- req_env("CDM_SCHEMA", "cdm")
+    vocab_schema <- req_env("VOCAB_SCHEMA", "vocab")
+    cdm_version <- req_env("CDM_VERSION", "5.5")
+    dataset <- req_env("SEED_DATASET", "ddl-only")
+    force_seed <- tolower(req_env("SEED_FORCE", "false")) %in% c("1", "true", "yes")
+    seed_rev <- req_env("SEED_REVISION", "1")
+    source_key <- req_env("SOURCE_KEY", "OMOP_CDM_V55")
+    source_name <- req_env("SOURCE_NAME", "OMOP CDM v5.5 (Synthetic Training)")
+    allow_ext <- tolower(req_env("ALLOW_EXTERNAL_DOWNLOAD", "false")) %in% c("1", "true", "yes")
+    jdbc_dir <- req_env("DATABASECONNECTOR_JAR_FOLDER", "/opt/ohdsi/jdbc_drivers")
+
+    conn_details <- DatabaseConnector::createConnectionDetails(
+      dbms = "postgresql",
+      server = paste0(pghost, "/", pgdb),
+      port = pgport,
+      user = pguser,
+      password = pgpass,
+      pathToDriver = jdbc_dir
+    )
+
+    conn <- DatabaseConnector::connect(conn_details)
+    on.exit(DatabaseConnector::disconnect(conn), add = TRUE)
+
+    table_exists <- function(schema_name, tbl_name) {
+      q <- SqlRender::render(
+        "SELECT COUNT(*) AS cnt FROM information_schema.tables WHERE table_schema = '@s' AND table_name = '@t';",
+        s = schema_name, t = tbl_name
+      )
+      res <- DatabaseConnector::querySql(conn, q)
+      as.integer(res$CNT[1]) > 0
+    }
+
+    if (!table_exists(cdm_schema, "person")) {
+      cat(sprintf("[cdm-seed] Creating OMOP CDM v%s DDL in schema %s...\n", cdm_version, cdm_schema))
+      CommonDataModel::executeDdl(
+        connectionDetails = conn_details,
+        cdmVersion = cdm_version,
+        cdmDatabaseSchema = cdm_schema,
+        executeDdl = TRUE,
+        executePrimaryKey = FALSE,
+        executeForeignKey = FALSE
+      )
+    } else {
+      cat(sprintf("[cdm-seed] %s.person already exists; skipping CDM DDL creation.\n", cdm_schema))
+    }
+
+    if (!table_exists(vocab_schema, "concept")) {
+      cat(sprintf("[cdm-seed] Creating vocabulary DDL in schema %s...\n", vocab_schema))
+      # Copy vocabulary table structures from cdm_schema if cdm_schema != vocab_schema.
+      vocab_tables <- c(
+        "concept", "vocabulary", "domain", "concept_class",
+        "concept_relationship", "relationship", "concept_synonym",
+        "concept_ancestor", "source_to_concept_map", "drug_strength"
+      )
+      for (vt in vocab_tables) {
+        if (!table_exists(vocab_schema, vt) && table_exists(cdm_schema, vt)) {
+          sql <- SqlRender::render(
+            "CREATE TABLE IF NOT EXISTS @v.@t (LIKE @c.@t INCLUDING ALL);",
+            v = vocab_schema, c = cdm_schema, t = vt
+          )
+          DatabaseConnector::executeSql(conn, sql, progressBar = FALSE, reportOverallTime = FALSE)
+        }
+      }
+    } else {
+      cat(sprintf("[cdm-seed] %s.concept already exists; skipping vocab DDL creation.\n", vocab_schema))
+    }
+
+    if (dataset == "eunomia-gibleed") {
+      person_cnt <- as.integer(DatabaseConnector::querySql(
+        conn, SqlRender::render("SELECT COUNT(*) AS cnt FROM @c.person;", c = cdm_schema)
+      )$CNT[1])
+      if (person_cnt > 0 && !force_seed) {
+        cat(sprintf("[cdm-seed] %s.person already has %d rows and SEED_FORCE=false; skipping Eunomia load.\n",
+                    cdm_schema, person_cnt))
+      } else {
+        prebaked_sqlite <- sprintf("/opt/ohdsi/eunomia/GiBleed_%s.sqlite", cdm_version)
+        if (file.exists(prebaked_sqlite)) {
+          cat(sprintf("[cdm-seed] Using pre-baked Eunomia SQLite %s (air-gapped).\n", prebaked_sqlite))
+          sqlite_path <- prebaked_sqlite
+        } else {
+          eunomia_dir <- Sys.getenv("EUNOMIA_DATA_FOLDER", unset = "/tmp/eunomia")
+          dir.create(eunomia_dir, recursive = TRUE, showWarnings = FALSE)
+          Sys.setenv(EUNOMIA_DATA_FOLDER = eunomia_dir)
+          zip_path <- file.path(eunomia_dir, paste0("GiBleed_", cdm_version, ".zip"))
+          sqlite_path <- file.path(eunomia_dir, paste0("GiBleed_", cdm_version, ".sqlite"))
+          if (!file.exists(zip_path)) {
+            if (!allow_ext) {
+              stop(sprintf("Eunomia archive %s not found and ALLOW_EXTERNAL_DOWNLOAD=false", zip_path))
+            }
+            cat(sprintf("[cdm-seed] Downloading Eunomia GiBleed v%s...\n", cdm_version))
+            Eunomia::downloadEunomiaData(datasetName = "GiBleed", cdmVersion = cdm_version, pathToData = eunomia_dir)
+          }
+          cat("[cdm-seed] Extracting Eunomia GiBleed SQLite...\n")
+          Eunomia::extractLoadData(
+            from = zip_path,
+            to = sqlite_path,
+            cdmVersion = cdm_version
+          )
+        }
+        # Connect directly to the SQLite file via RSQLite (avoid Eunomia double-copy)
+        # and normalize SQLite numeric epoch/date columns for PostgreSQL.
+        suppressPackageStartupMessages(library(RSQLite))
+        sq <- DBI::dbConnect(RSQLite::SQLite(), sqlite_path)
+        on.exit(try(DBI::dbDisconnect(sq), silent = TRUE), add = TRUE)
+        vocab_tables <- c(
+          "concept", "vocabulary", "domain", "concept_class",
+          "concept_relationship", "relationship", "concept_synonym",
+          "concept_ancestor", "source_to_concept_map", "drug_strength"
+        )
+        src_tables <- tolower(DBI::dbListTables(sq))
+        for (tbl in src_tables) {
+          target_schema <- if (tbl %in% vocab_tables) vocab_schema else cdm_schema
+          if (!table_exists(target_schema, tbl)) next
+          existing_rows <- as.integer(DatabaseConnector::querySql(
+            conn, SqlRender::render("SELECT COUNT(*) AS cnt FROM @s.@t;", s = target_schema, t = tbl)
+          )$CNT[1])
+          if (existing_rows > 0 && !force_seed) {
+            next
+          }
+          df <- DBI::dbReadTable(sq, tbl)
+          if (nrow(df) == 0) next
+          col_info <- DatabaseConnector::querySql(conn, sprintf(
+            "SELECT column_name, data_type, character_maximum_length FROM information_schema.columns WHERE table_schema = '%s' AND table_name = '%s'",
+            target_schema, tbl
+          ))
+          names(col_info) <- tolower(names(col_info))
+          names(df) <- tolower(names(df))
+          keep_cols <- intersect(names(df), col_info$column_name)
+          df <- df[, keep_cols, drop = FALSE]
+          for (cn in keep_cols) {
+            row_idx <- which(col_info$column_name == cn)[1]
+            dt <- col_info$data_type[row_idx]
+            max_len <- col_info$character_maximum_length[row_idx]
+            vals <- df[[cn]]
+            if (grepl("timestamp", dt, ignore.case = TRUE) && is.numeric(vals)) {
+              df[[cn]] <- as.POSIXct(vals, origin = "1970-01-01", tz = "UTC")
+            } else if (dt == "date" && is.numeric(vals)) {
+              non_na <- vals[!is.na(vals)]
+              if (length(non_na) > 0 && max(abs(non_na)) > 100000) {
+                df[[cn]] <- as.Date(as.POSIXct(vals, origin = "1970-01-01", tz = "UTC"))
+              } else {
+                df[[cn]] <- as.Date(vals, origin = "1970-01-01")
+              }
+            }
+            if (!is.na(max_len) && is.character(df[[cn]])) {
+              df[[cn]] <- substr(df[[cn]], 1, as.integer(max_len))
+            }
+          }
+          if (force_seed) {
+            DatabaseConnector::executeSql(
+              conn,
+              SqlRender::render("TRUNCATE TABLE @s.@t;", s = target_schema, t = tbl),
+              progressBar = FALSE, reportOverallTime = FALSE
+            )
+          }
+          DatabaseConnector::insertTable(
+            connection = conn,
+            databaseSchema = target_schema,
+            tableName = tbl,
+            data = df,
+            dropTableIfExists = FALSE,
+            createTable = FALSE,
+            progressBar = FALSE
+          )
+        }
+      }
+    }
+
+    # Ensure cdm_source has at least one valid row so Achilles::exportToAres & WebAPI succeed.
+    src_cnt <- as.integer(DatabaseConnector::querySql(
+      conn, SqlRender::render("SELECT COUNT(*) AS cnt FROM @c.cdm_source;", c = cdm_schema)
+    )$CNT[1])
+    if (src_cnt == 0) {
+      cdm_ver_concept <- if (cdm_version == "5.5") 798878L else if (cdm_version == "5.4") 756265L else 1147638L
+      abbrev <- substr(source_key, 1, 25)
+      sql <- SqlRender::render(
+        "INSERT INTO @c.cdm_source (cdm_source_name, cdm_source_abbreviation, cdm_holder, source_description, source_release_date, cdm_release_date, cdm_version, cdm_version_concept_id, vocabulary_version)
+         VALUES ('@sname', '@skey', 'SciGet Cloud', 'Synthetic OMOP CDM training database', CURRENT_DATE, CURRENT_DATE, 'v@cver', @ver_cid, 'v5.0');",
+        c = cdm_schema,
+        sname = gsub("'", "''", source_name),
+        skey = gsub("'", "''", abbrev),
+        cver = gsub("'", "''", cdm_version),
+        ver_cid = cdm_ver_concept
+      )
+      DatabaseConnector::executeSql(conn, sql, progressBar = FALSE, reportOverallTime = FALSE)
+    }
+
+    # Record idempotent seed metadata.
+    meta_sql <- SqlRender::render(
+      "INSERT INTO @c.sciget_vre_metadata (key, value) VALUES
+         ('seed_revision', '@rev'),
+         ('seed_dataset', '@ds'),
+         ('seed_cdm_version', '@cver')
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();",
+      c = cdm_schema,
+      rev = gsub("'", "''", seed_rev),
+      ds = gsub("'", "''", dataset),
+      cver = gsub("'", "''", cdm_version)
+    )
+    DatabaseConnector::executeSql(conn, meta_sql, progressBar = FALSE, reportOverallTime = FALSE)
+    cat("[cdm-seed] R DDL/seed phase complete.\n")
+  load-vocab-and-index.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+    : "${PGHOST:?}" "${PGDATABASE:?}" "${PGUSER:?}" "${PGPASSWORD:?}"
+    VOCAB_SCHEMA="${VOCAB_SCHEMA:-vocab}"
+    DATASET="${SEED_DATASET:-ddl-only}"
+    FORCE="${SEED_FORCE:-false}"
+    VOCAB_DIR="${VOCAB_DIR:-}"
+
+    if [[ "$DATASET" == "vocab-from-shared-nfs" || "$DATASET" == "vocab-from-pvc" ]]; then
+      if [[ -z "$VOCAB_DIR" || ! -f "$VOCAB_DIR/CONCEPT.csv" ]]; then
+        echo "[cdm-seed] ERROR: $VOCAB_DIR/CONCEPT.csv not found" >&2
+        exit 1
+      fi
+      existing_concepts="$(psql -At -v ON_ERROR_STOP=1 -c "SELECT COUNT(*) FROM ${VOCAB_SCHEMA}.concept;")"
+      if [[ "$existing_concepts" -gt 0 && "$FORCE" != "true" ]]; then
+        echo "[cdm-seed] ${VOCAB_SCHEMA}.concept already has ${existing_concepts} rows and SEED_FORCE=false; skipping Athena CSV load."
+      else
+        echo "[cdm-seed] Loading Athena tab-delimited vocabularies from ${VOCAB_DIR} into ${VOCAB_SCHEMA}..."
+        psql -v ON_ERROR_STOP=1 <<SQL
+    BEGIN;
+    TRUNCATE TABLE
+      ${VOCAB_SCHEMA}.concept,
+      ${VOCAB_SCHEMA}.vocabulary,
+      ${VOCAB_SCHEMA}.domain,
+      ${VOCAB_SCHEMA}.concept_class,
+      ${VOCAB_SCHEMA}.concept_relationship,
+      ${VOCAB_SCHEMA}.relationship,
+      ${VOCAB_SCHEMA}.concept_synonym,
+      ${VOCAB_SCHEMA}.concept_ancestor,
+      ${VOCAB_SCHEMA}.drug_strength;
+    \copy ${VOCAB_SCHEMA}.concept FROM '${VOCAB_DIR}/CONCEPT.csv' WITH (FORMAT csv, DELIMITER E'\t', HEADER true, QUOTE E'\b', NULL '')
+    \copy ${VOCAB_SCHEMA}.vocabulary FROM '${VOCAB_DIR}/VOCABULARY.csv' WITH (FORMAT csv, DELIMITER E'\t', HEADER true, QUOTE E'\b', NULL '')
+    \copy ${VOCAB_SCHEMA}.domain FROM '${VOCAB_DIR}/DOMAIN.csv' WITH (FORMAT csv, DELIMITER E'\t', HEADER true, QUOTE E'\b', NULL '')
+    \copy ${VOCAB_SCHEMA}.concept_class FROM '${VOCAB_DIR}/CONCEPT_CLASS.csv' WITH (FORMAT csv, DELIMITER E'\t', HEADER true, QUOTE E'\b', NULL '')
+    \copy ${VOCAB_SCHEMA}.concept_relationship FROM '${VOCAB_DIR}/CONCEPT_RELATIONSHIP.csv' WITH (FORMAT csv, DELIMITER E'\t', HEADER true, QUOTE E'\b', NULL '')
+    \copy ${VOCAB_SCHEMA}.relationship FROM '${VOCAB_DIR}/RELATIONSHIP.csv' WITH (FORMAT csv, DELIMITER E'\t', HEADER true, QUOTE E'\b', NULL '')
+    \copy ${VOCAB_SCHEMA}.concept_synonym FROM '${VOCAB_DIR}/CONCEPT_SYNONYM.csv' WITH (FORMAT csv, DELIMITER E'\t', HEADER true, QUOTE E'\b', NULL '')
+    \copy ${VOCAB_SCHEMA}.concept_ancestor FROM '${VOCAB_DIR}/CONCEPT_ANCESTOR.csv' WITH (FORMAT csv, DELIMITER E'\t', HEADER true, QUOTE E'\b', NULL '')
+    \copy ${VOCAB_SCHEMA}.drug_strength FROM '${VOCAB_DIR}/DRUG_STRENGTH.csv' WITH (FORMAT csv, DELIMITER E'\t', HEADER true, QUOTE E'\b', NULL '')
+    COMMIT;
+    SQL
+      fi
+    fi
+
+    echo "[cdm-seed] Ensuring standard OMOP vocabulary indexes and pg_trgm GIN indexes in ${VOCAB_SCHEMA}..."
+    psql -v ON_ERROR_STOP=1 <<SQL
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_concept_concept_id ON ${VOCAB_SCHEMA}.concept (concept_id);
+    CREATE INDEX IF NOT EXISTS idx_concept_code ON ${VOCAB_SCHEMA}.concept (concept_code);
+    CREATE INDEX IF NOT EXISTS idx_concept_vocab_id ON ${VOCAB_SCHEMA}.concept (vocabulary_id);
+    CREATE INDEX IF NOT EXISTS idx_concept_domain_id ON ${VOCAB_SCHEMA}.concept (domain_id);
+    CREATE INDEX IF NOT EXISTS idx_concept_class_id ON ${VOCAB_SCHEMA}.concept (concept_class_id);
+    CREATE INDEX IF NOT EXISTS idx_vocabulary_vocabulary_id ON ${VOCAB_SCHEMA}.vocabulary (vocabulary_id);
+    CREATE INDEX IF NOT EXISTS idx_domain_domain_id ON ${VOCAB_SCHEMA}.domain (domain_id);
+    CREATE INDEX IF NOT EXISTS idx_concept_class_class_id ON ${VOCAB_SCHEMA}.concept_class (concept_class_id);
+    CREATE INDEX IF NOT EXISTS idx_relationship_rel_id ON ${VOCAB_SCHEMA}.relationship (relationship_id);
+    CREATE INDEX IF NOT EXISTS idx_concept_rel_id_1 ON ${VOCAB_SCHEMA}.concept_relationship (concept_id_1, concept_id_2);
+    CREATE INDEX IF NOT EXISTS idx_concept_rel_id_2 ON ${VOCAB_SCHEMA}.concept_relationship (concept_id_2);
+    CREATE INDEX IF NOT EXISTS idx_concept_ancestor_id_1 ON ${VOCAB_SCHEMA}.concept_ancestor (ancestor_concept_id);
+    CREATE INDEX IF NOT EXISTS idx_concept_ancestor_id_2 ON ${VOCAB_SCHEMA}.concept_ancestor (descendant_concept_id);
+    CREATE INDEX IF NOT EXISTS idx_concept_synonym_id ON ${VOCAB_SCHEMA}.concept_synonym (concept_id);
+    CREATE INDEX IF NOT EXISTS idx_drug_strength_id_1 ON ${VOCAB_SCHEMA}.drug_strength (drug_concept_id);
+    DO \$\$
+    BEGIN
+      IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm') THEN
+        EXECUTE 'CREATE INDEX IF NOT EXISTS idx_concept_name_trgm ON ${VOCAB_SCHEMA}.concept USING gin (lower(concept_name) gin_trgm_ops)';
+        EXECUTE 'CREATE INDEX IF NOT EXISTS idx_concept_code_trgm ON ${VOCAB_SCHEMA}.concept USING gin (lower(concept_code) gin_trgm_ops)';
+        EXECUTE 'CREATE INDEX IF NOT EXISTS idx_concept_synonym_name_trgm ON ${VOCAB_SCHEMA}.concept_synonym USING gin (lower(concept_synonym_name) gin_trgm_ops)';
+      ELSE
+        RAISE NOTICE 'pg_trgm extension not installed yet; run cdmPostgres.bootstrapJob first to enable trigram indexes';
+      END IF;
+    END
+    \$\$;
+    ANALYZE ${VOCAB_SCHEMA}.concept;
+    ANALYZE ${VOCAB_SCHEMA}.concept_synonym;
+    ANALYZE ${VOCAB_SCHEMA}.concept_relationship;
+    ANALYZE ${VOCAB_SCHEMA}.concept_ancestor;
+    SQL
+    echo "[cdm-seed] Vocabulary load & indexing complete."
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ printf "omop-cdm-seed-%s" $rev | quote }}
+  labels:
+    app: omop-cdm-seed
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 14400
+  template:
+    metadata:
+      labels:
+        app: omop-cdm-seed
+        {{- include "omop.labels" . | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $useSharedNfs }}
+      # Co-locate with omop-shared-nfs to read RWO omop-shared-nfs-data:/vocabularies.
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: omop-shared-nfs
+              topologyKey: kubernetes.io/hostname
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: cdm-ddl-and-seed
+          image: {{ $hadesImage | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          command:
+            - Rscript
+            - /scripts/run-ddl-and-seed.R
+          env:
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+            - name: R_USER_CACHE_DIR
+              value: /tmp/r-cache
+            - name: PGHOST
+              value: omop-cdm-postgres
+            - name: PGPORT
+              value: "5432"
+            - name: PGDATABASE
+              value: {{ $db | quote }}
+            - name: PGUSER
+              value: omop_etl
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-etl-password
+            - name: CDM_SCHEMA
+              value: {{ $cdmSchema | quote }}
+            - name: VOCAB_SCHEMA
+              value: {{ $vocabSchema | quote }}
+            - name: CDM_VERSION
+              value: {{ $cdmVersion | quote }}
+            - name: SEED_DATASET
+              value: {{ $dataset | quote }}
+            - name: SEED_FORCE
+              value: {{ ternary "true" "false" $force | quote }}
+            - name: SEED_REVISION
+              value: {{ $rev | quote }}
+            - name: SOURCE_KEY
+              value: {{ $sourceKey | quote }}
+            - name: SOURCE_NAME
+              value: {{ $sourceName | quote }}
+            - name: ALLOW_EXTERNAL_DOWNLOAD
+              value: {{ ternary "true" "false" $allowExt | quote }}
+          resources:
+            {{- toYaml $seedResources | nindent 12 }}
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: vocab-load-and-index
+          image: {{ $pgImage | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          command:
+            - bash
+            - /scripts/load-vocab-and-index.sh
+          env:
+            - name: PGHOST
+              value: omop-cdm-postgres
+            - name: PGPORT
+              value: "5432"
+            - name: PGDATABASE
+              value: {{ $db | quote }}
+            - name: PGUSER
+              value: omop_etl
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-etl-password
+            - name: VOCAB_SCHEMA
+              value: {{ $vocabSchema | quote }}
+            - name: SEED_DATASET
+              value: {{ $dataset | quote }}
+            - name: SEED_FORCE
+              value: {{ ternary "true" "false" $force | quote }}
+            {{- if $useSharedNfs }}
+            - name: VOCAB_DIR
+              value: /vocabularies
+            {{- else if eq $dataset "vocab-from-pvc" }}
+            - name: VOCAB_DIR
+              value: {{ ternary (printf "/vocabularies/%s" $vocabSubPath) "/vocabularies" (not (empty $vocabSubPath)) | quote }}
+            {{- end }}
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- if $useSharedNfs }}
+            - name: vocab-source
+              mountPath: /vocabularies
+              subPath: vocabularies
+              readOnly: true
+            {{- else if eq $dataset "vocab-from-pvc" }}
+            - name: vocab-source
+              mountPath: /vocabularies
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: scripts
+          configMap:
+            name: omop-cdm-seed-scripts
+            defaultMode: 0555
+        - name: tmp
+          emptyDir: {}
+        {{- if $useSharedNfs }}
+        - name: vocab-source
+          persistentVolumeClaim:
+            claimName: omop-shared-nfs-data
+            readOnly: true
+        {{- else if eq $dataset "vocab-from-pvc" }}
+        - name: vocab-source
+          persistentVolumeClaim:
+            claimName: {{ $vocabPvc | quote }}
+            readOnly: true
+        {{- end }}
+{{- end }}

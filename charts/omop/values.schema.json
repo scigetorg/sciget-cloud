@@ -27,12 +27,35 @@
         "enabled": { "type": "boolean" },
         "allowJupyterNotebooks": { "type": "boolean" },
         "allowData2Evidence": { "type": "boolean" },
+        "allowAresReporter": { "type": "boolean" },
         "allowReaderResults": { "type": "boolean" },
         "allowReaderScratchWrite": { "type": "boolean" },
+        "roleLimits": {
+          "type": "object",
+          "properties": {
+            "readerConnectionLimit": { "type": "integer", "minimum": 1 },
+            "webapiConnectionLimit": { "type": "integer", "minimum": 1 },
+            "aresConnectionLimit": { "type": "integer", "minimum": 1 }
+          }
+        },
         "bootstrapJob": {
           "type": "object",
           "properties": {
             "enabled": { "type": "boolean" }
+          }
+        },
+        "seedJob": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "dataset": {
+              "type": "string",
+              "enum": ["ddl-only", "vocab-from-shared-nfs", "vocab-from-pvc", "eunomia-gibleed"]
+            },
+            "force": { "type": "boolean" },
+            "allowExternalDownload": { "type": "boolean" },
+            "vocabPvcName": { "type": "string" },
+            "vocabSubPath": { "type": "string" }
           }
         }
       }
@@ -76,7 +99,11 @@
         "indexerJob": {
           "type": "object",
           "properties": {
-            "enabled": { "type": "boolean" }
+            "enabled": { "type": "boolean" },
+            "runAchilles": { "type": "boolean" },
+            "runDqd": { "type": "boolean" },
+            "smallCellCount": { "type": "integer", "minimum": 0 },
+            "numThreads": { "type": "integer", "minimum": 1, "maximum": 16 }
           }
         }
       }
@@ -94,6 +121,19 @@
       "type": "object",
       "properties": {
         "enabled": { "type": "boolean" }
+      }
+    },
+    "usagiIndexJob": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "useSharedNfs": { "type": "boolean" },
+        "vocabPvcName": { "type": "string" },
+        "indexPvcName": { "type": "string" },
+        "heap": { "type": "string" },
+        "smokeQuery": { "type": "string" },
+        "runAsUser": { "type": "integer", "minimum": 0 },
+        "runAsGroup": { "type": "integer", "minimum": 0 }
       }
     },
     "networkPolicy": {

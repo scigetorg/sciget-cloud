@@ -108,6 +108,32 @@ omopStorage:
     enabled: false
     claimName: omop-jdbc-drivers
     mountPath: /data/omop/jdbc-drivers
+  agentAssets:
+    enabled: false
+    claimName: omop-agent-assets
+    mountPath: /omop/agent-assets
+    oaConfigPath: ""
+
+omopAgents:
+  enabled: false
+  onlyForImages: []
+  groundworkersTransport: ""
+  groundworkersVersion: ""
+  oaConfigPath: ""
+
+offlineScigetCatalog:
+  enabled: false
+  existingClaim: ""
+  existingConfigMap: ""
+  mountPath: /etc/sciget/offline-catalog
+  onlyForImages: []
+  catalogs:
+    - name: omop
+      domain: omop
+      dir: /cvmfs/neurodesk.ardc.edu.au/containers
+    - name: datascience
+      domain: datascience
+      dir: /cvmfs/neurodesk.ardc.edu.au/containers
 
 jupyterhub:
   custom:
@@ -1208,6 +1234,33 @@ jupyterhub:
             ("omop-usagi-index", "usagiIndex", "omop-usagi-index", "/data/omop/usagi-index", "USAGI_INDEX_DIR"),
             ("omop-etl-data", "etlData", "omop-etl-data", "/data/omop/etl-source", "OMOP_ETL_DATA_DIR"),
             ("omop-jdbc-drivers", "jdbcDrivers", "omop-jdbc-drivers", "/data/omop/jdbc-drivers", "WHITERABBIT_EXTRA_JDBC_DIR"),
+            ("omop-agent-assets", "agentAssets", "omop-agent-assets", "/omop/agent-assets", "OMOP_AGENT_ASSETS_DIR"),
+        )
+        _OMOP_AGENTS_CFG = get_config("custom.omopAgents", {}) or get_config("omopAgents", {}) or {}
+        _OMOP_AGENTS_ENABLED = bool(_OMOP_AGENTS_CFG.get("enabled", False))
+        _OMOP_AGENTS_ONLY_IMAGES = tuple(
+            str(p).strip()
+            for p in (_OMOP_AGENTS_CFG.get("onlyForImages") or [])
+            if str(p).strip()
+        )
+        _OMOP_GW_TRANSPORT = str(_OMOP_AGENTS_CFG.get("groundworkersTransport") or "").strip()
+        _OMOP_GW_VERSION = str(_OMOP_AGENTS_CFG.get("groundworkersVersion") or "").strip()
+        _OMOP_AGENTS_OA_CONFIG = str(_OMOP_AGENTS_CFG.get("oaConfigPath") or "").strip()
+        _OFFLINE_SCIGET_CFG = (
+            get_config("custom.offlineScigetCatalog", {})
+            or get_config("offlineScigetCatalog", {})
+            or {}
+        )
+        _OFFLINE_SCIGET_ENABLED = bool(_OFFLINE_SCIGET_CFG.get("enabled", False))
+        _OFFLINE_SCIGET_CLAIM = str(_OFFLINE_SCIGET_CFG.get("existingClaim") or "").strip()
+        _OFFLINE_SCIGET_CM = str(_OFFLINE_SCIGET_CFG.get("existingConfigMap") or "").strip()
+        _OFFLINE_SCIGET_MOUNT_PATH = str(
+            _OFFLINE_SCIGET_CFG.get("mountPath") or "/etc/sciget/offline-catalog"
+        ).strip()
+        _OFFLINE_SCIGET_ONLY_IMAGES = tuple(
+            str(p).strip()
+            for p in (_OFFLINE_SCIGET_CFG.get("onlyForImages") or [])
+            if str(p).strip()
         )
         _OMOP_CDM_CFG = get_config("custom.omopCdmAccess", {}) or get_config("omopCdmAccess", {}) or {}
         _OMOP_CDM_ENABLED = bool(_OMOP_CDM_CFG.get("enabled", False))
@@ -1312,6 +1365,25 @@ jupyterhub:
                         name=vol_name,
                         mount_path=mount_path,
                         sub_path=key,
+                        read_only=True,
+                    ))
+                    ct.volume_mounts = mounts
+
+        def _omop_attach_ro_cm_dir(pod, vol_name, cm_name, mount_path):
+            from kubernetes_asyncio import client as _k8s
+            _omop_prune(pod, vol_name)
+            vols = list(pod.spec.volumes or [])
+            vols.append(_k8s.V1Volume(
+                name=vol_name,
+                config_map=_k8s.V1ConfigMapVolumeSource(name=cm_name),
+            ))
+            pod.spec.volumes = vols
+            for ct in (pod.spec.containers or []):
+                if ct.name == "notebook":
+                    mounts = list(ct.volume_mounts or [])
+                    mounts.append(_k8s.V1VolumeMount(
+                        name=vol_name,
+                        mount_path=mount_path,
                         read_only=True,
                     ))
                     ct.volume_mounts = mounts
@@ -1442,6 +1514,20 @@ jupyterhub:
                             mount_path,
                         )
                         _omop_set_env(pod, env_var, mount_path)
+                        if cfg_key == "agentAssets":
+                            oa_cfg = str(mount_cfg.get("oaConfigPath") or "").strip()
+                            if oa_cfg:
+                                _omop_set_env(pod, "OA_CONFIG_PATH", oa_cfg)
+            if _OMOP_AGENTS_ENABLED and _omop_matches_prefixes(
+                pod, _OMOP_AGENTS_ONLY_IMAGES or _OMOP_ONLY_IMAGES
+            ):
+                _omop_set_env(pod, "OMOP_AGENTS_ENABLE", "1")
+                if _OMOP_GW_TRANSPORT:
+                    _omop_set_env(pod, "OMOP_GROUNDWORKERS_TRANSPORT", _OMOP_GW_TRANSPORT)
+                if _OMOP_GW_VERSION:
+                    _omop_set_env(pod, "OMOP_GROUNDWORKERS_VERSION", _OMOP_GW_VERSION)
+                if _OMOP_AGENTS_OA_CONFIG:
+                    _omop_set_env(pod, "OA_CONFIG_PATH", _OMOP_AGENTS_OA_CONFIG)
             if _OMOP_CDM_ENABLED and _omop_matches_prefixes(pod, _OMOP_CDM_ONLY_IMAGES):
                 if _OMOP_CDM_LABELS:
                     meta = getattr(pod, "metadata", None)
@@ -1456,6 +1542,28 @@ jupyterhub:
                 if _OMOP_CDM_CRED_SECRET:
                     _omop_attach_pgpass(pod)
                     _omop_set_env(pod, "PGPASSFILE", "/run/omop-pgpass/pgpass")
+            if _OFFLINE_SCIGET_ENABLED and _omop_matches_prefixes(pod, _OFFLINE_SCIGET_ONLY_IMAGES):
+                if _OFFLINE_SCIGET_CLAIM:
+                    _omop_attach_ro_pvc(
+                        pod,
+                        "offline-sciget-catalog-data",
+                        _OFFLINE_SCIGET_CLAIM,
+                        _OFFLINE_SCIGET_MOUNT_PATH,
+                    )
+                elif _OFFLINE_SCIGET_CM:
+                    _omop_attach_ro_cm_dir(
+                        pod,
+                        "offline-sciget-catalog-data",
+                        _OFFLINE_SCIGET_CM,
+                        _OFFLINE_SCIGET_MOUNT_PATH,
+                    )
+                _omop_attach_ro_cm_file(
+                    pod,
+                    "offline-sciget-catalogs-json",
+                    "jupyter-offline-sciget-catalogs",
+                    "catalogs.json",
+                    "/etc/sciget/catalogs.json",
+                )
             if _DISABLE_DOWNLOAD_UI:
                 _omop_attach_ro_cm_file(
                     pod,
@@ -1469,6 +1577,8 @@ jupyterhub:
         if (
             any(bool((_OMOP_STORAGE_CFG.get(k) or {}).get("enabled", False)) for _, k, _, _, _ in _OMOP_MOUNT_SPECS)
             or _OMOP_CDM_ENABLED
+            or _OMOP_AGENTS_ENABLED
+            or _OFFLINE_SCIGET_ENABLED
             or _DISABLE_DOWNLOAD_UI
         ):
             c.KubeSpawner.modify_pod_hook = _omop_modify_pod_hook

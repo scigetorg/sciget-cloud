@@ -1,0 +1,51 @@
+{{- $cat := default (dict) .Values.offlineScigetCatalog -}}
+{{- if hasKey $cat "enabled" }}
+{{- if not (kindIs "bool" $cat.enabled) }}
+{{- fail "offlineScigetCatalog.enabled must be a boolean" }}
+{{- end }}
+{{- end }}
+{{- if $cat.enabled }}
+{{- $claim := trim (default "" $cat.existingClaim) -}}
+{{- $cm := trim (default "" $cat.existingConfigMap) -}}
+{{- if and (empty $claim) (empty $cm) -}}
+{{- fail "offlineScigetCatalog.enabled=true requires EITHER existingClaim OR existingConfigMap" -}}
+{{- end -}}
+{{- if and (not (empty $claim)) (not (empty $cm)) -}}
+{{- fail "offlineScigetCatalog.enabled=true forbids setting both existingClaim and existingConfigMap" -}}
+{{- end -}}
+{{- $mountPath := trimSuffix "/" (trim (default "/etc/sciget/offline-catalog" $cat.mountPath)) -}}
+{{- if or (empty $mountPath) (eq $mountPath "/etc/sciget") (not (regexMatch "^/[A-Za-z0-9._/@+-]+$" $mountPath)) (contains "/../" (printf "%s/" $mountPath)) (hasSuffix "/.." $mountPath) -}}
+{{- fail (printf "offlineScigetCatalog.mountPath %q must be a safe absolute path distinct from /etc/sciget" $mountPath) -}}
+{{- end -}}
+{{- $entries := $cat.catalogs -}}
+{{- if not $entries -}}
+{{- $entries = list (dict "name" "omop" "domain" "omop" "dir" "/cvmfs/neurodesk.ardc.edu.au/containers") (dict "name" "datascience" "domain" "datascience" "dir" "/cvmfs/neurodesk.ardc.edu.au/containers") -}}
+{{- end -}}
+{{- $rendered := list -}}
+{{- range $entry := $entries }}
+{{- $name := trim (default "" $entry.name) -}}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9_-]*$" $name) -}}
+{{- fail (printf "offlineScigetCatalog.catalogs entry has invalid name %q" $name) -}}
+{{- end -}}
+{{- $dir := trim (default "/cvmfs/neurodesk.ardc.edu.au/containers" $entry.dir) -}}
+{{- if or (not (hasPrefix "/" $dir)) (contains ".." $dir) -}}
+{{- fail (printf "offlineScigetCatalog.catalogs[%s].dir %q must be an absolute path without '..'" $name $dir) -}}
+{{- end -}}
+{{- $item := dict "name" $name "url" (printf "%s/domains.json" $mountPath) "use" true "dir" $dir -}}
+{{- with (trim (default "" $entry.domain)) -}}
+{{- $_ := set $item "domain" . -}}
+{{- end -}}
+{{- $rendered = append $rendered $item -}}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jupyter-offline-sciget-catalogs
+  namespace: jupyter
+  labels:
+    app.kubernetes.io/name: jupyterhub
+    app.kubernetes.io/component: singleuser
+data:
+  catalogs.json: |
+{{ $rendered | toPrettyJson | indent 4 }}
+{{- end }}

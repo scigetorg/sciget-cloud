@@ -30,6 +30,10 @@ images:
   ares: nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0
   # Read-only NFSv4 server for optional in-cluster shared OMOP reference data (omop-shared-nfs).
   nfsServer: ghcr.io/2i2c-org/nfs-ganesha:1.2.0@sha256:44425576850bbc54912240baf0d1adefb8684aa7f17bbeb1d875bcd2d633b793
+  # OHDSI HADES R toolchain (Achilles, DataQualityDashboard, AresIndexer, CommonDataModel, Eunomia).
+  ohdsihades: ghcr.io/neurodesk/ohdsihades:1.23.0@sha256:fc6fe30e28f5216da605399c306bed1c718c56c9c5aed3e8e87342f466f60868
+  # OHDSI Usagi CLI index builder (usagi-build-index).
+  usagi: ghcr.io/neurodesk/usagi:1.4.3@sha256:b52b81a7c6083f2d1c696b0bdb03b8a3bd662fd6bcba839914a28974c93aafd2
 
 # Secret source (XOR: configure EITHER existingSecret OR SOPS-decrypted `secrets.*`,
 # never both and never neither).
@@ -68,6 +72,10 @@ cdmPostgres:
   # Allow Data2Evidence pods in data2evidence namespace to reach omop-cdm-postgres:5432
   # using the dedicated least-privilege `omop_d2e` role (never reusing `omop_webapi`).
   allowData2Evidence: false
+  # Provision the dedicated least-privilege `omop_ares` reporting DB role (read-only on
+  # cdm/vocab, write on results/scratch) used by ares.indexerJob. Automatically enabled
+  # whenever ares.indexerJob.enabled=true (requires Secret key `cdm-ares-password`).
+  allowAresReporter: false
   # Keep omop_reader excluded from `results` by default so ATLAS cohort outputs
   # are not shared across notebook users unless explicitly opted in.
   allowReaderResults: false
@@ -81,6 +89,9 @@ cdmPostgres:
     webapiConnectionLimit: 30
     webapiStatementTimeout: "15min"
     webapiTempFileLimit: "4GB"
+    aresConnectionLimit: 10
+    aresStatementTimeout: "30min"
+    aresTempFileLimit: "8GB"
   persistence:
     size: 50Gi
   resources:
@@ -96,6 +107,29 @@ cdmPostgres:
   bootstrapJob:
     enabled: false
     revision: "1"
+  # Opt-in idempotent CDM DDL / vocabulary / synthetic dataset seed Job running as
+  # `omop_etl`. Supported dataset modes:
+  #   - ddl-only: create OMOP CDM v5.5 DDL + pg_trgm vocabulary search indexes
+  #   - vocab-from-shared-nfs: ddl-only + load Athena TSVs from omop-shared-nfs-data:/vocabularies
+  #   - vocab-from-pvc: ddl-only + load Athena TSVs from vocabPvcName/vocabSubPath
+  #   - eunomia-gibleed: ddl-only + load open Eunomia GiBleed synthetic fixture
+  seedJob:
+    enabled: false
+    revision: "1"
+    dataset: "ddl-only"
+    force: false
+    # Keep false (zero internet egress). Set true when dataset=eunomia-gibleed
+    # so the Job can download the open OHDSI Eunomia zip over HTTPS.
+    allowExternalDownload: false
+    vocabPvcName: ""
+    vocabSubPath: ""
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: "2"
+        memory: 4Gi
 
 # OHDSI ATLAS 3 + WebAPI 3 + dedicated WebAPI PostgreSQL database.
 atlas:
@@ -175,19 +209,30 @@ ares:
   ingress:
     enabled: false
   # Optional in-cluster AresIndexer / Achilles / DQD refresh Job (operator-triggered;
-  # writes static JSON/CSV directly into the omop-ares-data PVC inside the omop namespace).
+  # connects as dedicated `omop_ares` role and atomically publishes static JSON/CSV
+  # into the omop-ares-data PVC inside the omop namespace).
   # When command is empty, runs the bundled charts/omop/files/ares_index.R script.
   indexerJob:
     enabled: false
     revision: "1"
-    # Operator must provide a digest-pinned HADES/AresIndexer image when enabled
-    # (e.g. ghcr.io/neurodesk/ohdsihades:1.23.0@sha256:...).
+    # Defaults to images.ohdsihades (digest-pinned); override with another @sha256: image if needed.
     image: ""
     # Opt-in idempotent seeding of Eunomia GiBleed v5.5 into an empty cdm schema
     # before running Achilles/DQD/AresIndexer (grants cdm-etl-password to the Job
     # only when true).
     seedEunomia: false
     command: []
+    runAchilles: true
+    runDqd: true
+    smallCellCount: 5
+    numThreads: 1
+    resources:
+      requests:
+        cpu: "1"
+        memory: 2Gi
+      limits:
+        cpu: "4"
+        memory: 8Gi
 
 # Optional JupyterHub OAuth2 -> OIDC confidential broker + Ares ForwardAuth
 # verifier. Authenticates users against JupyterHub (covering both AAF and
@@ -246,6 +291,32 @@ sharedNfs:
     limits:
       cpu: "1"
       memory: 1Gi
+
+# Repeatable Usagi vocabulary index build Job (air-gapped: zero ingress/egress).
+# Reads tab-delimited Athena CSVs and atomically builds + smoke-tests the Usagi
+# BerkeleyDB/Lucene index before swapping it into place.
+# Supports either in-cluster omop-shared-nfs-data (useSharedNfs=true, co-located
+# via podAffinity) or external NFS writerPvc claims (vocabPvcName + indexPvcName).
+usagiIndexJob:
+  enabled: false
+  revision: "1"
+  useSharedNfs: true
+  vocabPvcName: omop-vocabularies-rw
+  indexPvcName: omop-usagi-index-rw
+  heap: "2g"
+  smokeQuery: "hemorrhage"
+  # Root (0:0 with dropped caps except CHOWN/FOWNER/DAC_OVERRIDE) is required
+  # when useSharedNfs=true so files written into omop-shared-nfs-data are owned
+  # 0:0 and readable over Ganesha's Root_Squash read-only export.
+  runAsUser: 0
+  runAsGroup: 0
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 3Gi
 
 # Scheduled logical backups (pg_dump custom format verified with pg_restore)
 # for both omop-webapi-postgres and omop-cdm-postgres on a retained PVC.
