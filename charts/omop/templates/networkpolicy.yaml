@@ -12,8 +12,57 @@
 {{- $atlasEnabled := default false (.Values.atlas).enabled -}}
 {{- $aresEnabled := default false (.Values.ares).enabled -}}
 {{- $aresIngressEnabled := and $aresEnabled (default false ((.Values.ares).ingress).enabled) -}}
+{{- $anyIngress := or ((.Values.ingress).enabled) $aresIngressEnabled -}}
+
+# Namespace-wide default-deny baseline: any workload or ad-hoc pod without an
+# explicit allow policy has zero ingress and zero egress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-default-deny
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress: []
+
+{{- if $anyIngress }}
+---
+# Allow Traefik to reach ephemeral cert-manager ACME HTTP-01 solver pods for
+# omop-tls issuance and renewal under namespace default-deny.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-acme-http01-solver
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      acme.cert-manager.io/http01-solver: "true"
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ingressNs | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8089
+  egress: []
+{{- end }}
 
 {{- if $atlasEnabled }}
+---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

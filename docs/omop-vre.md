@@ -332,6 +332,14 @@ empty PVC. When rotating database passwords on existing volumes:
   `/WebAPI/ddl/achilles` (applied as `omop_webapi`) and call
   `/WebAPI/source/refresh`. `omop-ares` mounts `omop-ares-data` read-only at
   `/var/lib/ares-data` and serves it under `/ares/data/` (blocking dot-paths).
+- **Namespace default-deny NetworkPolicy:**
+  When `networkPolicy.enabled=true` (default), `omop-default-deny` blocks all
+  ingress and egress for pods in namespace `omop` unless explicitly selected by
+  a workload policy (including `omop-acme-http01-solver` for cert-manager
+  HTTP-01 renewal). Ad-hoc operator pods launched directly inside `omop` will
+  have no DNS or egress; use the chart's dedicated Jobs
+  (`cdmPostgres.bootstrapJob`, `cdmPostgres.seedJob`, `atlas.sourceRegisterJob`,
+  `ares.indexerJob`, `usagiIndexJob`) or `kubectl port-forward` for maintenance.
 - **WebAPI vocabulary search benchmark (`scripts/omop/bench_vocab_search.py`):**
   Benchmarks WebAPI `/vocabulary/<sourceKey>/search` (or direct PostgreSQL
   `pg_trgm` queries) across workshop concurrency levels and evaluates the

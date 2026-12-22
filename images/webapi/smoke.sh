@@ -103,19 +103,42 @@ cat "$otc_body"; echo ""
 grep -q 'Invalid or expired code' "$otc_body" || { echo "Expected 'Invalid or expired code' from LoginController.OTC" >&2; exit 1; }
 rm -f "$otc_body"
 
-echo "3. Checking valid OTC redemption (200 OK + single-use revocation)..."
+echo "2b. Checking non-GET methods on /WebAPI/user/login/otc are denied by Spring Security..."
+for method in HEAD POST PUT DELETE; do
+  m_body=$(mktemp)
+  if [ "$method" = "HEAD" ]; then
+    m_code=$(curl -sS --max-time 15 -I -o "$m_body" -w '%{http_code}' "${BASE}/user/login/otc?code=00000000-0000-0000-0000-000000000000")
+  else
+    m_code=$(curl -sS --max-time 15 -X "$method" -o "$m_body" -w '%{http_code}' "${BASE}/user/login/otc?code=00000000-0000-0000-0000-000000000000")
+  fi
+  if [ "$m_code" != "401" ] && [ "$m_code" != "403" ]; then
+    echo "Expected 401 or 403 for $method /user/login/otc, got $m_code: $(cat "$m_body")" >&2
+    rm -f "$m_body"
+    exit 1
+  fi
+  if grep -q 'Invalid or expired code' "$m_body"; then
+    echo "Expected $method /user/login/otc to be blocked before LoginController.OTC" >&2
+    rm -f "$m_body"
+    exit 1
+  fi
+  rm -f "$m_body"
+done
+
+echo "3. Checking valid OTC redemption (200 OK + Cache-Control: no-store + single-use revocation)..."
 TEST_UUID="11111111-2222-3333-4444-555555555555"
 docker exec "$PG_NAME" psql -U ohdsi_admin_user -d webapi -v ON_ERROR_STOP=1 -c "
   INSERT INTO webapi.sec_one_time_code (code, login, origin, jwt_token, created_at, expires_at, revoked)
   VALUES ('${TEST_UUID}', 'aaf:smoke@example.org', 'OIDC', 'smoke-test-jwt-value', NOW(), NOW() + INTERVAL '5 minutes', FALSE);
 " >/dev/null
 
+ok_hdr=$(mktemp)
 ok_body=$(mktemp)
-ok_code=$(curl -sS -o "$ok_body" -w '%{http_code}' "${BASE}/user/login/otc?code=${TEST_UUID}")
+ok_code=$(curl -sS -D "$ok_hdr" -o "$ok_body" -w '%{http_code}' "${BASE}/user/login/otc?code=${TEST_UUID}")
 cat "$ok_body"; echo ""
 [ "$ok_code" = "200" ] || { echo "Expected 200 for valid OTC, got $ok_code" >&2; exit 1; }
 grep -q '"smoke-test-jwt-value"' "$ok_body" || { echo "Expected stored JWT in OTC response" >&2; exit 1; }
-rm -f "$ok_body"
+grep -qiE '^cache-control:.*no-store' "$ok_hdr" || { echo "Expected Cache-Control: no-store on 200 OTC response; got:" >&2; cat "$ok_hdr" >&2; exit 1; }
+rm -f "$ok_hdr" "$ok_body"
 
 replay_body=$(mktemp)
 replay_code=$(curl -sS -o "$replay_body" -w '%{http_code}' "${BASE}/user/login/otc?code=${TEST_UUID}")

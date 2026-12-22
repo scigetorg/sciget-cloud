@@ -36,6 +36,13 @@ req_env <- function(name, default = NULL) {
   val
 }
 
+validate_pg_ident <- function(val, label) {
+  if (!is.character(val) || length(val) != 1L || nchar(val) == 0L || nchar(val) > 63L ||
+      !grepl("^[a-z_][a-z0-9_]*$", val)) {
+    stop(sprintf("Invalid PostgreSQL identifier for %s", label), call. = FALSE)
+  }
+}
+
 main <- function() {
   pg_host        <- req_env("PGHOST", "omop-cdm-postgres")
   pg_port        <- as.integer(req_env("PGPORT", "5432"))
@@ -44,6 +51,11 @@ main <- function() {
   vocab_schema   <- req_env("VOCAB_SCHEMA", "vocab")
   res_schema     <- req_env("RESULTS_SCHEMA", "results")
   scratch_schema <- req_env("SCRATCH_SCHEMA", "scratch")
+  validate_pg_ident(pg_db, "PGDATABASE")
+  validate_pg_ident(cdm_schema, "CDM_SCHEMA")
+  validate_pg_ident(vocab_schema, "VOCAB_SCHEMA")
+  validate_pg_ident(res_schema, "RESULTS_SCHEMA")
+  validate_pg_ident(scratch_schema, "SCRATCH_SCHEMA")
   ares_user      <- req_env("PGUSER", "omop_ares")
   ares_pw        <- req_env("PGPASSWORD")
   ares_dir       <- req_env("ARES_DATA_DIR", "/var/lib/ares-data")
@@ -115,6 +127,7 @@ main <- function() {
             } else {
               next
             }
+            validate_pg_ident(tbl, "table name")
             df <- dbReadTable(sq, tbl)
             if (nrow(df) == 0) next
 
@@ -355,9 +368,25 @@ main <- function() {
     }
   }, finally = utils::assignInNamespace("getAnalysisDetails", orig_getAnalysisDetails, ns = "Achilles"))
 
-  # Ensure nginx-unprivileged (UID 101 / GID 101) can read every staged file.
-  chmod_rc <- system2("chmod", c("-R", "a+rX,go-w", staging_root))
-  if (chmod_rc != 0) stop(sprintf("chmod failed with status %d", chmod_rc))
+  # Ensure nginx-unprivileged (UID 101 / GID 101) can read every staged file
+  # without invoking a shell (avoids shell metacharacter injection on
+  # database-derived folder names) and without failing on readable files owned
+  # by another UID.
+  staged_dirs <- list.dirs(staging_root, full.names = TRUE, recursive = TRUE)
+  for (d in staged_dirs) {
+    suppressWarnings(try(Sys.chmod(d, mode = "0755", use_umask = FALSE), silent = TRUE))
+    if (file.access(d, mode = 5L) != 0L) {
+      stop(sprintf("Staged Ares directory is not readable/traversable: %s", basename(d)), call. = FALSE)
+    }
+  }
+  staged_files <- list.files(staging_root, full.names = TRUE, recursive = TRUE)
+  for (f in staged_files) {
+    if (dir.exists(f)) next
+    suppressWarnings(try(Sys.chmod(f, mode = "0644", use_umask = FALSE), silent = TRUE))
+    if (file.access(f, mode = 4L) != 0L) {
+      stop(sprintf("Staged Ares file is not readable: %s", basename(f)), call. = FALSE)
+    }
+  }
 
   # Atomically swap the target release inside live_source_dir without removing
   # live_source_dir itself (preserves history even across crashes).

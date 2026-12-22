@@ -57,18 +57,28 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertNotIn(("Deployment", "omop-jh-auth"), by_kn)
         self.assertNotIn(("Secret", "omop-secrets"), by_kn)
 
+        # Private bootstrap: namespace default-deny + no ACME solver policy without ingress.
+        self.assertIn(("NetworkPolicy", "omop-default-deny"), by_kn)
+        self.assertEqual(by_kn[("NetworkPolicy", "omop-default-deny")]["spec"]["podSelector"], {})
+        self.assertEqual(
+            by_kn[("NetworkPolicy", "omop-default-deny")]["spec"]["policyTypes"],
+            ["Ingress", "Egress"],
+        )
+        self.assertNotIn(("NetworkPolicy", "omop-acme-http01-solver"), by_kn)
+
         # Private bootstrap: atlas3 and ares default-deny all cluster ingress.
         self.assertEqual(by_kn[("NetworkPolicy", "omop-atlas3")]["spec"]["ingress"], [])
         self.assertEqual(by_kn[("NetworkPolicy", "omop-ares")]["spec"]["ingress"], [])
         self.assertEqual(by_kn[("NetworkPolicy", "omop-ares")]["spec"]["egress"], [])
 
-        # Two separate PostgreSQL Deployments with zero egress and Recreate strategy.
+        # Two separate PostgreSQL Deployments with zero egress, Recreate strategy, and read-only rootfs.
         for pg in ("omop-webapi-postgres", "omop-cdm-postgres"):
             dep = by_kn[("Deployment", pg)]
             self.assertEqual(dep["spec"]["strategy"]["type"], "Recreate")
             pod_spec = dep["spec"]["template"]["spec"]
             self.assertFalse(pod_spec["automountServiceAccountToken"])
             self.assertTrue(pod_spec["securityContext"]["runAsNonRoot"])
+            self.assertTrue(pod_spec["containers"][0]["securityContext"]["readOnlyRootFilesystem"])
             self.assertEqual(by_kn[("NetworkPolicy", pg)]["spec"]["egress"], [])
 
         # WebAPI fails closed on anonymous access & global read permissions.
@@ -88,8 +98,11 @@ class OmopHelmRenderTest(unittest.TestCase):
             "webapi-jwt-secret",
         )
         self.assertEqual(env["SERVER_FORWARD_HEADERS_STRATEGY"]["value"], "NATIVE")
+        self.assertEqual(env["SERVER_SERVLET_SESSION_COOKIE_SAMESITE"]["value"], "lax")
+        self.assertEqual(env["SERVER_SERVLET_SESSION_COOKIE_HTTPONLY"]["value"], "true")
+        self.assertNotIn("SERVER_SERVLET_SESSION_COOKIE_SECURE", env)
 
-        # ATLAS 3 runs non-root with admin off and auto_https off.
+        # ATLAS 3 runs non-root with admin off, auto_https off, catch-all 404, and hardened CSP.
         atlas = by_kn[("Deployment", "omop-atlas3")]
         atlas_pod = atlas["spec"]["template"]["spec"]
         self.assertTrue(atlas_pod["securityContext"]["runAsNonRoot"])
@@ -98,6 +111,11 @@ class OmopHelmRenderTest(unittest.TestCase):
         atlas_cm = by_kn[("ConfigMap", "omop-atlas3-config")]["data"]
         self.assertIn("admin off", atlas_cm["Caddyfile"])
         self.assertIn("auto_https off", atlas_cm["Caddyfile"])
+        self.assertIn("respond 404", atlas_cm["Caddyfile"])
+        self.assertIn("handle_errors {", atlas_cm["Caddyfile"])
+        self.assertIn('respond "{err.status_code}"', atlas_cm["Caddyfile"])
+        self.assertIn("object-src 'none'; form-action 'self'", atlas_cm["Caddyfile"])
+        self.assertIn("Content-Security-Policy-Report-Only", atlas_cm["Caddyfile"])
         cfg = json.loads(atlas_cm["config-local.json"])
         self.assertTrue(cfg["userAuthenticationEnabled"])
         self.assertFalse(cfg["enableSkipLogin"])
@@ -220,6 +238,43 @@ class OmopHelmRenderTest(unittest.TestCase):
             webapi_env["SECURITY_ADMIN_LOGIN"],
             "aaf:admin@uni.example.org,github:example-admin",
         )
+        self.assertEqual(webapi_env["SERVER_SERVLET_SESSION_COOKIE_SAMESITE"], "lax")
+        self.assertEqual(webapi_env["SERVER_SERVLET_SESSION_COOKIE_HTTPONLY"], "true")
+        self.assertEqual(webapi_env["SERVER_SERVLET_SESSION_COOKIE_SECURE"], "true")
+
+        # ACME HTTP-01 solver NetworkPolicy must render when ingress is enabled so
+        # omop-default-deny cannot block cert-manager renewal.
+        solver_np = by_kn[("NetworkPolicy", "omop-acme-http01-solver")]
+        self.assertEqual(
+            solver_np["spec"]["podSelector"]["matchLabels"],
+            {"acme.cert-manager.io/http01-solver": "true"},
+        )
+        self.assertEqual(solver_np["spec"]["ingress"][0]["ports"][0]["port"], 8089)
+        self.assertEqual(solver_np["spec"]["egress"], [])
+
+        # Invariant: every Deployment, Job, and CronJob app label in the chart must be
+        # explicitly selected by at least one NetworkPolicy or CiliumNetworkPolicy
+        # other than omop-default-deny.
+        selected_apps = set()
+        for doc in docs:
+            if doc["kind"] == "NetworkPolicy" and doc["metadata"]["name"] != "omop-default-deny":
+                app = ((doc["spec"].get("podSelector") or {}).get("matchLabels") or {}).get("app")
+                if app:
+                    selected_apps.add(app)
+            elif doc["kind"] == "CiliumNetworkPolicy":
+                app = ((doc["spec"].get("endpointSelector") or {}).get("matchLabels") or {}).get("app")
+                if app:
+                    selected_apps.add(app)
+        for doc in docs:
+            if doc["kind"] == "Deployment":
+                app = doc["spec"]["template"]["metadata"]["labels"].get("app")
+                self.assertIn(app, selected_apps, f"Deployment {doc['metadata']['name']} stranded by omop-default-deny")
+            elif doc["kind"] == "Job":
+                app = doc["spec"]["template"]["metadata"]["labels"].get("app")
+                self.assertIn(app, selected_apps, f"Job {doc['metadata']['name']} stranded by omop-default-deny")
+            elif doc["kind"] == "CronJob":
+                app = doc["spec"]["jobTemplate"]["spec"]["template"]["metadata"]["labels"].get("app")
+                self.assertIn(app, selected_apps, f"CronJob {doc['metadata']['name']} stranded by omop-default-deny")
 
         # CDM Postgres allows notebooks + D2E using combined namespaceSelector+podSelector in ONE peer;
         # WebAPI Postgres NEVER allows notebooks.
@@ -645,7 +700,9 @@ class OmopHelmRenderTest(unittest.TestCase):
         )
         by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
         self.assertIn(("ConfigMap", "omop-ares-indexer-script"), by_kn)
-        self.assertIn("AresIndexer::buildNetworkIndex", by_kn[("ConfigMap", "omop-ares-indexer-script")]["data"]["ares_index.R"])
+        script_text = by_kn[("ConfigMap", "omop-ares-indexer-script")]["data"]["ares_index.R"]
+        self.assertIn("AresIndexer::buildNetworkIndex", script_text)
+        self.assertIn("^[a-z_][a-z0-9_]*$", script_text)
 
         job = by_kn[("Job", "omop-ares-indexer-1")]
         pod_spec = job["spec"]["template"]["spec"]

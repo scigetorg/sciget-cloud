@@ -58,7 +58,17 @@ import time
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, unquote_plus, urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    """Never follow HTTP redirects on internal Hub API calls (prevents leaking credentials)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise HTTPError(req.full_url, code, f"Unexpected redirect ({msg})", headers, fp)
+
+
+_NO_REDIRECT_OPENER = build_opener(_NoRedirectHandler())
 
 
 LOG = logging.getLogger("omop_jh_oidc")
@@ -765,7 +775,7 @@ class HubClient:
             method="POST",
         )
         try:
-            with urlopen(req, timeout=self.config.http_timeout_seconds) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=self.config.http_timeout_seconds) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
         except (HTTPError, URLError, ValueError, OSError) as exc:
             raise BridgeError(
@@ -793,7 +803,7 @@ class HubClient:
             method="GET",
         )
         try:
-            with urlopen(req, timeout=self.config.http_timeout_seconds) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=self.config.http_timeout_seconds) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
         except HTTPError as exc:
             raise BridgeError(
@@ -896,19 +906,25 @@ class OidcBroker:
 
     def start_authorize(self, params: dict[str, list[str]]) -> tuple[str, str | None]:
         """Validate OIDC authorize request; return (redirect_url, state_cookie_value_or_None)."""
-        def first(name: str) -> str:
+        def single(name: str) -> str:
             vals = params.get(name) or []
+            if len(vals) > 1:
+                raise BridgeError(
+                    HTTPStatus.BAD_REQUEST,
+                    f"Duplicate {name} parameter.",
+                    f"Duplicate OAuth authorize parameter: {name}",
+                )
             return vals[0].strip() if vals else ""
 
-        client_id = first("client_id")
-        redirect_uri = first("redirect_uri")
-        response_type = first("response_type")
-        scope = first("scope")
-        oidc_state = first("state")
-        oidc_nonce = first("nonce")
-        code_challenge = first("code_challenge")
-        code_challenge_method = first("code_challenge_method")
-        prompt = first("prompt")
+        client_id = single("client_id")
+        redirect_uri = single("redirect_uri")
+        response_type = single("response_type")
+        scope = single("scope")
+        oidc_state = single("state")
+        oidc_nonce = single("nonce")
+        code_challenge = single("code_challenge")
+        code_challenge_method = single("code_challenge_method")
+        prompt = single("prompt")
 
         if not _const_eq(client_id, self.config.oidc_client_id):
             raise BridgeError(HTTPStatus.BAD_REQUEST, "Unknown OIDC client_id.")
@@ -991,13 +1007,19 @@ class OidcBroker:
         self, params: dict[str, list[str]], state_cookie_value: str | None
     ) -> tuple[str, str | None]:
         """Complete Hub OAuth2 leg; return (redirect_url, optional_ares_session_cookie)."""
-        def first(name: str) -> str:
+        def single(name: str) -> str:
             vals = params.get(name) or []
+            if len(vals) > 1:
+                raise BridgeError(
+                    HTTPStatus.BAD_REQUEST,
+                    f"Duplicate {name} parameter.",
+                    f"Duplicate Hub callback parameter: {name}",
+                )
             return vals[0].strip() if vals else ""
 
-        hub_error = first("error")
-        hub_state = first("state")
-        hub_code = first("code")
+        hub_error = single("error")
+        hub_state = single("state")
+        hub_code = single("code")
 
         if not hub_state:
             raise BridgeError(HTTPStatus.BAD_REQUEST, "Missing OAuth state parameter.")
@@ -1156,9 +1178,15 @@ class OidcBroker:
         self, form_params: dict[str, list[str]], authorization_header: str | None
     ) -> dict[str, Any]:
         """Handle OIDC token endpoint (`authorization_code` and `refresh_token`)."""
-        def first(name: str) -> str:
+        def single(name: str) -> str:
             vals = form_params.get(name) or []
+            if len(vals) > 1:
+                raise TokenError("invalid_request", f"Duplicate {name} parameter")
             return vals[0].strip() if vals else ""
+
+        for key in ("client_id", "client_secret"):
+            if len(form_params.get(key) or []) > 1:
+                raise TokenError("invalid_request", f"Duplicate {key} parameter")
 
         client_id, client_secret = self._extract_client_credentials(
             form_params, authorization_header
@@ -1173,16 +1201,16 @@ class OidcBroker:
                 status=HTTPStatus.UNAUTHORIZED,
             )
 
-        grant_type = first("grant_type")
+        grant_type = single("grant_type")
         if grant_type == "authorization_code":
             return self._exchange_auth_code(
-                code=first("code"),
-                redirect_uri=first("redirect_uri"),
-                code_verifier=first("code_verifier"),
+                code=single("code"),
+                redirect_uri=single("redirect_uri"),
+                code_verifier=single("code_verifier"),
                 client_id=client_id,
             )
         if grant_type == "refresh_token":
-            return self._exchange_refresh_token(refresh_token=first("refresh_token"))
+            return self._exchange_refresh_token(refresh_token=single("refresh_token"))
         raise TokenError("unsupported_grant_type", "Unsupported grant_type")
 
     def _extract_client_credentials(
@@ -1461,16 +1489,50 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
 
     class OidcRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        server_version = "omop-jh-auth"
+        sys_version = ""
         timeout = 5
 
+        def version_string(self) -> str:
+            return self.server_version
+
         def log_message(self, fmt: str, *args: Any) -> None:
-            path_only = urlsplit(self.path).path
-            LOG.info("%s %s", self.command, path_only)
+            path_only = urlsplit(getattr(self, "path", "")).path
+            LOG.info("%s %s", getattr(self, "command", "?"), path_only)
 
         def _send_security_headers(self) -> None:
+            self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
+
+        def send_error(
+            self,
+            code: int,
+            message: str | None = None,
+            explain: str | None = None,
+        ) -> None:
+            """Override stdlib error page so unhandled methods keep security headers & fixed body."""
+            # When parse_request() rejects a malformed request line, stdlib leaves
+            # request_version at "HTTP/0.9", causing send_response() to omit status
+            # line and headers. Upgrade to protocol_version so security headers send.
+            if getattr(self, "request_version", "HTTP/0.9") == "HTTP/0.9":
+                self.request_version = self.protocol_version
+            try:
+                shortmsg = HTTPStatus(code).phrase
+            except ValueError:
+                shortmsg = "Error"
+            body = f"{code} {shortmsg}\n".encode("ascii")
+            self.send_response(code, shortmsg)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if getattr(self, "command", None) != "HEAD" and code >= 200 and code not in (204, 304):
+                self.wfile.write(body)
 
         def _send_json(
             self,
@@ -1486,9 +1548,8 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
             self.send_header("Cache-Control", cache)
             self.send_header("Pragma", "no-cache")
             self._send_security_headers()
-            if close:
-                self.send_header("Connection", "close")
-                self.close_connection = True
+            self.send_header("Connection", "close")
+            self.close_connection = True
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -1504,6 +1565,8 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self._send_security_headers()
+            self.send_header("Connection", "close")
+            self.close_connection = True
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1531,6 +1594,41 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
             )
 
         def do_GET(self) -> None:  # noqa: N802
+            # Always close connections after responding and reject bodies on GET
+            # to eliminate HTTP/1.1 request-smuggling desync on pooled proxies.
+            self.close_connection = True
+            if self.headers.get("Transfer-Encoding"):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "invalid_request", "error_description": "Request body not allowed on GET"},
+                    close=True,
+                )
+                return
+            cl_headers = self.headers.get_all("Content-Length") or []
+            if len(cl_headers) > 1:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "invalid_request", "error_description": "Duplicate Content-Length"},
+                    close=True,
+                )
+                return
+            if cl_headers:
+                try:
+                    cl_val = int(cl_headers[0].strip())
+                except ValueError:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "invalid_request", "error_description": "Invalid Content-Length"},
+                        close=True,
+                    )
+                    return
+                if cl_val != 0:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "invalid_request", "error_description": "Request body not allowed on GET"},
+                        close=True,
+                    )
+                    return
             try:
                 self._handle_get()
             except Exception as exc:
@@ -1543,7 +1641,7 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
         def _handle_get(self) -> None:
             parsed = urlsplit(self.path)
             path = parsed.path
-            params = parse_qs(parsed.query, keep_blank_values=False)
+            params = parse_qs(parsed.query, keep_blank_values=True)
 
             if path == f"{prefix}/healthz":
                 self._send_json(HTTPStatus.OK, {"status": "ok"})
@@ -1602,7 +1700,11 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
                 self.end_headers()
                 return
             if path == f"{prefix}/ares-login":
-                raw_next = (params.get("next") or ["/ares/"])[0]
+                next_vals = params.get("next") or []
+                if len(next_vals) > 1:
+                    self._send_error_html(HTTPStatus.BAD_REQUEST, "Duplicate next parameter.")
+                    return
+                raw_next = next_vals[0] if next_vals else "/ares/"
                 try:
                     redirect_url, cookie_val = broker.start_ares_login(raw_next)
                 except BridgeError as exc:
@@ -1621,6 +1723,8 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
                         max_age=broker.config.state_ttl_seconds,
                     ),
                 )
+                self.send_header("Connection", "close")
+                self.close_connection = True
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
@@ -1644,6 +1748,8 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
                             max_age=broker.config.state_ttl_seconds,
                         ),
                     )
+                self.send_header("Connection", "close")
+                self.close_connection = True
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
@@ -1673,6 +1779,8 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
                             max_age=broker.config.ares_session_ttl_seconds,
                         ),
                     )
+                self.send_header("Connection", "close")
+                self.close_connection = True
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
@@ -1696,7 +1804,15 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
-            raw_cl = self.headers.get("Content-Length")
+            cl_headers = self.headers.get_all("Content-Length") or []
+            if len(cl_headers) > 1:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "invalid_request", "error_description": "Duplicate Content-Length"},
+                    close=True,
+                )
+                return
+            raw_cl = cl_headers[0] if cl_headers else None
             try:
                 content_len = int((raw_cl or "0").strip())
             except ValueError:
@@ -1713,8 +1829,16 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
                     close=True,
                 )
                 return
-            raw_body = self.rfile.read(content_len).decode("utf-8", errors="replace")
-            form_params = parse_qs(raw_body, keep_blank_values=False)
+            body_bytes = self.rfile.read(content_len)
+            if len(body_bytes) != content_len:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "invalid_request", "error_description": "Incomplete request body"},
+                    close=True,
+                )
+                return
+            raw_body = body_bytes.decode("utf-8", errors="replace")
+            form_params = parse_qs(raw_body, keep_blank_values=True)
 
             try:
                 token_resp = broker.handle_token(
