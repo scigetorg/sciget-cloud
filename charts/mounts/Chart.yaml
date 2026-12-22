@@ -13,4 +13,4 @@ dependencies:
 - name: aws-mountpoint-s3-csi-driver
   version: 2.5.0
   repository: https://awslabs.github.io/mountpoint-s3-csi-driver
-  condition: openneuro.enabled
+  condition: omopStorage.s3CsiEnabled,openneuro.enabled

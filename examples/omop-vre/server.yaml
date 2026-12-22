@@ -116,8 +116,16 @@ omop:
     allowData2Evidence: false
     allowReaderScratchWrite: false
     # Optional Secret in namespace `jupyter` containing key `cdm-reader-password`
-    # so notebooks receive read-only PGPASSWORD via optional secretKeyRef.
+    # delivered via a 0600 memory-backed PGPASSFILE (/run/omop-pgpass/pgpass) so
+    # both host sessions and Apptainer NeuroContainers authenticate without
+    # exposing PGPASSWORD in process environments.
     jupyterCredentialsSecretName: omop-cdm-reader-secret
+    # On multi-domain clusters, set onlyForImages + jupyterPodLabels so only
+    # OMOP desktop pods receive DB credentials and NetworkPolicy reachability:
+    # onlyForImages:
+    #   - ghcr.io/scigetorg/omopdesktop
+    # jupyterPodLabels:
+    #   omop-access: "true"
   atlas:
     enabled: true
     allowJupyterNotebooks: false

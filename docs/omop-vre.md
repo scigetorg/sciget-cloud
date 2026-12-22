@@ -115,17 +115,46 @@ flowchart LR
      until `experimental.acknowledgeBetaPublicIngress: true` is explicitly set
      after private port-forward verification.
 4. **Shared read-only storage mounts (`charts/mounts` + `charts/jupyter`):**
+   - `omopStorage.vocabularies` -> `OMOP_VOCAB_DIR=/omop/vocabularies`
    - `omopStorage.usagiIndex` -> `USAGI_INDEX_DIR=/data/omop/usagi-index`
    - `omopStorage.etlData` -> `OMOP_ETL_DATA_DIR=/data/omop/etl-source`
    - `omopStorage.jdbcDrivers` -> `WHITERABBIT_EXTRA_JDBC_DIR=/data/omop/jdbc-drivers`
-   - Always mounted `readOnly: true`. Multi-node clusters MUST back these with
-     NFS (`nfs.server`/`nfs.path`), S3 CSI, an RWX/ROX StorageClass, or a
-     pre-provisioned `existingClaim` (`createPvc: false`). Single-node RWO block
-     storage (such as Cinder `standard`) cannot be attached across multiple
-     notebook nodes.
+   - Always mounted `readOnly: true` (enforcing `ST_RDONLY` as required by
+     `omopdesktop`'s `39-omop-runtime.sh`). Multi-node clusters MUST back these
+     with NFS (`nfs.server`/`nfs.path`), S3 CSI (`s3.bucketName`, which
+     automatically enables `aws-mountpoint-s3-csi-driver` via `charts/apps`),
+     an RWX/ROX StorageClass, or a pre-provisioned `existingClaim`
+     (`createPvc: false`). Single-node RWO block storage (such as Cinder
+     `standard`) cannot be attached across multiple notebook nodes.
+   - For NFS-backed mounts (`nfs.server`/`nfs.path`), set `writerPvc.enabled: true`
+     to provision a separate read-write producer PV/PVC on the same NFS export in
+     namespace `omop` (`<claimName>-rw`, never in `jupyter`, requires
+     `omop.enabled: true`) for operator staging Jobs (`usagi-build-index`, Athena
+     vocabulary or ETL dataset sync).
    - On multi-domain clusters, set `omopStorage.onlyForImages` (for example
      `["ghcr.io/scigetorg/omopdesktop"]`) so a missing OMOP PVC never blocks
-     non-OMOP users from spawning.
+     non-OMOP users from spawning, and mount env vars are injected only into
+     matching OMOP pods.
+5. **Scoped `0600` `PGPASSFILE` & `omop-runtime` env contract:**
+   - When `omop.cdmPostgres.allowJupyterNotebooks: true` and
+     `jupyterCredentialsSecretName` is set, the `omop-mounts` KubeSpawner hook
+     delivers the read-only `omop_reader` credential via a hardened non-root
+     `omop-pgpass-init` initContainer writing a `0600` memory-backed
+     `PGPASSFILE=/run/omop-pgpass/pgpass` (mounted `readOnly: true` on the
+     `notebook` container, with zero `PGPASSWORD` env var leakage; relies on
+     the singleuser pod's `fsGroup: 100` so the `0440` Secret volume is readable
+     by the initContainer). `omopdesktop`'s
+     `39-omop-runtime.sh` automatically propagates `APPTAINERENV_PGPASSFILE` and
+     binds the file `:ro` into Apptainer NeuroContainers (`ohdsihades`, `dbt`,
+     `postgresanalytics`).
+   - On multi-domain clusters, set both `omop.cdmPostgres.onlyForImages` and
+     `omop.cdmPostgres.jupyterPodLabels` (e.g. `omop-access: "true"`) so only
+     matching OMOP pods receive DB credentials, pod labels, and NetworkPolicy
+     reachability to `omop-cdm-postgres:5432`.
+   - `charts/apps/templates/jupyter.yml` also injects `WEBAPI_URL`,
+     `OMOP_CDM_VERSION`, and optional `SCIDESKTOP_HECATE_URL` /
+     `SCIDESKTOP_SHINY_URL` alongside `SCIDESKTOP_ATLAS_URL`,
+     `SCIDESKTOP_ARES_URL`, and `SCIDESKTOP_DATA2EVIDENCE_URL`.
 
 ## Secrets setup (SOPS wrapper mode OR external Secret)
 

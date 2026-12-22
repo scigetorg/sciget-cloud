@@ -58,6 +58,141 @@ class OmopStorageRenderTest(unittest.TestCase):
         # createPvc=false skips PVC creation (uses pre-provisioned claim).
         self.assertNotIn(("PersistentVolumeClaim", "omop-etl-data"), by_kn)
 
+    def test_vocabularies_and_writer_pvc_render_producer_in_omop_and_consumer_in_jupyter(self):
+        docs = _helm_template(
+            [
+                "mounts",
+                "charts/mounts",
+                "-n",
+                "mounts",
+                "--set", "omopStorage.vocabularies.enabled=true",
+                "--set", "omopStorage.vocabularies.nfs.server=198.51.100.10",
+                "--set", "omopStorage.vocabularies.nfs.path=/exports/vocab",
+                "--set", "omopStorage.vocabularies.writerPvc.enabled=true",
+            ]
+        )
+        by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+        ro_pv = by_kn[("PersistentVolume", "omop-vocabularies")]
+        self.assertTrue(ro_pv["spec"]["nfs"]["readOnly"])
+        self.assertEqual(ro_pv["spec"]["claimRef"]["namespace"], "jupyter")
+
+        rw_pv = by_kn[("PersistentVolume", "omop-vocabularies-rw")]
+        self.assertFalse(rw_pv["spec"]["nfs"]["readOnly"])
+        self.assertEqual(rw_pv["spec"]["persistentVolumeReclaimPolicy"], "Retain")
+        self.assertEqual(rw_pv["spec"]["accessModes"], ["ReadWriteMany"])
+        self.assertEqual(rw_pv["spec"]["claimRef"]["namespace"], "omop")
+
+        rw_pvc = by_kn[("PersistentVolumeClaim", "omop-vocabularies-rw")]
+        self.assertEqual(rw_pvc["metadata"]["namespace"], "omop")
+        self.assertEqual(
+            rw_pvc["metadata"]["annotations"]["argocd.argoproj.io/sync-options"],
+            "Prune=false,Delete=false",
+        )
+
+    def test_writer_pvc_fails_closed_for_s3_storage_class_wrong_ns_create_pvc_false_or_quoted_bool(self):
+        # S3 CSI cannot have a writerPvc.
+        with self.assertRaises(AssertionError):
+            _helm_template(
+                [
+                    "mounts",
+                    "charts/mounts",
+                    "-n",
+                    "mounts",
+                    "--set", "omopStorage.s3CsiEnabled=true",
+                    "--set", "omopStorage.vocabularies.enabled=true",
+                    "--set", "omopStorage.vocabularies.s3.bucketName=example-omop-vocab",
+                    "--set", "omopStorage.vocabularies.writerPvc.enabled=true",
+                ]
+            )
+        # Dynamic StorageClass without NFS cannot have a writerPvc (would create a disconnected volume).
+        with self.assertRaises(AssertionError):
+            _helm_template(
+                [
+                    "mounts",
+                    "charts/mounts",
+                    "-n",
+                    "mounts",
+                    "--set", "omopStorage.vocabularies.enabled=true",
+                    "--set", "omopStorage.vocabularies.storageClassName=rwx-sc",
+                    "--set", "omopStorage.vocabularies.writerPvc.enabled=true",
+                ]
+            )
+        # writerPvc cannot be combined with createPvc=false.
+        with self.assertRaises(AssertionError):
+            _helm_template(
+                [
+                    "mounts",
+                    "charts/mounts",
+                    "-n",
+                    "mounts",
+                    "--set", "omopStorage.vocabularies.enabled=true",
+                    "--set", "omopStorage.vocabularies.createPvc=false",
+                    "--set", "omopStorage.vocabularies.writerPvc.enabled=true",
+                ]
+            )
+        # writerPvc.namespace must be "omop" (rejects jupyter and arbitrary namespaces).
+        for bad_ns in ("jupyter", "default"):
+            with self.assertRaises(AssertionError):
+                _helm_template(
+                    [
+                        "mounts",
+                        "charts/mounts",
+                        "-n",
+                        "mounts",
+                        "--set", "omopStorage.vocabularies.enabled=true",
+                        "--set", "omopStorage.vocabularies.nfs.server=198.51.100.10",
+                        "--set", "omopStorage.vocabularies.nfs.path=/exports/vocab",
+                        "--set", "omopStorage.vocabularies.writerPvc.enabled=true",
+                        "--set", f"omopStorage.vocabularies.writerPvc.namespace={bad_ns}",
+                    ]
+                )
+        # S3 mount without s3CsiEnabled or openneuro.enabled fails closed.
+        with self.assertRaises(AssertionError):
+            _helm_template(
+                [
+                    "mounts",
+                    "charts/mounts",
+                    "-n",
+                    "mounts",
+                    "--set", "openneuro.enabled=false",
+                    "--set", "omopStorage.vocabularies.enabled=true",
+                    "--set", "omopStorage.vocabularies.s3.bucketName=example-omop-vocab",
+                ]
+            )
+        # Quoted booleans must fail closed rather than evaluating truthy.
+        for bad_flag in (
+            "omopStorage.vocabularies.enabled=false",
+            "omopStorage.vocabularies.createPvc=false",
+        ):
+            with self.assertRaises(AssertionError):
+                _helm_template(
+                    [
+                        "mounts",
+                        "charts/mounts",
+                        "-n",
+                        "mounts",
+                        "--set-string", bad_flag,
+                    ]
+                )
+
+    def test_s3_csi_driver_activates_for_omop_storage_without_openneuro(self):
+        docs = _helm_template(
+            [
+                "mounts",
+                "charts/mounts",
+                "-n",
+                "mounts",
+                "--set", "openneuro.enabled=false",
+                "--set", "omopStorage.s3CsiEnabled=true",
+                "--set", "omopStorage.vocabularies.enabled=true",
+                "--set", "omopStorage.vocabularies.s3.bucketName=example-omop-vocab",
+            ]
+        )
+        by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+        self.assertIn(("PersistentVolume", "omop-vocabularies"), by_kn)
+        self.assertIn(("CSIDriver", "s3.csi.aws.com"), by_kn)
+        self.assertNotIn(("PersistentVolume", "openneuro"), by_kn)
+
     def test_fails_closed_when_create_pvc_lacks_backend_or_storage_class(self):
         with self.assertRaises(AssertionError):
             _helm_template(

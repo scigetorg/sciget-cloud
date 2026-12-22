@@ -147,7 +147,15 @@ class OmopOAuthInstallTest(unittest.TestCase):
             V1Volume=lambda **kw: types.SimpleNamespace(**kw),
             V1PersistentVolumeClaimVolumeSource=lambda **kw: types.SimpleNamespace(**kw),
             V1ConfigMapVolumeSource=lambda **kw: types.SimpleNamespace(**kw),
+            V1EmptyDirVolumeSource=lambda **kw: types.SimpleNamespace(**kw),
+            V1SecretVolumeSource=lambda **kw: types.SimpleNamespace(**kw),
             V1VolumeMount=lambda **kw: types.SimpleNamespace(**kw),
+            V1EnvVar=lambda **kw: types.SimpleNamespace(**kw),
+            V1Container=lambda **kw: types.SimpleNamespace(**kw),
+            V1SecurityContext=lambda **kw: types.SimpleNamespace(**kw),
+            V1Capabilities=lambda **kw: types.SimpleNamespace(**kw),
+            V1SeccompProfile=lambda **kw: types.SimpleNamespace(**kw),
+            V1ResourceRequirements=lambda **kw: types.SimpleNamespace(**kw),
         )
         fake_mod = types.ModuleType("kubernetes_asyncio")
         fake_mod.client = fake_k8s
@@ -156,7 +164,22 @@ class OmopOAuthInstallTest(unittest.TestCase):
         cfg_map = {
             "custom.omopStorage": {
                 "onlyForImages": ["ghcr.io/scigetorg/omopdesktop"],
+                "vocabularies": {"enabled": True, "claimName": "omop-vocabularies", "mountPath": "/omop/vocabularies"},
                 "usagiIndex": {"enabled": True, "claimName": "omop-usagi-index", "mountPath": "/data/omop/usagi-index"},
+            },
+            "custom.omopCdmAccess": {
+                "enabled": True,
+                "host": "omop-cdm-postgres.omop.svc.cluster.local",
+                "port": 5432,
+                "database": "omop_cdm",
+                "user": "omop_reader",
+                "credentialsSecretName": "omop-cdm-reader-secret",
+                "onlyForImages": ["ghcr.io/scigetorg/omopdesktop"],
+                "requiredPodLabels": {
+                    "omop-access": "true",
+                    "app": "must-not-override",
+                    "hub.jupyter.org/username": "must-not-override",
+                },
             },
             "custom.disableDownloadUI": {"enabled": True},
         }
@@ -166,24 +189,136 @@ class OmopOAuthInstallTest(unittest.TestCase):
 
             def make_pod(image):
                 return types.SimpleNamespace(
+                    metadata=types.SimpleNamespace(labels={"app": "jupyterhub", "component": "singleuser-server"}),
                     spec=types.SimpleNamespace(
+                        security_context=types.SimpleNamespace(fs_group=100),
                         volumes=[],
-                        containers=[types.SimpleNamespace(name="notebook", image=image, volume_mounts=[])],
-                    )
+                        init_containers=[],
+                        containers=[
+                            types.SimpleNamespace(
+                                name="notebook",
+                                image=image,
+                                env=[],
+                                volume_mounts=[],
+                                security_context=types.SimpleNamespace(run_as_user=1000, run_as_group=100),
+                            )
+                        ],
+                    ),
                 )
 
-            # Exact prefix matches -> mounts omop-usagi-index (read_only=True) + disable-download-ui.
+            # Exact prefix matches -> mounts vocabularies + usagi + PGPASSFILE init + labels.
             p1 = asyncio.run(c.KubeSpawner.modify_pod_hook(None, make_pod("ghcr.io/scigetorg/omopdesktop:1.0")))
             self.assertEqual(called, ["prev"])
             vnames1 = [v.name for v in p1.spec.volumes]
+            self.assertIn("omop-vocabularies", vnames1)
             self.assertIn("omop-usagi-index", vnames1)
+            self.assertIn("omop-pgpass", vnames1)
+            self.assertIn("omop-cdm-reader-secret", vnames1)
             self.assertIn("disable-download-ui", vnames1)
 
-            # Substring-only match (evil.example/ghcr.io/scigetorg/omopdesktop) must NOT match!
-            p2 = asyncio.run(c.KubeSpawner.modify_pod_hook(None, make_pod("evil.example/ghcr.io/scigetorg/omopdesktop:1.0")))
-            vnames2 = [v.name for v in p2.spec.volumes]
-            self.assertNotIn("omop-usagi-index", vnames2)
-            self.assertIn("disable-download-ui", vnames2)
+            nb1 = p1.spec.containers[0]
+            nb1_envs = {e.name: e.value for e in nb1.env}
+            self.assertEqual(nb1_envs["OMOP_VOCAB_DIR"], "/omop/vocabularies")
+            self.assertEqual(nb1_envs["USAGI_INDEX_DIR"], "/data/omop/usagi-index")
+            self.assertEqual(nb1_envs["PGHOST"], "omop-cdm-postgres.omop.svc.cluster.local")
+            self.assertEqual(nb1_envs["PGPORT"], "5432")
+            self.assertEqual(nb1_envs["PGDATABASE"], "omop_cdm")
+            self.assertEqual(nb1_envs["PGUSER"], "omop_reader")
+            self.assertEqual(nb1_envs["PGPASSFILE"], "/run/omop-pgpass/pgpass")
+            self.assertNotIn("PGPASSWORD", nb1_envs)
+
+            # Notebook container mounts omop-pgpass read-only, never the raw Secret volume.
+            nb1_mounts = {m.name: m for m in nb1.volume_mounts}
+            self.assertTrue(nb1_mounts["omop-pgpass"].read_only)
+            self.assertNotIn("omop-cdm-reader-secret", nb1_mounts)
+
+            # Hardened non-root initContainer creates 0600 PGPASSFILE.
+            self.assertEqual(len(p1.spec.init_containers), 1)
+            init_ct = p1.spec.init_containers[0]
+            self.assertEqual(init_ct.name, "omop-pgpass-init")
+            self.assertIn("@sha256:", init_ct.image)
+            self.assertTrue(init_ct.security_context.run_as_non_root)
+            self.assertEqual(init_ct.security_context.run_as_user, 1000)
+            self.assertEqual(init_ct.security_context.run_as_group, 100)
+            self.assertTrue(init_ct.security_context.read_only_root_filesystem)
+            self.assertFalse(init_ct.security_context.allow_privilege_escalation)
+            self.assertEqual(init_ct.security_context.capabilities.drop, ["ALL"])
+
+            # Reserved labels must not be clobbered while omop-access is stamped.
+            self.assertEqual(p1.metadata.labels["omop-access"], "true")
+            self.assertEqual(p1.metadata.labels["app"], "jupyterhub")
+            self.assertNotIn("hub.jupyter.org/username", p1.metadata.labels)
+
+            # Substring-only and repo-suffix-spoofed images must NOT match!
+            for bad_img in (
+                "evil.example/ghcr.io/scigetorg/omopdesktop:1.0",
+                "ghcr.io/scigetorg/omopdesktop-evil:1.0",
+            ):
+                p2 = asyncio.run(c.KubeSpawner.modify_pod_hook(None, make_pod(bad_img)))
+                vnames2 = [v.name for v in p2.spec.volumes]
+                self.assertNotIn("omop-vocabularies", vnames2)
+                self.assertNotIn("omop-usagi-index", vnames2)
+                self.assertNotIn("omop-pgpass", vnames2)
+                self.assertNotIn("omop-cdm-reader-secret", vnames2)
+                self.assertIn("disable-download-ui", vnames2)
+                self.assertEqual(p2.spec.init_containers, [])
+                self.assertEqual(p2.spec.containers[0].env, [])
+                self.assertNotIn("omop-access", p2.metadata.labels)
+
+            # CamelCase dict securityContext (as produced by KubeSpawner extra_container_config / extraPodConfig)
+            # must propagate its exact UID/GID to omop-pgpass-init.
+            dict_pod = types.SimpleNamespace(
+                metadata=types.SimpleNamespace(labels={"app": "jupyterhub"}),
+                spec=types.SimpleNamespace(
+                    security_context={"fsGroup": 200},
+                    volumes=[],
+                    init_containers=[],
+                    containers=[
+                        types.SimpleNamespace(
+                            name="notebook",
+                            image="ghcr.io/scigetorg/omopdesktop@sha256:deadbeef",
+                            env=[],
+                            volume_mounts=[],
+                            security_context={"runAsUser": 1234, "runAsGroup": 200},
+                        )
+                    ],
+                ),
+            )
+            p_dict = asyncio.run(c.KubeSpawner.modify_pod_hook(None, dict_pod))
+            self.assertEqual(p_dict.spec.init_containers[0].security_context.run_as_user, 1234)
+            self.assertEqual(p_dict.spec.init_containers[0].security_context.run_as_group, 200)
+
+            # Verify the pgpass init script escapes colons/backslashes and enforces 0600.
+            import stat
+            import subprocess
+            import tempfile
+
+            script = ns["_OMOP_PGPASS_SCRIPT"]
+            with tempfile.TemporaryDirectory() as tmp:
+                out_path = pathlib.Path(tmp) / "pgpass"
+                sec_path = pathlib.Path(tmp) / "cdm-reader-password"
+                sec_path.write_text("ab:cd\\ef\n", encoding="utf-8")
+                patched = script.replace("/run/omop-pgpass/pgpass", str(out_path)).replace(
+                    "/var/run/omop-secret/cdm-reader-password", str(sec_path)
+                )
+                env = {
+                    "PGHOST": "omop-cdm-postgres.omop.svc.cluster.local",
+                    "PGPORT": "5432",
+                    "PGDATABASE": "omop_cdm",
+                    "PGUSER": "omop_reader",
+                }
+                subprocess.run([sys.executable, "-I", "-c", patched], env=env, check=True)
+                self.assertEqual(stat.S_IMODE(out_path.stat().st_mode), 0o600)
+                self.assertEqual(
+                    out_path.read_text(encoding="utf-8"),
+                    "omop-cdm-postgres.omop.svc.cluster.local:5432:omop_cdm:omop_reader:ab\\:cd\\\\ef\n",
+                )
+
+                # Missing optional secret writes empty 0600 file so omop-runtime never fails.
+                sec_path.unlink()
+                subprocess.run([sys.executable, "-I", "-c", patched], env=env, check=True)
+                self.assertEqual(stat.S_IMODE(out_path.stat().st_mode), 0o600)
+                self.assertEqual(out_path.read_text(encoding="utf-8"), "")
 
 
 if __name__ == "__main__":

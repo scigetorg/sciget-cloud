@@ -1,9 +1,34 @@
 {{- $storage := .Values.omopStorage | default dict -}}
-{{- range $key := list "usagiIndex" "etlData" "jdbcDrivers" }}
+{{- $openneuroOn := default false ((.Values.openneuro).enabled) -}}
+{{- $s3CsiFlag := default false (get $storage "s3CsiEnabled") -}}
+{{- range $key := list "vocabularies" "usagiIndex" "etlData" "jdbcDrivers" }}
 {{- $cfg := get $storage $key | default dict }}
 {{- $createPvc := true }}
-{{- if hasKey $cfg "createPvc" }}{{- $createPvc = $cfg.createPvc }}{{- end }}
-{{- if and (default false $cfg.enabled) $createPvc }}
+{{- if hasKey $cfg "createPvc" }}
+{{- if not (kindIs "bool" $cfg.createPvc) }}
+{{- fail (printf "omopStorage.%s.createPvc must be a boolean" $key) }}
+{{- end }}
+{{- $createPvc = $cfg.createPvc }}
+{{- end }}
+{{- $enabled := false }}
+{{- if hasKey $cfg "enabled" }}
+{{- if not (kindIs "bool" $cfg.enabled) }}
+{{- fail (printf "omopStorage.%s.enabled must be a boolean" $key) }}
+{{- end }}
+{{- $enabled = $cfg.enabled }}
+{{- end }}
+{{- $writer := $cfg.writerPvc | default dict }}
+{{- $writerEnabled := false }}
+{{- if hasKey $writer "enabled" }}
+{{- if not (kindIs "bool" $writer.enabled) }}
+{{- fail (printf "omopStorage.%s.writerPvc.enabled must be a boolean" $key) }}
+{{- end }}
+{{- $writerEnabled = $writer.enabled }}
+{{- end }}
+{{- if and $enabled (not $createPvc) $writerEnabled }}
+{{- fail (printf "omopStorage.%s.writerPvc.enabled=true cannot be combined with createPvc=false" $key) }}
+{{- end }}
+{{- if and $enabled $createPvc }}
 {{- $claim := required (printf "omopStorage.%s.claimName must be set" $key) $cfg.claimName }}
 {{- $size := default "20Gi" $cfg.size }}
 {{- $accessModes := default (list "ReadOnlyMany") $cfg.accessModes }}
@@ -17,6 +42,9 @@
 {{- end }}
 {{- if and (not $hasNfs) (not $hasS3) (empty $sc) }}
 {{- fail (printf "omopStorage.%s: when createPvc=true without nfs or s3, set a multi-node ROX/RWX storageClassName (or set createPvc=false to use an existingClaim)" $key) }}
+{{- end }}
+{{- if and $hasS3 (not (or $s3CsiFlag $openneuroOn)) }}
+{{- fail (printf "omopStorage.%s: S3 CSI mount requires omopStorage.s3CsiEnabled=true (or openneuro.enabled=true) so aws-mountpoint-s3-csi-driver is installed" $key) }}
 {{- end }}
 {{- if or $hasNfs $hasS3 }}
 ---
@@ -73,5 +101,56 @@ spec:
   {{- else }}
   storageClassName: {{ $sc | quote }}
   {{- end }}
+{{- if $writerEnabled }}
+{{- if not $hasNfs }}
+{{- fail (printf "omopStorage.%s.writerPvc requires nfs.server and nfs.path so producer and consumer PVCs share the same export" $key) }}
+{{- end }}
+{{- $writerNs := default "omop" $writer.namespace }}
+{{- if ne $writerNs "omop" }}
+{{- fail (printf "omopStorage.%s.writerPvc.namespace must be \"omop\" (got %q; keep jupyter strictly read-only and stay within platform-admin destinations)" $key $writerNs) }}
+{{- end }}
+{{- $writerClaim := default (printf "%s-rw" $claim) $writer.claimName }}
+{{- if eq $writerClaim $claim }}
+{{- fail (printf "omopStorage.%s.writerPvc.claimName must differ from read-only claimName %q" $key $claim) }}
+{{- end }}
+{{- $writerModes := default (list "ReadWriteMany") $writer.accessModes }}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: {{ $writerClaim | quote }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  storageClassName: ""
+  persistentVolumeReclaimPolicy: Retain
+  capacity:
+    storage: {{ $size | quote }}
+  accessModes:
+    {{- toYaml $writerModes | nindent 4 }}
+  claimRef:
+    namespace: {{ $writerNs | quote }}
+    name: {{ $writerClaim | quote }}
+  nfs:
+    server: {{ $nfs.server | quote }}
+    path: {{ $nfs.path | quote }}
+    readOnly: false
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $writerClaim | quote }}
+  namespace: {{ $writerNs | quote }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes:
+    {{- toYaml $writerModes | nindent 4 }}
+  resources:
+    requests:
+      storage: {{ $size | quote }}
+  storageClassName: ""
+  volumeName: {{ $writerClaim | quote }}
+{{- end }}
 {{- end }}
 {{- end }}

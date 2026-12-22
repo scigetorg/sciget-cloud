@@ -129,8 +129,24 @@
 {{- if $omopIngressEnabled -}}
 {{- $omopAtlasUrl = ternary (printf "https://%s/WebAPI/user/login/openid" $omopDomain) (printf "https://%s/atlas/" $omopDomain) $omopAtlasSso -}}
 {{- end -}}
+{{- $omopWebapiUrl := ternary (printf "https://%s/WebAPI" $omopDomain) "" $omopIngressEnabled -}}
 {{- $omopAresUrl := ternary (printf "https://%s/ares/" $omopDomain) "" $omopAresPublic -}}
+{{- $omopCdmVersion := ternary (toString (default "5.5" (get $omop "cdmVersion"))) "" $omopEnabled -}}
+{{- $omopHecateUrl := ternary (trim (default "" (get $omop "hecateUrl"))) "" $omopEnabled -}}
+{{- if and $omopHecateUrl (not (regexMatch "^https://[^\\s/@]+(:[0-9]+)?(/.*)?$" $omopHecateUrl)) -}}
+{{- fail (printf "omop.hecateUrl must be an https:// URL without embedded credentials (got %q)" $omopHecateUrl) -}}
+{{- end -}}
+{{- $omopShinyUrl := ternary (trim (default "" (get $omop "shinyUrl"))) "" $omopEnabled -}}
+{{- if and $omopShinyUrl (not (regexMatch "^https://[^\\s/@]+(:[0-9]+)?(/.*)?$" $omopShinyUrl)) -}}
+{{- fail (printf "omop.shinyUrl must be an https:// URL without embedded credentials (got %q)" $omopShinyUrl) -}}
+{{- end -}}
 {{- $omopCdm := default (dict) (get $omop "cdmPostgres") -}}
+{{- range $lk, $_ := (default (dict) (get $omopCdm "jupyterPodLabels")) -}}
+{{- $lks := trim (toString $lk) -}}
+{{- if or (has $lks (list "app" "component" "release")) (hasPrefix "hub.jupyter.org/" $lks) -}}
+{{- fail (printf "omop.cdmPostgres.jupyterPodLabels must not use reserved label key %q" $lks) -}}
+{{- end -}}
+{{- end -}}
 {{- $omopCdmEnabled := true -}}
 {{- if hasKey $omopCdm "enabled" }}{{- $omopCdmEnabled = $omopCdm.enabled }}{{- end -}}
 {{- $omopCdmForNotebooks := and $omopEnabled $omopCdmEnabled (default false (get $omopCdm "allowJupyterNotebooks")) -}}
@@ -145,16 +161,19 @@
 {{- $d2ePublicUrl = printf "https://%s/" $d2eDomain -}}
 {{- end -}}
 {{- $omopStorage := default (dict) .omopStorage -}}
+{{- $vocabCfg := default (dict) (get $omopStorage "vocabularies") -}}
 {{- $usagiCfg := default (dict) (get $omopStorage "usagiIndex") -}}
 {{- $etlDataCfg := default (dict) (get $omopStorage "etlData") -}}
 {{- $jdbcCfg := default (dict) (get $omopStorage "jdbcDrivers") -}}
+{{- $vocabEnabled := default false (get $vocabCfg "enabled") -}}
+{{- $vocabMountPath := default "/omop/vocabularies" (get $vocabCfg "mountPath") -}}
 {{- $usagiEnabled := default false (get $usagiCfg "enabled") -}}
 {{- $usagiMountPath := default "/data/omop/usagi-index" (get $usagiCfg "mountPath") -}}
 {{- $etlDataEnabled := default false (get $etlDataCfg "enabled") -}}
 {{- $etlDataMountPath := default "/data/omop/etl-source" (get $etlDataCfg "mountPath") -}}
 {{- $jdbcEnabled := default false (get $jdbcCfg "enabled") -}}
 {{- $jdbcMountPath := default "/data/omop/jdbc-drivers" (get $jdbcCfg "mountPath") -}}
-{{- $omopStorageAny := or $usagiEnabled $etlDataEnabled $jdbcEnabled -}}
+{{- $omopStorageAny := or $vocabEnabled $usagiEnabled $etlDataEnabled $jdbcEnabled -}}
 {{- with .jupyterhub -}}
 {{- with .hub -}}
 {{- with .config -}}
@@ -233,10 +252,25 @@ values: |
   omopCdmAccess:
     enabled: {{ $omopCdmForNotebooks }}
     namespace: omop
+    host: "omop-cdm-postgres.omop.svc.cluster.local"
     port: 5432
+    database: {{ $omopCdmDb | quote }}
+    user: "omop_reader"
+    {{- if $omopCdmCredSecret }}
+    credentialsSecretName: {{ $omopCdmCredSecret | quote }}
+    {{- end }}
+    {{- with (get $omopCdm "pgpassInitImage") }}
+    pgpassInitImage: {{ . | quote }}
+    {{- end }}
     allowWebapiDirect: {{ $omopWebapiDirect }}
+    {{- with (get $omopCdm "onlyForImages") }}
+    onlyForImages: {{ toYaml . | nindent 6 }}
+    {{- end }}
     {{- with (get $omopCdm "jupyterPodLabels") }}
-    requiredPodLabels: {{ toYaml . | nindent 6 }}
+    requiredPodLabels:
+      {{- range $lk, $lv := . }}
+      {{ $lk | quote }}: {{ toString $lv | quote }}
+      {{- end }}
     {{- end }}
   {{- end }}
   {{- if $egressLockdownEnabled }}
@@ -251,6 +285,10 @@ values: |
     {{- with (get $omopStorage "onlyForImages") }}
     onlyForImages: {{ toYaml . | nindent 6 }}
     {{- end }}
+    vocabularies:
+      enabled: {{ $vocabEnabled }}
+      claimName: {{ default "omop-vocabularies" (get $vocabCfg "claimName") | quote }}
+      mountPath: {{ $vocabMountPath | quote }}
     usagiIndex:
       enabled: {{ $usagiEnabled }}
       claimName: {{ default "omop-usagi-index" (get $usagiCfg "claimName") | quote }}
@@ -309,11 +347,38 @@ values: |
         roleGroups: {{ toYaml . | nindent 10 }}
         {{- end }}
       {{- end }}
+      {{- if $omopCdmForNotebooks }}
+      omopCdmAccess:
+        enabled: true
+        host: "omop-cdm-postgres.omop.svc.cluster.local"
+        port: 5432
+        database: {{ $omopCdmDb | quote }}
+        user: "omop_reader"
+        {{- if $omopCdmCredSecret }}
+        credentialsSecretName: {{ $omopCdmCredSecret | quote }}
+        {{- end }}
+        {{- with (get $omopCdm "pgpassInitImage") }}
+        pgpassInitImage: {{ . | quote }}
+        {{- end }}
+        {{- with (get $omopCdm "onlyForImages") }}
+        onlyForImages: {{ toYaml . | nindent 10 }}
+        {{- end }}
+        {{- with (get $omopCdm "jupyterPodLabels") }}
+        requiredPodLabels:
+          {{- range $lk, $lv := . }}
+          {{ $lk | quote }}: {{ toString $lv | quote }}
+          {{- end }}
+        {{- end }}
+      {{- end }}
       {{- if $omopStorageAny }}
       omopStorage:
         {{- with (get $omopStorage "onlyForImages") }}
         onlyForImages: {{ toYaml . | nindent 10 }}
         {{- end }}
+        vocabularies:
+          enabled: {{ $vocabEnabled }}
+          claimName: {{ default "omop-vocabularies" (get $vocabCfg "claimName") | quote }}
+          mountPath: {{ $vocabMountPath | quote }}
         usagiIndex:
           enabled: {{ $usagiEnabled }}
           claimName: {{ default "omop-usagi-index" (get $usagiCfg "claimName") | quote }}
@@ -405,7 +470,7 @@ values: |
           privateIPs: false
         egress: []
       {{- end }}
-      {{- $hasSingleuserEnv := or $wkAuthEnabled $omPublicUrl $omopAtlasUrl $omopAresUrl $d2ePublicUrl $omopStorageAny $omopCdmForNotebooks $disableDownloadUIEnabled }}
+      {{- $hasSingleuserEnv := or $wkAuthEnabled $omPublicUrl $omopAtlasUrl $omopAresUrl $omopWebapiUrl $omopCdmVersion $omopHecateUrl $omopShinyUrl $d2ePublicUrl $disableDownloadUIEnabled }}
       {{- if $hasSingleuserEnv }}
       extraEnv:
         {{- if $wkAuthEnabled }}
@@ -420,31 +485,20 @@ values: |
         {{- if $omopAresUrl }}
         SCIDESKTOP_ARES_URL: {{ $omopAresUrl | quote }}
         {{- end }}
+        {{- if $omopWebapiUrl }}
+        WEBAPI_URL: {{ $omopWebapiUrl | quote }}
+        {{- end }}
+        {{- if $omopCdmVersion }}
+        OMOP_CDM_VERSION: {{ $omopCdmVersion | quote }}
+        {{- end }}
+        {{- if $omopHecateUrl }}
+        SCIDESKTOP_HECATE_URL: {{ $omopHecateUrl | quote }}
+        {{- end }}
+        {{- if $omopShinyUrl }}
+        SCIDESKTOP_SHINY_URL: {{ $omopShinyUrl | quote }}
+        {{- end }}
         {{- if $d2ePublicUrl }}
         SCIDESKTOP_DATA2EVIDENCE_URL: {{ $d2ePublicUrl | quote }}
-        {{- end }}
-        {{- if $usagiEnabled }}
-        USAGI_INDEX_DIR: {{ $usagiMountPath | quote }}
-        {{- end }}
-        {{- if $etlDataEnabled }}
-        OMOP_ETL_DATA_DIR: {{ $etlDataMountPath | quote }}
-        {{- end }}
-        {{- if $jdbcEnabled }}
-        WHITERABBIT_EXTRA_JDBC_DIR: {{ $jdbcMountPath | quote }}
-        {{- end }}
-        {{- if $omopCdmForNotebooks }}
-        PGHOST: "omop-cdm-postgres.omop.svc.cluster.local"
-        PGPORT: "5432"
-        PGDATABASE: {{ $omopCdmDb | quote }}
-        PGUSER: "omop_reader"
-        {{- if $omopCdmCredSecret }}
-        PGPASSWORD:
-          valueFrom:
-            secretKeyRef:
-              name: {{ $omopCdmCredSecret | quote }}
-              key: cdm-reader-password
-              optional: true
-        {{- end }}
         {{- end }}
         {{- if $disableDownloadUIEnabled }}
         SCIDESKTOP_DISABLE_DOWNLOADS: "true"
