@@ -129,13 +129,11 @@ spec:
                 echo "[usagi-indexer] ERROR: ${VOCAB_DIR}/CONCEPT.csv not found" >&2
                 exit 1
               fi
-              staging="${STAGING_PARENT}/.usagi-index-staging-${JOB_REV}-$$"
-              backup="${STAGING_PARENT}/.usagi-index-prev-${JOB_REV}-$$"
+              staging="$(mktemp -d "${STAGING_PARENT}/.usagi-index-staging-${JOB_REV}.XXXXXX")"
               cleanup() {
                 rm -rf "$staging"
               }
               trap cleanup EXIT
-              mkdir -p "$staging"
               echo "[usagi-indexer] Building Usagi index from ${VOCAB_DIR} into ${staging} (heap=${USAGI_HEAP})..."
               usagi-build-index "$VOCAB_DIR" "$staging"
               if [ ! -d "${staging}/mainIndex" ] || [ ! -d "${staging}/sleepyCat" ]; then
@@ -165,7 +163,7 @@ spec:
               chmod 0755 "$TARGET_INDEX_DIR"
               for item in mainIndex sleepyCat ConceptClassIds.txt DomainIds.txt VocabularyIds.txt vocabularyVersion.txt; do
                 if [ -e "${staging}/${item}" ]; then
-                  prev="${TARGET_INDEX_DIR}/.${item}.prev-$$"
+                  prev="${TARGET_INDEX_DIR}/.${item}.prev-${JOB_REV}"
                   rm -rf "$prev"
                   if [ -e "${TARGET_INDEX_DIR}/${item}" ]; then
                     mv "${TARGET_INDEX_DIR}/${item}" "$prev"
