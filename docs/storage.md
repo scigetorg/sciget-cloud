@@ -26,8 +26,38 @@ the pod.
 Selected users keep their home as a sparse disk image on one in-cluster NFS
 server instead of a fixed Cinder volume. A CSI node driver mounts the image
 for the notebook pod. Existing Cinder homes
-stay untouched. A nightly job copies every image to a second Cinder volume and
-keeps two versions. See `docs/home-nfs.md`.
+stay untouched. A nightly job copies every image to a second Cinder volume with
+tiered daily/weekly/monthly retention. See `docs/home-nfs.md`.
+
+## JupyterHub Database Backups
+
+When `jupyter.hubDbBackup.enabled` is `true`, `charts/jupyter` provisions a
+separate `Prune=false,Delete=false` PVC (`hub-db-backup`) and nightly CronJob
+(`hub-db-backup`) that copies `jupyterhub.sqlite` and `user-approval.sqlite3`
+from `hub-db-dir` using SQLite's online backup API, verifies each copy with
+`PRAGMA integrity_check`, and retains tiered daily/weekly/monthly versions
+(default `7` daily, `4` weekly, `3` monthly).
+
+List, verify, or restore Hub DB backups with `scripts/restore_hub_db_backup.sh`.
+Because ArgoCD runs with `selfHeal: true`, pause automated sync on `apps` and
+`jupyter` before scaling `deploy/hub` to `0`, then re-enable `apps` afterwards:
+
+```bash
+scripts/restore_hub_db_backup.sh --list
+scripts/restore_hub_db_backup.sh --verify
+
+# Pause ArgoCD auto-sync so selfHeal does not restart deploy/hub mid-restore:
+kubectl -n argo patch app apps    --type=merge -p '{"spec":{"syncPolicy":{"automated":null}}}'
+kubectl -n argo patch app jupyter --type=merge -p '{"spec":{"syncPolicy":{"automated":null}}}'
+kubectl -n jupyter scale deploy/hub --replicas=0
+kubectl -n jupyter wait --for=delete pod -l app=jupyterhub,component=hub --timeout=120s
+
+scripts/restore_hub_db_backup.sh [<version>]
+
+# Bring the Hub back and re-enable ArgoCD auto-sync:
+kubectl -n jupyter scale deploy/hub --replicas=1
+kubectl -n argo patch app apps --type=merge -p '{"spec":{"syncPolicy":{"automated":{"prune":true,"selfHeal":true}}}}'
+```
 
 ## CVMFS Storage
 

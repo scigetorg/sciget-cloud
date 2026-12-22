@@ -70,6 +70,14 @@ jupyter:
     workload: notebooks
   storageClassName: standard
   hubStorageClassName: standard
+  hubDbBackup:
+    enabled: true
+    size: 5Gi
+    schedule: "30 16 * * *"
+    timeZone: UTC
+    keepDaily: 7
+    keepWeekly: 4
+    keepMonthly: 3
 
 cvmfsServer: "http://cvmfs-sydney.neurodesk.org/cvmfs/@fqrn@"
 cvmfsSquid:

@@ -1,0 +1,118 @@
+{{- if (.Values.hubDbBackup).enabled }}
+{{- $backup := .Values.hubDbBackup -}}
+{{- $defaultSc := ((.Values.jupyterhub.hub).db).pvc.storageClassName | default "standard" -}}
+{{- $sc := default $defaultSc $backup.storageClassName -}}
+{{- $keepDaily := 7 -}}
+{{- if hasKey $backup "keepDaily" }}{{- $keepDaily = $backup.keepDaily }}{{- end -}}
+{{- $keepWeekly := 4 -}}
+{{- if hasKey $backup "keepWeekly" }}{{- $keepWeekly = $backup.keepWeekly }}{{- end -}}
+{{- $keepMonthly := 3 -}}
+{{- if hasKey $backup "keepMonthly" }}{{- $keepMonthly = $backup.keepMonthly }}{{- end -}}
+{{- $tolerations := default (list (dict "key" "hub.jupyter.org/dedicated" "operator" "Equal" "value" "core" "effect" "NoSchedule")) $backup.tolerations -}}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: hub-db-backup
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+  labels:
+    {{- include "jupyterhub.labels" (merge (dict "componentLabel" "hub-db-backup") .) | nindent 4 }}
+spec:
+  accessModes: [ReadWriteOnce]
+  volumeMode: Filesystem
+  storageClassName: {{ $sc | quote }}
+  resources:
+    requests:
+      storage: {{ default "5Gi" $backup.size | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hub-db-backup-script
+  labels:
+    {{- include "jupyterhub.labels" (merge (dict "componentLabel" "hub-db-backup") .) | nindent 4 }}
+data:
+  backup_hub_db.py: |
+    {{- .Files.Get "files/backup_hub_db.py" | nindent 4 }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: hub-db-backup
+  labels:
+    {{- include "jupyterhub.labels" (merge (dict "componentLabel" "hub-db-backup") .) | nindent 4 }}
+spec:
+  schedule: {{ default "30 16 * * *" $backup.schedule | quote }}
+  timeZone: {{ default "UTC" $backup.timeZone | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: hub-db-backup
+        spec:
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile:
+              type: RuntimeDefault
+          {{- with $tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 10 }}
+          {{- end }}
+          # hub-db-dir is ReadWriteOnce, so the backup job must co-locate on
+          # the Hub's node to take an online sqlite3 backup safely.
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+              - topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: jupyterhub
+                    component: hub
+          containers:
+          - name: backup
+            image: {{ default "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016" $backup.image | quote }}
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop: [ALL]
+            command:
+            - python3
+            - /scripts/backup_hub_db.py
+            - backup
+            - --keep-daily={{ $keepDaily }}
+            - --keep-weekly={{ $keepWeekly }}
+            - --keep-monthly={{ $keepMonthly }}
+            volumeMounts:
+            - { name: hub-db, mountPath: /srv/jupyterhub }
+            - { name: backup, mountPath: /backups }
+            - { name: script, mountPath: /scripts, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+            resources:
+              {{- toYaml (default (dict "requests" (dict "cpu" "50m" "memory" "128Mi") "limits" (dict "cpu" "500m" "memory" "512Mi")) $backup.resources) | nindent 14 }}
+          volumes:
+          - name: hub-db
+            persistentVolumeClaim:
+              claimName: {{ default "hub-db-dir" $backup.sourceClaimName | quote }}
+          - name: backup
+            persistentVolumeClaim:
+              claimName: hub-db-backup
+          - name: script
+            configMap:
+              name: hub-db-backup-script
+          - name: tmp
+            emptyDir: {}
+{{- end }}

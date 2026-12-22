@@ -74,6 +74,8 @@ spec:
             - /scripts/backup_homes.py
             - backup
             - --keep={{ .Values.backup.keep }}
+            - --keep-weekly={{ default 0 .Values.backup.keepWeekly }}
+            - --keep-monthly={{ default 0 .Values.backup.keepMonthly }}
             - --workers={{ default 1 .Values.backup.workers }}
             {{- with .Values.backup.forgetAfterDays }}
             - --forget-after-days={{ . }}
