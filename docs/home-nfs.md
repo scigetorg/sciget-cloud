@@ -127,9 +127,13 @@ restore.
   is intact.
 
 Settings live under `homeNfs.backup` in `config/config.yaml`: `enabled`, `size`
-(raise to grow, never lower), `schedule`, `timeZone`, `keep` and
-`forgetAfterDays`. Never delete
-the `home-nfs-backup` PVC or its PV. The backup volume must stay on
+(raise to grow, never lower), `schedule`, `timeZone`, `keep`, `keepWeekly`,
+`keepMonthly`, `workers`, `bwlimitMiB` (default `80` MiB/s aggregate scan pace;
+`0` disables pacing), and `forgetAfterDays`. Background backup and verify runs
+lower CPU/I/O priority (`nice 19`, `ionice -c 3`), drop scanned pages from page
+cache (`POSIX_FADV_DONTNEED`), and skip mounted-but-idle homes whose ext4
+superblock and `jbd2` journal are unchanged since the previous backup. Never
+delete the `home-nfs-backup` PVC or its PV. The backup volume must stay on
 StorageClass `home-nfs-xfs`, because the job needs reflinks.
 
 ## How it works

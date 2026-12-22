@@ -12,12 +12,14 @@ import ctypes
 from datetime import datetime, timezone
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import random
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -26,6 +28,7 @@ IMAGE_FILE = 'home.img'
 PARTIAL = '.partial'
 RESTORE_MARKER = '.restore-in-progress'
 SOURCE_STAT_FILE = '.source-stat.json'
+MOUNTED_STATE_FILE = '.mounted-state.json'
 LAST_SEEN_FILE = '.last-seen'
 LAST_ATTEMPT_FILE = '.last-attempt'
 OP_LOCK_FILE = '.op.lock'
@@ -47,14 +50,23 @@ UNCHANGED_GRACE_SECONDS = 60
 BACKUP_LOW_FREE_PERCENT = 15.0
 BACKUP_EMERGENCY_FREE_PERCENT = 10.0
 CMD_TIMEOUT_SECONDS = int(os.environ.get('BACKUP_CMD_TIMEOUT_SECONDS', '3600'))
-# ext4 superblock sits at offset 1024: s_magic (0xEF53 LE) at +0x38,
-# s_feature_incompat at +0x60, s_uuid (16 B) at +0x68.
+# ext4 superblock sits at offset 1024: s_log_block_size at +0x18,
+# s_magic (0xEF53 LE) at +0x38, s_feature_compat at +0x5c,
+# s_feature_incompat at +0x60, s_uuid (16 B) at +0x68, s_mmp_block at +0x168.
 EXT4_SUPERBLOCK_OFFSET = 1024
+EXT4_SUPERBLOCK_SIZE = 1024
+EXT4_LOG_BLOCK_SIZE_OFFSET = 0x18
 EXT4_MAGIC_OFFSET = EXT4_SUPERBLOCK_OFFSET + 0x38
+EXT4_FEATURE_COMPAT_OFFSET = 0x5c
 EXT4_FEATURE_INCOMPAT_OFFSET = EXT4_SUPERBLOCK_OFFSET + 0x60
 EXT4_UUID_OFFSET = EXT4_SUPERBLOCK_OFFSET + 0x68
+EXT4_MMP_BLOCK_OFFSET = 0x168
 EXT4_MAGIC = b'\x53\xef'
+EXT3_FEATURE_COMPAT_HAS_JOURNAL = 0x0004
 EXT4_FEATURE_INCOMPAT_MMP = 0x0100
+EXT4_MMP_MAGIC = 0x004D4D50
+EXT4_MMP_SEQ_CLEAN = 0xFF4D4D50
+EXT4_MMP_SEQ_FSCK = 0xE24D4D50
 
 _libc = ctypes.CDLL(None, use_errno=True)
 _libc.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_longlong, ctypes.c_longlong]
@@ -114,9 +126,43 @@ def _pwrite_all(fd, data, offset):
     return total
 
 
-def sync_blocks(source, target):
-    """Make `target` read the same as `source`, writing only differing sub-chunks."""
+def _drop_page_cache(fd, offset, length):
+    """Advise the kernel to drop backup scan pages so Ganesha's hot cache stays resident."""
+    try:
+        os.posix_fadvise(fd, offset, length, os.POSIX_FADV_DONTNEED)
+    except (AttributeError, OSError):
+        pass
+
+
+def _lower_io_priority():
+    """Best-effort lower CPU and I/O priority so background backups yield to live NFS traffic."""
+    try:
+        os.nice(19)
+    except OSError:
+        pass
+    ionice = shutil.which('ionice')
+    if ionice:
+        try:
+            subprocess.run(
+                [ionice, '-c', '3', '-p', str(os.getpid())],
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def sync_blocks(source, target, bwlimit_mib=0):
+    """Make `target` read the same as `source`, writing only differing sub-chunks.
+
+    When `bwlimit_mib > 0`, pace aggregate I/O bytes across both files so scans
+    leave headroom for live NFS traffic even on virtio-blk `[none]` queues.
+    """
     written = 0
+    bwlimit_bps = float(bwlimit_mib) * (2 ** 20) if bwlimit_mib and bwlimit_mib > 0 else 0.0
+    started = time.monotonic()
+    paced_bytes = 0
     with open(source, 'rb') as src, open(target, 'r+b') as dst:
         size = os.fstat(src.fileno()).st_size
         os.ftruncate(dst.fileno(), size)
@@ -136,13 +182,24 @@ def sync_blocks(source, target):
                 length = min(READ_CHUNK, end - position)
                 wanted = _pread_exact(src.fileno(), length, position)
                 current = _pread_exact(dst.fileno(), length, position)
+                chunk_written = 0
                 if current != wanted:
                     for sub in range(0, length, WRITE_CHUNK):
                         sub_wanted = wanted[sub:sub + WRITE_CHUNK]
                         if current[sub:sub + WRITE_CHUNK] != sub_wanted:
-                            written += _pwrite_all(dst.fileno(), sub_wanted, position + sub)
+                            chunk_written += _pwrite_all(dst.fileno(), sub_wanted, position + sub)
+                    written += chunk_written
+                _drop_page_cache(src.fileno(), position, length)
+                _drop_page_cache(dst.fileno(), position, length)
+                if bwlimit_bps > 0:
+                    paced_bytes += len(wanted) + len(current) + chunk_written
+                    expected = paced_bytes / bwlimit_bps
+                    elapsed = time.monotonic() - started
+                    if expected > elapsed:
+                        time.sleep(expected - elapsed)
             offset = end
         os.fsync(dst.fileno())
+        _drop_page_cache(dst.fileno(), 0, 0)
     return written
 
 
@@ -265,6 +322,88 @@ def _fsck_offline_backup(target):
     run(['e2fsck', '-f', '-y', target], ok=(0, 1))
     if disabled_mmp:
         run(['tune2fs', '-f', '-O', 'mmp', target])
+
+
+def _ext4_mounted_signature(image_path, src_ino):
+    """Return a fail-closed fingerprint of a mounted MMP+journal ext4 snapshot.
+
+    Mounted ext4 images with MMP update `home.img`'s mtime every 5 seconds via
+    `kmmpd` even when completely idle, which defeats stat-only skipping. Because
+    `kmmpd` writes only the MMP block and never touches the ext4 superblock or
+    jbd2 journal, matching `(size, ino, blocks, mmp_node, mmp_bdev, sb_sha256,
+    journal_sha256)` on a currently mounted snapshot proves no filesystem write,
+    remount, or recreate occurred since the previous snapshot.
+
+    Returns None (fail closed -> never skip) for unmounted images, non-MMP or
+    non-journaled images, or on any error reading superblock/MMP/journal state.
+    """
+    try:
+        st = os.stat(image_path)
+        with open(image_path, 'rb') as f:
+            sb = os.pread(f.fileno(), EXT4_SUPERBLOCK_SIZE, EXT4_SUPERBLOCK_OFFSET)
+            if len(sb) != EXT4_SUPERBLOCK_SIZE or sb[0x38:0x3a] != EXT4_MAGIC:
+                return None
+            compat = struct.unpack_from('<I', sb, EXT4_FEATURE_COMPAT_OFFSET)[0]
+            incompat = struct.unpack_from('<I', sb, 0x60)[0]
+            if not (compat & EXT3_FEATURE_COMPAT_HAS_JOURNAL) or not (incompat & EXT4_FEATURE_INCOMPAT_MMP):
+                return None
+            log_bs = struct.unpack_from('<I', sb, EXT4_LOG_BLOCK_SIZE_OFFSET)[0]
+            if log_bs > 6:
+                return None
+            block_size = 1024 << log_bs
+            mmp_block = struct.unpack_from('<Q', sb, EXT4_MMP_BLOCK_OFFSET)[0]
+            if mmp_block <= 0:
+                return None
+            mmp = os.pread(f.fileno(), 114, mmp_block * block_size)
+            if len(mmp) < 114:
+                return None
+            mmp_magic, mmp_seq = struct.unpack_from('<II', mmp, 0)
+            if mmp_magic != EXT4_MMP_MAGIC:
+                return None
+            # Only apply the journal-based idle skip while actively mounted.
+            if mmp_seq in (0, EXT4_MMP_SEQ_CLEAN, EXT4_MMP_SEQ_FSCK):
+                return None
+            mmp_node = mmp[16:80].split(b'\x00', 1)[0].decode('ascii', 'replace')
+            mmp_bdev = mmp[80:112].split(b'\x00', 1)[0].decode('ascii', 'replace')
+            sb_sha256 = hashlib.sha256(sb).hexdigest()
+        res = subprocess.run(
+            ['debugfs', '-R', 'logdump -S', image_path],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if res.returncode != 0:
+            return None
+        if 'Journal sequence:' not in res.stdout or 'Journal starts at' not in res.stdout:
+            return None
+        journal_sha256 = hashlib.sha256(res.stdout.encode('utf-8')).hexdigest()
+        return {
+            'size': st.st_size,
+            'ino': src_ino,
+            'blocks': st.st_blocks,
+            'mmp_node': mmp_node,
+            'mmp_bdev': mmp_bdev,
+            'sb_sha256': sb_sha256,
+            'journal_sha256': journal_sha256,
+        }
+    except (OSError, subprocess.SubprocessError, struct.error, ValueError):
+        return None
+
+
+def _read_mounted_state(version_dir):
+    path = os.path.join(version_dir, MOUNTED_STATE_FILE)
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_mounted_state(version_dir, sig):
+    path = os.path.join(version_dir, MOUNTED_STATE_FILE)
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(sig, f, sort_keys=True)
 
 
 def _stat_signature(st):
@@ -459,7 +598,7 @@ def _maybe_preserve_recreated(home_dir, previous_version, snapshot, stamp):
 
 def _backup_home(pool, dest, name, keep, stamp, reflink,
                  unchanged_grace=UNCHANGED_GRACE_SECONDS,
-                 keep_weekly=0, keep_monthly=0):
+                 keep_weekly=0, keep_monthly=0, bwlimit_mib=0):
     if not NAME_RE.fullmatch(name):
         raise BackupError(f'invalid home name: {name!r}')
     pool_home = os.path.join(pool, name)
@@ -472,7 +611,9 @@ def _backup_home(pool, dest, name, keep, stamp, reflink,
         pre_stat = os.stat(src_image)
         pre_sig = _stat_signature(pre_stat)
         previous = versions(home_dir)
-        prev_stat = _read_source_stat(os.path.join(home_dir, previous[-1])) if previous else None
+        latest_dir = os.path.join(home_dir, previous[-1]) if previous else None
+        latest_image = os.path.join(latest_dir, IMAGE_FILE) if latest_dir else None
+        prev_stat = _read_source_stat(latest_dir) if latest_dir else None
 
         # Skip full scan + e2fsck for idle unmounted homes whose stat metadata
         # has not changed since the latest verified backup. Active mounted homes
@@ -482,29 +623,41 @@ def _backup_home(pool, dest, name, keep, stamp, reflink,
             and prev_stat == pre_sig
             and unchanged_grace is not None
             and (time.time() - pre_stat.st_mtime) >= unchanged_grace
-            and os.path.isfile(os.path.join(home_dir, previous[-1], IMAGE_FILE))
+            and os.path.isfile(latest_image)
         ):
             _record_last_seen(home_dir, stamp)
             _record_last_attempt(home_dir, stamp)
             return 0, True
 
-        # If the backup volume is critically low on free space, prune oldest
-        # versions one at a time until space recovers (always keeping at least
-        # one version), regardless of whether len(previous) has reached `keep`.
-        while len(previous) > 1 and _dest_free_percent(dest) < BACKUP_EMERGENCY_FREE_PERCENT:
-            oldest = previous.pop(0)
-            _remove_version_dir(os.path.join(home_dir, oldest))
-            print(f'pre-rotated {name}/{oldest} due to low backup volume space', flush=True)
-
         # A file at the top of the pool carries no project quota, so the snapshot
         # cannot push the home over its quota.
         snapshot = os.path.join(pool, f'{SNAPSHOT_PREFIX}{name}.{os.getpid()}{SNAPSHOT_SUFFIX}')
         work = os.path.join(home_dir, f'{PARTIAL}.{os.getpid()}')
-        os.makedirs(work)
         try:
             run(['cp', '-P', f'--reflink={reflink}', '--remove-destination',
                  src_image, snapshot])
             post_sig = _stat_signature(os.stat(src_image))
+            mounted_sig = _ext4_mounted_signature(snapshot, pre_stat.st_ino)
+            prev_mounted = _read_mounted_state(latest_dir) if latest_dir else None
+            if (
+                previous
+                and mounted_sig is not None
+                and prev_mounted == mounted_sig
+                and os.path.isfile(latest_image)
+            ):
+                _record_last_seen(home_dir, stamp)
+                _record_last_attempt(home_dir, stamp)
+                return 0, True
+
+            # If the backup volume is critically low on free space, prune oldest
+            # versions one at a time until space recovers (always keeping at least
+            # one version), regardless of whether len(previous) has reached `keep`.
+            while len(previous) > 1 and _dest_free_percent(dest) < BACKUP_EMERGENCY_FREE_PERCENT:
+                oldest = previous.pop(0)
+                _remove_version_dir(os.path.join(home_dir, oldest))
+                print(f'pre-rotated {name}/{oldest} due to low backup volume space', flush=True)
+
+            os.makedirs(work)
             if previous:
                 _maybe_preserve_recreated(home_dir, previous[-1], snapshot, stamp)
             target = os.path.join(work, IMAGE_FILE)
@@ -512,12 +665,14 @@ def _backup_home(pool, dest, name, keep, stamp, reflink,
                 run(['cp', '--reflink=auto', os.path.join(home_dir, previous[-1], IMAGE_FILE), target])
             else:
                 open(target, 'wb').close()
-            written = sync_blocks(snapshot, target)
+            written = sync_blocks(snapshot, target, bwlimit_mib=bwlimit_mib)
             # The snapshot is what a power cut would leave. e2fsck replays the
             # journal, so a stored version is clean, and proves it is restorable.
             _fsck_offline_backup(target)
             if post_sig == pre_sig:
                 _write_source_stat(work, pre_sig)
+            if mounted_sig is not None:
+                _write_mounted_state(work, mounted_sig)
             os.rename(work, os.path.join(home_dir, stamp))
             _record_last_seen(home_dir, stamp)
             _record_last_attempt(home_dir, stamp)
@@ -535,12 +690,13 @@ def _backup_home(pool, dest, name, keep, stamp, reflink,
 
 def backup_home(pool, dest, name, keep, stamp, reflink,
                 unchanged_grace=UNCHANGED_GRACE_SECONDS,
-                keep_weekly=0, keep_monthly=0):
+                keep_weekly=0, keep_monthly=0, bwlimit_mib=0):
     written, _ = _backup_home(
         pool, dest, name, keep, stamp, reflink,
         unchanged_grace=unchanged_grace,
         keep_weekly=keep_weekly,
         keep_monthly=keep_monthly,
+        bwlimit_mib=bwlimit_mib,
     )
     return written
 
@@ -628,10 +784,11 @@ def _check_dest_space(dest):
 
 def backup_all(pool, dest, keep, reflink='always', stamp=None, forget_after_days=None,
                workers=1, unchanged_grace=UNCHANGED_GRACE_SECONDS,
-               keep_weekly=0, keep_monthly=0):
+               keep_weekly=0, keep_monthly=0, bwlimit_mib=0):
     """Back up every home. Returns the names that failed."""
     now = time.time()
     stamp = stamp or time.strftime('%Y-%m-%dT%H%M%SZ', time.gmtime(now))
+    per_worker_bw = (float(bwlimit_mib) / max(1, workers)) if bwlimit_mib and bwlimit_mib > 0 else 0.0
 
     with _file_lock(
         os.path.join(dest, GLOBAL_RUN_LOCK_FILE),
@@ -674,6 +831,7 @@ def backup_all(pool, dest, keep, reflink='always', stamp=None, forget_after_days
                     unchanged_grace=unchanged_grace,
                     keep_weekly=keep_weekly,
                     keep_monthly=keep_monthly,
+                    bwlimit_mib=per_worker_bw,
                 )
                 return name, written, unchanged, None, time.monotonic() - started
             except (BackupError, OSError) as error:
@@ -944,6 +1102,8 @@ def main(argv=None):
     backup.add_argument('--keep-monthly', type=int, default=0)
     backup.add_argument('--forget-after-days', type=int, help='delete backups of homes gone from the pool this long')
     backup.add_argument('--workers', type=int, default=1, help='number of homes to back up concurrently')
+    backup.add_argument('--bwlimit-mib', type=float, default=0,
+                        help='cap aggregate backup scan I/O in MiB/s across both volumes (0 = unlimited)')
 
     restoring = commands.add_parser('restore')
     restoring.add_argument('name')
@@ -981,8 +1141,11 @@ def main(argv=None):
             sys.exit('--keep-weekly and --keep-monthly must be non-negative')
         if args.workers < 1:
             sys.exit('--workers must be at least 1')
+        if args.bwlimit_mib < 0:
+            sys.exit('--bwlimit-mib must be non-negative')
         if args.forget_after_days is not None and args.forget_after_days < 1:
             sys.exit('--forget-after-days must be at least 1')
+        _lower_io_priority()
         try:
             failed = backup_all(
                 args.pool,
@@ -992,6 +1155,7 @@ def main(argv=None):
                 workers=args.workers,
                 keep_weekly=args.keep_weekly,
                 keep_monthly=args.keep_monthly,
+                bwlimit_mib=args.bwlimit_mib,
             )
         except BackupError as error:
             sys.exit(str(error))
@@ -1030,6 +1194,7 @@ def main(argv=None):
             sys.exit('--sample must be at least 1')
         if not args.name and not args.verify_all_homes and args.sample is None:
             sys.exit('specify a home name, --all, or --sample N')
+        _lower_io_priority()
         try:
             failed = verify_all(
                 args.dest,
