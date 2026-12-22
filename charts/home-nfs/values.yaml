@@ -4,7 +4,10 @@ size: 100Gi
 # Size of each home image in GiB. The server-side XFS project quota of each
 # home directory is one GiB larger, so a full image never hits the quota.
 quotaGiB: 50
-# Per-directory quota overrides in GiB, keyed by directory name under /export.
+# Per-home image size overrides in GiB, keyed by directory name under /export.
+# Automatically raises both the pod CSI sizeGiB and the XFS project quota (+1 GiB).
+userQuotaGiB: {}
+# Per-directory XFS project quota overrides in GiB, keyed by directory name under /export.
 quotaOverrides: {}
 # Directory names under /export that get no quota.
 exclude: []
@@ -21,13 +24,20 @@ networkPolicy:
 # Daily copies of every home image on a second volume.
 backup:
   enabled: false
-  size: 100Gi
+  size: 150Gi
   schedule: "0 2 * * *"
   timeZone: UTC
-  keep: 2
+  keep: 7
   forgetAfterDays: 14
+  workers: 1
+  uid: 1000
+  gid: 1000
 
+priorityClassName: ""
 nodeSelector: {}
+resources:
+  nfsServer:
+    requests: { cpu: 200m, memory: 512Mi }
 
 storageClass:
   create: true
@@ -45,8 +55,9 @@ imageDriver:
   name: home-image.csi.sciget.org
   # Built by .github/workflows/home-image-csi-image.yml and pinned by digest.
   image: ""
-  mountOptions: nfsvers=4.2,hard,noatime,nconnect=8
+  mountOptions: nfsvers=4.2,hard,noatime,nconnect=8,lookupcache=positive
   maxQuotaGiB: 500
+  maxWorkers: 16
 
 images:
   nfsServer: ghcr.io/2i2c-org/nfs-ganesha:1.2.0@sha256:44425576850bbc54912240baf0d1adefb8684aa7f17bbeb1d875bcd2d633b793

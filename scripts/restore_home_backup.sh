@@ -15,7 +15,9 @@ HUB_NAMESPACE=${HUB_NAMESPACE:-jupyter}
 # and legacy home-image.csi.neurodesk.org); set DRIVER explicitly only if needed.
 DRIVER=${DRIVER:-}
 NODE_PREFIX=${NODE_PREFIX:-cluster-}
-TIMEOUT=${TIMEOUT:-3600}
+TIMEOUT=${TIMEOUT:-7200}
+HOME_UID=${HOME_UID:-1000}
+HOME_GID=${HOME_GID:-1000}
 
 usage() { sed -n '2,10s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 list=false
@@ -24,7 +26,7 @@ home=${1:-}
 version=${2:-}
 $list || [[ -n $home ]] || usage
 [[ -z $home || $home =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || { echo "error: '$home' is not a valid home name" >&2; exit 2; }
-[[ -z $version || $version =~ ^[0-9TZ-]+$ ]] || { echo "error: '$version' is not a version name" >&2; exit 2; }
+[[ -z $version || $version =~ ^(pre-(restore|recreate)-)?[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z$ ]] || { echo "error: '$version' is not a version name" >&2; exit 2; }
 
 kubectl get nodes -o name | grep -q "^node/$NODE_PREFIX" || { echo "error: not connected to the $NODE_PREFIX cluster" >&2; exit 1; }
 
@@ -49,22 +51,24 @@ for pod in json.load(sys.stdin)["items"]:
         ):
             print(pod["metadata"]["name"])' "$DRIVER" "$home")
   [[ -z $using ]] || { echo "error: pod $using has this home mounted. Stop the user's server first." >&2; exit 1; }
-  command=$(printf '"python3","/scripts/backup_homes.py","restore","%s"%s' "$home" "${version:+,\"$version\"}")
+  command=$(printf '"python3","/scripts/backup_homes.py","restore","--uid","%s","--gid","%s","%s"%s' "$HOME_UID" "$HOME_GID" "$home" "${version:+,\"$version\"}")
 fi
 
 job=home-nfs-restore-$(date +%s)
 # The Job reuses the pod of the backup CronJob, so it mounts the same volumes
-# on the same node.
+# on the same node. Match activeDeadlineSeconds to TIMEOUT so an operator-side
+# timeout cannot leave a long-running restore job active in the background.
 kubectl -n "$NAMESPACE" get cronjob home-nfs-backup -o json | python3 -c '
 import json, sys
 template = json.load(sys.stdin)["spec"]["jobTemplate"]["spec"]
 template["template"]["spec"]["containers"][0]["command"] = json.loads("[" + sys.argv[2] + "]")
 template["backoffLimit"] = 0
+template["activeDeadlineSeconds"] = int(sys.argv[3])
 template["ttlSecondsAfterFinished"] = 86400
 print(json.dumps({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": sys.argv[1]}, "spec": template}))
-' "$job" "$command" | kubectl -n "$NAMESPACE" create -f - >&2
+' "$job" "$command" "$TIMEOUT" | kubectl -n "$NAMESPACE" create -f - >&2
 
-deadline=$((SECONDS + TIMEOUT))
+deadline=$((SECONDS + TIMEOUT + 60))
 status=1
 while ((SECONDS < deadline)); do
   state=$(kubectl -n "$NAMESPACE" get job "$job" -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type} {end}')

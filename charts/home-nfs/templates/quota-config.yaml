@@ -1,3 +1,32 @@
+{{- $defaultQuota := int .Values.quotaGiB -}}
+{{- $defaultXfsQuota := add $defaultQuota 1 -}}
+{{- $maxQuota := int (default 500 (.Values.imageDriver).maxQuotaGiB) -}}
+{{- $mergedOverrides := dict -}}
+{{- range $k, $v := (default (dict) .Values.quotaOverrides) -}}
+  {{- if not (or (kindIs "int" $v) (kindIs "int64" $v) (kindIs "float64" $v)) -}}
+    {{- fail (printf "quotaOverrides.%s must be a positive integer GiB, got %v (%s)" $k $v (kindOf $v)) -}}
+  {{- end -}}
+  {{- $iv := int $v -}}
+  {{- if or (le $iv 0) (ne (float64 $iv) (float64 $v)) -}}
+    {{- fail (printf "quotaOverrides.%s must be a positive integer GiB, got %v" $k $v) -}}
+  {{- end -}}
+  {{- $_ := set $mergedOverrides $k $iv -}}
+{{- end -}}
+{{- range $k, $v := (default (dict) .Values.userQuotaGiB) -}}
+  {{- if not (or (kindIs "int" $v) (kindIs "int64" $v) (kindIs "float64" $v)) -}}
+    {{- fail (printf "userQuotaGiB.%s must be a positive integer GiB, got %v (%s)" $k $v (kindOf $v)) -}}
+  {{- end -}}
+  {{- $iv := int $v -}}
+  {{- if or (le $iv 0) (ne (float64 $iv) (float64 $v)) -}}
+    {{- fail (printf "userQuotaGiB.%s must be a positive integer GiB, got %v" $k $v) -}}
+  {{- end -}}
+  {{- if and (gt $maxQuota 0) (gt $iv $maxQuota) -}}
+    {{- fail (printf "userQuotaGiB.%s (%d) exceeds imageDriver.maxQuotaGiB (%d)" $k $iv $maxQuota) -}}
+  {{- end -}}
+  {{- $needed := max (add $iv 1) $defaultXfsQuota -}}
+  {{- $existing := int (default 0 (get $mergedOverrides $k)) -}}
+  {{- $_ := set $mergedOverrides $k (max $needed $existing) -}}
+{{- end -}}
 kind: Secret
 apiVersion: v1
 metadata:
@@ -7,11 +36,11 @@ stringData:
   chart-config.yaml: |
     {{- dict "config" (dict "QuotaManager" (dict
       "paths" (list "/export")
-      "hard_quota" (add .Values.quotaGiB 1)
+      "hard_quota" $defaultXfsQuota
       "wait_time" 30
       "min_projid" 1000
       "exclude" .Values.exclude
-      "quota_overrides" .Values.quotaOverrides
+      "quota_overrides" $mergedOverrides
       "uid" 1000
       "gid" 1000)) "extraConfig" (dict) | toYaml | nindent 4 }}
   {{- (.Files.Glob "mounted-files/*").AsConfig | nindent 2 }}

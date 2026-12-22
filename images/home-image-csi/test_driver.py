@@ -1,10 +1,13 @@
 """Drive ImageMounter against a simulated host. No root, mounts or gRPC needed."""
+import subprocess
 import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
+import driver
 from driver import GIB, ImageMounter, PublishError
 
 POOL = '/var/lib/home-image/pool'
@@ -20,11 +23,13 @@ class Host:
         self.files = {}       # path -> size
         self.loops = {}       # device -> image
         self.symlinks = set()
+        self.markers = set()
         self.steal_device = False
         self.formatted = []
         self.resized = []
         self.fail_mount = False
         self.pool_fstype = 'nfs4'
+        self.statvfs = '4096 1000000 400000 50000 10000'
 
     def __call__(self, argv, check=True):
         code, out = self.execute(argv)
@@ -52,6 +57,8 @@ class Host:
         elif cmd == 'test':
             if args[0] == '-L':
                 return (0 if args[1] in self.symlinks else 1), ''
+            if args[0] == '-e':
+                return (0 if args[1] in self.markers or args[1] in self.files else 1), ''
             return (0 if args[1] in self.files else 1), ''
         elif cmd == 'truncate':
             self.files[args[2]] = int(args[1])
@@ -65,6 +72,8 @@ class Host:
         elif cmd == 'rm':
             self.files.pop(args[-1], None)
         elif cmd == 'stat':
+            if args[0] == '-f':
+                return 0, self.statvfs
             return 0, str(self.files[args[-1]])
         elif cmd == 'losetup':
             if args[0] == '-j':
@@ -226,6 +235,85 @@ class ImageMounterTests(unittest.TestCase):
             self.mounter.unpublish(TARGET)
         self.assertEqual(ctx.exception.code, 'FAILED_PRECONDITION')
         self.assertIn(TARGET, self.host.mounts)
+
+    def test_home_named_pool_does_not_deadlock(self):
+        self.mounter.publish(TARGET, dict(CONTEXT, name='pool'))
+        self.assertIn(f'{POOL}/pool/home.img', self.host.files)
+        self.assertIn(TARGET, self.host.mounts)
+        self.mounter.unpublish(TARGET)
+        self.assertEqual(self.mounter._locks, {})
+
+    def test_publish_refuses_home_under_restore(self):
+        self.host.markers.add(f'{POOL}/alice/.restore-in-progress')
+        with self.assertRaises(PublishError) as ctx:
+            self.mounter.publish(TARGET, CONTEXT)
+        self.assertEqual(ctx.exception.code, 'FAILED_PRECONDITION')
+        self.assertEqual(self.host.files, {})
+        self.assertNotIn(TARGET, self.host.mounts)
+
+    def test_locks_are_cleaned_up_after_publish_and_unpublish(self):
+        for i in range(10):
+            target = f'/var/lib/kubelet/pods/p{i}/volumes/kubernetes.io~csi/home/mount'
+            self.mounter.publish(target, dict(CONTEXT, name=f'user-{i}'))
+            self.mounter.unpublish(target)
+        self.assertEqual(self.mounter._locks, {})
+
+    def test_volume_stats_reports_bytes_and_inodes(self):
+        self.mounter.publish(TARGET, CONTEXT)
+        stats = self.mounter.volume_stats(TARGET)
+        self.assertEqual(stats['bytes'], (400000 * 4096, 1000000 * 4096, 600000 * 4096))
+        self.assertEqual(stats['inodes'], (10000, 50000, 40000))
+
+    def test_volume_stats_rejects_unmounted_target(self):
+        with self.assertRaises(PublishError) as ctx:
+            self.mounter.volume_stats(TARGET)
+        self.assertEqual(ctx.exception.code, 'NOT_FOUND')
+
+    def test_publish_rechecks_restore_marker_after_losetup(self):
+        self.mounter.publish(TARGET, CONTEXT)
+        self.mounter.unpublish(TARGET)
+        original_execute = self.host.execute
+
+        def race_marker_on_losetup(argv):
+            res = original_execute(argv)
+            if argv[:2] == ['losetup', '-c']:
+                self.host.markers.add(f'{POOL}/alice/.restore-in-progress')
+            return res
+
+        self.host.execute = race_marker_on_losetup
+        with self.assertRaises(PublishError) as ctx:
+            self.mounter.publish(TARGET, CONTEXT)
+        self.assertEqual(ctx.exception.code, 'FAILED_PRECONDITION')
+        self.assertNotIn(TARGET, self.host.mounts)
+        self.assertEqual(self.host.loops, {})
+
+    def test_host_run_timeout_reaps_d_state_asynchronously(self):
+        fake_proc = mock.MagicMock()
+        fake_proc.communicate.side_effect = [
+            subprocess.TimeoutExpired(['nsenter'], 1),
+            subprocess.TimeoutExpired(['nsenter'], 5),
+        ]
+        reap_threads = []
+
+        class FakeThread:
+            def __init__(self, target, daemon=False):
+                self.target = target
+                self.daemon = daemon
+                self.started = False
+                reap_threads.append(self)
+
+            def start(self):
+                self.started = True
+
+        with mock.patch.object(driver.subprocess, 'Popen', return_value=fake_proc), \
+             mock.patch.object(driver.threading, 'Thread', FakeThread):
+            with self.assertRaises(PublishError) as ctx:
+                driver.host_run(['stat', '/var/lib/home-image/pool'])
+        self.assertEqual(ctx.exception.code, 'DEADLINE_EXCEEDED')
+        fake_proc.kill.assert_called_once()
+        self.assertEqual(len(reap_threads), 1)
+        self.assertTrue(reap_threads[0].daemon)
+        self.assertTrue(reap_threads[0].started)
 
 
 if __name__ == '__main__':

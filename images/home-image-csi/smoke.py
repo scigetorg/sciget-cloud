@@ -24,6 +24,8 @@ try:
     assert info.name == 'home-image.csi.neurodesk.org', info
     node = csi_pb2_grpc.NodeStub(channel)
     assert node.NodeGetInfo(csi_pb2.NodeGetInfoRequest(), timeout=5).node_id == 'smoke-node'
+    caps = node.NodeGetCapabilities(csi_pb2.NodeGetCapabilitiesRequest(), timeout=5).capabilities
+    assert any(c.rpc.type == csi_pb2.NodeServiceCapability.RPC.GET_VOLUME_STATS for c in caps), caps
     # A refused request must surface as a gRPC error, not as success.
     try:
         node.NodePublishVolume(csi_pb2.NodePublishVolumeRequest(

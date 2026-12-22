@@ -52,6 +52,7 @@ spec:
         - { name: POOL_MOUNT_OPTIONS, value: {{ .Values.imageDriver.mountOptions | quote }} }
         - { name: HOME_NAMESPACE, value: {{ .Values.jupyterNamespace | quote }} }
         - { name: MAX_QUOTA_GIB, value: {{ default 500 .Values.imageDriver.maxQuotaGiB | quote }} }
+        - { name: GRPC_MAX_WORKERS, value: {{ default 16 .Values.imageDriver.maxWorkers | quote }} }
         - name: NODE_NAME
           valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
         volumeMounts:

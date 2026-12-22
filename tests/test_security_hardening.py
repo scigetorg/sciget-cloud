@@ -617,6 +617,12 @@ class SecurityHardeningTests(unittest.TestCase):
             "imageDriver.image=example/csi:1@sha256:0000000000000000000000000000000000000000000000000000000000000000",
             "--set",
             "backup.enabled=true",
+            "--set",
+            "storageClass.name=custom-xfs",
+            "--set",
+            "userQuotaGiB.alice=120",
+            "--set",
+            "userQuotaGiB.bob=20",
         )
         hnfs_docs = [d for d in yaml.safe_load_all(hnfs_rendered) if d]
         cj = next(d for d in hnfs_docs if d["kind"] == "CronJob" and d["metadata"]["name"] == "home-nfs-backup")
@@ -624,6 +630,39 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIs(cj_pod["automountServiceAccountToken"], False)
         self.assertEqual(cj_pod["securityContext"]["seccompProfile"]["type"], "RuntimeDefault")
         self.assertIs(cj_pod["containers"][0]["securityContext"]["allowPrivilegeEscalation"], False)
+        dep = next(d for d in hnfs_docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "home-nfs")
+        self.assertNotIn("checksum/quota-config", dep["spec"]["template"]["metadata"]["annotations"])
+        for pvc_name in ("home-nfs-data", "home-nfs-backup"):
+            pvc = next(d for d in hnfs_docs if d["kind"] == "PersistentVolumeClaim" and d["metadata"]["name"] == pvc_name)
+            self.assertEqual(pvc["spec"]["storageClassName"], "custom-xfs")
+        quota_secret = next(d for d in hnfs_docs if d["kind"] == "Secret" and d["metadata"]["name"] == "home-nfs-quota-enforcer")
+        quota_cfg = yaml.safe_load(quota_secret["stringData"]["chart-config.yaml"])
+        self.assertEqual(quota_cfg["config"]["QuotaManager"]["quota_overrides"]["alice"], 121)
+        # userQuotaGiB below default quotaGiB (50) must never lower XFS quota below 51.
+        self.assertEqual(quota_cfg["config"]["QuotaManager"]["quota_overrides"]["bob"], 51)
+        for bad_set in ("userQuotaGiB.alice=150Gi", "userQuotaGiB.alice=900"):
+            bad = subprocess.run(
+                [
+                    "helm",
+                    "template",
+                    "home-nfs",
+                    str(ROOT / "charts/home-nfs"),
+                    "--set",
+                    "cni=cilium",
+                    "--set",
+                    "clusterIP=10.43.0.49",
+                    "--set",
+                    "imageDriver.image=example/csi:1@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                    "--set",
+                    "imageDriver.maxQuotaGiB=200",
+                    "--set",
+                    bad_set,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad.returncode, 0, f"expected helm template to fail for {bad_set}")
 
         ex = ROOT / "examples/openstack-magnum"
         apps_rendered = helm_template(

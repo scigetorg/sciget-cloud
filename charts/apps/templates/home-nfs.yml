@@ -18,6 +18,9 @@ values: |
     {{- with .cfg.maxQuotaGiB }}
     maxQuotaGiB: {{ . }}
     {{- end }}
+    {{- with .cfg.maxWorkers }}
+    maxWorkers: {{ . }}
+    {{- end }}
     {{- with .cfg.imagePullSecrets }}
     imagePullSecrets:
       {{- toYaml . | nindent 6 }}
@@ -34,8 +37,23 @@ values: |
   backup:
     {{- toYaml . | nindent 4 }}
   {{- end }}
+  {{- with .cfg.userQuotaGiB }}
+  userQuotaGiB:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   {{- with .cfg.quotaOverrides }}
   quotaOverrides:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .cfg.exclude }}
+  exclude:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .cfg.priorityClassName }}
+  priorityClassName: {{ . | quote }}
+  {{- end }}
+  {{- with .cfg.resources }}
+  resources:
     {{- toYaml . | nindent 4 }}
   {{- end }}
   {{- with .cfg.nodeSelector }}

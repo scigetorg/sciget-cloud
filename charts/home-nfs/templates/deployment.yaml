@@ -18,9 +18,11 @@ spec:
         app.kubernetes.io/name: home-nfs
       annotations:
         checksum/ganesha-config: {{ include (print .Template.BasePath "/configmap.yaml") . | sha256sum }}
-        checksum/quota-config: {{ include (print .Template.BasePath "/quota-config.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
       containers:
       - name: nfs-server
         image: {{ .Values.images.nfsServer | quote }}
@@ -35,10 +37,60 @@ spec:
         - { name: home-directories, mountPath: /export }
         - { name: ganesha-config, mountPath: /etc/ganesha/ganesha.conf, subPath: ganesha.conf }
         resources:
-          requests: { cpu: 200m, memory: 512Mi }
+          {{- toYaml (default (dict "requests" (dict "cpu" "200m" "memory" "512Mi")) ((.Values.resources).nfsServer)) | nindent 10 }}
       - name: enforce-xfs-quota
         image: {{ .Values.images.quotaEnforcer | quote }}
-        command: [python, -m, jupyterhub_home_nfs.generate, --config-file, /etc/jupyterhub-home-nfs/mounted-secret/quota-enforcer-config.py]
+        # Reload quota enforcer automatically when kubelet updates the mounted
+        # Secret, so quota changes never force a Recreate restart of Ganesha.
+        command:
+        - python
+        - -c
+        - |
+          import hashlib, signal, subprocess, sys, time
+          watched = (
+              "/etc/jupyterhub-home-nfs/mounted-secret/chart-config.yaml",
+              "/etc/jupyterhub-home-nfs/mounted-secret/quota-enforcer-config.py",
+          )
+          cmd = [sys.executable, "-m", "jupyterhub_home_nfs.generate", "--config-file", watched[1]]
+          def digest():
+              h = hashlib.sha256()
+              for path in watched:
+                  with open(path, "rb") as f:
+                      h.update(f.read())
+              return h.hexdigest()
+          stop = False
+          proc = None
+          def handle(_signum, _frame):
+              global stop
+              stop = True
+              if proc and proc.poll() is None:
+                  proc.terminate()
+          signal.signal(signal.SIGTERM, handle)
+          signal.signal(signal.SIGINT, handle)
+          while not stop:
+              cur = digest()
+              proc = subprocess.Popen(cmd)
+              while not stop and proc.poll() is None:
+                  time.sleep(15)
+                  try:
+                      if digest() != cur:
+                          print("quota config changed; restarting quota enforcer", flush=True)
+                          proc.terminate()
+                          break
+                  except OSError:
+                      pass
+              try:
+                  rc = proc.wait(timeout=30)
+              except subprocess.TimeoutExpired:
+                  proc.kill()
+                  rc = proc.wait()
+              if not stop and rc != 0:
+                  try:
+                      unchanged = digest() == cur
+                  except OSError:
+                      unchanged = True
+                  if unchanged:
+                      sys.exit(rc)
         securityContext:
           privileged: true
         volumeMounts:
