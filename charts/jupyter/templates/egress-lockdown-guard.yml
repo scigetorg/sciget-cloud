@@ -47,4 +47,79 @@
 {{- fail (printf "egressLockdown.allowedMirrorCidrs forbids loopback/link-local/metadata CIDR %q" $c) -}}
 {{- end }}
 {{- end }}
+{{- $llm := default (dict) (get $lock "llmEgress") -}}
+{{- if hasKey $llm "enabled" -}}
+{{- if not (kindIs "bool" $llm.enabled) -}}
+{{- fail "egressLockdown.llmEgress.enabled must be a boolean" -}}
+{{- end -}}
+{{- end -}}
+{{- if default false (get $llm "enabled") -}}
+{{- $ack := false -}}
+{{- if hasKey $llm "acknowledgeGovernanceReview" -}}
+{{- if not (kindIs "bool" $llm.acknowledgeGovernanceReview) -}}
+{{- fail "egressLockdown.llmEgress.acknowledgeGovernanceReview must be a boolean" -}}
+{{- end -}}
+{{- $ack = $llm.acknowledgeGovernanceReview -}}
+{{- end -}}
+{{- if not $ack -}}
+{{- fail "egressLockdown.llmEgress.enabled=true requires egressLockdown.llmEgress.acknowledgeGovernanceReview=true (explicit institutional governance sign-off before allowing LLM gateway egress from locked-down pods)" -}}
+{{- end -}}
+{{- $llmCidrs := default list (get $llm "allowedCidrs") -}}
+{{- if or (not (kindIs "slice" $llmCidrs)) (eq (len $llmCidrs) 0) -}}
+{{- fail "egressLockdown.llmEgress.enabled=true requires a non-empty egressLockdown.llmEgress.allowedCidrs list" -}}
+{{- end -}}
+{{- range $cidr := $llmCidrs -}}
+{{- $c := trim (toString $cidr) -}}
+{{- $isV4 := regexMatch "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/([0-9]|[1-2][0-9]|3[0-2])$" $c -}}
+{{- $isV6Full := regexMatch "^([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$" $c -}}
+{{- $isV6Comp := regexMatch "^([0-9a-fA-F]{1,4}:){0,6}:([0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4}){0,5})?/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$" $c -}}
+{{- $isV6 := and (or $isV6Full $isV6Comp) (not (contains ":::" $c)) (le (len (regexFindAll "::" $c -1)) 1) -}}
+{{- if and (not $isV4) (not $isV6) -}}
+{{- fail (printf "egressLockdown.llmEgress.allowedCidrs contains invalid CIDR %q" $c) -}}
+{{- end }}
+{{- $parts := splitList "/" $c -}}
+{{- $ip := index $parts 0 -}}
+{{- $ipLower := lower $ip -}}
+{{- $prefix := int (index $parts 1) -}}
+{{- if and $isV4 (lt $prefix 16) -}}
+{{- fail (printf "egressLockdown.llmEgress.allowedCidrs CIDR %q is too broad (IPv4 prefix must be >= /16)" $c) -}}
+{{- end }}
+{{- if and $isV6 (lt $prefix 32) -}}
+{{- fail (printf "egressLockdown.llmEgress.allowedCidrs CIDR %q is too broad (IPv6 prefix must be >= /32)" $c) -}}
+{{- end }}
+{{- if or (hasPrefix "169.254." $ipLower) (hasPrefix "100.100." $ipLower) (hasPrefix "127." $ipLower) (hasPrefix "0." $ipLower) (regexMatch "^0*fd00:0*ec2:" $ipLower) (regexMatch "(^|:)0*ffff:" $ipLower) (regexMatch "^0*fe[89ab][0-9a-f]:" $ipLower) (regexMatch "^::" $ipLower) (regexMatch "^(0*:)+0*[0-9a-f]{0,4}$" $ipLower) -}}
+{{- fail (printf "egressLockdown.llmEgress.allowedCidrs forbids loopback/link-local/metadata/IPv4-mapped CIDR %q" $c) -}}
+{{- end }}
+{{- end -}}
+{{- $llmPorts := default (list 443) (get $llm "ports") -}}
+{{- if or (not (kindIs "slice" $llmPorts)) (eq (len $llmPorts) 0) -}}
+{{- fail "egressLockdown.llmEgress.ports must be a non-empty list of TCP ports" -}}
+{{- end -}}
+{{- range $p := $llmPorts -}}
+{{- if or (kindIs "bool" $p) (kindIs "string" $p) (not (regexMatch "^[1-9][0-9]{0,4}$" (toString $p))) -}}
+{{- fail (printf "egressLockdown.llmEgress.ports contains non-integer port %v" $p) -}}
+{{- end -}}
+{{- $pi := int $p -}}
+{{- if or (lt $pi 1) (gt $pi 65535) -}}
+{{- fail (printf "egressLockdown.llmEgress.ports contains out-of-range port %v" $p) -}}
+{{- end -}}
+{{- end -}}
+{{- $llmLabels := default (dict) (get $llm "requiredPodLabels") -}}
+{{- $allowAllPods := false -}}
+{{- if hasKey $llm "allowAllSingleuserPods" -}}
+{{- if not (kindIs "bool" $llm.allowAllSingleuserPods) -}}
+{{- fail "egressLockdown.llmEgress.allowAllSingleuserPods must be a boolean" -}}
+{{- end -}}
+{{- $allowAllPods = $llm.allowAllSingleuserPods -}}
+{{- end -}}
+{{- if and (eq (len $llmLabels) 0) (not $allowAllPods) -}}
+{{- fail "egressLockdown.llmEgress.enabled=true requires non-empty requiredPodLabels (matching omopCdmAccess.requiredPodLabels such as omop-access=true) or explicit allowAllSingleuserPods=true" -}}
+{{- end -}}
+{{- range $lk, $_ := $llmLabels -}}
+{{- $lks := trim (toString $lk) -}}
+{{- if or (has $lks (list "app" "component" "release")) (hasPrefix "hub.jupyter.org/" $lks) -}}
+{{- fail (printf "egressLockdown.llmEgress.requiredPodLabels must not use reserved label key %q" $lks) -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
 {{- end }}

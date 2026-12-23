@@ -1,0 +1,37 @@
+{{- $lock := default (dict) .Values.egressLockdown -}}
+{{- $llm := default (dict) (get $lock "llmEgress") -}}
+{{- if and $lock.enabled (default false (get $llm "enabled")) }}
+{{- $ports := default (list 443) (get $llm "ports") -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: singleuser-llm-egress
+  namespace: jupyter
+  labels:
+    app.kubernetes.io/name: jupyterhub
+    app.kubernetes.io/component: singleuser
+spec:
+  podSelector:
+    matchLabels:
+      app: jupyterhub
+      component: singleuser-server
+      release: jupyter
+      {{- with (get $llm "requiredPodLabels") }}
+      {{- range $lk, $lv := . }}
+      {{ $lk | quote }}: {{ toString $lv | quote }}
+      {{- end }}
+      {{- end }}
+  policyTypes:
+    - Egress
+  egress:
+    {{- range $cidr := (get $llm "allowedCidrs" | default list) }}
+    - to:
+        - ipBlock:
+            cidr: {{ trim (toString $cidr) | quote }}
+      ports:
+        {{- range $port := $ports }}
+        - protocol: TCP
+          port: {{ int $port }}
+        {{- end }}
+    {{- end }}
+{{- end }}

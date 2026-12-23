@@ -86,6 +86,16 @@ egressLockdown:
   ingressNamespace: traefik
   allowedMirrorCidrs: []
   allowUnverifiedCni: false
+  # Opt-in governed LLM gateway egress for Phase 2 agentic pilots (default OFF).
+  # Requires explicit institutional governance acknowledgement and narrow CIDRs
+  # (IPv4 >= /16, IPv6 >= /32; no loopback/link-local/metadata/0.0.0.0/0).
+  llmEgress:
+    enabled: false
+    acknowledgeGovernanceReview: false
+    allowedCidrs: []
+    ports: [443]
+    requiredPodLabels: {}
+    allowAllSingleuserPods: false
 
 disableDownloadUI:
   enabled: false
