@@ -97,6 +97,34 @@ source import, transform and data quality flows. A course that needs those steps
 in Data2Evidence needs an external deployment set through
 data2evidence.externalUrl.
 
+## Saving filters and materializing cohorts
+
+Researchers can save a filter and reopen it from **Cohorts**. Sharing can
+stay off. The portal stores this exploration separately from cohort membership.
+
+**Materialize** writes membership to the shared synthetic dataset. **All
+researchers with access to that dataset can see and delete its materialized
+cohorts.** Only enable this when the course permits shared results. Leave the
+following migration unapplied for private exploration exercises.
+
+1. Confirm that the registered training dataset uses type `webapi`, the
+   `d2e_training` views and the `d2e_results` results schema. Other dataset
+   types can fail to list explorations with this table present.
+2. Deploy the gateway first. The separate WebAPI **Generate** action needs
+   a Prefect worker. This gateway validates the session and returns HTTP 501
+   before that action can leave an empty cohort behind.
+3. Back up the database. After `d2e_training.sql`, run
+   [d2e_cohorts.sql](../../scripts/omop/d2e_cohorts.sql) as the CDM database
+   administrator. It uses the existing restricted role and can be rerun.
+   It stops if membership rows have no matching definition.
+4. Restart Trex so it discovers the table. Save a uniquely named synthetic
+   exploration. Reopen it, choose **Materialize** and compare the cohort
+   count with the filter. Delete only the test cohort and the test filter.
+   If concurrent saves conflict, refresh the list before retrying.
+
+Materialization uses SQL directly. Study execution and the separate Generate
+workflow still need worker infrastructure.
+
 ## Data quality and characterization tabs
 
 Upstream reads both tabs from Prefect run history, which this chart does not

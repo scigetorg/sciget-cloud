@@ -258,6 +258,27 @@ class Data2EvidenceHelmRenderTest(unittest.TestCase):
         for path in ("/d2e/jobplugins/*", "/d2e/jobplugins/prefect", "job-history"):
             self.assertNotIn(path, gateway)
 
+    def test_worker_only_cohort_generation_never_reaches_trex(self):
+        gateway = (REPO_ROOT / "charts/data2evidence/files/Caddyfile").read_text()
+        block = gateway.split("handle @generate {")[1].split("\n\t}")[0]
+        self.assertIn("forward_auth 127.0.0.1:33001", block)
+        self.assertIn("uri /d2e/usermgmt/api/me", block)
+        self.assertLess(block.index("forward_auth"), block.index(" 501"))
+        self.assertNotIn("reverse_proxy", block)
+        pattern = re.search(r"@generate path_regexp (\S+)", gateway).group(1)
+        self.assertRegex("/d2e/d2e-webapi/cohortdefinition/7/generate/ds", pattern)
+        for path in ("/d2e/d2e-webapi/cohortdefinition", "/d2e/d2e-webapi/cohortdefinition/7",
+                     "/d2e/analytics-svc/api/services/cohort"):
+            self.assertNotRegex(path, pattern)
+
+    def test_cohort_upgrade_keeps_the_restricted_role(self):
+        sql = (REPO_ROOT / "scripts/omop/d2e_cohorts.sql").read_text()
+        code = re.sub(r"--.*", "", sql)
+        self.assertIn("SET LOCAL ROLE d2e_training_reader;", code.split("CREATE TABLE")[0])
+        self.assertIn("CREATE TABLE IF NOT EXISTS d2e_results.cohort_definition", code)
+        self.assertIn("cohort_definition_id integer PRIMARY KEY", code)
+        self.assertNotRegex(code, r"\b(GRANT|DROP|TRUNCATE|DELETE|INSERT INTO|ALTER)\b")
+
     def test_characterization_snapshot_excludes_source_values(self):
         sql = (REPO_ROOT / "scripts/omop/d2e_characterization.sql").read_text(encoding="utf-8")
         ids = {int(i) for i in re.findall(r"\d+", re.search(r"ARRAY\[([\d,\s]+)\]", sql)[1])}
