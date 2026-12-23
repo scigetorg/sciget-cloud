@@ -32,7 +32,7 @@ values: |
   {{- end }}
   {{- with .atlas }}
   atlas:
-    {{- toYaml (pick . "enabled" "webapiJavaOpts" "trexsqlEnabled" "allowJupyterNotebooks" "sourceRegisterJob" "persistence" "resources") | nindent 4 }}
+    {{- toYaml (pick . "enabled" "webapiJavaOpts" "blockDownloads" "trexsqlEnabled" "allowJupyterNotebooks" "sourceRegisterJob" "persistence" "resources") | nindent 4 }}
   {{- end }}
   {{- with .auth }}
   auth:
@@ -40,7 +40,7 @@ values: |
   {{- end }}
   {{- with .ares }}
   ares:
-    {{- toYaml (pick . "enabled" "allowPublicReadOnly" "persistence" "resources" "ingress" "indexerJob") | nindent 4 }}
+    {{- toYaml (pick . "enabled" "allowPublicReadOnly" "shiny" "persistence" "resources" "ingress" "indexerJob") | nindent 4 }}
   {{- end }}
   {{- with .jupyterhubAuth }}
   jupyterhubAuth:

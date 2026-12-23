@@ -199,7 +199,10 @@ class OmopOAuthInstallTest(unittest.TestCase):
                     "hub.jupyter.org/username": "must-not-override",
                 },
             },
-            "custom.disableDownloadUI": {"enabled": True},
+            "custom.disableDownloadUI": {
+                "enabled": True, "onlyForImages": ["ghcr.io/scigetorg/omopdesktop"],
+                "blockFileRoutes": True,
+            },
         }
         ns = {"c": c, "get_config": lambda k, d=None: cfg_map.get(k, d)}
         with mock.patch.dict(sys.modules, {"kubernetes_asyncio": fake_mod}):
@@ -239,6 +242,10 @@ class OmopOAuthInstallTest(unittest.TestCase):
 
             nb1 = p1.spec.containers[0]
             nb1_envs = {e.name: e.value for e in nb1.env}
+            self.assertEqual(nb1_envs["SCIDESKTOP_DISABLE_DOWNLOADS"], "true")
+            self.assertEqual(nb1_envs["NEURODESKTOP_DISABLE_DOWNLOADS"], "true")
+            self.assertIn("download-policy", vnames1)
+            self.assertEqual(nb1_envs["JUPYTER_CONFIG_PATH"], "/etc/sciget/jupyter-download-policy")
             self.assertEqual(nb1_envs["OMOP_VOCAB_DIR"], "/omop/vocabularies")
             self.assertEqual(nb1_envs["USAGI_INDEX_DIR"], "/data/omop/usagi-index")
             self.assertEqual(nb1_envs["OMOP_AGENT_ASSETS_DIR"], "/omop/agent-assets")
@@ -296,7 +303,8 @@ class OmopOAuthInstallTest(unittest.TestCase):
                 self.assertNotIn("offline-sciget-catalogs-json", vnames2)
                 self.assertNotIn("omop-pgpass", vnames2)
                 self.assertNotIn("omop-cdm-reader-secret", vnames2)
-                self.assertIn("disable-download-ui", vnames2)
+                self.assertNotIn("disable-download-ui", vnames2)
+                self.assertNotIn("download-policy", vnames2)
                 self.assertEqual(p2.spec.init_containers, [])
                 self.assertEqual(p2.spec.containers[0].env, [])
                 self.assertNotIn("omop-access", p2.metadata.labels)

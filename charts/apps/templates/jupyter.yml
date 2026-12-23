@@ -137,6 +137,10 @@
 {{- fail (printf "omop.hecateUrl must be an https:// URL without embedded credentials (got %q)" $omopHecateUrl) -}}
 {{- end -}}
 {{- $omopShinyUrl := ternary (trim (default "" (get $omop "shinyUrl"))) "" $omopEnabled -}}
+{{- if and $omopAresPublic (get (default (dict) (get $omopAres "shiny")) "enabled") -}}
+{{- if $omopShinyUrl }}{{ fail "Choose either omop.shinyUrl or omop.ares.shiny.enabled" }}{{ end -}}
+{{- $omopShinyUrl = printf "https://%s/ares/shiny/" $omopDomain -}}
+{{- end -}}
 {{- if and $omopShinyUrl (not (regexMatch "^https://[^\\s/@]+(:[0-9]+)?(/.*)?$" $omopShinyUrl)) -}}
 {{- fail (printf "omop.shinyUrl must be an https:// URL without embedded credentials (got %q)" $omopShinyUrl) -}}
 {{- end -}}
@@ -232,6 +236,15 @@
 {{- $egressLockdownEnabled := default false (get $egressLockdown "enabled") -}}
 {{- $disableDownloadUI := default (dict) (get $jupyterCfg "disableDownloadUI") -}}
 {{- $disableDownloadUIEnabled := default false (get $disableDownloadUI "enabled") -}}
+{{- $downloadImages := get $disableDownloadUI "onlyForImages" | default list -}}
+{{- if not (kindIs "slice" $downloadImages) -}}
+{{- fail "jupyter.disableDownloadUI.onlyForImages must be an array" -}}
+{{- end -}}
+{{- range $image := $downloadImages -}}
+{{- if or (not (kindIs "string" $image)) (empty (trim $image)) -}}
+{{- fail "jupyter.disableDownloadUI.onlyForImages must contain image names" -}}
+{{- end -}}
+{{- end -}}
 {{- $offlineCatalog := default (dict) (get $jupyterCfg "offlineScigetCatalog") -}}
 {{- $offlineCatalogEnabled := false -}}
 {{- if hasKey $offlineCatalog "enabled" -}}
@@ -325,6 +338,8 @@ values: |
   {{- if $disableDownloadUIEnabled }}
   disableDownloadUI:
     enabled: true
+    onlyForImages: {{ $downloadImages | toJson }}
+    blockFileRoutes: {{ default false (get $disableDownloadUI "blockFileRoutes") | toJson }}
   {{- end }}
   {{- if $omopStorageAny }}
   omopStorage:
@@ -495,6 +510,8 @@ values: |
       {{- if $disableDownloadUIEnabled }}
       disableDownloadUI:
         enabled: true
+        onlyForImages: {{ $downloadImages | toJson }}
+        blockFileRoutes: {{ default false (get $disableDownloadUI "blockFileRoutes") | toJson }}
       {{- end }}
       {{- $lxcfs := default (dict) .lxcfs }}
       {{- if and .cvmfsServer $lxcfs.enabled $lxcfs.mountInNotebooks }}
@@ -570,7 +587,7 @@ values: |
           privateIPs: false
         egress: []
       {{- end }}
-      {{- $hasSingleuserEnv := or $wkAuthEnabled $omPublicUrl $omopAtlasUrl $omopAresUrl $omopWebapiUrl $omopCdmVersion $omopHecateUrl $omopShinyUrl $d2ePublicUrl $disableDownloadUIEnabled }}
+      {{- $hasSingleuserEnv := or $wkAuthEnabled $omPublicUrl $omopAtlasUrl $omopAresUrl $omopWebapiUrl $omopCdmVersion $omopHecateUrl $omopShinyUrl $d2ePublicUrl }}
       {{- if $hasSingleuserEnv }}
       extraEnv:
         {{- if $wkAuthEnabled }}
@@ -599,10 +616,6 @@ values: |
         {{- end }}
         {{- if $d2ePublicUrl }}
         SCIDESKTOP_DATA2EVIDENCE_URL: {{ $d2ePublicUrl | quote }}
-        {{- end }}
-        {{- if $disableDownloadUIEnabled }}
-        SCIDESKTOP_DISABLE_DOWNLOADS: "true"
-        NEURODESKTOP_DISABLE_DOWNLOADS: "true"
         {{- end }}
       {{- end }}
       profileList:

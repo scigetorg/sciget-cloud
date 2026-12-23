@@ -18,6 +18,7 @@ options(
 
 Sys.umask("0022")
 setwd(tempdir())
+source("/scripts/ares_checks.R")
 
 suppressPackageStartupMessages({
   library(DBI)
@@ -282,29 +283,26 @@ main <- function() {
 
   if (run_dqd) {
     cat("Running DataQualityDashboard...\n")
-    tryCatch({
-      DataQualityDashboard::executeDqChecks(
-        connectionDetails = ares_cd,
-        cdmDatabaseSchema = cdm_schema,
-        resultsDatabaseSchema = res_schema,
-        vocabDatabaseSchema = vocab_schema,
-        cdmSourceName = source_name,
-        numThreads = num_threads,
-        outputFolder = staged_release_dir,
-        outputFile = "dq-result.json",
-        writeToTable = TRUE,
-        writeToCsv = FALSE,
-        tablesToExclude = c(
-          "CONCEPT", "VOCABULARY", "CONCEPT_ANCESTOR", "CONCEPT_RELATIONSHIP",
-          "CONCEPT_CLASS", "CONCEPT_SYNONYM", "RELATIONSHIP", "DOMAIN",
-          "PACK_CONTENT", "CONCEPT_METADATA", "CONCEPT_RELATIONSHIP_METADATA",
-          "COHORT", "COHORT_DEFINITION"
-        ),
-        cdmVersion = achilles_cdm_ver
-      )
-    }, error = function(e) {
-      cat("WARNING: DQD failed (continuing with Achilles Ares index):", conditionMessage(e), "\n")
-    })
+    dqd <- DataQualityDashboard::executeDqChecks(
+      connectionDetails = ares_cd,
+      cdmDatabaseSchema = cdm_schema,
+      resultsDatabaseSchema = res_schema,
+      vocabDatabaseSchema = vocab_schema,
+      cdmSourceName = source_name,
+      numThreads = num_threads,
+      outputFolder = staged_release_dir,
+      outputFile = "dq-result.json",
+      writeToTable = TRUE,
+      writeToCsv = FALSE,
+      tablesToExclude = c(
+        "CONCEPT", "VOCABULARY", "CONCEPT_ANCESTOR", "CONCEPT_RELATIONSHIP",
+        "CONCEPT_CLASS", "CONCEPT_SYNONYM", "RELATIONSHIP", "DOMAIN",
+        "PACK_CONTENT", "CONCEPT_METADATA", "CONCEPT_RELATIONSHIP_METADATA",
+        "COHORT", "COHORT_DEFINITION"
+      ),
+      cdmVersion = cdm_version
+    )
+    validate_dqd(dqd$CheckResults, file.path(staged_release_dir, "dq-result.json"))
   }
 
   # Keep non-JSON/CSV DQD logs out of the served Ares data directory.
@@ -355,6 +353,8 @@ main <- function() {
     AresIndexer::buildDataQualityHistoryIndex(sourceFolder = staged_source_dir)
     AresIndexer::buildDataSourceHistoryIndex(sourceFolder = staged_source_dir)
     AresIndexer::buildNetworkIndex(sourceFolders = all_source_dirs, outputFolder = staging_root)
+    set_person_total(file.path(staging_root, "index.json"), actual_source_key, release_key,
+                     file.path(staged_release_dir, "person.json"))
     AresIndexer::buildNetworkUnmappedSourceCodeIndex(sourceFolders = all_source_dirs, outputFolder = staging_root)
     AresIndexer::buildDataQualityIndex(sourceFolders = all_source_dirs, outputFolder = staging_root)
     AresIndexer::buildExportQueryIndex(outputFolder = staging_root)

@@ -1,9 +1,42 @@
+{{- $shiny := .Values.ares.shiny | default dict -}}
+{{- if and $shiny.enabled (or (ne (include "omop.aresForwardAuthActive" .) "true") (not .Values.networkPolicy.enabled)) -}}
+{{- fail "ares.shiny requires Ares ingress with JupyterHub ForwardAuth and NetworkPolicy" -}}
+{{- end -}}
 {{- if (.Values.ares).enabled }}
 {{- $ares := .Values.ares -}}
 {{- $secHeaders := `add_header X-Content-Type-Options "nosniff" always;
       add_header Referrer-Policy "strict-origin-when-cross-origin" always;
       add_header X-Frame-Options "SAMEORIGIN" always;
       add_header Content-Security-Policy "frame-ancestors 'self'; connect-src 'self'" always;` -}}
+{{- $shinyProxy := "" -}}
+{{- $shinyApp := "" -}}
+{{- $shinyConf := "" -}}
+{{- if $shiny.enabled -}}
+{{- $shinyApp = required "Missing Shiny application" (.Files.Get "files/shiny-app.R") -}}
+{{- $shinyConf = `run_as shiny;
+server {
+  listen 3838 127.0.0.1;
+  location / {
+    app_dir /srv/workshop;
+    log_dir /var/log/shiny-server;
+  }
+}` -}}
+{{- $shinyProxy = `location = /ares/shiny { return 301 /ares/shiny/; }
+    location ^~ /ares/shiny/ {
+      proxy_pass http://127.0.0.1:3838/;
+      proxy_http_version 1.1;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection "upgrade";
+      proxy_set_header Host $host;
+      proxy_set_header Authorization "";
+      proxy_set_header Cookie "";
+      proxy_set_header X-Forwarded-User "";
+      proxy_read_timeout 3600s;
+      proxy_buffering off;
+    }
+
+    ` -}}
+{{- end -}}
 {{- $nginxTemplate := `
 worker_processes auto;
 pid /tmp/nginx.pid;
@@ -35,7 +68,7 @@ http {
     add_header X-Frame-Options "SAMEORIGIN" always;
     add_header Content-Security-Policy "frame-ancestors 'self'; connect-src 'self'" always;
 
-    location = /healthz {
+    __SHINY__location = /healthz {
       access_log off;
       return 200 "ok\n";
     }
@@ -94,7 +127,7 @@ http {
   }
 }
 ` -}}
-{{- $nginxConf := replace "__SEC_HEADERS__" $secHeaders $nginxTemplate -}}
+{{- $nginxConf := replace "__SEC_HEADERS__" $secHeaders $nginxTemplate | replace "__SHINY__" $shinyProxy -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -105,6 +138,12 @@ metadata:
 data:
   nginx.conf: |
 {{ $nginxConf | indent 4 }}
+  {{- if $shiny.enabled }}
+  app.R: |
+{{ $shinyApp | indent 4 }}
+  shiny-server.conf: |
+{{ $shinyConf | indent 4 }}
+  {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -127,7 +166,7 @@ spec:
         app: omop-ares
         {{- include "omop.labels" . | nindent 8 }}
       annotations:
-        checksum/config: {{ $nginxConf | sha256sum | quote }}
+        checksum/config: {{ printf "%s%s%s" $nginxConf $shinyApp $shinyConf | sha256sum | quote }}
     spec:
       automountServiceAccountToken: false
       {{- with .Values.nodeSelector }}
@@ -180,7 +219,39 @@ spec:
               mountPath: /tmp
             - name: cache
               mountPath: /var/cache/nginx
+        {{- if $shiny.enabled }}
+        - name: shiny
+          image: {{ $shiny.image | quote }}
+          command: ["/usr/bin/shiny-server", "/etc/shiny-server/shiny-server.conf"]
+          securityContext:
+            runAsUser: 997
+            runAsGroup: 997
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          env:
+            - {name: HOME, value: /tmp}
+          startupProbe:
+            httpGet: {path: /ares/shiny/, port: 8080}
+            timeoutSeconds: 10
+            periodSeconds: 10
+            failureThreshold: 12
+          resources:
+            {{- toYaml $shiny.resources | nindent 12 }}
+          volumeMounts:
+            - {name: nginx-config, mountPath: /srv/workshop/app.R, subPath: app.R, readOnly: true}
+            - {name: nginx-config, mountPath: /etc/shiny-server/shiny-server.conf, subPath: shiny-server.conf, readOnly: true}
+            - {name: ares-data, mountPath: /var/lib/ares-data, readOnly: true}
+            - {name: shiny-tmp, mountPath: /tmp}
+            - {name: shiny-logs, mountPath: /var/log/shiny-server}
+            - {name: shiny-state, mountPath: /var/lib/shiny-server}
+        {{- end }}
       volumes:
+        {{- if $shiny.enabled }}
+        - {name: shiny-tmp, emptyDir: {}}
+        - {name: shiny-logs, emptyDir: {}}
+        - {name: shiny-state, emptyDir: {}}
+        {{- end }}
         - name: nginx-config
           configMap:
             name: omop-ares-config
@@ -241,6 +312,8 @@ metadata:
     app: omop-ares-indexer
     {{- include "omop.labels" . | nindent 4 }}
 data:
+  ares_checks.R: |
+{{ .Files.Get "files/ares_checks.R" | indent 4 }}
   ares_index.R: |
 {{ .Files.Get "files/ares_index.R" | indent 4 }}
 ---

@@ -292,6 +292,19 @@ empty PVC. When rotating database passwords on existing volumes:
    - ATLAS 3 OIDC sign-in works for AAF and approved GitHub users, rejects
      unapproved/revoked Hub users, and isolates user cohorts/concept sets when
      `auth.defaultGlobalReadPermissions: false`.
+   - With a signed-in Hub session and no ATLAS session, open
+     `https://omop.example.org/atlas/#/cohorts`. Confirm the browser returns
+     to the cohort list without a provider click. Check that the one-time
+     code exchange, `/WebAPI/user/me`, and cohort request succeed. Repeat
+     after the ATLAS session expires and check that explicit logout leaves
+     the tab signed out.
+
+When JupyterHub SSO is enabled, Caddy adds a same-origin script to the ATLAS
+HTML shell. On a WebAPI `401`, it starts sign-in only if WebAPI lists OpenID
+as the sole provider. ATLAS handles the callback and restores the route saved
+in the tab's session storage. Automatic attempts are limited to one per minute
+per tab. Failed callbacks leave manual sign-in available. Database login and
+the SciDesktop launch URL are unchanged.
 
 ## Building shared reference assets, repeatable operator Jobs & benchmarking
 
@@ -341,6 +354,13 @@ empty PVC. When rotating database passwords on existing volumes:
   (`cdmPostgres.bootstrapJob`, `cdmPostgres.seedJob`, `atlas.sourceRegisterJob`,
   `ares.indexerJob`, `usagiIndexJob`) or `kubectl port-forward` for maintenance.
 - **WebAPI vocabulary search benchmark (`scripts/omop/bench_vocab_search.py`):**
+  Before benchmarking, run with `--smoke-test`, the registered `--source-key`
+  and the authenticated session supplied via the existing token environment
+  variable. This checks anonymous denial and requires hits for both aspirin
+  and diabetes. In ATLAS, repeat both searches after SSO and inspect concept
+  details. The SSO helper resolves the demo placeholder only when WebAPI
+  returns one vocabulary-capable source. Explicit source selections stay intact.
+
   Benchmarks WebAPI `/vocabulary/<sourceKey>/search` (or direct PostgreSQL
   `pg_trgm` queries) across workshop concurrency levels and evaluates the
   `p95 > 2000 ms` trigger before deciding whether Solr or Hecate is needed:
@@ -391,16 +411,60 @@ do **not** enforce:
     allowlist public GitHub IPs, which are an upload channel).
   - Residual network risk: DNS exfiltration via CoreDNS remains possible unless
     paired with DNS inspection/RPZ in Phase 2.
-- **`jupyter.disableDownloadUI.enabled: true` (casual-download UI friction):**
-  - Disables `@jupyterlab/filebrowser-extension:download` via a read-only
-    `page_config.json` mount and exports `SCIDESKTOP_DISABLE_DOWNLOADS=true` and
-    `NEURODESKTOP_DISABLE_DOWNLOADS=true` (honoured by `omopdesktop` image
-    VNC/Guacamole clipboard/file-transfer configuration).
-  - **Limitation:** This is **UI friction, not an airtight DLP boundary**.
-    JupyterLab requires `/api/contents` to operate, terminals and R/Python
-    kernels print output to the browser, and browser copy/paste or screen
-    capture cannot be prevented by pod config alone. Keep Phase 1 strictly
-    limited to synthetic and open data until Phase 2 perimeter controls land.
+### Scoped training controls
+
+On shared hubs, give the OMOP profile its own image name. Set
+`jupyter.disableDownloadUI.onlyForImages` to that repository. An empty list
+keeps the legacy hub-wide scope. The hook mounts the Lab policy and sets
+desktop transfer flags only in matching pods. Changes take effect on new spawns.
+
+```yaml
+jupyter:
+  disableDownloadUI:
+    enabled: true
+    onlyForImages: [ghcr.io/scigetorg/omopdesktop]
+    blockFileRoutes: true
+omop:
+  atlas:
+    blockDownloads: true
+```
+
+The Lab policy disables file downloads and notebook exports. The optional
+server policy rejects raw `/files/` and `/nbconvert/` requests, including inline
+files linked through those routes. The ATLAS policy hides the chart and CSV
+controls and uses the browser sandbox to block downloads from the page.
+Check the browser after sign-in and verify a second desktop profile remains
+unaffected. Contents API access, kernels, clipboard and screenshots can still
+transfer information. Use only synthetic and approved open data.
+
+### Training exercises and report updates
+
+Run `scripts/omop/training_analysis.sql` with psql as `omop_etl` on a seeded
+synthetic database with default schema names. Run
+`scripts/omop/check_training_analysis.sql` as `omop_reader`. The
+`training_analysis` views expose selected fields, keep only standard valid
+primary event concepts and omit orphan periods. Missing demographic, unit or
+value concepts become NULL. The original CDM, including source values, stays
+available to the same reader for data quality exercises. These views do not
+enforce isolation or correct every limitation of the source fixture.
+
+Copy `examples/omop-vre/workshop` to the shared ETL source volume as
+`workshop-cdm55`. Follow its README to generate the Rabbit-in-a-Hat custom
+target and build the two-table synthetic dbt exercise. The project uses local
+DuckDB and built-in dbt tests. It does not install upstream dbt-synthea or dqdbt.
+
+The reporting job uses the configured CDM version for DQD. Achilles 1.7.2
+requires the 5.4 SQL branches for analyses 1203 and 1900 on CDM 5.5. Quality
+failures remain in the report. SQL errors, missing output or exceptions stop
+publication. Ares uses the published Achilles person summary for the current
+release and leaves small-cell suppression intact.
+
+Set `omop.ares.shiny.enabled: true` to serve the reviewed app in
+`charts/omop/files/shiny-app.R` at `/ares/shiny/`. This requires authenticated
+Ares ingress and network policies. The desktop launcher uses the same URL.
+Shiny Server listens on loopback, reads aggregate report data and receives
+no database credentials. Publish app updates through chart review. The
+application shares an origin with ATLAS, so never mount user-writable app code.
 
 ## Backups and recovery
 

@@ -89,6 +89,8 @@ egressLockdown:
 
 disableDownloadUI:
   enabled: false
+  onlyForImages: []
+  blockFileRoutes: false
 
 omopStorage:
   onlyForImages: []
@@ -1303,9 +1305,8 @@ jupyterhub:
             "    f.write(line)\n"
             "os.chmod(str(out), 0o600)\n"
         )
-        _DISABLE_DOWNLOAD_UI = bool(
-            (get_config("custom.disableDownloadUI", {}) or get_config("disableDownloadUI", {}) or {}).get("enabled", False)
-        )
+        _DOWNLOAD_CFG = get_config("custom.disableDownloadUI", {}) or get_config("disableDownloadUI", {}) or {}
+        _DOWNLOAD_IMAGES = tuple(_DOWNLOAD_CFG.get("onlyForImages") or [])
 
         def _omop_prune(pod, vol_name):
             pod.spec.volumes = [
@@ -1564,13 +1565,22 @@ jupyterhub:
                     "catalogs.json",
                     "/etc/sciget/catalogs.json",
                 )
-            if _DISABLE_DOWNLOAD_UI:
+            if _DOWNLOAD_CFG.get("enabled") and _omop_matches_prefixes(pod, _DOWNLOAD_IMAGES):
+                _omop_set_env(pod, "SCIDESKTOP_DISABLE_DOWNLOADS", "true")
+                _omop_set_env(pod, "NEURODESKTOP_DISABLE_DOWNLOADS", "true")
+                if _DOWNLOAD_CFG.get("blockFileRoutes"):
+                    policy = "/etc/sciget/jupyter-download-policy"
+                    _omop_attach_ro_cm_dir(pod, "download-policy", "jupyter-disable-download-ui", policy)
+                    notebook = next(ct for ct in pod.spec.containers if ct.name == "notebook")
+                    previous = next((e.value for e in notebook.env if e.name == "JUPYTER_CONFIG_PATH"), "")
+                    paths = [p for p in (previous or "").split(":") if p and p != policy]
+                    _omop_set_env(pod, "JUPYTER_CONFIG_PATH", ":".join([policy, *paths]))
                 _omop_attach_ro_cm_file(
                     pod,
                     "disable-download-ui",
                     "jupyter-disable-download-ui",
                     "page_config.json",
-                    "/etc/jupyter/labconfig/page_config.json",
+                    "/etc/jupyter/labconfig/page_config.d/sciget-download.json",
                 )
             return pod
 
