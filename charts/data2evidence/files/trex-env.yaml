@@ -3,7 +3,9 @@ HOME: /home/node
 BASE_PATH: /trex
 SCHEMA_DIR: /usr/src/core/schema
 PLUGINS_PATH: /usr/src/data/plugins
-PLUGINS_DEV_PATH: /usr/src/plugins-dev:/usr/src/bundled-plugins
+# Paths load in order and merge portal menu entries by route, so the chart's
+# defaults must stay after the bundled plugins.
+PLUGINS_DEV_PATH: /usr/src/plugins-dev:/usr/src/bundled-plugins:/usr/src/chart-plugins
 D2E_COMPAT: "true"
 TPM_USE_NODE_MODULES: "false"
 TREX_EXTENSIONS_PATH: /usr/src/node_modules/@trex

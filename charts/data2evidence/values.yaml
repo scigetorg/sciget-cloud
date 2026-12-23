@@ -126,6 +126,11 @@ ingress:
   className: traefik
   annotations: {}
 
+# Sign-in address of the OMOP ATLAS, https://<omop host>/WebAPI/user/login/openid.
+# Target of the portal's "Switch to ATLAS" button. Needs jupyterhubAuth.enabled.
+# charts/apps sets it. Empty keeps /atlas/ blocked.
+atlasLoginUrl: ""
+
 # Requires d2e-hub-auth and the matching JupyterHub service registration.
 jupyterhubAuth:
   enabled: false

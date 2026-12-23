@@ -258,6 +258,59 @@ class Data2EvidenceHelmRenderTest(unittest.TestCase):
         for path in ("/d2e/jobplugins/*", "/d2e/jobplugins/prefect", "job-history"):
             self.assertNotIn(path, gateway)
 
+    def test_unsupported_tabs_are_off_by_default(self):
+        for auth in ("", ",jupyterhubAuth.enabled=true,"
+                         "jupyterhubAuth.hubPublicUrl=https://hub.example.org"):
+            docs = _helm_template(["d2e", "charts/data2evidence", "--set",
+                                   "existingSecret=runtime,domain=d2e.example.org" + auth])
+            by_name = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+            pod = by_name["Deployment", "d2e-trex"]["spec"]["template"]["spec"]
+            trex = next(c for c in pod["containers"] if c["name"] == "trex")
+            paths = next(e["value"] for e in trex["env"] if e["name"] == "PLUGINS_DEV_PATH").split(":")
+            mount = next(m for m in trex["volumeMounts"]
+                         if m["mountPath"].startswith("/usr/src/chart-plugins/"))
+            self.assertTrue(mount["readOnly"])
+            annotations = by_name["Deployment", "d2e-trex"]["spec"]["template"]["metadata"]["annotations"]
+            self.assertRegex(annotations["checksum/portal-defaults"], r"^[0-9a-f]{64}$")
+            volume = next(v for v in pod["volumes"] if v["name"] == mount["name"])
+            overlay = json.loads(
+                by_name["ConfigMap", volume["configMap"]["name"]]["data"]["package.json"])
+            # Later entries win when Trex merges menu items by route.
+            self.assertEqual(paths[-1], str(pathlib.PurePosixPath(mount["mountPath"]).parent))
+            self.assertIn("/usr/src/bundled-plugins", paths[:-1])
+            self.assertEqual(overlay["trex"], {"ui": {"uiplugins": {"researcher": [
+                {"route": "analysis", "defaultEnabled": False},
+                {"route": "notebook", "defaultEnabled": False}]}}})
+            gateway = by_name["ConfigMap", "d2e-gateway"]["data"]["Caddyfile"]
+            for api in ("analysisflow", "system-portal/notebook", "code-suggestion"):
+                self.assertNotIn(api, gateway)
+
+    def test_atlas_button_only_redirects_to_the_omop_sign_in(self):
+        target = "https://omop.example.org/WebAPI/user/login/openid"
+        hub = ",jupyterhubAuth.enabled=true,jupyterhubAuth.hubPublicUrl=https://hub.example.org"
+
+        def gateway(extra):
+            docs = _helm_template(["d2e", "charts/data2evidence", "--set",
+                                   "existingSecret=runtime,domain=d2e.example.org" + extra])
+            return next(d for d in docs if d["kind"] == "ConfigMap"
+                        and d["metadata"]["name"] == "d2e-gateway")["data"]["Caddyfile"]
+
+        for off in ("", hub, f",atlasLoginUrl={target}"):
+            self.assertNotIn("/atlas/", gateway(off))
+        config = gateway(f"{hub},atlasLoginUrl={target}")
+        matcher = config.split("@atlas {")[1].split("}")[0].split()
+        self.assertEqual(matcher, ["method", "GET", "HEAD", "path", "/atlas/"])
+        block = config.split("handle @atlas {")[1].split("\n\t}")[0]
+        self.assertEqual([line.strip() for line in block.strip().splitlines()],
+                         ["header Referrer-Policy no-referrer", f"redir {target}# 302"])
+        for bad in ("http://omop.example.org/WebAPI/user/login/openid",
+                    "https://user@omop.example.org/WebAPI/user/login/openid",
+                    "https://omop.example.org:8443/WebAPI/user/login/openid",
+                    "https://omop.example.org/atlas/", target + "?next=x", target + "#x",
+                    "https://{http.request.host}/WebAPI/user/login/openid"):
+            with self.subTest(bad), self.assertRaisesRegex(AssertionError, "atlasLoginUrl"):
+                gateway(f"{hub},atlasLoginUrl={bad}".replace("{http", "\\{http").replace("host}", "host\\}"))
+
     def test_worker_only_cohort_generation_never_reaches_trex(self):
         gateway = (REPO_ROOT / "charts/data2evidence/files/Caddyfile").read_text()
         block = gateway.split("handle @generate {")[1].split("\n\t}")[0]
@@ -351,6 +404,23 @@ class Data2EvidenceAppsWiringTest(unittest.TestCase):
             path.write_text(yaml.safe_dump(d2e))
             docs = _helm_template(["data2evidence", "charts/data2evidence", "-f", str(path)])
         self.assertIn("Ingress", {d["kind"] for d in docs})
+
+    def test_atlas_button_matches_the_desktop_launcher(self):
+        base = self.PUBLIC + "omop.cdmPostgres.allowTrainingPortal=true,"
+        for domain in ("", "omop.domain=null,"):
+            values = self.render(base + domain + "omop.ingress.enabled=true")
+            env = values["jupyter"]["jupyterhub"]["singleuser"]["extraEnv"]
+            url = values["data2evidence"]["atlasLoginUrl"]
+            self.assertTrue(url.endswith("/WebAPI/user/login/openid"))
+            self.assertEqual(url, env["SCIDESKTOP_ATLAS_URL"])
+        for off in ("omop.ingress.enabled=false",
+                    "omop.ingress.enabled=true,omop.atlas.enabled=false",
+                    "omop.ingress.enabled=true,omop.jupyterhubAuth.enabled=false",
+                    "omop.enabled=false,omop.ingress.enabled=true",
+                    "omop.ingress.enabled=true,data2evidence.jupyterhubAuth.enabled=false,"
+                    "data2evidence.experimental.allowPublicNativeAuth=true"):
+            with self.subTest(off):
+                self.assertNotIn("atlasLoginUrl", self.render(base + off)["data2evidence"])
 
     def test_public_launcher_requires_acknowledgement_and_hub_sign_in(self):
         base = self.PUBLIC + "omop.cdmPostgres.allowTrainingPortal=true,"

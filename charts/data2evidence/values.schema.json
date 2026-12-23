@@ -5,6 +5,10 @@
     "domain": { "type": "string" },
     "email": { "type": "string" },
     "existingSecret": { "type": "string" },
+    "atlasLoginUrl": {
+      "type": "string",
+      "pattern": "^(https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?/WebAPI/user/login/openid)?$"
+    },
     "jupyterhubAuth": {
       "type": "object",
       "properties": {
