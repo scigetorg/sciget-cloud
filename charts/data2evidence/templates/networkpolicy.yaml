@@ -1,6 +1,49 @@
 {{- if .Values.networkPolicy.enabled }}
 {{- $ingressNs := default "traefik" .Values.networkPolicy.ingressNamespace -}}
 {{- $cdm := .Values.cdmDatabase | default dict -}}
+# Namespace-wide default-deny baseline for data2evidence pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: d2e-default-deny
+  labels:
+    {{- include "d2e.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress: []
+{{- if .Values.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: d2e-acme-http01-solver
+  labels:
+    {{- include "d2e.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      acme.cert-manager.io/http01-solver: "true"
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ingressNs | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8089
+  egress: []
+{{- end }}
+---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -96,8 +139,50 @@ spec:
         - podSelector:
             matchLabels:
               app: d2e-trex
+        {{- if (.Values.postgresBackup).enabled }}
+        - podSelector:
+            matchLabels:
+              app: d2e-postgres-backup
+        {{- end }}
       ports:
         - protocol: TCP
           port: 5432
   egress: []
+{{- if (.Values.postgresBackup).enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: d2e-postgres-backup
+  labels:
+    {{- include "d2e.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: d2e-postgres-backup
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app: d2e-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+{{- end }}
 {{- end }}
