@@ -529,6 +529,17 @@ class OmopOidcBridgeTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_forwardauth_allowed_prefixes_supports_shiny_and_rejects_traversal(self) -> None:
+        allowed = ("/ares", "/shiny")
+        self.assertEqual(bridge.sanitize_ares_next_path("/shiny/", allowed), "/shiny/")
+        self.assertEqual(bridge.sanitize_ares_next_path("/shiny/app?tab=dqd", allowed), "/shiny/app?tab=dqd")
+        self.assertEqual(bridge.sanitize_ares_next_path("/ares/data", allowed), "/ares/data")
+        # Traversal, external URLs, and unallowlisted prefixes must fall back to the first prefix.
+        self.assertEqual(bridge.sanitize_ares_next_path("/shiny/../atlas/", allowed), "/ares/")
+        self.assertEqual(bridge.sanitize_ares_next_path("/shiny/%2e%2e/atlas/", allowed), "/ares/")
+        self.assertEqual(bridge.sanitize_ares_next_path("/atlas/", allowed), "/ares/")
+        self.assertEqual(bridge.sanitize_ares_next_path("https://evil.example/shiny/", allowed), "/ares/")
+
 
 if __name__ == "__main__":
     unittest.main()

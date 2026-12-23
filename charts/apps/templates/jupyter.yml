@@ -118,8 +118,12 @@
 {{- if hasKey $omopAres "enabled" }}{{- $omopAresEnabled = $omopAres.enabled }}{{- end -}}
 {{- $omopAresIngress := default (dict) (get $omopAres "ingress") -}}
 {{- $omopAresPublic := and $omopEnabled $omopAresEnabled (default false (get $omopAresIngress "enabled")) -}}
+{{- $omopShiny := default (dict) (get $omop "shiny") -}}
+{{- $omopShinyEnabled := default false (get $omopShiny "enabled") -}}
+{{- $omopShinyIngress := default (dict) (get $omopShiny "ingress") -}}
+{{- $omopShinyPublic := and $omopEnabled $omopShinyEnabled (default false (get $omopShinyIngress "enabled")) -}}
 {{- $omopAuth := default (dict) (get $omop "jupyterhubAuth") -}}
-{{- $omopAuthEnabled := and $omopEnabled (or $omopIngressEnabled $omopAresPublic) (default false (get $omopAuth "enabled")) -}}
+{{- $omopAuthEnabled := and $omopEnabled (or $omopIngressEnabled $omopAresPublic $omopShinyPublic) (default false (get $omopAuth "enabled")) -}}
 {{- $omopPathPrefix := trimSuffix "/" (default "/jh-auth" (get $omopAuth "pathPrefix")) -}}
 {{- $omopClientId := default "service-omop" (get $omopAuth "clientId") -}}
 {{- $omopHubSecretName := default "omop-oauth-secret" (get $omopAuth "hubSecretName") -}}
@@ -139,6 +143,12 @@
 {{- $omopShinyUrl := ternary (trim (default "" (get $omop "shinyUrl"))) "" $omopEnabled -}}
 {{- if and $omopShinyUrl (not (regexMatch "^https://[^\\s/@]+(:[0-9]+)?(/.*)?$" $omopShinyUrl)) -}}
 {{- fail (printf "omop.shinyUrl must be an https:// URL without embedded credentials (got %q)" $omopShinyUrl) -}}
+{{- end -}}
+{{- if and $omopShinyUrl $omopShinyPublic -}}
+{{- fail "omop: set EITHER omop.shinyUrl OR in-cluster omop.shiny.enabled=true + omop.shiny.ingress.enabled=true, never both" -}}
+{{- end -}}
+{{- if and (not $omopShinyUrl) $omopShinyPublic -}}
+{{- $omopShinyUrl = printf "https://%s/shiny/" $omopDomain -}}
 {{- end -}}
 {{- $omopCdm := default (dict) (get $omop "cdmPostgres") -}}
 {{- range $lk, $_ := (default (dict) (get $omopCdm "jupyterPodLabels")) -}}

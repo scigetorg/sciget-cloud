@@ -83,6 +83,13 @@ spec:
                   name: {{ $secretName }}
                   key: cdm-ares-password
             {{- end }}
+            {{- if and (.Values.shiny).enabled (.Values.shiny).connectResultsDb }}
+            - name: CDM_SHINY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-shiny-password
+            {{- end }}
           resources:
             requests:
               cpu: 100m

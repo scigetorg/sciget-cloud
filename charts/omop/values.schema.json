@@ -120,6 +120,23 @@
         }
       }
     },
+    "shiny": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "image": { "type": "string" },
+        "resultsPvcName": { "type": "string" },
+        "resultsSubPath": { "type": "string" },
+        "connectResultsDb": { "type": "boolean" },
+        "port": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+        "ingress": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" }
+          }
+        }
+      }
+    },
     "jupyterhubAuth": {
       "type": "object",
       "properties": {

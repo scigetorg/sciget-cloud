@@ -27,6 +27,7 @@
 {{- $allowScratchWrite := default false $cdm.allowReaderScratchWrite -}}
 {{- $allowD2e := default false $cdm.allowData2Evidence -}}
 {{- $allowAres := or (default false $cdm.allowAresReporter) (default false ((.Values.ares).indexerJob).enabled) -}}
+{{- $allowShiny := and (default false (.Values.shiny).enabled) (default false (.Values.shiny).connectResultsDb) -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -47,6 +48,9 @@ data:
     {{- if $allowAres }}
     : "${CDM_ARES_PASSWORD:?CDM_ARES_PASSWORD must be set when allowAresReporter=true or ares.indexerJob.enabled=true}"
     {{- end }}
+    {{- if $allowShiny }}
+    : "${CDM_SHINY_PASSWORD:?CDM_SHINY_PASSWORD must be set when shiny.enabled=true and shiny.connectResultsDb=true}"
+    {{- end }}
     PG_CONN_ARGS=(--username "${POSTGRES_USER:-postgres}")
     if [[ -n "${PGHOST:-}" ]]; then
       PG_CONN_ARGS+=(--host "$PGHOST" --port "${PGPORT:-5432}")
@@ -60,6 +64,9 @@ data:
       {{- end }}
       {{- if $allowAres }}
       -v ares_pw="$CDM_ARES_PASSWORD" \
+      {{- end }}
+      {{- if $allowShiny }}
+      -v shiny_pw="$CDM_SHINY_PASSWORD" \
       {{- end }}
       <<'SQL'
     SELECT format('CREATE ROLE omop_etl LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', :'etl_pw')
@@ -93,6 +100,15 @@ data:
     SELECT format('ALTER ROLE omop_ares WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE CONNECTION LIMIT {{ $aresConn }} PASSWORD %L', :'ares_pw')\gexec
     ALTER ROLE omop_ares SET statement_timeout = {{ $aresTimeout | squote }};
     ALTER ROLE omop_ares SET temp_file_limit = {{ $aresTemp | squote }};
+    {{- end }}
+
+    {{- if $allowShiny }}
+    SELECT format('CREATE ROLE omop_shiny LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE CONNECTION LIMIT 20 PASSWORD %L', :'shiny_pw')
+    WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'omop_shiny')\gexec
+    SELECT format('ALTER ROLE omop_shiny WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE CONNECTION LIMIT 20 PASSWORD %L', :'shiny_pw')\gexec
+    ALTER ROLE omop_shiny SET statement_timeout = '2min';
+    ALTER ROLE omop_shiny SET temp_file_limit = '1GB';
+    ALTER ROLE omop_shiny SET default_transaction_read_only = on;
     {{- end }}
 
     SELECT 'CREATE DATABASE {{ $db }} OWNER omop_etl'
@@ -232,6 +248,20 @@ data:
     {{- if $allowAres }}
     GRANT SELECT ON TABLE {{ $cdmSchema }}.sciget_vre_metadata TO omop_ares;
     {{- end }}
+    {{- if $allowShiny }}
+    -- Dedicated read-only Shiny results viewer role: SELECT on results schema only.
+    GRANT CONNECT ON DATABASE {{ $db }} TO omop_shiny;
+    GRANT USAGE ON SCHEMA {{ $resultsSchema }} TO omop_shiny;
+    GRANT SELECT ON ALL TABLES IN SCHEMA {{ $resultsSchema }} TO omop_shiny;
+    ALTER DEFAULT PRIVILEGES FOR ROLE omop_etl IN SCHEMA {{ $resultsSchema }}
+      GRANT SELECT ON TABLES TO omop_shiny;
+    ALTER DEFAULT PRIVILEGES FOR ROLE omop_webapi IN SCHEMA {{ $resultsSchema }}
+      GRANT SELECT ON TABLES TO omop_shiny;
+    {{- if $allowAres }}
+    ALTER DEFAULT PRIVILEGES FOR ROLE omop_ares IN SCHEMA {{ $resultsSchema }}
+      GRANT SELECT ON TABLES TO omop_shiny;
+    {{- end }}
+    {{- end }}
     SQL
 ---
 apiVersion: apps/v1
@@ -324,6 +354,14 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: cdm-ares-password
+                  optional: true
+            {{- end }}
+            {{- if $allowShiny }}
+            - name: CDM_SHINY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-shiny-password
                   optional: true
             {{- end }}
           startupProbe:

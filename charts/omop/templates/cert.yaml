@@ -1,4 +1,4 @@
-{{- $anyIngress := or ((.Values.ingress).enabled) (and ((.Values.ares).enabled) (((.Values.ares).ingress).enabled)) -}}
+{{- $anyIngress := eq (include "omop.anyIngress" .) "true" -}}
 {{- if $anyIngress }}
 {{- $tls := .Values.tls | default dict -}}
 {{- $issuer := default "letsencrypt" (get $tls "issuerName") -}}

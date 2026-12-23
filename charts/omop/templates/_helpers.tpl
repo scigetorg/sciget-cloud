@@ -27,11 +27,16 @@ app.kubernetes.io/part-of: omop
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
-{{- define "omop.oidcActive" -}}
-{{- $jh := .Values.jupyterhubAuth | default dict -}}
+{{- define "omop.anyIngress" -}}
 {{- $atlasPublic := and ((.Values.atlas).enabled) ((.Values.ingress).enabled) -}}
 {{- $aresPublic := and ((.Values.ares).enabled) (((.Values.ares).ingress).enabled) -}}
-{{- if and (or $atlasPublic $aresPublic) $jh.enabled -}}true{{- else -}}false{{- end -}}
+{{- $shinyPublic := and ((.Values.shiny).enabled) (((.Values.shiny).ingress).enabled) -}}
+{{- if or $atlasPublic $aresPublic $shinyPublic -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{- define "omop.oidcActive" -}}
+{{- $jh := .Values.jupyterhubAuth | default dict -}}
+{{- if and (eq (include "omop.anyIngress" .) "true") $jh.enabled -}}true{{- else -}}false{{- end -}}
 {{- end -}}
 
 {{- define "omop.aresForwardAuthActive" -}}
@@ -39,6 +44,17 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- $ares := .Values.ares | default dict -}}
 {{- $aresIng := $ares.ingress | default dict -}}
 {{- if and $ares.enabled $aresIng.enabled $jh.enabled (not (default false $ares.allowPublicReadOnly)) -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{- define "omop.shinyForwardAuthActive" -}}
+{{- $jh := .Values.jupyterhubAuth | default dict -}}
+{{- $shiny := .Values.shiny | default dict -}}
+{{- $shinyIng := $shiny.ingress | default dict -}}
+{{- if and $shiny.enabled $shinyIng.enabled $jh.enabled -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{- define "omop.forwardAuthActive" -}}
+{{- if or (eq (include "omop.aresForwardAuthActive" .) "true") (eq (include "omop.shinyForwardAuthActive" .) "true") -}}true{{- else -}}false{{- end -}}
 {{- end -}}
 
 {{- define "omop.validateAdminLogins" -}}

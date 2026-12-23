@@ -42,6 +42,10 @@ values: |
   ares:
     {{- toYaml (pick . "enabled" "allowPublicReadOnly" "persistence" "resources" "ingress" "indexerJob") | nindent 4 }}
   {{- end }}
+  {{- with .shiny }}
+  shiny:
+    {{- toYaml (pick . "enabled" "image" "resultsPvcName" "resultsSubPath" "connectResultsDb" "port" "ingress" "resources") | nindent 4 }}
+  {{- end }}
   {{- with .jupyterhubAuth }}
   jupyterhubAuth:
     {{- $picked := pick . "enabled" "image" "pathPrefix" "hubInternalUrl" "hubNamespace" "clientId" "oidcClientId" "internalOidcEndpoints" "exposeOidcDiscovery" "allowConfidentialNoPkce" "allowProvisionDomains" "usernameEmailDomain" "idTokenTtlSeconds" "refreshIdleTtlSeconds" "refreshAbsoluteTtlSeconds" "aresSessionTtlSeconds" "aresRevalidateSeconds" "resources" }}
