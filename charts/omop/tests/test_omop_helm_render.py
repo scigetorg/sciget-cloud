@@ -463,6 +463,8 @@ class OmopHelmRenderTest(unittest.TestCase):
                     self.assertEqual(mount["subPath"], "atlas-sso.js")
                     self.assertEqual(data["atlas-sso.js"], (REPO_ROOT / "charts/omop/files/atlas-sso.js").read_text())
                     self.assertIn("script-src 'self'", data["Caddyfile"])
+                    self.assertIn("path /config/plugins.json", data["Caddyfile"])
+                    self.assertIn("not file /plugins/", data["Caddyfile"])
 
     def test_apps_atlas_url_matches_auth_mode_and_atlas_provider(self):
         ex = REPO_ROOT / "examples" / "openstack-magnum"

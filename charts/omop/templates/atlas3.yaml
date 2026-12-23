@@ -57,7 +57,7 @@
 ` -}}
 {{- if $oidcEnabled -}}
 {{- $caddyfile = printf "%s%s" $caddyfile `
-			# Only template the shell. Keep the image's hashed asset references intact.
+			# Keep the image's hashed asset references intact.
 			@shell path / /index.html
 			handle @shell {
 				header Content-Type "text/html; charset=utf-8"
@@ -65,6 +65,22 @@
 				respond <<HTML
 				{{ readFile "/index.html" | replace "</head>" "<script src='/atlas/atlas-sso.js'></script></head>" }}
 				HTML
+			}
+
+			# ATLAS 3.0.2 advertises demo scripts it does not ship. Preserve the
+			# manifest settings and leave images with installed plugins untouched.
+			@noPlugins {
+				path /config/plugins.json
+				not file /plugins/
+			}
+			handle @noPlugins {
+				header Content-Type "application/json"
+				templates {
+					mime application/json
+				}
+				respond <<JSON
+				{{ $manifest := readFile "/config/plugins.json" | fromJson }}{{ set $manifest "plugins" (list) | toJson }}
+				JSON
 			}
 ` -}}
 {{- end -}}
