@@ -2,10 +2,15 @@
 {{- $jh := .Values.jupyterhubAuth | default dict -}}
 {{- $ares := .Values.ares | default dict -}}
 {{- $aresIngress := $ares.ingress | default dict -}}
+{{- $shiny := .Values.shiny | default dict -}}
+{{- $shinyIngress := $shiny.ingress | default dict -}}
 {{- $atlasPublic := and (.Values.atlas).enabled (.Values.ingress).enabled -}}
 {{- $aresPublic := and $ares.enabled $aresIngress.enabled -}}
+{{- $shinyPublic := and $shiny.enabled $shinyIngress.enabled -}}
 {{- $oidcActive := eq (include "omop.oidcActive" .) "true" -}}
 {{- $aresForwardAuth := eq (include "omop.aresForwardAuthActive" .) "true" -}}
+{{- $shinyForwardAuth := eq (include "omop.shinyForwardAuthActive" .) "true" -}}
+{{- $forwardAuth := eq (include "omop.forwardAuthActive" .) "true" -}}
 {{- $secretName := default "omop-tls" (get (.Values.tls | default dict) "secretName") -}}
 {{- $pathPrefix := trimSuffix "/" (default "/jh-auth" $jh.pathPrefix) -}}
 {{- $ingressClass := default "traefik" (.Values.ingress).className -}}
@@ -44,6 +49,15 @@
 {{- end -}}
 {{- if and $aresForwardAuth (ne $ingressClass "traefik") -}}
 {{- fail "omop.ares.ingress.enabled=true with JupyterHub ForwardAuth requires ingress.className=traefik" -}}
+{{- end -}}
+{{- end -}}
+
+{{- if $shinyPublic }}
+{{- if not $jh.enabled -}}
+{{- fail "omop.shiny.ingress.enabled=true requires jupyterhubAuth.enabled=true (fail-closed: never expose shared Shiny results viewer publicly without JupyterHub ForwardAuth)" -}}
+{{- end -}}
+{{- if ne $ingressClass "traefik" -}}
+{{- fail "omop.shiny.ingress.enabled=true with JupyterHub ForwardAuth requires ingress.className=traefik" -}}
 {{- end -}}
 {{- end -}}
 
@@ -111,7 +125,7 @@ spec:
                 name: omop-jh-auth
                 port:
                   number: 8080
-          {{- if $aresForwardAuth }}
+          {{- if $forwardAuth }}
           - path: {{ printf "%s/ares-login" $pathPrefix }}
             pathType: Exact
             backend:
@@ -225,9 +239,7 @@ spec:
                   number: 8080
 {{- end }}
 
-{{- if $aresPublic }}
-{{- $domain := required "omop.domain must be set" .Values.domain }}
-{{- if $aresForwardAuth }}
+{{- if $forwardAuth }}
 ---
 apiVersion: traefik.io/v1alpha1
 kind: Middleware
@@ -242,6 +254,9 @@ spec:
     authResponseHeaders:
       - X-Forwarded-User
 {{- end }}
+
+{{- if $aresPublic }}
+{{- $domain := required "omop.domain must be set" .Values.domain }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -276,4 +291,79 @@ spec:
                 name: omop-ares
                 port:
                   number: 8080
+{{- end }}
+
+{{- if $shinyPublic }}
+{{- $domain := required "omop.domain must be set" .Values.domain }}
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: omop-shiny-redirect
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  redirectRegex:
+    regex: "^https?://([^/]+)/shiny$"
+    replacement: "https://${1}/shiny/"
+    permanent: false
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: omop-shiny-stripprefix
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  stripPrefix:
+    prefixes:
+      - /shiny
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: omop-shiny-headers
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  headers:
+    contentTypeNosniff: true
+    customFrameOptionsValue: "SAMEORIGIN"
+    referrerPolicy: "strict-origin-when-cross-origin"
+    customResponseHeaders:
+      Content-Security-Policy: "frame-ancestors 'self'"
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: omop-shiny
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+  {{- $shinyAnnotations := deepCopy (.Values.ingress.annotations | default dict) }}
+  {{- $faMw := printf "%s-omop-ares-auth@kubernetescrd" .Release.Namespace }}
+  {{- $redirMw := printf "%s-omop-shiny-redirect@kubernetescrd" .Release.Namespace }}
+  {{- $spMw := printf "%s-omop-shiny-stripprefix@kubernetescrd" .Release.Namespace }}
+  {{- $hdrMw := printf "%s-omop-shiny-headers@kubernetescrd" .Release.Namespace }}
+  {{- $shinyChain := printf "%s,%s,%s,%s" $faMw $redirMw $spMw $hdrMw }}
+  {{- $existingMw := get $shinyAnnotations "traefik.ingress.kubernetes.io/router.middlewares" }}
+  {{- $_ := set $shinyAnnotations "traefik.ingress.kubernetes.io/router.middlewares" (ternary (printf "%s,%s" $existingMw $shinyChain) $shinyChain (not (empty $existingMw))) }}
+  annotations:
+    {{- toYaml $shinyAnnotations | nindent 4 }}
+spec:
+  ingressClassName: {{ $ingressClass }}
+  tls:
+    - hosts:
+        - {{ $domain }}
+      secretName: {{ $secretName }}
+  rules:
+    - host: {{ $domain }}
+      http:
+        paths:
+          - path: /shiny
+            pathType: Prefix
+            backend:
+              service:
+                name: omop-shiny
+                port:
+                  number: {{ int (default 3838 $shiny.port) }}
 {{- end }}

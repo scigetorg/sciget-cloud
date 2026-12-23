@@ -1013,6 +1013,8 @@ class OmopHelmRenderTest(unittest.TestCase):
             ["--set", "cdmPostgres.seedJob.enabled=true", "--set", "cdmPostgres.seedJob.dataset=cdm-csv-from-pvc"],
             # cdm-csv-from-pvc with traversal in dataSubPath
             ["--set", "cdmPostgres.seedJob.enabled=true", "--set", "cdmPostgres.seedJob.dataset=cdm-csv-from-pvc", "--set", "cdmPostgres.seedJob.dataPvcName=pvc1", "--set", "cdmPostgres.seedJob.dataSubPath=../etc"],
+            # shiny public ingress without jupyterhubAuth
+            ["--set", "domain=omop.example.org", "--set", "shiny.enabled=true", "--set", "shiny.ingress.enabled=true"],
         ):
             proc = subprocess.run(
                 base + bad_args, cwd=REPO_ROOT, capture_output=True, text=True, check=False
@@ -1164,6 +1166,80 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertEqual(vocab_env["VOCAB_ALLOWLIST"], "None,SNOMED")
         vocab_data_mount = next(m for m in vocab_ct["volumeMounts"] if m["name"] == "data-source")
         self.assertTrue(vocab_data_mount["readOnly"])
+
+    def test_opt_in_shiny_viewer_forwardauth_tls_and_middlewares(self) -> None:
+        docs = _helm_template(
+            [
+                "omop", "charts/omop", "-n", "omop",
+                "--set", "existingSecret=omop-secrets",
+                "--set", "domain=omop.example.org",
+                "--set", "email=ops@example.org",
+                "--set", "jupyterhubAuth.enabled=true",
+                "--set", "jupyterhubAuth.hubPublicUrl=https://hub.example.org",
+                "--set", "ares.ingress.enabled=true",
+                "--set", "shiny.enabled=true",
+                "--set", "shiny.resultsPvcName=omop-shiny-results",
+                "--set", "shiny.connectResultsDb=true",
+                "--set", "shiny.ingress.enabled=true",
+            ]
+        )
+        by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+
+        # Shared Shiny viewer reuses pinned ohdsihades, runs hardened non-root, rolls on script changes, and is behind ForwardAuth.
+        shiny_dep = by_kn[("Deployment", "omop-shiny")]
+        self.assertIn("checksum/script", shiny_dep["spec"]["template"]["metadata"]["annotations"])
+        shiny_ct = shiny_dep["spec"]["template"]["spec"]["containers"][0]
+        self.assertIn("ohdsihades", shiny_ct["image"])
+        self.assertTrue(shiny_ct["securityContext"]["readOnlyRootFilesystem"])
+        shiny_env = {e["name"]: e for e in shiny_ct["env"]}
+        self.assertEqual(shiny_env["PGUSER"]["value"], "omop_shiny")
+        self.assertEqual(shiny_env["PGPASSWORD"]["valueFrom"]["secretKeyRef"]["key"], "cdm-shiny-password")
+        res_mount = next(m for m in shiny_ct["volumeMounts"] if m["name"] == "results")
+        self.assertTrue(res_mount["readOnly"])
+
+        # ForwardAuth bridge receives both /ares and /shiny allowlisted prefixes.
+        jh_env = {
+            e["name"]: e.get("value")
+            for e in by_kn[("Deployment", "omop-jh-auth")]["spec"]["template"]["spec"]["containers"][0]["env"]
+        }
+        self.assertEqual(jh_env["ARES_FORWARDAUTH_ENABLED"], "true")
+        self.assertEqual(jh_env["FORWARDAUTH_ALLOWED_PREFIXES"], "/ares,/shiny")
+
+        # Ingress chains ForwardAuth -> trailing-slash redirect -> StripPrefix -> security headers on /shiny.
+        shiny_ing = by_kn[("Ingress", "omop-shiny")]
+        mw = shiny_ing["metadata"]["annotations"]["traefik.ingress.kubernetes.io/router.middlewares"]
+        self.assertEqual(
+            mw,
+            "omop-omop-ares-auth@kubernetescrd,omop-omop-shiny-redirect@kubernetescrd,omop-omop-shiny-stripprefix@kubernetescrd,omop-omop-shiny-headers@kubernetescrd",
+        )
+        self.assertIn(("Middleware", "omop-shiny-redirect"), by_kn)
+        self.assertIn(("Middleware", "omop-shiny-stripprefix"), by_kn)
+        self.assertIn(("Middleware", "omop-shiny-headers"), by_kn)
+
+        # CDM Postgres NetworkPolicy allows omop-shiny when connectResultsDb=true.
+        cdm_from = by_kn[("NetworkPolicy", "omop-cdm-postgres")]["spec"]["ingress"][0]["from"]
+        allowed_apps = {p.get("podSelector", {}).get("matchLabels", {}).get("app") for p in cdm_from}
+        self.assertIn("omop-shiny", allowed_apps)
+
+        # Shiny as the ONLY public ingress still renders cert-manager Issuer, Certificate, and ACME NetworkPolicy.
+        docs_shiny_only = _helm_template(
+            [
+                "omop", "charts/omop", "-n", "omop",
+                "--set", "existingSecret=omop-secrets",
+                "--set", "domain=omop.example.org",
+                "--set", "email=ops@example.org",
+                "--set", "atlas.enabled=false",
+                "--set", "ares.enabled=false",
+                "--set", "jupyterhubAuth.enabled=true",
+                "--set", "jupyterhubAuth.hubPublicUrl=https://hub.example.org",
+                "--set", "shiny.enabled=true",
+                "--set", "shiny.ingress.enabled=true",
+            ]
+        )
+        shiny_only_kn = {(d["kind"], d["metadata"]["name"]) for d in docs_shiny_only}
+        self.assertIn(("Issuer", "letsencrypt"), shiny_only_kn)
+        self.assertIn(("Certificate", "omop-tls"), shiny_only_kn)
+        self.assertIn(("NetworkPolicy", "omop-acme-http01-solver"), shiny_only_kn)
 
 
 if __name__ == "__main__":

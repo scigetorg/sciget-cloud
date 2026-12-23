@@ -121,29 +121,36 @@ def parse_named_cookie(raw_header: str | None, target_name: str) -> str | None:
     return matches[0]
 
 
-def sanitize_ares_next_path(raw: str | None) -> str:
-    """Restrict post-login Ares redirects strictly to same-origin `/ares` paths."""
+def sanitize_ares_next_path(
+    raw: str | None,
+    allowed_prefixes: tuple[str, ...] = ("/ares",),
+) -> str:
+    """Restrict post-login ForwardAuth redirects strictly to allowlisted same-origin prefixes."""
+    prefixes = tuple(
+        p.rstrip("/") for p in allowed_prefixes if isinstance(p, str) and p.startswith("/") and len(p.rstrip("/")) > 1
+    ) or ("/ares",)
+    default_next = f"{prefixes[0]}/"
     if not raw or not isinstance(raw, str):
-        return "/ares/"
+        return default_next
     candidate = raw.strip()
     if any(ch in candidate for ch in ("\r", "\n", "\x00", "\\")):
-        return "/ares/"
+        return default_next
     parsed = urlsplit(candidate)
     if parsed.scheme or parsed.netloc:
-        return "/ares/"
+        return default_next
     path = parsed.path or ""
-    if not (path == "/ares" or path.startswith("/ares/")):
-        return "/ares/"
+    if not any(path == p or path.startswith(f"{p}/") for p in prefixes):
+        return default_next
     if path.startswith("//"):
-        return "/ares/"
+        return default_next
     # Reject dot-segments (raw or percent-encoded) so browsers cannot normalize
-    # `/ares/../other` or `/ares/%2e%2e/other` outside `/ares/`.
+    # `/ares/../other` or `/shiny/%2e%2e/other` outside allowlisted prefixes.
     decoded_path = unquote(path)
     if any(ch in decoded_path for ch in ("\r", "\n", "\x00", "\\")):
-        return "/ares/"
+        return default_next
     for seg in path.split("/") + decoded_path.split("/"):
         if seg in (".", ".."):
-            return "/ares/"
+            return default_next
     rebuilt = path
     if parsed.query:
         rebuilt = f"{rebuilt}?{parsed.query}"
@@ -481,6 +488,7 @@ class BridgeConfig:
     state_cookie_secret: str
     allow_confidential_no_pkce: bool = False
     ares_forwardauth_enabled: bool = False
+    forwardauth_allowed_prefixes: tuple[str, ...] = ("/ares",)
     ares_session_ttl_seconds: int = 28800
     ares_revalidate_seconds: int = 300
     allow_provision_domains: tuple[str, ...] = ()
@@ -556,6 +564,17 @@ class BridgeConfig:
         ares_forwardauth_enabled = _parse_bool(
             src.get("ARES_FORWARDAUTH_ENABLED"), default=False
         )
+        raw_prefixes = (src.get("FORWARDAUTH_ALLOWED_PREFIXES") or "/ares").strip()
+        allowed_prefixes_list: list[str] = []
+        for item in raw_prefixes.split(","):
+            p = item.strip().rstrip("/")
+            if not p:
+                continue
+            if not re.fullmatch(r"/[a-z0-9_-]+", p):
+                raise RuntimeError(f"Invalid FORWARDAUTH_ALLOWED_PREFIXES entry: {item!r}")
+            if p not in allowed_prefixes_list:
+                allowed_prefixes_list.append(p)
+        forwardauth_allowed_prefixes = tuple(allowed_prefixes_list) or ("/ares",)
 
         allow_raw = (src.get("ALLOW_PROVISION_DOMAINS") or "").strip()
         allow_domains = tuple(
@@ -614,6 +633,7 @@ class BridgeConfig:
             state_cookie_secret=cookie_secret,
             allow_confidential_no_pkce=allow_confidential_no_pkce,
             ares_forwardauth_enabled=ares_forwardauth_enabled,
+            forwardauth_allowed_prefixes=forwardauth_allowed_prefixes,
             ares_session_ttl_seconds=ares_ttl,
             ares_revalidate_seconds=ares_reval,
             allow_provision_domains=allow_domains,
@@ -974,7 +994,7 @@ class OidcBroker:
         """Start JupyterHub OAuth2 login for an Ares ForwardAuth session."""
         if not self.config.ares_forwardauth_enabled:
             raise BridgeError(HTTPStatus.NOT_FOUND, "Ares authentication is not enabled.")
-        safe_next = sanitize_ares_next_path(raw_next)
+        safe_next = sanitize_ares_next_path(raw_next, self.config.forwardauth_allowed_prefixes)
         now = self._clock()
         hub_state = secrets.token_urlsafe(32)
         txn = PendingTxn(
@@ -1097,7 +1117,7 @@ class OidcBroker:
             signed_cookie = sign_ares_session_cookie(
                 session_id, self.config.state_cookie_secret
             )
-            return sanitize_ares_next_path(txn.ares_next), signed_cookie
+            return sanitize_ares_next_path(txn.ares_next, self.config.forwardauth_allowed_prefixes), signed_cookie
 
         if hub_error or not hub_code:
             return self._oidc_error_redirect(txn.redirect_uri, "access_denied", txn.oidc_state), None
@@ -1687,7 +1707,8 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"}, close=True)
                     return
                 forwarded_uri = sanitize_ares_next_path(
-                    self.headers.get("X-Forwarded-Uri")
+                    self.headers.get("X-Forwarded-Uri"),
+                    broker.config.forwardauth_allowed_prefixes,
                 )
                 login_url = f"{broker.config.issuer.rstrip('/')}/ares-login?{urlencode({'next': forwarded_uri})}"
                 self.send_response(HTTPStatus.FOUND)
@@ -1704,7 +1725,8 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
                 if len(next_vals) > 1:
                     self._send_error_html(HTTPStatus.BAD_REQUEST, "Duplicate next parameter.")
                     return
-                raw_next = next_vals[0] if next_vals else "/ares/"
+                default_next = f"{broker.config.forwardauth_allowed_prefixes[0]}/"
+                raw_next = next_vals[0] if next_vals else default_next
                 try:
                     redirect_url, cookie_val = broker.start_ares_login(raw_next)
                 except BridgeError as exc:

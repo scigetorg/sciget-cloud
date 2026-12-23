@@ -349,6 +349,17 @@ empty PVC. When rotating database passwords on existing volumes:
   `/WebAPI/ddl/achilles` (applied as `omop_webapi`) and call
   `/WebAPI/source/refresh`. `omop-ares` mounts `omop-ares-data` read-only at
   `/var/lib/ares-data` and serves it under `/ares/data/` (blocking dot-paths).
+- **Opt-in shared `OhdsiShinyModules` results viewer (`omop.shiny`):**
+  For personal development, learners can launch local `ohdsi-shiny` inside
+  `omopdesktop`. To publish curated aggregate study results to authenticated
+  users at `https://<domain>/shiny/`, enable `omop.shiny.enabled: true` and
+  `omop.shiny.ingress.enabled: true` (reuses digest-pinned `images.ohdsihades`,
+  mounts operator-approved results read-only via `resultsPvcName`, denies
+  egress by default unless `connectResultsDb: true` with the read-only
+  `omop_shiny` role, and fails closed behind JupyterHub ForwardAuth). Mutually
+  exclusive with external `omop.shinyUrl`. Because `omop.shiny` shares origin
+  `domain` with ATLAS/WebAPI, keep `shiny.resultsPvcName` strictly
+  operator-write-only (never user-writable).
 - **Measured OMOP CDM v5.5 compatibility (`ohdsihades:1.23.0` / `R 4.6.2`):**
   Verified via `scripts/omop/cdm_compat_probe.R` and live PostgreSQL 16 seeding:
   - `CommonDataModel 1.1.0`: native `5.3`, `5.4`, `5.5` (including `pack_content`, `concept_metadata`, `concept_relationship_metadata`).

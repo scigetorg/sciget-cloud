@@ -1,0 +1,198 @@
+{{- if (.Values.shiny).enabled }}
+{{- $shiny := .Values.shiny -}}
+{{- $shinyImage := default .Values.images.ohdsihades $shiny.image -}}
+{{- include "omop.validateDigestPinnedImage" (list "shiny.image" $shinyImage) -}}
+{{- $resultsPvc := trim (default "" $shiny.resultsPvcName) -}}
+{{- $resultsSubPath := trimPrefix "/" (trim (default "" $shiny.resultsSubPath)) -}}
+{{- if or (contains ".." $resultsSubPath) (and (not (empty $resultsSubPath)) (not (regexMatch "^[A-Za-z0-9._/-]+$" $resultsSubPath))) -}}
+{{- fail (printf "charts/omop: shiny.resultsSubPath %q must contain only safe path characters without '..'" $resultsSubPath) -}}
+{{- end -}}
+{{- $connectDb := default false $shiny.connectResultsDb -}}
+{{- if and $connectDb (not (default false (.Values.cdmPostgres).enabled)) -}}
+{{- fail "charts/omop: shiny.connectResultsDb=true requires cdmPostgres.enabled=true" -}}
+{{- end -}}
+{{- $port := int (default 3838 $shiny.port) -}}
+{{- $secretName := include "omop.secretName" . -}}
+{{- $secretChecksum := include "omop.secretChecksum" . -}}
+{{- $cdm := .Values.cdmPostgres | default dict -}}
+{{- $cdmDb := default "omop_cdm" $cdm.database -}}
+{{- $schemas := $cdm.schemas | default dict -}}
+{{- $shinyResources := $shiny.resources | default (dict "requests" (dict "cpu" "250m" "memory" "512Mi") "limits" (dict "cpu" "2" "memory" "2Gi")) -}}
+{{- $shinyScript := `#!/usr/bin/env Rscript
+# Read-only shared OhdsiShinyModules / DQD results viewer.
+# Never allows user-uploaded code execution; serves only operator-staged
+# aggregate results from /var/lib/shiny-results (readOnly, operator-write-only
+# PVC) or a read-only status page when no results bundle is staged yet.
+setwd(tempdir())
+port <- as.integer(Sys.getenv("SHINY_PORT", "3838"))
+results_dir <- Sys.getenv("SHINY_RESULTS_DIR", "/var/lib/shiny-results")
+app_file <- file.path(results_dir, "app.R")
+dq_file <- file.path(results_dir, "dq-result.json")
+
+if (file.exists(app_file)) {
+  cat(sprintf("[omop-shiny] Launching operator-approved app %s on 0.0.0.0:%d\n", app_file, port))
+  shiny::runApp(appDir = results_dir, host = "0.0.0.0", port = port, launch.browser = FALSE)
+} else if (file.exists(dq_file)) {
+  cat(sprintf("[omop-shiny] Launching DataQualityDashboard viewer for %s on 0.0.0.0:%d\n", dq_file, port))
+  Sys.setenv(jsonPath = dq_file)
+  shiny::runApp(
+    appDir = system.file("shinyApps", package = "DataQualityDashboard"),
+    host = "0.0.0.0",
+    port = port,
+    launch.browser = FALSE
+  )
+} else {
+  cat(sprintf("[omop-shiny] No staged app.R or dq-result.json in %s; serving read-only readiness page on 0.0.0.0:%d\n", results_dir, port))
+  ui <- shiny::fluidPage(
+    shiny::titlePanel("SciGet Cloud OMOP Results Viewer (OhdsiShinyModules)"),
+    shiny::p("Authenticated shared results viewer is running."),
+    shiny::p("Stage an approved OhdsiShinyModules app.R or dq-result.json on the read-only results volume to publish study results.")
+  )
+  server <- function(input, output, session) {}
+  shiny::runApp(shiny::shinyApp(ui = ui, server = server), host = "0.0.0.0", port = port, launch.browser = FALSE)
+}
+` }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: omop-shiny-script
+  labels:
+    app: omop-shiny
+    {{- include "omop.labels" . | nindent 4 }}
+data:
+  run_shiny.R: |
+{{ $shinyScript | indent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omop-shiny
+  labels:
+    app: omop-shiny
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: omop-shiny
+  template:
+    metadata:
+      labels:
+        app: omop-shiny
+        {{- include "omop.labels" . | nindent 8 }}
+      annotations:
+        checksum/script: {{ $shinyScript | sha256sum | quote }}
+        {{- if $secretChecksum }}
+        checksum/secret: {{ $secretChecksum | quote }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: shiny
+          image: {{ $shinyImage | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          command:
+            - Rscript
+            - /scripts/run_shiny.R
+          ports:
+            - name: http
+              containerPort: {{ $port }}
+          env:
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+            - name: R_USER_CACHE_DIR
+              value: /tmp/r-cache
+            - name: SHINY_PORT
+              value: {{ $port | quote }}
+            - name: SHINY_RESULTS_DIR
+              value: {{ ternary (printf "/var/lib/shiny-results/%s" $resultsSubPath) "/var/lib/shiny-results" (not (empty $resultsSubPath)) | quote }}
+            {{- if $connectDb }}
+            - name: PGHOST
+              value: omop-cdm-postgres
+            - name: PGPORT
+              value: "5432"
+            - name: PGDATABASE
+              value: {{ $cdmDb | quote }}
+            - name: PGUSER
+              value: omop_shiny
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cdm-shiny-password
+            - name: RESULTS_SCHEMA
+              value: {{ default "results" $schemas.results | quote }}
+            {{- end }}
+          readinessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            {{- toYaml $shinyResources | nindent 12 }}
+          volumeMounts:
+            - name: script
+              mountPath: /scripts
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- if $resultsPvc }}
+            - name: results
+              mountPath: /var/lib/shiny-results
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: script
+          configMap:
+            name: omop-shiny-script
+            defaultMode: 0555
+        - name: tmp
+          emptyDir: {}
+        {{- if $resultsPvc }}
+        - name: results
+          persistentVolumeClaim:
+            claimName: {{ $resultsPvc | quote }}
+            readOnly: true
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: omop-shiny
+  labels:
+    app: omop-shiny
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: omop-shiny
+  ports:
+    - name: http
+      port: {{ $port }}
+      targetPort: http
+{{- end }}

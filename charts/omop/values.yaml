@@ -40,6 +40,10 @@ images:
 # Required keys in the Secret:
 #   - When cdmPostgres.enabled:
 #       cdm-postgres-admin-password, cdm-etl-password, cdm-webapi-password, cdm-reader-password
+#       (plus cdm-d2e-password when allowData2Evidence=true;
+#        cdm-ares-password when allowAresReporter=true or ares.indexerJob.enabled=true;
+#        cdm-shiny-password when shiny.enabled=true and shiny.connectResultsDb=true —
+#        bump cdmPostgres.bootstrapJob.revision after adding a new role to an existing PVC)
 #   - When atlas.enabled:
 #       webapi-postgres-admin-password, webapi-admin-password, webapi-app-password, webapi-jwt-secret
 #   - When jupyterhubAuth.enabled (and any public ingress is enabled):
@@ -126,7 +130,7 @@ cdmPostgres:
     vocabPvcName: ""
     vocabSubPath: ""
     # Optional list of permitted Athena vocabulary_ids (e.g. ["None", "SNOMED", "RxNorm", "LOINC"]).
-    # When non-empty, seedJob fails closed if any vocabulary outside the list is staged or loaded.
+    # When non-empty, seedJob fails closed if VOCABULARY.csv contains any disallowed vocabulary.
     vocabularyAllowlist: []
     dataPvcName: ""
     dataSubPath: ""
@@ -245,6 +249,33 @@ ares:
       limits:
         cpu: "4"
         memory: 8Gi
+
+# Optional opt-in shared OhdsiShinyModules / DQD results viewer at
+# https://<domain>/shiny/ (reuses digest-pinned images.ohdsihades, strictly
+# read-only on mounted approved aggregate results, zero egress by default,
+# protected by JupyterHub ForwardAuth when exposed publicly).
+shiny:
+  enabled: false
+  # Defaults to images.ohdsihades (digest-pinned); override with another @sha256: image if needed.
+  image: ""
+  # Optional ReadOnlyMany/RWO PVC holding approved aggregate results (app.R,
+  # Strategus SQLite/DuckDB results, or dq-result.json) mounted read-only at /var/lib/shiny-results.
+  # SECURITY: /shiny/ shares origin with ATLAS/WebAPI on `domain`, so this PVC MUST
+  # be strictly operator-write-only (never writable by notebook users).
+  resultsPvcName: ""
+  resultsSubPath: ""
+  # Opt-in read-only DB access via dedicated `omop_shiny` role (SELECT on results schema only).
+  connectResultsDb: false
+  port: 3838
+  ingress:
+    enabled: false
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
 
 # Optional JupyterHub OAuth2 -> OIDC confidential broker + Ares ForwardAuth
 # verifier. Authenticates users against JupyterHub (covering both AAF and

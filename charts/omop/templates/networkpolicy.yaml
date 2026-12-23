@@ -12,7 +12,9 @@
 {{- $atlasEnabled := default false (.Values.atlas).enabled -}}
 {{- $aresEnabled := default false (.Values.ares).enabled -}}
 {{- $aresIngressEnabled := and $aresEnabled (default false ((.Values.ares).ingress).enabled) -}}
-{{- $anyIngress := or ((.Values.ingress).enabled) $aresIngressEnabled -}}
+{{- $shinyEnabled := default false (.Values.shiny).enabled -}}
+{{- $shinyIngressEnabled := and $shinyEnabled (default false ((.Values.shiny).ingress).enabled) -}}
+{{- $anyIngress := eq (include "omop.anyIngress" .) "true" -}}
 
 # Namespace-wide default-deny baseline: any workload or ad-hoc pod without an
 # explicit allow policy has zero ingress and zero egress.
@@ -288,6 +290,11 @@ spec:
               {{ $lk | quote }}: {{ toString $lv | quote }}
               {{- end }}
               {{- end }}
+        {{- end }}
+        {{- if and $shinyEnabled (default false (.Values.shiny).connectResultsDb) }}
+        - podSelector:
+            matchLabels:
+              app: omop-shiny
         {{- end }}
         {{- if .Values.cdmPostgres.allowData2Evidence }}
         - namespaceSelector:
@@ -623,5 +630,60 @@ spec:
     - Egress
   ingress: []
   egress: []
+{{- end }}
+{{- if $shinyEnabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-shiny
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: omop-shiny
+  policyTypes:
+    - Ingress
+    - Egress
+  {{- if $shinyIngressEnabled }}
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ingressNs | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: {{ int (default 3838 (.Values.shiny).port) }}
+  {{- else }}
+  ingress: []
+  {{- end }}
+  {{- if and $cdmEnabled (default false (.Values.shiny).connectResultsDb) }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app: omop-cdm-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+  {{- else }}
+  egress: []
+  {{- end }}
 {{- end }}
 {{- end }}

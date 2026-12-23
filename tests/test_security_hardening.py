@@ -957,6 +957,28 @@ class SecurityHardeningTests(unittest.TestCase):
         mounts_vals = yaml.safe_load(mounts_app["spec"]["source"]["helm"]["values"])
         self.assertTrue(mounts_vals["omopStorage"]["s3CsiEnabled"])
 
+        # In-cluster public Shiny viewer automatically derives SCIDESKTOP_SHINY_URL.
+        apps_shiny = helm_template(
+            "apps",
+            "charts/apps",
+            "-n",
+            "argo",
+            "-f", str(ex / "config.yaml"),
+            "-f", str(ex / "org.yaml"),
+            "-f", str(ex / "server.yaml"),
+            "-f", str(ex / "alerts.yaml"),
+            "--set", "omop.shiny.enabled=true",
+            "--set", "omop.shiny.ingress.enabled=true",
+        )
+        jup_shiny = next(d for d in yaml.safe_load_all(apps_shiny) if d and d["metadata"]["name"] == "jupyter")
+        jup_shiny_vals = yaml.safe_load(
+            next(s["helm"]["values"] for s in jup_shiny["spec"]["sources"] if s.get("path") == "charts/jupyter")
+        )
+        self.assertEqual(
+            jup_shiny_vals["jupyterhub"]["singleuser"]["extraEnv"]["SCIDESKTOP_SHINY_URL"],
+            "https://omop.example.org/shiny/",
+        )
+
         # OpenNeuro enabled alongside non-S3 omopStorage must keep s3CsiEnabled=true.
         apps_on = helm_template(
             "apps",
@@ -978,12 +1000,17 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertTrue(mounts_on_vals["omopStorage"]["s3CsiEnabled"])
 
         # Fail-closed guards: reserved jupyterPodLabels, non-https hecateUrl, writerPvc without omop.enabled,
-        # egressLockdown without offlineScigetCatalog, and non-boolean allowOnlineCatalog.
+        # egressLockdown without offlineScigetCatalog, non-boolean allowOnlineCatalog, and ambiguous shinyUrl + in-cluster shiny.ingress.
         for bad_args in (
             ["--set", "omop.cdmPostgres.jupyterPodLabels.component=spoof"],
             ["--set", "omop.hecateUrl=http://insecure.example.org/"],
             ["--set", "jupyter.offlineScigetCatalog.enabled=false"],
             ["--set", "jupyter.offlineScigetCatalog.enabled=false", "--set-string", "jupyter.egressLockdown.allowOnlineCatalog=false"],
+            [
+                "--set", "omop.shinyUrl=https://shiny.example.org/",
+                "--set", "omop.shiny.enabled=true",
+                "--set", "omop.shiny.ingress.enabled=true",
+            ],
             [
                 "--set", "omop.enabled=false",
                 "--set", "omopStorage.vocabularies.enabled=true",
