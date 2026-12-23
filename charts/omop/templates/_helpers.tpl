@@ -53,6 +53,14 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 {{- end -}}
 
+{{- define "omop.validateDigestPinnedImage" -}}
+{{- $label := index . 0 -}}
+{{- $image := trim (toString (index . 1)) -}}
+{{- if not (regexMatch "^[^\\s]+@sha256:[a-f0-9]{64}$" $image) -}}
+{{- fail (printf "charts/omop: %s must be pinned by full immutable @sha256:<64-hex> digest (got %q)" $label $image) -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "omop.secretChecksum" -}}
 {{- if eq (include "omop.hasManagedSecrets" .) "true" -}}
 {{- toJson (.Values.secrets | default dict) | sha256sum -}}

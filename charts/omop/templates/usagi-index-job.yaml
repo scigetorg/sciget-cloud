@@ -8,9 +8,7 @@
 {{- end -}}
 {{- if $enabled }}
 {{- $usagiImage := .Values.images.usagi -}}
-{{- if not (contains "@sha256:" $usagiImage) -}}
-{{- fail "charts/omop: images.usagi must be pinned by @sha256: digest" -}}
-{{- end -}}
+{{- include "omop.validateDigestPinnedImage" (list "images.usagi" $usagiImage) -}}
 {{- $rev := toString (default "1" $job.revision) -}}
 {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $rev) -}}
 {{- fail (printf "charts/omop: invalid usagiIndexJob.revision %q (must be DNS-1123 lowercase alphanumeric)" $rev) -}}

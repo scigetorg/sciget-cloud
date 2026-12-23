@@ -110,6 +110,7 @@ def run_webapi_query(
     token: str,
     timeout: float,
     ssl_context: ssl.SSLContext | None,
+    min_hits: int = 1,
 ) -> tuple[bool, float, int, str | None]:
     payload = json.dumps({"QUERY": query}).encode("utf-8")
     headers = {
@@ -127,7 +128,16 @@ def run_webapi_query(
             if resp.status != 200:
                 return False, elapsed_ms, 0, f"HTTP {resp.status}"
             parsed = json.loads(body.decode("utf-8"))
-            hits = len(parsed) if isinstance(parsed, list) else 0
+            if not isinstance(parsed, list):
+                return False, elapsed_ms, 0, "Invalid response shape (expected JSON array)"
+            hits = len(parsed)
+            if hits > 0 and not all(
+                isinstance(item, dict) and ("CONCEPT_ID" in item or "conceptId" in item)
+                for item in parsed[:5]
+            ):
+                return False, elapsed_ms, 0, "Invalid concept record shape (missing CONCEPT_ID)"
+            if hits < min_hits:
+                return False, elapsed_ms, hits, f"Zero/insufficient concept hits ({hits} < {min_hits})"
             return True, elapsed_ms, hits, None
     except HTTPError as exc:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -142,6 +152,7 @@ def run_postgres_query(
     vocab_schema: str,
     query: str,
     timeout: float,
+    min_hits: int = 1,
 ) -> tuple[bool, float, int, str | None]:
     # Mirrors WebAPI's case-insensitive substring concept search against
     # vocab.concept (accelerated by GIN gin_trgm_ops indexes on lower(concept_name/code)).
@@ -168,6 +179,8 @@ def run_postgres_query(
             err = (proc.stderr or proc.stdout).strip().splitlines()[:1]
             return False, elapsed_ms, 0, err[0] if err else f"psql exit {proc.returncode}"
         hits = int(proc.stdout.strip() or "0")
+        if hits < min_hits:
+            return False, elapsed_ms, hits, f"Zero/insufficient concept hits ({hits} < {min_hits})"
         return True, elapsed_ms, hits, None
     except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -302,6 +315,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=2000.0,
         help="p95 latency threshold in ms above which Solr/Hecate is recommended (default: 2000)",
     )
+    p.add_argument(
+        "--min-hits",
+        type=int,
+        default=1,
+        help="Minimum concept hits required per query so empty vocabularies never false-pass (default: 1)",
+    )
     p.add_argument("--insecure-skip-verify", action="store_true", help="Skip TLS cert verification (dev only)")
     p.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
     p.add_argument(
@@ -316,6 +335,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.requests_per_worker < 1:
         raise SystemExit("--requests-per-worker must be >= 1")
+    if args.min_hits < 0:
+        raise SystemExit("--min-hits must be >= 0")
     levels = parse_concurrency(args.concurrency)
     queries = load_queries(args.queries_file)
 
@@ -328,13 +349,13 @@ def main(argv: list[str] | None = None) -> int:
         token = load_bearer_token(args.token_env, args.token_file)
         ssl_ctx = ssl._create_unverified_context() if args.insecure_skip_verify else None
         target = endpoint
-        runner = lambda q: run_webapi_query(endpoint, q, token, args.timeout, ssl_ctx)
+        runner = lambda q: run_webapi_query(endpoint, q, token, args.timeout, ssl_ctx, min_hits=args.min_hits)
     else:
         schema = args.vocab_schema.strip()
         if not schema.replace("_", "").isalnum():
             raise SystemExit(f"Invalid --vocab-schema: {schema!r}")
         target = f"postgres:{schema}.concept"
-        runner = lambda q: run_postgres_query(args.psql_bin, schema, q, args.timeout)
+        runner = lambda q: run_postgres_query(args.psql_bin, schema, q, args.timeout, min_hits=args.min_hits)
 
     for idx in range(max(0, args.warmup)):
         runner(queries[idx % len(queries)])

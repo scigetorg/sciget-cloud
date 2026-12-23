@@ -17,7 +17,9 @@
     "charts/webknossos/values.yaml",
     "charts/openmetadata/values.yaml",
     "charts/omop/values.yaml",
-    "charts/data2evidence/values.yaml"
+    "charts/data2evidence/values.yaml",
+    "images/webapi/Dockerfile",
+    "images/ares/Dockerfile"
   ],
   "enabledManagers": [
     "custom.regex"
@@ -58,10 +60,24 @@
       ],
       "matchStrings": [
         "(?:^|\\r?\\n)  atlas3:[ \\t]+[\"']?(?<depName>ghcr\\.io/ohdsi/atlas3):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
-        "(?:^|\\r?\\n)  webapi:[ \\t]+[\"']?(?<depName>ohdsi/webapi):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
+        "(?:^|\\r?\\n)  webapi:[ \\t]+[\"']?(?<depName>ghcr\\.io/scigetorg/sciget-cloud/webapi):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
         "(?:^|\\r?\\n)  postgres:[ \\t]+[\"']?(?<depName>postgres):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
-        "(?:^|\\r?\\n)  ares:[ \\t]+[\"']?(?<depName>nginxinc/nginx-unprivileged):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
+        "(?:^|\\r?\\n)  ares:[ \\t]+[\"']?(?<depName>ghcr\\.io/scigetorg/sciget-cloud/ares):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
+        "(?:^|\\r?\\n)  nfsServer:[ \\t]+[\"']?(?<depName>ghcr\\.io/2i2c-org/nfs-ganesha):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
+        "(?:^|\\r?\\n)  ohdsihades:[ \\t]+[\"']?(?<depName>ghcr\\.io/neurodesk/ohdsihades):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
+        "(?:^|\\r?\\n)  usagi:[ \\t]+[\"']?(?<depName>ghcr\\.io/neurodesk/usagi):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
         "(?:^|\\r?\\n)  image:[ \\t]+[\"']?(?<depName>python):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "description": "Track digest-pinned upstream base images in images/webapi/Dockerfile and images/ares/Dockerfile.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^images/(?:webapi|ares)/Dockerfile$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\r?\\n)FROM[ \\t]+(?<depName>[a-z0-9./_-]+):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})(?:[ \\t]+AS[ \\t]+[A-Za-z0-9_-]+)?[ \\t]*(?:\\r?\\n|$)"
       ],
       "datasourceTemplate": "docker"
     },
@@ -112,12 +128,15 @@
       ]
     },
     {
-      "description": "Hold PostgreSQL, Redis, and Python bridge images on their pinned tag series (never auto-bump Postgres major version against retained PVCs).",
+      "description": "Hold PostgreSQL, Redis, Python, Nginx, Node, Temurin, and NFS-Ganesha images on their pinned tag series (digest refreshes only).",
       "matchPackageNames": [
         "postgres",
         "redis",
         "python",
-        "nginxinc/nginx-unprivileged"
+        "nginxinc/nginx-unprivileged",
+        "node",
+        "eclipse-temurin",
+        "ghcr.io/2i2c-org/nfs-ganesha"
       ],
       "matchUpdateTypes": [
         "major",
@@ -147,7 +166,7 @@
       ]
     },
     {
-      "description": "Hold OHDSI ATLAS 3 and WebAPI 3 on the 3.x SemVer line; require manual review before any major bump.",
+      "description": "Hold OHDSI ATLAS 3 and upstream WebAPI 3 on the 3.x SemVer line; require manual review before any major bump.",
       "matchPackageNames": [
         "ghcr.io/ohdsi/atlas3",
         "ohdsi/webapi"
@@ -157,6 +176,35 @@
       "pinDigests": true,
       "addLabels": [
         "omop"
+      ]
+    },
+    {
+      "description": "Track internally published sciget-cloud WebAPI and Ares versioned tags (X.Y.Z-sciget.N) only; ignore raw commit-SHA tags.",
+      "matchPackageNames": [
+        "ghcr.io/scigetorg/sciget-cloud/webapi",
+        "ghcr.io/scigetorg/sciget-cloud/ares"
+      ],
+      "versioning": "regex:^(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)-sciget\\.(?<build>\\d+)$",
+      "allowedVersions": "/^\\d+\\.\\d+\\.\\d+-sciget\\.\\d+$/",
+      "pinDigests": true,
+      "addLabels": [
+        "omop"
+      ]
+    },
+    {
+      "description": "Track NeuroContainers OMOP tool images (ohdsihades, usagi) on SemVer tags with manual compatibility review.",
+      "matchPackageNames": [
+        "ghcr.io/neurodesk/ohdsihades",
+        "ghcr.io/neurodesk/usagi"
+      ],
+      "versioning": "semver",
+      "allowedVersions": "/^\\d+\\.\\d+\\.\\d+$/",
+      "pinDigests": true,
+      "addLabels": [
+        "omop"
+      ],
+      "prBodyNotes": [
+        "Before merging an `ohdsihades` bump, run `scripts/omop/cdm_compat_probe.R` and test `charts/omop/files/ares_index.R` against PostgreSQL CDM v5.5 (Achilles/DatabaseConnector/AresIndexer compatibility)."
       ]
     },
     {

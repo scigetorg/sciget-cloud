@@ -90,6 +90,13 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertEqual(webapi_pod["securityContext"]["runAsUser"], 101)
         webapi_ctr = webapi_pod["containers"][0]
         self.assertTrue(webapi_ctr["securityContext"]["readOnlyRootFilesystem"])
+        # WebAPI and Ares default to the published sciget-cloud GHCR images pinned by full 64-hex digest.
+        webapi_img = webapi_ctr["image"]
+        self.assertTrue(webapi_img.startswith("ghcr.io/scigetorg/sciget-cloud/webapi:"), webapi_img)
+        self.assertRegex(webapi_img, r"@sha256:[a-f0-9]{64}$")
+        ares_img = by_kn[("Deployment", "omop-ares")]["spec"]["template"]["spec"]["containers"][0]["image"]
+        self.assertTrue(ares_img.startswith("ghcr.io/scigetorg/sciget-cloud/ares:"), ares_img)
+        self.assertRegex(ares_img, r"@sha256:[a-f0-9]{64}$")
         env = {e["name"]: e for e in webapi_ctr["env"]}
         self.assertEqual(env["SECURITY_ALLOWANONYMOUSACCESS"]["value"], "false")
         self.assertEqual(env["SECURITY_DEFAULTGLOBALREADPERMISSIONS"]["value"], "false")
