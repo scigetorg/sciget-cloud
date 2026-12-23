@@ -388,6 +388,32 @@ etlAssetsJob:
       cpu: "2"
       memory: 6Gi
 
+# Repeatable air-gapped Groundworkers agent assets Job (zero ingress/egress).
+# Renders a read-only oa-configurator StackConfig `omop-config.toml` (0:0, 0444)
+# into `omop-shared-nfs-data:/export/agent-assets/` (or an external writerPvc)
+# for opted-in `omopdesktop` Groundworkers stdio MCP sessions. Bump `revision`
+# to republish after config changes.
+agentAssetsJob:
+  enabled: false
+  revision: "1"
+  useSharedNfs: true
+  agentAssetsPvcName: omop-agent-assets-rw
+  configFilename: "omop-config.toml"
+  # Defaults to omop-cdm-postgres.<release-namespace>.svc.cluster.local:5432 / omop_reader.
+  # Leave at defaults unless PGPASSFILE in charts/apps is customized to match.
+  cdmHost: ""
+  cdmPort: 5432
+  cdmUser: "omop_reader"
+  # Optional digest-pinned image override (defaults to images.postgres).
+  image: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
 # Scheduled logical backups (pg_dump custom format verified with pg_restore)
 # for both omop-webapi-postgres and omop-cdm-postgres on a retained PVC.
 postgresBackup:

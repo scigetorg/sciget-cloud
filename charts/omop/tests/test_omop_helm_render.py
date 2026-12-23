@@ -1021,6 +1021,12 @@ class OmopHelmRenderTest(unittest.TestCase):
             ["--set", "etlAssetsJob.enabled=true", "--set", "etlAssetsJob.useSharedNfs=false", "--set", "etlAssetsJob.outputFilename=../evil.duckdb"],
             # etlAssetsJob with unpinned image override
             ["--set", "etlAssetsJob.enabled=true", "--set", "etlAssetsJob.useSharedNfs=false", "--set", "etlAssetsJob.image=ohdsi/hades:latest"],
+            # agentAssetsJob with useSharedNfs=true without sharedNfs.enabled
+            ["--set", "agentAssetsJob.enabled=true", "--set", "agentAssetsJob.useSharedNfs=true"],
+            # agentAssetsJob with traversal/invalid configFilename
+            ["--set", "agentAssetsJob.enabled=true", "--set", "agentAssetsJob.useSharedNfs=false", "--set", "agentAssetsJob.configFilename=../evil.toml"],
+            # agentAssetsJob with unpinned image override
+            ["--set", "agentAssetsJob.enabled=true", "--set", "agentAssetsJob.useSharedNfs=false", "--set", "agentAssetsJob.image=postgres:16"],
         ):
             proc = subprocess.run(
                 base + bad_args, cwd=REPO_ROOT, capture_output=True, text=True, check=False
@@ -1292,6 +1298,156 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertIn("'amount_value': 'DOUBLE'", script)
         self.assertIn("'valid_start_date': 'DATE'", script)
         self.assertIn("source_vocabulary_id", script)
+
+    def test_agent_assets_job_and_governed_llm_egress(self) -> None:
+        # 1. Air-gapped agentAssetsJob renders oa-configurator StackConfig omop-config.toml + zero-egress NetworkPolicy.
+        docs = _helm_template(
+            [
+                "omop", "charts/omop", "-n", "omop",
+                "--set", "cni=cilium",
+                "--set", "sharedNfs.enabled=true",
+                "--set", "sharedNfs.clusterIP=172.24.20.50",
+                "--set", "existingSecret=omop-secrets",
+                "--set", "agentAssetsJob.enabled=true",
+                "--set", "agentAssetsJob.revision=2",
+                "--set", "agentAssetsJob.useSharedNfs=true",
+            ]
+        )
+        by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+        job = by_kn[("Job", "omop-agent-assets-2")]
+        self.assertFalse(job["spec"]["template"]["spec"]["automountServiceAccountToken"])
+        cm = by_kn[("ConfigMap", "omop-agent-assets-config")]["data"]["omop-config.toml"]
+        import tomllib
+        parsed_toml = tomllib.loads(cm)
+        self.assertEqual(set(parsed_toml.keys()), {"connections", "databases", "tools"})
+        self.assertEqual(parsed_toml["connections"]["omop_cdm"]["dialect"], "postgresql+psycopg")
+        self.assertEqual(parsed_toml["connections"]["omop_cdm"]["user"], "omop_reader")
+        self.assertNotIn("password", parsed_toml["connections"]["omop_cdm"])
+        self.assertEqual(parsed_toml["databases"]["cdm_db"]["kind"], "cdm")
+        self.assertEqual(parsed_toml["databases"]["cdm_db"]["cdm_schema"], "cdm")
+        self.assertEqual(parsed_toml["databases"]["cdm_db"]["vocab_schema"], "vocab")
+        self.assertEqual(parsed_toml["tools"]["groundworkers"]["mcp_transport"], "stdio")
+        np = by_kn[("NetworkPolicy", "omop-agent-assets")]
+        self.assertEqual(np["spec"]["ingress"], [])
+        self.assertEqual(np["spec"]["egress"], [])
+
+        # 2. Governed LLM egress requires acknowledgeGovernanceReview=true, narrow CIDRs, integer ports, and pod scoping.
+        base_jup = [
+            "helm", "template", "jupyter", "charts/jupyter", "-n", "jupyter",
+            "--set", "cni=cilium",
+            "--set", "egressLockdown.enabled=true",
+            "--set", "jupyterhub.singleuser.networkPolicy.enabled=true",
+            "--set", "jupyterhub.singleuser.networkPolicy.egressAllowRules.nonPrivateIPs=false",
+            "--set", "jupyterhub.singleuser.networkPolicy.egressAllowRules.privateIPs=false",
+            "--set", "jupyterhub.singleuser.networkPolicy.egressAllowRules.cloudMetadataServer=false",
+            "--set", "jupyterhub.singleuser.networkPolicy.egressAllowRules.dnsPortsCloudMetadataServer=false",
+            "--set", "jupyterhub.singleuser.networkPolicy.egressAllowRules.dnsPortsPrivateIPs=false",
+        ]
+        j_docs = _helm_template(
+            base_jup[2:]
+            + [
+                "--set", "egressLockdown.llmEgress.enabled=true",
+                "--set", "egressLockdown.llmEgress.acknowledgeGovernanceReview=true",
+                "--set", "egressLockdown.llmEgress.allowedCidrs[0]=198.51.100.42/32",
+                "--set", "egressLockdown.llmEgress.requiredPodLabels.omop-access=true",
+            ]
+        )
+        llm_np = next(d for d in j_docs if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "singleuser-llm-egress")
+        self.assertEqual(llm_np["spec"]["podSelector"]["matchLabels"]["omop-access"], "true")
+        self.assertEqual(llm_np["spec"]["egress"][0]["to"][0]["ipBlock"]["cidr"], "198.51.100.42/32")
+        self.assertEqual(llm_np["spec"]["egress"][0]["ports"], [{"protocol": "TCP", "port": 443}])
+
+        for bad_llm in (
+            [
+                "--set", "egressLockdown.llmEgress.enabled=true",
+                "--set", "egressLockdown.llmEgress.allowedCidrs[0]=198.51.100.42/32",
+                "--set", "egressLockdown.llmEgress.requiredPodLabels.omop-access=true",
+            ],
+            [
+                "--set", "egressLockdown.llmEgress.enabled=true",
+                "--set", "egressLockdown.llmEgress.acknowledgeGovernanceReview=true",
+                "--set", "egressLockdown.llmEgress.allowedCidrs[0]=198.51.100.42/32",
+            ],
+            [
+                "--set", "egressLockdown.llmEgress.enabled=true",
+                "--set", "egressLockdown.llmEgress.acknowledgeGovernanceReview=true",
+                "--set", "egressLockdown.llmEgress.allowedCidrs[0]=10.0.0.0/8",
+                "--set", "egressLockdown.llmEgress.requiredPodLabels.omop-access=true",
+            ],
+            [
+                "--set", "egressLockdown.llmEgress.enabled=true",
+                "--set", "egressLockdown.llmEgress.acknowledgeGovernanceReview=true",
+                "--set", "egressLockdown.llmEgress.allowedCidrs[0]=999.1.1.1/32",
+                "--set", "egressLockdown.llmEgress.requiredPodLabels.omop-access=true",
+            ],
+            [
+                "--set", "egressLockdown.llmEgress.enabled=true",
+                "--set", "egressLockdown.llmEgress.acknowledgeGovernanceReview=true",
+                "--set", "egressLockdown.llmEgress.allowedCidrs[0]=169.254.169.254/32",
+                "--set", "egressLockdown.llmEgress.requiredPodLabels.omop-access=true",
+            ],
+            [
+                "--set", "egressLockdown.llmEgress.enabled=true",
+                "--set", "egressLockdown.llmEgress.acknowledgeGovernanceReview=true",
+                "--set", "egressLockdown.llmEgress.allowedCidrs[0]=100.100.0.0/16",
+                "--set", "egressLockdown.llmEgress.requiredPodLabels.omop-access=true",
+            ],
+            [
+                "--set", "egressLockdown.llmEgress.enabled=true",
+                "--set", "egressLockdown.llmEgress.acknowledgeGovernanceReview=true",
+                "--set", "egressLockdown.llmEgress.allowedCidrs[0]=fd00:0ec2::254/128",
+                "--set", "egressLockdown.llmEgress.requiredPodLabels.omop-access=true",
+            ],
+            [
+                "--set", "egressLockdown.llmEgress.enabled=true",
+                "--set", "egressLockdown.llmEgress.acknowledgeGovernanceReview=true",
+                "--set", "egressLockdown.llmEgress.allowedCidrs[0]=0:0:0:0:0:ffff:a9fe:a9fe/128",
+                "--set", "egressLockdown.llmEgress.requiredPodLabels.omop-access=true",
+            ],
+            [
+                "--set", "egressLockdown.llmEgress.enabled=true",
+                "--set", "egressLockdown.llmEgress.acknowledgeGovernanceReview=true",
+                "--set", "egressLockdown.llmEgress.allowedCidrs[0]=::2/32",
+                "--set", "egressLockdown.llmEgress.requiredPodLabels.omop-access=true",
+            ],
+            [
+                "--set", "egressLockdown.llmEgress.enabled=true",
+                "--set", "egressLockdown.llmEgress.acknowledgeGovernanceReview=true",
+                "--set", "egressLockdown.llmEgress.allowedCidrs[0]=1:2:3/64",
+                "--set", "egressLockdown.llmEgress.requiredPodLabels.omop-access=true",
+            ],
+            [
+                "--set", "egressLockdown.llmEgress.enabled=true",
+                "--set", "egressLockdown.llmEgress.acknowledgeGovernanceReview=true",
+                "--set", "egressLockdown.llmEgress.allowedCidrs[0]=198.51.100.42/32",
+                "--set", "egressLockdown.llmEgress.requiredPodLabels.omop-access=true",
+                "--set-string", "egressLockdown.llmEgress.ports[0]=0x50",
+            ],
+            [
+                "--set", "egressLockdown.llmEgress.enabled=true",
+                "--set", "egressLockdown.llmEgress.acknowledgeGovernanceReview=true",
+                "--set", "egressLockdown.llmEgress.allowedCidrs[0]=198.51.100.42/32",
+                "--set", "egressLockdown.llmEgress.requiredPodLabels.omop-access=true",
+                "--set", "egressLockdown.llmEgress.ports[0]=true",
+            ],
+            [
+                "--set", "egressLockdown.llmEgress.enabled=true",
+                "--set", "egressLockdown.llmEgress.acknowledgeGovernanceReview=true",
+                "--set", "egressLockdown.llmEgress.allowedCidrs[0]=198.51.100.42/32",
+                "--set", "egressLockdown.llmEgress.requiredPodLabels.omop-access=true",
+                "--set", "egressLockdown.llmEgress.ports[0]=443.9",
+            ],
+            [
+                "--set", "egressLockdown.llmEgress.enabled=true",
+                "--set", "egressLockdown.llmEgress.acknowledgeGovernanceReview=true",
+                "--set", "egressLockdown.llmEgress.allowedCidrs[0]=198.51.100.42/32",
+                "--set", "egressLockdown.llmEgress.requiredPodLabels.component=spoof",
+            ],
+        ):
+            proc = subprocess.run(
+                base_jup + bad_llm, cwd=REPO_ROOT, capture_output=True, text=True, check=False
+            )
+            self.assertNotEqual(proc.returncode, 0, f"Expected failure for {bad_llm}")
 
 
 if __name__ == "__main__":

@@ -183,6 +183,14 @@
         }
       }
     },
+    "agentAssetsJob": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "useSharedNfs": { "type": "boolean" },
+        "configFilename": { "type": "string" }
+      }
+    },
     "ingress": {
       "type": "object",
       "properties": {

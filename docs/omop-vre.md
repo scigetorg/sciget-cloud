@@ -341,6 +341,20 @@ empty PVC. When rotating database passwords on existing volumes:
   `concept_code`) as `VARCHAR`, runs `CHECKPOINT`, smoke-tests in `read_only`
   mode, sets `0:0` / `0444`, and publishes atomically without replacing the
   mounted directory inode.
+- **Repeatable Groundworkers agent assets Job & governed LLM egress (`agentAssetsJob`, `jupyter.egressLockdown.llmEgress`):**
+  Air-gapped `agentAssetsJob` (`ingress: []`, `egress: []`) stages a read-only
+  `oa-configurator` `StackConfig` `omop-config.toml` (`0:0`, `0444`, without
+  passwords—using session `PGPASSFILE`) into
+  `omop-shared-nfs-data:/export/agent-assets/` (or an external writer PVC) for
+  the opt-in Phase 2 Groundworkers stdio MCP pilot; bump
+  `agentAssetsJob.revision` after config changes. When an institution approves
+  a specific LLM gateway under `jupyter.egressLockdown`, enable
+  `jupyter.egressLockdown.llmEgress` with explicit
+  `acknowledgeGovernanceReview: true`, narrow `allowedCidrs` (IPv4 `>= /16`,
+  IPv6 `>= /32`), and `requiredPodLabels` matching the labels stamped by
+  `omop.cdmPostgres.jupyterPodLabels` (e.g. `omop-access: "true"`, or explicit
+  `allowAllSingleuserPods: true`); keep `allowedMirrorCidrs` strictly for
+  internal package mirrors.
 - **Production Ares reporting Job (`ares.indexerJob` + `omop_ares` role):**
   `charts/omop/values.yaml` pins the compiled Ares SPA image
   (`ghcr.io/scigetorg/sciget-cloud/ares`, built from `images/ares/Dockerfile`)

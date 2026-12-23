@@ -68,6 +68,10 @@ values: |
   etlAssetsJob:
     {{- toYaml (pick . "enabled" "revision" "useSharedNfs" "vocabPvcName" "etlDataPvcName" "outputFilename" "vocabularyAllowlist" "image" "runAsUser" "runAsGroup" "resources") | nindent 4 }}
   {{- end }}
+  {{- with .agentAssetsJob }}
+  agentAssetsJob:
+    {{- toYaml (pick . "enabled" "revision" "useSharedNfs" "agentAssetsPvcName" "configFilename" "cdmHost" "cdmPort" "cdmUser" "image" "resources") | nindent 4 }}
+  {{- end }}
   {{- with .networkPolicy }}
   networkPolicy:
     {{- toYaml (pick . "enabled" "ingressNamespace" "data2evidenceNamespace") | nindent 4 }}
