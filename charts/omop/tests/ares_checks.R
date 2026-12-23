@@ -30,3 +30,17 @@ sync_all_person_totals(idx2, c(file.path(root, "demo")))
 rels2 <- jsonlite::read_json(idx2)$sources[[1]]$releases
 stopifnot(rels2[[1]]$count_person == 2694, rels2[[2]]$count_person == 2700)
 unlink(root, recursive = TRUE, force = TRUE)
+
+# A release is only publishable with DQD results: its own, or (RUN_DQD=false) the
+# ones it was last published with.
+dqd_dir <- tempfile("ares_dqd_")
+dir.create(dqd_dir)
+published <- file.path(dqd_dir, "published.json")
+staged <- file.path(dqd_dir, "staged.json")
+stopifnot(!reuse_dqd(published, staged), !file.exists(staged), fails(require_dqd(staged, "20260101")))
+invisible(file.create(staged))
+stopifnot(fails(require_dqd(staged, "20260101")))
+writeLines('{"endTimestamp":["2026-08-25 01:02:03"],"CheckResults":[]}', published)
+stopifnot(reuse_dqd(published, staged), identical(readLines(staged), readLines(published)))
+require_dqd(staged, "20260101")
+unlink(dqd_dir, recursive = TRUE)

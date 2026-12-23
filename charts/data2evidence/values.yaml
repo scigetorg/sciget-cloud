@@ -40,8 +40,11 @@ images:
 existingSecret: ""
 secrets: {}
 
-# Optional connection to an existing shared OMOP CDM PostgreSQL database
+# Optional network route to an existing shared OMOP CDM PostgreSQL database
 # (for example omop-cdm-postgres.omop.svc.cluster.local when charts/omop is enabled).
+# Also enable omop.cdmPostgres.allowTrainingPortal (restricted training views) or
+# allowData2Evidence (full CDM read access). Trex does not register the dataset from
+# these values. Register it in the portal (README.md, Private bootstrap).
 cdmDatabase:
   enabled: false
   namespace: omop
@@ -96,6 +99,9 @@ postgresBackup:
 # and explicitly sets experimental.acknowledgeBetaPublicIngress=true.
 experimental:
   acknowledgeBetaPublicIngress: false
+  # Public ingress also requires jupyterhubAuth.enabled. Native passwords are for
+  # private bootstrap; set true only to accept public password login.
+  allowPublicNativeAuth: false
 
 networkPolicy:
   enabled: true
@@ -104,7 +110,13 @@ networkPolicy:
   # (zero internet egress) by default for Phase 1 synthetic training.
   allowExternalEgress: false
 
+# By default the chart creates an ACME HTTP-01 Issuer, which needs public DNS and
+# inbound port 80. Otherwise set issuerKind: ClusterIssuer to use an existing
+# issuer by issuerName, or existingSecret to use a kubernetes.io/tls Secret already
+# in this namespace. Clients must already trust the issuing CA.
 tls:
+  existingSecret: ""
+  issuerKind: Issuer
   issuerName: letsencrypt
   acmeServer: https://acme-v02.api.letsencrypt.org/directory
   secretName: data2evidence-tls

@@ -62,7 +62,7 @@ values: |
   {{- end }}
   {{- with .usagiIndexJob }}
   usagiIndexJob:
-    {{- toYaml (pick . "enabled" "revision" "useSharedNfs" "vocabPvcName" "indexPvcName" "heap" "smokeQuery" "runAsUser" "runAsGroup" "resources") | nindent 4 }}
+    {{- toYaml (pick . "enabled" "revision" "useSharedNfs" "vocabPvcName" "indexPvcName" "heap" "smokeQuery" "expectedVocabSha256" "runAsUser" "runAsGroup" "resources") | nindent 4 }}
   {{- end }}
   {{- with .etlAssetsJob }}
   etlAssetsJob:

@@ -14,7 +14,7 @@
 {{- fail (printf "charts/omop: invalid cdmPostgres.seedJob.revision %q (must be DNS-1123 lowercase alphanumeric)" $rev) -}}
 {{- end -}}
 {{- $dataset := default "ddl-only" $seed.dataset -}}
-{{- if not (has $dataset (list "ddl-only" "vocab-from-shared-nfs" "vocab-from-pvc" "eunomia-gibleed" "cdm-csv-from-pvc")) -}}
+{{- if not (has $dataset (list "ddl-only" "vocab-from-shared-nfs" "vocab-from-pvc" "eunomia-gibleed" "cdm-csv-from-pvc" "integrity-check")) -}}
 {{- fail (printf "charts/omop: unsupported cdmPostgres.seedJob.dataset %q" $dataset) -}}
 {{- end -}}
 {{- $force := default false $seed.force -}}
@@ -52,6 +52,29 @@
 {{- fail (printf "charts/omop: invalid cdmPostgres.seedJob.vocabularyAllowlist entry %q" $v) -}}
 {{- end -}}
 {{- $vocabAllowlist = append $vocabAllowlist $v -}}
+{{- end -}}
+{{- $auditOnly := eq $dataset "integrity-check" -}}
+{{- if and $auditOnly $force -}}
+{{- fail "charts/omop: cdmPostgres.seedJob.dataset=integrity-check is read-only and cannot be combined with force=true" -}}
+{{- end -}}
+{{- $integrity := $seed.integrity | default dict -}}
+{{- $integrityPolicy := toString (default "report" $integrity.policy) -}}
+{{- if not (has $integrityPolicy (list "report" "enforce")) -}}
+{{- fail (printf "charts/omop: cdmPostgres.seedJob.integrity.policy %q must be report or enforce" $integrityPolicy) -}}
+{{- end -}}
+{{- $minVisitLink := 90 -}}
+{{- if hasKey $integrity "minVisitLinkPercent" -}}
+{{- $minVisitLink = int $integrity.minVisitLinkPercent -}}
+{{- end -}}
+{{- if or (lt $minVisitLink 0) (gt $minVisitLink 100) -}}
+{{- fail "charts/omop: cdmPostgres.seedJob.integrity.minVisitLinkPercent must be between 0 and 100" -}}
+{{- end -}}
+{{- $danglingKeys := toString (default "preserve" $integrity.danglingVisitKeys) -}}
+{{- if not (has $danglingKeys (list "preserve" "nullify")) -}}
+{{- fail (printf "charts/omop: cdmPostgres.seedJob.integrity.danglingVisitKeys %q must be preserve or nullify" $danglingKeys) -}}
+{{- end -}}
+{{- if and (eq $danglingKeys "nullify") (not (has $dataset (list "eunomia-gibleed" "cdm-csv-from-pvc"))) -}}
+{{- fail "charts/omop: cdmPostgres.seedJob.integrity.danglingVisitKeys=nullify applies only to dataset eunomia-gibleed or cdm-csv-from-pvc (see scripts/omop/reconcile_visit_keys.sql for existing training installs)" -}}
 {{- end -}}
 {{- $hadesImage := .Values.images.ohdsihades -}}
 {{- include "omop.validateDigestPinnedImage" (list "images.ohdsihades" $hadesImage) -}}
@@ -133,6 +156,10 @@ data:
     allow_ext <- tolower(req_env("ALLOW_EXTERNAL_DOWNLOAD", "false")) %in% c("1", "true", "yes")
     data_dir <- Sys.getenv("SEED_DATA_DIR", unset = "")
     work_dir <- req_env("SEED_WORK_DIR", "/work")
+    dangling_keys <- req_env("DANGLING_VISIT_KEYS", "preserve")
+    if (!(dangling_keys %in% c("preserve", "nullify"))) {
+      stop("DANGLING_VISIT_KEYS must be preserve or nullify", call. = FALSE)
+    }
     jdbc_dir <- req_env("DATABASECONNECTOR_JAR_FOLDER", "/opt/ohdsi/jdbc_drivers")
 
     # All 13 OMOP CDM v5.5 vocabulary tables (10 standard + 3 v5.5 metadata/pack tables).
@@ -356,6 +383,17 @@ data:
       vocab_schema, vocab_schema
     )
 
+    # Last steps of the load transaction, before seed_completed is recorded. With
+    # integrity.policy=enforce a blocking finding rolls back the whole load.
+    integrity_sql <- c(
+      if (dangling_keys == "nullify") "\\i /scripts/cdm_nullify_dangling_visit_keys.sql",
+      "\\i /scripts/cdm_integrity.sql",
+      sprintf(
+        "INSERT INTO %s.sciget_vre_metadata (key, value) VALUES ('integrity_report', :'integrity_report'), ('dangling_visit_keys', '%s') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();",
+        cdm_schema, dangling_keys
+      )
+    )
+
     if (dataset == "eunomia-gibleed") {
       if (already_completed) {
         cat(sprintf("[cdm-seed] Dataset already completed (%s) and SEED_FORCE=false; skipping Eunomia load.\n",
@@ -390,6 +428,11 @@ data:
             cdmVersion = cdm_version
           )
         }
+        sqlite_sha <- sub("\\s+.*$", "", system2("sha256sum", args = c("--", shQuote(sqlite_path)), stdout = TRUE)[1])
+        if (is.na(sqlite_sha) || !grepl("^[a-f0-9]{64}$", sqlite_sha)) {
+          stop("Could not compute the Eunomia fixture SHA-256", call. = FALSE)
+        }
+        cat(sprintf("[cdm-seed] Eunomia fixture SHA-256: %s\n", sqlite_sha))
         suppressPackageStartupMessages(library(RSQLite))
         sq <- DBI::dbConnect(RSQLite::SQLite(), sqlite_path)
         on.exit(try(DBI::dbDisconnect(sq), silent = TRUE), add = TRUE)
@@ -474,15 +517,17 @@ data:
         if (vocab_replaced) {
           sql_lines <- c(
             sql_lines,
-            sprintf("DELETE FROM %s.sciget_vre_metadata WHERE key = 'vocab_completed';", cdm_schema)
+            sprintf("DELETE FROM %s.sciget_vre_metadata WHERE key = 'vocab_completed';", cdm_schema),
+            sprintf("DELETE FROM %s.sciget_vre_metadata WHERE key = 'vocab_source_sha256';", cdm_schema)
           )
         }
         sql_lines <- c(
           sql_lines,
           vocab_allowlist_sql,
+          integrity_sql,
           sprintf(
-            "INSERT INTO %s.sciget_vre_metadata (key, value) VALUES ('seed_completed', 'eunomia-gibleed:%s') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();",
-            cdm_schema, gsub("'", "''", seed_rev)
+            "INSERT INTO %s.sciget_vre_metadata (key, value) VALUES ('seed_completed', 'eunomia-gibleed:%s'), ('seed_source_sha256', '%s') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();",
+            cdm_schema, gsub("'", "''", seed_rev), sqlite_sha
           ),
           "COMMIT;"
         )
@@ -661,12 +706,14 @@ data:
         if (vocab_replaced) {
           sql_lines <- c(
             sql_lines,
-            sprintf("DELETE FROM %s.sciget_vre_metadata WHERE key = 'vocab_completed';", cdm_schema)
+            sprintf("DELETE FROM %s.sciget_vre_metadata WHERE key = 'vocab_completed';", cdm_schema),
+            sprintf("DELETE FROM %s.sciget_vre_metadata WHERE key = 'vocab_source_sha256';", cdm_schema)
           )
         }
         sql_lines <- c(
           sql_lines,
           vocab_allowlist_sql,
+          integrity_sql,
           sprintf(
             "INSERT INTO %s.sciget_vre_metadata (key, value) VALUES ('seed_completed', 'cdm-csv-from-pvc:%s') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();",
             cdm_schema, gsub("'", "''", seed_rev)
@@ -753,6 +800,19 @@ data:
     VOCAB_DIR="${VOCAB_DIR:-}"
     VOCAB_ALLOWLIST="${VOCAB_ALLOWLIST:-}"
     WORK_DIR="${SEED_WORK_DIR:-/work}"
+    integrity_args=(
+      -v cdm_schema="$CDM_SCHEMA" -v vocab_schema="$VOCAB_SCHEMA"
+      -v integrity_policy="${INTEGRITY_POLICY:-report}"
+      -v min_visit_link_percent="${MIN_VISIT_LINK_PERCENT:-90}"
+    )
+
+    if [[ "$DATASET" == "integrity-check" ]]; then
+      echo "[cdm-seed] Read-only integrity audit of ${CDM_SCHEMA} and ${VOCAB_SCHEMA}. Nothing is changed or recorded."
+      PGOPTIONS="-c default_transaction_read_only=on" \
+        psql -v ON_ERROR_STOP=1 "${integrity_args[@]}" -f /scripts/cdm_integrity.sql
+      psql -At -v ON_ERROR_STOP=1 -c "SELECT key || '=' || value FROM ${CDM_SCHEMA}.sciget_vre_metadata WHERE key IN ('seed_completed', 'seed_source_sha256', 'vocab_completed', 'vocab_source_sha256', 'dangling_visit_keys') ORDER BY key;"
+      exit 0
+    fi
 
     check_tsv_allowlist() {
       local file="$1" col="$2" label="$3"
@@ -784,7 +844,7 @@ data:
     # Execute atomic dataset load transaction emitted by initContainer (eunomia-gibleed or cdm-csv-from-pvc).
     if [[ ( "$DATASET" == "cdm-csv-from-pvc" || "$DATASET" == "eunomia-gibleed" ) && -f "${WORK_DIR}/load_dataset.sql" ]]; then
       echo "[cdm-seed] Executing atomic dataset \copy transaction from ${WORK_DIR}/load_dataset.sql..."
-      psql -v ON_ERROR_STOP=1 -v vocab_allowlist="$VOCAB_ALLOWLIST" -f "${WORK_DIR}/load_dataset.sql"
+      psql -v ON_ERROR_STOP=1 "${integrity_args[@]}" -v vocab_allowlist="$VOCAB_ALLOWLIST" -f "${WORK_DIR}/load_dataset.sql"
     fi
 
     if [[ "$DATASET" == "vocab-from-shared-nfs" || "$DATASET" == "vocab-from-pvc" ]]; then
@@ -808,6 +868,10 @@ data:
         echo "[cdm-seed] ERROR: ${VOCAB_SCHEMA}.concept already has ${existing_concepts} rows without a vocab_completed marker and SEED_FORCE=false; back up and set force=true to replace." >&2
         exit 1
       else
+        # shellcheck source=/dev/null
+        . /scripts/vocab_fingerprint.sh
+        vocab_sha="$(vocab_fingerprint "$VOCAB_DIR")"
+        echo "[cdm-seed] Vocabulary source fingerprint: ${vocab_sha}"
         echo "[cdm-seed] Loading Athena tab-delimited vocabularies atomically from ${VOCAB_DIR} into ${VOCAB_SCHEMA}..."
         {
           cat <<SQL
@@ -873,11 +937,17 @@ data:
       END IF;
     END \$\$;
     INSERT INTO ${CDM_SCHEMA}.sciget_vre_metadata (key, value)
-    VALUES ('vocab_completed', '${DATASET}:${SEED_REV}')
+    VALUES ('vocab_completed', '${DATASET}:${SEED_REV}'), ('vocab_source_sha256', '${vocab_sha}')
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();
+    ANALYZE ${VOCAB_SCHEMA}.concept;
+    ANALYZE ${VOCAB_SCHEMA}.concept_relationship;
+    ANALYZE ${VOCAB_SCHEMA}.concept_ancestor;
+    \i /scripts/cdm_integrity.sql
+    INSERT INTO ${CDM_SCHEMA}.sciget_vre_metadata (key, value) VALUES ('integrity_report', :'integrity_report')
     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();
     COMMIT;
     SQL
-        } | psql -v ON_ERROR_STOP=1 -v vocab_allowlist="$VOCAB_ALLOWLIST"
+        } | psql -v ON_ERROR_STOP=1 "${integrity_args[@]}" -v vocab_allowlist="$VOCAB_ALLOWLIST"
       fi
     fi
 
@@ -959,6 +1029,12 @@ data:
     ANALYZE ${VOCAB_SCHEMA}.concept_ancestor;
     SQL
     echo "[cdm-seed] Vocabulary load & indexing complete."
+  vocab_fingerprint.sh: |
+{{ .Files.Get "files/vocab_fingerprint.sh" | replace "\r\n" "\n" | indent 4 }}
+  cdm_integrity.sql: |
+{{ .Files.Get "files/cdm_integrity.sql" | replace "\r\n" "\n" | indent 4 }}
+  cdm_nullify_dangling_visit_keys.sql: |
+{{ .Files.Get "files/cdm_nullify_dangling_visit_keys.sql" | replace "\r\n" "\n" | indent 4 }}
 ---
 apiVersion: batch/v1
 kind: Job
@@ -998,6 +1074,7 @@ spec:
         runAsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
+      {{- if not $auditOnly }}
       initContainers:
         - name: cdm-ddl-and-seed
           image: {{ $hadesImage | quote }}
@@ -1048,6 +1125,11 @@ spec:
               value: {{ $sourceName | quote }}
             - name: ALLOW_EXTERNAL_DOWNLOAD
               value: {{ ternary "true" "false" $allowExt | quote }}
+            {{- /* Keep completed ddl-only Job pod templates immutable across upgrades. */}}
+            {{- if has $dataset (list "eunomia-gibleed" "cdm-csv-from-pvc") }}
+            - name: DANGLING_VISIT_KEYS
+              value: {{ $danglingKeys | quote }}
+            {{- end }}
             - name: SEED_WORK_DIR
               value: /work
             {{- if eq $dataset "cdm-csv-from-pvc" }}
@@ -1069,6 +1151,7 @@ spec:
               mountPath: /seed-data
               readOnly: true
             {{- end }}
+      {{- end }}
       containers:
         - name: vocab-load-and-index
           image: {{ $pgImage | quote }}
@@ -1109,6 +1192,12 @@ spec:
               value: {{ $rev | quote }}
             - name: SEED_WORK_DIR
               value: /work
+            {{- if ne $dataset "ddl-only" }}
+            - name: INTEGRITY_POLICY
+              value: {{ $integrityPolicy | quote }}
+            - name: MIN_VISIT_LINK_PERCENT
+              value: {{ $minVisitLink | quote }}
+            {{- end }}
             {{- if gt (len $vocabAllowlist) 0 }}
             - name: VOCAB_ALLOWLIST
               value: {{ join "," $vocabAllowlist | quote }}

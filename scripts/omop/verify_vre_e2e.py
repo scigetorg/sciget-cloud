@@ -24,9 +24,14 @@ work end-to-end when authenticated (per AGENTS.md Live Deployment Verification):
      - GET /ares/ -> HTTP 200 HTML shell with security headers
      - Optional GET <shiny-path> (--check-shiny) -> HTTP 200 Shiny HTML with nosniff
      - GET /ares/data/index.json -> HTTP 200 JSON with >=1 source
-     - Optional (--require-dqd) most recent indexed release dq-result.json for the
-       requested source -> HTTP 200 valid JSON with >=1 CheckResults and zero
-       isError/invalid checks
+     - Optional (--require-dqd) latest release dq-result.json -> complete report
+       with no check execution errors. Data-quality findings (failed thresholds)
+       are counted in the detail but do not fail the check.
+     - Optional (--check-ares-cohorts) latest release cohort CSVs -> HTTP 200 with
+       the columns Ares reads. Valid reports holding no cohorts are a SKIP.
+
+     Both use the newest release_id for --ares-source-key or the matching
+     WebAPI source. A mismatched source fails even if only one is present.
 
 Never logs credentials, cookies, or bearer tokens, rejects URLs with embedded
 credentials, and refuses to transmit credentials over plaintext http:// unless
@@ -36,17 +41,46 @@ credentials, and refuses to transmit credentials over plaintext http:// unless
 from __future__ import annotations
 
 import argparse
+import csv
 from dataclasses import asdict, dataclass
+from datetime import datetime
+from http.client import HTTPException
+import io
 import json
 import os
 from pathlib import Path
 import re
 import ssl
-import sys
-from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, unquote, urlsplit
+from typing import Any, Callable
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+# Anything a broken or hostile response can raise: transport errors, protocol
+# errors, and undecodable or malformed bodies.
+_PROBE_ERRORS = (OSError, HTTPException, ValueError, csv.Error)
+
+# Columns written by charts/omop/files/ares_cohorts.R (COHORT_FILES).
+_COHORT_REPORTS = {
+    "cohort_index": ("cohort_id", "cohort_name", "cohort_subjects"),
+    "cohort_characterization": (
+        "cohort_id", "cohort_name", "covariate_name", "concept_id", "analysis_name",
+        "domain_id", "temporal_choice", "mean", "sd",
+    ),
+    "cohort_temporal_covariate_distribution": (
+        "cohort_id", "cohort_name", "covariate_name", "mean", "sd", "min_value",
+        "p_10_value", "p_25_value", "median_value", "p_75_value", "p_90_value", "max_value",
+    ),
+    "cohort_index_event_breakdown": (
+        "cohort_id", "concept_id", "concept_name", "domain_field", "vocabulary_id",
+        "subject_count", "concept_count",
+    ),
+}
+
+
+class _CheckFailed(Exception):
+    """A failed expectation whose message is safe to print."""
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
@@ -62,7 +96,6 @@ class CheckResult:
     skipped: bool = False
 
 
-_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SHINY_HTML_MARKERS = (
     b"shiny.min.js",
     b"shiny.js",
@@ -75,11 +108,11 @@ def validate_origin(raw_url: str) -> str:
     cleaned = raw_url.strip().rstrip("/")
     parsed = urlsplit(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"Invalid --base-url {raw_url!r}: expected http(s)://host")
+        raise ValueError("Invalid --base-url: expected http(s)://host")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("--base-url must not embed credentials")
-    if parsed.path not in ("", "/"):
-        raise ValueError(f"--base-url must be an origin without path (got {raw_url!r})")
+    if parsed.path not in ("", "/") or "?" in cleaned or "#" in cleaned:
+        raise ValueError("--base-url must be an origin without path, query or fragment")
     return cleaned
 
 
@@ -140,20 +173,6 @@ def _is_valid_login_redirect(
     prefix = expected_next_path.rstrip("/")
     next_path = urlsplit(next_param).path
     return next_path == prefix or next_path.startswith(expected_next_path)
-
-
-def _safe_path_segment(value: Any) -> str:
-    if isinstance(value, bool) or value is None:
-        return ""
-    if isinstance(value, int):
-        text = str(value)
-    elif isinstance(value, str):
-        text = value.strip()
-    else:
-        return ""
-    if not text or text in (".", "..") or not _SAFE_SEGMENT_RE.fullmatch(text):
-        return ""
-    return text
 
 
 def _is_clean_dqd_is_error(val: Any) -> bool:
@@ -217,12 +236,152 @@ def _is_shiny_html(body: bytes) -> bool:
     return b"<html" in lower and any(marker in lower for marker in _SHINY_HTML_MARKERS)
 
 
+class _InvalidCredential(ValueError):
+    """A credential format error whose message never contains the input."""
+
+
 def load_secret(env_name: str | None, file_path: str | None) -> str:
+    secret = ""
     if file_path:
-        return Path(file_path).read_text(encoding="utf-8").strip()
-    if env_name:
-        return os.environ.get(env_name, "").strip()
-    return ""
+        secret = Path(file_path).read_text(encoding="utf-8").strip()
+    elif env_name:
+        secret = os.environ.get(env_name, "").strip()
+    # http.client quotes an invalid header value in its error, so reject it here.
+    if not all(" " <= char <= "~" for char in secret):
+        raise _InvalidCredential("Credential contains line breaks or non-ASCII characters")
+    return secret
+
+
+def _error_detail(exc: Exception) -> str:
+    """Describe a probe error without repeating header or response content."""
+    if isinstance(exc, (OSError, json.JSONDecodeError)) and not isinstance(exc, HTTPException):
+        return f"{type(exc).__name__}: {exc}"
+    return type(exc).__name__
+
+
+def _safe_location(location: str) -> str:
+    """Redirect target with query values hidden: they can carry codes or tokens."""
+    parts = urlsplit(location)
+    host = f"{parts.scheme}://{parts.hostname}" if parts.hostname else ""
+    query = "&".join(f"{name}=..." for name in parse_qs(parts.query, keep_blank_values=True))
+    return repr(f"{host}{parts.path}{'?' + query if query else ''}")
+
+
+def _latest_ares_release(index_doc: Any, ares_source_key: str, source_key: str) -> tuple[str, dict[str, Any]]:
+    """Pick one source and its newest release from an AresIndexer index.json.
+
+    AresIndexer orders releases by DQD run date, so position says nothing about
+    which release is newest. release_id is the CDM release date as YYYYMMDD.
+    """
+    sources = index_doc.get("sources") if isinstance(index_doc, dict) else None
+    if not isinstance(sources, list) or not sources:
+        raise _CheckFailed("index.json is unavailable or lists no sources")
+    if not all(isinstance(s, dict) for s in sources):
+        raise _CheckFailed("index.json has a malformed source entry")
+    exact, truncated = _source_key_candidate_tiers(source_key, ares_source_key)
+    keys = [source.get("cdm_source_key", source.get("cdmSourceKey")) for source in sources]
+    matches = [(k, v) for k, v in zip(keys, sources) if isinstance(k, str) and k in exact]
+    if not matches:
+        matches = [(k, v) for k, v in zip(keys, sources) if isinstance(k, str) and k in truncated]
+    if len(matches) != 1:
+        wanted = ares_source_key or source_key
+        raise _CheckFailed(f"{len(matches)} Ares sources match {wanted!r} in {keys}; set --ares-source-key")
+    key, source = matches[0]
+    # The key becomes one URL path segment sent with the session cookie.
+    if not isinstance(key, str) or not re.fullmatch(r"[^./\\\x00-\x1f\x7f][^/\\\x00-\x1f\x7f]*", key):
+        raise _CheckFailed(f"index.json has a missing or unsafe cdm_source_key: {key!r}")
+    releases = source.get("releases")
+    if not isinstance(releases, list) or not releases:
+        raise _CheckFailed(f"index.json lists no releases for {key!r}")
+    normalized = []
+    for release in releases:
+        release_id = release.get("release_id", release.get("releaseId")) if isinstance(release, dict) else None
+        try:
+            if not re.fullmatch(r"[0-9]{8}", str(release_id)):
+                raise ValueError
+            datetime.strptime(str(release_id), "%Y%m%d")
+        except ValueError:
+            # It could be the newest one, so do not fall back to an older release.
+            raise _CheckFailed(f"{key!r} has an unsafe or invalid release_id: {release_id!r}") from None
+        normalized.append({**release, "release_id": str(release_id)})
+    return key, max(normalized, key=lambda r: str(r["release_id"]))
+
+
+def _dqd_outcome(doc: Any) -> tuple[bool, str]:
+    """Judge a DataQualityDashboard report: did every check run to completion?
+
+    isError marks a check whose query broke. failed marks a finding about the
+    data. A missing CDM table carries error text but is a finding (isError 0).
+    """
+    rows = doc.get("CheckResults") if isinstance(doc, dict) else None
+    if not isinstance(rows, list) or not rows:
+        return False, "no CheckResults"
+    errors = _count_dqd_errors(rows)
+    # Legacy exports only carry the execution flag. Do not infer findings.
+    if all(isinstance(row, dict) and not {"failed", "notApplicable"}.intersection(row) for row in rows):
+        return errors == 0, f"checks={len(rows)}, is_errors={errors}, quality_findings=unknown"
+    flags = ("isError", "failed", "notApplicable")
+    if not all(isinstance(r, dict) and all(r.get(f) in (0, 1) for f in flags) for r in rows):
+        return False, f"incomplete report: some of {len(rows)} checks lack {'/'.join(flags)} as 0 or 1"
+    errors, findings, skipped = (sum(r[f] for r in rows) for f in flags)
+    applicable = len(rows) - skipped
+    detail = (f"checks={len(rows)}, applicable={applicable}, execution_errors={errors}, "
+              f"quality_findings={findings}")
+    if errors:
+        names = sorted({str(r.get("checkName")) for r in rows if r["isError"]})
+        return False, f"{detail} (errors in {', '.join(names[:5])}{', ...' if len(names) > 5 else ''})"
+    return applicable > 0, detail + ", is_errors=0"
+
+
+def _parse_cohort_report(name: str, body: bytes) -> list[dict[str, str]]:
+    reader = csv.DictReader(io.StringIO(body.decode("utf-8"), newline=""), strict=True)
+    missing = [c for c in _COHORT_REPORTS[name] if c not in (reader.fieldnames or [])]
+    if missing:
+        raise _CheckFailed(f"missing columns {', '.join(missing)}")
+    rows = list(reader)
+    if any(None in row or None in row.values() for row in rows):
+        raise _CheckFailed("rows do not match the header")
+    return rows
+
+
+def _cohort_outcome(fetch: Callable[[str], tuple[int, bytes]], release: dict[str, Any]) -> tuple[bool, bool, str]:
+    """Check one release's cohort CSVs. Returns (passed, skipped, detail)."""
+    problems: list[str] = []
+    reports: dict[str, list[dict[str, str]]] = {}
+    for name in _COHORT_REPORTS:
+        try:
+            status, body = fetch(f"{name}.csv")
+            if status != 200:
+                raise _CheckFailed(f"HTTP {status}")
+            reports[name] = _parse_cohort_report(name, body)
+        except _CheckFailed as exc:
+            problems.append(f"{name}.csv: {exc}")
+        except _PROBE_ERRORS as exc:
+            problems.append(f"{name}.csv: {_error_detail(exc)}")
+    index = reports.get("cohort_index")
+    if index is not None:
+        ids = [row["cohort_id"] for row in index]
+        if len(set(ids)) != len(ids) or not all(
+            row["cohort_id"].strip() and row["cohort_name"].strip()
+            and re.fullmatch(r"[0-9]*[1-9][0-9]*", row["cohort_subjects"])
+            for row in index
+        ):
+            problems.append("cohort_index.csv: needs unique IDs, names and positive subject counts")
+        for name, rows in reports.items():
+            if any(row["cohort_id"] not in ids for row in rows):
+                problems.append(f"{name}.csv: has cohorts absent from cohort_index.csv")
+        # Written by newer indexers only.
+        count = release.get("count_cohorts")
+        if count is not None and count != len(index):
+            problems.append(f"index.json count_cohorts={count!r} but cohort_index.csv has {len(index)}")
+    if problems:
+        return False, False, "; ".join(problems)
+    if not index:
+        return True, True, "reports are valid but publish no cohorts, so nothing populated was verified"
+    rows = ", ".join(f"{name}={len(r)}" for name, r in reports.items())
+    if not reports["cohort_characterization"] or not reports["cohort_temporal_covariate_distribution"]:
+        return True, True, f"cohort drilldown has no publishable characterization or distribution rows: {rows}"
+    return True, False, f"rows: {rows}"
 
 
 def _http_request(
@@ -266,6 +425,7 @@ def run_checks(
     shiny_path: str = "/shiny/",
     require_auth: bool = False,
     require_dqd: bool = False,
+    check_ares_cohorts: bool = False,
     allow_insecure_http_auth: bool = False,
     timeout: float = 15.0,
     ssl_context: ssl.SSLContext | None = None,
@@ -299,8 +459,8 @@ def run_checks(
             status == 401,
             f"GET /WebAPI/source/sources -> HTTP {status} (expected 401)",
         ))
-    except (URLError, OSError) as exc:
-        results.append(CheckResult("webapi_unauth_fail_closed", False, f"request error: {exc}"))
+    except _PROBE_ERRORS as exc:
+        results.append(CheckResult("webapi_unauth_fail_closed", False, f"request error: {_error_detail(exc)}"))
 
     # 2. ATLAS 3 shell + CSP + config-local.json
     try:
@@ -313,8 +473,8 @@ def run_checks(
             ok,
             f"GET /atlas/ -> HTTP {status}, csp={'present' if csp else 'missing'}, report_only={has_ro_csp}",
         ))
-    except (URLError, OSError) as exc:
-        results.append(CheckResult("atlas_shell_and_csp", False, f"request error: {exc}"))
+    except _PROBE_ERRORS as exc:
+        results.append(CheckResult("atlas_shell_and_csp", False, f"request error: {_error_detail(exc)}"))
 
     try:
         status, _, body = req("/atlas/config-local.json", headers={"Accept": "application/json"})
@@ -330,8 +490,8 @@ def run_checks(
             ok,
             f"GET /atlas/config-local.json -> HTTP {status}, auth={cfg.get('userAuthenticationEnabled')}, skipLogin={cfg.get('enableSkipLogin')}",
         ))
-    except (URLError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        results.append(CheckResult("atlas_config_fail_closed", False, f"error: {exc}"))
+    except _PROBE_ERRORS as exc:
+        results.append(CheckResult("atlas_config_fail_closed", False, f"error: {_error_detail(exc)}"))
 
     # 3. Fail-closed unauthenticated Ares ForwardAuth checks
     try:
@@ -350,10 +510,10 @@ def run_checks(
         results.append(CheckResult(
             "ares_unauth_browser_redirect",
             ok,
-            f"GET /ares/ (HTML) -> HTTP {status}, Location={loc!r}",
+            f"GET /ares/ (HTML) -> HTTP {status}, Location={_safe_location(loc)}",
         ))
-    except (URLError, OSError) as exc:
-        results.append(CheckResult("ares_unauth_browser_redirect", False, f"request error: {exc}"))
+    except _PROBE_ERRORS as exc:
+        results.append(CheckResult("ares_unauth_browser_redirect", False, f"request error: {_error_detail(exc)}"))
 
     try:
         status, _, _ = req("/ares/", headers={"Accept": "application/json"})
@@ -362,8 +522,8 @@ def run_checks(
             status == 401,
             f"GET /ares/ (JSON) -> HTTP {status} (expected 401)",
         ))
-    except (URLError, OSError) as exc:
-        results.append(CheckResult("ares_unauth_api_401", False, f"request error: {exc}"))
+    except _PROBE_ERRORS as exc:
+        results.append(CheckResult("ares_unauth_api_401", False, f"request error: {_error_detail(exc)}"))
 
     # 4. Optional Shiny ForwardAuth checks
     if check_shiny:
@@ -383,10 +543,10 @@ def run_checks(
             results.append(CheckResult(
                 "shiny_unauth_browser_redirect",
                 ok,
-                f"GET {normalized_shiny_path} (HTML) -> HTTP {status}, Location={loc!r}",
+                f"GET {normalized_shiny_path} (HTML) -> HTTP {status}, Location={_safe_location(loc)}",
             ))
-        except (URLError, OSError) as exc:
-            results.append(CheckResult("shiny_unauth_browser_redirect", False, f"request error: {exc}"))
+        except _PROBE_ERRORS as exc:
+            results.append(CheckResult("shiny_unauth_browser_redirect", False, f"request error: {_error_detail(exc)}"))
 
         try:
             status, _, _ = req(normalized_shiny_path, headers={"Accept": "application/json"})
@@ -395,8 +555,8 @@ def run_checks(
                 status == 401,
                 f"GET {normalized_shiny_path} (JSON) -> HTTP {status} (expected 401)",
             ))
-        except (URLError, OSError) as exc:
-            results.append(CheckResult("shiny_unauth_api_401", False, f"request error: {exc}"))
+        except _PROBE_ERRORS as exc:
+            results.append(CheckResult("shiny_unauth_api_401", False, f"request error: {_error_detail(exc)}"))
 
     # 5. Authenticated WebAPI chain
     if not webapi_token:
@@ -428,8 +588,8 @@ def run_checks(
                 ok,
                 f"GET /WebAPI/user/me -> HTTP {status}, login_present={bool(login)}",
             ))
-        except (URLError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            results.append(CheckResult("webapi_auth_user_me", False, f"error: {exc}"))
+        except _PROBE_ERRORS as exc:
+            results.append(CheckResult("webapi_auth_user_me", False, f"error: {_error_detail(exc)}"))
 
         try:
             status, _, body = req("/WebAPI/source/sources", headers=auth_headers)
@@ -441,8 +601,8 @@ def run_checks(
                 ok,
                 f"GET /WebAPI/source/sources -> HTTP {status}, source_keys={keys}",
             ))
-        except (URLError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            results.append(CheckResult("webapi_auth_source_registered", False, f"error: {exc}"))
+        except _PROBE_ERRORS as exc:
+            results.append(CheckResult("webapi_auth_source_registered", False, f"error: {_error_detail(exc)}"))
 
         try:
             payload = json.dumps({"QUERY": probe_query}).encode("utf-8")
@@ -464,13 +624,14 @@ def run_checks(
                 status == 200 and valid_hits,
                 f"POST /WebAPI/vocabulary/{source_key}/search ({probe_query!r}) -> HTTP {status}, hits={len(hits) if isinstance(hits, list) else 'invalid'}",
             ))
-        except (URLError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            results.append(CheckResult("webapi_auth_vocab_search", False, f"error: {exc}"))
+        except _PROBE_ERRORS as exc:
+            results.append(CheckResult("webapi_auth_vocab_search", False, f"error: {_error_detail(exc)}"))
 
     # 6. Authenticated Ares & DQD checks
     if not ares_cookie:
-        if require_auth or require_dqd:
-            flag = "--require-dqd" if require_dqd else "--require-auth"
+        if require_auth or require_dqd or check_ares_cohorts:
+            flag = ("--require-dqd" if require_dqd else
+                    "--check-ares-cohorts" if check_ares_cohorts else "--require-auth")
             results.append(CheckResult(
                 "ares_auth_credentials",
                 False,
@@ -500,10 +661,10 @@ def run_checks(
                 ok,
                 f"GET /ares/ (auth) -> HTTP {status}, nosniff={hdrs.get('x-content-type-options')}",
             ))
-        except (URLError, OSError) as exc:
-            results.append(CheckResult("ares_auth_spa_shell", False, f"error: {exc}"))
+        except _PROBE_ERRORS as exc:
+            results.append(CheckResult("ares_auth_spa_shell", False, f"error: {_error_detail(exc)}"))
 
-        index_doc: dict[str, Any] = {}
+        index_doc: Any = None
         try:
             status, _, body = req(
                 "/ares/data/index.json",
@@ -517,8 +678,15 @@ def run_checks(
                 ok,
                 f"GET /ares/data/index.json -> HTTP {status}, sources={len(sources) if isinstance(sources, list) else 0}",
             ))
-        except (URLError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            results.append(CheckResult("ares_auth_index_json", False, f"error: {exc}"))
+        except _PROBE_ERRORS as exc:
+            results.append(CheckResult("ares_auth_index_json", False, f"error: {_error_detail(exc)}"))
+
+        def ares_file(key: str, release: dict[str, Any], name: str) -> tuple[int, bytes]:
+            status, _, body = req(
+                f"/ares/data/{quote(key, safe='')}/{release['release_id']}/{name}",
+                headers={"Cookie": cookie_hdr, "Accept": "application/json, text/csv"},
+            )
+            return status, body
 
         if check_shiny:
             try:
@@ -537,74 +705,35 @@ def run_checks(
                     ok,
                     f"GET {normalized_shiny_path} (auth) -> HTTP {status}, nosniff={hdrs.get('x-content-type-options')}, shiny_assets={shiny_marker}",
                 ))
-            except (URLError, OSError) as exc:
-                results.append(CheckResult("shiny_auth_html", False, f"error: {exc}"))
+            except _PROBE_ERRORS as exc:
+                results.append(CheckResult("shiny_auth_html", False, f"error: {_error_detail(exc)}"))
 
         if require_dqd:
             try:
-                raw_sources = index_doc.get("sources") if isinstance(index_doc, dict) else None
-                sources = [s for s in raw_sources if isinstance(s, dict)] if isinstance(raw_sources, list) else []
-                dq_checked = False
-                dq_ok = False
-                dq_detail = "no sources found in index.json"
-                exact_keys, truncated_keys = _source_key_candidate_tiers(source_key, ares_source_key)
-                available_keys: list[str] = []
-                exact_match: dict[str, Any] | None = None
-                truncated_match: dict[str, Any] | None = None
-                for src in sources:
-                    src_key = src.get("cdm_source_key")
-                    if src_key is None:
-                        src_key = src.get("cdmSourceKey")
-                    src_key_str = src_key.strip() if isinstance(src_key, str) else (str(src_key) if isinstance(src_key, int) and not isinstance(src_key, bool) else "")
-                    if src_key_str:
-                        available_keys.append(src_key_str)
-                    if exact_match is None and src_key_str in exact_keys:
-                        exact_match = src
-                    elif truncated_match is None and src_key_str in truncated_keys:
-                        truncated_match = src
-                selected_source = exact_match if exact_match is not None else truncated_match
+                key, release = _latest_ares_release(index_doc, ares_source_key, source_key)
+                status, body = ares_file(key, release, "dq-result.json")
+                ok, detail = False, "not available"
+                if status == 200:
+                    ok, detail = _dqd_outcome(json.loads(body.decode("utf-8")))
+                results.append(CheckResult(
+                    "ares_auth_dqd_result",
+                    ok,
+                    f"{key}/{release['release_id']}/dq-result.json -> HTTP {status}, {detail}",
+                ))
+            except _CheckFailed as exc:
+                results.append(CheckResult("ares_auth_dqd_result", False, str(exc)))
+            except _PROBE_ERRORS as exc:
+                results.append(CheckResult("ares_auth_dqd_result", False, f"error: {_error_detail(exc)}"))
 
-                if sources and selected_source is None:
-                    want = ares_source_key.strip() or source_key.strip()
-                    dq_detail = f"source {want!r} not found in index.json (available={available_keys})"
-                elif selected_source is not None:
-                    raw_cdm_key = selected_source.get("cdm_source_key")
-                    if raw_cdm_key is None:
-                        raw_cdm_key = selected_source.get("cdmSourceKey")
-                    raw_releases = selected_source.get("releases")
-                    releases = [r for r in raw_releases if isinstance(r, dict)] if isinstance(raw_releases, list) else []
-                    if not releases:
-                        dq_detail = f"no releases found in index.json for source {raw_cdm_key!r}"
-                    else:
-                        raw_rel_id = releases[0].get("release_id")
-                        if raw_rel_id is None:
-                            raw_rel_id = releases[0].get("releaseId")
-                        cdm_key = _safe_path_segment(raw_cdm_key)
-                        rel_id = _safe_path_segment(raw_rel_id)
-                        if not cdm_key or not rel_id:
-                            dq_detail = "unsafe or missing cdm_source_key/release_id in index.json"
-                        else:
-                            dq_checked = True
-                            status, _, body = req(
-                                f"/ares/data/{cdm_key}/{rel_id}/dq-result.json",
-                                headers={"Cookie": cookie_hdr, "Accept": "application/json"},
-                            )
-                            dq_doc = json.loads(body.decode("utf-8")) if status == 200 else {}
-                            checks = dq_doc.get("CheckResults") if isinstance(dq_doc, dict) else None
-                            is_errors = _count_dqd_errors(checks) if isinstance(checks, list) else 0
-                            dq_ok = (
-                                status == 200
-                                and isinstance(checks, list)
-                                and len(checks) >= 1
-                                and is_errors == 0
-                            )
-                            dq_detail = (
-                                f"GET /ares/data/{cdm_key}/{rel_id}/dq-result.json -> HTTP {status}, "
-                                f"checks={len(checks) if isinstance(checks, list) else 0}, is_errors={is_errors}"
-                            )
-                results.append(CheckResult("ares_auth_dqd_result", dq_checked and dq_ok, dq_detail))
-            except (URLError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                results.append(CheckResult("ares_auth_dqd_result", False, f"error: {exc}"))
+        if check_ares_cohorts:
+            try:
+                key, release = _latest_ares_release(index_doc, ares_source_key, source_key)
+                ok, skipped, detail = _cohort_outcome(lambda name: ares_file(key, release, name), release)
+                results.append(CheckResult(
+                    "ares_auth_cohort_reports", ok, f"{key}/{release['release_id']}: {detail}", skipped=skipped,
+                ))
+            except _CheckFailed as exc:
+                results.append(CheckResult("ares_auth_cohort_reports", False, str(exc)))
 
     return results
 
@@ -630,7 +759,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Root-relative Shiny path to verify when --check-shiny is set (default: /shiny/; e.g. /ares/shiny/)",
     )
     p.add_argument("--require-auth", action="store_true", help="Fail if WebAPI token or Ares cookie is missing")
-    p.add_argument("--require-dqd", action="store_true", help="Require latest Ares release dq-result.json with CheckResults (requires Ares cookie)")
+    p.add_argument("--require-dqd", action="store_true", help="Require a complete latest-release dq-result.json without execution errors (requires Ares cookie)")
+    p.add_argument("--check-ares-cohorts", action="store_true", help="Also verify the latest Ares release's cohort reports (requires Ares cookie)")
     p.add_argument("--allow-insecure-http-auth", action="store_true", help="Allow sending credentials over plaintext http:// (localhost port-forward / tests only)")
     p.add_argument("--timeout", type=float, default=15.0)
     p.add_argument("--insecure-skip-verify", action="store_true")
@@ -656,6 +786,7 @@ def main(argv: list[str] | None = None) -> int:
         shiny_path=args.shiny_path,
         require_auth=args.require_auth,
         require_dqd=args.require_dqd,
+        check_ares_cohorts=args.check_ares_cohorts,
         allow_insecure_http_auth=args.allow_insecure_http_auth,
         timeout=args.timeout,
         ssl_context=ssl_ctx,
@@ -676,4 +807,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except _InvalidCredential as exc:
+        raise SystemExit(f"error: {exc}") from None
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"error: {_error_detail(exc)}") from None

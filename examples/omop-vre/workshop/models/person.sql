@@ -5,5 +5,5 @@ select
     year(cast(birthdate as date)) as year_of_birth,
     0 as race_concept_id,
     0 as ethnicity_concept_id
-from read_csv('{{ env_var("SYNTHEA_CSV", "/data/omop/etl-source/synthea-100/csv") | replace("'", "''") }}/patients.csv',
+from read_csv('{{ synthea_csv("patients.csv") }}',
               header = true, all_varchar = true)

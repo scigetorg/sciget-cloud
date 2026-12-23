@@ -26,7 +26,7 @@ images:
   webapi: ghcr.io/scigetorg/sciget-cloud/webapi:19d40f8ac1b470fc159d250e380c73b410de74dc@sha256:f717a122879c4b91d2f8c24e582bb0b578fca2c4a12a94cdfb9573c170a45699
   postgres: postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
   # Compiled OHDSI Ares Vue SPA (built from images/ares/Dockerfile) serving Achilles/DQD JSON outputs.
-  ares: ghcr.io/scigetorg/sciget-cloud/ares:d467b1b9addaf9e19066f1f35b71e0b186bca145@sha256:c6c67569a90daa1ad373bf9f262d2729ea3b8edd579330af99468d0706132456
+  ares: ghcr.io/scigetorg/sciget-cloud/ares:aa3ba6b69fb37baeefe1fb31d5da4d1afec33fa1@sha256:5caf70081139eb4bd5bd853fe5c9537c7ecd9eb9bd4100b389c0804e2a8a1699
   # Read-only NFSv4 server for optional in-cluster shared OMOP reference data (omop-shared-nfs).
   nfsServer: ghcr.io/2i2c-org/nfs-ganesha:1.2.0@sha256:44425576850bbc54912240baf0d1adefb8684aa7f17bbeb1d875bcd2d633b793
   # OHDSI HADES R toolchain (Achilles, DataQualityDashboard, AresIndexer, CommonDataModel, Eunomia).
@@ -119,6 +119,7 @@ cdmPostgres:
   #   - vocab-from-pvc: ddl-only + load Athena TSVs from vocabPvcName/vocabSubPath
   #   - eunomia-gibleed: ddl-only + load pre-baked open Eunomia GiBleed synthetic fixture
   #   - cdm-csv-from-pvc: ddl-only + load manifest-verified OMOP CSV bundle from dataPvcName/dataSubPath
+  #   - integrity-check: read-only audit of an existing CDM and vocabulary (no DDL, no writes)
   seedJob:
     enabled: false
     revision: "1"
@@ -136,6 +137,19 @@ cdmPostgres:
     vocabularyAllowlist: []
     dataPvcName: ""
     dataSubPath: ""
+    # Visit linkage and vocabulary audit, run inside each load transaction and saved
+    # as integrity_report in cdm.sciget_vre_metadata.
+    integrity:
+      # report: log findings and load. enforce: roll back the load on any blocking
+      # finding. The GiBleed fixture cannot pass enforce: upstream omits most visits,
+      # so use a complete dataset (cdm-csv-from-pvc) for visit-linked teaching.
+      policy: "report"
+      # Smallest share of rows per event table that must link to a visit of the same person.
+      minVisitLinkPercent: 90
+      # preserve: keep the source keys. nullify: set keys that match no loaded visit
+      # to NULL and keep the originals in cdm.sciget_dangling_visit_keys. This fixes
+      # invalid references. It does not link more events to visits.
+      danglingVisitKeys: "preserve"
     resources:
       requests:
         cpu: 500m
@@ -247,10 +261,16 @@ ares:
     # and falls back to 5.4 only when the installed package lacks native 5.5).
     achillesCdmVersion: "auto"
     dqdCdmVersion: "auto"
-    # "fail" (default) aborts before atomic publish if DQD errors or writes no output,
-    # preserving the last good Ares reports; "warn" logs and publishes Achilles-only.
+    # "fail" aborts publication on DQD errors. Even in "warn" mode AresIndexer
+    # needs a DQD file. With runDqd=false only the same release's file is reused.
     dqdFailurePolicy: "fail"
+    # Publish curated CDM cohorts only. "results" exposes materialised ATLAS
+    # cohorts to all Ares viewers and requires an explicit sharing decision.
+    # "training-aspirin" derives a synthetic teaching cohort for concept 19059056
+    # in a temporary table. "none" disables cohort CSV generation.
+    cohortSource: "cdm"
     smallCellCount: 5
+    # Achilles worker count. DQD 2.9.1 needs one worker to close its connection.
     numThreads: 1
     resources:
       requests:
@@ -358,6 +378,9 @@ usagiIndexJob:
   indexPvcName: omop-usagi-index-rw
   heap: "2g"
   smokeQuery: "hemorrhage"
+  # Optional: vocab_source_sha256 logged by cdmPostgres.seedJob when it loaded the
+  # database vocabulary. The Job stops before publishing if its Athena files differ.
+  expectedVocabSha256: ""
   # Root (0:0 with dropped caps except CHOWN/FOWNER/DAC_OVERRIDE) is required
   # when useSharedNfs=true so files written into omop-shared-nfs-data are owned
   # 0:0 and readable over Ganesha's Root_Squash read-only export.

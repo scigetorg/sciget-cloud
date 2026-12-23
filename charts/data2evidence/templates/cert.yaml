@@ -1,8 +1,10 @@
-{{- if .Values.ingress.enabled }}
 {{- $tls := .Values.tls | default dict -}}
+{{- if and .Values.ingress.enabled (not $tls.existingSecret) }}
+{{- $issuerKind := default "Issuer" $tls.issuerKind -}}
 {{- $issuer := default "letsencrypt" (get $tls "issuerName") -}}
 {{- $acmeServer := default "https://acme-v02.api.letsencrypt.org/directory" (get $tls "acmeServer") -}}
 {{- $secretName := default "data2evidence-tls" (get $tls "secretName") -}}
+{{- if eq $issuerKind "Issuer" }}
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
@@ -20,6 +22,7 @@ spec:
           ingress:
             class: {{ .Values.ingress.className }}
 ---
+{{- end }}
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
@@ -32,7 +35,7 @@ spec:
   secretName: {{ $secretName }}
   issuerRef:
     name: {{ $issuer }}
-    kind: Issuer
+    kind: {{ $issuerKind }}
   dnsNames:
     - {{ required "data2evidence.domain must be set" .Values.domain }}
 {{- end }}

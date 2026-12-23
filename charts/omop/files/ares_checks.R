@@ -46,3 +46,24 @@ validate_dqd <- function(checks, path) {
   cat(sprintf("DQD completed %d checks, %d failed quality thresholds\n",
               nrow(checks), sum(checks$failed == 1, na.rm = TRUE)))
 }
+
+# RUN_DQD=false keeps the results this release was last published with. The Ares
+# UI shows their own execution date. Results of another release are never reused.
+reuse_dqd <- function(published, staged) {
+  if (!file.exists(published)) return(invisible(FALSE))
+  if (!file.copy(published, staged, overwrite = TRUE)) stop("Cannot reuse the published DQD results")
+  cat(sprintf("RUN_DQD=false: reusing published DQD results from %s\n",
+              as.character(jsonlite::read_json(staged)$endTimestamp)))
+  invisible(TRUE)
+}
+
+# AresIndexer 0.2 leaves a release without DQD results out of every index, or
+# crashes when it is the only release. Publishing one would replace a good
+# release with one nobody can open.
+require_dqd <- function(path, release) {
+  if (isTRUE(file.size(path) > 0)) return(invisible(NULL))
+  stop(sprintf(
+    "Release %s has no DQD results and cannot be indexed; aborting before publish to preserve last good Ares reports",
+    release
+  ), call. = FALSE)
+}

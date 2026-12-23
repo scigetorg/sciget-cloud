@@ -6,12 +6,16 @@
 {{- $head := "" -}}
 {{- $blockDownloads := .Values.atlas.blockDownloads -}}
 {{- $ssoScript := "" -}}
+{{- $sourceLoader := "" -}}
 {{- if $oidcEnabled -}}
 {{- $head = "<script src='/atlas/atlas-sso.js'></script>" -}}
 {{- $ssoScript = required "missing ATLAS SSO script" (.Files.Get "files/atlas-sso.js") -}}
 {{- end -}}
 {{- if $blockDownloads -}}
 {{- $head = printf "%s<style>.chart-export-controls,button:has(.mdi-download),a[download]{display:none!important}</style>" $head -}}
+{{- end -}}
+{{- if $head -}}
+{{- $sourceLoader = required "missing ATLAS source loader" (.Files.Get "files/atlas-source-loader.js") -}}
 {{- end -}}
 {{- $caddyfile := `
 {
@@ -75,6 +79,8 @@
 
 			# ATLAS 3.0.2 advertises demo scripts it does not ship. Preserve the
 			# manifest settings and leave images with installed plugins untouched.
+			# Never return an empty list: ATLAS then skips loading its CDM sources
+			# (see files/atlas-source-loader.js).
 			@noPlugins {
 				path /config/plugins.json
 				not file /plugins/
@@ -85,7 +91,7 @@
 					mime application/json
 				}
 				respond <<JSON
-				{{ $manifest := readFile "/config/plugins.json" | fromJson }}{{ set $manifest "plugins" (list) | toJson }}
+				{{ $manifest := readFile "/config/plugins.json" | fromJson }}{{ set $manifest "plugins" (list (dict "id" "sciget-source-loader" "name" "Source loader" "version" "1.0.0" "entryPoint" "/atlas/atlas-source-loader.js" "menuItems" (list))) | toJson }}
 				JSON
 			}
 ` -}}
@@ -141,6 +147,10 @@ data:
   atlas-sso.js: |
 {{ $ssoScript | indent 4 }}
   {{- end }}
+  {{- if $sourceLoader }}
+  atlas-source-loader.js: |
+{{ $sourceLoader | indent 4 }}
+  {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -160,7 +170,7 @@ spec:
         app: omop-atlas3
         {{- include "omop.labels" . | nindent 8 }}
       annotations:
-        checksum/config: {{ printf "%s\n%s\n%s" $caddyfile $atlasConfigJson $ssoScript | sha256sum | quote }}
+        checksum/config: {{ printf "%s\n%s\n%s\n%s" $caddyfile $atlasConfigJson $ssoScript $sourceLoader | sha256sum | quote }}
     spec:
       automountServiceAccountToken: false
       {{- with .Values.nodeSelector }}
@@ -219,6 +229,12 @@ spec:
             - name: config
               mountPath: /srv/atlas/atlas-sso.js
               subPath: atlas-sso.js
+              readOnly: true
+            {{- end }}
+            {{- if $sourceLoader }}
+            - name: config
+              mountPath: /srv/atlas/atlas-source-loader.js
+              subPath: atlas-source-loader.js
               readOnly: true
             {{- end }}
             - name: caddy-config

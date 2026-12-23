@@ -33,6 +33,10 @@
 {{- fail (printf "charts/omop: invalid usagiIndexJob.heap %q (expected e.g. '2g' or '4096m')" $heap) -}}
 {{- end -}}
 {{- $smokeQuery := trim (default "hemorrhage" $job.smokeQuery) -}}
+{{- $expectedVocab := trim (default "" $job.expectedVocabSha256) -}}
+{{- if and $expectedVocab (not (regexMatch "^[a-f0-9]{64}$" $expectedVocab)) -}}
+{{- fail "charts/omop: usagiIndexJob.expectedVocabSha256 must be a 64-character lowercase SHA-256" -}}
+{{- end -}}
 {{- $uid := int (default 0 $job.runAsUser) -}}
 {{- $gid := int (default 0 $job.runAsGroup) -}}
 {{- $resources := $job.resources | default (dict "requests" (dict "cpu" "500m" "memory" "1Gi") "limits" (dict "cpu" "2" "memory" "3Gi")) }}
@@ -102,6 +106,8 @@ spec:
               value: {{ $smokeQuery | quote }}
             - name: JOB_REV
               value: {{ $rev | quote }}
+            - name: EXPECTED_VOCAB_SHA256
+              value: {{ $expectedVocab | quote }}
             {{- if $useSharedNfs }}
             - name: VOCAB_DIR
               value: /export/vocabularies
@@ -127,6 +133,13 @@ spec:
                 echo "[usagi-indexer] ERROR: ${VOCAB_DIR}/CONCEPT.csv not found" >&2
                 exit 1
               fi
+{{ .Files.Get "files/vocab_fingerprint.sh" | replace "\r\n" "\n" | trimSuffix "\n" | indent 14 }}
+              vocab_sha="$(vocab_fingerprint "$VOCAB_DIR")"
+              echo "[usagi-indexer] Vocabulary source fingerprint: ${vocab_sha}"
+              if [ -n "${EXPECTED_VOCAB_SHA256}" ] && [ "$vocab_sha" != "$EXPECTED_VOCAB_SHA256" ]; then
+                echo "[usagi-indexer] ERROR: these files differ from expectedVocabSha256=${EXPECTED_VOCAB_SHA256}. Keeping the current index." >&2
+                exit 1
+              fi
               staging="$(mktemp -d "${STAGING_PARENT}/.usagi-index-staging-${JOB_REV}.XXXXXX")"
               cleanup() {
                 rm -rf "$staging"
@@ -147,6 +160,16 @@ spec:
                   exit 1
                 fi
               fi
+              # Published with the index so it can be compared with vocab_source_sha256
+              # and the vocabulary_size row recorded by cdmPostgres.seedJob.
+              {
+                echo "vocab_source_sha256=${vocab_sha}"
+                awk -F'\t' 'NR > 1 { n++; if ($6 == "S") s++ } END { printf "concepts=%d\nstandard_concepts=%d\n", n, s }' "${VOCAB_DIR}/CONCEPT.csv"
+                if [ -f "${VOCAB_DIR}/CONCEPT_RELATIONSHIP.csv" ]; then
+                  awk -F'\t' '{ sub(/\r$/, "") } NR > 1 && $3 == "Maps to" && $6 == "" { n++ } END { printf "maps_to=%d\n", n }' "${VOCAB_DIR}/CONCEPT_RELATIONSHIP.csv"
+                fi
+              } > "${staging}/sciget-vocab-source.txt"
+              cat "${staging}/sciget-vocab-source.txt"
               if [ "$(id -u)" -eq 0 ]; then
                 chown -R 0:0 "$staging"
               fi
@@ -159,7 +182,7 @@ spec:
                 chown 0:0 "$TARGET_INDEX_DIR"
               fi
               chmod 0755 "$TARGET_INDEX_DIR"
-              for item in mainIndex sleepyCat ConceptClassIds.txt DomainIds.txt VocabularyIds.txt vocabularyVersion.txt; do
+              for item in mainIndex sleepyCat ConceptClassIds.txt DomainIds.txt VocabularyIds.txt vocabularyVersion.txt sciget-vocab-source.txt; do
                 if [ -e "${staging}/${item}" ]; then
                   prev="${TARGET_INDEX_DIR}/.${item}.prev-${JOB_REV}"
                   rm -rf "$prev"
