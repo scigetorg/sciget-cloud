@@ -16,6 +16,7 @@ data:
   page_config.json: |
     {
       "disabledExtensions": {
+        "@jupyterlab/docmanager-extension:download": true,
         "@jupyterlab/filebrowser-extension:download": true,
         "@jupyterlab/notebook-extension:export": true
       }

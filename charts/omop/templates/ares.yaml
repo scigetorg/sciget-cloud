@@ -82,6 +82,24 @@ http {
       return 403;
     }
 
+    # The Ares notes panel requests both files even when there are no
+    # annotations. Prefer published notes and keep report failures visible.
+    location ~ ^/ares/data/((?:[A-Za-z0-9_-]+/)?notes\.json)$ {
+      root /var/lib/ares-data;
+      disable_symlinks on;
+      try_files /$1 @empty_ares_notes;
+      types { application/json json; }
+      __SEC_HEADERS__
+      add_header Cache-Control "private, no-store" always;
+    }
+
+    location @empty_ares_notes {
+      default_type application/json;
+      __SEC_HEADERS__
+      add_header Cache-Control "private, no-store" always;
+      return 200 "{}";
+    }
+
     # Serve ONLY compiled Achilles + DataQualityDashboard + AresIndexer JSON and CSV
     # outputs from the retained omop-ares-data PVC. Repeat all security headers in every
     # location that sets add_header because Nginx drops server-level inheritance.

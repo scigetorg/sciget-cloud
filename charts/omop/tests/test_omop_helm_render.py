@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import json
 import pathlib
+import re
 import shutil
 import subprocess
 import unittest
@@ -184,8 +185,18 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertIn("try_files $uri =404;", ares_nginx)
         self.assertIn("connect-src 'self'", ares_nginx)
         # Every location block that defines add_header must repeat all four security headers.
-        self.assertEqual(ares_nginx.count('X-Content-Type-Options "nosniff"'), 4)
-        self.assertEqual(ares_nginx.count('X-Frame-Options "SAMEORIGIN"'), 4)
+        self.assertEqual(ares_nginx.count('X-Content-Type-Options "nosniff"'), 6)
+        self.assertEqual(ares_nginx.count('X-Frame-Options "SAMEORIGIN"'), 6)
+        self.assertIn("try_files /$1 @empty_ares_notes;", ares_nginx)
+        fallback = ares_nginx.split("location @empty_ares_notes {", 1)[1].split("location ~", 1)[0]
+        self.assertIn("default_type application/json;", fallback)
+        self.assertIn('return 200 "{}";', fallback)
+        pattern = re.search(r"location ~ (\S+notes\S+) \{", ares_nginx).group(1)
+        for path in ("notes.json", "SYNTHETIC_CDM/notes.json"):
+            self.assertRegex("/ares/data/" + path, pattern)
+        for path in ("index.json", "notesXjson", "source/dq-result.json", "source/release/notes.json",
+                     ".staging/notes.json", "notes.json.bak"):
+            self.assertNotRegex("/ares/data/" + path, pattern)
 
     def test_public_oidc_and_ares_forwardauth_render_cleanly(self):
         docs = _helm_template(
@@ -576,6 +587,8 @@ class OmopHelmRenderTest(unittest.TestCase):
             "--set", "omop.ares.ingress.enabled=true,omop.jupyterhubAuth.enabled=true,omop.ares.shiny.enabled=true",
             "--set", "jupyter.disableDownloadUI.enabled=true,jupyter.disableDownloadUI.blockFileRoutes=true",
             "--set", "jupyter.disableDownloadUI.onlyForImages[0]=registry.example.org/omop",
+            "--set", "data2evidence.enabled=true,data2evidence.ingress.enabled=true",
+            "--set", "data2evidence.domain=d2e.example.org,data2evidence.jupyterhubAuth.enabled=true",
         ])
         def child_values(name):
             app = next(d for d in docs if d["metadata"]["name"] == name)
@@ -585,11 +598,24 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertTrue(child_values("omop")["atlas"]["blockDownloads"])
         self.assertTrue(child_values("omop")["ares"]["shiny"]["enabled"])
         hub = child_values("jupyter")["jupyterhub"]
+        self.assertEqual(hub["singleuser"]["extraEnv"]["SCIDESKTOP_DATA2EVIDENCE_URL"],
+                         "https://d2e.example.org/")
         self.assertTrue(hub["singleuser"]["extraEnv"]["SCIDESKTOP_SHINY_URL"].endswith("/ares/shiny/"))
         self.assertNotIn("SCIDESKTOP_DISABLE_DOWNLOADS", hub["singleuser"].get("extraEnv", {}))
         self.assertEqual(hub["custom"]["disableDownloadUI"], {
             "enabled": True, "onlyForImages": ["registry.example.org/omop"], "blockFileRoutes": True,
         })
+        policy, = _helm_template([
+            "jupyter", "charts/jupyter", "--show-only", "templates/disable-download-ui.yml",
+            "--set", "disableDownloadUI.enabled=true,disableDownloadUI.blockFileRoutes=true",
+        ])
+        disabled = json.loads(policy["data"]["page_config.json"])["disabledExtensions"]
+        for plugin in ("docmanager-extension:download", "filebrowser-extension:download",
+                       "notebook-extension:export"):
+            self.assertIs(disabled["@jupyterlab/" + plugin], True)
+        handlers = policy["data"]["sciget_download_policy.py"]
+        for route in ("files", "nbconvert"):
+            self.assertIn(f'(r"/{route}/.*", ErrorHandler, {{"status_code": 403}})', handlers)
         for enabled in (True, False):
             docs = _helm_template([
                 "omop", "charts/omop", "--set", "existingSecret=omop-secrets",
