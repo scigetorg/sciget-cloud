@@ -469,7 +469,7 @@ class VerifyVreE2ETests(unittest.TestCase):
             self.assertFalse(by_name2["shiny_unauth_browser_redirect"]["passed"], bad_loc)
 
     def test_webapi_user_me_supports_both_nested_v3_and_top_level_login(self) -> None:
-        self.assertEqual(verifier._extract_webapi_login({"user": {"id": 1, "login": "stebo85"}}), "stebo85")
+        self.assertEqual(verifier._extract_webapi_login({"user": {"id": 1, "login": "alice"}}), "alice")
         self.assertEqual(verifier._extract_webapi_login({"login": "legacy-user"}), "legacy-user")
         self.assertEqual(verifier._extract_webapi_login({"user": {"login": "   "}}), "")
         self.assertEqual(verifier._extract_webapi_login(["not-a-dict"]), "")
