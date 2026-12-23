@@ -899,6 +899,16 @@ class SecurityHardeningTests(unittest.TestCase):
 
     def test_omop_apps_wiring_uses_scoped_pgpass_and_omop_runtime_contract(self):
         ex = ROOT / "examples" / "omop-vre"
+        # Default example must be safe private bootstrap (ingress disabled) with real omopdesktop & offline catalog.
+        ex_cfg = yaml.safe_load((ex / "config.yaml").read_text())
+        ex_srv = yaml.safe_load((ex / "server.yaml").read_text())
+        self.assertEqual(ex_cfg["image"]["name"], "ghcr.io/scigetorg/omopdesktop")
+        self.assertIn("@sha256:", ex_cfg["image"]["tag"])
+        self.assertTrue(ex_srv["notebookImages"]["omopdesktop"]["kubespawnerOverride"]["image"].startswith("ghcr.io/scigetorg/omopdesktop:"))
+        self.assertIs(ex_srv["omop"]["ingress"]["enabled"], False)
+        self.assertIs(ex_srv["omop"]["ares"]["ingress"]["enabled"], False)
+        self.assertIs(ex_srv["jupyter"]["offlineScigetCatalog"]["enabled"], True)
+
         apps_rendered = helm_template(
             "apps",
             "charts/apps",
@@ -908,11 +918,14 @@ class SecurityHardeningTests(unittest.TestCase):
             "-f", str(ex / "org.yaml"),
             "-f", str(ex / "server.yaml"),
             "-f", str(ex / "alerts.yaml"),
+            "--set", "omop.ingress.enabled=true",
+            "--set", "omop.ares.ingress.enabled=true",
             "--set", "omop.hecateUrl=https://hecate.example.org/",
             "--set", "omop.shinyUrl=https://shiny.example.org/",
             "--set", "omop.cdmPostgres.onlyForImages[0]=ghcr.io/scigetorg/omopdesktop",
             "--set-string", "omop.cdmPostgres.jupyterPodLabels.omop-access=true",
             "--set", "omopStorage.vocabularies.enabled=true",
+            "--set", "omopStorage.vocabularies.nfs=",
             "--set", "omopStorage.vocabularies.s3.bucketName=example-omop-vocab",
         )
         apps_docs = [d for d in yaml.safe_load_all(apps_rendered) if d]
@@ -964,10 +977,13 @@ class SecurityHardeningTests(unittest.TestCase):
         mounts_on_vals = yaml.safe_load(mounts_on["spec"]["source"]["helm"]["values"])
         self.assertTrue(mounts_on_vals["omopStorage"]["s3CsiEnabled"])
 
-        # Fail-closed guards: reserved jupyterPodLabels, non-https hecateUrl, writerPvc without omop.enabled.
+        # Fail-closed guards: reserved jupyterPodLabels, non-https hecateUrl, writerPvc without omop.enabled,
+        # egressLockdown without offlineScigetCatalog, and non-boolean allowOnlineCatalog.
         for bad_args in (
             ["--set", "omop.cdmPostgres.jupyterPodLabels.component=spoof"],
             ["--set", "omop.hecateUrl=http://insecure.example.org/"],
+            ["--set", "jupyter.offlineScigetCatalog.enabled=false"],
+            ["--set", "jupyter.offlineScigetCatalog.enabled=false", "--set-string", "jupyter.egressLockdown.allowOnlineCatalog=false"],
             [
                 "--set", "omop.enabled=false",
                 "--set", "omopStorage.vocabularies.enabled=true",

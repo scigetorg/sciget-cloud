@@ -5,7 +5,7 @@
 
 platform:
   repo: https://github.com/scigetorg/sciget-cloud
-  revision: v1.2.0
+  revision: v1.2.15
 
 configRepo:
   url: https://github.com/your-org/your-deployments
@@ -41,13 +41,7 @@ notebookImages:
     displayName: OMOP Desktop (WhiteRabbit, Usagi, Synthea, dbt, HADES, RStudio)
     default: true
     kubespawnerOverride:
-      # Replace with ghcr.io/scigetorg/omopdesktop:<commit>@sha256:... once published.
-      image: ghcr.io/scigetorg/datadesktop:latest@sha256:f1726265ec395a0dec0cd1a57453c78af7904243722827b8dd29895f7d7ca271
-      cmd: null
-  datadesktop:
-    displayName: Data Desktop (General Analytics)
-    kubespawnerOverride:
-      image: ghcr.io/scigetorg/datadesktop:latest@sha256:f1726265ec395a0dec0cd1a57453c78af7904243722827b8dd29895f7d7ca271
+      image: ghcr.io/scigetorg/omopdesktop:18d7b6b@sha256:ce84ad372456bd1dda0e289162303a7ed6c2191a9a072050b63995cd9a14a76d
       cmd: null
 
 GitHubOAuth:
@@ -77,9 +71,17 @@ jupyter:
     enabled: true
     allowTraefik: true
     allowedMirrorCidrs: []
+  # Required under egressLockdown so `sciget refresh` / `sciget find` work
+  # offline without reaching apps-catalog.scigetorg.workers.dev. Populate via
+  # scripts/omop/sync_sciget_catalog_mirror.py.
+  offlineScigetCatalog:
+    enabled: true
+    existingClaim: omop-sciget-catalog
+    onlyForImages:
+      - ghcr.io/scigetorg/omopdesktop
   # Phase 1 casual-download UI hardening (disables JupyterLab filebrowser download
   # extension and sets SCIDESKTOP_DISABLE_DOWNLOADS=true; see docs/omop-vre.md for
-  # residual transfer paths and Phase 2 perimeter controls).
+  # Selkies transfer controls and Phase 2 perimeter controls).
   disableDownloadUI:
     enabled: true
 
@@ -120,12 +122,10 @@ omop:
     # both host sessions and Apptainer NeuroContainers authenticate without
     # exposing PGPASSWORD in process environments.
     jupyterCredentialsSecretName: omop-cdm-reader-secret
-    # On multi-domain clusters, set onlyForImages + jupyterPodLabels so only
-    # OMOP desktop pods receive DB credentials and NetworkPolicy reachability:
-    # onlyForImages:
-    #   - ghcr.io/scigetorg/omopdesktop
-    # jupyterPodLabels:
-    #   omop-access: "true"
+    onlyForImages:
+      - ghcr.io/scigetorg/omopdesktop
+    jupyterPodLabels:
+      omop-access: "true"
   atlas:
     enabled: true
     allowJupyterNotebooks: false
@@ -138,18 +138,28 @@ omop:
     enabled: true
     # Phase 1: keep false so Ares requires JupyterHub ForwardAuth.
     allowPublicReadOnly: false
+    # Step 1 (private bootstrap): keep false until DNS, secrets, and Ares data
+    # are verified over kubectl port-forward; flip to true in Step 2.
     ingress:
-      enabled: true
+      enabled: false
   jupyterhubAuth:
     enabled: true
     usernameEmailDomain: github.example.org
     hubSecretName: omop-oauth-secret
+  # Optional in-cluster read-only NFSv4 server when no external NFS/S3 appliance
+  # exists (point omopStorage.*.nfs.server at this clusterIP and use paths like
+  # `/vocabularies`, `/usagi-index`, `/etl-source`, `/jdbc-drivers`, `/sciget-catalog`).
+  # sharedNfs:
+  #   enabled: true
+  #   clusterIP: 10.43.0.50
+  #   size: 100Gi
   postgresBackup:
     enabled: true
-  # Set ingress.enabled=false for initial private port-forward bootstrap; flip
-  # to true once DNS, secrets, and CDM seed data are verified (docs/omop-vre.md).
+  # Step 1 (private bootstrap): keep ingress.enabled=false until secrets, DNS,
+  # and CDM seed data are verified over kubectl port-forward (docs/omop-vre.md).
+  # Flip ingress.enabled and ares.ingress.enabled to true for Step 2 publication.
   ingress:
-    enabled: true
+    enabled: false
 
 # Optional low-code pathway (Data2Evidence).
 # Option A (recommended today): keep `enabled: false` and point `externalUrl` at

@@ -6,8 +6,8 @@
 # See docs/omop-vre.md before enabling public ingress or loading vocabularies.
 
 image:
-  name: ghcr.io/scigetorg/datadesktop
-  tag: "latest@sha256:f1726265ec395a0dec0cd1a57453c78af7904243722827b8dd29895f7d7ca271"
+  name: ghcr.io/scigetorg/omopdesktop
+  tag: "18d7b6b@sha256:ce84ad372456bd1dda0e289162303a7ed6c2191a9a072050b63995cd9a14a76d"
 
 userApproval:
   enabled: true
@@ -62,6 +62,18 @@ resources:
       startTimeout: 900
       limits:     { cpu: 8, memory: 32G, smarter-devices/fuse: 1, ephemeral-storage: 10Gi }
       guarantees: { cpu: 4, memory: 32G, smarter-devices/fuse: 1 }
+    # Optional GPU profile for DeepPatientLevelPrediction and the Synthetic Data Generation Toolkit:
+    # gpu:
+    #   displayName: OMOP GPU (DeepPLP / Synthetic Data Generator)
+    #   description: 8 CPU, 32 GiB RAM, 1 NVIDIA GPU.
+    #   startTimeout: 900
+    #   limits:     { cpu: 8, memory: 32G, nvidia.com/gpu: 1, smarter-devices/fuse: 1, ephemeral-storage: 20Gi }
+    #   guarantees: { cpu: 4, memory: 32G, nvidia.com/gpu: 1, smarter-devices/fuse: 1 }
+    #   nodeSelector: { workload: gpu }
+    #   tolerations:
+    #     - key: nvidia.com/gpu
+    #       operator: Exists
+    #       effect: NoSchedule
 
 userPlaceholder:
   replicas: 0
@@ -69,15 +81,30 @@ userPlaceholder:
 openneuro:
   enabled: false
 
-# Shared read-only OMOP VRE storage mounts exposed to singleuser pods:
-#   - usagiIndex -> USAGI_INDEX_DIR=/data/omop/usagi-index
-#   - etlData    -> OMOP_ETL_DATA_DIR=/data/omop/etl-source (MIMIC-IV demo CSVs, CSIRO Synthea)
-#   - jdbcDrivers -> WHITERABBIT_EXTRA_JDBC_DIR=/data/omop/jdbc-drivers
+# Shared read-only OMOP VRE storage mounts exposed to OMOP singleuser pods:
+#   - vocabularies  -> OMOP_VOCAB_DIR=/omop/vocabularies (Athena TSVs)
+#   - usagiIndex    -> USAGI_INDEX_DIR=/data/omop/usagi-index
+#   - etlData       -> OMOP_ETL_DATA_DIR=/data/omop/etl-source (MIMIC-IV demo CSVs, CSIRO Synthea, offline dbt/vocab.duckdb)
+#   - jdbcDrivers   -> WHITERABBIT_EXTRA_JDBC_DIR=/data/omop/jdbc-drivers
+#   - scigetCatalog -> /etc/sciget/offline-catalog (consumed by jupyter.offlineScigetCatalog under egressLockdown)
 #
 # Uses static ReadOnlyMany NFS volumes here (replace nfs.server/path with your
-# cluster's shared NFS/Manila/CephFS export, or set createPvc: false to bind
-# pre-provisioned PVCs in namespace jupyter).
+# cluster's shared NFS/Manila/CephFS export, or enable omop.sharedNfs in
+# server.yaml and point nfs.server at sharedNfs.clusterIP with paths relative
+# to `/` such as `/vocabularies`).
 omopStorage:
+  onlyForImages:
+    - ghcr.io/scigetorg/omopdesktop
+  vocabularies:
+    enabled: true
+    createPvc: true
+    claimName: omop-vocabularies
+    mountPath: /omop/vocabularies
+    size: 50Gi
+    accessModes: [ ReadOnlyMany ]
+    nfs:
+      server: 198.51.100.10
+      path: /exports/omop/vocabularies
   usagiIndex:
     enabled: true
     createPvc: true
@@ -108,6 +135,16 @@ omopStorage:
     nfs:
       server: 198.51.100.10
       path: /exports/omop/jdbc-drivers
+  scigetCatalog:
+    enabled: true
+    createPvc: true
+    claimName: omop-sciget-catalog
+    mountPath: /etc/sciget/offline-catalog
+    size: 1Gi
+    accessModes: [ ReadOnlyMany ]
+    nfs:
+      server: 198.51.100.10
+      path: /exports/omop/sciget-catalog
 
 homeNfs:
   enabled: true
