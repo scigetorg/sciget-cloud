@@ -114,8 +114,9 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertIn("respond 404", atlas_cm["Caddyfile"])
         self.assertIn("handle_errors {", atlas_cm["Caddyfile"])
         self.assertIn('respond "{err.status_code}"', atlas_cm["Caddyfile"])
+        self.assertIn("default-src 'self'; script-src 'self'", atlas_cm["Caddyfile"])
         self.assertIn("object-src 'none'; form-action 'self'", atlas_cm["Caddyfile"])
-        self.assertIn("Content-Security-Policy-Report-Only", atlas_cm["Caddyfile"])
+        self.assertNotIn("Content-Security-Policy-Report-Only", atlas_cm["Caddyfile"])
         cfg = json.loads(atlas_cm["config-local.json"])
         self.assertTrue(cfg["userAuthenticationEnabled"])
         self.assertFalse(cfg["enableSkipLogin"])
@@ -145,6 +146,8 @@ class OmopHelmRenderTest(unittest.TestCase):
         # types, asset 404s, shell no-cache, and repeated security headers.
         self.assertEqual(by_kn[("Deployment", "omop-ares")]["spec"]["strategy"]["type"], "Recreate")
         ares_nginx = by_kn[("ConfigMap", "omop-ares-config")]["data"]["nginx.conf"]
+        self.assertIn("absolute_redirect off;", ares_nginx)
+        self.assertIn("port_in_redirect off;", ares_nginx)
         self.assertIn("disable_symlinks on;", ares_nginx)
         self.assertIn('Cache-Control "private, no-store"', ares_nginx)
         self.assertIn('Cache-Control "no-cache"', ares_nginx)
@@ -201,10 +204,34 @@ class OmopHelmRenderTest(unittest.TestCase):
             ["/jh-auth/authorize", "/jh-auth/callback", "/jh-auth/ares-login"],
         )
         # /verify must NEVER be exposed on public Ingress.
-        for ing_name in ("omop-jh-auth", "omop", "omop-ares"):
+        for ing_name in ("omop-jh-auth", "omop-webapi-auth", "omop", "omop-ares"):
             ing = by_kn[("Ingress", ing_name)]
             paths = [p["path"] for p in ing["spec"]["rules"][0]["http"]["paths"]]
             self.assertNotIn("/jh-auth/verify", paths)
+
+        # Auth rate-limit middleware attaches to omop-jh-auth and omop-webapi-auth
+        # (never to general /WebAPI data routes on omop).
+        rl_mw = by_kn[("Middleware", "omop-auth-ratelimit")]
+        self.assertEqual(rl_mw["spec"]["rateLimit"]["average"], 20)
+        self.assertEqual(rl_mw["spec"]["rateLimit"]["burst"], 60)
+        self.assertEqual(rl_mw["spec"]["rateLimit"]["period"], "1s")
+        self.assertEqual(
+            jh_ing["metadata"]["annotations"]["traefik.ingress.kubernetes.io/router.middlewares"],
+            "omop-omop-auth-ratelimit@kubernetescrd",
+        )
+        wa_auth_ing = by_kn[("Ingress", "omop-webapi-auth")]
+        self.assertEqual(
+            [p["path"] for p in wa_auth_ing["spec"]["rules"][0]["http"]["paths"]],
+            ["/WebAPI/user/login", "/WebAPI/user/oauth"],
+        )
+        self.assertEqual(
+            wa_auth_ing["metadata"]["annotations"]["traefik.ingress.kubernetes.io/router.middlewares"],
+            "omop-omop-auth-ratelimit@kubernetescrd",
+        )
+        self.assertNotIn(
+            "traefik.ingress.kubernetes.io/router.middlewares",
+            by_kn[("Ingress", "omop")]["metadata"].get("annotations") or {},
+        )
 
         ares_ing = by_kn[("Ingress", "omop-ares")]
         self.assertEqual(
@@ -240,6 +267,8 @@ class OmopHelmRenderTest(unittest.TestCase):
         )
         self.assertEqual(webapi_env["SERVER_SERVLET_SESSION_COOKIE_SAMESITE"], "lax")
         self.assertEqual(webapi_env["SERVER_SERVLET_SESSION_COOKIE_HTTPONLY"], "true")
+        self.assertEqual(webapi_env["SERVER_SERVLET_SESSION_COOKIE_NAME"], "__Host-JSESSIONID")
+        self.assertEqual(webapi_env["SERVER_SERVLET_SESSION_COOKIE_PATH"], "/")
         self.assertEqual(webapi_env["SERVER_SERVLET_SESSION_COOKIE_SECURE"], "true")
 
         # ACME HTTP-01 solver NetworkPolicy must render when ingress is enabled so
@@ -636,6 +665,13 @@ class OmopHelmRenderTest(unittest.TestCase):
             "false",
         )
         nfs_ct = dep["spec"]["template"]["spec"]["containers"][0]
+        self.assertIs(nfs_ct["securityContext"]["privileged"], False)
+        self.assertIs(nfs_ct["securityContext"]["allowPrivilegeEscalation"], False)
+        self.assertEqual(nfs_ct["securityContext"]["capabilities"]["drop"], ["ALL"])
+        self.assertEqual(
+            set(nfs_ct["securityContext"]["capabilities"]["add"]),
+            {"DAC_READ_SEARCH", "DAC_OVERRIDE", "SETUID", "SETGID", "SYS_RESOURCE"},
+        )
         export_mount = next(m for m in nfs_ct["volumeMounts"] if m["mountPath"] == "/export")
         self.assertTrue(export_mount["readOnly"])
 

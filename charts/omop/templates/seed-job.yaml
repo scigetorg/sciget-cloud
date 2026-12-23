@@ -82,6 +82,13 @@ data:
       val
     }
 
+    validate_pg_ident <- function(val, label) {
+      if (!is.character(val) || length(val) != 1L || nchar(val) == 0L || nchar(val) > 63L ||
+          !grepl("^[a-z_][a-z0-9_]*$", val)) {
+        stop(sprintf("Invalid PostgreSQL identifier for %s", label), call. = FALSE)
+      }
+    }
+
     pghost <- req_env("PGHOST")
     pgport <- as.integer(req_env("PGPORT", "5432"))
     pgdb <- req_env("PGDATABASE")
@@ -89,6 +96,9 @@ data:
     pgpass <- req_env("PGPASSWORD")
     cdm_schema <- req_env("CDM_SCHEMA", "cdm")
     vocab_schema <- req_env("VOCAB_SCHEMA", "vocab")
+    validate_pg_ident(pgdb, "PGDATABASE")
+    validate_pg_ident(cdm_schema, "CDM_SCHEMA")
+    validate_pg_ident(vocab_schema, "VOCAB_SCHEMA")
     cdm_version <- req_env("CDM_VERSION", "5.5")
     dataset <- req_env("SEED_DATASET", "ddl-only")
     force_seed <- tolower(req_env("SEED_FORCE", "false")) %in% c("1", "true", "yes")
@@ -201,6 +211,7 @@ data:
         )
         src_tables <- tolower(DBI::dbListTables(sq))
         for (tbl in src_tables) {
+          validate_pg_ident(tbl, "table name")
           target_schema <- if (tbl %in% vocab_tables) vocab_schema else cdm_schema
           if (!table_exists(target_schema, tbl)) next
           existing_rows <- as.integer(DatabaseConnector::querySql(

@@ -350,3 +350,11 @@ ingress:
   enabled: false
   className: traefik
   annotations: {}
+  # Traefik rate limit applied to public auth endpoints (/jh-auth/*,
+  # /WebAPI/user/login/*, /WebAPI/user/oauth/*). Sized for shared university
+  # NAT / LoadBalancer SNAT bursts while curbing brute-force & state flooding.
+  rateLimit:
+    enabled: true
+    average: 20
+    burst: 60
+    period: "1s"

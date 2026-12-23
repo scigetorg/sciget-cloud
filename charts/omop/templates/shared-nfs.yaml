@@ -149,8 +149,21 @@ spec:
           ports:
             - name: nfs
               containerPort: 2049
+          # Ganesha VFS FSAL needs DAC_READ_SEARCH (open_by_handle_at), DAC_OVERRIDE,
+          # SETUID/SETGID (Root_Squash), and SYS_RESOURCE (FD rlimit, dropped by Ganesha
+          # itself at startup) — never full privileged: true.
           securityContext:
-            privileged: true
+            privileged: false
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - DAC_READ_SEARCH
+                - DAC_OVERRIDE
+                - SETUID
+                - SETGID
+                - SYS_RESOURCE
           readinessProbe:
             tcpSocket:
               port: nfs

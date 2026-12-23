@@ -70,7 +70,7 @@ values: |
   {{- end }}
   {{- with .ingress }}
   ingress:
-    {{- toYaml (pick . "enabled" "className" "annotations") | nindent 4 }}
+    {{- toYaml (pick . "enabled" "className" "annotations" "rateLimit") | nindent 4 }}
   {{- end }}
 {{- end }}
 {{- define "OmopExtra" }}
