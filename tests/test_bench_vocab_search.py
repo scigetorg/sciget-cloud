@@ -148,6 +148,40 @@ class BenchVocabSearchTests(unittest.TestCase):
         self.assertIn("q=hemorrhage", seen["cmd"])
         self.assertIn(":'q'", str(seen["input"]))
 
+    def test_rejects_empty_results_and_invalid_json_shape(self) -> None:
+        class _EmptyHandler(BaseHTTPRequestHandler):
+            payload = b"[]"
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(self.payload)))
+                self.end_headers()
+                self.wfile.write(self.payload)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _EmptyHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/WebAPI/vocabulary/TEST_CDM/search"
+            ok, _, hits, err = bench.run_webapi_query(url, "hemorrhage", "", 5.0, None, min_hits=1)
+            self.assertFalse(ok)
+            self.assertEqual(hits, 0)
+            self.assertIn("insufficient concept hits", err or "")
+
+            _EmptyHandler.payload = b'{"unexpected": true}'
+            ok2, _, _, err2 = bench.run_webapi_query(url, "hemorrhage", "", 5.0, None, min_hits=1)
+            self.assertFalse(ok2)
+            self.assertIn("Invalid response shape", err2 or "")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
