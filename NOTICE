@@ -2,9 +2,7 @@ SciGet Cloud
 Copyright 2026 SciGet Contributors
 
 This repository is derived from and builds upon Neurodesk NeuroCloud
-(https://github.com/neurodesk/neurocloud). Before changing repository
-visibility to public, ensure copyright-holder clearance for the Apache-2.0
-license has been confirmed for all derived files.
+(https://github.com/neurodesk/neurocloud).
 
 Third-Party Components and Notices
 ----------------------------------
