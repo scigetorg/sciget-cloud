@@ -1015,6 +1015,12 @@ class OmopHelmRenderTest(unittest.TestCase):
             ["--set", "cdmPostgres.seedJob.enabled=true", "--set", "cdmPostgres.seedJob.dataset=cdm-csv-from-pvc", "--set", "cdmPostgres.seedJob.dataPvcName=pvc1", "--set", "cdmPostgres.seedJob.dataSubPath=../etc"],
             # shiny public ingress without jupyterhubAuth
             ["--set", "domain=omop.example.org", "--set", "shiny.enabled=true", "--set", "shiny.ingress.enabled=true"],
+            # etlAssetsJob with useSharedNfs=true without sharedNfs.enabled
+            ["--set", "etlAssetsJob.enabled=true", "--set", "etlAssetsJob.useSharedNfs=true"],
+            # etlAssetsJob with traversal/invalid outputFilename
+            ["--set", "etlAssetsJob.enabled=true", "--set", "etlAssetsJob.useSharedNfs=false", "--set", "etlAssetsJob.outputFilename=../evil.duckdb"],
+            # etlAssetsJob with unpinned image override
+            ["--set", "etlAssetsJob.enabled=true", "--set", "etlAssetsJob.useSharedNfs=false", "--set", "etlAssetsJob.image=ohdsi/hades:latest"],
         ):
             proc = subprocess.run(
                 base + bad_args, cwd=REPO_ROOT, capture_output=True, text=True, check=False
@@ -1240,6 +1246,52 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertIn(("Issuer", "letsencrypt"), shiny_only_kn)
         self.assertIn(("Certificate", "omop-tls"), shiny_only_kn)
         self.assertIn(("NetworkPolicy", "omop-acme-http01-solver"), shiny_only_kn)
+
+    def test_etl_assets_job_airgapped_duckdb_builder(self) -> None:
+        docs = _helm_template(
+            [
+                "omop", "charts/omop", "-n", "omop",
+                "--set", "cni=cilium",
+                "--set", "sharedNfs.enabled=true",
+                "--set", "sharedNfs.clusterIP=172.24.20.50",
+                "--set", "existingSecret=omop-secrets",
+                "--set", "etlAssetsJob.enabled=true",
+                "--set", "etlAssetsJob.revision=2",
+                "--set", "etlAssetsJob.useSharedNfs=true",
+                "--set", "etlAssetsJob.vocabularyAllowlist[0]=None",
+                "--set", "etlAssetsJob.vocabularyAllowlist[1]=SNOMED",
+            ]
+        )
+        by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+        job = by_kn[("Job", "omop-etl-assets-2")]
+        pod_spec = job["spec"]["template"]["spec"]
+        self.assertFalse(pod_spec["automountServiceAccountToken"])
+        self.assertIn("checksum/script", job["spec"]["template"]["metadata"]["annotations"])
+        self.assertEqual(
+            pod_spec["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]
+            ["labelSelector"]["matchLabels"],
+            {"app": "omop-shared-nfs"},
+        )
+        ct = pod_spec["containers"][0]
+        self.assertIn("ohdsihades", ct["image"])
+        self.assertIn("@sha256:", ct["image"])
+        self.assertTrue(ct["securityContext"]["readOnlyRootFilesystem"])
+        env_map = {e["name"]: e["value"] for e in ct["env"] if "value" in e}
+        self.assertEqual(env_map["OUTPUT_FILENAME"], "vocab.duckdb")
+        self.assertEqual(env_map["VOCAB_ALLOWLIST"], "None,SNOMED")
+        self.assertEqual(env_map["VOCAB_DIR"], "/export/vocabularies")
+        self.assertEqual(env_map["TARGET_ETL_DIR"], "/export/etl-source")
+        np = by_kn[("NetworkPolicy", "omop-etl-assets")]
+        self.assertEqual(np["spec"]["ingress"], [])
+        self.assertEqual(np["spec"]["egress"], [])
+        script = by_kn[("ConfigMap", "omop-etl-assets-script")]["data"]["build_vocab_duckdb.R"]
+        self.assertIn("read_only = TRUE", script)
+        self.assertIn("CHECKPOINT;", script)
+        self.assertIn("dateformat = '%%Y%%m%%d'", script)
+        self.assertIn("'concept_code': 'VARCHAR'", script)
+        self.assertIn("'amount_value': 'DOUBLE'", script)
+        self.assertIn("'valid_start_date': 'DATE'", script)
+        self.assertIn("source_vocabulary_id", script)
 
 
 if __name__ == "__main__":
