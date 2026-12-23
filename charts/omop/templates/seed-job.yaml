@@ -14,7 +14,7 @@
 {{- fail (printf "charts/omop: invalid cdmPostgres.seedJob.revision %q (must be DNS-1123 lowercase alphanumeric)" $rev) -}}
 {{- end -}}
 {{- $dataset := default "ddl-only" $seed.dataset -}}
-{{- if not (has $dataset (list "ddl-only" "vocab-from-shared-nfs" "vocab-from-pvc" "eunomia-gibleed")) -}}
+{{- if not (has $dataset (list "ddl-only" "vocab-from-shared-nfs" "vocab-from-pvc" "eunomia-gibleed" "cdm-csv-from-pvc")) -}}
 {{- fail (printf "charts/omop: unsupported cdmPostgres.seedJob.dataset %q" $dataset) -}}
 {{- end -}}
 {{- $force := default false $seed.force -}}
@@ -37,14 +37,26 @@
 {{- if or (contains ".." $vocabSubPath) (and (not (empty $vocabSubPath)) (not (regexMatch "^[A-Za-z0-9._/-]+$" $vocabSubPath))) -}}
 {{- fail (printf "charts/omop: cdmPostgres.seedJob.vocabSubPath %q must contain only safe path characters without '..'" $vocabSubPath) -}}
 {{- end -}}
+{{- $dataPvc := trim (default "" $seed.dataPvcName) -}}
+{{- $dataSubPath := trimPrefix "/" (trim (default "" $seed.dataSubPath)) -}}
+{{- if and (eq $dataset "cdm-csv-from-pvc") (empty $dataPvc) -}}
+{{- fail "charts/omop: cdmPostgres.seedJob.dataPvcName is required when dataset=cdm-csv-from-pvc" -}}
+{{- end -}}
+{{- if or (contains ".." $dataSubPath) (and (not (empty $dataSubPath)) (not (regexMatch "^[A-Za-z0-9._/-]+$" $dataSubPath))) -}}
+{{- fail (printf "charts/omop: cdmPostgres.seedJob.dataSubPath %q must contain only safe path characters without '..'" $dataSubPath) -}}
+{{- end -}}
+{{- $vocabAllowlist := list -}}
+{{- range $vid := ($seed.vocabularyAllowlist | default list) -}}
+{{- $v := trim (toString $vid) -}}
+{{- if not (regexMatch "^[A-Za-z0-9 ._/+()-]+$" $v) -}}
+{{- fail (printf "charts/omop: invalid cdmPostgres.seedJob.vocabularyAllowlist entry %q" $v) -}}
+{{- end -}}
+{{- $vocabAllowlist = append $vocabAllowlist $v -}}
+{{- end -}}
 {{- $hadesImage := .Values.images.ohdsihades -}}
-{{- if not (contains "@sha256:" $hadesImage) -}}
-{{- fail "charts/omop: images.ohdsihades must be pinned by @sha256: digest" -}}
-{{- end -}}
+{{- include "omop.validateDigestPinnedImage" (list "images.ohdsihades" $hadesImage) -}}
 {{- $pgImage := .Values.images.postgres -}}
-{{- if not (contains "@sha256:" $pgImage) -}}
-{{- fail "charts/omop: images.postgres must be pinned by @sha256: digest" -}}
-{{- end -}}
+{{- include "omop.validateDigestPinnedImage" (list "images.postgres" $pgImage) -}}
 {{- $db := default "omop_cdm" $cdm.database -}}
 {{- $schemas := $cdm.schemas | default dict -}}
 {{- $cdmSchema := default "cdm" $schemas.cdm -}}
@@ -63,7 +75,20 @@ metadata:
 data:
   run-ddl-and-seed.R: |
     #!/usr/bin/env Rscript
-    # Idempotent OMOP CDM DDL & synthetic fixture seeder running as `omop_etl`.
+    # Canonical, idempotent OMOP CDM v5.5 DDL, schema migration, manifest validation,
+    # and Eunomia seeder running as `omop_etl`.
+    #
+    # - Vocabulary tables live canonically in VOCAB_SCHEMA with read-compatible
+    #   views in CDM_SCHEMA so both split-schema (ATLAS/WebAPI) and single-schema
+    #   tools see identical vocabulary contents.
+    # - CSV bundles (`cdm-csv-from-pvc`) are fully validated here (provenance,
+    #   filenames, SHA-256 checksums, headers) and written as a single atomic
+    #   psql `\copy` transaction script `/work/load_csv.sql` executed by the
+    #   postgres container so PostgreSQL performs native date/timestamp/varchar
+    #   typing without R type-guessing or memory overhead.
+    # - Access grants rely on `cdm-postgres.yaml` default privileges for `omop_etl`
+    #   (never using SqlRender-incompatible `DO $$` blocks or granting `omop_shiny`
+    #   access to `cdm`/`vocab`).
     setwd(tempdir())
     options(
       error = function() {
@@ -106,7 +131,25 @@ data:
     source_key <- req_env("SOURCE_KEY", "OMOP_CDM_V55")
     source_name <- req_env("SOURCE_NAME", "OMOP CDM v5.5 (Synthetic Training)")
     allow_ext <- tolower(req_env("ALLOW_EXTERNAL_DOWNLOAD", "false")) %in% c("1", "true", "yes")
+    data_dir <- Sys.getenv("SEED_DATA_DIR", unset = "")
+    work_dir <- req_env("SEED_WORK_DIR", "/work")
     jdbc_dir <- req_env("DATABASECONNECTOR_JAR_FOLDER", "/opt/ohdsi/jdbc_drivers")
+
+    # All 13 OMOP CDM v5.5 vocabulary tables (10 standard + 3 v5.5 metadata/pack tables).
+    vocab_tables <- c(
+      "concept", "vocabulary", "domain", "concept_class",
+      "concept_relationship", "relationship", "concept_synonym",
+      "concept_ancestor", "source_to_concept_map", "drug_strength",
+      "pack_content", "concept_metadata", "concept_relationship_metadata"
+    )
+
+    # Common OMOP CDM v5.3 -> v5.4/v5.5 column renames.
+    v53_renames <- c(
+      admitting_source_concept_id = "admitted_from_concept_id",
+      admitting_source_value = "admitted_from_source_value",
+      discharge_to_concept_id = "discharged_to_concept_id",
+      discharge_to_source_value = "discharged_to_source_value"
+    )
 
     conn_details <- DatabaseConnector::createConnectionDetails(
       dbms = "postgresql",
@@ -120,14 +163,57 @@ data:
     conn <- DatabaseConnector::connect(conn_details)
     on.exit(DatabaseConnector::disconnect(conn), add = TRUE)
 
-    table_exists <- function(schema_name, tbl_name) {
+    relation_type <- function(schema_name, tbl_name) {
       q <- SqlRender::render(
-        sql = "SELECT COUNT(*) AS cnt FROM information_schema.tables WHERE table_schema = '@schema_name' AND table_name = '@tbl_name';",
+        sql = "SELECT table_type FROM information_schema.tables WHERE table_schema = '@schema_name' AND table_name = '@tbl_name';",
         schema_name = schema_name,
         tbl_name = tbl_name
       )
       res <- DatabaseConnector::querySql(conn, q)
-      as.integer(res[[1]][1]) > 0
+      if (nrow(res) == 0) return("")
+      toupper(as.character(res[[1]][1]))
+    }
+
+    table_exists <- function(schema_name, tbl_name) {
+      nzchar(relation_type(schema_name, tbl_name))
+    }
+
+    row_count <- function(schema_name, tbl_name) {
+      as.integer(DatabaseConnector::querySql(
+        conn,
+        SqlRender::render(
+          sql = "SELECT COUNT(*) AS cnt FROM @schema_name.@tbl_name;",
+          schema_name = schema_name,
+          tbl_name = tbl_name
+        )
+      )[[1]][1])
+    }
+
+    get_meta <- function(k) {
+      if (!table_exists(cdm_schema, "sciget_vre_metadata")) return("")
+      res <- DatabaseConnector::querySql(
+        conn,
+        SqlRender::render(
+          sql = "SELECT value FROM @cdm_schema.sciget_vre_metadata WHERE key = '@k' LIMIT 1;",
+          cdm_schema = cdm_schema,
+          k = gsub("'", "''", k)
+        )
+      )
+      if (nrow(res) == 0 || is.na(res[[1]][1])) return("")
+      as.character(res[[1]][1])
+    }
+
+    list_cdm_data_tables <- function() {
+      res <- DatabaseConnector::querySql(
+        conn,
+        SqlRender::render(
+          sql = "SELECT table_name FROM information_schema.tables WHERE table_schema = '@cdm_schema' AND table_type = 'BASE TABLE';",
+          cdm_schema = cdm_schema
+        )
+      )
+      if (nrow(res) == 0) return(character(0))
+      tbls <- tolower(as.character(res[[1]]))
+      setdiff(tbls, c("sciget_vre_metadata", "cdm_source", vocab_tables))
     }
 
     if (!table_exists(cdm_schema, "person")) {
@@ -144,36 +230,100 @@ data:
       cat(sprintf("[cdm-seed] %s.person already exists; skipping CDM DDL creation.\n", cdm_schema))
     }
 
-    if (!table_exists(vocab_schema, "concept")) {
-      cat(sprintf("[cdm-seed] Creating vocabulary DDL in schema %s...\n", vocab_schema))
-      # Copy vocabulary table structures from cdm_schema if cdm_schema != vocab_schema.
-      vocab_tables <- c(
-        "concept", "vocabulary", "domain", "concept_class",
-        "concept_relationship", "relationship", "concept_synonym",
-        "concept_ancestor", "source_to_concept_map", "drug_strength"
-      )
+    # Ensure sciget_vre_metadata exists even on standalone test databases.
+    DatabaseConnector::executeSql(
+      conn,
+      SqlRender::render(
+        sql = "CREATE TABLE IF NOT EXISTS @cdm_schema.sciget_vre_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());",
+        cdm_schema = cdm_schema
+      ),
+      progressBar = FALSE, reportOverallTime = FALSE
+    )
+
+    # Canonicalize vocabulary tables into vocab_schema and expose views in cdm_schema.
+    # Safely reconciles existing PVCs that previously created duplicate empty tables in cdm_schema.
+    if (cdm_schema != vocab_schema) {
       for (vt in vocab_tables) {
-        if (!table_exists(vocab_schema, vt) && table_exists(cdm_schema, vt)) {
-          sql <- SqlRender::render(
-            sql = "CREATE TABLE IF NOT EXISTS @vocab_schema.@tbl_name (LIKE @cdm_schema.@tbl_name INCLUDING ALL);",
-            vocab_schema = vocab_schema,
-            cdm_schema = cdm_schema,
-            tbl_name = vt
+        cdm_rt <- relation_type(cdm_schema, vt)
+        voc_rt <- relation_type(vocab_schema, vt)
+        if (cdm_rt == "BASE TABLE" && voc_rt == "") {
+          DatabaseConnector::executeSql(
+            conn,
+            SqlRender::render(
+              sql = "ALTER TABLE @cdm_schema.@tbl_name SET SCHEMA @vocab_schema;",
+              cdm_schema = cdm_schema,
+              vocab_schema = vocab_schema,
+              tbl_name = vt
+            ),
+            progressBar = FALSE, reportOverallTime = FALSE
           )
-          DatabaseConnector::executeSql(conn, sql, progressBar = FALSE, reportOverallTime = FALSE)
+          DatabaseConnector::executeSql(
+            conn,
+            SqlRender::render(
+              sql = "CREATE OR REPLACE VIEW @cdm_schema.@tbl_name AS SELECT * FROM @vocab_schema.@tbl_name;",
+              cdm_schema = cdm_schema,
+              vocab_schema = vocab_schema,
+              tbl_name = vt
+            ),
+            progressBar = FALSE, reportOverallTime = FALSE
+          )
+        } else if (cdm_rt == "BASE TABLE" && voc_rt == "BASE TABLE") {
+          cdm_n <- row_count(cdm_schema, vt)
+          voc_n <- row_count(vocab_schema, vt)
+          if (cdm_n == 0L) {
+            cat(sprintf("[cdm-seed] Replacing empty duplicate table %s.%s with view to %s.%s.\n",
+                        cdm_schema, vt, vocab_schema, vt))
+            DatabaseConnector::executeSql(
+              conn,
+              SqlRender::render(
+                sql = "DROP TABLE @cdm_schema.@tbl_name; CREATE OR REPLACE VIEW @cdm_schema.@tbl_name AS SELECT * FROM @vocab_schema.@tbl_name;",
+                cdm_schema = cdm_schema,
+                vocab_schema = vocab_schema,
+                tbl_name = vt
+              ),
+              progressBar = FALSE, reportOverallTime = FALSE
+            )
+          } else if (voc_n == 0L) {
+            cat(sprintf("[cdm-seed] Moving populated %s.%s into empty %s.%s and creating compatibility view.\n",
+                        cdm_schema, vt, vocab_schema, vt))
+            DatabaseConnector::executeSql(
+              conn,
+              SqlRender::render(
+                sql = "DROP TABLE @vocab_schema.@tbl_name; ALTER TABLE @cdm_schema.@tbl_name SET SCHEMA @vocab_schema; CREATE OR REPLACE VIEW @cdm_schema.@tbl_name AS SELECT * FROM @vocab_schema.@tbl_name;",
+                cdm_schema = cdm_schema,
+                vocab_schema = vocab_schema,
+                tbl_name = vt
+              ),
+              progressBar = FALSE, reportOverallTime = FALSE
+            )
+          } else {
+            stop(sprintf(
+              "Conflicting populated vocabulary tables: both %s.%s (%d rows) and %s.%s (%d rows) contain data; back up and reconcile manually before re-running.",
+              cdm_schema, vt, cdm_n, vocab_schema, vt, voc_n
+            ), call. = FALSE)
+          }
+        } else if (cdm_rt == "" && voc_rt == "BASE TABLE") {
+          DatabaseConnector::executeSql(
+            conn,
+            SqlRender::render(
+              sql = "CREATE OR REPLACE VIEW @cdm_schema.@tbl_name AS SELECT * FROM @vocab_schema.@tbl_name;",
+              cdm_schema = cdm_schema,
+              vocab_schema = vocab_schema,
+              tbl_name = vt
+            ),
+            progressBar = FALSE, reportOverallTime = FALSE
+          )
         }
       }
-    } else {
-      cat(sprintf("[cdm-seed] %s.concept already exists; skipping vocab DDL creation.\n", vocab_schema))
     }
 
+    completed_marker <- get_meta("seed_completed")
+    already_completed <- nzchar(completed_marker) && !force_seed
+
     if (dataset == "eunomia-gibleed") {
-      person_cnt <- as.integer(DatabaseConnector::querySql(
-        conn, SqlRender::render(sql = "SELECT COUNT(*) AS cnt FROM @cdm_schema.person;", cdm_schema = cdm_schema)
-      )[[1]][1])
-      if (person_cnt > 0 && !force_seed) {
-        cat(sprintf("[cdm-seed] %s.person already has %d rows and SEED_FORCE=false; skipping Eunomia load.\n",
-                    cdm_schema, person_cnt))
+      if (already_completed) {
+        cat(sprintf("[cdm-seed] Dataset already completed (%s) and SEED_FORCE=false; skipping Eunomia load.\n",
+                    completed_marker))
       } else {
         prebaked_sqlite <- sprintf("/opt/ohdsi/eunomia/GiBleed_%s.sqlite", cdm_version)
         if (file.exists(prebaked_sqlite)) {
@@ -199,100 +349,316 @@ data:
             cdmVersion = cdm_version
           )
         }
-        # Connect directly to the SQLite file via RSQLite (avoid Eunomia double-copy)
-        # and normalize SQLite numeric epoch/date columns for PostgreSQL.
         suppressPackageStartupMessages(library(RSQLite))
         sq <- DBI::dbConnect(RSQLite::SQLite(), sqlite_path)
         on.exit(try(DBI::dbDisconnect(sq), silent = TRUE), add = TRUE)
-        vocab_tables <- c(
-          "concept", "vocabulary", "domain", "concept_class",
-          "concept_relationship", "relationship", "concept_synonym",
-          "concept_ancestor", "source_to_concept_map", "drug_strength"
-        )
-        src_tables <- tolower(DBI::dbListTables(sq))
-        for (tbl in src_tables) {
-          validate_pg_ident(tbl, "table name")
-          target_schema <- if (tbl %in% vocab_tables) vocab_schema else cdm_schema
-          if (!table_exists(target_schema, tbl)) next
-          existing_rows <- as.integer(DatabaseConnector::querySql(
+
+        # Atomic transaction: truncate all CDM clinical tables (and Eunomia vocab tables
+        # when forced) so retries or forced reloads never leave partial or mixed datasets.
+        DatabaseConnector::executeSql(conn, "BEGIN;", progressBar = FALSE, reportOverallTime = FALSE)
+        tx_ok <- FALSE
+        tryCatch({
+          cdm_tbls <- list_cdm_data_tables()
+          if (length(cdm_tbls) > 0L) {
+            trunc_list <- paste(sprintf("%s.%s", cdm_schema, cdm_tbls), collapse = ", ")
+            DatabaseConnector::executeSql(conn, sprintf("TRUNCATE TABLE %s;", trunc_list), progressBar = FALSE, reportOverallTime = FALSE)
+          }
+          src_tables <- tolower(DBI::dbListTables(sq))
+          for (tbl in src_tables) {
+            validate_pg_ident(tbl, "table name")
+            target_schema <- if (tbl %in% vocab_tables) vocab_schema else cdm_schema
+            if (relation_type(target_schema, tbl) != "BASE TABLE") next
+            df <- DBI::dbReadTable(sq, tbl)
+            if (nrow(df) == 0) next
+            if (target_schema == cdm_schema && tbl == "cdm_source") {
+              DatabaseConnector::executeSql(
+                conn,
+                SqlRender::render(sql = "TRUNCATE TABLE @cdm_schema.cdm_source;", cdm_schema = cdm_schema),
+                progressBar = FALSE, reportOverallTime = FALSE
+              )
+            }
+            if (target_schema == vocab_schema) {
+              existing_voc <- row_count(vocab_schema, tbl)
+              if (existing_voc > 0L && !force_seed) next
+              if (existing_voc > 0L && force_seed) {
+                DatabaseConnector::executeSql(
+                  conn,
+                  SqlRender::render(sql = "TRUNCATE TABLE @target_schema.@tbl_name;", target_schema = target_schema, tbl_name = tbl),
+                  progressBar = FALSE, reportOverallTime = FALSE
+                )
+              }
+            }
+            col_info <- DatabaseConnector::querySql(conn, sprintf(
+              "SELECT column_name, data_type, character_maximum_length FROM information_schema.columns WHERE table_schema = '%s' AND table_name = '%s'",
+              target_schema, tbl
+            ))
+            names(col_info) <- tolower(names(col_info))
+            names(df) <- tolower(names(df))
+            keep_cols <- intersect(names(df), col_info$column_name)
+            df <- df[, keep_cols, drop = FALSE]
+            for (cn in keep_cols) {
+              row_idx <- which(col_info$column_name == cn)[1]
+              dt <- col_info$data_type[row_idx]
+              max_len <- col_info$character_maximum_length[row_idx]
+              vals <- df[[cn]]
+              if (grepl("timestamp", dt, ignore.case = TRUE) && is.numeric(vals)) {
+                df[[cn]] <- as.POSIXct(vals, origin = "1970-01-01", tz = "UTC")
+              } else if (dt == "date" && is.numeric(vals)) {
+                non_na <- vals[!is.na(vals)]
+                if (length(non_na) > 0 && max(abs(non_na)) > 100000) {
+                  df[[cn]] <- as.Date(as.POSIXct(vals, origin = "1970-01-01", tz = "UTC"))
+                } else {
+                  df[[cn]] <- as.Date(vals, origin = "1970-01-01")
+                }
+              } else if (cn == "measurement_time" && (is.numeric(vals) || is.character(vals))) {
+                num_vals <- suppressWarnings(as.numeric(vals))
+                has_epoch <- !is.na(num_vals) & abs(num_vals) > 100000
+                if (any(has_epoch)) {
+                  str_vals <- as.character(vals)
+                  str_vals[has_epoch] <- format(as.POSIXct(num_vals[has_epoch], origin = "1970-01-01", tz = "UTC"), "%H:%M:%S")
+                  df[[cn]] <- str_vals
+                }
+              }
+              if (!is.na(max_len) && is.character(df[[cn]])) {
+                df[[cn]] <- substr(df[[cn]], 1, as.integer(max_len))
+              }
+            }
+            DatabaseConnector::insertTable(
+              connection = conn,
+              databaseSchema = target_schema,
+              tableName = tbl,
+              data = df,
+              dropTableIfExists = FALSE,
+              createTable = FALSE,
+              progressBar = FALSE
+            )
+          }
+          DatabaseConnector::executeSql(
             conn,
             SqlRender::render(
-              sql = "SELECT COUNT(*) AS cnt FROM @target_schema.@tbl_name;",
-              target_schema = target_schema,
-              tbl_name = tbl
-            )
-          )[[1]][1])
-          if (existing_rows > 0 && !force_seed) {
-            next
+              sql = "INSERT INTO @cdm_schema.sciget_vre_metadata (key, value) VALUES ('seed_completed', 'eunomia-gibleed:@rev') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();",
+              cdm_schema = cdm_schema,
+              rev = gsub("'", "''", seed_rev)
+            ),
+            progressBar = FALSE, reportOverallTime = FALSE
+          )
+          DatabaseConnector::executeSql(conn, "COMMIT;", progressBar = FALSE, reportOverallTime = FALSE)
+          tx_ok <- TRUE
+        }, finally = {
+          if (!tx_ok) {
+            try(DatabaseConnector::executeSql(conn, "ROLLBACK;", progressBar = FALSE, reportOverallTime = FALSE), silent = TRUE)
           }
-          df <- DBI::dbReadTable(sq, tbl)
-          if (nrow(df) == 0) next
+        })
+      }
+    } else if (dataset == "cdm-csv-from-pvc") {
+      if (already_completed) {
+        cat(sprintf("[cdm-seed] Dataset already completed (%s) and SEED_FORCE=false; skipping CSV load.\n",
+                    completed_marker))
+      } else {
+        if (!nzchar(data_dir) || !dir.exists(data_dir)) {
+          stop(sprintf("SEED_DATA_DIR %s does not exist", data_dir), call. = FALSE)
+        }
+        manifest_path <- file.path(data_dir, "manifest.json")
+        if (!file.exists(manifest_path)) {
+          stop(sprintf("Required manifest.json missing in %s (must declare synthetic-and-open-only provenance and SHA-256 checksums)", data_dir), call. = FALSE)
+        }
+        manifest <- jsonlite::fromJSON(manifest_path, simplifyVector = FALSE)
+        if (!is.list(manifest) || is.null(names(manifest))) {
+          stop("manifest.json must be a JSON object", call. = FALSE)
+        }
+        classification <- as.character(manifest$classification %||% "")
+        if (!identical(classification, "synthetic-and-open-only")) {
+          stop(sprintf("Refusing dataset with classification=%s (only 'synthetic-and-open-only' is permitted)", classification), call. = FALSE)
+        }
+        files_spec <- manifest$files
+        raw_tbl_names <- names(files_spec)
+        if (!is.list(files_spec) || length(files_spec) == 0L || is.null(raw_tbl_names) ||
+            any(!nzchar(raw_tbl_names)) || any(duplicated(tolower(raw_tbl_names)))) {
+          stop("manifest.json 'files' must be a non-empty JSON object with unique table names (not an array)", call. = FALSE)
+        }
+        if (!("person" %in% tolower(raw_tbl_names))) {
+          stop("manifest.json 'files' must include a 'person' table entry", call. = FALSE)
+        }
+
+        # Validate every manifest file, checksum, and CSV header BEFORE generating SQL.
+        sql_lines <- c("BEGIN;")
+        cdm_tbls <- list_cdm_data_tables()
+        if (length(cdm_tbls) > 0L) {
+          trunc_list <- paste(sprintf("%s.%s", cdm_schema, cdm_tbls), collapse = ", ")
+          sql_lines <- c(sql_lines, sprintf("TRUNCATE TABLE %s;", trunc_list))
+        }
+
+        for (tbl_raw in raw_tbl_names) {
+          tbl <- tolower(tbl_raw)
+          validate_pg_ident(tbl, "manifest table name")
+          entry <- files_spec[[tbl_raw]]
+          if (!is.list(entry)) {
+            stop(sprintf("Manifest entry for %s must be a JSON object", tbl), call. = FALSE)
+          }
+          rel_file <- as.character(entry$filename %||% "")
+          expected_sha <- tolower(as.character(entry$sha256 %||% ""))
+          if (!nzchar(rel_file) || !grepl("^[A-Za-z0-9._/-]+$", rel_file) ||
+              startsWith(rel_file, "/") || grepl("(^|/)\\.\\.(/|$)", rel_file)) {
+            stop(sprintf("Unsafe filename %s in manifest for table %s (allowed: [A-Za-z0-9._/-], relative, no '..')", rel_file, tbl), call. = FALSE)
+          }
+          if (!grepl("^[a-f0-9]{64}$", expected_sha)) {
+            stop(sprintf("Invalid or missing sha256 in manifest for table %s", tbl), call. = FALSE)
+          }
+          full_path <- file.path(data_dir, rel_file)
+          if (!file.exists(full_path)) {
+            stop(sprintf("Manifest file not found: %s", full_path), call. = FALSE)
+          }
+          sha_out <- system2("sha256sum", args = c("--", shQuote(full_path)), stdout = TRUE, stderr = TRUE)
+          sha_status <- attr(sha_out, "status")
+          if (!is.null(sha_status) && sha_status != 0L) {
+            stop(sprintf("sha256sum failed for %s (exit %d)", rel_file, sha_status), call. = FALSE)
+          }
+          actual_sha <- tolower(sub("\\s+.*$", "", sha_out[1]))
+          if (!identical(actual_sha, expected_sha)) {
+            stop(sprintf("SHA-256 mismatch for %s (expected %s, got %s)", rel_file, expected_sha, actual_sha), call. = FALSE)
+          }
+          target_schema <- if (tbl %in% vocab_tables) vocab_schema else cdm_schema
+          if (relation_type(target_schema, tbl) != "BASE TABLE") {
+            stop(sprintf("Target base table %s.%s does not exist in CDM DDL", target_schema, tbl), call. = FALSE)
+          }
+          delim <- as.character(entry$delimiter %||% ",")
+          if (!(delim %in% c(",", "\t"))) {
+            stop(sprintf("Unsupported delimiter for %s (expected ',' or '\\t')", tbl), call. = FALSE)
+          }
+          hdr_line <- readLines(full_path, n = 1L, warn = FALSE)
+          if (length(hdr_line) == 0L || !nzchar(hdr_line)) {
+            stop(sprintf("CSV file %s has no header row", rel_file), call. = FALSE)
+          }
+          hdr_line <- sub("^\ufeff", "", hdr_line)
+          hdr_df <- utils::read.delim(
+            text = hdr_line,
+            sep = delim,
+            header = FALSE,
+            stringsAsFactors = FALSE,
+            quote = if (delim == "\t") "" else "\""
+          )
+          raw_cols <- tolower(trimws(as.character(unlist(hdr_df[1, ]))))
+          for (rc in raw_cols) validate_pg_ident(rc, paste("CSV header column in", tbl))
+
           col_info <- DatabaseConnector::querySql(conn, sprintf(
-            "SELECT column_name, data_type, character_maximum_length FROM information_schema.columns WHERE table_schema = '%s' AND table_name = '%s'",
+            "SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = '%s' AND table_name = '%s'",
             target_schema, tbl
           ))
           names(col_info) <- tolower(names(col_info))
-          names(df) <- tolower(names(df))
-          keep_cols <- intersect(names(df), col_info$column_name)
-          df <- df[, keep_cols, drop = FALSE]
-          for (cn in keep_cols) {
-            row_idx <- which(col_info$column_name == cn)[1]
-            dt <- col_info$data_type[row_idx]
-            max_len <- col_info$character_maximum_length[row_idx]
-            vals <- df[[cn]]
-            if (grepl("timestamp", dt, ignore.case = TRUE) && is.numeric(vals)) {
-              df[[cn]] <- as.POSIXct(vals, origin = "1970-01-01", tz = "UTC")
-            } else if (dt == "date" && is.numeric(vals)) {
-              non_na <- vals[!is.na(vals)]
-              if (length(non_na) > 0 && max(abs(non_na)) > 100000) {
-                df[[cn]] <- as.Date(as.POSIXct(vals, origin = "1970-01-01", tz = "UTC"))
-              } else {
-                df[[cn]] <- as.Date(vals, origin = "1970-01-01")
-              }
-            }
-            if (!is.na(max_len) && is.character(df[[cn]])) {
-              df[[cn]] <- substr(df[[cn]], 1, as.integer(max_len))
+          pg_cols <- col_info$column_name
+
+          mapped_cols <- raw_cols
+          for (i in seq_along(mapped_cols)) {
+            cn <- mapped_cols[i]
+            if ((cn %in% names(v53_renames)) && !(v53_renames[[cn]] %in% mapped_cols) && (v53_renames[[cn]] %in% pg_cols)) {
+              mapped_cols[i] <- v53_renames[[cn]]
             }
           }
-          if (force_seed) {
-            DatabaseConnector::executeSql(
-              conn,
-              SqlRender::render(
-                sql = "TRUNCATE TABLE @target_schema.@tbl_name;",
-                target_schema = target_schema,
-                tbl_name = tbl
-              ),
-              progressBar = FALSE, reportOverallTime = FALSE
+          if (any(duplicated(mapped_cols))) {
+            stop(sprintf("Duplicate mapped columns in CSV %s", rel_file), call. = FALSE)
+          }
+          keep_cols <- intersect(mapped_cols, pg_cols)
+          if (length(keep_cols) == 0L) {
+            stop(sprintf("No matching columns for %s.%s in %s", target_schema, tbl, rel_file), call. = FALSE)
+          }
+
+          if (target_schema == vocab_schema || tbl == "cdm_source") {
+            sql_lines <- c(sql_lines, sprintf("TRUNCATE TABLE %s.%s;", target_schema, tbl))
+          }
+          copy_opts <- if (delim == "\t") {
+            "WITH (FORMAT csv, DELIMITER E'\\t', HEADER true, QUOTE E'\\b', NULL '')"
+          } else {
+            "WITH (FORMAT csv, DELIMITER ',', HEADER true, NULL '')"
+          }
+          if (all(mapped_cols %in% pg_cols)) {
+            sql_lines <- c(
+              sql_lines,
+              sprintf("\\copy %s.%s (%s) FROM '%s' %s", target_schema, tbl, paste(mapped_cols, collapse = ", "), full_path, copy_opts)
+            )
+          } else {
+            # Stage extra CSV columns in a TEMP table of TEXT, then insert typed intersection.
+            stage_tbl <- sprintf("_stage_%s", tbl)
+            stage_defs <- paste(sprintf("%s TEXT", mapped_cols), collapse = ", ")
+            cast_exprs <- vapply(keep_cols, function(cn) {
+              dt <- col_info$data_type[which(col_info$column_name == cn)[1]]
+              sprintf("NULLIF(%s, '')::%s", cn, dt)
+            }, character(1))
+            sql_lines <- c(
+              sql_lines,
+              sprintf("CREATE TEMP TABLE %s (%s) ON COMMIT DROP;", stage_tbl, stage_defs),
+              sprintf("\\copy %s (%s) FROM '%s' %s", stage_tbl, paste(mapped_cols, collapse = ", "), full_path, copy_opts),
+              sprintf("INSERT INTO %s.%s (%s) SELECT %s FROM %s;", target_schema, tbl, paste(keep_cols, collapse = ", "), paste(cast_exprs, collapse = ", "), stage_tbl)
             )
           }
-          DatabaseConnector::insertTable(
-            connection = conn,
-            databaseSchema = target_schema,
-            tableName = tbl,
-            data = df,
-            dropTableIfExists = FALSE,
-            createTable = FALSE,
-            progressBar = FALSE
-          )
+          if (!is.null(entry$expected_rows)) {
+            exp_n <- as.integer(entry$expected_rows)
+            sql_lines <- c(
+              sql_lines,
+              sprintf(
+                "DO $$ DECLARE actual_n BIGINT; BEGIN SELECT COUNT(*) INTO actual_n FROM %s.%s; IF actual_n <> %d THEN RAISE EXCEPTION 'Row count mismatch for %s.%s: expected %d, got %%', actual_n; END IF; END $$;",
+                target_schema, tbl, exp_n, target_schema, tbl, exp_n
+              )
+            )
+          }
         }
+
+        sql_lines <- c(
+          sql_lines,
+          sprintf(
+            "INSERT INTO %s.sciget_vre_metadata (key, value) VALUES ('seed_completed', 'cdm-csv-from-pvc:%s') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();",
+            cdm_schema, gsub("'", "''", seed_rev)
+          ),
+          "COMMIT;"
+        )
+        dir.create(work_dir, recursive = TRUE, showWarnings = FALSE)
+        writeLines(sql_lines, file.path(work_dir, "load_csv.sql"))
+        cat(sprintf("[cdm-seed] Validated manifest (%d files) and wrote atomic psql script to %s/load_csv.sql.\n",
+                    length(raw_tbl_names), work_dir))
       }
     }
 
     # Ensure cdm_source has at least one valid row so Achilles::exportToAres & WebAPI succeed.
-    src_cnt <- as.integer(DatabaseConnector::querySql(
-      conn, SqlRender::render(sql = "SELECT COUNT(*) AS cnt FROM @cdm_schema.cdm_source;", cdm_schema = cdm_schema)
-    )[[1]][1])
+    src_cnt <- row_count(cdm_schema, "cdm_source")
     if (src_cnt == 0) {
       cdm_ver_concept <- if (cdm_version == "5.5") 798878L else if (cdm_version == "5.4") 756265L else 1147638L
+      looked_up <- tryCatch(
+        DatabaseConnector::querySql(
+          conn,
+          SqlRender::render(
+            sql = "SELECT concept_id FROM @vocab_schema.concept WHERE vocabulary_id = 'CDM' AND concept_code = 'CDM v@cver' LIMIT 1;",
+            vocab_schema = vocab_schema,
+            cver = gsub("'", "''", cdm_version)
+          )
+        ),
+        error = function(e) data.frame()
+      )
+      if (nrow(looked_up) > 0 && !is.na(looked_up[[1]][1])) {
+        cdm_ver_concept <- as.integer(looked_up[[1]][1])
+      }
+      vocab_ver <- "v5.0"
+      voc_row <- tryCatch(
+        DatabaseConnector::querySql(
+          conn,
+          SqlRender::render(
+            sql = "SELECT vocabulary_version FROM @vocab_schema.vocabulary WHERE vocabulary_id = 'None' AND vocabulary_version IS NOT NULL LIMIT 1;",
+            vocab_schema = vocab_schema
+          )
+        ),
+        error = function(e) data.frame()
+      )
+      if (nrow(voc_row) > 0 && nzchar(as.character(voc_row[[1]][1]))) {
+        vocab_ver <- substr(as.character(voc_row[[1]][1]), 1, 20)
+      }
       abbrev <- substr(source_key, 1, 25)
       sql <- SqlRender::render(
         sql = "INSERT INTO @cdm_schema.cdm_source (cdm_source_name, cdm_source_abbreviation, cdm_holder, source_description, source_release_date, cdm_release_date, cdm_version, cdm_version_concept_id, vocabulary_version)
-         VALUES ('@sname', '@skey', 'SciGet Cloud', 'Synthetic OMOP CDM training database', CURRENT_DATE, CURRENT_DATE, 'v@cver', @ver_cid, 'v5.0');",
+         VALUES ('@sname', '@skey', 'SciGet Cloud', 'Synthetic OMOP CDM training database', CURRENT_DATE, CURRENT_DATE, 'v@cver', @ver_cid, '@vver');",
         cdm_schema = cdm_schema,
         sname = gsub("'", "''", source_name),
         skey = gsub("'", "''", abbrev),
         cver = gsub("'", "''", cdm_version),
-        ver_cid = cdm_ver_concept
+        ver_cid = cdm_ver_concept,
+        vver = gsub("'", "''", vocab_ver)
       )
       DatabaseConnector::executeSql(conn, sql, progressBar = FALSE, reportOverallTime = FALSE)
     }
@@ -310,27 +676,74 @@ data:
       cver = gsub("'", "''", cdm_version)
     )
     DatabaseConnector::executeSql(conn, meta_sql, progressBar = FALSE, reportOverallTime = FALSE)
-    cat("[cdm-seed] R DDL/seed phase complete.\n")
+    cat("[cdm-seed] R DDL/validation phase complete.\n")
   load-vocab-and-index.sh: |
     #!/usr/bin/env bash
     set -euo pipefail
     : "${PGHOST:?}" "${PGDATABASE:?}" "${PGUSER:?}" "${PGPASSWORD:?}"
+    CDM_SCHEMA="${CDM_SCHEMA:-cdm}"
     VOCAB_SCHEMA="${VOCAB_SCHEMA:-vocab}"
+    CDM_VERSION="${CDM_VERSION:-5.5}"
     DATASET="${SEED_DATASET:-ddl-only}"
     FORCE="${SEED_FORCE:-false}"
+    SEED_REV="${SEED_REVISION:-1}"
     VOCAB_DIR="${VOCAB_DIR:-}"
+    VOCAB_ALLOWLIST="${VOCAB_ALLOWLIST:-}"
+    WORK_DIR="${SEED_WORK_DIR:-/work}"
+
+    check_tsv_allowlist() {
+      local file="$1" col="$2" label="$3"
+      local bad
+      bad="$(awk -F'\t' -v col="$col" -v allow="$VOCAB_ALLOWLIST" '
+        BEGIN {
+          n = split(allow, a, ",");
+          for (i = 1; i <= n; i++) {
+            gsub(/^[ \t]+|[ \t]+$/, "", a[i]);
+            if (length(a[i]) > 0) ok[a[i]] = 1;
+          }
+        }
+        NR > 1 {
+          v = $col;
+          gsub(/\r$/, "", v);
+          if (length(v) > 0 && !(v in ok)) bad[v] = 1;
+        }
+        END {
+          for (v in bad) print v;
+        }
+      ' "$file" | sort)"
+      if [[ -n "$bad" ]]; then
+        echo "[cdm-seed] ERROR: ${label} contains vocabularies outside vocabularyAllowlist:" >&2
+        echo "$bad" >&2
+        exit 1
+      fi
+    }
+
+    # Execute atomic CSV load transaction emitted by initContainer when dataset=cdm-csv-from-pvc.
+    if [[ "$DATASET" == "cdm-csv-from-pvc" && -f "${WORK_DIR}/load_csv.sql" ]]; then
+      echo "[cdm-seed] Executing atomic CSV \copy transaction from ${WORK_DIR}/load_csv.sql..."
+      psql -v ON_ERROR_STOP=1 -f "${WORK_DIR}/load_csv.sql"
+    fi
 
     if [[ "$DATASET" == "vocab-from-shared-nfs" || "$DATASET" == "vocab-from-pvc" ]]; then
       if [[ -z "$VOCAB_DIR" || ! -f "$VOCAB_DIR/CONCEPT.csv" ]]; then
         echo "[cdm-seed] ERROR: $VOCAB_DIR/CONCEPT.csv not found" >&2
         exit 1
       fi
-      existing_concepts="$(psql -At -v ON_ERROR_STOP=1 -c "SELECT COUNT(*) FROM ${VOCAB_SCHEMA}.concept;")"
-      if [[ "$existing_concepts" -gt 0 && "$FORCE" != "true" ]]; then
-        echo "[cdm-seed] ${VOCAB_SCHEMA}.concept already has ${existing_concepts} rows and SEED_FORCE=false; skipping Athena CSV load."
+      if [[ -n "$VOCAB_ALLOWLIST" ]]; then
+        if [[ ! -f "$VOCAB_DIR/VOCABULARY.csv" ]]; then
+          echo "[cdm-seed] ERROR: $VOCAB_DIR/VOCABULARY.csv required when VOCAB_ALLOWLIST is set" >&2
+          exit 1
+        fi
+        check_tsv_allowlist "$VOCAB_DIR/VOCABULARY.csv" 1 "VOCABULARY.csv"
+        check_tsv_allowlist "$VOCAB_DIR/CONCEPT.csv" 4 "CONCEPT.csv"
+      fi
+      vocab_done="$(psql -At -v ON_ERROR_STOP=1 -c "SELECT value FROM ${CDM_SCHEMA}.sciget_vre_metadata WHERE key = 'vocab_completed' LIMIT 1;")"
+      if [[ -n "$vocab_done" && "$FORCE" != "true" ]]; then
+        echo "[cdm-seed] Vocabularies already loaded (${vocab_done}) and SEED_FORCE=false; skipping Athena CSV load."
       else
-        echo "[cdm-seed] Loading Athena tab-delimited vocabularies from ${VOCAB_DIR} into ${VOCAB_SCHEMA}..."
-        psql -v ON_ERROR_STOP=1 <<SQL
+        echo "[cdm-seed] Loading Athena tab-delimited vocabularies atomically from ${VOCAB_DIR} into ${VOCAB_SCHEMA}..."
+        {
+          cat <<SQL
     BEGIN;
     TRUNCATE TABLE
       ${VOCAB_SCHEMA}.concept,
@@ -351,10 +764,72 @@ data:
     \copy ${VOCAB_SCHEMA}.concept_synonym FROM '${VOCAB_DIR}/CONCEPT_SYNONYM.csv' WITH (FORMAT csv, DELIMITER E'\t', HEADER true, QUOTE E'\b', NULL '')
     \copy ${VOCAB_SCHEMA}.concept_ancestor FROM '${VOCAB_DIR}/CONCEPT_ANCESTOR.csv' WITH (FORMAT csv, DELIMITER E'\t', HEADER true, QUOTE E'\b', NULL '')
     \copy ${VOCAB_SCHEMA}.drug_strength FROM '${VOCAB_DIR}/DRUG_STRENGTH.csv' WITH (FORMAT csv, DELIMITER E'\t', HEADER true, QUOTE E'\b', NULL '')
+    SQL
+          for pair in \
+            "source_to_concept_map:SOURCE_TO_CONCEPT_MAP.csv" \
+            "pack_content:PACK_CONTENT.csv" \
+            "concept_metadata:CONCEPT_METADATA.csv" \
+            "concept_relationship_metadata:CONCEPT_RELATIONSHIP_METADATA.csv"; do
+            tbl="${pair%%:*}"
+            fname="${pair#*:}"
+            if [[ -f "${VOCAB_DIR}/${fname}" ]]; then
+              echo "TRUNCATE TABLE ${VOCAB_SCHEMA}.${tbl};"
+              echo "\\copy ${VOCAB_SCHEMA}.${tbl} FROM '${VOCAB_DIR}/${fname}' WITH (FORMAT csv, DELIMITER E'\\t', HEADER true, QUOTE E'\\b', NULL '')"
+            fi
+          done
+          cat <<SQL
+    INSERT INTO ${CDM_SCHEMA}.sciget_vre_metadata (key, value)
+    VALUES ('vocab_completed', '${DATASET}:${SEED_REV}')
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();
     COMMIT;
     SQL
+        } | psql -v ON_ERROR_STOP=1
       fi
     fi
+
+    # Enforce vocabularyAllowlist across ALL datasets (Athena, Eunomia, CSV) against loaded tables.
+    if [[ -n "$VOCAB_ALLOWLIST" ]]; then
+      bad_db_vocabs="$(psql -At -v ON_ERROR_STOP=1 -v allow="$VOCAB_ALLOWLIST" <<SQL
+    WITH allowed AS (
+      SELECT btrim(v) AS vocabulary_id
+      FROM unnest(string_to_array(:'allow', ',')) AS v
+      WHERE btrim(v) <> ''
+    ),
+    present AS (
+      SELECT DISTINCT vocabulary_id FROM ${VOCAB_SCHEMA}.vocabulary WHERE vocabulary_id IS NOT NULL
+      UNION
+      SELECT DISTINCT vocabulary_id FROM ${VOCAB_SCHEMA}.concept WHERE vocabulary_id IS NOT NULL
+    )
+    SELECT p.vocabulary_id
+    FROM present p
+    LEFT JOIN allowed a ON a.vocabulary_id = p.vocabulary_id
+    WHERE a.vocabulary_id IS NULL
+    ORDER BY p.vocabulary_id;
+    SQL
+      )"
+      if [[ -n "$bad_db_vocabs" ]]; then
+        echo "[cdm-seed] ERROR: Loaded database contains vocabularies outside vocabularyAllowlist:" >&2
+        echo "$bad_db_vocabs" >&2
+        exit 1
+      fi
+    fi
+
+    echo "[cdm-seed] Syncing cdm_source vocabulary_version, cdm_version_concept_id, and loaded vocabulary metadata..."
+    psql -v ON_ERROR_STOP=1 -v cdm_ver="$CDM_VERSION" <<SQL
+    UPDATE ${CDM_SCHEMA}.cdm_source
+    SET vocabulary_version = COALESCE(
+      (SELECT LEFT(vocabulary_version, 20) FROM ${VOCAB_SCHEMA}.vocabulary WHERE vocabulary_id = 'None' AND vocabulary_version IS NOT NULL LIMIT 1),
+      vocabulary_version
+    ),
+    cdm_version_concept_id = COALESCE(
+      (SELECT concept_id FROM ${VOCAB_SCHEMA}.concept WHERE vocabulary_id = 'CDM' AND concept_code = 'CDM v' || :'cdm_ver' LIMIT 1),
+      cdm_version_concept_id
+    );
+    INSERT INTO ${CDM_SCHEMA}.sciget_vre_metadata (key, value)
+    SELECT 'loaded_vocabularies', COALESCE(string_agg(vocabulary_id, ',' ORDER BY vocabulary_id), '')
+    FROM (SELECT DISTINCT vocabulary_id FROM ${VOCAB_SCHEMA}.vocabulary) v
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();
+    SQL
 
     echo "[cdm-seed] Ensuring standard OMOP vocabulary indexes and pg_trgm GIN indexes in ${VOCAB_SCHEMA}..."
     psql -v ON_ERROR_STOP=1 <<SQL
@@ -479,6 +954,12 @@ spec:
               value: {{ $sourceName | quote }}
             - name: ALLOW_EXTERNAL_DOWNLOAD
               value: {{ ternary "true" "false" $allowExt | quote }}
+            - name: SEED_WORK_DIR
+              value: /work
+            {{- if eq $dataset "cdm-csv-from-pvc" }}
+            - name: SEED_DATA_DIR
+              value: {{ ternary (printf "/seed-data/%s" $dataSubPath) "/seed-data" (not (empty $dataSubPath)) | quote }}
+            {{- end }}
           resources:
             {{- toYaml $seedResources | nindent 12 }}
           volumeMounts:
@@ -487,6 +968,13 @@ spec:
               readOnly: true
             - name: tmp
               mountPath: /tmp
+            - name: work
+              mountPath: /work
+            {{- if eq $dataset "cdm-csv-from-pvc" }}
+            - name: data-source
+              mountPath: /seed-data
+              readOnly: true
+            {{- end }}
       containers:
         - name: vocab-load-and-index
           image: {{ $pgImage | quote }}
@@ -513,12 +1001,24 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: cdm-etl-password
+            - name: CDM_SCHEMA
+              value: {{ $cdmSchema | quote }}
             - name: VOCAB_SCHEMA
               value: {{ $vocabSchema | quote }}
+            - name: CDM_VERSION
+              value: {{ $cdmVersion | quote }}
             - name: SEED_DATASET
               value: {{ $dataset | quote }}
             - name: SEED_FORCE
               value: {{ ternary "true" "false" $force | quote }}
+            - name: SEED_REVISION
+              value: {{ $rev | quote }}
+            - name: SEED_WORK_DIR
+              value: /work
+            {{- if gt (len $vocabAllowlist) 0 }}
+            - name: VOCAB_ALLOWLIST
+              value: {{ join "," $vocabAllowlist | quote }}
+            {{- end }}
             {{- if $useSharedNfs }}
             - name: VOCAB_DIR
               value: /vocabularies
@@ -539,6 +1039,8 @@ spec:
               readOnly: true
             - name: tmp
               mountPath: /tmp
+            - name: work
+              mountPath: /work
             {{- if $useSharedNfs }}
             - name: vocab-source
               mountPath: /vocabularies
@@ -549,12 +1051,19 @@ spec:
               mountPath: /vocabularies
               readOnly: true
             {{- end }}
+            {{- if eq $dataset "cdm-csv-from-pvc" }}
+            - name: data-source
+              mountPath: /seed-data
+              readOnly: true
+            {{- end }}
       volumes:
         - name: scripts
           configMap:
             name: omop-cdm-seed-scripts
             defaultMode: 0555
         - name: tmp
+          emptyDir: {}
+        - name: work
           emptyDir: {}
         {{- if $useSharedNfs }}
         - name: vocab-source
@@ -565,6 +1074,12 @@ spec:
         - name: vocab-source
           persistentVolumeClaim:
             claimName: {{ $vocabPvc | quote }}
+            readOnly: true
+        {{- end }}
+        {{- if eq $dataset "cdm-csv-from-pvc" }}
+        - name: data-source
+          persistentVolumeClaim:
+            claimName: {{ $dataPvc | quote }}
             readOnly: true
         {{- end }}
 {{- end }}

@@ -297,13 +297,31 @@ empty PVC. When rotating database passwords on existing volumes:
 
 - **Idempotent CDM DDL / vocabulary / fixture seeding (`cdmPostgres.seedJob`):**
   Runs as `omop_etl` (`cdm-etl-password`), creates pinned OMOP CDM v5.5 DDL via
-  `CommonDataModel::executeDdl`, optionally loads Athena TSV vocabularies
-  (`dataset: vocab-from-shared-nfs` or `vocab-from-pvc`) or the pre-baked open
-  Eunomia `GiBleed` fixture (`dataset: eunomia-gibleed`), builds standard OMOP
-  vocabulary PK/B-tree and `pg_trgm` GIN search indexes
+  `CommonDataModel::executeDdl`, canonicalizes all 13 CDM v5.5 vocabulary
+  tables (including `pack_content`, `concept_metadata`, and
+  `concept_relationship_metadata`) into `vocab` with read-compatible views in
+  `cdm` (reconciling existing PVCs safely), optionally loads Athena TSV
+  vocabularies (`dataset: vocab-from-shared-nfs` or `vocab-from-pvc`, enforcing
+  an optional `vocabularyAllowlist` across `VOCABULARY.csv`, `CONCEPT.csv`, and
+  loaded tables), the pre-baked offline Eunomia `GiBleed` fixture
+  (`dataset: eunomia-gibleed`, zero internet egress), or any manifest-verified
+  synthetic CSV bundle (`dataset: cdm-csv-from-pvc` requiring `manifest.json`
+  with `classification: "synthetic-and-open-only"`, SHA-256 checksums, atomic
+  `psql \copy`, and v5.3->v5.5 column mapping for MIMIC-IV demo OMOP). Builds
+  standard OMOP vocabulary PK/B-tree and `pg_trgm` GIN search indexes
   (`idx_concept_name_trgm`, `idx_concept_code_trgm`,
-  `idx_concept_synonym_name_trgm`), and records `seed_revision` in
-  `cdm.sciget_vre_metadata`. Bump `cdmPostgres.seedJob.revision` to re-run.
+  `idx_concept_synonym_name_trgm`), syncs `cdm_source.vocabulary_version` and
+  `cdm_version_concept_id` from `vocab`, and records `seed_revision`,
+  `seed_completed`, and `loaded_vocabularies` in `cdm.sciget_vre_metadata`.
+  Bump `cdmPostgres.seedJob.revision` to re-run.
+- **Per-learner ETL teaching workflow (`dbt-synthea`, `ETL-Synthea`):**
+  Keep the central `omop-cdm-postgres` database read-only (`omop_reader`) for
+  notebook pods. Stage raw ETL teaching source CSVs, prebuilt read-only
+  `vocab.duckdb`, and offline `dbt-synthea`/`dqdbt` packages under
+  `omopStorage.etlData` (`/data/omop/etl-source`), and have learners write into
+  isolated per-user targets inside their desktop session (local DuckDB for
+  `dbt-synthea`, or user-space loopback PostgreSQL via `postgresanalytics` on
+  `127.0.0.1:5433` for `ETL-Synthea`, WhiteRabbit scans, and DQD).
 - **Repeatable Usagi index builder (`usagiIndexJob`):**
   Air-gapped Job (`ingress: []`, `egress: []`) using digest-pinned
   `ghcr.io/neurodesk/usagi:1.4.3`. Builds the Usagi BerkeleyDB/Lucene index
@@ -315,23 +333,33 @@ empty PVC. When rotating database passwords on existing volumes:
   Athena (confirm licensing with Adelaide University for SNOMED CT-AU, AMT,
   ICD-10-AM/ACHI).
 - **Production Ares reporting Job (`ares.indexerJob` + `omop_ares` role):**
-  Build and pin the static Ares SPA image from `images/ares/Dockerfile`
-  (published via `.github/workflows/ares-image.yml`), then run Achilles,
-  DataQualityDashboard, and AresIndexer via `ares.indexerJob` (inside namespace
-  `omop` with write access to `omop-ares-data`). The Job authenticates as the
-  dedicated least-privilege `omop_ares` role (`cdm-ares-password` in
-  `omop-secrets`, read-only on `cdm`/`vocab`, write on `results`/`scratch`) and
-  runs the bundled `charts/omop/files/ares_index.R` atomic reporting entrypoint
-  against digest-pinned `images.ohdsihades`. Set `ares.indexerJob.seedEunomia: true`
-  on an empty training cluster to idempotently seed Eunomia `GiBleed` v5.5 before
-  indexing (leaving it `false` keeps `cdm-etl-password` out of the indexer Job).
-  When enabling on an existing PVC, first add `cdm-ares-password` to
-  `omop-secrets` and bump `cdmPostgres.bootstrapJob.revision` so `omop_ares`,
-  `pg_trgm`, and `results.achilles_*` ownership are reconciled. After indexing,
-  initialize WebAPI's cohort/concept-count tables via `/WebAPI/ddl/results` and
+  `charts/omop/values.yaml` pins the compiled Ares SPA image
+  (`ghcr.io/scigetorg/sciget-cloud/ares`, built from `images/ares/Dockerfile`)
+  and the OTC-patched WebAPI image (`ghcr.io/scigetorg/sciget-cloud/webapi`,
+  built from `images/webapi/Dockerfile`). Run Achilles, DataQualityDashboard,
+  and AresIndexer via `ares.indexerJob` (inside namespace `omop` with write
+  access to `omop-ares-data`). The Job authenticates strictly as `omop_ares`
+  (`cdm-ares-password` only; never receives `cdm-etl-password`—seed the CDM via
+  `cdmPostgres.seedJob` first) and runs `charts/omop/files/ares_index.R`
+  against digest-pinned `images.ohdsihades`. Use `scripts/omop/cdm_compat_probe.R`
+  to inspect native v5.5 support when evaluating `ohdsihades` bumps; `ares_index.R`
+  defaults `dqdFailurePolicy: fail` so broken DQD runs abort before atomic
+  publish and preserve the last good Ares reports. After indexing, initialize
+  WebAPI's cohort/concept-count tables via `/WebAPI/ddl/results` and
   `/WebAPI/ddl/achilles` (applied as `omop_webapi`) and call
   `/WebAPI/source/refresh`. `omop-ares` mounts `omop-ares-data` read-only at
   `/var/lib/ares-data` and serves it under `/ares/data/` (blocking dot-paths).
+- **Measured OMOP CDM v5.5 compatibility (`ohdsihades:1.23.0` / `R 4.6.2`):**
+  Verified via `scripts/omop/cdm_compat_probe.R` and live PostgreSQL 16 seeding:
+  - `CommonDataModel 1.1.0`: native `5.3`, `5.4`, `5.5` (including `pack_content`, `concept_metadata`, `concept_relationship_metadata`).
+  - `DataQualityDashboard 2.9.1`: native `5.2`, `5.3`, `5.4`, `5.5` CSV check definitions (`dqdCdmVersion: auto` selects `5.5`).
+  - `Achilles 1.7.2`: runs via `5.4` compatibility adapter (`achillesCdmVersion: auto` selects `5.4` until upstream adds native `5.5`).
+  - `Eunomia 2.2.0`: pre-baked `/opt/ohdsi/eunomia/GiBleed_5.5.sqlite` bundled offline.
+  - `ATLAS 3.0.2` / `WebAPI 3.0.2`: compatible with v5.5 schemas (`cdm`, `vocab`, `results`, `scratch`).
+- **Job upgrade note:** Kubernetes Job pod templates are immutable; clusters
+  that already hold `omop-cdm-seed-1`, `omop-ares-indexer-1`, or
+  `omop-webapi-source-register-1` must bump their `*.revision` in fleet config
+  before syncing updated Job specs.
 - **Namespace default-deny NetworkPolicy:**
   When `networkPolicy.enabled=true` (default), `omop-default-deny` blocks all
   ingress and egress for pods in namespace `omop` unless explicitly selected by

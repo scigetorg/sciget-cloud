@@ -50,12 +50,18 @@
             "enabled": { "type": "boolean" },
             "dataset": {
               "type": "string",
-              "enum": ["ddl-only", "vocab-from-shared-nfs", "vocab-from-pvc", "eunomia-gibleed"]
+              "enum": ["ddl-only", "vocab-from-shared-nfs", "vocab-from-pvc", "eunomia-gibleed", "cdm-csv-from-pvc"]
             },
             "force": { "type": "boolean" },
             "allowExternalDownload": { "type": "boolean" },
             "vocabPvcName": { "type": "string" },
-            "vocabSubPath": { "type": "string" }
+            "vocabSubPath": { "type": "string" },
+            "vocabularyAllowlist": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "dataPvcName": { "type": "string" },
+            "dataSubPath": { "type": "string" }
           }
         }
       }
@@ -102,6 +108,12 @@
             "enabled": { "type": "boolean" },
             "runAchilles": { "type": "boolean" },
             "runDqd": { "type": "boolean" },
+            "achillesCdmVersion": { "type": "string" },
+            "dqdCdmVersion": { "type": "string" },
+            "dqdFailurePolicy": {
+              "type": "string",
+              "enum": ["fail", "warn"]
+            },
             "smallCellCount": { "type": "integer", "minimum": 0 },
             "numThreads": { "type": "integer", "minimum": 1, "maximum": 16 }
           }

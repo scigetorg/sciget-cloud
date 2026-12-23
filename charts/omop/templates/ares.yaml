@@ -212,9 +212,7 @@ spec:
 {{- fail "charts/omop: ares.indexerJob.enabled=true requires cdmPostgres.enabled=true" -}}
 {{- end -}}
 {{- $idxImage := default .Values.images.ohdsihades $idx.image -}}
-{{- if not (contains "@sha256:" $idxImage) -}}
-{{- fail "ares.indexerJob.image must be pinned by @sha256: digest" -}}
-{{- end -}}
+{{- include "omop.validateDigestPinnedImage" (list "ares.indexerJob.image" $idxImage) -}}
 {{- $secretName := include "omop.secretName" . -}}
 {{- $rev := toString (default "1" $idx.revision) -}}
 {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $rev) -}}
@@ -223,11 +221,21 @@ spec:
 {{- $cdm := .Values.cdmPostgres | default dict -}}
 {{- $cdmDb := default "omop_cdm" $cdm.database -}}
 {{- $schemas := $cdm.schemas | default dict -}}
-{{- $seedEunomia := default false $idx.seedEunomia -}}
+{{- if hasKey $idx "seedEunomia" -}}
+{{- if $idx.seedEunomia -}}
+{{- fail "charts/omop: ares.indexerJob.seedEunomia has been removed so ares.indexerJob never receives cdm-etl-password; use cdmPostgres.seedJob.enabled=true with dataset=eunomia-gibleed instead" -}}
+{{- end -}}
+{{- end -}}
 {{- $runAchilles := true -}}
 {{- if hasKey $idx "runAchilles" }}{{- $runAchilles = $idx.runAchilles }}{{- end -}}
 {{- $runDqd := true -}}
 {{- if hasKey $idx "runDqd" }}{{- $runDqd = $idx.runDqd }}{{- end -}}
+{{- $achillesCdmVer := default "auto" $idx.achillesCdmVersion -}}
+{{- $dqdCdmVer := default "auto" $idx.dqdCdmVersion -}}
+{{- $dqdPolicy := default "fail" $idx.dqdFailurePolicy -}}
+{{- if not (has $dqdPolicy (list "fail" "warn")) -}}
+{{- fail (printf "charts/omop: invalid ares.indexerJob.dqdFailurePolicy %q (must be 'fail' or 'warn')" $dqdPolicy) -}}
+{{- end -}}
 {{- $smallCellCount := 5 -}}
 {{- if hasKey $idx "smallCellCount" }}{{- $smallCellCount = int $idx.smallCellCount }}{{- end -}}
 {{- $numThreads := default 1 $idx.numThreads -}}
@@ -333,6 +341,12 @@ spec:
               value: {{ default "OMOP_CDM_V55" $cdm.sourceKey | quote }}
             - name: CDM_VERSION
               value: {{ default "5.5" .Values.cdmVersion | quote }}
+            - name: ACHILLES_CDM_VERSION
+              value: {{ $achillesCdmVer | quote }}
+            - name: DQD_CDM_VERSION
+              value: {{ $dqdCdmVer | quote }}
+            - name: DQD_FAILURE_POLICY
+              value: {{ $dqdPolicy | quote }}
             - name: RUN_ACHILLES
               value: {{ ternary "true" "false" $runAchilles | quote }}
             - name: RUN_DQD
@@ -343,17 +357,6 @@ spec:
               value: {{ $numThreads | quote }}
             - name: ARES_DATA_DIR
               value: /var/lib/ares-data
-            - name: SEED_EUNOMIA
-              value: {{ ternary "true" "false" $seedEunomia | quote }}
-            {{- if $seedEunomia }}
-            - name: ETL_USER
-              value: omop_etl
-            - name: ETL_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $secretName }}
-                  key: cdm-etl-password
-            {{- end }}
           resources:
             {{- toYaml $idxResources | nindent 12 }}
           volumeMounts:

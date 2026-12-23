@@ -111,7 +111,8 @@ cdmPostgres:
   #   - ddl-only: create OMOP CDM v5.5 DDL + pg_trgm vocabulary search indexes
   #   - vocab-from-shared-nfs: ddl-only + load Athena TSVs from omop-shared-nfs-data:/vocabularies
   #   - vocab-from-pvc: ddl-only + load Athena TSVs from vocabPvcName/vocabSubPath
-  #   - eunomia-gibleed: ddl-only + load open Eunomia GiBleed synthetic fixture
+  #   - eunomia-gibleed: ddl-only + load pre-baked open Eunomia GiBleed synthetic fixture
+  #   - cdm-csv-from-pvc: ddl-only + load manifest-verified OMOP CSV bundle from dataPvcName/dataSubPath
   seedJob:
     enabled: false
     revision: "1"
@@ -124,6 +125,11 @@ cdmPostgres:
     allowExternalDownload: false
     vocabPvcName: ""
     vocabSubPath: ""
+    # Optional list of permitted Athena vocabulary_ids (e.g. ["None", "SNOMED", "RxNorm", "LOINC"]).
+    # When non-empty, seedJob fails closed if any vocabulary outside the list is staged or loaded.
+    vocabularyAllowlist: []
+    dataPvcName: ""
+    dataSubPath: ""
     resources:
       requests:
         cpu: 500m
@@ -213,18 +219,23 @@ ares:
   # connects as dedicated `omop_ares` role and atomically publishes static JSON/CSV
   # into the omop-ares-data PVC inside the omop namespace).
   # When command is empty, runs the bundled charts/omop/files/ares_index.R script.
+  # CDM seeding must run separately via cdmPostgres.seedJob so this Job never
+  # receives cdm-etl-password.
   indexerJob:
     enabled: false
     revision: "1"
     # Defaults to images.ohdsihades (digest-pinned); override with another @sha256: image if needed.
     image: ""
-    # Opt-in idempotent seeding of Eunomia GiBleed v5.5 into an empty cdm schema
-    # before running Achilles/DQD/AresIndexer (grants cdm-etl-password to the Job
-    # only when true).
-    seedEunomia: false
     command: []
     runAchilles: true
     runDqd: true
+    # CDM version passed to Achilles/DQD ("auto" probes installed package support
+    # and falls back to 5.4 only when the installed package lacks native 5.5).
+    achillesCdmVersion: "auto"
+    dqdCdmVersion: "auto"
+    # "fail" (default) aborts before atomic publish if DQD errors or writes no output,
+    # preserving the last good Ares reports; "warn" logs and publishes Achilles-only.
+    dqdFailurePolicy: "fail"
     smallCellCount: 5
     numThreads: 1
     resources:
