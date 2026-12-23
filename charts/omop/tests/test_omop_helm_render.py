@@ -940,6 +940,8 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertIn("CREATE OR REPLACE VIEW", seed_cm["run-ddl-and-seed.R"])
         self.assertIn("shQuote(full_path)", seed_cm["run-ddl-and-seed.R"])
         self.assertIn("existing_unmarked", seed_cm["run-ddl-and-seed.R"])
+        self.assertIn("Refusing to truncate populated vocabulary table", seed_cm["run-ddl-and-seed.R"])
+        self.assertIn("DELETE FROM %s.sciget_vre_metadata WHERE key = 'vocab_completed';", seed_cm["run-ddl-and-seed.R"])
         self.assertIn("load_dataset.sql", seed_cm["run-ddl-and-seed.R"])
         self.assertIn("sciget.vocab_allowlist", seed_cm["run-ddl-and-seed.R"])
         self.assertNotIn("GRANT SELECT ON ALL TABLES", seed_cm["run-ddl-and-seed.R"])

@@ -407,6 +407,7 @@ data:
         }
         src_tables <- tolower(DBI::dbListTables(sq))
         exported_count <- 0L
+        vocab_replaced <- FALSE
         for (tbl in src_tables) {
           validate_pg_ident(tbl, "table name")
           target_schema <- if (tbl %in% vocab_tables) vocab_schema else cdm_schema
@@ -417,6 +418,7 @@ data:
             existing_voc <- row_count(vocab_schema, tbl)
             if (existing_voc > 0L && !force_seed) next
             if (existing_voc > 0L && force_seed) {
+              vocab_replaced <- TRUE
               sql_lines <- c(sql_lines, sprintf("TRUNCATE TABLE %s.%s;", target_schema, tbl))
             }
           } else if (tbl == "cdm_source") {
@@ -468,6 +470,12 @@ data:
             )
           )
           exported_count <- exported_count + 1L
+        }
+        if (vocab_replaced) {
+          sql_lines <- c(
+            sql_lines,
+            sprintf("DELETE FROM %s.sciget_vre_metadata WHERE key = 'vocab_completed';", cdm_schema)
+          )
         }
         sql_lines <- c(
           sql_lines,
@@ -524,6 +532,7 @@ data:
           trunc_list <- paste(sprintf("%s.%s", cdm_schema, cdm_tbls), collapse = ", ")
           sql_lines <- c(sql_lines, sprintf("TRUNCATE TABLE %s;", trunc_list))
         }
+        vocab_replaced <- FALSE
 
         for (tbl_raw in raw_tbl_names) {
           tbl <- tolower(tbl_raw)
@@ -599,7 +608,17 @@ data:
             stop(sprintf("No matching columns for %s.%s in %s", target_schema, tbl, rel_file), call. = FALSE)
           }
 
-          if (target_schema == vocab_schema || tbl == "cdm_source") {
+          if (target_schema == vocab_schema) {
+            existing_voc <- row_count(vocab_schema, tbl)
+            if (existing_voc > 0L && !force_seed) {
+              stop(sprintf(
+                "Refusing to truncate populated vocabulary table %s.%s (%d existing rows) from CSV manifest without SEED_FORCE=true; remove it from manifest.json or set cdmPostgres.seedJob.force=true to replace.",
+                target_schema, tbl, existing_voc
+              ), call. = FALSE)
+            }
+            vocab_replaced <- TRUE
+            sql_lines <- c(sql_lines, sprintf("TRUNCATE TABLE %s.%s;", target_schema, tbl))
+          } else if (tbl == "cdm_source") {
             sql_lines <- c(sql_lines, sprintf("TRUNCATE TABLE %s.%s;", target_schema, tbl))
           }
           copy_opts <- if (delim == "\t") {
@@ -639,6 +658,12 @@ data:
           }
         }
 
+        if (vocab_replaced) {
+          sql_lines <- c(
+            sql_lines,
+            sprintf("DELETE FROM %s.sciget_vre_metadata WHERE key = 'vocab_completed';", cdm_schema)
+          )
+        }
         sql_lines <- c(
           sql_lines,
           vocab_allowlist_sql,
