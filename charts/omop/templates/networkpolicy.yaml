@@ -295,7 +295,7 @@ spec:
               kubernetes.io/metadata.name: {{ $d2eNs | quote }}
           podSelector:
             matchLabels:
-              app.kubernetes.io/part-of: data2evidence
+              app: d2e-trex
         {{- end }}
       ports:
         - protocol: TCP

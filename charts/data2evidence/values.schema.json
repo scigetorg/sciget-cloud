@@ -17,6 +17,15 @@
         "acknowledgeBetaPublicIngress": { "type": "boolean" }
       }
     },
+    "postgresBackup": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "schedule": { "type": "string" },
+        "retentionDays": { "type": "integer", "minimum": 1 },
+        "size": { "type": "string" }
+      }
+    },
     "networkPolicy": {
       "type": "object",
       "properties": {

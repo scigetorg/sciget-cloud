@@ -27,3 +27,20 @@ spec:
   resources:
     requests:
       storage: {{ default "20Gi" ((.Values.persistence).trex).size | quote }}
+{{- if (.Values.postgresBackup).enabled }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: d2e-postgres-backup
+  labels:
+    {{- include "d2e.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: {{ .Values.storageClassName | quote }}
+  resources:
+    requests:
+      storage: {{ default "50Gi" (.Values.postgresBackup).size | quote }}
+{{- end }}

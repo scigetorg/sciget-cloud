@@ -1,0 +1,98 @@
+{{- if (.Values.postgresBackup).enabled }}
+{{- $secretName := include "d2e.secretName" . -}}
+{{- $backup := .Values.postgresBackup -}}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: d2e-postgres-backup
+  labels:
+    app: d2e-postgres-backup
+    {{- include "d2e.labels" . | nindent 4 }}
+spec:
+  schedule: {{ default "45 17 * * *" $backup.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  startingDeadlineSeconds: 3600
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app: d2e-postgres-backup
+            {{- include "d2e.labels" . | nindent 12 }}
+        spec:
+          restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          {{- with .Values.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            fsGroup: 999
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: pg-dump
+              image: {{ .Values.images.postgres | quote }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              command:
+                - bash
+                - -ec
+                - |
+                  set -o pipefail
+                  umask 077
+                  RETENTION_DAYS="{{ default 7 $backup.retentionDays }}"
+                  TS="$(date -u +%Y%m%dT%H%M%SZ)"
+                  OUT="/backups/d2e-alp-${TS}.dump"
+                  TMP="${OUT}.tmp"
+                  cleanup() {
+                    rm -f "${TMP}"
+                  }
+                  trap cleanup EXIT
+                  find /backups -maxdepth 1 -type f -name "d2e-alp-*.dump.tmp" -delete
+                  PGPASSWORD="${POSTGRES_ADMIN_PASSWORD}" pg_dump \
+                    --host=d2e-postgres \
+                    --port=5432 \
+                    --username=postgres \
+                    --dbname=alp \
+                    --format=custom \
+                    --compress=6 \
+                    --no-owner \
+                    --no-privileges \
+                    --file="${TMP}"
+                  pg_restore --file=/dev/null "${TMP}"
+                  mv "${TMP}" "${OUT}"
+                  find /backups -maxdepth 1 -type f -name "d2e-alp-*.dump" -mtime "+${RETENTION_DAYS}" -delete
+                  echo "Backup written and verified: ${OUT} ($(wc -c < "${OUT}") bytes)"
+              env:
+                - name: POSTGRES_ADMIN_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $secretName }}
+                      key: postgres-admin-password
+              resources:
+                {{- toYaml $backup.resources | nindent 16 }}
+              volumeMounts:
+                - name: postgres-backup
+                  mountPath: /backups
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: postgres-backup
+              persistentVolumeClaim:
+                claimName: d2e-postgres-backup
+            - name: tmp
+              emptyDir: {}
+{{- end }}

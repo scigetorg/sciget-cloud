@@ -71,6 +71,34 @@ class Data2EvidenceHelmRenderTest(unittest.TestCase):
                 ],
                 "Prune=false,Delete=false",
             )
+        self.assertIn(("NetworkPolicy", "d2e-default-deny"), by_kn)
+        self.assertNotIn(("CronJob", "d2e-postgres-backup"), by_kn)
+
+    def test_postgres_backup_cronjob_and_networkpolicy_render_when_enabled(self):
+        docs = _helm_template(
+            [
+                "data2evidence",
+                "charts/data2evidence",
+                "-n",
+                "data2evidence",
+                "--set", "existingSecret=data2evidence-secrets",
+                "--set", "domain=d2e.example.org",
+                "--set", "email=ops@example.org",
+                "--set", "postgresBackup.enabled=true",
+            ]
+        )
+        by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+        self.assertIn(("CronJob", "d2e-postgres-backup"), by_kn)
+        pvc = by_kn[("PersistentVolumeClaim", "d2e-postgres-backup")]
+        self.assertEqual(
+            pvc["metadata"]["annotations"]["argocd.argoproj.io/sync-options"],
+            "Prune=false,Delete=false",
+        )
+        np_backup = by_kn[("NetworkPolicy", "d2e-postgres-backup")]["spec"]
+        self.assertEqual(np_backup["ingress"], [])
+        pg_from = by_kn[("NetworkPolicy", "d2e-postgres")]["spec"]["ingress"][0]["from"]
+        pg_apps = {(p.get("podSelector") or {}).get("matchLabels", {}).get("app") for p in pg_from}
+        self.assertIn("d2e-postgres-backup", pg_apps)
 
     def test_public_ingress_hard_fails_without_beta_acknowledgement(self):
         base = [

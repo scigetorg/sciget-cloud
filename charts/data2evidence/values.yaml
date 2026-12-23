@@ -68,6 +68,22 @@ resources:
       cpu: "2"
       memory: 2Gi
 
+# Scheduled logical backups (pg_dump custom format verified with pg_restore)
+# for d2e-postgres (`alp` database) on a retained PVC.
+postgresBackup:
+  enabled: false
+  # 17:45 UTC = 03:45 AEST / 04:45 AEDT (staggered 30 min after OMOP).
+  schedule: "45 17 * * *"
+  retentionDays: 7
+  size: 50Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
 # Explicit beta gate: public Ingress is hard-blocked until an operator
 # validates v0.19+ Trex IdP auth/sign-out privately via kubectl port-forward
 # and explicitly sets experimental.acknowledgeBetaPublicIngress=true.

@@ -403,7 +403,8 @@ class OmopHelmRenderTest(unittest.TestCase):
                 "--set", f"omop.jupyterhubAuth.enabled={'true' if omop_on else 'false'}",
                 "--set", f"omop.cdmPostgres.allowJupyterNotebooks={'true' if omop_on else 'false'}",
                 "--set", f"data2evidence.enabled={'true' if d2e_on else 'false'}",
-                "--set", f"data2evidence.externalUrl={'https://d2e.example.org/' if d2e_on else ''}",
+                "--set", f"data2evidence.ingress.enabled={'true' if d2e_on else 'false'}",
+                "--set", "data2evidence.externalUrl=",
             ]
             docs = _helm_template(args)
             names = {d["metadata"]["name"] for d in docs}
@@ -434,6 +435,59 @@ class OmopHelmRenderTest(unittest.TestCase):
             self.assertEqual("SCIDESKTOP_DATA2EVIDENCE_URL" in su_env, d2e_on)
             hub_env = jup_vals["jupyterhub"]["hub"].get("extraEnv") or {}
             self.assertEqual("OMOP_OAUTH_CLIENT_SECRET" in hub_env, omop_on)
+
+        # External Data2Evidence VM mode (enabled=false + externalUrl) injects SCIDESKTOP_DATA2EVIDENCE_URL cleanly.
+        ext_docs = _helm_template([
+            "apps", "charts/apps", "-n", "argo",
+            "-f", str(ex / "config.yaml"),
+            "-f", str(ex / "org.yaml"),
+            "-f", str(ex / "server.yaml"),
+            "-f", str(ex / "alerts.yaml"),
+            "--set", "data2evidence.enabled=false",
+            "--set", "data2evidence.externalUrl=https://d2e.example.org/",
+        ])
+        self.assertNotIn("data2evidence", {d["metadata"]["name"] for d in ext_docs})
+        jup_ext = next(d for d in ext_docs if d["metadata"]["name"] == "jupyter")
+        jup_ext_vals = yaml.safe_load(
+            next(s["helm"]["values"] for s in jup_ext["spec"]["sources"] if s.get("path") == "charts/jupyter")
+        )
+        self.assertEqual(
+            jup_ext_vals["jupyterhub"]["singleuser"]["extraEnv"]["SCIDESKTOP_DATA2EVIDENCE_URL"],
+            "https://d2e.example.org/",
+        )
+
+        # Ambiguous enabled=true + externalUrl or non-HTTPS/credentialed externalUrl must fail closed.
+        for bad_d2e in (
+            ["--set", "data2evidence.enabled=true", "--set", "data2evidence.externalUrl=https://d2e.example.org/"],
+            ["--set", "data2evidence.enabled=false", "--set", "data2evidence.externalUrl=http://d2e.example.org/"],
+            ["--set", "data2evidence.enabled=false", "--set", "data2evidence.externalUrl=https://u:p@d2e.example.org/"],
+        ):
+            proc = subprocess.run(
+                [
+                    "helm", "template", "apps", "charts/apps", "-n", "argo",
+                    "-f", str(ex / "config.yaml"),
+                    "-f", str(ex / "org.yaml"),
+                    "-f", str(ex / "server.yaml"),
+                    "-f", str(ex / "alerts.yaml"),
+                    *bad_d2e,
+                ],
+                cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, f"Expected failure for {bad_d2e}")
+
+        # Data2Evidence CDM Postgres NetworkPolicy targets strictly app=d2e-trex.
+        omop_d2e_docs = _helm_template([
+            "omop", "charts/omop", "-n", "omop",
+            "--set", "existingSecret=omop-secrets",
+            "--set", "cdmPostgres.allowData2Evidence=true",
+        ])
+        cdm_np = next(d for d in omop_d2e_docs if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "omop-cdm-postgres")
+        d2e_peers = [
+            p for p in cdm_np["spec"]["ingress"][0]["from"]
+            if (p.get("namespaceSelector") or {}).get("matchLabels", {}).get("kubernetes.io/metadata.name") == "data2evidence"
+        ]
+        self.assertEqual(len(d2e_peers), 1)
+        self.assertEqual(d2e_peers[0]["podSelector"]["matchLabels"], {"app": "d2e-trex"})
 
     def test_apps_atlas_url_matches_auth_mode_and_atlas_provider(self):
         ex = REPO_ROOT / "examples" / "openstack-magnum"

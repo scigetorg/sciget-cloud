@@ -30,6 +30,10 @@ values: |
   persistence:
     {{- toYaml (pick . "postgres" "trex") | nindent 4 }}
   {{- end }}
+  {{- with .postgresBackup }}
+  postgresBackup:
+    {{- toYaml (pick . "enabled" "schedule" "retentionDays" "size" "resources") | nindent 4 }}
+  {{- end }}
   {{- with .resources }}
   resources:
     {{- toYaml (pick . "trex" "postgres") | nindent 4 }}
@@ -67,6 +71,13 @@ sources:
   targetRevision: {{ .platform.branch }}
 {{- end }}
 {{- with .Values.data2evidence }}
+{{- $d2eExtUrl := trim (default "" .externalUrl) -}}
+{{- if and $d2eExtUrl (not (regexMatch "^https://[^\\s/@]+(:[0-9]+)?(/.*)?$" $d2eExtUrl)) -}}
+{{- fail (printf "data2evidence.externalUrl must be an https:// URL without embedded credentials (got %q)" $d2eExtUrl) -}}
+{{- end -}}
+{{- if and .enabled $d2eExtUrl -}}
+{{- fail "data2evidence: set EITHER data2evidence.enabled=true OR data2evidence.externalUrl, never both" -}}
+{{- end -}}
 {{- if .enabled }}
 {{- $useSecrets := default false .useSecretsFile -}}
 {{- if and $useSecrets (trim (default "" .existingSecret)) -}}
