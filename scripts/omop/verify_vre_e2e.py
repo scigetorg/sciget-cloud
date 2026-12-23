@@ -22,10 +22,11 @@ work end-to-end when authenticated (per AGENTS.md Live Deployment Verification):
   3. Authenticated Ares checks (when ARES_SESSION_COOKIE or --ares-cookie-file is set,
      or required via --require-auth / --require-dqd):
      - GET /ares/ -> HTTP 200 HTML shell with security headers
-     - Optional GET <shiny-path> (--check-shiny) -> HTTP 200 HTML shell with nosniff
+     - Optional GET <shiny-path> (--check-shiny) -> HTTP 200 Shiny HTML with nosniff
      - GET /ares/data/index.json -> HTTP 200 JSON with >=1 source
-     - Optional (--require-dqd) latest release dq-result.json -> HTTP 200 valid JSON
-       with >=1 CheckResults and zero isError checks
+     - Optional (--require-dqd) most recent indexed release dq-result.json for the
+       requested source -> HTTP 200 valid JSON with >=1 CheckResults and zero
+       isError/invalid checks
 
 Never logs credentials, cookies, or bearer tokens, rejects URLs with embedded
 credentials, and refuses to transmit credentials over plaintext http:// unless
@@ -44,7 +45,7 @@ import ssl
 import sys
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
@@ -62,6 +63,12 @@ class CheckResult:
 
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SHINY_HTML_MARKERS = (
+    b"shiny.min.js",
+    b"shiny.js",
+    b"application/shiny-singletons",
+    b"shiny-javascript",
+)
 
 
 def validate_origin(raw_url: str) -> str:
@@ -78,17 +85,52 @@ def validate_origin(raw_url: str) -> str:
 
 def validate_shiny_path(raw_path: str) -> str:
     cleaned = raw_path.strip()
-    if (
-        not cleaned.startswith("/")
-        or cleaned.startswith("//")
-        or any(ch in cleaned for ch in ("?", "#", "\\"))
-        or any(ch.isspace() for ch in cleaned)
-    ):
-        raise ValueError(f"Invalid --shiny-path {raw_path!r}: expected a clean root-relative path like /shiny/ or /ares/shiny/")
+    decoded = unquote(cleaned)
+    for candidate in (cleaned, decoded):
+        if (
+            not candidate.startswith("/")
+            or candidate.startswith("//")
+            or any(ch in candidate for ch in ("?", "#", "\\", "%"))
+            or any(ch.isspace() for ch in candidate)
+        ):
+            raise ValueError(
+                f"Invalid --shiny-path {raw_path!r}: expected a clean root-relative path like /shiny/ or /ares/shiny/"
+            )
+        segments = [seg for seg in candidate.split("/") if seg]
+        if not segments or any(seg in (".", "..") for seg in segments):
+            raise ValueError(
+                f"Invalid --shiny-path {raw_path!r}: must contain at least one non-traversal path segment"
+            )
     segments = [seg for seg in cleaned.split("/") if seg]
-    if not segments or any(seg in (".", "..") for seg in segments):
-        raise ValueError(f"Invalid --shiny-path {raw_path!r}: must contain at least one non-traversal path segment")
     return "/" + "/".join(segments) + "/"
+
+
+def _is_valid_login_redirect(
+    status: int,
+    location: str,
+    *,
+    expected_netloc: str,
+    expected_next_path: str,
+) -> bool:
+    if status not in (302, 307) or not location:
+        return False
+    loc_parts = urlsplit(location)
+    if loc_parts.netloc and loc_parts.netloc.lower() != expected_netloc.lower():
+        return False
+    if loc_parts.path != "/jh-auth/ares-login":
+        return False
+    next_param = (parse_qs(loc_parts.query).get("next") or [""])[0]
+    decoded_next = unquote(next_param)
+    for candidate in (next_param, decoded_next):
+        if not candidate.startswith("/") or candidate.startswith("//") or "\\" in candidate:
+            return False
+        next_parts = urlsplit(candidate)
+        segs = [seg for seg in next_parts.path.split("/") if seg]
+        if any(seg in (".", "..") for seg in segs):
+            return False
+    prefix = expected_next_path.rstrip("/")
+    next_path = urlsplit(next_param).path
+    return next_path == prefix or next_path.startswith(expected_next_path)
 
 
 def _safe_path_segment(value: Any) -> str:
@@ -105,19 +147,52 @@ def _safe_path_segment(value: Any) -> str:
     return text
 
 
+def _is_clean_dqd_is_error(val: Any) -> bool:
+    if val is False:
+        return True
+    if isinstance(val, bool) or val is None:
+        return False
+    if isinstance(val, int):
+        return val == 0
+    if isinstance(val, float):
+        return val == 0.0
+    if isinstance(val, str):
+        return val.strip().lower() in ("0", "false")
+    return False
+
+
 def _count_dqd_errors(checks: list[Any]) -> int:
     errors = 0
     for item in checks:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or "isError" not in item:
+            errors += 1
             continue
-        val = item.get("isError")
-        if val is True:
-            errors += 1
-        elif isinstance(val, (int, float)) and not isinstance(val, bool) and val != 0:
-            errors += 1
-        elif isinstance(val, str) and val.strip().lower() in ("1", "true"):
+        if not _is_clean_dqd_is_error(item.get("isError")):
             errors += 1
     return errors
+
+
+def _source_key_candidates(source_key: str, ares_source_key: str = "") -> set[str]:
+    if ares_source_key:
+        cleaned = ares_source_key.strip()
+        return {cleaned, re.sub(r"\s+", "_", cleaned)} if cleaned else set()
+    cleaned = source_key.strip()
+    if not cleaned:
+        return set()
+    normalized = re.sub(r"\s+", "_", cleaned)
+    candidates = {cleaned, normalized}
+    # seed-job.yaml truncates cdm_source_abbreviation to 25 chars, which AresIndexer turns into cdm_source_key.
+    if len(cleaned) > 25:
+        trunc = cleaned[:25].strip()
+        if trunc:
+            candidates.add(trunc)
+            candidates.add(re.sub(r"\s+", "_", trunc))
+    return candidates
+
+
+def _is_shiny_html(body: bytes) -> bool:
+    lower = body.lower()
+    return b"<html" in lower and any(marker in lower for marker in _SHINY_HTML_MARKERS)
 
 
 def load_secret(env_name: str | None, file_path: str | None) -> str:
@@ -161,6 +236,7 @@ def run_checks(
     base_url: str,
     *,
     source_key: str,
+    ares_source_key: str = "",
     probe_query: str = "hemorrhage",
     webapi_token: str = "",
     ares_cookie: str = "",
@@ -173,7 +249,9 @@ def run_checks(
     ssl_context: ssl.SSLContext | None = None,
 ) -> list[CheckResult]:
     results: list[CheckResult] = []
-    is_http = urlsplit(base_url).scheme == "http"
+    parsed_base = urlsplit(base_url)
+    is_http = parsed_base.scheme == "http"
+    expected_netloc = parsed_base.netloc
     normalized_shiny_path = validate_shiny_path(shiny_path) if check_shiny else ""
 
     if is_http and (webapi_token or ares_cookie) and not allow_insecure_http_auth:
@@ -238,9 +316,12 @@ def run_checks(
             headers={"Accept": "text/html", "Sec-Fetch-Mode": "navigate"},
         )
         loc = hdrs.get("location", "")
-        loc_parts = urlsplit(loc)
-        next_param = (parse_qs(loc_parts.query).get("next") or [""])[0]
-        ok = status in (302, 307) and "/jh-auth/ares-login" in loc_parts.path and next_param.startswith("/ares")
+        ok = _is_valid_login_redirect(
+            status,
+            loc,
+            expected_netloc=expected_netloc,
+            expected_next_path="/ares/",
+        )
         results.append(CheckResult(
             "ares_unauth_browser_redirect",
             ok,
@@ -261,19 +342,17 @@ def run_checks(
 
     # 4. Optional Shiny ForwardAuth checks
     if check_shiny:
-        shiny_prefix = normalized_shiny_path.rstrip("/")
         try:
             status, hdrs, _ = req(
                 normalized_shiny_path,
                 headers={"Accept": "text/html", "Sec-Fetch-Mode": "navigate"},
             )
             loc = hdrs.get("location", "")
-            loc_parts = urlsplit(loc)
-            next_param = (parse_qs(loc_parts.query).get("next") or [""])[0]
-            ok = (
-                status in (302, 307)
-                and "/jh-auth/ares-login" in loc_parts.path
-                and (next_param == shiny_prefix or next_param.startswith(normalized_shiny_path))
+            ok = _is_valid_login_redirect(
+                status,
+                loc,
+                expected_netloc=expected_netloc,
+                expected_next_path=normalized_shiny_path,
             )
             results.append(CheckResult(
                 "shiny_unauth_browser_redirect",
@@ -421,37 +500,52 @@ def run_checks(
                     normalized_shiny_path,
                     headers={"Cookie": cookie_hdr, "Accept": "text/html"},
                 )
+                shiny_marker = _is_shiny_html(body)
                 ok = (
                     status == 200
                     and hdrs.get("x-content-type-options", "").lower() == "nosniff"
-                    and b"<html" in body.lower()
+                    and shiny_marker
                 )
                 results.append(CheckResult(
                     "shiny_auth_html",
                     ok,
-                    f"GET {normalized_shiny_path} (auth) -> HTTP {status}, nosniff={hdrs.get('x-content-type-options')}",
+                    f"GET {normalized_shiny_path} (auth) -> HTTP {status}, nosniff={hdrs.get('x-content-type-options')}, shiny_assets={shiny_marker}",
                 ))
             except (URLError, OSError) as exc:
                 results.append(CheckResult("shiny_auth_html", False, f"error: {exc}"))
 
         if require_dqd:
             try:
-                sources = [s for s in (index_doc.get("sources") or []) if isinstance(s, dict)]
+                raw_sources = index_doc.get("sources") if isinstance(index_doc, dict) else None
+                sources = [s for s in raw_sources if isinstance(s, dict)] if isinstance(raw_sources, list) else []
                 dq_checked = False
                 dq_ok = False
-                dq_detail = "no releases found in index.json"
-                selected_source = next(
-                    (
-                        s
-                        for s in sources
-                        if (s.get("cdm_source_key") or s.get("cdmSourceKey")) == source_key
-                    ),
-                    sources[0] if sources else None,
-                )
-                if selected_source is not None:
-                    raw_cdm_key = selected_source.get("cdm_source_key") or selected_source.get("cdmSourceKey")
-                    releases = [r for r in (selected_source.get("releases") or []) if isinstance(r, dict)]
-                    if raw_cdm_key is not None and releases:
+                dq_detail = "no sources found in index.json"
+                expected_keys = _source_key_candidates(source_key, ares_source_key)
+                available_keys: list[str] = []
+                selected_source: dict[str, Any] | None = None
+                for src in sources:
+                    src_key = src.get("cdm_source_key")
+                    if src_key is None:
+                        src_key = src.get("cdmSourceKey")
+                    src_key_str = src_key.strip() if isinstance(src_key, str) else (str(src_key) if isinstance(src_key, int) and not isinstance(src_key, bool) else "")
+                    if src_key_str:
+                        available_keys.append(src_key_str)
+                    if selected_source is None and src_key_str in expected_keys:
+                        selected_source = src
+
+                if sources and selected_source is None:
+                    want = ares_source_key.strip() or source_key.strip()
+                    dq_detail = f"source {want!r} not found in index.json (available={available_keys})"
+                elif selected_source is not None:
+                    raw_cdm_key = selected_source.get("cdm_source_key")
+                    if raw_cdm_key is None:
+                        raw_cdm_key = selected_source.get("cdmSourceKey")
+                    raw_releases = selected_source.get("releases")
+                    releases = [r for r in raw_releases if isinstance(r, dict)] if isinstance(raw_releases, list) else []
+                    if not releases:
+                        dq_detail = f"no releases found in index.json for source {raw_cdm_key!r}"
+                    else:
                         raw_rel_id = releases[0].get("release_id")
                         if raw_rel_id is None:
                             raw_rel_id = releases[0].get("releaseId")
@@ -489,6 +583,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Live end-to-end verification harness for SciGet Cloud OMOP VRE.")
     p.add_argument("--base-url", required=True, help="OMOP origin URL (e.g. https://omop.example.org)")
     p.add_argument("--source-key", default="OMOP_CDM_V55", help="Expected WebAPI source_key")
+    p.add_argument(
+        "--ares-source-key",
+        default="",
+        help="Optional Ares cdm_source_key override when it differs from --source-key",
+    )
     p.add_argument("--probe-query", default="hemorrhage", help="Vocabulary search term expected to match >=1 concept")
     p.add_argument("--token-env", default="WEBAPI_BEARER_TOKEN", help="Env var holding WebAPI Bearer JWT")
     p.add_argument("--token-file", default=None, help="File holding WebAPI Bearer JWT")
@@ -519,6 +618,7 @@ def main(argv: list[str] | None = None) -> int:
     results = run_checks(
         base_url,
         source_key=args.source_key.strip(),
+        ares_source_key=args.ares_source_key.strip(),
         probe_query=args.probe_query.strip(),
         webapi_token=webapi_token,
         ares_cookie=ares_cookie,
