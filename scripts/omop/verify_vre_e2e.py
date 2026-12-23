@@ -109,12 +109,18 @@ def _is_valid_login_redirect(
     status: int,
     location: str,
     *,
+    expected_scheme: str,
     expected_netloc: str,
     expected_next_path: str,
 ) -> bool:
     if status not in (302, 307) or not location:
         return False
-    loc_parts = urlsplit(location)
+    try:
+        loc_parts = urlsplit(location)
+    except ValueError:
+        return False
+    if loc_parts.scheme and expected_scheme == "https" and loc_parts.scheme.lower() != "https":
+        return False
     if loc_parts.netloc and loc_parts.netloc.lower() != expected_netloc.lower():
         return False
     if loc_parts.path != "/jh-auth/ares-login":
@@ -124,7 +130,10 @@ def _is_valid_login_redirect(
     for candidate in (next_param, decoded_next):
         if not candidate.startswith("/") or candidate.startswith("//") or "\\" in candidate:
             return False
-        next_parts = urlsplit(candidate)
+        try:
+            next_parts = urlsplit(candidate)
+        except ValueError:
+            return False
         segs = [seg for seg in next_parts.path.split("/") if seg]
         if any(seg in (".", "..") for seg in segs):
             return False
@@ -172,22 +181,35 @@ def _count_dqd_errors(checks: list[Any]) -> int:
     return errors
 
 
-def _source_key_candidates(source_key: str, ares_source_key: str = "") -> set[str]:
+def _source_key_candidate_tiers(source_key: str, ares_source_key: str = "") -> tuple[set[str], set[str]]:
     if ares_source_key:
         cleaned = ares_source_key.strip()
-        return {cleaned, re.sub(r"\s+", "_", cleaned)} if cleaned else set()
+        return ({cleaned, re.sub(r"\s+", "_", cleaned)} if cleaned else set(), set())
     cleaned = source_key.strip()
     if not cleaned:
-        return set()
-    normalized = re.sub(r"\s+", "_", cleaned)
-    candidates = {cleaned, normalized}
+        return set(), set()
+    exact = {cleaned, re.sub(r"\s+", "_", cleaned)}
+    truncated: set[str] = set()
     # seed-job.yaml truncates cdm_source_abbreviation to 25 chars, which AresIndexer turns into cdm_source_key.
     if len(cleaned) > 25:
         trunc = cleaned[:25].strip()
         if trunc:
-            candidates.add(trunc)
-            candidates.add(re.sub(r"\s+", "_", trunc))
-    return candidates
+            truncated = {trunc, re.sub(r"\s+", "_", trunc)} - exact
+    return exact, truncated
+
+
+def _extract_webapi_login(data: Any) -> str:
+    if not isinstance(data, dict):
+        return ""
+    login = data.get("login")
+    if isinstance(login, str) and login.strip():
+        return login.strip()
+    user = data.get("user")
+    if isinstance(user, dict):
+        nested = user.get("login")
+        if isinstance(nested, str) and nested.strip():
+            return nested.strip()
+    return ""
 
 
 def _is_shiny_html(body: bytes) -> bool:
@@ -250,7 +272,8 @@ def run_checks(
 ) -> list[CheckResult]:
     results: list[CheckResult] = []
     parsed_base = urlsplit(base_url)
-    is_http = parsed_base.scheme == "http"
+    expected_scheme = parsed_base.scheme.lower()
+    is_http = expected_scheme == "http"
     expected_netloc = parsed_base.netloc
     normalized_shiny_path = validate_shiny_path(shiny_path) if check_shiny else ""
 
@@ -295,7 +318,8 @@ def run_checks(
 
     try:
         status, _, body = req("/atlas/config-local.json", headers={"Accept": "application/json"})
-        cfg = json.loads(body.decode("utf-8")) if status == 200 else {}
+        raw_cfg = json.loads(body.decode("utf-8")) if status == 200 else {}
+        cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
         ok = (
             status == 200
             and cfg.get("userAuthenticationEnabled") is True
@@ -306,7 +330,7 @@ def run_checks(
             ok,
             f"GET /atlas/config-local.json -> HTTP {status}, auth={cfg.get('userAuthenticationEnabled')}, skipLogin={cfg.get('enableSkipLogin')}",
         ))
-    except (URLError, OSError, json.JSONDecodeError) as exc:
+    except (URLError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         results.append(CheckResult("atlas_config_fail_closed", False, f"error: {exc}"))
 
     # 3. Fail-closed unauthenticated Ares ForwardAuth checks
@@ -319,6 +343,7 @@ def run_checks(
         ok = _is_valid_login_redirect(
             status,
             loc,
+            expected_scheme=expected_scheme,
             expected_netloc=expected_netloc,
             expected_next_path="/ares/",
         )
@@ -351,6 +376,7 @@ def run_checks(
             ok = _is_valid_login_redirect(
                 status,
                 loc,
+                expected_scheme=expected_scheme,
                 expected_netloc=expected_netloc,
                 expected_next_path=normalized_shiny_path,
             )
@@ -395,14 +421,14 @@ def run_checks(
         try:
             status, _, body = req("/WebAPI/user/me", headers=auth_headers)
             data = json.loads(body.decode("utf-8")) if status == 200 else {}
-            login = data.get("login") if isinstance(data, dict) else None
-            ok = status == 200 and isinstance(login, str) and bool(login.strip())
+            login = _extract_webapi_login(data)
+            ok = status == 200 and bool(login)
             results.append(CheckResult(
                 "webapi_auth_user_me",
                 ok,
                 f"GET /WebAPI/user/me -> HTTP {status}, login_present={bool(login)}",
             ))
-        except (URLError, OSError, json.JSONDecodeError) as exc:
+        except (URLError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             results.append(CheckResult("webapi_auth_user_me", False, f"error: {exc}"))
 
         try:
@@ -415,7 +441,7 @@ def run_checks(
                 ok,
                 f"GET /WebAPI/source/sources -> HTTP {status}, source_keys={keys}",
             ))
-        except (URLError, OSError, json.JSONDecodeError) as exc:
+        except (URLError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             results.append(CheckResult("webapi_auth_source_registered", False, f"error: {exc}"))
 
         try:
@@ -438,7 +464,7 @@ def run_checks(
                 status == 200 and valid_hits,
                 f"POST /WebAPI/vocabulary/{source_key}/search ({probe_query!r}) -> HTTP {status}, hits={len(hits) if isinstance(hits, list) else 'invalid'}",
             ))
-        except (URLError, OSError, json.JSONDecodeError) as exc:
+        except (URLError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             results.append(CheckResult("webapi_auth_vocab_search", False, f"error: {exc}"))
 
     # 6. Authenticated Ares & DQD checks
@@ -491,7 +517,7 @@ def run_checks(
                 ok,
                 f"GET /ares/data/index.json -> HTTP {status}, sources={len(sources) if isinstance(sources, list) else 0}",
             ))
-        except (URLError, OSError, json.JSONDecodeError) as exc:
+        except (URLError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             results.append(CheckResult("ares_auth_index_json", False, f"error: {exc}"))
 
         if check_shiny:
@@ -521,9 +547,10 @@ def run_checks(
                 dq_checked = False
                 dq_ok = False
                 dq_detail = "no sources found in index.json"
-                expected_keys = _source_key_candidates(source_key, ares_source_key)
+                exact_keys, truncated_keys = _source_key_candidate_tiers(source_key, ares_source_key)
                 available_keys: list[str] = []
-                selected_source: dict[str, Any] | None = None
+                exact_match: dict[str, Any] | None = None
+                truncated_match: dict[str, Any] | None = None
                 for src in sources:
                     src_key = src.get("cdm_source_key")
                     if src_key is None:
@@ -531,8 +558,11 @@ def run_checks(
                     src_key_str = src_key.strip() if isinstance(src_key, str) else (str(src_key) if isinstance(src_key, int) and not isinstance(src_key, bool) else "")
                     if src_key_str:
                         available_keys.append(src_key_str)
-                    if selected_source is None and src_key_str in expected_keys:
-                        selected_source = src
+                    if exact_match is None and src_key_str in exact_keys:
+                        exact_match = src
+                    elif truncated_match is None and src_key_str in truncated_keys:
+                        truncated_match = src
+                selected_source = exact_match if exact_match is not None else truncated_match
 
                 if sources and selected_source is None:
                     want = ares_source_key.strip() or source_key.strip()
@@ -573,7 +603,7 @@ def run_checks(
                                 f"checks={len(checks) if isinstance(checks, list) else 0}, is_errors={is_errors}"
                             )
                 results.append(CheckResult("ares_auth_dqd_result", dq_checked and dq_ok, dq_detail))
-            except (URLError, OSError, json.JSONDecodeError) as exc:
+            except (URLError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 results.append(CheckResult("ares_auth_dqd_result", False, f"error: {exc}"))
 
     return results

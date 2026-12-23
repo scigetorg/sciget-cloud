@@ -23,6 +23,7 @@ class _MockOmopVreHandler(BaseHTTPRequestHandler):
     return_empty_vocab = False
     ares_index_payload: object = None
     dq_checks_payload: list[object] | None = None
+    user_me_payload: dict[str, object] | None = None
     shiny_returns_ares_spa = False
     redirect_location_override: str | None = None
 
@@ -52,7 +53,12 @@ class _MockOmopVreHandler(BaseHTTPRequestHandler):
             if auth != f"Bearer {self.valid_token}":
                 self._send(401, b'{"error":"unauthorized"}')
                 return
-            self._send(200, json.dumps({"login": "aaf:alice@uni.example.org"}).encode())
+            payload = (
+                self.user_me_payload
+                if self.user_me_payload is not None
+                else {"user": {"id": 1, "login": "aaf:alice@uni.example.org", "name": "Alice"}, "authz": {}}
+            )
+            self._send(200, json.dumps(payload).encode())
             return
 
         if self.path == "/atlas/":
@@ -114,6 +120,7 @@ class _MockOmopVreHandler(BaseHTTPRequestHandler):
             "/ares/data/SCIGET_SYNTHETIC_CDM/20260825/dq-result.json",
             "/ares/data/SCIGET_SYNTHETIC_CDM/20260901/dq-result.json",
             "/ares/data/LONG_SOURCE_KEY_WITH_OVER/20261223/dq-result.json",
+            "/ares/data/LONG_SOURCE_KEY_WITH_OVER_25_CHARS/20261223/dq-result.json",
         ):
             if self.valid_cookie not in cookie:
                 self._send(401, b'{"error":"unauthorized"}')
@@ -145,6 +152,7 @@ class VerifyVreE2ETests(unittest.TestCase):
         _MockOmopVreHandler.return_empty_vocab = False
         _MockOmopVreHandler.ares_index_payload = None
         _MockOmopVreHandler.dq_checks_payload = None
+        _MockOmopVreHandler.user_me_payload = None
         _MockOmopVreHandler.shiny_returns_ares_spa = False
         _MockOmopVreHandler.redirect_location_override = None
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _MockOmopVreHandler)
@@ -261,6 +269,29 @@ class VerifyVreE2ETests(unittest.TestCase):
         by_name = {c["name"]: c for c in report["checks"]}
         self.assertFalse(by_name["ares_auth_dqd_result"]["passed"])
         self.assertIn("OTHER_SOURCE", by_name["ares_auth_dqd_result"]["detail"])
+
+        # Exact match wins over 25-char truncated match even when truncated appears first.
+        _MockOmopVreHandler.ares_index_payload = {
+            "sources": [
+                {"cdm_source_key": "LONG_SOURCE_KEY_WITH_OVER", "releases": [{"release_id": "20250101"}]},
+                {"cdm_source_key": "LONG_SOURCE_KEY_WITH_OVER_25_CHARS", "releases": [{"release_id": "20261223"}]},
+            ]
+        }
+        buf_exact = io.StringIO()
+        with (
+            patch.dict("os.environ", {"WEBAPI_BEARER_TOKEN": "", "ARES_SESSION_COOKIE": "sess-ok"}),
+            patch("sys.stdout", buf_exact),
+        ):
+            rc_exact = verifier.main([
+                "--base-url", f"http://127.0.0.1:{self.port}",
+                "--source-key", "LONG_SOURCE_KEY_WITH_OVER_25_CHARS",
+                "--require-dqd",
+                "--allow-insecure-http-auth",
+                "--json",
+            ])
+        self.assertEqual(rc_exact, 0, buf_exact.getvalue())
+        by_name_exact = {c["name"]: c for c in json.loads(buf_exact.getvalue())["checks"]}
+        self.assertIn("LONG_SOURCE_KEY_WITH_OVER_25_CHARS/20261223", by_name_exact["ares_auth_dqd_result"]["detail"])
 
         # Explicit --ares-source-key override and 25-char truncation match both work.
         _MockOmopVreHandler.ares_index_payload = {
@@ -436,6 +467,31 @@ class VerifyVreE2ETests(unittest.TestCase):
             self.assertEqual(rc2, 1, bad_loc)
             by_name2 = {c["name"]: c for c in json.loads(buf2.getvalue())["checks"]}
             self.assertFalse(by_name2["shiny_unauth_browser_redirect"]["passed"], bad_loc)
+
+    def test_webapi_user_me_supports_both_nested_v3_and_top_level_login(self) -> None:
+        self.assertEqual(verifier._extract_webapi_login({"user": {"id": 1, "login": "alice"}}), "alice")
+        self.assertEqual(verifier._extract_webapi_login({"login": "legacy-user"}), "legacy-user")
+        self.assertEqual(verifier._extract_webapi_login({"user": {"login": "   "}}), "")
+        self.assertEqual(verifier._extract_webapi_login(["not-a-dict"]), "")
+        # HTTPS redirect downgrade to HTTP must be rejected.
+        self.assertFalse(
+            verifier._is_valid_login_redirect(
+                302,
+                "http://omop.example.org/jh-auth/ares-login?next=%2Fares%2F",
+                expected_scheme="https",
+                expected_netloc="omop.example.org",
+                expected_next_path="/ares/",
+            )
+        )
+        self.assertTrue(
+            verifier._is_valid_login_redirect(
+                302,
+                "https://omop.example.org/jh-auth/ares-login?next=%2Fares%2F",
+                expected_scheme="https",
+                expected_netloc="omop.example.org",
+                expected_next_path="/ares/",
+            )
+        )
 
     def test_validate_shiny_path_rejects_traversal_and_malformed_paths(self) -> None:
         self.assertEqual(verifier.validate_shiny_path("/ares/shiny"), "/ares/shiny/")
