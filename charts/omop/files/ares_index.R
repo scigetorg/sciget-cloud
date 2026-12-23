@@ -304,8 +304,11 @@ main <- function() {
     AresIndexer::buildDataQualityHistoryIndex(sourceFolder = staged_source_dir)
     AresIndexer::buildDataSourceHistoryIndex(sourceFolder = staged_source_dir)
     AresIndexer::buildNetworkIndex(sourceFolders = all_source_dirs, outputFolder = staging_root)
-    set_person_total(file.path(staging_root, "index.json"), actual_source_key, release_key,
-                     file.path(staged_release_dir, "person.json"))
+    if (file.exists(file.path(staged_release_dir, "dq-result.json"))) {
+      set_person_total(file.path(staging_root, "index.json"), actual_source_key, release_key,
+                       file.path(staged_release_dir, "person.json"))
+    }
+    sync_all_person_totals(file.path(staging_root, "index.json"), all_source_dirs)
     AresIndexer::buildNetworkUnmappedSourceCodeIndex(sourceFolders = all_source_dirs, outputFolder = staging_root)
     AresIndexer::buildDataQualityIndex(sourceFolders = all_source_dirs, outputFolder = staging_root)
     AresIndexer::buildExportQueryIndex(outputFolder = staging_root)

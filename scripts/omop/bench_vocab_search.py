@@ -365,10 +365,13 @@ def main(argv: list[str] | None = None) -> int:
                 print("Expected anonymous search to return HTTP 401", file=sys.stderr)
                 return 1
             success = True
+            smoke_min_hits = max(1, args.min_hits)
             for term in ("aspirin", "diabetes"):
-                ok, _, hits, error = run_webapi_query(endpoint, term, token, args.timeout, ssl_ctx)
+                ok, _, hits, error = run_webapi_query(
+                    endpoint, term, token, args.timeout, ssl_ctx, min_hits=smoke_min_hits
+                )
                 print(f"{term}: {error or f'{hits} concepts'}")
-                success = success and ok and hits > 0
+                success = success and ok and hits >= smoke_min_hits
             return 0 if success else 1
         target = endpoint
         runner = lambda q: run_webapi_query(endpoint, q, token, args.timeout, ssl_ctx, min_hits=args.min_hits)

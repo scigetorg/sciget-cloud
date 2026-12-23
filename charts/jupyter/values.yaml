@@ -1317,7 +1317,10 @@ jupyterhub:
             "os.chmod(str(out), 0o600)\n"
         )
         _DOWNLOAD_CFG = get_config("custom.disableDownloadUI", {}) or get_config("disableDownloadUI", {}) or {}
-        _DOWNLOAD_IMAGES = tuple(_DOWNLOAD_CFG.get("onlyForImages") or [])
+        _DOWNLOAD_IMAGES = tuple(
+            s.strip() for s in (_DOWNLOAD_CFG.get("onlyForImages") or [])
+            if isinstance(s, str) and s.strip()
+        )
 
         def _omop_prune(pod, vol_name):
             pod.spec.volumes = [
@@ -1600,7 +1603,7 @@ jupyterhub:
             or _OMOP_CDM_ENABLED
             or _OMOP_AGENTS_ENABLED
             or _OFFLINE_SCIGET_ENABLED
-            or _DISABLE_DOWNLOAD_UI
+            or bool(_DOWNLOAD_CFG.get("enabled", False))
         ):
             c.KubeSpawner.modify_pod_hook = _omop_modify_pod_hook
       branding: |

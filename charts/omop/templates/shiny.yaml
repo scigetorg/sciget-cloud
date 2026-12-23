@@ -1,4 +1,7 @@
 {{- if (.Values.shiny).enabled }}
+{{- if ((.Values.ares).shiny).enabled -}}
+{{- fail "charts/omop: set EITHER shiny.enabled=true OR ares.shiny.enabled=true, never both" -}}
+{{- end -}}
 {{- $shiny := .Values.shiny -}}
 {{- $shinyImage := default .Values.images.ohdsihades $shiny.image -}}
 {{- include "omop.validateDigestPinnedImage" (list "shiny.image" $shinyImage) -}}

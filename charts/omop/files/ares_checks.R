@@ -19,6 +19,25 @@ set_person_total <- function(index_path, source_key, release_id, person_path) {
   if (!Sys.chmod(tmp, "0644") || !file.rename(tmp, index_path)) stop("Cannot publish Ares index")
 }
 
+sync_all_person_totals <- function(index_path, source_dirs) {
+  if (!file.exists(index_path)) return(invisible(NULL))
+  dir_by_key <- stats::setNames(source_dirs, basename(source_dirs))
+  index <- jsonlite::read_json(index_path)
+  for (src in index$sources) {
+    skey <- as.character(src$cdm_source_key)
+    sdir <- dir_by_key[[skey]]
+    if (is.null(sdir) || !dir.exists(sdir)) next
+    for (rel in src$releases) {
+      rid <- as.character(rel$release_id)
+      person_path <- file.path(sdir, rid, "person.json")
+      if (file.exists(person_path)) {
+        set_person_total(index_path, skey, rid, person_path)
+      }
+    }
+  }
+  invisible(NULL)
+}
+
 validate_dqd <- function(checks, path) {
   if (!is.data.frame(checks) || !nrow(checks) || is.null(checks$isError) ||
       anyNA(checks$isError) || any(checks$isError != 0) || !isTRUE(file.size(path) > 0)) {

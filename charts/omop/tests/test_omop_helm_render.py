@@ -614,6 +614,80 @@ class OmopHelmRenderTest(unittest.TestCase):
         )
         self.assertNotEqual(conflict.returncode, 0)
 
+        # Standalone charts/omop also rejects enabling both ares.shiny and shiny simultaneously.
+        standalone_conflict = subprocess.run(
+            [
+                "helm", "template", "omop", "charts/omop", "-n", "omop",
+                "--set", "existingSecret=omop-secrets,domain=omop.example.org,email=ops@example.org",
+                "--set", "ares.ingress.enabled=true,jupyterhubAuth.enabled=true,jupyterhubAuth.hubPublicUrl=https://hub.example.org",
+                "--set", "ares.shiny.enabled=true,shiny.enabled=true",
+            ],
+            cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(standalone_conflict.returncode, 0)
+
+        # Data2Evidence roleName/roleGroups override omop.jupyterhubAuth on data2evidenceOAuth.
+        d2e_roles_docs = _helm_template([
+            "apps", "charts/apps", "-n", "argo",
+            "-f", str(ex / "config.yaml"), "-f", str(ex / "org.yaml"),
+            "-f", str(ex / "server.yaml"), "-f", str(ex / "alerts.yaml"),
+            "--set", "omop.enabled=true,omop.jupyterhubAuth.enabled=true",
+            "--set", "omop.jupyterhubAuth.roleName=omop-role,omop.jupyterhubAuth.roleGroups[0]=omop-group",
+            "--set", "data2evidence.enabled=true,data2evidence.jupyterhubAuth.enabled=true",
+            "--set", "data2evidence.jupyterhubAuth.roleName=d2e-role,data2evidence.jupyterhubAuth.roleGroups[0]=d2e-group",
+        ])
+        d2e_jup = next(d for d in d2e_roles_docs if d["metadata"]["name"] == "jupyter")
+        d2e_jup_vals = yaml.safe_load(
+            next(s["helm"]["values"] for s in d2e_jup["spec"]["sources"] if s.get("path") == "charts/jupyter")
+        )
+        self.assertEqual(d2e_jup_vals["jupyterhub"]["custom"]["data2evidenceOAuth"]["roleName"], "d2e-role")
+        self.assertEqual(d2e_jup_vals["jupyterhub"]["custom"]["data2evidenceOAuth"]["roleGroups"], ["d2e-group"])
+
+    def test_jupyter_omop_mounts_hook_executes_cleanly_for_default_and_download_only_configs(self):
+        import asyncio
+        from types import SimpleNamespace
+
+        jup_vals = yaml.safe_load((REPO_ROOT / "charts/jupyter/values.yaml").read_text())
+        hook_src = jup_vals["jupyterhub"]["hub"]["extraConfig"]["omop-mounts"]
+
+        def run_hook(cfg_map: dict):
+            def _get_config(key, default=None):
+                return cfg_map.get(key, default)
+
+            c = SimpleNamespace(KubeSpawner=SimpleNamespace(modify_pod_hook=None))
+            ns = {"c": c, "get_config": _get_config}
+            exec(compile(hook_src, "omop-mounts", "exec"), ns)
+            return c.KubeSpawner.modify_pod_hook
+
+        # 1. Chart defaults / empty config (non-OMOP cluster) must NOT raise NameError.
+        self.assertIsNone(run_hook({}))
+
+        # 2. Only disableDownloadUI enabled (no OMOP storage/CDM/agents) installs hook and trims image names.
+        hook = run_hook({
+            "custom.disableDownloadUI": {
+                "enabled": True,
+                "onlyForImages": ["  ghcr.io/scigetorg/omopdesktop  "],
+                "blockFileRoutes": True,
+            }
+        })
+        self.assertIsNotNone(hook)
+
+        def make_pod(image: str):
+            ct = SimpleNamespace(name="notebook", image=image, env=[], volume_mounts=[])
+            return SimpleNamespace(
+                metadata=SimpleNamespace(labels={}),
+                spec=SimpleNamespace(containers=[ct], init_containers=[], volumes=[]),
+            )
+
+        matched_pod = asyncio.run(hook(SimpleNamespace(), make_pod("ghcr.io/scigetorg/omopdesktop:v1")))
+        matched_env = {e.name: e.value for e in matched_pod.spec.containers[0].env}
+        self.assertEqual(matched_env["SCIDESKTOP_DISABLE_DOWNLOADS"], "true")
+        self.assertEqual(matched_env["NEURODESKTOP_DISABLE_DOWNLOADS"], "true")
+
+        other_pod = asyncio.run(hook(SimpleNamespace(), make_pod("ghcr.io/scigetorg/datadesktop:v1")))
+        other_env = {e.name: e.value for e in other_pod.spec.containers[0].env}
+        self.assertNotIn("SCIDESKTOP_DISABLE_DOWNLOADS", other_env)
+
     def test_apps_atlas_url_matches_auth_mode_and_atlas_provider(self):
         ex = REPO_ROOT / "examples" / "openstack-magnum"
         base = [

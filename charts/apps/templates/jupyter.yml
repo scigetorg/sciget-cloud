@@ -443,15 +443,18 @@ values: |
         oauthNoConfirm: true
       {{- end }}
       {{- if $d2eAuthEnabled }}
+      {{- $d2eAuth := default (dict) (get $d2e "jupyterhubAuth") }}
+      {{- $d2eRoleName := ternary (get $d2eAuth "roleName") (get $omopAuth "roleName") (hasKey $d2eAuth "roleName") }}
+      {{- $d2eRoleGroups := ternary (get $d2eAuth "roleGroups") (get $omopAuth "roleGroups") (hasKey $d2eAuth "roleGroups") }}
       data2evidenceOAuth:
         enabled: true
         serviceName: data2evidence
         redirectUri: {{ printf "https://%s/jh-auth/callback" $d2eDomain | quote }}
         oauthNoConfirm: true
-        {{- with (get $omopAuth "roleName") }}
+        {{- with $d2eRoleName }}
         roleName: {{ . | quote }}
         {{- end }}
-        {{- with (get $omopAuth "roleGroups") }}
+        {{- with $d2eRoleGroups }}
         roleGroups: {{ toYaml . | nindent 10 }}
         {{- end }}
       {{- end }}
