@@ -743,9 +743,26 @@ values: |
                   script.async = true;
                   script.src = "https://www.googletagmanager.com/gtag/js?id={{ $ga4MeasurementId }}";
                   document.head.appendChild(script);
+                  // Hub URLs carry usernames (often email addresses) and OAuth codes.
+                  // Send only the route, for example /hub/spawn or /user.
+                  var routeOnly = function (url) {
+                    var parsed = new URL(url);
+                    return parsed.protocol + "//" + parsed.host +
+                      parsed.pathname.replace(/^(\/(?:hub\/)?[^\/]*).*$/, "$1");
+                  };
+                  // Hub pages show the username. Stop Google from collecting it.
+                  window.gtag("consent", "default", {
+                    ad_storage: "denied",
+                    ad_user_data: "denied",
+                    ad_personalization: "denied"
+                  });
                   window.gtag("js", new Date());
                   window.gtag("config", "{{ $ga4MeasurementId }}", {
-                    cookie_domain: "auto"
+                    cookie_domain: "auto",
+                    allow_google_signals: false,
+                    allow_ad_personalization_signals: false,
+                    page_location: routeOnly(window.location.href),
+                    page_referrer: document.referrer && routeOnly(document.referrer)
                   });
                 })();
               </script>

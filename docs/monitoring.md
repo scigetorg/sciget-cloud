@@ -11,6 +11,11 @@ app-of-apps Jupyter template mounts a small `page.html` override that extends
 the upstream JupyterHub template and adds the configured GA4/gtag snippet to Hub
 pages. The injected JavaScript honors browser Do Not Track before loading gtag.
 
+Hub URLs can contain usernames, which are often email addresses, and OAuth codes.
+The snippet therefore sends only the route, such as `/hub/spawn`, as the page
+address and referrer. It also denies Google's advertising and user-data consent,
+because Hub pages display the username.
+
 Keep this separate from the Prometheus-based JupyterHub user-count analytics
 below: GA4 measures browser page views by host, while `jupyter-analytics`
 measures actual Hub user/server gauges from `/hub/metrics`.
