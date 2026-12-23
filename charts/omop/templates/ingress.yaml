@@ -9,6 +9,21 @@
 {{- $secretName := default "omop-tls" (get (.Values.tls | default dict) "secretName") -}}
 {{- $pathPrefix := trimSuffix "/" (default "/jh-auth" $jh.pathPrefix) -}}
 {{- $ingressClass := default "traefik" (.Values.ingress).className -}}
+{{- $rl := (.Values.ingress).rateLimit | default dict -}}
+{{- $rlEnabled := true -}}
+{{- if hasKey $rl "enabled" -}}
+{{- if not (kindIs "bool" $rl.enabled) -}}
+{{- fail "charts/omop: ingress.rateLimit.enabled must be a boolean" -}}
+{{- end -}}
+{{- $rlEnabled = $rl.enabled -}}
+{{- end -}}
+{{- $rlActive := and $rlEnabled (eq $ingressClass "traefik") (or $oidcActive $atlasPublic) -}}
+{{- $rlAverage := int (default 20 $rl.average) -}}
+{{- $rlBurst := int (default 60 $rl.burst) -}}
+{{- $rlPeriod := default "1s" $rl.period -}}
+{{- if and $rlActive (or (lt $rlAverage 1) (lt $rlBurst 1)) -}}
+{{- fail "charts/omop: ingress.rateLimit.average and burst must be >= 1" -}}
+{{- end -}}
 
 {{- if $atlasPublic }}
 {{- if and (not $jh.enabled) (not (default false $authCfg.allowPublicDbAuth)) -}}
@@ -32,8 +47,26 @@
 {{- end -}}
 {{- end -}}
 
+{{- if $rlActive }}
+# Rate limit public authentication endpoints (/jh-auth/* and /WebAPI/user/login/*,
+# /WebAPI/user/oauth/*) to curb credential stuffing and OAuth state exhaustion while
+# leaving normal WebAPI data/vocabulary endpoints unrestricted.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: omop-auth-ratelimit
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  rateLimit:
+    average: {{ $rlAverage }}
+    burst: {{ $rlBurst }}
+    period: {{ $rlPeriod | quote }}
+{{- end }}
+
 {{- if $oidcActive }}
 {{- $domain := required "omop.domain must be set" .Values.domain }}
+---
 # Dedicated unprotected Ingress for browser-facing OIDC & Ares login endpoints.
 # Kept separate from omop-ares so ForwardAuth middleware never wraps /callback or /ares-login.
 apiVersion: networking.k8s.io/v1
@@ -42,7 +75,13 @@ metadata:
   name: omop-jh-auth
   labels:
     {{- include "omop.labels" . | nindent 4 }}
-  {{- with .Values.ingress.annotations }}
+  {{- $jhAnnotations := deepCopy (.Values.ingress.annotations | default dict) }}
+  {{- if $rlActive }}
+  {{- $rlMw := printf "%s-omop-auth-ratelimit@kubernetescrd" .Release.Namespace }}
+  {{- $existingMw := get $jhAnnotations "traefik.ingress.kubernetes.io/router.middlewares" }}
+  {{- $_ := set $jhAnnotations "traefik.ingress.kubernetes.io/router.middlewares" (ternary (printf "%s,%s" $existingMw $rlMw) $rlMw (not (empty $existingMw))) }}
+  {{- end }}
+  {{- with $jhAnnotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
@@ -108,6 +147,47 @@ spec:
 
 {{- if $atlasPublic }}
 {{- $domain := required "omop.domain must be set" .Values.domain }}
+{{- if $rlActive }}
+---
+# More-specific auth paths on WebAPI receive the rate-limit middleware without
+# throttling interactive ATLAS data/vocabulary/cohort API requests.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: omop-webapi-auth
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+  {{- $waAnnotations := deepCopy (.Values.ingress.annotations | default dict) }}
+  {{- $rlMw := printf "%s-omop-auth-ratelimit@kubernetescrd" .Release.Namespace }}
+  {{- $existingMw := get $waAnnotations "traefik.ingress.kubernetes.io/router.middlewares" }}
+  {{- $_ := set $waAnnotations "traefik.ingress.kubernetes.io/router.middlewares" (ternary (printf "%s,%s" $existingMw $rlMw) $rlMw (not (empty $existingMw))) }}
+  annotations:
+    {{- toYaml $waAnnotations | nindent 4 }}
+spec:
+  ingressClassName: {{ $ingressClass }}
+  tls:
+    - hosts:
+        - {{ $domain }}
+      secretName: {{ $secretName }}
+  rules:
+    - host: {{ $domain }}
+      http:
+        paths:
+          - path: /WebAPI/user/login
+            pathType: Prefix
+            backend:
+              service:
+                name: omop-webapi
+                port:
+                  number: 8080
+          - path: /WebAPI/user/oauth
+            pathType: Prefix
+            backend:
+              service:
+                name: omop-webapi
+                port:
+                  number: 8080
+{{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress

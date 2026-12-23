@@ -129,6 +129,10 @@ spec:
             - name: SERVER_SERVLET_SESSION_COOKIE_HTTPONLY
               value: "true"
             {{- if .Values.ingress.enabled }}
+            - name: SERVER_SERVLET_SESSION_COOKIE_NAME
+              value: "__Host-JSESSIONID"
+            - name: SERVER_SERVLET_SESSION_COOKIE_PATH
+              value: "/"
             - name: SERVER_SERVLET_SESSION_COOKIE_SECURE
               value: "true"
             {{- end }}
