@@ -623,12 +623,13 @@ class OmopHelmRenderTest(unittest.TestCase):
         idx_ctr = by_kn[("Job", "omop-ares-indexer-1")]["spec"]["template"]["spec"]["containers"][0]
         self.assertTrue(idx_ctr["securityContext"]["readOnlyRootFilesystem"])
 
-        # Source registration uses WebAPI Hibernate sequences, not MAX()+1.
+        # Source registration uses WebAPI Hibernate sequences and reconciles existing source_daimon rows.
         reg_cmd = "\n".join(
             by_kn[("Job", "omop-webapi-source-register-1")]["spec"]["template"]["spec"]["containers"][0]["command"]
         )
         self.assertIn("nextval('webapi.source_sequence')", reg_cmd)
         self.assertIn("nextval('webapi.source_daimon_sequence')", reg_cmd)
+        self.assertIn("UPDATE webapi.source_daimon sd", reg_cmd)
         self.assertNotIn("MAX(source_id)", reg_cmd)
 
         # Backup CronJob dumps as postgres superuser so non-omop_etl tables succeed.
@@ -810,12 +811,26 @@ class OmopHelmRenderTest(unittest.TestCase):
         env_map = {e["name"]: e for e in ct["env"]}
         self.assertEqual(env_map["PGUSER"]["value"], "omop_ares")
         self.assertEqual(env_map["PGPASSWORD"]["valueFrom"]["secretKeyRef"]["key"], "cdm-ares-password")
-        self.assertEqual(env_map["SEED_EUNOMIA"]["value"], "false")
-        # Least privilege: cdm-etl-password is NOT exposed unless seedEunomia=true.
+        self.assertEqual(env_map["ACHILLES_CDM_VERSION"]["value"], "auto")
+        self.assertEqual(env_map["DQD_CDM_VERSION"]["value"], "auto")
+        self.assertEqual(env_map["DQD_FAILURE_POLICY"]["value"], "fail")
+        # Least privilege: ares.indexerJob NEVER receives cdm-etl-password or SEED_EUNOMIA.
+        self.assertNotIn("SEED_EUNOMIA", env_map)
         self.assertNotIn("ETL_PASSWORD", env_map)
 
-        # With seedEunomia=true + custom command override.
-        docs_seed = _helm_template(
+        # Legacy seedEunomia=true must fail closed; custom command override + warn policy still work.
+        with self.assertRaises(AssertionError):
+            _helm_template(
+                [
+                    "omop", "charts/omop", "-n", "omop",
+                    "--set", "existingSecret=omop-secrets",
+                    "--set", "ares.indexerJob.enabled=true",
+                    "--set", f"ares.indexerJob.image={hades_img}",
+                    "--set", "ares.indexerJob.seedEunomia=true",
+                ]
+            )
+
+        docs_override = _helm_template(
             [
                 "omop",
                 "charts/omop",
@@ -824,16 +839,16 @@ class OmopHelmRenderTest(unittest.TestCase):
                 "--set", "existingSecret=omop-secrets",
                 "--set", "ares.indexerJob.enabled=true",
                 "--set", f"ares.indexerJob.image={hades_img}",
-                "--set", "ares.indexerJob.seedEunomia=true",
+                "--set", "ares.indexerJob.dqdFailurePolicy=warn",
                 "--set", "ares.indexerJob.command[0]=/bin/true",
             ]
         )
-        by_kn_seed = {(d["kind"], d["metadata"]["name"]): d for d in docs_seed}
-        ct_seed = by_kn_seed[("Job", "omop-ares-indexer-1")]["spec"]["template"]["spec"]["containers"][0]
-        self.assertEqual(ct_seed["command"], ["/bin/true"])
-        env_seed = {e["name"]: e for e in ct_seed["env"]}
-        self.assertEqual(env_seed["SEED_EUNOMIA"]["value"], "true")
-        self.assertEqual(env_seed["ETL_PASSWORD"]["valueFrom"]["secretKeyRef"]["key"], "cdm-etl-password")
+        by_kn_ov = {(d["kind"], d["metadata"]["name"]): d for d in docs_override}
+        ct_ov = by_kn_ov[("Job", "omop-ares-indexer-1")]["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(ct_ov["command"], ["/bin/true"])
+        env_ov = {e["name"]: e for e in ct_ov["env"]}
+        self.assertEqual(env_ov["DQD_FAILURE_POLICY"]["value"], "warn")
+        self.assertNotIn("ETL_PASSWORD", env_ov)
 
     def test_operator_jobs_seed_usagi_and_ares_indexer_with_dedicated_role(self) -> None:
         docs = _helm_template(
@@ -914,16 +929,31 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertIn('tempfile(pattern = ".staging-"', r_script)
         self.assertIn("main <- function()", r_script)
 
-        # Seed scripts create standard vocab PK/B-tree + pg_trgm indexes and valid CDM 5.5 cdm_source row.
+        # Seed scripts canonicalize all 13 CDM v5.5 vocab tables into vocab with cdm views,
+        # use shQuote + psql \copy (no SqlRender DO $$ grant block), and enforce VOCAB_ALLOWLIST on CONCEPT.csv too.
         seed_cm = by_kn[("ConfigMap", "omop-cdm-seed-scripts")]["data"]
         self.assertIn("source_release_date", seed_cm["run-ddl-and-seed.R"])
         self.assertIn("cdm_version_concept_id", seed_cm["run-ddl-and-seed.R"])
+        self.assertIn("pack_content", seed_cm["run-ddl-and-seed.R"])
+        self.assertIn("concept_metadata", seed_cm["run-ddl-and-seed.R"])
+        self.assertIn("concept_relationship_metadata", seed_cm["run-ddl-and-seed.R"])
+        self.assertIn("CREATE OR REPLACE VIEW", seed_cm["run-ddl-and-seed.R"])
+        self.assertIn("shQuote(full_path)", seed_cm["run-ddl-and-seed.R"])
+        self.assertIn("existing_unmarked", seed_cm["run-ddl-and-seed.R"])
+        self.assertIn("Refusing to truncate populated vocabulary table", seed_cm["run-ddl-and-seed.R"])
+        self.assertIn("DELETE FROM %s.sciget_vre_metadata WHERE key = 'vocab_completed';", seed_cm["run-ddl-and-seed.R"])
+        self.assertIn("load_dataset.sql", seed_cm["run-ddl-and-seed.R"])
+        self.assertIn("sciget.vocab_allowlist", seed_cm["run-ddl-and-seed.R"])
+        self.assertNotIn("GRANT SELECT ON ALL TABLES", seed_cm["run-ddl-and-seed.R"])
         self.assertIn("RSQLite::SQLite()", seed_cm["run-ddl-and-seed.R"])
         self.assertNotIn("s = schema_name", seed_cm["run-ddl-and-seed.R"])
         self.assertIn("sql = ", seed_cm["run-ddl-and-seed.R"])
         self.assertIn("errorReportFileLocation = tempdir()", seed_cm["run-ddl-and-seed.R"])
         self.assertIn("idx_concept_concept_id", seed_cm["load-vocab-and-index.sh"])
         self.assertIn("idx_concept_name_trgm", seed_cm["load-vocab-and-index.sh"])
+        self.assertIn("VOCAB_ALLOWLIST", seed_cm["load-vocab-and-index.sh"])
+        self.assertIn('check_tsv_allowlist "$VOCAB_DIR/CONCEPT.csv" 4', seed_cm["load-vocab-and-index.sh"])
+        self.assertIn("loaded_vocabularies", seed_cm["load-vocab-and-index.sh"])
 
         # Idempotent cdmPostgres.seedJob runs as omop_etl, co-located for sharedNfs vocab.
         seed_job = by_kn[("Job", "omop-cdm-seed-2")]
@@ -979,6 +1009,10 @@ class OmopHelmRenderTest(unittest.TestCase):
             ["--set", "usagiIndexJob.enabled=true", "--set", "usagiIndexJob.useSharedNfs=false", "--set", "usagiIndexJob.heap=2g;rm -rf /"],
             # ares.indexerJob with unpinned image override
             ["--set", "ares.indexerJob.enabled=true", "--set", "ares.indexerJob.image=ohdsi/hades:latest"],
+            # cdm-csv-from-pvc without dataPvcName
+            ["--set", "cdmPostgres.seedJob.enabled=true", "--set", "cdmPostgres.seedJob.dataset=cdm-csv-from-pvc"],
+            # cdm-csv-from-pvc with traversal in dataSubPath
+            ["--set", "cdmPostgres.seedJob.enabled=true", "--set", "cdmPostgres.seedJob.dataset=cdm-csv-from-pvc", "--set", "cdmPostgres.seedJob.dataPvcName=pvc1", "--set", "cdmPostgres.seedJob.dataSubPath=../etc"],
         ):
             proc = subprocess.run(
                 base + bad_args, cwd=REPO_ROOT, capture_output=True, text=True, check=False
@@ -1103,6 +1137,33 @@ class OmopHelmRenderTest(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(proc.returncode, 0, f"Expected failure for {bad_jup}")
+
+    def test_seed_csv_mode_and_vocab_allowlist_render_cleanly(self) -> None:
+        docs = _helm_template(
+            [
+                "omop", "charts/omop", "-n", "omop",
+                "--set", "existingSecret=omop-secrets",
+                "--set", "cdmPostgres.seedJob.enabled=true",
+                "--set", "cdmPostgres.seedJob.dataset=cdm-csv-from-pvc",
+                "--set", "cdmPostgres.seedJob.dataPvcName=omop-mimic-demo",
+                "--set", "cdmPostgres.seedJob.dataSubPath=mimic-v55",
+                "--set", "cdmPostgres.seedJob.vocabularyAllowlist[0]=None",
+                "--set", "cdmPostgres.seedJob.vocabularyAllowlist[1]=SNOMED",
+            ]
+        )
+        by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+        seed_job = by_kn[("Job", "omop-cdm-seed-1")]
+        seed_init = seed_job["spec"]["template"]["spec"]["initContainers"][0]
+        seed_init_env = {e["name"]: e["value"] for e in seed_init["env"] if "value" in e}
+        self.assertEqual(seed_init_env["SEED_DATASET"], "cdm-csv-from-pvc")
+        self.assertEqual(seed_init_env["SEED_DATA_DIR"], "/seed-data/mimic-v55")
+        data_mount = next(m for m in seed_init["volumeMounts"] if m["name"] == "data-source")
+        self.assertTrue(data_mount["readOnly"])
+        vocab_ct = seed_job["spec"]["template"]["spec"]["containers"][0]
+        vocab_env = {e["name"]: e["value"] for e in vocab_ct["env"] if "value" in e}
+        self.assertEqual(vocab_env["VOCAB_ALLOWLIST"], "None,SNOMED")
+        vocab_data_mount = next(m for m in vocab_ct["volumeMounts"] if m["name"] == "data-source")
+        self.assertTrue(vocab_data_mount["readOnly"])
 
 
 if __name__ == "__main__":
