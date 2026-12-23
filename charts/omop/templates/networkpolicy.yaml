@@ -686,4 +686,22 @@ spec:
   egress: []
   {{- end }}
 {{- end }}
+{{- if (.Values.etlAssetsJob).enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-etl-assets
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: omop-etl-assets
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress: []
+{{- end }}
 {{- end }}

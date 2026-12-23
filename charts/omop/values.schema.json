@@ -171,6 +171,18 @@
         "enabled": { "type": "boolean" }
       }
     },
+    "etlAssetsJob": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "useSharedNfs": { "type": "boolean" },
+        "outputFilename": { "type": "string" },
+        "vocabularyAllowlist": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
     "ingress": {
       "type": "object",
       "properties": {

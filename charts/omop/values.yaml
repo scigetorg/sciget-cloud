@@ -361,6 +361,33 @@ usagiIndexJob:
       cpu: "2"
       memory: 3Gi
 
+# Repeatable air-gapped ETL teaching assets Job (zero ingress/egress).
+# Builds a read-only Athena vocabulary DuckDB file (`vocab.duckdb`) using the
+# pinned `images.ohdsihades` image and atomically publishes it into
+# `omop-shared-nfs-data:/export/etl-source/` (or an external writerPvc) so
+# offline per-learner dbt-synthea / ETL workshops have prebuilt vocabularies.
+etlAssetsJob:
+  enabled: false
+  revision: "1"
+  useSharedNfs: true
+  vocabPvcName: omop-vocabularies-rw
+  etlDataPvcName: omop-etl-data-rw
+  outputFilename: "vocab.duckdb"
+  # Optional explicit allowlist of Athena vocabulary_id values permitted inside
+  # vocab.duckdb (enforced before atomic publish).
+  vocabularyAllowlist: []
+  # Optional digest-pinned image override (defaults to images.ohdsihades).
+  image: ""
+  runAsUser: 0
+  runAsGroup: 0
+  resources:
+    requests:
+      cpu: 500m
+      memory: 2Gi
+    limits:
+      cpu: "2"
+      memory: 6Gi
+
 # Scheduled logical backups (pg_dump custom format verified with pg_restore)
 # for both omop-webapi-postgres and omop-cdm-postgres on a retained PVC.
 postgresBackup:

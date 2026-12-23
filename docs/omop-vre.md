@@ -332,6 +332,15 @@ empty PVC. When rotating database passwords on existing volumes:
   mounted directory inode. Download only licensed/approved vocabularies from
   Athena (confirm licensing with Adelaide University for SNOMED CT-AU, AMT,
   ICD-10-AM/ACHI).
+- **Repeatable ETL vocabulary DuckDB builder (`etlAssetsJob`):**
+  Air-gapped Job (`ingress: []`, `egress: []`) reusing digest-pinned
+  `images.ohdsihades` to build a read-only `vocab.duckdb` from staged Athena
+  vocabularies (`useSharedNfs: true` -> `/export/etl-source/vocab.duckdb`, or
+  external `vocabPvcName` + `etlDataPvcName`). Enforces optional
+  `vocabularyAllowlist`, preserves string code columns (such as leading-zero
+  `concept_code`) as `VARCHAR`, runs `CHECKPOINT`, smoke-tests in `read_only`
+  mode, sets `0:0` / `0444`, and publishes atomically without replacing the
+  mounted directory inode.
 - **Production Ares reporting Job (`ares.indexerJob` + `omop_ares` role):**
   `charts/omop/values.yaml` pins the compiled Ares SPA image
   (`ghcr.io/scigetorg/sciget-cloud/ares`, built from `images/ares/Dockerfile`)

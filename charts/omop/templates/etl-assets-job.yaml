@@ -1,0 +1,378 @@
+{{- $job := .Values.etlAssetsJob | default dict -}}
+{{- $enabled := false -}}
+{{- if hasKey $job "enabled" -}}
+{{- if not (kindIs "bool" $job.enabled) -}}
+{{- fail "charts/omop: etlAssetsJob.enabled must be a boolean" -}}
+{{- end -}}
+{{- $enabled = $job.enabled -}}
+{{- end -}}
+{{- if $enabled }}
+{{- $hadesImage := default .Values.images.ohdsihades $job.image -}}
+{{- include "omop.validateDigestPinnedImage" (list "etlAssetsJob.image" $hadesImage) -}}
+{{- $rev := toString (default "1" $job.revision) -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $rev) -}}
+{{- fail (printf "charts/omop: invalid etlAssetsJob.revision %q (must be DNS-1123 lowercase alphanumeric)" $rev) -}}
+{{- end -}}
+{{- $useSharedNfs := true -}}
+{{- if hasKey $job "useSharedNfs" -}}
+{{- if not (kindIs "bool" $job.useSharedNfs) -}}
+{{- fail "charts/omop: etlAssetsJob.useSharedNfs must be a boolean" -}}
+{{- end -}}
+{{- $useSharedNfs = $job.useSharedNfs -}}
+{{- end -}}
+{{- if and $useSharedNfs (not (default false (.Values.sharedNfs).enabled)) -}}
+{{- fail "charts/omop: etlAssetsJob.useSharedNfs=true requires sharedNfs.enabled=true (or set useSharedNfs=false with vocabPvcName and etlDataPvcName)" -}}
+{{- end -}}
+{{- $vocabPvc := trim (default "omop-vocabularies-rw" $job.vocabPvcName) -}}
+{{- $etlPvc := trim (default "omop-etl-data-rw" $job.etlDataPvcName) -}}
+{{- if and (not $useSharedNfs) (or (empty $vocabPvc) (empty $etlPvc)) -}}
+{{- fail "charts/omop: etlAssetsJob.vocabPvcName and etlAssetsJob.etlDataPvcName must be set when useSharedNfs=false" -}}
+{{- end -}}
+{{- $outName := trim (default "vocab.duckdb" $job.outputFilename) -}}
+{{- if not (regexMatch "^[A-Za-z0-9._-]+\\.duckdb$" $outName) -}}
+{{- fail (printf "charts/omop: invalid etlAssetsJob.outputFilename %q (must match ^[A-Za-z0-9._-]+\\.duckdb$)" $outName) -}}
+{{- end -}}
+{{- $vocabAllowlist := default list $job.vocabularyAllowlist -}}
+{{- if not (kindIs "slice" $vocabAllowlist) -}}
+{{- fail "charts/omop: etlAssetsJob.vocabularyAllowlist must be a list of vocabulary_id strings" -}}
+{{- end -}}
+{{- range $v := $vocabAllowlist -}}
+{{- if or (not (kindIs "string" $v)) (not (regexMatch "^[A-Za-z0-9 ._+-]{1,64}$" $v)) -}}
+{{- fail (printf "charts/omop: invalid etlAssetsJob.vocabularyAllowlist entry %q" $v) -}}
+{{- end -}}
+{{- end -}}
+{{- $uid := int (default 0 $job.runAsUser) -}}
+{{- $gid := int (default 0 $job.runAsGroup) -}}
+{{- $resources := $job.resources | default (dict "requests" (dict "cpu" "500m" "memory" "2Gi") "limits" (dict "cpu" "2" "memory" "6Gi")) -}}
+{{- $buildScript := `#!/usr/bin/env Rscript
+# Air-gapped builder for read-only Athena vocabulary DuckDB (vocab.duckdb)
+# used by offline per-learner dbt-synthea / ETL teaching sessions.
+
+suppressPackageStartupMessages({
+  library(DBI)
+  library(duckdb)
+})
+
+run_build <- function() {
+  vocab_dir <- Sys.getenv("VOCAB_DIR", unset = "")
+  target_dir <- Sys.getenv("TARGET_ETL_DIR", unset = "")
+  staging_parent <- Sys.getenv("STAGING_PARENT", unset = "")
+  out_name <- Sys.getenv("OUTPUT_FILENAME", unset = "vocab.duckdb")
+  job_rev <- Sys.getenv("JOB_REV", unset = "1")
+  allow_raw <- trimws(Sys.getenv("VOCAB_ALLOWLIST", unset = ""))
+
+  if (!nzchar(vocab_dir) || !file.exists(file.path(vocab_dir, "CONCEPT.csv"))) {
+    stop(sprintf("Required %s/CONCEPT.csv not found", vocab_dir), call. = FALSE)
+  }
+  if (!nzchar(target_dir) || !nzchar(staging_parent)) {
+    stop("TARGET_ETL_DIR and STAGING_PARENT are required", call. = FALSE)
+  }
+  if (!grepl("^[A-Za-z0-9._-]+\\.duckdb$", out_name)) {
+    stop(sprintf("Invalid OUTPUT_FILENAME: %s", out_name), call. = FALSE)
+  }
+
+  allow_vec <- character(0)
+  if (nzchar(allow_raw)) {
+    allow_vec <- trimws(strsplit(allow_raw, ",", fixed = TRUE)[[1]])
+    allow_vec <- allow_vec[nzchar(allow_vec)]
+  }
+
+  # Sweep stale .etl-assets-staging-* directories (>6h old) from prior OOM/SIGKILL runs.
+  stale_dirs <- list.files(staging_parent, pattern = "^\\.etl-assets-staging-", all.files = TRUE, full.names = TRUE)
+  now_ts <- Sys.time()
+  for (sd in stale_dirs) {
+    fi <- file.info(sd)
+    if (isTRUE(fi$isdir) && !is.na(fi$mtime) && as.numeric(difftime(now_ts, fi$mtime, units = "hours")) >= 6) {
+      unlink(sd, recursive = TRUE, force = TRUE)
+    }
+  }
+
+  staging_dir <- tempfile(pattern = paste0(".etl-assets-staging-", job_rev, "-"), tmpdir = staging_parent)
+  if (!dir.create(staging_dir, recursive = TRUE, showWarnings = FALSE)) {
+    stop(sprintf("Failed to create staging directory under %s", staging_parent), call. = FALSE)
+  }
+
+  staged_db <- file.path(staging_dir, out_name)
+  required_tables <- list(
+    concept = "CONCEPT.csv",
+    vocabulary = "VOCABULARY.csv",
+    domain = "DOMAIN.csv",
+    concept_class = "CONCEPT_CLASS.csv",
+    concept_relationship = "CONCEPT_RELATIONSHIP.csv",
+    relationship = "RELATIONSHIP.csv",
+    concept_synonym = "CONCEPT_SYNONYM.csv",
+    concept_ancestor = "CONCEPT_ANCESTOR.csv",
+    drug_strength = "DRUG_STRENGTH.csv"
+  )
+  optional_tables <- list(
+    source_to_concept_map = "SOURCE_TO_CONCEPT_MAP.csv",
+    pack_content = "PACK_CONTENT.csv",
+    concept_metadata = "CONCEPT_METADATA.csv",
+    concept_relationship_metadata = "CONCEPT_RELATIONSHIP_METADATA.csv"
+  )
+
+  # Explicit OMOP CDM v5.5 column types prevent DuckDB sampling from mis-typing
+  # dates (YYYYMMDD -> DATE), late decimals in DRUG_STRENGTH (-> DOUBLE), blank
+  # numeric columns (-> INTEGER/DOUBLE), or leading-zero codes (-> VARCHAR).
+  table_types <- list(
+    concept = "{'concept_id': 'INTEGER', 'concept_name': 'VARCHAR', 'domain_id': 'VARCHAR', 'vocabulary_id': 'VARCHAR', 'concept_class_id': 'VARCHAR', 'standard_concept': 'VARCHAR', 'concept_code': 'VARCHAR', 'valid_start_date': 'DATE', 'valid_end_date': 'DATE', 'invalid_reason': 'VARCHAR'}",
+    vocabulary = "{'vocabulary_id': 'VARCHAR', 'vocabulary_name': 'VARCHAR', 'vocabulary_reference': 'VARCHAR', 'vocabulary_version': 'VARCHAR', 'vocabulary_concept_id': 'INTEGER'}",
+    domain = "{'domain_id': 'VARCHAR', 'domain_name': 'VARCHAR', 'domain_concept_id': 'INTEGER'}",
+    concept_class = "{'concept_class_id': 'VARCHAR', 'concept_class_name': 'VARCHAR', 'concept_class_concept_id': 'INTEGER'}",
+    concept_relationship = "{'concept_id_1': 'INTEGER', 'concept_id_2': 'INTEGER', 'relationship_id': 'VARCHAR', 'valid_start_date': 'DATE', 'valid_end_date': 'DATE', 'invalid_reason': 'VARCHAR'}",
+    relationship = "{'relationship_id': 'VARCHAR', 'relationship_name': 'VARCHAR', 'is_hierarchical': 'VARCHAR', 'defines_ancestry': 'VARCHAR', 'reverse_relationship_id': 'VARCHAR', 'relationship_concept_id': 'INTEGER'}",
+    concept_synonym = "{'concept_id': 'INTEGER', 'concept_synonym_name': 'VARCHAR', 'language_concept_id': 'INTEGER'}",
+    concept_ancestor = "{'ancestor_concept_id': 'INTEGER', 'descendant_concept_id': 'INTEGER', 'min_levels_of_separation': 'INTEGER', 'max_levels_of_separation': 'INTEGER'}",
+    drug_strength = "{'drug_concept_id': 'INTEGER', 'ingredient_concept_id': 'INTEGER', 'amount_value': 'DOUBLE', 'amount_unit_concept_id': 'INTEGER', 'numerator_value': 'DOUBLE', 'numerator_unit_concept_id': 'INTEGER', 'denominator_value': 'DOUBLE', 'denominator_unit_concept_id': 'INTEGER', 'box_size': 'INTEGER', 'valid_start_date': 'DATE', 'valid_end_date': 'DATE', 'invalid_reason': 'VARCHAR'}",
+    source_to_concept_map = "{'source_code': 'VARCHAR', 'source_concept_id': 'INTEGER', 'source_vocabulary_id': 'VARCHAR', 'source_code_description': 'VARCHAR', 'target_concept_id': 'INTEGER', 'target_vocabulary_id': 'VARCHAR', 'valid_start_date': 'DATE', 'valid_end_date': 'DATE', 'invalid_reason': 'VARCHAR'}",
+    pack_content = "{'pack_concept_id': 'INTEGER', 'drug_concept_id': 'INTEGER', 'amount': 'INTEGER', 'box_size': 'INTEGER'}",
+    concept_metadata = "{'concept_id': 'INTEGER', 'concept_category': 'VARCHAR', 'reuse_status': 'VARCHAR'}",
+    concept_relationship_metadata = "{'concept_id_1': 'INTEGER', 'concept_id_2': 'INTEGER', 'relationship_id': 'VARCHAR', 'relationship_predicate_id': 'VARCHAR', 'relationship_group': 'INTEGER', 'mapping_source': 'VARCHAR', 'confidence': 'DOUBLE', 'mapping_tool': 'VARCHAR', 'mapper': 'VARCHAR', 'reviewer': 'VARCHAR'}"
+  )
+
+  tryCatch({
+    for (tbl in names(required_tables)) {
+      fpath <- file.path(vocab_dir, required_tables[[tbl]])
+      if (!file.exists(fpath)) {
+        stop(sprintf("Required Athena vocabulary file missing: %s", fpath), call. = FALSE)
+      }
+    }
+
+    drv <- duckdb::duckdb(dbdir = staged_db, read_only = FALSE)
+    con <- DBI::dbConnect(drv)
+    con_open <- TRUE
+    loaded_optional <- character(0)
+    tryCatch({
+      load_tsv <- function(tbl, fpath) {
+        esc_path <- gsub("'", "''", fpath, fixed = TRUE)
+        types_clause <- sprintf(", types = %s", table_types[[tbl]])
+        sql <- sprintf(
+          "CREATE TABLE %s AS SELECT * FROM read_csv('%s', delim = '\\t', header = true, quote = '', nullstr = '', dateformat = '%%Y%%m%%d', auto_detect = true%s);",
+          tbl, esc_path, types_clause
+        )
+        DBI::dbExecute(con, sql)
+        n <- as.numeric(DBI::dbGetQuery(con, sprintf("SELECT COUNT(*) AS n FROM %s", tbl))$n[1])
+        cat(sprintf("[etl-assets] Loaded %s (%s rows)\n", tbl, format(n, scientific = FALSE)))
+      }
+
+      for (tbl in names(required_tables)) {
+        load_tsv(tbl, file.path(vocab_dir, required_tables[[tbl]]))
+      }
+      for (tbl in names(optional_tables)) {
+        fpath <- file.path(vocab_dir, optional_tables[[tbl]])
+        if (file.exists(fpath)) {
+          load_tsv(tbl, fpath)
+          loaded_optional <- c(loaded_optional, tbl)
+        }
+      }
+
+      if (length(allow_vec) > 0L) {
+        present_queries <- c(
+          "SELECT DISTINCT vocabulary_id FROM vocabulary WHERE vocabulary_id IS NOT NULL",
+          "SELECT DISTINCT vocabulary_id FROM concept WHERE vocabulary_id IS NOT NULL"
+        )
+        if ("source_to_concept_map" %in% loaded_optional) {
+          present_queries <- c(
+            present_queries,
+            "SELECT DISTINCT source_vocabulary_id AS vocabulary_id FROM source_to_concept_map WHERE source_vocabulary_id IS NOT NULL",
+            "SELECT DISTINCT target_vocabulary_id AS vocabulary_id FROM source_to_concept_map WHERE target_vocabulary_id IS NOT NULL"
+          )
+        }
+        present <- DBI::dbGetQuery(con, paste(present_queries, collapse = " UNION "))$vocabulary_id
+        bad <- sort(setdiff(as.character(present), allow_vec))
+        if (length(bad) > 0L) {
+          stop(sprintf("Vocabulary files contain disallowed vocabularies outside vocabularyAllowlist: %s", paste(bad, collapse = ", ")), call. = FALSE)
+        }
+      }
+
+      DBI::dbExecute(con, "CREATE INDEX idx_concept_id ON concept (concept_id);")
+      DBI::dbExecute(con, "CREATE INDEX idx_concept_code ON concept (concept_code);")
+      DBI::dbExecute(con, "CREATE INDEX idx_concept_vocab ON concept (vocabulary_id);")
+      DBI::dbExecute(con, "CHECKPOINT;")
+    }, finally = {
+      if (con_open) {
+        try(DBI::dbDisconnect(con, shutdown = TRUE), silent = TRUE)
+        con_open <- FALSE
+      }
+    })
+
+    # Smoke-test opening the built artifact in strict read-only mode.
+    ro_drv <- duckdb::duckdb(dbdir = staged_db, read_only = TRUE)
+    ro_con <- DBI::dbConnect(ro_drv)
+    n_concepts <- tryCatch(
+      as.numeric(DBI::dbGetQuery(ro_con, "SELECT COUNT(*) AS n FROM concept")$n[1]),
+      finally = try(DBI::dbDisconnect(ro_con, shutdown = TRUE), silent = TRUE)
+    )
+    if (is.na(n_concepts) || n_concepts <= 0) {
+      stop("Read-only smoke test failed: concept table is empty", call. = FALSE)
+    }
+    if (file.exists(paste0(staged_db, ".wal"))) {
+      stop("Unexpected DuckDB WAL file left after CHECKPOINT", call. = FALSE)
+    }
+
+    dir.create(target_dir, recursive = TRUE, showWarnings = FALSE)
+    if (system2("id", args = "-u", stdout = TRUE) == "0") {
+      status <- system2("chown", args = c("0:0", staged_db))
+      if (status != 0L) stop("chown failed on staged DuckDB file", call. = FALSE)
+      status <- system2("chown", args = c("0:0", target_dir))
+      if (status != 0L) stop("chown failed on target ETL directory", call. = FALSE)
+    }
+    Sys.chmod(staged_db, mode = "0444", use_umask = FALSE)
+    Sys.chmod(target_dir, mode = "0755", use_umask = FALSE)
+
+    final_path <- file.path(target_dir, out_name)
+    if (!file.rename(staged_db, final_path)) {
+      stop(sprintf("Failed atomic rename %s -> %s", staged_db, final_path), call. = FALSE)
+    }
+    cat(sprintf("[etl-assets] Published read-only %s (%s concepts).\n", final_path, format(n_concepts, scientific = FALSE)))
+  }, finally = {
+    unlink(staging_dir, recursive = TRUE, force = TRUE)
+  })
+}
+
+tryCatch(
+  run_build(),
+  error = function(e) {
+    message(sprintf("[etl-assets] ERROR: %s", conditionMessage(e)))
+    quit(save = "no", status = 1)
+  }
+)
+` }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: omop-etl-assets-script
+  labels:
+    app: omop-etl-assets
+    {{- include "omop.labels" . | nindent 4 }}
+data:
+  build_vocab_duckdb.R: |
+{{ $buildScript | indent 4 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ printf "omop-etl-assets-%s" $rev | quote }}
+  labels:
+    app: omop-etl-assets
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 3600
+  template:
+    metadata:
+      labels:
+        app: omop-etl-assets
+        {{- include "omop.labels" . | nindent 8 }}
+      annotations:
+        checksum/script: {{ $buildScript | sha256sum | quote }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $useSharedNfs }}
+      # Co-locate with omop-shared-nfs so both can mount the ReadWriteOnce omop-shared-nfs-data PVC.
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: omop-shared-nfs
+              topologyKey: kubernetes.io/hostname
+      {{- end }}
+      securityContext:
+        runAsUser: {{ $uid }}
+        runAsGroup: {{ $gid }}
+        {{- if ne $uid 0 }}
+        runAsNonRoot: true
+        {{- end }}
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: build-vocab-duckdb
+          image: {{ $hadesImage | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+              {{- if eq $uid 0 }}
+              add:
+                - CHOWN
+                - FOWNER
+                - DAC_OVERRIDE
+              {{- end }}
+          env:
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+            - name: JOB_REV
+              value: {{ $rev | quote }}
+            - name: OUTPUT_FILENAME
+              value: {{ $outName | quote }}
+            {{- if gt (len $vocabAllowlist) 0 }}
+            - name: VOCAB_ALLOWLIST
+              value: {{ join "," $vocabAllowlist | quote }}
+            {{- end }}
+            {{- if $useSharedNfs }}
+            - name: VOCAB_DIR
+              value: /export/vocabularies
+            - name: TARGET_ETL_DIR
+              value: /export/etl-source
+            - name: STAGING_PARENT
+              value: /export
+            {{- else }}
+            - name: VOCAB_DIR
+              value: /vocabularies
+            - name: TARGET_ETL_DIR
+              value: /etl-source
+            - name: STAGING_PARENT
+              value: /etl-source
+            {{- end }}
+          command:
+            - Rscript
+            - /scripts/build_vocab_duckdb.R
+          resources:
+            {{- toYaml $resources | nindent 12 }}
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- if $useSharedNfs }}
+            - name: shared-nfs
+              mountPath: /export
+            {{- else }}
+            - name: vocab-source
+              mountPath: /vocabularies
+              readOnly: true
+            - name: etl-target
+              mountPath: /etl-source
+            {{- end }}
+      volumes:
+        - name: scripts
+          configMap:
+            name: omop-etl-assets-script
+            defaultMode: 0555
+        - name: tmp
+          emptyDir: {}
+        {{- if $useSharedNfs }}
+        - name: shared-nfs
+          persistentVolumeClaim:
+            claimName: omop-shared-nfs-data
+        {{- else }}
+        - name: vocab-source
+          persistentVolumeClaim:
+            claimName: {{ $vocabPvc | quote }}
+            readOnly: true
+        - name: etl-target
+          persistentVolumeClaim:
+            claimName: {{ $etlPvc | quote }}
+        {{- end }}
+{{- end }}

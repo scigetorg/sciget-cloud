@@ -64,6 +64,10 @@ values: |
   usagiIndexJob:
     {{- toYaml (pick . "enabled" "revision" "useSharedNfs" "vocabPvcName" "indexPvcName" "heap" "smokeQuery" "runAsUser" "runAsGroup" "resources") | nindent 4 }}
   {{- end }}
+  {{- with .etlAssetsJob }}
+  etlAssetsJob:
+    {{- toYaml (pick . "enabled" "revision" "useSharedNfs" "vocabPvcName" "etlDataPvcName" "outputFilename" "vocabularyAllowlist" "image" "runAsUser" "runAsGroup" "resources") | nindent 4 }}
+  {{- end }}
   {{- with .networkPolicy }}
   networkPolicy:
     {{- toYaml (pick . "enabled" "ingressNamespace" "data2evidenceNamespace") | nindent 4 }}
