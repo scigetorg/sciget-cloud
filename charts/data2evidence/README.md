@@ -30,6 +30,7 @@ external file storage require separate infrastructure.
    once as a database administrator, supplying reader_password via a secure
    psql input stream. Enable omop.cdmPostgres.allowTrainingPortal and
    data2evidence.cdmDatabase.enabled. Leave allowData2Evidence disabled.
+   The apps chart rejects a shared CDM connection with neither route open.
    Register the d2e_training_reader account privately using the portal
    administrator API. Both connection scopes must use the same restricted
    account. Select an existing schema and use d2e_training for both data
@@ -62,6 +63,69 @@ external file storage require separate infrastructure.
    Verify the dataset, a concept search and logout. Confirm password, signup
    and administration endpoints are blocked. Enable ingress and the beta
    acknowledgement only after private verification.
+
+## Publish and verify
+
+Enabling ingress adds the Data2Evidence launcher to new desktop sessions. The
+apps chart therefore refuses ingress until the beta acknowledgement and
+JupyterHub sign-in are both enabled. Set experimental.allowPublicNativeAuth only
+to accept public password login.
+
+Choose one certificate source for a host that trainees' browsers already trust:
+
+| Source | Settings | Needs |
+| --- | --- | --- |
+| ACME HTTP-01 (default) | tls.issuerName, tls.acmeServer | Public DNS and inbound port 80 |
+| Existing cert-manager issuer | tls.issuerKind: ClusterIssuer, tls.issuerName | An issuer that can sign the hostname |
+| Existing certificate | tls.existingSecret | A kubernetes.io/tls Secret in this namespace, renewed by the operator |
+
+After publishing, run [verify_d2e.py](../../scripts/omop/verify_d2e.py) from a
+trainee network. Add --external for a portal hosted outside this chart.
+
+```bash
+python3 scripts/omop/verify_d2e.py --base-url https://d2e.example.org
+```
+
+It stops if the certificate is not trusted, then checks the portal, OIDC issuer,
+anonymous access, blocked routes and the JupyterHub handoff. Supply a researcher
+token in D2E_BEARER_TOKEN with --require-auth to check dataset access as well.
+Finish with a signed-in browser session.
+
+This chart can support cohort building and analysis against the prepared
+dataset. It does not deploy the Prefect server and worker that upstream uses for
+source import, transform and data quality flows. A course that needs those steps
+in Data2Evidence needs an external deployment set through
+data2evidence.externalUrl.
+
+## Data quality and characterization tabs
+
+Upstream reads both tabs from Prefect run history, which this chart does not
+deploy. The gateway confirms the session with Trex and answers that no run
+exists, so both tabs report "No job found". Use Ares for the DQD report and
+Achilles charts. The gateway does not present Ares results as portal jobs.
+The verifier marks empty run histories as skipped. For a deployment that
+provides those jobs, add `--require-runs` and supply a researcher token. Both
+latest runs must have completed for every dataset the researcher can see.
+
+The portal's own characterization queries can read existing Achilles results:
+
+1. Run Achilles, for example with the omop chart's ares.indexerJob.
+2. As a database administrator, run
+   [d2e_characterization.sql](../../scripts/omop/d2e_characterization.sql) on the
+   CDM. It copies only the aggregates used by the charts into d2e_results.
+   Repeat after every Achilles run.
+3. Restart Trex, which does not see tables created after it connected.
+4. Query the dataset with a researcher token in D2E_BEARER_TOKEN:
+
+   ```bash
+   python3 scripts/omop/verify_d2e.py --base-url https://d2e.example.org \
+     --require-auth --characterization-dataset <dataset UUID>
+   ```
+
+The last step calls analytics-svc as that researcher. It passes only if the
+dataset returns a person count. It expects database code `synthetic` and schemas
+d2e_training and d2e_results. Totals describe the full synthetic CDM, so they can
+exceed counts from the training subset. This query does not populate the tab.
 
 ## Synthetic dataset cache
 

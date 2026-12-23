@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import copy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 from pathlib import Path
+import ssl
+import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from unittest.mock import patch
@@ -15,6 +19,78 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "omop"))
 
 import verify_vre_e2e as verifier  # noqa: E402
+
+
+# Output of AresIndexer 0.2.0 buildNetworkIndex, set_person_total (ares_checks.R)
+# and set_cohort_counts (ares_cohorts.R) for a demo source. The older CDM release
+# had its DQD rerun last, so AresIndexer lists it first.
+ARES_INDEX = {"sources": [{
+    "releases": [
+        {"release_name": "2025-08-25", "release_id": "20250825", "cdm_version": "5.5",
+         "vocabulary_version": "v5", "dqd_version": "2.9.1", "count_data_quality_issues": 2,
+         "count_data_quality_checks": 4, "dqd_execution_date": "2027-01-05", "count_person": 10,
+         "obs_period_start": "2020-01", "obs_period_end": "2021-01", "count_cohorts": 0},
+        {"release_name": "2026-08-25", "release_id": "20260825", "cdm_version": "5.5",
+         "vocabulary_version": "v5", "dqd_version": "2.9.1", "count_data_quality_issues": 2,
+         "count_data_quality_checks": 4, "dqd_execution_date": "2026-12-23", "count_person": 2694,
+         "obs_period_start": "2020-01", "obs_period_end": "2021-01", "count_cohorts": 2},
+    ],
+    "cdm_source_name": "Demo", "cdm_source_abbreviation": "DEMO CDM", "cdm_source_key": "DEMO_CDM",
+    "cdm_holder": "h", "source_description": "d", "count_releases": 2,
+    "average_update_interval_days": "n/a",
+}]}
+
+
+def _dqd_row(name: str, table: str, **values: object) -> dict[str, object]:
+    return {
+        "executionTime": "0.1 secs", "queryText": "SELECT 1", "checkName": name, "checkLevel": "TABLE",
+        "checkDescription": "demo", "cdmTableName": table, "sqlFile": "x.sql", "category": "Conformance",
+        "subcategory": "Relational", "context": "Verification", "checkId": f"{name}_{table}".lower(),
+        "failed": 0, "passed": 0, "isError": 0, "notApplicable": 0, "thresholdValue": 0, **values,
+    }
+
+
+# DataQualityDashboard 2.9.1 output: jsonlite wraps top-level scalars in arrays
+# and drops NA cells. A missing table is a finding (isError 0) with error text.
+DQD_RESULT = {
+    "startTimestamp": ["2026-12-23 11:46:28"], "endTimestamp": ["2026-12-23 11:46:28"],
+    "executionTime": ["1 secs"], "executionTimeSeconds": [1],
+    "CheckResults": [
+        _dqd_row("cdmTable", "PERSON", passed=1, numViolatedRows=0, pctViolatedRows=0, numDenominatorRows=10),
+        _dqd_row("cdmTable", "DEVICE_EXPOSURE", failed=1, error="relation does not exist"),
+        _dqd_row("isRequired", "PERSON", failed=1, numViolatedRows=3, pctViolatedRows=0.3, numDenominatorRows=10),
+        _dqd_row("isRequired", "DEVICE_EXPOSURE", notApplicable=1,
+                 notApplicableReason="Table DEVICE_EXPOSURE does not exist."),
+    ],
+    "Metadata": [{"cdmSourceName": "Demo", "cdmSourceAbbreviation": "DEMO CDM", "cdmReleaseDate": "2026-08-25",
+                  "cdmVersion": "5.5", "dqdVersion": "2.9.1"}],
+    "Overview": {"countTotal": [4], "countPassed": [2], "countErrorFailed": [1], "countThresholdFailed": [1],
+                 "countOverallFailed": [2]},
+}
+
+# Files written by write_cohort_reports in charts/omop/files/ares_cohorts.R.
+COHORT_CSVS = {
+    "cohort_index": """\
+"cohort_id","cohort_name","cohort_subjects"
+"7","A ""quoted"", name","200"
+"100000","Second","100000"
+""",
+    "cohort_characterization": """\
+"cohort_id","cohort_name","covariate_name","concept_id","analysis_name","domain_id","temporal_choice","mean","sd"
+"7","A ""quoted"", name","gender = MALE","8507","DemographicsGender","Demographics","","0.25","0.433013"
+"7","A ""quoted"", name","gender = FEMALE","8532","DemographicsGender","Demographics","","0.75","0.433013"
+""",
+    "cohort_temporal_covariate_distribution": """\
+"cohort_id","cohort_name","covariate_name","mean","sd","min_value","p_10_value","p_25_value","median_value","p_75_value","p_90_value","max_value"
+"7","A ""quoted"", name","observation time (days) prior to index","1000.5","3","1","2","3","4","5","6","7"
+""",
+    "cohort_index_event_breakdown": """\
+"cohort_id","concept_id","concept_name","domain_field","vocabulary_id","subject_count","concept_count"
+""",
+}
+LATEST = "/ares/data/DEMO_CDM/20260825/"
+# Shared so that each mock request does not reload the system CA store.
+TLS = ssl.create_default_context()
 
 
 class _MockOmopVreHandler(BaseHTTPRequestHandler):
@@ -26,6 +102,8 @@ class _MockOmopVreHandler(BaseHTTPRequestHandler):
     user_me_payload: dict[str, object] | None = None
     shiny_returns_ares_spa = False
     redirect_location_override: str | None = None
+    # Path -> (status, body, extra headers) for everything under /ares/data/.
+    ares_files: dict[str, tuple[int, bytes, dict[str, str]]] = {}
 
     def _send(self, status: int, body: bytes, ctype: str = "application/json", extra: dict[str, str] | None = None) -> None:
         self.send_response(status)
@@ -103,7 +181,7 @@ class _MockOmopVreHandler(BaseHTTPRequestHandler):
             self._send(401, b'{"error":"unauthorized"}')
             return
 
-        if self.path == "/ares/data/index.json":
+        if self.path == "/ares/data/index.json" and (self.ares_index_payload is not None or self.dq_checks_payload is not None):
             if self.valid_cookie not in cookie:
                 self._send(401, b'{"error":"unauthorized"}')
                 return
@@ -127,6 +205,14 @@ class _MockOmopVreHandler(BaseHTTPRequestHandler):
                 return
             checks = self.dq_checks_payload if self.dq_checks_payload is not None else [{"checkName": "cdmTable", "isError": 0}]
             self._send(200, json.dumps({"CheckResults": checks}).encode())
+            return
+
+        if self.path in self.ares_files:
+            if self.valid_cookie not in cookie:
+                self._send(401, b'{"error":"unauthorized"}')
+                return
+            status, body, extra = self.ares_files[self.path]
+            self._send(status, body, extra=extra)
             return
 
         self._send(404, b'{"error":"not_found"}')
@@ -155,14 +241,39 @@ class VerifyVreE2ETests(unittest.TestCase):
         _MockOmopVreHandler.user_me_payload = None
         _MockOmopVreHandler.shiny_returns_ares_spa = False
         _MockOmopVreHandler.redirect_location_override = None
+        _MockOmopVreHandler.ares_files = {}
+        self.index = copy.deepcopy(ARES_INDEX)
+        self.latest = self.index["sources"][0]["releases"][1]
+        self.dqd = copy.deepcopy(DQD_RESULT)
+        self.serve("/ares/data/index.json", self.index)
+        self.serve(LATEST + "dq-result.json", self.dqd)
+        for name, text in COHORT_CSVS.items():
+            self.serve(f"{LATEST}{name}.csv", text)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _MockOmopVreHandler)
         self.port = self.server.server_address[1]
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True)
         self.thread.start()
 
     def tearDown(self) -> None:
         self.server.shutdown()
         self.server.server_close()
+
+    def serve(self, path: str, content: object, status: int = 200, **extra: str) -> None:
+        body = content if isinstance(content, (bytes, str)) else json.dumps(content)
+        _MockOmopVreHandler.ares_files[path] = (status, body.encode() if isinstance(body, str) else body, extra)
+
+    def ares_check(self, name: str, **kwargs: object) -> verifier.CheckResult:
+        results = verifier.run_checks(
+            f"http://127.0.0.1:{self.port}", source_key=kwargs.pop("source_key", "DEMO_CDM"), ares_cookie="sess-ok",
+            allow_insecure_http_auth=True, ssl_context=TLS, **kwargs,
+        )
+        return next(r for r in results if r.name == name)
+
+    def dqd_check(self, **kwargs: object) -> verifier.CheckResult:
+        return self.ares_check("ares_auth_dqd_result", require_dqd=True, **kwargs)
+
+    def cohort_check(self, **kwargs: object) -> verifier.CheckResult:
+        return self.ares_check("ares_auth_cohort_reports", check_ares_cohorts=True, **kwargs)
 
     def test_full_authenticated_and_unauthenticated_checks_pass(self) -> None:
         buf = io.StringIO()
@@ -182,6 +293,8 @@ class VerifyVreE2ETests(unittest.TestCase):
                 "--check-shiny",
                 "--require-auth",
                 "--require-dqd",
+                "--check-ares-cohorts",
+                "--ares-source-key", "DEMO_CDM",
                 "--allow-insecure-http-auth",
                 "--json",
             ])
@@ -194,6 +307,9 @@ class VerifyVreE2ETests(unittest.TestCase):
         self.assertIn("shiny_auth_html", names)
         self.assertIn("webapi_auth_vocab_search", names)
         self.assertIn("ares_auth_dqd_result", names)
+        self.assertIn("ares_auth_cohort_reports", names)
+        self.assertNotIn("jwt-ok", buf.getvalue())
+        self.assertNotIn("sess-ok", buf.getvalue())
 
     def test_live_ares_snake_case_schema_and_ares_shiny_path(self) -> None:
         _MockOmopVreHandler.ares_index_payload = {
@@ -566,6 +682,224 @@ class VerifyVreE2ETests(unittest.TestCase):
             verifier.validate_origin("https://u:p@omop.example.org")
         with self.assertRaises(ValueError):
             verifier.validate_origin("https://omop.example.org/WebAPI")
+        for url in ("ftp://user:hunter2@omop.example.org", "https://user:hunter2@omop.example.org/x",
+                    "https://omop.example.org?token=hunter2", "https://omop.example.org#hunter2"):
+            with self.subTest(url=url), self.assertRaises(ValueError) as ctx:
+                verifier.validate_origin(url)
+            self.assertNotIn("hunter2", str(ctx.exception))
+
+    # --- Release selection ------------------------------------------------
+
+    def test_dqd_uses_newest_release_even_when_listed_last(self) -> None:
+        # Only the newest release is served, so an older pick would be a 404.
+        result = self.dqd_check()
+        self.assertTrue(result.passed, result.detail)
+        self.assertIn("DEMO_CDM/20260825/", result.detail)
+
+    def test_newest_release_without_a_report_does_not_fall_back(self) -> None:
+        self.serve("/ares/data/DEMO_CDM/20250825/dq-result.json", self.dqd)
+        del _MockOmopVreHandler.ares_files[LATEST + "dq-result.json"]
+        result = self.dqd_check()
+        self.assertFalse(result.passed)
+        self.assertIn("20260825/dq-result.json -> HTTP 404", result.detail)
+
+    def test_several_sources_need_an_exact_match(self) -> None:
+        other = copy.deepcopy(self.index["sources"][0])
+        other["cdm_source_key"] = "OTHER"
+        self.index["sources"].insert(0, other)
+        self.serve("/ares/data/index.json", self.index)
+        self.assertIn("--ares-source-key", self.dqd_check(source_key="MISSING").detail)
+        self.assertFalse(self.dqd_check(source_key="MISSING").passed)
+        self.assertTrue(self.dqd_check(ares_source_key="DEMO_CDM").passed)
+        # --source-key is used when it names one of them.
+        other["cdm_source_key"] = "OMOP_CDM_V55"
+        self.serve("/ares/data/index.json", self.index)
+        self.serve("/ares/data/OMOP_CDM_V55/20260825/dq-result.json", self.dqd)
+        self.assertIn("OMOP_CDM_V55/", self.dqd_check(source_key="OMOP_CDM_V55").detail)
+
+    def test_explicit_ares_source_must_exist(self) -> None:
+        self.assertFalse(self.dqd_check(ares_source_key="MISSING").passed)
+
+    def test_source_key_is_quoted_as_one_path_segment(self) -> None:
+        self.index["sources"][0]["cdm_source_key"] = "DEMO_(v5.5)?x#y"
+        self.serve("/ares/data/index.json", self.index)
+        self.serve("/ares/data/DEMO_%28v5.5%29%3Fx%23y/20260825/dq-result.json", self.dqd)
+        result = self.dqd_check(ares_source_key="DEMO_(v5.5)?x#y")
+        self.assertTrue(result.passed, result.detail)
+
+    def test_bad_index_entries_fail_cleanly(self) -> None:
+        source = self.index["sources"][0]
+        cases = {
+            "no releases": {"sources": [{**source, "releases": []}]},
+            "invalid newest": {"sources": [{**source, "releases": [*source["releases"], {"release_id": "20261332"}]}]},
+            "null release": {"sources": [{**source, "releases": [None]}]},
+            "traversal": {"sources": [{**source, "cdm_source_key": "../../WebAPI"}]},
+            "dot segment": {"sources": [{**source, "cdm_source_key": ".."}]},
+            "null source": {"sources": [None]},
+            "no sources": {"sources": []},
+            "list document": [],
+            "invalid JSON": "<html>",
+            "invalid UTF-8": b"\xff\xfe",
+        }
+        for label, content in cases.items():
+            with self.subTest(label):
+                self.serve("/ares/data/index.json", content)
+                self.assertFalse(self.dqd_check().passed)
+                self.assertFalse(self.cohort_check().passed)
+
+    # --- DQD --------------------------------------------------------------
+
+    def test_quality_findings_are_reported_but_pass(self) -> None:
+        result = self.dqd_check()
+        self.assertTrue(result.passed)
+        self.assertIn("checks=4, applicable=3, execution_errors=0, quality_findings=2", result.detail)
+
+    def test_execution_errors_fail_without_echoing_error_text(self) -> None:
+        self.dqd["CheckResults"][2].update(failed=0, isError=1, error="deadlock on db-internal-host")
+        self.serve(LATEST + "dq-result.json", self.dqd)
+        result = self.dqd_check()
+        self.assertFalse(result.passed)
+        self.assertIn("execution_errors=1, quality_findings=1 (errors in isRequired)", result.detail)
+        self.assertNotIn("db-internal-host", result.detail)
+
+    def test_incomplete_dqd_reports_fail(self) -> None:
+        row = DQD_RESULT["CheckResults"][0]
+        cases = {
+            "name only": [{"checkName": "cdmTable"}],
+            "no isError": [{k: v for k, v in row.items() if k != "isError"}],
+            "null isError": [{**row, "isError": None}],
+            "text isError": [{**row, "isError": "0"}],
+            "not an object": [row, None],
+            "nothing applicable": [{**row, "notApplicable": 1}],
+            "empty": [],
+            "missing": None,
+        }
+        for label, checks in cases.items():
+            with self.subTest(label):
+                self.serve(LATEST + "dq-result.json", {**DQD_RESULT, "CheckResults": checks})
+                self.assertFalse(self.dqd_check().passed)
+        for content in ("[]", "null", '{"CheckResults": [', b"\xff"):
+            with self.subTest(content=content):
+                self.serve(LATEST + "dq-result.json", content)
+                self.assertFalse(self.dqd_check().passed)
+
+    # --- Cohort reports ---------------------------------------------------
+
+    def test_populated_cohort_reports_pass(self) -> None:
+        result = self.cohort_check()
+        self.assertTrue(result.passed, result.detail)
+        self.assertFalse(result.skipped)
+        self.assertIn("cohort_index=2", result.detail)
+
+    def test_missing_cohort_index_is_detected_only_when_asked(self) -> None:
+        for name in COHORT_CSVS:
+            del _MockOmopVreHandler.ares_files[f"{LATEST}{name}.csv"]
+        result = self.cohort_check()
+        self.assertFalse(result.passed)
+        self.assertIn("DEMO_CDM/20260825: cohort_index.csv: HTTP 404", result.detail)
+        self.assertTrue(self.dqd_check().passed)
+
+    def test_valid_reports_without_cohorts_are_a_skip(self) -> None:
+        self.latest["count_cohorts"] = 0
+        self.serve("/ares/data/index.json", self.index)
+        for name, text in COHORT_CSVS.items():
+            self.serve(f"{LATEST}{name}.csv", text.splitlines()[0] + "\n")
+        result = self.cohort_check()
+        self.assertTrue(result.passed, result.detail)
+        self.assertTrue(result.skipped)
+
+    def test_indexer_without_cohort_counts_is_supported(self) -> None:
+        del self.latest["count_cohorts"]
+        self.serve("/ares/data/index.json", self.index)
+        self.assertTrue(self.cohort_check().passed)
+
+    def test_suppressed_drilldown_is_a_skip_even_with_a_cohort_index(self) -> None:
+        for name in ("cohort_characterization", "cohort_temporal_covariate_distribution"):
+            with self.subTest(name):
+                self.serve(f"{LATEST}{name}.csv", COHORT_CSVS[name].splitlines()[0] + "\n")
+                result = self.cohort_check()
+                self.assertTrue(result.passed, result.detail)
+                self.assertTrue(result.skipped)
+                self.serve(f"{LATEST}{name}.csv", COHORT_CSVS[name])
+
+    def test_broken_cohort_reports_fail(self) -> None:
+        index = COHORT_CSVS["cohort_index"]
+        header = index.splitlines()[0] + "\n"
+        cases = {
+            "SPA fallback": ("cohort_index", "<!doctype html><html></html>"),
+            "empty file": ("cohort_index", ""),
+            "short row": ("cohort_index", header + '"7","Demo"\n'),
+            "unclosed quote": ("cohort_index", header + '"7","Demo'),
+            "no subjects": ("cohort_index", header + '"7","A","0"\n"100000","B","5"\n'),
+            "duplicate ID": ("cohort_index", header + '"7","A","9"\n"7","B","9"\n'),
+            "count differs from index.json": ("cohort_index", header + '"7","A","9"\n'),
+            "unknown cohort": ("cohort_index_event_breakdown",
+                               COHORT_CSVS["cohort_index_event_breakdown"] + '"8","1","x","y","z","9","9"\n'),
+            "invalid UTF-8": ("cohort_characterization", b"\xff"),
+        }
+        for label, (name, content) in cases.items():
+            with self.subTest(label):
+                self.serve(f"{LATEST}{name}.csv", content)
+                result = self.cohort_check()
+                self.assertFalse(result.passed)
+                self.assertIn(f"{name}.csv", result.detail)
+                self.serve(f"{LATEST}{name}.csv", COHORT_CSVS[name])
+
+    def test_cohort_check_requires_a_cookie(self) -> None:
+        results = verifier.run_checks(f"http://127.0.0.1:{self.port}", source_key="X", check_ares_cohorts=True)
+        failed = [r for r in results if not r.passed]
+        self.assertEqual([r.name for r in failed], ["ares_auth_credentials"])
+        self.assertIn("--check-ares-cohorts", failed[0].detail)
+
+    # --- Credentials ------------------------------------------------------
+
+    def test_redirects_never_forward_the_cookie(self) -> None:
+        seen: list[str] = []
+
+        class Untrusted(_MockOmopVreHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                seen.append(self.path)
+                self._send(200, b"{}")
+
+        other = ThreadingHTTPServer(("127.0.0.1", 0), Untrusted)
+        self.addCleanup(other.server_close)
+        self.addCleanup(other.shutdown)
+        threading.Thread(target=other.serve_forever, args=(0.01,), daemon=True).start()
+        target = f"http://127.0.0.1:{other.server_address[1]}/steal"
+        self.serve(LATEST + "dq-result.json", "", status=302, Location=target)
+        self.serve(LATEST + "cohort_index.csv", "", status=302, Location=target)
+        self.assertFalse(self.dqd_check().passed)
+        self.assertFalse(self.cohort_check().passed)
+        self.assertEqual(seen, [])
+
+    def test_redirect_details_hide_query_values(self) -> None:
+        shown = verifier._safe_location("https://u:pw@omop.example.org/jh-auth/ares-login?next=%2Fares%2F&otc=s3cret")
+        self.assertEqual(shown, "'https://omop.example.org/jh-auth/ares-login?next=...&otc=...'")
+
+    def test_malformed_credential_is_rejected_without_being_printed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "token")
+            path.write_text("s3cret-one\ns3cret-two", encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-B", str(REPO_ROOT / "scripts/omop/verify_vre_e2e.py"),
+                 "--base-url", "https://omop.invalid", "--token-file", str(path)],
+                capture_output=True, text=True, timeout=30,
+            )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("error: Credential", proc.stderr)
+        self.assertNotIn("s3cret", proc.stdout + proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_protocol_errors_do_not_echo_the_response(self) -> None:
+        detail = verifier._error_detail(verifier.HTTPException("s3cret"))
+        self.assertNotIn("s3cret", detail)
+        with patch.object(verifier, "_http_request", side_effect=verifier.HTTPException("s3cret")):
+            results = verifier.run_checks(
+                "https://omop.invalid", source_key="X", webapi_token="t", ares_cookie="c",
+                check_shiny=True, require_dqd=True, check_ares_cohorts=True,
+            )
+        self.assertFalse(any(r.passed for r in results))
+        self.assertNotIn("s3cret", " ".join(r.detail for r in results))
 
 
 if __name__ == "__main__":

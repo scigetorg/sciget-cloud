@@ -80,6 +80,20 @@
 		header Content-Type application/json
 		respond "[]" 200
 	}
+	# The two results tabs look up runs in Prefect, which this chart does not
+	# deploy, so no run can exist. After Trex validates the session, say so
+	# with an empty answer. Never report a completed run from here.
+	@noRuns {
+		method GET
+		path_regexp ^/d2e/jobplugins/dqd/(data-quality|data-characterization)/(flow-run/latest|release/[0-9]+/flow-run)$
+	}
+	handle @noRuns {
+		forward_auth 127.0.0.1:33001 {
+			uri /d2e/usermgmt/api/me
+			header_up X-Forwarded-Proto https
+		}
+		respond 204
+	}
 	@research path /d2e/system-portal/config/types /d2e/system-portal/dataset /d2e/system-portal/dataset/list /d2e/system-portal/dataset/release/list /d2e/system-portal/dataset/resource/list /d2e/usermgmt/api/me /d2e/usermgmt/api/me/* /d2e/usermgmt/api/study/access-request/me /d2e/usermgmt/api/user-group/list /d2e/analytics-svc/* /d2e/pa-config-svc/* /d2e/terminology/* /d2e/d2e-webapi/*
 	handle @research {
 		@anonymous not header Authorization "Bearer *"

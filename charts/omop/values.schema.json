@@ -51,7 +51,7 @@
             "enabled": { "type": "boolean" },
             "dataset": {
               "type": "string",
-              "enum": ["ddl-only", "vocab-from-shared-nfs", "vocab-from-pvc", "eunomia-gibleed", "cdm-csv-from-pvc"]
+              "enum": ["ddl-only", "vocab-from-shared-nfs", "vocab-from-pvc", "eunomia-gibleed", "cdm-csv-from-pvc", "integrity-check"]
             },
             "force": { "type": "boolean" },
             "allowExternalDownload": { "type": "boolean" },
@@ -62,7 +62,16 @@
               "items": { "type": "string" }
             },
             "dataPvcName": { "type": "string" },
-            "dataSubPath": { "type": "string" }
+            "dataSubPath": { "type": "string" },
+            "integrity": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "policy": { "type": "string", "enum": ["report", "enforce"] },
+                "minVisitLinkPercent": { "type": "integer", "minimum": 0, "maximum": 100 },
+                "danglingVisitKeys": { "type": "string", "enum": ["preserve", "nullify"] }
+              }
+            }
           }
         }
       }
@@ -117,6 +126,7 @@
             "enabled": { "type": "boolean" },
             "runAchilles": { "type": "boolean" },
             "runDqd": { "type": "boolean" },
+            "cohortSource": { "type": "string", "enum": ["cdm", "results", "training-aspirin", "none"] },
             "achillesCdmVersion": { "type": "string" },
             "dqdCdmVersion": { "type": "string" },
             "dqdFailurePolicy": {
@@ -170,6 +180,7 @@
         "indexPvcName": { "type": "string" },
         "heap": { "type": "string" },
         "smokeQuery": { "type": "string" },
+        "expectedVocabSha256": { "type": "string", "pattern": "^([a-f0-9]{64})?$" },
         "runAsUser": { "type": "integer", "minimum": 0 },
         "runAsGroup": { "type": "integer", "minimum": 0 }
       }

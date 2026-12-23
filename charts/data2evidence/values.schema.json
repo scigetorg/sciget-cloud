@@ -22,7 +22,18 @@
     "experimental": {
       "type": "object",
       "properties": {
-        "acknowledgeBetaPublicIngress": { "type": "boolean" }
+        "acknowledgeBetaPublicIngress": { "type": "boolean" },
+        "allowPublicNativeAuth": { "type": "boolean" }
+      }
+    },
+    "tls": {
+      "type": "object",
+      "properties": {
+        "issuerName": { "type": "string" },
+        "issuerKind": { "enum": ["Issuer", "ClusterIssuer"] },
+        "acmeServer": { "type": "string", "pattern": "^https://" },
+        "secretName": { "type": "string" },
+        "existingSecret": { "type": "string" }
       }
     },
     "postgresBackup": {

@@ -2,7 +2,11 @@
 {{- if not (default false (.Values.experimental).acknowledgeBetaPublicIngress) -}}
 {{- fail "charts/data2evidence is experimental (Data2Evidence v0.19.0-beta): keep ingress.enabled=false and verify privately via kubectl port-forward, or explicitly set experimental.acknowledgeBetaPublicIngress=true after validating Trex IdP auth" -}}
 {{- end -}}
-{{- $secretName := default "data2evidence-tls" (get (.Values.tls | default dict) "secretName") -}}
+{{- if not (or (.Values.jupyterhubAuth).enabled (.Values.experimental).allowPublicNativeAuth) -}}
+{{- fail "charts/data2evidence: ingress.enabled=true requires jupyterhubAuth.enabled=true (set experimental.allowPublicNativeAuth=true only if you explicitly accept public password login)" -}}
+{{- end -}}
+{{- $tls := .Values.tls | default dict -}}
+{{- $secretName := default (default "data2evidence-tls" $tls.secretName) $tls.existingSecret -}}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:

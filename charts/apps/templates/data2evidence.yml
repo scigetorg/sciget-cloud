@@ -45,7 +45,7 @@ values: |
   {{- end }}
   {{- with .experimental }}
   experimental:
-    {{- toYaml (pick . "acknowledgeBetaPublicIngress") | nindent 4 }}
+    {{- toYaml (pick . "acknowledgeBetaPublicIngress" "allowPublicNativeAuth") | nindent 4 }}
   {{- end }}
   {{- with .networkPolicy }}
   networkPolicy:
@@ -53,7 +53,7 @@ values: |
   {{- end }}
   {{- with .tls }}
   tls:
-    {{- toYaml (pick . "issuerName" "acmeServer" "secretName") | nindent 4 }}
+    {{- toYaml (pick . "issuerName" "issuerKind" "acmeServer" "secretName" "existingSecret") | nindent 4 }}
   {{- end }}
   {{- with .ingress }}
   ingress:
@@ -87,6 +87,32 @@ sources:
 {{- $useSecrets := default false .useSecretsFile -}}
 {{- if and $useSecrets (trim (default "" .existingSecret)) -}}
 {{- fail "data2evidence: set EITHER data2evidence.useSecretsFile=true OR data2evidence.existingSecret, never both" -}}
+{{- end -}}
+{{- /* jupyter.yml adds the desktop launcher as soon as ingress is enabled. Stop
+       here if the child chart would refuse to render or trainees could not sign in. */ -}}
+{{- if (.ingress).enabled -}}
+{{- $experimental := default (dict) .experimental -}}
+{{- if ne (toJson $experimental.acknowledgeBetaPublicIngress) "true" -}}
+{{- fail "data2evidence.ingress.enabled=true requires data2evidence.experimental.acknowledgeBetaPublicIngress=true after private verification (charts/data2evidence/README.md)" -}}
+{{- end -}}
+{{- if and (not (.jupyterhubAuth).enabled) (ne (toJson $experimental.allowPublicNativeAuth) "true") -}}
+{{- fail "data2evidence.ingress.enabled=true requires data2evidence.jupyterhubAuth.enabled=true (set experimental.allowPublicNativeAuth=true only if you explicitly accept public password login)" -}}
+{{- end -}}
+{{- end -}}
+{{- /* The shared CDM denies Data2Evidence unless charts/omop opens one of two routes. */ -}}
+{{- $omop := default (dict) $.Values.omop -}}
+{{- $omopCdm := default (dict) $omop.cdmPostgres -}}
+{{- $omopNetpol := default (dict) $omop.networkPolicy -}}
+{{- $cdmHost := default "omop-cdm-postgres.omop.svc.cluster.local" (.cdmDatabase).host -}}
+{{- if and $omop.enabled (.cdmDatabase).enabled (regexMatch "^omop-cdm-postgres\\.omop(\\.svc(\\.cluster\\.local)?)?\\.?$" $cdmHost) -}}
+{{- if and (hasKey $omopCdm "enabled") (not $omopCdm.enabled) -}}
+{{- fail "data2evidence.cdmDatabase.enabled=true uses the shared OMOP CDM, but omop.cdmPostgres.enabled=false" -}}
+{{- end -}}
+{{- $omopNetpolEnabled := true -}}
+{{- if hasKey $omopNetpol "enabled" }}{{- $omopNetpolEnabled = $omopNetpol.enabled }}{{- end -}}
+{{- if and $omopNetpolEnabled (not (or $omopCdm.allowTrainingPortal $omopCdm.allowData2Evidence)) -}}
+{{- fail "data2evidence.cdmDatabase.enabled=true cannot reach the shared OMOP CDM: set omop.cdmPostgres.allowTrainingPortal=true (restricted training views) or omop.cdmPostgres.allowData2Evidence=true (full CDM read access)" -}}
+{{- end -}}
 {{- end -}}
 {{- $ctx := dict "root" $ "d2e" . "platform" $platform "configUrl" $configUrl "configRev" $configRev "clusterPath" $clusterPath "useSecretsFile" $useSecrets -}}
 {{- dict "name" "data2evidence" "namespace" "data2evidence" "project" $project "pruneProtection" true "autoSync" $autoSync "extra" (include "D2EExtra" $ctx) | include "app" -}}

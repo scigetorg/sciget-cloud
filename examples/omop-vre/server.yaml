@@ -165,8 +165,11 @@ omop:
 # Option A (recommended today): keep `enabled: false` and point `externalUrl` at
 # an externally hosted `d2e` instance so SciDesktop shows the Data2Evidence tile.
 # Option B (experimental in-cluster beta): set `enabled: true`, keep
-# `ingress.enabled: false` for private port-forward evaluation, and set
-# `omop.cdmPostgres.allowData2Evidence: true` to share the CDM database.
+# `ingress.enabled: false` for private evaluation, and set
+# `omop.cdmPostgres.allowTrainingPortal: true` for the restricted training views
+# (or `allowData2Evidence: true` for full CDM read access). To publish, follow
+# charts/data2evidence/README.md, then enable jupyterhubAuth, ingress and the beta
+# acknowledgement together. In-cluster ETL and data quality flows are not deployed.
 data2evidence:
   enabled: false
   # externalUrl: https://d2e.example.org/
@@ -177,5 +180,13 @@ data2evidence:
   storageClassName: standard
   cdmDatabase:
     enabled: true
+  # Requires Secrets data2evidence/d2e-hub-auth and jupyter/d2e-oauth-secret.
+  jupyterhubAuth:
+    enabled: false
+  experimental:
+    acknowledgeBetaPublicIngress: false
+  # Use an existing trusted certificate where ACME HTTP-01 cannot reach the host.
+  # tls:
+  #   existingSecret: data2evidence-tls
   ingress:
     enabled: false

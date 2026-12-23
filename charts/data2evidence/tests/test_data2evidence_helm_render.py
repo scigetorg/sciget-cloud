@@ -7,6 +7,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -175,7 +176,16 @@ class Data2EvidenceHelmRenderTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             _helm_template(base)
 
-        docs = _helm_template(base + ["--set", "experimental.acknowledgeBetaPublicIngress=true"])
+        ack = ["--set", "experimental.acknowledgeBetaPublicIngress=true"]
+        hub = ["--set", "jupyterhubAuth.enabled=true,jupyterhubAuth.hubPublicUrl=https://hub.example.org"]
+        with self.assertRaisesRegex(AssertionError, "jupyterhubAuth.enabled=true"):
+            _helm_template(base + ack)
+        native = _helm_template(base + ack + ["--set", "experimental.allowPublicNativeAuth=true"])
+        self.assertIn("Ingress", {d["kind"] for d in native})
+        with self.assertRaises(AssertionError):
+            _helm_template(base + ack + ["--set-string", "experimental.allowPublicNativeAuth=false"])
+
+        docs = _helm_template(base + ack + hub)
         by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
         self.assertIn(("Ingress", "data2evidence"), by_kn)
         ports = by_kn["NetworkPolicy", "d2e-trex"]["spec"]["ingress"][0]["ports"]
@@ -203,6 +213,146 @@ class Data2EvidenceHelmRenderTest(unittest.TestCase):
         trex = next(d for d in docs_cdm if d["kind"] == "Deployment" and d["metadata"]["name"] == "d2e-trex")
         env = {e["name"]: e.get("value") for e in trex["spec"]["template"]["spec"]["containers"][0]["env"]}
         self.assertEqual(env["OMOP_CDM_PGUSER"], "omop_d2e")
+
+    def test_tls_accepts_existing_issuer_or_certificate(self):
+        base = ["d2e", "charts/data2evidence", "--set",
+                "existingSecret=runtime,domain=d2e.example.org,ingress.enabled=true,"
+                "experimental.acknowledgeBetaPublicIngress=true,jupyterhubAuth.enabled=true,"
+                "jupyterhubAuth.hubPublicUrl=https://hub.example.org"]
+
+        def render(extra):
+            return {(d["kind"], d["metadata"]["name"]): d for d in _helm_template(base + ["--set", extra])}
+
+        default = render("email=ops@example.org")
+        self.assertIn(("Issuer", "letsencrypt"), default)
+        self.assertEqual(default["Certificate", "data2evidence-tls"]["spec"]["issuerRef"],
+                         {"name": "letsencrypt", "kind": "Issuer"})
+
+        # No ACME email is needed when the chart does not create the issuer.
+        shared = render("tls.issuerKind=ClusterIssuer,tls.issuerName=campus-ca")
+        self.assertNotIn("Issuer", {kind for kind, _ in shared})
+        self.assertEqual(shared["Certificate", "data2evidence-tls"]["spec"]["issuerRef"],
+                         {"name": "campus-ca", "kind": "ClusterIssuer"})
+
+        supplied = render("tls.existingSecret=campus-tls")
+        self.assertFalse({"Issuer", "Certificate"} & {kind for kind, _ in supplied})
+        self.assertNotIn(("NetworkPolicy", "d2e-acme-http01-solver"), supplied)
+        self.assertEqual(supplied["Ingress", "data2evidence"]["spec"]["tls"],
+                         [{"hosts": ["d2e.example.org"], "secretName": "campus-tls"}])
+
+        for bad in ("tls.issuerKind=Unknown", "tls.acmeServer=http://acme.example.org"):
+            with self.assertRaises(AssertionError):
+                render("email=ops@example.org," + bad)
+
+    def test_results_tabs_never_claim_a_completed_run(self):
+        docs = _helm_template(["d2e", "charts/data2evidence", "--set",
+                               "existingSecret=runtime,domain=d2e.example.org"])
+        gateway = next(d for d in docs if d["kind"] == "ConfigMap"
+                       and d["metadata"]["name"] == "d2e-gateway")["data"]["Caddyfile"]
+        block = gateway.split("handle @noRuns {")[1].split("@research")[0]
+        self.assertIn("forward_auth 127.0.0.1:33001", block)
+        self.assertIn("respond 204", block)
+        self.assertNotIn("COMPLETED", gateway)
+        self.assertNotIn("copy_headers", gateway)
+        # Prefect, job history and flow execution routes stay closed.
+        for path in ("/d2e/jobplugins/*", "/d2e/jobplugins/prefect", "job-history"):
+            self.assertNotIn(path, gateway)
+
+    def test_characterization_snapshot_excludes_source_values(self):
+        sql = (REPO_ROOT / "scripts/omop/d2e_characterization.sql").read_text(encoding="utf-8")
+        ids = {int(i) for i in re.findall(r"\d+", re.search(r"ARRAY\[([\d,\s]+)\]", sql)[1])}
+        self.assertLessEqual({0, 1, 2, 104, 117, 400, 1800}, ids)
+        self.assertFalse(ids & {1900, 1901})
+        # Dependent views would block Achilles from dropping its tables.
+        self.assertNotRegex(sql, r"CREATE (OR REPLACE )?VIEW d2e_results\.achilles")
+
+    def test_hub_mode_rejects_unresolved_broker_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            chart = pathlib.Path(tmp) / "data2evidence"
+            shutil.copytree(REPO_ROOT / "charts/data2evidence", chart, ignore=shutil.ignore_patterns("tests"))
+            broker = chart / "files/omop_hub_bridge.py"
+            broker.unlink()
+            broker.write_text("../../omop/files/jh_oidc_bridge.py")
+            args = ["d2e", str(chart), "--set", "existingSecret=runtime,domain=d2e.example.org,"
+                    "jupyterhubAuth.hubPublicUrl=https://hub.example.org"]
+            _helm_template(args)
+            with self.assertRaisesRegex(AssertionError, "symlink"):
+                _helm_template(args + ["--set", "jupyterhubAuth.enabled=true"])
+
+
+@unittest.skipUnless(HELM, "helm binary not available on PATH")
+class Data2EvidenceAppsWiringTest(unittest.TestCase):
+    PUBLIC = ("data2evidence.enabled=true,data2evidence.ingress.enabled=true,"
+              "data2evidence.experimental.acknowledgeBetaPublicIngress=true,"
+              "data2evidence.jupyterhubAuth.enabled=true,")
+
+    def render(self, extra: str = "") -> dict[str, dict]:
+        """Return child chart values by Application, using the OMOP VRE example."""
+        args = ["apps", "charts/apps", "-n", "argo"]
+        for name in ("config", "org", "server", "alerts"):
+            args += ["-f", f"examples/omop-vre/{name}.yaml"]
+        apps = _helm_template(args + (["--set", extra] if extra else []))
+        return {
+            app["metadata"]["name"]: yaml.safe_load(source["helm"]["values"])
+            for app in apps for source in app["spec"].get("sources", [])
+            if "values" in source.get("helm", {})
+        }
+
+    @staticmethod
+    def launcher(values: dict[str, dict]) -> str | None:
+        env = values["jupyter"]["jupyterhub"]["singleuser"].get("extraEnv") or {}
+        return env.get("SCIDESKTOP_DATA2EVIDENCE_URL")
+
+    def test_example_is_disabled_without_a_launcher(self):
+        values = self.render()
+        self.assertNotIn("data2evidence", values)
+        self.assertIsNone(self.launcher(values))
+
+    def test_private_bootstrap_has_no_launcher(self):
+        values = self.render("data2evidence.enabled=true,omop.cdmPostgres.allowTrainingPortal=true")
+        self.assertFalse(values["data2evidence"]["ingress"]["enabled"])
+        self.assertIsNone(self.launcher(values))
+
+    def test_published_portal_wires_launcher_sso_tls_and_cdm(self):
+        values = self.render(self.PUBLIC + "omop.cdmPostgres.allowTrainingPortal=true,"
+                             "data2evidence.tls.existingSecret=campus-tls")
+        self.assertEqual(self.launcher(values), "https://d2e.example.org/")
+        d2e = values["data2evidence"]
+        self.assertEqual(d2e["tls"]["existingSecret"], "campus-tls")
+        self.assertTrue(d2e["jupyterhubAuth"]["enabled"])
+        self.assertTrue(values["omop"]["cdmPostgres"]["allowTrainingPortal"])
+        self.assertFalse(values["omop"]["cdmPostgres"]["allowData2Evidence"])
+        self.assertEqual(values["jupyter"]["jupyterhub"]["custom"]["data2evidenceOAuth"]["redirectUri"],
+                         "https://d2e.example.org/jh-auth/callback")
+        # The generated values must also satisfy the child chart.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "values.yaml"
+            path.write_text(yaml.safe_dump(d2e))
+            docs = _helm_template(["data2evidence", "charts/data2evidence", "-f", str(path)])
+        self.assertIn("Ingress", {d["kind"] for d in docs})
+
+    def test_public_launcher_requires_acknowledgement_and_hub_sign_in(self):
+        base = self.PUBLIC + "omop.cdmPostgres.allowTrainingPortal=true,"
+        ack = "data2evidence.experimental.acknowledgeBetaPublicIngress"
+        with self.assertRaisesRegex(AssertionError, "acknowledgeBetaPublicIngress=true"):
+            self.render(base + f"{ack}=false")
+        with self.assertRaisesRegex(AssertionError, "jupyterhubAuth.enabled=true"):
+            self.render(base + "data2evidence.jupyterhubAuth.enabled=false")
+        values = self.render(base + "data2evidence.jupyterhubAuth.enabled=false,"
+                             "data2evidence.experimental.allowPublicNativeAuth=true")
+        self.assertTrue(values["data2evidence"]["experimental"]["allowPublicNativeAuth"])
+
+    def test_shared_cdm_requires_a_matching_network_route(self):
+        enabled = "data2evidence.enabled=true,"
+        with self.assertRaisesRegex(AssertionError, "allowTrainingPortal=true"):
+            self.render(enabled)
+        with self.assertRaisesRegex(AssertionError, "cdmPostgres.enabled=false"):
+            self.render(enabled + "omop.cdmPostgres.allowTrainingPortal=true,omop.cdmPostgres.enabled=false")
+        for reachable in ("omop.cdmPostgres.allowData2Evidence=true",
+                          "omop.networkPolicy.enabled=false",
+                          "data2evidence.cdmDatabase.enabled=false",
+                          "data2evidence.cdmDatabase.host=cdm.other.svc.cluster.local"):
+            self.assertIn("data2evidence", self.render(enabled + reachable))
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ options(
 Sys.umask("0022")
 setwd(tempdir())
 source("/scripts/ares_checks.R")
+source("/scripts/ares_cohorts.R")
 
 suppressPackageStartupMessages({
   library(DBI)
@@ -104,6 +105,10 @@ main <- function() {
   run_achilles       <- tolower(req_env("RUN_ACHILLES", "true")) %in% c("1", "true", "yes")
   run_dqd            <- tolower(req_env("RUN_DQD", "true")) %in% c("1", "true", "yes")
   small_cell         <- as.integer(req_env("SMALL_CELL_COUNT", "5"))
+  cohort_source      <- req_env("COHORT_SOURCE", "cdm")
+  if (!(cohort_source %in% c("cdm", "results", "training-aspirin", "none"))) {
+    stop(sprintf("Invalid COHORT_SOURCE=%s (expected 'cdm', 'results', 'training-aspirin' or 'none')", cohort_source))
+  }
   num_threads        <- as.integer(req_env("NUM_THREADS", "1"))
   jdbc_dir           <- req_env("DATABASECONNECTOR_JAR_FOLDER", "/opt/ohdsi/jdbc_drivers")
 
@@ -218,9 +223,9 @@ main <- function() {
   release_key <- basename(staged_release_dir)
   cat(sprintf("Staged release folder: %s/%s\n", actual_source_key, release_key))
 
+  dq_file <- file.path(staged_release_dir, "dq-result.json")
   if (run_dqd) {
     cat(sprintf("=== 4. Running DataQualityDashboard (cdmVersion=%s) ===\n", dqd_cdm_ver))
-    dq_file <- file.path(staged_release_dir, "dq-result.json")
     dqd_err <- NULL
     tryCatch({
       dqd <- DataQualityDashboard::executeDqChecks(
@@ -229,7 +234,9 @@ main <- function() {
         resultsDatabaseSchema = res_schema,
         vocabDatabaseSchema = vocab_schema,
         cdmSourceName = source_name,
-        numThreads = num_threads,
+        # DQD 2.9.1 closes a NULL connection on exit unless it runs single
+        # threaded, so every multi-threaded run fails after succeeding.
+        numThreads = 1,
         outputFolder = staged_release_dir,
         outputFile = "dq-result.json",
         writeToTable = TRUE,
@@ -254,6 +261,24 @@ main <- function() {
       }
       cat(sprintf("WARNING (DQD_FAILURE_POLICY=warn): %s\n", msg))
     }
+  } else {
+    reuse_dqd(file.path(ares_dir, actual_source_key, release_key, "dq-result.json"), dq_file)
+  }
+  require_dqd(dq_file, release_key)
+
+  if (cohort_source != "none") {
+    cat(sprintf("=== 5. Building cohort reports (source=%s) ===\n", cohort_source))
+    write_cohort_reports(
+      build_cohort_reports(
+        ares_cd,
+        schema = if (cohort_source == "results") res_schema else cdm_schema,
+        cdm_schema = cdm_schema,
+        scratch_schema = scratch_schema,
+        threshold = small_cell,
+        training_aspirin = cohort_source == "training-aspirin"
+      ),
+      staged_release_dir
+    )
   }
 
   # Keep non-JSON/CSV DQD logs out of the served Ares data directory.
@@ -290,7 +315,7 @@ main <- function() {
     }
   }
 
-  cat("=== 5. Running AresIndexer ===\n")
+  cat("=== 6. Running AresIndexer ===\n")
   # AresIndexer 0.2.0 expects lowercase columns from Achilles::getAnalysisDetails().
   orig_getAnalysisDetails <- Achilles::getAnalysisDetails
   lower_getAnalysisDetails <- function() {
@@ -304,11 +329,10 @@ main <- function() {
     AresIndexer::buildDataQualityHistoryIndex(sourceFolder = staged_source_dir)
     AresIndexer::buildDataSourceHistoryIndex(sourceFolder = staged_source_dir)
     AresIndexer::buildNetworkIndex(sourceFolders = all_source_dirs, outputFolder = staging_root)
-    if (file.exists(file.path(staged_release_dir, "dq-result.json"))) {
-      set_person_total(file.path(staging_root, "index.json"), actual_source_key, release_key,
-                       file.path(staged_release_dir, "person.json"))
-    }
+    set_person_total(file.path(staging_root, "index.json"), actual_source_key, release_key,
+                     file.path(staged_release_dir, "person.json"))
     sync_all_person_totals(file.path(staging_root, "index.json"), all_source_dirs)
+    set_cohort_counts(file.path(staging_root, "index.json"), all_source_dirs)
     AresIndexer::buildNetworkUnmappedSourceCodeIndex(sourceFolders = all_source_dirs, outputFolder = staging_root)
     AresIndexer::buildDataQualityIndex(sourceFolders = all_source_dirs, outputFolder = staging_root)
     AresIndexer::buildExportQueryIndex(outputFolder = staging_root)

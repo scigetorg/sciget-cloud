@@ -326,7 +326,8 @@ the SciDesktop launch URL are unchanged.
   `idx_concept_synonym_name_trgm`), syncs `cdm_source.vocabulary_version` and
   `cdm_version_concept_id` from `vocab`, and records `seed_revision`,
   `seed_completed`, and `loaded_vocabularies` in `cdm.sciget_vre_metadata`.
-  Bump `cdmPostgres.seedJob.revision` to re-run.
+  Bump `cdmPostgres.seedJob.revision` to re-run. See
+  [Visit linkage and vocabulary integrity](#visit-linkage-and-vocabulary-integrity).
 - **Per-learner ETL teaching workflow (`dbt-synthea`, `ETL-Synthea`):**
   Keep the central `omop-cdm-postgres` database read-only (`omop_reader`) for
   notebook pods. Stage raw ETL teaching source CSVs, prebuilt read-only
@@ -512,6 +513,114 @@ controls and uses the browser sandbox to block downloads from the page.
 Check the browser after sign-in and verify a second desktop profile remains
 unaffected. Contents API access, kernels, text clipboard and screenshots can
 still transfer information. Use only synthetic and approved open data.
+
+### Verification after an upgrade
+
+Use the [workshop operator guide](omop-vre-workshop.md) to stage a fresh copy
+and run the passing, deliberately failing and corrected dbt exercises. For the
+low-code pathway follow the [Data2Evidence guide](../charts/data2evidence/README.md)
+and run [the portal checks](../scripts/omop/verify_d2e.py) with a researcher
+identity. A portal without Prefect can display existing data, but it has no
+quality or characterization job history. Check the published reports in Ares.
+
+For ATLAS, start at the home page in a fresh signed-in session with a trainee
+account that can read the source and create concept sets. Search for aspirin,
+check the record and person counts, create a set for concept 19059056 and
+open **Included** without refreshing. Confirm the set appears once and remove
+only the test record. Check the source permissions if search returns 403.
+
+The reporting job uses one DQD worker because version 2.9.1 fails during
+connection cleanup with multiple workers. The configured worker count still
+applies to Achilles. Reindex with a fresh job revision after seeding.
+The default `ares.indexerJob.cohortSource: cdm` reads curated CDM cohorts.
+On the synthetic GiBleed training instance, choose `training-aspirin` to
+report each person's first exposure to concept 19059056. This builds a
+temporary cohort for the reporting connection and leaves shared cohort
+tables untouched. The expected population is 1,927 distinct people.
+Use `none` to disable publication. Choose `results` only when all Ares users
+may see summaries of the ATLAS cohorts in that schema. Keep a positive
+`smallCellCount` for suppression. A release without eligible cohorts cannot
+demonstrate a working drilldown.
+
+The chart pins the patched [Ares image](../images/ares/Dockerfile) by digest.
+Check for an older image override in the deployment. When refreshing only
+reports on an unchanged dataset with populated Achilles tables, set
+`ares.indexerJob.runAchilles: false`. The Data2Evidence count view depends
+on those tables and can block their replacement. After a data refresh,
+coordinate rebuilding Achilles and the dependent
+[counts](../scripts/omop/d2e_counts.sql) before accepting the reports.
+Run [the verification script](../scripts/omop/verify_vre_e2e.py) with
+`--require-auth --require-dqd` and add `--check-ares-cohorts` when cohorts are
+expected. Confirm the newest release in the browser and compare the cohort
+size to the distinct subject count. A skipped cohort check still needs a
+populated release for acceptance.
+
+### Visit linkage and vocabulary integrity
+
+The bundled GiBleed fixture (Eunomia, CDM 5.5) is incomplete upstream. Its
+clinical events carry visit keys, but only 1,037 visits are included. The
+missing visits cannot be recovered from the fixture, and the chart never
+guesses them.
+
+| Domain | Rows | Linked to a visit of the same person |
+| --- | --- | --- |
+| Conditions | 65,332 | 551 |
+| Drug exposures | 67,707 | 217 |
+| Procedures | 37,409 | 517 |
+| Measurements | 44,053 | 6 |
+| Observations | 1,477 | 157 |
+
+Its vocabulary has 445 concepts and 3 `Maps to` rows. No record type concept is
+included in any domain (for example 32020 for conditions), nor are the race and
+ethnicity concepts used by `person`. Of 65,690 ancestor rows, 65,104 name a
+concept that is absent, so descendant expansion is not usable for teaching.
+
+**Every load is audited.** The seed Job checks visit linkage, person references,
+concept coverage and `Maps to` rows inside the load transaction. It logs the
+findings and saves them as `integrity_report` in `cdm.sciget_vre_metadata`.
+Settings are under `cdmPostgres.seedJob.integrity`:
+
+- `policy: report` (default) logs and loads. `policy: enforce` rolls back the
+  load on any blocking finding. GiBleed cannot pass `enforce`.
+- `minVisitLinkPercent` (default 90) is the share of rows per event table that
+  must link to a visit of the same person.
+- `danglingVisitKeys: nullify` sets keys that match no loaded visit to NULL and
+  keeps the originals in `cdm.sciget_dangling_visit_keys`. This removes invalid
+  references, so the DQD foreign key checks on those fields pass. It does
+  **not** link more events. Do not read the higher DQD score as better linkage.
+
+**Audit an existing install.** Set `dataset: integrity-check` and bump
+`revision`. The Job runs read-only SQL with no DDL or writes. Alternatively run
+`scripts/omop/check_cdm_integrity.sql` with psql as `omop_reader`.
+
+**Existing training installs are never changed on upgrade.** To apply the same
+key cleanup, take a backup and run `scripts/omop/reconcile_visit_keys.sql` as
+`omop_etl`. It only plans by default, needs the expected person count, refuses
+databases not marked `synthetic-and-open-only`, and has a `restore` action.
+Rerun `ares.indexerJob` and rebuild any D2E cache afterwards.
+
+**Teach visit-linked analysis** in one of two ways:
+
+- Load a complete synthetic CDM with `dataset: cdm-csv-from-pvc` and
+  `policy: enforce`. This repository does not supply such a bundle.
+- For a small exercise on GiBleed, run `scripts/omop/training_visit_linked.sql`
+  after `training_analysis.sql`. The view `training_analysis.visit_linked_event`
+  holds the 1,448 linked events. `within_visit_dates` is false for 288 of them.
+  The subset is not random, so do not use it for rates.
+
+**Load the approved vocabulary.** The operator must obtain the Athena files and
+confirm the licence terms. None are included here. On a database that already
+holds the GiBleed vocabulary, back up, then use `dataset: vocab-from-shared-nfs`
+or `vocab-from-pvc` with `force: true` and a new `revision`. This replaces the
+vocabulary tables only. Set `force` back to `false` afterwards. Check in the
+audit that the concepts used by the clinical data are now present.
+
+**Keep Usagi on the same files.** The seed Job logs a fingerprint of the Athena
+files and stores it as `vocab_source_sha256`. Set
+`usagiIndexJob.expectedVocabSha256` to that value: the Job then stops before
+publishing if its files differ. Each index includes `sciget-vocab-source.txt`
+with the fingerprint and counts. The Eunomia dataset is not loaded from Athena
+files and has no fingerprint, so compare the counts instead.
 
 ### Training exercises and report updates
 

@@ -15,7 +15,7 @@ spec:
     - Egress
   ingress: []
   egress: []
-{{- if .Values.ingress.enabled }}
+{{- if and .Values.ingress.enabled (not (.Values.tls).existingSecret) }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

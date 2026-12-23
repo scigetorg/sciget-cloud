@@ -31,6 +31,22 @@ def _helm_template(args: list[str]) -> list[dict]:
 
 @unittest.skipUnless(HELM, "helm binary not available on PATH")
 class OmopHelmRenderTest(unittest.TestCase):
+    def test_ddl_only_job_keeps_its_pod_template_on_integrity_upgrade(self):
+        args = ["omop", "charts/omop", "--set", "existingSecret=external",
+                "--set", "cdmPostgres.seedJob.enabled=true,cdmPostgres.seedJob.dataset=ddl-only"]
+
+        def template(extra):
+            return next(d["spec"]["template"] for d in _helm_template(args + extra)
+                        if d["kind"] == "Job" and d["metadata"]["name"] == "omop-cdm-seed-1")
+
+        original = template([])
+        self.assertEqual(original, template(["--set", "cdmPostgres.seedJob.integrity.policy=enforce"]))
+        spec = original["spec"]
+        for container in spec["initContainers"] + spec["containers"]:
+            names = {item["name"] for item in container["env"]}
+            self.assertTrue(names.isdisjoint({"DANGLING_VISIT_KEYS", "INTEGRITY_POLICY",
+                                              "MIN_VISIT_LINK_PERCENT"}))
+
     def test_training_portal_is_separate_from_raw_cdm(self):
         args = ["omop", "charts/omop", "--set", "existingSecret=external",
                 "--set", "cdmPostgres.enabled=true"]
@@ -449,6 +465,8 @@ class OmopHelmRenderTest(unittest.TestCase):
                 "--set", f"omop.cdmPostgres.allowJupyterNotebooks={'true' if omop_on else 'false'}",
                 "--set", f"data2evidence.enabled={'true' if d2e_on else 'false'}",
                 "--set", f"data2evidence.ingress.enabled={'true' if d2e_on else 'false'}",
+                "--set", f"data2evidence.jupyterhubAuth.enabled={'true' if d2e_on else 'false'}",
+                "--set", f"data2evidence.experimental.acknowledgeBetaPublicIngress={'true' if d2e_on else 'false'}",
                 "--set", "data2evidence.externalUrl=",
             ]
             docs = _helm_template(args)
@@ -538,6 +556,37 @@ class OmopHelmRenderTest(unittest.TestCase):
     def test_atlas_sso_browser_behavior(self):
         subprocess.run(["node", "charts/omop/tests/atlas-sso.test.cjs"], cwd=REPO_ROOT, check=True)
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js required to exercise ATLAS browser script")
+    def test_atlas_source_loader_plugin(self):
+        subprocess.run(["node", "charts/omop/tests/atlas-source-loader.test.cjs"], cwd=REPO_ROOT, check=True)
+
+    def test_atlas_plugin_manifest_keeps_source_loading_enabled(self):
+        # ATLAS 3.0.2 loads its CDM sources only if plugins.json lists a plugin.
+        # Otherwise it queries the SYNPUF1K demo key and concept sets fail with 500.
+        cases = {
+            "stock": ([], False),
+            "downloads": (["--set", "atlas.blockDownloads=true"], True),
+            "sso": ([
+                "--set", "domain=omop.example.org,email=ops@example.org,ingress.enabled=true",
+                "--set", "jupyterhubAuth.enabled=true,jupyterhubAuth.hubPublicUrl=https://hub.example.org",
+            ], True),
+        }
+        for name, (extra, overridden) in cases.items():
+            with self.subTest(name):
+                docs = _helm_template(["omop", "charts/omop", "--set", "existingSecret=omop-secrets", *extra])
+                by_name = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+                data = by_name["ConfigMap", "omop-atlas3-config"]["data"]
+                pod = by_name["Deployment", "omop-atlas3"]["spec"]["template"]["spec"]
+                mounts = {m["mountPath"]: m for m in pod["containers"][0]["volumeMounts"]}
+                self.assertNotIn('"plugins" (list) ', data["Caddyfile"])
+                self.assertEqual('"plugins" (list (dict "id" "sciget-source-loader"' in data["Caddyfile"], overridden)
+                self.assertEqual('"entryPoint" "/atlas/atlas-source-loader.js"' in data["Caddyfile"], overridden)
+                self.assertEqual("atlas-source-loader.js" in data, overridden)
+                self.assertEqual("/srv/atlas/atlas-source-loader.js" in mounts, overridden)
+                if overridden:
+                    self.assertTrue(mounts["/srv/atlas/atlas-source-loader.js"]["readOnly"])
+                    self.assertEqual(mounts["/srv/atlas/atlas-source-loader.js"]["subPath"], "atlas-source-loader.js")
+
     def test_atlas_sso_only_in_jupyterhub_mode(self):
         for oidc in (False, True):
             with self.subTest(oidc=oidc):
@@ -595,6 +644,9 @@ class OmopHelmRenderTest(unittest.TestCase):
             "--set", "omop.ares.ingress.enabled=true,omop.jupyterhubAuth.enabled=true,omop.ares.shiny.enabled=true",
             "--set", "jupyter.disableDownloadUI.enabled=true,jupyter.disableDownloadUI.blockFileRoutes=true",
             "--set", "jupyter.disableDownloadUI.onlyForImages[0]=registry.example.org/omop",
+            "--set", "data2evidence.enabled=true,data2evidence.ingress.enabled=true",
+            "--set", "data2evidence.experimental.acknowledgeBetaPublicIngress=true",
+            "--set", "data2evidence.domain=d2e.example.org,data2evidence.jupyterhubAuth.enabled=true",
         ])
         def child_values(name):
             app = next(d for d in docs if d["metadata"]["name"] == name)
@@ -604,11 +656,24 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertTrue(child_values("omop")["atlas"]["blockDownloads"])
         self.assertTrue(child_values("omop")["ares"]["shiny"]["enabled"])
         hub = child_values("jupyter")["jupyterhub"]
+        self.assertEqual(hub["singleuser"]["extraEnv"]["SCIDESKTOP_DATA2EVIDENCE_URL"],
+                         "https://d2e.example.org/")
         self.assertTrue(hub["singleuser"]["extraEnv"]["SCIDESKTOP_SHINY_URL"].endswith("/ares/shiny/"))
         self.assertNotIn("SCIDESKTOP_DISABLE_DOWNLOADS", hub["singleuser"].get("extraEnv", {}))
         self.assertEqual(hub["custom"]["disableDownloadUI"], {
             "enabled": True, "onlyForImages": ["registry.example.org/omop"], "blockFileRoutes": True,
         })
+        policy, = _helm_template([
+            "jupyter", "charts/jupyter", "--show-only", "templates/disable-download-ui.yml",
+            "--set", "disableDownloadUI.enabled=true,disableDownloadUI.blockFileRoutes=true",
+        ])
+        disabled = json.loads(policy["data"]["page_config.json"])["disabledExtensions"]
+        for plugin in ("docmanager-extension:download", "filebrowser-extension:download",
+                       "notebook-extension:export"):
+            self.assertIs(disabled["@jupyterlab/" + plugin], True)
+        handlers = policy["data"]["sciget_download_policy.py"]
+        for route in ("files", "nbconvert"):
+            self.assertIn(f'(r"/{route}/.*", ErrorHandler, {{"status_code": 403}})', handlers)
         for enabled in (True, False):
             docs = _helm_template([
                 "omop", "charts/omop", "--set", "existingSecret=omop-secrets",

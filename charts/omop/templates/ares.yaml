@@ -326,6 +326,12 @@ spec:
 {{- if not (has $dqdPolicy (list "fail" "warn")) -}}
 {{- fail (printf "charts/omop: invalid ares.indexerJob.dqdFailurePolicy %q (must be 'fail' or 'warn')" $dqdPolicy) -}}
 {{- end -}}
+{{- /* Which materialised cohorts to report: "cdm" (curated cdm.cohort), "results"
+(ATLAS-generated results.cohort, visible to every Ares user) or "none". */ -}}
+{{- $cohortSource := default "cdm" $idx.cohortSource -}}
+{{- if not (has $cohortSource (list "cdm" "results" "training-aspirin" "none")) -}}
+{{- fail (printf "charts/omop: invalid ares.indexerJob.cohortSource %q (must be 'cdm', 'results', 'training-aspirin' or 'none')" $cohortSource) -}}
+{{- end -}}
 {{- $smallCellCount := 5 -}}
 {{- if hasKey $idx "smallCellCount" }}{{- $smallCellCount = int $idx.smallCellCount }}{{- end -}}
 {{- $numThreads := default 1 $idx.numThreads -}}
@@ -341,6 +347,8 @@ metadata:
 data:
   ares_checks.R: |
 {{ .Files.Get "files/ares_checks.R" | indent 4 }}
+  ares_cohorts.R: |
+{{ .Files.Get "files/ares_cohorts.R" | indent 4 }}
   ares_index.R: |
 {{ .Files.Get "files/ares_index.R" | indent 4 }}
 ---
@@ -443,6 +451,8 @@ spec:
               value: {{ ternary "true" "false" $runAchilles | quote }}
             - name: RUN_DQD
               value: {{ ternary "true" "false" $runDqd | quote }}
+            - name: COHORT_SOURCE
+              value: {{ $cohortSource | quote }}
             - name: SMALL_CELL_COUNT
               value: {{ $smallCellCount | quote }}
             - name: NUM_THREADS
