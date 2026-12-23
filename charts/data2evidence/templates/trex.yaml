@@ -22,6 +22,7 @@ spec:
         {{- include "d2e.labels" . | nindent 8 }}
       annotations:
         checksum/gateway: {{ tpl (.Files.Get "files/Caddyfile") . | sha256sum | quote }}
+        checksum/portal-defaults: {{ .Files.Get "files/portal-defaults.json" | sha256sum | quote }}
         {{- if $auth.enabled }}
         checksum/hub: {{ include (print $.Template.BasePath "/hub-auth.yaml") . | sha256sum | quote }}
         {{- end }}
@@ -242,6 +243,9 @@ spec:
               subPath: package.json
               readOnly: true
             {{- end }}
+            - name: portal-defaults
+              mountPath: /usr/src/chart-plugins/portal-defaults
+              readOnly: true
             - name: trex-data
               mountPath: /usr/src/data
             - name: cert-dir
@@ -306,6 +310,9 @@ spec:
         - name: gateway
           configMap:
             name: d2e-gateway
+        - name: portal-defaults
+          configMap:
+            name: d2e-portal-defaults
         - name: trex-data
           persistentVolumeClaim:
             claimName: d2e-trex-data
@@ -313,6 +320,17 @@ spec:
           emptyDir: {}
         - name: tmp
           emptyDir: {}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: d2e-portal-defaults
+  labels:
+    app: d2e-trex
+    {{- include "d2e.labels" . | nindent 4 }}
+data:
+  package.json: |
+    {{- .Files.Get "files/portal-defaults.json" | nindent 4 }}
 ---
 apiVersion: v1
 kind: Service

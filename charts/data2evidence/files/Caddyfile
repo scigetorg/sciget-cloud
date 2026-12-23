@@ -44,6 +44,19 @@
 		reverse_proxy 127.0.0.1:9081
 	}
 	{{ end }}
+	{{ if and .Values.jupyterhubAuth.enabled .Values.atlasLoginUrl }}
+	# The portal's "Switch to ATLAS" button opens this exact path. Send it to the
+	# OMOP ATLAS sign-in. The target is fixed, and the empty fragment stops
+	# browsers from carrying one over from the request.
+	@atlas {
+		method GET HEAD
+		path /atlas/
+	}
+	handle @atlas {
+		header Referrer-Policy no-referrer
+		redir {{ .Values.atlasLoginUrl }}# 302
+	}
+	{{ end }}
 	@portal path /resources/* /mri/* /d2e/portal /d2e/portal/* /trex/oidc/oauth2/authorize /trex/oidc/.well-known/openid-configuration /trex/auth/v1/settings {{ if .Values.jupyterhubAuth.enabled }}/trex/auth/v1/authorize /trex/auth/v1/callback{{ else }}/trex/oidc/oauth2/end-session /d2e/oauth/* /d2e-login/* /trex/auth/v1/token /trex/auth/v1/sync-cookie{{ end }} /trex/auth/v1/logout /d2e/system-portal/config/public/* /d2e/system-portal/feature/list /d2e/system-portal/dataset/public/list
 	handle @portal {
 		reverse_proxy 127.0.0.1:33001 {

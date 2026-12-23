@@ -1,0 +1,14 @@
+{
+  "name": "@sciget/portal-defaults",
+  "version": "1.0.0",
+  "trex": {
+    "ui": {
+      "uiplugins": {
+        "researcher": [
+          { "route": "analysis", "defaultEnabled": false },
+          { "route": "notebook", "defaultEnabled": false }
+        ]
+      }
+    }
+  }
+}

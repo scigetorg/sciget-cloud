@@ -125,6 +125,52 @@ following migration unapplied for private exploration exercises.
 Materialization uses SQL directly. Study execution and the separate Generate
 workflow still need worker infrastructure.
 
+## Analysis and Notebooks tabs
+
+The restricted portal hides **Analysis** and **Notebooks** by default.
+Researchers can still search **Concepts** and save private filters under
+**Cohorts**.
+
+| Tab | Portal flag | Why it cannot work here |
+| --- | --- | --- |
+| Analysis | `strategus` | It designs Strategus studies and runs them in Prefect. The gateway blocks its API and the chart has no Prefect worker. |
+| Notebooks | `notebook` | It lists, creates, imports and saves notebooks through `/system-portal/notebook`. The gateway blocks that API, so no notebook can be opened. |
+
+### Tools available through the OMOP desktop
+
+- Open **Ares** for the Achilles characterization charts and the data quality
+  report.
+- Open **ATLAS** on the OMOP host to create cohorts and concept sets.
+  ATLAS saves its own cohorts and reads the shared CDM. Data2Evidence uses
+  the `d2e_training` views, so counts can differ.
+- Start the OMOP desktop from JupyterHub and open **JupyterLab** for notebooks.
+  With `omop.cdmPostgres.allowJupyterNotebooks` and
+  `omop.cdmPostgres.jupyterCredentialsSecretName` set, `PGHOST`, `PGDATABASE`,
+  `PGUSER` and `PGPASSFILE` give PostgreSQL clients read-only CDM access.
+  Notebooks stay in the researcher's home directory and do not appear here.
+
+Strategus study design and execution, portal notebook sharing, templates and
+the portal coding assistant remain unavailable.
+
+The defaults come from [portal-defaults.json](files/portal-defaults.json). A
+value saved under **Setup > Feature flags** overrides them. If a tab is still
+visible after an upgrade, check for saved overrides through the private Trex
+administration interface. The public gateway blocks administrative changes.
+
+## Switch to ATLAS
+
+**Account > Switch to ATLAS** opens `/atlas/` on the portal host. The gateway
+does not serve the ATLAS copy bundled with the portal. When `atlasLoginUrl` is
+set and `jupyterhubAuth` is enabled, the gateway redirects that one path to the
+OMOP ATLAS sign-in page. It drops any query string or fragment and suppresses
+the referrer. The apps chart sets `atlasLoginUrl` when the portal and OMOP both
+use JupyterHub sign-in and the ATLAS ingress is enabled. It is the same address
+as the desktop ATLAS launcher.
+
+Without that setup `/atlas/` returns 403.
+Version 0.19 has no chart setting for the button's default. An operator can
+switch off **Atlas (experimental)** under **Setup > Feature flags**.
+
 ## Data quality and characterization tabs
 
 Upstream reads both tabs from Prefect run history, which this chart does not

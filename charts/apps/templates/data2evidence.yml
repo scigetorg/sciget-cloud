@@ -12,6 +12,13 @@ values: |
   jupyterhubAuth:
     enabled: true
     hubPublicUrl: {{ printf "https://%s" $.Values.global.domain | quote }}
+  {{- /* Same condition and address as SCIDESKTOP_ATLAS_URL with SSO in jupyter.yml. */ -}}
+  {{- $omop := default (dict) $.Values.omop }}
+  {{- $atlasEnabled := true }}
+  {{- if hasKey (default (dict) $omop.atlas) "enabled" }}{{ $atlasEnabled = $omop.atlas.enabled }}{{ end }}
+  {{- if and $omop.enabled $atlasEnabled ($omop.ingress).enabled ($omop.jupyterhubAuth).enabled }}
+  atlasLoginUrl: {{ printf "https://%s/WebAPI/user/login/openid" (default (printf "omop.%s" $.Values.global.domain) $omop.domain) | quote }}
+  {{- end }}
   {{- end }}
   {{- with .nodeSelector }}
   nodeSelector:
