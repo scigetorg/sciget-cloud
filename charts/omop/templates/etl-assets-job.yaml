@@ -125,9 +125,9 @@ run_build <- function() {
     concept_ancestor = "{'ancestor_concept_id': 'INTEGER', 'descendant_concept_id': 'INTEGER', 'min_levels_of_separation': 'INTEGER', 'max_levels_of_separation': 'INTEGER'}",
     drug_strength = "{'drug_concept_id': 'INTEGER', 'ingredient_concept_id': 'INTEGER', 'amount_value': 'DOUBLE', 'amount_unit_concept_id': 'INTEGER', 'numerator_value': 'DOUBLE', 'numerator_unit_concept_id': 'INTEGER', 'denominator_value': 'DOUBLE', 'denominator_unit_concept_id': 'INTEGER', 'box_size': 'INTEGER', 'valid_start_date': 'DATE', 'valid_end_date': 'DATE', 'invalid_reason': 'VARCHAR'}",
     source_to_concept_map = "{'source_code': 'VARCHAR', 'source_concept_id': 'INTEGER', 'source_vocabulary_id': 'VARCHAR', 'source_code_description': 'VARCHAR', 'target_concept_id': 'INTEGER', 'target_vocabulary_id': 'VARCHAR', 'valid_start_date': 'DATE', 'valid_end_date': 'DATE', 'invalid_reason': 'VARCHAR'}",
-    pack_content = "{'pack_concept_id': 'INTEGER', 'drug_concept_id': 'INTEGER', 'amount': 'DOUBLE', 'box_size': 'INTEGER'}",
-    concept_metadata = "{'concept_id': 'INTEGER', 'metadata_concept_id': 'INTEGER', 'metadata_type_concept_id': 'INTEGER', 'name': 'VARCHAR', 'value_as_string': 'VARCHAR', 'value_as_concept_id': 'INTEGER', 'value_as_number': 'DOUBLE', 'metadata_date': 'DATE', 'metadata_datetime': 'TIMESTAMP'}",
-    concept_relationship_metadata = "{'concept_id_1': 'INTEGER', 'concept_id_2': 'INTEGER', 'relationship_id': 'VARCHAR', 'metadata_concept_id': 'INTEGER', 'metadata_type_concept_id': 'INTEGER', 'name': 'VARCHAR', 'value_as_string': 'VARCHAR', 'value_as_concept_id': 'INTEGER', 'value_as_number': 'DOUBLE', 'metadata_date': 'DATE', 'metadata_datetime': 'TIMESTAMP'}"
+    pack_content = "{'pack_concept_id': 'INTEGER', 'drug_concept_id': 'INTEGER', 'amount': 'INTEGER', 'box_size': 'INTEGER'}",
+    concept_metadata = "{'concept_id': 'INTEGER', 'concept_category': 'VARCHAR', 'reuse_status': 'VARCHAR'}",
+    concept_relationship_metadata = "{'concept_id_1': 'INTEGER', 'concept_id_2': 'INTEGER', 'relationship_id': 'VARCHAR', 'relationship_predicate_id': 'VARCHAR', 'relationship_group': 'INTEGER', 'mapping_source': 'VARCHAR', 'confidence': 'DOUBLE', 'mapping_tool': 'VARCHAR', 'mapper': 'VARCHAR', 'reviewer': 'VARCHAR'}"
   )
 
   tryCatch({
