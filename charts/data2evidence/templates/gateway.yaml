@@ -6,4 +6,4 @@ metadata:
     {{- include "d2e.labels" . | nindent 4 }}
 data:
   Caddyfile: |
-{{ .Files.Get "files/Caddyfile" | indent 4 }}
+{{ tpl (.Files.Get "files/Caddyfile") . | indent 4 }}

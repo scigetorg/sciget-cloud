@@ -1,3 +1,4 @@
+{{- $auth := .Values.jupyterhubAuth -}}
 {{- $secretName := include "d2e.secretName" . -}}
 {{- $secretChecksum := include "d2e.secretChecksum" . -}}
 apiVersion: apps/v1
@@ -20,7 +21,10 @@ spec:
         app: d2e-trex
         {{- include "d2e.labels" . | nindent 8 }}
       annotations:
-        checksum/gateway: {{ .Files.Get "files/Caddyfile" | sha256sum | quote }}
+        checksum/gateway: {{ tpl (.Files.Get "files/Caddyfile") . | sha256sum | quote }}
+        {{- if $auth.enabled }}
+        checksum/hub: {{ include (print $.Template.BasePath "/hub-auth.yaml") . | sha256sum | quote }}
+        {{- end }}
       {{- if $secretChecksum }}
         checksum/secret: {{ $secretChecksum | quote }}
       {{- end }}
@@ -42,7 +46,64 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
+      {{- if $auth.enabled }}
+      initContainers:
+        - name: configure-usermgmt
+          image: {{ .Values.images.trex | quote }}
+          command: ["node", "-e"]
+          args:
+            - |
+              // 0.19 hardcodes a lookup against Logto even with the Trex IdP.
+              const manifest = require('/usr/src/bundled-plugins/d2e-functions/package.json');
+              manifest.trex.functions.env['alp-usermgmt'].IDP__FETCH_USER_INFO_TYPE = 'trex';
+              require('fs').writeFileSync('/work/package.json', JSON.stringify(manifest));
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: plugin-config
+              mountPath: /work
+      {{- end }}
       containers:
+        {{- if $auth.enabled }}
+        - name: hub-login
+          image: {{ $auth.image | quote }}
+          command: ["python", "-B", "/broker/hub_login.py"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - {name: LISTEN_HOST, value: "127.0.0.1"}
+            - {name: LISTEN_PORT, value: "9081"}
+            - {name: INTERNAL_ORIGIN, value: "http://127.0.0.1:9081"}
+            - {name: PUBLIC_ORIGIN, value: "https://{{ .Values.domain }}"}
+            - {name: OIDC_CLIENT_ID, value: "d2e-hub"}
+            - {name: OIDC_REDIRECT_URI, value: "https://{{ .Values.domain }}/trex/auth/v1/callback"}
+            - {name: OIDC_SIGNING_KEY_PATH, value: "/keys/signing.pem"}
+            - {name: HUB_PUBLIC_URL, value: {{ required "hubPublicUrl is required" $auth.hubPublicUrl | quote }}}
+            - {name: HUB_INTERNAL_URL, value: "http://hub.jupyter.svc.cluster.local:8081"}
+            - {name: HUB_OAUTH_CLIENT_ID, value: "service-data2evidence"}
+            {{- range $name, $key := dict "HUB_OAUTH_CLIENT_SECRET" "client-secret" "OIDC_CLIENT_SECRET" "oidc-secret" "STATE_COOKIE_SECRET" "state-secret" "SUBJECT_KEY" "subject-key" }}
+            - name: {{ $name }}
+              valueFrom:
+                secretKeyRef: {name: d2e-hub-auth, key: {{ $key }}}
+            {{- end }}
+          readinessProbe:
+            exec:
+              command: ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9081/jh-auth/healthz', timeout=2)"]
+            timeoutSeconds: 4
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 500m, memory: 128Mi}
+          volumeMounts:
+            - {name: broker, mountPath: /broker, readOnly: true}
+            - {name: signing-key, mountPath: /keys, readOnly: true}
+            - {name: broker-tmp, mountPath: /tmp}
+        {{- end }}
         - name: trex
           image: {{ .Values.images.trex | quote }}
           securityContext:
@@ -111,11 +172,23 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: {{ $key }}
-                  {{- if has $key (list "service-role-key" "seed-user") }}
+                  {{- if or (eq $key "seed-user") (and (not $auth.enabled) (eq $key "service-role-key")) }}
                   optional: true
                   {{- end }}
             {{- end }}
-            {{- range $name, $value := .Files.Get "files/trex-env.yaml" | fromYaml }}
+            {{- $env := .Files.Get "files/trex-env.yaml" | fromYaml }}
+            {{- if $auth.enabled }}
+            {{- $_ := set $env "IDP__AUTO_PROVISION_USERS" "true" }}
+            - name: HUB_PROVIDER_SECRET
+              valueFrom:
+                secretKeyRef: {name: d2e-hub-auth, key: oidc-secret}
+            - {name: TREX_NATIVE_PASSWORD_LOGIN_ENABLED, value: "false"}
+            - {name: TREX_FEDERATION_ENABLED, value: "true"}
+            - {name: TREX_FEDERATION_REDIRECT_URI, value: "https://$(PUBLIC_HOST)/trex/auth/v1/callback"}
+            - {name: BETTER_AUTH_TRUSTED_ORIGINS, value: "http://127.0.0.1:9081,https://$(PUBLIC_HOST)"}
+            - {name: AUTO_GRANT_RESEARCHER_BY_DATASET_CODES, value: "synthetic"}
+            {{- end }}
+            {{- range $name, $value := $env }}
             - name: {{ $name }}
               value: {{ $value | quote }}
             {{- end }}
@@ -136,6 +209,12 @@ spec:
                   key: cdm-password
             {{- end }}
             {{- end }}
+          {{- if $auth.enabled }}
+          lifecycle:
+            postStart:
+              exec:
+                command: ["node", "/broker/register.cjs"]
+          {{- end }}
           startupProbe:
             httpGet:
               path: /trex/_internal/health
@@ -156,6 +235,13 @@ spec:
           resources:
             {{- toYaml .Values.resources.trex | nindent 12 }}
           volumeMounts:
+            {{- if $auth.enabled }}
+            - {name: broker, mountPath: /broker, readOnly: true}
+            - name: plugin-config
+              mountPath: /usr/src/bundled-plugins/d2e-functions/package.json
+              subPath: package.json
+              readOnly: true
+            {{- end }}
             - name: trex-data
               mountPath: /usr/src/data
             - name: cert-dir
@@ -201,6 +287,19 @@ spec:
               mountPath: /etc/caddy
               readOnly: true
       volumes:
+        {{- if $auth.enabled }}
+        - name: broker
+          configMap: {name: d2e-hub-auth}
+        - name: plugin-config
+          emptyDir: {}
+        - name: broker-tmp
+          emptyDir: {sizeLimit: 4Mi}
+        - name: signing-key
+          secret:
+            secretName: d2e-hub-auth
+            defaultMode: 0440
+            items: [{key: signing.pem, path: signing.pem}]
+        {{- end }}
         - name: work
           emptyDir:
             sizeLimit: 128Mi

@@ -31,6 +31,23 @@ def make_config_obj(services=None, load_roles=None):
 
 
 class OmopOAuthInstallTest(unittest.TestCase):
+    def test_independent_portal_client_preserves_omop_group_scope(self):
+        c = make_config_obj()
+        def config(key, default):
+            return dict(enabled=True, roleName="training", roleGroups=["students"],
+                        redirectUri="https://example.org/" + key)
+        with mock.patch.dict(os.environ, OMOP_OAUTH_CLIENT_SECRET="one",
+                             DATA2EVIDENCE_OAUTH_CLIENT_SECRET="two"):
+            omop_oauth.install(c, config)
+            omop_oauth.install(c, config, "data2evidence")
+        self.assertEqual([s["api_token"] for s in c.JupyterHub.services], ["one", "two"])
+        client = c.JupyterHub.services[1]
+        self.assertEqual(client["oauth_client_id"], "service-data2evidence")
+        self.assertTrue(client["oauth_no_confirm"])
+        self.assertEqual(client["oauth_client_allowed_scopes"], [])
+        self.assertEqual(c.JupyterHub.load_roles, [dict(name="training", groups=["students"],
+            scopes=["access:services!service=omop", "access:services!service=data2evidence"])])
+
     def test_noop_when_disabled(self):
         c = make_config_obj()
         omop_oauth.install(c, lambda key, default=None: {"enabled": False})

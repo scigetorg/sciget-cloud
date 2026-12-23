@@ -158,6 +158,7 @@
 {{- $omopCdmCredSecret := trim (default "" (get $omopCdm "jupyterCredentialsSecretName")) -}}
 {{- $omopWebapiDirect := and $omopEnabled $omopAtlasEnabled (default false (get $omopAtlas "allowJupyterNotebooks")) -}}
 {{- $d2e := default (dict) .data2evidence -}}
+{{- $d2eAuthEnabled := and $d2e.enabled ($d2e.jupyterhubAuth).enabled -}}
 {{- $d2eIngress := default (dict) (get $d2e "ingress") -}}
 {{- $d2eDomain := default (printf "d2e.%s" .global.domain) (get $d2e "domain") -}}
 {{- $d2ePublicUrl := trim (default "" (get $d2e "externalUrl")) -}}
@@ -421,6 +422,19 @@ values: |
         redirectUri: {{ $omRedirectUri | quote }}
         oauthNoConfirm: true
       {{- end }}
+      {{- if $d2eAuthEnabled }}
+      data2evidenceOAuth:
+        enabled: true
+        serviceName: data2evidence
+        redirectUri: {{ printf "https://%s/jh-auth/callback" $d2eDomain | quote }}
+        oauthNoConfirm: true
+        {{- with (get $omopAuth "roleName") }}
+        roleName: {{ . | quote }}
+        {{- end }}
+        {{- with (get $omopAuth "roleGroups") }}
+        roleGroups: {{ toYaml . | nindent 10 }}
+        {{- end }}
+      {{- end }}
       {{- if $omopAuthEnabled }}
       omopOAuth:
         enabled: true
@@ -651,8 +665,15 @@ values: |
         {{- with $approval.secretRevision }}
         neurocloud.neurodesk.org/user-approval-secrets-revision: {{ . | quote }}
         {{- end }}
-{{- if or $wkAuthEnabled $omAuthEnabled $omopAuthEnabled }}
+{{- if or $wkAuthEnabled $omAuthEnabled $omopAuthEnabled $d2eAuthEnabled }}
       extraEnv:
+{{- if $d2eAuthEnabled }}
+        DATA2EVIDENCE_OAUTH_CLIENT_SECRET:
+          valueFrom:
+            secretKeyRef:
+              name: d2e-oauth-secret
+              key: client-secret
+{{- end }}
 {{- if $wkAuthEnabled }}
         WEBKNOSSOS_OAUTH_CLIENT_SECRET:
           valueFrom:

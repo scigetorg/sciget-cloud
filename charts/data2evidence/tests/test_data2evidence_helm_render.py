@@ -31,6 +31,26 @@ def _helm_template(args: list[str]) -> list[dict]:
 
 @unittest.skipUnless(HELM, "helm binary not available on PATH")
 class Data2EvidenceHelmRenderTest(unittest.TestCase):
+    def test_hub_mode_blocks_password_login_and_uses_loopback_broker(self):
+        docs = _helm_template(["d2e", "charts/data2evidence", "--set",
+            "existingSecret=runtime,domain=d2e.example.org,jupyterhubAuth.enabled=true,"
+            "jupyterhubAuth.hubPublicUrl=https://hub.example.org"])
+        by_name = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+        gateway = by_name["ConfigMap", "d2e-gateway"]["data"]["Caddyfile"]
+        for path in ("/trex/auth/v1/token", "/trex/auth/v1/sync-cookie", "/d2e-login/*",
+                     "/trex/admin", "/trex/auth/v1/signup", "/d2e/oauth/*"):
+            self.assertNotIn(path, gateway)
+        self.assertIn("/jh-auth/callback", gateway)
+        self.assertIn("https://hub.example.org/hub/home", gateway)
+        pod = by_name["Deployment", "d2e-trex"]["spec"]["template"]["spec"]
+        env = {c["name"]: {v["name"]: v.get("value") for v in c.get("env", [])}
+               for c in pod["containers"]}
+        self.assertEqual(env["trex"]["TREX_NATIVE_PASSWORD_LOGIN_ENABLED"], "false")
+        self.assertEqual(env["trex"]["AUTO_GRANT_RESEARCHER_BY_DATASET_CODES"], "synthetic")
+        self.assertEqual(env["hub-login"]["LISTEN_HOST"], "127.0.0.1")
+        self.assertNotIn("TREX__SERVICE_ROLE_KEY", env["hub-login"])
+        self.assertNotIn("HUB_OAUTH_CLIENT_SECRET", env["trex"])
+
     def test_private_render_enforces_hardening_and_zero_egress(self):
         docs = _helm_template(
             [

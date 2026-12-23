@@ -150,7 +150,7 @@ jupyterhub:
     openmetadataOAuthModuleSha256: "2caba7329caf"
     # Kept in sync with sha256(files/omop_oauth.py)[:12] (verified by unit
     # tests) so edits to omop_oauth.py update the Hub Secret and roll the Hub.
-    omopOAuthModuleSha256: "51addda8ec38"
+    omopOAuthModuleSha256: "3ed5c25e9989"
     # Kept in sync with sha256 of files/branding.py + files/branding/* (verified
     # by unit tests) so branding edits update the Hub Secret and roll the Hub.
     brandingAssetsSha256: "1420fe46f392"
@@ -1218,6 +1218,7 @@ jupyterhub:
         from omop_oauth import install as _install_omop_oauth
 
         _install_omop_oauth(c, get_config)
+        _install_omop_oauth(c, get_config, "data2evidence")
       omop-mounts: |
         # Attach optional OMOP VRE read-only PVCs, scoped CDM PGPASSFILE + pod
         # labels, and Phase 1 download-UI ConfigMap by chaining onto

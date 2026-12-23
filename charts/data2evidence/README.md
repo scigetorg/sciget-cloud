@@ -2,7 +2,8 @@
 
 This chart targets the Trex-native portal in the pinned v0.19 beta image.
 It uses a dedicated PostgreSQL instance, separate from the shared OMOP CDM.
-Native Data2Evidence accounts are independent of JupyterHub accounts.
+The default private bootstrap uses native accounts. Enable JupyterHub
+federation for the training portal after preparing the dataset.
 The chart omits Docker, Prefect workers, external storage and the agent APIs.
 Use it only with synthetic data. Background cache builds, ETL flows and
 external file storage require separate infrastructure.
@@ -40,6 +41,27 @@ external file storage require separate infrastructure.
    directly. Verify login, researcher access, a populated query, sign-out
    and rejection of anonymous API calls before enabling public ingress.
    Keep the beta acknowledgement off until these checks pass.
+
+## Sign in with JupyterHub
+
+1. Set the training dataset's token code to `synthetic`. Use a dedicated
+   hostname. Prepare the runtime service-role-key during private bootstrap.
+2. Create `d2e-hub-auth` in the portal namespace with separate random
+   32-byte hex values for `client-secret`, `state-secret`, `subject-key`
+   and `oidc-secret`, plus an RSA private key in `signing.pem`. Copy only
+   `client-secret` to `d2e-oauth-secret` in the Jupyter namespace. Preserve
+   `subject-key` across rotations and restores. It maps each Hub username
+   to a stable portal identifier in the reserved `hub.invalid` namespace.
+3. Set `data2evidence.jupyterhubAuth.enabled` in the fleet. The apps chart
+   registers a separate OAuth client using OMOP's Hub role and groups.
+   Trex disables native passwords and registers the local OIDC bridge at
+   startup. Only authenticated Hub users get researcher access to the
+   synthetic dataset. Signing out returns to Hub home and leaves the
+   JupyterHub session active. Sign out of the Hub too on shared devices.
+4. Check both a new and returning researcher through the filtered gateway.
+   Verify the dataset, a concept search and logout. Confirm password, signup
+   and administration endpoints are blocked. Enable ingress and the beta
+   acknowledgement only after private verification.
 
 ## Synthetic dataset cache
 
