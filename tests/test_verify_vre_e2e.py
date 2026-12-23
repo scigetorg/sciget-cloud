@@ -21,6 +21,8 @@ class _MockOmopVreHandler(BaseHTTPRequestHandler):
     valid_token = "jwt-ok"
     valid_cookie = "__Host-omop_ares_session=sess-ok"
     return_empty_vocab = False
+    ares_index_payload: dict[str, object] | None = None
+    dq_checks_payload: list[dict[str, object]] | None = None
 
     def _send(self, status: int, body: bytes, ctype: str = "application/json", extra: dict[str, str] | None = None) -> None:
         self.send_response(status)
@@ -64,12 +66,16 @@ class _MockOmopVreHandler(BaseHTTPRequestHandler):
             self._send(200, json.dumps({"userAuthenticationEnabled": True, "enableSkipLogin": False}).encode())
             return
 
-        if self.path in ("/ares/", "/shiny/"):
+        if self.path in ("/ares/", "/shiny/", "/ares/shiny/"):
             if self.valid_cookie in cookie:
                 self._send(200, b"<!doctype html><html><body>OK</body></html>", ctype="text/html")
                 return
             if "text/html" in accept:
-                target = "%2Fares%2F" if self.path == "/ares/" else "%2Fshiny%2F"
+                target = {
+                    "/ares/": "%2Fares%2F",
+                    "/shiny/": "%2Fshiny%2F",
+                    "/ares/shiny/": "%2Fares%2Fshiny%2F",
+                }[self.path]
                 self._send(302, b"", ctype="text/plain", extra={"Location": f"https://omop.example.org/jh-auth/ares-login?next={target}"})
                 return
             self._send(401, b'{"error":"unauthorized"}')
@@ -79,15 +85,21 @@ class _MockOmopVreHandler(BaseHTTPRequestHandler):
             if self.valid_cookie not in cookie:
                 self._send(401, b'{"error":"unauthorized"}')
                 return
-            payload = {"sources": [{"cdmSourceKey": "OMOP_CDM_V55", "releases": [{"releaseId": "20261223"}]}]}
+            payload = self.ares_index_payload or {
+                "sources": [{"cdm_source_key": "OMOP_CDM_V55", "releases": [{"release_id": "20261223"}]}]
+            }
             self._send(200, json.dumps(payload).encode())
             return
 
-        if self.path == "/ares/data/OMOP_CDM_V55/20261223/dq-result.json":
+        if self.path in (
+            "/ares/data/OMOP_CDM_V55/20261223/dq-result.json",
+            "/ares/data/SCIGET_SYNTHETIC_CDM/20260825/dq-result.json",
+        ):
             if self.valid_cookie not in cookie:
                 self._send(401, b'{"error":"unauthorized"}')
                 return
-            self._send(200, json.dumps({"CheckResults": [{"checkName": "cdmTable"}]}).encode())
+            checks = self.dq_checks_payload if self.dq_checks_payload is not None else [{"checkName": "cdmTable", "isError": 0}]
+            self._send(200, json.dumps({"CheckResults": checks}).encode())
             return
 
         self._send(404, b'{"error":"not_found"}')
@@ -111,6 +123,8 @@ class _MockOmopVreHandler(BaseHTTPRequestHandler):
 class VerifyVreE2ETests(unittest.TestCase):
     def setUp(self) -> None:
         _MockOmopVreHandler.return_empty_vocab = False
+        _MockOmopVreHandler.ares_index_payload = None
+        _MockOmopVreHandler.dq_checks_payload = None
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _MockOmopVreHandler)
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -147,8 +161,107 @@ class VerifyVreE2ETests(unittest.TestCase):
         names = {c["name"] for c in report["checks"]}
         self.assertIn("webapi_unauth_fail_closed", names)
         self.assertIn("shiny_unauth_browser_redirect", names)
+        self.assertIn("shiny_auth_html", names)
         self.assertIn("webapi_auth_vocab_search", names)
         self.assertIn("ares_auth_dqd_result", names)
+
+    def test_live_ares_snake_case_schema_and_ares_shiny_path(self) -> None:
+        _MockOmopVreHandler.ares_index_payload = {
+            "sources": [
+                {"cdm_source_key": "OTHER_SOURCE", "releases": [{"release_id": "20250101"}]},
+                {"cdm_source_key": "SCIGET_SYNTHETIC_CDM", "releases": [{"release_id": "20260825"}]},
+            ]
+        }
+        buf = io.StringIO()
+        with (
+            patch.dict("os.environ", {"WEBAPI_BEARER_TOKEN": "", "ARES_SESSION_COOKIE": "sess-ok"}),
+            patch("sys.stdout", buf),
+        ):
+            rc = verifier.main([
+                "--base-url", f"http://127.0.0.1:{self.port}",
+                "--source-key", "SCIGET_SYNTHETIC_CDM",
+                "--check-shiny",
+                "--shiny-path", "/ares/shiny",
+                "--require-dqd",
+                "--allow-insecure-http-auth",
+                "--json",
+            ])
+        self.assertEqual(rc, 0, buf.getvalue())
+        report = json.loads(buf.getvalue())
+        by_name = {c["name"]: c for c in report["checks"]}
+        self.assertIn("/ares/shiny/", by_name["shiny_unauth_browser_redirect"]["detail"])
+        self.assertIn("/ares/shiny/", by_name["shiny_auth_html"]["detail"])
+        self.assertIn("SCIGET_SYNTHETIC_CDM/20260825/dq-result.json", by_name["ares_auth_dqd_result"]["detail"])
+        self.assertIn("is_errors=0", by_name["ares_auth_dqd_result"]["detail"])
+
+    def test_legacy_camel_case_ares_index_remains_supported(self) -> None:
+        _MockOmopVreHandler.ares_index_payload = {
+            "sources": [{"cdmSourceKey": "OMOP_CDM_V55", "releases": [{"releaseId": "20261223"}]}]
+        }
+        buf = io.StringIO()
+        with (
+            patch.dict("os.environ", {"WEBAPI_BEARER_TOKEN": "", "ARES_SESSION_COOKIE": "sess-ok"}),
+            patch("sys.stdout", buf),
+        ):
+            rc = verifier.main([
+                "--base-url", f"http://127.0.0.1:{self.port}",
+                "--source-key", "OMOP_CDM_V55",
+                "--require-dqd",
+                "--allow-insecure-http-auth",
+                "--json",
+            ])
+        self.assertEqual(rc, 0, buf.getvalue())
+
+    def test_dqd_is_error_and_unsafe_index_keys_fail_closed(self) -> None:
+        _MockOmopVreHandler.dq_checks_payload = [
+            {"checkName": "cdmTable", "isError": 0},
+            {"checkName": "brokenSql", "isError": 1},
+        ]
+        buf = io.StringIO()
+        with (
+            patch.dict("os.environ", {"WEBAPI_BEARER_TOKEN": "", "ARES_SESSION_COOKIE": "sess-ok"}),
+            patch("sys.stdout", buf),
+        ):
+            rc = verifier.main([
+                "--base-url", f"http://127.0.0.1:{self.port}",
+                "--source-key", "OMOP_CDM_V55",
+                "--require-dqd",
+                "--allow-insecure-http-auth",
+                "--json",
+            ])
+        self.assertEqual(rc, 1)
+        report = json.loads(buf.getvalue())
+        by_name = {c["name"]: c for c in report["checks"]}
+        self.assertFalse(by_name["ares_auth_dqd_result"]["passed"])
+        self.assertIn("is_errors=1", by_name["ares_auth_dqd_result"]["detail"])
+
+        _MockOmopVreHandler.dq_checks_payload = None
+        _MockOmopVreHandler.ares_index_payload = {
+            "sources": [{"cdm_source_key": "../secret", "releases": [{"release_id": "20261223"}]}]
+        }
+        buf2 = io.StringIO()
+        with (
+            patch.dict("os.environ", {"WEBAPI_BEARER_TOKEN": "", "ARES_SESSION_COOKIE": "sess-ok"}),
+            patch("sys.stdout", buf2),
+        ):
+            rc2 = verifier.main([
+                "--base-url", f"http://127.0.0.1:{self.port}",
+                "--source-key", "OMOP_CDM_V55",
+                "--require-dqd",
+                "--allow-insecure-http-auth",
+                "--json",
+            ])
+        self.assertEqual(rc2, 1)
+        report2 = json.loads(buf2.getvalue())
+        by_name2 = {c["name"]: c for c in report2["checks"]}
+        self.assertFalse(by_name2["ares_auth_dqd_result"]["passed"])
+        self.assertIn("unsafe", by_name2["ares_auth_dqd_result"]["detail"])
+
+    def test_validate_shiny_path_rejects_traversal_and_malformed_paths(self) -> None:
+        self.assertEqual(verifier.validate_shiny_path("/ares/shiny"), "/ares/shiny/")
+        for bad in ("", "/", "shiny/", "//evil.example/shiny/", "/ares/../shiny/", "/shiny/?a=1", "/shiny/#frag"):
+            with self.assertRaises(ValueError, msg=bad):
+                verifier.validate_shiny_path(bad)
 
     def test_empty_vocab_search_fails_verification(self) -> None:
         _MockOmopVreHandler.return_empty_vocab = True

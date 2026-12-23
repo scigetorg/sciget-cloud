@@ -8,8 +8,8 @@ work end-to-end when authenticated (per AGENTS.md Live Deployment Verification):
      - GET /WebAPI/source/sources -> HTTP 401
      - GET /ares/ (browser Accept: text/html) -> HTTP 302 to /jh-auth/ares-login
      - GET /ares/ (API Accept: application/json) -> HTTP 401
-     - Optional GET /shiny/ (--check-shiny) -> HTTP 302 to /jh-auth/ares-login
-       with next=/shiny/ and HTTP 401 for JSON
+     - Optional GET <shiny-path> (--check-shiny, default /shiny/; e.g. /ares/shiny/)
+       -> HTTP 302 to /jh-auth/ares-login with next=<shiny-path> and HTTP 401 for JSON
      - GET /atlas/ -> HTTP 200 with enforced Content-Security-Policy (no Report-Only)
      - GET /atlas/config-local.json -> userAuthenticationEnabled=true, enableSkipLogin=false
 
@@ -22,8 +22,10 @@ work end-to-end when authenticated (per AGENTS.md Live Deployment Verification):
   3. Authenticated Ares checks (when ARES_SESSION_COOKIE or --ares-cookie-file is set,
      or required via --require-auth / --require-dqd):
      - GET /ares/ -> HTTP 200 HTML shell with security headers
+     - Optional GET <shiny-path> (--check-shiny) -> HTTP 200 HTML shell with nosniff
      - GET /ares/data/index.json -> HTTP 200 JSON with >=1 source
      - Optional (--require-dqd) latest release dq-result.json -> HTTP 200 valid JSON
+       with >=1 CheckResults and zero isError checks
 
 Never logs credentials, cookies, or bearer tokens, rejects URLs with embedded
 credentials, and refuses to transmit credentials over plaintext http:// unless
@@ -37,6 +39,7 @@ from dataclasses import asdict, dataclass
 import json
 import os
 from pathlib import Path
+import re
 import ssl
 import sys
 from typing import Any
@@ -58,6 +61,9 @@ class CheckResult:
     skipped: bool = False
 
 
+_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
 def validate_origin(raw_url: str) -> str:
     cleaned = raw_url.strip().rstrip("/")
     parsed = urlsplit(cleaned)
@@ -68,6 +74,50 @@ def validate_origin(raw_url: str) -> str:
     if parsed.path not in ("", "/"):
         raise ValueError(f"--base-url must be an origin without path (got {raw_url!r})")
     return cleaned
+
+
+def validate_shiny_path(raw_path: str) -> str:
+    cleaned = raw_path.strip()
+    if (
+        not cleaned.startswith("/")
+        or cleaned.startswith("//")
+        or any(ch in cleaned for ch in ("?", "#", "\\"))
+        or any(ch.isspace() for ch in cleaned)
+    ):
+        raise ValueError(f"Invalid --shiny-path {raw_path!r}: expected a clean root-relative path like /shiny/ or /ares/shiny/")
+    segments = [seg for seg in cleaned.split("/") if seg]
+    if not segments or any(seg in (".", "..") for seg in segments):
+        raise ValueError(f"Invalid --shiny-path {raw_path!r}: must contain at least one non-traversal path segment")
+    return "/" + "/".join(segments) + "/"
+
+
+def _safe_path_segment(value: Any) -> str:
+    if isinstance(value, bool) or value is None:
+        return ""
+    if isinstance(value, int):
+        text = str(value)
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        return ""
+    if not text or text in (".", "..") or not _SAFE_SEGMENT_RE.fullmatch(text):
+        return ""
+    return text
+
+
+def _count_dqd_errors(checks: list[Any]) -> int:
+    errors = 0
+    for item in checks:
+        if not isinstance(item, dict):
+            continue
+        val = item.get("isError")
+        if val is True:
+            errors += 1
+        elif isinstance(val, (int, float)) and not isinstance(val, bool) and val != 0:
+            errors += 1
+        elif isinstance(val, str) and val.strip().lower() in ("1", "true"):
+            errors += 1
+    return errors
 
 
 def load_secret(env_name: str | None, file_path: str | None) -> str:
@@ -99,9 +149,12 @@ def _http_request(
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             return resp.status, hdrs, resp.read()
     except HTTPError as exc:
-        hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
-        data = exc.read() if exc.fp else b""
-        return exc.code, hdrs, data
+        try:
+            hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+            data = exc.read() if exc.fp else b""
+            return exc.code, hdrs, data
+        finally:
+            exc.close()
 
 
 def run_checks(
@@ -112,6 +165,7 @@ def run_checks(
     webapi_token: str = "",
     ares_cookie: str = "",
     check_shiny: bool = False,
+    shiny_path: str = "/shiny/",
     require_auth: bool = False,
     require_dqd: bool = False,
     allow_insecure_http_auth: bool = False,
@@ -120,6 +174,7 @@ def run_checks(
 ) -> list[CheckResult]:
     results: list[CheckResult] = []
     is_http = urlsplit(base_url).scheme == "http"
+    normalized_shiny_path = validate_shiny_path(shiny_path) if check_shiny else ""
 
     if is_http and (webapi_token or ares_cookie) and not allow_insecure_http_auth:
         raise ValueError(
@@ -206,29 +261,34 @@ def run_checks(
 
     # 4. Optional Shiny ForwardAuth checks
     if check_shiny:
+        shiny_prefix = normalized_shiny_path.rstrip("/")
         try:
             status, hdrs, _ = req(
-                "/shiny/",
+                normalized_shiny_path,
                 headers={"Accept": "text/html", "Sec-Fetch-Mode": "navigate"},
             )
             loc = hdrs.get("location", "")
             loc_parts = urlsplit(loc)
             next_param = (parse_qs(loc_parts.query).get("next") or [""])[0]
-            ok = status in (302, 307) and "/jh-auth/ares-login" in loc_parts.path and next_param.startswith("/shiny")
+            ok = (
+                status in (302, 307)
+                and "/jh-auth/ares-login" in loc_parts.path
+                and (next_param == shiny_prefix or next_param.startswith(normalized_shiny_path))
+            )
             results.append(CheckResult(
                 "shiny_unauth_browser_redirect",
                 ok,
-                f"GET /shiny/ (HTML) -> HTTP {status}, Location={loc!r}",
+                f"GET {normalized_shiny_path} (HTML) -> HTTP {status}, Location={loc!r}",
             ))
         except (URLError, OSError) as exc:
             results.append(CheckResult("shiny_unauth_browser_redirect", False, f"request error: {exc}"))
 
         try:
-            status, _, _ = req("/shiny/", headers={"Accept": "application/json"})
+            status, _, _ = req(normalized_shiny_path, headers={"Accept": "application/json"})
             results.append(CheckResult(
                 "shiny_unauth_api_401",
                 status == 401,
-                f"GET /shiny/ (JSON) -> HTTP {status} (expected 401)",
+                f"GET {normalized_shiny_path} (JSON) -> HTTP {status} (expected 401)",
             ))
         except (URLError, OSError) as exc:
             results.append(CheckResult("shiny_unauth_api_401", False, f"request error: {exc}"))
@@ -355,18 +415,51 @@ def run_checks(
         except (URLError, OSError, json.JSONDecodeError) as exc:
             results.append(CheckResult("ares_auth_index_json", False, f"error: {exc}"))
 
+        if check_shiny:
+            try:
+                status, hdrs, body = req(
+                    normalized_shiny_path,
+                    headers={"Cookie": cookie_hdr, "Accept": "text/html"},
+                )
+                ok = (
+                    status == 200
+                    and hdrs.get("x-content-type-options", "").lower() == "nosniff"
+                    and b"<html" in body.lower()
+                )
+                results.append(CheckResult(
+                    "shiny_auth_html",
+                    ok,
+                    f"GET {normalized_shiny_path} (auth) -> HTTP {status}, nosniff={hdrs.get('x-content-type-options')}",
+                ))
+            except (URLError, OSError) as exc:
+                results.append(CheckResult("shiny_auth_html", False, f"error: {exc}"))
+
         if require_dqd:
             try:
-                sources = index_doc.get("sources") or []
+                sources = [s for s in (index_doc.get("sources") or []) if isinstance(s, dict)]
                 dq_checked = False
                 dq_ok = False
                 dq_detail = "no releases found in index.json"
-                if sources and isinstance(sources[0], dict):
-                    cdm_key = sources[0].get("cdmSourceKey")
-                    releases = sources[0].get("releases") or []
-                    if cdm_key and releases and isinstance(releases[0], dict):
-                        rel_id = releases[0].get("releaseId")
-                        if rel_id:
+                selected_source = next(
+                    (
+                        s
+                        for s in sources
+                        if (s.get("cdm_source_key") or s.get("cdmSourceKey")) == source_key
+                    ),
+                    sources[0] if sources else None,
+                )
+                if selected_source is not None:
+                    raw_cdm_key = selected_source.get("cdm_source_key") or selected_source.get("cdmSourceKey")
+                    releases = [r for r in (selected_source.get("releases") or []) if isinstance(r, dict)]
+                    if raw_cdm_key is not None and releases:
+                        raw_rel_id = releases[0].get("release_id")
+                        if raw_rel_id is None:
+                            raw_rel_id = releases[0].get("releaseId")
+                        cdm_key = _safe_path_segment(raw_cdm_key)
+                        rel_id = _safe_path_segment(raw_rel_id)
+                        if not cdm_key or not rel_id:
+                            dq_detail = "unsafe or missing cdm_source_key/release_id in index.json"
+                        else:
                             dq_checked = True
                             status, _, body = req(
                                 f"/ares/data/{cdm_key}/{rel_id}/dq-result.json",
@@ -374,8 +467,17 @@ def run_checks(
                             )
                             dq_doc = json.loads(body.decode("utf-8")) if status == 200 else {}
                             checks = dq_doc.get("CheckResults") if isinstance(dq_doc, dict) else None
-                            dq_ok = status == 200 and isinstance(checks, list) and len(checks) >= 1
-                            dq_detail = f"GET /ares/data/{cdm_key}/{rel_id}/dq-result.json -> HTTP {status}, checks={len(checks) if isinstance(checks, list) else 0}"
+                            is_errors = _count_dqd_errors(checks) if isinstance(checks, list) else 0
+                            dq_ok = (
+                                status == 200
+                                and isinstance(checks, list)
+                                and len(checks) >= 1
+                                and is_errors == 0
+                            )
+                            dq_detail = (
+                                f"GET /ares/data/{cdm_key}/{rel_id}/dq-result.json -> HTTP {status}, "
+                                f"checks={len(checks) if isinstance(checks, list) else 0}, is_errors={is_errors}"
+                            )
                 results.append(CheckResult("ares_auth_dqd_result", dq_checked and dq_ok, dq_detail))
             except (URLError, OSError, json.JSONDecodeError) as exc:
                 results.append(CheckResult("ares_auth_dqd_result", False, f"error: {exc}"))
@@ -392,7 +494,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--token-file", default=None, help="File holding WebAPI Bearer JWT")
     p.add_argument("--ares-cookie-env", default="ARES_SESSION_COOKIE", help="Env var holding Ares session cookie")
     p.add_argument("--ares-cookie-file", default=None, help="File holding Ares session cookie")
-    p.add_argument("--check-shiny", action="store_true", help="Also verify /shiny/ ForwardAuth fail-closed behavior")
+    p.add_argument("--check-shiny", action="store_true", help="Also verify Shiny ForwardAuth fail-closed and authenticated HTML behavior")
+    p.add_argument(
+        "--shiny-path",
+        default="/shiny/",
+        help="Root-relative Shiny path to verify when --check-shiny is set (default: /shiny/; e.g. /ares/shiny/)",
+    )
     p.add_argument("--require-auth", action="store_true", help="Fail if WebAPI token or Ares cookie is missing")
     p.add_argument("--require-dqd", action="store_true", help="Require latest Ares release dq-result.json with CheckResults (requires Ares cookie)")
     p.add_argument("--allow-insecure-http-auth", action="store_true", help="Allow sending credentials over plaintext http:// (localhost port-forward / tests only)")
@@ -416,6 +523,7 @@ def main(argv: list[str] | None = None) -> int:
         webapi_token=webapi_token,
         ares_cookie=ares_cookie,
         check_shiny=args.check_shiny,
+        shiny_path=args.shiny_path,
         require_auth=args.require_auth,
         require_dqd=args.require_dqd,
         allow_insecure_http_auth=args.allow_insecure_http_auth,
