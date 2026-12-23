@@ -31,6 +31,23 @@ def _helm_template(args: list[str]) -> list[dict]:
 
 @unittest.skipUnless(HELM, "helm binary not available on PATH")
 class OmopHelmRenderTest(unittest.TestCase):
+    def test_training_portal_is_separate_from_raw_cdm(self):
+        args = ["omop", "charts/omop", "--set", "existingSecret=external",
+                "--set", "cdmPostgres.enabled=true"]
+        def manifests(extra):
+            return {(doc["kind"], doc["metadata"]["name"]): doc
+                    for doc in _helm_template(args + extra)}
+        before = manifests([])
+        after = manifests(["--set", "cdmPostgres.allowTrainingPortal=true"])
+        policy = after.pop(("NetworkPolicy", "omop-training-portal"))
+        self.assertEqual(before, after)
+        rule, = policy["spec"]["ingress"]
+        peer, = rule["from"]
+        self.assertEqual(peer["podSelector"]["matchLabels"]["app"], "d2e-trex")
+        self.assertEqual(peer["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+                         "data2evidence")
+        self.assertEqual(rule["ports"], [{"protocol": "TCP", "port": 5432}])
+
     def test_private_bootstrap_enforces_isolation_roles_and_retention(self):
         docs = _helm_template(
             [

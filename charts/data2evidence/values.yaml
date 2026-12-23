@@ -19,6 +19,7 @@ storageClassName: standard
 # database bootstrapper, and identity provider; legacy Logto and Docker-socket
 # dataflow workers are intentionally excluded).
 images:
+  gateway: caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
   trex: ghcr.io/ohdsi/d2e-trex:0.19.0-beta@sha256:0c3794407205d35ab8e528b9fc1c48104dcdb0f97b3275bfadf89ab59b3a53ee
   postgres: postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
 
@@ -29,7 +30,13 @@ images:
 #   - postgres-admin-password
 #   - postgres-password
 #   - trex-sql-password
-#   - db-credentials-private-key
+#   - db-credentials-private-key (PKCS8 PEM)
+#   - db-credentials-public-key (JSON object with Internal SPKI PEM and DataPlatform)
+#   - pg-manager-password, trex-root-key, auth-secret
+#   - oidc-client-secret, service-client-secret, data-client-secret
+# Optional after first startup: service-role-key and seed-user (JSON).
+# Use distinct random hex passwords for URI and JSON expansion and a base64
+# encoded 32-byte trex-root-key. See README.md for the private bootstrap.
 existingSecret: ""
 secrets: {}
 

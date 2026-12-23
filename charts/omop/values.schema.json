@@ -27,6 +27,7 @@
         "enabled": { "type": "boolean" },
         "allowJupyterNotebooks": { "type": "boolean" },
         "allowData2Evidence": { "type": "boolean" },
+        "allowTrainingPortal": { "type": "boolean" },
         "allowAresReporter": { "type": "boolean" },
         "allowReaderResults": { "type": "boolean" },
         "allowReaderScratchWrite": { "type": "boolean" },

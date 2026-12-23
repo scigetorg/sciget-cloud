@@ -19,12 +19,17 @@ spec:
       labels:
         app: d2e-trex
         {{- include "d2e.labels" . | nindent 8 }}
-      {{- if $secretChecksum }}
       annotations:
+        checksum/gateway: {{ .Files.Get "files/Caddyfile" | sha256sum | quote }}
+      {{- if $secretChecksum }}
         checksum/secret: {{ $secretChecksum | quote }}
       {{- end }}
     spec:
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      hostAliases:
+        - ip: "127.0.0.1"
+          hostnames: ["d2e-trex.d2e.local", "d2e-trex"]
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -45,6 +50,11 @@ spec:
             capabilities:
               drop:
                 - ALL
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              mkdir -p /usr/src/data/flow_staging
+              exec /usr/src/entrypoint.sh
           ports:
             - name: http
               containerPort: 33001
@@ -82,6 +92,33 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: db-credentials-private-key
+            - name: PUBLIC_HOST
+              value: {{ required "domain is required for portal callbacks" .Values.domain | quote }}
+            {{- $keys := dict
+                "PG_SUPER_PASSWORD" "postgres-admin-password"
+                "PG_MANAGE_PASSWORD" "pg-manager-password"
+                "TREX_ROOT_KEY" "trex-root-key"
+                "BETTER_AUTH_SECRET" "auth-secret"
+                "TREX_OIDC_CLIENT_SECRET" "oidc-client-secret"
+                "IDP__ALP_SVC__CLIENT_SECRET" "service-client-secret"
+                "LOGTO__D2E_DATA__CLIENT_SECRET" "data-client-secret"
+                "DB_CREDENTIALS__PUBLIC_KEYS" "db-credentials-public-key"
+                "TREX__SERVICE_ROLE_KEY" "service-role-key"
+                "D2E__SEED_USER" "seed-user" }}
+            {{- range $name, $key := $keys }}
+            - name: {{ $name }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ $key }}
+                  {{- if has $key (list "service-role-key" "seed-user") }}
+                  optional: true
+                  {{- end }}
+            {{- end }}
+            {{- range $name, $value := .Files.Get "files/trex-env.yaml" | fromYaml }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
             {{- if (.Values.cdmDatabase).enabled }}
             - name: OMOP_CDM_PGHOST
               value: {{ .Values.cdmDatabase.host | quote }}
@@ -99,8 +136,15 @@ spec:
                   key: cdm-password
             {{- end }}
             {{- end }}
+          startupProbe:
+            httpGet:
+              path: /trex/_internal/health
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
           readinessProbe:
-            tcpSocket:
+            httpGet:
+              path: /trex/_internal/health
               port: http
             initialDelaySeconds: 15
             periodSeconds: 10
@@ -113,12 +157,56 @@ spec:
             {{- toYaml .Values.resources.trex | nindent 12 }}
           volumeMounts:
             - name: trex-data
-              mountPath: /var/lib/trex
+              mountPath: /usr/src/data
             - name: cert-dir
               mountPath: /usr/src/cert
             - name: tmp
               mountPath: /tmp
+        - name: gateway
+          image: {{ .Values.images.gateway | quote }}
+          # The image binary requests CAP_NET_BIND_SERVICE. Copy only the
+          # executable bytes so the high-port gateway needs no capabilities.
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              cat /usr/bin/caddy > /work/caddy
+              chmod 700 /work/caddy
+              export XDG_DATA_HOME=/work XDG_CONFIG_HOME=/work
+              exec /work/caddy run --config /etc/caddy/Caddyfile
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: portal
+              containerPort: 9090
+          readinessProbe:
+            httpGet:
+              path: /d2e/portal/
+              port: portal
+            timeoutSeconds: 4
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: work
+              mountPath: /work
+            - name: gateway
+              mountPath: /etc/caddy
+              readOnly: true
       volumes:
+        - name: work
+          emptyDir:
+            sizeLimit: 128Mi
+        - name: gateway
+          configMap:
+            name: d2e-gateway
         - name: trex-data
           persistentVolumeClaim:
             claimName: d2e-trex-data
@@ -140,4 +228,4 @@ spec:
   ports:
     - name: http
       port: 33001
-      targetPort: http
+      targetPort: portal

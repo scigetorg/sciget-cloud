@@ -72,6 +72,8 @@ cdmPostgres:
   # Allow Data2Evidence pods in data2evidence namespace to reach omop-cdm-postgres:5432
   # using the dedicated least-privilege `omop_d2e` role (never reusing `omop_webapi`).
   allowData2Evidence: false
+  # Network only. Provision the restricted training views separately.
+  allowTrainingPortal: false
   # Provision the dedicated least-privilege `omop_ares` reporting DB role (read-only on
   # cdm/vocab, write on results/scratch) used by ares.indexerJob. Automatically enabled
   # whenever ares.indexerJob.enabled=true (requires Secret key `cdm-ares-password`).

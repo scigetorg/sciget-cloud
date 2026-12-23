@@ -28,7 +28,7 @@ values: |
   {{- end }}
   {{- with .cdmPostgres }}
   cdmPostgres:
-    {{- toYaml (pick . "enabled" "database" "sourceKey" "sourceName" "schemas" "allowJupyterNotebooks" "jupyterPodLabels" "allowData2Evidence" "allowAresReporter" "allowReaderResults" "allowReaderScratchWrite" "roleLimits" "persistence" "resources" "bootstrapJob" "seedJob") | nindent 4 }}
+    {{- toYaml (pick . "enabled" "database" "sourceKey" "sourceName" "schemas" "allowJupyterNotebooks" "jupyterPodLabels" "allowData2Evidence" "allowTrainingPortal" "allowAresReporter" "allowReaderResults" "allowReaderScratchWrite" "roleLimits" "persistence" "resources" "bootstrapJob" "seedJob") | nindent 4 }}
   {{- end }}
   {{- with .atlas }}
   atlas:
