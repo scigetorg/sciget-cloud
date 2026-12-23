@@ -75,6 +75,8 @@ cdmPostgres:
   # Allow Data2Evidence pods in data2evidence namespace to reach omop-cdm-postgres:5432
   # using the dedicated least-privilege `omop_d2e` role (never reusing `omop_webapi`).
   allowData2Evidence: false
+  # Network only. Provision the restricted training views separately.
+  allowTrainingPortal: false
   # Provision the dedicated least-privilege `omop_ares` reporting DB role (read-only on
   # cdm/vocab, write on results/scratch) used by ares.indexerJob. Automatically enabled
   # whenever ares.indexerJob.enabled=true (requires Secret key `cdm-ares-password`).
@@ -145,6 +147,7 @@ cdmPostgres:
 # OHDSI ATLAS 3 + WebAPI 3 + dedicated WebAPI PostgreSQL database.
 atlas:
   enabled: true
+  blockDownloads: false
   webapiJavaOpts: "-Xms1g -Xmx2g"
   # Keep false for offline/air-gapped Phase 1 training unless TrexSQL plugin is needed.
   trexsqlEnabled: false
@@ -204,6 +207,13 @@ auth:
 # OHDSI Ares static web UI serving Achilles + DataQualityDashboard + AresIndexer
 # JSON outputs at https://<domain>/ares/.
 ares:
+  # Curated Shiny Server app behind the same JupyterHub ForwardAuth as Ares.
+  shiny:
+    enabled: false
+    image: rocker/shiny:4.5.2@sha256:f42fc6fc08cc8b9842bf055fd72ed726e7d738e6a8191a886f8d68ea6cdc27ba
+    resources:
+      requests: {cpu: 100m, memory: 128Mi}
+      limits: {cpu: "1", memory: 768Mi}
   enabled: true
   # Fail-closed: never expose Ares publicly without JupyterHub ForwardAuth
   # unless explicitly opted into allowPublicReadOnly (NOT recommended for Phase 1).

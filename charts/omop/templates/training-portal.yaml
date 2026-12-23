@@ -1,0 +1,26 @@
+{{- if and .Values.networkPolicy.enabled .Values.cdmPostgres.enabled .Values.cdmPostgres.allowTrainingPortal }}
+# Separate from allowData2Evidence, which provisions access to the raw CDM.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-training-portal
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: omop-cdm-postgres
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ default "data2evidence" .Values.networkPolicy.data2evidenceNamespace | quote }}
+          podSelector:
+            matchLabels:
+              app: d2e-trex
+              app.kubernetes.io/part-of: data2evidence
+      ports:
+        - protocol: TCP
+          port: 5432
+{{- end }}

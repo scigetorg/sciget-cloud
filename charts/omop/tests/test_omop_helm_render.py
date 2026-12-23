@@ -31,6 +31,23 @@ def _helm_template(args: list[str]) -> list[dict]:
 
 @unittest.skipUnless(HELM, "helm binary not available on PATH")
 class OmopHelmRenderTest(unittest.TestCase):
+    def test_training_portal_is_separate_from_raw_cdm(self):
+        args = ["omop", "charts/omop", "--set", "existingSecret=external",
+                "--set", "cdmPostgres.enabled=true"]
+        def manifests(extra):
+            return {(doc["kind"], doc["metadata"]["name"]): doc
+                    for doc in _helm_template(args + extra)}
+        before = manifests([])
+        after = manifests(["--set", "cdmPostgres.allowTrainingPortal=true"])
+        policy = after.pop(("NetworkPolicy", "omop-training-portal"))
+        self.assertEqual(before, after)
+        rule, = policy["spec"]["ingress"]
+        peer, = rule["from"]
+        self.assertEqual(peer["podSelector"]["matchLabels"]["app"], "d2e-trex")
+        self.assertEqual(peer["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+                         "data2evidence")
+        self.assertEqual(rule["ports"], [{"protocol": "TCP", "port": 5432}])
+
     def test_private_bootstrap_enforces_isolation_roles_and_retention(self):
         docs = _helm_template(
             [
@@ -127,6 +144,8 @@ class OmopHelmRenderTest(unittest.TestCase):
         cfg = json.loads(atlas_cm["config-local.json"])
         self.assertTrue(cfg["userAuthenticationEnabled"])
         self.assertFalse(cfg["enableSkipLogin"])
+        self.assertNotIn("atlas-sso.js", atlas_cm)
+        self.assertNotIn("atlas-sso.js", atlas_cm["Caddyfile"])
 
         # All PVCs are prune/delete protected.
         for pvc_name in (
@@ -496,6 +515,179 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertEqual(len(d2e_peers), 1)
         self.assertEqual(d2e_peers[0]["podSelector"]["matchLabels"], {"app": "d2e-trex"})
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js required to exercise ATLAS browser script")
+    def test_atlas_sso_browser_behavior(self):
+        subprocess.run(["node", "charts/omop/tests/atlas-sso.test.cjs"], cwd=REPO_ROOT, check=True)
+
+    def test_atlas_sso_only_in_jupyterhub_mode(self):
+        for oidc in (False, True):
+            with self.subTest(oidc=oidc):
+                docs = _helm_template([
+                    "omop", "charts/omop", "--set", "existingSecret=omop-secrets",
+                    "--set", "domain=omop.example.org,email=ops@example.org,ingress.enabled=true",
+                    "--set", "jupyterhubAuth.hubPublicUrl=https://hub.example.org",
+                    "--set", "jupyterhubAuth.enabled=true" if oidc else "auth.allowPublicDbAuth=true",
+                ])
+                by_name = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+                data = by_name["ConfigMap", "omop-atlas3-config"]["data"]
+                pod = by_name["Deployment", "omop-atlas3"]["spec"]["template"]["spec"]
+                mounts = {m["mountPath"]: m for m in pod["containers"][0]["volumeMounts"]}
+                self.assertEqual("atlas-sso.js" in data, oidc)
+                self.assertEqual("/srv/atlas/atlas-sso.js" in mounts, oidc)
+                self.assertEqual("/atlas/atlas-sso.js" in data["Caddyfile"], oidc)
+                if oidc:
+                    mount = mounts["/srv/atlas/atlas-sso.js"]
+                    self.assertTrue(mount["readOnly"])
+                    self.assertEqual(mount["subPath"], "atlas-sso.js")
+                    self.assertEqual(data["atlas-sso.js"], (REPO_ROOT / "charts/omop/files/atlas-sso.js").read_text())
+                    self.assertIn("script-src 'self'", data["Caddyfile"])
+                    self.assertIn("path /config/plugins.json", data["Caddyfile"])
+                    self.assertIn("not file /plugins/", data["Caddyfile"])
+
+    def test_shiny_requires_authenticated_ares_and_only_uses_read_only_reports(self):
+        base = ["omop", "charts/omop", "--set", "existingSecret=example-secret,ares.shiny.enabled=true",
+                "--set", "domain=omop.example.org,email=ops@example.org,ares.ingress.enabled=true",
+                "--set", "jupyterhubAuth.enabled=true,jupyterhubAuth.hubPublicUrl=https://hub.example.org"]
+        for override in ("ares.allowPublicReadOnly=true", "ares.ingress.enabled=false",
+                         "jupyterhubAuth.enabled=false", "networkPolicy.enabled=false"):
+            with self.assertRaises(AssertionError):
+                _helm_template([*base, "--set", override])
+        docs = _helm_template(base)
+        by_name = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+        pod = by_name["Deployment", "omop-ares"]["spec"]["template"]["spec"]
+        shiny = next(c for c in pod["containers"] if c["name"] == "shiny")
+        self.assertIn("@sha256:", shiny["image"])
+        self.assertTrue(shiny["securityContext"]["readOnlyRootFilesystem"])
+        self.assertTrue(next(m for m in shiny["volumeMounts"] if m["name"] == "ares-data")["readOnly"])
+        cfg = by_name["ConfigMap", "omop-ares-config"]["data"]
+        self.assertIn("listen 3838 127.0.0.1", cfg["shiny-server.conf"])
+        self.assertIn("location ^~ /ares/shiny/", cfg["nginx.conf"])
+        self.assertIn('proxy_set_header Cookie "";', cfg["nginx.conf"])
+        self.assertIn('proxy_set_header Authorization "";', cfg["nginx.conf"])
+        self.assertEqual([p["port"] for p in by_name["Service", "omop-ares"]["spec"]["ports"]], [8080])
+
+    def test_download_controls_are_scoped_in_parent_and_child_charts(self):
+        ex = REPO_ROOT / "examples" / "openstack-magnum"
+        docs = _helm_template([
+            "apps", "charts/apps", "-n", "argo",
+            "-f", str(ex / "config.yaml"), "-f", str(ex / "org.yaml"),
+            "-f", str(ex / "server.yaml"), "-f", str(ex / "alerts.yaml"),
+            "--set", "omop.enabled=true,omop.atlas.blockDownloads=true",
+            "--set", "omop.ares.ingress.enabled=true,omop.jupyterhubAuth.enabled=true,omop.ares.shiny.enabled=true",
+            "--set", "jupyter.disableDownloadUI.enabled=true,jupyter.disableDownloadUI.blockFileRoutes=true",
+            "--set", "jupyter.disableDownloadUI.onlyForImages[0]=registry.example.org/omop",
+        ])
+        def child_values(name):
+            app = next(d for d in docs if d["metadata"]["name"] == name)
+            return yaml.safe_load(next(s["helm"]["values"] for s in app["spec"]["sources"]
+                                       if s.get("path") == "charts/" + name))
+
+        self.assertTrue(child_values("omop")["atlas"]["blockDownloads"])
+        self.assertTrue(child_values("omop")["ares"]["shiny"]["enabled"])
+        hub = child_values("jupyter")["jupyterhub"]
+        self.assertTrue(hub["singleuser"]["extraEnv"]["SCIDESKTOP_SHINY_URL"].endswith("/ares/shiny/"))
+        self.assertNotIn("SCIDESKTOP_DISABLE_DOWNLOADS", hub["singleuser"].get("extraEnv", {}))
+        self.assertEqual(hub["custom"]["disableDownloadUI"], {
+            "enabled": True, "onlyForImages": ["registry.example.org/omop"], "blockFileRoutes": True,
+        })
+        for enabled in (True, False):
+            docs = _helm_template([
+                "omop", "charts/omop", "--set", "existingSecret=omop-secrets",
+                "--set", f"atlas.blockDownloads={str(enabled).lower()}",
+            ])
+            config = next(d["data"]["Caddyfile"] for d in docs if d["metadata"]["name"] == "omop-atlas3-config")
+            self.assertEqual("sandbox allow-scripts" in config, enabled)
+            self.assertNotIn("allow-downloads", config)
+            self.assertEqual(".chart-export-controls" in config, enabled)
+            self.assertNotIn("atlas-sso.js", config)
+
+        # Mutual exclusion: cannot enable both omop.ares.shiny and standalone omop.shiny ingress simultaneously.
+        conflict = subprocess.run(
+            [
+                "helm", "template", "apps", "charts/apps", "-n", "argo",
+                "-f", str(ex / "config.yaml"), "-f", str(ex / "org.yaml"),
+                "-f", str(ex / "server.yaml"), "-f", str(ex / "alerts.yaml"),
+                "--set", "omop.enabled=true,omop.ares.ingress.enabled=true,omop.jupyterhubAuth.enabled=true",
+                "--set", "omop.ares.shiny.enabled=true,omop.shiny.enabled=true,omop.shiny.ingress.enabled=true",
+            ],
+            cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(conflict.returncode, 0)
+
+        # Standalone charts/omop also rejects enabling both ares.shiny and shiny simultaneously.
+        standalone_conflict = subprocess.run(
+            [
+                "helm", "template", "omop", "charts/omop", "-n", "omop",
+                "--set", "existingSecret=omop-secrets,domain=omop.example.org,email=ops@example.org",
+                "--set", "ares.ingress.enabled=true,jupyterhubAuth.enabled=true,jupyterhubAuth.hubPublicUrl=https://hub.example.org",
+                "--set", "ares.shiny.enabled=true,shiny.enabled=true",
+            ],
+            cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(standalone_conflict.returncode, 0)
+
+        # Data2Evidence roleName/roleGroups override omop.jupyterhubAuth on data2evidenceOAuth.
+        d2e_roles_docs = _helm_template([
+            "apps", "charts/apps", "-n", "argo",
+            "-f", str(ex / "config.yaml"), "-f", str(ex / "org.yaml"),
+            "-f", str(ex / "server.yaml"), "-f", str(ex / "alerts.yaml"),
+            "--set", "omop.enabled=true,omop.jupyterhubAuth.enabled=true",
+            "--set", "omop.jupyterhubAuth.roleName=omop-role,omop.jupyterhubAuth.roleGroups[0]=omop-group",
+            "--set", "data2evidence.enabled=true,data2evidence.jupyterhubAuth.enabled=true",
+            "--set", "data2evidence.jupyterhubAuth.roleName=d2e-role,data2evidence.jupyterhubAuth.roleGroups[0]=d2e-group",
+        ])
+        d2e_jup = next(d for d in d2e_roles_docs if d["metadata"]["name"] == "jupyter")
+        d2e_jup_vals = yaml.safe_load(
+            next(s["helm"]["values"] for s in d2e_jup["spec"]["sources"] if s.get("path") == "charts/jupyter")
+        )
+        self.assertEqual(d2e_jup_vals["jupyterhub"]["custom"]["data2evidenceOAuth"]["roleName"], "d2e-role")
+        self.assertEqual(d2e_jup_vals["jupyterhub"]["custom"]["data2evidenceOAuth"]["roleGroups"], ["d2e-group"])
+
+    def test_jupyter_omop_mounts_hook_executes_cleanly_for_default_and_download_only_configs(self):
+        import asyncio
+        from types import SimpleNamespace
+
+        jup_vals = yaml.safe_load((REPO_ROOT / "charts/jupyter/values.yaml").read_text())
+        hook_src = jup_vals["jupyterhub"]["hub"]["extraConfig"]["omop-mounts"]
+
+        def run_hook(cfg_map: dict):
+            def _get_config(key, default=None):
+                return cfg_map.get(key, default)
+
+            c = SimpleNamespace(KubeSpawner=SimpleNamespace(modify_pod_hook=None))
+            ns = {"c": c, "get_config": _get_config}
+            exec(compile(hook_src, "omop-mounts", "exec"), ns)
+            return c.KubeSpawner.modify_pod_hook
+
+        # 1. Chart defaults / empty config (non-OMOP cluster) must NOT raise NameError.
+        self.assertIsNone(run_hook({}))
+
+        # 2. Only disableDownloadUI enabled (no OMOP storage/CDM/agents) installs hook and trims image names.
+        hook = run_hook({
+            "custom.disableDownloadUI": {
+                "enabled": True,
+                "onlyForImages": ["  ghcr.io/scigetorg/omopdesktop  "],
+                "blockFileRoutes": True,
+            }
+        })
+        self.assertIsNotNone(hook)
+
+        def make_pod(image: str):
+            ct = SimpleNamespace(name="notebook", image=image, env=[], volume_mounts=[])
+            return SimpleNamespace(
+                metadata=SimpleNamespace(labels={}),
+                spec=SimpleNamespace(containers=[ct], init_containers=[], volumes=[]),
+            )
+
+        matched_pod = asyncio.run(hook(SimpleNamespace(), make_pod("ghcr.io/scigetorg/omopdesktop:v1")))
+        matched_env = {e.name: e.value for e in matched_pod.spec.containers[0].env}
+        self.assertEqual(matched_env["SCIDESKTOP_DISABLE_DOWNLOADS"], "true")
+        self.assertEqual(matched_env["NEURODESKTOP_DISABLE_DOWNLOADS"], "true")
+
+        other_pod = asyncio.run(hook(SimpleNamespace(), make_pod("ghcr.io/scigetorg/datadesktop:v1")))
+        other_env = {e.name: e.value for e in other_pod.spec.containers[0].env}
+        self.assertNotIn("SCIDESKTOP_DISABLE_DOWNLOADS", other_env)
+
     def test_apps_atlas_url_matches_auth_mode_and_atlas_provider(self):
         ex = REPO_ROOT / "examples" / "openstack-magnum"
         base = [
@@ -800,6 +992,10 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertIn(("ConfigMap", "omop-ares-indexer-script"), by_kn)
         script_text = by_kn[("ConfigMap", "omop-ares-indexer-script")]["data"]["ares_index.R"]
         self.assertIn("AresIndexer::buildNetworkIndex", script_text)
+        self.assertIn("ares_checks.R", by_kn[("ConfigMap", "omop-ares-indexer-script")]["data"])
+        self.assertIn("set_person_total(", script_text)
+        self.assertIn("validate_dqd(dqd$CheckResults", script_text)
+        self.assertIn("cdmVersion = dqd_cdm_ver", script_text.split("executeDqChecks(", 1)[1])
         self.assertIn("^[a-z_][a-z0-9_]*$", script_text)
 
         job = by_kn[("Job", "omop-ares-indexer-1")]

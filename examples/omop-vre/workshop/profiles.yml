@@ -1,0 +1,7 @@
+omop_workshop:
+  target: local
+  outputs:
+    local:
+      type: duckdb
+      path: workshop.duckdb
+      threads: 1

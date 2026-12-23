@@ -1,0 +1,7 @@
+name: omop_workshop
+version: "1.0.0"
+config-version: 2
+profile: omop_workshop
+models:
+  omop_workshop:
+    +materialized: table

@@ -5,6 +5,14 @@
     "domain": { "type": "string" },
     "email": { "type": "string" },
     "existingSecret": { "type": "string" },
+    "jupyterhubAuth": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "hubPublicUrl": { "type": "string", "pattern": "^(https://[a-zA-Z0-9.-]+)?$" },
+        "image": { "type": "string", "pattern": "@sha256:[a-f0-9]{64}$" }
+      }
+    },
     "cdmDatabase": {
       "type": "object",
       "properties": {

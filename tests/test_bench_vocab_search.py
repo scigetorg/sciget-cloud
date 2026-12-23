@@ -61,6 +61,19 @@ class BenchVocabSearchTests(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
 
+    def test_training_smoke_requires_anonymous_denial_and_both_searches(self):
+        args = ["--base-url", f"http://127.0.0.1:{self.port}/WebAPI",
+                "--source-key", "TEST_CDM", "--smoke-test"]
+        with patch.dict("os.environ", {"WEBAPI_BEARER_TOKEN": _MockWebAPIHandler.expected_token}):
+            self.assertEqual(bench.main(args), 0)
+            for failure in [(False, 1, 0, "HTTP 500"), (True, 1, 0, None)]:
+                with patch.object(bench, "run_webapi_query", side_effect=[
+                    (False, 1, 0, "HTTP 401"), (True, 1, 1, None), failure,
+                ]) as query:
+                    self.assertEqual(bench.main(args), 1)
+                    self.assertEqual([call.args[1] for call in query.call_args_list],
+                                     ["aspirin", "aspirin", "diabetes"])
+
     def test_webapi_benchmark_pass_and_json_output(self) -> None:
         buf = io.StringIO()
         with (

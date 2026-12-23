@@ -1,0 +1,94 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+# The published 0.19 image still calls openidDirect through a gateway that
+# already exchanges the IdP token. Match the corrected upstream WebAPI.ts.
+:9091 {
+	bind 127.0.0.1
+	rewrite /WebAPI/user/login/openidDirect /WebAPI/user/me
+	reverse_proxy /WebAPI/* 127.0.0.1:33001
+}
+
+:9090 {
+	redir / /d2e/portal/ 302
+	# Use the authenticated WebAPI for counts from existing Achilles results.
+	@counts {
+		method POST
+		path_regexp counts ^/d2e/d2e-webapi/cdmresults/([0-9a-f-]{36})/conceptRecordCount$
+		header Authorization "Bearer *"
+	}
+	handle @counts {
+		rewrite * /WebAPI/cdmresults/{re.counts.1}/conceptRecordCount
+		reverse_proxy 127.0.0.1:33001 {
+			header_up X-Forwarded-Proto https
+		}
+	}
+	# Keep administration, account creation, plugin management and direct
+	# database endpoints private. The IdP and application still validate
+	# credentials and enforce dataset membership on each protected request.
+	{{ if .Values.jupyterhubAuth.enabled }}
+	# Finish Trex logout before returning to the Hub. Sending users to the
+	# portal immediately would sign them back in using their Hub session.
+	handle /trex/oidc/oauth2/end-session {
+		header Referrer-Policy no-referrer
+		reverse_proxy 127.0.0.1:33001 {
+			header_up X-Forwarded-Proto https
+			header_down Location "{{ .Values.jupyterhubAuth.hubPublicUrl }}/hub/home"
+		}
+	}
+	@hub path /d2e/oauth/token /jh-auth/authorize /jh-auth/callback /d2e-login/
+	handle @hub {
+		reverse_proxy 127.0.0.1:9081
+	}
+	{{ end }}
+	@portal path /resources/* /mri/* /d2e/portal /d2e/portal/* /trex/oidc/oauth2/authorize /trex/oidc/.well-known/openid-configuration /trex/auth/v1/settings {{ if .Values.jupyterhubAuth.enabled }}/trex/auth/v1/authorize /trex/auth/v1/callback{{ else }}/trex/oidc/oauth2/end-session /d2e/oauth/* /d2e-login/* /trex/auth/v1/token /trex/auth/v1/sync-cookie{{ end }} /trex/auth/v1/logout /d2e/system-portal/config/public/* /d2e/system-portal/feature/list /d2e/system-portal/dataset/public/list
+	handle @portal {
+		reverse_proxy 127.0.0.1:33001 {
+			header_up X-Forwarded-Proto https
+		}
+	}
+	# On the landing page v0.19 requests the active dataset before the
+	# researcher has selected one. Only the exact empty selection has no
+	# content. Require a valid session and forward all real IDs unchanged.
+	@unselected {
+		method GET
+		path /d2e/system-portal/dataset
+		expression `{http.request.uri.query} == "datasetId="`
+	}
+	handle @unselected {
+		forward_auth 127.0.0.1:33001 {
+			uri /d2e/usermgmt/api/me
+			header_up X-Forwarded-Proto https
+		}
+		respond 204
+	}
+	# Opening Account before choosing a dataset also requests releases
+	# with an empty UUID. An authenticated empty selection has no releases.
+	@noReleases {
+		method GET
+		path /d2e/system-portal/dataset/release/list
+		expression `{http.request.uri.query} == "datasetId="`
+	}
+	handle @noReleases {
+		forward_auth 127.0.0.1:33001 {
+			uri /d2e/usermgmt/api/me
+			header_up X-Forwarded-Proto https
+		}
+		header Content-Type application/json
+		respond "[]" 200
+	}
+	@research path /d2e/system-portal/config/types /d2e/system-portal/dataset /d2e/system-portal/dataset/list /d2e/system-portal/dataset/release/list /d2e/system-portal/dataset/resource/list /d2e/usermgmt/api/me /d2e/usermgmt/api/me/* /d2e/usermgmt/api/study/access-request/me /d2e/usermgmt/api/user-group/list /d2e/analytics-svc/* /d2e/pa-config-svc/* /d2e/terminology/* /d2e/d2e-webapi/*
+	handle @research {
+		@anonymous not header Authorization "Bearer *"
+		respond @anonymous 401
+		reverse_proxy 127.0.0.1:33001 {
+			header_up X-Forwarded-Proto https
+		}
+	}
+	handle {
+		respond 403
+	}
+}

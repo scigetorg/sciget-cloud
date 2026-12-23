@@ -99,6 +99,8 @@ egressLockdown:
 
 disableDownloadUI:
   enabled: false
+  onlyForImages: []
+  blockFileRoutes: false
 
 omopStorage:
   onlyForImages: []
@@ -158,7 +160,7 @@ jupyterhub:
     openmetadataOAuthModuleSha256: "2caba7329caf"
     # Kept in sync with sha256(files/omop_oauth.py)[:12] (verified by unit
     # tests) so edits to omop_oauth.py update the Hub Secret and roll the Hub.
-    omopOAuthModuleSha256: "51addda8ec38"
+    omopOAuthModuleSha256: "3ed5c25e9989"
     # Kept in sync with sha256 of files/branding.py + files/branding/* (verified
     # by unit tests) so branding edits update the Hub Secret and roll the Hub.
     brandingAssetsSha256: "1420fe46f392"
@@ -1226,6 +1228,7 @@ jupyterhub:
         from omop_oauth import install as _install_omop_oauth
 
         _install_omop_oauth(c, get_config)
+        _install_omop_oauth(c, get_config, "data2evidence")
       omop-mounts: |
         # Attach optional OMOP VRE read-only PVCs, scoped CDM PGPASSFILE + pod
         # labels, and Phase 1 download-UI ConfigMap by chaining onto
@@ -1313,8 +1316,10 @@ jupyterhub:
             "    f.write(line)\n"
             "os.chmod(str(out), 0o600)\n"
         )
-        _DISABLE_DOWNLOAD_UI = bool(
-            (get_config("custom.disableDownloadUI", {}) or get_config("disableDownloadUI", {}) or {}).get("enabled", False)
+        _DOWNLOAD_CFG = get_config("custom.disableDownloadUI", {}) or get_config("disableDownloadUI", {}) or {}
+        _DOWNLOAD_IMAGES = tuple(
+            s.strip() for s in (_DOWNLOAD_CFG.get("onlyForImages") or [])
+            if isinstance(s, str) and s.strip()
         )
 
         def _omop_prune(pod, vol_name):
@@ -1574,13 +1579,22 @@ jupyterhub:
                     "catalogs.json",
                     "/etc/sciget/catalogs.json",
                 )
-            if _DISABLE_DOWNLOAD_UI:
+            if _DOWNLOAD_CFG.get("enabled") and _omop_matches_prefixes(pod, _DOWNLOAD_IMAGES):
+                _omop_set_env(pod, "SCIDESKTOP_DISABLE_DOWNLOADS", "true")
+                _omop_set_env(pod, "NEURODESKTOP_DISABLE_DOWNLOADS", "true")
+                if _DOWNLOAD_CFG.get("blockFileRoutes"):
+                    policy = "/etc/sciget/jupyter-download-policy"
+                    _omop_attach_ro_cm_dir(pod, "download-policy", "jupyter-disable-download-ui", policy)
+                    notebook = next(ct for ct in pod.spec.containers if ct.name == "notebook")
+                    previous = next((e.value for e in notebook.env if e.name == "JUPYTER_CONFIG_PATH"), "")
+                    paths = [p for p in (previous or "").split(":") if p and p != policy]
+                    _omop_set_env(pod, "JUPYTER_CONFIG_PATH", ":".join([policy, *paths]))
                 _omop_attach_ro_cm_file(
                     pod,
                     "disable-download-ui",
                     "jupyter-disable-download-ui",
                     "page_config.json",
-                    "/etc/jupyter/labconfig/page_config.json",
+                    "/etc/jupyter/labconfig/page_config.d/sciget-download.json",
                 )
             return pod
 
@@ -1589,7 +1603,7 @@ jupyterhub:
             or _OMOP_CDM_ENABLED
             or _OMOP_AGENTS_ENABLED
             or _OFFLINE_SCIGET_ENABLED
-            or _DISABLE_DOWNLOAD_UI
+            or bool(_DOWNLOAD_CFG.get("enabled", False))
         ):
             c.KubeSpawner.modify_pod_hook = _omop_modify_pod_hook
       branding: |

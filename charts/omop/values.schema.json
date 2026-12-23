@@ -27,6 +27,7 @@
         "enabled": { "type": "boolean" },
         "allowJupyterNotebooks": { "type": "boolean" },
         "allowData2Evidence": { "type": "boolean" },
+        "allowTrainingPortal": { "type": "boolean" },
         "allowAresReporter": { "type": "boolean" },
         "allowReaderResults": { "type": "boolean" },
         "allowReaderScratchWrite": { "type": "boolean" },
@@ -70,6 +71,7 @@
       "type": "object",
       "properties": {
         "enabled": { "type": "boolean" },
+        "blockDownloads": { "type": "boolean" },
         "trexsqlEnabled": { "type": "boolean" },
         "allowJupyterNotebooks": { "type": "boolean" },
         "sourceRegisterJob": {
@@ -95,6 +97,13 @@
       "type": "object",
       "properties": {
         "enabled": { "type": "boolean" },
+        "shiny": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "image": { "type": "string", "pattern": "@sha256:[0-9a-f]{64}$" }
+          }
+        },
         "allowPublicReadOnly": { "type": "boolean" },
         "ingress": {
           "type": "object",

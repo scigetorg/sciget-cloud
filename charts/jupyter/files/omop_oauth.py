@@ -1,22 +1,24 @@
-"""Register OMOP VRE's OIDC broker as an external OAuth2 client in JupyterHub."""
+"""Register an OMOP training service as an external OAuth2 client in JupyterHub."""
 
 from __future__ import annotations
 
 import os
 
 
-def install(c, get_config):
-    cfg = get_config("custom.omopOAuth", {}) or {}
+def install(c, get_config, service="omop"):
+    config_key = f"custom.{service}OAuth"
+    secret_key = f"{service.upper()}_OAUTH_CLIENT_SECRET"
+    cfg = get_config(config_key, {}) or {}
     if not cfg.get("enabled"):
         return
 
-    secret = os.environ.get("OMOP_OAUTH_CLIENT_SECRET", "").strip()
+    secret = os.environ.get(secret_key, "").strip()
     if not secret:
         raise RuntimeError(
-            "OMOP_OAUTH_CLIENT_SECRET must be set when custom.omopOAuth.enabled is true"
+            f"{secret_key} must be set when {config_key}.enabled is true"
         )
 
-    service_name = (cfg.get("serviceName") or "omop").strip()
+    service_name = (cfg.get("serviceName") or service).strip()
     client_id = (cfg.get("clientId") or f"service-{service_name}").strip()
     redirect_uri = (cfg.get("redirectUri") or "").strip()
     role_name = (cfg.get("roleName") or "user").strip()
@@ -27,20 +29,20 @@ def install(c, get_config):
     ]
 
     if not service_name:
-        raise ValueError("custom.omopOAuth.serviceName must not be empty")
+        raise ValueError(f"{config_key}.serviceName must not be empty")
     if not client_id.startswith("service-"):
         raise ValueError(
-            f"custom.omopOAuth.clientId must start with 'service-' (got {client_id!r})"
+            f"{config_key}.clientId must start with 'service-' (got {client_id!r})"
         )
     if not redirect_uri.startswith("https://"):
         raise ValueError(
-            f"custom.omopOAuth.redirectUri must be an https:// URL (got {redirect_uri!r})"
+            f"{config_key}.redirectUri must be an https:// URL (got {redirect_uri!r})"
         )
     if not role_name:
-        raise ValueError("custom.omopOAuth.roleName must not be empty")
+        raise ValueError(f"{config_key}.roleName must not be empty")
     if groups and role_name == "user":
         raise ValueError(
-            "custom.omopOAuth.roleGroups cannot be combined with built-in roleName 'user'; "
+            f"{config_key}.roleGroups cannot be combined with built-in roleName 'user'; "
             "configure a dedicated roleName (e.g. 'omop-trainees')"
         )
 
@@ -86,7 +88,7 @@ def install(c, get_config):
             if existing_groups != sorted(groups):
                 raise ValueError(
                     f"Existing JupyterHub role {role_name!r} has groups {existing_groups!r}, "
-                    f"which conflicts with custom.omopOAuth.roleGroups={sorted(groups)!r}"
+                    f"which conflicts with {config_key}.roleGroups={sorted(groups)!r}"
                 )
         scopes = list(target_role.get("scopes") or (["self"] if role_name == "user" else []))
         if role_name == "user" and "self" not in scopes:
