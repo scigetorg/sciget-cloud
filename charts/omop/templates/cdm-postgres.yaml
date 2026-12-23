@@ -262,6 +262,64 @@ data:
       GRANT SELECT ON TABLES TO omop_shiny;
     {{- end }}
     {{- end }}
+
+    -- WebAPI 3.0.2's cleanupResults.sql still deletes from these three tables, but
+    -- /WebAPI/ddl/results no longer creates them. The deletes run as one batch, so a
+    -- missing table silently keeps every results row of a deleted cohort. DDL is
+    -- WebAPI 2.15.1's (the last release to ship it), translated by SqlRender 1.19.1.
+    -- omop_webapi owns the tables, like the rest of WebAPI's results tables, so its
+    -- default privileges above apply and no extra grant is needed.
+    BEGIN;
+    SET LOCAL ROLE omop_webapi;
+    CREATE TABLE IF NOT EXISTS {{ $resultsSchema }}.heracles_heel_results (
+      cohort_definition_id INT,
+      analysis_id INT,
+      heracles_heel_warning VARCHAR(255)
+    );
+    CREATE TABLE IF NOT EXISTS {{ $resultsSchema }}.heracles_results (
+      cohort_definition_id INT,
+      analysis_id INT,
+      stratum_1 VARCHAR(255),
+      stratum_2 VARCHAR(255),
+      stratum_3 VARCHAR(255),
+      stratum_4 VARCHAR(255),
+      stratum_5 VARCHAR(255),
+      count_value BIGINT,
+      last_update_time TIMESTAMP DEFAULT CURRENT_DATE
+    );
+    CREATE TABLE IF NOT EXISTS {{ $resultsSchema }}.heracles_results_dist (
+      cohort_definition_id INT,
+      analysis_id INT,
+      stratum_1 VARCHAR(255),
+      stratum_2 VARCHAR(255),
+      stratum_3 VARCHAR(255),
+      stratum_4 VARCHAR(255),
+      stratum_5 VARCHAR(255),
+      count_value BIGINT,
+      min_value NUMERIC,
+      max_value NUMERIC,
+      avg_value NUMERIC,
+      stdev_value NUMERIC,
+      median_value NUMERIC,
+      p10_value NUMERIC,
+      p25_value NUMERIC,
+      p75_value NUMERIC,
+      p90_value NUMERIC,
+      last_update_time TIMESTAMP DEFAULT CURRENT_DATE
+    );
+    -- Back to the admin role: tables that already existed may have another owner.
+    RESET ROLE;
+    CREATE INDEX IF NOT EXISTS hrd_idx_cohort_def_id ON {{ $resultsSchema }}.heracles_results_dist (cohort_definition_id);
+    CREATE INDEX IF NOT EXISTS hrd_idx_cohort_id_analysis_id ON {{ $resultsSchema }}.heracles_results_dist (cohort_definition_id, analysis_id);
+    CREATE INDEX IF NOT EXISTS hrd_idx_cohort_def_id_dt ON {{ $resultsSchema }}.heracles_results_dist (cohort_definition_id, last_update_time);
+    CREATE INDEX IF NOT EXISTS hrd_idx_cohort_id_first_res ON {{ $resultsSchema }}.heracles_results_dist (cohort_definition_id, analysis_id, count_value, stratum_1);
+    CREATE INDEX IF NOT EXISTS hr_idx_cohort_def_id ON {{ $resultsSchema }}.heracles_results (cohort_definition_id);
+    CREATE INDEX IF NOT EXISTS hr_idx_cohort_id_analysis_id ON {{ $resultsSchema }}.heracles_results (cohort_definition_id, analysis_id);
+    CREATE INDEX IF NOT EXISTS hr_idx_cohort_analysis_concept ON {{ $resultsSchema }}.heracles_results (cohort_definition_id, analysis_id) WHERE stratum_2 <> '';
+    CREATE INDEX IF NOT EXISTS hr_idx_cohort_def_id_dt ON {{ $resultsSchema }}.heracles_results (cohort_definition_id, last_update_time);
+    CREATE INDEX IF NOT EXISTS hr_idx_cohort_id_first_res ON {{ $resultsSchema }}.heracles_results (cohort_definition_id, analysis_id, count_value, stratum_1);
+    CREATE INDEX IF NOT EXISTS hh_idx_cohort_id_analysis_id ON {{ $resultsSchema }}.heracles_heel_results (cohort_definition_id, analysis_id);
+    COMMIT;
     SQL
 ---
 apiVersion: apps/v1
