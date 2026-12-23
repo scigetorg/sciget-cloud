@@ -183,9 +183,28 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertIn("location /ares/assets/", ares_nginx)
         self.assertIn("try_files $uri =404;", ares_nginx)
         self.assertIn("connect-src 'self'", ares_nginx)
-        # Every location block that defines add_header must repeat all four security headers.
-        self.assertEqual(ares_nginx.count('X-Content-Type-Options "nosniff"'), 4)
-        self.assertEqual(ares_nginx.count('X-Frame-Options "SAMEORIGIN"'), 4)
+        # Nginx drops inherited headers on any location with its own add_header.
+        # Check each block so duplicates in one cannot mask omissions in another.
+        server, *locations = ares_nginx.split("\n    location ")
+        blocks = {"server": server}
+        for location in locations:
+            name, _, body = location.partition(" {")
+            body = body.partition("\n    }")[0]
+            if "add_header " in body:
+                blocks[name] = body
+        self.assertEqual(set(blocks), {
+            "server", "/ares/", "/ares/assets/", "@empty_notes",
+            r"~ ^/ares/data/((?:[A-Za-z0-9_-]+/)?notes\.json)$",
+            r"~ ^/ares/data/(.+\.(?:json|csv))$",
+        })
+        for name, body in blocks.items():
+            for header in (
+                'X-Content-Type-Options "nosniff"',
+                'X-Frame-Options "SAMEORIGIN"',
+                'Referrer-Policy "strict-origin-when-cross-origin"',
+                "Content-Security-Policy \"frame-ancestors 'self'; connect-src 'self'\"",
+            ):
+                self.assertEqual(body.count(f"add_header {header} always;"), 1, (name, header))
 
     def test_public_oidc_and_ares_forwardauth_render_cleanly(self):
         docs = _helm_template(

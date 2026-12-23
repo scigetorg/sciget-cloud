@@ -47,6 +47,7 @@ cat > "${tmp}/fixture-data/index.json" <<'JSON'
 {"sources":[{"cdm_source_key":"CDM1","cdm_source_name":"Test CDM","cdm_source_abbreviation":"CDM1","releases":[{"release_id":"20260101","release_name":"2026-01-01","count_person":100}]}]}
 JSON
 printf 'a,b\n1,2\n' > "${tmp}/fixture-data/network-performance.csv"
+printf '{"chart":[]}\n' > "${tmp}/fixture-data/CDM1/notes.json"
 printf 'x,y\n3,4\n' > "${tmp}/fixture-data/CDM1/20260101/cdmsource.csv"
 printf 'secret\n' > "${tmp}/fixture-data/secret.txt"
 ln -s /etc/passwd "${tmp}/fixture-data/escape.json"
@@ -71,11 +72,10 @@ start_container() {
     -v "${tmp}/nginx.conf:/etc/nginx/nginx.conf:ro" \
     -v "${data_dir}:/var/lib/ares-data:ro" \
     "${IMAGE}")"
-  local port
+  # Keep cid in the parent shell so the exit trap removes the container.
   port="$(docker port "${cid}" 8080/tcp | head -n 1 | awk -F: '{print $NF}')"
   for _ in $(seq 1 40); do
     if curl -fsS "http://127.0.0.1:${port}/healthz" >/dev/null 2>&1; then
-      printf '%s\n' "${port}"
       return 0
     fi
     sleep 0.25
@@ -95,10 +95,20 @@ assert_status() {
 }
 
 # 1. Empty PVC checks
-port="$(start_container "${tmp}/empty-data")"
+start_container "${tmp}/empty-data"
 base="http://127.0.0.1:${port}"
 assert_status "${base}/ares/" 200
 assert_status "${base}/ares/data/index.json" 404
+for notes in notes.json CDM1/notes.json; do
+  test "$(curl -fsS "${base}/ares/data/${notes}")" = '{}'
+  headers="$(curl -fsSI "${base}/ares/data/${notes}")"
+  grep -qi '^content-type: application/json' <<<"${headers}"
+  grep -qi '^cache-control:.*no-store' <<<"${headers}"
+  grep -qi '^x-content-type-options:.*nosniff' <<<"${headers}"
+done
+assert_status "${base}/ares/data/.staging/notes.json" 403
+assert_status "${base}/ares/data/CDM1/20260101/notes.json" 404
+assert_status "${base}/ares/data/CDM1/20260101/cohort_index.csv" 404
 assert_status "${base}/ares/assets/does-not-exist.js" 404
 
 shell_headers="$(curl -fsSI "${base}/ares/")"
@@ -244,9 +254,10 @@ NODE
 fi
 
 # 2. Populated fixture checks (JSON + CSV + deny rules)
-port="$(start_container "${tmp}/fixture-data")"
+start_container "${tmp}/fixture-data"
 base="http://127.0.0.1:${port}"
 assert_status "${base}/ares/data/index.json" 200
+test "$(curl -fsS "${base}/ares/data/CDM1/notes.json")" = '{"chart":[]}'
 assert_status "${base}/ares/data/network-performance.csv" 200
 assert_status "${base}/ares/data/CDM1/20260101/cdmsource.csv" 200
 assert_status "${base}/ares/data/secret.txt" 403
