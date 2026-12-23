@@ -240,6 +240,16 @@
 {{- end -}}
 {{- $offlineCatalogEnabled = $offlineCatalog.enabled -}}
 {{- end -}}
+{{- $allowOnlineCatalog := false -}}
+{{- if hasKey $egressLockdown "allowOnlineCatalog" -}}
+{{- if not (kindIs "bool" $egressLockdown.allowOnlineCatalog) -}}
+{{- fail "jupyter.egressLockdown.allowOnlineCatalog must be a boolean" -}}
+{{- end -}}
+{{- $allowOnlineCatalog = $egressLockdown.allowOnlineCatalog -}}
+{{- end -}}
+{{- if and $egressLockdownEnabled $omopEnabled (not $offlineCatalogEnabled) (not $allowOnlineCatalog) -}}
+{{- fail "jupyter.egressLockdown.enabled=true with omop.enabled=true requires jupyter.offlineScigetCatalog.enabled=true (otherwise singleuser pods cannot reach the online sciget catalog; set jupyter.egressLockdown.allowOnlineCatalog=true only if an internal mirror serves it)" -}}
+{{- end -}}
 values: |
   domain: {{ .global.domain }}
   email: {{ .email }}

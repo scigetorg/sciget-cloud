@@ -394,9 +394,11 @@ do **not** enforce:
 - **`jupyter.disableDownloadUI.enabled: true` (casual-download UI friction):**
   - Disables `@jupyterlab/filebrowser-extension:download` via a read-only
     `page_config.json` mount and exports `SCIDESKTOP_DISABLE_DOWNLOADS=true` and
-    `NEURODESKTOP_DISABLE_DOWNLOADS=true` (honoured by `omopdesktop` image
-    VNC/Guacamole clipboard/file-transfer configuration).
-  - **Limitation:** This is **UI friction, not an airtight DLP boundary**.
+    `NEURODESKTOP_DISABLE_DOWNLOADS=true`.
+  - **Important Selkies & Phase 1 limitation:** SciDesktop uses **Selkies** for
+    browser desktop streaming; Selkies file-transfer and clipboard controls
+    must be explicitly wired and verified in the `scidesktop`/`omopdesktop`
+    image before treating desktop transfer restrictions as active. Even then,
     JupyterLab requires `/api/contents` to operate, terminals and R/Python
     kernels print output to the browser, and browser copy/paste or screen
     capture cannot be prevented by pod config alone. Keep Phase 1 strictly
