@@ -319,11 +319,52 @@ data:
 
     completed_marker <- get_meta("seed_completed")
     already_completed <- nzchar(completed_marker) && !force_seed
+    person_n <- row_count(cdm_schema, "person")
+    existing_unmarked <- !nzchar(completed_marker) && person_n > 0L && !force_seed
+
+    vocab_allowlist_sql <- sprintf(
+      paste(
+        "SELECT set_config('sciget.vocab_allowlist', :'vocab_allowlist', true);",
+        "DO $$",
+        "DECLARE",
+        "  allow_raw TEXT := COALESCE(current_setting('sciget.vocab_allowlist', true), '');",
+        "  bad_vocabs TEXT;",
+        "BEGIN",
+        "  IF btrim(allow_raw) <> '' THEN",
+        "    WITH allowed AS (",
+        "      SELECT btrim(v) AS vocabulary_id",
+        "      FROM unnest(string_to_array(allow_raw, ',')) AS v",
+        "      WHERE btrim(v) <> ''",
+        "    ),",
+        "    present AS (",
+        "      SELECT DISTINCT vocabulary_id FROM %s.vocabulary WHERE vocabulary_id IS NOT NULL",
+        "      UNION",
+        "      SELECT DISTINCT vocabulary_id FROM %s.concept WHERE vocabulary_id IS NOT NULL",
+        "    )",
+        "    SELECT string_agg(p.vocabulary_id, ', ' ORDER BY p.vocabulary_id)",
+        "    INTO bad_vocabs",
+        "    FROM present p",
+        "    LEFT JOIN allowed a ON a.vocabulary_id = p.vocabulary_id",
+        "    WHERE a.vocabulary_id IS NULL;",
+        "    IF bad_vocabs IS NOT NULL THEN",
+        "      RAISE EXCEPTION 'Dataset contains vocabularies outside vocabularyAllowlist: %%', bad_vocabs;",
+        "    END IF;",
+        "  END IF;",
+        "END $$;",
+        sep = "\n"
+      ),
+      vocab_schema, vocab_schema
+    )
 
     if (dataset == "eunomia-gibleed") {
       if (already_completed) {
         cat(sprintf("[cdm-seed] Dataset already completed (%s) and SEED_FORCE=false; skipping Eunomia load.\n",
                     completed_marker))
+      } else if (existing_unmarked) {
+        stop(sprintf(
+          "Refusing to truncate %s.person (%d existing rows) because sciget_vre_metadata has no seed_completed marker and SEED_FORCE=false. Back up existing data and set cdmPostgres.seedJob.force=true only if you intend to replace it.",
+          cdm_schema, person_n
+        ), call. = FALSE)
       } else {
         prebaked_sqlite <- sprintf("/opt/ohdsi/eunomia/GiBleed_%s.sqlite", cdm_version)
         if (file.exists(prebaked_sqlite)) {
@@ -353,107 +394,103 @@ data:
         sq <- DBI::dbConnect(RSQLite::SQLite(), sqlite_path)
         on.exit(try(DBI::dbDisconnect(sq), silent = TRUE), add = TRUE)
 
-        # Atomic transaction: truncate all CDM clinical tables (and Eunomia vocab tables
-        # when forced) so retries or forced reloads never leave partial or mixed datasets.
-        DatabaseConnector::executeSql(conn, "BEGIN;", progressBar = FALSE, reportOverallTime = FALSE)
-        tx_ok <- FALSE
-        tryCatch({
-          cdm_tbls <- list_cdm_data_tables()
-          if (length(cdm_tbls) > 0L) {
-            trunc_list <- paste(sprintf("%s.%s", cdm_schema, cdm_tbls), collapse = ", ")
-            DatabaseConnector::executeSql(conn, sprintf("TRUNCATE TABLE %s;", trunc_list), progressBar = FALSE, reportOverallTime = FALSE)
+        # Export normalized Eunomia tables to CSV under /work/eunomia and emit a
+        # single atomic psql \copy transaction so truncates, loads, allowlist
+        # enforcement, and seed_completed commit or roll back together.
+        eunomia_stage <- file.path(work_dir, "eunomia")
+        dir.create(eunomia_stage, recursive = TRUE, showWarnings = FALSE)
+        sql_lines <- c("BEGIN;")
+        cdm_tbls <- list_cdm_data_tables()
+        if (length(cdm_tbls) > 0L) {
+          trunc_list <- paste(sprintf("%s.%s", cdm_schema, cdm_tbls), collapse = ", ")
+          sql_lines <- c(sql_lines, sprintf("TRUNCATE TABLE %s;", trunc_list))
+        }
+        src_tables <- tolower(DBI::dbListTables(sq))
+        exported_count <- 0L
+        for (tbl in src_tables) {
+          validate_pg_ident(tbl, "table name")
+          target_schema <- if (tbl %in% vocab_tables) vocab_schema else cdm_schema
+          if (relation_type(target_schema, tbl) != "BASE TABLE") next
+          df <- DBI::dbReadTable(sq, tbl)
+          if (nrow(df) == 0) next
+          if (target_schema == vocab_schema) {
+            existing_voc <- row_count(vocab_schema, tbl)
+            if (existing_voc > 0L && !force_seed) next
+            if (existing_voc > 0L && force_seed) {
+              sql_lines <- c(sql_lines, sprintf("TRUNCATE TABLE %s.%s;", target_schema, tbl))
+            }
+          } else if (tbl == "cdm_source") {
+            sql_lines <- c(sql_lines, sprintf("TRUNCATE TABLE %s.cdm_source;", cdm_schema))
           }
-          src_tables <- tolower(DBI::dbListTables(sq))
-          for (tbl in src_tables) {
-            validate_pg_ident(tbl, "table name")
-            target_schema <- if (tbl %in% vocab_tables) vocab_schema else cdm_schema
-            if (relation_type(target_schema, tbl) != "BASE TABLE") next
-            df <- DBI::dbReadTable(sq, tbl)
-            if (nrow(df) == 0) next
-            if (target_schema == cdm_schema && tbl == "cdm_source") {
-              DatabaseConnector::executeSql(
-                conn,
-                SqlRender::render(sql = "TRUNCATE TABLE @cdm_schema.cdm_source;", cdm_schema = cdm_schema),
-                progressBar = FALSE, reportOverallTime = FALSE
-              )
-            }
-            if (target_schema == vocab_schema) {
-              existing_voc <- row_count(vocab_schema, tbl)
-              if (existing_voc > 0L && !force_seed) next
-              if (existing_voc > 0L && force_seed) {
-                DatabaseConnector::executeSql(
-                  conn,
-                  SqlRender::render(sql = "TRUNCATE TABLE @target_schema.@tbl_name;", target_schema = target_schema, tbl_name = tbl),
-                  progressBar = FALSE, reportOverallTime = FALSE
-                )
+          col_info <- DatabaseConnector::querySql(conn, sprintf(
+            "SELECT column_name, data_type, character_maximum_length FROM information_schema.columns WHERE table_schema = '%s' AND table_name = '%s'",
+            target_schema, tbl
+          ))
+          names(col_info) <- tolower(names(col_info))
+          names(df) <- tolower(names(df))
+          keep_cols <- intersect(names(df), col_info$column_name)
+          if (length(keep_cols) == 0L) next
+          df <- df[, keep_cols, drop = FALSE]
+          for (cn in keep_cols) {
+            row_idx <- which(col_info$column_name == cn)[1]
+            dt <- col_info$data_type[row_idx]
+            max_len <- col_info$character_maximum_length[row_idx]
+            vals <- df[[cn]]
+            if (grepl("timestamp", dt, ignore.case = TRUE) && is.numeric(vals)) {
+              df[[cn]] <- format(as.POSIXct(vals, origin = "1970-01-01", tz = "UTC"), "%Y-%m-%d %H:%M:%S")
+            } else if (dt == "date" && is.numeric(vals)) {
+              non_na <- vals[!is.na(vals)]
+              if (length(non_na) > 0 && max(abs(non_na)) > 100000) {
+                df[[cn]] <- format(as.Date(as.POSIXct(vals, origin = "1970-01-01", tz = "UTC")), "%Y-%m-%d")
+              } else {
+                df[[cn]] <- format(as.Date(vals, origin = "1970-01-01"), "%Y-%m-%d")
+              }
+            } else if (cn == "measurement_time" && (is.numeric(vals) || is.character(vals))) {
+              num_vals <- suppressWarnings(as.numeric(vals))
+              has_epoch <- !is.na(num_vals) & abs(num_vals) > 100000
+              if (any(has_epoch)) {
+                str_vals <- as.character(vals)
+                str_vals[has_epoch] <- format(as.POSIXct(num_vals[has_epoch], origin = "1970-01-01", tz = "UTC"), "%H:%M:%S")
+                df[[cn]] <- str_vals
               }
             }
-            col_info <- DatabaseConnector::querySql(conn, sprintf(
-              "SELECT column_name, data_type, character_maximum_length FROM information_schema.columns WHERE table_schema = '%s' AND table_name = '%s'",
-              target_schema, tbl
-            ))
-            names(col_info) <- tolower(names(col_info))
-            names(df) <- tolower(names(df))
-            keep_cols <- intersect(names(df), col_info$column_name)
-            df <- df[, keep_cols, drop = FALSE]
-            for (cn in keep_cols) {
-              row_idx <- which(col_info$column_name == cn)[1]
-              dt <- col_info$data_type[row_idx]
-              max_len <- col_info$character_maximum_length[row_idx]
-              vals <- df[[cn]]
-              if (grepl("timestamp", dt, ignore.case = TRUE) && is.numeric(vals)) {
-                df[[cn]] <- as.POSIXct(vals, origin = "1970-01-01", tz = "UTC")
-              } else if (dt == "date" && is.numeric(vals)) {
-                non_na <- vals[!is.na(vals)]
-                if (length(non_na) > 0 && max(abs(non_na)) > 100000) {
-                  df[[cn]] <- as.Date(as.POSIXct(vals, origin = "1970-01-01", tz = "UTC"))
-                } else {
-                  df[[cn]] <- as.Date(vals, origin = "1970-01-01")
-                }
-              } else if (cn == "measurement_time" && (is.numeric(vals) || is.character(vals))) {
-                num_vals <- suppressWarnings(as.numeric(vals))
-                has_epoch <- !is.na(num_vals) & abs(num_vals) > 100000
-                if (any(has_epoch)) {
-                  str_vals <- as.character(vals)
-                  str_vals[has_epoch] <- format(as.POSIXct(num_vals[has_epoch], origin = "1970-01-01", tz = "UTC"), "%H:%M:%S")
-                  df[[cn]] <- str_vals
-                }
-              }
-              if (!is.na(max_len) && is.character(df[[cn]])) {
-                df[[cn]] <- substr(df[[cn]], 1, as.integer(max_len))
-              }
+            if (!is.na(max_len) && is.character(df[[cn]])) {
+              df[[cn]] <- substr(df[[cn]], 1, as.integer(max_len))
             }
-            DatabaseConnector::insertTable(
-              connection = conn,
-              databaseSchema = target_schema,
-              tableName = tbl,
-              data = df,
-              dropTableIfExists = FALSE,
-              createTable = FALSE,
-              progressBar = FALSE
+          }
+          out_csv <- file.path(eunomia_stage, paste0(tbl, ".csv"))
+          utils::write.csv(df, file = out_csv, row.names = FALSE, na = "\\N")
+          sql_lines <- c(
+            sql_lines,
+            sprintf(
+              "\\copy %s.%s (%s) FROM '%s' WITH (FORMAT csv, DELIMITER ',', HEADER true, NULL '\\N')",
+              target_schema, tbl, paste(keep_cols, collapse = ", "), out_csv
             )
-          }
-          DatabaseConnector::executeSql(
-            conn,
-            SqlRender::render(
-              sql = "INSERT INTO @cdm_schema.sciget_vre_metadata (key, value) VALUES ('seed_completed', 'eunomia-gibleed:@rev') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();",
-              cdm_schema = cdm_schema,
-              rev = gsub("'", "''", seed_rev)
-            ),
-            progressBar = FALSE, reportOverallTime = FALSE
           )
-          DatabaseConnector::executeSql(conn, "COMMIT;", progressBar = FALSE, reportOverallTime = FALSE)
-          tx_ok <- TRUE
-        }, finally = {
-          if (!tx_ok) {
-            try(DatabaseConnector::executeSql(conn, "ROLLBACK;", progressBar = FALSE, reportOverallTime = FALSE), silent = TRUE)
-          }
-        })
+          exported_count <- exported_count + 1L
+        }
+        sql_lines <- c(
+          sql_lines,
+          vocab_allowlist_sql,
+          sprintf(
+            "INSERT INTO %s.sciget_vre_metadata (key, value) VALUES ('seed_completed', 'eunomia-gibleed:%s') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();",
+            cdm_schema, gsub("'", "''", seed_rev)
+          ),
+          "COMMIT;"
+        )
+        writeLines(sql_lines, file.path(work_dir, "load_dataset.sql"))
+        cat(sprintf("[cdm-seed] Exported %d Eunomia tables and wrote atomic psql script to %s/load_dataset.sql.\n",
+                    exported_count, work_dir))
       }
     } else if (dataset == "cdm-csv-from-pvc") {
       if (already_completed) {
         cat(sprintf("[cdm-seed] Dataset already completed (%s) and SEED_FORCE=false; skipping CSV load.\n",
                     completed_marker))
+      } else if (existing_unmarked) {
+        stop(sprintf(
+          "Refusing to truncate %s.person (%d existing rows) because sciget_vre_metadata has no seed_completed marker and SEED_FORCE=false. Back up existing data and set cdmPostgres.seedJob.force=true only if you intend to replace it.",
+          cdm_schema, person_n
+        ), call. = FALSE)
       } else {
         if (!nzchar(data_dir) || !dir.exists(data_dir)) {
           stop(sprintf("SEED_DATA_DIR %s does not exist", data_dir), call. = FALSE)
@@ -604,6 +641,7 @@ data:
 
         sql_lines <- c(
           sql_lines,
+          vocab_allowlist_sql,
           sprintf(
             "INSERT INTO %s.sciget_vre_metadata (key, value) VALUES ('seed_completed', 'cdm-csv-from-pvc:%s') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();",
             cdm_schema, gsub("'", "''", seed_rev)
@@ -611,8 +649,8 @@ data:
           "COMMIT;"
         )
         dir.create(work_dir, recursive = TRUE, showWarnings = FALSE)
-        writeLines(sql_lines, file.path(work_dir, "load_csv.sql"))
-        cat(sprintf("[cdm-seed] Validated manifest (%d files) and wrote atomic psql script to %s/load_csv.sql.\n",
+        writeLines(sql_lines, file.path(work_dir, "load_dataset.sql"))
+        cat(sprintf("[cdm-seed] Validated manifest (%d files) and wrote atomic psql script to %s/load_dataset.sql.\n",
                     length(raw_tbl_names), work_dir))
       }
     }
@@ -718,10 +756,10 @@ data:
       fi
     }
 
-    # Execute atomic CSV load transaction emitted by initContainer when dataset=cdm-csv-from-pvc.
-    if [[ "$DATASET" == "cdm-csv-from-pvc" && -f "${WORK_DIR}/load_csv.sql" ]]; then
-      echo "[cdm-seed] Executing atomic CSV \copy transaction from ${WORK_DIR}/load_csv.sql..."
-      psql -v ON_ERROR_STOP=1 -f "${WORK_DIR}/load_csv.sql"
+    # Execute atomic dataset load transaction emitted by initContainer (eunomia-gibleed or cdm-csv-from-pvc).
+    if [[ ( "$DATASET" == "cdm-csv-from-pvc" || "$DATASET" == "eunomia-gibleed" ) && -f "${WORK_DIR}/load_dataset.sql" ]]; then
+      echo "[cdm-seed] Executing atomic dataset \copy transaction from ${WORK_DIR}/load_dataset.sql..."
+      psql -v ON_ERROR_STOP=1 -v vocab_allowlist="$VOCAB_ALLOWLIST" -f "${WORK_DIR}/load_dataset.sql"
     fi
 
     if [[ "$DATASET" == "vocab-from-shared-nfs" || "$DATASET" == "vocab-from-pvc" ]]; then
@@ -738,8 +776,12 @@ data:
         check_tsv_allowlist "$VOCAB_DIR/CONCEPT.csv" 4 "CONCEPT.csv"
       fi
       vocab_done="$(psql -At -v ON_ERROR_STOP=1 -c "SELECT value FROM ${CDM_SCHEMA}.sciget_vre_metadata WHERE key = 'vocab_completed' LIMIT 1;")"
+      existing_concepts="$(psql -At -v ON_ERROR_STOP=1 -c "SELECT COUNT(*) FROM ${VOCAB_SCHEMA}.concept;")"
       if [[ -n "$vocab_done" && "$FORCE" != "true" ]]; then
         echo "[cdm-seed] Vocabularies already loaded (${vocab_done}) and SEED_FORCE=false; skipping Athena CSV load."
+      elif [[ -z "$vocab_done" && "${existing_concepts:-0}" -gt 0 && "$FORCE" != "true" ]]; then
+        echo "[cdm-seed] ERROR: ${VOCAB_SCHEMA}.concept already has ${existing_concepts} rows without a vocab_completed marker and SEED_FORCE=false; back up and set force=true to replace." >&2
+        exit 1
       else
         echo "[cdm-seed] Loading Athena tab-delimited vocabularies atomically from ${VOCAB_DIR} into ${VOCAB_SCHEMA}..."
         {
@@ -778,12 +820,39 @@ data:
             fi
           done
           cat <<SQL
+    SELECT set_config('sciget.vocab_allowlist', :'vocab_allowlist', true);
+    DO \$\$
+    DECLARE
+      allow_raw TEXT := COALESCE(current_setting('sciget.vocab_allowlist', true), '');
+      bad_vocabs TEXT;
+    BEGIN
+      IF btrim(allow_raw) <> '' THEN
+        WITH allowed AS (
+          SELECT btrim(v) AS vocabulary_id
+          FROM unnest(string_to_array(allow_raw, ',')) AS v
+          WHERE btrim(v) <> ''
+        ),
+        present AS (
+          SELECT DISTINCT vocabulary_id FROM ${VOCAB_SCHEMA}.vocabulary WHERE vocabulary_id IS NOT NULL
+          UNION
+          SELECT DISTINCT vocabulary_id FROM ${VOCAB_SCHEMA}.concept WHERE vocabulary_id IS NOT NULL
+        )
+        SELECT string_agg(p.vocabulary_id, ', ' ORDER BY p.vocabulary_id)
+        INTO bad_vocabs
+        FROM present p
+        LEFT JOIN allowed a ON a.vocabulary_id = p.vocabulary_id
+        WHERE a.vocabulary_id IS NULL;
+        IF bad_vocabs IS NOT NULL THEN
+          RAISE EXCEPTION 'Athena vocabulary load contains vocabularies outside vocabularyAllowlist: %', bad_vocabs;
+        END IF;
+      END IF;
+    END \$\$;
     INSERT INTO ${CDM_SCHEMA}.sciget_vre_metadata (key, value)
     VALUES ('vocab_completed', '${DATASET}:${SEED_REV}')
     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();
     COMMIT;
     SQL
-        } | psql -v ON_ERROR_STOP=1
+        } | psql -v ON_ERROR_STOP=1 -v vocab_allowlist="$VOCAB_ALLOWLIST"
       fi
     fi
 

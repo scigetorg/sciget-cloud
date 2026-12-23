@@ -11,10 +11,6 @@
 # (`omop_etl`); this Job never receives `cdm-etl-password`.
 
 options(
-  error = function() {
-    traceback(2)
-    quit(save = "no", status = 1)
-  },
   errorReportFileLocation = tempdir()
 )
 
@@ -388,4 +384,10 @@ main <- function() {
   })
 }
 
-main()
+tryCatch(
+  main(),
+  error = function(e) {
+    message(conditionMessage(e))
+    quit(save = "no", status = 1)
+  }
+)
