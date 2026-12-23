@@ -382,8 +382,9 @@ the SciDesktop launch URL are unchanged.
   to inspect native v5.5 support when evaluating `ohdsihades` bumps; `ares_index.R`
   defaults `dqdFailurePolicy: fail` so broken DQD runs abort before atomic
   publish and preserve the last good Ares reports. After indexing, initialize
-  WebAPI's cohort/concept-count tables via `/WebAPI/ddl/results` and
-  `/WebAPI/ddl/achilles` (applied as `omop_webapi`) and call
+  WebAPI's cohort tables as described in
+  [WebAPI results tables and cohort deletion](#webapi-results-tables-and-cohort-deletion),
+  apply `/WebAPI/ddl/achilles` as `omop_webapi`, and call
   `/WebAPI/source/refresh`. `omop-ares` mounts `omop-ares-data` read-only at
   `/var/lib/ares-data` and serves it under `/ares/data/` (blocking dot-paths).
 - **Opt-in shared `OhdsiShinyModules` results viewer (`omop.shiny`):**
@@ -452,6 +453,53 @@ the SciDesktop launch URL are unchanged.
   `/etc/sciget/offline-catalog` and overrides `/etc/sciget/catalogs.json` via
   `subPath` so `sciget refresh`, `sciget find`, and CVMFS container launches
   work with zero pod egress.
+
+## WebAPI results tables and cohort deletion
+
+When a user deletes a cohort, WebAPI 3.0.2 removes its rows from the results
+schema in one batch. That batch also deletes from `heracles_results`,
+`heracles_results_dist` and `heracles_heel_results`, which
+`/WebAPI/ddl/results` stopped creating in 3.x. If one of them is missing,
+PostgreSQL rolls back the whole batch. WebAPI logs `Error deleting results for
+cohort` and still reports the job as `COMPLETED`. The CDM init script creates
+the three tables, with the DDL from WebAPI 2.15.1, owned by `omop_webapi`.
+
+**New deployment.** The init script runs on the empty volume. After WebAPI
+starts, run `kubectl -n omop port-forward svc/omop-webapi 8080:8080` in a
+separate terminal. Wait for the forwarding message. In a private working
+directory, use an authenticated WebAPI token to generate the remaining DDL
+and apply it as `omop_webapi`. This example assumes the default schema names.
+
+```bash
+set -euo pipefail
+printf 'Authorization: Bearer %s\n' "${WEBAPI_BEARER_TOKEN:?}" | curl -fsS -H @- \
+  'http://127.0.0.1:8080/WebAPI/ddl/results?dialect=postgresql&schema=results&vocabSchema=vocab&initConceptHierarchy=true' \
+  > results.sql
+sed -E -e '/heracles_periods/Id' -e 's/^CREATE INDEX /CREATE INDEX IF NOT EXISTS /' results.sql |
+  kubectl -n omop exec -i deploy/omop-cdm-postgres -- \
+    psql -X -1 -v ON_ERROR_STOP=1 -U postgres -d omop_cdm -c 'SET ROLE omop_webapi' -f -
+```
+
+Stop the port forward when finished. The filter skips index creation for
+`heracles_periods`, a table that WebAPI 3 neither creates nor uses.
+To repeat the command later, set
+`initConceptHierarchy=false`. Otherwise it truncates and rebuilds
+`results.concept_hierarchy`.
+
+**Existing database.** Do not rerun the seed Job or the command above. Set
+`cdmPostgres.bootstrapJob.enabled: true` and bump
+`cdmPostgres.bootstrapJob.revision`. The Job creates only what is missing and
+keeps existing tables and rows. It also reapplies the chart's roles, grants and
+passwords from the current Secret, as on every run. WebAPI and PostgreSQL do not
+restart.
+
+Rows left by earlier deletions stay in place. To list cohort ids for review,
+compare `SELECT DISTINCT cohort_definition_id FROM results.cohort` in `omop_cdm`
+with `SELECT id FROM webapi.cohort_definition` in the WebAPI database.
+
+Verify that the cohort's rows are gone even when the job reports success.
+To test this path against the pinned images, run
+`OMOP_DOCKER_TESTS=1 python3 -m unittest charts/omop/tests/test_omop_cohort_cleanup.py`.
 
 ## Phase 1 egress lockdown & download-blocking boundaries
 
