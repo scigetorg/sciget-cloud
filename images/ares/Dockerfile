@@ -18,8 +18,12 @@ RUN git apply --check /patches/*.patch \
   && git apply /patches/*.patch
 COPY --chmod=0644 env.json /src/frontend/public/env/env.json
 
-RUN npm ci --workspace=frontend \
-  && NODE_OPTIONS="--max-old-space-size=4096" npm run build --workspace=frontend -- --base=/ares/ \
+RUN npm ci --workspace=frontend
+
+COPY tests/ /tests/
+RUN node /tests/cohorts.test.cjs
+
+RUN NODE_OPTIONS="--max-old-space-size=4096" npm run build --workspace=frontend -- --base=/ares/ \
   && chmod -R a+rX /src/dist \
   && test -f /src/dist/index.html \
   && node -e 'const e = require("/src/dist/env/env.json"); if (e.USE_ANNOTATIONS_API !== false || e.ARES_API_URL !== "" || e.DUCKDB_ENABLED !== false || e.WEB_API_ENABLED !== false) { console.error("unexpected env.json", e); process.exit(1); }'

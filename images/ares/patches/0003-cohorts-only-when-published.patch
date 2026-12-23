@@ -1,0 +1,101 @@
+diff --git a/frontend/src/pages/reports/release/CohortsTable/components/CohortDrilldownReport/CohortDrilldownReport.vue b/frontend/src/pages/reports/release/CohortsTable/components/CohortDrilldownReport/CohortDrilldownReport.vue
+index d2c7f1c..89f61f7 100644
+--- a/frontend/src/pages/reports/release/CohortsTable/components/CohortDrilldownReport/CohortDrilldownReport.vue
++++ b/frontend/src/pages/reports/release/CohortsTable/components/CohortDrilldownReport/CohortDrilldownReport.vue
+@@ -2,7 +2,13 @@
+   <div class="flex flex-col gap-10">
+     <PageHeader :title="cohortName || 'Report name unknown'"> </PageHeader>
+     <CohortCharacterizationReport :data="characterizationTable" />
+-    <IndexEventBreakdownTable :data="indexEventBreakdownTable" />
+-    <TimeDistributionChart :data="timeDistributionChart" />
++    <IndexEventBreakdownTable
++      v-if="indexEventBreakdownTable.length"
++      :data="indexEventBreakdownTable"
++    />
++    <TimeDistributionChart
++      v-if="timeDistributionChart.length"
++      :data="timeDistributionChart"
++    />
+   </div>
+ </template>
+@@ -58,4 +64,5 @@ const timeDistributionChart = computed(() => {
+ const cohortName = computed(() => {
+-  return characterizationTable.value[0]?.cohort_name;
++  return (characterizationTable.value[0] ?? timeDistributionChart.value[0])
++    ?.cohort_name;
+ });
+ </script>
+diff --git a/frontend/src/pages/reports/release/CohortsTable/components/CohortDrilldownReport/reports/timeDistribution/TimeDistributionChart.vue b/frontend/src/pages/reports/release/CohortsTable/components/CohortDrilldownReport/reports/timeDistribution/TimeDistributionChart.vue
+index 0502f1a..c287e39 100644
+--- a/frontend/src/pages/reports/release/CohortsTable/components/CohortDrilldownReport/reports/timeDistribution/TimeDistributionChart.vue
++++ b/frontend/src/pages/reports/release/CohortsTable/components/CohortDrilldownReport/reports/timeDistribution/TimeDistributionChart.vue
+@@ -6,6 +6,7 @@
+     <div>
+       <h3 class="font-light">{{ priorToIndex[0]?.covariate_name }}</h3>
+       <Echarts
++        v-if="priorToIndex.length"
+         id="viz-beforeIndex"
+         height="150px"
+         :data="priorToIndex"
+@@ -13,6 +14,7 @@
+       />
+       <h3 class="font-light">{{ afterIndex[0]?.covariate_name }}</h3>
+       <Echarts
++        v-if="afterIndex.length"
+         id="viz-afterIndex"
+         height="150px"
+         :data="afterIndex"
+@@ -20,6 +22,7 @@
+       />
+       <h3 class="font-light">{{ betweenStartEnd[0]?.covariate_name }}</h3>
+       <Echarts
++        v-if="betweenStartEnd.length"
+         id="viz-between"
+         height="150px"
+         :data="betweenStartEnd"
+diff --git a/frontend/src/processes/exploreReports/model/interfaces/files/SourceIndex.ts b/frontend/src/processes/exploreReports/model/interfaces/files/SourceIndex.ts
+index b639ae2..c40cc40 100644
+--- a/frontend/src/processes/exploreReports/model/interfaces/files/SourceIndex.ts
++++ b/frontend/src/processes/exploreReports/model/interfaces/files/SourceIndex.ts
+@@ -12,5 +12,6 @@ export interface Source {
+ export interface SourceRelease {
+   cdm_version: string;
++  count_cohorts?: number;
+   count_data_quality_checks: number;
+   count_data_quality_issues: number;
+   count_person: number;
+diff --git a/frontend/src/widgets/error/model/config/errorMessages.ts b/frontend/src/widgets/error/model/config/errorMessages.ts
+index 693e814..770c882 100644
+--- a/frontend/src/widgets/error/model/config/errorMessages.ts
++++ b/frontend/src/widgets/error/model/config/errorMessages.ts
+@@ -9,8 +9,9 @@ export default {
+     networkUnmappedSourceCodes: "Requested files not found",
+     networkConcept: "Requested files not found",
+     networkDataQuality: "Requested files not found",
+-    cohorts: "Requested files not found",
+-    cohortReport: "Requested files not found",
++    cohorts: "No cohort reports were published for this data source release.",
++    cohortReport:
++      "No cohort reports were published for this data source release.",
+     dataStrandReport: "Requested files not found",
+     population: "No files found across all data sources",
+     concept: "Seems like the data file for that particular concept is missing.",
+diff --git a/frontend/src/widgets/explorer/model/store/explorer.module.ts b/frontend/src/widgets/explorer/model/store/explorer.module.ts
+index 55f7f01..15c9c5f 100644
+--- a/frontend/src/widgets/explorer/model/store/explorer.module.ts
++++ b/frontend/src/widgets/explorer/model/store/explorer.module.ts
+@@ -46,10 +46,13 @@ const getters = {
+   },
+   getFilteredReports: function (state, getters, rootState) {
+     const webApiEnabled = environment.WEB_API_ENABLED;
++    // AresIndexer does not write cohort reports, so most releases have none.
++    const hasCohorts = getters.getSelectedRelease?.count_cohorts > 0;
+     return state.reports.filter((report) => {
+       const folderMatch = report.folder === getters.getSelectedFolder.name;
+       const webApiCondition = webApiEnabled || !report.webApiRequired;
+-      return folderMatch && webApiCondition;
++      const cohortCondition = hasCohorts || report.routeName !== "cohorts";
++      return folderMatch && webApiCondition && cohortCondition;
+     });
+   },
+   getSelectedSource: function (state, getters, rootState): Source {
