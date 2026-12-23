@@ -7,9 +7,14 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -22,8 +27,17 @@ jobs:
       - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
         with:
           version: v3.19.4
+      - name: Cache pip and Helm repositories
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/helm
+          key: ci-deps-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml', 'charts/*/Chart.lock') }}
+          restore-keys: |
+            ci-deps-${{ runner.os }}-
       - name: Install Python test dependencies
-        run: python3 -m pip install --no-cache-dir pyyaml pytest pytest-asyncio kubernetes-asyncio tornado jinja2
+        run: python3 -m pip install pyyaml pytest pytest-asyncio kubernetes-asyncio tornado jinja2
       - name: Build Helm chart dependencies from Chart.lock
         run: |
           helm repo add --force-update argo https://argoproj.github.io/argo-helm
