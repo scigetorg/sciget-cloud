@@ -28,6 +28,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+          fetch-depth: 2
       - name: Validate images/ares/VERSION is semver-sciget and unpublished
         run: |
           version="$(tr -d '[:space:]' < images/ares/VERSION)"
@@ -38,8 +39,8 @@ jobs:
           # Only enforce unpublished VERSION on PRs touching images/ares/ or this workflow (not chart-only PRs).
           check_tag=true
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            git fetch --no-tags --depth=1 origin "${{ github.base_ref }}" >/dev/null 2>&1 || true
-            if ! git diff --name-only "FETCH_HEAD...HEAD" 2>/dev/null | grep -qE '^(images/ares/|\.github/workflows/ares-image\.yml$)'; then
+            changed_files="$(git diff --name-only HEAD^1 HEAD)"
+            if ! grep -qE '^(images/ares/|\.github/workflows/ares-image\.yml$)' <<<"$changed_files"; then
               check_tag=false
             fi
           fi
