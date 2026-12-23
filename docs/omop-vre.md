@@ -292,6 +292,19 @@ empty PVC. When rotating database passwords on existing volumes:
    - ATLAS 3 OIDC sign-in works for AAF and approved GitHub users, rejects
      unapproved/revoked Hub users, and isolates user cohorts/concept sets when
      `auth.defaultGlobalReadPermissions: false`.
+   - With a signed-in Hub session and no ATLAS session, open
+     `https://omop.example.org/atlas/#/cohorts`. Confirm the browser returns
+     to the cohort list without a provider click. Check that the one-time
+     code exchange, `/WebAPI/user/me`, and cohort request succeed. Repeat
+     after the ATLAS session expires and check that explicit logout leaves
+     the tab signed out.
+
+When JupyterHub SSO is enabled, Caddy adds a same-origin script to the ATLAS
+HTML shell. On a WebAPI `401`, it starts sign-in only if WebAPI lists OpenID
+as the sole provider. ATLAS handles the callback and restores the route saved
+in the tab's session storage. Automatic attempts are limited to one per minute
+per tab. Failed callbacks leave manual sign-in available. Database login and
+the SciDesktop launch URL are unchanged.
 
 ## Building shared reference assets, repeatable operator Jobs & benchmarking
 

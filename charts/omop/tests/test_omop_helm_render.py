@@ -120,6 +120,8 @@ class OmopHelmRenderTest(unittest.TestCase):
         cfg = json.loads(atlas_cm["config-local.json"])
         self.assertTrue(cfg["userAuthenticationEnabled"])
         self.assertFalse(cfg["enableSkipLogin"])
+        self.assertNotIn("atlas-sso.js", atlas_cm)
+        self.assertNotIn("atlas-sso.js", atlas_cm["Caddyfile"])
 
         # All PVCs are prune/delete protected.
         for pvc_name in (
@@ -434,6 +436,33 @@ class OmopHelmRenderTest(unittest.TestCase):
             self.assertEqual("SCIDESKTOP_DATA2EVIDENCE_URL" in su_env, d2e_on)
             hub_env = jup_vals["jupyterhub"]["hub"].get("extraEnv") or {}
             self.assertEqual("OMOP_OAUTH_CLIENT_SECRET" in hub_env, omop_on)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js required to exercise ATLAS browser script")
+    def test_atlas_sso_browser_behavior(self):
+        subprocess.run(["node", "charts/omop/tests/atlas-sso.test.cjs"], cwd=REPO_ROOT, check=True)
+
+    def test_atlas_sso_only_in_jupyterhub_mode(self):
+        for oidc in (False, True):
+            with self.subTest(oidc=oidc):
+                docs = _helm_template([
+                    "omop", "charts/omop", "--set", "existingSecret=omop-secrets",
+                    "--set", "domain=omop.example.org,email=ops@example.org,ingress.enabled=true",
+                    "--set", "jupyterhubAuth.hubPublicUrl=https://hub.example.org",
+                    "--set", "jupyterhubAuth.enabled=true" if oidc else "auth.allowPublicDbAuth=true",
+                ])
+                by_name = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+                data = by_name["ConfigMap", "omop-atlas3-config"]["data"]
+                pod = by_name["Deployment", "omop-atlas3"]["spec"]["template"]["spec"]
+                mounts = {m["mountPath"]: m for m in pod["containers"][0]["volumeMounts"]}
+                self.assertEqual("atlas-sso.js" in data, oidc)
+                self.assertEqual("/srv/atlas/atlas-sso.js" in mounts, oidc)
+                self.assertEqual("/atlas/atlas-sso.js" in data["Caddyfile"], oidc)
+                if oidc:
+                    mount = mounts["/srv/atlas/atlas-sso.js"]
+                    self.assertTrue(mount["readOnly"])
+                    self.assertEqual(mount["subPath"], "atlas-sso.js")
+                    self.assertEqual(data["atlas-sso.js"], (REPO_ROOT / "charts/omop/files/atlas-sso.js").read_text())
+                    self.assertIn("script-src 'self'", data["Caddyfile"])
 
     def test_apps_atlas_url_matches_auth_mode_and_atlas_provider(self):
         ex = REPO_ROOT / "examples" / "openstack-magnum"

@@ -3,6 +3,10 @@
 {{- $auth := .Values.auth | default dict -}}
 {{- $oidcEnabled := and .Values.ingress.enabled $jh.enabled -}}
 {{- $dbAuthEnabled := and (not $oidcEnabled) (or (not .Values.ingress.enabled) (default false $auth.allowPublicDbAuth)) -}}
+{{- $ssoScript := "" -}}
+{{- if $oidcEnabled -}}
+{{- $ssoScript = required "missing ATLAS SSO script" (.Files.Get "files/atlas-sso.js") -}}
+{{- end -}}
 {{- $caddyfile := `
 {
 	admin off
@@ -50,6 +54,21 @@
 		handle {
 			header Cache-Control "no-cache"
 			try_files {path} /index.html
+` -}}
+{{- if $oidcEnabled -}}
+{{- $caddyfile = printf "%s%s" $caddyfile `
+			# Only template the shell. Keep the image's hashed asset references intact.
+			@shell path / /index.html
+			handle @shell {
+				header Content-Type "text/html; charset=utf-8"
+				templates
+				respond <<HTML
+				{{ readFile "/index.html" | replace "</head>" "<script src='/atlas/atlas-sso.js'></script></head>" }}
+				HTML
+			}
+` -}}
+{{- end -}}
+{{- $caddyfile = printf "%s%s" $caddyfile `
 			file_server
 		}
 	}
@@ -91,6 +110,10 @@ data:
 {{ $caddyfile | indent 4 }}
   config-local.json: |
 {{ $atlasConfigJson | indent 4 }}
+  {{- if $oidcEnabled }}
+  atlas-sso.js: |
+{{ $ssoScript | indent 4 }}
+  {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -110,7 +133,7 @@ spec:
         app: omop-atlas3
         {{- include "omop.labels" . | nindent 8 }}
       annotations:
-        checksum/config: {{ printf "%s\n%s" $caddyfile $atlasConfigJson | sha256sum | quote }}
+        checksum/config: {{ printf "%s\n%s\n%s" $caddyfile $atlasConfigJson $ssoScript | sha256sum | quote }}
     spec:
       automountServiceAccountToken: false
       {{- with .Values.nodeSelector }}
@@ -165,6 +188,12 @@ spec:
               mountPath: /srv/atlas/config-local.json
               subPath: config-local.json
               readOnly: true
+            {{- if $oidcEnabled }}
+            - name: config
+              mountPath: /srv/atlas/atlas-sso.js
+              subPath: atlas-sso.js
+              readOnly: true
+            {{- end }}
             - name: caddy-config
               mountPath: /config
             - name: caddy-data
