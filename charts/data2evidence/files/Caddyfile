@@ -80,6 +80,17 @@
 		header Content-Type application/json
 		respond "[]" 200
 	}
+	# ATLAS cohort generation saves a definition, then queues it in Prefect,
+	# which this chart does not deploy. Refuse before it leaves an empty cohort.
+	# Materialize on a saved exploration does not use this route.
+	@generate path_regexp ^/d2e/d2e-webapi/cohortdefinition/[^/]+/generate(/|$)
+	handle @generate {
+		forward_auth 127.0.0.1:33001 {
+			uri /d2e/usermgmt/api/me
+			header_up X-Forwarded-Proto https
+		}
+		respond "Cohort generation needs a dataflow worker, which this portal does not run." 501
+	}
 	# The two results tabs look up runs in Prefect, which this chart does not
 	# deploy, so no run can exist. After Trex validates the session, say so
 	# with an empty answer. Never report a completed run from here.
