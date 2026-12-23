@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
+import re
 import shutil
 import subprocess
 import unittest
@@ -29,6 +31,26 @@ def _helm_template(args: list[str]) -> list[dict]:
 
 @unittest.skipUnless(HELM, "helm binary not available on PATH")
 class Data2EvidenceHelmRenderTest(unittest.TestCase):
+    def test_hub_mode_blocks_password_login_and_uses_loopback_broker(self):
+        docs = _helm_template(["d2e", "charts/data2evidence", "--set",
+            "existingSecret=runtime,domain=d2e.example.org,jupyterhubAuth.enabled=true,"
+            "jupyterhubAuth.hubPublicUrl=https://hub.example.org"])
+        by_name = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+        gateway = by_name["ConfigMap", "d2e-gateway"]["data"]["Caddyfile"]
+        for path in ("/trex/auth/v1/token", "/trex/auth/v1/sync-cookie", "/d2e-login/*",
+                     "/trex/admin", "/trex/auth/v1/signup", "/d2e/oauth/*"):
+            self.assertNotIn(path, gateway)
+        self.assertIn("/jh-auth/callback", gateway)
+        self.assertIn("https://hub.example.org/hub/home", gateway)
+        pod = by_name["Deployment", "d2e-trex"]["spec"]["template"]["spec"]
+        env = {c["name"]: {v["name"]: v.get("value") for v in c.get("env", [])}
+               for c in pod["containers"]}
+        self.assertEqual(env["trex"]["TREX_NATIVE_PASSWORD_LOGIN_ENABLED"], "false")
+        self.assertEqual(env["trex"]["AUTO_GRANT_RESEARCHER_BY_DATASET_CODES"], "synthetic")
+        self.assertEqual(env["hub-login"]["LISTEN_HOST"], "127.0.0.1")
+        self.assertNotIn("TREX__SERVICE_ROLE_KEY", env["hub-login"])
+        self.assertNotIn("HUB_OAUTH_CLIENT_SECRET", env["trex"])
+
     def test_private_render_enforces_hardening_and_zero_egress(self):
         docs = _helm_template(
             [
@@ -100,6 +122,41 @@ class Data2EvidenceHelmRenderTest(unittest.TestCase):
         pg_apps = {(p.get("podSelector") or {}).get("matchLabels", {}).get("app") for p in pg_from}
         self.assertIn("d2e-postgres-backup", pg_apps)
 
+    def test_private_gateway_bootstrap(self):
+        docs = _helm_template([
+            "data2evidence", "charts/data2evidence", "--set",
+            "existingSecret=runtime", "--set", "domain=d2e.example.org",
+        ])
+        trex = next(doc for doc in docs if doc["kind"] == "Deployment"
+                    and doc["metadata"]["name"] == "d2e-trex")
+        container = trex["spec"]["template"]["spec"]["containers"][0]
+        env = {}
+        for var in container["env"]:
+            name = var["name"]
+            self.assertNotIn(name, env)
+            if "valueFrom" in var:
+                ref = var["valueFrom"]["secretKeyRef"]
+                self.assertEqual(ref["name"], "runtime")
+                env[name] = "placeholder"
+            else:
+                # Kubernetes only expands earlier environment entries.
+                env[name] = re.sub(r"\$\((\w+)\)", lambda m: env[m[1]], var["value"])
+        self.assertEqual(env["PG_HOST"], env["PG__HOST"])
+        self.assertIn("@d2e-postgres:5432/alp", env["DATABASE_URL"])
+        self.assertEqual(env["TREX_OIDC_ISSUER"], "https://d2e.example.org")
+        self.assertIn("https://d2e.example.org/d2e/portal/login-callback",
+                      env["TREX_OIDC_CLIENT_REDIRECT_URIS"].split(","))
+        self.assertEqual(env["TREX_IDP_ENABLED"], "true")
+        self.assertIn("TREX_ROOT_KEY", env)
+        self.assertIn("TREX__SERVICE_ROLE_KEY", env)
+        self.assertIn("alp", json.loads(env["POSTGRES_MANAGE_USERS"]))
+        self.assertIn("+portal", json.loads(env["POSTGRES_MANAGE_CONFIG"])["databases"]["+alp"]["schemas"])
+        exts = json.loads(env["SWARM_CONFIG"])["nodes"]["d2e"]["extensions"]
+        self.assertEqual(exts[0]["config"]["port"], 33001)
+        self.assertEqual(exts[1]["config"]["host"], "127.0.0.1")
+        self.assertEqual(container["startupProbe"]["httpGet"]["path"], "/trex/_internal/health")
+        self.assertIn("/usr/src/data", [v["mountPath"] for v in container["volumeMounts"]])
+
     def test_public_ingress_hard_fails_without_beta_acknowledgement(self):
         base = [
             "data2evidence",
@@ -121,6 +178,13 @@ class Data2EvidenceHelmRenderTest(unittest.TestCase):
         docs = _helm_template(base + ["--set", "experimental.acknowledgeBetaPublicIngress=true"])
         by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
         self.assertIn(("Ingress", "data2evidence"), by_kn)
+        ports = by_kn["NetworkPolicy", "d2e-trex"]["spec"]["ingress"][0]["ports"]
+        self.assertEqual(ports, [{"protocol": "TCP", "port": 9090}])
+        self.assertEqual(by_kn["Service", "d2e-trex"]["spec"]["ports"][0]["targetPort"], "portal")
+        gateway = by_kn["ConfigMap", "d2e-gateway"]["data"]["Caddyfile"]
+        self.assertIn("bind 127.0.0.1", gateway)
+        self.assertIn("respond 403", gateway)
+        self.assertNotIn("/trex/admin", gateway)
 
         # Quoted string "false" must be rejected by values.schema.json (never truthy).
         with self.assertRaises(AssertionError):

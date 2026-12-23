@@ -16,6 +16,7 @@ options(
 
 Sys.umask("0022")
 setwd(tempdir())
+source("/scripts/ares_checks.R")
 
 suppressPackageStartupMessages({
   library(DBI)
@@ -219,9 +220,10 @@ main <- function() {
 
   if (run_dqd) {
     cat(sprintf("=== 4. Running DataQualityDashboard (cdmVersion=%s) ===\n", dqd_cdm_ver))
+    dq_file <- file.path(staged_release_dir, "dq-result.json")
     dqd_err <- NULL
     tryCatch({
-      DataQualityDashboard::executeDqChecks(
+      dqd <- DataQualityDashboard::executeDqChecks(
         connectionDetails = ares_cd,
         cdmDatabaseSchema = cdm_schema,
         resultsDatabaseSchema = res_schema,
@@ -240,17 +242,13 @@ main <- function() {
         ),
         cdmVersion = dqd_cdm_ver
       )
+      validate_dqd(dqd$CheckResults, dq_file)
     }, error = function(e) {
       dqd_err <<- conditionMessage(e)
     })
 
-    dq_file <- file.path(staged_release_dir, "dq-result.json")
-    if (!is.null(dqd_err) || !file.exists(dq_file) || file.info(dq_file)$size <= 0) {
-      msg <- if (!is.null(dqd_err)) {
-        sprintf("DataQualityDashboard failed: %s", dqd_err)
-      } else {
-        "DataQualityDashboard completed without writing a non-empty dq-result.json"
-      }
+    if (!is.null(dqd_err)) {
+      msg <- sprintf("DataQualityDashboard failed: %s", dqd_err)
       if (dqd_failure_policy == "fail") {
         stop(sprintf("%s (aborting before atomic publish to preserve last good Ares reports)", msg), call. = FALSE)
       }
@@ -306,6 +304,8 @@ main <- function() {
     AresIndexer::buildDataQualityHistoryIndex(sourceFolder = staged_source_dir)
     AresIndexer::buildDataSourceHistoryIndex(sourceFolder = staged_source_dir)
     AresIndexer::buildNetworkIndex(sourceFolders = all_source_dirs, outputFolder = staging_root)
+    set_person_total(file.path(staging_root, "index.json"), actual_source_key, release_key,
+                     file.path(staged_release_dir, "person.json"))
     AresIndexer::buildNetworkUnmappedSourceCodeIndex(sourceFolders = all_source_dirs, outputFolder = staging_root)
     AresIndexer::buildDataQualityIndex(sourceFolders = all_source_dirs, outputFolder = staging_root)
     AresIndexer::buildExportQueryIndex(outputFolder = staging_root)

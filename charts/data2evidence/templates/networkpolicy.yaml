@@ -68,7 +68,7 @@ spec:
               app.kubernetes.io/name: traefik
       ports:
         - protocol: TCP
-          port: 33001
+          port: 9090
   {{- else }}
   ingress: []
   {{- end }}
@@ -92,6 +92,20 @@ spec:
       ports:
         - protocol: TCP
           port: 5432
+    {{- if .Values.jupyterhubAuth.enabled }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: jupyter
+          podSelector:
+            matchLabels:
+              app: jupyterhub
+              component: hub
+              release: jupyter
+      ports:
+        - protocol: TCP
+          port: 8081
+    {{- end }}
     {{- if $cdm.enabled }}
     - to:
         - namespaceSelector:

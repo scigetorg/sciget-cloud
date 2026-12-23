@@ -117,9 +117,9 @@ def run_webapi_query(
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
     req = Request(endpoint, data=payload, headers=headers, method="POST")
+    if token:
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
     t0 = time.perf_counter()
     try:
         with urlopen(req, timeout=timeout, context=ssl_context) as resp:
@@ -132,14 +132,17 @@ def run_webapi_query(
                 return False, elapsed_ms, 0, "Invalid response shape (expected JSON array)"
             hits = len(parsed)
             if hits > 0 and not all(
-                isinstance(item, dict) and ("CONCEPT_ID" in item or "conceptId" in item)
-                for item in parsed[:5]
+                isinstance(item, dict)
+                and ("CONCEPT_ID" in item or "conceptId" in item)
+                and bool(item.get("CONCEPT_NAME") or item.get("conceptName"))
+                for item in parsed
             ):
-                return False, elapsed_ms, 0, "Invalid concept record shape (missing CONCEPT_ID)"
+                return False, elapsed_ms, 0, "Invalid concept record shape (missing CONCEPT_ID/CONCEPT_NAME)"
             if hits < min_hits:
                 return False, elapsed_ms, hits, f"Zero/insufficient concept hits ({hits} < {min_hits})"
             return True, elapsed_ms, hits, None
     except HTTPError as exc:
+        exc.close()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return False, elapsed_ms, 0, f"HTTP {exc.code}"
     except (URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
@@ -308,6 +311,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--requests-per-worker", type=int, default=10, help="Requests per worker per level")
     p.add_argument("--warmup", type=int, default=3, help="Warmup queries before measuring")
     p.add_argument("--timeout", type=float, default=15.0, help="Per-request timeout in seconds")
+    p.add_argument(
+        "--smoke-test", action="store_true",
+        help="Check the anonymous 401 and require authenticated aspirin and diabetes hits on the training WebAPI",
+    )
     p.add_argument("--queries-file", default=None, help="Optional newline-delimited search terms file")
     p.add_argument(
         "--p95-threshold-ms",
@@ -340,6 +347,8 @@ def main(argv: list[str] | None = None) -> int:
     levels = parse_concurrency(args.concurrency)
     queries = load_queries(args.queries_file)
 
+    if args.smoke_test and args.mode != "webapi":
+        raise SystemExit("--smoke-test requires WebAPI")
     if args.mode == "webapi":
         base_url = validate_base_url(args.base_url)
         source_key = args.source_key.strip()
@@ -348,6 +357,19 @@ def main(argv: list[str] | None = None) -> int:
         endpoint = f"{base_url}/vocabulary/{source_key}/search"
         token = load_bearer_token(args.token_env, args.token_file)
         ssl_ctx = ssl._create_unverified_context() if args.insecure_skip_verify else None
+        if args.smoke_test:
+            if not token:
+                raise SystemExit("--smoke-test requires a WebAPI session")
+            _, _, _, error = run_webapi_query(endpoint, "aspirin", "", args.timeout, ssl_ctx)
+            if error != "HTTP 401":
+                print("Expected anonymous search to return HTTP 401", file=sys.stderr)
+                return 1
+            success = True
+            for term in ("aspirin", "diabetes"):
+                ok, _, hits, error = run_webapi_query(endpoint, term, token, args.timeout, ssl_ctx)
+                print(f"{term}: {error or f'{hits} concepts'}")
+                success = success and ok and hits > 0
+            return 0 if success else 1
         target = endpoint
         runner = lambda q: run_webapi_query(endpoint, q, token, args.timeout, ssl_ctx, min_hits=args.min_hits)
     else:

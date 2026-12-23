@@ -1,0 +1,15 @@
+{{- if .Values.jupyterhubAuth.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: d2e-hub-auth
+  labels:
+    {{- include "d2e.labels" . | nindent 4 }}
+data:
+  omop_hub_bridge.py: |
+{{ .Files.Get "files/omop_hub_bridge.py" | required "missing Hub bridge" | indent 4 }}
+  hub_login.py: |
+{{ .Files.Get "files/hub_login.py" | indent 4 }}
+  register.cjs: |
+{{ .Files.Get "files/register.cjs" | indent 4 }}
+{{- end }}

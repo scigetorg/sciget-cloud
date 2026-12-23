@@ -31,6 +31,23 @@ def make_config_obj(services=None, load_roles=None):
 
 
 class OmopOAuthInstallTest(unittest.TestCase):
+    def test_independent_portal_client_preserves_omop_group_scope(self):
+        c = make_config_obj()
+        def config(key, default):
+            return dict(enabled=True, roleName="training", roleGroups=["students"],
+                        redirectUri="https://example.org/" + key)
+        with mock.patch.dict(os.environ, OMOP_OAUTH_CLIENT_SECRET="one",
+                             DATA2EVIDENCE_OAUTH_CLIENT_SECRET="two"):
+            omop_oauth.install(c, config)
+            omop_oauth.install(c, config, "data2evidence")
+        self.assertEqual([s["api_token"] for s in c.JupyterHub.services], ["one", "two"])
+        client = c.JupyterHub.services[1]
+        self.assertEqual(client["oauth_client_id"], "service-data2evidence")
+        self.assertTrue(client["oauth_no_confirm"])
+        self.assertEqual(client["oauth_client_allowed_scopes"], [])
+        self.assertEqual(c.JupyterHub.load_roles, [dict(name="training", groups=["students"],
+            scopes=["access:services!service=omop", "access:services!service=data2evidence"])])
+
     def test_noop_when_disabled(self):
         c = make_config_obj()
         omop_oauth.install(c, lambda key, default=None: {"enabled": False})
@@ -199,7 +216,10 @@ class OmopOAuthInstallTest(unittest.TestCase):
                     "hub.jupyter.org/username": "must-not-override",
                 },
             },
-            "custom.disableDownloadUI": {"enabled": True},
+            "custom.disableDownloadUI": {
+                "enabled": True, "onlyForImages": ["ghcr.io/scigetorg/omopdesktop"],
+                "blockFileRoutes": True,
+            },
         }
         ns = {"c": c, "get_config": lambda k, d=None: cfg_map.get(k, d)}
         with mock.patch.dict(sys.modules, {"kubernetes_asyncio": fake_mod}):
@@ -239,6 +259,10 @@ class OmopOAuthInstallTest(unittest.TestCase):
 
             nb1 = p1.spec.containers[0]
             nb1_envs = {e.name: e.value for e in nb1.env}
+            self.assertEqual(nb1_envs["SCIDESKTOP_DISABLE_DOWNLOADS"], "true")
+            self.assertEqual(nb1_envs["NEURODESKTOP_DISABLE_DOWNLOADS"], "true")
+            self.assertIn("download-policy", vnames1)
+            self.assertEqual(nb1_envs["JUPYTER_CONFIG_PATH"], "/etc/sciget/jupyter-download-policy")
             self.assertEqual(nb1_envs["OMOP_VOCAB_DIR"], "/omop/vocabularies")
             self.assertEqual(nb1_envs["USAGI_INDEX_DIR"], "/data/omop/usagi-index")
             self.assertEqual(nb1_envs["OMOP_AGENT_ASSETS_DIR"], "/omop/agent-assets")
@@ -296,7 +320,8 @@ class OmopOAuthInstallTest(unittest.TestCase):
                 self.assertNotIn("offline-sciget-catalogs-json", vnames2)
                 self.assertNotIn("omop-pgpass", vnames2)
                 self.assertNotIn("omop-cdm-reader-secret", vnames2)
-                self.assertIn("disable-download-ui", vnames2)
+                self.assertNotIn("disable-download-ui", vnames2)
+                self.assertNotIn("download-policy", vnames2)
                 self.assertEqual(p2.spec.init_containers, [])
                 self.assertEqual(p2.spec.containers[0].env, [])
                 self.assertNotIn("omop-access", p2.metadata.labels)

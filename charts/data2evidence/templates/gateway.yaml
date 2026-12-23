@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: d2e-gateway
+  labels:
+    {{- include "d2e.labels" . | nindent 4 }}
+data:
+  Caddyfile: |
+{{ tpl (.Files.Get "files/Caddyfile") . | indent 4 }}

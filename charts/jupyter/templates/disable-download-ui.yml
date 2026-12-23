@@ -16,7 +16,22 @@ data:
   page_config.json: |
     {
       "disabledExtensions": {
-        "@jupyterlab/filebrowser-extension:download": true
+        "@jupyterlab/filebrowser-extension:download": true,
+        "@jupyterlab/notebook-extension:export": true
       }
     }
+  {{- if $ui.blockFileRoutes }}
+  jupyter_server_config.py: |
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).parent))
+    c.ServerApp.extra_services.insert(0, "sciget_download_policy")
+  sciget_download_policy.py: |
+    # Jupyter Server registers extra services before raw file and nbconvert handlers.
+    from tornado.web import ErrorHandler
+    default_handlers = [
+        (r"/files/.*", ErrorHandler, {"status_code": 403}),
+        (r"/nbconvert/.*", ErrorHandler, {"status_code": 403}),
+    ]
+  {{- end }}
 {{- end }}

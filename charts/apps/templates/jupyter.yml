@@ -141,11 +141,15 @@
 {{- fail (printf "omop.hecateUrl must be an https:// URL without embedded credentials (got %q)" $omopHecateUrl) -}}
 {{- end -}}
 {{- $omopShinyUrl := ternary (trim (default "" (get $omop "shinyUrl"))) "" $omopEnabled -}}
+{{- if and $omopAresPublic (get (default (dict) (get $omopAres "shiny")) "enabled") -}}
+{{- if $omopShinyUrl }}{{ fail "Choose either omop.shinyUrl or omop.ares.shiny.enabled" }}{{ end -}}
+{{- $omopShinyUrl = printf "https://%s/ares/shiny/" $omopDomain -}}
+{{- end -}}
 {{- if and $omopShinyUrl (not (regexMatch "^https://[^\\s/@]+(:[0-9]+)?(/.*)?$" $omopShinyUrl)) -}}
 {{- fail (printf "omop.shinyUrl must be an https:// URL without embedded credentials (got %q)" $omopShinyUrl) -}}
 {{- end -}}
 {{- if and $omopShinyUrl $omopShinyPublic -}}
-{{- fail "omop: set EITHER omop.shinyUrl OR in-cluster omop.shiny.enabled=true + omop.shiny.ingress.enabled=true, never both" -}}
+{{- fail "omop: set at most one of omop.shinyUrl, omop.ares.shiny.enabled, or in-cluster omop.shiny.enabled=true + omop.shiny.ingress.enabled=true" -}}
 {{- end -}}
 {{- if and (not $omopShinyUrl) $omopShinyPublic -}}
 {{- $omopShinyUrl = printf "https://%s/shiny/" $omopDomain -}}
@@ -164,6 +168,7 @@
 {{- $omopCdmCredSecret := trim (default "" (get $omopCdm "jupyterCredentialsSecretName")) -}}
 {{- $omopWebapiDirect := and $omopEnabled $omopAtlasEnabled (default false (get $omopAtlas "allowJupyterNotebooks")) -}}
 {{- $d2e := default (dict) .data2evidence -}}
+{{- $d2eAuthEnabled := and $d2e.enabled ($d2e.jupyterhubAuth).enabled -}}
 {{- $d2eIngress := default (dict) (get $d2e "ingress") -}}
 {{- $d2eDomain := default (printf "d2e.%s" .global.domain) (get $d2e "domain") -}}
 {{- $d2ePublicUrl := trim (default "" (get $d2e "externalUrl")) -}}
@@ -242,6 +247,15 @@
 {{- $egressLockdownEnabled := default false (get $egressLockdown "enabled") -}}
 {{- $disableDownloadUI := default (dict) (get $jupyterCfg "disableDownloadUI") -}}
 {{- $disableDownloadUIEnabled := default false (get $disableDownloadUI "enabled") -}}
+{{- $downloadImages := get $disableDownloadUI "onlyForImages" | default list -}}
+{{- if not (kindIs "slice" $downloadImages) -}}
+{{- fail "jupyter.disableDownloadUI.onlyForImages must be an array" -}}
+{{- end -}}
+{{- range $image := $downloadImages -}}
+{{- if or (not (kindIs "string" $image)) (empty (trim $image)) -}}
+{{- fail "jupyter.disableDownloadUI.onlyForImages must contain image names" -}}
+{{- end -}}
+{{- end -}}
 {{- $offlineCatalog := default (dict) (get $jupyterCfg "offlineScigetCatalog") -}}
 {{- $offlineCatalogEnabled := false -}}
 {{- if hasKey $offlineCatalog "enabled" -}}
@@ -345,6 +359,8 @@ values: |
   {{- if $disableDownloadUIEnabled }}
   disableDownloadUI:
     enabled: true
+    onlyForImages: {{ $downloadImages | toJson }}
+    blockFileRoutes: {{ default false (get $disableDownloadUI "blockFileRoutes") | toJson }}
   {{- end }}
   {{- if $omopStorageAny }}
   omopStorage:
@@ -425,6 +441,19 @@ values: |
         clientId: {{ $omClientId | quote }}
         redirectUri: {{ $omRedirectUri | quote }}
         oauthNoConfirm: true
+      {{- end }}
+      {{- if $d2eAuthEnabled }}
+      data2evidenceOAuth:
+        enabled: true
+        serviceName: data2evidence
+        redirectUri: {{ printf "https://%s/jh-auth/callback" $d2eDomain | quote }}
+        oauthNoConfirm: true
+        {{- with (get $omopAuth "roleName") }}
+        roleName: {{ . | quote }}
+        {{- end }}
+        {{- with (get $omopAuth "roleGroups") }}
+        roleGroups: {{ toYaml . | nindent 10 }}
+        {{- end }}
       {{- end }}
       {{- if $omopAuthEnabled }}
       omopOAuth:
@@ -515,6 +544,8 @@ values: |
       {{- if $disableDownloadUIEnabled }}
       disableDownloadUI:
         enabled: true
+        onlyForImages: {{ $downloadImages | toJson }}
+        blockFileRoutes: {{ default false (get $disableDownloadUI "blockFileRoutes") | toJson }}
       {{- end }}
       {{- $lxcfs := default (dict) .lxcfs }}
       {{- if and .cvmfsServer $lxcfs.enabled $lxcfs.mountInNotebooks }}
@@ -590,7 +621,7 @@ values: |
           privateIPs: false
         egress: []
       {{- end }}
-      {{- $hasSingleuserEnv := or $wkAuthEnabled $omPublicUrl $omopAtlasUrl $omopAresUrl $omopWebapiUrl $omopCdmVersion $omopHecateUrl $omopShinyUrl $d2ePublicUrl $disableDownloadUIEnabled }}
+      {{- $hasSingleuserEnv := or $wkAuthEnabled $omPublicUrl $omopAtlasUrl $omopAresUrl $omopWebapiUrl $omopCdmVersion $omopHecateUrl $omopShinyUrl $d2ePublicUrl }}
       {{- if $hasSingleuserEnv }}
       extraEnv:
         {{- if $wkAuthEnabled }}
@@ -619,10 +650,6 @@ values: |
         {{- end }}
         {{- if $d2ePublicUrl }}
         SCIDESKTOP_DATA2EVIDENCE_URL: {{ $d2ePublicUrl | quote }}
-        {{- end }}
-        {{- if $disableDownloadUIEnabled }}
-        SCIDESKTOP_DISABLE_DOWNLOADS: "true"
-        NEURODESKTOP_DISABLE_DOWNLOADS: "true"
         {{- end }}
       {{- end }}
       profileList:
@@ -658,8 +685,15 @@ values: |
         {{- with $approval.secretRevision }}
         neurocloud.neurodesk.org/user-approval-secrets-revision: {{ . | quote }}
         {{- end }}
-{{- if or $wkAuthEnabled $omAuthEnabled $omopAuthEnabled }}
+{{- if or $wkAuthEnabled $omAuthEnabled $omopAuthEnabled $d2eAuthEnabled }}
       extraEnv:
+{{- if $d2eAuthEnabled }}
+        DATA2EVIDENCE_OAUTH_CLIENT_SECRET:
+          valueFrom:
+            secretKeyRef:
+              name: d2e-oauth-secret
+              key: client-secret
+{{- end }}
 {{- if $wkAuthEnabled }}
         WEBKNOSSOS_OAUTH_CLIENT_SECRET:
           valueFrom:

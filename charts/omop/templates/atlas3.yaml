@@ -3,6 +3,16 @@
 {{- $auth := .Values.auth | default dict -}}
 {{- $oidcEnabled := and .Values.ingress.enabled $jh.enabled -}}
 {{- $dbAuthEnabled := and (not $oidcEnabled) (or (not .Values.ingress.enabled) (default false $auth.allowPublicDbAuth)) -}}
+{{- $head := "" -}}
+{{- $blockDownloads := .Values.atlas.blockDownloads -}}
+{{- $ssoScript := "" -}}
+{{- if $oidcEnabled -}}
+{{- $head = "<script src='/atlas/atlas-sso.js'></script>" -}}
+{{- $ssoScript = required "missing ATLAS SSO script" (.Files.Get "files/atlas-sso.js") -}}
+{{- end -}}
+{{- if $blockDownloads -}}
+{{- $head = printf "%s<style>.chart-export-controls,button:has(.mdi-download),a[download]{display:none!important}</style>" $head -}}
+{{- end -}}
 {{- $caddyfile := `
 {
 	admin off
@@ -50,6 +60,37 @@
 		handle {
 			header Cache-Control "no-cache"
 			try_files {path} /index.html
+` -}}
+{{- if $head -}}
+{{- $caddyfile = printf "%s%s" $caddyfile `
+			# Keep the image's hashed asset references intact.
+			@shell path / /index.html
+			handle @shell {
+				header Content-Type "text/html; charset=utf-8"
+				templates
+				respond <<HTML
+				{{ readFile "/index.html" | replace "</head>" "__HEAD__</head>" }}
+				HTML
+			}
+
+			# ATLAS 3.0.2 advertises demo scripts it does not ship. Preserve the
+			# manifest settings and leave images with installed plugins untouched.
+			@noPlugins {
+				path /config/plugins.json
+				not file /plugins/
+			}
+			handle @noPlugins {
+				header Content-Type "application/json"
+				templates {
+					mime application/json
+				}
+				respond <<JSON
+				{{ $manifest := readFile "/config/plugins.json" | fromJson }}{{ set $manifest "plugins" (list) | toJson }}
+				JSON
+			}
+` -}}
+{{- end -}}
+{{- $caddyfile = printf "%s%s" $caddyfile `
 			file_server
 		}
 	}
@@ -70,6 +111,11 @@
 	}
 }
 ` -}}
+{{- $caddyfile = replace "__HEAD__" $head $caddyfile -}}
+{{- if $blockDownloads -}}
+{{- /* Enforce downloads in the browser even for detached Blob links. */ -}}
+{{- $caddyfile = replace "form-action 'self'" "form-action 'self'; sandbox allow-scripts allow-same-origin allow-forms allow-modals allow-popups" $caddyfile -}}
+{{- end -}}
 {{- $providers := list -}}
 {{- if $oidcEnabled -}}
 {{- $providers = append $providers (dict "name" "JupyterHub" "url" "user/login/openid" "ajax" false "icon" "mdi-openid" "isUseCredentialsForm" false) -}}
@@ -91,6 +137,10 @@ data:
 {{ $caddyfile | indent 4 }}
   config-local.json: |
 {{ $atlasConfigJson | indent 4 }}
+  {{- if $oidcEnabled }}
+  atlas-sso.js: |
+{{ $ssoScript | indent 4 }}
+  {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -110,7 +160,7 @@ spec:
         app: omop-atlas3
         {{- include "omop.labels" . | nindent 8 }}
       annotations:
-        checksum/config: {{ printf "%s\n%s" $caddyfile $atlasConfigJson | sha256sum | quote }}
+        checksum/config: {{ printf "%s\n%s\n%s" $caddyfile $atlasConfigJson $ssoScript | sha256sum | quote }}
     spec:
       automountServiceAccountToken: false
       {{- with .Values.nodeSelector }}
@@ -165,6 +215,12 @@ spec:
               mountPath: /srv/atlas/config-local.json
               subPath: config-local.json
               readOnly: true
+            {{- if $oidcEnabled }}
+            - name: config
+              mountPath: /srv/atlas/atlas-sso.js
+              subPath: atlas-sso.js
+              readOnly: true
+            {{- end }}
             - name: caddy-config
               mountPath: /config
             - name: caddy-data

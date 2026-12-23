@@ -8,6 +8,11 @@
 values: |
   domain: {{ default (printf "d2e.%s" $.Values.global.domain) .domain | quote }}
   email: {{ $.Values.email | quote }}
+  {{- if (.jupyterhubAuth).enabled }}
+  jupyterhubAuth:
+    enabled: true
+    hubPublicUrl: {{ printf "https://%s" $.Values.global.domain | quote }}
+  {{- end }}
   {{- with .nodeSelector }}
   nodeSelector:
     {{- toYaml . | nindent 4 }}
