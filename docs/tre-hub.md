@@ -27,6 +27,17 @@ this risk explicitly before sensitive data is loaded. Two researchers who are
 both inside the TRE can also signal each other through the shared database
 (`NOTIFY`, lock timing). That stays inside the perimeter and is accepted.
 
+Trusted parts. These are inside the trust boundary, and a compromise of any
+of them compromises the TRE:
+
+- The hub. It creates session pods and issues database roles, so whoever
+  controls the hub process controls the TRE. The gate stands in front of it.
+- The session image. Its gateway serves the stream page in the hub's origin.
+- Each node's host network. Cilium lets a node's own host reach pods on that
+  node, which is also how kubelet probes work. Only cluster infrastructure may
+  run with `hostNetwork`.
+- Cluster administrators and the identity provider.
+
 Out of scope for this version: the airlock, the review agent (a model hosted
 in this cluster and reached through an in-cluster API, never from session
 pods), ATLAS, WebAPI, Ares, Shiny, Data2Evidence, CVMFS and Apptainer tools.
@@ -79,8 +90,17 @@ the hub, `RuntimeDefault` seccomp on every container.
 Always` and a startup probe), so it owns the display and port 80 before any
 researcher code starts.
 
-- Runs Xvfb and Selkies in WebSocket mode, from dedicated entrypoints. GLX,
-  indirect GLX and MIT-SHM are off. Xvfb has no TCP listener.
+- Runs Xvfb and Selkies in WebSocket mode, from dedicated entrypoints. GLX and
+  indirect GLX are off and Xvfb has no TCP listener. MIT-SHM and RECORD stay
+  on, because screen capture and input injection fail without them. MIT-SHM
+  uses System V shared memory, which the pod's containers share, so `desktop`
+  can attach the capture segment. It holds only the screen that `desktop`
+  already draws.
+- Refuses every connection from inside its own pod (loopback or the pod's own
+  address), so researcher code cannot act as a stream client.
+- Sends the browser an explicit allowlist of message types: video and the
+  minimum needed to stay connected. Pointer positions, statistics, settings
+  echoes and notifications are not sent.
 - Selkies listens on port 80 under the session's URL prefix. Every setting is
   fixed and locked server-side: no file transfer in either direction, no
   clipboard in either direction (text or binary), no printing, audio,
@@ -109,8 +129,8 @@ the gateway restarts. The pod admits ingress on port 80 only.
 
 ## Network
 
-Every policy is a `CiliumNetworkPolicy` written in `charts/tre`. The chart
-refuses to render unless `cni` is `cilium`. The upstream chart's own network
+Every policy is a `CiliumNetworkPolicy` written in `charts/tre`, applied
+before any workload. The chart refuses to render unless `cni` is `cilium`. The upstream chart's own network
 policies are disabled so nothing widens these rules.
 
 | Pod | May receive from | May connect to |
@@ -118,7 +138,7 @@ policies are disabled so nothing widens these rules.
 | session | hub proxy, hub, TCP 80 | TRE Postgres, TCP 5432. Nothing else, and no DNS. |
 | gate | Traefik | hub proxy, hub API, DNS |
 | hub proxy | gate, hub | hub, session pods TCP 80 |
-| hub | hub proxy, gate | Kubernetes API, TRE Postgres, the identity provider, DNS |
+| hub | hub proxy, gate | Kubernetes API, TRE Postgres, the identity provider, DNS for cluster names |
 | Postgres | session pods, hub, its own jobs | nothing |
 
 Session pods have no DNS at all. The hub resolves the Postgres service address
@@ -157,19 +177,24 @@ Roles in the TRE database:
   lifetime. The password reaches Postgres only as a SCRAM verifier.
 
 On stop, and from a periodic reaper for anything expired or orphaned, the hub
-sets the role `NOLOGIN` and terminates its connections. The hub logs the
-mapping from user to role.
+sets the role `NOLOGIN` and terminates its connections, retrying until none
+remain. Each session pod also carries a hard deadline equal to the maximum
+session age, which the kubelet enforces even if the hub is down. The hub logs
+the mapping from user to role.
 
 `PUBLIC` loses `CONNECT` on every other database, `TEMP` and `CREATE`
 everywhere, and `EXECUTE` on large-object, advisory-lock and `pg_notify`
 functions. No `dblink`, FDW or untrusted language is installed.
 
 Postgres runs with `log_statement=all`, connection and disconnection logging,
-and a line prefix carrying time, role, database and client address. The
-logging collector writes to a dedicated audit volume in `tre-data`. These logs
+and a line prefix carrying time, role, database and client address.
+`auto_explain` logs nested statements, so SQL built at run time inside a `DO`
+block is recorded too. Connections require TLS. The logging collector writes to a dedicated audit volume in `tre-data`. These logs
 hold researcher-typed values, so they do not go to the shared log pipeline,
-and session pods and `tre-data` are excluded from it. Durable, access-
-controlled evidence storage arrives with the airlock.
+and session pods and `tre-data` are excluded from it. If the audit volume
+reaches its limit, Postgres stops within seconds and refuses to start, so no
+statement runs unlogged. Durable, access-controlled evidence storage arrives
+with the airlock.
 
 The `data_classification` stamp is a value. The first deployment keeps
 `synthetic-and-open-only` and loads only a generated test fixture.
