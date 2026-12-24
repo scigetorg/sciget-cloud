@@ -7,6 +7,7 @@ drives them as a browser and through the gate. Needs Docker and
 `helm dep build charts/tre`.
 Contract: docs/tre-hub.md.
 """
+import base64
 import json
 import pathlib
 import re
@@ -14,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 from docker_postgres import CHART, docker, make_readable, postgres
 from tre_render import VALID_VALUES, render
@@ -30,14 +32,18 @@ SECRETS = {
 
 # Kubernetes API (6443), session pod (80), state (9000).
 FAKES = r'''
-import asyncio, json, socket, ssl, subprocess
+import asyncio, datetime, json, socket, ssl, subprocess
 from tornado import web
 
 MY_IP = socket.gethostbyname(socket.gethostname())
 pods, claims, deleted, watchers, history, version = {}, {}, [], [], [], [1]
-pods["proxy-old"] = {"apiVersion": "v1", "kind": "Pod", "status": {"phase": "Running"}, "metadata": {
-    "name": "proxy-old", "namespace": "tre", "creationTimestamp": "2020-01-01T00:00:00Z",
-    "labels": {"app": "jupyterhub", "component": "proxy"}}}
+
+def proxy_pod(name, created):
+    return {"apiVersion": "v1", "kind": "Pod", "status": {"phase": "Running"}, "metadata": {
+        "name": name, "namespace": "tre", "creationTimestamp": created,
+        "labels": {"app": "jupyterhub", "component": "proxy"}}}
+
+pods["proxy-old"] = proxy_pod("proxy-old", "2020-01-01T00:00:00Z")
 
 def publish(kind, pod):
     version[0] += 1
@@ -114,6 +120,11 @@ class State(web.RequestHandler):
     def get(self):
         self.finish({"pods": pods, "claims": claims, "deleted": deleted})
 
+    def post(self):
+        """The Deployment controller replaces the proxy pod."""
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        pods["proxy-new"] = proxy_pod("proxy-new", now)
+
 async def main():
     tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     tls.load_cert_chain("/work/account/ca.crt", "/work/key.pem")
@@ -172,8 +183,8 @@ def check(what, condition, detail=""):
 def state():
     return requests.get("http://localhost:9000/").json()
 
-def wait_for(what, condition):
-    for _ in range(80):
+def wait_for(what, condition, seconds=20):
+    for _ in range(seconds * 4):
         if condition():
             return print(f"ok   {what}")
         time.sleep(0.25)
@@ -301,7 +312,6 @@ def through_the_gate():
 def second():
     """After a restart without mallory in allowedUsers."""
     cookies = json.load(open("/dev/shm/cookies"))
-    wait_for("the hub is back", lambda: requests.get(PROXY + "/hub/health").status_code == 200)
     mallory, alice = Browser(), Browser()
     mallory.cookies.update(cookies["mallory"])
     alice.cookies.update(cookies["alice"])
@@ -316,11 +326,21 @@ def second():
 
 def rotated():
     """The hub has a new proxy token, and the proxy still has the old one."""
-    wait_for("the hub replaces the proxy pod", lambda: "proxy-old" in state()["deleted"])
-    check("and no other pod", state()["pods"] == {})
+    wait_for("the hub notices it and deletes the proxy pod", lambda: "proxy-old" in state()["deleted"], 60)
 
 def recovered():
-    wait_for("the hub accepts the new proxy", lambda: requests.get(PROXY + "/hub/health").status_code == 200)
+    """The controller has started a new proxy pod. Only a hub with the right token can add a route to it."""
+    def health():
+        try:
+            return requests.get(PROXY + "/hub/health", timeout=5).status_code
+        except requests.ConnectionError:
+            return None
+    wait_for("the hub comes back by itself", lambda: health() == 200, 60)
+    alice = Browser()
+    check("a user logs in again", alice.log_in("alice").status_code == 302)
+    start_session(alice, "alice")
+    check("the hub deleted no other proxy pod", state()["deleted"].count("proxy-old") == 1
+          and "proxy-new" in state()["pods"], state()["deleted"])
 
 {"first": first, "gate": through_the_gate, "second": second, "rotated": rotated, "recovered": recovered}[sys.argv[1]]()
 '''
@@ -330,14 +350,12 @@ def by_name(manifests, kind, name):
     return next(m for m in manifests if m["kind"] == kind and m["metadata"]["name"] == name)
 
 
-def write_config(manifests, work):
-    """Lay the ConfigMaps and Secrets out as the kubelet would mount them."""
-    import base64
-
+def write_config(manifests, work, secrets=SECRETS):
+    """Lay the ConfigMaps and Secrets out as the kubelet would mount them, and update what changed in one step."""
     files = {
         "upstream-config": by_name(manifests, "ConfigMap", "hub")["data"],
         "tre-hub": by_name(manifests, "ConfigMap", "tre-hub")["data"],
-        "tre-secrets": SECRETS,
+        "tre-secrets": secrets,
         "upstream-secret": {
             key: base64.b64decode(value).decode()
             for key, value in by_name(manifests, "Secret", "hub")["data"].items()
@@ -346,7 +364,21 @@ def write_config(manifests, work):
     for directory, contents in files.items():
         (work / directory).mkdir(exist_ok=True)
         for name, text in contents.items():
-            (work / directory / name).write_text(text)
+            path, new = work / directory / name, work / "new"
+            if not path.exists() or path.read_text() != text:
+                new.write_text(text)
+                new.chmod(0o644)
+                new.replace(path)
+
+
+def wait_for_restart(container, count):
+    """The container ended by itself more than `count` times, and its restart policy started it again."""
+    for _ in range(240):
+        restarts, running = docker("inspect", "-f", "{{.RestartCount}} {{.State.Running}}", container).split()
+        if int(restarts) > count and running == "true":
+            return
+        time.sleep(0.25)
+    raise SystemExit(f"FAIL {container} did not restart by itself")
 
 
 def hub_args(manifests, work, network):
@@ -426,6 +458,8 @@ def check_session(state):
         "base url": gateway["env"] == [{"name": "TRE_BASE_URL", "value": "/user/alice/"}],
         "desktop environment": sorted(environment)
         == ["PGCHANNELBINDING", "PGDATABASE", "PGHOST", "PGPASSWORD", "PGPORT", "PGSSLMODE", "PGUSER"],
+        "the database client must use TLS with channel binding":
+        (environment["PGSSLMODE"], environment["PGCHANNELBINDING"]) == ("require", "require"),
         "the kubelet ends the session at its maximum age": spec["activeDeadlineSeconds"] == 43200,
         "no upstream network-access label": not any("network-access" in label for label in labels),
         "real password reaches the pod": len(environment["PGPASSWORD"]) > 30,
@@ -483,7 +517,8 @@ def main():
                    "-e", f"TRE_OAUTH_CLIENT_SECRET={SECRETS['oauth-client-secret']}",
                    "-v", f"{work}:/work:ro", hub_image, "jupyterhub", "-f", "/work/idp.py")  # fmt: skip
             docker("run", "-d", "--name", proxy, *proxy_args(before, network))
-            docker("run", "-d", "--name", hub, "-v", f"{database}:/srv/jupyterhub",
+            # As under the kubelet. Nothing below restarts the hub; it has to do that itself.
+            docker("run", "-d", "--name", hub, "--restart", "always", "-v", f"{database}:/srv/jupyterhub",
                    *hub_args(before, work, network))  # fmt: skip
             wait = ("python3", "-c",
                     "import time,urllib.request as u\n"
@@ -510,9 +545,9 @@ def main():
                    "else: raise SystemExit('the gate did not start')")  # fmt: skip
             print(docker("exec", fakes, "python3", "-B", "/work/driver.py", "gate"), end="")
 
-            # What the hub does to itself when the ConfigMap changes: SIGTERM.
             write_config(after, work)
-            docker("restart", hub)
+            wait_for_restart(hub, 0)
+            print("ok   the hub restarts itself when the ConfigMap changes")
             docker("exec", hub, *wait)
             print(docker("exec", fakes, "python3", "-B", "/work/driver.py", "second"), end="")
             logins = docker("exec", name, "psql", "-U", "postgres", "-d", "tre", "-Atc",
@@ -521,13 +556,13 @@ def main():
 
             # A new proxy token: the running proxy refuses it until its pod is replaced.
             token = "PLAINTEXT-rotated-0123456789-0123456789"
-            (work / "tre-secrets/proxy-auth-token").write_text(token)
-            docker("restart", hub)
+            write_config(after, work, SECRETS | {"proxy-auth-token": token})
             print(docker("exec", fakes, "python3", "-B", "/work/driver.py", "rotated"), end="")
             proxy_log = docker("logs", proxy)
+            # The Deployment controller's part: a new pod, which reads the Secret as it is now.
             docker("rm", "-f", proxy)
             docker("run", "-d", "--name", proxy, *proxy_args(before, network, token))
-            docker("restart", hub)
+            docker("exec", fakes, "curl", "-sf", "-X", "POST", "http://localhost:9000/")
             print(docker("exec", fakes, "python3", "-B", "/work/driver.py", "recovered"), end="")
             hub_log = docker("logs", hub)
             checks["the hub logs the role of each user"] = "TRE session opened: user=alice role=tre_s_" in hub_log
