@@ -4,8 +4,9 @@
 #   browser -> TLS -> gate -> JupyterHub (proxy) -> gateway:80, with desktop beside it
 #
 # Usage: run_local.sh [OUTPUT_FOLDER]. Set IMAGE to test an image that is
-# already built. Prints PASS or FAIL per check, exits 1 after any FAIL, and
-# leaves desktop.png and the container logs in the output folder.
+# already built. Prints PASS or FAIL per check and leaves desktop.png and the
+# container logs in the output folder. Exits 1 after any FAIL line, when a part
+# ends with an error, and when a part passed no check at all.
 #
 # The checks come in parts. Each has containers of its own, so that they can
 # run at the same time. PART=access, seal, restart or control runs only that
@@ -28,20 +29,39 @@ if [ -z "${IMAGE:-}" ]; then
     IMAGE=tre-desktop:test
     docker build -q -t "${IMAGE}" "${here}/.." >/dev/null || exit 1
 fi
-if [ -z "${PART:-}" ]; then
+# The script calls itself once for each part, with the name in RUN_PART.
+if [ -z "${RUN_PART:-}" ]; then
+    parts="${PART:-access seal restart control}"
     docker build -q -t "${browser_image}" -f "${here}/browser.Dockerfile" "${here}" >/dev/null || exit 1
     export IMAGE
-    pids=()
-    for part in access seal restart control; do
+    declare -A pids
+    for part in ${parts}; do
         mkdir -p "${out}/${part}"
-        PART="${part}" "$0" "${out}/${part}" >"${out}/${part}/result.txt" 2>&1 &
-        pids+=($!)
+        RUN_PART="${part}" "$0" "${out}/${part}" >"${out}/${part}/result.txt" 2>&1 &
+        pids[${part}]=$!
     done
-    for pid in "${pids[@]}"; do wait "${pid}" || status=1; done
-    cat "${out}"/{access,seal,restart,control}/result.txt
-    printf '\n%s\nOutput: %s\n' "$([ "${status}" = 0 ] && echo "All checks passed." || echo "SOME CHECKS FAILED.")" "${out}"
+    passed=0 failed=0
+    for part in ${parts}; do
+        wait "${pids[${part}]}"
+        ended=$?
+        cat "${out}/${part}/result.txt"
+        # The lines count by themselves, in case a status got lost on the way.
+        passes="$(grep -c '^PASS' "${out}/${part}/result.txt")"
+        fails="$(grep -c '^FAIL' "${out}/${part}/result.txt")"
+        if [ "${ended}" != 0 ] || [ "${passes}" = 0 ] || [ "${fails}" != 0 ]; then
+            status=1
+            echo "The part ${part} failed: ${passes} PASS, ${fails} FAIL, exit status ${ended}"
+        fi
+        passed=$((passed + passes)) failed=$((failed + fails))
+    done
+    printf '\n%s %s PASS, %s FAIL.\nOutput: %s\n' \
+        "$([ "${status}" = 0 ] && echo "All checks passed." || echo "SOME CHECKS FAILED.")" "${passed}" "${failed}" "${out}"
     exit "${status}"
 fi
+case "${RUN_PART}" in
+    access | seal | restart | control) ;;
+    *) echo "FAIL there is no part ${RUN_PART}"; exit 1 ;;
+esac
 
 cleanup() {
     for name in pod gateway desktop hub gate tls stub browser; do
@@ -57,7 +77,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -su
     -keyout "${out}/key.pem" -out "${out}/cert.pem" 2>/dev/null
 # One part has an owner whose name has an escape in its URL.
 owner=alice base=/user/alice/
-[ "${PART}" != restart ] || owner=a+b@example.org base=/user/a%2Bb@example.org/
+[ "${RUN_PART}" != restart ] || owner=a+b@example.org base=/user/a%2Bb@example.org/
 # The gate as it is, except that it checks open streams every 5 s, not every 50.
 sed 's/^RECHECK_SECONDS = 50$/RECHECK_SECONDS = 5/' "${repo}/charts/tre/files/tre_gate.py" >"${out}/tre_gate.py"
 grep -q '^RECHECK_SECONDS = 5$' "${out}/tre_gate.py" || { echo "FAIL tre_gate.py has no RECHECK_SECONDS"; exit 1; }
@@ -65,22 +85,31 @@ chmod 0644 "${out}/tre_gate.py"
 # The gateway's root cannot read a file that is closed to others.
 install -m 0644 "${here}/unsealed.py" "${out}/unsealed.py"
 unsealed=()
-[ "${PART}" != control ] || unsealed=(
+[ "${RUN_PART}" != control ] || unsealed=(
     -v "${out}/unsealed.py:/opt/selkies/lib/python3.13/site-packages/selkies/seal.py:ro")
 
 section() { printf '\n== %s\n' "$*"; }
 result() { if [ "$1" = 0 ]; then echo "PASS $2"; else echo "FAIL $2"; status=1; fi; }
-browser() { docker exec "${id}-browser" python3 /test/browser.py "$@" || status=1; }
-attack() { docker exec -i "${id}-desktop" /opt/conda/bin/python3 - "$@" <"${here}/attack.py" || status=1; }
+# These two return the failure. Setting the status here would be lost in the
+# background, so each caller has to: "|| status=1", for a job after its wait.
+browser() { docker exec "${id}-browser" python3 /test/browser.py "$@"; }
+attack() { docker exec -i "${id}-desktop" /opt/conda/bin/python3 - "$@" <"${here}/attack.py"; }
 in_desktop() { docker exec -e DISPLAY=/tmp/.X11-unix/X20 "${id}-desktop" "$@"; }
 # Runs a browser command beside the desktop's attacks: returns once it watches.
 watch() {
-    docker exec "${id}-browser" python3 /test/browser.py "$@" >"${out}/watch.txt" 2>&1 &
+    browser "$@" >"${out}/watch.txt" 2>&1 &
     watcher=$!
-    for _ in $(seq 1 100); do
-        grep -q -e '^watching' -e '^FAIL' "${out}/watch.txt" && return
+    says "${watcher}" watching "${out}/watch.txt"
+    result $? "the browser watches before the desktop starts"
+}
+# says PID WORD FILE: waits at most 30 s until the job has written a line with this word.
+says() {
+    for _ in $(seq 1 150); do
+        grep -q "^$2" "$3" && return 0
+        kill -0 "$1" 2>/dev/null || break
         sleep 0.2
     done
+    grep -q "^$2" "$3"
 }
 watched() {
     docker exec "${id}-browser" touch /tmp/stop
@@ -146,23 +175,25 @@ done
 
 access() {
     section "a. The owner gets the desktop through the gate"
-    browser view /tmp/desktop.png
+    browser view /tmp/desktop.png || status=1
     docker cp -q "${id}-browser:/tmp/desktop.png" "${out}/desktop.png"
-    browser tabs
+    browser tabs || status=1
     # Little noise, for the frame rate, then a screen full of it, for the bit rate.
     for noise in "120 20" "1920 5"; do
         attack noise "${noise% *}" &
-        browser limits "${noise#* }"
+        noisy=$!
+        browser limits "${noise#* }" || status=1
         docker exec "${id}-desktop" touch /tmp/stop
-        wait $!
+        wait "${noisy}"
+        result $? "the noise lasted until the measurement had ended"
         docker exec "${id}-desktop" rm /tmp/stop
     done
 
     section "b. Nobody else does"
-    browser refusals
+    browser refusals || status=1
 
     section "Logout"
-    browser logout
+    browser logout || status=1
 
     section "f. Tools"
     docker exec "${id}-desktop" psql --version
@@ -172,8 +203,8 @@ access() {
 seal() {
     section "c. What the desktop container can reach, and what it can tell a browser that watches meanwhile"
     watch watch "${whispered}"
-    attack probe
-    attack whisper "${whispered}"
+    attack probe || status=1
+    attack whisper "${whispered}" || status=1
     watched
 
     section "d. No clipboard, in either direction"
@@ -182,11 +213,11 @@ seal() {
     done
     [ "$(in_desktop xclip -o -selection clipboard)" = "${inside}" ]
     result $? "the text is on the X clipboard"
-    browser clipboard "${inside}" "${outside}"
+    browser clipboard "${inside}" "${outside}" || status=1
     unchanged "clipboard messages from the browser are not applied"
 
     section "e. No files, no commands, no way to switch them on"
-    browser files
+    browser files || status=1
     docker logs "${id}-gateway" 2>&1 | grep -o 'refused settings from the browser: .*' | cut -d: -f2 | tr ' ' '\n' \
         >"${out}/refused.txt"
     docker exec "${id}-browser" cat /tmp/forged.txt >"${out}/forged.txt"
@@ -197,14 +228,14 @@ seal() {
     docker exec -i "${id}-stub" python3 - direct http://tre-pod/user/alice/ "${inside}" "${outside}" \
         <"${here}/attack.py" || status=1
     unchanged "nor does Selkies apply one from a client without the gate"
-    ! docker exec "${id}-gateway" test -e /tmp/pwned
+    docker exec "${id}-gateway" bash -c '! [ -e /tmp/pwned ]'
     result $? "the cmd message ran nothing in the gateway"
 }
 
 control() {
     section "Control. The same browser and desktop, without the seal"
     watch watch "${whispered}" unsealed
-    attack whisper "${whispered}"
+    attack whisper "${whispered}" || status=1
     watched
 }
 
@@ -218,12 +249,13 @@ restart() {
     section "c, continued. Squatters, from before the first capture to after a restart of the gateway"
     attack squat >"${out}/squat.txt" &
     squatter=$!
-    until grep -q holding "${out}/squat.txt"; do sleep 0.1; done
+    says "${squatter}" holding "${out}/squat.txt"
+    result $? "the squatters hold their sockets"
     still_works first-capture
     docker exec "${id}-gateway" bash -c 'kill -9 $(pgrep -f /opt/selkies/bin/selkies)'
     code="$(timeout 20 docker wait "${id}-gateway")"
-    [ "${code}" != 0 ]
-    result $? "killing Selkies ends the gateway with status ${code}"
+    [ "${code:-0}" != 0 ]
+    result $? "killing Selkies ends the gateway with status ${code:-(none, it still runs)}"
     sleep 1
     docker start "${id}-gateway" >/dev/null
     wait_ready
@@ -233,7 +265,7 @@ restart() {
     cat "${out}/squat.txt"
 
     section "Attack: disconnect Selkies from the X server"
-    attack killclients
+    attack killclients || status=1
     sleep 3
     docker inspect --format 'gateway: {{.State.Status}}, exit code {{.State.ExitCode}}' "${id}-gateway"
     [ "$(docker inspect --format '{{.State.Running}}' "${id}-gateway")" = true ] || docker start "${id}-gateway" >/dev/null
@@ -245,12 +277,12 @@ restart() {
 }
 
 still_works() {
-    browser view "/tmp/$1.png" >"${out}/$1.txt"
-    grep -E 'FAIL|video streams|owner gets|each kind' "${out}/$1.txt"
+    browser view "/tmp/$1.png" >"${out}/$1.txt" || status=1
+    grep -E 'FAIL|video streams|owner gets|each kind|typed' "${out}/$1.txt" || { cat "${out}/$1.txt"; status=1; }
     docker cp -q "${id}-browser:/tmp/$1.png" "${out}/$1.png"
 }
 
-browser login >"${out}/login.txt"
-[ "${PART}" != access ] || cat "${out}/login.txt"
-"${PART}"
+browser login >"${out}/login.txt" || status=1
+if [ "${RUN_PART}" = access ] || [ "${status}" != 0 ]; then cat "${out}/login.txt"; fi
+"${RUN_PART}"
 exit "${status}"
