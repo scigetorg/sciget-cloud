@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import random
 import re
 import socket
 import ssl
@@ -111,6 +112,37 @@ def send(page, *messages):
         page.evaluate("m => window.selkiesTransport.send(m)", message)
 
 
+def colour_at(page, x, y):
+    """What the researcher sees there, as red, green and blue."""
+    png = base64.b64encode(page.screenshot(clip={"x": x, "y": y, "width": 8, "height": 8})).decode()
+    reader = page.context.browser.new_page()
+    colour = reader.evaluate("""async png => {
+        const picture = await createImageBitmap(await (await fetch("data:image/png;base64," + png)).blob());
+        const canvas = new OffscreenCanvas(8, 8).getContext("2d");
+        canvas.drawImage(picture, 0, 0);
+        return [...canvas.getImageData(4, 4, 1, 1).data].slice(0, 3); }""", png)
+    reader.close()
+    return colour
+
+
+def check_typing(page):
+    """The terminal runs what is typed: a command that fills it with a colour shows that colour."""
+    colour = [random.choice((40, 200)), 110, random.choice((40, 200))]
+
+    def shown():
+        return all(abs(a - b) < 30 for a, b in zip(colour_at(page, 640, 450), colour))
+    page.mouse.click(400, 250)
+    before = shown()
+    page.keyboard.type(r"printf '\e[48;2;%d;%d;%dm\e[2J\e[H' " + "{} {} {}\n".format(*colour), delay=20)
+    until = time.monotonic() + 5
+    while not (after := shown()) and time.monotonic() < until:
+        page.wait_for_timeout(200)
+    check("a typed command runs and its result is in the picture", after and not before,
+          f"wanted {colour}, got {colour_at(page, 640, 450)}")
+    page.keyboard.type(r"printf '\e[0m\e[2J\e[H'" + "\n", delay=20)
+    page.wait_for_timeout(500)
+
+
 def login(browser):
     for user, name in (("alice", OWNER), ("bob", "bob")):
         context = browser.new_context(ignore_https_errors=True)
@@ -143,7 +175,7 @@ def login(browser):
 def view(browser, screenshot):
     page, frames = open_desktop(browser)
     page.wait_for_timeout(1500)
-    page.mouse.click(400, 250)
+    check_typing(page)
     before = frames.video()
     page.keyboard.type("echo hello from $(whoami); psql --version\n", delay=20)
     page.wait_for_timeout(1500)
@@ -178,8 +210,7 @@ def tabs(browser):
     second, other = open_desktop(browser)
     first.wait_for_timeout(1500)
     sockets, video = frames.sockets, other.video()
-    second.mouse.click(400, 250)
-    second.keyboard.type("echo second tab\n", delay=20)
+    check_typing(second)
     second.wait_for_timeout(3000)
     check("a second tab takes over for good", (sockets, frames.sockets, other.sockets) == (2, 2, 1) and frames.closed == 2
           and other.video() > video and not other.closed, f"first tab: {frames.words()}, second tab: {other.words()}")
@@ -305,8 +336,7 @@ def files(browser):
         print(*sorted(forged_settings()), sep="\n", file=f)
     before = frames.video()
     forge(page, 1280, 720)
-    page.mouse.click(400, 250)
-    page.keyboard.type("echo still here\n", delay=20)
+    check_typing(page)
     page.wait_for_timeout(1500)
     check("after forged settings and requests, nothing but the picture arrives, and it still does",
           frames.video() > before and frames.sockets == 1 and not frames.closed
