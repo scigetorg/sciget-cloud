@@ -1,4 +1,4 @@
-"""Run the rendered JupyterHub GA4 page tag and check what it sends to Google."""
+"""Check that Google Analytics never runs inside a JupyterHub page."""
 
 from __future__ import annotations
 
@@ -14,20 +14,19 @@ import yaml
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 EXAMPLE = REPO_ROOT / "examples" / "openstack-magnum"
-HUB = "https://play.example.org"
-USER = "jo.citizen@example.org"
 
 # Runs the tag in a stub page and prints the gtag() calls it queued.
 NODE_HARNESS = """
-const { href, referrer, script } = JSON.parse(require("fs").readFileSync(0, "utf8"));
-const window = { location: new URL(href) };
-const document = { referrer, createElement: () => ({}), head: { appendChild() {} } };
-new Function("window", "document", "navigator", script)(window, document, {});
-console.log(JSON.stringify(window.dataLayer.map((args) => Array.from(args))));
+const { navigator, script } = JSON.parse(require("fs").readFileSync(0, "utf8"));
+const window = { location: new URL("https://play.example.org/hub/static/ga4.html?v=1") };
+const document = { createElement: () => ({}), head: { appendChild() {} } };
+new Function("window", "document", "navigator", script)(window, document, navigator);
+console.log(JSON.stringify((window.dataLayer || []).map((args) => Array.from(args))));
 """
 
 
-def _render_tag() -> str:
+def _render_extra_files() -> dict[str, str]:
+    """Return the Hub's extra files as {mount path: content}."""
     args = ["helm", "template", "apps", "charts/apps", "-n", "argo"]
     for name in ("config", "org", "server", "alerts"):
         args += ["-f", str(EXAMPLE / f"{name}.yaml")]
@@ -38,66 +37,53 @@ def _render_tag() -> str:
         for doc in yaml.safe_load_all(rendered)
         if doc and doc["kind"] == "Application" and doc["metadata"]["name"] == "jupyter"
     )
-    source = spec.get("source") or next(s for s in spec["sources"] if "values" in s.get("helm", {}))
-    hub = yaml.safe_load(source["helm"]["values"])["jupyterhub"]["hub"]
-    page = hub["extraFiles"]["custom-page.html"]["stringData"]
-    return re.search(r"<script>(.*?)</script>", page, re.DOTALL).group(1)
+    sources = [spec.get("source", {}), *spec.get("sources", [])]
+    values = next(s["helm"]["values"] for s in sources if "values" in s.get("helm", {}))
+    files = yaml.safe_load(values)["jupyterhub"]["hub"]["extraFiles"]
+    return {f["mountPath"]: f["stringData"] for f in files.values()}
 
 
 @unittest.skipUnless(shutil.which("helm") and shutil.which("node"), "helm and Node.js required")
 class Ga4PageTagTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.script = _render_tag()
+        files = _render_extra_files()
+        cls.hub_page = next(content for path, content in files.items() if path.endswith("/page.html"))
+        cls.tag_page = files["/usr/local/share/jupyterhub/static/ga4.html"]
 
-    def _gtag_calls(self, href: str, referrer: str = "") -> list[list]:
+    def _gtag_calls(self, navigator: dict | None = None) -> list[list]:
+        script = re.search(r"<script>(.*?)</script>", self.tag_page, re.DOTALL).group(1)
         proc = subprocess.run(
             ["node", "-e", NODE_HARNESS],
-            input=json.dumps({"href": href, "referrer": referrer, "script": self.script}),
+            input=json.dumps({"navigator": navigator or {}, "script": script}),
             capture_output=True,
             text=True,
             check=True,
         )
         return json.loads(proc.stdout)
 
-    def _config(self, href: str, referrer: str = "") -> dict:
-        command, measurement_id, params = self._gtag_calls(href, referrer)[-1]
+    def test_hub_page_only_embeds_the_separate_tag_page(self):
+        # gtag.js reports the address, history and content of the page that loads it.
+        # Hub pages have usernames and OAuth codes in all three.
+        markup = re.sub(r"\{#.*?#\}", "", self.hub_page, flags=re.DOTALL)
+        self.assertNotRegex(markup, r"<script|googletagmanager|G-TEST1234")
+        frame = re.search(r"<iframe [^>]*>", markup).group(0)
+        self.assertIn("static_url('ga4.html')", frame)
+        self.assertIn('referrerpolicy="origin"', frame)
+
+    def test_tag_reports_only_the_host(self):
+        command, measurement_id, params = self._gtag_calls()[-1]
         self.assertEqual((command, measurement_id), ("config", "G-TEST1234"))
-        return params
+        self.assertEqual(params["page_location"], "https://play.example.org/")
 
-    def test_page_location_is_only_the_route(self):
-        cases = {
-            "/hub/home": "/hub/home",
-            f"/hub/login?next=/hub/user/{USER}/lab": "/hub/login",
-            f"/hub/spawn/{USER}/server?_xsrf=secret": "/hub/spawn",
-            f"/hub/spawn-pending/{USER}": "/hub/spawn-pending",
-            f"/hub/admin#/?name_filter={USER}": "/hub/admin",
-            "/hub/oauth_callback?code=secret&state=secret": "/hub/oauth_callback",
-            # The proxy serves Hub error pages at the address of a stopped server.
-            f"/user/{USER}/lab": "/user",
-            "/": "/",
-        }
-        for path, expected in cases.items():
-            with self.subTest(path):
-                self.assertEqual(self._config(HUB + path).get("page_location"), HUB + expected)
+    def test_tag_denies_user_data_before_config(self):
+        calls = self._gtag_calls()
+        commands = [call[0] for call in calls]
+        self.assertLess(commands.index("consent"), commands.index("config"))
+        self.assertEqual(calls[commands.index("consent")][2]["ad_user_data"], "denied")
 
-    def test_page_referrer_is_only_the_route(self):
-        cases = {
-            f"{HUB}/hub/spawn/{USER}?_xsrf=secret": f"{HUB}/hub/spawn",
-            "https://www.example.com/": "https://www.example.com/",
-            "android-app://com.example.mail/": "android-app://com.example.mail/",
-            "": "",
-        }
-        for referrer, expected in cases.items():
-            with self.subTest(referrer):
-                self.assertEqual(self._config(f"{HUB}/hub/home", referrer).get("page_referrer"), expected)
-
-    def test_google_may_not_collect_user_data_from_the_page(self):
-        calls = self._gtag_calls(f"{HUB}/hub/home")
-        consent = [call for call in calls if call[:2] == ["consent", "default"]]
-        self.assertEqual(len(consent), 1)
-        self.assertEqual(consent[0][2]["ad_user_data"], "denied")
-        self.assertLess(calls.index(consent[0]), len(calls) - 1, "consent must be set before config")
+    def test_do_not_track_disables_the_tag(self):
+        self.assertEqual(self._gtag_calls({"doNotTrack": "1"}), [])
 
 
 if __name__ == "__main__":

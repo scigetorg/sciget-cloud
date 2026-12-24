@@ -320,7 +320,7 @@ class OpenMetadataHelmRenderTest(unittest.TestCase):
                 self.assertNotIn("nav_bar_left_items", page)
                 self.assertNotIn("WEBKNOSSOS", page)
                 self.assertNotIn("OpenMetadata", page)
-                self.assertIn("G-TEST1234", page)
+                self.assertIn("G-TEST1234", extra_files["ga4.html"]["stringData"])
             else:
                 self.assertEqual(extra_files, {})
                 self.assertNotIn("templatePaths", jh["hub"])

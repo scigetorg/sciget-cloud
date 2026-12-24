@@ -7,14 +7,16 @@ Grafana, Loki, and Alloy.
 
 JupyterHub page-view tracking is opt-in per environment with
 `jupyterhubGoogleAnalytics.measurementId` in `config/server.yaml`. When set, the
-app-of-apps Jupyter template mounts a small `page.html` override that extends
-the upstream JupyterHub template and adds the configured GA4/gtag snippet to Hub
-pages. The injected JavaScript honors browser Do Not Track before loading gtag.
+app-of-apps Jupyter template adds a small static page, `/hub/static/ga4.html`,
+that loads the GA4/gtag snippet. It also mounts a `page.html` override that embeds
+the static page in Hub pages as a hidden frame. The snippet honors browser Do Not
+Track before loading gtag.
 
-Hub URLs can contain usernames, which are often email addresses, and OAuth codes.
-The snippet therefore sends only the route, such as `/hub/spawn`, as the page
-address and referrer. It also denies Google's advertising and user-data consent,
-because Hub pages display the username.
+Do not load gtag in a Hub page. gtag reports the address and later address changes
+of the page it runs in, and Hub addresses contain usernames and OAuth codes. In the
+static page it can only see `/hub/static/ga4.html`, and it reports the page address
+as `/`. GA4 therefore counts visits per host, not per Hub page. The Hub admin page
+is not counted.
 
 Keep this separate from the Prometheus-based JupyterHub user-count analytics
 below: GA4 measures browser page views by host, while `jupyter-analytics`
