@@ -33,21 +33,24 @@ SECRETS = {
 }
 
 
-def helm_template(values, *args, namespace="tre", gate_script=True):
-    """Render a copy of the chart, without the gate script when asked to."""
+def helm_template(values, *args, namespace="tre", gate_script=True, guards=True):
+    """Render a copy of the chart, without the gate script or without the guards when asked to."""
     with tempfile.TemporaryDirectory() as scratch:
         chart = pathlib.Path(scratch) / "tre"
         shutil.copytree(CHART, chart, ignore=shutil.ignore_patterns("tests", "__pycache__"))
         if not gate_script:
             (chart / "files" / "tre_gate.py").unlink()
+        if not guards:
+            path, start = chart / "templates" / "_guards.tpl", '{{- define "tre.guards" -}}'
+            path.write_text(path.read_text().replace(start, start + "{{- end -}}\n" + '{{- define "unused" -}}'))
         return subprocess.run(
             ["helm", "template", "tre", str(chart), "--namespace", namespace, "-f", "-", *args],
             input=yaml.safe_dump(values), text=True, capture_output=True, check=False,
         )  # fmt: skip
 
 
-def render(values, *args):
-    result = helm_template(values, *args)
+def render(values, *args, **options):
+    result = helm_template(values, *args, **options)
     if result.returncode:
         raise AssertionError(result.stderr)
     return [manifest for manifest in yaml.safe_load_all(result.stdout) if manifest]

@@ -5,7 +5,7 @@
 {{- end -}}
 
 {{- define "tre.requirePinned" -}}
-{{- if not (regexMatch "^[^\\s@]+@sha256:[a-f0-9]{64}$" (toString .image)) -}}
+{{- if not (regexMatch "^[!-?A-~]+@sha256:[a-f0-9]{64}$" (toString .image)) -}}
 {{- fail (printf "charts/tre: %s must be pinned by a full @sha256:<64-hex> digest (got %q)" .name (toString .image)) -}}
 {{- end -}}
 {{- end -}}
@@ -41,6 +41,29 @@ hub.services.x: {} already creates a service. The parent chart writes into
 {{- toJson $jh | sha256sum -}}
 {{- end -}}
 
+{{/* The value at the dotted .path of .values, as JSON {"value": ...}. "" when it is missing. */}}
+{{- define "tre.valueAt" -}}
+{{- $value := .values -}}
+{{- range $key := splitList "." .path -}}
+{{- if kindIs "map" $value -}}{{- $value = get $value $key -}}{{- else -}}{{- $value = "" -}}{{- end -}}
+{{- end -}}
+{{- dict "value" $value | toJson -}}
+{{- end -}}
+
+{{/* The name of a label or of a resource, as Kubernetes allows it. */}}
+{{- define "tre.isName" -}}
+{{- regexMatch "^([a-z0-9]([a-z0-9.-]*[a-z0-9])?/)?[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$" . -}}
+{{- end -}}
+
+{{- define "tre.checkLabels" -}}
+{{- $path := .path -}}
+{{- range $key, $value := .labels -}}
+{{- if not (and (kindIs "string" $value) (eq (include "tre.isName" $key) "true") (regexMatch "^([A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)?$" (toString $value))) -}}
+{{- fail (printf "charts/tre: %s has an invalid label or value at %q" $path $key) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "tre.guards" -}}
 {{- include "tre.sopsGuard" . -}}
 {{- $v := .Values -}}
@@ -73,6 +96,58 @@ hub.services.x: {} already creates a service. The parent chart writes into
 {{- end -}}
 {{- end -}}
 
+{{- if ne (len $v.allowedUsers) (len (uniq $v.allowedUsers)) -}}
+{{- fail "charts/tre: allowedUsers has an entry twice" -}}
+{{- end -}}
+
+{{/* values.schema.json says the same, but Helm can be told to skip it. */}}
+{{- range $path, $kind := dict
+  "identityProvider.podLabels" "map" "identityProvider.scope" "slice" "ingress" "map" "tls" "map"
+  "session.nodeSelector" "map" "session.gateway.resources" "map" "session.desktop.resources" "map"
+  "session.database" "map" "postgres.resources" "map" "postgres.testFixture" "bool" "useExistingSecrets" "bool" -}}
+{{- if not (kindIs $kind (include "tre.valueAt" (dict "values" $v "path" $path) | fromJson).value) -}}
+{{- fail (printf "charts/tre: %s must be set, as a %s" $path $kind) -}}
+{{- end -}}
+{{- end -}}
+{{- $size := "^[1-9][0-9]*[MGT]i?$" -}}
+{{- $large := "^[1-9][0-9]*(Gi|Ti)$" -}}
+{{- $label := "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" -}}
+{{- $seconds := "^(0|[1-9][0-9]*)$" -}}
+{{- range $path, $pattern := dict
+  "email" "^[!-~]+@[!-~]+$"
+  "storageClassName" "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
+  "hubStorageSize" $size "session.workspaceSize" $size "postgres.dataSize" $large "postgres.auditSize" $large
+  "dataClassification" "^[ -~]+$"
+  "identityProvider.usernameClaim" "^[!-~]+$"
+  "identityProvider.loginService" "^[^\\x00-\\x1f\\x7f-\\x9f\\x{2028}\\x{2029}]+$"
+  "session.database.connectionLimit" "^[1-9][0-9]*$"
+  "session.database.statementTimeout" "^[1-9][0-9]*(s|min|h)$"
+  "session.database.tempFileLimit" "^[1-9][0-9]*(MB|GB)$"
+  "ingress.className" $label "ingress.controllerNamespace" $label
+  "tls.acmeServer" "^https://[!-~]+$"
+  "jupyterhub.cull.timeout" $seconds "jupyterhub.cull.every" $seconds "jupyterhub.cull.maxAge" $seconds -}}
+{{- $value := (include "tre.valueAt" (dict "values" $v "path" $path) | fromJson).value -}}
+{{- if not (and (or (kindIs "string" $value) (kindIs "float64" $value)) (regexMatch $pattern (toString $value))) -}}
+{{- fail (printf "charts/tre: %s must be set and match %s" $path $pattern) -}}
+{{- end -}}
+{{- end -}}
+{{- range $scope := $v.identityProvider.scope -}}
+{{- if not (and (kindIs "string" $scope) (regexMatch "^[!-~]+$" (toString $scope))) -}}
+{{- fail "charts/tre: identityProvider.scope must be a list of names without a space or line break" -}}
+{{- end -}}
+{{- end -}}
+{{- if not $v.identityProvider.podLabels -}}
+{{- fail "charts/tre: identityProvider.podLabels must have a label, or the hub could reach every pod of that namespace" -}}
+{{- end -}}
+{{/* The network policy sets the provider's namespace itself. Cilium reads what
+is before a colon as the source of a label, and "$" or "reserved." as the source
+"reserved", with which a selector is no longer bound to this cluster. */}}
+{{- range $key := keys $v.identityProvider.podLabels -}}
+{{- if regexMatch "^[$]|:|^(reserved|io[.]kubernetes|io[.]cilium)[.]" $key -}}
+{{- fail (printf "charts/tre: identityProvider.podLabels must not have the key %q, which selects by namespace or another Cilium property" $key) -}}
+{{- end -}}
+{{- end -}}
+
 {{- include "tre.requirePinned" (dict "name" "image" "image" $v.image) -}}
 {{- include "tre.requirePinned" (dict "name" "postgres.image" "image" $v.postgres.image) -}}
 {{- $digest := include "tre.upstreamDigest" . -}}
@@ -96,12 +171,22 @@ hub.services.x: {} already creates a service. The parent chart writes into
 {{- fail "charts/tre: jupyterhub.cull.every must be between 30 and 600 seconds" -}}
 {{- end -}}
 
-{{- range $owner, $resources := dict "session.gateway" $v.session.gateway.resources "session.desktop" $v.session.desktop.resources "postgres" $v.postgres.resources -}}
+{{- range $path, $labels := dict "nodeSelector" (default dict $v.nodeSelector) "session.nodeSelector" $v.session.nodeSelector "identityProvider.podLabels" $v.identityProvider.podLabels "jupyterhub.hub.nodeSelector" $jh.hub.nodeSelector "jupyterhub.proxy.chp.nodeSelector" $jh.proxy.chp.nodeSelector -}}
+{{- include "tre.checkLabels" (dict "path" $path "labels" $labels) -}}
+{{- end -}}
+
+{{- range $owner, $resources := dict "session.gateway" $v.session.gateway.resources "session.desktop" $v.session.desktop.resources "postgres" $v.postgres.resources "jupyterhub.hub" $jh.hub.resources "jupyterhub.proxy.chp" $jh.proxy.chp.resources -}}
+{{- if omit $resources "requests" "limits" -}}
+{{- fail (printf "charts/tre: %s.resources may have requests and limits only" $owner) -}}
+{{- end -}}
 {{- range $part := list "requests" "limits" -}}
 {{- $values := get $resources $part | default dict -}}
 {{- range $resource, $value := $values -}}
 {{- $unit := ternary "m?" "[MGT]i?" (eq $resource "cpu") -}}
 {{- $text := toString $value -}}
+{{- if ne (include "tre.isName" $resource) "true" -}}
+{{- fail (printf "charts/tre: %s.resources.%s has an invalid name %q" $owner $part $resource) -}}
+{{- end -}}
 {{- if and (not (kindIs "invalid" $value)) (not (and (regexMatch (printf "^[0-9]+([.][0-9]+)?(%s)$" $unit) $text) (regexMatch "[1-9]" $text))) -}}
 {{- fail (printf "charts/tre: %s.resources.%s.%s must be a positive quantity such as 2, 500m or 4Gi (got %q)" $owner $part $resource $text) -}}
 {{- end -}}
@@ -137,12 +222,6 @@ of files/postgres/postgresql.conf. */}}
 {{- end -}}
 {{- if gt (include "tre.endpoint" (get $v.identityProvider $key) | fromJson | dig "port" "" | int) 65535 -}}
 {{- fail (printf "charts/tre: identityProvider.%s has a port above 65535" $key) -}}
-{{- end -}}
-{{- end -}}
-{{/* The network policy sets the provider's namespace itself. */}}
-{{- range $key := keys $v.identityProvider.podLabels -}}
-{{- if regexMatch "^(k8s:|io[.]kubernetes[.]|io[.]cilium[.])" $key -}}
-{{- fail (printf "charts/tre: identityProvider.podLabels must not have the key %q, which selects by namespace or another Cilium property" $key) -}}
 {{- end -}}
 {{- end -}}
 {{- if not (hasPrefix "https://" $v.identityProvider.authorizeUrl) -}}

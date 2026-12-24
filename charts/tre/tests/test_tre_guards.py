@@ -76,10 +76,15 @@ REFUSED = [
     ("identityProvider.authorizeUrl", "https://idp.example.org /a", "authorizeUrl"),
     ("identityProvider.authorizeUrl", "https://IDP.example.org/a", "must be a complete URL"),
     # Labels with which the hub's egress rule would reach another namespace.
-    *(("identityProvider.podLabels", {"app": "x", key: "kube-system"}, message) for key, message in (
-        ("k8s:io.kubernetes.pod.namespace", "'k8s:io.kubernetes.pod.namespace' does not match pattern"),
-        ("io.kubernetes.pod.namespace", "podLabels must not have the key"),
-        ("io.cilium.k8s.namespace.labels.team", "podLabels must not have the key"))),
+    # In Cilium, the source "reserved" also lifts the limit to this cluster.
+    *(("identityProvider.podLabels", {"app": "x", key: value}, message) for key, value, message in (
+        ("k8s:io.kubernetes.pod.namespace", "kube-system", "does not match pattern"),
+        ("any:io.kubernetes.pod.namespace", "kube-system", "does not match pattern"),
+        ("reserved:world", "", "does not match pattern"), ("$world", "", "does not match pattern"),
+        ("reserved.world", "", "podLabels must not have the key"),
+        ("io.kubernetes.pod.namespace", "kube-system", "podLabels must not have the key"),
+        ("io.cilium.k8s.namespace.labels.team", "x", "podLabels must not have the key"))),
+    ("identityProvider.podLabels", {"app": None, "component": None}, "podLabels"),
     ("jupyterhub.cull.maxAge", 0, "maxAge must be between 600 and 86400"),
     ("jupyterhub.cull.maxAge", 86401, "maxAge must be between 600 and 86400"),
     ("jupyterhub.cull.timeout", 0, "timeout must be at least 60"),
@@ -113,6 +118,14 @@ REFUSED = [
     ("session.workspaceSize", "0Gi", "workspaceSize"),
     ("session.workspaceSize", "-1Gi", "workspaceSize"),
     ("hubStorageSize", "0", "hubStorageSize"),
+    # Postgres reads each of these as "no limit".
+    *(("session.database.connectionLimit", value, "connectionLimit") for value in (-1, 0)),
+    *(("session.database.statementTimeout", value, "statementTimeout") for value in ("0", "0min", "-1", 0)),
+    *(("session.database.tempFileLimit", value, "tempFileLimit") for value in ("-1", "0", "0MB", -1)),
+    # Text that counts as true.
+    ("postgres.testFixture", "false", "testFixture"),
+    ("useExistingSecrets", "false", "useExistingSecrets"),
+    ("jupyterhub.cull.timeout", "0x1000", "timeout"),
     ("identityProvider.tokenUrl", "https://idp.example.org:65536/token", "port above 65535"),
     ("identityProvider.userdataUrl", "https://idp.example.org:99999/me", "port above 65535"),
     ("identityProvider.authorizeUrl", "https://idp.example.org:99999/a", "port above 65535"),
@@ -129,6 +142,7 @@ REFUSED = [
     ("jupyterhub.global.safeToShowValues", DELETE, "global.* must not be set"),
     ("secrets", SECRETS, "EITHER useExistingSecrets=true OR"),
     ("sops", {"version": "3"}, "not decrypted"),
+    ("secrets.other", "x", "other"),
     # Features the contract leaves out. The upstream values are locked.
     ("jupyterhub.hub.config.Authenticator.allow_all", True, "locked"),
     ("jupyterhub.hub.config.Authenticator.admin_users", ["alice"], "locked"),
@@ -157,13 +171,16 @@ REFUSED = [
     ("jupyterhub.hub.db.type", "sqlite-memory", "locked"),
     ("jupyterhub.hub.db.pvc.storageClassName", "plain", "locked"),
     ("jupyterhub.hub.extraPodSpec", {"hostNetwork": True}, "locked"),
-    # Unknown values, which would otherwise be ignored in silence.
+]
+# Only the schema refuses a name it does not know. Without it, nothing reads the value.
+UNKNOWN = [
     ("clipboard", True, "clipboard"),
     ("session.extraEnv", {"X": "y"}, "extraEnv"),
+    ("session.desktop.extraEnv", {"X": "y"}, "extraEnv"),
     ("postgres.networkPolicy", {}, "networkPolicy"),
     ("identityProvider.allowAll", True, "allowAll"),
-    ("secrets.other", "x", "other"),
 ]
+NO_SCHEMA = "--skip-schema-validation"
 
 
 # Defaults that may be removed with a null, because the templates and Kubernetes
@@ -225,6 +242,12 @@ BREAK = "\n---\napiVersion: v1\nkind: ConfigMap\nmetadata: { name: injected }\nd
 
 
 class GuardTest(unittest.TestCase):
+    def refused_without_the_schema(self, values):
+        """By a guard, or by the parser of a URL, which runs before."""
+        result = helm_template(values, NO_SCHEMA)
+        self.assertNotEqual(result.returncode, 0, "the chart rendered without the schema")
+        self.assertRegex(result.stderr, r"charts/tre|include \"tre\.endpoint\"")
+
     def test_every_string_is_one_line(self):
         """Secrets have no pattern: Helm prints a value that does not match. _guards.tpl checks them."""
         defaults = yaml.safe_load((CHART / "values.yaml").read_text()) | VALID_VALUES
@@ -259,6 +282,9 @@ class GuardTest(unittest.TestCase):
                     # Helm gives a wrong path for a bad key.
                     last = re.sub(r"\[]|{}", "", place).split(".")[-1]
                     self.assertIn("does not match pattern" if place.endswith("{key}") else last, result.stderr)
+            for (place, _), check in zip(cases, [pool.submit(self.refused_without_the_schema, v) for _, v in cases]):
+                with self.subTest(line_break_without_the_schema_in=place):
+                    check.result()
 
     def test_every_map_says_what_it_takes(self):
         """Or a guard refuses every key that the schema does not name. Upstream's schema is not ours to rely on."""
@@ -267,12 +293,12 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(set(unconstrained(SCHEMA)), set(guarded))
         for path, message in guarded.items():
             with self.subTest(path=path):
-                result = helm_template(changed(f"{path}.unknown", {}), "--skip-schema-validation")
+                result = helm_template(changed(f"{path}.unknown", {}), NO_SCHEMA)
                 self.assertNotEqual(result.returncode, 0, "the chart rendered")
                 self.assertIn(message, result.stderr)
 
-    def test_a_line_break_injects_nothing_without_the_schema(self):
-        """The schema can be switched off, so the templates quote as well."""
+    def test_a_line_break_injects_nothing_without_schema_and_guards(self):
+        """The templates quote as well."""
         def kinds(manifests):
             return sorted((m["kind"], m["metadata"]["name"]) for m in manifests)
 
@@ -281,16 +307,14 @@ class GuardTest(unittest.TestCase):
                      "storageClassName", "hubStorageSize", "dataClassification",
                      "identityProvider.loginService", "identityProvider.usernameClaim"):  # fmt: skip
             with self.subTest(path=name):
-                manifests = render(changed(name, "x" + BREAK, VALID_VALUES), "--skip-schema-validation")
+                manifests = render(changed(name, "x" + BREAK, VALID_VALUES), NO_SCHEMA, guards=False)
                 self.assertEqual(kinds(manifests), expected)
         for character in "\n\x85\u2028\u2029":
             text = f"x{character}  injected: #"
-            manifests = render(changed("identityProvider.loginService", text), "--skip-schema-validation")
+            manifests = render(changed("identityProvider.loginService", text), NO_SCHEMA, guards=False)
             [data] = [m["data"] for m in manifests if m["kind"] == "ConfigMap" and m["metadata"]["name"] == "tre-hub"]
             self.assertNotIn("injected", data)
             self.assertEqual(json.loads(data["config.json"])["identityProvider"]["loginService"], text)
-        label = changed("identityProvider.podLabels", {"k8s:io.kubernetes.pod.namespace": "kube-system"})
-        self.assertIn("podLabels must not have the key", helm_template(label, "--skip-schema-validation").stderr)
 
     def test_no_default_that_is_read_can_be_removed(self):
         """Helm drops a default for a null, and the hub or the broker would fail much later."""
@@ -302,14 +326,32 @@ class GuardTest(unittest.TestCase):
             for name, result in zip(names, results):
                 with self.subTest(path=name):
                     self.assertEqual(result.returncode == 0, bool(OPTIONAL.fullmatch(name)), result.stderr)
+            for name, result in zip(names, pool.map(lambda name: helm_template(changed(name, DELETE), NO_SCHEMA), names)):
+                with self.subTest(path_without_the_schema=name):
+                    self.assertEqual(result.returncode == 0, bool(OPTIONAL.fullmatch(name)), result.stderr)
 
     def test_each_unsafe_value_is_refused(self):
         with ThreadPoolExecutor(4) as pool:
-            results = pool.map(lambda case: helm_template(changed(*case[:2])), REFUSED)
-            for (path, value, message), result in zip(REFUSED, results):
+            results = pool.map(lambda case: helm_template(changed(*case[:2])), REFUSED + UNKNOWN)
+            for (path, value, message), result in zip(REFUSED + UNKNOWN, results):
                 with self.subTest(path=path, value=value):
                     self.assertNotEqual(result.returncode, 0, "the chart rendered")
                     self.assertIn(message, result.stderr)
+            checks = [pool.submit(self.refused_without_the_schema, changed(*case[:2])) for case in REFUSED]
+            for (path, value, _), check in zip(REFUSED, checks):
+                with self.subTest(path_without_the_schema=path, value=value):
+                    check.result()
+
+    def test_nothing_reads_an_unknown_name(self):
+        def without_the_forwarded_settings(manifests):
+            """The hub gets `session` and `identityProvider` whole. test_tre_hub_files.py has what it takes from them."""
+            return [m for m in manifests if (m["kind"], m["metadata"]["name"]) != ("ConfigMap", "tre-hub")]
+
+        expected = without_the_forwarded_settings(render(VALID_VALUES))
+        for path, value, _ in UNKNOWN:
+            with self.subTest(path=path):
+                manifests = render(changed(path, value), NO_SCHEMA)
+                self.assertEqual(without_the_forwarded_settings(manifests), expected)
 
     def test_each_secret_is_required(self):
         self.assertEqual(helm_template(SOPS_VALUES).returncode, 0)
