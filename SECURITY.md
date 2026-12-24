@@ -5,7 +5,8 @@
 Please **do not** open a public GitHub issue for security vulnerabilities.
 
 Instead, report security issues privately via GitHub Security Advisories for
-`scigetorg/sciget-cloud` or email `security@sciget.org`.
+`scigetorg/sciget-cloud` or email [mail.neurodesk@gmail.com](mailto:mail.neurodesk@gmail.com)
+or [scigetorg@gmail.com](mailto:scigetorg@gmail.com).
 
 Include:
 - Affected chart, image, or script path
