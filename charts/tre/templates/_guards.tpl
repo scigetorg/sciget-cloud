@@ -142,6 +142,12 @@ of files/postgres/postgresql.conf. */}}
 {{- fail (printf "charts/tre: identityProvider.%s has a port above 65535" $key) -}}
 {{- end -}}
 {{- end -}}
+{{/* The network policy sets the provider's namespace itself. */}}
+{{- range $key := keys $v.identityProvider.podLabels -}}
+{{- if regexMatch "^(k8s:|io[.]kubernetes[.]|io[.]cilium[.])" $key -}}
+{{- fail (printf "charts/tre: identityProvider.podLabels must not have the key %q, which selects by namespace or another Cilium property" $key) -}}
+{{- end -}}
+{{- end -}}
 {{- if not (hasPrefix "https://" $v.identityProvider.authorizeUrl) -}}
 {{- fail "charts/tre: identityProvider.authorizeUrl must be an https:// URL" -}}
 {{- end -}}

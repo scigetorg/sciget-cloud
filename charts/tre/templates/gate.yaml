@@ -69,7 +69,7 @@ spec:
             - name: TRE_GATE_PORT
               value: "8080"
             - name: TRE_GATE_ORIGIN
-              value: https://{{ .Values.domain }}
+              value: {{ printf "https://%s" .Values.domain | quote }}
             - name: JUPYTERHUB_API_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -82,7 +82,7 @@ spec:
             - name: JUPYTERHUB_SERVICE_PREFIX
               value: /services/tre-gate/
             - name: JUPYTERHUB_OAUTH_CALLBACK_URL
-              value: https://{{ .Values.domain }}/services/tre-gate/oauth_callback
+              value: {{ printf "https://%s/services/tre-gate/oauth_callback" .Values.domain | quote }}
             - name: JUPYTERHUB_BASE_URL
               value: /
             - name: JUPYTERHUB_HOST

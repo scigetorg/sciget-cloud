@@ -1,12 +1,13 @@
 """charts/tre must refuse to render anything that weakens docs/tre-hub.md."""
 import copy
+import json
 import re
 import tarfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 import yaml
-from tre_render import CHART, SECRETS, VALID_VALUES, helm_template
+from tre_render import CHART, SECRETS, VALID_VALUES, helm_template, render
 
 DIGEST = "sha256:" + "b" * 64
 DELETE = object()
@@ -58,7 +59,8 @@ REFUSED = [
     ("email", None, "email must be set"),
     ("storageClassName", None, "storageClassName must be set"),
     *(("allowedUsers", ["alice", name], "allowedUsers entry") for name in (
-        "", ".", "..", "a b", "a/b", "Alice", "%2e%2e", "-x", "a\n", "ü", "a" * 256)),
+        "", ".", "..", "a/b", "Alice", "%2e%2e", "-x", "a" * 256)),
+    *(("allowedUsers", ["alice", name], "allowedUsers") for name in ("a b", "ü")),
     ("allowedUsers", ["alice", "alice"], "allowedUsers"),
     ("identityProvider.authorizeUrl", None, "authorizeUrl must be a complete URL"),
     ("identityProvider.authorizeUrl", "http://idp.example.org/a", "authorizeUrl must be an https:// URL"),
@@ -71,8 +73,13 @@ REFUSED = [
     ("identityProvider.tokenUrl", "https://192.0.2.1/token", "must be a complete URL"),
     ("identityProvider.userdataUrl", "https://idp.example.org/me#x", "must be a complete URL"),
     ("identityProvider.userdataUrl", "http://hub.jupyter.svc:8081/me", "in full"),
-    ("identityProvider.authorizeUrl", "https://idp.example.org /a", "must be a complete URL"),
+    ("identityProvider.authorizeUrl", "https://idp.example.org /a", "authorizeUrl"),
     ("identityProvider.authorizeUrl", "https://IDP.example.org/a", "must be a complete URL"),
+    # Labels with which the hub's egress rule would reach another namespace.
+    *(("identityProvider.podLabels", {"app": "x", key: "kube-system"}, message) for key, message in (
+        ("k8s:io.kubernetes.pod.namespace", "'k8s:io.kubernetes.pod.namespace' does not match pattern"),
+        ("io.kubernetes.pod.namespace", "podLabels must not have the key"),
+        ("io.cilium.k8s.namespace.labels.team", "podLabels must not have the key"))),
     ("jupyterhub.cull.maxAge", 0, "maxAge must be between 600 and 86400"),
     ("jupyterhub.cull.maxAge", 86401, "maxAge must be between 600 and 86400"),
     ("jupyterhub.cull.timeout", 0, "timeout must be at least 60"),
@@ -86,7 +93,7 @@ REFUSED = [
       for owner, resource, values in (
         ("session.gateway", "limits.cpu", (0, -1, "-1", "0", "0.0", "0m", "1x", "1 ", "m", "")),
         ("session.desktop", "limits.cpu", (-2, "2Gi")),
-        ("session.desktop", "limits.memory", ("", "-1Gi", "0Gi", "4", "4GB", "4gi", "1.Gi", "4 Gi", "500m")),
+        ("session.desktop", "limits.memory", ("", "-1Gi", "0Gi", "4", "4GB", "4gi", "1.Gi", "4 Gi", "500m", "4Gi\nx: y")),
         ("session.desktop", "limits.ephemeral-storage", ("-1Gi", "ten")),
         ("session.desktop", "requests.memory", ("-1Gi",)),
         ("postgres", "limits.memory", ("-8Gi",)),
@@ -160,7 +167,70 @@ def paths(node, prefix=""):
             yield from paths(value, f"{prefix}{key}.")
 
 
+def strings(node, path=""):
+    """Each place in the schema that takes a string: name, name[] in a list, name{} and name{key} in a map."""
+    if "string" in node.get("type", ""):
+        yield path, node
+    for key, child in node.get("properties", {}).items():
+        yield from strings(child, f"{path}.{key}".lstrip("."))
+    if "items" in node:
+        yield from strings(node["items"], path + "[]")
+    if isinstance(node.get("additionalProperties"), dict):
+        yield path + "{key}", node.get("propertyNames", {})
+        yield from strings(node["additionalProperties"], path + "{}")
+
+
+# Lines that would add a manifest if a template wrote them as they are.
+BREAK = "\n---\napiVersion: v1\nkind: ConfigMap\nmetadata: { name: injected }\ndata:\n  x: "
+
+
 class GuardTest(unittest.TestCase):
+    def test_every_string_is_one_line(self):
+        """Secrets have no pattern: Helm prints a value that does not match. _guards.tpl checks them."""
+        schema = json.loads((CHART / "values.schema.json").read_text())
+        defaults = yaml.safe_load((CHART / "values.yaml").read_text()) | VALID_VALUES
+        cases = []
+        for place, node in strings(schema):
+            name = re.sub(r"\[]|{.*}", "", place)
+            value = defaults
+            for key in name.split("."):
+                value = value.get(key, "") if isinstance(value, dict) else ""
+            text = (value if isinstance(value, str) and value else "x") + BREAK
+            if place.endswith("[]"):
+                text = [text]
+            elif place.endswith("}"):
+                text = {text: "x"} if place.endswith("{key}") else {"x": text}
+            base = SOPS_VALUES if name.startswith("secrets.") else VALID_VALUES
+            cases.append((place, changed(name, text, base)))
+            if not name.startswith("secrets."):
+                with self.subTest(schema=place):
+                    # One pattern from end to end: an alternative outside brackets would undo an anchor.
+                    self.assertRegex(node.get("pattern", ""), r"^\^.*\$$")
+                    self.assertNotIn("|", re.sub(r"\(.*\)", "", node["pattern"]))
+        self.assertGreater(len(cases), 30)
+        with ThreadPoolExecutor(4) as pool:
+            for (place, _), result in zip(cases, pool.map(lambda case: helm_template(case[1]), cases)):
+                with self.subTest(line_break_in=place):
+                    self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                    # Helm gives a wrong path for a bad key.
+                    last = re.sub(r"\[]|{}", "", place).split(".")[-1]
+                    self.assertIn("does not match pattern" if place.endswith("{key}") else last, result.stderr)
+
+    def test_a_line_break_injects_nothing_without_the_schema(self):
+        """The schema can be switched off, so the templates quote as well."""
+        def kinds(manifests):
+            return sorted((m["kind"], m["metadata"]["name"]) for m in manifests)
+
+        expected = kinds(render(VALID_VALUES))
+        for name in ("email", "tls.acmeServer", "ingress.className", "ingress.controllerNamespace",
+                     "storageClassName", "hubStorageSize", "dataClassification",
+                     "identityProvider.loginService", "identityProvider.usernameClaim"):  # fmt: skip
+            with self.subTest(path=name):
+                manifests = render(changed(name, "x" + BREAK, VALID_VALUES), "--skip-schema-validation")
+                self.assertEqual(kinds(manifests), expected)
+        label = changed("identityProvider.podLabels", {"k8s:io.kubernetes.pod.namespace": "kube-system"})
+        self.assertIn("podLabels must not have the key", helm_template(label, "--skip-schema-validation").stderr)
+
     def test_no_default_that_is_read_can_be_removed(self):
         """Helm drops a default for a null, and the hub or the broker would fail much later."""
         defaults = yaml.safe_load((CHART / "values.yaml").read_text())

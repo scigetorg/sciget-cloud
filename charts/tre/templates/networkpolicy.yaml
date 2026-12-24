@@ -70,7 +70,7 @@ spec:
   ingress:
     - fromEndpoints:
         - matchLabels:
-            k8s:io.kubernetes.pod.namespace: {{ .Values.ingress.controllerNamespace }}
+            k8s:io.kubernetes.pod.namespace: {{ .Values.ingress.controllerNamespace | quote }}
             app.kubernetes.io/name: traefik
       toPorts:
         - ports: [{ port: "8080", protocol: TCP }]
@@ -155,7 +155,7 @@ spec:
     {{- if $endpoint.namespace }}
     - toEndpoints:
         - matchLabels:
-            k8s:io.kubernetes.pod.namespace: {{ $endpoint.namespace }}
+            k8s:io.kubernetes.pod.namespace: {{ $endpoint.namespace | quote }}
             {{- toYaml $.Values.identityProvider.podLabels | nindent 12 }}
     {{- else }}
     {{- $external = append $external $endpoint.host }}
@@ -184,7 +184,7 @@ spec:
   ingress:
     - fromEndpoints:
         - matchLabels:
-            k8s:io.kubernetes.pod.namespace: {{ .Values.ingress.controllerNamespace }}
+            k8s:io.kubernetes.pod.namespace: {{ .Values.ingress.controllerNamespace | quote }}
             app.kubernetes.io/name: traefik
       toPorts:
         - ports: [{ port: "8089", protocol: TCP }]

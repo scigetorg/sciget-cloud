@@ -102,6 +102,23 @@ class AppsTest(unittest.TestCase):
         for expected in ("7Gi", "3Gi", "250m", "125m", "namespace: edge"):
             self.assertIn(expected, text)
 
+    def test_a_line_break_stays_inside_its_value(self):
+        """charts/tre refuses it; here it must not become a value of its own."""
+        text = "x\nuseExistingSecrets: true"
+        changes = {
+            "domain": text, "image": text, "storageClassName": text, "dataClassification": text, "allowedUsers": [text],
+            "nodeSelector": {"pool": text}, "hub": {"storage": text}, "postgres": {"dataSize": text},
+            "ingress": {"className": text, "controllerNamespace": text}, "tls": {"acmeServer": text},
+            "identityProvider": {"loginService": text}, "session": {"workspaceSize": text},
+        }  # fmt: skip
+        manifests = helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | changes})
+        forwarded = yaml.safe_load(chart_source(application(manifests, "tre"))["helm"]["values"])
+        self.assertIs(forwarded["useExistingSecrets"], False)
+        self.assertEqual(forwarded["hubStorageSize"], text)
+        for name in set(changes) - {"hub", "identityProvider"}:
+            self.assertEqual(forwarded[name], changes[name], name)
+        self.assertEqual(forwarded["identityProvider"]["loginService"], text)
+
     def test_no_secret_in_an_application(self):
         self.assertNotRegex(yaml.safe_dump(application(self.on, "tre")), r"(?i)password|clientSecret|token:|cookie")
         for change, message in (

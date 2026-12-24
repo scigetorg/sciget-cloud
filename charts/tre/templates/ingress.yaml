@@ -10,14 +10,14 @@ metadata:
     argocd.argoproj.io/sync-wave: "1"
 spec:
   acme:
-    server: {{ .Values.tls.acmeServer }}
-    email: {{ .Values.email }}
+    server: {{ .Values.tls.acmeServer | quote }}
+    email: {{ .Values.email | quote }}
     privateKeySecretRef:
       name: letsencrypt
     solvers:
       - http01:
           ingress:
-            class: {{ .Values.ingress.className }}
+            class: {{ .Values.ingress.className | quote }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate
@@ -35,7 +35,7 @@ spec:
     name: letsencrypt
     kind: Issuer
   dnsNames:
-    - {{ .Values.domain }}
+    - {{ .Values.domain | quote }}
 ---
 # The gate serves /hub/ and /user/ only.
 apiVersion: traefik.io/v1alpha1
@@ -50,7 +50,7 @@ metadata:
 spec:
   redirectRegex:
     regex: ^https://[^/]+/?(\?.*)?$
-    replacement: https://{{ .Values.domain }}/hub/
+    replacement: {{ printf "https://%s/hub/" .Values.domain | quote }}
     permanent: false
 ---
 apiVersion: networking.k8s.io/v1
@@ -66,13 +66,13 @@ metadata:
     traefik.ingress.kubernetes.io/router.entrypoints: websecure
     traefik.ingress.kubernetes.io/router.middlewares: tre-root-to-hub@kubernetescrd
 spec:
-  ingressClassName: {{ .Values.ingress.className }}
+  ingressClassName: {{ .Values.ingress.className | quote }}
   tls:
     - hosts:
-        - {{ .Values.domain }}
+        - {{ .Values.domain | quote }}
       secretName: tre-tls
   rules:
-    - host: {{ .Values.domain }}
+    - host: {{ .Values.domain | quote }}
       http:
         paths:
           - path: /

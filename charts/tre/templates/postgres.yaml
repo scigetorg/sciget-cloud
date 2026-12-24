@@ -80,7 +80,7 @@ spec:
   storageClassName: {{ $.Values.storageClassName | quote }}
   resources:
     requests:
-      storage: {{ $size }}
+      storage: {{ $size | quote }}
 {{- end }}
 ---
 apiVersion: v1

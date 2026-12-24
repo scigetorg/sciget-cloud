@@ -13,4 +13,4 @@ spec:
   storageClassName: {{ .Values.storageClassName | quote }}
   resources:
     requests:
-      storage: {{ .Values.hubStorageSize }}
+      storage: {{ .Values.hubStorageSize | quote }}
