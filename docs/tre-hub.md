@@ -216,7 +216,9 @@ empty; an image is not pinned by `@sha256:`; the hostname equals the existing
 hub's host; a required value or secret is missing or has a wrong type; a value
 or a key has a line break, another control character, a code point that is no
 character, the text `<no value>` or, as a key, `<<`, which YAML or Helm would
-change on the way; a whole number is so large that Helm rounds it;
+change on the way; a whole number is so large that Helm rounds it; a node
+selector or a resource of the hub or its proxy is written in a way that the hub
+would read as another value, such as the date `2026-02-30`;
 `identityProvider.podLabels` selects by namespace or by another property that
 Cilium reserves; a limit of a session's database role is missing or off; or an
 upstream network policy or single-user egress rule is enabled. Each of these

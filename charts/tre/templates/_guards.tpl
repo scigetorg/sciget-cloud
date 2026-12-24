@@ -105,6 +105,29 @@ surrogate pair, and Helm rounds whole numbers from 2^53 up. */}}
 {{- end -}}
 {{- end -}}
 
+{{/* The upstream chart writes jupyterhub.* with toYaml into its Secret, and the hub reads
+that with another YAML parser, PyYAML. The two differ on what toYaml leaves without
+quotes: a date that does not exist, a text such as 1.5e+999, a number such as 1e-09. */}}
+{{- define "tre.checkUpstream" -}}
+{{- $path := .path -}}
+{{- $value := .value -}}
+{{- if kindIs "map" $value -}}
+{{- range $key, $item := $value -}}
+{{- include "tre.checkUpstream" (dict "path" $path "value" $key) -}}
+{{- include "tre.checkUpstream" (dict "path" (printf "%s.%s" $path $key) "value" $item) -}}
+{{- end -}}
+{{- else -}}
+{{- $written := toYaml $value -}}
+{{- $differs := regexMatch "^[0-9]+e" $written -}}
+{{- if kindIs "string" $value -}}
+{{- $differs = and (eq $written $value) (regexMatch "^([0-9]{4}-[0-9]{2}-[0-9]{2}|[+]?[0-9]*[.][0-9]*[eE][+-][0-9]+)$" $value) -}}
+{{- end -}}
+{{- if $differs -}}
+{{- fail (printf "charts/tre: %s has %s, which the hub would read as another value. Write it in another way" $path $written) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "tre.guards" -}}
 {{- include "tre.sopsGuard" . -}}
 {{- $v := .Values -}}
@@ -260,6 +283,10 @@ is before a colon as the source of a label, and "$" or "reserved." as the source
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
+
+{{- range $path, $pod := dict "jupyterhub.hub" $jh.hub "jupyterhub.proxy.chp" $jh.proxy.chp -}}
+{{- include "tre.checkUpstream" (dict "path" $path "value" (pick $pod "nodeSelector" "resources")) -}}
 {{- end -}}
 
 {{/* temp_file_limit counts per server process. A process is a session's
