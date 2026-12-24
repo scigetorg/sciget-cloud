@@ -107,7 +107,8 @@ surrogate pair, and Helm rounds whole numbers from 2^53 up. */}}
 
 {{/* The upstream chart writes jupyterhub.* with toYaml into its Secret, and the hub reads
 that with another YAML parser, PyYAML. The two differ on what toYaml leaves without
-quotes: a date that does not exist, a text such as 1.5e+999, a number such as 1e-09. */}}
+quotes: a date that does not exist, a text such as 1.5e+999 or 0x10000000000000000, a
+number such as 1e-09. */}}
 {{- define "tre.checkUpstream" -}}
 {{- $path := .path -}}
 {{- $value := .value -}}
@@ -120,7 +121,12 @@ quotes: a date that does not exist, a text such as 1.5e+999, a number such as 1e
 {{- $written := toYaml $value -}}
 {{- $differs := regexMatch "^[0-9]+e" $written -}}
 {{- if kindIs "string" $value -}}
-{{- $differs = and (eq $written $value) (regexMatch "^([0-9]{4}-[0-9]{2}-[0-9]{2}|[+]?[0-9]*[.][0-9]*[eE][+-][0-9]+)$" $value) -}}
+{{- /* What PyYAML takes for a whole number, a number with a point, or a time. toYaml puts
+quotes around a text that it would read as one of these itself, so this finds the rest. */ -}}
+{{- $integer := "[-+]?(0b[01_]+|0[0-7_]+|0|[1-9][0-9_]*|0x[0-9a-fA-F_]+|[1-9][0-9_]*(:[0-5]?[0-9])+)" -}}
+{{- $float := "[-+]?[0-9][0-9_]*[.][0-9_]*([eE][-+][0-9]+)?|[.][0-9][0-9_]*([eE][-+][0-9]+)?|[-+]?[0-9][0-9_]*(:[0-5]?[0-9])+[.][0-9_]*|[-+]?[.](inf|Inf|INF)|[.](nan|NaN|NAN)" -}}
+{{- $time := "[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}([Tt]|[ \\t]+)[0-9]{1,2}:[0-9]{2}:[0-9]{2}([.][0-9]*)?([ \\t]*(Z|[-+][0-9]{1,2}(:[0-9]{2})?))?" -}}
+{{- $differs = and (eq $written $value) (regexMatch (printf "^(%s|%s|%s)$" $integer $float $time) $value) -}}
 {{- end -}}
 {{- if $differs -}}
 {{- fail (printf "charts/tre: %s has %s, which the hub would read as another value. Write it in another way" $path $written) -}}

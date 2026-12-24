@@ -36,6 +36,12 @@ ODD_TEXTS = [
 ]  # fmt: skip
 
 
+# The peers in other namespaces that the hub's policy always has: Postgres and the cluster's DNS.
+FIXED_PEERS = (
+    {"k8s:io.kubernetes.pod.namespace": "tre-data", "app": "tre-postgres"},
+    {"k8s:io.kubernetes.pod.namespace": "kube-system", "k8s-app": "kube-dns"},
+)
+
 class Generator(random.Random):
     def text(self):
         kind = self.random()
@@ -555,7 +561,7 @@ class ChartTest(unittest.TestCase):
         provider = [
             {key: value for key, value in endpoint["matchLabels"].items() if key != namespace}
             for rule in policies["tre", "hub"]["egress"] for endpoint in rule.get("toEndpoints", [])
-            if endpoint["matchLabels"].get(namespace, "tre-data") not in ("tre-data", "kube-system")
+            if namespace in endpoint["matchLabels"] and endpoint["matchLabels"] not in FIXED_PEERS
         ]  # fmt: skip
         # The hub reads it with this parser.
         upstream = yaml.safe_load(base64.b64decode(one("Secret", "hub")["data"]["values.yaml"]))
@@ -603,7 +609,8 @@ class ChartTest(unittest.TestCase):
         for rule in policy["egress"]:
             targets = {name["matchName"] for name in rule.get("toFQDNs", [])}
             for endpoint in rule.get("toEndpoints", []):
-                targets |= {endpoint["matchLabels"].get("k8s:io.kubernetes.pod.namespace")} - {None, "tre-data", "kube-system"}
+                if endpoint["matchLabels"] not in FIXED_PEERS:
+                    targets |= {endpoint["matchLabels"].get("k8s:io.kubernetes.pod.namespace")} - {None}
             for ports in rule["toPorts"]:
                 routes |= {(target, port["port"]) for target in targets for port in ports["ports"]}
                 names |= {name["matchName"] for name in ports.get("rules", {}).get("dns", []) if "matchName" in name}
@@ -695,12 +702,12 @@ class ChartTest(unittest.TestCase):
     def test_the_hub_reads_the_settings_of_the_upstream_chart_as_they_are(self):
         """In every key and value that the operator may set there: refused, or the same for PyYAML."""
         labels = {
-            True: ["2026-02-30", "0000-00-00", "2026-13-01"],
+            True: ["2026-02-30", "0000-00-00", "2026-13-01", "0x10000000000000000"],
             False: ["2026-02-03", "2026-02-3", "1_000", "0o7", "0x1F", "010", "08", "1.5", "1e3", "yes", "No", "null", "y", "1.2.3"],
         }
         quantities = {
-            True: [1e-9, 1e-12, "1.5e+400", "+.5E+999"],
-            False: ["1n", "1e-9", 1.5e-7, 0.5, "1.5e3", "+1", "1.", "1.e-999", None],
+            True: [1e-9, 1e-12, "1.5e+400", "1" * 310, "1" * 310 + ".0", "1" * 4301],
+            False: ["1n", "1e-9", 1.5e-7, 0.5, "1.5e3", "+1", "1.", "1.e-999", "+.5E+999", None],
         }  # fmt: skip
         cases = [(True, "hub", {"resources": {"limits": {"2026-02-30": 1}}})]
         for refused in (True, False):
