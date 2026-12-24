@@ -125,6 +125,23 @@ class RenderTest(unittest.TestCase):
                 )
         self.assertEqual(rendered, table)
 
+    def test_the_contract_has_a_row_for_every_rule(self):
+        """The Network table in docs/tre-hub.md: one row per policy, with the ports of its rules."""
+        text = (CHART.parents[1] / "docs/tre-hub.md").read_text()
+        table = {}
+        for line in text[text.index("## Network"):text.index("## Identity")].splitlines():
+            cells = [cell.strip() for cell in line.strip("|").split("|")]
+            if line.startswith("| ") and cells[1].startswith("`"):
+                table[cells[1].strip("`")] = tuple(set(re.findall(r"\b\d+\b", cell)) for cell in cells[2:])
+        rendered = {}
+        for m in self.manifests:
+            if m["kind"] == "CiliumNetworkPolicy":
+                rendered[m["metadata"]["name"]] = tuple(
+                    {port.split("/")[0] for _, port in peers(m["spec"].get(way), side)}
+                    for way, side in (("ingress", "from"), ("egress", "to"))
+                )
+        self.assertEqual(table, rendered)
+
     def test_no_value_loosens_the_way_to_a_session(self):
         """The gate protects a session only while nothing can go around it."""
         altered = render(VALID_VALUES | {

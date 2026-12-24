@@ -133,13 +133,16 @@ Every policy is a `CiliumNetworkPolicy` written in `charts/tre`, applied
 before any workload. The chart refuses to render unless `cni` is `cilium`. The upstream chart's own network
 policies are disabled so nothing widens these rules.
 
-| Pod | May receive from | May connect to |
-|---|---|---|
-| session | hub proxy, hub, TCP 80 | TRE Postgres, TCP 5432. Nothing else, and no DNS. |
-| gate | Traefik | hub proxy, hub API, DNS |
-| hub proxy | gate, hub | hub, session pods TCP 80 |
-| hub | hub proxy, gate | Kubernetes API, TRE Postgres, the identity provider, DNS for cluster names |
-| Postgres | session pods, hub, its own jobs | nothing |
+| Pod | Policy | May receive from | May connect to |
+|---|---|---|---|
+| session | `session` | hub proxy and hub, TCP 80 | TRE Postgres, TCP 5432. Nothing else, and no DNS. |
+| gate | `gate` | Traefik, TCP 8080 | hub proxy, TCP 8000; hub API, TCP 8081; DNS, port 53, for cluster names |
+| hub proxy | `hub-proxy` | gate, TCP 8000; hub, TCP 8001 (its API with the route table) | hub, TCP 8081; session pods, TCP 80 |
+| hub | `hub` | hub proxy and gate, TCP 8081 | Kubernetes API, TCP 443 and 6443; hub proxy API, TCP 8001; session pods, TCP 80 (readiness check); TRE Postgres, TCP 5432; the identity provider, at the port of its URLs (the existing hub: TCP 8081); DNS, port 53, for cluster names and the names of an external identity provider |
+| certificate solver of cert-manager, while it runs | `acme-http01-solver` | Traefik, TCP 8089 | nothing |
+| Postgres | `postgres` | session pods, hub and load jobs, TCP 5432 | nothing |
+| load job in `tre-data` | `load-job` | nothing | TRE Postgres, TCP 5432 |
+| every other pod in both namespaces | `default-deny` | nothing | nothing |
 
 Session pods have no DNS at all. The hub resolves the Postgres service address
 at spawn and passes it as an IP.
@@ -210,8 +213,9 @@ workspace volumes and both namespaces are prune- and delete-protected.
 
 `charts/tre` fails to render when: `cni` is not `cilium`; `allowedUsers` is
 empty; an image is not pinned by `@sha256:`; the hostname equals the existing
-hub's host; a required secret is missing; or an upstream network policy or
-single-user egress rule is enabled.
+hub's host; a required value or secret is missing; a value has a line break;
+`identityProvider.podLabels` selects by namespace; or an upstream network policy
+or single-user egress rule is enabled.
 
 ## Tests
 
@@ -260,6 +264,15 @@ inside `desktop` and from a browser:
 ### Enable the hub
 
 `examples/omop-vre/tre.yaml` is a complete example of the values.
+
+While `tre.enabled` is off, no TRE object exists and the other charts render as
+they would without it, with two exceptions. Both have to be in place before the
+TRE is turned on:
+
+- `charts/argo` lists `tre` and `tre-data` as destinations of the `workloads`
+  project, when `projects.enabled` is on.
+- `charts/monitoring` always has the Alloy rule that drops the logs of these
+  namespaces' sessions and database.
 
 1. Leave the TRE off. Sync the `argo` and `monitoring` Applications. The first
    lets ArgoCD deploy into the two new namespaces. The second keeps the logs of the
