@@ -1,4 +1,4 @@
-"""Tests for the opt-in notebook activity keepalive."""
+"""Tests for the notebook activity keepalive."""
 
 from __future__ import annotations
 
@@ -137,6 +137,32 @@ class ProbeTest(unittest.TestCase):
         lock.execute("BEGIN EXCLUSIVE")
         self.assertEqual(self.busy(), ())
 
+    def poll_once(self, started):
+        app = types.SimpleNamespace(
+            web_app=types.SimpleNamespace(settings={"started": started}),
+            log=mock.Mock(),
+        )
+        poll = sciget_keepalive.make_poll(app, {"maxHours": 24, "pollSeconds": 60}, lambda: NOW)
+        with mock.patch.dict("os.environ", self.env):
+            asyncio.run(poll())
+        return app.web_app.settings
+
+    def test_poll_reports_activity_while_work_runs(self):
+        self.add_job(age=timedelta(minutes=30))
+        settings = self.poll_once(started=NOW - timedelta(hours=2))
+        self.assertEqual(settings["sciget_keepalive_last_activity"], NOW)
+        self.assertIsNotNone(settings["sciget_keepalive_last_activity"].tzinfo)
+
+    def test_poll_ignores_work_left_over_from_an_earlier_server(self):
+        self.add_job(age=timedelta(hours=3))
+        self.add_run(age=timedelta(hours=3))
+        settings = self.poll_once(started=NOW - timedelta(hours=1))
+        self.assertNotIn("sciget_keepalive_last_activity", settings)
+
+    def test_poll_reports_nothing_when_idle(self):
+        settings = self.poll_once(started=NOW - timedelta(hours=2))
+        self.assertNotIn("sciget_keepalive_last_activity", settings)
+
     def test_invalid_settings_fall_back_to_defaults(self):
         path = self.root / "keepalive.json"
         defaults = {"maxHours": 168, "pollSeconds": 60}
@@ -174,14 +200,15 @@ class PodHookTest(unittest.TestCase):
                 pod = asyncio.run(c.KubeSpawner.modify_pod_hook(None, pod))
         notebook = pod.spec.containers[0]
         return (
-            {v.name: v.config_map.name for v in pod.spec.volumes},
+            {v.name: (v.config_map.name, getattr(v.config_map, "optional", None)) for v in pod.spec.volumes},
             {m.name: (m.mount_path, m.read_only) for m in notebook.volume_mounts},
             {e.name: e.value for e in notebook.env},
         )
 
     def test_enabled_mounts_the_extension_and_sets_the_config_path(self):
         volumes, mounts, env = self.spawn({"custom.activityKeepalive": {"enabled": True}})
-        self.assertEqual(volumes, {"activity-keepalive": "jupyter-activity-keepalive"})
+        # Optional, so a missing ConfigMap cannot block spawns.
+        self.assertEqual(volumes, {"activity-keepalive": ("jupyter-activity-keepalive", True)})
         self.assertEqual(mounts, {"activity-keepalive": (KEEPALIVE_DIR, True)})
         self.assertEqual(env, {"JUPYTER_CONFIG_PATH": KEEPALIVE_DIR})
 

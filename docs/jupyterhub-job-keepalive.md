@@ -23,11 +23,11 @@ jupyter:
 
 If you install `charts/jupyter` without the `apps` chart, set both `activityKeepalive.enabled` and `jupyterhub.custom.activityKeepalive.enabled` to the same value.
 
-The setting applies to every notebook image. Servers that are already running pick it up at their next start.
+The setting applies to every notebook image, except images that start Jupyter Server with an explicit `--config` file (such as `images/ai-ready`): Jupyter then skips the mounted config and the extension does not load. Servers that are already running pick it up at their next start.
 
 ## The cap
 
-A job or run counts for at most `maxHours` after its start or request time. The cap also expires rows that a crash left in a running state.
+A job or run counts for at most `maxHours` after its start or request time. Work that started before the current server did is ignored, so rows left in a running state by a stopped or killed pod do not keep the next one up.
 
 The cap applies to each job or run, not to the server. New jobs or runs that start before the earlier ones expire, such as frequent recurring schedules, can keep a server up for longer than `maxHours`.
 

@@ -256,6 +256,9 @@
 {{- fail "jupyter.disableDownloadUI.onlyForImages must contain image names" -}}
 {{- end -}}
 {{- end -}}
+{{- if and (hasKey $jupyterCfg "activityKeepalive") (not (kindIs "map" (get $jupyterCfg "activityKeepalive"))) -}}
+{{- fail "jupyter.activityKeepalive must be a map" -}}
+{{- end -}}
 {{- $keepalive := default (dict) (get $jupyterCfg "activityKeepalive") -}}
 {{- $keepaliveEnabled := true -}}
 {{- if hasKey $keepalive "enabled" -}}

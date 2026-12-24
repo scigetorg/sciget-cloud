@@ -99,24 +99,46 @@ def _jupyter_server_extension_points():
     return [{"module": "sciget_keepalive"}]
 
 
+def effective_max_age(now, started, max_age_seconds):
+    """Work cannot outlive the server that ran it, so rows from before this
+    server started are leftovers of a pod that was stopped or killed."""
+    return min(max_age_seconds, (now - started).total_seconds() + CLOCK_SKEW_SECONDS)
+
+
+def make_poll(serverapp, settings, now):
+    max_age_seconds = settings["maxHours"] * 3600
+    state = {"previous": (), "running": False}
+
+    async def poll():
+        # Tornado before 6.2 does not wait for an async callback, so a hung
+        # home directory would otherwise stack up reads.
+        if state["running"]:
+            return
+        state["running"] = True
+        try:
+            app_settings = serverapp.web_app.settings
+            # Off the event loop: the home directory can be a slow NFS mount.
+            busy = await asyncio.get_running_loop().run_in_executor(
+                None,
+                busy_sources,
+                now(),
+                effective_max_age(now(), app_settings["started"], max_age_seconds),
+                os.environ,
+            )
+            if busy:
+                app_settings["sciget_keepalive_last_activity"] = now()
+            if busy != state["previous"]:
+                serverapp.log.info("sciget keepalive: busy sources: %s", ", ".join(busy) or "none")
+                state["previous"] = busy
+        finally:
+            state["running"] = False
+
+    return poll
+
+
 def _load_jupyter_server_extension(serverapp):
     from jupyter_server._tz import utcnow
     from tornado.ioloop import PeriodicCallback
 
     settings = load_settings(Path(__file__).with_name("keepalive.json"))
-    max_age_seconds = settings["maxHours"] * 3600
-    previous = ()
-
-    async def poll():
-        nonlocal previous
-        # Off the event loop: the home directory can be a slow NFS mount.
-        busy = await asyncio.get_running_loop().run_in_executor(
-            None, busy_sources, utcnow(), max_age_seconds, os.environ
-        )
-        if busy:
-            serverapp.web_app.settings["sciget_keepalive_last_activity"] = utcnow()
-        if busy != previous:
-            serverapp.log.info("sciget keepalive: busy sources: %s", ", ".join(busy) or "none")
-            previous = busy
-
-    PeriodicCallback(poll, settings["pollSeconds"] * 1000).start()
+    PeriodicCallback(make_poll(serverapp, settings, utcnow), settings["pollSeconds"] * 1000).start()
