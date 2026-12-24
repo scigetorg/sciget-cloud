@@ -136,7 +136,7 @@ def settings_in(message):
     try:
         given = json.loads(message[len("SETTINGS,"):])
         width, height = fit(given["initialClientWidth"], given["initialClientHeight"])
-    except (KeyError, ValueError, TypeError, OverflowError):
+    except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
         return None, []
     kept = {"displayId": "primary", "tabId": str(given.get("tabId") or "")[:64],
             "initialClientWidth": width, "initialClientHeight": height}

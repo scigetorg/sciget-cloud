@@ -1,4 +1,6 @@
 """The seal on its own, with a server that says and hears everything."""
+import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -99,12 +101,47 @@ class SealTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(got, [])
         self.assertIn("refused to the browser: 'system'", "\n".join(logs.output))
 
-    def test_no_way_to_send_is_left_open(self):
-        coroutines = {n for n in dir(web.WebSocketResponse) if not n.startswith("_")
-                      and inspect.iscoroutinefunction(getattr(web.WebSocketResponse, n))}
-        # These send the handshake and the end of the connection, wait, and read.
-        self.assertEqual(coroutines - set(vars(seal.Socket)), {
-            "prepare", "write_eof", "drain", "receive_str", "receive_bytes", "receive_json"})
+    async def test_no_way_to_send_is_left_open(self):
+        """Calls every method that takes something to send, and reads what then is on the wire."""
+        secret = b"SECRET-5d0c71"
+        sends = {
+            "send_str": (secret.decode(),), "send_bytes": (secret,), "send_json": ({"type": secret.decode()},),
+            "send_json_bytes": ({"type": 1},), "send_frame": (secret, aiohttp.WSMsgType.TEXT),
+            "ping": (secret,), "pong": (secret,), "write": (secret,), "close": (),
+        }
+        keywords = {"send_json_bytes": {"dumps": lambda _: secret}, "close": {"message": secret}}
+        # aiohttp's others send the handshake or an empty end, wait, or read. A new one must be sorted in here.
+        self.assertEqual({n for n in dir(web.WebSocketResponse) if not n.startswith("_")
+                          and inspect.iscoroutinefunction(getattr(web.WebSocketResponse, n))} - set(sends), {
+            "prepare", "write_eof", "drain", "receive", "receive_str", "receive_bytes", "receive_json"})
+
+        async def on_the_wire(kind, name):
+            """The bytes a browser gets from one call of this method on a socket of this kind."""
+            async def stream(request):
+                ws = kind()
+                await ws.prepare(request)
+                await getattr(ws, name)(*sends[name], **keywords.get(name, {}))
+
+            app = seal.application()
+            app.router.add_get("/api/websockets", stream)
+            async with TestServer(app) as server:
+                reader, writer = await asyncio.open_connection(server.host, server.port)
+                writer.write(b"GET /user/alice/api/websockets HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
+                             b"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                             b"Sec-WebSocket-Key: MDAwMDAwMDAwMDAwMDAwMA==\r\n\r\n")
+                self.assertIn(b"101 Switching", await reader.readuntil(b"\r\n\r\n"))
+                got = b""
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(0.5):
+                        while part := await reader.read(4096):
+                            got += part
+                writer.close()
+                return got
+
+        with self.outside(), self.assertLogs(level="WARNING"):  # aiohttp logs what the methods raise.
+            for kind, leaks in ((seal.Socket, set()), (web.WebSocketResponse, set(sends) - {"write"})):
+                wire = await asyncio.gather(*(on_the_wire(kind, name) for name in sends))
+                self.assertEqual({name for name, got in zip(sends, wire) if secret in got}, leaks, kind)
 
     async def test_control_frames_carry_no_text(self):
         with self.outside():
@@ -181,7 +218,7 @@ class SealTest(unittest.IsolatedAsyncioTestCase):
                "_ebc,true", "_rc,crf", "_crf,1", "cmd,id", "cr", "cw,eA==", "cws,1,1", "cb,a,b", "REQUEST_CLIPBOARD",
                "js,c,0,eA==,4,17", "START_AUDIO", "STOP_AUDIO", "SET_NATIVE_CURSOR_RENDERING,1", "PAGE_HIDDEN", "_gz,1",
                "_pad,1", "pong,1", "sf,1,1", "CLIENT_FRAME_ACK x", "r,1x", "SETTINGS,", "SETTINGS,[]", "SETTINGS,1",
-               "SETTINGS,{\"initialClientWidth\": 1e999, \"initialClientHeight\": 1}", b"\x02mic", b"\x05gzip", b""]
+               "SETTINGS,{\"initialClientWidth\": 1e999, \"initialClientHeight\": 1}", "SETTINGS," + "[" * 100_000, b"\x02mic", b"\x05gzip", b""]
         heard, _ = await self.exchange(*bad)
         self.assertEqual(heard, [])
 
