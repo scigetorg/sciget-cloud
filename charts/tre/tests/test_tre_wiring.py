@@ -10,18 +10,11 @@ import tempfile
 import unittest
 
 import yaml
-from tre_render import SECRETS, render
+from tre_render import SECRETS, Quoted, render
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 EXAMPLE = ROOT / "examples/omop-vre"
 CLUSTER = [EXAMPLE / f"{name}.yaml" for name in ("config", "org", "server", "alerts")]
-
-
-class Quoted(yaml.SafeDumper):
-    """Quotes every text. Helm reads some as a number that PyYAML would leave bare, such as 1e3."""
-
-
-Quoted.add_representer(str, lambda dumper, text: dumper.represent_scalar("tag:yaml.org,2002:str", text, style='"'))
 
 
 def helm(chart, *files, namespace="argo", values=None, check=True, directory=ROOT / "charts"):
@@ -41,7 +34,7 @@ def helm(chart, *files, namespace="argo", values=None, check=True, directory=ROO
 def helm_apps_with_only(template, values, check=True):
     """The Application of one template. The others write the shared settings too, and Helm parses them all.
 
-    check=False switches off the check for control characters, to see what the template writes without it.
+    check=False switches off the check of the texts, to see what the template writes without it.
     """
     with tempfile.TemporaryDirectory() as scratch:
         chart = pathlib.Path(scratch) / "apps"
@@ -49,7 +42,7 @@ def helm_apps_with_only(template, values, check=True):
         for name in ("Chart.yaml", "templates/_app.tpl", f"templates/{template}"):
             text = (ROOT / "charts/apps" / name).read_text()
             if not check:
-                start = '{{- define "TreNoControlCharacters" -}}'
+                start = '{{- define "TreCheckText" -}}'
                 text = text.replace(start, start + '{{- end -}}{{- define "unused" -}}')
             (chart / name).write_text(text)
         manifests = helm("apps", *CLUSTER, EXAMPLE / "tre.yaml", values=values, directory=pathlib.Path(scratch))
@@ -192,7 +185,7 @@ class AppsTest(unittest.TestCase):
         for path, replace, character in cases:
             with self.subTest(path=path, key=replace is None, character=character):
                 changed = with_text(values, path, replace, f"a{character}b")
-                with self.assertRaisesRegex(AssertionError, "has a line break or another control character"):
+                with self.assertRaisesRegex(AssertionError, "has a line break, another control character or a code point"):
                     helm_apps_with_only("tre.yml", changed)
 
     def test_no_line_break_leaves_the_values_without_that_check(self):
@@ -205,7 +198,7 @@ class AppsTest(unittest.TestCase):
                 self.assertEqual(set(yaml.safe_load(source["values"])), set(expected))
 
     def test_a_line_break_adds_no_field_to_the_application(self):
-        """In the shared settings, each with a field that Argo CD would obey."""
+        """In the shared settings, each with a field that Argo CD would obey. With and without the check."""
         url, field = "https://git.example.org/x", "\n  name: extra"
         for changes in (
             {"configRepo": {"url": url + field}},
@@ -216,7 +209,9 @@ class AppsTest(unittest.TestCase):
             {"appProjects": {"tre": "workloads\n  revisionHistoryLimit: 9"}},
         ):
             with self.subTest(changes=changes):
-                app = helm_apps_with_only("tre.yml", changes)
+                with self.assertRaisesRegex(AssertionError, "has a line break"):
+                    helm_apps_with_only("tre.yml", changes)
+                app = helm_apps_with_only("tre.yml", changes, check=False)
                 [(section, setting)] = changes.items()
                 [(key, value)] = setting.items()
                 self.assertEqual(set(app["spec"]), {"project", "destination", "sources", "syncPolicy"})
