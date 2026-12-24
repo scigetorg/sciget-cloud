@@ -636,7 +636,11 @@ class ConfigureTest(unittest.TestCase):
     def test_the_gate_and_the_culler_are_the_only_services(self):
         c = self.configure()
         culler, *others = c.JupyterHub.services
-        self.assertEqual((set(culler), culler["name"]), ({"name", "command"}, "jupyterhub-idle-culler"))
+        # The times are those of values.yaml.
+        self.assertEqual(culler, {"name": "jupyterhub-idle-culler", "command": [
+            "python3", "-m", "jupyterhub_idle_culler", "--url=http://localhost:8081/hub/api",
+            "--timeout=10800", "--cull-every=300", "--concurrency=10", "--max-age=43200",
+        ]})  # fmt: skip
         self.assertEqual(
             others,
             [{
