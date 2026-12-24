@@ -17,12 +17,19 @@ EXAMPLE = ROOT / "examples/omop-vre"
 CLUSTER = [EXAMPLE / f"{name}.yaml" for name in ("config", "org", "server", "alerts")]
 
 
+class Quoted(yaml.SafeDumper):
+    """Quotes every text. Helm reads some as a number that PyYAML would leave bare, such as 1e3."""
+
+
+Quoted.add_representer(str, lambda dumper, text: dumper.represent_scalar("tag:yaml.org,2002:str", text, style='"'))
+
+
 def helm(chart, *files, namespace="argo", values=None, check=True, directory=ROOT / "charts"):
     args = ["helm", "template", chart, str(directory / chart), "-n", namespace]
     for file in files:
         args += ["-f", str(file)]
     result = subprocess.run(
-        [*args, "-f", "-"], input=yaml.safe_dump(values or {}), text=True, capture_output=True, check=False
+        [*args, "-f", "-"], input=yaml.dump(values or {}, Dumper=Quoted), text=True, capture_output=True, check=False
     )
     if not check:
         return result
@@ -31,13 +38,20 @@ def helm(chart, *files, namespace="argo", values=None, check=True, directory=ROO
     return [m for m in yaml.safe_load_all(result.stdout) if m]
 
 
-def helm_apps_with_only(template, values):
-    """The Application of one template. The others write the shared settings too, and Helm parses them all."""
+def helm_apps_with_only(template, values, check=True):
+    """The Application of one template. The others write the shared settings too, and Helm parses them all.
+
+    check=False switches off the check for control characters, to see what the template writes without it.
+    """
     with tempfile.TemporaryDirectory() as scratch:
         chart = pathlib.Path(scratch) / "apps"
         (chart / "templates").mkdir(parents=True)
         for name in ("Chart.yaml", "templates/_app.tpl", f"templates/{template}"):
-            shutil.copy(ROOT / "charts/apps" / name, chart / name)
+            text = (ROOT / "charts/apps" / name).read_text()
+            if not check:
+                start = '{{- define "TreNoControlCharacters" -}}'
+                text = text.replace(start, start + '{{- end -}}{{- define "unused" -}}')
+            (chart / name).write_text(text)
         manifests = helm("apps", *CLUSTER, EXAMPLE / "tre.yaml", values=values, directory=pathlib.Path(scratch))
     [app] = [m for m in manifests if m["kind"] == "Application"]
     return app
@@ -116,37 +130,79 @@ class AppsTest(unittest.TestCase):
         for expected in ("7Gi", "3Gi", "250m", "125m", "namespace: edge"):
             self.assertIn(expected, text)
 
-    def test_a_line_break_stays_inside_its_value(self):
-        """charts/tre refuses it; here it must not become a value of its own."""
-        text = "x\nuseExistingSecrets: true"
-        changes = {
-            "domain": text, "image": text, "storageClassName": text, "dataClassification": text, "allowedUsers": [text],
-            "nodeSelector": {"pool": text}, "hub": {"storage": text}, "postgres": {"dataSize": text},
-            "ingress": {"className": text, "controllerNamespace": text}, "tls": {"acmeServer": text},
-            "identityProvider": {"loginService": text}, "session": {"workspaceSize": text},
+    def every_text(self, text):
+        """The TRE values with `text` in each place that charts/tre gets, and what charts/tre must get."""
+        resources = {"requests": {text: text}, "limits": {text: text}}
+        sizes = {"dataSize": text, "auditSize": text}
+        postgres = {"image": text, "resources": resources, "testFixture": False} | sizes
+        session = {
+            "nodeSelector": {text: text}, "workspaceSize": text, "gateway": {"resources": resources},
+            "desktop": {"resources": resources}, "database": {"statementTimeout": text, "tempFileLimit": text},
         }  # fmt: skip
-        manifests = helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | changes})
-        forwarded = yaml.safe_load(chart_source(application(manifests, "tre"))["helm"]["values"])
-        self.assertIs(forwarded["useExistingSecrets"], False)
-        self.assertEqual(forwarded["hubStorageSize"], text)
-        for name in set(changes) - {"hub", "identityProvider"}:
-            self.assertEqual(forwarded[name], changes[name], name)
-        self.assertEqual(forwarded["identityProvider"]["loginService"], text)
+        provider = dict.fromkeys(("authorizeUrl", "tokenUrl", "userdataUrl", "usernameClaim", "loginService"), text)
+        same = {
+            **dict.fromkeys(("domain", "image", "storageClassName", "dataClassification"), text),
+            "allowedUsers": [text], "nodeSelector": {text: text}, "session": session, "postgres": postgres,
+            "identityProvider": provider | {"podLabels": {text: text}, "scope": [text]},
+            "ingress": {"className": text, "controllerNamespace": text}, "tls": {"acmeServer": text},
+        }  # fmt: skip
+        pod = {"resources": resources, "nodeSelector": {text: text}}
+        shared = {"global": {"domain": text}, "email": text, "network": {"cni": text}}
+        values = shared | {"tre": {"enabled": True, "useSecretsFile": True, "hub": pod | {"storage": text}, "proxy": pod} | same}
+        return values, same | {
+            "existingHubHost": text, "email": text, "cni": text, "hubStorageSize": text, "useExistingSecrets": False,
+            "jupyterhub": {"hub": pod, "proxy": {"chp": pod}},
+        }  # fmt: skip
 
-    def test_no_other_line_break_of_yaml_leaves_the_values(self):
-        """YAML 1.1 also ends a line at these. The comment hides what follows in the same line."""
-        for character in "\x85\u2028\u2029":
-            text = f"x{character}      valuesObject: #"
-            changes = {
-                "domain": text, "allowedUsers": [text], "nodeSelector": {"pool": text}, "cull": {"timeout": text},
-                "hub": {"storage": text}, "postgres": {"dataSize": text}, "identityProvider": {"loginService": text},
-                "session": {"workspaceSize": text}, "tls": {"acmeServer": text}, "ingress": {"className": text},
-            }  # fmt: skip
-            for name, value in changes.items():
-                with self.subTest(character=character, name=name):
-                    manifests = helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {name: value}})
-                    source = chart_source(application(manifests, "tre"))["helm"]
-                    self.assertEqual(set(source), {"valueFiles", "values"})
+    def test_every_text_arrives_unchanged(self):
+        for text in (
+            "x", " x ", "yes", "null", "~", "0x10", "1e3", "010", "- x", "? x", "x: y #z", "#", "!x", "&x", "*x", "|", ">-", "%x", "@x",
+            "'x'", '"x"', "x\\ny", "{{ x }}", "$x", "[x", "ü \U0001f600", "\u00a0x", "\ufeffx", "\u200b", "x " * 200,
+        ):  # fmt: skip
+            with self.subTest(text=text):
+                values, expected = self.every_text(text)
+                app = helm_apps_with_only("tre.yml", values)
+                self.assertEqual(yaml.safe_load(chart_source(app)["helm"]["values"]), expected)
+
+    def test_a_control_character_is_refused_in_every_place(self):
+        """YAML changes some of them: U+0085 arrives as a space, and charts/tre would check another text."""
+        def places(node, path=()):
+            for key, value in node.items():
+                yield (*path, key), None
+                if isinstance(value, dict):
+                    yield from places(value, (*path, key))
+                elif value in ("x", ["x"]):
+                    yield (*path, key), ["bad"] if value == ["x"] else "bad"
+
+        def with_text(node, path, replace, text):
+            """`text` as the value at `path`, or as its key."""
+            key, *rest = path
+            if rest:
+                return node | {key: with_text(node[key], rest, replace, text)}
+            if replace is None:
+                return {k: v for k, v in node.items() if k != key} | {text: node[key]}
+            return node | {key: [text] if replace == ["bad"] else text}
+
+        values, _ = self.every_text("x")
+        cases = [case for case in places(values) if case[1] or case[0][-1] == "x"]
+        self.assertGreater(len(cases), 40)
+        characters = "\x85\n\u2028\u2029\x00\x1b\x7f\x9f\r\t"
+        cases = [(*case, characters[number % len(characters)]) for number, case in enumerate(cases)]
+        cases += [(("tre", "allowedUsers"), ["bad"], character) for character in characters]
+        for path, replace, character in cases:
+            with self.subTest(path=path, key=replace is None, character=character):
+                changed = with_text(values, path, replace, f"a{character}b")
+                with self.assertRaisesRegex(AssertionError, "has a line break or another control character"):
+                    helm_apps_with_only("tre.yml", changed)
+
+    def test_no_line_break_leaves_the_values_without_that_check(self):
+        """The comment hides what follows in the same line."""
+        for character in "\n\x85\u2028\u2029":
+            with self.subTest(character=character):
+                values, expected = self.every_text(f"x{character}      valuesObject: #")
+                source = chart_source(helm_apps_with_only("tre.yml", values, check=False))["helm"]
+                self.assertEqual(set(source), {"valueFiles", "values"})
+                self.assertEqual(set(yaml.safe_load(source["values"])), set(expected))
 
     def test_a_line_break_adds_no_field_to_the_application(self):
         """In the shared settings, each with a field that Argo CD would obey."""
@@ -188,20 +244,53 @@ class AppsTest(unittest.TestCase):
         self.assertEqual((source["repoURL"], source["targetRevision"]), (text, text))
         self.assertNotIn("name", source)
 
-    def test_the_two_flags_are_booleans(self):
-        """Two different texts would pass as "exactly one", and carry lines into the Application."""
-        for change, flag in (
-            ({"useSecretsFile": "true", "useExistingSecrets": "false\n  secrets: {oauthClientId: x}"}, "useSecretsFile"),
-            ({"useExistingSecrets": "false\n  secrets: {oauthClientId: x}"}, "useExistingSecrets"),
+    def refused(self, change, message):
+        with self.subTest(change=change):
+            result = helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | change}, check=False)
+            self.assertNotEqual(result.returncode, 0, "the Application rendered")
+            self.assertIn(message, result.stderr)
+
+    def test_every_switch_is_a_boolean(self):
+        """The text "false" counts as true. The other text can carry lines into the Application."""
+        for change, switch in (
+            ({"useSecretsFile": "true", "useExistingSecrets": "false\n  secrets: {oauthClientId: x}"}, "useExistingSecrets"),
+            ({"useSecretsFile": "false", "useExistingSecrets": "true\n  allowedUsers: [eve]"}, "useExistingSecrets"),
             ({"useExistingSecrets": "false\nreleaseName: x\nvaluesObject:"}, "useExistingSecrets"),
-            ({"useSecretsFile": "false", "useExistingSecrets": "true\n  allowedUsers: [eve]"}, "useSecretsFile"),
             ({"useSecretsFile": "false", "useExistingSecrets": True}, "useSecretsFile"),
             ({"useExistingSecrets": 0}, "useExistingSecrets"),
-        ):
-            with self.subTest(change=change):
-                result = helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | change}, check=False)
-                self.assertNotEqual(result.returncode, 0, "the Application rendered")
-                self.assertIn(f"tre.{flag} must be true or false", result.stderr)
+            ({"enabled": "false"}, "enabled"), ({"enabled": "true"}, "enabled"), ({"enabled": 1}, "enabled"),
+            # jupyter.yml reads this one as well.
+            ({"jupyterhubAuth": {"enabled": "false"}}, "jupyterhubAuth.enabled"),
+            ({"enabled": False, "jupyterhubAuth": {"enabled": "false"}}, "jupyterhubAuth.enabled"),
+            ({"postgres": {"testFixture": "false"}}, "postgres.testFixture"),
+        ):  # fmt: skip
+            self.refused(change, f"tre.{switch} must be true or false")
+
+    def test_a_switch_that_is_off_or_missing_is_off(self):
+        for off in ({"enabled": False}, {"enabled": None}):
+            manifests = helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | off})
+            self.assertIsNone(application(manifests, "tre"))
+            self.assertEqual(application(manifests, "jupyter"), application(self.off, "jupyter"))
+        for off in ({}, {"enabled": False}, {"enabled": None}, None):
+            manifests = helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"jupyterhubAuth": off}})
+            forwarded = yaml.safe_load(chart_source(application(manifests, "tre"))["helm"]["values"])
+            self.assertNotIn("identityProvider", forwarded)
+            self.assertEqual(application(manifests, "jupyter"), application(self.off, "jupyter"))
+
+    def test_a_wrong_type_does_not_count_as_missing(self):
+        """The chart would then use its default in silence."""
+        for name in ("hub", "proxy", "identityProvider", "jupyterhubAuth", "session", "postgres", "ingress", "tls", "cull", "nodeSelector"):
+            for value in (False, "", 0, [], "x"):
+                self.refused({name: value}, f"tre.{name} must be a map")
+        for name in ("domain", "image", "storageClassName", "dataClassification"):
+            for value in (False, 0, [], {}):
+                self.refused({name: value}, f"tre.{name} must be a string")
+        for value in (False, "", 0, {}):
+            self.refused({"allowedUsers": value}, "tre.allowedUsers must be a slice")
+        for pod in ("hub", "proxy"):
+            self.refused({pod: {"nodeSelector": False}}, f"tre.{pod}.nodeSelector must be a map")
+        self.refused({"hub": {"storage": 0}}, "tre.hub.storage must be a string")
+        self.refused({"identityProvider": {"authorizeUrl": False}}, "tre.identityProvider.authorizeUrl must be a string")
 
     def test_no_secret_in_an_application(self):
         self.assertNotRegex(yaml.safe_dump(application(self.on, "tre")), r"(?i)password|clientSecret|token:|cookie")

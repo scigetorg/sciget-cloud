@@ -4,6 +4,22 @@
 {{- $clusterPath := include "clusterPath" . -}}
 {{- $autoSync := eq (include "appAutoSync" (dict "root" . "name" "tre")) "true" -}}
 {{- $project := include "appProject" (dict "root" . "name" "tre" "defaultProject" ((.Values.appProjects).workloads | default "default")) -}}
+{{- /* YAML changes some of these on the way to charts/tre, which would then check another text. */ -}}
+{{- define "TreNoControlCharacters" -}}
+{{- $path := .path -}}
+{{- if kindIs "map" .value -}}
+{{- range $key, $value := .value -}}
+{{- include "TreNoControlCharacters" (dict "path" $path "value" $key) -}}
+{{- include "TreNoControlCharacters" (dict "path" (printf "%s.%s" $path $key) "value" $value) -}}
+{{- end -}}
+{{- else if kindIs "slice" .value -}}
+{{- range $value := .value -}}
+{{- include "TreNoControlCharacters" (dict "path" $path "value" $value) -}}
+{{- end -}}
+{{- else if and (kindIs "string" .value) (regexMatch "[\\x00-\\x1f\\x7f-\\x9f\\x{2028}\\x{2029}]" (toString .value)) -}}
+{{- fail (printf "tre: %s has a line break or another control character" $path) -}}
+{{- end -}}
+{{- end -}}
 {{- define "TreConf" }}
 {{- $tre := .tre -}}
 {{- $hubHost := .Values.global.domain -}}
@@ -18,19 +34,18 @@ values: |
   domain: {{ default (printf "tre.%s" $hubHost) $tre.domain | quote }}
   existingHubHost: {{ $hubHost | quote }}
   email: {{ .Values.email | quote }}
-  {{- /* Not toJson: it leaves U+0085 as it is, which ends a line in YAML. */}}
   allowedUsers: {{ toYaml (default (list) $tre.allowedUsers) | nindent 4 }}
   image: {{ default "" $tre.image | quote }}
   storageClassName: {{ default "" $tre.storageClassName | quote }}
-  {{- with $hub.storage }}
-  hubStorageSize: {{ . | quote }}
+  {{- if not (kindIs "invalid" $hub.storage) }}
+  hubStorageSize: {{ $hub.storage | quote }}
   {{- end }}
   useExistingSecrets: {{ default false $tre.useExistingSecrets | toYaml }}
   {{- with $tre.nodeSelector }}
   nodeSelector: {{ toYaml . | nindent 4 }}
   {{- end }}
-  {{- with $tre.dataClassification }}
-  dataClassification: {{ . | quote }}
+  {{- if not (kindIs "invalid" $tre.dataClassification) }}
+  dataClassification: {{ $tre.dataClassification | quote }}
   {{- end }}
   {{- with $idp }}
   identityProvider: {{ toYaml . | nindent 4 }}
@@ -73,15 +88,31 @@ sources:
   targetRevision: {{ .platform.branch | quote }}
 {{- end }}
 {{- with .Values.tre }}
+{{- /* Also for jupyter.yml, which reads `enabled` and `jupyterhubAuth`. The text "false"
+counts as true, and `default` and `with` hide false, 0 and an empty value. */ -}}
+{{- $tre := . -}}
+{{- range $path, $kind := dict
+  "enabled" "bool" "useSecretsFile" "bool" "useExistingSecrets" "bool"
+  "jupyterhubAuth" "map" "jupyterhubAuth.enabled" "bool"
+  "domain" "string" "image" "string" "storageClassName" "string" "dataClassification" "string"
+  "allowedUsers" "slice" "nodeSelector" "map" "session" "map" "ingress" "map" "tls" "map" "cull" "map"
+  "postgres" "map" "postgres.testFixture" "bool"
+  "identityProvider" "map" "identityProvider.authorizeUrl" "string"
+  "hub" "map" "hub.nodeSelector" "map" "hub.storage" "string" "proxy" "map" "proxy.nodeSelector" "map" -}}
+{{- $value := $tre -}}
+{{- range $key := splitList "." $path -}}
+{{- $value = index (default dict $value) $key -}}
+{{- end -}}
+{{- if not (has (kindOf $value) (list $kind "invalid")) -}}
+{{- fail (printf "tre: tre.%s must be %s" $path (ternary "true or false, without quotes" (printf "a %s" $kind) (eq $kind "bool"))) -}}
+{{- end -}}
+{{- end -}}
 {{- if .enabled }}
 {{- if hasKey . "secrets" -}}
 {{- fail "tre: secrets do not belong in the apps values. Put them in secrets/tre.yaml (tre.useSecretsFile=true) or create them yourself (tre.useExistingSecrets=true)" -}}
 {{- end -}}
-{{- /* The text "false" counts as true, and two different texts would pass the check below. */ -}}
-{{- range $flag := list "useSecretsFile" "useExistingSecrets" -}}
-{{- if and (hasKey $.Values.tre $flag) (not (kindIs "bool" (get $.Values.tre $flag))) -}}
-{{- fail (printf "tre: tre.%s must be true or false, without quotes" $flag) -}}
-{{- end -}}
+{{- range $path, $value := dict "tre" . "global.domain" $.Values.global.domain "email" $.Values.email "network.cni" (($.Values.network).cni) -}}
+{{- include "TreNoControlCharacters" (dict "path" $path "value" $value) -}}
 {{- end -}}
 {{- $useSecrets := default false .useSecretsFile -}}
 {{- if eq $useSecrets (default false .useExistingSecrets) -}}
