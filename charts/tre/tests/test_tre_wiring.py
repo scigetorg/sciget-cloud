@@ -194,6 +194,7 @@ class AppsTest(unittest.TestCase):
             ({"useSecretsFile": "true", "useExistingSecrets": "false\n  secrets: {oauthClientId: x}"}, "useSecretsFile"),
             ({"useExistingSecrets": "false\n  secrets: {oauthClientId: x}"}, "useExistingSecrets"),
             ({"useExistingSecrets": "false\nreleaseName: x\nvaluesObject:"}, "useExistingSecrets"),
+            ({"useSecretsFile": "false", "useExistingSecrets": "true\n  allowedUsers: [eve]"}, "useSecretsFile"),
             ({"useSecretsFile": "false", "useExistingSecrets": True}, "useSecretsFile"),
             ({"useExistingSecrets": 0}, "useExistingSecrets"),
         ):
