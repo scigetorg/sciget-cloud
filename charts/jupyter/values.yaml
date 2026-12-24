@@ -102,6 +102,14 @@ disableDownloadUI:
   onlyForImages: []
   blockFileRoutes: false
 
+# Count running jupyter-scheduler jobs and scigent.ai agent runs as server
+# activity, each for at most maxHours from its start. Also set
+# jupyterhub.custom.activityKeepalive.enabled so notebook pods load it.
+activityKeepalive:
+  enabled: true
+  maxHours: 168
+  pollSeconds: 60
+
 omopStorage:
   onlyForImages: []
   vocabularies:
@@ -149,6 +157,8 @@ offlineScigetCatalog:
 
 jupyterhub:
   custom:
+    activityKeepalive:
+      enabled: true
     # Bump when editing files/image_releases.py. The module is mounted from a
     # ConfigMap, so only a hub config change restarts the hub to load it.
     imageReleasesModuleRevision: "1"
@@ -1321,6 +1331,7 @@ jupyterhub:
             s.strip() for s in (_DOWNLOAD_CFG.get("onlyForImages") or [])
             if isinstance(s, str) and s.strip()
         )
+        _KEEPALIVE_ENABLED = bool((get_config("custom.activityKeepalive", {}) or {}).get("enabled", False))
 
         def _omop_prune(pod, vol_name):
             pod.spec.volumes = [
@@ -1341,6 +1352,12 @@ jupyterhub:
                     envs = [e for e in list(ct.env or []) if getattr(e, "name", None) != name]
                     envs.append(_k8s.V1EnvVar(name=name, value=str(value)))
                     ct.env = envs
+
+        def _omop_prepend_config_path(pod, path):
+            notebook = next(ct for ct in pod.spec.containers if ct.name == "notebook")
+            previous = next((e.value for e in notebook.env or [] if e.name == "JUPYTER_CONFIG_PATH"), "")
+            paths = [p for p in (previous or "").split(":") if p and p != path]
+            _omop_set_env(pod, "JUPYTER_CONFIG_PATH", ":".join([path, *paths]))
 
         def _omop_attach_ro_pvc(pod, vol_name, claim_name, mount_path):
             from kubernetes_asyncio import client as _k8s
@@ -1384,13 +1401,13 @@ jupyterhub:
                     ))
                     ct.volume_mounts = mounts
 
-        def _omop_attach_ro_cm_dir(pod, vol_name, cm_name, mount_path):
+        def _omop_attach_ro_cm_dir(pod, vol_name, cm_name, mount_path, optional=None):
             from kubernetes_asyncio import client as _k8s
             _omop_prune(pod, vol_name)
             vols = list(pod.spec.volumes or [])
             vols.append(_k8s.V1Volume(
                 name=vol_name,
-                config_map=_k8s.V1ConfigMapVolumeSource(name=cm_name),
+                config_map=_k8s.V1ConfigMapVolumeSource(name=cm_name, optional=optional),
             ))
             pod.spec.volumes = vols
             for ct in (pod.spec.containers or []):
@@ -1585,10 +1602,7 @@ jupyterhub:
                 if _DOWNLOAD_CFG.get("blockFileRoutes"):
                     policy = "/etc/sciget/jupyter-download-policy"
                     _omop_attach_ro_cm_dir(pod, "download-policy", "jupyter-disable-download-ui", policy)
-                    notebook = next(ct for ct in pod.spec.containers if ct.name == "notebook")
-                    previous = next((e.value for e in notebook.env if e.name == "JUPYTER_CONFIG_PATH"), "")
-                    paths = [p for p in (previous or "").split(":") if p and p != policy]
-                    _omop_set_env(pod, "JUPYTER_CONFIG_PATH", ":".join([policy, *paths]))
+                    _omop_prepend_config_path(pod, policy)
                 _omop_attach_ro_cm_file(
                     pod,
                     "disable-download-ui",
@@ -1596,6 +1610,13 @@ jupyterhub:
                     "page_config.json",
                     "/etc/jupyter/labconfig/page_config.d/sciget-download.json",
                 )
+            if _KEEPALIVE_ENABLED:
+                keepalive = "/etc/sciget/jupyter-activity-keepalive"
+                # Optional: a missing ConfigMap must not block spawns.
+                _omop_attach_ro_cm_dir(
+                    pod, "activity-keepalive", "jupyter-activity-keepalive", keepalive, optional=True
+                )
+                _omop_prepend_config_path(pod, keepalive)
             return pod
 
         if (
@@ -1604,6 +1625,7 @@ jupyterhub:
             or _OMOP_AGENTS_ENABLED
             or _OFFLINE_SCIGET_ENABLED
             or bool(_DOWNLOAD_CFG.get("enabled", False))
+            or _KEEPALIVE_ENABLED
         ):
             c.KubeSpawner.modify_pod_hook = _omop_modify_pod_hook
       branding: |

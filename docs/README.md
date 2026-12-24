@@ -21,5 +21,6 @@ This directory contains operator and architecture documentation for NeuroCloud. 
 - `jupyterhub-oom-notifications.md`: user-facing OOM notification behavior and alerts.
 - `jupyterhub-spawn-failures.md`: spawn failure handling and Hub restart policy.
 - `jupyterhub-home-autoresize.md`: automatic user home PVC expansion and next-start warning behavior.
+- `jupyterhub-job-keepalive.md`: keeping notebook pods up while scheduled jobs or agent runs are in progress.
 
 - `runbooks/matlab-apparmor-sockets.md`: scoped MATLAB mutex socket permissions and branch-compatible deployment.

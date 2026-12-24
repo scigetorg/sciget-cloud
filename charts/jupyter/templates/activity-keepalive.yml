@@ -1,0 +1,21 @@
+{{- $keepalive := default (dict) .Values.activityKeepalive -}}
+{{- if $keepalive.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jupyter-activity-keepalive
+  namespace: jupyter
+  labels:
+    app.kubernetes.io/name: jupyterhub
+    app.kubernetes.io/component: singleuser
+data:
+  keepalive.json: |
+    {{- pick $keepalive "maxHours" "pollSeconds" | toJson | nindent 4 }}
+  jupyter_server_config.py: |
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).parent))
+    c.ServerApp.jpserver_extensions.update({"sciget_keepalive": True})
+  sciget_keepalive.py: |
+    {{- .Files.Get "files/sciget_keepalive.py" | nindent 4 }}
+{{- end }}
