@@ -1,0 +1,5 @@
+"step","rule","people","excluded"
+1,"First record of the index drug concept",1927,0
+2,"Index date inside an observation period",1927,0
+3,"At least 365 days observed before the index date",1473,454
+4,"At least 365 days observed after the index date",1473,0

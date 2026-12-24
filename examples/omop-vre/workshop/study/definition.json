@@ -1,0 +1,8 @@
+{
+  "study_id": "first-aspirin-81mg",
+  "title": "First recorded aspirin 81 mg tablet in synthetic GiBleed data",
+  "index_drug_concept_id": 19059056,
+  "prior_observation_days": 365,
+  "follow_up_days": 365,
+  "index_day_condition_concept_ids": [372328, 81151, 78272, 4278672, 4218389, 4237458]
+}
