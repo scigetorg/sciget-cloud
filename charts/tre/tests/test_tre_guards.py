@@ -145,7 +145,33 @@ REFUSED = [
 ]
 
 
+# Defaults that may be removed with a null, because the templates and Kubernetes
+# do without them, or because that is how an operator replaces a default.
+OPTIONAL = re.compile(
+    r"nodeSelector|secrets|identityProvider\.podLabels\..+"
+    r"|postgres\.resources\..+|session\.\w+\.resources\.requests(\..+)?"
+)
+
+
+def paths(node, prefix=""):
+    for key, value in node.items():
+        yield prefix + key
+        if isinstance(value, dict):
+            yield from paths(value, f"{prefix}{key}.")
+
+
 class GuardTest(unittest.TestCase):
+    def test_no_default_that_is_read_can_be_removed(self):
+        """Helm drops a default for a null, and the hub or the broker would fail much later."""
+        defaults = yaml.safe_load((CHART / "values.yaml").read_text())
+        del defaults["jupyterhub"]  # Locked; see REFUSED.
+        names = list(paths(defaults))
+        with ThreadPoolExecutor(4) as pool:
+            results = pool.map(lambda name: helm_template(changed(name, DELETE)), names)
+            for name, result in zip(names, results):
+                with self.subTest(path=name):
+                    self.assertEqual(result.returncode == 0, bool(OPTIONAL.fullmatch(name)), result.stderr)
+
     def test_each_unsafe_value_is_refused(self):
         with ThreadPoolExecutor(4) as pool:
             results = pool.map(lambda case: helm_template(changed(*case[:2])), REFUSED)
@@ -174,6 +200,11 @@ class GuardTest(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(f"secrets.{key} must have at least", result.stderr)
                     self.assertNotIn(value.strip(), result.stderr)
+
+        for value in ("  ", "service tre", "service-tre\n"):
+            with self.subTest(key="oauthClientId", value=value):
+                result = helm_template(changed("secrets.oauthClientId", value, SOPS_VALUES))
+                self.assertIn("secrets.oauthClientId must have no space", result.stderr)
 
     def test_the_temporary_file_bound_matches_the_server(self):
         """The guard's numbers are the server's, and the defaults stay below half the volume."""

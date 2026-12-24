@@ -167,6 +167,9 @@ of files/postgres/postgresql.conf. */}}
 {{- fail (printf "charts/tre: secrets.%s is required (or set useExistingSecrets=true), see docs/tre-hub.md" $key) -}}
 {{- end -}}
 {{- end -}}
+{{- if not (regexMatch "^[!-~]+$" $v.secrets.oauthClientId) -}}
+{{- fail "charts/tre: secrets.oauthClientId must have no space or line break" -}}
+{{- end -}}
 {{- range $key, $value := omit $v.secrets "hubCookieSecret" "oauthClientId" -}}
 {{- $length := ternary 16 32 (eq $key "oauthClientSecret") -}}
 {{- if not (regexMatch (printf "^[!-~]{%d,}$" $length) (toString $value)) -}}
