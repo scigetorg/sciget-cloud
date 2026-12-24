@@ -50,7 +50,7 @@ metadata:
     argocd.argoproj.io/sync-options: Prune=false
   {{- end }}
 spec:
-  project: {{ default "default" .project }}
+  project: {{ default "default" .project | quote }}
   destination:
     name: in-cluster
     namespace: {{ default .name .namespace }}
@@ -59,8 +59,8 @@ spec:
 {{- else }}
   source:
     path: charts/{{ .name }}
-    repoURL: {{ .repo.url }}
-    targetRevision: {{ .repo.branch }}
+    repoURL: {{ .repo.url | quote }}
+    targetRevision: {{ .repo.branch | quote }}
     {{- if .helm }}
     helm:
       {{ .helm | nindent 6 }}

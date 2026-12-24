@@ -3,8 +3,10 @@ import copy
 import json
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 import yaml
@@ -15,8 +17,8 @@ EXAMPLE = ROOT / "examples/omop-vre"
 CLUSTER = [EXAMPLE / f"{name}.yaml" for name in ("config", "org", "server", "alerts")]
 
 
-def helm(chart, *files, namespace="argo", values=None, check=True):
-    args = ["helm", "template", chart, str(ROOT / "charts" / chart), "-n", namespace]
+def helm(chart, *files, namespace="argo", values=None, check=True, directory=ROOT / "charts"):
+    args = ["helm", "template", chart, str(directory / chart), "-n", namespace]
     for file in files:
         args += ["-f", str(file)]
     result = subprocess.run(
@@ -27,6 +29,18 @@ def helm(chart, *files, namespace="argo", values=None, check=True):
     if result.returncode:
         raise AssertionError(result.stderr)
     return [m for m in yaml.safe_load_all(result.stdout) if m]
+
+
+def helm_apps_with_only(template, values):
+    """The Application of one template. The others write the shared settings too, and Helm parses them all."""
+    with tempfile.TemporaryDirectory() as scratch:
+        chart = pathlib.Path(scratch) / "apps"
+        (chart / "templates").mkdir(parents=True)
+        for name in ("Chart.yaml", "templates/_app.tpl", f"templates/{template}"):
+            shutil.copy(ROOT / "charts/apps" / name, chart / name)
+        manifests = helm("apps", *CLUSTER, EXAMPLE / "tre.yaml", values=values, directory=pathlib.Path(scratch))
+    [app] = [m for m in manifests if m["kind"] == "Application"]
+    return app
 
 
 def application(manifests, name):
@@ -118,6 +132,60 @@ class AppsTest(unittest.TestCase):
         for name in set(changes) - {"hub", "identityProvider"}:
             self.assertEqual(forwarded[name], changes[name], name)
         self.assertEqual(forwarded["identityProvider"]["loginService"], text)
+
+    def test_a_line_break_adds_no_field_to_the_application(self):
+        """In the shared settings, each with a field that Argo CD would obey."""
+        url, field = "https://git.example.org/x", "\n  name: extra"
+        for changes in (
+            {"configRepo": {"url": url + field}},
+            {"configRepo": {"revision": "main" + field}},
+            {"configRepo": {"clusterPath": "x" + field}},
+            {"platform": {"repo": url + field}},
+            {"platform": {"revision": "main" + field}},
+            {"appProjects": {"tre": "workloads\n  revisionHistoryLimit: 9"}},
+        ):
+            with self.subTest(changes=changes):
+                app = helm_apps_with_only("tre.yml", changes)
+                [(section, setting)] = changes.items()
+                [(key, value)] = setting.items()
+                self.assertEqual(set(app["spec"]), {"project", "destination", "sources", "syncPolicy"})
+                config, chart = app["spec"]["sources"]
+                self.assertEqual(set(config), {"repoURL", "targetRevision", "ref"})
+                self.assertEqual(set(chart), {"repoURL", "targetRevision", "path", "helm"})
+                self.assertEqual(set(chart["helm"]), {"valueFiles", "values"})
+                self.assertEqual(value, {
+                    ("configRepo", "url"): config["repoURL"],
+                    ("configRepo", "revision"): config["targetRevision"],
+                    ("configRepo", "clusterPath"): chart["helm"]["valueFiles"][0][len("$config/"):-len("/secrets/tre.yaml")],
+                    ("platform", "repo"): chart["repoURL"],
+                    ("platform", "revision"): chart["targetRevision"],
+                    ("appProjects", "tre"): app["spec"]["project"],
+                }[section, key])  # fmt: skip
+
+    def test_the_shared_template_writes_each_setting_on_one_line(self):
+        """home-nfs has its source from _app.tpl itself."""
+        text = "x\n    name: extra"
+        app = helm_apps_with_only(
+            "home-nfs.yml", {"platform": {"repo": text, "revision": text}, "appProjects": {"home-nfs": text}}
+        )
+        self.assertEqual(app["spec"]["project"], text)
+        source = app["spec"]["source"]
+        self.assertEqual((source["repoURL"], source["targetRevision"]), (text, text))
+        self.assertNotIn("name", source)
+
+    def test_the_two_flags_are_booleans(self):
+        """Two different texts would pass as "exactly one", and carry lines into the Application."""
+        for change, flag in (
+            ({"useSecretsFile": "true", "useExistingSecrets": "false\n  secrets: {oauthClientId: x}"}, "useSecretsFile"),
+            ({"useExistingSecrets": "false\n  secrets: {oauthClientId: x}"}, "useExistingSecrets"),
+            ({"useExistingSecrets": "false\nreleaseName: x\nvaluesObject:"}, "useExistingSecrets"),
+            ({"useSecretsFile": "false", "useExistingSecrets": True}, "useSecretsFile"),
+            ({"useExistingSecrets": 0}, "useExistingSecrets"),
+        ):
+            with self.subTest(change=change):
+                result = helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | change}, check=False)
+                self.assertNotEqual(result.returncode, 0, "the Application rendered")
+                self.assertIn(f"tre.{flag} must be true or false", result.stderr)
 
     def test_no_secret_in_an_application(self):
         self.assertNotRegex(yaml.safe_dump(application(self.on, "tre")), r"(?i)password|clientSecret|token:|cookie")
