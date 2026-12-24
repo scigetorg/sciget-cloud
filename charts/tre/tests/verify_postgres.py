@@ -23,26 +23,40 @@ PASSWORDS = {
 }
 LIMITS = {"connectionLimit": 3, "statementTimeout": "5min", "tempFileLimit": "1GB"}
 
-IN_HUB = r'''
-import asyncio, json, logging, pathlib, sys
+# Runs in the hub's image, before each of the two scripts below.
+CLIENT = r'''
+import asyncio, ctypes, json, logging, os, pathlib, sys, time
+from unittest import mock
 sys.path.insert(0, "/files")
 import psycopg2
+from kubernetes_asyncio.client.models import V1PodSpec
 from tre_db import SessionBroker, session_role
+from tre_spawner import session_pod_spec
+
+HOST = "tre-postgres.tre-data.svc.cluster.local"
+
+def connect(user, password, dbname="tre", host=HOST, **options):
+    """Log in as a program in a session does: from the environment that the spawner gives the desktop."""
+    container = {"resources": {}}
+    spec = session_pod_spec(
+        V1PodSpec(containers=[]), {"image": "x", "session": {"gateway": container, "desktop": container}}, "/",
+        {"host": host, "port": 5432, "name": dbname, "user": user, "password": password}, "claim", 60)
+    [desktop] = spec.containers
+    environment = dict((e["name"], e["value"]) if isinstance(e, dict) else (e.name, e.value) for e in desktop["env"])
+    with mock.patch.dict(os.environ, environment):
+        connection = psycopg2.connect("", **options)
+    connection.autocommit = True
+    return connection
+'''
+
+IN_HUB = r'''
 
 password_file = pathlib.Path("/dev/shm/broker"); password_file.write_text("PLAINTEXT-broker-0123456789-0123456789")
 PASSWORD = "PLAINTEXT-broker-0123456789-0123456789"
 LIMITS = json.loads(sys.argv[1])
-HOST = "tre-postgres.tre-data.svc.cluster.local"
 
 def broker(max_age=3600):
     return SessionBroker(HOST, 5432, "tre", password_file, LIMITS, max_age)
-
-def connect(user, password, dbname="tre", **options):
-    # What the session pod sets in its environment.
-    options = {"sslmode": "require", "channel_binding": "require"} | options
-    connection = psycopg2.connect(host=HOST, user=user, password=password, dbname=dbname, **options)
-    connection.autocommit = True
-    return connection
 
 def one(connection, statement):
     with connection.cursor() as cursor:
@@ -52,6 +66,16 @@ def one(connection, statement):
 def execute(connection, statement):
     with connection.cursor() as cursor:
         cursor.execute(statement)
+
+def execute_as_a_driver(connection, statement, value):
+    """With the value apart from the text, as R and Java clients send it. psycopg2 cannot, but its libpq can."""
+    [path] = {line.split()[-1] for line in open("/proc/self/maps") if "/libpq.so" in line}
+    libpq = ctypes.CDLL(path)
+    libpq.PQexecParams.restype = ctypes.c_void_p
+    result = libpq.PQexecParams(ctypes.c_void_p(connection.pgconn_ptr), statement.encode(), 1, None,
+                                (ctypes.c_char_p * 1)(value.encode()), None, None, 0)
+    if libpq.PQresultStatus(ctypes.c_void_p(result)) != 2:  # PGRES_TUPLES_OK
+        raise SystemExit(f"FAIL {statement} did not run")
 
 DENIED = "42501"  # insufficient_privilege
 
@@ -149,7 +173,9 @@ async def main():
         # One that fails is in the log too, because nothing can catch the error.
         refused("a failing nested statement", lambda: execute(
             session, "SELECT query_to_xml(format('SELECT %L::date', md5('nested-2')), true, false, '')"), "22007")
-        cursor.execute("PREPARE p AS SELECT 'AUDIT-PREPARED'::text || $1::text; EXECUTE p('x')")
+        cursor.execute("PREPARE p AS SELECT 'AUDIT-PREPARED'::text || $1::text")
+        cursor.execute("EXECUTE p('AUDIT-PREPARED-VALUE')")
+        execute_as_a_driver(session, "SELECT 'AUDIT-DRIVER'::text || $1::text", "AUDIT-DRIVER-VALUE")
         cursor.execute("SELECT 'AUDIT-LINE\nrole=tre_owner forged'")
         # Anything the role sets on itself must not survive into the next session.
         cursor.execute("ALTER ROLE CURRENT_USER SET statement_timeout = 0")
@@ -242,12 +268,23 @@ def records(log):
     return found
 
 
+# What the log must hold of each statement above. The kind of the record counts:
+# the text of a prepared statement alone does not show that it ran, nor with what.
+AUDITED = {
+    "a statement": "LOG:  statement: SELECT 'AUDIT-PLAIN'",
+    "a statement with a line break": "LOG:  statement: SELECT 'AUDIT-LINE",
+    "the run of a prepared statement, with its value": "LOG:  statement: EXECUTE p('AUDIT-PREPARED-VALUE')",
+    "the text of a prepared statement at its run": "DETAIL:  prepare: PREPARE p AS SELECT 'AUDIT-PREPARED'",
+    "the run of a driver's statement": "LOG:  execute <unnamed>: SELECT 'AUDIT-DRIVER'",
+    "the value of a driver's statement": "DETAIL:  parameters: $1 = 'AUDIT-DRIVER-VALUE'",
+    "the text of nested-1": hashlib.md5(b"nested-1").hexdigest(),
+    "the text of nested-2": hashlib.md5(b"nested-2").hexdigest(),
+}
+
+
 def check_audit_log(audit_log):
-    for marker in ("AUDIT-PLAIN", "AUDIT-PREPARED", "AUDIT-LINE"):
-        yield marker, [r for r in records(audit_log) if marker in r]
-    for name in ("nested-1", "nested-2"):
-        inner = hashlib.md5(name.encode()).hexdigest()
-        yield f"the text of {name}", [r for r in records(audit_log) if inner in r]
+    for what, text in AUDITED.items():
+        yield what, [r for r in records(audit_log) if text in r]
 
 
 def fill_the_audit_volume(server):
@@ -304,21 +341,22 @@ IMPOSTOR = r'''
 initdb -D /tmp/d -A trust >/dev/null; cd /tmp/d
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=tre-postgres \
   -keyout server.key -out server.crt 2>/dev/null
-printf "%s\n" "CREATE ROLE tre_broker LOGIN PASSWORD 'another'" "CREATE DATABASE tre" "CREATE DATABASE asks" \
+printf "%s\n" "CREATE ROLE tre_broker LOGIN PASSWORD 'another'" \
+  "CREATE ROLE tre_s_x LOGIN PASSWORD 'another'" "CREATE DATABASE tre" "CREATE DATABASE asks" \
   "CREATE DATABASE wrong" | postgres --single -D /tmp/d postgres >/dev/null
 printf "host %s all all %s\n" tre trust asks password wrong scram-sha-256 > pg_hba.conf
 exec postgres -D /tmp/d -k /tmp -c listen_addresses=* -c ssl="$1"
 '''
 TO_IMPOSTORS = r'''
-import pathlib, sys, time
-sys.path.insert(0, "/files")
-import psycopg2
-from tre_db import SessionBroker
 password_file = pathlib.Path("/dev/shm/broker"); password_file.write_text("PLAINTEXT-broker-0123456789-0123456789")
-def error(host, database):
+def as_broker(host, database):
+    SessionBroker(host, 5432, database, password_file, {}, 60)._run(lambda cursor: None)
+def as_session(host, database):
+    connect("tre_s_x", "PLAINTEXT-session-0123456789-0123456789", database, host)
+def error(log_in, host, database):
     for _ in range(60):
         try:
-            SessionBroker(host, 5432, database, password_file, {}, 60)._run(lambda cursor: None)
+            log_in(host, database)
         except psycopg2.OperationalError as error:
             if "Connection refused" not in str(error) and "starting up" not in str(error):
                 return str(error)
@@ -332,25 +370,26 @@ for what, host, database, reason in (
     ("a server that asks for the password itself", "on", "asks", "channel binding required"),
     ("a server with another verifier", "on", "wrong", "password authentication failed"),
 ):
-    found = error(f"{sys.argv[1]}-{host}", database)
-    print("ok  " if reason in found else "FAIL", f"the broker refuses {what}: {found.strip()}")
+    for who, log_in in (("the broker", as_broker), ("a session", as_session)):
+        found = error(log_in, f"{sys.argv[1]}-{host}", database)
+        print("ok  " if reason in found else "FAIL", f"{who} refuses {what}: {found.strip()}")
 '''
 
 
 def refuse_impostors(server, image, hub_image):
-    """Servers under the database's address that do not know the broker's verifier."""
+    """Servers under the database's address that do not know the verifier of the role that logs in."""
     names = [f"{server.name}-{ssl}" for ssl in ("on", "off")]
     try:
         for name in names:
             docker("run", "-d", "--name", name, "--network", server.network, "--user", "999:999", "--tmpfs", "/tmp",
                    "--entrypoint", "bash", image, "-ec", IMPOSTOR, "impostor", name.rsplit("-", 1)[1])  # fmt: skip
         result = docker("run", "--rm", "-i", "--network", server.network, "-v", f"{server.files}:/files:ro",
-                        hub_image, "python3", "-B", "-", server.name, input=TO_IMPOSTORS)  # fmt: skip
+                        hub_image, "python3", "-B", "-", server.name, input=CLIENT + TO_IMPOSTORS)  # fmt: skip
     finally:
         subprocess.run(["docker", "rm", "-f", *names], capture_output=True, check=False)
     print(result, end="")
     lines = [line for line in result.splitlines() if line.startswith(("ok", "FAIL"))]
-    yield "the broker refuses four impostors", len(lines) == 4 and all(line.startswith("ok") for line in lines)
+    yield "the broker and a session refuse four impostors each", len(lines) == 8 and all(line.startswith("ok") for line in lines)
 
 
 def main():
@@ -362,7 +401,7 @@ def main():
         with postgres(values["postgres"]["image"], PASSWORDS) as server:
             result = docker(
                 "run", "--rm", "-i", "--network", server.network, "-v", f"{server.files}:/files:ro",
-                hub_image, "python3", "-B", "-", json.dumps(LIMITS), input=IN_HUB,
+                hub_image, "python3", "-B", "-", json.dumps(LIMITS), input=CLIENT + IN_HUB,
             )  # fmt: skip
             session_passwords = [
                 line.split()[1] for line in result.splitlines()
@@ -389,9 +428,11 @@ def main():
         if secret in audit_log or secret in pod_log
     ]
     for what, found in check_audit_log(audit_log):
-        first = found[0].splitlines()[0] if found else ""
-        if not all(field in first for field in ("role=tre_s_", "client=", "db=tre")):
-            failures.append(f"{what} is not attributed in the audit log: {found[:1]!r}")
+        if not found:
+            failures.append(f"the audit log lacks {what}")
+        for record in found:
+            if not all(field in record.splitlines()[0] for field in ("role=tre_s_", "client=", "db=tre")):
+                failures.append(f"{what} is not attributed in the audit log: {record!r}")
     if any(line.startswith("role=tre_owner forged") for line in audit_log.splitlines()):
         failures.append("a statement can forge an audit line")
     for failure in failures:
