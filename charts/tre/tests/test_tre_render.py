@@ -55,6 +55,35 @@ DNS = [
 ]
 
 
+# The pods that the Network table of the contract names, with their namespace.
+IN_THE_CONTRACT = {
+    "session": IN_TRE | SESSION,
+    "gate": IN_TRE | GATE,
+    "hub proxy": IN_TRE | PROXY,
+    "hub": IN_TRE | HUB,
+    "certificate solver of cert-manager": IN_TRE | {"acme.cert-manager.io/http01-solver": "true"},
+    "Postgres": IN_DATA | POSTGRES,
+    "load job": IN_DATA | LOAD_JOB,
+    "every pod": None,
+    "Traefik": TRAEFIK,
+    "Kubernetes API": {"entity": "kube-apiserver"},
+    "identity provider": {NAMESPACE: "jupyter"} | HUB,
+    "DNS": {NAMESPACE: "kube-system", "k8s-app": "kube-dns"},
+}
+
+
+def contract_peers(cell):
+    """Read "hub proxy and hub, TCP 80 (a remark); DNS, UDP and TCP 53" as (peer, port/protocol) pairs."""
+    if cell == "nothing":
+        return
+    for clause in re.sub(r" \([^)]*\)", "", cell).split("; "):
+        names, protocols, ports = re.fullmatch(r"(.+), ((?:TCP|UDP)(?: and (?:TCP|UDP))?) (\d+(?: and \d+)*)", clause).groups()
+        for name in re.split(", | and ", names):
+            for protocol in protocols.split(" and "):
+                for port in ports.split(" and "):
+                    yield json.dumps(IN_THE_CONTRACT[name], sort_keys=True), f"{port}/{protocol}"
+
+
 IN_CLUSTER = {"matchPattern": "**.cluster.local"}
 
 
@@ -126,21 +155,35 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(rendered, table)
 
     def test_the_contract_has_a_row_for_every_rule(self):
-        """The Network table in docs/tre-hub.md: one row per policy, with the ports of its rules."""
+        """The Network table in docs/tre-hub.md, read as (namespace, policy, direction, peer, port), and nothing else."""
         text = (CHART.parents[1] / "docs/tre-hub.md").read_text()
-        table = {}
-        for line in text[text.index("## Network"):text.index("## Identity")].splitlines():
-            cells = [cell.strip() for cell in line.strip("|").split("|")]
-            if line.startswith("| ") and cells[1].startswith("`"):
-                table[cells[1].strip("`")] = tuple(set(re.findall(r"\b\d+\b", cell)) for cell in cells[2:])
-        rendered = {}
+        rows = [
+            [cell.strip() for cell in line.strip("|").split("|")]
+            for line in text[text.index("## Network"):text.index("## Identity")].splitlines() if line.startswith("| ")
+        ]  # fmt: skip
+        self.assertEqual(rows.pop(0), ["Pod", "Policy", "Namespace", "May receive from", "May connect to"])
+        documented, pods = [], {}
+        for pod, policy, namespaces, *directions in rows:
+            for namespace in re.findall(r"`([^`]+)`", namespaces):
+                policy = policy.strip("`")
+                self.assertNotIn((namespace, policy), pods)
+                pods[namespace, policy] = IN_THE_CONTRACT[pod.partition(",")[0]]
+                for side, cell in zip(("from", "to"), directions):
+                    documented += [(namespace, policy, side, *peer) for peer in contract_peers(cell)]
+        rendered, selected = [], {}
         for m in self.manifests:
             if m["kind"] == "CiliumNetworkPolicy":
-                rendered[m["metadata"]["name"]] = tuple(
-                    {port.split("/")[0] for _, port in peers(m["spec"].get(way), side)}
-                    for way, side in (("ingress", "from"), ("egress", "to"))
-                )
-        self.assertEqual(table, rendered)
+                namespace, policy, spec = m["metadata"]["namespace"], m["metadata"]["name"], m["spec"]
+                labels = spec["endpointSelector"].get("matchLabels")
+                selected[namespace, policy] = labels and {NAMESPACE: namespace} | labels
+                for way, side in (("ingress", "from"), ("egress", "to")):
+                    for peer, port in peers(spec.get(way), side):
+                        peer = json.loads(peer)
+                        if "entity" not in peer:
+                            peer = {NAMESPACE: namespace} | peer
+                        rendered.append((namespace, policy, side, json.dumps(peer, sort_keys=True), port))
+        self.assertEqual(pods, selected)
+        self.assertEqual(sorted(documented), sorted(rendered))
 
     def test_no_value_loosens_the_way_to_a_session(self):
         """The gate protects a session only while nothing can go around it."""

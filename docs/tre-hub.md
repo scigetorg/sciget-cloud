@@ -133,16 +133,16 @@ Every policy is a `CiliumNetworkPolicy` written in `charts/tre`, applied
 before any workload. The chart refuses to render unless `cni` is `cilium`. The upstream chart's own network
 policies are disabled so nothing widens these rules.
 
-| Pod | Policy | May receive from | May connect to |
-|---|---|---|---|
-| session | `session` | hub proxy and hub, TCP 80 | TRE Postgres, TCP 5432. Nothing else, and no DNS. |
-| gate | `gate` | Traefik, TCP 8080 | hub proxy, TCP 8000; hub API, TCP 8081; DNS, port 53, for cluster names |
-| hub proxy | `hub-proxy` | gate, TCP 8000; hub, TCP 8001 (its API with the route table) | hub, TCP 8081; session pods, TCP 80 |
-| hub | `hub` | hub proxy and gate, TCP 8081 | Kubernetes API, TCP 443 and 6443; hub proxy API, TCP 8001; session pods, TCP 80 (readiness check); TRE Postgres, TCP 5432; the identity provider, at the port of its URLs (the existing hub: TCP 8081); DNS, port 53, for cluster names and the names of an external identity provider |
-| certificate solver of cert-manager, while it runs | `acme-http01-solver` | Traefik, TCP 8089 | nothing |
-| Postgres | `postgres` | session pods, hub and load jobs, TCP 5432 | nothing |
-| load job in `tre-data` | `load-job` | nothing | TRE Postgres, TCP 5432 |
-| every other pod in both namespaces | `default-deny` | nothing | nothing |
+| Pod | Policy | Namespace | May receive from | May connect to |
+|---|---|---|---|---|
+| session | `session` | `tre` | hub proxy and hub, TCP 80 | Postgres, TCP 5432 (nothing else, and no DNS) |
+| gate | `gate` | `tre` | Traefik, TCP 8080 | hub proxy, TCP 8000; hub, TCP 8081 (its API); DNS, UDP and TCP 53 (cluster names) |
+| hub proxy | `hub-proxy` | `tre` | gate, TCP 8000; hub, TCP 8001 (the proxy's API with the route table) | hub, TCP 8081; session, TCP 80 |
+| hub | `hub` | `tre` | hub proxy and gate, TCP 8081 | Kubernetes API, TCP 443 and 6443; hub proxy, TCP 8001 (its API); session, TCP 80 (readiness check); Postgres, TCP 5432; identity provider, TCP 8081 (the existing hub; for another provider the port of its URLs); DNS, UDP and TCP 53 (cluster names and the names of an external identity provider) |
+| certificate solver of cert-manager, while it runs | `acme-http01-solver` | `tre` | Traefik, TCP 8089 | nothing |
+| Postgres | `postgres` | `tre-data` | session, hub and load job, TCP 5432 | nothing |
+| load job | `load-job` | `tre-data` | nothing | Postgres, TCP 5432 |
+| every pod, also one without a row | `default-deny` | `tre` and `tre-data` | nothing | nothing |
 
 Session pods have no DNS at all. The hub resolves the Postgres service address
 at spawn and passes it as an IP.
