@@ -336,6 +336,14 @@ alloy:
         
         discovery.relabel "pods" {
           targets = discovery.kubernetes.pods.targets
+          // TRE sessions and the TRE database print what researchers type and
+          // read. That stays in the audit volume (docs/tre-hub.md).
+          rule {
+            action = "drop"
+            source_labels = ["__meta_kubernetes_namespace", "__meta_kubernetes_pod_label_component"]
+            separator = ";"
+            regex = "tre-data;.*|tre;singleuser-server"
+          }
           rule {
             action = "labelmap"
             regex = "__meta_kubernetes_((?<name>namespace)|pod_(?<name>node|name|container(_image)?)(_name)?)"

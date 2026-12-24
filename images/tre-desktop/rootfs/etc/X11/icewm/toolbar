@@ -1,0 +1,3 @@
+# Taskbar buttons of the research desktop.
+prog "Files" /usr/share/icons/Adwaita/scalable/places/folder.svg thunar
+prog "Terminal" /usr/share/icons/hicolor/scalable/apps/org.xfce.terminal.svg xfce4-terminal

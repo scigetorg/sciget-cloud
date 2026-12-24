@@ -14,7 +14,7 @@ SOPS-encrypted secrets belong in a separate private fleet repository (e.g.,
   cluster IPs/hostnames** to this repository.
 - **Keep `apps` secret-free:** `charts/apps` must never read SOPS files or
   inline plaintext secrets into ArgoCD `Application` CRs. Secret-bearing child
-  charts (`jupyter`, `monitoring`, `argo`, `omop`, `data2evidence`) consume
+  charts (`jupyter`, `monitoring`, `argo`, `omop`, `data2evidence`, `tre`) consume
   per-app encrypted files via `helm-secrets` wrapper mode (or pre-existing
   external Secrets) and must keep their `sops-guard.yml` templates.
 - **Keep stateful resources prune-protected:** Preserve
@@ -33,6 +33,16 @@ SOPS-encrypted secrets belong in a separate private fleet repository (e.g.,
     Preserve `OnDelete` strategy on CVMFS nodeplugin and `lxcfs` DaemonSet.
   - `charts/home-nfs`: Keep `cni` gated; fail closed on non-Cilium CNIs unless
     explicit `allowCidrs` are configured.
+- **Keep `charts/tre` sealed.** `docs/tre-hub.md` is its contract:
+  - Add no option for a feature the contract does not list, and keep the locked
+    `jupyterhub.*` digest in `_guards.tpl`. Recompute it only for a reviewed
+    change to those values.
+  - Keep every `CiliumNetworkPolicy` row as the contract's Network table has it.
+    Only the gate reaches the hub proxy's public port. Only the hub proxy and
+    the hub reach a session's port 80. Sessions reach only the TRE database.
+  - Keep hub tokens, service-account tokens and `JUPYTERHUB_*` variables out of
+    session pods, and the X11 volume read-only in `desktop`.
+  - Keep session pods and `tre-data` out of the Alloy log pipeline.
 - **Pin container images by immutable `@sha256:` digest**, especially for
   privileged DaemonSets, init containers, and `charts/argo/Dockerfile`
   downloads.
@@ -49,6 +59,7 @@ helm dep up charts/argo
 helm dep up charts/jupyter
 helm dep up charts/monitoring
 helm dep up charts/mounts
+helm dep up charts/tre
 
 python3 -m unittest discover -s charts/jupyter/tests -p 'test_*.py'
 python3 -m unittest discover -s charts/mounts/tests -p 'test_*.py'
@@ -57,6 +68,7 @@ python3 -m unittest discover -s charts/webknossos/tests -p 'test_*.py'
 python3 -m unittest discover -s charts/openmetadata/tests -p 'test_*.py'
 python3 -m unittest discover -s charts/omop/tests -p 'test_*.py'
 python3 -m unittest discover -s charts/data2evidence/tests -p 'test_*.py'
+python3 -m unittest discover -s charts/tre/tests -p 'test_*.py'
 python3 -m unittest discover -s images/home-image-csi -p 'test_*.py'
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```

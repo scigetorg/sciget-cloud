@@ -40,7 +40,7 @@ metadata:
   name: workloads
   namespace: argo
 spec:
-  description: Tenant and observability Applications (jupyter, home-nfs, webknossos, openmetadata, omop, data2evidence, monitoring, traefik)
+  description: Tenant and observability Applications (jupyter, home-nfs, webknossos, openmetadata, omop, data2evidence, tre, monitoring, traefik)
   sourceRepos:
   - {{ $platformRepo | quote }}
   - {{ $configRepo | quote }}
@@ -57,6 +57,10 @@ spec:
   - namespace: omop
     name: in-cluster
   - namespace: data2evidence
+    name: in-cluster
+  - namespace: tre
+    name: in-cluster
+  - namespace: tre-data
     name: in-cluster
   - namespace: monitoring
     name: in-cluster

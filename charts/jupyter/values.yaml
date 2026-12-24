@@ -57,6 +57,12 @@ openmetadataOAuth:
   allowedNamespace: openmetadata
   allowedPodApp: openmetadata-jh-auth
 
+# Admit the sealed TRE hub (charts/tre) to the Hub API, where it exchanges its
+# OAuth codes. charts/apps sets this and registers the client when
+# tre.jupyterhubAuth.enabled is true. See docs/tre-hub.md.
+treOAuth:
+  enabled: false
+
 omopOAuth:
   enabled: false
   serviceName: omop

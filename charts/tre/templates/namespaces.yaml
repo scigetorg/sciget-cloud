@@ -1,0 +1,28 @@
+{{- include "tre.guards" . -}}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tre
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+    # restricted would refuse the session gateway, which is UID 0 so that it can
+    # hold NET_BIND_SERVICE. Everything else in the pod meets restricted.
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    argocd.argoproj.io/sync-wave: "-3"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tre-data
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    argocd.argoproj.io/sync-wave: "-3"

@@ -13,6 +13,7 @@ This directory contains operator and architecture documentation for NeuroCloud. 
 - `openmetadata.md`: optional OpenMetadata catalog deployment and JupyterHub OIDC broker.
 - `omop-vre.md`: OMOP VRE shared services (CDM v5.5 PostgreSQL, ATLAS 3, WebAPI 3, Ares, optional Data2Evidence), shared read-only mounts, and Phase 1 egress/download controls.
 - `omop-vre-workshop.md`: staging and checking the OMOP desktop workshop, lost-session evidence, and faults owned by other repositories.
+- `tre-hub.md`: sealed trusted research environment hub: threat model, design contract, and operation.
 - `home-nfs.md`: in-cluster NFS home pilot, migration, gates and rollback.
 - `monitoring.md`: Prometheus/Grafana/Loki layout and long-retention JupyterHub analytics.
 - `cvmfs.md`: CVMFS CSI, health probe, Squid proxy, and proxy rollout notes.

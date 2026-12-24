@@ -1,0 +1,16 @@
+# Mounted whole at /etc/tre/hub. The hub restarts itself when this changes.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tre-hub
+  namespace: tre
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations: { argocd.argoproj.io/sync-wave: "-1" }
+data:
+  config.json: |
+    {{- include "tre.hubConfig" . | nindent 4 }}
+  {{- range $file := list "tre_hub.py" "tre_spawner.py" "tre_db.py" "tre_reaper.py" }}
+  {{ $file }}: |
+    {{- $.Files.Get (printf "files/%s" $file) | nindent 4 }}
+  {{- end }}

@@ -1,0 +1,134 @@
+{{- $script := .Files.Get "files/tre_gate.py" }}
+{{- if not $script }}
+{{- fail "charts/tre: files/tre_gate.py is missing, and without the gate nothing may be published" }}
+{{- end }}
+{{- $hub := .Values.jupyterhub.hub.image }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tre-gate
+  namespace: tre
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations: { argocd.argoproj.io/sync-wave: "-1" }
+data:
+  tre_gate.py: |
+    {{- $script | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tre-gate
+  namespace: tre
+  labels:
+    app: tre-gate
+    {{- include "tre.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tre-gate
+  template:
+    metadata:
+      labels:
+        app: tre-gate
+        {{- include "tre.labels" . | nindent 8 }}
+      annotations:
+        checksum/script: {{ $script | sha256sum }}
+        {{- if not .Values.useExistingSecrets }}
+        checksum/token: {{ .Values.secrets.gateApiToken | sha256sum }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # As for the hub (values.yaml): the full name first.
+      dnsConfig:
+        options: [{ name: ndots, value: "1" }]
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{ include "tre.json" . }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gate
+          # The stock hub image, so there is one image fewer to pin and patch.
+          image: {{ printf "%s:%s" $hub.name $hub.tag | quote }}
+          command: [python3, /srv/tre-gate/tre_gate.py]
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: TRE_GATE_UPSTREAM
+              value: http://proxy-public.tre.svc.cluster.local:80
+            - name: TRE_GATE_PORT
+              value: "8080"
+            - name: TRE_GATE_ORIGIN
+              value: {{ printf "https://%s" .Values.domain | quote }}
+            - name: JUPYTERHUB_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: tre-secrets
+                  key: gate-api-token
+            - name: JUPYTERHUB_API_URL
+              value: http://hub.tre.svc.cluster.local:8081/hub/api
+            - name: JUPYTERHUB_CLIENT_ID
+              value: service-tre-gate
+            - name: JUPYTERHUB_SERVICE_PREFIX
+              value: /services/tre-gate/
+            - name: JUPYTERHUB_OAUTH_CALLBACK_URL
+              value: {{ printf "https://%s/services/tre-gate/oauth_callback" .Values.domain | quote }}
+            - name: JUPYTERHUB_BASE_URL
+              value: /
+            - name: JUPYTERHUB_HOST
+              value: ""
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: { path: /tre-gate/healthz, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /tre-gate/healthz, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests: { cpu: 200m, memory: 128Mi }
+            limits: { cpu: "2", memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: script
+              mountPath: /srv/tre-gate
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: script
+          configMap:
+            name: tre-gate
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tre-gate
+  namespace: tre
+  labels:
+    app: tre-gate
+    {{- include "tre.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: tre-gate
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

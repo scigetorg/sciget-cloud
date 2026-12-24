@@ -1,0 +1,164 @@
+{{- /* .types says of which kind each path of .values must be. A missing or blank one
+is allowed here. `default` and `with` would hide false, 0 and an empty value, and the
+text "false" counts as true. A path comes after its parents, because range sorts. */ -}}
+{{- define "TreCheckTypes" -}}
+{{- $values := .values -}}
+{{- range $path, $kind := .types -}}
+{{- $value := $values -}}
+{{- range $key := splitList "." $path -}}
+{{- $value = index (default dict $value) $key -}}
+{{- end -}}
+{{- if not (has (kindOf $value) (list $kind "invalid")) -}}
+{{- fail (printf "tre: %s must be %s" $path (ternary "true or false, without quotes" (printf "a %s" $kind) (eq $kind "bool"))) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- /* The second layer. TreJson alone keeps every text, except those that no YAML can
+hold. This refuses what a parser, Helm or Argo CD treats as more than text, so that
+charts/tre checks what the operator wrote. U+FFFD stands for a broken character, such
+as half of a surrogate pair, and Helm rounds whole numbers from 2^53 up. */ -}}
+{{- define "TreCheckText" -}}
+{{- $path := .path -}}
+{{- $value := .value -}}
+{{- if kindIs "map" $value -}}
+{{- range $key, $item := $value -}}
+{{- if eq $key "<<" -}}
+{{- fail (printf "tre: %s has the key <<, with which YAML merges maps" $path) -}}
+{{- end -}}
+{{- include "TreCheckText" (dict "path" (printf "a key of %s" $path) "value" $key) -}}
+{{- include "TreCheckText" (dict "path" (printf "%s.%s" $path $key) "value" $item) -}}
+{{- end -}}
+{{- else if kindIs "slice" $value -}}
+{{- range $item := $value -}}
+{{- include "TreCheckText" (dict "path" $path "value" $item) -}}
+{{- end -}}
+{{- else if kindIs "string" $value -}}
+{{- if regexMatch `[\x00-\x1f\x7f-\x9f\x{2028}\x{2029}\x{fdd0}-\x{fdef}\x{fffd}-\x{ffff}\x{1fffe}\x{1ffff}\x{2fffe}\x{2ffff}\x{3fffe}\x{3ffff}\x{4fffe}\x{4ffff}\x{5fffe}\x{5ffff}\x{6fffe}\x{6ffff}\x{7fffe}\x{7ffff}\x{8fffe}\x{8ffff}\x{9fffe}\x{9ffff}\x{afffe}\x{affff}\x{bfffe}\x{bffff}\x{cfffe}\x{cffff}\x{dfffe}\x{dffff}\x{efffe}\x{effff}\x{ffffe}\x{fffff}\x{10fffe}\x{10ffff}]` $value -}}
+{{- fail (printf "tre: %s has a line break, another control character or a code point that is no character" $path) -}}
+{{- end -}}
+{{- if contains "<no value>" $value -}}
+{{- fail (printf "tre: %s has the text <no value>, which Helm removes" $path) -}}
+{{- end -}}
+{{- /* A number of --set or of an Argo CD parameter is an int64. */ -}}
+{{- else if has (kindOf $value) (list "float64" "int" "int64" "uint64") -}}
+{{- if or (ge (float64 $value) 9007199254740992.0) (le (float64 $value) -9007199254740992.0) -}}
+{{- fail (printf "tre: %s is a number that Helm rounds. Write it in quotes" $path) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- /* The only way in which this file writes a value: JSON, on one line. It quotes every
+key and text and escapes "<", U+2028 and U+2029. YAML would read U+0085 as a space. */ -}}
+{{- define "TreJson" -}}
+{{- mustToJson . | replace "\u0085" "\\u0085" -}}
+{{- end -}}
+{{- /* The values of charts/tre. helm-secrets takes a file for encrypted if one line has "mac"
+and later ",type:str]", and all of this is one line. JSON can write the comma as \u002c. */ -}}
+{{- define "TreConf" -}}
+{{- $tre := .tre -}}
+{{- $hubHost := .Values.global.domain -}}
+{{- $hub := default dict $tre.hub -}}
+{{- $proxy := default dict $tre.proxy -}}
+{{- $idp := pick (default dict $tre.identityProvider) "authorizeUrl" "tokenUrl" "userdataUrl" "podLabels" "usernameClaim" "scope" "loginService" -}}
+{{- if and (default dict $tre.jupyterhubAuth).enabled (not $idp.authorizeUrl) -}}
+{{- $_ := set $idp "authorizeUrl" (printf "https://%s/hub/api/oauth2/authorize" $hubHost) -}}
+{{- end -}}
+{{- $jupyterhub := dict -}}
+{{- range $name, $pod := dict "hub" (pick $hub "resources" "nodeSelector") "proxy" (pick $proxy "resources" "nodeSelector") -}}
+{{- if and $tre.nodeSelector (not $pod.nodeSelector) }}{{ $_ := set $pod "nodeSelector" $tre.nodeSelector }}{{ end -}}
+{{- if $pod }}{{ $_ := set $jupyterhub $name (ternary (dict "chp" $pod) $pod (eq $name "proxy")) }}{{ end -}}
+{{- end -}}
+{{- with $tre.cull }}{{ $_ := set $jupyterhub "cull" (pick . "timeout" "every" "maxAge") }}{{ end -}}
+{{- $conf := dict
+  "cni" (default "standard" (.Values.network).cni)
+  "domain" (default (printf "tre.%s" $hubHost) $tre.domain)
+  "existingHubHost" $hubHost
+  "email" .Values.email
+  "allowedUsers" (default list $tre.allowedUsers)
+  "image" (default "" $tre.image)
+  "storageClassName" (default "" $tre.storageClassName)
+  "useExistingSecrets" (default false $tre.useExistingSecrets) -}}
+{{- /* Without these charts/tre has a default. It refuses an empty text. */ -}}
+{{- range $name, $value := dict
+  "hubStorageSize" $hub.storage
+  "dataClassification" $tre.dataClassification
+  "nodeSelector" $tre.nodeSelector
+  "identityProvider" $idp
+  "session" (pick (default dict $tre.session) "nodeSelector" "workspaceSize" "gateway" "desktop" "database")
+  "postgres" (pick (default dict $tre.postgres) "image" "dataSize" "auditSize" "resources" "testFixture")
+  "ingress" (pick (default dict $tre.ingress) "className" "controllerNamespace")
+  "tls" (pick (default dict $tre.tls) "acmeServer")
+  "jupyterhub" $jupyterhub -}}
+{{- if or $value (kindIs "string" $value) }}{{ $_ := set $conf $name $value }}{{ end -}}
+{{- end -}}
+{{- include "TreJson" $conf | replace ",type:str]" "\\u002ctype:str]" -}}
+{{- end -}}
+{{- /* The values are a text, not a valuesObject: Argo CD hands a text to Helm byte for byte,
+but writes an object as YAML again, without quotes around "<<" and empty after an error. */ -}}
+{{- define "TreExtra" -}}
+{{- $helm := dict "values" (include "TreConf" (dict "Values" .root.Values "tre" .tre)) -}}
+{{- if .useSecretsFile -}}
+{{- $_ := set $helm "valueFiles" (list (printf "$config/%s/secrets/tre.yaml" .clusterPath)) -}}
+{{- end -}}
+{{- $config := dict "repoURL" .configUrl "targetRevision" .configRev "ref" "config" -}}
+{{- $chart := dict "repoURL" .platform.url "targetRevision" .platform.branch "path" "charts/tre" "helm" $helm -}}
+sources: {{ include "TreJson" (list $config $chart) }}
+{{- end -}}
+{{- with .Values.tre }}
+{{- /* Also when the TRE is off, for jupyter.yml, which reads `enabled` and `jupyterhubAuth`. */ -}}
+{{- include "TreCheckTypes" (dict "values" $.Values "types" (dict
+  "tre" "map" "tre.enabled" "bool" "tre.useSecretsFile" "bool" "tre.useExistingSecrets" "bool"
+  "tre.jupyterhubAuth" "map" "tre.jupyterhubAuth.enabled" "bool"
+  "tre.domain" "string" "tre.image" "string" "tre.storageClassName" "string" "tre.dataClassification" "string"
+  "tre.allowedUsers" "slice" "tre.nodeSelector" "map" "tre.session" "map" "tre.ingress" "map" "tre.tls" "map"
+  "tre.cull" "map" "tre.postgres" "map" "tre.postgres.testFixture" "bool"
+  "tre.identityProvider" "map" "tre.identityProvider.authorizeUrl" "string"
+  "tre.hub" "map" "tre.hub.nodeSelector" "map" "tre.hub.storage" "string"
+  "tre.proxy" "map" "tre.proxy.nodeSelector" "map")) -}}
+{{- if .enabled }}
+{{- if hasKey . "secrets" -}}
+{{- fail "tre: secrets do not belong in the apps values. Put them in secrets/tre.yaml (tre.useSecretsFile=true) or create them yourself (tre.useExistingSecrets=true)" -}}
+{{- end -}}
+{{- /* The settings that the TRE shares, before a helper turns them into text. */ -}}
+{{- $shared := pick $.Values "global" "email" "network" "repo" "platform" "configRepo" "appProjects" "autoSync" "appAutoSync" -}}
+{{- include "TreCheckTypes" (dict "values" $shared "types" (dict
+  "global" "map" "global.domain" "string" "email" "string" "network" "map" "network.cni" "string"
+  "repo" "map" "repo.url" "string" "repo.branch" "string"
+  "platform" "map" "platform.repo" "string" "platform.revision" "string"
+  "configRepo" "map" "configRepo.url" "string" "configRepo.revision" "string" "configRepo.clusterPath" "string"
+  "appProjects" "map" "appProjects.tre" "string" "appProjects.workloads" "string"
+  "autoSync" "bool" "appAutoSync" "map" "appAutoSync.tre" "bool")) -}}
+{{- range $path, $value := dict "tre" . "global.domain" ($shared.global).domain "email" $shared.email "network.cni" ($shared.network).cni
+  "repo" $shared.repo "platform" $shared.platform "configRepo" $shared.configRepo "appProjects" $shared.appProjects -}}
+{{- include "TreCheckText" (dict "path" $path "value" $value) -}}
+{{- end -}}
+{{- /* _app.tpl takes these as they are when they are there, blank ones too. */ -}}
+{{- range $path, $map := dict "autoSync" $shared "appAutoSync.tre" $shared.appAutoSync "appProjects.tre" $shared.appProjects -}}
+{{- $value := index (default dict $map) (splitList "." $path | last) -}}
+{{- if and (hasKey (default dict $map) (splitList "." $path | last)) (or (kindIs "invalid" $value) (eq (toString $value) "")) -}}
+{{- fail (printf "tre: %s must not be blank" $path) -}}
+{{- end -}}
+{{- end -}}
+{{- $platform := dict "url" (include "platformRepo" $) "branch" (include "platformRev" $) -}}
+{{- $configUrl := include "configRepoUrl" $ -}}
+{{- range $path, $value := dict "global.domain" ($shared.global).domain "email" $shared.email
+  "platform.repo or repo.url" $platform.url "platform.revision or repo.branch" $platform.branch "configRepo.url or repo.url" $configUrl -}}
+{{- if or (not $value) (eq $value "<no value>") -}}
+{{- fail (printf "tre: %s must be set" $path) -}}
+{{- end -}}
+{{- end -}}
+{{- $useSecrets := default false .useSecretsFile -}}
+{{- if eq $useSecrets (default false .useExistingSecrets) -}}
+{{- fail "tre: set exactly one of tre.useSecretsFile=true and tre.useExistingSecrets=true" -}}
+{{- end -}}
+{{- /* Argo CD expands globs and variables in the path of a values file, Helm splits it at a
+comma, and helm-secrets reads "!" as the name of a backend. */ -}}
+{{- $clusterPath := include "clusterPath" $ -}}
+{{- if and $useSecrets (regexMatch `[*?\[\]{}$,!\\]|(^|/)[.][.](/|$)` $clusterPath) -}}
+{{- fail (printf "tre: configRepo.clusterPath must name one directory, without any of * ? [ ] { } $ , ! \\ and without .. (got %q)" $clusterPath) -}}
+{{- end -}}
+{{- $autoSync := eq (include "appAutoSync" (dict "root" $ "name" "tre")) "true" -}}
+{{- $project := include "appProject" (dict "root" $ "name" "tre" "defaultProject" (($.Values.appProjects).workloads | default "default")) -}}
+{{- $ctx := dict "root" $ "tre" . "platform" $platform "configUrl" $configUrl "configRev" (include "configRepoRev" $) "clusterPath" $clusterPath "useSecretsFile" $useSecrets -}}
+{{- dict "name" "tre" "namespace" "tre" "project" $project "chartOwnsNamespace" true "pruneProtection" true "autoSync" $autoSync "extra" (include "TreExtra" $ctx) | include "app" -}}
+{{- end }}
+{{- end }}

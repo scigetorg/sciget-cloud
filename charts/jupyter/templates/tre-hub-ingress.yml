@@ -1,0 +1,31 @@
+{{- if (default (dict) .Values.treOAuth).enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hub-tre-oauth-ingress
+  namespace: jupyter
+  labels:
+    app.kubernetes.io/name: jupyterhub
+    app.kubernetes.io/component: hub
+spec:
+  podSelector:
+    matchLabels:
+      app: jupyterhub
+      component: hub
+      release: jupyter
+  policyTypes:
+    - Ingress
+  ingress:
+    # The TRE hub only. Its proxy, gate and session pods stay out.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tre
+          podSelector:
+            matchLabels:
+              app: jupyterhub
+              component: hub
+      ports:
+        - protocol: TCP
+          port: 8081
+{{- end }}

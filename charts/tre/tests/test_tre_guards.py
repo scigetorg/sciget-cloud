@@ -1,0 +1,495 @@
+"""charts/tre must refuse to render anything that weakens docs/tre-hub.md."""
+import copy
+import json
+import re
+import tarfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+
+import yaml
+from tre_render import CHART, SECRETS, VALID_VALUES, helm_template, render
+
+DIGEST = "sha256:" + "b" * 64
+DELETE = object()
+SOPS_VALUES = {k: v for k, v in VALID_VALUES.items() if k != "useExistingSecrets"} | {"secrets": SECRETS}
+
+
+def changed(path, value, base=VALID_VALUES):
+    """Return `base` with one dotted path set, or removed when `value` is None.
+
+    DELETE sends a null, with which Helm drops the chart's default.
+    """
+    values = copy.deepcopy(base)
+    node = values
+    *parents, leaf = path.split(".")
+    for key in parents:
+        node = node.setdefault(key, {})
+    if value is None:
+        node.pop(leaf, None)
+    else:
+        node[leaf] = None if value is DELETE else value
+    return values
+
+
+# path, value, text the error must contain
+REFUSED = [
+    # The Guards section of the contract.
+    ("cni", "standard", "cni must be cilium"),
+    ("cni", "calico", "cni must be cilium"),
+    ("cni", None, "cni must be cilium"),
+    ("allowedUsers", [], "allowedUsers must list at least one user"),
+    ("allowedUsers", None, "allowedUsers must list at least one user"),
+    ("image", None, "image must be pinned"),
+    ("image", "ghcr.io/scigetorg/sciget-cloud/tre-desktop:latest", "image must be pinned"),
+    ("image", "ghcr.io/scigetorg/sciget-cloud/tre-desktop@sha256:abc", "image must be pinned"),
+    ("postgres.image", "postgres:16", "postgres.image must be pinned"),
+    ("jupyterhub.hub.image.tag", "4.4.5", "locked"),
+    ("jupyterhub.proxy.chp.image.tag", "5.4.0", "locked"),
+    ("domain", "hub.example.org", "domain must differ from the existing hub's host"),
+    ("useExistingSecrets", None, "secrets.oauthClientId is required"),
+    ("jupyterhub.hub.networkPolicy.enabled", True, "locked"),
+    ("jupyterhub.proxy.chp.networkPolicy.enabled", True, "locked"),
+    ("jupyterhub.singleuser.networkPolicy.enabled", True, "locked"),
+    ("jupyterhub.singleuser.networkPolicy.egress", [{"ports": []}], "locked"),
+    # Values without which a guard could not compare or a claim would not hold.
+    ("domain", None, "domain must be set"),
+    ("domain", "TRE.example.org", "lower-case host name"),
+    ("existingHubHost", None, "existingHubHost must be set"),
+    ("existingHubHost", "https://hub.example.org", "lower-case host name"),
+    ("email", None, "email must be set"),
+    ("storageClassName", None, "storageClassName must be set"),
+    *(("allowedUsers", ["alice", name], "allowedUsers entry") for name in (
+        "", ".", "..", "a/b", "Alice", "%2e%2e", "-x", "a" * 256)),
+    *(("allowedUsers", ["alice", name], "allowedUsers") for name in ("a b", "ü")),
+    ("allowedUsers", ["alice", "alice"], "allowedUsers"),
+    ("identityProvider.authorizeUrl", None, "authorizeUrl must be a complete URL"),
+    ("identityProvider.authorizeUrl", "http://idp.example.org/a", "authorizeUrl must be an https:// URL"),
+    ("identityProvider.tokenUrl", "http://idp.example.org/token", "tokenUrl must use https"),
+    ("identityProvider.userdataUrl", "http://idp.example.org/me", "userdataUrl must use https"),
+    ("identityProvider.tokenUrl", "https://idp.example.org", "must be a complete URL"),
+    ("identityProvider.tokenUrl", "https:///token", "must be a complete URL"),
+    ("identityProvider.tokenUrl", "https://user:pw@idp.example.org/token", "must be a complete URL"),
+    ("identityProvider.tokenUrl", "https://idp.example.org:port/token", "https://idp.example.org:port/token"),
+    ("identityProvider.tokenUrl", "https://192.0.2.1/token", "must be a complete URL"),
+    ("identityProvider.userdataUrl", "https://idp.example.org/me#x", "must be a complete URL"),
+    ("identityProvider.userdataUrl", "http://hub.jupyter.svc:8081/me", "in full"),
+    ("identityProvider.authorizeUrl", "https://idp.example.org /a", "authorizeUrl"),
+    ("identityProvider.authorizeUrl", "https://IDP.example.org/a", "must be a complete URL"),
+    # Labels with which the hub's egress rule would reach another namespace.
+    # In Cilium, the source "reserved" also lifts the limit to this cluster.
+    *(("identityProvider.podLabels", {"app": "x", key: value}, message) for key, value, message in (
+        ("k8s:io.kubernetes.pod.namespace", "kube-system", "does not match pattern"),
+        ("any:io.kubernetes.pod.namespace", "kube-system", "does not match pattern"),
+        ("reserved:world", "", "does not match pattern"), ("$world", "", "does not match pattern"),
+        ("reserved.world", "", "podLabels must not have the key"),
+        ("io.kubernetes.pod.namespace", "kube-system", "podLabels must not have the key"),
+        ("io.cilium.k8s.namespace.labels.team", "x", "podLabels must not have the key"))),
+    ("identityProvider.podLabels", {"app": None, "component": None}, "podLabels"),
+    ("jupyterhub.cull.maxAge", 0, "maxAge must be between 600 and 86400"),
+    ("jupyterhub.cull.maxAge", 86401, "maxAge must be between 600 and 86400"),
+    ("jupyterhub.cull.timeout", 0, "timeout must be at least 60"),
+    ("jupyterhub.cull.timeout", 43201, "at most jupyterhub.cull.maxAge"),
+    ("jupyterhub.cull.every", 0, "every must be between 30 and 600"),
+    ("jupyterhub.cull.every", 86400, "every must be between 30 and 600"),
+    *((f"session.{container}.resources.limits{path}", DELETE, f"session.{container}.resources.limits.{name} must be set")
+      for container in ("gateway", "desktop") for path, name in (
+        ("", "cpu"), (".cpu", "cpu"), (".memory", "memory"), (".ephemeral-storage", "ephemeral-storage"))),
+    *((f"{owner}.resources.{resource}", value, f"{owner}.resources.{resource} must be a positive quantity")
+      for owner, resource, values in (
+        ("session.gateway", "limits.cpu", (0, -1, "0", "0.0", "0m")),
+        ("session.desktop", "limits.cpu", (-2, "2Gi")),
+        ("session.desktop", "limits.memory", ("0Gi", "4", "500m", "1.Gi", "+1Gi", "1e9", "512Ki")),
+        ("session.desktop", "requests.memory", ("0Gi",)),
+        ("postgres", "limits.memory", ("0Gi",)),
+        ("jupyterhub.hub", "requests.memory", (0, "0", "0Gi", "+0.0", "0e5")),
+        ("jupyterhub.proxy.chp", "limits.cpu", (-1,)),
+      ) for value in values),
+    *((f"{owner}.resources.{resource}", value, "does not match pattern")
+      for owner, resource, values in (
+        ("session.gateway", "limits.cpu", ("-1", "1x", "1 ", "m", "")),
+        ("session.desktop", "limits.memory", ("", "-1Gi", "4GB", "4gi", "4 Gi", "4Gi\nx: y")),
+        ("session.desktop", "limits.ephemeral-storage", ("-1Gi", "ten")),
+        ("postgres", "requests.memory", ("-8Gi",)),
+        ("jupyterhub.hub", "limits.memory", ("-1Gi", "1Gi\n", "1Zi", ".", "1e", "1 Gi", "")),
+        ("jupyterhub.proxy.chp", "limits.cpu", ("1\n",)),
+      ) for value in values),
+    *((f"jupyterhub.{pod}.{path}", {"x": {}}, path.split(".")[-1])
+      for pod in ("hub", "proxy.chp") for path in ("nodeSelector", "resources", "resources.limits")),
+    *(("identityProvider.loginService", f"Sci{character}Get", "does not match pattern")
+      for character in "\n\x7f\x85\u2028\u2029"),
+    ("session.workspaceSize", "0Gi", "workspaceSize"),
+    ("session.workspaceSize", "-1Gi", "workspaceSize"),
+    ("hubStorageSize", "0", "hubStorageSize"),
+    # Postgres reads each of these as "no limit".
+    *(("session.database.connectionLimit", value, "connectionLimit") for value in (-1, 0)),
+    *(("session.database.statementTimeout", value, "statementTimeout") for value in ("0", "0min", "-1", 0)),
+    *(("session.database.tempFileLimit", value, "tempFileLimit") for value in ("-1", "0", "0MB", -1)),
+    # Text that counts as true.
+    ("postgres.testFixture", "false", "testFixture"),
+    ("useExistingSecrets", "false", "useExistingSecrets"),
+    # The hub calculates with these.
+    *((f"jupyterhub.cull.{name}", value, name) for name, value in (
+        ("timeout", "0x1000"), ("timeout", "3600"), ("maxAge", "43200"), ("every", "300"), ("maxAge", 43200.5))),
+    ("session.database.connectionLimit", "5", "connectionLimit"),
+    ("identityProvider.tokenUrl", "https://idp.example.org:65536/token", "port above 65535"),
+    ("identityProvider.userdataUrl", "https://idp.example.org:99999/me", "port above 65535"),
+    ("identityProvider.authorizeUrl", "https://idp.example.org:99999/a", "port above 65535"),
+    ("identityProvider.tokenUrl", "https://idp.example.org:0/token", "must be a complete URL"),
+    ("session.database.tempFileLimit", "5GB", "more than half of postgres.dataSize"),
+    ("session.database.connectionLimit", 50, "more than half of postgres.dataSize"),
+    ("allowedUsers", [f"user-{n}" for n in range(9)], "more than half of postgres.dataSize"),
+    ("postgres.dataSize", "10Gi", "more than half of postgres.dataSize"),
+    ("postgres.dataSize", "500Mi", "dataSize"),
+    ("postgres.auditSize", "49Gi", "auditSize must be at least 50Gi"),
+    # Upstream's own safeToShowValues=false and nothing else.
+    *((f"{path}global.{key}", value, "global.* must not be set") for path in ("", "jupyterhub.") for key, value in (
+        ("safeToShowValues", True), ("x", {}), ("x", False), ("x", []), ("x", ""))),
+    ("jupyterhub.global.safeToShowValues", DELETE, "global.* must not be set"),
+    ("secrets", SECRETS, "EITHER useExistingSecrets=true OR"),
+    ("sops", {"version": "3"}, "not decrypted"),
+    ("secrets.other", "x", "other"),
+    # Features the contract leaves out. The upstream values are locked.
+    ("jupyterhub.hub.config.Authenticator.allow_all", True, "locked"),
+    ("jupyterhub.hub.config.Authenticator.admin_users", ["alice"], "locked"),
+    ("jupyterhub.hub.config.JupyterHub.admin_access", True, "locked"),
+    ("jupyterhub.hub.allowNamedServers", True, "locked"),
+    ("jupyterhub.hub.extraConfig.zzz", "c.JupyterHub.admin_access = True", "locked"),
+    ("jupyterhub.hub.extraEnv.X", "value", "locked"),
+    ("jupyterhub.hub.services.x", {"admin": True}, "locked"),
+    ("jupyterhub.hub.loadRoles.x", {"scopes": ["admin:users"]}, "locked"),
+    # Entries that look empty. Upstream registers a service, with a token, for the first.
+    *(("jupyterhub.hub.services.research", value, "locked") for value in ({}, {"x": {}})),
+    *(("jupyterhub.hub.loadRoles.research", value, "locked") for value in ({}, [], DELETE, "", False, 0)),
+    *((f"jupyterhub.{path}", DELETE, "locked") for path in ("hub.services", "hub.loadRoles", "hub.db.url")),
+    ("jupyterhub.hub.image.tag", "4.4.4@" + DIGEST, "locked"),
+    ("jupyterhub.hub.containerSecurityContext.readOnlyRootFilesystem", False, "locked"),
+    ("jupyterhub.singleuser.profileList", [{"display_name": "x"}], "locked"),
+    ("jupyterhub.singleuser.extraContainers", [{"name": "x"}], "locked"),
+    ("jupyterhub.singleuser.cloudMetadata.blockWithIptables", True, "locked"),
+    ("jupyterhub.ingress.enabled", True, "locked"),
+    ("jupyterhub.proxy.service.type", "LoadBalancer", "locked"),
+    ("jupyterhub.prePuller.hook.enabled", True, "locked"),
+    ("jupyterhub.prePuller.continuous.enabled", True, "locked"),
+    ("jupyterhub.scheduling.userScheduler.enabled", True, "locked"),
+    ("jupyterhub.rbac.create", True, "locked"),
+    ("jupyterhub.cull.enabled", False, "locked"),
+    ("jupyterhub.hub.db.type", "sqlite-memory", "locked"),
+    ("jupyterhub.hub.db.pvc.storageClassName", "plain", "locked"),
+    ("jupyterhub.hub.extraPodSpec", {"hostNetwork": True}, "locked"),
+]
+NO_SCHEMA = "--skip-schema-validation"
+
+
+# Defaults that may be removed with a null, because the templates and Kubernetes
+# do without them, or because that is how an operator replaces a default.
+OPTIONAL = re.compile(
+    r"nodeSelector|secrets|identityProvider\.podLabels\..+"
+    r"|postgres\.resources\..+|session\.\w+\.resources\.requests(\..+)?"
+)
+
+
+def paths(node, prefix=""):
+    for key, value in node.items():
+        yield prefix + key
+        if isinstance(value, dict):
+            yield from paths(value, f"{prefix}{key}.")
+
+
+SCHEMA = json.loads((CHART / "values.schema.json").read_text())
+
+
+def resolve(node):
+    return SCHEMA["definitions"][node["$ref"].removeprefix("#/definitions/")] if "$ref" in node else node
+
+
+def strings(node, path=""):
+    """Each place in the schema that takes a string: name, name[] in a list, name{} and name{key} in a map."""
+    node = resolve(node)
+    if "string" in node.get("type", ""):
+        yield path, node
+    for key, child in node.get("properties", {}).items():
+        yield from strings(child, f"{path}.{key}".lstrip("."))
+    if "items" in node:
+        yield from strings(node["items"], path + "[]")
+    if isinstance(node.get("additionalProperties"), dict):
+        yield path + "{key}", node.get("propertyNames", {})
+        yield from strings(node["additionalProperties"], path + "{}")
+
+
+def unconstrained(node, path=""):
+    """Each place in the schema that takes a key or a value of which it says nothing."""
+    node = resolve(node)
+    kind = node.get("type")
+    if kind is None or kind == "object" and "additionalProperties" not in node or kind == "array" and "items" not in node:
+        yield path
+    if isinstance(node.get("additionalProperties"), dict):
+        if "pattern" not in node.get("propertyNames", {}):
+            yield path + "{key}"
+        yield from unconstrained(node["additionalProperties"], path + "{}")
+    elif node.get("additionalProperties") is True:
+        yield path
+    for key, child in node.get("properties", {}).items():
+        yield from unconstrained(child, f"{path}.{key}".lstrip("."))
+    if "items" in node:
+        yield from unconstrained(node["items"], path + "[]")
+
+
+def closed(node, path=""):
+    """Each map in the schema that takes the names it lists and no other."""
+    node = resolve(node)
+    if node.get("additionalProperties") is False:
+        yield path
+    for key, child in node.get("properties", {}).items():
+        yield from closed(child, f"{path}.{key}".lstrip("."))
+
+
+# Only the schema refuses a name it does not know, except in resources and secrets.
+UNKNOWN = [f"{path}.extraEnv".lstrip(".") for path in closed(SCHEMA) if not re.search("resources$|^secrets$", path)]
+
+# Lines that would add a manifest if a template wrote them as they are.
+BREAK = "\n---\napiVersion: v1\nkind: ConfigMap\nmetadata: { name: injected }\ndata:\n  x: "
+
+
+class GuardTest(unittest.TestCase):
+    def refused_without_the_schema(self, values):
+        """By a guard, or by the parser of a URL, which runs before."""
+        result = helm_template(values, NO_SCHEMA)
+        self.assertNotEqual(result.returncode, 0, "the chart rendered without the schema")
+        self.assertRegex(result.stderr, r"charts/tre|include \"tre\.endpoint\"")
+
+    def test_every_string_is_one_line(self):
+        """Secrets have no pattern: Helm prints a value that does not match. _guards.tpl checks them."""
+        defaults = yaml.safe_load((CHART / "values.yaml").read_text()) | VALID_VALUES
+        cases = []
+        for place, node in strings(SCHEMA):
+            name = re.sub(r"\[]|{.*}", "", place)
+            value = defaults
+            for key in name.split("."):
+                value = value.get(key, "") if isinstance(value, dict) else ""
+            text = (value if isinstance(value, str) and value else "x") + BREAK
+            if place.endswith("[]"):
+                text = [text]
+            elif place.endswith("}"):
+                text = {text: "x"} if place.endswith("{key}") else {"x": text}
+            base = SOPS_VALUES if name.startswith("secrets.") else VALID_VALUES
+            cases.append((place, changed(name, text, base)))
+            if not name.startswith("secrets."):
+                with self.subTest(schema=place):
+                    # One pattern from end to end: an alternative outside brackets would undo an anchor.
+                    self.assertRegex(node.get("pattern", ""), r"^\^.*\$$")
+                    self.assertNotIn("|", re.sub(r"\(.*\)", "", node["pattern"]))
+                    # YAML 1.1 ends a line at each of these.
+                    for character in "\n\r\x85\u2028\u2029":
+                        for example in ("x", "1", "1Gi", "https://x", "x@y", "x/y", defaults.get(name, "x")):
+                            self.assertIsNone(re.fullmatch(node["pattern"], f"{example}{character}"), example)
+                            self.assertIsNone(re.fullmatch(node["pattern"], f"{example}{character}{example}"), example)
+        self.assertGreater(len(cases), 30)
+        with ThreadPoolExecutor(4) as pool:
+            for (place, _), result in zip(cases, pool.map(lambda case: helm_template(case[1]), cases)):
+                with self.subTest(line_break_in=place):
+                    self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                    # Helm gives a wrong path for a bad key.
+                    last = re.sub(r"\[]|{}", "", place).split(".")[-1]
+                    self.assertIn("does not match pattern" if place.endswith("{key}") else last, result.stderr)
+            for (place, _), check in zip(cases, [pool.submit(self.refused_without_the_schema, v) for _, v in cases]):
+                with self.subTest(line_break_without_the_schema_in=place):
+                    check.result()
+
+    def test_every_map_says_what_it_takes(self):
+        """Or a guard refuses every key that the schema does not name. Upstream's schema is not ours to rely on."""
+        guarded = {"global": "global.* must not be set", "sops": "not decrypted"} | dict.fromkeys(
+            ("jupyterhub", "jupyterhub.hub", "jupyterhub.proxy", "jupyterhub.proxy.chp", "jupyterhub.cull"), "a locked jupyterhub.* value")
+        self.assertEqual(set(unconstrained(SCHEMA)), set(guarded))
+        for path, message in guarded.items():
+            with self.subTest(path=path):
+                result = helm_template(changed(f"{path}.unknown", {}), NO_SCHEMA)
+                self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                self.assertIn(message, result.stderr)
+
+    def test_a_line_break_injects_nothing_without_schema_and_guards(self):
+        """The templates quote as well."""
+        def kinds(manifests):
+            return sorted((m["kind"], m["metadata"]["name"]) for m in manifests)
+
+        expected = kinds(render(VALID_VALUES))
+        for name in ("email", "tls.acmeServer", "ingress.className", "ingress.controllerNamespace",
+                     "storageClassName", "hubStorageSize", "dataClassification",
+                     "identityProvider.loginService", "identityProvider.usernameClaim"):  # fmt: skip
+            with self.subTest(path=name):
+                manifests = render(changed(name, "x" + BREAK, VALID_VALUES), NO_SCHEMA, guards=False)
+                self.assertEqual(kinds(manifests), expected)
+        for character in "\n\x85\u2028\u2029":
+            text = f"x{character}  injected: #"
+            manifests = render(changed("identityProvider.loginService", text), NO_SCHEMA, guards=False)
+            [data] = [m["data"] for m in manifests if m["kind"] == "ConfigMap" and m["metadata"]["name"] == "tre-hub"]
+            self.assertNotIn("injected", data)
+            self.assertEqual(json.loads(data["config.json"])["identityProvider"]["loginService"], text)
+
+    def test_no_default_that_is_read_can_be_removed(self):
+        """Helm drops a default for a null, and the hub or the broker would fail much later."""
+        defaults = yaml.safe_load((CHART / "values.yaml").read_text())
+        del defaults["jupyterhub"]  # Locked; see REFUSED.
+        names = list(paths(defaults))
+        with ThreadPoolExecutor(4) as pool:
+            results = pool.map(lambda name: helm_template(changed(name, DELETE)), names)
+            for name, result in zip(names, results):
+                with self.subTest(path=name):
+                    self.assertEqual(result.returncode == 0, bool(OPTIONAL.fullmatch(name)), result.stderr)
+            for name, result in zip(names, pool.map(lambda name: helm_template(changed(name, DELETE), NO_SCHEMA), names)):
+                with self.subTest(path_without_the_schema=name):
+                    self.assertEqual(result.returncode == 0, bool(OPTIONAL.fullmatch(name)), result.stderr)
+
+    def test_each_unsafe_value_is_refused(self):
+        with ThreadPoolExecutor(4) as pool:
+            results = pool.map(lambda case: helm_template(changed(*case[:2])), REFUSED)
+            for (path, value, message), result in zip(REFUSED, results):
+                with self.subTest(path=path, value=value):
+                    self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                    self.assertIn(message, result.stderr)
+            checks = [pool.submit(self.refused_without_the_schema, changed(*case[:2])) for case in REFUSED]
+            for (path, value, _), check in zip(REFUSED, checks):
+                with self.subTest(path_without_the_schema=path, value=value):
+                    check.result()
+
+    def test_an_unknown_name_changes_nothing(self):
+        """The hub restarts when its settings change, so they must not have it either."""
+        self.assertGreater(set(UNKNOWN), {"extraEnv", "session.desktop.extraEnv", "identityProvider.extraEnv"})
+        expected = render(VALID_VALUES)
+        for path in UNKNOWN:
+            with self.subTest(path=path):
+                values = changed(path, {"X": "- first: second"})
+                self.assertIn("extraEnv", helm_template(values).stderr)
+                self.assertEqual(render(values, NO_SCHEMA), expected)
+
+    def test_no_guard_overlooks_a_wrong_type(self):
+        """`default` takes false, 0, "" and [] for a missing value. The guards alone refuse all that the schema does."""
+        defaults = yaml.safe_load((CHART / "values.yaml").read_text())
+        del defaults["jupyterhub"]
+        cull = [f"jupyterhub.cull.{name}" for name in ("timeout", "every", "maxAge")]
+        pods = [f"jupyterhub.{pod}.{name}" for pod in ("hub", "proxy.chp") for name in (
+            "nodeSelector", "resources", "resources.requests", "resources.limits", "resources.limits.cpu")]  # fmt: skip
+        cases = [(path, value) for path in [*paths(defaults), "global", *cull, *pods] for value in (False, 0, "", [], "600")]
+        with ThreadPoolExecutor(4) as pool:
+            accepted = [case for case, result in zip(cases, pool.map(
+                lambda case: helm_template(changed(*case), NO_SCHEMA), cases)) if result.returncode == 0]  # fmt: skip
+            for case, result in zip(accepted, pool.map(lambda case: helm_template(changed(*case)), accepted)):
+                with self.subTest(case=case):
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_the_hub_and_the_proxy_take_every_quantity(self):
+        quantities = ("1073741824", 1073741824, "512Ki", "1.5Gi", "1Ei", "1e9", "12E6", "1E", "+1Gi", "1.", ".5", "100u", "7n", 0.5)
+        for number, quantity in enumerate(quantities):
+            pod, part = (("hub", "requests"), ("proxy.chp", "limits"))[number % 2]
+            path = f"jupyterhub.{pod}.resources.{part}"
+            for schema in ((), (NO_SCHEMA,)):
+                with self.subTest(quantity=quantity, schema=not schema):
+                    result = helm_template(changed(path, {"memory": quantity, "ephemeral-storage": quantity}), *schema)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_each_secret_is_required(self):
+        self.assertEqual(helm_template(SOPS_VALUES).returncode, 0)
+        for key in SECRETS:
+            for value in (None, ""):
+                with self.subTest(key=key, value=value):
+                    result = helm_template(changed(f"secrets.{key}", value, SOPS_VALUES))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"secrets.{key} is required", result.stderr)
+        result = helm_template(changed("secrets.hubCookieSecret", "short", SOPS_VALUES))
+        self.assertIn("64 hexadecimal characters", result.stderr)
+
+    def test_weak_secrets_are_refused(self):
+        for key in set(SECRETS) - {"hubCookieSecret", "oauthClientId"}:
+            short = "x" * (15 if key == "oauthClientSecret" else 31)
+            for value in (short, "x" * 40 + "\n", "x" * 20 + " " + "x" * 20):
+                with self.subTest(key=key, value=value):
+                    result = helm_template(changed(f"secrets.{key}", value, SOPS_VALUES))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertRegex(result.stderr, rf"secrets\.{key} (must have at least|has a line break)")
+                    self.assertNotIn(value.strip(), result.stderr)
+
+        for value in ("  ", "service tre", "service-tre\n"):
+            with self.subTest(key="oauthClientId", value=value):
+                result = helm_template(changed("secrets.oauthClientId", value, SOPS_VALUES))
+                self.assertRegex(result.stderr, r"secrets\.oauthClientId (must have no space|has a line break)")
+
+    def test_a_secret_is_a_text(self):
+        """A list or a map counts as the text that Go prints for it, which is long enough."""
+        for key, secret in SECRETS.items():
+            for value in ([secret], {secret: secret}, {"x": {"y": secret}}, 10**15, 1.5, True):
+                with self.subTest(key=key, value=value):
+                    result = helm_template(changed(f"secrets.{key}", value, SOPS_VALUES), NO_SCHEMA)
+                    self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                    self.assertIn(f"secrets.{key} must be a text", result.stderr)
+                    self.assertNotIn(secret, result.stderr)
+
+    def test_the_temporary_file_bound_matches_the_server(self):
+        """The guard's numbers are the server's, and the defaults stay below half the volume."""
+        settings = dict(re.findall(r"(?m)^(\w+) = (\d+)$", (CHART / "files/postgres/postgresql.conf").read_text()))
+        ordinary = (int(settings["max_connections"]) - int(settings["superuser_reserved_connections"])
+                    - int(settings["reserved_connections"]))  # fmt: skip
+        guard = (CHART / "templates/_guards.tpl").read_text()
+        self.assertIn(f"$database.connectionLimit) {ordinary} -", guard)
+        self.assertIn(f"(add $connections {settings['max_worker_processes']})", guard)
+        # 8 researchers x 5 connections + 8 workers at 512 MiB: 24 GiB of 50 GiB.
+        self.assertEqual(helm_template(changed("allowedUsers", [f"u{n}" for n in range(8)])).returncode, 0)
+        # Beyond max_connections more researchers cannot write more: 50 GiB of 100 GiB.
+        crowd = changed("allowedUsers", [f"u{n}" for n in range(500)])
+        self.assertEqual(helm_template(changed("postgres.dataSize", "100Gi", crowd)).returncode, 0)
+        self.assertNotEqual(helm_template(changed("postgres.dataSize", "99Gi", crowd)).returncode, 0)
+
+    def test_only_upstreams_own_null_defaults_do_not_count(self):
+        """A null that is missing from the file locks operators out; one too many hides a change."""
+        [package] = (CHART / "charts").glob("jupyterhub-*.tgz")
+        with tarfile.open(package) as archive:
+            defaults = yaml.safe_load(archive.extractfile("jupyterhub/values.yaml"))
+
+        def nulls(node, prefix=""):
+            for key, value in node.items():
+                if isinstance(value, dict):
+                    yield from nulls(value, f"{prefix}{key}.")
+                elif value is None:
+                    yield prefix + key
+
+        listed = (CHART / "files/upstream-null-defaults.txt").read_text().splitlines()
+        self.assertEqual(listed, sorted(nulls(defaults)))
+
+    def test_fixture_only_with_the_synthetic_classification(self):
+        values = changed("postgres.testFixture", True)
+        self.assertEqual(helm_template(values).returncode, 0)
+        result = helm_template(changed("dataClassification", "sensitive", values))
+        self.assertIn("testFixture requires dataClassification", result.stderr)
+
+    def test_defaults_and_wrong_namespace_do_not_render(self):
+        self.assertNotEqual(helm_template({}).returncode, 0)
+        result = helm_template(VALID_VALUES, namespace="jupyter")
+        self.assertIn("must be installed into the namespace tre", result.stderr)
+
+    def test_a_missing_gate_script_does_not_render(self):
+        result = helm_template(VALID_VALUES, gate_script=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("tre_gate.py", result.stderr)
+
+    def test_the_paths_an_operator_may_set_do_render(self):
+        values = VALID_VALUES
+        for path, value in {
+            "jupyterhub.hub.resources": {"requests": {"cpu": "1"}},
+            "jupyterhub.hub.nodeSelector": {"pool": "tre"},
+            "jupyterhub.proxy.chp.resources": {"requests": {"cpu": "1"}},
+            "jupyterhub.proxy.chp.nodeSelector": {"pool": "tre"},
+            "hubStorageSize": "2Gi",
+            "session.desktop.resources": {
+                "requests": {"cpu": "500m", "memory": "1.5Gi"},
+                "limits": {"cpu": 2.5, "memory": "4G", "ephemeral-storage": "10Gi"},
+            },
+            "identityProvider.tokenUrl": "https://idp.example.org:65535/token",
+            "jupyterhub.cull.timeout": 3600,
+            "jupyterhub.cull.every": 60,
+            "jupyterhub.cull.maxAge": 7200,
+        }.items():
+            values = changed(path, value, values)
+        result = helm_template(values)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

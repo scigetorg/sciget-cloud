@@ -17,6 +17,13 @@ The app-of-apps chart in `charts/apps/templates/` defines nine ArgoCD Applicatio
 | `openmetadata` | `openmetadata.yml` | `openmetadata.enabled: true` | Optional OpenMetadata deployment with JupyterHub OIDC broker. See `docs/openmetadata.md`. |
 | `omop` | `omop.yml` | `omop.enabled: true` | Optional shared OMOP VRE services (CDM v5.5 PostgreSQL, ATLAS 3, WebAPI 3, Ares, JupyterHub OIDC/ForwardAuth broker) with `Prune=false` and SOPS/external-secret XOR support. See `docs/omop-vre.md`. |
 | `data2evidence` | `data2evidence.yml` | `data2evidence.enabled: true` | Experimental opt-in OHDSI Data2Evidence v0.19-beta deployment (Trex-native IdP, hard-blocked public ingress until acknowledged). See `docs/omop-vre.md`. |
+| `tre` | `tre.yml` | `tre.enabled: true` | Optional sealed trusted research environment JupyterHub in the namespaces `tre` and `tre-data`, with `Prune=false` and SOPS/external-secret XOR support. Requires Cilium. See `docs/tre-hub.md`. |
+
+`tre.yml` writes the values of its chart as one line of JSON in `helm.values`. The
+other templates write YAML there. Do not use `helm.valuesObject` for `tre`: Argo CD
+turns the object into YAML again before it calls Helm, which leaves out the quotes
+around a key such as `<<` and gives Helm no values at all after an error. It passes
+the text in `helm.values` on unchanged.
 
 ## Security Flags
 
@@ -43,7 +50,7 @@ All Applications have the `resources-finalizer.argocd.argoproj.io` finalizer. De
 
 Default sync options:
 
-- `CreateNamespace=true`
+- `CreateNamespace=true`, except for `tre`, whose chart has its two Namespaces
 - `PruneLast=true`
 - `ApplyOutOfSyncOnly=true`
 - `ServerSideApply=true`

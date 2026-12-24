@@ -50,7 +50,7 @@ metadata:
     argocd.argoproj.io/sync-options: Prune=false
   {{- end }}
 spec:
-  project: {{ default "default" .project }}
+  project: {{ default "default" .project | quote }}
   destination:
     name: in-cluster
     namespace: {{ default .name .namespace }}
@@ -59,8 +59,8 @@ spec:
 {{- else }}
   source:
     path: charts/{{ .name }}
-    repoURL: {{ .repo.url }}
-    targetRevision: {{ .repo.branch }}
+    repoURL: {{ .repo.url | quote }}
+    targetRevision: {{ .repo.branch | quote }}
     {{- if .helm }}
     helm:
       {{ .helm | nindent 6 }}
@@ -79,6 +79,8 @@ spec:
       selfHeal: true
     {{- end }}
     syncOptions:
-    {{- $syncOpts := list "CreateNamespace" "PruneLast" "ApplyOutOfSyncOnly" "ServerSideApply" -}}
+    {{- /* Off where the chart itself has the Namespace, so that it has one owner. */}}
+    {{- $createNamespace := ternary (list) (list "CreateNamespace") (default false .chartOwnsNamespace) }}
+    {{- $syncOpts := concat $createNamespace (list "PruneLast" "ApplyOutOfSyncOnly" "ServerSideApply") -}}
     {{- range (default (list) .syncOpts | concat $syncOpts) }}{{ print "- " . "=true" | nindent 4 }}{{ end }}
 {{- end }}
