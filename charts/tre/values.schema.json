@@ -2,6 +2,44 @@
   "$schema": "https://json-schema.org/draft-07/schema#",
   "type": "object",
   "additionalProperties": false,
+  "definitions": {
+    "labels": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^([a-z0-9]([a-z0-9.-]*[a-z0-9])?/)?[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^([A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)?$"
+      }
+    },
+    "quantities": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^([a-z0-9]([a-z0-9.-]*[a-z0-9])?/)?[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$"
+      },
+      "additionalProperties": {
+        "type": [
+          "string",
+          "number",
+          "null"
+        ],
+        "pattern": "^[0-9]+([.][0-9]+)?([mkMGTPE]|[KMGTPE]i)?$"
+      }
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requests": {
+          "$ref": "#/definitions/quantities"
+        },
+        "limits": {
+          "$ref": "#/definitions/quantities"
+        }
+      }
+    }
+  },
   "required": [
     "cni",
     "domain",
@@ -58,14 +96,7 @@
       "pattern": "^[1-9][0-9]*[MGT]i?$"
     },
     "nodeSelector": {
-      "type": "object",
-      "propertyNames": {
-        "pattern": "^([a-z0-9]([a-z0-9.-]*[a-z0-9])?/)?[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$"
-      },
-      "additionalProperties": {
-        "type": "string",
-        "pattern": "^([A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)?$"
-      }
+      "$ref": "#/definitions/labels"
     },
     "dataClassification": {
       "type": "string",
@@ -120,7 +151,7 @@
         },
         "loginService": {
           "type": "string",
-          "pattern": "^[^\\x00-\\x1f\\x7f]*$"
+          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f\u2028\u2029]*$"
         }
       }
     },
@@ -136,14 +167,7 @@
       ],
       "properties": {
         "nodeSelector": {
-          "type": "object",
-          "propertyNames": {
-            "pattern": "^([a-z0-9]([a-z0-9.-]*[a-z0-9])?/)?[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$"
-          },
-          "additionalProperties": {
-            "type": "string",
-            "pattern": "^([A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)?$"
-          }
+          "$ref": "#/definitions/labels"
         },
         "workspaceSize": {
           "type": "string",
@@ -157,16 +181,7 @@
           ],
           "properties": {
             "resources": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "requests": {
-                  "type": "object"
-                },
-                "limits": {
-                  "type": "object"
-                }
-              }
+              "$ref": "#/definitions/resources"
             }
           }
         },
@@ -178,16 +193,7 @@
           ],
           "properties": {
             "resources": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "requests": {
-                  "type": "object"
-                },
-                "limits": {
-                  "type": "object"
-                }
-              }
+              "$ref": "#/definitions/resources"
             }
           }
         },
@@ -240,16 +246,7 @@
           "pattern": "^[1-9][0-9]*(Gi|Ti)$"
         },
         "resources": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "requests": {
-              "type": "object"
-            },
-            "limits": {
-              "type": "object"
-            }
-          }
+          "$ref": "#/definitions/resources"
         },
         "testFixture": {
           "type": "boolean"
@@ -323,10 +320,54 @@
     },
     "jupyterhub": {
       "type": "object",
-      "description": "Upstream chart values, locked by templates/_guards.tpl."
+      "description": "Upstream chart values. The ones below may be set; templates/_guards.tpl locks all others.",
+      "properties": {
+        "hub": {
+          "type": "object",
+          "properties": {
+            "resources": {
+              "$ref": "#/definitions/resources"
+            },
+            "nodeSelector": {
+              "$ref": "#/definitions/labels"
+            }
+          }
+        },
+        "proxy": {
+          "type": "object",
+          "properties": {
+            "chp": {
+              "type": "object",
+              "properties": {
+                "resources": {
+                  "$ref": "#/definitions/resources"
+                },
+                "nodeSelector": {
+                  "$ref": "#/definitions/labels"
+                }
+              }
+            }
+          }
+        },
+        "cull": {
+          "type": "object",
+          "properties": {
+            "timeout": {
+              "type": "integer"
+            },
+            "every": {
+              "type": "integer"
+            },
+            "maxAge": {
+              "type": "integer"
+            }
+          }
+        }
+      }
     },
     "global": {
-      "type": "object"
+      "type": "object",
+      "description": "Must stay empty, see templates/_guards.tpl."
     },
     "sops": {
       "description": "Present only when a SOPS file was not decrypted; templates/sops-guard.yml rejects it."

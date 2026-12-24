@@ -17,7 +17,8 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- dict "scheme" $url.scheme "host" $host "port" $port "namespace" $namespace | toJson -}}
 {{- end -}}
 
-{{/* Everything tre_hub.py reads that is not a secret. */}}
+{{/* Everything tre_hub.py reads that is not a secret. JSON leaves U+0085 as it is,
+which would end a line of the ConfigMap. */}}
 {{- define "tre.hubConfig" -}}
 {{- $v := .Values -}}
 {{- dict
@@ -28,7 +29,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
   "session" $v.session
   "identityProvider" (omit $v.identityProvider "podLabels")
   "postgres" (dict "host" "tre-postgres.tre-data.svc.cluster.local" "port" 5432 "database" "tre")
-  | toPrettyJson -}}
+  | toPrettyJson | replace "\u0085" "\\u0085" -}}
 {{- end -}}
 
 {{/* A size as a number of MiB. The schema allows Gi and Ti, and Postgres's MB

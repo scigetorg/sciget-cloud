@@ -91,13 +91,25 @@ REFUSED = [
         ("", "cpu"), (".cpu", "cpu"), (".memory", "memory"), (".ephemeral-storage", "ephemeral-storage"))),
     *((f"{owner}.resources.{resource}", value, f"{owner}.resources.{resource} must be a positive quantity")
       for owner, resource, values in (
-        ("session.gateway", "limits.cpu", (0, -1, "-1", "0", "0.0", "0m", "1x", "1 ", "m", "")),
+        ("session.gateway", "limits.cpu", (0, -1, "0", "0.0", "0m")),
         ("session.desktop", "limits.cpu", (-2, "2Gi")),
-        ("session.desktop", "limits.memory", ("", "-1Gi", "0Gi", "4", "4GB", "4gi", "1.Gi", "4 Gi", "500m", "4Gi\nx: y")),
-        ("session.desktop", "limits.ephemeral-storage", ("-1Gi", "ten")),
-        ("session.desktop", "requests.memory", ("-1Gi",)),
-        ("postgres", "limits.memory", ("-8Gi",)),
+        ("session.desktop", "limits.memory", ("0Gi", "4", "500m")),
+        ("session.desktop", "requests.memory", ("0Gi",)),
+        ("postgres", "limits.memory", ("0Gi",)),
       ) for value in values),
+    *((f"{owner}.resources.{resource}", value, "does not match pattern")
+      for owner, resource, values in (
+        ("session.gateway", "limits.cpu", ("-1", "1x", "1 ", "m", "")),
+        ("session.desktop", "limits.memory", ("", "-1Gi", "4GB", "4gi", "1.Gi", "4 Gi", "4Gi\nx: y")),
+        ("session.desktop", "limits.ephemeral-storage", ("-1Gi", "ten")),
+        ("postgres", "requests.memory", ("-8Gi",)),
+        ("jupyterhub.hub", "limits.memory", ("-1Gi", "1Gi\n")),
+        ("jupyterhub.proxy.chp", "limits.cpu", ("1\n",)),
+      ) for value in values),
+    *((f"jupyterhub.{pod}.{path}", {"x": {}}, path.split(".")[-1])
+      for pod in ("hub", "proxy.chp") for path in ("nodeSelector", "resources", "resources.limits")),
+    *(("identityProvider.loginService", f"Sci{character}Get", "does not match pattern")
+      for character in "\n\x7f\x85\u2028\u2029"),
     ("session.workspaceSize", "0Gi", "workspaceSize"),
     ("session.workspaceSize", "-1Gi", "workspaceSize"),
     ("hubStorageSize", "0", "hubStorageSize"),
@@ -111,8 +123,10 @@ REFUSED = [
     ("postgres.dataSize", "10Gi", "more than half of postgres.dataSize"),
     ("postgres.dataSize", "500Mi", "dataSize"),
     ("postgres.auditSize", "49Gi", "auditSize must be at least 50Gi"),
-    ("global", {"safeToShowValues": True}, "global.safeToShowValues must not be set"),
-    ("jupyterhub.global", {"safeToShowValues": True}, "global.safeToShowValues must not be set"),
+    # Upstream's own safeToShowValues=false and nothing else.
+    *((f"{path}global.{key}", value, "global.* must not be set") for path in ("", "jupyterhub.") for key, value in (
+        ("safeToShowValues", True), ("x", {}), ("x", False), ("x", []), ("x", ""))),
+    ("jupyterhub.global.safeToShowValues", DELETE, "global.* must not be set"),
     ("secrets", SECRETS, "EITHER useExistingSecrets=true OR"),
     ("sops", {"version": "3"}, "not decrypted"),
     # Features the contract leaves out. The upstream values are locked.
@@ -167,8 +181,16 @@ def paths(node, prefix=""):
             yield from paths(value, f"{prefix}{key}.")
 
 
+SCHEMA = json.loads((CHART / "values.schema.json").read_text())
+
+
+def resolve(node):
+    return SCHEMA["definitions"][node["$ref"].removeprefix("#/definitions/")] if "$ref" in node else node
+
+
 def strings(node, path=""):
     """Each place in the schema that takes a string: name, name[] in a list, name{} and name{key} in a map."""
+    node = resolve(node)
     if "string" in node.get("type", ""):
         yield path, node
     for key, child in node.get("properties", {}).items():
@@ -180,6 +202,24 @@ def strings(node, path=""):
         yield from strings(node["additionalProperties"], path + "{}")
 
 
+def unconstrained(node, path=""):
+    """Each place in the schema that takes a key or a value of which it says nothing."""
+    node = resolve(node)
+    kind = node.get("type")
+    if kind is None or kind == "object" and "additionalProperties" not in node or kind == "array" and "items" not in node:
+        yield path
+    if isinstance(node.get("additionalProperties"), dict):
+        if "pattern" not in node.get("propertyNames", {}):
+            yield path + "{key}"
+        yield from unconstrained(node["additionalProperties"], path + "{}")
+    elif node.get("additionalProperties") is True:
+        yield path
+    for key, child in node.get("properties", {}).items():
+        yield from unconstrained(child, f"{path}.{key}".lstrip("."))
+    if "items" in node:
+        yield from unconstrained(node["items"], path + "[]")
+
+
 # Lines that would add a manifest if a template wrote them as they are.
 BREAK = "\n---\napiVersion: v1\nkind: ConfigMap\nmetadata: { name: injected }\ndata:\n  x: "
 
@@ -187,10 +227,9 @@ BREAK = "\n---\napiVersion: v1\nkind: ConfigMap\nmetadata: { name: injected }\nd
 class GuardTest(unittest.TestCase):
     def test_every_string_is_one_line(self):
         """Secrets have no pattern: Helm prints a value that does not match. _guards.tpl checks them."""
-        schema = json.loads((CHART / "values.schema.json").read_text())
         defaults = yaml.safe_load((CHART / "values.yaml").read_text()) | VALID_VALUES
         cases = []
-        for place, node in strings(schema):
+        for place, node in strings(SCHEMA):
             name = re.sub(r"\[]|{.*}", "", place)
             value = defaults
             for key in name.split("."):
@@ -207,6 +246,11 @@ class GuardTest(unittest.TestCase):
                     # One pattern from end to end: an alternative outside brackets would undo an anchor.
                     self.assertRegex(node.get("pattern", ""), r"^\^.*\$$")
                     self.assertNotIn("|", re.sub(r"\(.*\)", "", node["pattern"]))
+                    # YAML 1.1 ends a line at each of these.
+                    for character in "\n\r\x85\u2028\u2029":
+                        for example in ("x", "1", "1Gi", "https://x", "x@y", "x/y", defaults.get(name, "x")):
+                            self.assertIsNone(re.fullmatch(node["pattern"], f"{example}{character}"), example)
+                            self.assertIsNone(re.fullmatch(node["pattern"], f"{example}{character}{example}"), example)
         self.assertGreater(len(cases), 30)
         with ThreadPoolExecutor(4) as pool:
             for (place, _), result in zip(cases, pool.map(lambda case: helm_template(case[1]), cases)):
@@ -215,6 +259,17 @@ class GuardTest(unittest.TestCase):
                     # Helm gives a wrong path for a bad key.
                     last = re.sub(r"\[]|{}", "", place).split(".")[-1]
                     self.assertIn("does not match pattern" if place.endswith("{key}") else last, result.stderr)
+
+    def test_every_map_says_what_it_takes(self):
+        """Or a guard refuses every key that the schema does not name. Upstream's schema is not ours to rely on."""
+        guarded = {"global": "global.* must not be set", "sops": "not decrypted"} | dict.fromkeys(
+            ("jupyterhub", "jupyterhub.hub", "jupyterhub.proxy", "jupyterhub.proxy.chp", "jupyterhub.cull"), "a locked jupyterhub.* value")
+        self.assertEqual(set(unconstrained(SCHEMA)), set(guarded))
+        for path, message in guarded.items():
+            with self.subTest(path=path):
+                result = helm_template(changed(f"{path}.unknown", {}), "--skip-schema-validation")
+                self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                self.assertIn(message, result.stderr)
 
     def test_a_line_break_injects_nothing_without_the_schema(self):
         """The schema can be switched off, so the templates quote as well."""
@@ -228,6 +283,12 @@ class GuardTest(unittest.TestCase):
             with self.subTest(path=name):
                 manifests = render(changed(name, "x" + BREAK, VALID_VALUES), "--skip-schema-validation")
                 self.assertEqual(kinds(manifests), expected)
+        for character in "\n\x85\u2028\u2029":
+            text = f"x{character}  injected: #"
+            manifests = render(changed("identityProvider.loginService", text), "--skip-schema-validation")
+            [data] = [m["data"] for m in manifests if m["kind"] == "ConfigMap" and m["metadata"]["name"] == "tre-hub"]
+            self.assertNotIn("injected", data)
+            self.assertEqual(json.loads(data["config.json"])["identityProvider"]["loginService"], text)
         label = changed("identityProvider.podLabels", {"k8s:io.kubernetes.pod.namespace": "kube-system"})
         self.assertIn("podLabels must not have the key", helm_template(label, "--skip-schema-validation").stderr)
 

@@ -29,7 +29,8 @@ versions disagree on whether these survive the merge. Any other null stays. */}}
 
 {{/* The merged upstream values without the paths an operator may change. As
 JSON, which sorts the keys and keeps the empty ones: an entry such as
-hub.services.x: {} already creates a service. */}}
+hub.services.x: {} already creates a service. The parent chart writes into
+"global", so tre.guards checks that map apart. */}}
 {{- define "tre.upstreamDigest" -}}
 {{- $jh := omit (deepCopy .Values.jupyterhub) "global" -}}
 {{- $_ := set $jh "hub" (omit $jh.hub "resources" "nodeSelector") -}}
@@ -78,12 +79,8 @@ hub.services.x: {} already creates a service. */}}
 {{- if ne $digest "4f72f9ebb7bfaa829b58878f463b8c142c2cd1536b7eb1633b30f7c869cc8ad6" -}}
 {{- fail (printf "charts/tre: a locked jupyterhub.* value was changed (digest %s). Only hub.resources, hub.nodeSelector, proxy.chp.resources, proxy.chp.nodeSelector, cull.timeout, cull.every and cull.maxAge may be set" $digest) -}}
 {{- end -}}
-{{- range $values := list $v.global $jh.global -}}
-{{- range $key, $value := $values -}}
-{{- if $value -}}
-{{- fail (printf "charts/tre: global.%s must not be set. safeToShowValues prints secrets, and the chart uses no other" $key) -}}
-{{- end -}}
-{{- end -}}
+{{- if or $v.global (ne (toJson $jh.global) "{\"safeToShowValues\":false}") -}}
+{{- fail (printf "charts/tre: global.* and jupyterhub.global.* must not be set (keys: %s). safeToShowValues prints secrets, and the chart uses no other" (concat (keys (default dict $v.global)) (keys (default dict $jh.global)) | uniq | sortAlpha | join ", ")) -}}
 {{- end -}}
 
 {{- $timeout := int $jh.cull.timeout -}}
