@@ -12,7 +12,6 @@ import unittest
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "files/postgres/server.sh"
 FAKES = {
     "df": '#!/usr/bin/env bash\n[ -e "$STATE/hang" ] && exec sleep 15 2>/dev/null\ncat "$STATE/used"\n',
-    "pg_isready": "#!/usr/bin/env bash\n",
     # Reports each signal it receives; a stubborn one ignores the fast shutdown.
     # Not bash, which cannot trap a signal that its parent ignored.
     "postgres": """#!/usr/bin/env python3

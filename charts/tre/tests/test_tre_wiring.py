@@ -199,7 +199,8 @@ class HubTest(unittest.TestCase):
         )  # fmt: skip
 
     def test_nothing_renders_by_default(self):
-        text = helm("jupyter", namespace="jupyter", check=False).stdout
+        text = yaml.safe_dump_all(helm("jupyter", namespace="jupyter"))
+        self.assertIn("kind: NetworkPolicy", text)
         self.assertNotIn(self.NAME, text)
         self.assertNotIn("treOAuth", text)
 
