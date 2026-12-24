@@ -5,7 +5,6 @@ and charts/tre read. Run it with another Helm by putting that one first in PATH.
 """
 import base64
 import collections
-import copy
 import json
 import pathlib
 import random
@@ -13,6 +12,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
 import yaml
@@ -31,7 +31,7 @@ ODD_TEXTS = [
     "", " ", " x ", "<<", "~", "null", "Null", "true", "false", "yes", "no", "on", "y", "=", "1", "0", "-1", "010", "0x10", "0b1", "1e3", "1_000", "1:30", ".5", ".inf",
     ".nan", "2020-01-01", "- x", "? x", "x: y #z", "#", "!x", "!!binary aGk=", "&x", "*x", "|", ">-", "%YAML 1.1", "@x", "`x`", "'x'", '"x"', "''", "x\\ny", "\\u0085", "\\x85",
     "\\", "{{ .Values }}", "{{ fail \"x\" }}", "{{/*", "$x", "${ARGOCD_APP_NAME}", "$ARGOCD_APP_NAME", "[x", "{x", "---", "...", "x,y", "a.b", "a/b", "<nil>", "map[x:y]", "%!s(<nil>)", "%s",
-    "<no  value>", "< no value>", "no value", "&lt;no value&gt;", "\\u003cno value\\u003e", "ü", "\u00e4", "a\u0308", "\U0001f600", "\u00a0x", "\ufeffx", "\u200b", "\u202ex", "\u3000",
+    "Lab,type:str]", "mac", "mac,type:str]", "2026-02-30", "1.5e+999", "<no  value>", "< no value>", "no value", "&lt;no value&gt;", "\\u003cno value\\u003e", "ü", "\u00e4", "a\u0308", "\U0001f600", "\u00a0x", "\ufeffx", "\u200b", "\u202ex", "\u3000",
     "\U000e0001", "x" * 5000, "x " * 2000,
 ]  # fmt: skip
 
@@ -100,6 +100,11 @@ class Generator(random.Random):
             target[self.key()] = self.value()
 
 
+def fresh(values):
+    """A copy in which no two places are the same object, so that a change is in one place only."""
+    return json.loads(json.dumps(values))
+
+
 def paths(node, path=()):
     for key, value in node.items():
         yield (*path, key)
@@ -123,8 +128,14 @@ def exact(value, rounded=False):
     return json.dumps(plain(value), sort_keys=True)
 
 
-def without_nulls(node):
-    return {key: without_nulls(value) for key, value in node.items() if value is not None} if isinstance(node, dict) else node
+def same(found, wanted):
+    """A null that the operator wrote may be there or not. Any other null is a difference."""
+    if isinstance(found, dict) and isinstance(wanted, dict):
+        return all(
+            same(found[key], wanted[key]) if key in found and key in wanted else wanted.get(key, found) is None
+            for key in {*found, *wanted}
+        )
+    return exact(found) == exact(wanted)
 
 
 # Every setting that tre.yml reads.
@@ -138,7 +149,7 @@ SETTINGS = {
     "appProjects": {"tre": "research", "workloads": "workloads"}, "autoSync": True, "appAutoSync": {"tre": False},
     "tre": {
         "enabled": True, "useSecretsFile": True, "useExistingSecrets": False, "jupyterhubAuth": {"enabled": True},
-        "domain": "tre.example.org", "allowedUsers": ["alice", "bob"], "image": "x@sha256:1", "storageClassName": "encrypted",
+        "domain": "tre.example.org", "allowedUsers": ["alice", "mac"], "image": "x@sha256:1", "storageClassName": "encrypted",
         "dataClassification": "synthetic", "nodeSelector": {"pool": "tre"}, "hub": POD | {"storage": "2Gi"}, "proxy": POD,
         "cull": {"timeout": 3600, "every": 300, "maxAge": 43200}, "ingress": {"className": "x", "controllerNamespace": "x"},
         "tls": {"acmeServer": "https://acme.example.org/directory"},
@@ -156,7 +167,7 @@ SETTINGS = {
 
 
 def expected_application(values):
-    """What tre.yml must write, in Python: (project, automated, sources, values of charts/tre)."""
+    """What tre.yml must write, in Python: (project, automated sync, sources, values of charts/tre)."""
     def pick(node, *names):
         return {name: node[name] for name in names if name in node}
 
@@ -202,11 +213,12 @@ def expected_application(values):
         },
     ]  # fmt: skip
     automated = section("appAutoSync").get("tre", values.get("autoSync", True))
+    automated = {"prune": True, "selfHeal": True} if automated else None
     return projects.get("tre", projects.get("workloads") or "default"), automated, sources, chart
 
 
-def run(chart, *files, values=None, namespace="argo"):
-    args = ["helm", "template", "x", str(chart), "-n", namespace, *(part for file in files for part in ("-f", str(file)))]
+def run(chart, *files, values=None, namespace="argo", options=()):
+    args = ["helm", "template", "x", str(chart), "-n", namespace, *options, *(part for file in files for part in ("-f", str(file)))]
     text = None if values is None else yaml.dump(values, Dumper=Quoted, width=10**9)
     return subprocess.run([*args, *(() if text is None else ("-f", "-"))], input=text, text=True, capture_output=True, check=False)
 
@@ -234,9 +246,9 @@ class ForwardingTest(unittest.TestCase):
         (cls.scratch / "probe/Chart.yaml").write_text("{apiVersion: v2, name: probe, version: 0.0.1}")
         (cls.scratch / "probe/templates/values.yaml").write_text("values: {{ .Values | mustToJson | b64enc }}")
 
-    def outcome(self, chart, values):
+    def outcome(self, chart, values, options=()):
         """None and Helm's message, or what the Application says and no message."""
-        result = run(self.scratch / chart, values=values)
+        result = run(self.scratch / chart, values=values, options=options)
         if result.returncode:
             return None, result.stderr
         app = yaml.safe_load(result.stdout)
@@ -244,6 +256,8 @@ class ForwardingTest(unittest.TestCase):
         self.assertEqual(set(app), {"apiVersion", "kind", "metadata", "spec"})
         self.assertEqual(set(spec), {"project", "destination", "sources", "syncPolicy"})
         text = chart_source(app)["helm"].pop("values")
+        # As the backend for sops in the helm-secrets that charts/argo/Dockerfile pins looks for an encrypted file.
+        self.assertIsNone(re.search(r"mac.*,type:str]", text), "helm-secrets takes the values for encrypted")
         with tempfile.NamedTemporaryFile("w", dir=self.scratch, encoding="utf-8", newline="") as file:
             file.write(text)
             file.flush()
@@ -251,16 +265,16 @@ class ForwardingTest(unittest.TestCase):
         self.assertEqual(probe.returncode, 0, probe.stderr)
         read = json.loads(base64.b64decode(yaml.safe_load(probe.stdout)["values"]))
         self.assertEqual(exact(json.loads(text)), exact(read), "Helm reads other values than JSON says")
-        return (spec["project"], "automated" in spec["syncPolicy"], spec["sources"], read), None
+        return (spec["project"], spec["syncPolicy"].get("automated"), spec["sources"], read), None
 
     def cases(self, seed):
         generator = Generator(seed)
         for _ in range(self.CASES):
-            values = copy.deepcopy(SETTINGS)
+            values = fresh(SETTINGS)
             for _ in range(generator.randint(1, 3)):
                 generator.change(values)
             if generator.random() < 0.9:  # Most cases are about the rest.
-                values["tre"] = values["tre"] if isinstance(values.get("tre"), dict) else copy.deepcopy(SETTINGS["tre"])
+                values["tre"] = values["tre"] if isinstance(values.get("tre"), dict) else fresh(SETTINGS["tre"])
                 values["tre"] |= {"enabled": True, "useSecretsFile": True, "useExistingSecrets": False}
             yield values
 
@@ -312,13 +326,15 @@ class ForwardingTest(unittest.TestCase):
             node = SETTINGS
             for key in path:
                 node = node[key]
-            if isinstance(node, (str, list)) and path != ("repo", "url"):
+            if isinstance(node, (str, list)):
                 yield path, False
             if path[-2:-1] in free:
                 yield path, True
 
     def put(self, path, key, text):
-        values = copy.deepcopy(SETTINGS)
+        values = fresh(SETTINGS)
+        if path[0] == "repo":  # Only read without the others.
+            del values["platform"], values["configRepo"]
         *parents, leaf = path
         node = values
         for name in parents:
@@ -344,7 +360,48 @@ class ForwardingTest(unittest.TestCase):
                     with self.subTest(chart=chart, path=path, key=key, text=text):
                         self.assertIsNone(failure)
                         if chart == "checked":
-                            self.assertEqual(bool(message), text in REFUSED_TEXTS or "<no value>" in text or key and text == "<<", message)
+                            refused = text in REFUSED_TEXTS or "<no value>" in text or key and text == "<<"
+                            self.assertEqual(bool(message), refused or path[-1] == "clusterPath" and "$" in text, message)
+
+    def test_helm_secrets_does_not_take_the_values_for_an_encrypted_file(self):
+        """`outcome` looks for the pattern. It needs "mac" and later ",type:str]", in one value or in two."""
+        for users, service in ((["mac"], "Lab,type:str]"), (["alice"], "mac,type:str]"), (["mac"], "a,type:str],type:str]")):
+            with self.subTest(users=users, service=service):
+                values = fresh(SETTINGS)
+                values["tre"]["allowedUsers"] = users
+                values["tre"]["identityProvider"]["loginService"] = service
+                self.assertIsNone(self.check("checked", values))
+
+    def test_a_cluster_path_names_one_directory(self):
+        for path in ("clusters/*", "clusters/?", "clusters/[a-z]", "clusters/{a,b}", "a,b", "$X", "clusters/$ARGOCD_APP_NAME", "clusters/${X}",
+                     "..", "../x", "x/..", "x/../y", "a!b", "a\\*b"):  # fmt: skip
+            with self.subTest(path=path):
+                values = self.put(("configRepo", "clusterPath"), False, path)
+                self.assertIn("tre: configRepo.clusterPath must name one directory", self.check("checked", values) or "")
+                # Without a secrets file nothing reads it.
+                values["tre"] |= {"useSecretsFile": False, "useExistingSecrets": True}
+                self.assertIsNone(self.check("checked", values))
+        for path in ("clusters/x", "x", "a..b/c", "...", "clusters/x.y_z-1", "./x", "a b", "\u00e4"):
+            with self.subTest(path=path):
+                self.assertIsNone(self.check("checked", self.put(("configRepo", "clusterPath"), False, path)))
+
+    def test_a_number_of_a_parameter_is_not_rounded(self):
+        """--set and the parameters of an Argo CD Application give an int64, a values file a float64."""
+        for path in ("tre.hub.resources.limits.memory", "tre.postgres.resources.requests.cpu", "tre.session.gateway.resources.limits.cpu"):
+            for number in (2**53, 2**53 + 1, -(2**53) - 1, 2**63 - 1):
+                with self.subTest(path=path, number=number):
+                    _, message = self.outcome("checked", SETTINGS, ["--set", f"{path}={number}"])
+                    self.assertIn(f"tre: {path} is a number that Helm rounds", message or "")
+            with self.subTest(path=path):
+                values = fresh(SETTINGS)
+                node = values
+                *parents, leaf = path.split(".")
+                for key in parents:
+                    node = node[key]
+                node[leaf] = 2**53 - 1
+                found, message = self.outcome("checked", SETTINGS, ["--set", f"{path}={2**53 - 1}"])
+                self.assertIsNone(message)
+                self.assertEqual(exact(found), exact(expected_application(values)))
 
     def test_a_shared_setting_of_a_wrong_type_is_refused(self):
         """`default` hides false, 0 and an empty value, and the rest becomes the text that Go prints for it."""
@@ -356,7 +413,7 @@ class ForwardingTest(unittest.TestCase):
                 if isinstance(value, type(node)) and not (isinstance(node, bool) and not isinstance(value, bool)):
                     continue
                 with self.subTest(path=path, value=value):
-                    values = copy.deepcopy(SETTINGS)
+                    values = fresh(SETTINGS)
                     target = values
                     for key in path[:-1]:
                         target = target[key]
@@ -370,7 +427,7 @@ class ForwardingTest(unittest.TestCase):
             (("autoSync",), None), (("appAutoSync", "tre"), None),
         ):  # fmt: skip
             with self.subTest(path=path, value=value):
-                values = copy.deepcopy(SETTINGS)
+                values = fresh(SETTINGS)
                 target = values
                 for key in path[:-1]:
                     target = target[key]
@@ -380,13 +437,13 @@ class ForwardingTest(unittest.TestCase):
         for path in (("platform",), ("configRepo",), ("platform", "repo"), ("configRepo", "clusterPath"), ("appProjects",), ("network",)):
             for value in (None, {} if len(path) == 1 else ""):
                 with self.subTest(path=path, value=value):
-                    values = copy.deepcopy(SETTINGS)
+                    values = fresh(SETTINGS)
                     target = values
                     for key in path[:-1]:
                         target = target[key]
                     target[path[-1]] = value
                     self.assertIsNone(self.check("checked", values))
-        values = copy.deepcopy(SETTINGS)
+        values = fresh(SETTINGS)
         del values["repo"], values["platform"]
         self.assertIn("tre: platform.repo or repo.url must be set", run(self.scratch / "checked", values=values).stderr)
 
@@ -417,12 +474,10 @@ def manifests(result):
 
 
 def merged(defaults, values):
-    """As Helm merges them: a null removes the default."""
+    """As Helm merges them. A null removes the default; it stays here, for same()."""
     result = dict(defaults)
     for key, value in values.items():
-        if value is None:
-            result.pop(key, None)
-        elif isinstance(value, dict) and isinstance(result.get(key), dict):
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
             result[key] = merged(result[key], value)
         else:
             result[key] = value
@@ -441,7 +496,7 @@ class ChartTest(unittest.TestCase):
         "secrets": SECRETS, "hubStorageSize": "3Gi", "nodeSelector": LABELS, "dataClassification": "a: b #c",
         "identityProvider": {
             "authorizeUrl": "https://idp.example.org/a", "tokenUrl": "http://idp.research.svc.cluster.local:9000/t",
-            "userdataUrl": "http://idp.research.svc.cluster.local:9000/u", "podLabels": {"team": "x"}, "usernameClaim": "sub",
+            "userdataUrl": "http://api.research.svc.cluster.local:9001/u", "podLabels": {"team": "x"}, "usernameClaim": "sub",
             "scope": ["openid", "true"], "loginService": "Example \u00fc",
         },
         "session": {
@@ -469,7 +524,13 @@ class ChartTest(unittest.TestCase):
             assert url.startswith(prefix) and url.endswith(suffix), url
             return url[len(prefix):len(url) - len(suffix)]
 
+        def fields(node, *names):
+            assert set(node) == set(names), f"{sorted(node)} are not {names}"
+            return node
+
         hub = json.loads(one("ConfigMap", "tre-hub")["data"]["config.json"])
+        fields(hub, "domain", "allowedUsers", "image", "storageClassName", "session", "identityProvider", "postgres")
+        login = fields(hub["identityProvider"], "authorizeUrl", "tokenUrl", "userdataUrl", "usernameClaim", "scope", "loginService")
         ingress, issuer = one("Ingress", "tre-gate")["spec"], one("Issuer", "letsencrypt")["spec"]["acme"]
         pods = {
             name: one(kind, name)["spec"]["template"]["spec"]
@@ -489,11 +550,13 @@ class ChartTest(unittest.TestCase):
         provider = [
             {key: value for key, value in endpoint["matchLabels"].items() if key != namespace}
             for rule in policies["tre", "hub"]["egress"] for endpoint in rule.get("toEndpoints", [])
-            if endpoint["matchLabels"].get(namespace) == "research"
+            if endpoint["matchLabels"].get(namespace, "tre-data") not in ("tre-data", "kube-system")
         ]  # fmt: skip
+        # The hub reads it with this parser.
         upstream = yaml.safe_load(base64.b64decode(one("Secret", "hub")["data"]["values.yaml"]))
         secrets, data = one("Secret", "tre-secrets")["stringData"], one("Secret", "tre-data-secrets")["stringData"]
-        session = hub["session"]
+        session = fields(hub["session"], "nodeSelector", "workspaceSize", "gateway", "desktop", "database")
+        limits = fields(session["database"], "connectionLimit", "statementTimeout", "tempFileLimit")
         return {
             "domain": [
                 hub["domain"], ingress["rules"][0]["host"], *ingress["tls"][0]["hosts"], *one("Certificate", "tre-tls")["spec"]["dnsNames"],
@@ -504,11 +567,11 @@ class ChartTest(unittest.TestCase):
             "storageClassName": [hub["storageClassName"], *(claim["storageClassName"] for claim in claims.values())],
             "hubStorageSize": [sizes["hub-db-dir"]], "dataClassification": [database["TRE_DATA_CLASSIFICATION"]],
             "nodeSelector": [pods[name].get("nodeSelector", {}) for name in ("tre-gate", "tre-postgres")],
-            **{f"identityProvider.{name}": [value] for name, value in hub["identityProvider"].items()},
+            **{f"identityProvider.{name}": [value] for name, value in login.items()},
             "identityProvider.podLabels": provider,
             "session.nodeSelector": [session["nodeSelector"]], "session.workspaceSize": [session["workspaceSize"]],
             **{f"session.{name}.resources": [session[name]["resources"]] for name in ("gateway", "desktop")},
-            **{f"session.database.{name}": [value] for name, value in session["database"].items()},
+            **{f"session.database.{name}": [value] for name, value in limits.items()},
             "postgres.image": [bootstrap["image"], server["image"]], "postgres.resources": [bootstrap["resources"], server["resources"]],
             "postgres.dataSize": [sizes["tre-postgres-data"]], "postgres.auditSize": [sizes["tre-postgres-audit"]],
             "postgres.testFixture": [{"true": True, "false": False}[database["TRE_TEST_FIXTURE"]]],
@@ -521,22 +584,58 @@ class ChartTest(unittest.TestCase):
             "secrets.postgresOwnerPassword": [data["postgres-owner-password"]],
             "secrets.postgresSuperuserPassword": [data["postgres-superuser-password"]],
             **{f"jupyterhub.cull.{name}": [upstream["cull"][name]] for name in ("timeout", "every", "maxAge")},
-            **{f"jupyterhub.{path}.{name}": [pods[pod].get(name, {}) if name == "nodeSelector" else pods[pod]["containers"][0].get(name, {})]
-               for path, pod in (("hub", "hub"), ("proxy.chp", "proxy")) for name in ("nodeSelector", "resources")},
+            **{f"jupyterhub.{path}.{name}": [
+                pods[pod].get(name, {}) if name == "nodeSelector" else pods[pod]["containers"][0].get(name, {}), settings[name],
+            ] for path, pod, settings in (("hub", "hub", upstream["hub"]), ("proxy.chp", "proxy", upstream["proxy"]["chp"]))
+              for name in ("nodeSelector", "resources")},
         }  # fmt: skip
+
+    @staticmethod
+    def provider_in_the_policy(objects):
+        """The identity provider in the hub's policy: (namespace or host, port), and the names that the hub may resolve."""
+        [policy] = [m["spec"] for m in objects if m["kind"] == "CiliumNetworkPolicy" and m["metadata"]["name"] == "hub"]
+        routes, names = set(), set()
+        for rule in policy["egress"]:
+            targets = {name["matchName"] for name in rule.get("toFQDNs", [])}
+            for endpoint in rule.get("toEndpoints", []):
+                targets |= {endpoint["matchLabels"].get("k8s:io.kubernetes.pod.namespace")} - {None, "tre-data", "kube-system"}
+            for ports in rule["toPorts"]:
+                routes |= {(target, port["port"]) for target in targets for port in ports["ports"]}
+                names |= {name["matchName"] for name in ports.get("rules", {}).get("dns", []) if "matchName" in name}
+        return routes, names
+
+    @staticmethod
+    def provider_in_the_settings(settings):
+        routes, names = set(), set()
+        for name in ("tokenUrl", "userdataUrl"):
+            url = urllib.parse.urlsplit(settings["identityProvider"][name])
+            inside = re.fullmatch(r"[^.]+\.([^.]+)\.svc\.cluster\.local", url.hostname)
+            routes.add((inside[1] if inside else url.hostname, str(url.port or {"https": 443, "http": 80}[url.scheme])))
+            if not inside:
+                names.add(url.hostname)
+        return routes, names
 
     def check(self, values, *args):
         """None when the chart refuses `values`. Else what differs between them and the manifests."""
         result = helm_template(values, *args)
         if result.returncode:
             return None
-        settings = merged(DEFAULTS, values)
+        settings, objects = merged(DEFAULTS, values), manifests(result)
         different = {}
-        for path, found in self.rendered(manifests(result)).items():
+        try:
+            rendered = self.rendered(objects)
+        except (AssertionError, ValueError) as error:
+            return {"unreadable": str(error)}
+        provider = self.provider_in_the_settings(settings)
+        if provider != self.provider_in_the_policy(objects):
+            different["provider"] = provider, self.provider_in_the_policy(objects)
+        for path, found in rendered.items():
             wanted = settings
             for key in path.split("."):
-                wanted = wanted.get(key, {})
-            if not found or any(exact(without_nulls(value)) != exact(without_nulls(wanted)) for value in found):
+                wanted = {} if wanted.get(key) is None else wanted[key]
+            # With a provider outside the cluster no rule has its labels.
+            missing = not found and not (path == "identityProvider.podLabels" and provider[0] == {(host, port) for host, port in provider[0] if host in provider[1]})
+            if missing or not all(same(value, wanted) for value in found):
                 different[path] = (wanted, found)
         return different
 
@@ -560,15 +659,17 @@ class ChartTest(unittest.TestCase):
             "image": [self.IMAGE, "{x}@sha256:" + "0" * 64], "storageClassName": ["true", "null", "1.0", "1e3", "010"],
             "dataClassification": ["yes", "~", " x ", "{{ x }}", "x: y # z", "$x", "\\u0085", "<nil>", "'", '"', "- x", "|"],
             "usernameClaim": ["null", "<<", "{x}", "1"], "loginService": ODD_TEXTS, "className": ["true", "1", "null", "1e3"],
-            "controllerNamespace": ["true", "1", "null", "y"], "pool": ["true", "", "null", "1", "1.0", "1e3", "y"], "team": ["null", "0x1", "010"],
+            "controllerNamespace": ["true", "1", "null", "y"], "pool": ["true", "", "null", "1", "1.0", "1e3", "y", "2026-02-30", "2026-02-03", "1_000", "0o7"],
+            "tokenUrl": ["https://idp.example.org/t", "https://idp.example.org:8443/t", "http://x.sso.svc.cluster.local/t", "https://x.sso.svc.cluster.local/t"],
+            "userdataUrl": ["https://api.example.org/u", "https://idp.example.org/u", "http://x.sso.svc.cluster.local:81/u"], "team": ["null", "0x1", "010"],
             "allowedUsers": [["null", "true", "1", "1e3"], ["a@b", "0x10"], ["y", "_", "0"]], "scope": [["~", "<<", "null"], [], ["1", "a:b"]],
-            "cpu": ["1", "500m", 2, 0.5, "1.5"], "memory": ["1Gi", "3G"], "example.org/x": [1, "1e3", "1e-9", 1e-9, ".5", 1e21, 2**53 + 1],
+            "cpu": ["1", "500m", 2, 0.5, "1.5"], "memory": ["1Gi", "3G"], "example.org/x": [1, "1e3", "1e-9", 1e-9, ".5", "1.5e+400", 1.5e-7, 1e21, 2**53 + 1, None],
             "acmeServer": ["https://x", "https://{{x}}#'\""], "connectionLimit": [1, 2, 3.0], "every": [30, 600.0],
             "statementTimeout": ["1s", "9h"], "tempFileLimit": ["1MB"], "oauthClientId": ["true", "1", "{x}", "'\"\\"],
             "gateApiToken": ["\\\"'{}#: "[:-1] * 5, "1" * 32, "<>&%$" * 7],
         }  # fmt: skip
         for _ in range(self.CASES):
-            values = copy.deepcopy(self.VALUES)
+            values = fresh(self.VALUES)
             for path in generator.sample([path for path in paths(values) if path[-1] in good], 4):
                 node = values
                 for key in path[:-1]:
@@ -586,18 +687,57 @@ class ChartTest(unittest.TestCase):
                         self.assertFalse(different)
         self.assertGreater(min(counts["refused"], counts["rendered"]), self.CASES // 5, counts)
 
+    def test_the_hub_reads_the_settings_of_the_upstream_chart_as_they_are(self):
+        """In every key and value that the operator may set there: refused, or the same for PyYAML."""
+        labels = {
+            True: ["2026-02-30", "0000-00-00", "2026-13-01"],
+            False: ["2026-02-03", "2026-02-3", "1_000", "0o7", "0x1F", "010", "08", "1.5", "1e3", "yes", "No", "null", "y", "1.2.3"],
+        }
+        quantities = {
+            True: [1e-9, 1e-12, "1.5e+400", "+.5E+999"],
+            False: ["1n", "1e-9", 1.5e-7, 0.5, "1.5e3", "+1", "1.", "1.e-999", None],
+        }  # fmt: skip
+        cases = [(True, "hub", {"resources": {"limits": {"2026-02-30": 1}}})]
+        for refused in (True, False):
+            for pod in ("hub", "proxy.chp"):
+                cases += [(refused, pod, {"nodeSelector": map_}) for text in labels[refused] for map_ in ({text: "x"}, {"pool": text})]
+                cases += [(refused, pod, {"resources": {part: {"cpu": q}}}) for q in quantities[refused] for part in ("requests", "limits")]
+
+        def outcome(case, schema):
+            _, pod, settings = case
+            for key in reversed(pod.split(".")):
+                settings = {key: settings}
+            values = VALID_VALUES | {"useExistingSecrets": False, "secrets": SECRETS, "jupyterhub": settings}
+            return self.check(values, *schema), "which the hub would read as another value" in helm_template(values, *schema).stderr
+
+        with ThreadPoolExecutor(6) as pool:
+            for schema in ((), ("--skip-schema-validation",)):
+                for case, found in zip(cases, pool.map(lambda case: outcome(case, schema), cases)):
+                    with self.subTest(case=case, schema=not schema):
+                        self.assertEqual(found, (None, True) if case[0] else ({}, False))
+
+    def test_a_number_of_a_parameter_is_not_rounded(self):
+        for path in ("jupyterhub.hub.resources.limits.memory", "postgres.resources.limits.cpu", "session.gateway.resources.limits.cpu"):
+            for schema in ((), ("--skip-schema-validation",)):
+                for number in (2**53, 2**53 + 1, 2**63 - 1):
+                    with self.subTest(path=path, number=number, schema=not schema):
+                        result = helm_template(self.VALUES, "--set", f"{path}={number}", *schema)
+                        self.assertIn(f"charts/tre: {path} is a number that Helm rounds", result.stderr)
+                result = helm_template(self.VALUES, "--set", f"{path}={2**53 - 1}", *schema)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_every_text_that_is_more_than_text_is_refused(self):
         """With the schema and without it, in every value and key, in names that the chart does not know as well."""
         cases = []
         places = [path for path in paths(self.VALUES)]
         for number, path in enumerate(places):
             for text, key in (("a<no value>b", False), ("a<no value>b", True), ("<<", True), (REFUSED_TEXTS[number % len(REFUSED_TEXTS)], number % 2)):
-                values = copy.deepcopy(self.VALUES)
+                values = fresh(self.VALUES)
                 node = values
                 for name in path[:-1]:
                     node = node[name]
                 if key:
-                    node[text] = copy.deepcopy(node[path[-1]])
+                    node[text] = fresh(node[path[-1]])
                 else:
                     node[path[-1]] = [text] if isinstance(node[path[-1]], list) else text
                 cases.append((path, key, text, values))
@@ -615,13 +755,14 @@ DEFAULTS = yaml.safe_load((CHART / "values.yaml").read_text())
 
 class SameCheckTest(unittest.TestCase):
     def test_both_charts_refuse_the_same_characters(self):
-        [here], [there] = (re.findall(r"regexMatch `(.+)`", text) for text in (TEMPLATE, (CHART / "templates/_guards.tpl").read_text()))
+        [here], [there] = (re.findall(r"regexMatch `(.+)` \$value", text) for text in (TEMPLATE, (CHART / "templates/_guards.tpl").read_text()))
         self.assertEqual(here, there)
 
     def test_no_template_writes_a_value_as_yaml(self):
         """toYaml leaves "<<" without quotes, and writes nothing after an error."""
         for path in (APPS / "templates/tre.yml", *(CHART / "templates").iterdir()):
             code = re.sub(r"\{\{-? ?/\*.*?\*/ ?-?\}\}", "", path.read_text(), flags=re.S)
+            code = code.replace("$written := toYaml $value", "")  # A guard that looks at what the upstream chart writes.
             self.assertNotIn("toYaml", code, path.name)
 
 
