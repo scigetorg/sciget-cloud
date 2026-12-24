@@ -24,25 +24,63 @@ IN_DATA = {NAMESPACE: "tre-data"}
 IN_TRE = {NAMESPACE: "tre"}
 
 
+def only(node, *keys, optional=()):
+    """The values of `keys`, if `node` has those and no field that this test does not know."""
+    if not isinstance(node, dict) or not set(keys) <= set(node) <= {*keys, *optional}:
+        raise AssertionError(f"expected {keys} and at most {optional}: {node}")
+    return [node[key] for key in keys]
+
+
+def labels_of(selector):
+    [labels] = only(selector, "matchLabels")
+    if not labels or not all(isinstance(text, str) for item in labels.items() for text in item):
+        raise AssertionError(f"a selector without labels: {selector}")
+    return labels
+
+
+def port_of(entry):
+    port, protocol = only(entry, "port", "protocol")
+    if not re.fullmatch(r"[1-9][0-9]*", port) or protocol not in ("TCP", "UDP"):
+        raise AssertionError(f"not one port: {entry}")
+    return f"{port}/{protocol}"
+
+
 def peers(rules, side):
-    """Flatten rules to (peer, port/protocol) pairs; an unknown rule key is an error."""
+    """Flatten rules to (peer, port/protocol) pairs. What this cannot read is an error, as it may permit more."""
+    kinds = {
+        "fromEndpoints": labels_of, "toEndpoints": labels_of, "toEntities": lambda entity: {"entity": entity},
+        "toFQDNs": lambda name: {"fqdn": only(name, "matchName")[0]},
+    }  # fmt: skip
+    if rules in (None, [{}]):  # In Cilium an empty rule matches no peer.
+        return set()
     found = set()
-    for rule in rules or []:
-        if not rule:
-            continue
-        for key in rule:
-            if key not in (f"{side}Endpoints", "toEntities", "toFQDNs", "toPorts"):
-                raise AssertionError(f"unexpected rule {key}")
-        if side == "to" and not rule.get("toPorts"):
-            raise AssertionError(f"egress to every port: {rule}")
-        targets = [e["matchLabels"] for e in rule.get(f"{side}Endpoints", [])]
-        targets += [{"entity": e} for e in rule.get("toEntities", [])]
-        targets += [{"fqdn": e["matchName"]} for e in rule.get("toFQDNs", [])]
-        ports = [f"{p['port']}/{p['protocol']}" for t in rule.get("toPorts", []) for p in t["ports"]]
-        for target in targets:
-            for port in ports or ["any"]:
-                found.add((json.dumps(target, sort_keys=True), port))
+    for rule in rules:
+        [kind] = set(rule) & {kind for kind in kinds if kind.startswith(side)} or [f"{side}Endpoints"]
+        targets, port_rules = only(rule, kind, "toPorts")
+        if not targets or not port_rules:
+            raise AssertionError(f"every peer or every port: {rule}")
+        for port_rule in port_rules:
+            [ports] = only(port_rule, "ports", optional=["rules"])
+            ports = [port_of(entry) for entry in ports]
+            if "rules" in port_rule:
+                [names] = only(port_rule["rules"], "dns")
+                if side != "to" or {port.split("/")[0] for port in ports} != {"53"}:
+                    raise AssertionError(f"DNS names on another port: {rule}")
+                for name in names:
+                    only(name, "matchName" if "matchName" in name else "matchPattern")
+            if not ports:
+                raise AssertionError(f"every port: {rule}")
+            found |= {(json.dumps(kinds[kind](target), sort_keys=True), port) for target in targets for port in ports}
     return found
+
+
+def read_policy(manifest):
+    """(labels of the pods, peers they may receive from, peers they may connect to)"""
+    _, _, _, spec = only(manifest, "apiVersion", "kind", "metadata", "spec")
+    [selector] = only(spec, "endpointSelector", optional=["enableDefaultDeny", "ingress", "egress"])
+    if spec.get("enableDefaultDeny", {"ingress": True, "egress": True}) != {"ingress": True, "egress": True}:
+        raise AssertionError("a policy without the default deny")
+    return labels_of(selector) if selector else {}, peers(spec.get("ingress"), "from"), peers(spec.get("egress"), "to")
 
 
 def expect(*pairs):
@@ -146,12 +184,7 @@ class RenderTest(unittest.TestCase):
         for m in self.manifests:
             self.assertNotEqual(m["kind"], "NetworkPolicy", "an upstream policy would widen the rules")
             if m["kind"] == "CiliumNetworkPolicy":
-                spec = m["spec"]
-                rendered[m["metadata"]["namespace"], m["metadata"]["name"]] = (
-                    spec["endpointSelector"].get("matchLabels", {}),
-                    peers(spec.get("ingress"), "from"),
-                    peers(spec.get("egress"), "to"),
-                )
+                rendered[m["metadata"]["namespace"], m["metadata"]["name"]] = read_policy(m)
         self.assertEqual(rendered, table)
 
     def test_the_contract_has_a_row_for_every_rule(self):
@@ -173,17 +206,58 @@ class RenderTest(unittest.TestCase):
         rendered, selected = [], {}
         for m in self.manifests:
             if m["kind"] == "CiliumNetworkPolicy":
-                namespace, policy, spec = m["metadata"]["namespace"], m["metadata"]["name"], m["spec"]
-                labels = spec["endpointSelector"].get("matchLabels")
-                selected[namespace, policy] = labels and {NAMESPACE: namespace} | labels
-                for way, side in (("ingress", "from"), ("egress", "to")):
-                    for peer, port in peers(spec.get(way), side):
+                namespace, policy = m["metadata"]["namespace"], m["metadata"]["name"]
+                labels, *directions = read_policy(m)
+                selected[namespace, policy] = {NAMESPACE: namespace} | labels if labels else None
+                for side, found in zip(("from", "to"), directions):
+                    for peer, port in found:
                         peer = json.loads(peer)
                         if "entity" not in peer:
                             peer = {NAMESPACE: namespace} | peer
                         rendered.append((namespace, policy, side, json.dumps(peer, sort_keys=True), port))
         self.assertEqual(pods, selected)
         self.assertEqual(sorted(documented), sorted(rendered))
+
+    def test_a_permission_that_the_table_cannot_show_is_an_error(self):
+        """Each of these opens more than the pairs above would say."""
+        port = {"port": "80", "protocol": "TCP"}
+        rule = {"fromEndpoints": [{"matchLabels": PROXY}], "toPorts": [{"ports": [port]}]}
+        egress = {"toEndpoints": [{"matchLabels": PROXY}], "toPorts": [{"ports": [port]}]}
+        policy = {"apiVersion": "", "kind": "", "metadata": {}, "spec": {"endpointSelector": {"matchLabels": SESSION}}}
+
+        def with_spec(**fields):
+            return policy | {"spec": policy["spec"] | fields}
+
+        def with_ports(*ports, **fields):
+            return with_spec(ingress=[rule | {"toPorts": [{"ports": list(ports)} | fields]}])
+
+        read_policy(with_spec(ingress=[rule], egress=[egress]))
+        for name, wider in {
+            "no peer": with_spec(ingress=[rule, {"toPorts": rule["toPorts"]}]),
+            "no peer to connect to": with_spec(egress=[{"toPorts": egress["toPorts"]}]),
+            "an empty list of peers": with_spec(ingress=[rule | {"fromEndpoints": []}]),
+            "a selector for every pod": with_spec(ingress=[rule | {"fromEndpoints": [{}]}]),
+            "a selector with no labels": with_spec(ingress=[rule | {"fromEndpoints": [{"matchLabels": {}}]}]),
+            "expressions": with_spec(ingress=[rule | {"fromEndpoints": [{"matchLabels": PROXY, "matchExpressions": []}]}]),
+            "an entity": with_spec(ingress=[{"fromEntities": ["world"], "toPorts": rule["toPorts"]}]),
+            "addresses": with_spec(ingress=[rule | {"fromCIDR": ["192.0.2.0/24"]}]),
+            "every name": with_spec(egress=[{"toFQDNs": [{"matchPattern": "*"}], "toPorts": rule["toPorts"]}]),
+            "no port": with_spec(ingress=[{"fromEndpoints": rule["fromEndpoints"]}]),
+            "an empty list of ports": with_ports(),
+            "a range of ports": with_ports(port | {"endPort": 81}),
+            "port 0": with_ports(port | {"port": "0"}),
+            "every protocol": with_ports({"port": "80"}),
+            "another protocol": with_ports(port | {"protocol": "ANY"}),
+            "rules of another kind": with_ports(port, rules={"http": [{}]}),
+            "ICMP": with_spec(ingress=[rule, {"icmps": [{"fields": [{"type": 8}]}]}]),
+            "an empty rule among others": with_spec(ingress=[rule, {}]),
+            "no default deny": with_spec(enableDefaultDeny={"ingress": False, "egress": True}),
+            "a deny rule": with_spec(ingressDeny=[rule]),
+            "expressions for the pods": with_spec(endpointSelector={"matchLabels": SESSION, "matchExpressions": []}),
+            "more than one spec": policy | {"specs": [policy["spec"]]},
+        }.items():
+            with self.subTest(name), self.assertRaises(AssertionError):
+                read_policy(wider)
 
     def test_no_value_loosens_the_way_to_a_session(self):
         """The gate protects a session only while nothing can go around it."""
@@ -204,11 +278,11 @@ class RenderTest(unittest.TestCase):
             for m in manifests:
                 if m["kind"] != "CiliumNetworkPolicy" or m["metadata"]["namespace"] != "tre":
                     continue
-                selected = m["spec"]["endpointSelector"].get("matchLabels", {})
+                selected, ingress, _ = read_policy(m)
                 if selected.items() <= SESSION.items():
-                    into_sessions |= peers(m["spec"].get("ingress"), "from")
+                    into_sessions |= ingress
                 if selected.items() <= PROXY.items():
-                    into_proxy |= peers(m["spec"].get("ingress"), "from")
+                    into_proxy |= ingress
             self.assertEqual(into_sessions, expect((PROXY, "80/TCP"), (HUB, "80/TCP")))
             self.assertEqual(into_proxy, expect((GATE, "8000/TCP"), (HUB, "8001/TCP")))
             self.assertEqual(
