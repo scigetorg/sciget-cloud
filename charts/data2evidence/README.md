@@ -97,6 +97,25 @@ source import, transform and data quality flows. A course that needs those steps
 in Data2Evidence needs an external deployment set through
 data2evidence.externalUrl.
 
+### Planning a worker deployment
+
+Keep the shared portal restricted. In the pinned release, a transformation
+can execute arbitrary Python or R in the worker process. A shared worker
+with privileged connections cannot safely run trainee submissions. Isolate
+execution and credentials per trainee before exposing those controls. Keep
+Prefect and internal database APIs off the public gateway.
+
+Use a separate writable synthetic practice database with its own owner and
+the full CDM schema, including `cdm_source` for DQD version detection. Keep
+the restricted reader and the shared cohort tables separate. Test CSV
+import by comparing source and transformed row counts. Verify the DQD
+results and study output files independently of the job status.
+
+The [desktop workshop](../../examples/omop-vre/workshop/README.md) lets
+trainees practise a private CSV transformation, dbt checks and a descriptive
+study while the portal is restricted. These exercises do not use the
+Data2Evidence worker.
+
 ## Saving filters and materializing cohorts
 
 Researchers can save a filter and reopen it from **Cohorts**. Sharing can
@@ -219,3 +238,7 @@ concept and synonym full-text indexes. It refuses to replace a populated
 cache. Use a new dataset for a new release. This is a snapshot, with no
 automatic refresh from the CDM. Keep the cache PVC and its database
 registration together when restoring a backup.
+
+The script follows the v0.19.0-beta cache names: hyphens become underscores,
+and a UUID that starts with a digit gets a leading underscore. Check this rule
+and `TREX_REALTIME_DISABLED` again before changing the pinned Trex image.
