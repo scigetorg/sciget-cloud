@@ -150,9 +150,15 @@ sources: {{ include "TreJson" (list $config $chart) }}
 {{- if eq $useSecrets (default false .useExistingSecrets) -}}
 {{- fail "tre: set exactly one of tre.useSecretsFile=true and tre.useExistingSecrets=true" -}}
 {{- end -}}
+{{- /* Argo CD expands globs and variables in the path of a values file, Helm splits it at a
+comma, and helm-secrets reads "!" as the name of a backend. */ -}}
+{{- $clusterPath := include "clusterPath" $ -}}
+{{- if and $useSecrets (regexMatch `[*?\[\]{}$,!\\]|(^|/)[.][.](/|$)` $clusterPath) -}}
+{{- fail (printf "tre: configRepo.clusterPath must name one directory, without any of * ? [ ] { } $ , ! \\ and without .. (got %q)" $clusterPath) -}}
+{{- end -}}
 {{- $autoSync := eq (include "appAutoSync" (dict "root" $ "name" "tre")) "true" -}}
 {{- $project := include "appProject" (dict "root" $ "name" "tre" "defaultProject" (($.Values.appProjects).workloads | default "default")) -}}
-{{- $ctx := dict "root" $ "tre" . "platform" $platform "configUrl" $configUrl "configRev" (include "configRepoRev" $) "clusterPath" (include "clusterPath" $) "useSecretsFile" $useSecrets -}}
+{{- $ctx := dict "root" $ "tre" . "platform" $platform "configUrl" $configUrl "configRev" (include "configRepoRev" $) "clusterPath" $clusterPath "useSecretsFile" $useSecrets -}}
 {{- dict "name" "tre" "namespace" "tre" "project" $project "chartOwnsNamespace" true "pruneProtection" true "autoSync" $autoSync "extra" (include "TreExtra" $ctx) | include "app" -}}
 {{- end }}
 {{- end }}
