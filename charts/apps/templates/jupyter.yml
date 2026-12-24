@@ -256,6 +256,22 @@
 {{- fail "jupyter.disableDownloadUI.onlyForImages must contain image names" -}}
 {{- end -}}
 {{- end -}}
+{{- $keepalive := default (dict) (get $jupyterCfg "activityKeepalive") -}}
+{{- $keepaliveEnabled := false -}}
+{{- if hasKey $keepalive "enabled" -}}
+{{- if not (kindIs "bool" $keepalive.enabled) -}}
+{{- fail "jupyter.activityKeepalive.enabled must be a boolean" -}}
+{{- end -}}
+{{- $keepaliveEnabled = $keepalive.enabled -}}
+{{- end -}}
+{{- range $key := list "maxHours" "pollSeconds" -}}
+{{- if hasKey $keepalive $key -}}
+{{- $value := get $keepalive $key -}}
+{{- if or (not (has (kindOf $value) (list "int" "int64" "float64"))) (le (float64 $value) 0.0) -}}
+{{- fail (printf "jupyter.activityKeepalive.%s must be a positive number" $key) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- $offlineCatalog := default (dict) (get $jupyterCfg "offlineScigetCatalog") -}}
 {{- $offlineCatalogEnabled := false -}}
 {{- if hasKey $offlineCatalog "enabled" -}}
@@ -361,6 +377,9 @@ values: |
     enabled: true
     onlyForImages: {{ $downloadImages | toJson }}
     blockFileRoutes: {{ default false (get $disableDownloadUI "blockFileRoutes") | toJson }}
+  {{- end }}
+  {{- if $keepaliveEnabled }}
+  activityKeepalive: {{ pick $keepalive "enabled" "maxHours" "pollSeconds" | toJson }}
   {{- end }}
   {{- if $omopStorageAny }}
   omopStorage:
@@ -549,6 +568,10 @@ values: |
         enabled: true
         onlyForImages: {{ $downloadImages | toJson }}
         blockFileRoutes: {{ default false (get $disableDownloadUI "blockFileRoutes") | toJson }}
+      {{- end }}
+      {{- if $keepaliveEnabled }}
+      activityKeepalive:
+        enabled: true
       {{- end }}
       {{- $lxcfs := default (dict) .lxcfs }}
       {{- if and .cvmfsServer $lxcfs.enabled $lxcfs.mountInNotebooks }}

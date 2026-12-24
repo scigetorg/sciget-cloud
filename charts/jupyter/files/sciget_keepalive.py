@@ -1,0 +1,120 @@
+"""Report jupyter-scheduler jobs and scigent.ai agent runs as Jupyter Server activity.
+
+The JupyterHub idle culler reads the server's last activity, which includes any
+web_app.settings key ending in "_last_activity". A source that cannot be read
+counts as idle, so a fault can only leave normal culling in place.
+"""
+
+import asyncio
+import json
+import math
+import os
+import sqlite3
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+
+# A home directory can carry rows written on a node whose clock runs ahead.
+# Start times further in the future are ignored, or they would never expire.
+CLOCK_SKEW_SECONDS = 300
+DEFAULTS = {"maxHours": 24, "pollSeconds": 60}
+
+
+def _query(db_path, sql, params=()):
+    try:
+        uri = Path(db_path).absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+            return db.execute(sql, params).fetchall()
+    except (sqlite3.Error, OSError):
+        return []
+
+
+def jupyter_scheduler_busy(now, max_age_seconds, env):
+    data_dir = env.get("JUPYTER_DATA_DIR")
+    if not data_dir:
+        from jupyter_core.paths import jupyter_data_dir
+
+        data_dir = jupyter_data_dir()
+    # jupyter-scheduler stores start_time in milliseconds.
+    return bool(_query(
+        Path(data_dir, "scheduler.sqlite"),
+        "SELECT 1 FROM jobs WHERE status = 'IN_PROGRESS' AND start_time BETWEEN ? AND ? LIMIT 1",
+        (
+            (now.timestamp() - max_age_seconds) * 1000,
+            (now.timestamp() + CLOCK_SKEW_SECONDS) * 1000,
+        ),
+    ))
+
+
+def _started_within(text, now, max_age_seconds):
+    try:
+        started = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        age = (now - started).total_seconds()
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return -CLOCK_SKEW_SECONDS <= age <= max_age_seconds
+
+
+def scigent_busy(now, max_age_seconds, env):
+    home = env.get("NEURODESKTOP_T3_CODE_HOME") or os.path.join(
+        env.get("HOME") or os.path.expanduser("~"), ".t3"
+    )
+    rows = _query(
+        Path(home, "userdata", "statev2.sqlite"),
+        "SELECT r.requested_at FROM orchestration_v2_projection_runs r "
+        "JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id "
+        "WHERE r.status IN ('preparing', 'starting', 'running', 'waiting') "
+        "AND t.deleted_at IS NULL",
+    )
+    return any(_started_within(requested_at, now, max_age_seconds) for (requested_at,) in rows)
+
+
+SOURCES = {
+    "jupyter-scheduler": jupyter_scheduler_busy,
+    "scigent": scigent_busy,
+}
+
+
+def busy_sources(now, max_age_seconds, env):
+    return tuple(name for name, probe in SOURCES.items() if probe(now, max_age_seconds, env))
+
+
+def load_settings(path):
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+
+    def positive(value):
+        return type(value) in (int, float) and 0 < value < math.inf
+
+    return {key: raw[key] if positive(raw.get(key)) else default for key, default in DEFAULTS.items()}
+
+
+def _jupyter_server_extension_points():
+    return [{"module": "sciget_keepalive"}]
+
+
+def _load_jupyter_server_extension(serverapp):
+    from jupyter_server._tz import utcnow
+    from tornado.ioloop import PeriodicCallback
+
+    settings = load_settings(Path(__file__).with_name("keepalive.json"))
+    max_age_seconds = settings["maxHours"] * 3600
+    previous = ()
+
+    async def poll():
+        nonlocal previous
+        # Off the event loop: the home directory can be a slow NFS mount.
+        busy = await asyncio.get_running_loop().run_in_executor(
+            None, busy_sources, utcnow(), max_age_seconds, os.environ
+        )
+        if busy:
+            serverapp.web_app.settings["sciget_keepalive_last_activity"] = utcnow()
+        if busy != previous:
+            serverapp.log.info("sciget keepalive: busy sources: %s", ", ".join(busy) or "none")
+            previous = busy
+
+    PeriodicCallback(poll, settings["pollSeconds"] * 1000).start()
