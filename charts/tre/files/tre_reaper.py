@@ -6,6 +6,7 @@ import logging
 import os
 import signal
 
+from kubernetes_asyncio.client import ApiException
 from kubespawner.clients import load_config, shared_client
 from tre_db import session_role
 
@@ -33,6 +34,17 @@ def directory_digest(*directories):
     return digest.hexdigest()
 
 
+async def delete_pod(api, namespace, name, **options):
+    """Delete a pod. One that is gone already is no error."""
+    try:
+        await api.delete_namespaced_pod(
+            name, namespace, _request_timeout=API_TIMEOUT, **options
+        )
+    except ApiException as error:
+        if error.status != 404:
+            raise
+
+
 async def replace_pods(namespace, selector, seen):
     """Delete the pods that ran at the time `seen`, unless they already end.
 
@@ -49,9 +61,7 @@ async def replace_pods(namespace, selector, seen):
             continue
         if pod.metadata.creation_timestamp >= seen.replace(microsecond=0):
             continue
-        await api.delete_namespaced_pod(
-            pod.metadata.name, namespace, _request_timeout=API_TIMEOUT
-        )
+        await delete_pod(api, namespace, pod.metadata.name)
 
 
 class Reaper:
@@ -63,12 +73,29 @@ class Reaper:
         self.watched_directories = watched_directories
         self.loaded_digest = loaded_digest
 
+    async def _stop(self, api, username, pod_name):
+        try:
+            await delete_pod(api, self.namespace, pod_name, grace_period_seconds=0)
+        except Exception:
+            # One stuck pod must not shield the others or their database roles.
+            log.exception(
+                "TRE session not stopped, retrying: user=%s is not in allowedUsers, pod=%s",
+                username, pod_name,
+            )
+        else:
+            log.warning(
+                "TRE session stopped: user=%s is not in allowedUsers, pod=%s",
+                username, pod_name,
+            )
+
     async def stop_unlisted_sessions(self, api):
         """Delete pods of users who are not allowed; return roles of the others.
 
-        A pod that has ended does not count: its role is of no more use.
+        A pod that has ended does not count: its role is of no more use. Nor does
+        one that could not be deleted: it loses its role now, and the next pass
+        tries the pod again.
         """
-        roles = set()
+        roles, unlisted = set(), []
         pods = await api.list_namespaced_pod(
             self.namespace, label_selector=SESSION_SELECTOR, _request_timeout=API_TIMEOUT
         )
@@ -77,15 +104,10 @@ class Reaper:
             if username in self.allowed_users:
                 if pod.status.phase not in ("Succeeded", "Failed"):
                     roles.add(session_role(username))
-                continue
-            log.warning(
-                "TRE session stopped: user=%s is not in allowedUsers, pod=%s",
-                username, pod.metadata.name,
-            )
-            await api.delete_namespaced_pod(
-                pod.metadata.name, self.namespace, grace_period_seconds=0,
-                _request_timeout=API_TIMEOUT,
-            )
+            else:
+                unlisted.append(self._stop(api, username, pod.metadata.name))
+        # Together, so that slow deletions do not add up before the database's turn.
+        await asyncio.gather(*unlisted)
         return roles
 
     async def run_once(self, api):

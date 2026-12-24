@@ -52,6 +52,12 @@ class FakeKubeSpawner:
         return self.base_status
 
 
+class ApiException(Exception):
+    def __init__(self, status):
+        super().__init__(status)
+        self.status = status
+
+
 class HTTPClientError(Exception):
     def __init__(self, code):
         super().__init__(code)
@@ -84,7 +90,7 @@ def load():
         "psycopg2": psycopg2,
         "psycopg2.sql": psycopg2.sql,
         "kubernetes_asyncio": module("kubernetes_asyncio"),
-        "kubernetes_asyncio.client": module("kubernetes_asyncio.client"),
+        "kubernetes_asyncio.client": module("kubernetes_asyncio.client", ApiException=ApiException),
         "kubernetes_asyncio.client.models": module(
             "kubernetes_asyncio.client.models", V1EnvVar=Record, V1PodSpec=Record
         ),
@@ -277,6 +283,24 @@ class SessionPodTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(tre_spawner.session_url(None, {"status": {"podIP": ip}}), url)
 
 
+def fake_database(test, broker, *roles):
+    """`roles` are the rows of the reaper's query. Returns the roles it disables."""
+    disabled, cursor = [], mock.Mock()
+    cursor.fetchall.return_value = roles
+    cursor.fetchone.return_value = None
+
+    def disable(cursor, role):
+        if role == "stuck":
+            raise RuntimeError("stuck still has 1 open connections")
+        disabled.append(role)
+
+    for name, replacement in (("_run", lambda work: work(cursor)), ("_disable", disable)):
+        patch = mock.patch.object(broker, name, replacement)
+        patch.start()
+        test.addCleanup(patch.stop)
+    return disabled
+
+
 class DatabaseTest(unittest.IsolatedAsyncioTestCase):
     def test_role_names(self):
         self.assertRegex(tre_db.session_role("alice@example.org"), r"^tre_s_[0-9a-f]{24}$")
@@ -329,27 +353,10 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
         )  # fmt: skip
         connect.return_value.close.assert_called_once_with()
 
-    def fake_database(self, broker, *roles):
-        """`roles` are the rows of the reaper's query. Returns the roles it disables."""
-        disabled, cursor = [], mock.Mock()
-        cursor.fetchall.return_value = roles
-        cursor.fetchone.return_value = None
-
-        def disable(cursor, role):
-            if role == "stuck":
-                raise RuntimeError("stuck still has 1 open connections")
-            disabled.append(role)
-
-        for name, replacement in (("_run", lambda work: work(cursor)), ("_disable", disable)):
-            patch = mock.patch.object(broker, name, replacement)
-            patch.start()
-            self.addCleanup(patch.stop)
-        return disabled
-
     async def test_reaper_spares_only_live_sessions(self):
         broker = tre_db.SessionBroker("h", 1, "tre", None, {}, 3600)
-        disabled = self.fake_database(
-            broker, ("stuck", True, True), ("expired", True, True), ("orphan", True, False),
+        disabled = fake_database(
+            self, broker, ("stuck", True, True), ("expired", True, True), ("orphan", True, False),
             ("starting", True, False), ("pod", True, False), ("connected", False, False),
         )  # fmt: skip
         broker._starting = {"starting", "expired"}
@@ -363,7 +370,7 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_claim_lasts_only_while_a_start_is_in_flight(self):
         broker = tre_db.SessionBroker("h", 1, "tre", None, {}, 3600)
         role = tre_db.session_role("alice")
-        self.fake_database(broker, (role, True, False))
+        fake_database(self, broker, (role, True, False))
         no_pods = mock.AsyncMock(return_value=set())
         with mock.patch.object(tre_db, "rotate_statements", return_value=[]):
             await broker.open_session("alice")
@@ -380,7 +387,7 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
         """A pod that appears after the list was taken still has its claim."""
         broker = tre_db.SessionBroker("h", 1, "tre", None, {}, 3600)
         role = tre_db.session_role("alice")
-        self.fake_database(broker, (role, True, False))
+        fake_database(self, broker, (role, True, False))
         broker._starting = {role}
         finished = None
 
@@ -416,12 +423,13 @@ class ReaperTest(unittest.IsolatedAsyncioTestCase):
             "tre", {"alice"}, mock.AsyncMock(), [self.directory], tre_reaper.directory_digest(self.directory)
         )
 
-    async def test_pods_of_unlisted_users_are_deleted(self):
-        def pod(name, username, phase="Running"):
-            annotations = {"hub.jupyter.org/username": username} if username else None
-            return Record(metadata=Record(name=name, annotations=annotations), status=Record(phase=phase))
+    @staticmethod
+    def pod(name, username, phase="Running"):
+        annotations = {"hub.jupyter.org/username": username} if username else None
+        return Record(metadata=Record(name=name, annotations=annotations), status=Record(phase=phase))
 
-        api = mock.AsyncMock()
+    async def test_pods_of_unlisted_users_are_deleted(self):
+        pod, api = self.pod, mock.AsyncMock()
         api.list_namespaced_pod.return_value = Record(
             items=[pod("a", "alice"), pod("b", "bob", "Failed"), pod("m", "mallory"), pod("unknown", None)]
         )
@@ -434,6 +442,53 @@ class ReaperTest(unittest.IsolatedAsyncioTestCase):
         # bob's pod has ended, so nothing uses his role any more.
         self.assertEqual(roles, {tre_db.session_role("alice")})
 
+    async def test_a_pod_that_cannot_be_deleted_shields_nothing(self):
+        """Neither another pod nor any database role, its own included."""
+        users = ["stuck", "gone", "unreachable", "mallory"]
+        pods = {user: self.pod(user, user) for user in ("alice", *users)}
+        errors = {"stuck": ApiException(500), "gone": ApiException(404), "unreachable": asyncio.TimeoutError()}
+
+        async def delete(name, namespace, **options):
+            if name in errors:
+                raise errors[name]
+            del pods[name]
+
+        api = mock.Mock(delete_namespaced_pod=mock.AsyncMock(side_effect=delete))
+        api.list_namespaced_pod = mock.AsyncMock(side_effect=lambda *a, **o: Record(items=list(pods.values())))
+        self.reaper.broker = tre_db.SessionBroker("h", 1, "tre", None, {}, 3600)
+        roles = {user: tre_db.session_role(user) for user in ("alice", *users)}
+        disabled = fake_database(self, self.reaper.broker, *((role, True, False) for role in roles.values()))
+        with self.assertLogs("JupyterHub.tre") as logs:
+            await self.reaper.run_once(api)
+        self.assertEqual(disabled, [roles[user] for user in users])
+        self.assertEqual({c.args[0] for c in api.delete_namespaced_pod.await_args_list}, set(users))
+        for user in users:
+            [line] = [m.splitlines()[0] for m in logs.output if f"pod={user}" in m]
+            self.assertEqual("not stopped, retrying" in line, user in ("stuck", "unreachable"), line)
+
+        # The next pass tries again.
+        del errors["stuck"]
+        with self.assertLogs("JupyterHub.tre"):
+            await self.reaper.run_once(api)
+        self.assertNotIn("stuck", pods)
+
+    async def test_hanging_deletions_do_not_add_up(self):
+        """The database's turn comes after one time limit, not after one for each pod."""
+        waiting, all_waiting = set(), asyncio.Event()
+
+        async def delete(name, namespace, **options):
+            self.assertEqual(options["_request_timeout"], tre_reaper.API_TIMEOUT)
+            waiting.add(name)
+            if len(waiting) == 3:
+                all_waiting.set()
+            await all_waiting.wait()
+            raise asyncio.TimeoutError
+
+        api = mock.Mock(delete_namespaced_pod=delete)
+        api.list_namespaced_pod = mock.AsyncMock(return_value=Record(items=[self.pod(n, n) for n in "xyz"]))
+        with self.assertLogs("JupyterHub.tre"):
+            self.assertEqual(await asyncio.wait_for(self.reaper.stop_unlisted_sessions(api), 5), set())
+
     async def test_only_pods_that_ran_at_the_time_are_replaced(self):
         seen = datetime.datetime(2026, 1, 1, 12, 0, 30, 500000, tzinfo=datetime.timezone.utc)
 
@@ -444,12 +499,13 @@ class ReaperTest(unittest.IsolatedAsyncioTestCase):
 
         api = mock.AsyncMock()
         api.list_namespaced_pod.return_value = Record(
-            items=[pod("old", 29), pod("ending", 1, ending=seen), pod("same-second", 30), pod("new", 31)]
+            items=[pod("gone", 28), pod("old", 29), pod("ending", 1, ending=seen), pod("same-second", 30), pod("new", 31)]
         )
+        api.delete_namespaced_pod.side_effect = [ApiException(404), None]
         with mock.patch.object(tre_reaper, "load_config"), \
                 mock.patch.object(tre_reaper, "shared_client", return_value=api):  # fmt: skip
             await tre_reaper.replace_pods("tre", "app=x", seen)
-        self.assertEqual([c.args[0] for c in api.delete_namespaced_pod.await_args_list], ["old"])
+        self.assertEqual([c.args[0] for c in api.delete_namespaced_pod.await_args_list], ["gone", "old"])
 
     async def test_a_hanging_database_does_not_delay_a_removal(self):
         async def hang(list_roles):

@@ -382,7 +382,8 @@ the sync, and three in the worst normal case:
 | The hub notices it | up to 5 s |
 | The hub restarts, deletes the account and stops the session | 10 to 60 s |
 
-A connection that does not end at once is tried again every minute. **While the
+A pod or a connection that does not end at once is tried again every minute. A
+session whose pod cannot be deleted loses its database role all the same. **While the
 hub cannot start, or the Kubernetes API or the database cannot be reached, the
 removal waits.** Without the hub, two limits still hold: the kubelet ends the
 session at `tre.cull.maxAge` (12 hours by default), and the database role accepts
