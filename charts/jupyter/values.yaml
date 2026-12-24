@@ -106,8 +106,8 @@ disableDownloadUI:
 # activity, each for at most maxHours from its start. Also set
 # jupyterhub.custom.activityKeepalive.enabled so notebook pods load it.
 activityKeepalive:
-  enabled: false
-  maxHours: 24
+  enabled: true
+  maxHours: 168
   pollSeconds: 60
 
 omopStorage:
@@ -158,7 +158,7 @@ offlineScigetCatalog:
 jupyterhub:
   custom:
     activityKeepalive:
-      enabled: false
+      enabled: true
     # Bump when editing files/image_releases.py. The module is mounted from a
     # ConfigMap, so only a hub config change restarts the hub to load it.
     imageReleasesModuleRevision: "1"

@@ -86,6 +86,31 @@ class ProbeTest(unittest.TestCase):
         self.add_run(age=timedelta(days=-2))
         self.assertEqual(self.busy(), ())
 
+    def test_queued_run_is_idle(self):
+        self.add_run(status="queued")
+        self.assertEqual(self.busy(), ())
+
+    def test_scigent_probe_uses_the_recovery_index(self):
+        self.add_run()
+        self.execute(self.t3_db, "CREATE INDEX orchestration_v2_projection_runs_recovery_idx "
+                                 "ON orchestration_v2_projection_runs(status, thread_id) "
+                                 "WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')")
+        statements = []
+        real_connect = sqlite3.connect
+
+        def connect(*args, **kwargs):
+            db = real_connect(*args, **kwargs)
+            db.set_trace_callback(statements.append)
+            return db
+
+        with mock.patch.object(sqlite3, "connect", connect):
+            self.assertEqual(self.busy(), ("scigent",))
+        query = next(s for s in statements if "projection_runs" in s)
+        db = real_connect(self.t3_db)
+        plan = " ".join(row[3] for row in db.execute("EXPLAIN QUERY PLAN " + query))
+        db.close()
+        self.assertIn("orchestration_v2_projection_runs_recovery_idx", plan)
+
     def test_run_on_a_deleted_thread_is_idle(self):
         self.add_run(deleted_at="2030-01-02T11:30:00.000Z")
         self.assertEqual(self.busy(), ())
@@ -114,7 +139,7 @@ class ProbeTest(unittest.TestCase):
 
     def test_invalid_settings_fall_back_to_defaults(self):
         path = self.root / "keepalive.json"
-        defaults = {"maxHours": 24, "pollSeconds": 60}
+        defaults = {"maxHours": 168, "pollSeconds": 60}
         self.assertEqual(sciget_keepalive.load_settings(path), defaults)
         for text in ("{", "[]", '{"maxHours": 0, "pollSeconds": "5"}',
                      '{"maxHours": Infinity, "pollSeconds": true}'):
@@ -205,10 +230,12 @@ class HelmRenderTest(unittest.TestCase):
         return yaml.safe_load(next(s["helm"]["values"] for s in app["spec"]["sources"]
                                    if s.get("path") == "charts/jupyter"))
 
-    def test_configmap_is_opt_in_and_carries_the_settings(self):
-        self.assertEqual(self.configmaps(), [])
-        configmap, = self.configmaps("--set", "activityKeepalive.enabled=true,"
-                                              "activityKeepalive.maxHours=6,"
+    def test_configmap_is_on_by_default_and_carries_the_settings(self):
+        self.assertEqual(self.configmaps("--set", "activityKeepalive.enabled=false"), [])
+        configmap, = self.configmaps()
+        self.assertEqual(json.loads(configmap["data"]["keepalive.json"]),
+                         {"maxHours": 168, "pollSeconds": 60})
+        configmap, = self.configmaps("--set", "activityKeepalive.maxHours=6,"
                                               "activityKeepalive.pollSeconds=30")
         data = configmap["data"]
         self.assertEqual(json.loads(data["keepalive.json"]), {"maxHours": 6, "pollSeconds": 30})
@@ -218,12 +245,13 @@ class HelmRenderTest(unittest.TestCase):
 
     def test_apps_chart_passes_the_settings_to_the_chart_and_the_hub(self):
         values = self.child_values()
-        self.assertNotIn("activityKeepalive", values)
-        self.assertNotIn("activityKeepalive", values["jupyterhub"]["custom"])
-        values = self.child_values("--set", "jupyter.activityKeepalive.enabled=true,"
-                                            "jupyter.activityKeepalive.maxHours=6")
-        self.assertEqual(values["activityKeepalive"], {"enabled": True, "maxHours": 6})
+        self.assertEqual(values["activityKeepalive"], {"enabled": True})
         self.assertEqual(values["jupyterhub"]["custom"]["activityKeepalive"], {"enabled": True})
+        values = self.child_values("--set", "jupyter.activityKeepalive.maxHours=6")
+        self.assertEqual(values["activityKeepalive"], {"enabled": True, "maxHours": 6})
+        values = self.child_values("--set", "jupyter.activityKeepalive.enabled=false")
+        self.assertEqual(values["activityKeepalive"], {"enabled": False})
+        self.assertEqual(values["jupyterhub"]["custom"]["activityKeepalive"], {"enabled": False})
 
     def test_apps_chart_rejects_invalid_settings(self):
         for setting in ("maxHours=0", "maxHours=-1", "pollSeconds=0", "pollSeconds=soon", "enabled=yes"):

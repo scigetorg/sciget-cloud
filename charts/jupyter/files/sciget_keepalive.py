@@ -17,7 +17,7 @@ from pathlib import Path
 # A home directory can carry rows written on a node whose clock runs ahead.
 # Start times further in the future are ignored, or they would never expire.
 CLOCK_SKEW_SECONDS = 300
-DEFAULTS = {"maxHours": 24, "pollSeconds": 60}
+DEFAULTS = {"maxHours": 168, "pollSeconds": 60}
 
 
 def _query(db_path, sql, params=()):
@@ -63,8 +63,10 @@ def scigent_busy(now, max_age_seconds, env):
         Path(home, "userdata", "statev2.sqlite"),
         "SELECT r.requested_at FROM orchestration_v2_projection_runs r "
         "JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id "
-        "WHERE r.status IN ('preparing', 'starting', 'running', 'waiting') "
-        "AND t.deleted_at IS NULL",
+        # The first term repeats the predicate of T3's partial recovery index so
+        # SQLite uses it instead of scanning every run and its payload.
+        "WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting') "
+        "AND r.status <> 'queued' AND t.deleted_at IS NULL",
     )
     return any(_started_within(requested_at, now, max_age_seconds) for (requested_at,) in rows)
 
