@@ -9,8 +9,14 @@ import re
 import uuid
 
 
+def cache_name(dataset_id):
+    """Match sanitizeIdForCacheId in D2E v0.19.0-beta, which names the catalog."""
+    name = str(uuid.UUID(dataset_id)).replace("-", "_")
+    return f"_{name}" if name[0].isdigit() else name
+
+
 def build_cache(conn, dataset_id):
-    cache = str(uuid.UUID(dataset_id)).replace("-", "_")
+    cache = cache_name(dataset_id)
     target = f'"{cache}".d2e_training'
 
     def execute(statement):
@@ -48,7 +54,7 @@ def build_cache(conn, dataset_id):
 
 
 def index_cache(conn, dataset_id):
-    cache = str(uuid.UUID(dataset_id)).replace("-", "_")
+    cache = cache_name(dataset_id)
 
     def execute(statement):
         return conn.execute(statement, prepare=False)

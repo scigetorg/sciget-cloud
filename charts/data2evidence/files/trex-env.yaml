@@ -7,6 +7,9 @@ PLUGINS_PATH: /usr/src/data/plugins
 # defaults must stay after the bundled plugins.
 PLUGINS_DEV_PATH: /usr/src/plugins-dev:/usr/src/bundled-plugins:/usr/src/chart-plugins
 D2E_COMPAT: "true"
+# The pinned image cannot load the realtime migrations, and the gateway never
+# exposes realtime. This upstream switch skips that service only.
+TREX_REALTIME_DISABLED: "true"
 TPM_USE_NODE_MODULES: "false"
 TREX_EXTENSIONS_PATH: /usr/src/node_modules/@trex
 TREX_POOL_SIZE: "32"

@@ -148,6 +148,8 @@ class Data2EvidenceHelmRenderTest(unittest.TestCase):
         self.assertIn("https://d2e.example.org/d2e/portal/login-callback",
                       env["TREX_OIDC_CLIENT_REDIRECT_URIS"].split(","))
         self.assertEqual(env["TREX_IDP_ENABLED"], "true")
+        # Trex only accepts the exact string "true".
+        self.assertEqual(env["TREX_REALTIME_DISABLED"], "true")
         self.assertIn("TREX_ROOT_KEY", env)
         self.assertIn("TREX__SERVICE_ROLE_KEY", env)
         self.assertIn("alp", json.loads(env["POSTGRES_MANAGE_USERS"]))

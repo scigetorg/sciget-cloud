@@ -1,0 +1,108 @@
+---
+title: "`r jsonlite::fromJSON(file.path(params$bundle, 'definition.json'))$title`"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+    self_contained: true
+params:
+  bundle: null
+  reference: false
+---
+
+```{css, echo=FALSE}
+body { max-width: 50rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; color: #1b1b1b; background: #fff; }
+table { border-collapse: collapse; margin: 1rem 0; }
+caption { text-align: left; font-weight: 600; padding: .3rem 0; }
+th, td { border-bottom: 1px solid #ccc; padding: .3rem .8rem .3rem 0; text-align: left; vertical-align: top; }
+pre { background: #f5f5f5; padding: 1rem; overflow-x: auto; font-size: .85rem; }
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+read <- function(name) read.csv(file.path(params$bundle, paste0(name, ".csv")), colClasses = "character")
+show <- function(x, names, caption) knitr::kable(x, col.names = names, caption = caption, row.names = FALSE)
+d <- jsonlite::fromJSON(file.path(params$bundle, "definition.json"))
+attrition <- read("attrition")
+characteristics <- read("characteristics")
+age <- read("age_summary")
+conditions <- read("index_day_conditions")
+repeats <- read("repeat_records")
+checks <- read("checks")
+overall <- repeats[repeats$sex == "All", ]
+```
+
+**Synthetic training data. Descriptive study. Not evidence about patients or
+treatment.** `r if (params$reference) "This run uses the reference definition, and its results match the reference." else "This run uses a modified definition, so there are no reference results to compare it with."`
+
+## Question
+
+Who has a first recorded exposure to drug concept `r d$index_drug_concept_id`,
+which listed conditions start on the same day, and how many people have another
+record of the same drug within `r d$follow_up_days` days?
+
+## Main result
+
+`r age$people` people were eligible, with a median age of `r age$median` years at
+the first record. Another record followed within `r d$follow_up_days` days for
+`r overall$people` of `r overall$denominator` people (`r overall$percent`%).
+
+## Who was included
+
+- **Index date:** each person's earliest record of drug concept `r d$index_drug_concept_id`. It is chosen before the other rules are applied.
+- **Before the index date:** at least `r d$prior_observation_days` days observed.
+- **After the index date:** at least `r d$follow_up_days` days observed.
+- **Concepts:** exact matches only, without descendants or combination products.
+
+```{r}
+show(attrition, c("Step", "Rule", "People", "Excluded at this step"), "Attrition")
+```
+
+## Who they were
+
+```{r}
+show(characteristics, c("Characteristic", "Group", "People", "Out of", "Percent"), "Characteristics at the index date")
+show(age, c("People", "Lower quartile", "Median", "Upper quartile"), "Age in completed years at the index date")
+```
+
+## Conditions that start on the index date
+
+These conditions were chosen after looking at the data, so this table is
+exploratory. A person can appear in several rows. A shared date does not show why
+a drug was recorded.
+
+```{r}
+show(conditions, c("Concept ID", "Condition", "People", "Out of", "Percent"), "Listed conditions on the index date")
+```
+
+## Another record of the same drug
+
+A person counts once if they have another record on days 1 to
+`r d$follow_up_days`. Records on the index date itself do not count.
+
+```{r}
+show(repeats, c("Sex", "People with another record", "Out of", "Percent"), "Another record during follow-up")
+```
+
+## Limits
+
+- **The data are simulated.** The patterns come from the simulator's rules. For example, a low age at first aspirin record is not a guide to care. Aspirin is generally avoided in children because of Reye's syndrome.
+- **Nothing here is causal.** There is no comparison group and no adjustment. The groups by sex are described, not tested.
+- **A record is not use.** A drug record does not show that anyone took the drug. "First" means first in this dataset.
+- **Requiring follow-up selects people.** The rule uses information from after the index date, so the results describe only people observed for the whole period.
+- **Links are incomplete.** Most events have no matching visit, so visits are not used. The dataset has 2,649 observation periods that belong to nobody, and these are left out.
+- **Dates can fall outside observation.** Some conditions in this dataset start outside their person's observation period.
+- **Small counts are hidden, not made anonymous.** Counts from 1 to 4 are suppressed or stop the run. Comparing several versions of a study could still reveal a small group. This is a training rule, not an approval to release real data.
+
+## Checks
+
+```{r}
+show(checks, c("Check", "Observed", "Expected"), "Checks passed before publication")
+```
+
+## Cohort definition as run
+
+```{r comment=NA}
+cat(readLines(file.path(params$bundle, "cohort.sql")), sep = "\n")
+```
