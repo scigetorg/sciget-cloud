@@ -12,11 +12,14 @@ that loads the GA4/gtag snippet. It also mounts a `page.html` override that embe
 the static page in Hub pages as a hidden frame. The snippet honors browser Do Not
 Track before loading gtag.
 
-Do not load gtag in a Hub page. gtag reports the address and later address changes
-of the page it runs in, and Hub addresses contain usernames and OAuth codes. In the
-static page it can only see `/hub/static/ga4.html`, and it reports the page address
-as `/`. GA4 therefore counts visits per host, not per Hub page. The Hub admin page
-is not counted.
+Do not load gtag in a Hub page. gtag reports the address, address changes, and
+referrer of the page it runs in, and Hub addresses contain usernames and OAuth
+codes. The static page has a neutral address, and it loads gtag only inside the
+frame. This separation relies on how gtag behaves today: the browser does not stop
+a script in a same-origin frame from reading the Hub page around it.
+
+The snippet reports the page address as `/`, so GA4 counts visits per host, not per
+Hub page. The Hub admin page is not counted.
 
 Keep this separate from the Prometheus-based JupyterHub user-count analytics
 below: GA4 measures browser page views by host, while `jupyter-analytics`

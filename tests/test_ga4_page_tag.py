@@ -15,13 +15,16 @@ import yaml
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 EXAMPLE = REPO_ROOT / "examples" / "openstack-magnum"
 
-# Runs the tag in a stub page and prints the gtag() calls it queued.
+# Runs the tag in a stub page. Prints the scripts it loaded and the gtag() calls it queued.
 NODE_HARNESS = """
-const { navigator, script } = JSON.parse(require("fs").readFileSync(0, "utf8"));
+const { navigator, referrer, script, topLevel } = JSON.parse(require("fs").readFileSync(0, "utf8"));
 const window = { location: new URL("https://play.example.org/hub/static/ga4.html?v=1") };
-const document = { createElement: () => ({}), head: { appendChild() {} } };
+window.top = topLevel ? window : {};
+const scripts = [];
+const document = { referrer, createElement: () => ({}), head: { appendChild: (el) => scripts.push(el.src) } };
 new Function("window", "document", "navigator", script)(window, document, navigator);
-console.log(JSON.stringify((window.dataLayer || []).map((args) => Array.from(args))));
+const calls = (window.dataLayer || []).map((args) => Array.from(args));
+console.log(JSON.stringify({ scripts, calls }));
 """
 
 
@@ -51,11 +54,13 @@ class Ga4PageTagTest(unittest.TestCase):
         cls.hub_page = next(content for path, content in files.items() if path.endswith("/page.html"))
         cls.tag_page = files["/usr/local/share/jupyterhub/static/ga4.html"]
 
-    def _gtag_calls(self, navigator: dict | None = None) -> list[list]:
+    def _run_tag(self, *, navigator=None, referrer="https://play.example.org/", top_level=False) -> dict:
         script = re.search(r"<script>(.*?)</script>", self.tag_page, re.DOTALL).group(1)
         proc = subprocess.run(
             ["node", "-e", NODE_HARNESS],
-            input=json.dumps({"navigator": navigator or {}, "script": script}),
+            input=json.dumps(
+                {"navigator": navigator or {}, "referrer": referrer, "script": script, "topLevel": top_level}
+            ),
             capture_output=True,
             text=True,
             check=True,
@@ -72,18 +77,32 @@ class Ga4PageTagTest(unittest.TestCase):
         self.assertIn('referrerpolicy="origin"', frame)
 
     def test_tag_reports_only_the_host(self):
-        command, measurement_id, params = self._gtag_calls()[-1]
+        command, measurement_id, params = self._run_tag()["calls"][-1]
         self.assertEqual((command, measurement_id), ("config", "G-TEST1234"))
         self.assertEqual(params["page_location"], "https://play.example.org/")
 
     def test_tag_denies_user_data_before_config(self):
-        calls = self._gtag_calls()
+        calls = self._run_tag()["calls"]
         commands = [call[0] for call in calls]
         self.assertLess(commands.index("consent"), commands.index("config"))
         self.assertEqual(calls[commands.index("consent")][2]["ad_user_data"], "denied")
 
-    def test_do_not_track_disables_the_tag(self):
-        self.assertEqual(self._gtag_calls({"doNotTrack": "1"}), [])
+    def test_tag_loads_in_the_frame(self):
+        for referrer in ("https://play.example.org/", ""):
+            with self.subTest(referrer):
+                self.assertEqual(len(self._run_tag(referrer=referrer)["scripts"]), 1)
+
+    def test_tag_does_not_load_anywhere_else(self):
+        hub_address = "https://play.example.org/hub/spawn-pending/jo.citizen@example.org?_xsrf=secret"
+        cases = {
+            "opened by a link": {"top_level": True},
+            "opened after a Hub page": {"top_level": True, "referrer": hub_address},
+            "framed without the referrer policy": {"referrer": hub_address},
+            "do not track": {"navigator": {"doNotTrack": "1"}},
+        }
+        for name, case in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self._run_tag(**case), {"scripts": [], "calls": []})
 
 
 if __name__ == "__main__":

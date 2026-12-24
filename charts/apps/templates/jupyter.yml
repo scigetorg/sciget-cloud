@@ -742,6 +742,12 @@ values: |
                 <title>JupyterHub</title>
                 <script>
                   (function () {
+                    // Google also gets the referrer. Run only in the frame above, which
+                    // sends the origin alone, and not when a link opens this page.
+                    if (window === window.top ||
+                        (document.referrer && document.referrer !== window.location.origin + "/")) {
+                      return;
+                    }
                     var dnt = navigator.doNotTrack || window.doNotTrack || navigator.msDoNotTrack;
                     if (dnt === "1" || dnt === "yes") {
                       return;
