@@ -182,16 +182,10 @@ class Quiet(web.RequestHandler):
 
 
 class Forward(Quiet):
-    """Passes a request to the hub proxy and streams the answer back."""
+    """Passes a request to the hub proxy and streams the answer back.
 
-    def request_headers(self):
-        raise NotImplementedError
-
-    def answer_headers(self, headers):
-        raise NotImplementedError
-
-    def upstream_uri(self):
-        raise NotImplementedError
+    A subclass has upstream_uri(), request_headers() and answer_headers(headers).
+    """
 
     def acceptable(self, headers):
         return True
