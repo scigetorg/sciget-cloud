@@ -727,29 +727,56 @@ values: |
           mountPath: /usr/local/etc/jupyterhub/templates/page.html
           stringData: |
             {% extends "scigethub_page.html" %}
-            {% block scripts %}
+            {# gtag.js reports the address of the page that loads it, and Hub addresses
+               contain usernames and OAuth codes. Load it only in the page below. #}
+            {% block footer %}
               {{ "{{ super() }}" }}
-              <script>
-                (function () {
-                  var dnt = navigator.doNotTrack || window.doNotTrack || navigator.msDoNotTrack;
-                  if (dnt === "1" || dnt === "yes") {
-                    return;
-                  }
-                  window.dataLayer = window.dataLayer || [];
-                  window.gtag = window.gtag || function () {
-                    window.dataLayer.push(arguments);
-                  };
-                  var script = document.createElement("script");
-                  script.async = true;
-                  script.src = "https://www.googletagmanager.com/gtag/js?id={{ $ga4MeasurementId }}";
-                  document.head.appendChild(script);
-                  window.gtag("js", new Date());
-                  window.gtag("config", "{{ $ga4MeasurementId }}", {
-                    cookie_domain: "auto"
-                  });
-                })();
-              </script>
-            {% endblock scripts %}
+              <iframe src="{{ "{{ static_url('ga4.html') }}" }}" referrerpolicy="origin" hidden></iframe>
+            {% endblock footer %}
+        ga4.html:
+          mountPath: /usr/local/share/jupyterhub/static/ga4.html
+          stringData: |
+            <!DOCTYPE html>
+            <html lang="en">
+              <head>
+                <title>JupyterHub</title>
+                <script>
+                  (function () {
+                    // Google also gets the referrer. Run only in the frame above, which
+                    // sends the origin alone, and not when a link opens this page.
+                    if (window === window.top ||
+                        (document.referrer && document.referrer !== window.location.origin + "/")) {
+                      return;
+                    }
+                    var dnt = navigator.doNotTrack || window.doNotTrack || navigator.msDoNotTrack;
+                    if (dnt === "1" || dnt === "yes") {
+                      return;
+                    }
+                    window.dataLayer = window.dataLayer || [];
+                    window.gtag = function () {
+                      window.dataLayer.push(arguments);
+                    };
+                    var script = document.createElement("script");
+                    script.async = true;
+                    script.src = "https://www.googletagmanager.com/gtag/js?id={{ $ga4MeasurementId }}";
+                    document.head.appendChild(script);
+                    window.gtag("consent", "default", {
+                      ad_storage: "denied",
+                      ad_user_data: "denied",
+                      ad_personalization: "denied"
+                    });
+                    window.gtag("js", new Date());
+                    window.gtag("config", "{{ $ga4MeasurementId }}", {
+                      cookie_domain: "auto",
+                      allow_google_signals: false,
+                      allow_ad_personalization_signals: false,
+                      page_location: window.location.origin + "/"
+                    });
+                  })();
+                </script>
+              </head>
+              <body></body>
+            </html>
 {{- end }}
       config:
         # JupyterHub captures this deadline before KubeSpawner loads the
