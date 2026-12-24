@@ -1,0 +1,203 @@
+# Sealed trusted research environment hub. docs/tre-hub.md is the contract.
+# The defaults do not render: every empty value below is required.
+
+# Must be cilium. charts/apps forwards network.cni.
+cni: standard
+
+# Public host of the TRE hub, and the host of the existing hub it must differ from.
+domain: ""
+existingHubHost: ""
+
+# ACME contact for the TLS certificate.
+email: ""
+
+# The only accounts that may log in, as the identity provider names them.
+allowedUsers: []
+
+# The session image (images/tre-desktop), as name@sha256:digest. There is one.
+image: ""
+
+# Encrypted StorageClass for every volume: workspaces, hub, database, audit log.
+storageClassName: ""
+
+# Size of the hub's own database volume.
+hubStorageSize: 1Gi
+
+# Placement of the gate and the database. Hub and proxy: jupyterhub.*.nodeSelector.
+nodeSelector: {}
+
+# Stamped into cdm.tre_metadata.
+dataClassification: synthetic-and-open-only
+
+identityProvider:
+  # Opened by the browser.
+  authorizeUrl: ""
+  # Called by the hub. A *.svc.cluster.local host is reached inside the cluster
+  # at podLabels; any other host must use https and is allowed by name.
+  tokenUrl: http://hub.jupyter.svc.cluster.local:8081/hub/api/oauth2/token
+  userdataUrl: http://hub.jupyter.svc.cluster.local:8081/hub/api/user
+  podLabels:
+    app: jupyterhub
+    component: hub
+  usernameClaim: name
+  scope: []
+  loginService: SciGet Cloud
+
+session:
+  nodeSelector: {}
+  workspaceSize: 20Gi
+  gateway:
+    resources:
+      requests: { cpu: "1", memory: 1Gi }
+      limits: { cpu: "2", memory: 2Gi, ephemeral-storage: 1Gi }
+  desktop:
+    resources:
+      requests: { cpu: "1", memory: 4Gi }
+      limits: { cpu: "4", memory: 16Gi, ephemeral-storage: 10Gi }
+  # Limits set on each session's database role. tempFileLimit is per connection.
+  # The chart refuses values with which all sessions together could put more than
+  # half of postgres.dataSize into temporary files. These allow 8 researchers.
+  database:
+    connectionLimit: 5
+    statementTimeout: 30min
+    tempFileLimit: 512MB
+
+postgres:
+  image: postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
+  dataSize: 50Gi
+  # At least 50Gi: the server stops at 90%, and the rest must hold what is still
+  # logged until it has stopped. docs/tre-hub.md has the arithmetic.
+  auditSize: 50Gi
+  resources:
+    requests: { cpu: 500m, memory: 2Gi }
+    limits: { cpu: "4", memory: 8Gi }
+  # Load a small CDM generated with generate_series. Test clusters only.
+  testFixture: false
+
+ingress:
+  className: traefik
+  controllerNamespace: traefik
+
+tls:
+  acmeServer: https://acme-v02.api.letsencrypt.org/directory
+
+# Secrets come from exactly one place: SOPS-decrypted `secrets`, or Secrets the
+# operator created beforehand (tre/tre-secrets and tre-data/tre-data-secrets).
+# docs/tre-hub.md lists the keys.
+useExistingSecrets: false
+secrets: {}
+
+# Upstream chart. Only the paths listed in templates/_guards.tpl may be changed;
+# any other change fails to render.
+jupyterhub:
+  rbac:
+    # templates/hub-rbac.yaml grants less.
+    create: false
+  hub:
+    image:
+      name: quay.io/jupyterhub/k8s-hub
+      tag: 4.4.5@sha256:6ce210488f5598e2dd5130d82e84d9f74b72538b66895861240bd84926ec50bd
+    config:
+      # The upstream chart puts these three in its own Secret and generates them
+      # when unset, which would differ on every ArgoCD render. They are public
+      # and never used: tre_hub.py and proxy.chp.extraEnv replace them.
+      JupyterHub:
+        admin_access: false
+        # Refuses every login, in case tre_hub.py did not run.
+        authenticator_class: "null"
+        cookie_secret: "0000000000000000000000000000000000000000000000000000000000000000"
+      ConfigurableHTTPProxy:
+        auth_token: public-placeholder
+      CryptKeeper:
+        keys: ["0000000000000000000000000000000000000000000000000000000000000000"]
+    db:
+      # SQLite on the volume of templates/hub-storage.yaml. The upstream chart's
+      # own volume would need its StorageClass set separately.
+      type: other
+      url: sqlite:///jupyterhub.sqlite
+      upgrade: true
+    extraPodSpec:
+      # Ask for the full name first. With the usual ndots:5 the search list comes
+      # first, and the DNS rule refuses a node's search domain, which ends the
+      # lookup before the full name is tried.
+      dnsConfig:
+        options: [{ name: ndots, value: "1" }]
+    networkPolicy:
+      enabled: false
+    containerSecurityContext:
+      readOnlyRootFilesystem: true
+    extraEnv:
+      PYTHONDONTWRITEBYTECODE: "1"
+    extraVolumes:
+      - name: tre-hub
+        configMap: { name: tre-hub }
+      - name: tre-secrets
+        secret: { secretName: tre-secrets, defaultMode: 288 } # 0440
+      - name: tmp
+        emptyDir: {}
+      - name: hub-db-dir
+        persistentVolumeClaim: { claimName: hub-db-dir }
+    extraVolumeMounts:
+      - { name: hub-db-dir, mountPath: /srv/jupyterhub }
+      - { name: tre-hub, mountPath: /etc/tre/hub, readOnly: true }
+      - { name: tre-secrets, mountPath: /etc/tre/secrets, readOnly: true }
+      - { name: tmp, mountPath: /tmp }
+    extraConfig:
+      tre: |
+        import sys
+
+        sys.path.insert(0, "/etc/tre/hub")
+        from tre_hub import configure
+
+        configure(c, max_age_seconds=get_config("cull.maxAge"))
+  proxy:
+    service:
+      type: ClusterIP
+    chp:
+      image:
+        name: quay.io/jupyterhub/configurable-http-proxy
+        tag: 5.4.0@sha256:7977d796d372642aa9eb962ff36590b3019f8f24493fcf9f1d07d2c81e8e6080
+      # The proxy has no DNS, so it finds the hub by Service address.
+      defaultTarget: http://$(HUB_SERVICE_HOST):$(HUB_SERVICE_PORT)
+      errorTarget: http://$(HUB_SERVICE_HOST):$(HUB_SERVICE_PORT)/hub/error
+      networkPolicy:
+        enabled: false
+      containerSecurityContext:
+        readOnlyRootFilesystem: true
+      extraEnv:
+        # The upstream chart fixes CONFIGPROXY_AUTH_TOKEN to its own Secret, so
+        # copy ours over it before the proxy reads its environment.
+        TRE_PROXY_AUTH_TOKEN:
+          valueFrom:
+            secretKeyRef: { name: tre-secrets, key: proxy-auth-token }
+        NODE_OPTIONS: --import=data:text/javascript,process.env.CONFIGPROXY_AUTH_TOKEN=process.env.TRE_PROXY_AUTH_TOKEN
+      extraPodSpec:
+        automountServiceAccountToken: false
+  singleuser:
+    # tre_spawner.py writes the whole session pod; nothing here reaches it.
+    image:
+      name: ""
+      tag: ""
+    storage:
+      type: none
+    cloudMetadata:
+      blockWithIptables: false
+    networkPolicy:
+      enabled: false
+  scheduling:
+    userScheduler:
+      enabled: false
+    userPlaceholder:
+      enabled: false
+  prePuller:
+    hook:
+      enabled: false
+    continuous:
+      enabled: false
+  cull:
+    enabled: true
+    # Idle seconds, measured by the proxy. Then the longest a session may live;
+    # its database role expires at the same age.
+    timeout: 10800
+    every: 300
+    maxAge: 43200

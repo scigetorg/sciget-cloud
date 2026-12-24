@@ -188,12 +188,13 @@ functions. No `dblink`, FDW or untrusted language is installed.
 
 Postgres runs with `log_statement=all`, connection and disconnection logging,
 and a line prefix carrying time, role, database and client address.
-`auto_explain` logs nested statements, so SQL built at run time inside a `DO`
-block is recorded too. Connections require TLS. The logging collector writes to a dedicated audit volume in `tre-data`. These logs
+`auto_explain` logs nested statements, and session roles cannot use PL/pgSQL,
+so they cannot run `DO` blocks that would hide a statement from the log. Connections require TLS. The logging collector writes to a dedicated audit volume in `tre-data`. These logs
 hold researcher-typed values, so they do not go to the shared log pipeline,
-and session pods and `tre-data` are excluded from it. If the audit volume
-reaches its limit, Postgres stops within seconds and refuses to start, so no
-statement runs unlogged. Durable, access-controlled evidence storage arrives
+and session pods and `tre-data` are excluded from it. A watchdog stops
+Postgres within seconds when the audit volume nears its limit, and it refuses
+to start above that. This is a margin, not a guarantee: writes between two
+checks are not covered. Durable, access-controlled evidence storage arrives
 with the airlock.
 
 The `data_classification` stamp is a value. The first deployment keeps
@@ -237,8 +238,361 @@ inside `desktop` and from a browser:
    refused.
 6. The session role can read the CDM; cannot write, create large objects,
    connect to another database, or assume the group role; expires; and cannot
-   log in after the session stops. Statements, including those inside `DO`
-   blocks and prepared statements, appear in the audit log under the session
-   role. No password appears in any log.
+   log in after the session stops. A `DO` block is refused. Statements,
+   including prepared statements and those run through a function, appear in
+   the audit log under the session role. No password appears in any log.
 7. Removing a user from the allowlist ends their session and access.
 8. The workspace survives a restart and cannot be mounted from `jupyter`.
+
+## Operating
+
+### Requirements
+
+- Cilium 1.19 or later with network policy enforcement. The DNS rules use the
+  `**.` pattern, which older versions read as one label, so no name would resolve.
+- The cluster domain `cluster.local`, and an API server on port 443 or 6443.
+- cert-manager, and Traefik as the ingress controller, with a `websecure` entry
+  point.
+- An encrypted StorageClass.
+- A DNS record for the TRE host that points at the ingress.
+- A session image digest, printed by the `tre-desktop` image workflow.
+
+### Enable the hub
+
+`examples/omop-vre/tre.yaml` is a complete example of the values.
+
+1. Leave the TRE off. Sync the `argo` and `monitoring` Applications. The first
+   lets ArgoCD deploy into the two new namespaces. The second keeps the logs of the
+   sessions and the database out of the shared log store.
+2. Check that Alloy runs with that exclusion. The restart rules out a pod that
+   still has the old configuration. The `grep` must print the rule:
+
+   ```bash
+   kubectl -n monitoring get configmap monitoring-alloy \
+     -o jsonpath='{.data.config\.alloy}' | grep 'tre-data;.*|tre;singleuser-server'
+   kubectl -n monitoring rollout restart daemonset/monitoring-alloy
+   kubectl -n monitoring rollout status daemonset/monitoring-alloy
+   ```
+
+3. If the existing hub is the login, create the Secret `jupyter/tre-oauth-secret`
+   (see [Secrets](#secrets)). Without it, that hub starts, prints
+   `login to the TRE hub is OFF`, and does not know the TRE. Create the Secret and
+   run `kubectl -n jupyter rollout restart deployment/hub` to correct that.
+4. Add the `tre` block to the cluster's `server.yaml` and set
+   `tre.enabled: true`. With `tre.useExistingSecrets`, also set
+   `appAutoSync.tre: false` for now.
+5. Sync `apps`, then `jupyter`. **With `tre.jupyterhubAuth.enabled`, this restarts
+   the existing hub.** Its Deployment has the strategy `Recreate`, so login and the
+   hub pages are away until the new pod is ready. Servers that run continue.
+   Choose a quiet time. Turning the option off restarts that hub again.
+6. With `tre.useExistingSecrets`, create the namespaces and then the Secrets.
+   The chart owns both namespaces, with their Pod Security labels and their
+   protection against deletion, so do not create them by hand:
+
+   ```bash
+   argocd app sync tre --resource :Namespace:tre --resource :Namespace:tre-data
+   ```
+
+   Then create `tre/tre-secrets` and `tre-data/tre-data-secrets`, and remove
+   `appAutoSync.tre`. If a full sync ran first, the pods wait for the Secrets. Sync
+   `tre` again if that took more than ten minutes.
+7. Sync `tre`.
+8. Run the live tests under [Tests](#tests).
+
+`charts/tre` refuses every change under `jupyterhub:` other than resources, node
+selectors and the culling times. `tre.hub`, `tre.proxy` and `tre.cull` set those,
+and `tre.hub.storage` sets the size of the hub's database volume.
+
+ArgoCD creates the namespaces first, then the network policies, then Secrets and
+ConfigMaps, then the workloads, and the Ingress last.
+
+### Secrets
+
+Set exactly one of these:
+
+- `tre.useSecretsFile: true` reads the SOPS file `secrets/tre.yaml` of the
+  cluster. All keys go under `secrets:`.
+- `tre.useExistingSecrets: true` uses Secrets that you create in step 6 above,
+  `tre/tre-secrets` and `tre-data/tre-data-secrets`.
+
+| Key in the SOPS file | Key in `tre-secrets` | Key in `tre-data-secrets` |
+|---|---|---|
+| `hubCookieSecret` | `cookie-secret` | |
+| `proxyAuthToken` | `proxy-auth-token` | |
+| `gateApiToken` | `gate-api-token` | |
+| `oauthClientId` | `oauth-client-id` | |
+| `oauthClientSecret` | `oauth-client-secret` | |
+| `postgresBrokerPassword` | `postgres-broker-password` | `postgres-broker-password` |
+| `postgresOwnerPassword` | | `postgres-owner-password` |
+| `postgresSuperuserPassword` | | `postgres-superuser-password` |
+
+Generate each value with `openssl rand -hex 32`. The cookie secret must have
+exactly 64 hexadecimal characters. The others need at least 32 characters (the
+OAuth client secret 16), with no space or line break. The hub and the database
+check this when they start, and their log names a key that is wrong.
+
+With `tre.jupyterhubAuth.enabled: true`, `oauthClientId` is `service-tre`, and
+the Secret `jupyter/tre-oauth-secret` holds the same value as
+`oauthClientSecret` under the key `client-secret`.
+
+After a change, the hub restarts itself. If the proxy still has the old token,
+the hub deletes the proxy pod, and the next one reads the new token. The hub may
+restart once more until then, and open desktops reconnect. This works in both
+modes. With `tre.useSecretsFile`, the gate and the database restart too. With
+`tre.useExistingSecrets`, ArgoCD does not see the change, so restart them:
+
+```bash
+kubectl -n tre rollout restart deployment/tre-gate          # gate-api-token
+kubectl -n tre-data rollout restart statefulset/tre-postgres # a postgres-* key
+```
+
+### Database encryption
+
+The database accepts connections with TLS only. cert-manager issues its
+self-signed certificate in `tre-data`. The hub and the sessions use
+`sslmode=require` with `channel_binding=require` (`PGSSLMODE` and
+`PGCHANNELBINDING` in the session). Channel binding ties the password exchange
+to the certificate, so a server that does not already know the role's password
+verifier cannot pose as the database. No CA has to be copied out of `tre-data`,
+and the expiry of the certificate has no effect.
+
+**Java clients** need their own settings, because pgJDBC ignores the `PG*`
+variables. Without them, the driver may fall back to a connection without that
+proof, or without TLS, which the database refuses. Use pgJDBC 42.7.15 or later.
+Versions before 42.7.7 do not enforce `channelBinding=require` (CVE-2025-49146).
+Put the options in the URL, with the values of `PGHOST`, `PGUSER` and
+`PGPASSWORD`:
+
+```text
+jdbc:postgresql://<PGHOST>:5432/tre?sslmode=require&channelBinding=require
+```
+
+### Add or remove a researcher
+
+Edit `tre.allowedUsers` and sync. Use the name that the login provider reports,
+in lower case. Sessions of listed researchers continue.
+
+A removed researcher loses the account, the login, the session and the database
+role when the hub restarts with the new list. This takes about two minutes after
+the sync, and three in the worst normal case:
+
+| Step | Time |
+|---|---|
+| The kubelet updates the mounted list | up to 90 s |
+| The hub notices it | up to 5 s |
+| The hub restarts, deletes the account and stops the session | 10 to 60 s |
+
+A connection that does not end at once is tried again every minute. **While the
+hub cannot start, or the Kubernetes API or the database cannot be reached, the
+removal waits.** Without the hub, two limits still hold: the kubelet ends the
+session at `tre.cull.maxAge` (12 hours by default), and the database role accepts
+no new login after the same time. To end a session at once, whatever the hub
+does:
+
+```bash
+kubectl -n tre get pods -l component=singleuser-server \
+  -o custom-columns='POD:.metadata.name,USER:.metadata.annotations.hub\.jupyter\.org/username'
+kubectl -n tre delete pod <pod> --grace-period=0
+```
+
+The researcher can start a new one until the hub has the new list. The workspace
+volume `claim-<name>` stays until you delete it.
+
+### Read the audit log
+
+Each record starts with a line that has the time, session role, database and
+client address. Further lines of the same record start with a tab. Only cluster
+operators can read the volume:
+
+```bash
+kubectl -n tre-data exec tre-postgres-0 -c postgres -- \
+  sh -c 'cat /var/log/tre-audit/*.log' | awk '/^time=/{show=/ role=tre_s_/} show'
+```
+
+A statement appears when it arrives (`statement:` or `execute`). When it has
+finished, it appears again with its plan and `Query Text:`. A statement that a
+function such as `query_to_xml` runs appears only in the second form. If it fails,
+its text is in the context of the error.
+
+Sessions cannot run `DO` blocks or create functions, because only `tre_owner` may
+use PL/pgSQL. A `DO` block could catch the error of a statement inside it, and
+that statement would leave no record.
+
+The second record costs time and space. Measured with one `pgbench` client on the
+synthetic data of a test server, on a local disk:
+
+| Statement | Time without and with `auto_explain` | Log per statement without and with |
+|---|---|---|
+| Lookup by index | 0.11 ms, 0.13 ms | 160 bytes, 450 bytes |
+| Aggregate over 200,000 rows | 26 ms, 28 ms (runs differ by 3 ms) | 190 bytes, 860 bytes |
+| Join of 200,000 rows | 45 ms, 43 ms (runs differ by 4 ms) | 210 bytes, 1,100 bytes |
+
+The second record repeats the statement, so a long one takes twice its length. A
+million short statements take about 0.5 GB.
+
+The hub log maps each role to a user:
+
+```bash
+kubectl -n tre logs deployment/hub | grep "TRE session opened"
+```
+
+The role name is also computable from the user name, for a session whose hub log
+is gone:
+
+```bash
+echo "tre_s_$(printf %s researcher@example.org | sha256sum | cut -c1-24)"
+```
+
+### When the audit volume fills
+
+Postgres continues without a log when the log volume is full, so the server must
+not run then. Nothing deletes audit files. A watchdog in the database container
+ends all connections and stops the server in these cases:
+
+- The volume is 90% full. The watchdog looks every 2 seconds.
+- Three checks in a row fail, or take longer than 3 seconds each. That is after
+  about 4 to 15 seconds. One or two failed checks are only logged, because a short
+  storage fault must not end every session.
+- The log collector reports a failed write.
+
+The server does not start above 90%, or while the volume cannot be read. Look at
+the fill level from time to time, because nothing warns before that:
+
+```bash
+kubectl -n tre-data exec tre-postgres-0 -c postgres -- df -h /var/log/tre-audit
+```
+
+Long statements are never shortened, so a researcher can fill the volume. All
+sessions then lose the database until an operator acts.
+
+**The last 10% is a margin, not a guarantee.** Sessions continue to log between
+two checks and until the server has stopped. At worst that is 10 seconds: 2 between
+checks, 3 for a slow check and 5 for the stop. Ten connections that repeat long
+prepared statements logged 0.2 GB/s on average and 0.4 GB/s at the peak, on a test
+server with 4 CPUs and a disk that writes 1 GB/s. One process writes the log, so
+more connections do not add much. That makes 4 GB in 10 seconds, and 10% of the
+smallest `tre.postgres.auditSize`, 50Gi, is 5.4 GB. These cases are not covered:
+
+- Hardware that logs faster than 0.5 GB/s. Use a larger volume there.
+- A volume that fills while it does not answer the checks. Only the failed write
+  then stops the server.
+- A failed write after the log collector itself has crashed and restarted.
+  Postgres discards the error output of the second collector.
+
+A record whose write failed is lost, although the server stops.
+
+To start again, enlarge the volume or move files.
+
+To enlarge the volume, set `tre.postgres.auditSize` and sync. The StorageClass
+must allow expansion. The server starts by itself when the volume has grown.
+
+To move old files to your evidence store, use a pod that mounts the volume,
+because the database container is down. Turn off automatic sync of the `tre`
+Application first, or ArgoCD scales the database up again.
+
+```bash
+kubectl -n tre-data scale statefulset/tre-postgres --replicas=0
+kubectl -n tre-data apply -f - <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata: { name: tre-audit, namespace: tre-data }
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 999
+    fsGroup: 999
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: audit
+      image: postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
+      command: [sleep, "86400"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+      volumeMounts: [{ name: audit, mountPath: /var/log/tre-audit }]
+  volumes:
+    - name: audit
+      persistentVolumeClaim: { claimName: tre-postgres-audit }
+YAML
+kubectl -n tre-data exec tre-audit -- tar -C /var/log/tre-audit -cz . > tre-audit.tar.gz
+```
+
+Check the archive (`tar -tzf tre-audit.tar.gz`) and store it. Then delete the
+copied files in the pod, delete the pod, scale the database back to 1 and turn
+automatic sync on.
+
+### Size the data volume
+
+A query that does not fit in memory writes temporary files to the data volume. The
+chart refuses limits with which all of them together could exceed half of
+`tre.postgres.dataSize`:
+
+```text
+(researchers x connectionLimit, at most 92, + 8 parallel workers) x tempFileLimit
+```
+
+The defaults allow 8 researchers: (8 x 5 + 8) x 512 MiB = 24 GiB of 50 GiB. For
+more, raise `tre.postgres.dataSize`. The
+server has 92 connections for researchers, so 100Gi is enough for any number. The
+other half has to hold the loaded data, its indexes and the write-ahead log.
+
+### Load data
+
+Load as `tre_owner`, from a pod that carries the label `app: tre-load-job`. The
+network policy lets such a pod reach the database and nothing else, DNS
+included. Tables that `tre_owner` creates in `cdm` and `vocab` are readable to
+researchers at once.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: tre-load
+  namespace: tre-data
+  labels: { app: tre-load-job }
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 999
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: load
+      image: postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
+      command: [sleep, "86400"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+      env:
+        # Kubernetes sets the variable; the pod cannot resolve names.
+        - { name: PGHOST, value: $(TRE_POSTGRES_SERVICE_HOST) }
+        - { name: PGDATABASE, value: tre }
+        - { name: PGUSER, value: tre_owner }
+        - { name: PGSSLMODE, value: require }
+        - { name: PGCHANNELBINDING, value: require }
+        - name: PGPASSWORD
+          valueFrom:
+            secretKeyRef: { name: tre-data-secrets, key: postgres-owner-password }
+```
+
+```bash
+kubectl -n tre-data exec -i tre-load -- psql -v ON_ERROR_STOP=1 < load.sql
+kubectl -n tre-data delete pod tre-load
+```
+
+Set `tre.dataClassification` to the class of what you loaded. Turn
+`tre.postgres.testFixture` off before you load a real cohort. The fixture does
+not remove itself.
+
+### Check a change
+
+The tests of the gate need `jupyterhub==5.5.5` and are skipped without it, except
+in CI.
+
+```bash
+python3 -m unittest discover -s charts/tre/tests -p 'test_*.py'
+python3 charts/tre/tests/verify_postgres.py  # Docker: roles and audit log
+python3 charts/tre/tests/verify_hub.py       # Docker: login, scopes, sessions
+```

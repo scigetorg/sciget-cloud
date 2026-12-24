@@ -1,0 +1,648 @@
+"""The hub's Python (charts/tre/files) without a cluster, a hub or a database.
+
+The libraries are stubs here. verify_hub.py and verify_postgres.py run the same
+code with the real ones.
+"""
+import asyncio
+import base64
+import datetime
+import hashlib
+import hmac
+import importlib
+import json
+import logging
+import pathlib
+import signal
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+from tre_render import VALID_VALUES, render
+
+FILES = pathlib.Path(__file__).resolve().parents[1] / "files"
+
+
+class Record:
+    """Keeps keyword arguments as attributes, like a Kubernetes model."""
+
+    def __init__(self, **kwargs):
+        self.__dict__.update(kwargs)
+
+
+class FakeKubeSpawner:
+    async def get_pod_manifest(self):
+        # Things KubeSpawner adds, and one that a wrong setting could.
+        container = {"name": "notebook", "env": [{"name": "JUPYTERHUB_API_TOKEN", "value": "t"}]}
+        return Record(spec=Record(
+            node_selector={"pool": "tre"}, affinity="affinity", tolerations=["toleration"],
+            containers=[container], volumes=[{"hostPath": {"path": "/"}}], service_account_name="hub",
+        ), metadata=Record(labels={
+            "app": "jupyterhub", "component": "singleuser-server",
+            "hub.jupyter.org/network-access-hub": "true", "hub.jupyter.org/username": "alice",
+        }))  # fmt: skip
+
+    async def _start(self):
+        return await self.base_start()
+
+    async def poll(self):
+        return self.base_status
+
+
+class HTTPClientError(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+class FakeProxy:
+    log = logging.getLogger("JupyterHub")
+
+    async def get_all_routes(self, client=None):
+        if self.code != 200:
+            raise HTTPClientError(self.code)
+        return {}
+
+
+class FakeAuthenticator:
+    def add_user(self, user):
+        self.added = user.name
+
+
+def load():
+    """Import the hub files with stubs that are gone again afterwards."""
+    def module(name, **attributes):
+        result = types.ModuleType(name)
+        result.__dict__.update(attributes)
+        return result
+
+    psycopg2 = module("psycopg2", sql=module("psycopg2.sql"))
+    stubs = {
+        "psycopg2": psycopg2,
+        "psycopg2.sql": psycopg2.sql,
+        "kubernetes_asyncio": module("kubernetes_asyncio"),
+        "kubernetes_asyncio.client": module("kubernetes_asyncio.client"),
+        "kubernetes_asyncio.client.models": module(
+            "kubernetes_asyncio.client.models", V1EnvVar=Record, V1PodSpec=Record
+        ),
+        "kubespawner": module("kubespawner", KubeSpawner=FakeKubeSpawner),
+        "kubespawner.clients": module("kubespawner.clients", load_config=None, shared_client=None),
+        "jupyterhub": module("jupyterhub"),
+        "jupyterhub.proxy": module("jupyterhub.proxy", ConfigurableHTTPProxy=FakeProxy),
+        "tornado": module("tornado"),
+        "tornado.httpclient": module("tornado.httpclient", HTTPClientError=HTTPClientError),
+        "oauthenticator": module("oauthenticator"),
+        "oauthenticator.generic": module("oauthenticator.generic", GenericOAuthenticator=FakeAuthenticator),
+        "traitlets": module("traitlets", default=lambda name: lambda method: method),
+    }
+    with mock.patch.dict(sys.modules, stubs), mock.patch.object(sys, "path", [str(FILES), *sys.path]):
+        return [importlib.import_module(n) for n in ("tre_db", "tre_spawner", "tre_reaper", "tre_hub")]
+
+
+tre_db, tre_spawner, tre_reaper, tre_hub = load()
+
+
+def hub_settings():
+    config_map = next(
+        m for m in render(VALID_VALUES) if m["kind"] == "ConfigMap" and m["metadata"]["name"] == "tre-hub"
+    )
+    return json.loads(config_map["data"]["config.json"])
+
+
+SETTINGS = hub_settings()
+DATABASE = {"host": "192.0.2.7", "port": 5432, "name": "tre", "user": "tre_s_x", "password": "PLAINTEXT-session"}
+
+
+class SessionPodTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.spawner = tre_spawner.TRESpawner()
+        self.spawner.settings = SETTINGS
+        self.spawner.server = Record(base_url="/user/alice/")
+        self.spawner.pvc_name = "claim-alice"
+        self.spawner.user = Record(name="alice")
+        self.spawner._database = DATABASE
+        self.spawner.max_age_seconds = 7200
+        self.pod = await self.spawner.get_pod_manifest()
+        self.spec = self.pod.spec
+
+    def test_labels(self):
+        """The ones our policies and the reaper select on, and none of upstream's access grants."""
+        self.assertEqual(
+            self.pod.metadata.labels,
+            {"app": "jupyterhub", "component": "singleuser-server", "hub.jupyter.org/username": "alice"},
+        )
+
+    def test_the_kubelet_ends_the_session_without_the_hub(self):
+        self.assertEqual(self.spec.active_deadline_seconds, 7200)
+
+    def test_there_are_two_containers_from_one_image(self):
+        self.assertEqual([c["name"] for c in self.spec.init_containers], ["gateway"])
+        self.assertEqual([c["name"] for c in self.spec.containers], ["desktop"])
+        for container in self.spec.init_containers + self.spec.containers:
+            self.assertEqual(container["image"], VALID_VALUES["image"])
+            # The image's entrypoint is its init process.
+            self.assertNotIn("command", container)
+
+    def test_gateway(self):
+        [gateway] = self.spec.init_containers
+        self.assertEqual(gateway["args"], ["/opt/tre/gateway.sh"])
+        self.assertEqual(gateway["restartPolicy"], "Always")
+        for probe in ("startupProbe", "readinessProbe"):
+            self.assertEqual(gateway[probe]["tcpSocket"], {"port": 80})
+        self.assertEqual(gateway["env"], [{"name": "TRE_BASE_URL", "value": "/user/alice/"}])
+        self.assertEqual(
+            gateway["securityContext"],
+            {
+                "runAsUser": 0, "runAsGroup": 0, "runAsNonRoot": False, "privileged": False,
+                "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                "capabilities": {"drop": ["ALL"], "add": ["NET_BIND_SERVICE"]},
+                "seccompProfile": {"type": "RuntimeDefault"},
+            },
+        )  # fmt: skip
+
+    def test_desktop(self):
+        [desktop] = self.spec.containers
+        self.assertEqual(desktop["args"], ["/opt/tre/session.sh"])
+        self.assertEqual(
+            desktop["securityContext"],
+            {
+                "runAsUser": 1000, "runAsGroup": 100, "runAsNonRoot": True, "privileged": False,
+                "allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]},
+                "seccompProfile": {"type": "RuntimeDefault"},
+            },
+        )  # fmt: skip
+        *plain, password = desktop["env"]
+        self.assertEqual(
+            {e["name"]: e["value"] for e in plain},
+            {
+                "PGHOST": "192.0.2.7", "PGPORT": "5432", "PGDATABASE": "tre", "PGUSER": "tre_s_x",
+                "PGSSLMODE": "require", "PGCHANNELBINDING": "require",
+            },  # fmt: skip
+        )
+        self.assertEqual((password.name, password.value), ("PGPASSWORD", "PLAINTEXT-session"))
+        # What KubeSpawner prints when the Kubernetes API refuses the pod.
+        self.assertNotIn("PLAINTEXT", str(password.to_dict()))
+
+    def test_mounts(self):
+        def mounts(container):
+            return {m["mountPath"]: (m["name"], m.get("readOnly", False)) for m in container["volumeMounts"]}
+
+        [gateway], [desktop] = self.spec.init_containers, self.spec.containers
+        self.assertEqual(
+            mounts(gateway),
+            {
+                "/tmp/.X11-unix": ("x11", False), "/run/tre": ("gateway-run", False),
+                "/tmp": ("gateway-tmp", False),
+            },
+        )  # fmt: skip
+        self.assertEqual(
+            mounts(desktop),
+            {
+                "/tmp/.X11-unix": ("x11", True), "/home/jovyan": ("workspace", False),
+                "/dev/shm": ("desktop-shm", False),
+            },
+        )  # fmt: skip
+        volumes = {v["name"]: v for v in self.spec.volumes}
+        self.assertEqual(volumes.pop("workspace")["persistentVolumeClaim"], {"claimName": "claim-alice"})
+        for name, volume in volumes.items():
+            self.assertIn("sizeLimit", volume["emptyDir"], name)
+        self.assertEqual(set(volumes), {"x11", "gateway-run", "gateway-tmp", "desktop-shm"})
+
+    def test_pod_settings(self):
+        spec = self.spec
+        self.assertEqual(
+            spec.security_context["sysctls"],
+            [{"name": "net.ipv4.ip_unprivileged_port_start", "value": "1024"}],
+        )
+        self.assertEqual(spec.security_context["seccompProfile"], {"type": "RuntimeDefault"})
+        for name in (
+            "automount_service_account_token", "enable_service_links", "host_network",
+            "host_pid", "host_ipc", "share_process_namespace",
+        ):  # fmt: skip
+            self.assertIs(getattr(spec, name), False, name)
+        self.assertEqual((spec.dns_policy, spec.dns_config), ("None", {"nameservers": ["127.0.0.1"]}))
+        # Scheduling is all that KubeSpawner contributes.
+        self.assertEqual((spec.node_selector, spec.affinity), ({"pool": "tre"}, "affinity"))
+        self.assertFalse(hasattr(spec, "service_account_name"))
+        text = str([vars(spec), [vars(e) for e in spec.containers[0]["env"][-1:]]])
+        self.assertNotIn("JUPYTERHUB", text)
+        self.assertNotIn("hostPath", text)
+
+    def test_no_hub_environment(self):
+        self.assertEqual(self.spawner.get_env(), {})
+
+    async def test_start_opens_a_role_and_ignores_options(self):
+        broker = mock.AsyncMock()
+        broker.open_session.return_value = tre_db.SessionCredentials("tre_s_a", "p")
+        self.spawner.broker = broker
+        self.spawner.user_options = {"profile": "evil"}
+        self.spawner.settings = SETTINGS | {"postgres": {"host": "127.0.0.1", "port": 5432, "database": "tre"}}
+        await self.spawner.run_pre_spawn_hook()
+        self.assertEqual(self.spawner.user_options, {})
+        self.assertEqual(
+            self.spawner._database,
+            {"host": "127.0.0.1", "port": 5432, "name": "tre", "user": "tre_s_a", "password": "p"},
+        )
+        await self.spawner.run_post_stop_hook()
+        broker.close_session.assert_awaited_once_with("alice")
+        self.assertIsNone(self.spawner._database)
+
+    async def test_a_start_is_reported_finished_however_it_ends(self):
+        for result in ("http://192.0.2.1:80", RuntimeError("no node"), asyncio.CancelledError()):
+            with self.subTest(result=result):
+                self.spawner.broker = mock.AsyncMock()
+                self.spawner.base_start = mock.AsyncMock(side_effect=[result])
+                if isinstance(result, str):
+                    self.assertEqual(await self.spawner._start(), result)
+                else:
+                    with self.assertRaises(type(result)):
+                        await self.spawner._start()
+                self.spawner.broker.start_finished.assert_awaited_once_with("alice")
+
+    async def test_poll_notices_a_finished_desktop(self):
+        def pod(phase, *statuses):
+            return {"status": {"phase": phase, "containerStatuses": list(statuses)}}
+
+        ended = {"name": "desktop", "state": {"terminated": {"exitCode": 3}}}
+        self.assertIsNone(tre_spawner.finished_exit_code(pod("Running")))
+        self.assertIsNone(tre_spawner.finished_exit_code(None))
+        self.assertEqual(tre_spawner.finished_exit_code(pod("Failed", ended)), 3)
+        self.assertEqual(tre_spawner.finished_exit_code(pod("Failed")), 1)
+
+        self.spawner.namespace, self.spawner.pod_name = "tre", "jupyter-alice"
+        self.spawner.base_status, self.spawner.stop = None, mock.AsyncMock()
+        self.spawner.pod_reflector = Record(pods={"tre/jupyter-alice": pod("Failed", ended)})
+        self.assertEqual(await self.spawner.poll(), 3)
+        self.spawner.stop.assert_awaited_once_with(now=True)
+
+    def test_session_url(self):
+        for ip, url in (("192.0.2.1", "http://192.0.2.1:80"), ("2001:db8::1", "http://[2001:db8::1]:80")):
+            self.assertEqual(tre_spawner.session_url(None, {"status": {"podIP": ip}}), url)
+
+
+class DatabaseTest(unittest.IsolatedAsyncioTestCase):
+    def test_role_names(self):
+        self.assertRegex(tre_db.session_role("alice@example.org"), r"^tre_s_[0-9a-f]{24}$")
+        self.assertNotEqual(tre_db.session_role("alice"), tre_db.session_role("bob"))
+        self.assertLessEqual(len(tre_db.session_role("a" * 500)), 63)
+
+    def test_scram_verifier_matches_the_rfc_7677_exchange(self):
+        verifier = tre_db.scram_verifier("pencil", base64.b64decode("W22ZaJ0SNY7soEsUEjb6gQ=="), 4096)
+        kind, parameters, keys = verifier.split("$")
+        self.assertEqual((kind, parameters), ("SCRAM-SHA-256", "4096:W22ZaJ0SNY7soEsUEjb6gQ=="))
+        stored, server = (base64.b64decode(k) for k in keys.split(":"))
+        nonce = "rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
+        message = (
+            "n=user,r=rOprNGfwEbeRWgbNEkqO,"
+            f"r={nonce},s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,c=biws,r={nonce}"
+        ).encode()
+        proof = base64.b64decode("dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")
+        signature = hmac.digest(stored, message, "sha256")
+        client_key = bytes(a ^ b for a, b in zip(proof, signature))
+        self.assertEqual(hashlib.sha256(client_key).digest(), stored)
+        self.assertEqual(
+            base64.b64encode(hmac.digest(server, message, "sha256")).decode(),
+            "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=",
+        )
+
+    def test_passwords_are_ascii_only(self):
+        with self.assertRaises(UnicodeEncodeError):
+            tre_db.scram_verifier("pässword")
+
+    async def test_open_session_logs_the_role_but_not_the_password(self):
+        broker = tre_db.SessionBroker("h", 1, "tre", None, {}, 3600)
+        with mock.patch.object(broker, "_run") as run, self.assertLogs("JupyterHub.tre", logging.INFO) as logs:
+            credentials = await broker.open_session("alice")
+        run.assert_called_once()
+        self.assertIn(f"user=alice role={credentials.role}", logs.output[0])
+        self.assertNotIn(credentials.password, "".join(logs.output) + repr(credentials))
+        self.assertGreaterEqual(len(credentials.password), 40)
+
+    def test_the_broker_only_talks_to_the_real_database(self):
+        """verify_postgres.py shows what these arguments refuse."""
+        password_file = mock.Mock()
+        password_file.read_text.return_value = "PLAINTEXT-broker\n"
+        broker = tre_db.SessionBroker("db.example.org", 5432, "tre", password_file, {}, 3600)
+        with mock.patch.object(tre_db.psycopg2, "connect", mock.MagicMock(), create=True) as connect:
+            broker._run(lambda cursor: None)
+        connect.assert_called_once_with(
+            host="db.example.org", port=5432, dbname="tre", user="tre_broker", password="PLAINTEXT-broker",
+            sslmode="require", channel_binding="require", application_name="tre-hub",
+            connect_timeout=10, tcp_user_timeout=30000, options="-c statement_timeout=30000",
+        )  # fmt: skip
+        connect.return_value.close.assert_called_once_with()
+
+    def fake_database(self, broker, *roles):
+        """`roles` are the rows of the reaper's query. Returns the roles it disables."""
+        disabled, cursor = [], mock.Mock()
+        cursor.fetchall.return_value = roles
+        cursor.fetchone.return_value = None
+
+        def disable(cursor, role):
+            if role == "stuck":
+                raise RuntimeError("stuck still has 1 open connections")
+            disabled.append(role)
+
+        for name, replacement in (("_run", lambda work: work(cursor)), ("_disable", disable)):
+            patch = mock.patch.object(broker, name, replacement)
+            patch.start()
+            self.addCleanup(patch.stop)
+        return disabled
+
+    async def test_reaper_spares_only_live_sessions(self):
+        broker = tre_db.SessionBroker("h", 1, "tre", None, {}, 3600)
+        disabled = self.fake_database(
+            broker, ("stuck", True, True), ("expired", True, True), ("orphan", True, False),
+            ("starting", True, False), ("pod", True, False), ("connected", False, False),
+        )  # fmt: skip
+        broker._starting = {"starting", "expired"}
+        with self.assertLogs("JupyterHub.tre") as logs:
+            reaped = await broker.reap(mock.AsyncMock(return_value={"pod", "connected"}))
+        # The one that cannot be ended is logged, retried next time, and shields no other.
+        self.assertIn("role=stuck", logs.output[0])
+        self.assertEqual(reaped, {"expired": "expired", "orphan": "orphaned", "connected": "still connected"})
+        self.assertEqual(disabled, list(reaped))
+
+    async def test_a_claim_lasts_only_while_a_start_is_in_flight(self):
+        broker = tre_db.SessionBroker("h", 1, "tre", None, {}, 3600)
+        role = tre_db.session_role("alice")
+        self.fake_database(broker, (role, True, False))
+        no_pods = mock.AsyncMock(return_value=set())
+        with mock.patch.object(tre_db, "rotate_statements", return_value=[]):
+            await broker.open_session("alice")
+            self.assertEqual(await broker.reap(no_pods), {})
+            await broker.start_finished("alice")
+            self.assertEqual(await broker.reap(no_pods), {role: "orphaned"})
+
+            # A database error leaves no claim behind either.
+            with mock.patch.object(broker, "_run", side_effect=OSError), self.assertRaises(OSError):
+                await broker.open_session("alice")
+            self.assertEqual(await broker.reap(no_pods), {role: "orphaned"})
+
+    async def test_no_start_slips_between_the_pod_list_and_the_claims(self):
+        """A pod that appears after the list was taken still has its claim."""
+        broker = tre_db.SessionBroker("h", 1, "tre", None, {}, 3600)
+        role = tre_db.session_role("alice")
+        self.fake_database(broker, (role, True, False))
+        broker._starting = {role}
+        finished = None
+
+        async def list_pods():
+            nonlocal finished
+            finished = asyncio.create_task(broker.start_finished("alice"))
+            await asyncio.sleep(0.01)
+            return set()
+
+        self.assertEqual(await broker.reap(list_pods), {})
+        await finished
+        self.assertEqual(broker._starting, set())
+
+    def test_disabling_fails_while_a_connection_is_left(self):
+        cursor = mock.Mock()
+        composed = mock.Mock(SQL=mock.Mock(), Identifier=mock.Mock())
+        with mock.patch.object(tre_db, "sql", composed), mock.patch.object(tre_db.time, "sleep"), \
+                mock.patch.object(tre_db, "TERMINATE_SECONDS", 0):  # fmt: skip
+            cursor.fetchone.side_effect = [(0,)]
+            tre_db.SessionBroker._disable(cursor, "r")
+            cursor.fetchone.side_effect = [(1,)] * 9
+            with self.assertRaisesRegex(RuntimeError, "r still has 1 open"):
+                tre_db.SessionBroker._disable(cursor, "r")
+
+
+class ReaperTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.directory = pathlib.Path(scratch.name)
+        (self.directory / "config.json").write_text("{}")
+        self.reaper = tre_reaper.Reaper(
+            "tre", {"alice"}, mock.AsyncMock(), [self.directory], tre_reaper.directory_digest(self.directory)
+        )
+
+    async def test_pods_of_unlisted_users_are_deleted(self):
+        def pod(name, username, phase="Running"):
+            annotations = {"hub.jupyter.org/username": username} if username else None
+            return Record(metadata=Record(name=name, annotations=annotations), status=Record(phase=phase))
+
+        api = mock.AsyncMock()
+        api.list_namespaced_pod.return_value = Record(
+            items=[pod("a", "alice"), pod("b", "bob", "Failed"), pod("m", "mallory"), pod("unknown", None)]
+        )
+        self.reaper.allowed_users = {"alice", "bob"}
+        with self.assertLogs("JupyterHub.tre", logging.WARNING):
+            await self.reaper.run_once(api)
+            [list_roles] = self.reaper.broker.reap.await_args.args
+            roles = await list_roles()
+        self.assertEqual([c.args[0] for c in api.delete_namespaced_pod.await_args_list], ["m", "unknown"])
+        # bob's pod has ended, so nothing uses his role any more.
+        self.assertEqual(roles, {tre_db.session_role("alice")})
+
+    async def test_only_pods_that_ran_at_the_time_are_replaced(self):
+        seen = datetime.datetime(2026, 1, 1, 12, 0, 30, 500000, tzinfo=datetime.timezone.utc)
+
+        def pod(name, second, ending=None):
+            return Record(metadata=Record(
+                name=name, creation_timestamp=seen.replace(second=second, microsecond=0), deletion_timestamp=ending,
+            ))  # fmt: skip
+
+        api = mock.AsyncMock()
+        api.list_namespaced_pod.return_value = Record(
+            items=[pod("old", 29), pod("ending", 1, ending=seen), pod("same-second", 30), pod("new", 31)]
+        )
+        with mock.patch.object(tre_reaper, "load_config"), \
+                mock.patch.object(tre_reaper, "shared_client", return_value=api):  # fmt: skip
+            await tre_reaper.replace_pods("tre", "app=x", seen)
+        self.assertEqual([c.args[0] for c in api.delete_namespaced_pod.await_args_list], ["old"])
+
+    async def test_a_hanging_database_does_not_delay_a_removal(self):
+        async def hang(list_roles):
+            await asyncio.Event().wait()
+
+        self.reaper.broker.reap = hang
+        with mock.patch.object(tre_reaper, "load_config"), mock.patch.object(tre_reaper, "shared_client"), \
+                mock.patch.object(tre_reaper, "WATCH_SECONDS", 0.01), mock.patch.object(tre_reaper.os, "kill") as kill, \
+                self.assertLogs("JupyterHub.tre", logging.WARNING):  # fmt: skip
+            loops = [asyncio.create_task(work) for work in (self.reaper.reap_forever(), self.reaper.watch_forever())]
+            await asyncio.sleep(0.03)
+            kill.assert_not_called()
+            (self.directory / "config.json").write_text('{"allowedUsers": []}')
+            await asyncio.sleep(0.1)
+            kill.assert_called_with(tre_reaper.os.getpid(), signal.SIGTERM)
+            for loop in loops:
+                loop.cancel()
+
+    def test_the_hub_restarts_when_a_mounted_file_changes(self):
+        with mock.patch.object(tre_reaper.os, "kill") as kill:
+            self.reaper.restart_on_new_config()
+            kill.assert_not_called()
+            (self.directory / "config.json").write_text('{"allowedUsers": []}')
+            with self.assertLogs("JupyterHub.tre", logging.WARNING):
+                self.reaper.restart_on_new_config()
+            kill.assert_called_once_with(tre_reaper.os.getpid(), signal.SIGTERM)
+
+
+class Config:
+    """Enough of a traitlets Config: sections appear on first use."""
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        section = Config()
+        setattr(self, name, section)
+        return section
+
+
+class ConfigureTest(unittest.TestCase):
+    SECRETS = {
+        "cookie-secret": "ab" * 32, "proxy-auth-token": "proxy" * 8, "gate-api-token": "gate" * 8,
+        "oauth-client-id": "service-tre", "oauth-client-secret": "oauth" * 4, "postgres-broker-password": "broker" * 6,
+    }  # fmt: skip
+
+    def configure(self, settings=SETTINGS, secrets=None, before_the_loops=lambda root: None):
+        c = Config()
+        c.JupyterHub.load_roles, c.JupyterHub.services = [], []
+        environment = {"HUB_SERVICE_HOST": "192.0.2.9", "HUB_SERVICE_PORT": "8081", "POD_NAMESPACE": "tre"}
+
+        async def run(root):
+            tre_hub.configure(c, 43200, root)
+            before_the_loops(root)
+            for task in tre_hub._background_tasks:
+                task.cancel()
+            tre_hub._background_tasks.clear()
+
+        with tempfile.TemporaryDirectory() as scratch, mock.patch.dict("os.environ", environment):
+            root = pathlib.Path(scratch)
+            (root / "hub").mkdir()
+            (root / "secrets").mkdir()
+            (root / "hub/config.json").write_text(json.dumps(settings))
+            for name, value in (secrets or self.SECRETS).items():
+                (root / "secrets" / name).write_text(value)
+            asyncio.run(run(root))
+        return c
+
+    def test_access(self):
+        c = self.configure()
+        self.assertIs(c.Authenticator.allow_all, False)
+        self.assertIs(c.Authenticator.allow_existing_users, False)
+        self.assertIs(c.Authenticator.delete_invalid_users, True)
+        self.assertEqual(c.Authenticator.allowed_users, set(VALID_VALUES["allowedUsers"]))
+        self.assertEqual(c.Authenticator.admin_users, set())
+        self.assertIs(c.Authenticator.enable_auth_state, False)
+        self.assertIs(c.JupyterHub.authenticator_class, tre_hub.TREAuthenticator)
+        self.assertEqual(c.GenericOAuthenticator.oauth_callback_url, "https://tre.example.org/hub/oauth_callback")
+
+    def test_researchers_hold_four_kinds_of_scope(self):
+        c = self.configure()
+        self.assertEqual(
+            c.JupyterHub.load_roles,
+            [{"name": "user", "scopes": [
+                "read:users:name!user", "read:users:groups!user", "servers!user", "access:servers!user",
+                "access:services!service=tre-gate",
+            ]}],
+        )  # fmt: skip
+
+    def test_the_gate_is_the_only_service(self):
+        c = self.configure()
+        self.assertEqual(
+            c.JupyterHub.services,
+            [{
+                "name": "tre-gate", "api_token": "gate" * 8, "oauth_client_id": "service-tre-gate",
+                "oauth_redirect_uri": "https://tre.example.org/services/tre-gate/oauth_callback",
+                "oauth_client_allowed_scopes": ["access:servers!user"], "oauth_no_confirm": True,
+            }],
+        )  # fmt: skip
+
+    def test_mounted_secrets_replace_the_public_placeholders(self):
+        c = self.configure()
+        self.assertEqual(c.JupyterHub.cookie_secret, bytes.fromhex("ab" * 32))
+        self.assertEqual(c.ConfigurableHTTPProxy.auth_token, "proxy" * 8)
+        self.assertEqual(c.GenericOAuthenticator.client_secret, "oauth" * 4)
+        self.assertEqual(c.JupyterHub.hub_connect_url, "http://192.0.2.9:8081")
+
+    def test_workspaces_are_encrypted_kept_and_protected(self):
+        spawner = self.configure().KubeSpawner
+        self.assertEqual(spawner.storage_class, "encrypted")
+        self.assertIs(spawner.delete_pvc, False)
+        self.assertEqual(
+            spawner.storage_extra_annotations, {"argocd.argoproj.io/sync-options": "Prune=false,Delete=false"}
+        )
+
+    def test_no_change_of_the_list_is_missed_while_the_hub_starts(self):
+        """The kubelet may replace the files at any moment. A removed user must not stay."""
+        def remove_alice(directory):
+            settings = SETTINGS | {"allowedUsers": ["bob"]}
+            (directory / "hub/config.json").write_text(json.dumps(settings))
+
+        # Right after the list was read: the hub does not start with a stale one.
+        read_text = pathlib.Path.read_text
+
+        def read_and_change(path, **options):
+            text = read_text(path, **options)
+            if path.name == "config.json":
+                remove_alice(path.parent.parent)
+            return text
+
+        with mock.patch.object(pathlib.Path, "read_text", read_and_change), \
+                self.assertRaisesRegex(RuntimeError, "changed while the hub read it"):  # fmt: skip
+            self.configure()
+
+        # After the last read, before the watcher's first look: the watcher sees it.
+        reapers, reaper_class = [], tre_hub.Reaper
+
+        def change_then_build(**arguments):
+            remove_alice(arguments["watched_directories"][0].parent)
+            reapers.append(reaper_class(**arguments))
+            return reapers[0]
+
+        def look(root):
+            with mock.patch.object(tre_reaper.os, "kill") as kill, self.assertLogs("JupyterHub.tre"):
+                reapers[0].restart_on_new_config()
+                kill.assert_called_once_with(tre_reaper.os.getpid(), signal.SIGTERM)
+
+        with mock.patch.object(tre_hub, "Reaper", change_then_build):
+            self.configure(before_the_loops=look)
+        self.assertIn(VALID_VALUES["allowedUsers"][0], reapers[0].allowed_users)
+
+    def test_it_refuses_an_empty_list(self):
+        with self.assertRaisesRegex(RuntimeError, "allowedUsers is empty"):
+            self.configure(SETTINGS | {"allowedUsers": []})
+
+    def test_it_names_every_unusable_key_of_an_existing_secret(self):
+        for name, value in self.SECRETS.items():
+            for bad in ("", " \n", value + "\n") + (() if name == "oauth-client-id" else ("short",)):
+                with self.subTest(secret=name, bad=bad), self.assertRaisesRegex(RuntimeError, name) as caught:
+                    self.configure(secrets=self.SECRETS | {name: bad})
+                self.assertNotIn(value, str(caught.exception))
+        with self.assertRaisesRegex(RuntimeError, "cookie-secret, proxy-auth-token, gate-api-token"):
+            self.configure(secrets={"oauth-client-id": "service-tre"})
+
+    def test_a_proxy_with_an_old_token_is_replaced(self):
+        self.assertIs(self.configure().JupyterHub.proxy_class, tre_hub.TREProxy)
+        proxy = tre_hub.TREProxy()
+        for code, replaced in ((200, False), (403, True), (404, False)):
+            proxy.code = code
+            with self.subTest(code=code), mock.patch.object(tre_hub, "replace_pods") as replace_pods, \
+                    mock.patch.dict("os.environ", {"POD_NAMESPACE": "tre"}):  # fmt: skip
+                if code == 200:
+                    asyncio.run(proxy.get_all_routes())
+                else:
+                    with self.assertRaises(HTTPClientError):
+                        asyncio.run(proxy.get_all_routes())
+                self.assertEqual(replace_pods.await_count, int(replaced))
+                if replaced:
+                    replace_pods.assert_awaited_once_with("tre", "app=jupyterhub,component=proxy", mock.ANY)
+                    age = datetime.datetime.now(datetime.timezone.utc) - replace_pods.await_args.args[2]
+                    self.assertLess(age.total_seconds(), 5)
+
+    def test_an_account_that_is_no_longer_listed_is_invalid(self):
+        authenticator = tre_hub.TREAuthenticator()
+        authenticator.allowed_users = {"alice"}
+        authenticator.add_user(Record(name="alice"))
+        self.assertEqual(authenticator.added, "alice")
+        with self.assertRaises(ValueError):
+            authenticator.add_user(Record(name="mallory"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""Integration check: the TRE database, driven by the hub's own broker code.
+
+Bootstraps the pinned Postgres image twice, opens a session role from the
+pinned hub image, and tries what a researcher in a session could try. Needs
+Docker. Contract: docs/tre-hub.md, "Data access and audit".
+"""
+import hashlib
+import json
+import pathlib
+import subprocess
+import sys
+import time
+
+import yaml
+from docker_postgres import docker, postgres
+
+CHART = pathlib.Path(__file__).resolve().parents[1]
+PASSWORDS = {
+    "TRE_SUPERUSER_PASSWORD": "it's-a-PLAINTEXT-superuser-0123456789",
+    "TRE_OWNER_PASSWORD": "PLAINTEXT-owner-0123456789-0123456789",
+    "TRE_BROKER_PASSWORD": "PLAINTEXT-broker-0123456789-0123456789",
+}
+LIMITS = {"connectionLimit": 3, "statementTimeout": "5min", "tempFileLimit": "1GB"}
+
+IN_HUB = r'''
+import asyncio, json, logging, pathlib, sys
+sys.path.insert(0, "/files")
+import psycopg2
+from tre_db import SessionBroker, session_role
+
+password_file = pathlib.Path("/dev/shm/broker"); password_file.write_text("PLAINTEXT-broker-0123456789-0123456789")
+PASSWORD = "PLAINTEXT-broker-0123456789-0123456789"
+LIMITS = json.loads(sys.argv[1])
+HOST = "tre-postgres.tre-data.svc.cluster.local"
+
+def broker(max_age=3600):
+    return SessionBroker(HOST, 5432, "tre", password_file, LIMITS, max_age)
+
+def connect(user, password, dbname="tre", **options):
+    # What the session pod sets in its environment.
+    options = {"sslmode": "require", "channel_binding": "require"} | options
+    connection = psycopg2.connect(host=HOST, user=user, password=password, dbname=dbname, **options)
+    connection.autocommit = True
+    return connection
+
+def one(connection, statement):
+    with connection.cursor() as cursor:
+        cursor.execute(statement)
+        return cursor.fetchone()[0]
+
+def execute(connection, statement):
+    with connection.cursor() as cursor:
+        cursor.execute(statement)
+
+DENIED = "42501"  # insufficient_privilege
+
+def refused(what, action, code=DENIED):
+    """`code` is the SQLSTATE. Any other error, or none, is a failure."""
+    try:
+        action()
+    except psycopg2.Error as error:
+        if error.pgcode != code:
+            raise SystemExit(f"FAIL {what}: SQLSTATE {error.pgcode} instead of {code}: {error}")
+        print(f"ok   refused: {what}: {code} {str(error).strip().splitlines()[0]}")
+    else:
+        raise SystemExit(f"FAIL allowed: {what}")
+
+def cut(what, connection):
+    """The server ended this connection."""
+    try:
+        one(connection, "SELECT 1")
+    except psycopg2.OperationalError:
+        print(f"ok   cut: {what}")
+    else:
+        raise SystemExit(f"FAIL still open: {what}")
+
+def no_login(what, reason, *arguments, **options):
+    """libpq passes no SQLSTATE on for a failed login, so match the server's words."""
+    try:
+        connect(*arguments, **options)
+    except psycopg2.OperationalError as error:
+        if reason not in str(error):
+            raise SystemExit(f"FAIL {what}: refused for another reason than {reason!r}: {error}")
+        print(f"ok   no login: {what}: {reason}")
+    else:
+        raise SystemExit(f"FAIL logged in: {what}")
+
+def pods(*roles):
+    """The reaper's list of roles that have a pod."""
+    async def list_roles():
+        return set(roles)
+    return list_roles
+
+def check(what, condition):
+    if not condition:
+        raise SystemExit(f"FAIL {what}")
+    print(f"ok   {what}")
+
+async def main():
+    hub = broker()
+    alice = await hub.open_session("alice@example.org")
+    print("SESSION_PASSWORD", alice.password)
+    session = connect(alice.role, alice.password)
+    check("session reads the CDM", one(session, "SELECT count(*) FROM cdm.person") == 1000)
+    check("session reads the vocabulary", one(session, "SELECT count(*) FROM vocab.concept") == 20)
+    check("classification stamp", one(session, "SELECT value FROM cdm.tre_metadata WHERE key='data_classification'") == "synthetic-and-open-only")
+    check("statement timeout applied", one(session, "SHOW statement_timeout") == LIMITS["statementTimeout"])
+    check("temp file limit applied", one(session, "SHOW temp_file_limit") == LIMITS["tempFileLimit"])
+    check("only plpgsql is installed", one(session, "SELECT string_agg(lanname, ',' ORDER BY lanname) FROM pg_language") == "c,internal,plpgsql,sql")
+    check("only plpgsql extension", one(session, "SELECT string_agg(extname, ',') FROM pg_extension") == "plpgsql")
+    for statement in (
+        "INSERT INTO cdm.person SELECT * FROM cdm.person LIMIT 1",
+        "UPDATE cdm.tre_metadata SET value = 'x'",
+        "CREATE TABLE cdm.leak (x text)", "CREATE TABLE public.leak (x text)",
+        "CREATE TEMP TABLE leak (x text)", "CREATE SCHEMA leak",
+        "SELECT lo_create(0)", "SELECT lo_from_bytea(0, 'x')", "SELECT lo_creat(-1)",
+        "SELECT pg_advisory_lock(1)", "SELECT pg_try_advisory_xact_lock_shared(1)",
+        "SELECT pg_notify('a', 'b')", "SET ROLE tre_reader", "SET ROLE tre_owner",
+        "SET log_statement = 'none'", "ALTER ROLE CURRENT_USER SET log_statement = 'none'",
+        "DO $$ BEGIN END $$", "DO LANGUAGE plpgsql $$ BEGIN PERFORM 1; END $$",
+        "CREATE FUNCTION public.f() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN 1; END'",
+        "CREATE FUNCTION public.f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "SET auto_explain.log_min_duration = -1", "SET auto_explain.log_nested_statements = off",
+        "SET temp_file_limit = -1", "COPY cdm.person TO PROGRAM 'cat'",
+        "COPY cdm.person TO '/tmp/x'", "SELECT pg_read_file('/etc/passwd')",
+        "CREATE EXTENSION dblink SCHEMA cdm", "CREATE EXTENSION postgres_fdw SCHEMA cdm", "CREATE ROLE leak",
+        "ALTER ROLE CURRENT_USER VALID UNTIL 'infinity'",
+        "GRANT tre_reader TO CURRENT_USER WITH SET TRUE",
+    ):
+        refused(statement, lambda: execute(session, statement))
+    refused("DO LANGUAGE sql", lambda: execute(session, "DO LANGUAGE sql 'SELECT 1'"), "0A000")
+    check("no procedural language is usable", one(session,
+          "SELECT count(*) FROM pg_language WHERE lanispl AND has_language_privilege(oid, 'USAGE')") == 0)
+    for database in ("postgres", "template1"):
+        no_login(f"to {database}", "pg_hba.conf rejects connection", alice.role, alice.password, database)
+    no_login("superuser over the network", "pg_hba.conf rejects connection",
+             "postgres", "it's-a-PLAINTEXT-superuser-0123456789")
+    no_login("without TLS", "pg_hba.conf rejects connection", alice.role, alice.password,
+             sslmode="disable", channel_binding="disable")
+    no_login("wrong password", "password authentication failed", alice.role, "nope")
+    check("the session is encrypted and bound to the certificate", session.info.ssl_in_use)
+
+    # Statements that must reach the audit log under the session role.
+    one(session, "SELECT 'AUDIT-PLAIN'")
+    with session.cursor() as cursor:
+        # Built at run time: the marker is an md5 that no outer statement holds.
+        cursor.execute("SELECT query_to_xml(format('SELECT %L::text', md5('nested-1')), true, false, '')")
+        # One that fails is in the log too, because nothing can catch the error.
+        refused("a failing nested statement", lambda: execute(
+            session, "SELECT query_to_xml(format('SELECT %L::date', md5('nested-2')), true, false, '')"), "22007")
+        cursor.execute("PREPARE p AS SELECT 'AUDIT-PREPARED'::text || $1::text; EXECUTE p('x')")
+        cursor.execute("SELECT 'AUDIT-LINE\nrole=tre_owner forged'")
+        # Anything the role sets on itself must not survive into the next session.
+        cursor.execute("ALTER ROLE CURRENT_USER SET statement_timeout = 0")
+        cursor.execute("ALTER ROLE CURRENT_USER IN DATABASE tre SET work_mem = '1GB'")
+
+    extra = [connect(alice.role, alice.password) for _ in range(2)]
+    no_login("a connection over the limit", "too many connections for role", alice.role, alice.password)
+    [c.close() for c in extra]
+
+    again = await hub.open_session("alice@example.org")
+    cut("old connection after rotation", session)
+    no_login("old password after rotation", "password authentication failed", alice.role, alice.password)
+    session = connect(again.role, again.password)
+    check("self-set role defaults are reset", one(session, "SHOW statement_timeout") == LIMITS["statementTimeout"])
+    check("self-set database defaults are reset", one(session, "SHOW work_mem") != "1GB")
+
+    # One broker throughout, as in one hub process.
+    check("reaper leaves a role whose pod is starting", await hub.reap(pods()) == {})
+    await hub.start_finished("alice@example.org")
+    check("reaper leaves a role with a pod", await hub.reap(pods(again.role)) == {})
+    check("session continues", one(session, "SELECT 1") == 1)
+    check("reaper takes a role whose start failed or whose pod is gone",
+          await hub.reap(pods()) == {again.role: "orphaned"})
+    cut("connection after reaping", session)
+    no_login("after reaping", "not permitted to log in", again.role, again.password)
+
+    bob = await hub.open_session("bob")
+    check("roles differ per user", bob.role == session_role("bob") != again.role)
+    session = connect(bob.role, bob.password)
+    await hub.close_session("bob")
+    cut("connection after stop", session)
+    no_login("after stop", "not permitted to log in", bob.role, bob.password)
+    await hub.close_session("never-started")
+
+    # A termination that failed after NOLOGIN was committed.
+    erin = await hub.open_session("erin")
+    session = connect(erin.role, erin.password)
+    execute(connect("tre_broker", PASSWORD), f"ALTER ROLE {erin.role} NOLOGIN")
+    check("a disabled role keeps its connection", one(session, "SELECT 1") == 1)
+    check("reaper ends it", await hub.reap(pods(erin.role)) == {erin.role: "still connected"})
+    cut("connection of a disabled role", session)
+    check("and is done", await hub.reap(pods(erin.role)) == {})
+
+    short = broker(max_age=2)
+    carol = await short.open_session("carol")
+    session = connect(carol.role, carol.password)
+    await asyncio.sleep(2.5)
+    no_login("after expiry", "password authentication failed", carol.role, carol.password)
+    check("reaper takes expired roles", await short.reap(pods(carol.role)) == {carol.role: "expired"})
+    cut("connection of an expired role", session)
+
+    # Researchers hold every ordinary connection; the broker must still get in.
+    crowd, users = [], []
+    for number in range(40):
+        user = await hub.open_session(f"crowd-{number}")
+        users.append(user.role)
+        try:
+            crowd += [connect(user.role, user.password) for _ in range(LIMITS["connectionLimit"])]
+        except psycopg2.OperationalError as error:
+            check("ordinary connections run out first", "remaining connection slots are reserved" in str(error))
+            break
+    else:
+        raise SystemExit("FAIL the connections never ran out")
+    check("reaper gets in when all ordinary connections are taken",
+          len(await broker().reap(pods())) == len(users))
+    cut("a crowded-out connection", crowd[0])
+
+    owner = connect("tre_owner", "PLAINTEXT-owner-0123456789-0123456789")
+    with owner.cursor() as cursor:
+        cursor.execute("CREATE TABLE cdm.loaded AS SELECT 7 AS x")
+        cursor.execute("DO $$ BEGIN PERFORM 1; END $$")
+    dave = await hub.open_session("dave")
+    check("tables the owner loads are readable", one(connect(dave.role, dave.password), "SELECT x FROM cdm.loaded") == 7)
+    broker_login = connect("tre_broker", PASSWORD)
+    refused("broker reading data", lambda: one(broker_login, "SELECT count(*) FROM cdm.person"))
+    refused("broker assuming the reader", lambda: execute(broker_login, "SET ROLE tre_reader"))
+
+asyncio.run(main())
+'''
+
+
+def records(log):
+    """Join each log record with its continuation lines, which start with a tab."""
+    found = []
+    for line in log.splitlines():
+        if line.startswith("\t") and found:
+            found[-1] += "\n" + line
+        else:
+            found.append(line)
+    return found
+
+
+def check_audit_log(audit_log):
+    for marker in ("AUDIT-PLAIN", "AUDIT-PREPARED", "AUDIT-LINE"):
+        yield marker, [r for r in records(audit_log) if marker in r]
+    for name in ("nested-1", "nested-2"):
+        inner = hashlib.md5(name.encode()).hexdigest()
+        yield f"the text of {name}", [r for r in records(audit_log) if inner in r]
+
+
+def fill_the_audit_volume(server):
+    """An open connection must end, and the server must stay down until there is room."""
+    def used():
+        return docker("exec", server.name, "df", "--output=pcent", "/var/log/tre-audit").split()[-1]
+
+    def running():
+        return docker("inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}", server.name).strip()
+
+    client = subprocess.Popen(
+        ["docker", "exec", server.name, "psql", "-U", "postgres", "-c", "SELECT pg_sleep(60)"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    time.sleep(1)
+    docker("exec", server.name, "fallocate", "-l", "59M", "/var/log/tre-audit/fill")
+    print("     audit volume at", used())
+    start = time.monotonic()
+    while running() != "false 1" and time.monotonic() - start < 20:
+        time.sleep(0.2)
+    seconds = time.monotonic() - start
+    yield f"the server stopped {seconds:.1f} s after the audit volume filled", running() == "false 1" and seconds < 6
+    client.communicate(timeout=10)
+    yield "its open connection ended", client.returncode != 0
+
+
+def fail_a_log_write(server):
+    """The same server, with a df that never sees the volume fill."""
+    name = f"{server.name}-write"
+    (server.files / "fake").mkdir()
+    fake = server.files / "fake/df"
+    fake.write_text("#!/bin/sh\nprintf 'Use%%\\n 1%%\\n'\n")
+    for path in (fake.parent, fake):
+        path.chmod(0o755)
+    try:
+        docker("run", "-d", "--name", name, "-v", f"{fake}:/usr/local/sbin/df:ro", *server.start)
+        docker("exec", name, "bash", "-c", "for i in $(seq 60); do"
+               " pg_isready -q -h /var/run/postgresql && exit; sleep 0.5; done; exit 1")  # fmt: skip
+        fill = "fallocate -l 64M /var/log/tre-audit/fill 2>/dev/null; dd if=/dev/zero of=/var/log/tre-audit/rest bs=1k"
+        subprocess.run(["docker", "exec", name, "sh", "-c", fill], capture_output=True, check=False)
+        # Longer than the free part of the last page of the current log file.
+        subprocess.run(["docker", "exec", name, "psql", "-U", "postgres", "-c", f"SELECT length('{'x' * 9000}')"],
+                       capture_output=True, check=False)  # fmt: skip
+        status = subprocess.run(["timeout", "12", "docker", "wait", name], capture_output=True, text=True, check=False)
+        log = docker("logs", name)
+        yield "a failed write of the log stops the server", (
+            status.stdout.strip() == "1" and "could not write to log file: No space left" in log
+            and "the audit log could not be written" in log)  # fmt: skip
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
+
+
+IMPOSTOR = r'''
+initdb -D /tmp/d -A trust >/dev/null; cd /tmp/d
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=tre-postgres \
+  -keyout server.key -out server.crt 2>/dev/null
+printf "%s\n" "CREATE ROLE tre_broker LOGIN PASSWORD 'another'" "CREATE DATABASE tre" "CREATE DATABASE asks" \
+  "CREATE DATABASE wrong" | postgres --single -D /tmp/d postgres >/dev/null
+printf "host %s all all %s\n" tre trust asks password wrong scram-sha-256 > pg_hba.conf
+exec postgres -D /tmp/d -k /tmp -c listen_addresses=* -c ssl="$1"
+'''
+TO_IMPOSTORS = r'''
+import pathlib, sys, time
+sys.path.insert(0, "/files")
+import psycopg2
+from tre_db import SessionBroker
+password_file = pathlib.Path("/dev/shm/broker"); password_file.write_text("PLAINTEXT-broker-0123456789-0123456789")
+def error(host, database):
+    for _ in range(60):
+        try:
+            SessionBroker(host, 5432, database, password_file, {}, 60)._run(lambda cursor: None)
+        except psycopg2.OperationalError as error:
+            if "Connection refused" not in str(error) and "starting up" not in str(error):
+                return str(error)
+            time.sleep(0.5)
+        else:
+            return "it connected"
+    return "it never started"
+for what, host, database, reason in (
+    ("a server without TLS", "off", "tre", "server does not support SSL, but SSL was required"),
+    ("a server that lets anyone in", "on", "tre", "channel binding required"),
+    ("a server that asks for the password itself", "on", "asks", "channel binding required"),
+    ("a server with another verifier", "on", "wrong", "password authentication failed"),
+):
+    found = error(f"{sys.argv[1]}-{host}", database)
+    print("ok  " if reason in found else "FAIL", f"the broker refuses {what}: {found.strip()}")
+'''
+
+
+def refuse_impostors(server, image, hub_image):
+    """Servers under the database's address that do not know the broker's verifier."""
+    names = [f"{server.name}-{ssl}" for ssl in ("on", "off")]
+    try:
+        for name in names:
+            docker("run", "-d", "--name", name, "--network", server.network, "--user", "999:999", "--tmpfs", "/tmp",
+                   "--entrypoint", "bash", image, "-ec", IMPOSTOR, "impostor", name.rsplit("-", 1)[1])  # fmt: skip
+        result = docker("run", "--rm", "-i", "--network", server.network, "-v", f"{server.files}:/files:ro",
+                        hub_image, "python3", "-B", "-", server.name, input=TO_IMPOSTORS)  # fmt: skip
+    finally:
+        subprocess.run(["docker", "rm", "-f", *names], capture_output=True, check=False)
+    print(result, end="")
+    lines = [line for line in result.splitlines() if line.startswith(("ok", "FAIL"))]
+    yield "the broker refuses four impostors", len(lines) == 4 and all(line.startswith("ok") for line in lines)
+
+
+def main():
+    values = yaml.safe_load((CHART / "values.yaml").read_text())
+    hub = values["jupyterhub"]["hub"]["image"]
+    hub_image = f"{hub['name']}:{hub['tag']}"
+    failures = []
+    try:
+        with postgres(values["postgres"]["image"], PASSWORDS) as server:
+            result = docker(
+                "run", "--rm", "-i", "--network", server.network, "-v", f"{server.files}:/files:ro",
+                hub_image, "python3", "-B", "-", json.dumps(LIMITS), input=IN_HUB,
+            )  # fmt: skip
+            session_passwords = [
+                line.split()[1] for line in result.splitlines()
+                if line.startswith("SESSION_PASSWORD")
+            ]  # fmt: skip
+            print("\n".join(l for l in result.splitlines() if "SESSION_PASSWORD" not in l))
+            for what, passed in refuse_impostors(server, values["postgres"]["image"], hub_image):
+                failures += [] if passed else [what]
+            audit_log = docker("exec", server.name, "bash", "-c", "cat /var/log/tre-audit/*")
+            for what, passed in fill_the_audit_volume(server):
+                print("ok  " if passed else "FAIL", what)
+                failures += [] if passed else [what]
+            for what, passed in fail_a_log_write(server):
+                print("ok  " if passed else "FAIL", what)
+                failures += [] if passed else [what]
+            pod_log = server.bootstrap_log + docker("logs", server.name)
+    except subprocess.CalledProcessError as error:
+        print(error.stdout or "", f"\nFAIL: {error}", file=sys.stderr)
+        return 1
+
+    failures += [
+        f"password in a log: {secret[:12]}..."
+        for secret in [*PASSWORDS.values(), *session_passwords, "PLAINTEXT"]
+        if secret in audit_log or secret in pod_log
+    ]
+    for what, found in check_audit_log(audit_log):
+        first = found[0].splitlines()[0] if found else ""
+        if not all(field in first for field in ("role=tre_s_", "client=", "db=tre")):
+            failures.append(f"{what} is not attributed in the audit log: {found[:1]!r}")
+    if any(line.startswith("role=tre_owner forged") for line in audit_log.splitlines()):
+        failures.append("a statement can forge an audit line")
+    for failure in failures:
+        print("FAIL", failure, file=sys.stderr)
+    if not failures:
+        print("OK: roles, revocations, expiry, reaping and the audit log behave as specified.")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,86 @@
+{{- $platform := dict "url" (include "platformRepo" .) "branch" (include "platformRev" .) -}}
+{{- $configUrl := include "configRepoUrl" . -}}
+{{- $configRev := include "configRepoRev" . -}}
+{{- $clusterPath := include "clusterPath" . -}}
+{{- $autoSync := eq (include "appAutoSync" (dict "root" . "name" "tre")) "true" -}}
+{{- $project := include "appProject" (dict "root" . "name" "tre" "defaultProject" ((.Values.appProjects).workloads | default "default")) -}}
+{{- define "TreConf" }}
+{{- $tre := .tre -}}
+{{- $hubHost := .Values.global.domain -}}
+{{- $hub := default (dict) $tre.hub -}}
+{{- $proxy := default (dict) $tre.proxy -}}
+{{- $idp := pick (default (dict) $tre.identityProvider) "authorizeUrl" "tokenUrl" "userdataUrl" "podLabels" "usernameClaim" "scope" "loginService" -}}
+{{- if and (default (dict) $tre.jupyterhubAuth).enabled (not $idp.authorizeUrl) -}}
+{{- $_ := set $idp "authorizeUrl" (printf "https://%s/hub/api/oauth2/authorize" $hubHost) -}}
+{{- end -}}
+values: |
+  cni: {{ default "standard" ((.Values.network).cni) | quote }}
+  domain: {{ default (printf "tre.%s" $hubHost) $tre.domain | quote }}
+  existingHubHost: {{ $hubHost | quote }}
+  email: {{ .Values.email | quote }}
+  allowedUsers: {{ default (list) $tre.allowedUsers | toJson }}
+  image: {{ default "" $tre.image | quote }}
+  storageClassName: {{ default "" $tre.storageClassName | quote }}
+  {{- with $hub.storage }}
+  hubStorageSize: {{ . | quote }}
+  {{- end }}
+  useExistingSecrets: {{ default false $tre.useExistingSecrets }}
+  {{- with $tre.nodeSelector }}
+  nodeSelector: {{ toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $tre.dataClassification }}
+  dataClassification: {{ . | quote }}
+  {{- end }}
+  {{- with $idp }}
+  identityProvider: {{ toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $tre.session }}
+  session: {{ toYaml (pick . "nodeSelector" "workspaceSize" "gateway" "desktop" "database") | nindent 4 }}
+  {{- end }}
+  {{- with $tre.postgres }}
+  postgres: {{ toYaml (pick . "image" "dataSize" "auditSize" "resources" "testFixture") | nindent 4 }}
+  {{- end }}
+  {{- with $tre.ingress }}
+  ingress: {{ toYaml (pick . "className" "controllerNamespace") | nindent 4 }}
+  {{- end }}
+  {{- with $tre.tls }}
+  tls: {{ toYaml (pick . "acmeServer") | nindent 4 }}
+  {{- end }}
+  {{- $jupyterhub := dict -}}
+  {{- range $name, $pod := dict "hub" (pick $hub "resources" "nodeSelector") "proxy" (pick $proxy "resources" "nodeSelector") -}}
+  {{- if and $tre.nodeSelector (not $pod.nodeSelector) }}{{ $_ := set $pod "nodeSelector" $tre.nodeSelector }}{{ end -}}
+  {{- if $pod }}{{ $_ := set $jupyterhub $name (ternary (dict "chp" $pod) $pod (eq $name "proxy")) }}{{ end -}}
+  {{- end -}}
+  {{- with $tre.cull }}{{ $_ := set $jupyterhub "cull" (pick . "timeout" "every" "maxAge") }}{{ end -}}
+  {{- with $jupyterhub }}
+  jupyterhub: {{ toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- define "TreExtra" }}
+sources:
+- repoURL: {{ .configUrl }}
+  targetRevision: {{ .configRev }}
+  ref: config
+- helm:
+    {{- if .useSecretsFile }}
+    valueFiles:
+    - $config/{{ .clusterPath }}/secrets/tre.yaml
+    {{- end }}
+    {{ include "TreConf" (dict "Values" .root.Values "tre" .tre) | nindent 4 }}
+  path: charts/tre
+  repoURL: {{ .platform.url }}
+  targetRevision: {{ .platform.branch }}
+{{- end }}
+{{- with .Values.tre }}
+{{- if .enabled }}
+{{- if hasKey . "secrets" -}}
+{{- fail "tre: secrets do not belong in the apps values. Put them in secrets/tre.yaml (tre.useSecretsFile=true) or create them yourself (tre.useExistingSecrets=true)" -}}
+{{- end -}}
+{{- $useSecrets := default false .useSecretsFile -}}
+{{- if eq $useSecrets (default false .useExistingSecrets) -}}
+{{- fail "tre: set exactly one of tre.useSecretsFile=true and tre.useExistingSecrets=true" -}}
+{{- end -}}
+{{- $ctx := dict "root" $ "tre" . "platform" $platform "configUrl" $configUrl "configRev" $configRev "clusterPath" $clusterPath "useSecretsFile" $useSecrets -}}
+{{- dict "name" "tre" "namespace" "tre" "project" $project "chartOwnsNamespace" true "pruneProtection" true "autoSync" $autoSync "extra" (include "TreExtra" $ctx) | include "app" -}}
+{{- end }}
+{{- end }}

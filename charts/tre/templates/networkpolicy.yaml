@@ -1,0 +1,230 @@
+{{- $dns := `
+- toEndpoints:
+    - matchLabels:
+        k8s:io.kubernetes.pod.namespace: kube-system
+        k8s-app: kube-dns
+  toPorts:
+    - ports:
+        - { port: "53", protocol: UDP }
+        - { port: "53", protocol: TCP }
+      rules:
+        dns:
+          # Any name in the cluster domain, at any depth (Cilium 1.19 or later),
+          # so that a name with a search domain appended gets a proper answer.
+          - matchPattern: "**.cluster.local"` }}
+{{- $idp := list }}
+{{- range $url := list .Values.identityProvider.tokenUrl .Values.identityProvider.userdataUrl }}
+{{- $idp = append $idp (include "tre.endpoint" $url) }}
+{{- end }}
+# The rows of the Network table in docs/tre-hub.md. Policies are additive, so
+# the two default denies apply to every pod, including ones nobody listed.
+{{- range $namespace := list "tre" "tre-data" }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: default-deny
+  namespace: {{ $namespace }}
+  annotations: { argocd.argoproj.io/sync-wave: "-2" }
+spec:
+  endpointSelector: {}
+  enableDefaultDeny: { ingress: true, egress: true }
+  # In Cilium an empty rule matches no peer.
+  ingress: [{}]
+  egress: [{}]
+{{- end }}
+---
+# No DNS and no other egress: the database is the only thing a session reaches.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: session
+  namespace: tre
+  annotations: { argocd.argoproj.io/sync-wave: "-2" }
+spec:
+  endpointSelector:
+    matchLabels: { app: jupyterhub, component: singleuser-server }
+  ingress:
+    - fromEndpoints:
+        - matchLabels: { app: jupyterhub, component: proxy }
+        - matchLabels: { app: jupyterhub, component: hub }
+      toPorts:
+        - ports: [{ port: "80", protocol: TCP }]
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: tre-data
+            app: tre-postgres
+      toPorts:
+        - ports: [{ port: "5432", protocol: TCP }]
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: gate
+  namespace: tre
+  annotations: { argocd.argoproj.io/sync-wave: "-2" }
+spec:
+  endpointSelector:
+    matchLabels: { app: tre-gate }
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ .Values.ingress.controllerNamespace }}
+            app.kubernetes.io/name: traefik
+      toPorts:
+        - ports: [{ port: "8080", protocol: TCP }]
+  egress:
+    - toEndpoints:
+        - matchLabels: { app: jupyterhub, component: proxy }
+      toPorts:
+        - ports: [{ port: "8000", protocol: TCP }]
+    - toEndpoints:
+        - matchLabels: { app: jupyterhub, component: hub }
+      toPorts:
+        - ports: [{ port: "8081", protocol: TCP }]
+    {{- $dns | nindent 4 }}
+---
+# Port 8001 is the proxy's route table, so only the hub reaches it.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: hub-proxy
+  namespace: tre
+  annotations: { argocd.argoproj.io/sync-wave: "-2" }
+spec:
+  endpointSelector:
+    matchLabels: { app: jupyterhub, component: proxy }
+  ingress:
+    - fromEndpoints:
+        - matchLabels: { app: tre-gate }
+      toPorts:
+        - ports: [{ port: "8000", protocol: TCP }]
+    - fromEndpoints:
+        - matchLabels: { app: jupyterhub, component: hub }
+      toPorts:
+        - ports: [{ port: "8001", protocol: TCP }]
+  egress:
+    - toEndpoints:
+        - matchLabels: { app: jupyterhub, component: hub }
+      toPorts:
+        - ports: [{ port: "8081", protocol: TCP }]
+    - toEndpoints:
+        - matchLabels: { app: jupyterhub, component: singleuser-server }
+      toPorts:
+        - ports: [{ port: "80", protocol: TCP }]
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: hub
+  namespace: tre
+  annotations: { argocd.argoproj.io/sync-wave: "-2" }
+spec:
+  endpointSelector:
+    matchLabels: { app: jupyterhub, component: hub }
+  ingress:
+    - fromEndpoints:
+        - matchLabels: { app: jupyterhub, component: proxy }
+        - matchLabels: { app: tre-gate }
+      toPorts:
+        - ports: [{ port: "8081", protocol: TCP }]
+  egress:
+    # The Service port and the port behind it: Cilium may check either.
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports: [{ port: "443", protocol: TCP }, { port: "6443", protocol: TCP }]
+    - toEndpoints:
+        - matchLabels: { app: jupyterhub, component: proxy }
+      toPorts:
+        - ports: [{ port: "8001", protocol: TCP }]
+    # The readiness check after a spawn.
+    - toEndpoints:
+        - matchLabels: { app: jupyterhub, component: singleuser-server }
+      toPorts:
+        - ports: [{ port: "80", protocol: TCP }]
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: tre-data
+            app: tre-postgres
+      toPorts:
+        - ports: [{ port: "5432", protocol: TCP }]
+    {{- $external := list }}
+    {{- range $endpoint := uniq $idp }}
+    {{- $endpoint = fromJson $endpoint }}
+    {{- if $endpoint.namespace }}
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ $endpoint.namespace }}
+            {{- toYaml $.Values.identityProvider.podLabels | nindent 12 }}
+    {{- else }}
+    {{- $external = append $external $endpoint.host }}
+    - toFQDNs:
+        - matchName: {{ $endpoint.host | quote }}
+    {{- end }}
+      toPorts:
+        - ports: [{ port: {{ $endpoint.port | quote }}, protocol: TCP }]
+    {{- end }}
+    {{- $dns | nindent 4 }}
+              {{- /* toFQDNs learns addresses from the answers this rule inspects. */}}
+              {{- range uniq $external }}
+              - matchName: {{ . | quote }}
+              {{- end }}
+---
+# cert-manager's short-lived HTTP-01 solver pods.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: acme-http01-solver
+  namespace: tre
+  annotations: { argocd.argoproj.io/sync-wave: "-2" }
+spec:
+  endpointSelector:
+    matchLabels: { acme.cert-manager.io/http01-solver: "true" }
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ .Values.ingress.controllerNamespace }}
+            app.kubernetes.io/name: traefik
+      toPorts:
+        - ports: [{ port: "8089", protocol: TCP }]
+---
+# No egress rule: with the default deny, the database connects to nothing.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: postgres
+  namespace: tre-data
+  annotations: { argocd.argoproj.io/sync-wave: "-2" }
+spec:
+  endpointSelector:
+    matchLabels: { app: tre-postgres }
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: tre
+            app: jupyterhub
+            component: singleuser-server
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: tre
+            app: jupyterhub
+            component: hub
+        - matchLabels: { app: tre-load-job }
+      toPorts:
+        - ports: [{ port: "5432", protocol: TCP }]
+---
+# Operator load jobs (docs/tre-hub.md) reach the database and nothing else.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: load-job
+  namespace: tre-data
+  annotations: { argocd.argoproj.io/sync-wave: "-2" }
+spec:
+  endpointSelector:
+    matchLabels: { app: tre-load-job }
+  egress:
+    - toEndpoints:
+        - matchLabels: { app: tre-postgres }
+      toPorts:
+        - ports: [{ port: "5432", protocol: TCP }]

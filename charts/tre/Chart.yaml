@@ -1,0 +1,10 @@
+apiVersion: v2
+name: tre
+description: Sealed JupyterHub (trusted research environment) with an audited OMOP database. See docs/tre-hub.md.
+type: application
+version: 0.1.0
+
+dependencies:
+- name: jupyterhub
+  version: 4.4.5
+  repository: https://jupyterhub.github.io/helm-chart

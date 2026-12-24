@@ -62,7 +62,7 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIs(vals["argo-cd"]["global"]["networkPolicy"]["create"], True)
 
     def test_sops_guards_reject_undecrypted_values(self):
-        for chart in ("charts/argo", "charts/jupyter", "charts/monitoring", "charts/omop", "charts/data2evidence"):
+        for chart in ("charts/argo", "charts/jupyter", "charts/monitoring", "charts/omop", "charts/data2evidence", "charts/tre"):
             res = subprocess.run(
                 ["helm", "template", "guard-test", str(ROOT / chart), "--set", "sops.version=3.13.3"],
                 capture_output=True,
@@ -521,7 +521,7 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertNotIn("admin:users", scopes)
 
     def test_charts_pin_exact_dependency_versions_with_lockfiles_and_ci_dep_build(self):
-        for chart in ("charts/argo", "charts/jupyter", "charts/monitoring", "charts/mounts"):
+        for chart in ("charts/argo", "charts/jupyter", "charts/monitoring", "charts/mounts", "charts/tre"):
             chart_yaml = yaml.safe_load((ROOT / chart / "Chart.yaml").read_text())
             for dep in chart_yaml.get("dependencies", []):
                 ver = str(dep["version"])
@@ -881,6 +881,16 @@ class SecurityHardeningTests(unittest.TestCase):
         )
         self.assertNotEqual(res_cni.returncode, 0)
         self.assertIn("NetworkPolicy-enforcing CNI", res_cni.stderr)
+
+    def test_tre_images_are_digest_pinned(self):
+        vals = yaml.safe_load((ROOT / "charts/tre/values.yaml").read_text())
+        hub = vals["jupyterhub"]["hub"]["image"]
+        proxy = vals["jupyterhub"]["proxy"]["chp"]["image"]
+        for img in (vals["postgres"]["image"], hub["tag"], proxy["tag"]):
+            self.assertRegex(img, r"@sha256:[a-f0-9]{64}$")
+        # No default session image: an operator names the digest they approved.
+        self.assertEqual(vals["image"], "")
+        self.assertEqual(vals["allowedUsers"], [])
 
     def test_omop_and_data2evidence_images_are_digest_pinned(self):
         for rel in ("charts/omop/values.yaml", "charts/data2evidence/values.yaml"):

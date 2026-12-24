@@ -1,0 +1,222 @@
+{{- $files := dict }}
+{{- range $path, $bytes := .Files.Glob "files/postgres/*" }}
+{{- $_ := set $files (base $path) (toString $bytes) }}
+{{- end }}
+{{- $settings := list "postgresql.conf" "pg_hba.conf" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tre-postgres-config
+  namespace: tre-data
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations: { argocd.argoproj.io/sync-wave: "-1" }
+data:
+  {{- range $name := $settings }}
+  {{ $name }}: |
+    {{- index $files $name | nindent 4 }}
+  {{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tre-postgres-scripts
+  namespace: tre-data
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations: { argocd.argoproj.io/sync-wave: "-1" }
+data:
+  {{- range $name, $content := omit $files "postgresql.conf" "pg_hba.conf" }}
+  {{ $name }}: |
+    {{- $content | nindent 4 }}
+  {{- end }}
+---
+# Clients check the certificate through SCRAM channel binding, not through a CA,
+# so nothing has to be copied to another namespace and its expiry has no effect.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: self-signed
+  namespace: tre-data
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations: { argocd.argoproj.io/sync-wave: "-1" }
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: tre-postgres-tls
+  namespace: tre-data
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations: { argocd.argoproj.io/sync-wave: "-1" }
+spec:
+  secretName: tre-postgres-tls
+  issuerRef:
+    name: self-signed
+    kind: Issuer
+  duration: 87600h
+  privateKey: { algorithm: ECDSA, size: 256 }
+  usages: [server auth]
+  commonName: tre-postgres.tre-data.svc.cluster.local
+  dnsNames: [tre-postgres.tre-data.svc.cluster.local]
+{{- /* No sync wave on the claims: ArgoCD waits until a wave is healthy, and a
+claim may stay pending until a pod uses it. */}}
+{{- range $name, $size := dict "tre-postgres-data" .Values.postgres.dataSize "tre-postgres-audit" .Values.postgres.auditSize }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}
+  namespace: tre-data
+  labels:
+    {{- include "tre.labels" $ | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: {{ $.Values.storageClassName | quote }}
+  resources:
+    requests:
+      storage: {{ $size }}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tre-postgres
+  namespace: tre-data
+  labels:
+    app: tre-postgres
+    {{- include "tre.labels" . | nindent 4 }}
+spec:
+  # Not headless: sessions hold this address, which must survive a pod restart.
+  selector:
+    app: tre-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: tre-postgres
+  namespace: tre-data
+  labels:
+    app: tre-postgres
+    {{- include "tre.labels" . | nindent 4 }}
+spec:
+  serviceName: tre-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tre-postgres
+  template:
+    metadata:
+      labels:
+        app: tre-postgres
+        {{- include "tre.labels" . | nindent 8 }}
+      annotations:
+        checksum/files: {{ toJson $files | sha256sum }}
+        {{- if not .Values.useExistingSecrets }}
+        checksum/secrets: {{ pick .Values.secrets "postgresSuperuserPassword" "postgresOwnerPassword" "postgresBrokerPassword" | toJson | sha256sum }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 120
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Only this container sees the passwords, and it never listens on the network.
+        - name: bootstrap
+          image: {{ .Values.postgres.image | quote }}
+          command: [bash, /opt/tre-postgres/bootstrap.sh]
+          env:
+            {{- range $env, $key := dict "TRE_SUPERUSER_PASSWORD" "postgres-superuser-password" "TRE_OWNER_PASSWORD" "postgres-owner-password" "TRE_BROKER_PASSWORD" "postgres-broker-password" }}
+            - name: {{ $env }}
+              valueFrom:
+                secretKeyRef:
+                  name: tre-data-secrets
+                  key: {{ $key }}
+            {{- end }}
+            - name: TRE_DATA_CLASSIFICATION
+              value: {{ .Values.dataClassification | quote }}
+            - name: TRE_TEST_FIXTURE
+              value: {{ .Values.postgres.testFixture | quote }}
+          resources: &resources
+            {{- toYaml .Values.postgres.resources | nindent 12 }}
+          securityContext: &locked
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: config, mountPath: /etc/tre-postgres, readOnly: true }
+            - { name: scripts, mountPath: /opt/tre-postgres, readOnly: true }
+            - { name: run, mountPath: /var/run/postgresql }
+            - { name: tmp, mountPath: /tmp }
+      containers:
+        - name: postgres
+          image: {{ .Values.postgres.image | quote }}
+          command: [bash, /opt/tre-postgres/server.sh]
+          ports:
+            - name: postgres
+              containerPort: 5432
+          startupProbe:
+            exec: &up
+              command: [pg_isready, --quiet, --host=/var/run/postgresql, --username=postgres, --dbname=postgres]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 120
+          readinessProbe:
+            exec: *up
+            periodSeconds: 15
+            timeoutSeconds: 5
+          livenessProbe:
+            exec: *up
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources: *resources
+          securityContext: *locked
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: audit, mountPath: /var/log/tre-audit }
+            - { name: config, mountPath: /etc/tre-postgres, readOnly: true }
+            - { name: scripts, mountPath: /opt/tre-postgres, readOnly: true }
+            - { name: run, mountPath: /var/run/postgresql }
+            - { name: tls, mountPath: /etc/tre-postgres-tls, readOnly: true }
+            - { name: shm, mountPath: /dev/shm }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: tre-postgres-data }
+        - name: audit
+          persistentVolumeClaim: { claimName: tre-postgres-audit }
+        - name: config
+          configMap: { name: tre-postgres-config }
+        - name: scripts
+          configMap: { name: tre-postgres-scripts }
+        - name: tls
+          # Postgres refuses a key that others can read.
+          secret: { secretName: tre-postgres-tls, defaultMode: 0440 }
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        - name: shm
+          emptyDir: { medium: Memory, sizeLimit: 1Gi }

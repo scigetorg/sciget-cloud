@@ -79,6 +79,8 @@ spec:
       selfHeal: true
     {{- end }}
     syncOptions:
-    {{- $syncOpts := list "CreateNamespace" "PruneLast" "ApplyOutOfSyncOnly" "ServerSideApply" -}}
+    {{- /* Off where the chart itself has the Namespace, so that it has one owner. */}}
+    {{- $createNamespace := ternary (list) (list "CreateNamespace") (default false .chartOwnsNamespace) }}
+    {{- $syncOpts := concat $createNamespace (list "PruneLast" "ApplyOutOfSyncOnly" "ServerSideApply") -}}
     {{- range (default (list) .syncOpts | concat $syncOpts) }}{{ print "- " . "=true" | nindent 4 }}{{ end }}
 {{- end }}

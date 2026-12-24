@@ -1,0 +1,250 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "cni": {
+      "type": "string"
+    },
+    "domain": {
+      "type": "string"
+    },
+    "existingHubHost": {
+      "type": "string"
+    },
+    "email": {
+      "type": "string"
+    },
+    "allowedUsers": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "uniqueItems": true
+    },
+    "image": {
+      "type": "string"
+    },
+    "storageClassName": {
+      "type": "string"
+    },
+    "hubStorageSize": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]*[MGT]i?$"
+    },
+    "nodeSelector": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "dataClassification": {
+      "type": "string",
+      "minLength": 1
+    },
+    "identityProvider": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "authorizeUrl": {
+          "type": "string"
+        },
+        "tokenUrl": {
+          "type": "string"
+        },
+        "userdataUrl": {
+          "type": "string"
+        },
+        "podLabels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "minProperties": 1
+        },
+        "usernameClaim": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "loginService": {
+          "type": "string"
+        }
+      }
+    },
+    "session": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "nodeSelector": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "workspaceSize": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*[MGT]i?$"
+        },
+        "gateway": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "resources": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "requests": {
+                  "type": "object"
+                },
+                "limits": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        "desktop": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "resources": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "requests": {
+                  "type": "object"
+                },
+                "limits": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        "database": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "connectionLimit": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "statementTimeout": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(s|min|h)$"
+            },
+            "tempFileLimit": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(MB|GB)$"
+            }
+          }
+        }
+      }
+    },
+    "postgres": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "image": {
+          "type": "string"
+        },
+        "dataSize": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(Gi|Ti)$"
+        },
+        "auditSize": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(Gi|Ti)$"
+        },
+        "resources": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requests": {
+              "type": "object"
+            },
+            "limits": {
+              "type": "object"
+            }
+          }
+        },
+        "testFixture": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "className": {
+          "type": "string",
+          "minLength": 1
+        },
+        "controllerNamespace": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "tls": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "acmeServer": {
+          "type": "string",
+          "pattern": "^https://"
+        }
+      }
+    },
+    "useExistingSecrets": {
+      "type": "boolean"
+    },
+    "secrets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "hubCookieSecret": {
+          "type": "string"
+        },
+        "proxyAuthToken": {
+          "type": "string"
+        },
+        "gateApiToken": {
+          "type": "string"
+        },
+        "oauthClientId": {
+          "type": "string"
+        },
+        "oauthClientSecret": {
+          "type": "string"
+        },
+        "postgresSuperuserPassword": {
+          "type": "string"
+        },
+        "postgresOwnerPassword": {
+          "type": "string"
+        },
+        "postgresBrokerPassword": {
+          "type": "string"
+        }
+      }
+    },
+    "jupyterhub": {
+      "type": "object",
+      "description": "Upstream chart values, locked by templates/_guards.tpl."
+    },
+    "global": {
+      "type": "object"
+    },
+    "sops": {
+      "description": "Present only when a SOPS file was not decrypted; templates/sops-guard.yml rejects it."
+    }
+  }
+}

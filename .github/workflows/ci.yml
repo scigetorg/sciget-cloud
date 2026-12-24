@@ -37,7 +37,7 @@ jobs:
           restore-keys: |
             ci-deps-${{ runner.os }}-
       - name: Install Python test dependencies
-        run: python3 -m pip install pyyaml pytest pytest-asyncio kubernetes-asyncio tornado jinja2
+        run: python3 -m pip install pyyaml pytest pytest-asyncio kubernetes-asyncio aiohttp==3.14.5 tornado jinja2 jupyterhub==5.5.5
       - name: Build Helm chart dependencies from Chart.lock
         run: |
           helm repo add --force-update argo https://argoproj.github.io/argo-helm
@@ -48,7 +48,7 @@ jobs:
           helm repo add --force-update smarter-device-manager https://smarter-project.github.io/smarter-device-manager
           helm repo add --force-update aws-mountpoint-s3-csi-driver https://awslabs.github.io/mountpoint-s3-csi-driver
           helm repo update
-          for chart in charts/argo charts/jupyter charts/monitoring charts/mounts; do
+          for chart in charts/argo charts/jupyter charts/monitoring charts/mounts charts/tre; do
             attempt=1
             until helm dep build --skip-refresh "$chart"; do
               if [ "$attempt" -ge 4 ]; then
@@ -71,7 +71,9 @@ jobs:
             charts/openmetadata/tests \
             charts/omop/tests \
             charts/data2evidence/tests \
+            charts/tre/tests \
             images/home-image-csi/test_driver.py \
+            images/tre-desktop/test/test_seal.py \
             scripts/test_glycin_policy.py \
             scripts/test_home_nfs.py \
             scripts/test_home_nfs_backup.py \
@@ -82,6 +84,10 @@ jobs:
         run: python3 scripts/check_openmetadata_pairing.py
       - name: Verify Alloy log pipeline and secret redaction
         run: python3 tests/verify_alloy_pipeline.py
+      - name: Verify the TRE database roles and audit log
+        run: python3 charts/tre/tests/verify_postgres.py
+      - name: Verify the TRE hub, proxy and login
+        run: python3 charts/tre/tests/verify_hub.py
       - name: Verify Helm renders for all example clusters
         run: |
           for ex in examples/openstack-magnum examples/k3s-generic examples/omop-vre; do
@@ -92,6 +98,14 @@ jobs:
               -f "$ex/server.yaml" \
               -f "$ex/alerts.yaml" > /tmp/apps.yaml
           done
+          ex=examples/omop-vre
+          echo "Rendering $ex with the TRE overlay"
+          helm template apps charts/apps -n argo \
+            -f "$ex/config.yaml" \
+            -f "$ex/org.yaml" \
+            -f "$ex/server.yaml" \
+            -f "$ex/alerts.yaml" \
+            -f "$ex/tre.yaml" > /tmp/apps.yaml
       - name: Check no secrets or private keys exist in platform repo
         env:
           FORBIDDEN_IDENTIFIER_REGEX: ${{ vars.FORBIDDEN_IDENTIFIER_REGEX }}

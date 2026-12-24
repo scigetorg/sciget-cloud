@@ -1,0 +1,226 @@
+"""charts/tre must refuse to render anything that weakens docs/tre-hub.md."""
+import copy
+import re
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+
+from tre_render import CHART, SECRETS, VALID_VALUES, helm_template
+
+DIGEST = "sha256:" + "b" * 64
+DELETE = object()
+SOPS_VALUES = {k: v for k, v in VALID_VALUES.items() if k != "useExistingSecrets"} | {"secrets": SECRETS}
+
+
+def changed(path, value, base=VALID_VALUES):
+    """Return `base` with one dotted path set, or removed when `value` is None.
+
+    DELETE sends a null, with which Helm drops the chart's default.
+    """
+    values = copy.deepcopy(base)
+    node = values
+    *parents, leaf = path.split(".")
+    for key in parents:
+        node = node.setdefault(key, {})
+    if value is None:
+        node.pop(leaf, None)
+    else:
+        node[leaf] = None if value is DELETE else value
+    return values
+
+
+# path, value, text the error must contain
+REFUSED = [
+    # The Guards section of the contract.
+    ("cni", "standard", "cni must be cilium"),
+    ("cni", "calico", "cni must be cilium"),
+    ("cni", None, "cni must be cilium"),
+    ("allowedUsers", [], "allowedUsers must list at least one user"),
+    ("allowedUsers", None, "allowedUsers must list at least one user"),
+    ("image", None, "image must be pinned"),
+    ("image", "ghcr.io/scigetorg/sciget-cloud/tre-desktop:latest", "image must be pinned"),
+    ("image", "ghcr.io/scigetorg/sciget-cloud/tre-desktop@sha256:abc", "image must be pinned"),
+    ("postgres.image", "postgres:16", "postgres.image must be pinned"),
+    ("jupyterhub.hub.image.tag", "4.4.5", "locked"),
+    ("jupyterhub.proxy.chp.image.tag", "5.4.0", "locked"),
+    ("domain", "hub.example.org", "domain must differ from the existing hub's host"),
+    ("useExistingSecrets", None, "secrets.oauthClientId is required"),
+    ("jupyterhub.hub.networkPolicy.enabled", True, "locked"),
+    ("jupyterhub.proxy.chp.networkPolicy.enabled", True, "locked"),
+    ("jupyterhub.singleuser.networkPolicy.enabled", True, "locked"),
+    ("jupyterhub.singleuser.networkPolicy.egress", [{"ports": []}], "locked"),
+    # Values without which a guard could not compare or a claim would not hold.
+    ("domain", None, "domain must be set"),
+    ("domain", "TRE.example.org", "lower-case host name"),
+    ("existingHubHost", None, "existingHubHost must be set"),
+    ("existingHubHost", "https://hub.example.org", "lower-case host name"),
+    ("email", None, "email must be set"),
+    ("storageClassName", None, "storageClassName must be set"),
+    *(("allowedUsers", ["alice", name], "allowedUsers entry") for name in (
+        "", ".", "..", "a b", "a/b", "Alice", "%2e%2e", "-x", "a\n", "ü", "a" * 256)),
+    ("allowedUsers", ["alice", "alice"], "allowedUsers"),
+    ("identityProvider.authorizeUrl", None, "authorizeUrl must be a complete URL"),
+    ("identityProvider.authorizeUrl", "http://idp.example.org/a", "authorizeUrl must be an https:// URL"),
+    ("identityProvider.tokenUrl", "http://idp.example.org/token", "tokenUrl must use https"),
+    ("identityProvider.userdataUrl", "http://idp.example.org/me", "userdataUrl must use https"),
+    ("identityProvider.tokenUrl", "https://idp.example.org", "must be a complete URL"),
+    ("identityProvider.tokenUrl", "https:///token", "must be a complete URL"),
+    ("identityProvider.tokenUrl", "https://user:pw@idp.example.org/token", "must be a complete URL"),
+    ("identityProvider.tokenUrl", "https://idp.example.org:port/token", "https://idp.example.org:port/token"),
+    ("identityProvider.tokenUrl", "https://192.0.2.1/token", "must be a complete URL"),
+    ("identityProvider.userdataUrl", "https://idp.example.org/me#x", "must be a complete URL"),
+    ("identityProvider.userdataUrl", "http://hub.jupyter.svc:8081/me", "in full"),
+    ("identityProvider.authorizeUrl", "https://idp.example.org /a", "must be a complete URL"),
+    ("identityProvider.authorizeUrl", "https://IDP.example.org/a", "must be a complete URL"),
+    ("jupyterhub.cull.maxAge", 0, "maxAge must be between 600 and 86400"),
+    ("jupyterhub.cull.maxAge", 86401, "maxAge must be between 600 and 86400"),
+    ("jupyterhub.cull.timeout", 0, "timeout must be at least 60"),
+    ("jupyterhub.cull.timeout", 43201, "at most jupyterhub.cull.maxAge"),
+    ("jupyterhub.cull.every", 0, "every must be between 30 and 600"),
+    ("jupyterhub.cull.every", 86400, "every must be between 30 and 600"),
+    *((f"session.{container}.resources.limits{path}", DELETE, f"session.{container}.resources.limits.{name} must be set")
+      for container in ("gateway", "desktop") for path, name in (
+        ("", "cpu"), (".cpu", "cpu"), (".memory", "memory"), (".ephemeral-storage", "ephemeral-storage"))),
+    *((f"{owner}.resources.{resource}", value, f"{owner}.resources.{resource} must be a positive quantity")
+      for owner, resource, values in (
+        ("session.gateway", "limits.cpu", (0, -1, "-1", "0", "0.0", "0m", "1x", "1 ", "m", "")),
+        ("session.desktop", "limits.cpu", (-2, "2Gi")),
+        ("session.desktop", "limits.memory", ("", "-1Gi", "0Gi", "4", "4GB", "4gi", "1.Gi", "4 Gi", "500m")),
+        ("session.desktop", "limits.ephemeral-storage", ("-1Gi", "ten")),
+        ("session.desktop", "requests.memory", ("-1Gi",)),
+        ("postgres", "limits.memory", ("-8Gi",)),
+      ) for value in values),
+    ("session.workspaceSize", "0Gi", "workspaceSize"),
+    ("session.workspaceSize", "-1Gi", "workspaceSize"),
+    ("hubStorageSize", "0", "hubStorageSize"),
+    ("identityProvider.tokenUrl", "https://idp.example.org:65536/token", "port above 65535"),
+    ("identityProvider.userdataUrl", "https://idp.example.org:99999/me", "port above 65535"),
+    ("identityProvider.authorizeUrl", "https://idp.example.org:99999/a", "port above 65535"),
+    ("identityProvider.tokenUrl", "https://idp.example.org:0/token", "must be a complete URL"),
+    ("session.database.tempFileLimit", "5GB", "more than half of postgres.dataSize"),
+    ("session.database.connectionLimit", 50, "more than half of postgres.dataSize"),
+    ("allowedUsers", [f"user-{n}" for n in range(9)], "more than half of postgres.dataSize"),
+    ("postgres.dataSize", "10Gi", "more than half of postgres.dataSize"),
+    ("postgres.dataSize", "500Mi", "dataSize"),
+    ("postgres.auditSize", "49Gi", "auditSize must be at least 50Gi"),
+    ("global", {"safeToShowValues": True}, "global.safeToShowValues must not be set"),
+    ("jupyterhub.global", {"safeToShowValues": True}, "global.safeToShowValues must not be set"),
+    ("secrets", SECRETS, "EITHER useExistingSecrets=true OR"),
+    ("sops", {"version": "3"}, "not decrypted"),
+    # Features the contract leaves out. The upstream values are locked.
+    ("jupyterhub.hub.config.Authenticator.allow_all", True, "locked"),
+    ("jupyterhub.hub.config.Authenticator.admin_users", ["alice"], "locked"),
+    ("jupyterhub.hub.config.JupyterHub.admin_access", True, "locked"),
+    ("jupyterhub.hub.allowNamedServers", True, "locked"),
+    ("jupyterhub.hub.extraConfig.zzz", "c.JupyterHub.admin_access = True", "locked"),
+    ("jupyterhub.hub.extraEnv.X", "value", "locked"),
+    ("jupyterhub.hub.services.x", {"admin": True}, "locked"),
+    ("jupyterhub.hub.loadRoles.x", {"scopes": ["admin:users"]}, "locked"),
+    ("jupyterhub.hub.image.tag", "4.4.4@" + DIGEST, "locked"),
+    ("jupyterhub.hub.containerSecurityContext.readOnlyRootFilesystem", False, "locked"),
+    ("jupyterhub.singleuser.profileList", [{"display_name": "x"}], "locked"),
+    ("jupyterhub.singleuser.extraContainers", [{"name": "x"}], "locked"),
+    ("jupyterhub.singleuser.cloudMetadata.blockWithIptables", True, "locked"),
+    ("jupyterhub.ingress.enabled", True, "locked"),
+    ("jupyterhub.proxy.service.type", "LoadBalancer", "locked"),
+    ("jupyterhub.prePuller.hook.enabled", True, "locked"),
+    ("jupyterhub.prePuller.continuous.enabled", True, "locked"),
+    ("jupyterhub.scheduling.userScheduler.enabled", True, "locked"),
+    ("jupyterhub.rbac.create", True, "locked"),
+    ("jupyterhub.cull.enabled", False, "locked"),
+    ("jupyterhub.hub.db.type", "sqlite-memory", "locked"),
+    ("jupyterhub.hub.db.pvc.storageClassName", "plain", "locked"),
+    ("jupyterhub.hub.extraPodSpec", {"hostNetwork": True}, "locked"),
+    # Unknown values, which would otherwise be ignored in silence.
+    ("clipboard", True, "clipboard"),
+    ("session.extraEnv", {"X": "y"}, "extraEnv"),
+    ("postgres.networkPolicy", {}, "networkPolicy"),
+    ("identityProvider.allowAll", True, "allowAll"),
+    ("secrets.other", "x", "other"),
+]
+
+
+class GuardTest(unittest.TestCase):
+    def test_each_unsafe_value_is_refused(self):
+        with ThreadPoolExecutor(4) as pool:
+            results = pool.map(lambda case: helm_template(changed(*case[:2])), REFUSED)
+            for (path, value, message), result in zip(REFUSED, results):
+                with self.subTest(path=path, value=value):
+                    self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                    self.assertIn(message, result.stderr)
+
+    def test_each_secret_is_required(self):
+        self.assertEqual(helm_template(SOPS_VALUES).returncode, 0)
+        for key in SECRETS:
+            for value in (None, ""):
+                with self.subTest(key=key, value=value):
+                    result = helm_template(changed(f"secrets.{key}", value, SOPS_VALUES))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"secrets.{key} is required", result.stderr)
+        result = helm_template(changed("secrets.hubCookieSecret", "short", SOPS_VALUES))
+        self.assertIn("64 hexadecimal characters", result.stderr)
+
+    def test_weak_secrets_are_refused(self):
+        for key in set(SECRETS) - {"hubCookieSecret", "oauthClientId"}:
+            short = "x" * (15 if key == "oauthClientSecret" else 31)
+            for value in (short, "x" * 40 + "\n", "x" * 20 + " " + "x" * 20):
+                with self.subTest(key=key, value=value):
+                    result = helm_template(changed(f"secrets.{key}", value, SOPS_VALUES))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"secrets.{key} must have at least", result.stderr)
+                    self.assertNotIn(value.strip(), result.stderr)
+
+    def test_the_temporary_file_bound_matches_the_server(self):
+        """The guard's numbers are the server's, and the defaults stay below half the volume."""
+        settings = dict(re.findall(r"(?m)^(\w+) = (\d+)$", (CHART / "files/postgres/postgresql.conf").read_text()))
+        ordinary = (int(settings["max_connections"]) - int(settings["superuser_reserved_connections"])
+                    - int(settings["reserved_connections"]))  # fmt: skip
+        guard = (CHART / "templates/_guards.tpl").read_text()
+        self.assertIn(f"$database.connectionLimit) {ordinary} -", guard)
+        self.assertIn(f"(add $connections {settings['max_worker_processes']})", guard)
+        # 8 researchers x 5 connections + 8 workers at 512 MiB: 24 GiB of 50 GiB.
+        self.assertEqual(helm_template(changed("allowedUsers", [f"u{n}" for n in range(8)])).returncode, 0)
+        # Beyond max_connections more researchers cannot write more: 50 GiB of 100 GiB.
+        crowd = changed("allowedUsers", [f"u{n}" for n in range(500)])
+        self.assertEqual(helm_template(changed("postgres.dataSize", "100Gi", crowd)).returncode, 0)
+        self.assertNotEqual(helm_template(changed("postgres.dataSize", "99Gi", crowd)).returncode, 0)
+
+    def test_fixture_only_with_the_synthetic_classification(self):
+        values = changed("postgres.testFixture", True)
+        self.assertEqual(helm_template(values).returncode, 0)
+        result = helm_template(changed("dataClassification", "sensitive", values))
+        self.assertIn("testFixture requires dataClassification", result.stderr)
+
+    def test_defaults_and_wrong_namespace_do_not_render(self):
+        self.assertNotEqual(helm_template({}).returncode, 0)
+        result = helm_template(VALID_VALUES, namespace="jupyter")
+        self.assertIn("must be installed into the namespace tre", result.stderr)
+
+    def test_a_missing_gate_script_does_not_render(self):
+        result = helm_template(VALID_VALUES, gate_script=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("tre_gate.py", result.stderr)
+
+    def test_the_paths_an_operator_may_set_do_render(self):
+        values = VALID_VALUES
+        for path, value in {
+            "jupyterhub.hub.resources": {"requests": {"cpu": "1"}},
+            "jupyterhub.hub.nodeSelector": {"pool": "tre"},
+            "jupyterhub.proxy.chp.resources": {"requests": {"cpu": "1"}},
+            "jupyterhub.proxy.chp.nodeSelector": {"pool": "tre"},
+            "hubStorageSize": "2Gi",
+            "session.desktop.resources": {
+                "requests": {"cpu": "500m", "memory": "1.5Gi"},
+                "limits": {"cpu": 2.5, "memory": "4G", "ephemeral-storage": "10Gi"},
+            },
+            "identityProvider.tokenUrl": "https://idp.example.org:65535/token",
+            "jupyterhub.cull.timeout": 3600,
+            "jupyterhub.cull.every": 60,
+            "jupyterhub.cull.maxAge": 7200,
+        }.items():
+            values = changed(path, value, values)
+        result = helm_template(values)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -175,6 +175,10 @@
 {{- if and (not $d2ePublicUrl) (default false (get $d2e "enabled")) (default false (get $d2eIngress "enabled")) -}}
 {{- $d2ePublicUrl = printf "https://%s/" $d2eDomain -}}
 {{- end -}}
+{{- $tre := default (dict) .tre -}}
+{{- $treAuth := default (dict) (get $tre "jupyterhubAuth") -}}
+{{- $treAuthEnabled := and (default false (get $tre "enabled")) (default false (get $treAuth "enabled")) -}}
+{{- $treDomain := default (printf "tre.%s" .global.domain) (get $tre "domain") -}}
 {{- $omopStorage := default (dict) .omopStorage -}}
 {{- $vocabCfg := default (dict) (get $omopStorage "vocabularies") -}}
 {{- $usagiCfg := default (dict) (get $omopStorage "usagiIndex") -}}
@@ -347,6 +351,10 @@ values: |
     roleGroups: {{ toYaml . | nindent 6 }}
     {{- end }}
   {{- end }}
+  {{- if $treAuthEnabled }}
+  treOAuth:
+    enabled: true
+  {{- end }}
   {{- if or $omopCdmForNotebooks $omopWebapiDirect }}
   omopCdmAccess:
     enabled: {{ $omopCdmForNotebooks }}
@@ -491,6 +499,15 @@ values: |
         {{- with (get $omopAuth "roleGroups") }}
         roleGroups: {{ toYaml . | nindent 10 }}
         {{- end }}
+      {{- end }}
+      {{- if $treAuthEnabled }}
+      treOAuth:
+        enabled: true
+        serviceName: tre
+        clientId: service-tre
+        redirectUri: {{ printf "https://%s/hub/oauth_callback" $treDomain | quote }}
+        # Entering the TRE is a decision, so the user sees the consent page.
+        oauthNoConfirm: false
       {{- end }}
       {{- if $omopCdmForNotebooks }}
       omopCdmAccess:
@@ -710,8 +727,39 @@ values: |
         {{- with $approval.secretRevision }}
         neurocloud.neurodesk.org/user-approval-secrets-revision: {{ . | quote }}
         {{- end }}
-{{- if or $wkAuthEnabled $omAuthEnabled $omopAuthEnabled $d2eAuthEnabled }}
+{{- if $treAuthEnabled }}
+      extraConfig:
+        tre-oauth: |
+          import os
+          import sys
+
+          # This hub must start whatever the state of the TRE's Secret. It would
+          # exit on a missing value, and on one too short for a service token.
+          if len(os.environ.get("TRE_OAUTH_CLIENT_SECRET", "").strip()) < 16:
+              print(
+                  "ERROR: login to the TRE hub is OFF: the Secret jupyter/tre-oauth-secret"
+                  " has no client-secret of at least 16 characters. Create it and restart"
+                  " this hub (docs/tre-hub.md).",
+                  file=sys.stderr,
+                  flush=True,
+              )
+          else:
+              if "/opt/neurocloud" not in sys.path:
+                  sys.path.insert(0, "/opt/neurocloud")
+              from omop_oauth import install as _install_tre_oauth
+
+              _install_tre_oauth(c, get_config, "tre")
+{{- end }}
+{{- if or $wkAuthEnabled $omAuthEnabled $omopAuthEnabled $d2eAuthEnabled $treAuthEnabled }}
       extraEnv:
+{{- if $treAuthEnabled }}
+        TRE_OAUTH_CLIENT_SECRET:
+          valueFrom:
+            secretKeyRef:
+              name: tre-oauth-secret
+              key: client-secret
+              optional: true
+{{- end }}
 {{- if $d2eAuthEnabled }}
         DATA2EVIDENCE_OAUTH_CLIENT_SECRET:
           valueFrom:

@@ -1,0 +1,84 @@
+# The only Ingress, and the gate is its only backend.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: letsencrypt
+  namespace: tre
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  acme:
+    server: {{ .Values.tls.acmeServer }}
+    email: {{ .Values.email }}
+    privateKeySecretRef:
+      name: letsencrypt
+    solvers:
+      - http01:
+          ingress:
+            class: {{ .Values.ingress.className }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: tre-tls
+  namespace: tre
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    cert-manager.io/issue-temporary-certificate: "true"
+spec:
+  secretName: tre-tls
+  issuerRef:
+    name: letsencrypt
+    kind: Issuer
+  dnsNames:
+    - {{ .Values.domain }}
+---
+# The gate serves /hub/ and /user/ only.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: root-to-hub
+  namespace: tre
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  redirectRegex:
+    regex: ^https://[^/]+/?(\?.*)?$
+    replacement: https://{{ .Values.domain }}/hub/
+    permanent: false
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: tre-gate
+  namespace: tre
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    # Never over plain HTTP, whatever the other entry points do.
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.middlewares: tre-root-to-hub@kubernetescrd
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  tls:
+    - hosts:
+        - {{ .Values.domain }}
+      secretName: tre-tls
+  rules:
+    - host: {{ .Values.domain }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: tre-gate
+                port:
+                  name: http

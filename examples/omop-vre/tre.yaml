@@ -1,0 +1,30 @@
+# Optional overlay: the sealed trusted research environment hub (docs/tre-hub.md).
+# Pass it after server.yaml. Replace every placeholder value.
+#
+# Data classification: SYNTHETIC AND OPEN DATA ONLY until the data custodian has
+# accepted the residual risk that docs/tre-hub.md describes.
+
+network:
+  # charts/tre refuses to render without Cilium.
+  cni: cilium
+
+tre:
+  enabled: true
+  domain: tre.example.org
+  # Exactly one of these. useSecretsFile reads secrets/tre.yaml of this cluster.
+  useSecretsFile: true
+  useExistingSecrets: false
+  # Log in through the JupyterHub of this cluster. Needs the Secret
+  # tre-oauth-secret in the jupyter namespace.
+  jupyterhubAuth:
+    enabled: true
+  # The names those users have on that hub.
+  allowedUsers:
+    - researcher@example.org
+  # The digest that the tre-desktop image workflow printed.
+  image: ghcr.io/scigetorg/sciget-cloud/tre-desktop@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  # A StorageClass that encrypts its volumes.
+  storageClassName: encrypted
+  postgres:
+    # The generated test cohort. Turn it off before you load a real one.
+    testFixture: true
