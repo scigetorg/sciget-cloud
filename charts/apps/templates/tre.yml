@@ -39,8 +39,9 @@ as half of a surrogate pair, and Helm rounds whole numbers from 2^53 up. */ -}}
 {{- if contains "<no value>" $value -}}
 {{- fail (printf "tre: %s has the text <no value>, which Helm removes" $path) -}}
 {{- end -}}
-{{- else if kindIs "float64" $value -}}
-{{- if or (ge $value 9007199254740992.0) (le $value -9007199254740992.0) -}}
+{{- /* A number of --set or of an Argo CD parameter is an int64. */ -}}
+{{- else if has (kindOf $value) (list "float64" "int" "int64" "uint64") -}}
+{{- if or (ge (float64 $value) 9007199254740992.0) (le (float64 $value) -9007199254740992.0) -}}
 {{- fail (printf "tre: %s is a number that Helm rounds. Write it in quotes" $path) -}}
 {{- end -}}
 {{- end -}}
