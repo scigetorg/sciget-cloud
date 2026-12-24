@@ -223,6 +223,11 @@ def run(chart, *files, values=None, namespace="argo", options=()):
     return subprocess.run([*args, *(() if text is None else ("-f", "-"))], input=text, text=True, capture_output=True, check=False)
 
 
+# With the schema, and without it where Helm can: 3.12 has no such option and would refuse every case.
+NO_SCHEMA = "--skip-schema-validation"
+SCHEMA_MODES = ((), (NO_SCHEMA,)) if NO_SCHEMA in subprocess.run(["helm", "template", "--help"], text=True, capture_output=True, check=True).stdout else ((),)
+
+
 class ForwardingTest(unittest.TestCase):
     """From the values of the operator to those that charts/tre gets."""
 
@@ -680,7 +685,7 @@ class ChartTest(unittest.TestCase):
             cases.append(values)
         counts = collections.Counter()
         with ThreadPoolExecutor(6) as pool:
-            for schema in ((), ("--skip-schema-validation",)):
+            for schema in SCHEMA_MODES:
                 for values, different in zip(cases, pool.map(lambda values: self.check(values, *schema), cases)):
                     counts["refused" if different is None else "rendered"] += 1
                     with self.subTest(schema=not schema, values=exact(values)[:3000]):
@@ -711,14 +716,14 @@ class ChartTest(unittest.TestCase):
             return self.check(values, *schema), "which the hub would read as another value" in helm_template(values, *schema).stderr
 
         with ThreadPoolExecutor(6) as pool:
-            for schema in ((), ("--skip-schema-validation",)):
+            for schema in SCHEMA_MODES:
                 for case, found in zip(cases, pool.map(lambda case: outcome(case, schema), cases)):
                     with self.subTest(case=case, schema=not schema):
                         self.assertEqual(found, (None, True) if case[0] else ({}, False))
 
     def test_a_number_of_a_parameter_is_not_rounded(self):
         for path in ("jupyterhub.hub.resources.limits.memory", "postgres.resources.limits.cpu", "session.gateway.resources.limits.cpu"):
-            for schema in ((), ("--skip-schema-validation",)):
+            for schema in SCHEMA_MODES:
                 for number in (2**53, 2**53 + 1, 2**63 - 1):
                     with self.subTest(path=path, number=number, schema=not schema):
                         result = helm_template(self.VALUES, "--set", f"{path}={number}", *schema)
@@ -744,7 +749,7 @@ class ChartTest(unittest.TestCase):
         cases += [(("unknown",), False, text, self.VALUES | {"unknown": {"x": [{"y": text}]}}) for text in REFUSED_TEXTS]
         cases += [(("unknown",), False, 2**53, self.VALUES | {"unknown": {"x": [2**53]}})]
         with ThreadPoolExecutor(6) as pool:
-            for schema in ((), ("--skip-schema-validation",)):
+            for schema in SCHEMA_MODES:
                 for (path, key, text, _), result in zip(cases, pool.map(lambda case: helm_template(case[3], *schema), cases)):
                     with self.subTest(schema=not schema, path=path, key=bool(key), text=text):
                         self.assertNotEqual(result.returncode, 0, "the chart rendered")
