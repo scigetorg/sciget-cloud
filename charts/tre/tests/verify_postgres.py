@@ -6,8 +6,10 @@ pinned hub image, and tries what a researcher in a session could try. Needs
 Docker. Contract: docs/tre-hub.md, "Data access and audit".
 """
 import hashlib
+import ipaddress
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -166,6 +168,7 @@ async def main():
     check("the session is encrypted and bound to the certificate", session.info.ssl_in_use)
 
     # Statements that must reach the audit log under the session role.
+    print("AUDITED_ROLE", alice.role)
     one(session, "SELECT 'AUDIT-PLAIN'")
     with session.cursor() as cursor:
         # Built at run time: the marker is an md5 that no outer statement holds.
@@ -282,9 +285,27 @@ AUDITED = {
 }
 
 
-def check_audit_log(audit_log):
+# log_line_prefix in files/postgres/postgresql.conf, up to the text of the record.
+PREFIX = re.compile(r"time=\S+ \S+ \S+ pid=\d+ session=\S+ line=\d+ role=(\S*) db=(\S*) client=(\S*) [A-Z]+:  ")
+
+
+def check_audit_log(audit_log, role):
+    """What is missing, and what is not in the name of `role` with the address it came from."""
     for what, text in AUDITED.items():
-        yield what, [r for r in records(audit_log) if text in r]
+        found = [r for r in records(audit_log) if text in r]
+        if not found:
+            yield f"the audit log lacks {what}"
+        for record in found:
+            prefix = PREFIX.match(record)
+            if not prefix or prefix.group(1, 2) != (role, "tre") or not is_address(prefix[3]):
+                yield f"{what} is not attributed to {role} in the audit log: {record!r}"
+
+
+def is_address(text):
+    try:
+        return bool(ipaddress.ip_address(text))
+    except ValueError:
+        return False
 
 
 def fill_the_audit_volume(server):
@@ -407,6 +428,7 @@ def main():
                 line.split()[1] for line in result.splitlines()
                 if line.startswith("SESSION_PASSWORD")
             ]  # fmt: skip
+            [audited_role] = [line.split()[1] for line in result.splitlines() if line.startswith("AUDITED_ROLE")]
             print("\n".join(l for l in result.splitlines() if "SESSION_PASSWORD" not in l))
             for what, passed in refuse_impostors(server, values["postgres"]["image"], hub_image):
                 failures += [] if passed else [what]
@@ -427,12 +449,7 @@ def main():
         for secret in [*PASSWORDS.values(), *session_passwords, "PLAINTEXT"]
         if secret in audit_log or secret in pod_log
     ]
-    for what, found in check_audit_log(audit_log):
-        if not found:
-            failures.append(f"the audit log lacks {what}")
-        for record in found:
-            if not all(field in record.splitlines()[0] for field in ("role=tre_s_", "client=", "db=tre")):
-                failures.append(f"{what} is not attributed in the audit log: {record!r}")
+    failures += check_audit_log(audit_log, audited_role)
     if any(line.startswith("role=tre_owner forged") for line in audit_log.splitlines()):
         failures.append("a statement can forge an audit line")
     for failure in failures:

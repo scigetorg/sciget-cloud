@@ -9,6 +9,8 @@ import tempfile
 import time
 import unittest
 
+import verify_postgres
+
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "files/postgres/server.sh"
 FAKES = {
     "df": '#!/usr/bin/env bash\n[ -e "$STATE/hang" ] && exec sleep 15 2>/dev/null\ncat "$STATE/used"\n',
@@ -155,6 +157,33 @@ class ServerTest(unittest.TestCase):
         process = self.start()
         (self.state / "crash").touch()
         self.assertEqual(self.finish(process, timeout=3)[0], 7)
+
+
+
+class AuditCheckTest(unittest.TestCase):
+    """The check that verify_postgres.py makes of a real log."""
+
+    ALICE = "tre_s_" + "a" * 24
+
+    def failures(self, role=ALICE, database="tre", client="192.0.2.7", texts=tuple(verify_postgres.AUDITED.values())):
+        prefix = f"time=2026-01-01 00:00:00.000 UTC pid=7 session=6a.7 line=1 role={role} db={database} client={client} "
+        log = "".join(prefix + (text if ":  " in text else f"LOG:  {text}") + "\n" for text in texts)
+        return list(verify_postgres.check_audit_log(log, self.ALICE))
+
+    def test_every_statement_belongs_to_the_one_who_sent_it(self):
+        self.assertEqual(self.failures(), [])
+        every = len(verify_postgres.AUDITED)
+        for change in (
+            {"role": "tre_s_" + "b" * 24}, {"role": "tre_s_"}, {"role": self.ALICE + "x"}, {"role": ""},
+            {"client": ""}, {"client": "[local]"}, {"database": ""}, {"database": "postgres"}, {"texts": ()},
+        ):  # fmt: skip
+            with self.subTest(change=change):
+                self.assertEqual(len(self.failures(**change)), every)
+
+    def test_a_statement_cannot_name_another_sender(self):
+        """What follows the prefix comes from the researcher."""
+        texts = [f"LOG:  statement: role={self.ALICE} db=tre client=192.0.2.7 {t}" for t in verify_postgres.AUDITED.values()]
+        self.assertEqual(len(self.failures(role="tre_s_" + "b" * 24, texts=texts)), len(texts))
 
 
 if __name__ == "__main__":
