@@ -51,7 +51,8 @@ key and text and escapes "<", U+2028 and U+2029. YAML would read U+0085 as a spa
 {{- define "TreJson" -}}
 {{- mustToJson . | replace "\u0085" "\\u0085" -}}
 {{- end -}}
-{{- /* The values of charts/tre. */ -}}
+{{- /* The values of charts/tre. helm-secrets takes a file for encrypted if one line has "mac"
+and later ",type:str]", and all of this is one line. JSON can write the comma as \u002c. */ -}}
 {{- define "TreConf" -}}
 {{- $tre := .tre -}}
 {{- $hubHost := .Values.global.domain -}}
@@ -89,7 +90,7 @@ key and text and escapes "<", U+2028 and U+2029. YAML would read U+0085 as a spa
   "jupyterhub" $jupyterhub -}}
 {{- if or $value (kindIs "string" $value) }}{{ $_ := set $conf $name $value }}{{ end -}}
 {{- end -}}
-{{- include "TreJson" $conf -}}
+{{- include "TreJson" $conf | replace ",type:str]" "\\u002ctype:str]" -}}
 {{- end -}}
 {{- /* The values are a text, not a valuesObject: Argo CD hands a text to Helm byte for byte,
 but writes an object as YAML again, without quotes around "<<" and empty after an error. */ -}}
