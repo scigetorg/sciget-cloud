@@ -98,17 +98,19 @@ REFUSED = [
       for owner, resource, values in (
         ("session.gateway", "limits.cpu", (0, -1, "0", "0.0", "0m")),
         ("session.desktop", "limits.cpu", (-2, "2Gi")),
-        ("session.desktop", "limits.memory", ("0Gi", "4", "500m")),
+        ("session.desktop", "limits.memory", ("0Gi", "4", "500m", "1.Gi", "+1Gi", "1e9", "512Ki")),
         ("session.desktop", "requests.memory", ("0Gi",)),
         ("postgres", "limits.memory", ("0Gi",)),
+        ("jupyterhub.hub", "requests.memory", (0, "0", "0Gi", "+0.0", "0e5")),
+        ("jupyterhub.proxy.chp", "limits.cpu", (-1,)),
       ) for value in values),
     *((f"{owner}.resources.{resource}", value, "does not match pattern")
       for owner, resource, values in (
         ("session.gateway", "limits.cpu", ("-1", "1x", "1 ", "m", "")),
-        ("session.desktop", "limits.memory", ("", "-1Gi", "4GB", "4gi", "1.Gi", "4 Gi", "4Gi\nx: y")),
+        ("session.desktop", "limits.memory", ("", "-1Gi", "4GB", "4gi", "4 Gi", "4Gi\nx: y")),
         ("session.desktop", "limits.ephemeral-storage", ("-1Gi", "ten")),
         ("postgres", "requests.memory", ("-8Gi",)),
-        ("jupyterhub.hub", "limits.memory", ("-1Gi", "1Gi\n")),
+        ("jupyterhub.hub", "limits.memory", ("-1Gi", "1Gi\n", "1Zi", ".", "1e", "1 Gi", "")),
         ("jupyterhub.proxy.chp", "limits.cpu", ("1\n",)),
       ) for value in values),
     *((f"jupyterhub.{pod}.{path}", {"x": {}}, path.split(".")[-1])
@@ -125,7 +127,10 @@ REFUSED = [
     # Text that counts as true.
     ("postgres.testFixture", "false", "testFixture"),
     ("useExistingSecrets", "false", "useExistingSecrets"),
-    ("jupyterhub.cull.timeout", "0x1000", "timeout"),
+    # The hub calculates with these.
+    *((f"jupyterhub.cull.{name}", value, name) for name, value in (
+        ("timeout", "0x1000"), ("timeout", "3600"), ("maxAge", "43200"), ("every", "300"), ("maxAge", 43200.5))),
+    ("session.database.connectionLimit", "5", "connectionLimit"),
     ("identityProvider.tokenUrl", "https://idp.example.org:65536/token", "port above 65535"),
     ("identityProvider.userdataUrl", "https://idp.example.org:99999/me", "port above 65535"),
     ("identityProvider.authorizeUrl", "https://idp.example.org:99999/a", "port above 65535"),
@@ -171,14 +176,6 @@ REFUSED = [
     ("jupyterhub.hub.db.type", "sqlite-memory", "locked"),
     ("jupyterhub.hub.db.pvc.storageClassName", "plain", "locked"),
     ("jupyterhub.hub.extraPodSpec", {"hostNetwork": True}, "locked"),
-]
-# Only the schema refuses a name it does not know. Without it, nothing reads the value.
-UNKNOWN = [
-    ("clipboard", True, "clipboard"),
-    ("session.extraEnv", {"X": "y"}, "extraEnv"),
-    ("session.desktop.extraEnv", {"X": "y"}, "extraEnv"),
-    ("postgres.networkPolicy", {}, "networkPolicy"),
-    ("identityProvider.allowAll", True, "allowAll"),
 ]
 NO_SCHEMA = "--skip-schema-validation"
 
@@ -236,6 +233,18 @@ def unconstrained(node, path=""):
     if "items" in node:
         yield from unconstrained(node["items"], path + "[]")
 
+
+def closed(node, path=""):
+    """Each map in the schema that takes the names it lists and no other."""
+    node = resolve(node)
+    if node.get("additionalProperties") is False:
+        yield path
+    for key, child in node.get("properties", {}).items():
+        yield from closed(child, f"{path}.{key}".lstrip("."))
+
+
+# Only the schema refuses a name it does not know, except in resources and secrets.
+UNKNOWN = [f"{path}.extraEnv".lstrip(".") for path in closed(SCHEMA) if not re.search("resources$|^secrets$", path)]
 
 # Lines that would add a manifest if a template wrote them as they are.
 BREAK = "\n---\napiVersion: v1\nkind: ConfigMap\nmetadata: { name: injected }\ndata:\n  x: "
@@ -332,8 +341,8 @@ class GuardTest(unittest.TestCase):
 
     def test_each_unsafe_value_is_refused(self):
         with ThreadPoolExecutor(4) as pool:
-            results = pool.map(lambda case: helm_template(changed(*case[:2])), REFUSED + UNKNOWN)
-            for (path, value, message), result in zip(REFUSED + UNKNOWN, results):
+            results = pool.map(lambda case: helm_template(changed(*case[:2])), REFUSED)
+            for (path, value, message), result in zip(REFUSED, results):
                 with self.subTest(path=path, value=value):
                     self.assertNotEqual(result.returncode, 0, "the chart rendered")
                     self.assertIn(message, result.stderr)
@@ -342,16 +351,40 @@ class GuardTest(unittest.TestCase):
                 with self.subTest(path_without_the_schema=path, value=value):
                     check.result()
 
-    def test_nothing_reads_an_unknown_name(self):
-        def without_the_forwarded_settings(manifests):
-            """The hub gets `session` and `identityProvider` whole. test_tre_hub_files.py has what it takes from them."""
-            return [m for m in manifests if (m["kind"], m["metadata"]["name"]) != ("ConfigMap", "tre-hub")]
-
-        expected = without_the_forwarded_settings(render(VALID_VALUES))
-        for path, value, _ in UNKNOWN:
+    def test_an_unknown_name_changes_nothing(self):
+        """The hub restarts when its settings change, so they must not have it either."""
+        self.assertGreater(set(UNKNOWN), {"extraEnv", "session.desktop.extraEnv", "identityProvider.extraEnv"})
+        expected = render(VALID_VALUES)
+        for path in UNKNOWN:
             with self.subTest(path=path):
-                manifests = render(changed(path, value), NO_SCHEMA)
-                self.assertEqual(without_the_forwarded_settings(manifests), expected)
+                values = changed(path, {"X": "first\nsecond"})
+                self.assertIn("extraEnv", helm_template(values).stderr)
+                self.assertEqual(render(values, NO_SCHEMA), expected)
+
+    def test_no_guard_overlooks_a_wrong_type(self):
+        """`default` takes false, 0, "" and [] for a missing value. The guards alone refuse all that the schema does."""
+        defaults = yaml.safe_load((CHART / "values.yaml").read_text())
+        del defaults["jupyterhub"]
+        cull = [f"jupyterhub.cull.{name}" for name in ("timeout", "every", "maxAge")]
+        pods = [f"jupyterhub.{pod}.{name}" for pod in ("hub", "proxy.chp") for name in (
+            "nodeSelector", "resources", "resources.requests", "resources.limits", "resources.limits.cpu")]  # fmt: skip
+        cases = [(path, value) for path in [*paths(defaults), "global", *cull, *pods] for value in (False, 0, "", [], "600")]
+        with ThreadPoolExecutor(4) as pool:
+            accepted = [case for case, result in zip(cases, pool.map(
+                lambda case: helm_template(changed(*case), NO_SCHEMA), cases)) if result.returncode == 0]  # fmt: skip
+            for case, result in zip(accepted, pool.map(lambda case: helm_template(changed(*case)), accepted)):
+                with self.subTest(case=case):
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_the_hub_and_the_proxy_take_every_quantity(self):
+        quantities = ("1073741824", 1073741824, "512Ki", "1.5Gi", "1Ei", "1e9", "12E6", "1E", "+1Gi", "1.", ".5", "100u", "7n", 0.5)
+        for number, quantity in enumerate(quantities):
+            pod, part = (("hub", "requests"), ("proxy.chp", "limits"))[number % 2]
+            path = f"jupyterhub.{pod}.resources.{part}"
+            for schema in ((), (NO_SCHEMA,)):
+                with self.subTest(quantity=quantity, schema=not schema):
+                    result = helm_template(changed(path, {"memory": quantity, "ephemeral-storage": quantity}), *schema)
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_each_secret_is_required(self):
         self.assertEqual(helm_template(SOPS_VALUES).returncode, 0)

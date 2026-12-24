@@ -41,11 +41,11 @@ hub.services.x: {} already creates a service. The parent chart writes into
 {{- toJson $jh | sha256sum -}}
 {{- end -}}
 
-{{/* The value at the dotted .path of .values, as JSON {"value": ...}. "" when it is missing. */}}
+{{/* The value at the dotted .path of .values, as JSON {"value": ...}. Null when it is missing. */}}
 {{- define "tre.valueAt" -}}
 {{- $value := .values -}}
 {{- range $key := splitList "." .path -}}
-{{- if kindIs "map" $value -}}{{- $value = get $value $key -}}{{- else -}}{{- $value = "" -}}{{- end -}}
+{{- $value = index (ternary $value dict (kindIs "map" $value)) $key -}}
 {{- end -}}
 {{- dict "value" $value | toJson -}}
 {{- end -}}
@@ -55,8 +55,16 @@ hub.services.x: {} already creates a service. The parent chart writes into
 {{- regexMatch "^([a-z0-9]([a-z0-9.-]*[a-z0-9])?/)?[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$" . -}}
 {{- end -}}
 
+{{/* .value is a map, or missing. `default dict` would hide false, 0, "" and []. */}}
+{{- define "tre.checkMap" -}}
+{{- if not (has (kindOf .value) (list "map" "invalid")) -}}
+{{- fail (printf "charts/tre: %s must be a map (got a %s)" .path (kindOf .value)) -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "tre.checkLabels" -}}
 {{- $path := .path -}}
+{{- include "tre.checkMap" (dict "path" $path "value" .labels) -}}
 {{- range $key, $value := .labels -}}
 {{- if not (and (kindIs "string" $value) (eq (include "tre.isName" $key) "true") (regexMatch "^([A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)?$" (toString $value))) -}}
 {{- fail (printf "charts/tre: %s has an invalid label or value at %q" $path $key) -}}
@@ -112,7 +120,6 @@ hub.services.x: {} already creates a service. The parent chart writes into
 {{- $size := "^[1-9][0-9]*[MGT]i?$" -}}
 {{- $large := "^[1-9][0-9]*(Gi|Ti)$" -}}
 {{- $label := "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" -}}
-{{- $seconds := "^(0|[1-9][0-9]*)$" -}}
 {{- range $path, $pattern := dict
   "email" "^[!-~]+@[!-~]+$"
   "storageClassName" "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
@@ -120,16 +127,26 @@ hub.services.x: {} already creates a service. The parent chart writes into
   "dataClassification" "^[ -~]+$"
   "identityProvider.usernameClaim" "^[!-~]+$"
   "identityProvider.loginService" "^[^\\x00-\\x1f\\x7f-\\x9f\\x{2028}\\x{2029}]+$"
-  "session.database.connectionLimit" "^[1-9][0-9]*$"
   "session.database.statementTimeout" "^[1-9][0-9]*(s|min|h)$"
   "session.database.tempFileLimit" "^[1-9][0-9]*(MB|GB)$"
   "ingress.className" $label "ingress.controllerNamespace" $label
-  "tls.acmeServer" "^https://[!-~]+$"
-  "jupyterhub.cull.timeout" $seconds "jupyterhub.cull.every" $seconds "jupyterhub.cull.maxAge" $seconds -}}
+  "tls.acmeServer" "^https://[!-~]+$" -}}
 {{- $value := (include "tre.valueAt" (dict "values" $v "path" $path) | fromJson).value -}}
-{{- if not (and (or (kindIs "string" $value) (kindIs "float64" $value)) (regexMatch $pattern (toString $value))) -}}
-{{- fail (printf "charts/tre: %s must be set and match %s" $path $pattern) -}}
+{{- if not (and (kindIs "string" $value) (regexMatch $pattern (toString $value))) -}}
+{{- fail (printf "charts/tre: %s must be set, as a text that matches %s" $path $pattern) -}}
 {{- end -}}
+{{- end -}}
+{{/* The hub calculates with these. The ranges of the culling times are below. */}}
+{{- range $path, $pattern := dict
+  "session.database.connectionLimit" "^[1-9][0-9]*$"
+  "jupyterhub.cull.timeout" "^[0-9]+$" "jupyterhub.cull.every" "^[0-9]+$" "jupyterhub.cull.maxAge" "^[0-9]+$" -}}
+{{- $value := (include "tre.valueAt" (dict "values" $v "path" $path) | fromJson).value -}}
+{{- if not (and (kindIs "float64" $value) (regexMatch $pattern (toString $value))) -}}
+{{- fail (printf "charts/tre: %s must be set, as a whole number without quotes, from 0 or 1 up" $path) -}}
+{{- end -}}
+{{- end -}}
+{{- range $path, $value := dict "secrets" $v.secrets "global" $v.global -}}
+{{- include "tre.checkMap" (dict "path" $path "value" $value) -}}
 {{- end -}}
 {{- range $scope := $v.identityProvider.scope -}}
 {{- if not (and (kindIs "string" $scope) (regexMatch "^[!-~]+$" (toString $scope))) -}}
@@ -171,30 +188,36 @@ is before a colon as the source of a label, and "$" or "reserved." as the source
 {{- fail "charts/tre: jupyterhub.cull.every must be between 30 and 600 seconds" -}}
 {{- end -}}
 
-{{- range $path, $labels := dict "nodeSelector" (default dict $v.nodeSelector) "session.nodeSelector" $v.session.nodeSelector "identityProvider.podLabels" $v.identityProvider.podLabels "jupyterhub.hub.nodeSelector" $jh.hub.nodeSelector "jupyterhub.proxy.chp.nodeSelector" $jh.proxy.chp.nodeSelector -}}
+{{- range $path, $labels := dict "nodeSelector" $v.nodeSelector "session.nodeSelector" $v.session.nodeSelector "identityProvider.podLabels" $v.identityProvider.podLabels "jupyterhub.hub.nodeSelector" $jh.hub.nodeSelector "jupyterhub.proxy.chp.nodeSelector" $jh.proxy.chp.nodeSelector -}}
 {{- include "tre.checkLabels" (dict "path" $path "labels" $labels) -}}
 {{- end -}}
 
 {{- range $owner, $resources := dict "session.gateway" $v.session.gateway.resources "session.desktop" $v.session.desktop.resources "postgres" $v.postgres.resources "jupyterhub.hub" $jh.hub.resources "jupyterhub.proxy.chp" $jh.proxy.chp.resources -}}
+{{- include "tre.checkMap" (dict "path" (print $owner ".resources") "value" $resources) -}}
 {{- if omit $resources "requests" "limits" -}}
 {{- fail (printf "charts/tre: %s.resources may have requests and limits only" $owner) -}}
 {{- end -}}
 {{- range $part := list "requests" "limits" -}}
-{{- $values := get $resources $part | default dict -}}
+{{- $values := index $resources $part -}}
+{{- include "tre.checkMap" (dict "path" (printf "%s.resources.%s" $owner $part) "value" $values) -}}
 {{- range $resource, $value := $values -}}
-{{- $unit := ternary "m?" "[MGT]i?" (eq $resource "cpu") -}}
+{{/* The hub and the proxy take every quantity that Kubernetes knows. */}}
+{{- $quantity := printf "^[0-9]+([.][0-9]+)?(%s)$" (ternary "m?" "[MGT]i?" (eq $resource "cpu")) -}}
+{{- if hasPrefix "jupyterhub." $owner -}}
+{{- $quantity = "^[+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]+)?$" -}}
+{{- end -}}
 {{- $text := toString $value -}}
 {{- if ne (include "tre.isName" $resource) "true" -}}
 {{- fail (printf "charts/tre: %s.resources.%s has an invalid name %q" $owner $part $resource) -}}
 {{- end -}}
-{{- if and (not (kindIs "invalid" $value)) (not (and (regexMatch (printf "^[0-9]+([.][0-9]+)?(%s)$" $unit) $text) (regexMatch "[1-9]" $text))) -}}
+{{- if and (not (kindIs "invalid" $value)) (not (and (regexMatch $quantity $text) (regexMatch "^[+]?[0-9.]*[1-9]" $text))) -}}
 {{- fail (printf "charts/tre: %s.resources.%s.%s must be a positive quantity such as 2, 500m or 4Gi (got %q)" $owner $part $resource $text) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
 {{- if hasPrefix "session." $owner -}}
 {{- range $resource := list "cpu" "memory" "ephemeral-storage" -}}
-{{- if kindIs "invalid" (index ($resources.limits | default dict) $resource) -}}
+{{- if kindIs "invalid" (index (default dict $resources.limits) $resource) -}}
 {{- fail (printf "charts/tre: %s.resources.limits.%s must be set, so that one session cannot take a node" $owner $resource) -}}
 {{- end -}}
 {{- end -}}

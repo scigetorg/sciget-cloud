@@ -18,16 +18,23 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
 {{/* Everything tre_hub.py reads that is not a secret. JSON leaves U+0085 as it is,
-which would end a line of the ConfigMap. */}}
+which would end a line of the ConfigMap. Known names only: the hub restarts
+when this changes. */}}
 {{- define "tre.hubConfig" -}}
 {{- $v := .Values -}}
+{{- $s := $v.session -}}
 {{- dict
   "domain" $v.domain
   "allowedUsers" $v.allowedUsers
   "image" $v.image
   "storageClassName" $v.storageClassName
-  "session" $v.session
-  "identityProvider" (omit $v.identityProvider "podLabels")
+  "session" (dict
+    "nodeSelector" $s.nodeSelector
+    "workspaceSize" $s.workspaceSize
+    "gateway" (pick $s.gateway "resources")
+    "desktop" (pick $s.desktop "resources")
+    "database" (pick $s.database "connectionLimit" "statementTimeout" "tempFileLimit"))
+  "identityProvider" (pick $v.identityProvider "authorizeUrl" "tokenUrl" "userdataUrl" "usernameClaim" "scope" "loginService")
   "postgres" (dict "host" "tre-postgres.tre-data.svc.cluster.local" "port" 5432 "database" "tre")
   | toPrettyJson | replace "\u0085" "\\u0085" -}}
 {{- end -}}
