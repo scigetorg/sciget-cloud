@@ -36,7 +36,7 @@ spec:
       annotations:
         checksum/script: {{ $script | sha256sum }}
         {{- if not .Values.useExistingSecrets }}
-        checksum/token: {{ .Values.secrets.gateApiToken | toString | sha256sum }}
+        checksum/token: {{ .Values.secrets.gateApiToken | sha256sum }}
         {{- end }}
     spec:
       automountServiceAccountToken: false
@@ -45,8 +45,7 @@ spec:
       dnsConfig:
         options: [{ name: ndots, value: "1" }]
       {{- with .Values.nodeSelector }}
-      nodeSelector:
-        {{- toYaml . | nindent 8 }}
+      nodeSelector: {{ include "tre.json" . }}
       {{- end }}
       securityContext:
         runAsNonRoot: true

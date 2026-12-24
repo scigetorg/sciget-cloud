@@ -154,9 +154,7 @@ spec:
     {{- $endpoint = fromJson $endpoint }}
     {{- if $endpoint.namespace }}
     - toEndpoints:
-        - matchLabels:
-            k8s:io.kubernetes.pod.namespace: {{ $endpoint.namespace | quote }}
-            {{- toYaml $.Values.identityProvider.podLabels | nindent 12 }}
+        - matchLabels: {{ set (deepCopy $.Values.identityProvider.podLabels) "k8s:io.kubernetes.pod.namespace" $endpoint.namespace | include "tre.json" }}
     {{- else }}
     {{- $external = append $external $endpoint.host }}
     - toFQDNs:

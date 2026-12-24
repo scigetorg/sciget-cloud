@@ -357,7 +357,7 @@ class GuardTest(unittest.TestCase):
         expected = render(VALID_VALUES)
         for path in UNKNOWN:
             with self.subTest(path=path):
-                values = changed(path, {"X": "first\nsecond"})
+                values = changed(path, {"X": "- first: second"})
                 self.assertIn("extraEnv", helm_template(values).stderr)
                 self.assertEqual(render(values, NO_SCHEMA), expected)
 
@@ -404,13 +404,23 @@ class GuardTest(unittest.TestCase):
                 with self.subTest(key=key, value=value):
                     result = helm_template(changed(f"secrets.{key}", value, SOPS_VALUES))
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(f"secrets.{key} must have at least", result.stderr)
+                    self.assertRegex(result.stderr, rf"secrets\.{key} (must have at least|has a line break)")
                     self.assertNotIn(value.strip(), result.stderr)
 
         for value in ("  ", "service tre", "service-tre\n"):
             with self.subTest(key="oauthClientId", value=value):
                 result = helm_template(changed("secrets.oauthClientId", value, SOPS_VALUES))
-                self.assertIn("secrets.oauthClientId must have no space", result.stderr)
+                self.assertRegex(result.stderr, r"secrets\.oauthClientId (must have no space|has a line break)")
+
+    def test_a_secret_is_a_text(self):
+        """A list or a map counts as the text that Go prints for it, which is long enough."""
+        for key, secret in SECRETS.items():
+            for value in ([secret], {secret: secret}, {"x": {"y": secret}}, 10**15, 1.5, True):
+                with self.subTest(key=key, value=value):
+                    result = helm_template(changed(f"secrets.{key}", value, SOPS_VALUES), NO_SCHEMA)
+                    self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                    self.assertIn(f"secrets.{key} must be a text", result.stderr)
+                    self.assertNotIn(secret, result.stderr)
 
     def test_the_temporary_file_bound_matches_the_server(self):
         """The guard's numbers are the server's, and the defaults stay below half the volume."""

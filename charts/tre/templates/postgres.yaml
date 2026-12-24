@@ -122,15 +122,14 @@ spec:
       annotations:
         checksum/files: {{ toJson $files | sha256sum }}
         {{- if not .Values.useExistingSecrets }}
-        checksum/secrets: {{ pick .Values.secrets "postgresSuperuserPassword" "postgresOwnerPassword" "postgresBrokerPassword" | toJson | sha256sum }}
+        checksum/secrets: {{ pick .Values.secrets "postgresSuperuserPassword" "postgresOwnerPassword" "postgresBrokerPassword" | mustToJson | sha256sum }}
         {{- end }}
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       terminationGracePeriodSeconds: 120
       {{- with .Values.nodeSelector }}
-      nodeSelector:
-        {{- toYaml . | nindent 8 }}
+      nodeSelector: {{ include "tre.json" . }}
       {{- end }}
       securityContext:
         runAsNonRoot: true
@@ -157,8 +156,7 @@ spec:
               value: {{ .Values.dataClassification | quote }}
             - name: TRE_TEST_FIXTURE
               value: {{ .Values.postgres.testFixture | quote }}
-          resources: &resources
-            {{- toYaml .Values.postgres.resources | nindent 12 }}
+          resources: &resources {{ include "tre.json" .Values.postgres.resources }}
           securityContext: &locked
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

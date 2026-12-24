@@ -33,6 +33,13 @@ SECRETS = {
 }
 
 
+class Quoted(yaml.SafeDumper):
+    """Quotes every text. Helm reads some as a number that PyYAML would leave bare, such as 1e3."""
+
+
+Quoted.add_representer(str, lambda dumper, text: dumper.represent_scalar("tag:yaml.org,2002:str", text, style='"'))
+
+
 def helm_template(values, *args, namespace="tre", gate_script=True, guards=True):
     """Render a copy of the chart, without the gate script or without the guards when asked to."""
     with tempfile.TemporaryDirectory() as scratch:
@@ -45,7 +52,7 @@ def helm_template(values, *args, namespace="tre", gate_script=True, guards=True)
             path.write_text(path.read_text().replace(start, start + "{{- end -}}\n" + '{{- define "unused" -}}'))
         return subprocess.run(
             ["helm", "template", "tre", str(chart), "--namespace", namespace, "-f", "-", *args],
-            input=yaml.safe_dump(values), text=True, capture_output=True, check=False,
+            input=yaml.dump(values, Dumper=Quoted), text=True, capture_output=True, check=False,
         )  # fmt: skip
 
 

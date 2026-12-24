@@ -3,6 +3,12 @@ app.kubernetes.io/part-of: tre
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
+{{/* Any value on one line. JSON quotes every key and text, and mustToJson fails where
+toYaml would write nothing. YAML would read U+0085 as a space. */}}
+{{- define "tre.json" -}}
+{{- mustToJson . | replace "\u0085" "\\u0085" -}}
+{{- end -}}
+
 {{/* Scheme, host, port and, for a cluster Service, namespace of a URL, as JSON. */}}
 {{- define "tre.endpoint" -}}
 {{- $url := urlParse . -}}
@@ -36,7 +42,7 @@ when this changes. */}}
     "database" (pick $s.database "connectionLimit" "statementTimeout" "tempFileLimit"))
   "identityProvider" (pick $v.identityProvider "authorizeUrl" "tokenUrl" "userdataUrl" "usernameClaim" "scope" "loginService")
   "postgres" (dict "host" "tre-postgres.tre-data.svc.cluster.local" "port" 5432 "database" "tre")
-  | toPrettyJson | replace "\u0085" "\\u0085" -}}
+  | mustToPrettyJson | replace "\u0085" "\\u0085" -}}
 {{- end -}}
 
 {{/* A size as a number of MiB. The schema allows Gi and Ti, and Postgres's MB

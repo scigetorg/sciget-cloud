@@ -213,7 +213,10 @@ workspace volumes and both namespaces are prune- and delete-protected.
 
 `charts/tre` fails to render when: `cni` is not `cilium`; `allowedUsers` is
 empty; an image is not pinned by `@sha256:`; the hostname equals the existing
-hub's host; a required value or secret is missing; a value has a line break;
+hub's host; a required value or secret is missing or has a wrong type; a value
+or a key has a line break, another control character, a code point that is no
+character, the text `<no value>` or, as a key, `<<`, which YAML or Helm would
+change on the way; a whole number is so large that Helm rounds it;
 `identityProvider.podLabels` selects by namespace or by another property that
 Cilium reserves; a limit of a session's database role is missing or off; or an
 upstream network policy or single-user egress rule is enabled. Each of these

@@ -72,10 +72,47 @@ hub.services.x: {} already creates a service. The parent chart writes into
 {{- end -}}
 {{- end -}}
 
+{{/* What a parser or Helm treats as more than text. charts/apps refuses the same, but this
+chart must hold alone. U+FFFD stands for a broken character, such as half of a
+surrogate pair, and Helm rounds whole numbers from 2^53 up. */}}
+{{- define "tre.checkText" -}}
+{{- $path := trimPrefix "values." .path -}}
+{{- $value := .value -}}
+{{- if kindIs "map" $value -}}
+{{- range $key, $item := $value -}}
+{{- if eq $key "<<" -}}
+{{- fail (printf "charts/tre: %s has the key <<, with which YAML merges maps" $path) -}}
+{{- end -}}
+{{- include "tre.checkText" (dict "path" (printf "a key of %s" $path) "value" $key) -}}
+{{- include "tre.checkText" (dict "path" (printf "%s.%s" $path $key) "value" $item) -}}
+{{- end -}}
+{{- else if kindIs "slice" $value -}}
+{{- range $item := $value -}}
+{{- include "tre.checkText" (dict "path" $path "value" $item) -}}
+{{- end -}}
+{{- else if kindIs "string" $value -}}
+{{- if regexMatch `[\x00-\x1f\x7f-\x9f\x{2028}\x{2029}\x{fdd0}-\x{fdef}\x{fffd}-\x{ffff}\x{1fffe}\x{1ffff}\x{2fffe}\x{2ffff}\x{3fffe}\x{3ffff}\x{4fffe}\x{4ffff}\x{5fffe}\x{5ffff}\x{6fffe}\x{6ffff}\x{7fffe}\x{7ffff}\x{8fffe}\x{8ffff}\x{9fffe}\x{9ffff}\x{afffe}\x{affff}\x{bfffe}\x{bffff}\x{cfffe}\x{cffff}\x{dfffe}\x{dffff}\x{efffe}\x{effff}\x{ffffe}\x{fffff}\x{10fffe}\x{10ffff}]` $value -}}
+{{- fail (printf "charts/tre: %s has a line break, another control character or a code point that is no character" $path) -}}
+{{- end -}}
+{{- if contains "<no value>" $value -}}
+{{- fail (printf "charts/tre: %s has the text <no value>, which Helm removes" $path) -}}
+{{- end -}}
+{{- else if kindIs "float64" $value -}}
+{{- if or (ge $value 9007199254740992.0) (le $value -9007199254740992.0) -}}
+{{- fail (printf "charts/tre: %s is a number that Helm rounds. Write it in quotes" $path) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "tre.guards" -}}
 {{- include "tre.sopsGuard" . -}}
 {{- $v := .Values -}}
 {{- $jh := $v.jupyterhub -}}
+{{/* The digest below locks the rest of jupyterhub. */}}
+{{- range $path, $value := dict "values" (omit $v "jupyterhub") "jupyterhub.cull" $jh.cull
+  "jupyterhub.hub" (pick $jh.hub "resources" "nodeSelector") "jupyterhub.proxy.chp" (pick $jh.proxy.chp "resources" "nodeSelector") -}}
+{{- include "tre.checkText" (dict "path" $path "value" $value) -}}
+{{- end -}}
 {{- if ne $v.cni "cilium" -}}
 {{- fail (printf "charts/tre: cni must be cilium, because the network policies are CiliumNetworkPolicy objects (got %q)" $v.cni) -}}
 {{- end -}}
@@ -272,12 +309,17 @@ of files/postgres/postgresql.conf. */}}
 {{- fail (printf "charts/tre: secrets.%s is required (or set useExistingSecrets=true), see docs/tre-hub.md" $key) -}}
 {{- end -}}
 {{- end -}}
+{{- range $key, $value := $v.secrets -}}
+{{- if not (kindIs "string" $value) -}}
+{{- fail (printf "charts/tre: secrets.%s must be a text (got a %s)" $key (kindOf $value)) -}}
+{{- end -}}
+{{- end -}}
 {{- if not (regexMatch "^[!-~]+$" $v.secrets.oauthClientId) -}}
 {{- fail "charts/tre: secrets.oauthClientId must have no space or line break" -}}
 {{- end -}}
 {{- range $key, $value := omit $v.secrets "hubCookieSecret" "oauthClientId" -}}
 {{- $length := ternary 16 32 (eq $key "oauthClientSecret") -}}
-{{- if not (regexMatch (printf "^[!-~]{%d,}$" $length) (toString $value)) -}}
+{{- if not (regexMatch (printf "^[!-~]{%d,}$" $length) $value) -}}
 {{- fail (printf "charts/tre: secrets.%s must have at least %d characters and no space or line break (openssl rand -hex 32)" $key $length) -}}
 {{- end -}}
 {{- end -}}
