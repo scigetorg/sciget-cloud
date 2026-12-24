@@ -10,27 +10,34 @@
 {{- end -}}
 {{- end -}}
 
-{{/* One "path=json" line per scalar or list. Nulls are skipped, because Helm
-versions disagree on whether a null default survives the merge. */}}
-{{- define "tre.canonical" -}}
-{{- $path := .path -}}
-{{- if kindIs "map" .value -}}
-{{- $map := .value -}}
-{{- range $key := keys $map | sortAlpha -}}
-{{- include "tre.canonical" (dict "path" (printf "%s.%s" $path $key) "value" (index $map $key)) -}}
+{{/* Removes the null defaults of the upstream chart from .map, in place. Helm
+versions disagree on whether these survive the merge. Any other null stays. */}}
+{{- define "tre.dropNullDefaults" -}}
+{{- $map := .map -}}
+{{- $paths := .paths -}}
+{{- $prefix := .prefix -}}
+{{- range $key := keys $map -}}
+{{- $path := print $prefix $key -}}
+{{- $value := index $map $key -}}
+{{- if kindIs "map" $value -}}
+{{- include "tre.dropNullDefaults" (dict "map" $value "paths" $paths "prefix" (print $path ".")) -}}
+{{- else if and (kindIs "invalid" $value) (has $path $paths) -}}
+{{- $_ := unset $map $key -}}
 {{- end -}}
-{{- else if not (kindIs "invalid" .value) -}}
-{{- printf "%s=%s\n" $path (toJson .value) -}}
 {{- end -}}
 {{- end -}}
 
-{{/* The merged upstream values without the paths an operator may change. */}}
+{{/* The merged upstream values without the paths an operator may change. As
+JSON, which sorts the keys and keeps the empty ones: an entry such as
+hub.services.x: {} already creates a service. */}}
 {{- define "tre.upstreamDigest" -}}
 {{- $jh := omit (deepCopy .Values.jupyterhub) "global" -}}
 {{- $_ := set $jh "hub" (omit $jh.hub "resources" "nodeSelector") -}}
 {{- $_ := set $jh.proxy "chp" (omit $jh.proxy.chp "resources" "nodeSelector") -}}
 {{- $_ := set $jh "cull" (omit $jh.cull "timeout" "every" "maxAge") -}}
-{{- include "tre.canonical" (dict "path" "jupyterhub" "value" $jh) | sha256sum -}}
+{{- $nulls := splitList "\n" (.Files.Get "files/upstream-null-defaults.txt") -}}
+{{- include "tre.dropNullDefaults" (dict "map" $jh "paths" $nulls "prefix" "") -}}
+{{- toJson $jh | sha256sum -}}
 {{- end -}}
 
 {{- define "tre.guards" -}}
@@ -68,7 +75,7 @@ versions disagree on whether a null default survives the merge. */}}
 {{- include "tre.requirePinned" (dict "name" "image" "image" $v.image) -}}
 {{- include "tre.requirePinned" (dict "name" "postgres.image" "image" $v.postgres.image) -}}
 {{- $digest := include "tre.upstreamDigest" . -}}
-{{- if ne $digest "57c5d6fcd8710f0e586aca0ea7349e914e6a2f61d900ac5943747bfb3d124abe" -}}
+{{- if ne $digest "4f72f9ebb7bfaa829b58878f463b8c142c2cd1536b7eb1633b30f7c869cc8ad6" -}}
 {{- fail (printf "charts/tre: a locked jupyterhub.* value was changed (digest %s). Only hub.resources, hub.nodeSelector, proxy.chp.resources, proxy.chp.nodeSelector, cull.timeout, cull.every and cull.maxAge may be set" $digest) -}}
 {{- end -}}
 {{- range $values := list $v.global $jh.global -}}

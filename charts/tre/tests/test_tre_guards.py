@@ -1,9 +1,11 @@
 """charts/tre must refuse to render anything that weakens docs/tre-hub.md."""
 import copy
 import re
+import tarfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
+import yaml
 from tre_render import CHART, SECRETS, VALID_VALUES, helm_template
 
 DIGEST = "sha256:" + "b" * 64
@@ -115,6 +117,10 @@ REFUSED = [
     ("jupyterhub.hub.extraEnv.X", "value", "locked"),
     ("jupyterhub.hub.services.x", {"admin": True}, "locked"),
     ("jupyterhub.hub.loadRoles.x", {"scopes": ["admin:users"]}, "locked"),
+    # Entries that look empty. Upstream registers a service, with a token, for the first.
+    *(("jupyterhub.hub.services.research", value, "locked") for value in ({}, {"x": {}})),
+    *(("jupyterhub.hub.loadRoles.research", value, "locked") for value in ({}, [], DELETE, "", False, 0)),
+    *((f"jupyterhub.{path}", DELETE, "locked") for path in ("hub.services", "hub.loadRoles", "hub.db.url")),
     ("jupyterhub.hub.image.tag", "4.4.4@" + DIGEST, "locked"),
     ("jupyterhub.hub.containerSecurityContext.readOnlyRootFilesystem", False, "locked"),
     ("jupyterhub.singleuser.profileList", [{"display_name": "x"}], "locked"),
@@ -183,6 +189,22 @@ class GuardTest(unittest.TestCase):
         crowd = changed("allowedUsers", [f"u{n}" for n in range(500)])
         self.assertEqual(helm_template(changed("postgres.dataSize", "100Gi", crowd)).returncode, 0)
         self.assertNotEqual(helm_template(changed("postgres.dataSize", "99Gi", crowd)).returncode, 0)
+
+    def test_only_upstreams_own_null_defaults_do_not_count(self):
+        """A null that is missing from the file locks operators out; one too many hides a change."""
+        [package] = (CHART / "charts").glob("jupyterhub-*.tgz")
+        with tarfile.open(package) as archive:
+            defaults = yaml.safe_load(archive.extractfile("jupyterhub/values.yaml"))
+
+        def nulls(node, prefix=""):
+            for key, value in node.items():
+                if isinstance(value, dict):
+                    yield from nulls(value, f"{prefix}{key}.")
+                elif value is None:
+                    yield prefix + key
+
+        listed = (CHART / "files/upstream-null-defaults.txt").read_text().splitlines()
+        self.assertEqual(listed, sorted(nulls(defaults)))
 
     def test_fixture_only_with_the_synthetic_classification(self):
         values = changed("postgres.testFixture", True)

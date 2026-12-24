@@ -5,10 +5,12 @@ code with the real ones.
 """
 import asyncio
 import base64
+import contextlib
 import datetime
 import hashlib
 import hmac
 import importlib
+import io
 import json
 import logging
 import pathlib
@@ -103,14 +105,8 @@ def load():
 tre_db, tre_spawner, tre_reaper, tre_hub = load()
 
 
-def hub_settings():
-    config_map = next(
-        m for m in render(VALID_VALUES) if m["kind"] == "ConfigMap" and m["metadata"]["name"] == "tre-hub"
-    )
-    return json.loads(config_map["data"]["config.json"])
-
-
-SETTINGS = hub_settings()
+MANIFESTS = {(m["kind"], m["metadata"]["name"]): m for m in render(VALID_VALUES)}
+SETTINGS = json.loads(MANIFESTS["ConfigMap", "tre-hub"]["data"]["config.json"])
 DATABASE = {"host": "192.0.2.7", "port": 5432, "name": "tre", "user": "tre_s_x", "password": "PLAINTEXT-session"}
 
 
@@ -482,15 +478,47 @@ class ReaperTest(unittest.IsolatedAsyncioTestCase):
             kill.assert_called_once_with(tre_reaper.os.getpid(), signal.SIGTERM)
 
 
-class Config:
+class Config(dict):
     """Enough of a traitlets Config: sections appear on first use."""
+
+    __setattr__ = dict.__setitem__
+
+    def __missing__(self, name):
+        self[name] = Config()
+        return self[name]
 
     def __getattr__(self, name):
         if name.startswith("__"):
             raise AttributeError(name)
-        section = Config()
-        setattr(self, name, section)
-        return section
+        return self[name]
+
+
+UPSTREAM = "/usr/local/etc/jupyterhub"
+
+
+def load_rendered_config(c, root):
+    """Run the hub's rendered jupyterhub_config.py, which runs configure() from its extraConfig."""
+    config_map = MANIFESTS["ConfigMap", "hub"]["data"]
+    secret = {k: base64.b64decode(v).decode() for k, v in MANIFESTS["Secret", "hub"]["data"].items()}
+    for directory, files in (("config", config_map), ("secret", secret)):
+        (root / directory).mkdir()
+        for name, text in files.items():
+            (root / directory / name).write_text(text)
+    source, z2jh_source = (config_map[f].replace(UPSTREAM, str(root)) for f in ("jupyterhub_config.py", "z2jh.py"))
+    z2jh = types.ModuleType("z2jh")
+    exec(z2jh_source, z2jh.__dict__)
+    stubs = {
+        "z2jh": z2jh,
+        "tre_hub": Record(configure=lambda c, **options: tre_hub.configure(c, root=root, **options)),
+        "jupyterhub": types.ModuleType("jupyterhub"),
+        "jupyterhub.utils": Record(url_path_join=lambda *parts: "/".join(p.strip("/") for p in parts)),
+        "kubernetes_asyncio": Record(client=None),
+        "tornado": types.ModuleType("tornado"),
+        "tornado.httpclient": Record(AsyncHTTPClient=mock.Mock()),
+    }
+    with mock.patch.dict(sys.modules, stubs), mock.patch.object(sys, "path", list(sys.path)), \
+            contextlib.redirect_stdout(io.StringIO()):  # fmt: skip
+        exec(source, {"get_config": lambda: c, "__file__": str(root / "jupyterhub_config.py")})
 
 
 class ConfigureTest(unittest.TestCase):
@@ -500,12 +528,13 @@ class ConfigureTest(unittest.TestCase):
     }  # fmt: skip
 
     def configure(self, settings=SETTINGS, secrets=None, before_the_loops=lambda root: None):
+        """The hub's complete configuration, upstream's part included."""
         c = Config()
-        c.JupyterHub.load_roles, c.JupyterHub.services = [], []
-        environment = {"HUB_SERVICE_HOST": "192.0.2.9", "HUB_SERVICE_PORT": "8081", "POD_NAMESPACE": "tre"}
+        environment = {"HUB_SERVICE_HOST": "192.0.2.9", "HUB_SERVICE_PORT": "8081",
+                       "PROXY_API_SERVICE_PORT": "8001", "POD_NAMESPACE": "tre"}
 
         async def run(root):
-            tre_hub.configure(c, 43200, root)
+            load_rendered_config(c, root)
             before_the_loops(root)
             for task in tre_hub._background_tasks:
                 task.cancel()
@@ -536,16 +565,24 @@ class ConfigureTest(unittest.TestCase):
         c = self.configure()
         self.assertEqual(
             c.JupyterHub.load_roles,
-            [{"name": "user", "scopes": [
-                "read:users:name!user", "read:users:groups!user", "servers!user", "access:servers!user",
-                "access:services!service=tre-gate",
-            ]}],
+            [
+                # Upstream's culler ends idle and old sessions.
+                {"name": "jupyterhub-idle-culler", "services": ["jupyterhub-idle-culler"], "scopes": [
+                    "list:users", "read:users:activity", "read:servers", "delete:servers",
+                ]},
+                {"name": "user", "scopes": [
+                    "read:users:name!user", "read:users:groups!user", "servers!user", "access:servers!user",
+                    "access:services!service=tre-gate",
+                ]},
+            ],
         )  # fmt: skip
 
-    def test_the_gate_is_the_only_service(self):
+    def test_the_gate_and_the_culler_are_the_only_services(self):
         c = self.configure()
+        culler, *others = c.JupyterHub.services
+        self.assertEqual((set(culler), culler["name"]), ({"name", "command"}, "jupyterhub-idle-culler"))
         self.assertEqual(
-            c.JupyterHub.services,
+            others,
             [{
                 "name": "tre-gate", "api_token": "gate" * 8, "oauth_client_id": "service-tre-gate",
                 "oauth_redirect_uri": "https://tre.example.org/services/tre-gate/oauth_callback",
