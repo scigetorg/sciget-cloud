@@ -45,11 +45,17 @@ def port_of(entry):
     return f"{port}/{protocol}"
 
 
+def peer(target):
+    """(kind, peer) of labels, or of a pair such as ("Entities", "world"). Labels can look like any other kind."""
+    kind, target = target if isinstance(target, tuple) else ("Endpoints", target)
+    return kind, json.dumps(target, sort_keys=True)
+
+
 def peers(rules, side):
-    """Flatten rules to (peer, port/protocol) pairs. What this cannot read is an error, as it may permit more."""
+    """Flatten rules to (kind, peer, port/protocol). What this cannot read is an error, as it may permit more."""
     kinds = {
-        "fromEndpoints": labels_of, "toEndpoints": labels_of, "toEntities": lambda entity: {"entity": entity},
-        "toFQDNs": lambda name: {"fqdn": only(name, "matchName")[0]},
+        "fromEndpoints": labels_of, "toEndpoints": labels_of, "toEntities": lambda entity: ("Entities", entity),
+        "toFQDNs": lambda name: ("FQDNs", only(name, "matchName")[0]),
     }  # fmt: skip
     if rules in (None, [{}]):  # In Cilium an empty rule matches no peer.
         return set()
@@ -70,7 +76,7 @@ def peers(rules, side):
                     only(name, "matchName" if "matchName" in name else "matchPattern")
             if not ports:
                 raise AssertionError(f"every port: {rule}")
-            found |= {(json.dumps(kinds[kind](target), sort_keys=True), port) for target in targets for port in ports}
+            found |= {(*peer(kinds[kind](target)), port) for target in targets for port in ports}
     return found
 
 
@@ -84,7 +90,7 @@ def read_policy(manifest):
 
 
 def expect(*pairs):
-    return {(json.dumps(target, sort_keys=True), port) for target, port in pairs}
+    return {(*peer(target), port) for target, port in pairs}
 
 
 DNS = [
@@ -104,14 +110,14 @@ IN_THE_CONTRACT = {
     "load job": IN_DATA | LOAD_JOB,
     "every pod": None,
     "Traefik": TRAEFIK,
-    "Kubernetes API": {"entity": "kube-apiserver"},
+    "Kubernetes API": ("Entities", "kube-apiserver"),
     "identity provider": {NAMESPACE: "jupyter"} | HUB,
     "DNS": {NAMESPACE: "kube-system", "k8s-app": "kube-dns"},
 }
 
 
 def contract_peers(cell):
-    """Read "hub proxy and hub, TCP 80 (a remark); DNS, UDP and TCP 53" as (peer, port/protocol) pairs."""
+    """Read "hub proxy and hub, TCP 80 (a remark); DNS, UDP and TCP 53" as (kind, peer, port/protocol)."""
     if cell == "nothing":
         return
     for clause in re.sub(r" \([^)]*\)", "", cell).split("; "):
@@ -119,7 +125,7 @@ def contract_peers(cell):
         for name in re.split(", | and ", names):
             for protocol in protocols.split(" and "):
                 for port in ports.split(" and "):
-                    yield json.dumps(IN_THE_CONTRACT[name], sort_keys=True), f"{port}/{protocol}"
+                    yield *peer(IN_THE_CONTRACT[name]), f"{port}/{protocol}"
 
 
 IN_CLUSTER = {"matchPattern": "**.cluster.local"}
@@ -165,8 +171,8 @@ class RenderTest(unittest.TestCase):
             ("tre", "hub"): (
                 HUB, expect((PROXY, "8081/TCP"), (GATE, "8081/TCP")),
                 expect(
-                    ({"entity": "kube-apiserver"}, "443/TCP"),
-                    ({"entity": "kube-apiserver"}, "6443/TCP"), (PROXY, "8001/TCP"), (SESSION, "80/TCP"),
+                    (("Entities", "kube-apiserver"), "443/TCP"),
+                    (("Entities", "kube-apiserver"), "6443/TCP"), (PROXY, "8001/TCP"), (SESSION, "80/TCP"),
                     (IN_DATA | POSTGRES, "5432/TCP"), ({NAMESPACE: "jupyter"} | HUB, "8081/TCP"), *DNS,
                 ),
             ),
@@ -202,7 +208,7 @@ class RenderTest(unittest.TestCase):
                 self.assertNotIn((namespace, policy), pods)
                 pods[namespace, policy] = IN_THE_CONTRACT[pod.partition(",")[0]]
                 for side, cell in zip(("from", "to"), directions):
-                    documented += [(namespace, policy, side, *peer) for peer in contract_peers(cell)]
+                    documented += [(namespace, policy, side, *found) for found in contract_peers(cell)]
         rendered, selected = [], {}
         for m in self.manifests:
             if m["kind"] == "CiliumNetworkPolicy":
@@ -210,11 +216,10 @@ class RenderTest(unittest.TestCase):
                 labels, *directions = read_policy(m)
                 selected[namespace, policy] = {NAMESPACE: namespace} | labels if labels else None
                 for side, found in zip(("from", "to"), directions):
-                    for peer, port in found:
-                        peer = json.loads(peer)
-                        if "entity" not in peer:
-                            peer = {NAMESPACE: namespace} | peer
-                        rendered.append((namespace, policy, side, json.dumps(peer, sort_keys=True), port))
+                    for kind, target, port in found:
+                        if kind == "Endpoints":
+                            _, target = peer({NAMESPACE: namespace} | json.loads(target))
+                        rendered.append((namespace, policy, side, kind, target, port))
         self.assertEqual(pods, selected)
         self.assertEqual(sorted(documented), sorted(rendered))
 
@@ -258,6 +263,23 @@ class RenderTest(unittest.TestCase):
         }.items():
             with self.subTest(name), self.assertRaises(AssertionError):
                 read_policy(wider)
+
+    def test_labels_are_not_taken_for_another_kind_of_peer(self):
+        ports = [{"ports": [{"port": "443", "protocol": "TCP"}]}]
+        for other, labels in (
+            ({"toEntities": ["kube-apiserver"]}, {"entity": "kube-apiserver"}),
+            ({"toEntities": ["kube-apiserver"]}, {"Entities": "kube-apiserver"}),
+            ({"toFQDNs": [{"matchName": "idp.example.org"}]}, {"fqdn": "idp.example.org"}),
+            ({"toFQDNs": [{"matchName": "idp.example.org"}]}, {"matchName": "idp.example.org"}),
+        ):
+            with self.subTest(labels=labels):
+                endpoints = {"toEndpoints": [{"matchLabels": labels}], "toPorts": ports}
+                self.assertNotEqual(peers([other | {"toPorts": ports}], "to"), peers([endpoints], "to"))
+        # The same change in the rendered policy of the hub.
+        policy = json.loads(json.dumps(self.one("CiliumNetworkPolicy", "hub")))
+        [rule] = [rule for rule in policy["spec"]["egress"] if rule.pop("toEntities", None)]
+        rule["toEndpoints"] = [{"matchLabels": {"entity": "kube-apiserver"}}]
+        self.assertNotEqual(read_policy(policy), read_policy(self.one("CiliumNetworkPolicy", "hub")))
 
     def test_no_value_loosens_the_way_to_a_session(self):
         """The gate protects a session only while nothing can go around it."""
@@ -315,7 +337,7 @@ class RenderTest(unittest.TestCase):
         egress = self.one("CiliumNetworkPolicy", "hub", manifests)["spec"]["egress"]
         found = peers(egress, "to")
         self.assertLessEqual(
-            expect(({"fqdn": "idp.example.org"}, "443/TCP"), ({"fqdn": "api.example.org"}, "8443/TCP")), found
+            expect((("FQDNs", "idp.example.org"), "443/TCP"), (("FQDNs", "api.example.org"), "8443/TCP")), found
         )
         self.assertNotIn("jupyter\"", str(found))
         names = {"matchName": "idp.example.org"}, {"matchName": "api.example.org"}
