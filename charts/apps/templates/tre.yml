@@ -18,13 +18,14 @@ values: |
   domain: {{ default (printf "tre.%s" $hubHost) $tre.domain | quote }}
   existingHubHost: {{ $hubHost | quote }}
   email: {{ .Values.email | quote }}
-  allowedUsers: {{ default (list) $tre.allowedUsers | toJson }}
+  {{- /* Not toJson: it leaves U+0085 as it is, which ends a line in YAML. */}}
+  allowedUsers: {{ toYaml (default (list) $tre.allowedUsers) | nindent 4 }}
   image: {{ default "" $tre.image | quote }}
   storageClassName: {{ default "" $tre.storageClassName | quote }}
   {{- with $hub.storage }}
   hubStorageSize: {{ . | quote }}
   {{- end }}
-  useExistingSecrets: {{ default false $tre.useExistingSecrets | toJson }}
+  useExistingSecrets: {{ default false $tre.useExistingSecrets | toYaml }}
   {{- with $tre.nodeSelector }}
   nodeSelector: {{ toYaml . | nindent 4 }}
   {{- end }}

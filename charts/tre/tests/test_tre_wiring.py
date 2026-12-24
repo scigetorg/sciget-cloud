@@ -133,6 +133,21 @@ class AppsTest(unittest.TestCase):
             self.assertEqual(forwarded[name], changes[name], name)
         self.assertEqual(forwarded["identityProvider"]["loginService"], text)
 
+    def test_no_other_line_break_of_yaml_leaves_the_values(self):
+        """YAML 1.1 also ends a line at these. The comment hides what follows in the same line."""
+        for character in "\x85\u2028\u2029":
+            text = f"x{character}      valuesObject: #"
+            changes = {
+                "domain": text, "allowedUsers": [text], "nodeSelector": {"pool": text}, "cull": {"timeout": text},
+                "hub": {"storage": text}, "postgres": {"dataSize": text}, "identityProvider": {"loginService": text},
+                "session": {"workspaceSize": text}, "tls": {"acmeServer": text}, "ingress": {"className": text},
+            }  # fmt: skip
+            for name, value in changes.items():
+                with self.subTest(character=character, name=name):
+                    manifests = helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {name: value}})
+                    source = chart_source(application(manifests, "tre"))["helm"]
+                    self.assertEqual(set(source), {"valueFiles", "values"})
+
     def test_a_line_break_adds_no_field_to_the_application(self):
         """In the shared settings, each with a field that Argo CD would obey."""
         url, field = "https://git.example.org/x", "\n  name: extra"
