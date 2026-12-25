@@ -306,9 +306,11 @@ class AppsTest(unittest.TestCase):
                 self.refused({"airlock": {"enabled": True, name: value}}, f"tre.airlock.{name} must be a string")
 
     def test_the_airlock_takes_no_other_name(self):
-        for enabled in (True, False):
-            for name in ("drain", "secrets", "airlockApiToken"):
-                self.refused({"airlock": {"enabled": enabled, name: "x"}}, f"tre.airlock has keys that charts/tre does not know: {name}")
+        for tre in (True, False):
+            for enabled in (True, False):
+                for name in ("drain", "secrets", "airlockApiToken"):
+                    self.refused({"enabled": tre, "airlock": {"enabled": enabled, name: "x"}},
+                                 f"tre.airlock has keys that charts/tre does not know: {name}")  # fmt: skip
 
     def test_no_secret_in_an_application(self):
         self.assertNotRegex(yaml.safe_dump(application(self.on, "tre")), r"(?i)password|clientSecret|token:|cookie")
@@ -396,17 +398,20 @@ class HubTest(unittest.TestCase):
         self.assertNotIn("treOAuth", text)
 
 
+def workloads_project():
+    projects = helm("argo", values={"projects": {"enabled": True, "platformRepo": "https://git.example.org/p", "configRepo": "https://git.example.org/c"}})
+    [workloads] = [m for m in projects if m["kind"] == "AppProject" and m["metadata"]["name"] == "workloads"]
+    return workloads
+
+
 class ArgoAndMonitoringTest(unittest.TestCase):
     def test_the_project_allows_the_namespaces(self):
-        text = (ROOT / "charts/argo/templates/projects.yml").read_text()
-        workloads = text[text.index("name: workloads"):]
+        destinations = workloads_project()["spec"]["destinations"]
         for namespace in ("tre", "tre-data", "tre-airlock", "tre-run"):
-            self.assertIn(f"  - namespace: {namespace}\n    name: in-cluster\n", workloads)
+            self.assertIn({"namespace": namespace, "name": "in-cluster"}, destinations)
 
     def test_the_project_allows_the_admission_policies_of_the_airlock(self):
-        projects = helm("argo", values={"projects": {"enabled": True, "platformRepo": "https://git.example.org/p", "configRepo": "https://git.example.org/c"}})
-        [workloads] = [m for m in projects if m["kind"] == "AppProject" and m["metadata"]["name"] == "workloads"]
-        allowed = [kind["kind"] for kind in workloads["spec"]["clusterResourceWhitelist"] if kind["group"] == "admissionregistration.k8s.io"]
+        allowed = [kind["kind"] for kind in workloads_project()["spec"]["clusterResourceWhitelist"] if kind["group"] == "admissionregistration.k8s.io"]
         self.assertLessEqual({"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"}, set(allowed))
         self.assertNotIn("*", allowed)
 

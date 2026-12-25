@@ -82,8 +82,8 @@ postgres:
   # Load a small CDM generated with generate_series. Test clusters only.
   testFixture: false
 
-# The export airlock. So far it is a database for its records with a backup, which
-# nobody uses, and a namespace in which nothing can run.
+# The export airlock. So far it is two namespaces: tre-airlock with a database for the
+# records and its backup, which nobody uses, and tre-run, which refuses pods.
 airlock:
   enabled: false
   # At least 20Gi. docs/tre-airlock.md, "Size the volumes".
