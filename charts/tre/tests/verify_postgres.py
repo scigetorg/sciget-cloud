@@ -378,11 +378,17 @@ async def main():
             execute(notifier, f"NOTIFY b, '{n}-{'x' * 3500}'")
             if n % 20 == 19 and one(seeing, writes):
                 break
-        if one(seeing, waits):
+        waiting = one(seeing, waits)
+        if waiting:
             break
+        # Its connection must be gone before the next one comes, or the role has too many.
+        gone = f"SELECT NOT EXISTS (SELECT FROM pg_stat_activity WHERE pid = {stuck.info.backend_pid})"
         stuck.close()
-    check("a listener that got little at a time waits to write, idle and without a transaction",
-          one(seeing, waits))
+        for _ in range(100):
+            if one(seeing, gone):
+                break
+            await asyncio.sleep(0.1)
+    check("a listener that got little at a time waits to write, idle and without a transaction", waiting)
     for connection in (looping, deaf):
         execute(connection, "LISTEN a")
     execute(looping, "BEGIN")
