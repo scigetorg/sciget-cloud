@@ -464,21 +464,67 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
         broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
         cursor = mock.Mock()
         cursor.fetchone.return_value = (True,)
-        cursor.fetchall.return_value = [
-            ("tre_s_a", 7, "statement"), ("tre_s_b", 8, "stuck"), ("tre_s_c", 9, "transaction"), ("tre_s_d", 10, "cursor"),
-        ]
+        found = [("tre_s_a", 7, "statement"), ("tre_s_b", 8, "stuck"), ("tre_s_c", 9, "transaction"), ("tre_s_d", 10, "failed")]
+        held = [("tre_s_e", 11, "cursor")]
+        cursor.fetchall.side_effect = [[], found, held]
         with mock.patch.object(broker, "_run", lambda work: work(cursor)), \
                 self.assertLogs("JupyterHub.tre", logging.WARNING) as logs:
-            self.assertEqual(await broker.cancel_overdue(), cursor.fetchall.return_value)
+            self.assertEqual(await broker.cancel_overdue(), found)
+            self.assertEqual(await broker.end_cursors(), held)
         for line, (did, whose) in zip(logs.output, (
             ("statement cancelled, it or its transaction is older than 30min", "role=tre_s_a pid=7"),
             ("connection ended, its statement went on after the limit of 30min", "role=tre_s_b pid=8"),
             ("connection ended, its transaction was open for longer than 30min", "role=tre_s_c pid=9"),
-            ("connection ended, it kept the file of a cursor for longer than 30min", "role=tre_s_d pid=10"),
+            ("connection ended, every check found it in a failed transaction, the same or another, for longer than 30min", "role=tre_s_d pid=10"),
+            ("connection ended, it kept the file of a cursor for longer than 30min", "role=tre_s_e pid=11"),
         ), strict=True):
             self.assertIn(f"TRE {did}: {whose}", line)
-        _, arguments = cursor.execute.call_args.args
-        self.assertEqual(arguments, {"prefix": "tre_s_", "limit": 1800, "stuck": tre_db.STUCK_SECONDS})
+
+    async def test_the_clock_of_a_failed_transaction_is_the_first_pass_that_saw_it(self):
+        broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
+        early, late = datetime.datetime(2026, 1, 1), datetime.datetime(2026, 1, 2)
+        cursor, clock = mock.Mock(), mock.Mock()
+        cursor.fetchone.return_value = (True,)
+
+        async def overdue(at, *failed):
+            """The connections that a pass at this second names to Postgres."""
+            clock.monotonic.return_value = at
+            cursor.fetchall.side_effect = [list(failed), []]
+            await broker.cancel_overdue()
+            arguments = cursor.execute.call_args.args[1]
+            return list(zip(arguments["pids"], arguments["starts"], strict=True))
+
+        with mock.patch.object(broker, "_run", lambda work: work(cursor)), mock.patch.object(tre_db, "time", clock):
+            self.assertEqual(await overdue(100, (7, early), (8, early)), [])
+            # Process 8 left the state, and another connection got the ID of process 7.
+            self.assertEqual(await overdue(1000, (7, early), (7, late)), [])
+            self.assertEqual(await overdue(1901, (7, early), (7, late), (8, early)), [(7, early)])
+            self.assertEqual(await overdue(2801, (7, late), (8, early)), [(7, late)])
+
+    async def test_a_queue_held_back_for_longer_than_the_limit_ends_what_is_at_work(self):
+        broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
+        cursor, clock = mock.Mock(), mock.Mock()
+        cursor.fetchall.return_value = [("tre_s_a", 7, "queue")]
+
+        async def ended(at, held):
+            clock.monotonic.return_value = at
+            cursor.fetchone.return_value = (held,)
+            return await broker.release_queue()
+
+        with mock.patch.object(broker, "_run", lambda work: work(cursor)), mock.patch.object(tre_db, "time", clock), \
+                self.assertLogs("JupyterHub.tre", logging.WARNING) as logs:  # fmt: skip
+            self.assertEqual(await ended(100, True), [])
+            self.assertEqual(await ended(1000, False), [])
+            self.assertEqual(await ended(1950, True), [], "it was free in between")
+            self.assertEqual(await ended(3750, True), [], "the limit is not passed yet")
+            # A pass that fails neither stops the clock nor starts it again.
+            with mock.patch.object(broker, "_run", side_effect=OSError), self.assertRaises(OSError):
+                await broker.release_queue()
+            self.assertEqual(await ended(3751, True), [("tre_s_a", 7, "queue")])
+            self.assertEqual(await ended(3811, True), [], "the clock starts again")
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("TRE connection ended, it was at work while the queue of NOTIFY had been held back for longer than"
+                      " 30min: role=tre_s_a pid=7", logs.output[0])  # fmt: skip
 
     async def test_a_broker_that_cannot_see_the_statements_says_so(self):
         """Without pg_read_all_stats every statement would look as if it had just begun."""
@@ -645,6 +691,17 @@ class ReaperTest(unittest.IsolatedAsyncioTestCase):
         await self.reaper.run_once(api)
         self.reaper.broker.cancel_overdue.assert_awaited_once_with()
         self.reaper.broker.release_queue.assert_awaited_once_with()
+
+    async def test_the_time_limit_holds_when_the_files_cannot_be_listed(self):
+        """As with a database from before the hub could list them."""
+        api = mock.AsyncMock()
+        api.list_namespaced_pod.return_value = Record(items=[])
+        self.reaper.broker.end_cursors.side_effect = RuntimeError("permission denied for function pg_ls_tmpdir")
+        with self.assertLogs("JupyterHub.tre", logging.ERROR) as logs:
+            await self.reaper.run_once(api)
+        self.assertIn("TRE files of cursors not checked", logs.output[0])
+        self.reaper.broker.cancel_overdue.assert_awaited_once_with()
+        self.reaper.broker.reap.assert_awaited_once()
 
     async def test_sessions_are_reaped_when_the_queue_cannot_be_released(self):
         """As while its volume is full."""
