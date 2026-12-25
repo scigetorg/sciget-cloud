@@ -47,7 +47,7 @@ OVERDUE = {
 CONNECTIONS = (
     "SELECT usename, pid, backend_start, state, now() - LEAST(xact_start, CASE state"
     " WHEN 'active' THEN query_start WHEN 'fastpath function call' THEN state_change END) AS age,"
-    " xact_start IS NULL AND state <> 'idle' AS failed"
+    " xact_start IS NULL AND state <> 'idle' AS failed, wait_event"
     " FROM pg_stat_activity WHERE starts_with(usename, %(prefix)s) AND backend_type = 'client backend'"
 )
 READER_ROLE = "tre_reader"
@@ -402,7 +402,8 @@ class SessionBroker:
         no such moment, and each transaction is new, so `cancel_overdue` finds
         nothing. No view shows who holds the queue back. So if that lasts for
         longer than the limit, every connection of a session is ended that has a
-        statement or a transaction. The others have read all. Returns the same as
+        statement or a transaction, or does not wait for its client's next message.
+        The others have read all. Returns the same as
         `cancel_overdue`.
         """
         def work(cursor):
@@ -415,10 +416,11 @@ class SessionBroker:
                 self._queue_held = now
             if now - self._queue_held <= self.statement_seconds:
                 return []
-            # A listener whose client does not read is "idle", with a transaction.
+            # A listener whose client does not read is "idle". It has a transaction, or
+            # none when what it sent was small, and then it waits to write and not to read.
             cursor.execute(
                 f"WITH overdue AS MATERIALIZED (SELECT usename, pid FROM ({CONNECTIONS}) AS connections"
-                " WHERE state <> 'idle' OR age IS NOT NULL)"
+                " WHERE state <> 'idle' OR age IS NOT NULL OR wait_event IS DISTINCT FROM 'ClientRead')"
                 " SELECT usename, pid, 'queue' FROM overdue WHERE pg_terminate_backend(pid)",
                 {"prefix": SESSION_ROLE_PREFIX},
             )

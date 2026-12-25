@@ -214,7 +214,8 @@ and has no setting that forbids either:
     memory has no file, and stays.
   - **A queue of `NOTIFY` that is held back** for longer than the limit ends the
     connection of every session that has a statement or a transaction at that moment,
-    **also of researchers who did not use `NOTIFY`**. Postgres does not show which
+    or that waits for its client to take what it sent, **also of researchers who did
+    not use `NOTIFY`**. Postgres does not show which
     connection holds the queue back. Held back means that at every pass more than 1
     percent of it, about 80 MiB, waited for a listener. A listener that is idle reads
     at once, so normal use stays far below that.

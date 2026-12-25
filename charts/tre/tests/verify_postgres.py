@@ -362,13 +362,28 @@ async def main():
     looping, working, notifier = (connect(heidi.role, heidi.password) for _ in range(3))
     deaf = connect(ivan.role, ivan.password)
     socket.socket(fileno=os.dup(deaf.fileno())).setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    # A third one got so little at a time that it read all, ended its transaction, and then could not send.
+    # It waits to write, with no transaction and no statement, and reads nothing more.
+    stuck, seeing = connect(ivan.role, ivan.password), connect(ivan.role, ivan.password)
+    socket.socket(fileno=os.dup(stuck.fileno())).setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    execute(stuck, "LISTEN b")
+    # A role sees this of its own connections only.
+    waits = ("SELECT state = 'idle' AND xact_start IS NULL AND wait_event = 'ClientWrite'"
+             f" FROM pg_stat_activity WHERE pid = {stuck.info.backend_pid}")
+    for n in range(4000):
+        execute(notifier, f"NOTIFY b, '{n}-{'x' * 3500}'")
+        if n % 20 == 19 and one(seeing, waits):
+            break
+    check("a listener that got little at a time waits to write, idle and without a transaction",
+          one(seeing, waits))
     for connection in (looping, deaf):
         execute(connection, "LISTEN a")
     execute(looping, "BEGIN")
     # More than the buffers between the server and the client take.
     for part in range(24):
         execute(notifier, ";".join(f"NOTIFY a, '{part}-{n}-{'x' * 7900}'" for n in range(50)))
-    pids = {connection.info.backend_pid for connection in (looping, working, deaf)}
+    pids = {connection.info.backend_pid for connection in (looping, deaf, stuck)}
+    at_work = working.info.backend_pid
     stop.clear()
     keeping = [asyncio.create_task(asyncio.to_thread(busy, *what)) for what in (
         (looping, "COMMIT; BEGIN;"), (working, "SELECT pg_sleep(0.4)"))]
@@ -382,13 +397,15 @@ async def main():
                       looping.info.backend_pid not in [pid for _, pid, _ in await strict.cancel_overdue()])
                 ended, passes = await strict.release_queue(), passes + 1
         check(f"a queue held back past the limit ends everything at work, at pass {passes}",
-              ended and sorted((pid, what) for _, pid, what in ended) == sorted((pid, "queue") for pid in pids))
+              # The one at work is idle between two statements, and is then left.
+              ended and {what for _, _, what in ended} == {"queue"}
+              and pids <= {pid for _, pid, _ in ended} <= pids | {at_work})
     finally:
         stop.set()
         await asyncio.gather(*keeping)
     await asyncio.sleep(0.5)
     check("and then the queue is free", await strict.release_queue() == [] and not one(notifier, queue))
-    check("a connection that is idle goes on", one(notifier, "SELECT 1") == 1)
+    check("a connection that is idle goes on", one(notifier, "SELECT 1") == 1 and one(seeing, "SELECT 1") == 1)
     for user in ("heidi", "ivan"):
         await strict.close_session(user)
     # A new statement in an old transaction does not start the clock again.
