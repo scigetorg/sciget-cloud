@@ -595,6 +595,23 @@ of the new session, until the hub ends it. With the defaults that is
 `tre.postgres.dataSize` to 100Gi. The other half has to hold the loaded data,
 its indexes and the write-ahead log.
 
+What this bound does not cover:
+
+- **Parallel hash joins.** PostgreSQL stops counting a temporary file that
+  several processes share when a process closes it, while the file stays on the
+  volume until the statement ends. A session can so hold more than
+  `tempFileLimit`, and no setting that a session cannot change prevents it. What
+  ends such a statement is the statement limit. If the volume fills, statements
+  fail and the server may restart, which removes every temporary file. The
+  statements are in the audit log under the session's role.
+- **The owner and the broker.** `tre_owner` and `tre_broker` have no
+  `temp_file_limit`. What a load by the owner writes comes out of the other half.
+- **Sessions from before a change.** A limit is set on a role when its session
+  starts, and a connection keeps the limits it began with. Before
+  `tempFileLimit` is lowered, and before an upgrade that lowers its default,
+  stop the running sessions: `kubectl -n tre delete pod -l component=singleuser-server`
+  and wait a minute for the hub to disable their roles.
+
 ### Load data
 
 Load as `tre_owner`, from a pod that carries the label `app: tre-load-job`. The
