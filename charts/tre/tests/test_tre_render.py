@@ -711,7 +711,8 @@ class RenderTest(unittest.TestCase):
             self.assertIn(statement, roles)
         for statement in (
             "REVOKE ALL ON SCHEMA public FROM PUBLIC;", "REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC",
-            "'^(lo_|pg_advisory_|pg_try_advisory_)'", "'pg_notify'", "'pg_export_snapshot'", "'data_classification'",
+            "'^(lo_|pg_advisory_|pg_try_advisory_)'", "'pg_notify'", "'pg_export_snapshot'", "'pg_logical_emit_message'",
+            "'data_classification'",
             "REVOKE USAGE ON LANGUAGE plpgsql FROM PUBLIC;", "GRANT USAGE ON LANGUAGE plpgsql TO tre_owner;",
         ):  # fmt: skip
             self.assertIn(statement, database)

@@ -165,7 +165,8 @@ async def main():
         "CREATE FUNCTION public.f() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN 1; END'",
         "CREATE FUNCTION public.f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
         "SET auto_explain.log_min_duration = -1", "SET auto_explain.log_nested_statements = off",
-        "SET temp_file_limit = -1", "SET temp_tablespaces = 'pg_global'", "SELECT pg_export_snapshot()", "COPY cdm.person TO PROGRAM 'cat'",
+        "SET temp_file_limit = -1", "SET temp_tablespaces = 'pg_global'", "SELECT pg_export_snapshot()",
+        "SELECT pg_logical_emit_message(false, 'a', 'b'::text)", "SELECT pg_logical_emit_message(false, 'a', 'b'::bytea)", "COPY cdm.person TO PROGRAM 'cat'",
         "COPY cdm.person TO '/tmp/x'", "SELECT pg_read_file('/etc/passwd')",
         "CREATE EXTENSION dblink SCHEMA cdm", "CREATE EXTENSION postgres_fdw SCHEMA cdm", "CREATE ROLE leak",
         "ALTER ROLE CURRENT_USER VALID UNTIL 'infinity'",
@@ -545,6 +546,52 @@ print("ok  " if one(session, "SELECT count(*) FROM cdm.wide") == 300000 else "FA
 '''
 
 
+# Goes on to its next step at each line on stdin.
+OPEN_CURSOR = r'''
+password_file = pathlib.Path("/dev/shm/broker"); password_file.write_text("PLAINTEXT-broker-0123456789-0123456789")
+limits = {"connectionLimit": 5, "statementTimeout": "1s", "tempFileLimit": "16MB"}
+hub = SessionBroker(HOST, 5432, "tre", password_file, limits, 600)
+reader = asyncio.run(hub.open_session("reader"))
+session = connect(reader.role, reader.password)
+session.autocommit = False
+execute(session, "SET work_mem = '64kB'")
+print("connected", flush=True); sys.stdin.readline()
+execute(session, "DECLARE held CURSOR FOR SELECT * FROM cdm.wide WHERE id <= 15000 ORDER BY pad")
+one(session, "FETCH held")
+time.sleep(2.5)
+print("open, cancelled:", asyncio.run(hub.cancel_overdue()), flush=True); sys.stdin.readline()
+execute(session, "CLOSE held")
+print("closed", flush=True); sys.stdin.readline()
+'''
+
+
+def hold_a_cursor(server, hub_image, temporary_files, data):
+    """An open cursor of a session keeps its files past the statement limit, on the volume for them."""
+    def kib(directory):
+        return int(docker("exec", server.name, "du", "-xsk", "--exclude=pg_wal", directory).split()[0])
+
+    client = subprocess.Popen(
+        ["docker", "run", "--rm", "-i", "--network", server.network, "-v", f"{server.files}:/files:ro",
+         hub_image, "python3", "-B", "-c", CLIENT + OPEN_CURSOR],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )  # fmt: skip
+
+    def go_on():
+        client.stdin.write("\n")
+        client.stdin.flush()
+        return client.stdout.readline().strip()
+
+    with client:
+        yield "a session with a statement limit of 1 s connects", client.stdout.readline().strip() == "connected"
+        before = kib(data)
+        yield "the hub finds no statement to cancel 2.5 s after the fetch", go_on() == "open, cancelled: []"
+        held, grown = kib(f"{data}/base/pgsql_tmp"), kib(data) - before
+        yield f"the open cursor still holds {held} KiB on the volume for temporary files", held > 3072
+        yield f"the data volume without its write-ahead log grew by {grown} KiB meanwhile", grown < 1024
+        yield "they go when the cursor is closed, in the same transaction", go_on() == "closed" and temporary_files() == []
+        client.stdin.close()
+
+
 def fill_the_temporary_volume(server, hub_image):
     """A session past every limit fills the volume for temporary files, and nothing else."""
     data = "/var/lib/postgresql/data/pgdata"
@@ -581,9 +628,16 @@ def fill_the_temporary_volume(server, hub_image):
     print(result, end="")
     yield "a session cannot pass the volume for temporary files", result.count("ok  ") == 3 and "FAIL" not in result
     grown = max(sizes) - sizes[0]
-    yield f"the data volume grew by {grown} KiB meanwhile, in {len(sizes)} looks", len(sizes) > 10 and grown < 2048
+    yield f"the data volume without its write-ahead log grew by {grown} KiB meanwhile, in {len(sizes)} looks", len(sizes) > 10 and grown < 2048
     yield "the server stayed up", psql("SELECT pg_postmaster_start_time()") == started
     yield "the files went with the statement", temporary_files() == []
+    yield from hold_a_cursor(server, hub_image, temporary_files, data)
+
+    # The container runtime creates a missing mount point as root. Without the mount,
+    # as after a rollback, Postgres could then write no temporary file.
+    owner = docker("run", "--rm", "-v", f"{server.data}:/d:ro", "--entrypoint", "stat", server.start[-2],
+                   "-c", "%u:%g %a", "/d/pgdata/base/pgsql_tmp").strip()  # fmt: skip
+    yield f"the bootstrap made the directory under the mount: {owner}", owner == "999:999 700"
 
     docker("exec", "-d", server.name, "psql", "-U", "postgres", "-d", "tre", "-c", "SET work_mem = '64kB'",
            "-c", "DECLARE held CURSOR WITH HOLD FOR SELECT * FROM cdm.wide LIMIT 100000", "-c", "SELECT pg_sleep(60)")  # fmt: skip

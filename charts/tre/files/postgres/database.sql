@@ -6,12 +6,14 @@ REVOKE ALL ON SCHEMA public FROM PUBLIC;
 
 -- PUBLIC may execute these by default. Large objects are writable storage;
 -- advisory locks and pg_notify are signals between sessions. pg_export_snapshot
--- writes a file into the data volume at each call, which no limit counts.
+-- writes a file into the data volume at each call, and pg_logical_emit_message
+-- as much write-ahead log as its argument is long. No limit counts either.
 SELECT format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', oid::regprocedure)
 FROM pg_proc
 WHERE pronamespace = 'pg_catalog'::regnamespace
   AND (proname ~ '^(lo_|pg_advisory_|pg_try_advisory_)'
-       OR proname IN ('loread', 'lowrite', 'pg_notify', 'pg_export_snapshot')) \gexec
+       OR proname IN ('loread', 'lowrite', 'pg_notify', 'pg_export_snapshot',
+                       'pg_logical_emit_message')) \gexec
 
 -- No DO blocks for sessions: a statement that fails inside a block that catches
 -- the error is in no log, and the error text can carry data.
