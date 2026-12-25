@@ -173,11 +173,27 @@ Roles in the TRE database:
 - `tre_reader`: `NOLOGIN` group role holding `SELECT` on the CDM and
   vocabulary schemas. Read-only by grants, not by a session setting.
 - `tre_broker`: `LOGIN CREATEROLE`, no data grants, member of `tre_reader`
-  `WITH ADMIN TRUE, INHERIT FALSE, SET FALSE`, plus `pg_signal_backend`.
+  `WITH ADMIN TRUE, INHERIT FALSE, SET FALSE`, plus `pg_signal_backend` and
+  `pg_read_all_stats`.
 - `tre_s_<hash>`: one per researcher, created or rotated by a hub hook at
   spawn. Member of `tre_reader` `WITH INHERIT TRUE, SET FALSE`, connection
-  limit, statement timeout, temp-file limit, `VALID UNTIL` the maximum session
-  lifetime. The password reaches Postgres only as a SCRAM verifier.
+  limit, temp-file limit, `VALID UNTIL` the maximum session lifetime. The hub
+  sends its password to Postgres only as a SCRAM verifier.
+
+Postgres lets every role change two things about itself, and has no setting
+that forbids either:
+
+- **Its statement timeout.** The timeout on the role is therefore only the
+  default of a session. The limit is held by the hub: at every reaper pass it
+  cancels each statement of a session role that has run for longer than
+  `session.database.statementTimeout`. A statement can so run for the limit
+  plus one pass (60 s). While the hub is down, nothing cancels it before the
+  session ends.
+- **Its password.** A password that a researcher sets works only from session
+  pods, which are all that reach the database, and only until the session
+  stops, expires or starts again, when the hub issues a new one. It extends no
+  right and no lifetime. The statement that sets it is in the audit log like
+  every statement, with the password as typed.
 
 On stop, and from a periodic reaper for anything expired or orphaned, the hub
 sets the role `NOLOGIN` and terminates its connections, retrying until none
@@ -251,7 +267,9 @@ inside `desktop` and from a browser:
    connect to another database, or assume the group role; expires; and cannot
    log in after the session stops. A `DO` block is refused. Statements,
    including prepared statements and those run through a function, appear in
-   the audit log under the session role. No password appears in any log.
+   the audit log under the session role. No password that the hub issued
+   appears in any log. A statement that runs past the limit is cancelled, also
+   when the session has switched its own timeout off.
 7. Removing a user from the allowlist ends their session and access.
 8. The workspace survives a restart and cannot be mounted from `jupyter`.
 

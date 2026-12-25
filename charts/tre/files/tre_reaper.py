@@ -111,6 +111,11 @@ class Reaper:
         return roles
 
     async def run_once(self, api):
+        try:
+            await self.broker.cancel_overdue()
+        except Exception:
+            # A statement that runs on must not keep sessions from being ended.
+            log.exception("TRE statements not checked for the time limit, retrying")
         await self.broker.reap(lambda: self.stop_unlisted_sessions(api))
 
     def restart_on_new_config(self):

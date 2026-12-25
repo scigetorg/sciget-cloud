@@ -19,6 +19,9 @@ ALTER ROLE tre_reader WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
 
 GRANT tre_reader TO tre_broker WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
 GRANT pg_signal_backend, pg_use_reserved_connections TO tre_broker;
+-- To see how long a session's statement has run. A session can raise its own
+-- statement_timeout, so the broker cancels what runs past the limit.
+GRANT pg_read_all_stats TO tre_broker;
 -- temp_file_limit is superuser-only; the broker sets it on each session role.
 GRANT SET ON PARAMETER temp_file_limit TO tre_broker;
 

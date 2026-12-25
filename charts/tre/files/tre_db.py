@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ SESSION_ROLE_PREFIX = "tre_s_"
 TERMINATE_SECONDS = 5
 READER_ROLE = "tre_reader"
 BROKER_ROLE = "tre_broker"
+TIMEOUT_UNITS = {"s": 1, "min": 60, "h": 3600}
 
 # A child of the hub's own logger, so INFO records reach the hub log.
 log = logging.getLogger("JupyterHub.tre")
@@ -44,6 +46,12 @@ def scram_verifier(password, salt=None, iterations=4096):
     return f"SCRAM-SHA-256${iterations}:{b64(salt)}${b64(stored_key)}:{b64(server_key)}"
 
 
+def timeout_seconds(setting):
+    """Seconds in a statementTimeout that the chart accepts, such as 30min."""
+    number, unit = re.fullmatch(r"([1-9][0-9]*)(s|min|h)", setting).groups()
+    return int(number) * TIMEOUT_UNITS[unit]
+
+
 @dataclass(frozen=True)
 class SessionCredentials:
     role: str
@@ -60,6 +68,8 @@ def rotate_statements(role, exists, verifier, valid_until, database, limits):
     statements = [] if exists else [sql.SQL("CREATE ROLE {} NOLOGIN").format(name)]
     return statements + [
         # A role may change its own defaults, so drop whatever it left behind.
+        # For the same reason statement_timeout is only the default of a
+        # session: `cancel_overdue` is what holds the limit.
         sql.SQL("ALTER ROLE {} RESET ALL").format(name),
         sql.SQL("ALTER ROLE {} IN DATABASE {} RESET ALL").format(name, db),
         sql.SQL("ALTER ROLE {} SET statement_timeout = {}").format(
@@ -97,6 +107,7 @@ class SessionBroker:
         self.database = database
         self.password_file = password_file
         self.limits = limits
+        self.statement_seconds = timeout_seconds(limits["statementTimeout"])
         self.max_age = datetime.timedelta(seconds=max_age_seconds)
         self._lock = asyncio.Lock()
         self._starting = set()
@@ -192,6 +203,37 @@ class SessionBroker:
             self._starting.discard(role)
             await asyncio.to_thread(self._run, work)
         log.info("TRE session closed: user=%s role=%s", username, role)
+
+    async def cancel_overdue(self):
+        """Cancel each statement of a session that has run for longer than the limit.
+
+        Postgres lets a role raise its own statement_timeout, so the setting
+        alone does not hold. Returns the cancelled (role, pid) pairs.
+        """
+        def work(cursor):
+            # Without this role the state and start time of other roles read
+            # as NULL, and nothing would ever be overdue.
+            cursor.execute("SELECT pg_has_role('pg_read_all_stats', 'USAGE')")
+            if not cursor.fetchone()[0]:
+                raise RuntimeError(f"{BROKER_ROLE} cannot read pg_stat_activity: pg_read_all_stats is missing")
+            # Choose first, then cancel: as one more condition, the planner may
+            # call pg_cancel_backend for a row that the others would drop.
+            cursor.execute(
+                "WITH overdue AS MATERIALIZED (SELECT usename, pid FROM pg_stat_activity"
+                " WHERE starts_with(usename, %s) AND backend_type = 'client backend'"
+                " AND state = 'active' AND query_start <= now() - make_interval(secs => %s))"
+                " SELECT usename, pid FROM overdue WHERE pg_cancel_backend(pid)",
+                (SESSION_ROLE_PREFIX, self.statement_seconds),
+            )
+            return cursor.fetchall()
+
+        cancelled = await asyncio.to_thread(self._run, work)
+        for role, pid in cancelled:
+            log.warning(
+                "TRE statement cancelled: role=%s pid=%s ran longer than %s",
+                role, pid, self.limits["statementTimeout"],
+            )
+        return cancelled
 
     async def reap(self, list_roles_with_pods):
         """Disable each role that expired or that no pod or start accounts for.

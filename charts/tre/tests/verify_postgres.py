@@ -188,9 +188,14 @@ async def main():
     no_login("a connection over the limit", "too many connections for role", alice.role, alice.password)
     [c.close() for c in extra]
 
+    # Postgres lets every role set its own password. It is good for this session only.
+    execute(session, "ALTER ROLE CURRENT_USER PASSWORD 'SELF-CHOSEN-0123456789'")
+    connect(alice.role, "SELF-CHOSEN-0123456789").close()
+
     again = await hub.open_session("alice@example.org")
     cut("old connection after rotation", session)
     no_login("old password after rotation", "password authentication failed", alice.role, alice.password)
+    no_login("a self-set password after rotation", "password authentication failed", alice.role, "SELF-CHOSEN-0123456789")
     session = connect(again.role, again.password)
     check("self-set role defaults are reset", one(session, "SHOW statement_timeout") == LIMITS["statementTimeout"])
     check("self-set database defaults are reset", one(session, "SHOW work_mem") != "1GB")
@@ -221,6 +226,22 @@ async def main():
     check("reaper ends it", await hub.reap(pods(erin.role)) == {erin.role: "still connected"})
     cut("connection of a disabled role", session)
     check("and is done", await hub.reap(pods(erin.role)) == {})
+
+    # A session may raise its own statement_timeout. The hub still ends the statement.
+    strict = SessionBroker(HOST, 5432, "tre", password_file, {**LIMITS, "statementTimeout": "1s"}, 3600)
+    frank = await strict.open_session("frank")
+    session, idle = connect(frank.role, frank.password), connect(frank.role, frank.password)
+    execute(session, "SET statement_timeout = 0")
+    check("nothing is overdue yet", await strict.cancel_overdue() == [])
+    endless = asyncio.create_task(asyncio.to_thread(
+        refused, "a statement past the limit, with its own timeout off",
+        lambda: execute(session, "SELECT pg_sleep(600)"), "57014"))
+    await asyncio.sleep(2.5)
+    check("the lenient broker leaves it", await hub.cancel_overdue() == [])
+    check("the hub cancels only that statement", [role for role, _ in await strict.cancel_overdue()] == [frank.role])
+    await endless
+    check("its connection and the idle one continue", one(session, "SELECT 1") == one(idle, "SELECT 1") == 1)
+    await strict.close_session("frank")
 
     short = broker(max_age=2)
     carol = await short.open_session("carol")
@@ -280,6 +301,8 @@ AUDITED = {
     "the text of a prepared statement at its run": "DETAIL:  prepare: PREPARE p AS SELECT 'AUDIT-PREPARED'",
     "the run of a driver's statement": "LOG:  execute <unnamed>: SELECT 'AUDIT-DRIVER'",
     "the value of a driver's statement": "DETAIL:  parameters: $1 = 'AUDIT-DRIVER-VALUE'",
+    # Typed by the researcher, so logged like every statement. The hub's own never is.
+    "the password that a session set for itself": "ALTER ROLE CURRENT_USER PASSWORD 'SELF-CHOSEN-0123456789'",
     "the text of nested-1": hashlib.md5(b"nested-1").hexdigest(),
     "the text of nested-2": hashlib.md5(b"nested-2").hexdigest(),
 }
@@ -371,7 +394,7 @@ exec postgres -D /tmp/d -k /tmp -c listen_addresses=* -c ssl="$1"
 TO_IMPOSTORS = r'''
 password_file = pathlib.Path("/dev/shm/broker"); password_file.write_text("PLAINTEXT-broker-0123456789-0123456789")
 def as_broker(host, database):
-    SessionBroker(host, 5432, database, password_file, {}, 60)._run(lambda cursor: None)
+    SessionBroker(host, 5432, database, password_file, {"statementTimeout": "30min"}, 60)._run(lambda cursor: None)
 def as_session(host, database):
     connect("tre_s_x", "PLAINTEXT-session-0123456789-0123456789", database, host)
 def error(log_in, host, database):
