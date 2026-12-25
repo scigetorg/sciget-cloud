@@ -21,6 +21,10 @@ TERMINATE_SECONDS = 5
 LOCK_SECONDS = 20
 # A login that passed the check of the role appears in pg_stat_activity within this.
 SETTLE_SECONDS = 0.5
+# A disabled role is dropped this long after its lifetime. A login that was let
+# in before the role was disabled may still appear until then: post_auth_delay
+# is at most 2147 s.
+DROP_AFTER_SECONDS = 3600
 # How far past the limit a statement may be before its connection is ended. A
 # backend that waits for its client to read, as in COPY TO STDOUT, sees no cancel.
 STUCK_SECONDS = 120
@@ -32,9 +36,10 @@ TIMEOUT_UNITS = {"s": 1, "min": 60, "h": 3600}
 log = logging.getLogger("JupyterHub.tre")
 
 
-def session_role(username):
+def role_prefix(username):
+    """What the name of every session role of this user begins with."""
     digest = hashlib.sha256(username.encode()).hexdigest()[:24]
-    return SESSION_ROLE_PREFIX + digest
+    return f"{SESSION_ROLE_PREFIX}{digest}_"
 
 
 def scram_verifier(password, salt=None, iterations=4096):
@@ -70,21 +75,13 @@ class SessionCredentials:
         return f"SessionCredentials(role={self.role!r})"
 
 
-def rotate_statements(role, exists, verifier, valid_until, opened, database, limits):
-    """SQL that leaves `role` able to log in once, with nothing it set earlier.
-
-    `opened` is the database's time now, kept as the comment on the role. Only
-    the broker can write it. `end_earlier_connections` reads it.
-    """
+def create_statements(role, verifier, valid_until, limits):
+    """SQL that creates `role`, able to log in until `valid_until`."""
     name = sql.Identifier(role)
-    db = sql.Identifier(database)
-    statements = [] if exists else [sql.SQL("CREATE ROLE {} NOLOGIN").format(name)]
-    return statements + [
-        # A role may change its own defaults, so drop whatever it left behind.
-        # For the same reason statement_timeout is only the default of a
-        # session: `cancel_overdue` is what holds the limit.
-        sql.SQL("ALTER ROLE {} RESET ALL").format(name),
-        sql.SQL("ALTER ROLE {} IN DATABASE {} RESET ALL").format(name, db),
+    return [
+        sql.SQL("CREATE ROLE {} NOLOGIN").format(name),
+        # A role may change its own defaults, so statement_timeout is only the
+        # default of a session: `cancel_overdue` is what holds the limit.
         sql.SQL("ALTER ROLE {} SET statement_timeout = {}").format(
             name, sql.Literal(limits["statementTimeout"])
         ),
@@ -94,7 +91,6 @@ def rotate_statements(role, exists, verifier, valid_until, opened, database, lim
         sql.SQL("GRANT {} TO {} WITH INHERIT TRUE, SET FALSE").format(
             sql.Identifier(READER_ROLE), name
         ),
-        sql.SQL("COMMENT ON ROLE {} IS {}").format(name, sql.Literal(opened)),
         sql.SQL(
             "ALTER ROLE {} WITH LOGIN CONNECTION LIMIT {} PASSWORD {} VALID UNTIL {}"
         ).format(
@@ -107,12 +103,19 @@ def rotate_statements(role, exists, verifier, valid_until, opened, database, lim
 
 
 class SessionBroker:
-    """Creates, rotates and disables session roles.
+    """Creates, disables and drops session roles.
 
-    `_starting` holds the roles whose pod is on its way, from `open_session` to
-    `start_finished`. After that the pod itself shows that the role is in use.
-    It changes only under `_lock`, which `reap` holds while it lists the pods,
-    so a role is always seen in one of the two places.
+    Every session has a role of its own, which is enabled once and never
+    again. So nothing that an earlier session left behind, such as a login
+    that Postgres let in just before the role was disabled, or a password
+    that it set for itself, reaches into the next one. A user has at most one
+    role that can log in: `open_session` disables the others first.
+
+    `_starting` holds the prefixes of the users whose pod is on its way, from
+    `open_session` to `start_finished`. After that the pod itself shows that
+    the user's role is in use. It changes only under `_lock`, which `reap`
+    holds while it lists the pods, so a role is always seen in one of the two
+    places.
     """
 
     def __init__(self, host, port, database, password_file, limits, max_age_seconds):
@@ -152,9 +155,9 @@ class SessionBroker:
     def _disable(cursor, role):
         """Refuse new logins, end the connections, and fail if one is left.
 
-        A login that takes longer than SETTLE_SECONDS to appear is left to the
-        reaper: as "still connected", or by `end_earlier_connections` once the
-        role is in use again.
+        A login that takes longer than SETTLE_SECONDS to appear, as with
+        post_auth_delay, which every client may set, is left to the reaper:
+        the role stays disabled, so it is ended there as "still connected".
         """
         terminate = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s"
         lock_deadline = time.monotonic() + LOCK_SECONDS
@@ -197,31 +200,31 @@ class SessionBroker:
             time.sleep(0.2 if connections else min(0.2, SETTLE_SECONDS - waited))
 
     @staticmethod
-    def _exists(cursor, role):
-        cursor.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,))
-        return cursor.fetchone() is not None
+    def _live_roles(cursor, prefix):
+        """The roles of one user that can log in or still have a connection."""
+        cursor.execute(
+            "SELECT rolname FROM pg_roles WHERE starts_with(rolname, %s) AND (rolcanlogin OR EXISTS"
+            " (SELECT FROM pg_stat_activity WHERE usename = rolname)) ORDER BY rolname",
+            (prefix,),
+        )
+        return [role for [role] in cursor.fetchall()]
 
     async def open_session(self, username):
-        role = session_role(username)
+        prefix = role_prefix(username)
+        role = prefix + secrets.token_hex(4)
         password = secrets.token_urlsafe(32)
         verifier = scram_verifier(password)
         valid_until = datetime.datetime.now(datetime.timezone.utc) + self.max_age
 
         def work(cursor):
-            exists = self._exists(cursor, role)
-            if exists:
-                self._disable(cursor, role)
-            # The database's clock, as it is compared with its backend_start.
-            cursor.execute("SELECT clock_timestamp()::text")
-            [opened] = cursor.fetchone()
-            for statement in rotate_statements(
-                role, exists, verifier, valid_until, opened, self.database, self.limits
-            ):
+            for earlier in self._live_roles(cursor, prefix):
+                self._disable(cursor, earlier)
+            for statement in create_statements(role, verifier, valid_until, self.limits):
                 cursor.execute(statement)
 
         async with self._lock:
             await asyncio.to_thread(self._run, work)
-            self._starting.add(role)
+            self._starting.add(prefix)
         log.info(
             "TRE session opened: user=%s role=%s valid_until=%s",
             username, role, valid_until.isoformat(timespec="seconds"),
@@ -231,32 +234,21 @@ class SessionBroker:
     async def start_finished(self, username):
         """The pod exists, or never will."""
         async with self._lock:
-            self._starting.discard(session_role(username))
+            self._starting.discard(role_prefix(username))
 
     async def close_session(self, username):
-        role = session_role(username)
+        prefix = role_prefix(username)
 
         def work(cursor):
-            if self._exists(cursor, role):
+            roles = self._live_roles(cursor, prefix)
+            for role in roles:
                 self._disable(cursor, role)
+            return roles
 
         async with self._lock:
-            self._starting.discard(role)
-            await asyncio.to_thread(self._run, work)
-        log.info("TRE session closed: user=%s role=%s", username, role)
-
-    def _watch(self, statement, **values):
-        """Signal the session backends that `statement` selects; return its rows."""
-        def work(cursor):
-            # Without this role the state and the times of other roles read as
-            # NULL, and nothing would ever be selected.
-            cursor.execute("SELECT pg_has_role('pg_read_all_stats', 'USAGE')")
-            if not cursor.fetchone()[0]:
-                raise RuntimeError(f"{BROKER_ROLE} cannot read pg_stat_activity: pg_read_all_stats is missing")
-            cursor.execute(statement, {"prefix": SESSION_ROLE_PREFIX, **values})
-            return cursor.fetchall()
-
-        return asyncio.to_thread(self._run, work)
+            self._starting.discard(prefix)
+            roles = await asyncio.to_thread(self._run, work)
+        log.info("TRE session closed: user=%s role=%s", username, ",".join(roles) or "none")
 
     async def cancel_overdue(self):
         """Cancel each statement of a session that has run for longer than the limit.
@@ -270,21 +262,30 @@ class SessionBroker:
         STUCK_SECONDS past the limit is ended, cancelled before or not.
         Returns (role, pid, ended) for each one.
         """
-        # Choose first, then signal: as one more condition, the planner may
-        # call the function for a row that the others would drop.
-        signalled = await self._watch(
-            "WITH running AS MATERIALIZED (SELECT usename, pid, now() - CASE state"
-            " WHEN 'active' THEN query_start ELSE state_change END AS age"
-            " FROM pg_stat_activity WHERE starts_with(usename, %(prefix)s)"
-            " AND backend_type = 'client backend'"
-            " AND state IN ('active', 'fastpath function call')),"
-            " overdue AS MATERIALIZED (SELECT usename, pid,"
-            " age > make_interval(secs => %(limit)s + %(stuck)s) AS stuck"
-            " FROM running WHERE age > make_interval(secs => %(limit)s))"
-            " SELECT usename, pid, stuck FROM overdue WHERE CASE WHEN stuck"
-            " THEN pg_terminate_backend(pid) ELSE pg_cancel_backend(pid) END",
-            limit=self.statement_seconds, stuck=STUCK_SECONDS,
-        )
+        def work(cursor):
+            # Without this role the state and start time of other roles read
+            # as NULL, and nothing would ever be overdue.
+            cursor.execute("SELECT pg_has_role('pg_read_all_stats', 'USAGE')")
+            if not cursor.fetchone()[0]:
+                raise RuntimeError(f"{BROKER_ROLE} cannot read pg_stat_activity: pg_read_all_stats is missing")
+            # Choose first, then signal: as one more condition, the planner may
+            # call the function for a row that the others would drop.
+            cursor.execute(
+                "WITH running AS MATERIALIZED (SELECT usename, pid, now() - CASE state"
+                " WHEN 'active' THEN query_start ELSE state_change END AS age"
+                " FROM pg_stat_activity WHERE starts_with(usename, %(prefix)s)"
+                " AND backend_type = 'client backend'"
+                " AND state IN ('active', 'fastpath function call')),"
+                " overdue AS MATERIALIZED (SELECT usename, pid,"
+                " age > make_interval(secs => %(limit)s + %(stuck)s) AS stuck"
+                " FROM running WHERE age > make_interval(secs => %(limit)s))"
+                " SELECT usename, pid, stuck FROM overdue WHERE CASE WHEN stuck"
+                " THEN pg_terminate_backend(pid) ELSE pg_cancel_backend(pid) END",
+                {"prefix": SESSION_ROLE_PREFIX, "limit": self.statement_seconds, "stuck": STUCK_SECONDS},
+            )
+            return cursor.fetchall()
+
+        signalled = await asyncio.to_thread(self._run, work)
         for role, pid, ended in signalled:
             log.warning(
                 "TRE %s: role=%s pid=%s ran longer than %s",
@@ -293,31 +294,12 @@ class SessionBroker:
             )
         return signalled
 
-    async def end_earlier_connections(self):
-        """End each connection that began before its role's session was opened.
-
-        A login that Postgres let in just before the role was disabled can take
-        longer than `_disable` waits to appear, as with post_auth_delay, which
-        every client may set. After a new start the role is in use again, so
-        only its age tells such a connection from those of the new session.
-        Returns the (role, pid) pairs.
-        """
-        ended = await self._watch(
-            "WITH earlier AS MATERIALIZED (SELECT usename, pid FROM pg_stat_activity"
-            " JOIN pg_roles ON rolname = usename"
-            " WHERE starts_with(usename, %(prefix)s) AND backend_type = 'client backend'"
-            " AND backend_start < shobj_description(pg_roles.oid, 'pg_authid')::timestamptz)"
-            " SELECT usename, pid FROM earlier WHERE pg_terminate_backend(pid)"
-        )
-        for role, pid in ended:
-            log.warning("TRE connection ended: role=%s pid=%s is from before this session", role, pid)
-        return ended
-
-    async def reap(self, list_roles_with_pods):
+    async def reap(self, list_prefixes_with_pods):
         """Disable each role that expired or that no pod or start accounts for.
 
         A role that is disabled already but still has a connection is one whose
-        earlier termination failed, so it is tried again.
+        earlier termination failed or whose login appeared late, so it is tried
+        again. A role that has been of no use for DROP_AFTER_SECONDS is dropped.
         """
         def candidates(cursor):
             cursor.execute(
@@ -328,15 +310,27 @@ class SessionBroker:
             )
             return cursor.fetchall()
 
+        def spent(cursor):
+            cursor.execute(
+                "SELECT rolname FROM pg_roles WHERE starts_with(rolname, %s) AND NOT rolcanlogin"
+                " AND rolvaliduntil < now() - make_interval(secs => %s) AND NOT EXISTS"
+                " (SELECT FROM pg_stat_activity WHERE usename = rolname)",
+                (SESSION_ROLE_PREFIX, DROP_AFTER_SECONDS),
+            )
+            return [role for [role] in cursor.fetchall()]
+
+        def drop(role):
+            return lambda cursor: cursor.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
         reaped = {}
         async with self._lock:
-            in_use = await list_roles_with_pods() | self._starting
+            in_use = tuple(await list_prefixes_with_pods() | self._starting)
             for role, can_login, expired in await asyncio.to_thread(self._run, candidates):
                 if not can_login:
                     reason = "still connected"
                 elif expired:
                     reason = "expired"
-                elif role not in in_use:
+                elif not role.startswith(in_use):
                     reason = "orphaned"
                 else:
                     continue
@@ -348,4 +342,11 @@ class SessionBroker:
                 else:
                     log.warning("TRE session reaped: role=%s reason=%s", role, reason)
                     reaped[role] = reason
+            for role in await asyncio.to_thread(self._run, spent):
+                try:
+                    await asyncio.to_thread(self._run, drop(role))
+                except Exception:
+                    log.exception("TRE role not dropped, retrying: role=%s", role)
+                else:
+                    log.info("TRE role dropped: role=%s", role)
         return reaped

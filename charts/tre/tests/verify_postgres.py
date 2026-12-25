@@ -33,7 +33,7 @@ sys.path.insert(0, "/files")
 import psycopg2
 from kubernetes_asyncio.client.models import V1PodSpec
 import tre_db
-from tre_db import SessionBroker, session_role
+from tre_db import SessionBroker, role_prefix
 from tre_spawner import session_pod_spec
 
 HOST = "tre-postgres.tre-data.svc.cluster.local"
@@ -212,11 +212,14 @@ async def main():
     [c.close() for c in extra]
 
     again = await hub.open_session("alice@example.org")
-    cut("old connection after rotation", session)
-    no_login("old password after rotation", "password authentication failed", alice.role, alice.password)
+    check("a new start has a role of its own", again.role != alice.role
+          and {again.role[:-8], alice.role[:-8]} == {role_prefix("alice@example.org")})
+    cut("old connection after a new start", session)
+    no_login("with the old role after a new start", "not permitted to log in", alice.role, alice.password)
+    no_login("with the old password and the new role", "password authentication failed", again.role, alice.password)
     session = connect(again.role, again.password)
-    check("self-set role defaults are reset", one(session, "SHOW statement_timeout") == LIMITS["statementTimeout"])
-    check("self-set database defaults are reset", one(session, "SHOW work_mem") != "1GB")
+    check("role defaults that a session set do not reach the next", one(session, "SHOW statement_timeout") == LIMITS["statementTimeout"])
+    check("nor do its database defaults", one(session, "SHOW work_mem") != "1GB")
 
     # One broker throughout, as in one hub process.
     check("reaper leaves a role whose pod is starting", await hub.reap(pods()) == {})
@@ -229,7 +232,7 @@ async def main():
     no_login("after reaping", "not permitted to log in", again.role, again.password)
 
     bob = await hub.open_session("bob")
-    check("roles differ per user", bob.role == session_role("bob") != again.role)
+    check("roles differ per user", bob.role.startswith(role_prefix("bob")) and not again.role.startswith(role_prefix("bob")))
     session = connect(bob.role, bob.password)
     await hub.close_session("bob")
     cut("connection after stop", session)
@@ -309,9 +312,11 @@ async def main():
     cut("the connection that held the lock", session)
     cut("the other connection of that session", idle)
     no_login("with a self-set password after stop", "not permitted to log in", frank.role, "SELF-CHOSEN-0123456789")
-    await strict.open_session("frank")
-    no_login("with a self-set password after the next start", "password authentication failed",
+    renewed = await strict.open_session("frank")
+    no_login("with a self-set password and the old role after the next start", "not permitted to log in",
              frank.role, "SELF-CHOSEN-0123456789")
+    no_login("with a self-set password and the new role", "password authentication failed",
+             renewed.role, "SELF-CHOSEN-0123456789")
     await strict.close_session("frank")
 
     # A login that Postgres lets in just before a stop, but that takes its time to appear.
@@ -324,14 +329,17 @@ async def main():
     check("a start does not wait for a login that has not appeared", time.monotonic() - began < 2.5)
     current = connect(again.role, again.password)
     late = await late
-    check("the late login got in with the old password", one(late, "SELECT 1") == 1)
+    check("the late login got in, on the role of the session before", one(late, "SELECT CURRENT_USER::text") == gina.role)
+    # All it can change is that role, which is never enabled again.
+    execute(late, "ALTER ROLE CURRENT_USER PASSWORD 'LATE-CHOSEN-0123456789'")
+    no_login("with the late login's password and its role", "not permitted to log in", gina.role, "LATE-CHOSEN-0123456789")
+    no_login("with the late login's password and the new role", "password authentication failed",
+             again.role, "LATE-CHOSEN-0123456789")
     await hub.start_finished("gina")
-    check("the reaper sees the role in use and leaves it", await hub.reap(pods(again.role)) == {})
-    check("the hub ends the connection from before this session",
-          [role for role, _ in await hub.end_earlier_connections()] == [again.role])
+    check("the reaper ends the late login and leaves the new session",
+          await hub.reap(pods(again.role)) == {gina.role: "still connected"})
     cut("the late login", late)
-    check("the connection of this session continues", one(current, "SELECT 1") == 1)
-    check("and nothing else is from before", await hub.end_earlier_connections() == [])
+    check("the connection of the new session continues", one(current, "SELECT 1") == 1)
     await hub.close_session("gina")
 
     short = broker(max_age=2)
@@ -341,6 +349,15 @@ async def main():
     no_login("after expiry", "password authentication failed", carol.role, carol.password)
     check("reaper takes expired roles", await short.reap(pods(carol.role)) == {carol.role: "expired"})
     cut("connection of an expired role", session)
+    # A role is dropped only when no late login can appear on it any more.
+    exists = "SELECT count(*) FROM pg_roles WHERE rolname = '%s'"
+    as_broker = connect("tre_broker", PASSWORD)
+    await short.reap(pods())
+    check("a role just past its lifetime is kept", one(as_broker, exists % carol.role) == 1)
+    with mock.patch.object(tre_db, "DROP_AFTER_SECONDS", 0):
+        await short.reap(pods())
+    check("a spent role is dropped", one(as_broker, exists % carol.role) == 0)
+    check("a disabled role within its lifetime is kept", one(as_broker, exists % alice.role) == 1)
 
     # Researchers hold every ordinary connection; the broker must still get in.
     crowd, users = [], []

@@ -175,8 +175,9 @@ Roles in the TRE database:
 - `tre_broker`: `LOGIN CREATEROLE`, no data grants, member of `tre_reader`
   `WITH ADMIN TRUE, INHERIT FALSE, SET FALSE`, plus `pg_signal_backend` and
   `pg_read_all_stats`.
-- `tre_s_<hash>`: one per researcher, created or rotated by a hub hook at
-  spawn. Member of `tre_reader` `WITH INHERIT TRUE, SET FALSE`, connection
+- `tre_s_<hash>_<random>`: one per session, created by a hub hook at spawn,
+  enabled once and never again. The hash is of the user name. A user has at
+  most one that can log in. Member of `tre_reader` `WITH INHERIT TRUE, SET FALSE`, connection
   limit, temp-file limit, `VALID UNTIL` the maximum session lifetime. The hub
   sends its password to Postgres only as a SCRAM verifier.
 
@@ -197,17 +198,17 @@ and has no setting that forbids either:
   is down, only the session's own timeout holds, which it can switch off.
 - **Its password.** A password that a researcher sets works only from where
   the network policy admits a connection to the database (session pods, the
-  hub and the load job), and only until the session stops, expires or starts
-  again, when the hub issues a new one. It extends no right and no lifetime.
+  hub and the load job), and only until the session stops or expires: the
+  next session has another role. It extends no right and no lifetime.
   The statement that sets it is in the audit log like every statement, with
   the password as typed.
 
 On stop, and from a periodic reaper for anything expired or orphaned, the hub
 sets the role `NOLOGIN` and terminates its connections, retrying until none
 remain. A login that Postgres accepted just before can appear later than the
-hub waits. The reaper ends it at its next pass, also when the role is in use
-again by then: each role carries the time its session was opened, and no
-connection from before that time is left. Each session pod also carries a hard deadline equal to the maximum
+hub waits. Its role stays disabled, so the reaper ends it at its next pass,
+and whatever it does to its role reaches no later session. A disabled role
+is dropped an hour after its lifetime. Each session pod also carries a hard deadline equal to the maximum
 session age, which the kubelet enforces even if the hub is down. The hub logs
 the mapping from user to role.
 
@@ -485,11 +486,11 @@ The hub log maps each role to a user:
 kubectl -n tre logs deployment/hub | grep "TRE session opened"
 ```
 
-The role name is also computable from the user name, for a session whose hub log
-is gone:
+Every session has its own role. For a session whose hub log is gone, the roles
+of a user are those whose name begins with:
 
 ```bash
-echo "tre_s_$(printf %s researcher@example.org | sha256sum | cut -c1-24)"
+echo "tre_s_$(printf %s researcher@example.org | sha256sum | cut -c1-24)_"
 ```
 
 ### When the audit volume fills

@@ -291,14 +291,21 @@ class SessionPodTest(unittest.IsolatedAsyncioTestCase):
 LIMITS = {"connectionLimit": 5, "statementTimeout": "30min", "tempFileLimit": "512MB"}
 
 
-def fake_database(test, broker, *roles):
-    """`roles` are the rows of the reaper's query. Returns the roles it disables."""
+def fake_database(test, broker, *roles, live=(), spent=()):
+    """`roles` are the rows of the reaper's query, `live` one user's roles, `spent` those to drop.
+
+    Returns the roles it disables.
+    """
     disabled, cursor = [], mock.Mock()
-    cursor.fetchall.return_value = roles
-    # No role exists yet. The one other question is the time.
-    cursor.fetchone.side_effect = lambda: (
-        ("2026-01-01 00:00:00+00",) if "clock_timestamp" in str(cursor.execute.call_args.args[0]) else None
-    )
+
+    def rows():
+        statement = str(cursor.execute.call_args.args[0])
+        if "rolvaliduntil <= now()" in statement:
+            return roles
+        return [(role,) for role in (spent if "NOT rolcanlogin" in statement else live)]
+
+    cursor.fetchall.side_effect = rows
+    test.cursor = cursor
 
     def disable(cursor, role):
         if role == "stuck":
@@ -308,7 +315,7 @@ def fake_database(test, broker, *roles):
     nothing = mock.AsyncMock(return_value=[])
     for name, replacement in (
         ("_run", lambda work: work(cursor)), ("_disable", disable),
-        ("cancel_overdue", nothing), ("end_earlier_connections", nothing),
+        ("cancel_overdue", nothing),
     ):
         patch = mock.patch.object(broker, name, replacement)
         patch.start()
@@ -318,9 +325,60 @@ def fake_database(test, broker, *roles):
 
 class DatabaseTest(unittest.IsolatedAsyncioTestCase):
     def test_role_names(self):
-        self.assertRegex(tre_db.session_role("alice@example.org"), r"^tre_s_[0-9a-f]{24}$")
-        self.assertNotEqual(tre_db.session_role("alice"), tre_db.session_role("bob"))
-        self.assertLessEqual(len(tre_db.session_role("a" * 500)), 63)
+        self.assertRegex(tre_db.role_prefix("alice@example.org"), r"^tre_s_[0-9a-f]{24}_$")
+        self.assertNotEqual(tre_db.role_prefix("alice"), tre_db.role_prefix("bob"))
+
+    async def test_every_session_has_a_role_of_its_own(self):
+        """A role is enabled once. What an earlier session left on its role stays there."""
+        broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
+        prefix = tre_db.role_prefix("a" * 500)
+        disabled = fake_database(self, broker, live=[prefix + "old1", prefix + "old2"])
+        with mock.patch.object(tre_db, "create_statements", return_value=[]) as create:
+            first, second = [await broker.open_session("a" * 500) for _ in range(2)]
+        self.assertNotEqual(first.role, second.role)
+        self.assertNotEqual(first.password, second.password)
+        for credentials, call in zip((first, second), create.call_args_list):
+            self.assertRegex(credentials.role, f"^{prefix}[0-9a-f]{{8}}$")
+            # Postgres cuts a longer name off, and two roles could then be one.
+            self.assertLessEqual(len(credentials.role), 63)
+            self.assertEqual(call.args[0], credentials.role)
+        self.assertEqual(disabled, [prefix + "old1", prefix + "old2"] * 2)
+
+    async def test_a_stop_disables_every_role_of_the_user_that_is_alive(self):
+        broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
+        prefix = tre_db.role_prefix("alice")
+        disabled = fake_database(self, broker, live=[prefix + "1", prefix + "2"])
+        with self.assertLogs("JupyterHub.tre", logging.INFO) as logs:
+            await broker.close_session("alice")
+        self.assertEqual(disabled, [prefix + "1", prefix + "2"])
+        self.assertIn(f"TRE session closed: user=alice role={prefix}1,{prefix}2", logs.output[0])
+        self.assertEqual(self.cursor.execute.call_args.args[1], (prefix,))
+
+    async def test_spent_roles_are_dropped_and_one_failure_keeps_no_other(self):
+        broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
+        fake_database(self, broker, spent=["tre_s_a", "tre_s_b", "tre_s_c"])
+        composed = mock.Mock()
+        composed.SQL.return_value.format.side_effect = lambda name: f"DROP ROLE {name}"
+        composed.Identifier.side_effect = lambda name: name
+        dropped_names = []
+        with mock.patch.object(tre_db, "sql", composed), self.assertLogs("JupyterHub.tre", logging.INFO) as logs:
+            def run(work):
+                self.cursor.execute.reset_mock()
+                result = work(self.cursor)
+                statement = self.cursor.execute.call_args.args[0]
+                if statement.startswith("DROP ROLE"):
+                    dropped_names.append(statement)
+                    if statement.endswith("tre_s_b"):
+                        raise RuntimeError("role is still needed")
+                return result
+            with mock.patch.object(broker, "_run", run):
+                self.assertEqual(await broker.reap(mock.AsyncMock(return_value=set())), {})
+        self.assertEqual(dropped_names, ["DROP ROLE tre_s_a", "DROP ROLE tre_s_b", "DROP ROLE tre_s_c"])
+        self.assertEqual(
+            [line.split("JupyterHub.tre:")[1].splitlines()[0] for line in logs.output],
+            ["TRE role dropped: role=tre_s_a", "TRE role not dropped, retrying: role=tre_s_b",
+             "TRE role dropped: role=tre_s_c"],
+        )
 
     def test_scram_verifier_matches_the_rfc_7677_exchange(self):
         verifier = tre_db.scram_verifier("pencil", base64.b64decode("W22ZaJ0SNY7soEsUEjb6gQ=="), 4096)
@@ -376,28 +434,6 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
         _, arguments = cursor.execute.call_args.args
         self.assertEqual(arguments, {"prefix": "tre_s_", "limit": 1800, "stuck": tre_db.STUCK_SECONDS})
 
-    async def test_connections_from_before_the_session_are_ended_and_logged(self):
-        """verify_postgres.py lets a real late login in. Here: what the hub says."""
-        broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
-        cursor = mock.Mock()
-        cursor.fetchone.return_value = (True,)
-        cursor.fetchall.return_value = [("tre_s_a", 7)]
-        with mock.patch.object(broker, "_run", lambda work: work(cursor)), \
-                self.assertLogs("JupyterHub.tre", logging.WARNING) as logs:
-            self.assertEqual(await broker.end_earlier_connections(), [("tre_s_a", 7)])
-        self.assertIn("TRE connection ended: role=tre_s_a pid=7 is from before this session", logs.output[0])
-        cursor.fetchone.return_value = (False,)
-        with mock.patch.object(broker, "_run", lambda work: work(cursor)):
-            with self.assertRaisesRegex(RuntimeError, "pg_read_all_stats is missing"):
-                await broker.end_earlier_connections()
-
-    async def test_the_time_of_opening_is_the_databases_and_stays_on_the_role(self):
-        broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
-        fake_database(self, broker)
-        with mock.patch.object(tre_db, "rotate_statements", return_value=[]) as rotate:
-            await broker.open_session("alice")
-        self.assertEqual(rotate.call_args.args[4], "2026-01-01 00:00:00+00")
-
     async def test_a_broker_that_cannot_see_the_statements_says_so(self):
         """Without pg_read_all_stats every statement would look as if it had just begun."""
         broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
@@ -437,10 +473,10 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_claim_lasts_only_while_a_start_is_in_flight(self):
         broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
-        role = tre_db.session_role("alice")
+        role = tre_db.role_prefix("alice") + "0123abcd"
         fake_database(self, broker, (role, True, False))
         no_pods = mock.AsyncMock(return_value=set())
-        with mock.patch.object(tre_db, "rotate_statements", return_value=[]):
+        with mock.patch.object(tre_db, "create_statements", return_value=[]):
             await broker.open_session("alice")
             self.assertEqual(await broker.reap(no_pods), {})
             await broker.start_finished("alice")
@@ -454,9 +490,9 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
     async def test_no_start_slips_between_the_pod_list_and_the_claims(self):
         """A pod that appears after the list was taken still has its claim."""
         broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
-        role = tre_db.session_role("alice")
+        role = tre_db.role_prefix("alice") + "0123abcd"
         fake_database(self, broker, (role, True, False))
-        broker._starting = {role}
+        broker._starting = {tre_db.role_prefix("alice")}
         finished = None
 
         async def list_pods():
@@ -562,7 +598,6 @@ class ReaperTest(unittest.IsolatedAsyncioTestCase):
         api.list_namespaced_pod.return_value = Record(items=[])
         await self.reaper.run_once(api)
         self.reaper.broker.cancel_overdue.assert_awaited_once_with()
-        self.reaper.broker.end_earlier_connections.assert_awaited_once_with()
 
     async def test_pods_of_unlisted_users_are_deleted(self):
         pod, api = self.pod, mock.AsyncMock()
@@ -576,7 +611,7 @@ class ReaperTest(unittest.IsolatedAsyncioTestCase):
             roles = await list_roles()
         self.assertEqual([c.args[0] for c in api.delete_namespaced_pod.await_args_list], ["m", "unknown"])
         # bob's pod has ended, so nothing uses his role any more.
-        self.assertEqual(roles, {tre_db.session_role("alice")})
+        self.assertEqual(roles, {tre_db.role_prefix("alice")})
 
     async def test_a_pod_that_cannot_be_deleted_shields_nothing(self):
         """Neither another pod nor any database role, its own included."""
@@ -592,7 +627,7 @@ class ReaperTest(unittest.IsolatedAsyncioTestCase):
         api = mock.Mock(delete_namespaced_pod=mock.AsyncMock(side_effect=delete))
         api.list_namespaced_pod = mock.AsyncMock(side_effect=lambda *a, **o: Record(items=list(pods.values())))
         self.reaper.broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
-        roles = {user: tre_db.session_role(user) for user in ("alice", *users)}
+        roles = {user: tre_db.role_prefix(user) + "0123abcd" for user in ("alice", *users)}
         disabled = fake_database(self, self.reaper.broker, *((role, True, False) for role in roles.values()))
         with self.assertLogs("JupyterHub.tre") as logs:
             await self.reaper.run_once(api)
