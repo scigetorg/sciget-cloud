@@ -924,7 +924,23 @@ The airlock has a PostgreSQL of its own, started, encrypted and reached as the T
 the bootstrap, SCRAM with channel binding over TLS, a self-signed certificate from cert-manager. **Its
 superuser has no password**, logs in through the socket of the pod only (`peer`), and owns the database
 `airlock` and everything in it. The bootstrap brings schema, functions and grants to the state of the chart
-at each start of the pod, which a sync of a new chart causes.
+at each start of the pod, which a sync of a new chart causes. It does not run when only the container of the
+server restarts. It leaves the schema as it is and refuses to start, and names what it found, when
+
+- the schema has another relation than the tables below and the view of the chart, or one of the tables is
+  unlogged or has a parent or a child,
+- a table has other columns or constraints than below, names of constraints included, or
+- the schema, a relation or a column still has, after the bootstrap took back what the owner gave, a privilege
+  that the chart does not give, that can be passed on, or that another role than the owner gave.
+
+An operator then repairs the database, with a server that was started by hand, or restores a dump into a new one.
+
+**The superuser of this database is trusted**, and so is the operator, who can act as it. These checks are
+there so that a database that was restored or changed by hand is not silently weaker than the chart's. They
+cover the relations of the schema, their columns and constraints, owners, grants and memberships. They do not
+find every change that a superuser can make: not additional indexes, rules, row security or disabled triggers
+of foreign keys, not other objects in the schema, such as types, not a table that is gone, which is made again
+without its rows, and nothing outside the schema.
 
 ### Tables
 
@@ -1146,7 +1162,7 @@ started one of them, which `concurrencyPolicy: Forbid` does not count.
 
 1. As `airlock_backup`, it reads the newest generation, the time and the size of the database.
 2. It makes room: while the volume has less free space than one and a half times that size, it
-   removes the oldest dump. It never removes the last two, and stops with an error instead.
+   removes the dump that ended first. It never removes the last two, and stops with an error instead.
 3. It writes `pg_dump -Fc` into a temporary file on its own volume.
 4. **It reads the whole file back**: `pg_restore --exit-on-error --file=/dev/null`. The list of contents
    (`--list`) proves nothing: it also succeeds for a dump that was cut in half.
@@ -1155,6 +1171,15 @@ started one of them, which `concurrencyPolicy: Forbid` does not count.
 6. It calls `airlock.note_backup` with the hash, the generation and the start from step 1.
 7. It keeps the last two dumps, and the last one of each of the last 7 days that have one. Records
    are only ever added, so a newer dump has everything that an older one has.
+
+"Last" is the order in which the dumps ended, which the file `order` on the volume has, one name in each line.
+It is not the time in the names, because the clock of the database can go back. So the 7 days are the 7
+different dates that come last in that order, also when an earlier run has a later date.
+
+**A dump that is not in `order` is never removed by a run**, and each run that gets as far as reading `order`
+names it in its log. An operator removes it, or writes its name into `order` at its place while no backup runs.
+Without the file, each dump on the volume counts as such. When `order` is there but is not a regular file, or
+cannot be read, the backup fails and removes no dump.
 
 A failure at any step leaves the last two dumps. The daily ones stay while there is room.
 

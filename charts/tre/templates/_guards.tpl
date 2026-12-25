@@ -187,11 +187,14 @@ quotes around a text that it would read as one of these itself, so this finds th
 {{- end -}}
 {{- $size := "^[1-9][0-9]*[MGT]i?$" -}}
 {{- $large := "^[1-9][0-9]*(Gi|Ti)$" -}}
+{{- /* Below 1 EiB. Kubernetes has 63 bits for the bytes, and the guard multiplies by four. */ -}}
+{{- $bounded := "^([1-9][0-9]{0,8}Gi|[1-9][0-9]{0,5}Ti)$" -}}
 {{- $label := "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" -}}
 {{- range $path, $pattern := dict
   "email" "^[!-~]+@[!-~]+$"
   "storageClassName" "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
   "hubStorageSize" $size "session.workspaceSize" $size "postgres.dataSize" $large "postgres.tempSize" $large "postgres.auditSize" $large
+  "airlock.dataSize" $bounded "airlock.backupSize" $bounded
   "dataClassification" "^[ -~]+$"
   "identityProvider.usernameClaim" "^[!-~]+$"
   "identityProvider.loginService" "^[^\\x00-\\x1f\\x7f-\\x9f\\x{2028}\\x{2029}]+$"
@@ -341,7 +344,7 @@ files/postgres/postgresql.conf. */}}
 {{- end -}}
 
 {{/* docs/tre-airlock.md, "Guards". Its other values come with the unit that uses them. */}}
-{{- with omit $v.airlock "enabled" -}}
+{{- with omit $v.airlock "enabled" "dataSize" "backupSize" -}}
 {{- fail (printf "charts/tre: airlock has keys that this version of the chart does not know: %s" (keys . | sortAlpha | join ", ")) -}}
 {{- end -}}
 {{- if $v.airlock.enabled -}}
@@ -351,13 +354,24 @@ files/postgres/postgresql.conf. */}}
 {{- if not (semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version) -}}
 {{- fail (printf "charts/tre: airlock.enabled requires Kubernetes 1.30 or later (got %s)" .Capabilities.KubeVersion.Version) -}}
 {{- end -}}
+{{- $records := include "tre.mib" $v.airlock.dataSize | int -}}
+{{- if lt $records 20480 -}}
+{{- fail "charts/tre: airlock.dataSize must be at least 20Gi" -}}
+{{- end -}}
+{{- if lt (include "tre.mib" $v.airlock.backupSize | int) (mul 4 $records | int) -}}
+{{- fail (printf "charts/tre: airlock.backupSize (%s) must be at least four times airlock.dataSize (%s), for two dumps and room for the next one" $v.airlock.backupSize $v.airlock.dataSize) -}}
+{{- end -}}
 {{- end -}}
 
 {{- if and $v.useExistingSecrets $v.secrets -}}
 {{- fail "charts/tre: set EITHER useExistingSecrets=true OR SOPS-decrypted secrets.*, never both" -}}
 {{- end -}}
 {{- if not $v.useExistingSecrets -}}
-{{- range $key := list "oauthClientId" "oauthClientSecret" "proxyAuthToken" "gateApiToken" "postgresSuperuserPassword" "postgresOwnerPassword" "postgresBrokerPassword" -}}
+{{- $required := list "oauthClientId" "oauthClientSecret" "proxyAuthToken" "gateApiToken" "postgresSuperuserPassword" "postgresOwnerPassword" "postgresBrokerPassword" -}}
+{{- if $v.airlock.enabled -}}
+{{- $required = concat $required (list "airlockControllerPassword" "airlockWebPassword" "airlockBackupPassword") -}}
+{{- end -}}
+{{- range $key := $required -}}
 {{- if not (get $v.secrets $key) -}}
 {{- fail (printf "charts/tre: secrets.%s is required (or set useExistingSecrets=true), see docs/tre-hub.md" $key) -}}
 {{- end -}}

@@ -1,5 +1,6 @@
 """Render charts/tre for tests."""
 import pathlib
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -30,6 +31,11 @@ SECRETS = {
     "postgresSuperuserPassword": "PLAINTEXT-superuser-0123456789-0123456789",
     "postgresOwnerPassword": "PLAINTEXT-owner-0123456789-0123456789",
     "postgresBrokerPassword": "PLAINTEXT-broker-0123456789-0123456789",
+}
+
+# Required with the airlock on.
+AIRLOCK_SECRETS = {
+    key: f"PLAINTEXT-{secrets.token_hex(20)}" for key in ("airlockControllerPassword", "airlockWebPassword", "airlockBackupPassword")
 }
 
 

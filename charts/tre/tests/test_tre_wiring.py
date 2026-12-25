@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 import yaml
-from tre_render import SECRETS, Quoted, render
+from tre_render import AIRLOCK_SECRETS, SECRETS, Quoted, render
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 EXAMPLE = ROOT / "examples/omop-vre"
@@ -294,8 +294,16 @@ class AppsTest(unittest.TestCase):
             app = application(helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"airlock": {"enabled": enabled}}}), "tre")
             values = yaml.safe_load(chart_source(app)["helm"]["values"])
             self.assertEqual(values["airlock"], {"enabled": enabled})
-            quotas = [m for m in render(values | {"secrets": SECRETS}) if m["kind"] == "ResourceQuota"]
+            quotas = [m for m in render(values | {"secrets": SECRETS | AIRLOCK_SECRETS}) if m["kind"] == "ResourceQuota"]
             self.assertEqual(len(quotas), int(enabled))
+
+    def test_the_sizes_of_the_airlock_are_forwarded(self):
+        airlock = {"enabled": True, "dataSize": "30Gi", "backupSize": "120Gi"}
+        app = application(helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"airlock": airlock}}), "tre")
+        self.assertEqual(yaml.safe_load(chart_source(app)["helm"]["values"])["airlock"], airlock)
+        for name in ("dataSize", "backupSize"):
+            for value in (30, False, {}, []):
+                self.refused({"airlock": {"enabled": True, name: value}}, f"tre.airlock.{name} must be a string")
 
     def test_the_airlock_takes_no_other_name(self):
         for tre in (True, False):

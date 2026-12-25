@@ -757,6 +757,8 @@ class AirlockFrameTest(unittest.TestCase):
         cls.off = render(VALID_VALUES)
         cls.on = render(VALID_VALUES | {"airlock": {"enabled": True}})
         cls.added = [m for m in cls.on if m not in cls.off]
+        # The rest is of unit 2, see test_tre_airlock_records.py.
+        cls.frame = [m for m in cls.added if m["kind"] in ("Namespace", "ResourceQuota") or m["metadata"]["name"] == "default-deny"]
 
     def test_off_renders_nothing_of_it(self):
         self.assertEqual(render(VALID_VALUES | {"airlock": {"enabled": False}}), self.off)
@@ -789,7 +791,7 @@ class AirlockFrameTest(unittest.TestCase):
                     "spec": {"endpointSelector": {}, "enableDefaultDeny": {"ingress": True, "egress": True}, "ingress": [{}], "egress": [{}]},
                 },
             ]  # fmt: skip
-        self.assertCountEqual(self.added, expected)
+        self.assertCountEqual(self.frame, expected)
 
     def test_the_policies_are_the_default_deny_of_the_contract(self):
         text = (CHART.parents[1] / "docs/tre-airlock.md").read_text()
@@ -799,7 +801,7 @@ class AirlockFrameTest(unittest.TestCase):
         ]  # fmt: skip
         [(_, _, namespaces, *directions)] = [row for row in rows if row[1:2] == ["`default-deny`"]]
         self.assertEqual(directions, ["nothing", "nothing"])
-        policies = {m["metadata"]["namespace"]: m for m in self.added if m["kind"] == "CiliumNetworkPolicy"}
+        policies = {m["metadata"]["namespace"]: m for m in self.frame if m["kind"] == "CiliumNetworkPolicy"}
         self.assertEqual(set(re.findall(r"`([^`]+)`", namespaces)), set(policies))
         for policy in policies.values():
             self.assertEqual(read_policy(policy), ({}, set(), set()))
