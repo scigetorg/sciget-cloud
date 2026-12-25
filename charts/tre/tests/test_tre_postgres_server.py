@@ -13,6 +13,8 @@ import verify_postgres
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "files/postgres/server.sh"
 FAKES = {
+    "du": '#!/usr/bin/env bash\n[ -e "$STATE/du-hangs" ] && exec sleep 15 2>/dev/null\ncat "$STATE/catalogs" 2>/dev/null\n',
+    "psql": '#!/usr/bin/env bash\necho "$*" >> "$STATE/queries"\ncat "$STATE/changed"\n',
     "df": '#!/usr/bin/env bash\n[ -e "$STATE/hang" ] && exec sleep 15 2>/dev/null\ncat "$STATE/used"\n',
     # Reports each signal it receives; a stubborn one ignores the fast shutdown.
     # Not bash, which cannot trap a signal that its parent ignored.
@@ -143,6 +145,29 @@ class ServerTest(unittest.TestCase):
         self.fill(95)
         status, _ = self.finish(process, timeout=9)
         self.assertEqual((status, self.signals()), (1, ["started", "SIGINT"]))
+
+    def test_sessions_that_grow_the_catalogs_are_ended_and_named(self):
+        data = "/var/lib/postgresql/data/pgdata/global"
+        process = self.start()
+        (self.state / "changed").write_text("tre_s_a\ntre_s_b\n")
+        (self.state / "catalogs").write_text(f"63\t{data}\n")
+        time.sleep(2.5)
+        self.assertFalse((self.state / "queries").exists(), "a normal size calls for nothing")
+        (self.state / "catalogs").write_text(f"64\t{data}\n")
+        time.sleep(2.5)
+        self.assertIn("--file=/opt/tre-postgres/end_self_changed.sql", (self.state / "queries").read_text())
+        self.assertIsNone(process.poll(), "the server goes on")
+        process.send_signal(signal.SIGTERM)
+        _, errors = self.finish(process)
+        self.assertIn("the shared catalogs take 64 MiB (limit 64). Disabled the session roles"
+                      " that had changed themselves: tre_s_a tre_s_b, see docs/tre-hub.md", errors)  # fmt: skip
+
+    def test_a_silent_data_volume_does_not_delay_the_audit_check(self):
+        (self.state / "du-hangs").touch()
+        process = self.start()
+        time.sleep(2.2)
+        self.fill(90)
+        self.assertEqual(self.finish(process, timeout=4)[0], 1)
 
     def test_it_passes_a_pod_shutdown_on(self):
         for sent in (signal.SIGTERM, signal.SIGINT):

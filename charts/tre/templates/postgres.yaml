@@ -164,6 +164,7 @@ spec:
               drop: [ALL]
           volumeMounts:
             - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: temp, mountPath: /temp }
             - { name: config, mountPath: /etc/tre-postgres, readOnly: true }
             - { name: scripts, mountPath: /opt/tre-postgres, readOnly: true }
             - { name: run, mountPath: /var/run/postgresql }
@@ -193,9 +194,11 @@ spec:
           securityContext: *locked
           volumeMounts:
             - { name: data, mountPath: /var/lib/postgresql/data }
-            # Where Postgres puts every temporary file. The bootstrap goes without:
-            # initdb needs an empty directory.
+            # Where Postgres puts every temporary file, and the queue of NOTIFY, which
+            # every role may fill. The bootstrap mounts neither: initdb needs an
+            # empty directory.
             - { name: temp, mountPath: /var/lib/postgresql/data/pgdata/base/pgsql_tmp }
+            - { name: temp, mountPath: /var/lib/postgresql/data/pgdata/pg_notify, subPath: pg_notify }
             - { name: audit, mountPath: /var/log/tre-audit }
             - { name: config, mountPath: /etc/tre-postgres, readOnly: true }
             - { name: scripts, mountPath: /opt/tre-postgres, readOnly: true }

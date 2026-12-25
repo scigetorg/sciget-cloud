@@ -173,8 +173,8 @@ Roles in the TRE database:
 - `tre_reader`: `NOLOGIN` group role holding `SELECT` on the CDM and
   vocabulary schemas. Read-only by grants, not by a session setting.
 - `tre_broker`: `LOGIN CREATEROLE`, no data grants, member of `tre_reader`
-  `WITH ADMIN TRUE, INHERIT FALSE, SET FALSE`, plus `pg_signal_backend` and
-  `pg_read_all_stats`.
+  `WITH ADMIN TRUE, INHERIT FALSE, SET FALSE`, plus `pg_signal_backend`,
+  `pg_read_all_stats` and `EXECUTE` on `pg_ls_tmpdir`.
 - `tre_s_<hash>_<random>`: one per session, created by a hub hook at spawn,
   enabled once and never again. The hash is of the user name. A user has at
   most one that can log in. Member of `tre_reader` `WITH INHERIT TRUE, SET FALSE`, connection
@@ -184,24 +184,46 @@ Roles in the TRE database:
 Postgres lets every role change two things about itself that bear on this,
 and has no setting that forbids either:
 
-- **Its statement timeout.** The timeout on the role is therefore only the
-  default of a session. The limit is held by the hub: at every reaper pass it
-  cancels each statement of a session role that has run for longer than
-  `session.database.statementTimeout`. The time counts from the arrival of
-  the client's message: statements sent in one message count together, and
-  each fetch from a cursor counts anew. A function called through the fast
-  path counts from its call. A client that leaves a fetch unfinished, with no
-  sync after it, counts as still running. A pass comes each minute or, when one
-  is slow, later, so a statement runs for the limit and about a minute more.
-  A connection whose statement is two minutes past the limit is ended, as a
-  cancel does not reach a statement that waits for its client. While the hub
-  is down, only the session's own timeout holds, which it can switch off.
+- **Its settings**, the timeouts among them. The timeout on the role is
+  therefore only the default of a session, and the hub holds the limit of
+  `session.database.statementTimeout`, 30 minutes by default. It looks at every
+  reaper pass. A pass comes each minute or, when one is slow, later, so
+  everything below can last for the limit and about a minute more:
+  - **A statement** that has run for longer is cancelled. The time counts from
+    the start of its transaction or, if that is earlier, from the arrival of the
+    client's message: statements sent in one message count together. A function
+    called through the fast path counts from its call. A client that leaves a
+    fetch unfinished, with no sync after it, counts as still running. A
+    connection whose statement is two minutes past the limit is ended, as a
+    cancel does not reach a statement that waits for its client.
+  - **A transaction that is open for longer than the limit** has its connection
+    ended, whatever ran in it and however recently. A small query now and then
+    does not keep it. So all fetches from an ordinary cursor share one limit. A
+    transaction that failed holds nothing any more, and counts from its error.
+  - **A cursor `WITH HOLD`** that has kept a file for longer than the limit has
+    its connection ended. One whose rows fit in memory has no file, and stays.
+
+  A connection that is idle outside a transaction is left alone. While the hub
+  is down, only the session's own timeouts hold, which it can switch off.
+
+  `SET` works in a session as usual. `ALTER ROLE CURRENT_USER SET` works too, but
+  each one leaves an old version in the shared catalogs, on the data volume. See
+  [What a session can write to the data volume](#what-a-session-can-write-to-the-data-volume).
 - **Its password.** A password that a researcher sets works only from where
   the network policy admits a connection to the database (session pods, the
   hub and the load job), and only until the session stops or expires: the
   next session has another role. It extends no right and no lifetime.
   The statement that sets it is in the audit log like every statement, with
   the password as typed.
+
+**What a researcher sees.** A cancelled statement fails with `canceling statement
+due to user request`. In a transaction, `ROLLBACK` makes the connection usable
+again. A connection that was ended fails at its next statement. `psql` shows
+`FATAL: terminating connection due to administrator command`. Some drivers,
+`psycopg2` among them, show only that the connection was closed unexpectedly. A
+new connection works at once. Drivers that open a transaction by themselves, as
+`psycopg2` does by default, need autocommit or a commit after each query to stay
+connected for longer than the limit.
 
 On stop, and from a periodic reaper for anything expired or orphaned, the hub
 sets the role `NOLOGIN` and terminates its connections, retrying until none
@@ -217,7 +239,8 @@ everywhere, and `EXECUTE` on large-object, advisory-lock and `pg_notify`
 functions. It also loses `EXECUTE` on two functions that write to the data
 volume with no limit: `pg_export_snapshot` writes a file at each call, and
 `pg_logical_emit_message` writes as much write-ahead log as its argument is
-long. No `dblink`, FDW or untrusted language is installed.
+long. An event trigger refuses `ALTER DEFAULT PRIVILEGES` to sessions, which
+create nothing that it could apply to. No `dblink`, FDW or untrusted language is installed.
 
 Postgres runs with `log_statement=all`, connection and disconnection logging,
 and a line prefix carrying time, role, database and client address.
@@ -247,7 +270,9 @@ The temporary files of Postgres have a volume of their own on the same storage
 class, `tre-postgres-temp`, mounted at `base/pgsql_tmp` in the data directory.
 Its size, `postgres.tempSize`, is the limit of all of them together. No session
 can write a temporary file anywhere else, so none can fill the volume that holds
-the data and the write-ahead log with them. The volume is protected as the others
+the data and the write-ahead log with them. The directory `pg_notify` of the same
+volume holds the queue of `NOTIFY`, which every role may fill and no setting turns
+off. The volume is protected as the others
 are, but losing it loses nothing: Postgres empties it at each start.
 
 **The storage class must enforce the size of each claim**, with a file system or
@@ -302,9 +327,13 @@ inside `desktop` and from a browser:
    including prepared statements and those run through a function, appear in
    the audit log under the session role. No password that the hub issued
    appears in any log. A statement that runs past the limit is cancelled, also
-   when the session has switched its own timeout off.
+   when the session has switched its own timeout off. A transaction left open
+   past the limit loses its connection.
 7. Removing a user from the allowlist ends their session and access.
 8. The workspace survives a restart and cannot be mounted from `jupyter`.
+
+`charts/tre/tests/live_check.py` runs the parts of these that a program can do.
+[Check a deployment](#check-a-deployment) says how, and what it leaves to you.
 
 ## Operating
 
@@ -386,7 +415,8 @@ TRE is turned on:
    `tre.postgres.dataSize`, `tempSize` and `auditSize`. A little less is normal. If
    two rows have the same file system, or a row has the size of the whole storage,
    the sizes are not enforced. Do not load data then, and use another StorageClass.
-9. Run the live tests under [Tests](#tests).
+9. [Check the deployment](#check-a-deployment), and do the live tests under
+   [Tests](#tests) that the script leaves to you.
 
 `charts/tre` refuses every change under `jupyterhub:` other than resources, node
 selectors and the culling times. `tre.hub`, `tre.proxy` and `tre.cull` set those,
@@ -655,19 +685,24 @@ whatever fills it, temporary files do not reach the data volume.
 
 While the volume is full, every statement that needs a temporary file fails, of
 any session and of a load. Statements that fit in memory continue, and so does the
-hub. The files of a statement go when it ends. The files of a cursor stay longer,
-and the statement limit does not release them:
+hub. The files of a statement go when it ends. The files of a cursor stay until the
+cursor is closed, for an ordinary one at the latest with its transaction. The hub
+ends the connection of a cursor that keeps a file for longer than the statement
+limit, so a file stays for at most that limit and about a minute more. Files count
+against `tempFileLimit` as long as they stay. After a crash, Postgres removes all
+temporary files when it starts.
 
-- **An ordinary cursor** keeps its files after a fetch has returned, until it is
-  closed or its transaction ends. So does a result that a driver fetches in parts.
-  The hub's limit looks at running statements only, and between two fetches none
-  runs. [Issue #62](https://github.com/scigetorg/sciget-cloud/issues/62) tracks a
-  limit for idle transactions.
-- **A cursor `WITH HOLD`** keeps its file after its transaction too, until it or
-  its connection is closed.
-
-Both count against `tempFileLimit`, and the end of the session closes both. After a
-crash, Postgres removes all temporary files when it starts.
+**The notification queue** is on this volume too. Postgres stops it at 8 GiB, and
+`NOTIFY` then fails with `too many notifications in the NOTIFY queue`. Measured, four
+connections wrote 0.3 GiB/s to it, so a session can reach that within a minute. The
+entries stay while a listener has not read them, which is at most as long as its
+transaction may last. Then the hub frees them at its next pass. If the volume is full
+first, `NOTIFY` fails with `could not access status of transaction 0`, and so does a
+connection that listens. Others continue. While no byte is free, Postgres cannot free
+the queue either. It can as soon as another file goes. With a `tempSize` below 9Gi
+the queue alone can fill the volume, and then only a restart of the database empties
+it. So keep `tempSize` at 16Gi or more, with which the queue fits into the half that
+the rule above leaves free.
 
 To see the fill level and who holds a file, whose name has the process ID:
 
@@ -679,6 +714,9 @@ kubectl -n tre-data exec tre-postgres-0 -c postgres -- sh -c \
 On a file system with a `lost+found` directory, the audit log has the line
 `unexpected file found in temporary-files directory` at each start. It means
 nothing.
+
+The directory `pg_notify` in the list is the queue. Postgres names it in the audit
+log in the same way at each start.
 
 **For a load**, plan both volumes. `tre_owner` has no `temp_file_limit`.
 
@@ -728,6 +766,11 @@ all sessions. Temporary files that an earlier crash left on the data volume are
 removed at that start. Then check the sizes as in step 8 of
 [Enable the hub](#enable-the-hub).
 
+**The upgrade of a TRE from before the statement limit counted whole transactions**
+needs no new value. It restarts the database once. Tell the researchers that a
+transaction that stays open for longer than `statementTimeout` now ends with its
+connection.
+
 **Before a rollback to a chart without this volume**, restore values that it
 accepts, or it does not render:
 
@@ -754,6 +797,46 @@ WHERE starts_with(rolname, 'tre_s_')
   AND (rolcanlogin OR EXISTS (SELECT FROM pg_stat_activity WHERE usename = rolname))
   AND NOT COALESCE(rolconfig @> ARRAY['temp_file_limit=<new limit>'], false);
 ```
+
+### What a session can write to the data volume
+
+A session may write no row and no temporary file there. What is left, and its bound:
+
+| What | Bound |
+|---|---|
+| Old versions of its own role and settings in the shared catalogs (`global/`) | Ended above 64 MiB, see below |
+| Write-ahead log of these changes | `max_wal_size`, 1 GB, which a fast writer can pass for a short time |
+
+Postgres lets a role change its own settings and password and has no privilege,
+trigger or setting against it. Each change writes the whole row again, and an old
+version stays while any transaction could still see it. Without a bound, one session
+grew the catalogs by 85 MiB/s on a test server with 8 CPUs.
+
+So the database container measures the catalogs every 2 seconds. A new database has
+1 MiB, and a session adds less than 1 KiB. From 64 MiB on, it disables the role of
+every session that has changed its own settings or password, whether or not it
+changed them back, and ends its connections. This does not need the hub. Below 64 MiB
+such changes have no consequence. The pod log names the roles, and the hub's log has
+the user of each:
+
+```bash
+kubectl -n tre-data logs tre-postgres-0 -c postgres | grep "had changed themselves"
+```
+
+A researcher whose role was disabled sees the connection end, and then `role "..." is
+not permitted to log in`. A new session gets a new role.
+
+Measured, a session that wrote as fast as it could was ended after 2 to 2.5 seconds,
+when it had added about 130 MiB. The space is used again, and mostly returned, when
+Postgres has vacuumed the catalogs. That is within a few minutes of the end of the
+last transaction from before. These cases are not covered:
+
+- **Two or more researchers together.** While one keeps a transaction open, for the
+  statement limit at most, another can start one session after the other and add as
+  much with each. With a new session every 30 seconds, that would be about 8 GB in
+  the 31 minutes of the default limit. Look into every role that the log names.
+- **A session that changed its role for a harmless reason** is disabled too while the
+  catalogs are above 64 MiB because of another one.
 
 ### Load data
 
@@ -814,3 +897,102 @@ python3 -m unittest discover -s charts/tre/tests -p 'test_*.py'
 python3 charts/tre/tests/verify_postgres.py  # Docker: roles and audit log
 python3 charts/tre/tests/verify_hub.py       # Docker: login, scopes, sessions
 ```
+
+These run without a cluster. After the change is deployed, check the deployment.
+
+### Check a deployment
+
+Run this after each deploy of `charts/tre` or `charts/monitoring`, of a new
+session image, and of anything that changes the cluster's network:
+
+1. Log in at the hub with a browser and wait for the desktop. The script does not
+   log in and starts no session.
+2. Run the script with the public host and the name of that user. It needs
+   `kubectl`, with access to the whole cluster, and takes a few minutes:
+
+   ```bash
+   export KUBECONFIG=<path>
+   python3 charts/tre/tests/live_check.py tre.example.org researcher
+   ```
+
+3. After a change to the hub, the database or their limits, add `--slow`. The
+   script then also waits for the hub to cancel a statement that has switched its
+   own timeout off. This takes as long as `session.database.statementTimeout`, and
+   normally up to two minutes more. When the hub does not cancel the statement, the
+   script waits four minutes past the limit, and then cleans up.
+
+Each check prints one of these. The exit status is not 0 when one failed:
+
+- `ok`: the script saw what the line claims.
+- `FAIL`: it saw something else, or a command that it needs did not work.
+- `SKIP`, with the reason: this cluster or this run cannot show it. Read these
+  lines. Some name a check to do by hand, for example when Cilium publishes no
+  status for its policies.
+
+A failure stops no other check, except in these cases:
+
+- The user has no session: every check that needs one is `SKIP`.
+- A command that a check needs does not work: the rest of its section may not run.
+  The line `FAIL all checks of this section ran` then says so.
+- A control fails, for example the probe in the session does not reach the TRE
+  database: the checks that rest on it are `SKIP`, or `FAIL` where they saw something.
+
+What the script does in the cluster:
+
+- It reads objects of the whole cluster, and the logs of the pods in `tre` and
+  `tre-data`. Of the sessions, it reads only the log of the one that it tests.
+- It runs commands in the container `desktop` of that session, as the researcher
+  could. Its statements stay in the audit log under the role of that session. Only
+  some of them have the text `tre-live-check`.
+- It searches the audit log with a shell in the database pod, `tre-postgres-0`.
+  The password of the session goes there through standard input, and is in no
+  argument and no output of the script. With `--slow`, that shell also lists the
+  server processes of the session's role.
+- It writes a file in the workspace and removes it. With `--slow` it also starts a
+  process in the session, with a file in `/tmp`. It ends the statement, the process
+  and the file, also after Ctrl-C or `SIGTERM`, and then looks in the database pod
+  whether the server still runs the statement. A `FAIL` says what it could not end
+  or could not verify.
+- If the connection is lost for good or the script is killed, that process ends
+  its statement four minutes at the latest after the limit, and removes its file
+  five minutes later. The file in the workspace then stays, as
+  `.tre-live-check-<random>`.
+
+The sweep of the network tries TCP on each port that a Service with a ready
+endpoint, a ready pod or a node declares. A program that listens on a port that
+nothing declares is not found. UDP is tried on DNS servers only, because other
+services do not answer an unknown datagram. For all of these, the script compares
+each network policy with the table under [Network](#network), rule by rule. The
+labels that the hub's policy has for an identity provider in the cluster must
+select the pods of the provider's Service, and no other pod that runs.
+
+The script knows only the configuration of Alloy that `charts/monitoring` ships. It
+compares the sources and the first rule after them word for word, in each ConfigMap
+that has a configuration of Alloy, and checks that each running Alloy uses one of
+these. Any other source, kind of component or place of the configuration is a
+`FAIL`, also when it would drop the logs of the TRE. Then compare it by hand with
+`charts/monitoring/values.yaml`. Other log collectors are not looked for.
+
+What it leaves to you, it prints as `SKIP (manual)`. These need a browser, a
+second account, a change of the deployment, or the end of the session:
+
+- Test 1: the desktop shows and works in a browser, and a user who is not on the
+  list is refused.
+- Test 1: another user's session is refused with a valid cookie of one's own.
+- Test 3: a hub token minted in the browser is of no use in the session.
+- Test 4: port 80 and the X11 socket stay out of reach while the gateway restarts,
+  also when a program in the session holds the abstract name of that socket.
+- Test 4: a server on another port of the session cannot be reached through the
+  hub.
+- Test 5: no download, upload or file panel, no clipboard in either direction, and
+  no file route with a login cookie.
+- Test 5: forged WebSocket settings messages are refused.
+- Test 6: the role cannot log in after the session has stopped.
+- Test 7: removing a user from the allowlist ends their session and access.
+- Test 8: the workspace survives a restart of the session and cannot be mounted
+  from another namespace.
+- Storage: the StorageClass is encrypted, which only the storage provider can say.
+
+From inside the session, the stream gateway refuses every request because of where
+it comes from. So the script proves that for each route, but not what the routes
+answer to a browser that is logged in.

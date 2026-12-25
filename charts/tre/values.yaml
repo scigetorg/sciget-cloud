@@ -61,6 +61,7 @@ session:
   # (min(connectionLimit, 92) + 8 parallel workers) x tempFileLimit.
   database:
     connectionLimit: 5
+    # Also for a whole transaction: the hub ends the connection of an older one.
     statementTimeout: 30min
     tempFileLimit: 256MB
 
@@ -68,7 +69,8 @@ postgres:
   image: postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
   dataSize: 50Gi
   # The volume for temporary files: what sorts, joins and index builds do not hold
-  # in memory. docs/tre-hub.md says how large it must be for a load.
+  # in memory. The queue of NOTIFY goes there too, at most 8 GiB of it.
+  # docs/tre-hub.md says how large it must be for a load.
   tempSize: 25Gi
   # At least 50Gi: the server stops at 90%, and the rest must hold what is still
   # logged until it has stopped. docs/tre-hub.md has the arithmetic.
