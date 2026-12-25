@@ -2,6 +2,7 @@
 
 The commands it calls are fakes here. verify_postgres.py fills a real volume.
 """
+import os
 import pathlib
 import resource
 import signal
@@ -17,17 +18,23 @@ FAKES = {
     "du": '#!/usr/bin/env bash\n[ -e "$STATE/du-hangs" ] && exec sleep 15 2>/dev/null\ncat "$STATE/catalogs" 2>/dev/null\n',
     "psql": '#!/usr/bin/env bash\necho "$*" >> "$STATE/queries"\ncat "$STATE/changed"\n',
     "df": """#!/usr/bin/env bash
-echo x >> "$STATE/df_calls"
+echo $$ > "$STATE/df_pid"
 [ -e "$STATE/hang" ] && exec sleep 15 2>/dev/null
+if [ -e "$STATE/hang_after_output" ]; then
+  cat "$STATE/used"
+  exec sleep 15 2>/dev/null
+fi
 if [ -e "$STATE/slow_df" ]; then
   read -r d1 d2 < "$STATE/slow_df"
   sleep "$d1"
   head -n 1 "$STATE/used"
   sleep "$d2"
   tail -n +2 "$STATE/used"
+  echo x >> "$STATE/df_calls"
   exit 0
 fi
 cat "$STATE/used"
+echo x >> "$STATE/df_calls"
 """,
     # Reports each signal it receives; a stubborn one ignores the fast shutdown.
     # Not bash, which cannot trap a signal that its parent ignored.
@@ -229,6 +236,26 @@ class ServerTest(unittest.TestCase):
         self.assertIn("not started: the audit volume is ?% full", errors)
         self.assertLess(elapsed, 4.0)
 
+    def test_a_df_that_hangs_after_printing_is_rejected_and_killed(self):
+        """A df that prints valid output and then hangs without EOF is rejected and SIGKILLed."""
+        (self.state / "hang_after_output").touch()
+        start = time.monotonic()
+        status, errors = self.finish(self.run_script(), timeout=5)
+        elapsed = time.monotonic() - start
+        self.assertEqual((status, self.signals()), (1, []))
+        self.assertIn("not started: the audit volume is ?% full", errors)
+        self.assertLess(elapsed, 4.5)
+        pid = int((self.state / "df_pid").read_text().strip())
+        for _ in range(20):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(pid, signal.SIGKILL)
+            self.fail(f"hung df pid {pid} was not killed")
+
     def test_a_slow_df_and_stubborn_server_stop_within_the_contract(self):
         """2 s poll + slow df (under 3 s) + 5 s monotonic stubborn stop fits in 10 s."""
         process = self.start()
@@ -239,6 +266,8 @@ class ServerTest(unittest.TestCase):
             time.sleep(0.05)
         else:
             self.fail(f"first loop check did not run: {self.finish(process)}")
+        # Let the watchdog finish that check and enter its 2 s sleep.
+        time.sleep(0.5)
         (self.state / "stubborn").touch()
         (self.state / "slow_df").write_text("1.2 1.2\n")
         self.fill(95)

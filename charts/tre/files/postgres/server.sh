@@ -30,10 +30,17 @@ now_cs() {
 # Sets `used` to the percentage, or to nothing without an answer within 3 s.
 # Does not wait for df, which a storage fault can make impossible to kill.
 measure() {
-  local out="" nl=$'\n'
+  local fd df_pid rc=0 out="" nl=$'\n'
   local re="^[^${nl}]*${nl}[[:blank:]]*([0-9]+)%[[:blank:]]*${nl}?$"
   used=""
-  IFS= read -r -t 3 -d '' out < <(exec df --output=pcent "$audit" 2>/dev/null) || true
+  exec {fd}< <(exec df --output=pcent "$audit" 2>/dev/null)
+  df_pid=$!
+  IFS= read -r -u "$fd" -t 3 -d '' out || rc=$?
+  exec {fd}<&-
+  if (( rc != 1 )); then
+    kill -KILL "$df_pid" 2>/dev/null || true
+    return 0
+  fi
   if [[ "$out" =~ $re ]]; then
     used=${BASH_REMATCH[1]}
   fi
