@@ -8,7 +8,7 @@ import signal
 
 from kubernetes_asyncio.client import ApiException
 from kubespawner.clients import load_config, shared_client
-from tre_db import session_role
+from tre_db import role_prefix
 
 REAP_SECONDS = 60
 WATCH_SECONDS = 5
@@ -89,7 +89,7 @@ class Reaper:
             )
 
     async def stop_unlisted_sessions(self, api):
-        """Delete pods of users who are not allowed; return roles of the others.
+        """Delete pods of users who are not allowed; return the role prefixes of the others.
 
         A pod that has ended does not count: its role is of no more use. Nor does
         one that could not be deleted: it loses its role now, and the next pass
@@ -103,7 +103,7 @@ class Reaper:
             username = (pod.metadata.annotations or {}).get(USERNAME_ANNOTATION)
             if username in self.allowed_users:
                 if pod.status.phase not in ("Succeeded", "Failed"):
-                    roles.add(session_role(username))
+                    roles.add(role_prefix(username))
             else:
                 unlisted.append(self._stop(api, username, pod.metadata.name))
         # Together, so that slow deletions do not add up before the database's turn.
@@ -111,6 +111,11 @@ class Reaper:
         return roles
 
     async def run_once(self, api):
+        try:
+            await self.broker.cancel_overdue()
+        except Exception:
+            # A statement that runs on must not keep sessions from being ended.
+            log.exception("TRE statements not checked for the time limit, retrying")
         await self.broker.reap(lambda: self.stop_unlisted_sessions(api))
 
     def restart_on_new_config(self):

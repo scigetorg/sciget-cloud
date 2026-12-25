@@ -54,13 +54,15 @@ session:
     resources:
       requests: { cpu: "1", memory: 4Gi }
       limits: { cpu: "4", memory: 16Gi, ephemeral-storage: 10Gi }
-  # Limits set on each session's database role. tempFileLimit is per connection.
-  # The chart refuses values with which all sessions together could put more than
-  # half of postgres.dataSize into temporary files. These allow 8 researchers.
+  # Limits set on each session's database role. tempFileLimit is per server
+  # process. The chart refuses a tempFileLimit with which the 92 connections that
+  # the server takes from sessions and its 8 parallel workers could together put
+  # more than half of postgres.dataSize into temporary files: 100 x tempFileLimit.
+  # docs/tre-hub.md says what that bound does not cover.
   database:
     connectionLimit: 5
     statementTimeout: 30min
-    tempFileLimit: 512MB
+    tempFileLimit: 256MB
 
 postgres:
   image: postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa

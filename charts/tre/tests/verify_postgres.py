@@ -27,12 +27,13 @@ LIMITS = {"connectionLimit": 3, "statementTimeout": "5min", "tempFileLimit": "1G
 
 # Runs in the hub's image, before each of the two scripts below.
 CLIENT = r'''
-import asyncio, ctypes, json, logging, os, pathlib, sys, time
+import asyncio, ctypes, datetime, json, logging, os, pathlib, struct, sys, time
 from unittest import mock
 sys.path.insert(0, "/files")
 import psycopg2
 from kubernetes_asyncio.client.models import V1PodSpec
-from tre_db import SessionBroker, session_role
+import tre_db
+from tre_db import SessionBroker, role_prefix
 from tre_spawner import session_pod_spec
 
 HOST = "tre-postgres.tre-data.svc.cluster.local"
@@ -79,6 +80,22 @@ def execute_as_a_driver(connection, statement, value):
     if libpq.PQresultStatus(ctypes.c_void_p(result)) != 2:  # PGRES_TUPLES_OK
         raise SystemExit(f"FAIL {statement} did not run")
 
+class FastPathArgument(ctypes.Structure):
+    """PQArgBlock of libpq, for a value that is passed by reference."""
+    _fields_ = [("len", ctypes.c_int), ("isint", ctypes.c_int), ("ptr", ctypes.c_char_p)]
+
+def fast_path(connection, oid, *values):
+    """Call the function with no statement around it, as PQfn does. Returns the SQLSTATE, or None."""
+    [path] = {line.split()[-1] for line in open("/proc/self/maps") if "/libpq.so" in line}
+    libpq = ctypes.CDLL(path)
+    libpq.PQfn.restype = libpq.PQresultErrorField.restype = ctypes.c_void_p
+    arguments = (FastPathArgument * len(values))(*(FastPathArgument(len(v), 0, v) for v in values))
+    answer, length = ctypes.create_string_buffer(1 << 16), ctypes.c_int()
+    result = libpq.PQfn(ctypes.c_void_p(connection.pgconn_ptr), oid, answer, ctypes.byref(length), 0,
+                        arguments, len(values))
+    state = libpq.PQresultErrorField(ctypes.c_void_p(result), ord("C"))
+    return ctypes.string_at(state).decode() if state else None
+
 DENIED = "42501"  # insufficient_privilege
 
 def refused(what, action, code=DENIED):
@@ -112,11 +129,11 @@ def no_login(what, reason, *arguments, **options):
     else:
         raise SystemExit(f"FAIL logged in: {what}")
 
-def pods(*roles):
-    """The reaper's list of roles that have a pod."""
-    async def list_roles():
-        return set(roles)
-    return list_roles
+def pods(*users):
+    """The reaper's list: what the role names of the users with a pod begin with."""
+    async def list_prefixes():
+        return {role_prefix(user) for user in users}
+    return list_prefixes
 
 def check(what, condition):
     if not condition:
@@ -180,6 +197,12 @@ async def main():
         cursor.execute("EXECUTE p('AUDIT-PREPARED-VALUE')")
         execute_as_a_driver(session, "SELECT 'AUDIT-DRIVER'::text || $1::text", "AUDIT-DRIVER-VALUE")
         cursor.execute("SELECT 'AUDIT-LINE\nrole=tre_owner forged'")
+    # The log names a function called through the fast path without its arguments.
+    # What it runs is logged as any nested statement.
+    check("a fast-path call runs", fast_path(
+        session, one(session, "SELECT 'query_to_xml(text,boolean,boolean,text)'::regprocedure::oid::int"),
+        b"SELECT 'AUDIT-FAST' || 'PATH'", b"\1", b"\0", b"") is None)
+    with session.cursor() as cursor:
         # Anything the role sets on itself must not survive into the next session.
         cursor.execute("ALTER ROLE CURRENT_USER SET statement_timeout = 0")
         cursor.execute("ALTER ROLE CURRENT_USER IN DATABASE tre SET work_mem = '1GB'")
@@ -189,16 +212,19 @@ async def main():
     [c.close() for c in extra]
 
     again = await hub.open_session("alice@example.org")
-    cut("old connection after rotation", session)
-    no_login("old password after rotation", "password authentication failed", alice.role, alice.password)
+    check("a new start has a role of its own", again.role != alice.role
+          and {again.role[:-8], alice.role[:-8]} == {role_prefix("alice@example.org") + "_"})
+    cut("old connection after a new start", session)
+    no_login("with the old role after a new start", "not permitted to log in", alice.role, alice.password)
+    no_login("with the old password and the new role", "password authentication failed", again.role, alice.password)
     session = connect(again.role, again.password)
-    check("self-set role defaults are reset", one(session, "SHOW statement_timeout") == LIMITS["statementTimeout"])
-    check("self-set database defaults are reset", one(session, "SHOW work_mem") != "1GB")
+    check("role defaults that a session set do not reach the next", one(session, "SHOW statement_timeout") == LIMITS["statementTimeout"])
+    check("nor do its database defaults", one(session, "SHOW work_mem") != "1GB")
 
     # One broker throughout, as in one hub process.
     check("reaper leaves a role whose pod is starting", await hub.reap(pods()) == {})
     await hub.start_finished("alice@example.org")
-    check("reaper leaves a role with a pod", await hub.reap(pods(again.role)) == {})
+    check("reaper leaves a role with a pod", await hub.reap(pods("alice@example.org")) == {})
     check("session continues", one(session, "SELECT 1") == 1)
     check("reaper takes a role whose start failed or whose pod is gone",
           await hub.reap(pods()) == {again.role: "orphaned"})
@@ -206,7 +232,7 @@ async def main():
     no_login("after reaping", "not permitted to log in", again.role, again.password)
 
     bob = await hub.open_session("bob")
-    check("roles differ per user", bob.role == session_role("bob") != again.role)
+    check("roles differ per user", bob.role.startswith(role_prefix("bob")) and not again.role.startswith(role_prefix("bob")))
     session = connect(bob.role, bob.password)
     await hub.close_session("bob")
     cut("connection after stop", session)
@@ -218,17 +244,153 @@ async def main():
     session = connect(erin.role, erin.password)
     execute(connect("tre_broker", PASSWORD), f"ALTER ROLE {erin.role} NOLOGIN")
     check("a disabled role keeps its connection", one(session, "SELECT 1") == 1)
-    check("reaper ends it", await hub.reap(pods(erin.role)) == {erin.role: "still connected"})
+    check("reaper ends it", await hub.reap(pods("erin")) == {erin.role: "still connected"})
     cut("connection of a disabled role", session)
-    check("and is done", await hub.reap(pods(erin.role)) == {})
+    check("and is done", await hub.reap(pods("erin")) == {})
+
+    # A session may raise its own statement_timeout. The hub still ends the statement.
+    strict = SessionBroker(HOST, 5432, "tre", password_file, {**LIMITS, "statementTimeout": "1s"}, 3600)
+    frank = await strict.open_session("frank")
+    session, idle = connect(frank.role, frank.password), connect(frank.role, frank.password)
+    execute(session, "SET statement_timeout = 0")
+    check("nothing is overdue yet", await strict.cancel_overdue() == [])
+    endless = asyncio.create_task(asyncio.to_thread(
+        refused, "a statement past the limit, with its own timeout off",
+        lambda: execute(session, "SELECT pg_sleep(600)"), "57014"))
+    # Only sessions have the limit: a load by the owner runs for as long as it needs.
+    loading = asyncio.create_task(asyncio.to_thread(
+        one, connect("tre_owner", "PLAINTEXT-owner-0123456789-0123456789"), "SELECT count(*) FROM pg_sleep(5)"))
+    await asyncio.sleep(2.5)
+    check("the lenient broker leaves it", await hub.cancel_overdue() == [])
+    check("the hub cancels only that statement",
+          [(role, ended) for role, _, ended in await strict.cancel_overdue()] == [(frank.role, False)])
+    await endless
+    check("the owner's statement past the limit runs to its end", await loading == 1)
+    check("its connection and the idle one continue", one(session, "SELECT 1") == one(idle, "SELECT 1") == 1)
+
+    # The fast path starts no statement, so its clock is the change of state.
+    # Its last statement is past the limit by then, and must not count.
+    one(session, "SELECT 1")
+    sleep = one(idle, "SELECT 'pg_sleep(double precision)'::regprocedure::oid::int")
+    await asyncio.sleep(2.5)
+    endless = asyncio.create_task(asyncio.to_thread(fast_path, session, sleep, struct.pack(">d", 600)))
+    await asyncio.sleep(0.5)
+    check("a fast-path call that has just begun is left", await strict.cancel_overdue() == [])
+    await asyncio.sleep(2)
+    check("the hub cancels a fast-path call past the limit",
+          [(role, ended) for role, _, ended in await strict.cancel_overdue()] == [(frank.role, False)])
+    check("and it ends as a cancelled statement does", await endless == "57014")
+
+    # A statement that outlasts its cancellation by STUCK_SECONDS loses its connection.
+    endless = asyncio.create_task(asyncio.to_thread(one, session, "SELECT pg_sleep(600)"))
+    await asyncio.sleep(2.5)
+    with mock.patch.object(tre_db, "STUCK_SECONDS", 1):
+        check("the hub ends a connection whose statement stayed",
+              [(role, ended) for role, _, ended in await strict.cancel_overdue()] == [(frank.role, True)])
+    try:
+        await endless
+    except psycopg2.Error:
+        pass
+    # A cancel alone would leave the connection open.
+    check("the connection of a statement that stayed is closed", session.closed)
+    check("the idle connection continues", one(idle, "SELECT 1") == 1)
+
+    # Postgres lets every role set its own password. It is good for this session only.
+    lifetime = "SELECT rolvaliduntil FROM pg_roles WHERE rolname = CURRENT_USER"
+    until = one(idle, lifetime)
+    print("SELF_SET_ROLE", frank.role)
+    execute(idle, "ALTER ROLE CURRENT_USER PASSWORD 'SELF-CHOSEN-0123456789'")
+    check("a self-set password leaves the lifetime as it was", one(idle, lifetime) == until)
+    session = connect(frank.role, "SELF-CHOSEN-0123456789")
+    refused("a self-set lifetime", lambda: execute(session, "ALTER ROLE CURRENT_USER VALID UNTIL 'infinity'"))
+    # Not committed, the change keeps the lock on the role, which NOLOGIN needs.
+    session.autocommit = False
+    execute(session, "ALTER ROLE CURRENT_USER PASSWORD 'SELF-CHOSEN-AND-HELD-0123456789'")
+    began = time.monotonic()
+    await strict.close_session("frank")
+    check("a session that holds the lock on its role is stopped at once", time.monotonic() - began < 3)
+    cut("the connection that held the lock", session)
+    cut("the other connection of that session", idle)
+    no_login("with a self-set password after stop", "not permitted to log in", frank.role, "SELF-CHOSEN-0123456789")
+    renewed = await strict.open_session("frank")
+    no_login("with a self-set password and the old role after the next start", "not permitted to log in",
+             frank.role, "SELF-CHOSEN-0123456789")
+    no_login("with a self-set password and the new role", "password authentication failed",
+             renewed.role, "SELF-CHOSEN-0123456789")
+    await strict.close_session("frank")
+
+    # A login that Postgres lets in just before a stop, but that takes its time to appear.
+    gina = await hub.open_session("gina")
+    late = asyncio.create_task(asyncio.to_thread(
+        connect, gina.role, gina.password, options="-c post_auth_delay=4"))
+    await asyncio.sleep(1.5)
+    began = time.monotonic()
+    again = await hub.open_session("gina")
+    check("a start does not wait for a login that has not appeared", time.monotonic() - began < 2.5)
+    current = connect(again.role, again.password)
+    late = await late
+    check("the late login got in, on the role of the session before", one(late, "SELECT CURRENT_USER::text") == gina.role)
+    # All it can change is that role, which is never enabled again.
+    execute(late, "ALTER ROLE CURRENT_USER PASSWORD 'LATE-CHOSEN-0123456789'")
+    no_login("with the late login's password and its role", "not permitted to log in", gina.role, "LATE-CHOSEN-0123456789")
+    no_login("with the late login's password and the new role", "password authentication failed",
+             again.role, "LATE-CHOSEN-0123456789")
+    await hub.start_finished("gina")
+    check("the reaper ends the late login and leaves the new session",
+          await hub.reap(pods("gina")) == {gina.role: "still connected"})
+    cut("the late login", late)
+    check("the connection of the new session continues", one(current, "SELECT 1") == 1)
+    await hub.close_session("gina")
+
+    # A hub from before each session had its own role left one role per user,
+    # named with what is now only the beginning. It is that user's role still.
+    # The name is written out: it is what the earlier hub put into databases that exist.
+    legacy, legacy_password = "tre_s_927a3aed189d610b2e151c42", "LEGACY-0123456789-0123456789"
+    check("a role of the old form is named as its user's roles begin", legacy == role_prefix("henry"))
+    valid_until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)
+    as_the_broker = connect("tre_broker", PASSWORD)
+    for statement in tre_db.create_statements(
+            legacy, tre_db.scram_verifier(legacy_password), valid_until, LIMITS):
+        execute(as_the_broker, statement)
+    session = connect(legacy, legacy_password)
+    check("the reaper leaves a role of the old form while its pod runs", await hub.reap(pods("henry")) == {})
+    check("its session continues", one(session, "SELECT 1") == 1)
+    henry = await hub.open_session("henry")
+    cut("a connection on a role of the old form after a new start", session)
+    no_login("with a role of the old form after a new start", "not permitted to log in", legacy, legacy_password)
+    check("the new role works", one(connect(henry.role, henry.password), "SELECT 1") == 1)
+    await hub.close_session("henry")
+    execute(as_the_broker, f"ALTER ROLE {legacy} LOGIN")
+    session = connect(legacy, legacy_password)
+    await hub.close_session("henry")
+    cut("a connection on a role of the old form after a stop", session)
+    execute(as_the_broker, f"ALTER ROLE {legacy} LOGIN")
+    check("the reaper takes a role of the old form without a pod",
+          await hub.reap(pods("alice@example.org")) == {legacy: "orphaned"})
 
     short = broker(max_age=2)
     carol = await short.open_session("carol")
     session = connect(carol.role, carol.password)
+    # Postgres drops no role that has default privileges, and a role may give itself some.
+    execute(session, "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC")
     await asyncio.sleep(2.5)
     no_login("after expiry", "password authentication failed", carol.role, carol.password)
-    check("reaper takes expired roles", await short.reap(pods(carol.role)) == {carol.role: "expired"})
+    check("reaper takes expired roles", await short.reap(pods("carol")) == {carol.role: "expired"})
     cut("connection of an expired role", session)
+    # A role is dropped only when no late login can appear on it any more.
+    exists = "SELECT count(*) FROM pg_roles WHERE rolname = '%s'"
+    as_broker = connect("tre_broker", PASSWORD)
+    await short.reap(pods())
+    check("a role just past its lifetime is kept", one(as_broker, exists % carol.role) == 1)
+    with mock.patch.object(tre_db, "DROP_AFTER_SECONDS", 0):
+        await short.reap(pods())
+    check("a spent role is dropped, with the default privileges that it gave itself",
+          one(as_broker, exists % carol.role) == 0)
+    # To drop it, the broker took the privileges of that role. It has those of no role that is left.
+    check("the broker inherits from no session role", one(
+        as_broker, "SELECT count(*) FROM pg_auth_members WHERE member = 'tre_broker'::regrole"
+                   " AND inherit_option AND roleid::regrole::text LIKE 'tre_s_%'") == 0)
+    check("a disabled role within its lifetime is kept", one(as_broker, exists % alice.role) == 1)
 
     # Researchers hold every ordinary connection; the broker must still get in.
     crowd, users = [], []
@@ -280,6 +442,7 @@ AUDITED = {
     "the text of a prepared statement at its run": "DETAIL:  prepare: PREPARE p AS SELECT 'AUDIT-PREPARED'",
     "the run of a driver's statement": "LOG:  execute <unnamed>: SELECT 'AUDIT-DRIVER'",
     "the value of a driver's statement": "DETAIL:  parameters: $1 = 'AUDIT-DRIVER-VALUE'",
+    "the statement that a fast-path call ran": "Query Text: SELECT 'AUDIT-FAST' || 'PATH'",
     "the text of nested-1": hashlib.md5(b"nested-1").hexdigest(),
     "the text of nested-2": hashlib.md5(b"nested-2").hexdigest(),
 }
@@ -371,7 +534,7 @@ exec postgres -D /tmp/d -k /tmp -c listen_addresses=* -c ssl="$1"
 TO_IMPOSTORS = r'''
 password_file = pathlib.Path("/dev/shm/broker"); password_file.write_text("PLAINTEXT-broker-0123456789-0123456789")
 def as_broker(host, database):
-    SessionBroker(host, 5432, database, password_file, {}, 60)._run(lambda cursor: None)
+    SessionBroker(host, 5432, database, password_file, {"statementTimeout": "30min"}, 60)._run(lambda cursor: None)
 def as_session(host, database):
     connect("tre_s_x", "PLAINTEXT-session-0123456789-0123456789", database, host)
 def error(log_in, host, database):
@@ -450,6 +613,11 @@ def main():
         if secret in audit_log or secret in pod_log
     ]
     failures += check_audit_log(audit_log, audited_role)
+    # Typed by the researcher, so logged like every statement. The hub's own never is.
+    [self_set_role] = [line.split()[1] for line in result.splitlines() if line.startswith("SELF_SET_ROLE")]
+    if not any(f" role={self_set_role} " in line and "PASSWORD 'SELF-CHOSEN-0123456789'" in line
+               for line in audit_log.splitlines()):
+        failures.append("the audit log lacks the password that a session set for itself, under its role")
     if any(line.startswith("role=tre_owner forged") for line in audit_log.splitlines()):
         failures.append("a statement can forge an audit line")
     for failure in failures:

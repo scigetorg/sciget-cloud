@@ -173,15 +173,42 @@ Roles in the TRE database:
 - `tre_reader`: `NOLOGIN` group role holding `SELECT` on the CDM and
   vocabulary schemas. Read-only by grants, not by a session setting.
 - `tre_broker`: `LOGIN CREATEROLE`, no data grants, member of `tre_reader`
-  `WITH ADMIN TRUE, INHERIT FALSE, SET FALSE`, plus `pg_signal_backend`.
-- `tre_s_<hash>`: one per researcher, created or rotated by a hub hook at
-  spawn. Member of `tre_reader` `WITH INHERIT TRUE, SET FALSE`, connection
-  limit, statement timeout, temp-file limit, `VALID UNTIL` the maximum session
-  lifetime. The password reaches Postgres only as a SCRAM verifier.
+  `WITH ADMIN TRUE, INHERIT FALSE, SET FALSE`, plus `pg_signal_backend` and
+  `pg_read_all_stats`.
+- `tre_s_<hash>_<random>`: one per session, created by a hub hook at spawn,
+  enabled once and never again. The hash is of the user name. A user has at
+  most one that can log in. Member of `tre_reader` `WITH INHERIT TRUE, SET FALSE`, connection
+  limit, temp-file limit, `VALID UNTIL` the maximum session lifetime. The hub
+  sends its password to Postgres only as a SCRAM verifier.
+
+Postgres lets every role change two things about itself that bear on this,
+and has no setting that forbids either:
+
+- **Its statement timeout.** The timeout on the role is therefore only the
+  default of a session. The limit is held by the hub: at every reaper pass it
+  cancels each statement of a session role that has run for longer than
+  `session.database.statementTimeout`. The time counts from the arrival of
+  the client's message: statements sent in one message count together, and
+  each fetch from a cursor counts anew. A function called through the fast
+  path counts from its call. A client that leaves a fetch unfinished, with no
+  sync after it, counts as still running. A pass comes each minute or, when one
+  is slow, later, so a statement runs for the limit and about a minute more.
+  A connection whose statement is two minutes past the limit is ended, as a
+  cancel does not reach a statement that waits for its client. While the hub
+  is down, only the session's own timeout holds, which it can switch off.
+- **Its password.** A password that a researcher sets works only from where
+  the network policy admits a connection to the database (session pods, the
+  hub and the load job), and only until the session stops or expires: the
+  next session has another role. It extends no right and no lifetime.
+  The statement that sets it is in the audit log like every statement, with
+  the password as typed.
 
 On stop, and from a periodic reaper for anything expired or orphaned, the hub
 sets the role `NOLOGIN` and terminates its connections, retrying until none
-remain. Each session pod also carries a hard deadline equal to the maximum
+remain. A login that Postgres accepted just before can appear later than the
+hub waits. Its role stays disabled, so the reaper ends it at its next pass,
+and whatever it does to its role reaches no later session. A disabled role
+is dropped an hour after its lifetime. Each session pod also carries a hard deadline equal to the maximum
 session age, which the kubelet enforces even if the hub is down. The hub logs
 the mapping from user to role.
 
@@ -251,7 +278,9 @@ inside `desktop` and from a browser:
    connect to another database, or assume the group role; expires; and cannot
    log in after the session stops. A `DO` block is refused. Statements,
    including prepared statements and those run through a function, appear in
-   the audit log under the session role. No password appears in any log.
+   the audit log under the session role. No password that the hub issued
+   appears in any log. A statement that runs past the limit is cancelled, also
+   when the session has switched its own timeout off.
 7. Removing a user from the allowlist ends their session and access.
 8. The workspace survives a restart and cannot be mounted from `jupyter`.
 
@@ -457,12 +486,17 @@ The hub log maps each role to a user:
 kubectl -n tre logs deployment/hub | grep "TRE session opened"
 ```
 
-The role name is also computable from the user name, for a session whose hub log
-is gone:
+Every session has its own role. For a session whose hub log is gone, the roles
+of a user are those whose name begins with:
 
 ```bash
 echo "tre_s_$(printf %s researcher@example.org | sha256sum | cut -c1-24)"
 ```
+
+A hub from before every session had its own role gave each user one role, with
+exactly that name. After an upgrade such a role is still that user's: a session
+that runs keeps it, the next start or stop of that user disables it, and it is
+dropped as any other.
 
 ### When the audit volume fills
 
@@ -550,13 +584,42 @@ chart refuses limits with which all of them together could exceed half of
 `tre.postgres.dataSize`:
 
 ```text
-(researchers x connectionLimit, at most 92, + 8 parallel workers) x tempFileLimit
+(92 connections + 8 parallel workers) x tempFileLimit
 ```
 
-The defaults allow 8 researchers: (8 x 5 + 8) x 512 MiB = 24 GiB of 50 GiB. For
-more, raise `tre.postgres.dataSize`. The
-server has 92 connections for researchers, so 100Gi is enough for any number. The
-other half has to hold the loaded data, its indexes and the write-ahead log.
+The server takes 92 connections from sessions, however many researchers there
+are. `connectionLimit` gives no lower number: it counts per role, and a login
+that arrives late is on the role of the session before, beside the connections
+of the new session, until the hub ends it. With the defaults that is
+100 x 256 MiB = 25 GiB of 50 GiB. For a `tempFileLimit` of 512MB, set
+`tre.postgres.dataSize` to 100Gi. The other half has to hold the loaded data,
+its indexes and the write-ahead log.
+
+What this bound does not cover:
+
+- **Parallel hash joins.** PostgreSQL stops counting a temporary file that
+  several processes share when a process closes it, while the file stays on the
+  volume until the statement ends. A session can so hold more than
+  `tempFileLimit`, and no setting that a session cannot change prevents it. What
+  ends such a statement is the statement limit. If the volume fills, statements
+  fail and the server may restart, which removes every temporary file. The
+  statements are in the audit log under the session's role.
+- **The owner and the broker.** `tre_owner` and `tre_broker` have no
+  `temp_file_limit`. What a load by the owner writes comes out of the other half.
+- **Sessions from before a change.** A limit is set on a role when its session
+  starts, and a connection keeps the limits it began with. After
+  `tempFileLimit` was lowered, or an upgrade lowered its default, wait until the
+  hub has restarted with the new limit. Then stop the sessions that ran before:
+  `kubectl -n tre delete pod -l component=singleuser-server`. A session that
+  starts from then on has the new limit, and the hub disables the roles of the
+  deleted pods within a few minutes. To check, no row may be left of:
+
+  ```sql
+  SELECT rolname, rolconfig FROM pg_roles
+  WHERE starts_with(rolname, 'tre_s_')
+    AND (rolcanlogin OR EXISTS (SELECT FROM pg_stat_activity WHERE usename = rolname))
+    AND NOT COALESCE(rolconfig @> ARRAY['temp_file_limit=<new limit>'], false);
+  ```
 
 ### Load data
 

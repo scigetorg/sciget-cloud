@@ -136,8 +136,7 @@ REFUSED = [
     ("identityProvider.authorizeUrl", "https://idp.example.org:99999/a", "port above 65535"),
     ("identityProvider.tokenUrl", "https://idp.example.org:0/token", "must be a complete URL"),
     ("session.database.tempFileLimit", "5GB", "more than half of postgres.dataSize"),
-    ("session.database.connectionLimit", 50, "more than half of postgres.dataSize"),
-    ("allowedUsers", [f"user-{n}" for n in range(9)], "more than half of postgres.dataSize"),
+    ("session.database.tempFileLimit", "257MB", "more than half of postgres.dataSize"),
     ("postgres.dataSize", "10Gi", "more than half of postgres.dataSize"),
     ("postgres.dataSize", "500Mi", "dataSize"),
     ("postgres.auditSize", "49Gi", "auditSize must be at least 50Gi"),
@@ -428,14 +427,17 @@ class GuardTest(unittest.TestCase):
         ordinary = (int(settings["max_connections"]) - int(settings["superuser_reserved_connections"])
                     - int(settings["reserved_connections"]))  # fmt: skip
         guard = (CHART / "templates/_guards.tpl").read_text()
-        self.assertIn(f"$database.connectionLimit) {ordinary} -", guard)
+        self.assertIn(f"$connections := {ordinary} -", guard)
         self.assertIn(f"(add $connections {settings['max_worker_processes']})", guard)
-        # 8 researchers x 5 connections + 8 workers at 512 MiB: 24 GiB of 50 GiB.
-        self.assertEqual(helm_template(changed("allowedUsers", [f"u{n}" for n in range(8)])).returncode, 0)
-        # Beyond max_connections more researchers cannot write more: 50 GiB of 100 GiB.
-        crowd = changed("allowedUsers", [f"u{n}" for n in range(500)])
-        self.assertEqual(helm_template(changed("postgres.dataSize", "100Gi", crowd)).returncode, 0)
-        self.assertNotEqual(helm_template(changed("postgres.dataSize", "99Gi", crowd)).returncode, 0)
+        # The bound is that of the server, whatever the researchers and their connection limit:
+        # a late login is on the role of the session before, beside the new session's connections.
+        # 100 processes at 256 MiB are 25 GiB of 50 GiB.
+        crowd = changed("session.database.connectionLimit", 1, changed("allowedUsers", ["one", "two"]))
+        self.assertEqual(helm_template(crowd).returncode, 0)
+        for values in (VALID_VALUES, crowd):
+            larger = changed("session.database.tempFileLimit", "512MB", values)
+            self.assertEqual(helm_template(changed("postgres.dataSize", "100Gi", larger)).returncode, 0)
+            self.assertNotEqual(helm_template(changed("postgres.dataSize", "99Gi", larger)).returncode, 0)
 
     def test_only_upstreams_own_null_defaults_do_not_count(self):
         """A null that is missing from the file locks operators out; one too many hides a change."""

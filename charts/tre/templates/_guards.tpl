@@ -298,9 +298,11 @@ is before a colon as the source of a label, and "$" or "reserved." as the source
 {{/* temp_file_limit counts per server process. A process is a session's
 connection, of which there are at most max_connections less the two reserved
 kinds, or a parallel worker, at most max_worker_processes. The numbers are those
-of files/postgres/postgresql.conf. */}}
+of files/postgres/postgresql.conf. The connection limit of a role gives no lower
+number: a login that arrives late is on the role of the session before, beside
+the connections of the new one. */}}
 {{- $database := $v.session.database -}}
-{{- $connections := min (mul (len $v.allowedUsers) $database.connectionLimit) 92 -}}
+{{- $connections := 92 -}}
 {{- $temporary := mul (add $connections 8) (include "tre.mib" $database.tempFileLimit | int) -}}
 {{- $data := include "tre.mib" $v.postgres.dataSize | int -}}
 {{- if gt (mul 2 $temporary) $data -}}
