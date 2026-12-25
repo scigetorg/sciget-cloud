@@ -1779,9 +1779,9 @@ def check_time_limit(report, session, limits, marker):
                  and "user request" in result["error"], result)  # fmt: skip
     report.check(f"it does so between {limit} s and {latest} s (after {result['seconds']:.0f} s)", limit <= result["seconds"] <= latest)
     log = kubectl("logs", "-n", "tre", "deployment/hub", "--since=10m").stdout
-    line = f"TRE statement cancelled: role={role} pid={result['pid']} "
-    report.check("the hub log has the line for this statement", result["pid"].isdigit() and line in log,
-                 f"no line in 10 minutes with {line.strip()!r}")  # fmt: skip
+    line = rf"TRE statement cancelled, .*: role={role} pid={result['pid']}$"
+    report.check("the hub log has the line for this statement", result["pid"].isdigit() and re.search(line, log, re.MULTILINE),
+                 f"no line in 10 minutes like {line!r}")  # fmt: skip
 
 
 def attempt(step):

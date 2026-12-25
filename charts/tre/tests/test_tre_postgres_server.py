@@ -2,7 +2,9 @@
 
 The commands it calls are fakes here. verify_postgres.py fills a real volume.
 """
+import os
 import pathlib
+import resource
 import signal
 import subprocess
 import tempfile
@@ -13,13 +15,42 @@ import verify_postgres
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "files/postgres/server.sh"
 FAKES = {
-    "du": '#!/usr/bin/env bash\n[ -e "$STATE/du-hangs" ] && exec sleep 15 2>/dev/null\ncat "$STATE/catalogs" 2>/dev/null\n',
-    "psql": '#!/usr/bin/env bash\necho "$*" >> "$STATE/queries"\ncat "$STATE/changed"\n',
-    "df": '#!/usr/bin/env bash\n[ -e "$STATE/hang" ] && exec sleep 15 2>/dev/null\ncat "$STATE/used"\n',
+    "du": '#!/usr/bin/env bash\n[ -e "$STATE/du-hangs" ] && exec sleep 15 2>/dev/null\necho >> "$STATE/looks"\ncat "$STATE/catalogs" 2>/dev/null && [ ! -e "$STATE/du-fails" ]\n',
+    # Something can happen while the script sleeps.
+    "sleep": '#!/usr/bin/env bash\n[ ! -e "$STATE/while-asleep" ] || mv "$STATE/while-asleep" "$STATE/catalogs"\nexec /usr/bin/sleep "$@"\n',
+    "pg_isready": '#!/usr/bin/env bash\n[ ! -e "$STATE/starting" ]\n',
+    # Names the file that it was to run, and fails with that one for as long as the test wants.
+    "psql": """#!/usr/bin/env bash
+all="$*"; file=${all##*/}
+echo "$file" >> "$STATE/ran"
+[[ "$*" == *--set=ON_ERROR_STOP=1* ]] || exit 9
+[ ! -e "$STATE/$file-fails" ] || { echo "ERROR: $file" >&2; exit 3; }
+[ ! -e "$STATE/$file-does" ] || . "$STATE/$file-does"
+[ "$file" != end_sessions.sql ] || echo 2
+""",
+    "df": """#!/usr/bin/env bash
+echo $$ > "$STATE/df_pid"
+[ -e "$STATE/hang" ] && exec sleep 15 2>/dev/null
+if [ -e "$STATE/hang_after_output" ]; then
+  cat "$STATE/used"
+  exec sleep 15 2>/dev/null
+fi
+if [ -e "$STATE/slow_df" ]; then
+  read -r d1 d2 < "$STATE/slow_df"
+  sleep "$d1"
+  head -n 1 "$STATE/used"
+  sleep "$d2"
+  tail -n +2 "$STATE/used"
+  echo x >> "$STATE/df_calls"
+  exit 0
+fi
+cat "$STATE/used"
+echo x >> "$STATE/df_calls"
+""",
     # Reports each signal it receives; a stubborn one ignores the fast shutdown.
     # Not bash, which cannot trap a signal that its parent ignored.
     "postgres": """#!/usr/bin/env python3
-import os, pathlib, signal, sys, time
+import os, pathlib, resource, signal, sys, time
 state = pathlib.Path(os.environ["STATE"])
 def report(word):
     with open(state / "signals", "a") as file:
@@ -30,6 +61,7 @@ def stop(number, frame):
         sys.exit(0)
 for number in (signal.SIGINT, signal.SIGTERM):
     signal.signal(number, stop)
+(state / "core_limit").write_text(f"{resource.getrlimit(resource.RLIMIT_CORE)}\\n")
 report("started")
 for _ in range(400):
     if (state / "crash").exists():
@@ -47,6 +79,13 @@ class ServerTest(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.state = pathlib.Path(scratch.name)
+        self.audit = self.state / "audit"
+        self.audit.mkdir()
+        # The same script, with a directory for the audit log that exists here and more looks at the catalogs.
+        self.script = self.state / "server.sh"
+        self.script.write_text(SCRIPT.read_text().replace("audit=/var/log/tre-audit\n", f"audit={self.audit}\n")
+                               .replace("catalog_base=/var/lib/postgresql/data/", f"catalog_base={self.state}/")
+                               .replace("while sleep 1 ", "while sleep 0.1 "))
         for name, body in FAKES.items():
             command = self.state / name
             command.write_text(body)
@@ -61,11 +100,11 @@ class ServerTest(unittest.TestCase):
         path = self.state / "signals"
         return path.read_text().split() if path.exists() else []
 
-    def run_script(self):
+    def run_script(self, preexec_fn=None):
         return subprocess.Popen(
-            ["bash", str(SCRIPT)],
+            ["bash", str(self.script)],
             env={"PATH": f"{self.state}:/usr/bin:/bin", "STATE": str(self.state)},
-            stderr=subprocess.PIPE, text=True,
+            stderr=subprocess.PIPE, text=True, preexec_fn=preexec_fn,
         )  # fmt: skip
 
     def finish(self, process, timeout=6):
@@ -146,21 +185,228 @@ class ServerTest(unittest.TestCase):
         status, _ = self.finish(process, timeout=9)
         self.assertEqual((status, self.signals()), (1, ["started", "SIGINT"]))
 
-    def test_sessions_that_grow_the_catalogs_are_ended_and_named(self):
-        data = "/var/lib/postgresql/data/pgdata/global"
-        process = self.start()
-        (self.state / "changed").write_text("tre_s_a\ntre_s_b\n")
-        (self.state / "catalogs").write_text(f"63\t{data}\n")
-        time.sleep(2.5)
-        self.assertFalse((self.state / "queries").exists(), "a normal size calls for nothing")
-        (self.state / "catalogs").write_text(f"64\t{data}\n")
-        time.sleep(2.5)
-        self.assertIn("--file=/opt/tre-postgres/end_self_changed.sql", (self.state / "queries").read_text())
+    def catalogs(self, mib):
+        """Give them this size, and wait until the script has acted on it."""
+        self.set_size(mib)
+        self.look()
+
+    def set_size(self, mib):
+        (self.state / "next").write_text(f"{mib}\t/var/lib/postgresql/data/pgdata/global\n")
+        (self.state / "next").rename(self.state / "catalogs")
+
+    def look(self, times=4):
+        """The first may have begun before now. The second can lead to a cleanup, and the third is then the
+        one just after it. When the fourth begins, all that is done."""
+        looks = self.state / "looks"
+        target = (len(looks.read_text()) if looks.exists() else 0) + times
+        for _ in range(200):
+            if looks.exists() and len(looks.read_text()) >= target:
+                return
+            time.sleep(0.05)
+        self.fail("the script no longer looks at the catalogs")
+
+    def ran(self):
+        path = self.state / "ran"
+        files = path.read_text().split() if path.exists() else []
+        path.unlink(missing_ok=True)
+        return files
+
+    def wait_for_cleanups(self, count):
+        """Return when reclaim_catalogs.sql has run this often. The sessions end more often than that."""
+        path = self.state / "ran"
+        for _ in range(240):
+            if path.exists() and path.read_text().split().count("reclaim_catalogs.sql") >= count:
+                return
+            time.sleep(0.05)
+        self.fail(f"it did not clean up {count} times, but ran {self.ran()}")
+
+    def wait_until_ran(self, *files):
+        """Return when the last of these has run, after the others, or fail. For a script that is due, and does not look."""
+        path = self.state / "ran"
+        for _ in range(160):
+            if path.exists() and path.read_text().split()[-len(files):] == list(files):
+                return
+            time.sleep(0.05)
+        self.fail(f"it did not run {files}, but {self.ran()}")
+
+    def stop(self, process):
         self.assertIsNone(process.poll(), "the server goes on")
         process.send_signal(signal.SIGTERM)
-        _, errors = self.finish(process)
-        self.assertIn("the shared catalogs take 64 MiB (limit 64). Disabled the session roles"
-                      " that had changed themselves: tre_s_a tre_s_b, see docs/tre-hub.md", errors)  # fmt: skip
+        return self.finish(process)[1]
+
+    def test_all_sessions_end_when_the_catalogs_have_grown(self):
+        log = "time=2026-01-01 00:00:00.000 UTC pid=7 session=6a.7 line=1 role={} db=tre client=192.0.2.7 LOG:  statement: {}\n"
+        (self.audit / "audit-20260101T000000.log").write_text(
+            log.format("tre_s_a1", "SELECT 1") + log.format("tre_s_b1", "SELECT\n\talter role") + log.format("tre_owner", "ALTER TABLE x")
+            # A login that failed, with a name that is meant to accuse another session.
+            + log.format("tre_s_c db=tre client=a LOG:  alter", "").replace("LOG:  statement: ", "FATAL:  no such role"))
+        process = self.start()
+        self.catalogs(500)
+        self.catalogs(563)
+        self.assertEqual(self.ran(), [], "large, but not grown by 64")
+        self.catalogs(10)
+        self.catalogs(74)
+        self.assertEqual(self.ran(), ["end_sessions.sql", "reclaim_catalogs.sql"], "it has grown from its smallest size")
+        self.catalogs(100)
+        self.assertEqual(self.ran(), [], "what is left after the cleanup is the new base")
+        self.catalogs(138)
+        self.assertEqual(self.ran(), ["end_sessions.sql", "reclaim_catalogs.sql"])
+        errors = self.stop(process)
+        self.assertIn("the shared catalogs grew from 10 to 74 MiB (limit 64 more). Ended every research session, 2 roles."
+                      " These ran ALTER, which is only a hint: tre_s_b1, see docs/tre-hub.md\n", errors)  # fmt: skip
+        self.assertEqual(errors.count("Ended every research session"), 2)
+
+    def test_sessions_that_could_not_be_ended_are_tried_again(self):
+        """Also when the first ones to end made the files smaller."""
+        process = self.start()
+        self.catalogs(1)
+        (self.state / "end_sessions.sql-fails").touch()
+        self.set_size(65)
+        self.wait_until_ran("end_sessions.sql")
+        # Neither a smaller size nor none at all makes it give up.
+        self.set_size(40)
+        self.wait_until_ran(*["end_sessions.sql"] * 3)
+        (self.state / "catalogs").unlink()
+        self.wait_until_ran(*["end_sessions.sql"] * 6)
+        self.assertEqual(set(self.ran()), {"end_sessions.sql"}, "and nothing is reset")
+        (self.state / "end_sessions.sql-fails").unlink()
+        self.wait_until_ran("end_sessions.sql", "reclaim_catalogs.sql")
+        self.assertIn("the shared catalogs grew from 1 to 65 MiB and the research sessions could not all be ended,"
+                      " trying again: ERROR: end_sessions.sql, see", self.stop(process))  # fmt: skip
+
+    def test_a_cleanup_that_fails_is_due_until_it_succeeds(self):
+        process = self.start()
+        self.catalogs(1)
+        (self.state / "reclaim_catalogs.sql-fails").touch()
+        self.set_size(65)
+        began = time.monotonic()
+        ran = self.state / "ran"
+
+        def cleanups():
+            return ran.read_text().split().count("reclaim_catalogs.sql") if ran.exists() else 0
+
+        for _ in range(240):
+            if cleanups() == 3:
+                break
+            time.sleep(0.05)
+        self.assertEqual(cleanups(), 3)
+        self.assertGreater(time.monotonic() - began, 2.5, "it rests for 1 s, then for 2 s")
+        self.assertEqual((self.state / "tre-catalog-base").read_text(), "1\n", "the base stays")
+        time.sleep(2.5)
+        self.assertEqual(cleanups(), 3, "the next one comes after 4 s")
+        (self.state / "reclaim_catalogs.sql-fails").unlink()
+        for _ in range(160):
+            if cleanups() == 4:
+                break
+            time.sleep(0.05)
+        self.look()
+        files = self.ran()
+        self.assertEqual(files.count("reclaim_catalogs.sql"), 4, "a success is the last one")
+        self.assertEqual(files[-2:], ["end_sessions.sql", "reclaim_catalogs.sql"])
+        self.assertGreater(files.count("end_sessions.sql"), 6, "the sessions end every second while the cleanup waits")
+        errors = self.stop(process)
+        for pause in (1, 2, 4):
+            self.assertIn("the shared catalogs grew from 1 to 65 MiB (limit 64 more). Ended every research session, 2 roles."
+                          f" The cleanup failed. It is tried again in {pause} s, and they end every second until then: ERROR: reclaim_catalogs.sql.", errors)  # fmt: skip
+        self.assertEqual(errors.count("Ended every research session"), 4)
+
+    def test_growth_just_after_the_cleanup_counts(self):
+        process = self.start()
+        self.catalogs(1)
+        # Once: the cleanup leaves 2 MiB, and 70 are written in the pause after it.
+        (self.state / "left").write_text("2\n")
+        (self.state / "written").write_text("72\n")
+        (self.state / "reclaim_catalogs.sql-does").write_text(
+            'rm "$STATE/$file-does"; mv "$STATE/left" "$STATE/catalogs"; mv "$STATE/written" "$STATE/while-asleep"\n')
+        self.catalogs(65)
+        self.look()
+        self.assertEqual(self.ran(), ["end_sessions.sql", "reclaim_catalogs.sql"] * 2)
+        self.assertIn("the shared catalogs grew from 2 to 72 MiB", self.stop(process))
+
+    def test_without_a_size_after_the_cleanup_it_is_due_again(self):
+        process = self.start()
+        self.catalogs(1)
+        # The size cannot be read after the first cleanup, and can after the next.
+        (self.state / "reclaim_catalogs.sql-does").write_text(
+            'if [ -e "$STATE/failed" ]; then rm -f "$STATE/du-fails"; else touch "$STATE/du-fails" "$STATE/failed"; fi\n')
+        self.set_size(65)
+        for _ in range(160):
+            if (self.state / "tre-catalog-base").read_text() == "65\n":
+                break
+            time.sleep(0.05)
+        self.assertEqual((self.state / "tre-catalog-base").read_text(), "65\n", "a cleanup with a size is the last one")
+        self.look()
+        self.assertIn("The cleanup failed. It is tried again in 1 s, and they end every second until then: their size cannot be read.", self.stop(process))
+
+    def test_a_restart_keeps_the_base(self):
+        process = self.start()
+        self.catalogs(1)
+        self.stop(process)
+        for saved, ran in ((None, ["end_sessions.sql", "reclaim_catalogs.sql"]), ("nonsense\n", []), ("500\n", [])):
+            with self.subTest(saved=saved):
+                if saved:
+                    (self.state / "tre-catalog-base").write_text(saved)
+                (self.state / "signals").unlink()
+                self.set_size(65)
+                process = self.start()
+                self.look()
+                self.assertEqual(self.ran(), ran)
+                self.stop(process)
+                self.assertEqual((self.state / "tre-catalog-base").read_text(), "65\n")
+
+    def test_a_base_that_could_not_be_saved_is_saved_later(self):
+        process = self.start()
+        self.catalogs(100)
+        (self.state / "tre-catalog-base.new").mkdir()
+        self.catalogs(10)
+        self.assertEqual((self.state / "tre-catalog-base").read_text(), "100\n")
+        (self.state / "tre-catalog-base.new").rmdir()
+        self.look()
+        self.assertEqual((self.state / "tre-catalog-base").read_text(), "10\n", "the size has not changed since")
+        self.assertEqual(self.stop(process).count("could not be saved, trying again"), 1)
+
+    def test_a_base_is_saved_also_while_a_cleanup_is_due(self):
+        process = self.start()
+        self.catalogs(100)
+        (self.state / "tre-catalog-base.new").mkdir()
+        self.catalogs(10)
+        (self.state / "reclaim_catalogs.sql-fails").touch()
+        self.set_size(74)
+        self.wait_for_cleanups(1)
+        self.assertEqual((self.state / "tre-catalog-base").read_text(), "100\n")
+        (self.state / "tre-catalog-base.new").rmdir()
+        for _ in range(100):
+            if (self.state / "tre-catalog-base").read_text() == "10\n":
+                break
+            time.sleep(0.05)
+        self.assertEqual((self.state / "tre-catalog-base").read_text(), "10\n", "or the next start would not see the growth")
+        self.stop(process)
+
+    def test_a_size_that_lacks_a_file_does_not_count(self):
+        process = self.start()
+        self.catalogs(100)
+        (self.state / "du-fails").touch()
+        self.catalogs(20)
+        (self.state / "du-fails").unlink()
+        self.catalogs(100)
+        self.assertEqual(self.ran(), [])
+        self.stop(process)
+
+    def test_a_server_that_does_not_answer_yet_is_not_asked(self):
+        (self.state / "starting").touch()
+        process = self.start()
+        self.catalogs(1)
+        self.set_size(65)
+        time.sleep(1)
+        self.assertEqual(self.ran(), [])
+        (self.state / "starting").unlink()
+        self.wait_until_ran("end_sessions.sql", "reclaim_catalogs.sql")
+        self.stop(process)
+
+    def test_catalogs_without_a_size_are_reported(self):
+        process = self.start()
+        self.look(4)
+        self.assertEqual(self.stop(process).count("the size of the shared catalogs cannot be read"), 1)
 
     def test_a_silent_data_volume_does_not_delay_the_audit_check(self):
         (self.state / "du-hangs").touch()
@@ -183,12 +429,91 @@ class ServerTest(unittest.TestCase):
         (self.state / "crash").touch()
         self.assertEqual(self.finish(process, timeout=3)[0], 7)
 
+    def test_core_dumps_are_disabled(self):
+        """Even when the container starts with a non-zero core limit, postgres gets 0."""
+        _, hard = resource.getrlimit(resource.RLIMIT_CORE)
+
+        def allow_cores():
+            if hard != 0:
+                soft = 1024 if hard == resource.RLIM_INFINITY else min(1024, hard)
+                resource.setrlimit(resource.RLIMIT_CORE, (soft, hard))
+
+        process = self.run_script(preexec_fn=allow_cores)
+        for _ in range(100):
+            if self.signals():
+                break
+            time.sleep(0.05)
+        else:
+            self.fail(f"the server did not start: {self.finish(process)}")
+        try:
+            self.assertEqual((self.state / "core_limit").read_text().strip(), "(0, 0)")
+        finally:
+            process.send_signal(signal.SIGTERM)
+            self.finish(process)
+
+    def test_a_two_stage_slow_df_shares_one_deadline(self):
+        """Two lines from df share a single 3 s budget, not 3 s per line."""
+        (self.state / "slow_df").write_text("2 2\n")
+        start = time.monotonic()
+        status, errors = self.finish(self.run_script(), timeout=5)
+        elapsed = time.monotonic() - start
+        self.assertEqual((status, self.signals()), (1, []))
+        self.assertIn("not started: the audit volume is ?% full", errors)
+        self.assertLess(elapsed, 4.0)
+
+    def test_a_df_that_hangs_after_printing_is_rejected_and_killed(self):
+        """A df that prints valid output and then hangs without EOF is rejected and SIGKILLed."""
+        (self.state / "hang_after_output").touch()
+        start = time.monotonic()
+        status, errors = self.finish(self.run_script(), timeout=5)
+        elapsed = time.monotonic() - start
+        self.assertEqual((status, self.signals()), (1, []))
+        self.assertIn("not started: the audit volume is ?% full", errors)
+        self.assertLess(elapsed, 4.5)
+        pid = int((self.state / "df_pid").read_text().strip())
+        for _ in range(20):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(pid, signal.SIGKILL)
+            self.fail(f"hung df pid {pid} was not killed")
+
+    def test_a_slow_df_and_stubborn_server_stop_within_the_contract(self):
+        """2 s poll + slow df (under 3 s) + 5 s monotonic stubborn stop fits in 10 s."""
+        process = self.start()
+        calls = self.state / "df_calls"
+        for _ in range(100):
+            if calls.exists() and len(calls.read_text().splitlines()) >= 2:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail(f"first loop check did not run: {self.finish(process)}")
+        # Let the watchdog finish that check and enter its 2 s sleep.
+        time.sleep(0.5)
+        (self.state / "stubborn").touch()
+        (self.state / "slow_df").write_text("1.2 1.2\n")
+        self.fill(95)
+        start = time.monotonic()
+        status, errors = self.finish(process, timeout=10)
+        elapsed = time.monotonic() - start
+        self.assertEqual((status, self.signals()), (1, ["started", "SIGINT"]))
+        self.assertIn("95% full", errors)
+        self.assertLessEqual(elapsed, 10.0)
+        self.assertGreaterEqual(elapsed, 7.0)
 
 
 class AuditCheckTest(unittest.TestCase):
     """The check that verify_postgres.py makes of a real log."""
 
     ALICE = "tre_s_" + "a" * 24
+
+    def test_a_log_that_lacks_a_marker_is_not_taken_for_a_quiet_one(self):
+        self.assertEqual(verify_postgres.between("a FROM a FROM b TO c TO", "FROM", "TO"), " b ")
+        for log in ("", "a FROM b", "b TO c", "a TO b FROM c"):
+            self.assertIsNone(verify_postgres.between(log, "FROM", "TO"), log)
 
     def failures(self, role=ALICE, database="tre", client="192.0.2.7", texts=tuple(verify_postgres.AUDITED.values())):
         prefix = f"time=2026-01-01 00:00:00.000 UTC pid=7 session=6a.7 line=1 role={role} db={database} client={client} "
