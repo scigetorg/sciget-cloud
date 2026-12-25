@@ -82,7 +82,8 @@ postgres:
   # Load a small CDM generated with generate_series. Test clusters only.
   testFixture: false
 
-# The export airlock. So far it is two namespaces in which nothing can run.
+# The export airlock. So far it is two namespaces, tre-airlock and tre-run, in which
+# the chart deploys no workload. Only tre-run refuses pods.
 airlock:
   enabled: false
 
