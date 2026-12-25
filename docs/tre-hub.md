@@ -883,10 +883,10 @@ limit is passed, the container:
    for each index. Measured under constant logins, the slowest took 0.16 seconds.
 3. measures again at once. That size is the new base.
 
-**If step 2 or 3 fails,** the base stays and the container starts again with step 1. It
-waits for 1 second before that, then for 2, 4 and so on, up to 60. **So research sessions
-stay closed until the cleanup succeeds:** one that is started meanwhile ends at the next
-try. A `VACUUM` that runs but cannot give the space back, because an older transaction
+**If step 2 or 3 fails,** the base stays. The container tries these two steps again after
+1 second, then after 2, 4 and so on, up to 60, and does step 1 every second in between.
+**So research sessions stay closed until the cleanup succeeds:** one that is started
+meanwhile ends within about a second, with a line in the pod log. A `VACUUM` that runs but cannot give the space back, because an older transaction
 is open, is no failure.
 
 This does not need the hub. It ends the sessions of researchers who did nothing, because

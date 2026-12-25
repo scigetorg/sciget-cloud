@@ -328,9 +328,14 @@ class ServerTest(unittest.TestCase):
         self.catalogs(1)
         (self.state / "reclaim_catalogs.sql-does").write_text('touch "$STATE/du-fails"\n')
         self.set_size(65)
-        self.wait_for_cleanups(2)
+        self.wait_for_cleanups(1)
+        self.assertEqual((self.state / "tre-catalog-base").read_text(), "1\n", "the base stays")
         (self.state / "reclaim_catalogs.sql-does").write_text('rm -f "$STATE/du-fails"\n')
-        self.wait_for_cleanups(3)
+        for _ in range(160):
+            if (self.state / "tre-catalog-base").read_text() == "65\n":
+                break
+            time.sleep(0.05)
+        self.assertEqual((self.state / "tre-catalog-base").read_text(), "65\n", "a cleanup with a size is the last one")
         self.look()
         self.assertIn("The cleanup failed. It is tried again in 1 s, and they end every second until then: their size cannot be read.", self.stop(process))
 
@@ -349,6 +354,17 @@ class ServerTest(unittest.TestCase):
                 self.assertEqual(self.ran(), ran)
                 self.stop(process)
                 self.assertEqual((self.state / "tre-catalog-base").read_text(), "65\n")
+
+    def test_a_base_that_could_not_be_saved_is_saved_later(self):
+        process = self.start()
+        self.catalogs(100)
+        (self.state / "tre-catalog-base.new").mkdir()
+        self.catalogs(10)
+        self.assertEqual((self.state / "tre-catalog-base").read_text(), "100\n")
+        (self.state / "tre-catalog-base.new").rmdir()
+        self.look()
+        self.assertEqual((self.state / "tre-catalog-base").read_text(), "10\n", "the size has not changed since")
+        self.assertEqual(self.stop(process).count("could not be saved, trying again"), 1)
 
     def test_a_size_that_lacks_a_file_does_not_count(self):
         process = self.start()

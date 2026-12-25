@@ -91,18 +91,23 @@ measure_catalogs() {
   [[ "$size" =~ ^[0-9]+$ ]]
 }
 
+# Keeps the base for the next start. `saved` is what the file has.
+save_base() {
+  { echo "$base" > "$catalog_base.new" && mv "$catalog_base.new" "$catalog_base"; } 2>/dev/null && saved=$base
+}
+
 # Makes `size` the base, here and for the next start.
 set_base() {
   base=$size
-  { echo "$base" > "$catalog_base.new" && mv "$catalog_base.new" "$catalog_base"; } 2>/dev/null ||
-    say "the size of the shared catalogs could not be saved"
+  save_base || say "the size of the shared catalogs could not be saved, trying again"
 }
 
 # Apart from the checks of the audit volume, so that it cannot delay them.
 watch_catalogs() {
-  local size base="" unread=0 due="" grown pause again answer ended
+  local size base="" saved unread=0 due="" grown pause again answer ended
   { read -r base < "$catalog_base"; } 2>/dev/null || true
   [[ "$base" =~ ^[1-9][0-9]*$ ]] || base=""
+  saved=$base
   while sleep 1 2>/dev/null && kill -0 "$server" 2>/dev/null; do
     # Once due, it is done, whatever the size is as the first sessions end.
     if [ -z "$due" ]; then
@@ -113,6 +118,8 @@ watch_catalogs() {
       fi
       unread=0
       if [ -z "$base" ] || [ "$size" -lt "$base" ]; then set_base; fi
+      # A start with an older, larger base would not see what has grown since.
+      [ "$base" = "$saved" ] || save_base || true
       [ $((size - base)) -ge "$catalog_growth" ] || continue
       due=yes grown=$size pause=1 again=0
     fi
@@ -124,7 +131,11 @@ watch_catalogs() {
       continue
     fi
     # While the cleanup fails, the sessions end every second, and only the cleanup waits.
-    [ "$SECONDS" -ge "$again" ] || continue
+    now_cs
+    if [ "$REPLY" -lt "$again" ]; then
+      [ "$answer" = 0 ] || say "the cleanup of the shared catalogs waits. Ended $answer research sessions that began meanwhile"
+      continue
+    fi
     ended="the shared catalogs grew from $base to $grown MiB (limit $catalog_growth more). Ended every research session, $answer roles."
     # The new base is what is left at once after the cleanup. Without it, all this is due again.
     if answer=$(run_sql 10 reclaim_catalogs.sql) && { answer="their size cannot be read"; measure_catalogs; }; then
@@ -135,7 +146,8 @@ watch_catalogs() {
     fi
     say "$ended These ran ALTER, which is only a hint:$(who_ran_alter)" &
     [ -n "$due" ] || continue
-    again=$((SECONDS + pause))
+    now_cs
+    again=$((REPLY + pause * 100))
     pause=$((pause < 30 ? pause * 2 : 60))
   done
 }
