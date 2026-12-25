@@ -447,6 +447,9 @@ Set exactly one of these:
 | `postgresOwnerPassword` | | `postgres-owner-password` |
 | `postgresSuperuserPassword` | | `postgres-superuser-password` |
 
+With `tre.airlock.enabled: true` there are more, in `tre-airlock/tre-airlock-secrets`. See
+[the airlock](tre-airlock.md#values-and-secrets).
+
 Generate each value with `openssl rand -hex 32`. The cookie secret must have
 exactly 64 hexadecimal characters. The others need at least 32 characters (the
 OAuth client secret 16), with no space or line break. The hub and the database
@@ -898,7 +901,8 @@ in CI.
 python3 -m unittest discover -s charts/tre/tests -p 'test_*.py'
 python3 charts/tre/tests/verify_postgres.py  # Docker: roles and audit log
 python3 charts/tre/tests/verify_hub.py       # Docker: login, scopes, sessions
-python3 charts/tre/tests/verify_airlock_frame.py  # Docker: the airlock's namespaces in k3s
+python3 charts/tre/tests/verify_airlock_frame.py  # Docker: the airlock's namespaces and its database in k3s
+python3 charts/tre/tests/verify_airlock_records.py  # Docker: the airlock's records, backup and restore
 ```
 
 These run without a cluster. After the change is deployed, check the deployment.
