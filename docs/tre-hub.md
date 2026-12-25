@@ -284,6 +284,9 @@ inside `desktop` and from a browser:
 7. Removing a user from the allowlist ends their session and access.
 8. The workspace survives a restart and cannot be mounted from `jupyter`.
 
+`charts/tre/tests/live_check.py` runs the parts of these that a program can do.
+[Check a deployment](#check-a-deployment) says how, and what it leaves to you.
+
 ## Operating
 
 ### Requirements
@@ -346,7 +349,8 @@ TRE is turned on:
    `appAutoSync.tre`. If a full sync ran first, the pods wait for the Secrets. Sync
    `tre` again if that took more than ten minutes.
 7. Sync `tre`.
-8. Run the live tests under [Tests](#tests).
+8. [Check the deployment](#check-a-deployment), and do the live tests under
+   [Tests](#tests) that the script leaves to you.
 
 `charts/tre` refuses every change under `jupyterhub:` other than resources, node
 selectors and the culling times. `tre.hub`, `tre.proxy` and `tre.cull` set those,
@@ -680,3 +684,41 @@ python3 -m unittest discover -s charts/tre/tests -p 'test_*.py'
 python3 charts/tre/tests/verify_postgres.py  # Docker: roles and audit log
 python3 charts/tre/tests/verify_hub.py       # Docker: login, scopes, sessions
 ```
+
+These run without a cluster. After the change is deployed, check the deployment.
+
+### Check a deployment
+
+Run this after each deploy of `charts/tre` or `charts/monitoring`, of a new
+session image, and of anything that changes the cluster's network:
+
+1. Log in at the hub with a browser and wait for the desktop. The script does not
+   log in and starts no session.
+2. Run the script with the public host and the name of that user. It needs
+   `kubectl`, with access to the whole cluster, and takes about a minute:
+
+   ```bash
+   export KUBECONFIG=<path>
+   python3 charts/tre/tests/live_check.py tre.example.org researcher
+   ```
+
+3. After a change to the hub, the database or their limits, add `--slow`. The
+   script then also waits for the hub to cancel a statement that has switched its
+   own timeout off. This takes as long as `session.database.statementTimeout` and
+   up to two minutes more.
+
+Every check runs, also after one has failed. Each prints `ok` or `FAIL`, and the
+exit status is not 0 when one failed. The script reads the cluster and runs
+commands in that one session, as the researcher could. It removes the files that
+it creates. Its statements stay in the audit log, with the text `tre-live-check`.
+
+It prints what it does not cover as `SKIP (manual)`, with the number of the test:
+
+- What needs a browser: the rendered desktop, the clipboard, and the file routes
+  with a login cookie. From inside the session, the stream gateway refuses every
+  request because of where it comes from, so that says nothing about the routes.
+- What needs a second account: another user's session with a valid cookie, and a
+  user who is not on the list.
+- What changes the deployment or ends the session: a restart of the gateway or of
+  the session, the role after a stop, and a removal from the allowlist.
+- Whether the StorageClass encrypts, which only the storage provider can say.
