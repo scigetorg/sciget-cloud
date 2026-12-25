@@ -180,7 +180,7 @@ Roles in the TRE database:
   limit, temp-file limit, `VALID UNTIL` the maximum session lifetime. The hub
   sends its password to Postgres only as a SCRAM verifier.
 
-Postgres lets every role change two things about itself, and has no setting
+Of these, Postgres lets every role change two for itself, and has no setting
 that forbids either:
 
 - **Its statement timeout.** The timeout on the role is therefore only the
@@ -190,8 +190,7 @@ that forbids either:
   from the arrival of the client's message. A pass comes each minute or, when
   one is slow, later, so a statement runs for the limit and about a minute
   more. A connection whose statement is still there two minutes after that is
-  ended. While the hub is down, nothing cancels a statement before the session
-  ends.
+  ended. While the hub is down, nothing cancels a statement.
 - **Its password.** A password that a researcher sets works only from where
   the network policy admits a connection to the database (session pods, the
   hub and the load job), and only until the session stops, expires or starts

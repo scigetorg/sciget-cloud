@@ -51,8 +51,10 @@ def scram_verifier(password, salt=None, iterations=4096):
 
 def timeout_seconds(setting):
     """Seconds in a statementTimeout that the chart accepts, such as 30min."""
-    number, unit = re.fullmatch(r"([1-9][0-9]*)(s|min|h)", setting).groups()
-    return int(number) * TIMEOUT_UNITS[unit]
+    match = re.fullmatch(r"([1-9][0-9]*)(s|min|h)", setting)
+    if not match:
+        raise ValueError(f"statementTimeout {setting!r} is not a number with s, min or h")
+    return int(match[1]) * TIMEOUT_UNITS[match[2]]
 
 
 @dataclass(frozen=True)

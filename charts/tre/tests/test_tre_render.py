@@ -694,6 +694,7 @@ class RenderTest(unittest.TestCase):
         for statement in (
             "GRANT tre_reader TO tre_broker WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;",
             "GRANT pg_signal_backend, pg_use_reserved_connections TO tre_broker;",
+            "GRANT pg_read_all_stats TO tre_broker;",
             "ALTER ROLE tre_reader WITH NOLOGIN",
             "REVOKE ALL ON DATABASE %I FROM PUBLIC",
         ):

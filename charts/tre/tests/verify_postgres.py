@@ -254,11 +254,15 @@ async def main():
     endless = asyncio.create_task(asyncio.to_thread(
         refused, "a statement past the limit, with its own timeout off",
         lambda: execute(session, "SELECT pg_sleep(600)"), "57014"))
+    # Only sessions have the limit: a load by the owner runs for as long as it needs.
+    loading = asyncio.create_task(asyncio.to_thread(
+        one, connect("tre_owner", "PLAINTEXT-owner-0123456789-0123456789"), "SELECT count(*) FROM pg_sleep(5)"))
     await asyncio.sleep(2.5)
     check("the lenient broker leaves it", await hub.cancel_overdue() == [])
     check("the hub cancels only that statement",
           [(role, ended) for role, _, ended in await strict.cancel_overdue()] == [(frank.role, False)])
     await endless
+    check("the owner's statement past the limit runs to its end", await loading == 1)
     check("its connection and the idle one continue", one(session, "SELECT 1") == one(idle, "SELECT 1") == 1)
 
     # The fast path starts no statement, so its clock is the change of state.
@@ -288,7 +292,10 @@ async def main():
     check("the idle connection continues", one(idle, "SELECT 1") == 1)
 
     # Postgres lets every role set its own password. It is good for this session only.
+    lifetime = "SELECT rolvaliduntil FROM pg_roles WHERE rolname = CURRENT_USER"
+    until = one(idle, lifetime)
     execute(idle, "ALTER ROLE CURRENT_USER PASSWORD 'SELF-CHOSEN-0123456789'")
+    check("a self-set password leaves the lifetime as it was", one(idle, lifetime) == until)
     session = connect(frank.role, "SELF-CHOSEN-0123456789")
     refused("a self-set lifetime", lambda: execute(session, "ALTER ROLE CURRENT_USER VALID UNTIL 'infinity'"))
     # Not committed, the change keeps the lock on the role, which NOLOGIN needs.

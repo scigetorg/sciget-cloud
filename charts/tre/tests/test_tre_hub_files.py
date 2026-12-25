@@ -354,7 +354,7 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
         for setting, seconds in (("45s", 45), ("30min", 1800), ("2h", 7200)):
             self.assertEqual(tre_db.timeout_seconds(setting), seconds)
         for setting in ("0", "30", "0min", "30 min", "1d", "30min\n", ""):
-            with self.assertRaises(AttributeError, msg=setting):
+            with self.assertRaises(ValueError, msg=setting):
                 tre_db.timeout_seconds(setting)
         with self.assertRaises(KeyError):
             tre_db.SessionBroker("h", 1, "tre", None, {}, 3600)
