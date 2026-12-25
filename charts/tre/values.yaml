@@ -57,7 +57,7 @@ session:
   # Limits set on each session's database role. tempFileLimit is per server
   # process, and postgres.tempSize bounds all of them together. The chart refuses
   # limits with which one session could count for more than half of that volume:
-  # (connectionLimit + 8 parallel workers) x tempFileLimit.
+  # (min(connectionLimit, 92) + 8 parallel workers) x tempFileLimit.
   database:
     connectionLimit: 5
     statementTimeout: 30min
