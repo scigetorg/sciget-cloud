@@ -1770,8 +1770,8 @@ three are as sensitive as the data.
 ### Restore
 
 1. Turn ArgoCD's automatic sync of `tre` off, scale the controller and the page to 0, and suspend the backup. From
-   here on, start no backup by hand. A Job that runs goes on, and a Job whose pod failed waits to try again
-   with no pod at all, so go on only when both lists come without an error, every Job in the first is
+   here on, start no backup by hand. A Job that runs goes on, and a Job can wait to try again with no active
+   pod, so go on only when both lists come without an error, every Job in the first is
    `Complete` or `Failed`, and the second is empty:
 
    ```bash
@@ -1851,7 +1851,7 @@ than this contract, the note says so, and the contract holds.
 - `own_exports` must use `clock_timestamp()`, and one cutoff for the whole request, also when `deliver` waits
   for a lock across the full hour.
 - The age of a backup must be tested as `now - 6 hours < begun <= now`, so that a start in the future cannot
-  count. A clock of the database that goes back makes an older dump count again.
+  count. A clock of the database that goes back can make an older dump count again.
 - The start of a dump must be sent as a timestamp with its offset, `+00`, whatever the zone of the session.
 - After the rename the directory of the dumps must be synced, before the note.
 - The Jobs and pods of the backup must carry `app: airlock-backup`, also when an operator starts them.
