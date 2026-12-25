@@ -271,6 +271,9 @@ spec:
     spec:
       # A backup that failed is not tried again. The next one is an hour away.
       backoffLimit: 0
+      # An hour for a run that has the lock, and an hour for its own work. A run that hangs
+      # would otherwise keep every later one away.
+      activeDeadlineSeconds: 7200
       template:
         metadata:
           labels: *labels

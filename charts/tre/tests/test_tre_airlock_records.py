@@ -176,10 +176,12 @@ class AirlockRecordsTest(unittest.TestCase):
         spec = self.one("CronJob", "airlock-backup")["spec"]
         self.assertEqual((spec["schedule"], spec["concurrencyPolicy"]), ("0 * * * *", "Forbid"))
         self.assertEqual((self.job["spec"]["backoffLimit"], self.backup["spec"]["restartPolicy"]), (0, "Never"))
+        # Two hours: one for a run that has the lock, one for its own work. Two late backups are within the limit of 6 hours.
+        self.assertEqual(self.job["spec"]["activeDeadlineSeconds"], 7200)
 
-    def test_the_server_logs_no_statement_and_no_value(self):
+    def test_the_server_logs_no_error_and_no_statement(self):
         settings = dict(re.findall(r"(?m)^(\w+) = '?([^'#\n]*?)'?(?: *#.*)?$", (CHART / "files/airlock/postgresql.conf").read_text()))
-        self.assertLessEqual({"log_statement": "none", "log_min_error_statement": "panic", "log_error_verbosity": "terse",
+        self.assertLessEqual({"log_min_messages": "log", "log_statement": "none", "log_min_error_statement": "panic", "log_error_verbosity": "terse",
                               "ssl": "on", "password_encryption": "scram-sha-256"}.items(), settings.items())  # fmt: skip
         access = [line.split() for line in (CHART / "files/airlock/pg_hba.conf").read_text().splitlines() if line and not line.startswith("#")]
         network = [line for line in access if line[0] != "local"]

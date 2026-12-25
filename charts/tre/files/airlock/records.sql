@@ -1,130 +1,65 @@
 -- The records of the airlock and their rules. docs/tre-airlock.md, "Records", is the contract.
--- Runs on every start, in one transaction and before any client connects. The tables stay.
--- Everything else in the schema is dropped and made again, so that nothing of another
--- version of the chart survives, also not what a restored dump brought back.
+-- Runs on every start, in one transaction and before any client connects. The tables stay, if
+-- they are those of tables.sql. Everything else in the schema is dropped and made again, so
+-- that nothing of another version of the chart survives, also not what a restored dump brought back.
 \set VERBOSITY terse
 SET client_min_messages = warning;
 
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 CREATE SCHEMA IF NOT EXISTS airlock;
+ALTER SCHEMA airlock OWNER TO postgres;
 
 DO $$
 DECLARE command text;
 BEGIN
-  FOR command IN
+  -- The list is complete before the first command, because a command can take more than its own
+  -- object: a view can use a function, and a function the row of a view.
+  FOREACH command IN ARRAY ARRAY(
+    SELECT format('ALTER TABLE %s OWNER TO postgres', oid::regclass) FROM pg_class
+    WHERE relnamespace = 'airlock'::regnamespace AND relkind = 'r'
+    UNION ALL
     SELECT format('DROP TRIGGER %I ON %s', t.tgname, t.tgrelid::regclass)
     FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
     WHERE c.relnamespace = 'airlock'::regnamespace AND NOT t.tgisinternal
-  LOOP EXECUTE command; END LOOP;
-  FOR command IN
-    SELECT format('DROP ROUTINE %s', oid::regprocedure) FROM pg_proc WHERE pronamespace = 'airlock'::regnamespace
-  LOOP EXECUTE command; END LOOP;
-  FOR command IN
-    SELECT format('DROP VIEW %s', oid::regclass) FROM pg_class
+    UNION ALL
+    SELECT format('DROP VIEW IF EXISTS %s CASCADE', oid::regclass) FROM pg_class
     WHERE relnamespace = 'airlock'::regnamespace AND relkind = 'v'
-  LOOP EXECUTE command; END LOOP;
+    UNION ALL
+    SELECT format('DROP ROUTINE IF EXISTS %s CASCADE', oid::regprocedure) FROM pg_proc
+    WHERE pronamespace = 'airlock'::regnamespace
+  ) LOOP EXECUTE command; END LOOP;
 END $$;
 
-CREATE TABLE IF NOT EXISTS airlock.generation (
-  id      integer PRIMARY KEY,
-  cluster bigint NOT NULL,
-  reason  text NOT NULL,
-  at      timestamptz NOT NULL DEFAULT clock_timestamp()
-);
-CREATE TABLE IF NOT EXISTS airlock.export (
-  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  submission_id uuid NOT NULL UNIQUE,
-  generation    integer NOT NULL REFERENCES airlock.generation,
-  requester     text NOT NULL,
-  session_role  text NOT NULL CHECK (session_role ~ '^tre_s_[0-9a-f]{24}_[0-9a-f]{8}$'),
-  submitted_at  timestamptz NOT NULL,
-  entrypoint    text NOT NULL CHECK (entrypoint IN ('psql', 'python3')),
-  purpose       text NOT NULL,
-  code          bytea NOT NULL CHECK (octet_length(code) BETWEEN 1 AND 32768),
-  at            timestamptz NOT NULL DEFAULT clock_timestamp()
-);
-CREATE TABLE IF NOT EXISTS airlock.execution (
-  export_id       uuid PRIMARY KEY REFERENCES airlock.export,
-  execution       text NOT NULL UNIQUE CHECK (execution ~ '^[0-9a-f]{32}$'),
-  audit_file      text NOT NULL,
-  image           text NOT NULL CHECK (image ~ '@sha256:[0-9a-f]{64}$'),
-  data            jsonb NOT NULL,
-  template_sha256 bytea NOT NULL CHECK (octet_length(template_sha256) = 32),
-  deadline        timestamptz NOT NULL,
-  at              timestamptz NOT NULL DEFAULT clock_timestamp()
-);
-CREATE TABLE IF NOT EXISTS airlock.result (
-  export_id     uuid PRIMARY KEY REFERENCES airlock.execution,
-  job_uid       uuid,
-  pod_uid       uuid,
-  pod_addresses inet[],
-  exit_code     integer,
-  started_at    timestamptz,
-  finished_at   timestamptz,
-  data_after    jsonb,
-  log           bytea,
-  at            timestamptz NOT NULL DEFAULT clock_timestamp()
-);
-CREATE TABLE IF NOT EXISTS airlock.check_result (
-  export_id      uuid PRIMARY KEY REFERENCES airlock.result,
-  checker_sha256 bytea NOT NULL CHECK (octet_length(checker_sha256) = 32),
-  findings       jsonb NOT NULL CHECK (jsonb_typeof(findings) = 'array'),
-  at             timestamptz NOT NULL DEFAULT clock_timestamp()
-);
-CREATE TABLE IF NOT EXISTS airlock.output (
-  export_id uuid NOT NULL REFERENCES airlock.check_result,
-  number    integer NOT NULL CHECK (number BETWEEN 1 AND 10),
-  name      text NOT NULL CHECK (name ~ '^[a-z0-9][a-z0-9_-]{0,63}[.](csv|json)$'),
-  content   bytea NOT NULL CHECK (octet_length(content) BETWEEN 1 AND 262144),
-  PRIMARY KEY (export_id, number),
-  UNIQUE (export_id, name)
-);
-CREATE TABLE IF NOT EXISTS airlock.failure (
-  export_id uuid PRIMARY KEY REFERENCES airlock.export,
-  reason    text NOT NULL CHECK (reason IN ('code', 'code-failed', 'time-limit', 'files', 'form', 'columns',
-                                            'values', 'small-count', 'evidence', 'data-changed', 'system')),
-  detail    text NOT NULL,
-  at        timestamptz NOT NULL DEFAULT clock_timestamp()
-);
-CREATE TABLE IF NOT EXISTS airlock.bundle (
-  export_id uuid PRIMARY KEY REFERENCES airlock.check_result,
-  manifest  text NOT NULL,
-  at        timestamptz NOT NULL DEFAULT clock_timestamp()
-);
-CREATE TABLE IF NOT EXISTS airlock.bundle_view (
-  id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  export_id       uuid NOT NULL REFERENCES airlock.bundle,
-  manifest_sha256 bytea NOT NULL,
-  page_sha256     bytea NOT NULL CHECK (octet_length(page_sha256) = 32),
-  reviewer        text NOT NULL,
-  at              timestamptz NOT NULL DEFAULT clock_timestamp(),
-  UNIQUE (id, export_id, reviewer)
-);
-CREATE TABLE IF NOT EXISTS airlock.decision (
-  view_id   uuid PRIMARY KEY,
-  export_id uuid NOT NULL,
-  reviewer  text NOT NULL,
-  verdict   text NOT NULL CHECK (verdict IN ('approve', 'reject')),
-  code      text CHECK (code IN ('small-cells', 'dates', 'identifiers', 'too-many-rows', 'purpose-unclear', 'ask-the-reviewer')),
-  reason    text NOT NULL CHECK (length(reason) BETWEEN 10 AND 2000),
-  at        timestamptz NOT NULL DEFAULT clock_timestamp(),
-  CHECK ((verdict = 'approve') = (code IS NULL)),
-  UNIQUE (export_id, verdict),
-  FOREIGN KEY (view_id, export_id, reviewer) REFERENCES airlock.bundle_view (id, export_id, reviewer)
-);
-CREATE TABLE IF NOT EXISTS airlock.delivery (
-  id        uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  export_id uuid NOT NULL,
-  number    integer NOT NULL,
-  at        timestamptz NOT NULL DEFAULT clock_timestamp(),
-  FOREIGN KEY (export_id, number) REFERENCES airlock.output
-);
-CREATE TABLE IF NOT EXISTS airlock.backup (
-  sha256     bytea PRIMARY KEY CHECK (octet_length(sha256) = 32),
-  generation integer NOT NULL REFERENCES airlock.generation,
-  begun      timestamptz NOT NULL,
-  at         timestamptz NOT NULL DEFAULT clock_timestamp()
-);
+-- The columns and constraints of each table in the first schema of the search_path.
+CREATE TEMP VIEW shape AS
+SELECT c.relname AS name,
+  ARRAY(SELECT concat_ws(' ', a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attidentity, a.attgenerated,
+                         a.attcollation::regcollation, pg_get_expr(d.adbin, d.adrelid))
+        FROM pg_attribute a LEFT JOIN pg_attrdef d ON (d.adrelid, d.adnum) = (a.attrelid, a.attnum)
+        WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum) AS columns,
+  ARRAY(SELECT concat_ws(' ', k.conname, pg_get_constraintdef(k.oid))
+        FROM pg_constraint k WHERE k.conrelid = c.oid ORDER BY k.conname) AS constraints
+FROM pg_class c WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind = 'r';
+
+-- CREATE TABLE IF NOT EXISTS leaves a table alone that is there, however it looks. So each one
+-- is compared with what the same text makes in an empty schema.
+CREATE SCHEMA airlock_copy;
+SET search_path = airlock_copy;
+\ir tables.sql
+CREATE TEMP TABLE wanted AS TABLE shape;
+DROP SCHEMA airlock_copy CASCADE;
+SET search_path = airlock;
+\ir tables.sql
+DO $$
+DECLARE names text;
+BEGIN
+  SELECT string_agg(w.name, ', ' ORDER BY w.name) INTO names
+  FROM wanted w LEFT JOIN shape s ON s.name = w.name WHERE s IS DISTINCT FROM w;
+  IF names IS NOT NULL THEN
+    RAISE EXCEPTION 'airlock: not the columns and constraints that this version of the chart gives to: %', names;
+  END IF;
+END $$;
+RESET search_path;
 
 CREATE FUNCTION airlock.refuse_change() RETURNS trigger LANGUAGE plpgsql AS $f$
 BEGIN
@@ -452,13 +387,16 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $f$ SELECT airlock.decide($1, $2, $3, 'reject', $4, $5) $f$;
 
 -- Only a refusal for want of a backup has the SQLSTATE 55000, and it comes last: before
--- that, the caller has shown that the file is theirs.
+-- that, the caller has shown that the file is theirs. What exists for them is asked at the
+-- start of the request, as own_exports does, and everything else behind the lock.
 CREATE FUNCTION airlock.deliver(target uuid, person text, file integer)
 RETURNS TABLE (delivery uuid, name text, content bytea)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
-DECLARE s airlock.export_state := airlock.enter_export(target);
+DECLARE
+  cutoff timestamptz := date_trunc('hour', clock_timestamp(), 'UTC');
+  s airlock.export_state := airlock.enter_export(target);
 BEGIN
-  IF person IS DISTINCT FROM s.requester OR s.checked_at < s.shown_from THEN
+  IF person IS DISTINCT FROM s.requester OR cutoff < s.shown_from THEN
     RAISE EXCEPTION 'airlock: no such export';
   END IF;
   IF NOT s.window_open THEN RAISE EXCEPTION 'airlock: this export is %', s.state; END IF;
@@ -489,9 +427,12 @@ END $f$;
 
 -- A login role reads everything and writes through functions only. Each function is granted
 -- with the unit of the contract that first calls it.
-REVOKE ALL ON ALL FUNCTIONS IN SCHEMA airlock FROM PUBLIC;
-REVOKE ALL ON SCHEMA airlock FROM PUBLIC, airlock_controller, airlock_web, airlock_backup;
-REVOKE ALL ON ALL TABLES IN SCHEMA airlock FROM PUBLIC, airlock_controller, airlock_web, airlock_backup;
+\set everyone 'PUBLIC, airlock_controller, airlock_web, airlock_backup'
+ALTER DEFAULT PRIVILEGES IN SCHEMA airlock REVOKE ALL ON FUNCTIONS FROM :everyone;
+ALTER DEFAULT PRIVILEGES IN SCHEMA airlock REVOKE ALL ON TABLES FROM :everyone;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA airlock FROM :everyone CASCADE;
+REVOKE ALL ON ALL TABLES IN SCHEMA airlock FROM :everyone CASCADE;
+REVOKE ALL ON SCHEMA airlock FROM :everyone CASCADE;
 GRANT USAGE ON SCHEMA airlock TO airlock_controller, airlock_web, airlock_backup;
 GRANT SELECT ON ALL TABLES IN SCHEMA airlock TO airlock_controller, airlock_web, airlock_backup;
 GRANT EXECUTE ON FUNCTION airlock.note_backup TO airlock_backup;

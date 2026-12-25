@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from docker_postgres import CHART, docker, make_readable
 
 ROLES = ("airlock_controller", "airlock_web", "airlock_backup")
+# Seconds for one container that ends by itself.
+DEADLINE = 120
 # As the Service in the cluster.
 HOST = "airlock-postgres"
 
@@ -55,6 +57,10 @@ class Airlock:
         status, output = self.bootstrap(data)
         if status:
             raise AssertionError(f"the bootstrap failed: {output}")
+        self.serve(data)
+
+    def serve(self, data="data"):
+        """The server without a bootstrap."""
         docker("run", "-d", "--name", self.name, "--network", self.name, "--network-alias", HOST, *self.server_args(data),
                "--entrypoint", "postgres", self.image, "-c", "config_file=/opt/airlock-postgres/postgresql.conf")  # fmt: skip
         docker("exec", self.name, "bash", "-c",
@@ -84,7 +90,7 @@ class Airlock:
         )  # fmt: skip
         if not wait:
             return process
-        output, _ = process.communicate()
+        output, _ = process.communicate(timeout=DEADLINE)
         return process.returncode, output
 
     def backup(self, *args, volume="backup", **options):
@@ -114,10 +120,10 @@ def airlock_postgres(image):
             docker("volume", "create", "--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt", "o=size=48m", volumes[-1])
             docker("run", "-d", "--name", f"{name}-hold", "-v", f"{volumes[-1]}:/small", "--entrypoint", "bash", image, "-c",
                    "chown 999:999 /small && touch /small/.keep && sleep infinity")  # fmt: skip
-            # The owners that fsGroup gives the volumes, and the files that cert-manager and the kubelet produce.
+            # The owners that fsGroup gives the volumes (Docker resets that of an empty one), and the files that cert-manager and the kubelet produce.
             mounts = [arg for volume in volumes[:-1] for arg in ("-v", f"{volume}:/v/{volume.removeprefix(name + '-')}")]
             docker("run", "--rm", *mounts, "--entrypoint", "bash", image, "-ec",
-                   "chown 999:999 /v/*; cd /v/tls; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256"
+                   "chown 999:999 /v/*; touch /v/backup/.keep; cd /v/tls; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256"
                    " -nodes -days 2 -subj /CN=airlock-postgres -keyout tls.key -out tls.crt 2>/dev/null;"
                    " chown 0:999 tls.*; chmod 0440 tls.*")  # fmt: skip
             status, output = airlock.bootstrap()
@@ -126,6 +132,11 @@ def airlock_postgres(image):
             airlock.start()
             yield airlock
         finally:
+            # A client that hangs or was killed is among them.
             left = docker("ps", "-aq", "--filter", f"name={name}").split()
+            errors = ""
             for command in (["rm", "-fv", *left], ["volume", "rm", *volumes], ["network", "rm", name]):
-                subprocess.run(["docker", *command], capture_output=True, check=False)
+                done = subprocess.run(["docker", *command], text=True, capture_output=True, check=False, timeout=DEADLINE)
+                errors += done.stderr if done.returncode else ""
+            if errors:
+                raise AssertionError(f"the cleanup failed: {errors}")

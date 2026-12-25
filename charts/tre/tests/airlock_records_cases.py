@@ -242,6 +242,10 @@ def both(first, second, end="commit", meanwhile=lambda: None):
     return waited, outcome[0]
 
 
+def delivered(export):
+    return [at for (at,) in rows("SELECT at FROM airlock.delivery WHERE export_id = %s ORDER BY at", export.id)]
+
+
 def pairs():
     """Each two operations on one export, in both orders of commit, from every state in which the first is allowed."""
     operations = [*ALLOWED, "recover"]
@@ -261,14 +265,19 @@ def pairs():
                     note()
                     # `recover` is called once for the generation that its caller saw. A call for a decision has its view.
                     calls = [export.arguments(operation) for operation in (first, second)]
-                    waited, refusal = both(*calls, end=end)
+                    deliveries = delivered(export)
+                    waited, refusal = both(*calls, end=end, meanwhile=lambda: set_clock(NOON + 3 * HOUR))
                     between = after(state, first) if end == "commit" else state
                     old = end == "commit" and first == "recover"
                     expected = None if old else after(between, second)
                     found = export.state
+                    # Each download that was committed is on record, with the time behind its lock.
+                    deliveries += [NOON + 2 * HOUR] * (first == "deliver" and end == "commit") + [NOON + 3 * HOUR] * (second == "deliver" and expected is not None)
+                    recorded = delivered(export) == deliveries and export.row()[3] == min(deliveries, default=None)
                     count += 1
-                    if not waited or (refusal is None) != (expected is not None) or found != (expected or between):
-                        wrong.append(f"{state}: {first} ({end}), then {second}: waited {waited}, {refusal}, {found}, expected {expected or between}")
+                    if not waited or (refusal is None) != (expected is not None) or found != (expected or between) or not recorded:
+                        wrong.append(f"{state}: {first} ({end}), then {second}: waited {waited}, {refusal}, {found}, expected {expected or between}, "
+                                     f"deliveries on record: {recorded}")
     check(f"{count} pairs of operations on one export: the second waits, and goes by the state that it finds", not wrong and count > 200, wrong[:9])
 
 
@@ -499,10 +508,11 @@ def windows():
 
 def waiting_across_a_deadline():
     """The clock is read behind the lock, and what it says goes into the row."""
-    for state, operation, start, deadline, passes in (
-        ("in review", "approve", REVIEW - TICK, REVIEW, False), ("in review", "reject", REVIEW - TICK, REVIEW, False),
-        ("approved", "deliver", DOWNLOAD - TICK, DOWNLOAD, False), ("approved", "reject", DOWNLOAD - TICK, DOWNLOAD, False),
-        ("approved", "deliver", HOUR - TICK, HOUR, True),
+    for state, operation, start, deadline, reason in (
+        ("in review", "approve", REVIEW - TICK, REVIEW, "is expired"), ("in review", "reject", REVIEW - TICK, REVIEW, "is expired"),
+        ("approved", "deliver", DOWNLOAD - TICK, DOWNLOAD, "is expired"), ("approved", "reject", DOWNLOAD - TICK, DOWNLOAD, "is expired"),
+        # What exists for its requester is asked at the start of the request, before the wait.
+        ("approved", "deliver", HOUR - TICK, HOUR, "no such export"), ("approved", "deliver", HOUR, HOUR + TICK, None),
     ):
         set_clock(NOON)
         make_room()
@@ -513,8 +523,8 @@ def waiting_across_a_deadline():
         holder = "open_view", (export.id, "reviewer-3", PAGE)
         waited, refusal = both(holder, call_, meanwhile=lambda: set_clock(NOON + deadline))
         what = f"{operation} waits from one microsecond before {deadline} until then"
-        check(what + (": it is allowed now" if passes else ": it is refused"), waited and (refusal is None) == passes, refusal)
-        if passes:
+        check(f"{what}: {reason or 'allowed'}", waited and (refusal is None if reason is None else reason in str(refusal)), refusal)
+        if reason is None:
             check("and its row has the time behind the lock", one("SELECT at FROM airlock.delivery WHERE export_id = %s", export.id) == NOON + deadline)
     set_clock(NOON)
     make_room()
@@ -602,15 +612,21 @@ def what_the_requester_sees():
         make_room()
         return make()
 
+    def download(export):
+        """The name and the bytes, or the refusal."""
+        found = []
+        refusal = error(lambda: found.extend(call("deliver", export.id, export.person, 1)))
+        return refusal or (found[0][1], bytes(found[0][2]))
+
     # An export of this hour does not exist, however it stands.
     received = {moment: at(moment, lambda: Export("approved")) for moment in (NOON, hour - TICK, hour, hour + TICK)}
     for now, visible in ((hour - TICK, set()), (hour, {NOON, hour - TICK}), (hour + HOUR - TICK, {NOON, hour - TICK}), (hour + HOUR, set(received))):
         set_clock(now)
         note()
         listed = {moment for moment, export in received.items() if export.shown() is not None}
-        downloads = {moment for moment, export in received.items()
-                     if "no such export" not in str(error(lambda: call("deliver", export.id, export.person, 1)))}  # fmt: skip
-        check(f"at {now:%H:%M:%S.%f} the list and the download know those from before the full hour", listed == downloads == visible, (listed, downloads))
+        downloads = {moment: download(export) for moment, export in received.items()}
+        check(f"at {now:%H:%M:%S.%f} the list and the download know those from before the full hour", listed == visible and downloads
+              == {moment: sorted(Export.OUTPUTS)[0] if moment in visible else "P0001 airlock: no such export" for moment in received}, (listed, downloads))
 
     # What a program can time shows from the next full hour on.
     for operation, shown in (("fail_running", ("failed", "code-failed")), ("finish", ("in review", None))):

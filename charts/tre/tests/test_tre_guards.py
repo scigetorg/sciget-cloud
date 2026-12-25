@@ -129,6 +129,8 @@ REFUSED = [
     ("useExistingSecrets", "false", "useExistingSecrets"),
     *(("airlock.enabled", value, "airlock") for value in ("false", "true", 1)),
     *((f"airlock.{name}", value, name) for name in ("dataSize", "backupSize") for value in ("", "500Mi", "20G", "20", 20, "20Gi\n")),
+    # More than the guard can multiply and Kubernetes can hold.
+    *((f"airlock.{name}", value, name) for name in ("dataSize", "backupSize") for value in ("1000000000Gi", "1000000Ti", "8796093022208Ti")),
     # The hub calculates with these.
     *((f"jupyterhub.cull.{name}", value, name) for name, value in (
         ("timeout", "0x1000"), ("timeout", "3600"), ("maxAge", "43200"), ("every", "300"), ("maxAge", 43200.5))),
@@ -514,6 +516,7 @@ class GuardTest(unittest.TestCase):
             ("19Gi", "80Gi", "airlock.dataSize must be at least 20Gi"), ("1Gi", "80Gi", "airlock.dataSize must be at least 20Gi"),
             ("20Gi", "79Gi", "must be at least four times airlock.dataSize"), ("1Ti", "4095Gi", "must be at least four times airlock.dataSize"),
             ("21Gi", "80Gi", "must be at least four times airlock.dataSize"),
+            ("249999Ti", "999996Ti", None), ("249999999Gi", "999999996Gi", None),
         ):  # fmt: skip
             for enabled in (True, False):
                 for schema in ((), (NO_SCHEMA,)):
@@ -523,6 +526,13 @@ class GuardTest(unittest.TestCase):
                         self.assertEqual(result.returncode == 0, message is None or not enabled, result.stderr)
                         if result.returncode:
                             self.assertIn(message, result.stderr)
+
+    def test_the_sizes_of_the_airlock_cannot_overflow(self):
+        """The data is 2^62 MiB, and four times that is 0 in 64 bits."""
+        for schema, message in (((), "values don't meet the specifications of the schema"), ((NO_SCHEMA,), "airlock.dataSize must be set, as a text that matches")):
+            result = helm_template(VALID_VALUES | {"airlock": {"enabled": True, "dataSize": "4503599627370496Gi", "backupSize": "1Gi"}}, *schema)
+            self.assertNotEqual(result.returncode, 0, "the chart rendered")
+            self.assertIn(message, result.stderr)
 
     def test_the_secrets_of_the_airlock(self):
         on = SOPS_VALUES | {"airlock": {"enabled": True}, "secrets": SECRETS | AIRLOCK_SECRETS}

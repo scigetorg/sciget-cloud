@@ -6,13 +6,16 @@ and grants. Runs airlock_records_cases.py, with grants of its own, on a clock th
 sets. Then it makes real backups, breaks some of them, and restores one into a new cluster.
 Needs Docker. Contract: docs/tre-airlock.md, unit 2.
 """
+import hashlib
 import re
 import subprocess
 import sys
 import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
 
 import yaml
-from docker_airlock import ROLES, airlock_postgres
+from docker_airlock import DEADLINE, ROLES, airlock_postgres
 from docker_postgres import CHART, docker
 
 DOCS = CHART.parents[1] / "docs"
@@ -121,8 +124,12 @@ def weak_passwords(airlock):
         check("the backup refuses a weak password", status == 1 and "PGPASSWORD must have at least 32 characters" in output, output)
 
 
-def rules(airlock, hub_image):
-    """airlock_records_cases.py, on a database whose clock a test sets."""
+def rules(airlock):
+    """airlock_records_cases.py, in the hub's image, on a database whose clock a test sets."""
+    hub = yaml.safe_load((CHART / "values.yaml").read_text())["jupyterhub"]["hub"]["image"]
+    cases = airlock.files / "airlock_records_cases.py"
+    cases.write_text((CHART / "tests" / cases.name).read_text())
+    cases.chmod(0o644)
     airlock.psql("CREATE DATABASE clocked", "postgres")
     airlock.psql("""CREATE TABLE public.clock (frozen timestamptz); INSERT INTO public.clock VALUES (now());
       GRANT USAGE ON SCHEMA public TO PUBLIC; GRANT SELECT ON public.clock TO PUBLIC;
@@ -133,7 +140,7 @@ def rules(airlock, hub_image):
            "--single-transaction", "-f", "/opt/airlock-postgres/records.sql")  # fmt: skip
     done = subprocess.run(
         ["docker", "run", "--rm", "--name", f"{airlock.name}-cases", "--network", "none", "--user", "999:999",
-         "-v", f"{airlock.volume('run')}:/var/run/postgresql", "-v", f"{airlock.files}:/files:ro", "--entrypoint", "python3", hub_image,
+         "-v", f"{airlock.volume('run')}:/var/run/postgresql", "-v", f"{airlock.files}:/files:ro", "--entrypoint", "python3", f"{hub['name']}:{hub['tag']}",
          "-B", "/files/airlock_records_cases.py"],
         text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
     )  # fmt: skip
@@ -181,17 +188,19 @@ STATES = ("submitted", "running", "failed", "in review", "rejected", "approved",
 DELIVER = "SELECT encode(d.content, 'escape') FROM airlock.export e, airlock.deliver(e.id, e.requester, 1) d WHERE e.id = '{}'"
 NOTES = "SELECT count(*) FROM airlock.backup"
 # In front of the real programs, by PATH.
-REAL = "/usr/lib/postgresql/16/bin/pg_dump"
-CUT = f'#!/usr/bin/env bash\n{REAL} "$@" && truncate --size=$(($(stat --format=%s new.tmp) / 2)) new.tmp\n'
-HELD = f'#!/usr/bin/env bash\ntouch held\nwhile [ ! -e go ]; do sleep 0.1; done\nrm held go\nexec {REAL} "$@"\n'
+REAL = "/usr/lib/postgresql/16/bin"
+CUT = f'{REAL}/pg_dump "$@" && truncate --size=$(($(stat --format=%s new.tmp) / 2)) new.tmp'
+HELD = f'touch held; for i in $(seq 600); do [ ! -e go ] || {{ rm held go; exec {REAL}/pg_dump "$@"; }}; sleep 0.1; done; exit 1'
+# The database says that the backup starts at $START.
+CLOCK = f'out=$({REAL}/psql "$@") || exit; sed -E "s/[0-9]{{8}}T[0-9]{{6}}Z/$START/" <<<"$out"'
 
 
-def with_stub(airlock, name, text):
-    """docker run arguments that put another pg_dump in front of the real one."""
-    directory = airlock.files / name
+def with_stub(airlock, program, text):
+    """docker run arguments that put a script in front of one program."""
+    directory = airlock.files / f"stub-{program}-{hashlib.sha256(text.encode()).hexdigest()[:8]}"
     directory.mkdir(exist_ok=True)
-    (directory / "pg_dump").write_text(text)
-    for path in (directory, directory / "pg_dump"):
+    (directory / program).write_text(f"#!/usr/bin/env bash\n{text}\n")
+    for path in (directory, directory / program):
         path.chmod(0o755)
     return "-v", f"{directory}:/stub:ro", "-e", "PATH=/stub:/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/16/bin"
 
@@ -207,9 +216,16 @@ def dumps(airlock, volume="backup"):
 
 def hold(airlock):
     """Start a backup that stops before its dump, and wait until it is there."""
-    held = airlock.backup(*with_stub(airlock, "held", HELD), wait=False)
+    held = airlock.backup(*with_stub(airlock, "pg_dump", HELD), wait=False)
     on_volume(airlock, "for i in $(seq 300); do [ -e held ] && exit; sleep 0.1; done; exit 1")
     return held
+
+
+def fill_database(airlock):
+    """Records that a dump cannot make smaller."""
+    airlock.psql("""INSERT INTO airlock.export (submission_id, generation, requester, session_role, submitted_at, entrypoint, purpose, code)
+      SELECT gen_random_uuid(), 1, 'bulk', 'tre_s_' || repeat('0', 24) || '_' || repeat('0', 8), now(), 'psql', 'x',
+        (SELECT string_agg(sha256((g || '.' || i)::bytea), '') FROM generate_series(1, 1000) i) FROM generate_series(1, 400) g""")  # fmt: skip
 
 
 def backups(airlock):
@@ -222,12 +238,8 @@ def backups(airlock):
           and recorded == f"{name.removeprefix('airlock-').removesuffix('.dump')}|1|t" and name.endswith(f"-{actual}.dump"), (output, name, recorded))  # fmt: skip
     check("and ends with the space that is left", re.search(r" \d[\d.]*[KMGT] left\n$", output) is not None, output)
 
-    # Records that a dump cannot make smaller.
-    airlock.psql("""INSERT INTO airlock.export (submission_id, generation, requester, session_role, submitted_at, entrypoint, purpose, code)
-      SELECT gen_random_uuid(), 1, 'bulk', 'tre_s_' || repeat('0', 24) || '_' || repeat('0', 8), now(), 'psql', 'x',
-        (SELECT string_agg(sha256((g || '.' || i)::bytea), '') FROM generate_series(1, 1000) i) FROM generate_series(1, 400) g""")  # fmt: skip
-
-    status, output = airlock.backup(*with_stub(airlock, "cut", CUT))
+    fill_database(airlock)
+    status, output = airlock.backup(*with_stub(airlock, "pg_dump", CUT))
     check("a dump that was cut in half gets no name and no note", status != 0 and dumps(airlock) == [name] and airlock.psql(NOTES) == "1", output)
 
     first = hold(airlock)
@@ -235,7 +247,7 @@ def backups(airlock):
     time.sleep(3)
     check("a second backup waits for the first", second.poll() is None and first.poll() is None and airlock.psql(NOTES) == "1")
     on_volume(airlock, "touch go")
-    outputs = [process.communicate()[0] for process in (first, second)]
+    outputs = [process.communicate(timeout=DEADLINE)[0] for process in (first, second)]
     order = airlock.psql("SELECT bool_and(ok) FROM (SELECT begun >= date_trunc('second', lag(at) OVER (ORDER BY at)) AS ok FROM airlock.backup) x")
     check("two backups started together both end, one after the other", (first.returncode, second.returncode) == (0, 0)
           and airlock.psql(NOTES) == "3" and order == "t" and len(dumps(airlock)) == 2, outputs)  # fmt: skip
@@ -245,15 +257,16 @@ def backups(airlock):
     waiting = airlock.backup(wait=False)
     time.sleep(1)
     docker("kill", killed.args[killed.args.index("--name") + 1])
-    killed.communicate()
-    output, _ = waiting.communicate()
+    killed.communicate(timeout=DEADLINE)
+    output, _ = waiting.communicate(timeout=DEADLINE)
     check("a backup that was killed holds nobody up, and leaves nothing", waiting.returncode == 0
           and "new.tmp" not in on_volume(airlock, "rm -f held; ls"), output)  # fmt: skip
 
     fake = [f"airlock-202601{day:02}T{hour:02}0000Z-{'0' * 64}.dump" for day in range(1, 10) for hour in (1, 2, 3)]
     on_volume(airlock, f"touch other.dump {' '.join(fake)}")
     before = set(dumps(airlock))
-    airlock.backup()
+    # Also when a program that could choose among the dumps fails.
+    airlock.backup(*with_stub(airlock, "sort", "exit 1"))
     found = dumps(airlock)
     [new] = set(found) - before
     ours = sorted((before | {new}) - {"other.dump"})
@@ -262,14 +275,55 @@ def backups(airlock):
     check("it keeps the last two, the last one of each of the last 7 days, and what is no dump of its own", set(found) == expected, found)
     on_volume(airlock, "rm other.dump airlock-202601*")
 
+    for what, program, text in (("the free space cannot be read", "df", "exit 1"), ("the free space is no number", "df", ""),
+                                ("the order of the dumps cannot be read", "cat", "exit 1")):  # fmt: skip
+        before, notes = dumps(airlock), airlock.psql(NOTES)
+        status, output = airlock.backup(*with_stub(airlock, program, text))
+        check(f"when {what}, the backup fails and removes nothing", status != 0 and dumps(airlock) == before and airlock.psql(NOTES) == notes, output)
+
+    newest = ("SELECT to_char(begun AT TIME ZONE 'UTC', 'YYYYMMDD\"T\"HH24MISS\"Z\"') || '-' || encode(sha256, 'hex'), at - begun < interval '1 minute' "
+              "FROM airlock.backup ORDER BY at DESC LIMIT 1")  # fmt: skip
+    before = set(dumps(airlock))
+    status, output = airlock.backup("-e", "PGTZ=Australia/Brisbane")
+    [new] = set(dumps(airlock)) - before
+    check("the start is on record in UTC, whatever the zone of the client", status == 0
+          and airlock.psql(newest) == f"{new.removeprefix('airlock-').removesuffix('.dump')}|t", (output, airlock.psql(newest)))  # fmt: skip
+
+    before, notes = set(dumps(airlock)), airlock.psql(NOTES)
+    status, output = airlock.backup(*with_stub(airlock, "sync", '[ "$*" != . ] || exit 1; exec /usr/bin/sync "$@"'))
+    [new] = set(dumps(airlock)) - before
+    check("a dump whose name is not certain to stay on the disk is verified and gets no note", status != 0 and airlock.psql(NOTES) == notes
+          and on_volume(airlock, f"sha256sum {new}").split()[0] in new, output)  # fmt: skip
+
+
+def order_of_the_dumps(airlock):
+    """It is the order in which they ended, also when the clock of the database says something else."""
+    clock = with_stub(airlock, "psql", CLOCK)
+
+    def run(start):
+        # Another content, so that the dump has another hash.
+        airlock.psql(f"INSERT INTO airlock.backup VALUES (sha256('{time.monotonic()}'), 1, now())")
+        before = set(dumps(airlock))
+        status, output = airlock.backup(*clock, "-e", f"START={start}")
+        new = set(dumps(airlock)) - before
+        check(f"a backup that starts at {start} is there when it has ended", status == 0 and len(new) == 1, output)
+        return [*new, "none"][0]
+
+    ended = [run(start) for start in ("20260310T100000Z", "20260310T110000Z", "20260310T105900Z", "20260310T105800Z", *["20260309T000000Z"] * 5)]
+    found = [name for name in dumps(airlock) if name.startswith("airlock-202603")]
+    # The last two, and the last one of the day before in that order.
+    check("the last two that ended stay, and the last one that ended of each day", set(found) == {ended[3], *ended[-2:]}, (ended, found))
+    on_volume(airlock, "rm airlock-202603*")
+
 
 def a_full_volume(airlock):
+    fill_database(airlock)
     size = int(airlock.psql("SELECT pg_database_size('airlock')"))
     volume, need = 48 * 2**20, size * 3 // 2
     names = [f"airlock-2026010{day}T000000Z-{'0' * 64}.dump" for day in range(1, 5)]
 
-    def fill(count, share):
-        on_volume(airlock, "rm -f *", "small")
+    def fill(count, share, order=""):
+        on_volume(airlock, f"rm -f *; printf '%s\\n' {order} >order", "small")
         on_volume(airlock, f"for name in {' '.join(names[:count])}; do head -c {int((volume - need) * share)} /dev/zero > $name; done", "small")
 
     notes = airlock.psql(NOTES)
@@ -277,6 +331,9 @@ def a_full_volume(airlock):
     status, output = airlock.backup(volume="small")
     check("a volume without room keeps the last two, and the backup fails", status != 0 and "no room for a dump" in output
           and dumps(airlock, "small") == names[1:3] and airlock.psql(NOTES) == notes, (output, dumps(airlock, "small")))  # fmt: skip
+    fill(3, 0.6, f"{names[2]} {names[0]} {names[1]}")
+    airlock.backup(volume="small")
+    check("the one that ended first goes first", dumps(airlock, "small") == names[:2], dumps(airlock, "small"))
     fill(4, 0.45)
     status, output = airlock.backup(volume="small")
     found = dumps(airlock, "small")
@@ -291,6 +348,8 @@ def restore(airlock, source):
 
 
 def recovery(airlock):
+    fill_database(airlock)
+    airlock.backup()  # Without one, nothing is delivered.
     ids = dict(line.split("|") for line in airlock.psql(MAKE + "\n".join(f"SELECT '{state}', pg_temp.make('{state}');" for state in STATES)).splitlines())
     facts = "SELECT s.id, s.state, s.first_delivery, md5(b.manifest) FROM airlock.export_state s LEFT JOIN airlock.bundle b ON b.export_id = s.id ORDER BY 1"
     before, functions = airlock.psql(facts), airlock.psql(FUNCTIONS)
@@ -348,7 +407,7 @@ def recovery(airlock):
     held = hold(airlock)
     airlock.psql("SELECT airlock.recover(2, 'during a backup')")
     on_volume(airlock, "touch go")
-    output, _ = held.communicate()
+    output, _ = held.communicate(timeout=DEADLINE)
     check("a backup during a recovery gets no note", held.returncode != 0 and "not a backup of the newest generation" in output, output)
     approved = airlock.psql(MAKE + "SELECT pg_temp.make('approved')")
     refused(airlock, "a download after it", "no recent backup", DELIVER.format(approved))
@@ -359,28 +418,92 @@ def recovery(airlock):
     refused(airlock, "a download of what was released before it", "this export is", DELIVER.format(ids["released"]))
 
 
+def leftovers(airlock):
+    """What a volume or a dump can bring along. Each start leaves only what the chart gives, or refuses."""
+    fill_database(airlock)
+    airlock.psql("""ALTER DEFAULT PRIVILEGES IN SCHEMA airlock GRANT EXECUTE ON FUNCTIONS TO airlock_web, PUBLIC;
+      ALTER DEFAULT PRIVILEGES IN SCHEMA airlock GRANT INSERT ON TABLES TO airlock_web;
+      ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO airlock_controller""")  # fmt: skip
+    airlock.stop()
+    airlock.start()
+    the_shipped_grants(airlock, "after default privileges")
+    check("the default privileges of the schema are gone", airlock.psql("SELECT count(*) FROM pg_default_acl WHERE defaclnamespace <> 0") == "0")
+
+    airlock.psql("ALTER TABLE airlock.backup OWNER TO airlock_backup; ALTER SCHEMA airlock OWNER TO airlock_web")
+    airlock.stop()
+    airlock.start()
+    the_shipped_grants(airlock, "after other owners")
+    owners = airlock.psql("""SELECT DISTINCT pg_get_userbyid(owner) FROM (SELECT relowner FROM pg_class WHERE relnamespace = 'airlock'::regnamespace
+      UNION ALL SELECT proowner FROM pg_proc WHERE pronamespace = 'airlock'::regnamespace
+      UNION ALL SELECT nspowner FROM pg_namespace WHERE nspname = 'airlock') o (owner)""")  # fmt: skip
+    check("the superuser owns the schema and all in it", owners == "postgres", owners)
+
+    airlock.psql("""GRANT airlock_backup TO airlock_web WITH ADMIN OPTION; GRANT pg_write_all_data TO airlock_web;
+      SET ROLE airlock_web; GRANT airlock_backup TO airlock_controller""")  # fmt: skip
+    airlock.stop()
+    airlock.start()
+    the_shipped_grants(airlock, "after memberships")
+    members = airlock.psql("SELECT pg_get_userbyid(member) FROM pg_auth_members WHERE pg_get_userbyid(member) ~ '^airlock_'")
+    check("no login role is a member of another role", members == "", members)
+
+    functions = airlock.psql(FUNCTIONS)
+    airlock.psql("""CREATE VIEW airlock.a AS SELECT * FROM airlock.own_exports('x'); CREATE VIEW airlock.b AS SELECT * FROM airlock.a;
+      CREATE VIEW airlock.z AS SELECT * FROM airlock.export_state;
+      CREATE FUNCTION airlock.c() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM airlock.b; END;
+      CREATE FUNCTION airlock.d(airlock.z) RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT airlock.c(); END;
+      CREATE FUNCTION airlock.e() RETURNS integer LANGUAGE sql AS 'SELECT 1';
+      CREATE FUNCTION airlock.f() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT airlock.e(); END""")  # fmt: skip
+    airlock.stop()
+    airlock.start()
+    check("views and functions that use each other are gone, and those of the chart are back", airlock.psql(FUNCTIONS) == functions
+          and airlock.psql("SELECT string_agg(relname, ' ') FROM pg_class WHERE relnamespace = 'airlock'::regnamespace AND relkind = 'v'") == "export_state")  # fmt: skip
+
+    # One table for each kind of difference, so the message shows which of them are seen.
+    airlock.psql("""ALTER TABLE airlock.decision DROP CONSTRAINT decision_reason_check;
+      ALTER TABLE airlock.output DROP CONSTRAINT output_export_id_fkey;
+      ALTER TABLE airlock.generation ALTER reason DROP NOT NULL; ALTER TABLE airlock.export ALTER at DROP DEFAULT;
+      ALTER TABLE airlock.failure ADD COLUMN x integer; ALTER TABLE airlock.delivery ALTER number TYPE bigint;
+      ALTER TABLE airlock.backup DROP CONSTRAINT backup_sha256_check;
+      ALTER TABLE airlock.backup ADD CONSTRAINT backup_sha256_check CHECK (octet_length(sha256) = 32) NOT VALID""")  # fmt: skip
+    airlock.stop()
+    status, output = airlock.bootstrap()
+    check("a start with other columns or constraints is refused, and names the tables", status != 0
+          and "gives to: backup, decision, delivery, export, failure, generation, output\n" in output, output)  # fmt: skip
+    airlock.serve()
+    airlock.psql("""ALTER TABLE airlock.decision ADD CONSTRAINT decision_reason_check CHECK (length(reason) BETWEEN 10 AND 2000);
+      ALTER TABLE airlock.output ADD CONSTRAINT output_export_id_fkey FOREIGN KEY (export_id) REFERENCES airlock.check_result;
+      ALTER TABLE airlock.generation ALTER reason SET NOT NULL; ALTER TABLE airlock.export ALTER at SET DEFAULT clock_timestamp();
+      ALTER TABLE airlock.failure DROP COLUMN x; ALTER TABLE airlock.delivery ALTER number TYPE integer;
+      ALTER TABLE airlock.backup VALIDATE CONSTRAINT backup_sha256_check""")  # fmt: skip
+    airlock.stop()
+    airlock.start()
+    check("and with those of the chart it starts, with the records", airlock.psql("SELECT count(*) = 400 FROM airlock.export") == "t")
+
+
+def verify(image, *tests):
+    """Tests that share a server."""
+    with airlock_postgres(image) as airlock:
+        for test in tests:
+            started = time.monotonic()
+            test(airlock)
+            print(f"--  {test.__name__}: {time.monotonic() - started:.0f} seconds", flush=True)
+        the_shipped_grants(airlock, "at the end")
+        refused(airlock, "a text as a number", MARKER, f"SELECT '{MARKER}'::integer")
+        airlock.stop()
+        check("no password and no text of a submission is in the log", "ready to accept connections" in airlock.logs
+              and not any(secret in airlock.logs for secret in (MARKER, *airlock.passwords.values())))  # fmt: skip
+
+
 def main():
     values = yaml.safe_load((CHART / "values.yaml").read_text())
-    hub = values["jupyterhub"]["hub"]["image"]
-    try:
-        with airlock_postgres(values["postgres"]["image"]) as airlock:
-            cases = airlock.files / "airlock_records_cases.py"
-            cases.write_text((CHART / "tests" / cases.name).read_text())
-            cases.chmod(0o644)
-            the_shipped_database(airlock)
-            logins(airlock)
-            weak_passwords(airlock)
-            rules(airlock, f"{hub['name']}:{hub['tag']}")
-            backups(airlock)
-            a_full_volume(airlock)
-            recovery(airlock)
-            the_shipped_grants(airlock, "at the end")
-            airlock.stop()
-            check("no password and no text of a submission is in the log", "violates check constraint" in airlock.logs
-                  and not any(secret in airlock.logs for secret in (MARKER, *airlock.passwords.values())))  # fmt: skip
-    except subprocess.CalledProcessError as error:
-        print(error.stdout or "", f"\nFAIL: {error}", file=sys.stderr)
-        return 1
+    parts = ((the_shipped_database, logins), (weak_passwords,), (rules,), (backups,), (order_of_the_dumps,), (a_full_volume,), (recovery,), (leftovers,))
+    with ThreadPoolExecutor(len(parts)) as pool:
+        runs = [pool.submit(verify, values["postgres"]["image"], *part) for part in parts]
+    for part, run in zip(parts, runs):
+        if error := run.exception():
+            failures.append(f"{part[0].__name__} did not end")
+            print(getattr(error, "stdout", None) or "", file=sys.stderr)
+            traceback.print_exception(error)
     for failure in failures:
         print("FAIL", failure, file=sys.stderr)
     if not failures:

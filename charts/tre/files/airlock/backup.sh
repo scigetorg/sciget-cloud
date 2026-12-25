@@ -2,6 +2,7 @@
 # One dump of the records. It gets its name only after it was read back whole and its bytes
 # are on the disk, and its note only after that. docs/tre-airlock.md, "Keep and back up".
 set -Eeuo pipefail
+shopt -s inherit_errexit
 umask 077
 export LC_ALL=C
 
@@ -16,29 +17,43 @@ exec 9>>lock
 flock 9
 
 query() { psql --no-psqlrc --quiet --tuples-only --no-align --set=ON_ERROR_STOP=1 "$@"; }
-space() { df --output=avail --block-size=1 . | tail -n 1; }
 
-# The verified dumps, the oldest first.
+# The verified dumps, the oldest first: in the order in which they ended, which is that of the
+# file `order`. The names have the database's clock, which can go back. A dump that is not in
+# the file counts as older than all that are.
 dumps() {
-  local name
+  local order='' name
+  [ ! -e order ] || order=$(cat order)
   for name in airlock-*.dump; do
-    [[ ! $name =~ ^airlock-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{64}\.dump$ ]] || printf '%s\n' "$name"
+    [[ ! $name =~ ^airlock-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{64}\.dump$ || $'\n'$order$'\n' == *$'\n'$name$'\n'* ]] || printf '%s\n' "$name"
   done
+  while IFS= read -r name; do
+    [[ -z $name || ! -e $name ]] || printf '%s\n' "$name"
+  done <<<"$order"
 }
 
 rm -f new.tmp
 facts=$(query --command="SELECT max(id), to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYYMMDD\"T\"HH24MISS\"Z\"'),
   pg_database_size(current_database()) FROM airlock.generation")
-IFS='|' read -r generation begun size < <(printf '%s\n' "$facts")
+IFS='|' read -r generation begun size <<<"$facts"
+found=$(dumps)
+names=()
+[ -z "$found" ] || mapfile -t names <<<"$found"
 
 # Room for a dump as large as the database and half as much again.
-while [ "$(space)" -lt $((size * 3 / 2)) ]; do
-  mapfile -t old < <(dumps)
-  if [ "${#old[@]}" -le 2 ]; then
-    echo "no room for a dump of $size bytes, and the last two stay: $(space) bytes are left" >&2
+while true; do
+  free=$(df --output=avail --block-size=1 . | tail -n 1 | tr -d ' ')
+  if [[ ! $free =~ ^[0-9]+$ ]]; then
+    echo "the free space of the volume cannot be read" >&2
     exit 1
   fi
-  rm -- "${old[0]}"
+  [ "$free" -lt $((size * 3 / 2)) ] || break
+  if [ "${#names[@]}" -le 2 ]; then
+    echo "no room for a dump of $size bytes, and the last two stay: $free bytes are left" >&2
+    exit 1
+  fi
+  rm -- "${names[0]}"
+  names=("${names[@]:1}")
 done
 
 pg_dump --format=custom --file=new.tmp
@@ -46,20 +61,24 @@ pg_dump --format=custom --file=new.tmp
 pg_restore --exit-on-error --file=/dev/null new.tmp
 sha=$(sha256sum new.tmp | cut -d ' ' -f 1)
 dump=airlock-$begun-$sha.dump
-sync new.tmp
+# Two dumps in one second without a change between them are the same file.
+[[ " ${names[*]} " == *" $dump "* ]] || names+=("$dump")
+printf '%s\n' "${names[@]}" >order.tmp
+sync new.tmp order.tmp
+mv order.tmp order
 mv new.tmp "$dump"
 sync .
 query --command="SELECT airlock.note_backup(decode('$sha', 'hex'), $generation,
   '${begun:0:4}-${begun:4:2}-${begun:6:2} ${begun:9:2}:${begun:11:2}:${begun:13:2}+00')" >/dev/null
 
 # Keep the last two, and the last one of each of the last 7 days that have one.
-mapfile -t names < <(dumps)
-kept=" ${names[*]: -2} "
-declare -A last_of=()
-for name in "${names[@]}"; do last_of[${name:8:8}]=$name; done
-while IFS= read -r day; do kept+="${last_of[$day]} "; done < <(printf '%s\n' "${!last_of[@]}" | sort | tail -n 7)
-for name in "${names[@]}"; do
-  [[ $kept == *" $name "* ]] || rm -- "$name"
+declare -A days=()
+for ((i = ${#names[@]} - 1; i >= 0; i--)); do
+  day=${names[i]:8:8}
+  if ((i < ${#names[@]} - 2)) && [[ -v days[$day] || ${#days[@]} -ge 7 ]]; then
+    rm -- "${names[i]}"
+  fi
+  days[$day]=1
 done
 
 echo "$dump is on record. $(df --human-readable --output=avail . | tail -n 1 | tr -d ' ') left"

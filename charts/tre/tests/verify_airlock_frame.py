@@ -14,6 +14,7 @@ container. Needs Docker and Helm. Contract: docs/tre-airlock.md, units 1 and 2.
 """
 import contextlib
 import json
+import re
 import secrets
 import subprocess
 import sys
@@ -226,7 +227,10 @@ def start_records(k3s, records):
 
 
 def records_work(k3s, records):
-    """The database starts as the chart has it, a backup that an operator starts is kept, and nobody else gets in."""
+    """The database starts as the chart has it, a backup that an operator starts is kept, and nobody else gets in.
+
+    Returns the hash of that backup.
+    """
     start_records(k3s, records)
     job = f"by-hand-{uuid.uuid4().hex[:6]}"
     k3s.kubectl("-n", "tre-airlock", "create", "job", job, "--from=cronjob/airlock-backup")
@@ -234,12 +238,15 @@ def records_work(k3s, records):
 
     def ended(deadline):
         status = json.loads(k3s.kubectl("-n", "tre-airlock", "get", "job", job, "-o", "json", deadline=deadline)).get("status", {})
-        return {condition["type"] for condition in status.get("conditions", []) if condition["status"] == "True"} & {"Complete", "Failed"}
+        ends.update({condition["type"] for condition in status.get("conditions", []) if condition["status"] == "True"} & {"Complete", "Failed"})
+        return ends
 
+    ends = set()
     k3s.until("the backup ends", ended, seconds=180)
     log = k3s.kubectl("-n", "tre-airlock", "logs", f"job/{job}")
-    if "is on record" not in log:
-        raise AssertionError(f"the backup failed: {log}")
+    recorded = re.search(r"^airlock-\w+-([0-9a-f]{64})\.dump is on record", log, re.M)
+    if ends != {"Complete"} or not recorded:
+        raise AssertionError(f"the backup ended as {ends}: {log}")
     listed = k3s.kubectl(*selected)
     if f"job.batch/{job}\n" not in listed or f"pod/{job}-" not in listed:
         raise AssertionError(f"a backup that an operator started is missing in the lists of the restore: {listed}")
@@ -274,6 +281,12 @@ def records_work(k3s, records):
     if found != open_:
         raise AssertionError(f"the way to the records: open {sorted(found - open_)}, closed {sorted(open_ - found)}")
     k3s.kubectl("-n", "tre-airlock", "delete", "pod", "as-backup")
+    return recorded[1]
+
+
+def claims(k3s):
+    listed = json.loads(k3s.kubectl("-n", "tre-airlock", "get", "pvc", "-o", "json"))["items"]
+    return {claim["metadata"]["name"]: (claim["metadata"]["uid"], claim["spec"].get("volumeName")) for claim in listed}
 
 
 def turn_off(k3s, manifests):
@@ -312,17 +325,22 @@ def verify(image, cilium):
         expect_sealed(k3s)
 
         k3s.apply(made_by_others(postgres_image))
-        records_work(k3s, records)
+        backup = records_work(k3s, records)
         expect_sealed(k3s)
+        volumes = claims(k3s)
+        if set(volumes) != {"airlock-postgres-data", "airlock-backup"}:
+            raise AssertionError(f"not the two claims: {volumes}")
 
         turn_off(k3s, [*frame, *records])
         nothing_is_admitted(k3s)
         expect_sealed(k3s)
         start_records(k3s, records)
         kept = k3s.kubectl("-n", "tre-airlock", "exec", "airlock-postgres-0", "-c", "postgres", "--", "psql", "-h", "/var/run/postgresql",
-                           "-U", "postgres", "-d", "airlock", "-XAtc", "SELECT count(*) FROM airlock.backup")  # fmt: skip
-        if int(kept) < 1:
-            raise AssertionError("the records did not stay when the airlock was turned off")
+                           "-U", "postgres", "-d", "airlock", "-XAtc", "SELECT encode(sha256, 'hex') FROM airlock.backup")  # fmt: skip
+        if backup not in kept.split():
+            raise AssertionError(f"the note of the backup {backup} is gone: {kept}")
+        if claims(k3s) != volumes:
+            raise AssertionError(f"the volumes did not stay: {volumes} before, {claims(k3s)} after")
 
         for namespace in NAMESPACES:
             k3s.kubectl("-n", namespace, "delete", "ciliumnetworkpolicy", "default-deny")

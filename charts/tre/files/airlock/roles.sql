@@ -16,6 +16,11 @@ SELECT format('ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
 FROM (VALUES ('airlock_controller', :'controller_password'), ('airlock_web', :'web_password'),
              ('airlock_backup', :'backup_password')) AS login (name, password) \gexec
 
+-- The chart makes none of them a member of another role.
+SELECT format('REVOKE %I FROM %I GRANTED BY %I CASCADE', pg_get_userbyid(m.roleid), pg_get_userbyid(m.member), pg_get_userbyid(m.grantor))
+FROM pg_auth_members m
+WHERE m.member IN ('airlock_controller'::regrole, 'airlock_web'::regrole, 'airlock_backup'::regrole) \gexec
+
 SELECT 'CREATE DATABASE airlock TEMPLATE template0'
 WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'airlock') \gexec
 

@@ -273,11 +273,11 @@
         },
         "dataSize": {
           "type": "string",
-          "pattern": "^[1-9][0-9]*(Gi|Ti)$"
+          "pattern": "^([1-9][0-9]{0,8}Gi|[1-9][0-9]{0,5}Ti)$"
         },
         "backupSize": {
           "type": "string",
-          "pattern": "^[1-9][0-9]*(Gi|Ti)$"
+          "pattern": "^([1-9][0-9]{0,8}Gi|[1-9][0-9]{0,5}Ti)$"
         }
       }
     },

@@ -187,12 +187,14 @@ quotes around a text that it would read as one of these itself, so this finds th
 {{- end -}}
 {{- $size := "^[1-9][0-9]*[MGT]i?$" -}}
 {{- $large := "^[1-9][0-9]*(Gi|Ti)$" -}}
+{{- /* Below 1 EiB. Kubernetes has 63 bits for the bytes, and the guard multiplies by four. */ -}}
+{{- $bounded := "^([1-9][0-9]{0,8}Gi|[1-9][0-9]{0,5}Ti)$" -}}
 {{- $label := "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" -}}
 {{- range $path, $pattern := dict
   "email" "^[!-~]+@[!-~]+$"
   "storageClassName" "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
   "hubStorageSize" $size "session.workspaceSize" $size "postgres.dataSize" $large "postgres.tempSize" $large "postgres.auditSize" $large
-  "airlock.dataSize" $large "airlock.backupSize" $large
+  "airlock.dataSize" $bounded "airlock.backupSize" $bounded
   "dataClassification" "^[ -~]+$"
   "identityProvider.usernameClaim" "^[!-~]+$"
   "identityProvider.loginService" "^[^\\x00-\\x1f\\x7f-\\x9f\\x{2028}\\x{2029}]+$"
