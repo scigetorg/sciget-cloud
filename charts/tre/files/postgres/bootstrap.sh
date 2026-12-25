@@ -25,13 +25,16 @@ if [ ! -d "$data" ]; then
     --pwfile=<(printf '%s\n' "$TRE_SUPERUSER_PASSWORD")
   mv "$data.init" "$data"
 fi
-# The server container mounts the volume for temporary files here. The runtime
-# would create a missing directory as root, and Postgres could not write to it
-# without the mount.
+# The server container mounts a directory of the volume for temporary files here.
+# The runtime would create a missing one as root, and Postgres could not write to
+# it without the mount.
 mkdir -p "$data/base/pgsql_tmp"
-# The notification queue goes to that volume too. The server container mounts
-# this directory of it as pg_notify.
-mkdir -p /temp/pg_notify
+# An earlier chart mounted the whole volume there. What a crash left of that would
+# stay, and may fill the volume, so it goes first.
+rm -rf /temp/pgsql_tmp[0-9]*
+# For temporary files, and for the queue of NOTIFY. After a rollback, Postgres finds
+# both among its temporary files, and removes what is named like one, with its content.
+mkdir -p /temp/pgsql_tmp /temp/pgsql_tmp.notify
 
 # Socket only, and statement logging off: the role statements carry passwords.
 stop() { pg_ctl --pgdata="$data" --mode=fast --wait stop; }

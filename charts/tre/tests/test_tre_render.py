@@ -651,12 +651,12 @@ class RenderTest(unittest.TestCase):
         directory = pathlib.PurePosixPath(directory)
         # The queue of NOTIFY, which every role may fill, goes there too.
         self.assertEqual([m for m in server["volumeMounts"] if m["name"] == volume], [
-            {"name": volume, "mountPath": str(directory)},
-            {"name": volume, "mountPath": str(directory.parents[1] / "pg_notify"), "subPath": "pg_notify"},
+            {"name": volume, "mountPath": str(directory), "subPath": "pgsql_tmp"},
+            {"name": volume, "mountPath": str(directory.parents[1] / "pg_notify"), "subPath": "pgsql_tmp.notify"},
         ])  # fmt: skip
-        # The bootstrap makes the directory for the queue, so that Postgres owns it.
+        # The bootstrap makes both directories, so that Postgres owns them.
         self.assertEqual([m for m in bootstrap["volumeMounts"] if m["name"] == volume], [{"name": volume, "mountPath": "/temp"}])
-        self.assertIn("mkdir -p /temp/pg_notify\n", self.one("ConfigMap", "tre-postgres-scripts")["data"]["bootstrap.sh"])
+        self.assertIn("mkdir -p /temp/pgsql_tmp /temp/pgsql_tmp.notify\n", self.one("ConfigMap", "tre-postgres-scripts")["data"]["bootstrap.sh"])
 
     def test_host_based_authentication(self):
         lines = self.one("ConfigMap", "tre-postgres-config")["data"]["pg_hba.conf"].splitlines()

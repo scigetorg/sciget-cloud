@@ -5,14 +5,15 @@
 # be room for what is written until it has stopped, and also when its log
 # collector reports a failed write.
 # It also watches the shared catalogs, on the data volume, which a session can
-# grow by changing its own role. Postgres has no privilege that forbids it.
+# grow by changing its own role. Postgres has no privilege that forbids it. When
+# they have grown, every research session ends.
 set -Eeuo pipefail
 audit=/var/log/tre-audit
 limit=90
 # One failed check may be a storage glitch, which must not end every session.
 max_unread=3
-# In MiB. New, they take 1, and each session adds less than 1 KiB.
-catalog_limit=64
+# In MiB, since the last cleanup. A session in normal use adds less than 1 KiB.
+catalog_growth=64
 
 # Sets `used` to the percentage, or to nothing without an answer within 3 s.
 # Does not wait for df, which a storage fault can make impossible to kill.
@@ -36,18 +37,55 @@ pass_stderr_on() {
   done
 }
 
+# Runs a file as the superuser and prints its output and errors, for at most $1 seconds.
+run_sql() {
+  timeout --kill-after=1 "$1" psql --no-psqlrc --quiet --tuples-only --no-align --set=ON_ERROR_STOP=1 \
+    --host=/var/run/postgresql --username=postgres --dbname=tre --file="/opt/tre-postgres/$2" 2>&1
+}
+
+# The session roles with ALTER in a statement in the newest of the audit log, most often
+# first. The server puts a tab before every line that continues a record. A failed login
+# has a name that its sender chose, which has no room for all that is asked for here.
+who_ran_alter() {
+  local files names
+  mapfile -t files < <(ls -t "$audit"/audit-*.log 2>/dev/null | head -n 2)
+  names=$(timeout 10 awk '
+    /^time=/ { who = / role=tre_s_[0-9a-f_]+ db=tre client=[^ ]+ LOG:  (statement|execute)/ ? substr($7, 6) : "" }
+    who && tolower($0) ~ /alter/ { count[who]++ }
+    END { for (who in count) print count[who], who }' "${files[@]}" /dev/null |
+    sort -rn | awk 'NR <= 5 { printf " %s", $2 }') || true
+  echo "${names:- nobody}"
+}
+
 # Apart from the checks of the audit volume, so that it cannot delay them.
 watch_catalogs() {
-  local size roles
-  while sleep 2 2>/dev/null; do
-    # Without an answer there is nothing to act on. Files may go while du looks.
-    size=$(exec 2>/dev/null; du -sm /var/lib/postgresql/data/pgdata/global | cut -f1) || true
-    [ "${size:-0}" -ge "$catalog_limit" ] || continue
-    roles=$(psql --no-psqlrc --quiet --tuples-only --no-align --host=/var/run/postgresql \
-      --username=postgres --dbname=tre --file=/opt/tre-postgres/end_self_changed.sql) ||
-      say "the sessions that grow the shared catalogs could not be looked up"
-    [ -z "$roles" ] || say "the shared catalogs take $size MiB (limit $catalog_limit)." \
-      "Disabled the session roles that had changed themselves:" $roles
+  local size base="" unread=0 due="" answer
+  while sleep 1 2>/dev/null && kill -0 "$server" 2>/dev/null; do
+    size=""
+    # The total comes also when a file goes while du looks.
+    read -r -t 5 size _ < <(exec du -sm /var/lib/postgresql/data/pgdata/global 2>/dev/null) || true
+    if ! [[ "$size" =~ ^[0-9]+$ ]]; then
+      unread=$((unread + 1))
+      [ $((unread % 60)) -ne 3 ] || say "the size of the shared catalogs cannot be read"
+      continue
+    fi
+    unread=0
+    if [ -z "$base" ] || [ "$size" -lt "$base" ]; then base=$size; fi
+    # Once due, it is done, also when the files get smaller as the first sessions end.
+    [ -n "$due" ] || [ $((size - base)) -ge "$catalog_growth" ] || continue
+    due=yes
+    # Not while it starts, recovers or stops, when it has no sessions.
+    pg_isready --quiet --host=/var/run/postgresql || continue
+    if ! answer=$(run_sql 10 end_sessions.sql); then
+      say "the shared catalogs grew from $base to $size MiB and the research sessions could not all be ended," \
+        "trying again: ${answer//$'\n'/ }"
+      continue
+    fi
+    say "the shared catalogs grew from $base to $size MiB (limit $catalog_growth more)." \
+      "Ended every research session, $answer roles. These ran ALTER, which is only a hint:$(who_ran_alter)" &
+    answer=$(run_sql 10 reclaim_catalogs.sql) || say "the space in the shared catalogs was not given back: ${answer//$'\n'/ }"
+    # The next look is the new base, also when the space could not be given back.
+    base="" due=""
   done
 }
 

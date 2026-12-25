@@ -24,6 +24,11 @@ def make_readable(root):
         path.chmod(0o755 if path.is_dir() else 0o644)
 
 
+def wait_until_ready(name):
+    docker("exec", name, "bash", "-c", "for i in $(seq 60); do"
+           " pg_isready -q -h /var/run/postgresql && exit; sleep 0.5; done; exit 1")  # fmt: skip
+
+
 @dataclass
 class Server:
     name: str
@@ -31,7 +36,9 @@ class Server:
     files: pathlib.Path
     bootstrap_log: str
     data: str  # the name of the data volume
-    start: list  # docker run arguments that start one more server on the volumes
+    temp: str  # the name of the volume for temporary files
+    bootstrap: list  # docker run arguments for one more bootstrap on the volumes
+    start: list  # and for one more server
 
 
 @contextlib.contextmanager
@@ -69,26 +76,27 @@ def postgres(image, passwords):
             docker("volume", "create", "--opt", "type=tmpfs", "--opt", "device=tmpfs",
                    "--opt", "o=size=64m,gid=999,mode=2775", temp)  # fmt: skip
             # A volume in memory is empty again when no container has it. A claim is not.
-            docker("run", "-d", "--name", f"{run}-hold", "-v", f"{temp}:/temp", "--entrypoint", "sleep", image, "infinity")
+            docker("run", "-d", "--name", f"{run}-hold", "-v", f"{temp}:/temp", "-v", f"{audit}:/audit", "--entrypoint", "sleep", image, "infinity")
+            # What a crash left under an earlier chart, which mounted the whole volume: it is full.
+            docker("exec", "-u", "999:999", f"{run}-hold", "bash", "-c", "cd /temp; mkdir pgsql_tmp8.0.fileset; echo x"
+                   " > pgsql_tmp8.0.fileset/i0of1.p0.0; cat /dev/zero > pgsql_tmp7.0 2>/dev/null; ! echo x > pgsql_tmp7.1 2>/dev/null")
             # The files, owner and mode that cert-manager and the kubelet produce.
             docker("run", "--rm", "-v", f"{data}:/d", "-v", f"{tls}:/t", "--entrypoint", "bash", image, "-ec",
                    "chown 999:999 /d; cd /t; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256"
                    " -nodes -days 2 -subj /CN=tre-postgres -keyout tls.key -out tls.crt 2>/dev/null;"
                    " chown 0:999 tls.*; chmod 0440 tls.*")  # fmt: skip
-            log = "".join(
-                docker("run", "--rm", "--network", "none", "-v", f"{temp}:/temp", *server_args, *env, image,
-                       "/opt/tre-postgres/bootstrap.sh")
-                for _ in range(2)
-            )  # fmt: skip
-            start = ["-v", f"{temp}:/var/lib/postgresql/data/pgdata/base/pgsql_tmp", "--mount",
-                     f"type=volume,src={temp},dst=/var/lib/postgresql/data/pgdata/pg_notify,volume-subpath=pg_notify",
-                     *server_args, image, "/opt/tre-postgres/server.sh"]  # fmt: skip
+            bootstrap = ["--rm", "--network", "none", "-v", f"{temp}:/temp", *server_args, *env, image,
+                         "/opt/tre-postgres/bootstrap.sh"]  # fmt: skip
+            log = "".join(docker("run", *bootstrap) for _ in range(2))
+            mounts = [
+                arg for directory, part in (("base/pgsql_tmp", "pgsql_tmp"), ("pg_notify", "pgsql_tmp.notify"))
+                for arg in ("--mount", f"type=volume,src={temp},dst=/var/lib/postgresql/data/pgdata/{directory},volume-subpath={part}")
+            ]  # fmt: skip
+            start = [*mounts, *server_args, image, "/opt/tre-postgres/server.sh"]
             docker("run", "-d", "--name", run, "--network", run, "--network-alias",
                    "tre-postgres.tre-data.svc.cluster.local", *start)  # fmt: skip
-            docker("exec", run, "bash", "-c",
-                   "for i in $(seq 60); do pg_isready -q -h /var/run/postgresql && exit;"
-                   " sleep 0.5; done; exit 1")  # fmt: skip
-            yield Server(run, run, files, log, data, start)
+            wait_until_ready(run)
+            yield Server(run, run, files, log, data, temp, bootstrap, start)
         finally:
             for command in (["rm", "-f", run, f"{run}-hold"], ["volume", "rm", data, audit, temp, tls], ["network", "rm", run]):
                 subprocess.run(["docker", *command], capture_output=True, check=False)
