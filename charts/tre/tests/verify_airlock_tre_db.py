@@ -677,14 +677,12 @@ print(json.dumps([*results, cursors[2].fetchone()[0]]))
 
     # An operator's lock on the table holds a reset up while it looks at the size. The 60 seconds begin after that.
     there.reset_was(None)
-    holder = there.hold("LOCK TABLE airlock.submission IN ACCESS EXCLUSIVE MODE; SELECT 'held'")
-    with ThreadPoolExecutor() as pool:
+    lock = "LOCK TABLE airlock.submission IN ACCESS EXCLUSIVE MODE; SELECT 'held'"
+    # Also when a look fails, the lock goes first: the pool waits for the reset, and that for the lock.
+    with ThreadPoolExecutor() as pool, there.hold(lock) as end:
         waiting = pool.submit(lambda: there.as_controller(f"SET statement_timeout = '60s'; {RESET}")[1])
-        # Also when a look fails: the pool waits for the reset, and that for the lock.
-        try:
-            waits = later(lambda: there.psql("SELECT count(*) FROM pg_stat_activity WHERE usename = 'tre_airlock' AND wait_event_type = 'Lock'") == "1")
-        finally:
-            free, _ = holder.communicate("SELECT extract(epoch FROM clock_timestamp()); COMMIT;\n", timeout=30)
+        waits = later(lambda: there.psql("SELECT count(*) FROM pg_stat_activity WHERE usename = 'tre_airlock' AND wait_event_type = 'Lock'") == "1")
+        _, free = end("SELECT extract(epoch FROM clock_timestamp()); COMMIT;\n")
         check("a reset that waited for the table has the time after the wait",
               (waits, waiting.result()) == (True, "t") and there.last_reset() >= float(free), (waits, waiting.result(), free, there.last_reset()))  # fmt: skip
 
@@ -890,14 +888,14 @@ def unusual_rows(there, sessions):
 def crash(there, sessions):
     submit(there, sessions["dave"], "SELECT 'crash'")
     # Somebody holds the row, so that the controller cannot delete it.
-    holder = there.hold("SELECT 'held' FROM airlock.submission FOR UPDATE")
-    there.start_controller()
-    check("the export is on record before the row goes", later(lambda: len(there.exports("s.requester = 'dave'")) == 1) and there.waiting() == 1)
-    export = newest(there, "dave")
-    there.stop_controller(how="kill")
-    # The server would still carry out the statement that it has. With its node, that is gone as well.
-    there.psql("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = 'tre_airlock'")
-    holder.communicate("ROLLBACK;\n", timeout=30)
+    with there.hold("SELECT 'held' FROM airlock.submission FOR UPDATE") as end:
+        there.start_controller()
+        check("the export is on record before the row goes", later(lambda: len(there.exports("s.requester = 'dave'")) == 1) and there.waiting() == 1)
+        export = newest(there, "dave")
+        there.stop_controller(how="kill")
+        # The server would still carry out the statement that it has. With its node, that is gone as well.
+        there.psql("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = 'tre_airlock'")
+        end("ROLLBACK;\n")
     check("a controller that is killed then leaves the row", there.waiting() == 1)
     there.start_controller()
     check("the next one removes it, and the submission has the same export",
