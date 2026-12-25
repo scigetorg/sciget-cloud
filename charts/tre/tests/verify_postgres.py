@@ -50,6 +50,15 @@ def connect(user, password, dbname="tre", host=HOST, **options):
         connection = psycopg2.connect("", **options)
     connection.autocommit = True
     return connection
+
+def one(connection, statement):
+    with connection.cursor() as cursor:
+        cursor.execute(statement)
+        return cursor.fetchone()[0]
+
+def execute(connection, statement):
+    with connection.cursor() as cursor:
+        cursor.execute(statement)
 '''
 
 IN_HUB = r'''
@@ -60,15 +69,6 @@ LIMITS = json.loads(sys.argv[1])
 
 def broker(max_age=3600):
     return SessionBroker(HOST, 5432, "tre", password_file, LIMITS, max_age)
-
-def one(connection, statement):
-    with connection.cursor() as cursor:
-        cursor.execute(statement)
-        return cursor.fetchone()[0]
-
-def execute(connection, statement):
-    with connection.cursor() as cursor:
-        cursor.execute(statement)
 
 def execute_as_a_driver(connection, statement, value):
     """With the value apart from the text, as R and Java clients send it. psycopg2 cannot, but its libpq can."""
@@ -165,7 +165,8 @@ async def main():
         "CREATE FUNCTION public.f() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN 1; END'",
         "CREATE FUNCTION public.f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
         "SET auto_explain.log_min_duration = -1", "SET auto_explain.log_nested_statements = off",
-        "SET temp_file_limit = -1", "COPY cdm.person TO PROGRAM 'cat'",
+        "SET temp_file_limit = -1", "SET temp_tablespaces = 'pg_global'", "SELECT pg_export_snapshot()",
+        "SELECT pg_logical_emit_message(false, 'a', 'b'::text)", "SELECT pg_logical_emit_message(false, 'a', 'b'::bytea)", "COPY cdm.person TO PROGRAM 'cat'",
         "COPY cdm.person TO '/tmp/x'", "SELECT pg_read_file('/etc/passwd')",
         "CREATE EXTENSION dblink SCHEMA cdm", "CREATE EXTENSION postgres_fdw SCHEMA cdm", "CREATE ROLE leak",
         "ALTER ROLE CURRENT_USER VALID UNTIL 'infinity'",
@@ -521,6 +522,134 @@ def fail_a_log_write(server):
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
 
 
+SPILL = r'''
+password_file = pathlib.Path("/dev/shm/broker"); password_file.write_text("PLAINTEXT-broker-0123456789-0123456789")
+limits = {"connectionLimit": 5, "statementTimeout": "5min", "tempFileLimit": "6MB"}
+spill = asyncio.run(SessionBroker(HOST, 5432, "tre", password_file, limits, 600).open_session("spill"))
+# In the options of a login, Postgres takes the name of a tablespace that the role may not use.
+session = connect(spill.role, spill.password, options="-c temp_tablespaces=pg_global")
+for setting in ("work_mem = '64kB'", "hash_mem_multiplier = 1", "parallel_setup_cost = 0", "parallel_tuple_cost = 0",
+                "min_parallel_table_scan_size = 0", "enable_mergejoin = off", "enable_nestloop = off"):
+    execute(session, f"SET {setting}")
+for what, statement, code in (
+    ("temp_file_limit ends a sort", "SELECT count(*) FROM (SELECT * FROM cdm.wide ORDER BY pad OFFSET 0) AS x", "53400"),
+    ("only the end of the volume ends a parallel hash join",
+     "SELECT max(a.pad), max(b.pad) FROM cdm.wide AS a JOIN cdm.wide AS b USING (id)", "53100"),
+):
+    try:
+        found = one(session, statement)
+    except psycopg2.Error as error:
+        found = f"{error.pgcode} {str(error).strip().splitlines()[0]}"
+    in_place = code != "53100" or 'to file "base/pgsql_tmp/' in str(found)
+    print("ok  " if str(found).startswith(code) and in_place else "FAIL", f"{what}: {found}")
+print("ok  " if one(session, "SELECT count(*) FROM cdm.wide") == 300000 else "FAIL", "the connection continues")
+'''
+
+
+# Goes on to its next step at each line on stdin.
+OPEN_CURSOR = r'''
+password_file = pathlib.Path("/dev/shm/broker"); password_file.write_text("PLAINTEXT-broker-0123456789-0123456789")
+limits = {"connectionLimit": 5, "statementTimeout": "1s", "tempFileLimit": "16MB"}
+hub = SessionBroker(HOST, 5432, "tre", password_file, limits, 600)
+reader = asyncio.run(hub.open_session("reader"))
+session = connect(reader.role, reader.password)
+session.autocommit = False
+execute(session, "SET work_mem = '64kB'")
+print("connected", flush=True); sys.stdin.readline()
+execute(session, "DECLARE held CURSOR FOR SELECT * FROM cdm.wide WHERE id <= 15000 ORDER BY pad")
+one(session, "FETCH held")
+time.sleep(2.5)
+print("open, cancelled:", asyncio.run(hub.cancel_overdue()), flush=True); sys.stdin.readline()
+execute(session, "CLOSE held")
+print("closed", flush=True); sys.stdin.readline()
+'''
+
+
+def hold_a_cursor(server, hub_image, temporary_files, data):
+    """An open cursor of a session keeps its files past the statement limit, on the volume for them."""
+    def kib(directory):
+        return int(docker("exec", server.name, "du", "-xsk", "--exclude=pg_wal", directory).split()[0])
+
+    client = subprocess.Popen(
+        ["docker", "run", "--rm", "-i", "--network", server.network, "-v", f"{server.files}:/files:ro",
+         hub_image, "python3", "-B", "-c", CLIENT + OPEN_CURSOR],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )  # fmt: skip
+
+    def go_on():
+        client.stdin.write("\n")
+        client.stdin.flush()
+        return client.stdout.readline().strip()
+
+    with client:
+        yield "a session with a statement limit of 1 s connects", client.stdout.readline().strip() == "connected"
+        before = kib(data)
+        yield "the hub finds no statement to cancel 2.5 s after the fetch", go_on() == "open, cancelled: []"
+        held, grown = kib(f"{data}/base/pgsql_tmp"), kib(data) - before
+        yield f"the open cursor still holds {held} KiB on the volume for temporary files", held > 3072
+        yield f"the data volume without its write-ahead log grew by {grown} KiB meanwhile", grown < 1024
+        yield "they go when the cursor is closed, in the same transaction", go_on() == "closed" and temporary_files() == []
+        client.stdin.close()
+
+
+def fill_the_temporary_volume(server, hub_image):
+    """A session past every limit fills the volume for temporary files, and nothing else."""
+    data = "/var/lib/postgresql/data/pgdata"
+
+    def psql(statement):
+        return docker("exec", server.name, "psql", "-U", "postgres", "-d", "tre", "-qAtc", statement).strip()
+
+    def temporary_files():
+        return docker("exec", server.name, "find", f"{data}/base/pgsql_tmp", "-mindepth", "1").split()
+
+    def wait_for(condition):
+        for _ in range(100):
+            if condition():
+                return True
+            time.sleep(0.1)
+        return False
+
+    psql("SET ROLE tre_owner; CREATE TABLE cdm.wide AS SELECT n AS id, repeat(md5(n::text), 8) AS pad"
+         " FROM generate_series(1, 300000) AS n")  # fmt: skip
+    psql("VACUUM ANALYZE")
+    started = psql("SELECT pg_postmaster_start_time()")
+    # What the data volume holds, in KiB, all the while. -x leaves out the volume mounted inside it.
+    watch = subprocess.Popen(
+        ["docker", "exec", server.name, "bash", "-c", "touch /tmp/watch; while [ -e /tmp/watch ]; do"
+         f" du -xsk --exclude=pg_wal {data} 2>/dev/null | cut -f1; sleep 0.05; done"],
+        stdout=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    try:
+        result = docker("run", "--rm", "-i", "--network", server.network, "-v", f"{server.files}:/files:ro",
+                        hub_image, "python3", "-B", "-", input=CLIENT + SPILL)  # fmt: skip
+    finally:
+        docker("exec", server.name, "rm", "-f", "/tmp/watch")
+    sizes = [int(line) for line in watch.communicate(timeout=10)[0].split()]
+    print(result, end="")
+    yield "a session cannot pass the volume for temporary files", result.count("ok  ") == 3 and "FAIL" not in result
+    grown = max(sizes) - sizes[0]
+    yield f"the data volume without its write-ahead log grew by {grown} KiB meanwhile, in {len(sizes)} looks", len(sizes) > 10 and grown < 2048
+    yield "the server stayed up", psql("SELECT pg_postmaster_start_time()") == started
+    yield "the files went with the statement", temporary_files() == []
+    yield from hold_a_cursor(server, hub_image, temporary_files, data)
+
+    # The container runtime creates a missing mount point as root. Without the mount,
+    # as after a rollback, Postgres could then write no temporary file.
+    owner = docker("run", "--rm", "-v", f"{server.data}:/d:ro", "--entrypoint", "stat", server.start[-2],
+                   "-c", "%u:%g %a", "/d/pgdata/base/pgsql_tmp").strip()  # fmt: skip
+    yield f"the bootstrap made the directory under the mount: {owner}", owner == "999:999 700"
+
+    docker("exec", "-d", server.name, "psql", "-U", "postgres", "-d", "tre", "-c", "SET work_mem = '64kB'",
+           "-c", "DECLARE held CURSOR WITH HOLD FOR SELECT * FROM cdm.wide LIMIT 100000", "-c", "SELECT pg_sleep(60)")  # fmt: skip
+    sleeping = "SELECT pid FROM pg_stat_activity WHERE state = 'active' AND query = 'SELECT pg_sleep(60)'"
+    yield "a cursor holds a file", wait_for(lambda: psql(sleeping)) and temporary_files() != []
+    docker("exec", server.name, "bash", "-c", f"kill -KILL {psql(sleeping)}")
+    yield "the files went with the crash of a process", wait_for(lambda: temporary_files() == [])
+    yield "and the data is there", wait_for(
+        lambda: subprocess.run(["docker", "exec", server.name, "pg_isready", "-q", "-h", "/var/run/postgresql"], check=False).returncode == 0
+    ) and psql("SELECT count(*) FROM cdm.wide") == "300000"  # fmt: skip
+
+
 IMPOSTOR = r'''
 initdb -D /tmp/d -A trust >/dev/null; cd /tmp/d
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=tre-postgres \
@@ -593,6 +722,9 @@ def main():
             ]  # fmt: skip
             [audited_role] = [line.split()[1] for line in result.splitlines() if line.startswith("AUDITED_ROLE")]
             print("\n".join(l for l in result.splitlines() if "SESSION_PASSWORD" not in l))
+            for what, passed in fill_the_temporary_volume(server, hub_image):
+                print("ok  " if passed else "FAIL", what)
+                failures += [] if passed else [what]
             for what, passed in refuse_impostors(server, values["postgres"]["image"], hub_image):
                 failures += [] if passed else [what]
             audit_log = docker("exec", server.name, "bash", "-c", "cat /var/log/tre-audit/*")
@@ -623,7 +755,7 @@ def main():
     for failure in failures:
         print("FAIL", failure, file=sys.stderr)
     if not failures:
-        print("OK: roles, revocations, expiry, reaping and the audit log behave as specified.")
+        print("OK: roles, revocations, expiry, reaping, temporary files and the audit log behave as specified.")
     return 1 if failures else 0
 
 

@@ -167,7 +167,7 @@ SETTINGS = {
             "nodeSelector": {"pool": "x"}, "workspaceSize": "20Gi", "gateway": {"resources": QUANTITIES}, "desktop": {"resources": QUANTITIES},
             "database": {"connectionLimit": 5, "statementTimeout": "30min", "tempFileLimit": "512MB"},
         },
-        "postgres": {"image": "x@sha256:2", "dataSize": "50Gi", "auditSize": "50Gi", "resources": QUANTITIES, "testFixture": True},
+        "postgres": {"image": "x@sha256:2", "dataSize": "50Gi", "tempSize": "25Gi", "auditSize": "50Gi", "resources": QUANTITIES, "testFixture": True},
     },
 }  # fmt: skip
 
@@ -198,7 +198,7 @@ def expected_application(values):
         "hubStorageSize": hub.get("storage"), "dataClassification": tre.get("dataClassification"),
         "nodeSelector": tre.get("nodeSelector"), "identityProvider": provider,
         "session": pick(tre.get("session") or {}, "nodeSelector", "workspaceSize", "gateway", "desktop", "database"),
-        "postgres": pick(tre.get("postgres") or {}, "image", "dataSize", "auditSize", "resources", "testFixture"),
+        "postgres": pick(tre.get("postgres") or {}, "image", "dataSize", "tempSize", "auditSize", "resources", "testFixture"),
         "ingress": pick(tre.get("ingress") or {}, "className", "controllerNamespace"),
         "tls": pick(tre.get("tls") or {}, "acmeServer"), "jupyterhub": jupyterhub,
     }  # fmt: skip
@@ -514,7 +514,7 @@ class ChartTest(unittest.TestCase):
             "nodeSelector": LABELS, "workspaceSize": "7Gi", "gateway": {"resources": RESOURCES}, "desktop": {"resources": RESOURCES},
             "database": {"connectionLimit": 4, "statementTimeout": "20min", "tempFileLimit": "256MB"},
         },
-        "postgres": {"image": IMAGE, "dataSize": "60Gi", "auditSize": "70Gi", "resources": RESOURCES, "testFixture": False},
+        "postgres": {"image": IMAGE, "dataSize": "60Gi", "tempSize": "40Gi", "auditSize": "70Gi", "resources": RESOURCES, "testFixture": False},
         "ingress": {"className": "edge", "controllerNamespace": "edge"}, "tls": {"acmeServer": "https://acme.example.org/directory"},
         "jupyterhub": {
             "hub": {"resources": OF_THE_HUB, "nodeSelector": LABELS}, "proxy": {"chp": {"resources": OF_THE_HUB, "nodeSelector": LABELS}},
@@ -585,6 +585,7 @@ class ChartTest(unittest.TestCase):
             **{f"session.database.{name}": [value] for name, value in limits.items()},
             "postgres.image": [bootstrap["image"], server["image"]], "postgres.resources": [bootstrap["resources"], server["resources"]],
             "postgres.dataSize": [sizes["tre-postgres-data"]], "postgres.auditSize": [sizes["tre-postgres-audit"]],
+            "postgres.tempSize": [sizes["tre-postgres-temp"]],
             "postgres.testFixture": [{"true": True, "false": False}[database["TRE_TEST_FIXTURE"]]],
             "ingress.className": [ingress["ingressClassName"], issuer["solvers"][0]["http01"]["ingress"]["class"]],
             "ingress.controllerNamespace": controllers, "tls.acmeServer": [issuer["server"]],

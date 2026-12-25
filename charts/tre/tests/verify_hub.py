@@ -372,10 +372,14 @@ def write_config(manifests, work, secrets=SECRETS):
 
 
 def wait_for_restart(container, count):
-    """The container ended by itself more than `count` times, and its restart policy started it again."""
+    """The container ended by itself more than `count` times, and its restart policy started it again.
+
+    Docker counts the restart when the container ends. Until it runs again, State.Running
+    is true as well, but `docker exec` fails. Only State.Status tells the two apart.
+    """
     for _ in range(240):
-        restarts, running = docker("inspect", "-f", "{{.RestartCount}} {{.State.Running}}", container).split()
-        if int(restarts) > count and running == "true":
+        restarts, status = docker("inspect", "-f", "{{.RestartCount}} {{.State.Status}}", container).split()
+        if int(restarts) > count and status == "running":
             return
         time.sleep(0.25)
     raise SystemExit(f"FAIL {container} did not restart by itself")
