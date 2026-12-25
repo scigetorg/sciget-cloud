@@ -810,7 +810,7 @@ BROKEN_AIRLOCK = {
         "read the submissions": "SELECT count(*) FROM airlock.submission", "read its own": "session_role = current_user", "get the id back": "RETURNING",
         "set id": "code, id)", "set session_role": "code, session_role)", "set submitted_at": "code, submitted_at)", "change one": "UPDATE airlock",
         "delete one": "DELETE FROM airlock", "lock the table": "LOCK TABLE airlock", "set the budget back": "reset_budget",
-        "read when that was": "budget_reset", "create a table in the schema": "CREATE TABLE airlock", "become tre_submitter": "SET ROLE tre_submitter"}.items()},
+        "read when the budget was set back": "budget_reset", "create a table in the schema": "CREATE TABLE airlock", "become tre_submitter": "SET ROLE tre_submitter"}.items()},
     "undone inserts do not count": (lambda c: setattr(c, "spend", lambda attempts: True), NEXT_FAILS),
     "nothing sets the budget back": (lambda c: setattr(c, "reset_after", 1000), BACK),
     "the database does not admit the controller": (
@@ -864,23 +864,39 @@ class ClusterTest(unittest.TestCase):
                 self.assertTrue([got for got in lines if got.startswith(f"FAIL {line}")], [got for got in lines if got[:4] == "FAIL"])
                 self.assertFalse([got for got in lines if got.startswith(f"ok   {line}")])
 
-    def test_the_budget_is_left_alone_while_the_airlock_drains(self):
-        clusters = []
-        status, lines = self.check(clusters.append, enabled=True, drain=True)
-        self.assertEqual((status, clusters[0].budget, clusters[0].inserts), (0, 100, 0))
-        for what in (SUBMITS, "the budget of submissions is used up, and is back within two minutes"):
-            self.assertIn(f"SKIP (the airlock drains, so nothing sets the budget back): {what}", lines)
-        self.assertFalse([line for line in lines if line.startswith(f"ok   {SUBMITS}")])
+    def test_nothing_that_could_change_the_budget_is_sent_unless_the_airlock_works(self):
+        """Also with rights that the session should not have: a rollback undoes neither an attempt nor a reset."""
+        def sent(*changes, **airlock):
+            def change(cluster):
+                clusters.append(cluster)
+                for each in changes:
+                    each(cluster)
 
-    def test_a_drain_that_is_not_known_uses_no_budget(self):
-        def change(cluster):
-            clusters.append(cluster)
-            drain_entries()(cluster)
+            clusters = []
+            status, lines = self.check(change, enabled=True, **airlock)
+            of_the_airlock = [text for text in clusters[0].statements if "airlock." in text]
+            return status, lines, of_the_airlock, [text for text in of_the_airlock if re.search(r"INSERT\s+INTO|COPY|reset_budget\s*\(|(next|set)val\s*\(", text, re.I)]
 
-        clusters = []
-        status, lines = self.check(change, enabled=True)
-        self.assertEqual((status, clusters[0].inserts), (1, 0))
-        self.assertFalse([line for line in lines if "the airlock drains, so" in line or line.startswith(f"ok   {SUBMITS}")])
+        drifted = (holds("submission.id INSERT", "submission.session_role INSERT", "submission.submitted_at INSERT", "submission.id SELECT", "reset_budget EXECUTE"),
+                   *(allowed(text) for text in ("code, id)", "code, session_role)", "code, submitted_at)", "RETURNING", "reset_budget")))  # fmt: skip
+        not_known, unclear = "whether the airlock drains is not known", drain_entries({"value": "maybe"})
+        self.assertGreater(len(sent()[3]), 6)
+        for what, changes, airlock, why in (
+            ("draining", (), {"drain": True}, "the airlock drains, so nothing sets the budget back"),
+            ("missing", (drain_entries(),), {}, not_known), ("unclear", (unclear,), {}, not_known),
+        ):  # fmt: skip
+            for rights in ((), drifted):
+                with self.subTest(what, drifted=bool(rights)):
+                    status, lines, statements, changing = sent(*changes, *rights, **airlock)
+                    self.assertEqual(changing, [])
+                    # The rest is asked all the same.
+                    self.assertGreater(len(statements), 5)
+                    self.assertEqual(any(line.startswith(f"FAIL {RIGHTS}") for line in lines), bool(rights))
+                    self.assertEqual(status, int(bool(changes or rights)))
+                    for skipped in (SUBMITS, "the budget of submissions is used up, and is back within two minutes",
+                                    *(f"refused: the session may not {it}" for it in ("get the id back", "set id", "set session_role", "set submitted_at", "set the budget back"))):  # fmt: skip
+                        self.assertIn(f"SKIP ({why}): {skipped}", lines)
+                        self.assertFalse([line for line in lines if line.startswith(f"ok   {skipped}")])
 
     def test_a_budget_that_was_used_up_before_proves_nothing_until_an_insert_works(self):
         status, lines = self.check(inserts({}, **SPENT), enabled=True)

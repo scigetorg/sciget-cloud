@@ -1125,7 +1125,8 @@ What the script does in the cluster:
   nothing is submitted. It uses up the budget of all sessions on purpose, and waits until
   the controller has set it back: for up to two minutes nobody can submit. When the
   budget was used up before, it first waits for that, up to two minutes more. While the
-  airlock drains, it inserts nothing and says so with `SKIP`.
+  airlock drains, or when the controller's setting for that is not clear, it sends no
+  insert and no reset at all, not even one that must be refused, and says so with `SKIP`.
 - It writes a file in the workspace and removes it. With `--slow` it also starts a
   process in the session, with a file in `/tmp`. It ends the statement, the process
   and the file, also after Ctrl-C or `SIGTERM`, and then looks in the database pod

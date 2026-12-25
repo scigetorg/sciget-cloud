@@ -1734,22 +1734,30 @@ def check_submission(report, session, marker):
     refused = {
         "read the submissions": "SELECT count(*) FROM airlock.submission",
         "read its own": "SELECT code FROM airlock.submission WHERE session_role = current_user",
-        "get the id back": f"{insert} RETURNING id",
-        **{f"set {column}": f"INSERT INTO airlock.submission ({columns}, {column}) VALUES ({values}, {value})" for column, value in (
-            ("id", "gen_random_uuid()"), ("session_role", "current_user"), ("submitted_at", "now()"))},
         "change one": "UPDATE airlock.submission SET code = code WHERE false",
         "delete one": "DELETE FROM airlock.submission WHERE false",
         "lock the table": "LOCK TABLE airlock.submission IN ACCESS SHARE MODE",
-        "set the budget back": "SELECT airlock.reset_budget()",
-        "read when that was": "SELECT last_value FROM airlock.budget_reset_at",
+        "read when the budget was set back": "SELECT last_value FROM airlock.budget_reset_at",
         "create a table in the schema": "CREATE TABLE airlock.tre_live_check (a int)",
         "become tre_submitter": "SET ROLE tre_submitter",
     }  # fmt: skip
+    # With a right that the session should not have, these change the budget, and no rollback undoes that.
+    of_the_budget = {
+        "get the id back": f"{insert} RETURNING id",
+        **{f"set {column}": f"INSERT INTO airlock.submission ({columns}, {column}) VALUES ({values}, {value})" for column, value in (
+            ("id", "gen_random_uuid()"), ("session_role", "current_user"), ("submitted_at", "now()"))},
+        "set the budget back": "SELECT airlock.reset_budget()",
+    }  # fmt: skip
+    may_use_the_budget = drain == ["false"]
+    if may_use_the_budget:
+        refused |= of_the_budget
     for what, answer in zip(refused, session.sql(*refused.values()), strict=True):
         report.check(f"refused: the session may not {what}", answer["status"] == 0 and sql_state(answer["error"]) == DENIED, answer)
 
-    if drain != ["false"]:
+    if not may_use_the_budget:
         why = "the airlock drains, so nothing sets the budget back" if known else "whether the airlock drains is not known"
+        for what in of_the_budget:
+            report.skip(f"refused: the session may not {what}", why)
         report.skip("the session inserts into airlock.submission", why)
         report.skip("the budget of submissions is used up, and is back within two minutes", why)
         return

@@ -183,6 +183,7 @@ class Cluster:
         self.budget, self.reset_after, self.used_up = 100 if airlock.get("enabled") else None, 60, None
         # What an insert by the submitter says instead, by its number from 1. Each one takes a second of the clock of the script.
         self.clock, self.inserts, self.instead, self.insert_takes = 0, 0, {}, 1
+        self.statements = []  # all that the script sent to psql in the session
         self.unaudited = ()  # Statements with one of these texts leave no record.
         self.statement = None  # What the worker of --slow has written down. None: nobody has cancelled its statement.
         self.broken_exec = lambda pod_name, script: False
@@ -323,6 +324,7 @@ class Cluster:
             kept = [query["sql"] for query in given if "airlock." in query["sql"] and not (query["rollback"] and query["semicolon"])]
             if kept:
                 raise AssertionError(f"not rolled back: {kept}")
+            self.statements += [query["sql"] for query in given]
             return [self.sql(query["sql"], query["env"]) for query in given]
         if "fsync" in program:
             return given["text"] if given["do"] != "remove" else None
@@ -426,7 +428,7 @@ def main(folder, *args):
     cluster = Cluster.__new__(Cluster)
     cluster.folder = pathlib.Path(folder)
     vars(cluster).update(json.loads((cluster.folder / "cluster.json").read_text()), broken_exec=lambda *_: False,
-                         open={}, network={}, inside={}, routes={}, answers={}, unaudited=(), statement=None, budget=None)  # fmt: skip
+                         open={}, network={}, inside={}, routes={}, answers={}, unaudited=(), statement=None, budget=None, statements=[])  # fmt: skip
     status, out, error = cluster.kubectl(list(args), sys.stdin.read() if "-i" in args else None)
     sys.stdout.write(out)
     sys.stderr.write(error)

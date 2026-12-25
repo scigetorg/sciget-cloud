@@ -117,6 +117,14 @@ class Installation:
         """As the superuser, through the socket of the pod."""
         return docker("exec", "-i", self.tre.name, *SUPERUSER, "-d", database, input=sql).strip()
 
+    def hold(self, sql):
+        """A transaction of the superuser that has said "held" and stays open, for its next commands."""
+        holder = subprocess.Popen(["docker", "exec", "-i", self.tre.name, *SUPERUSER, "-d", "tre"], text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        holder.stdin.write(f"BEGIN; {sql};\n")
+        holder.stdin.flush()
+        assert holder.stdout.readline() == "held\n"
+        return holder
+
     def login(self, role, password, sql, *args, command=("psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose"), database="tre"):
         """(exit status, output) of psql with the environment of a session."""
         env = {"PGHOST": "tre-postgres.tre-data.svc.cluster.local", "PGDATABASE": database, "PGUSER": role, "PGPASSWORD": password,
@@ -459,20 +467,22 @@ def budget(there, session):
         there.psql("SELECT setval('airlock.submission_budget_seq', 99)")
         results = there.broker(f"""
 import psycopg2, threading
-barrier, results = threading.Barrier(2), []
+barrier, results = threading.Barrier(2, timeout=30), []
 def submit(user, password):
-    connection = psycopg2.connect(host=broker.host, dbname="tre", user=user, password=password, sslmode="require", channel_binding="require")
-    barrier.wait()
     try:
+        connection = psycopg2.connect(host=broker.host, dbname="tre", user=user, password=password, sslmode="require", channel_binding="require",
+                                      connect_timeout=10, options="-c statement_timeout=20000")
+        barrier.wait()
         connection.cursor().execute({INSERT.format(PURPOSE, "the last one")!r})
         connection.commit()
         results.append("done")
-    except psycopg2.Error as error:
-        results.append(error.pgcode)
-threads = [threading.Thread(target=submit, args=person) for person in {[(session.role, session.password), (other.role, other.password)]!r}]
+    except Exception as error:
+        barrier.abort()  # The other one waits for nobody then.
+        results.append(getattr(error, "pgcode", None) or type(error).__name__)
+threads = [threading.Thread(target=submit, args=person, daemon=True) for person in {[(session.role, session.password), (other.role, other.password)]!r}]
 [thread.start() for thread in threads]
-[thread.join() for thread in threads]
-print(json.dumps(sorted(results)))
+[thread.join(60) for thread in threads]
+print(json.dumps(sorted(results) + ["a session that did not end" for thread in threads if thread.is_alive()]))
 """)
         check("of two sessions that want the last attempt, one gets it", results == ["2200H", "done"], results)
     there.psql("TRUNCATE airlock.submission; SELECT setval('airlock.submission_budget_seq', 1, false)")
@@ -507,6 +517,16 @@ print(json.dumps([*results, cursors[2].fetchone()[0]]))
                             " (extract(epoch FROM clock_timestamp()) * 1000000)::bigint) > 0; COMMIT")  # fmt: skip
         held = later(lambda: there.psql("SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'") == "1", seconds=3)
         check("a reset that waited for another one sees its time", (held, reset(), other.result().split()) == (True, "f", ["t"]))
+
+    # An operator's lock on the table holds a reset up while it looks at the size. The 60 seconds begin after that.
+    there.reset_was(None)
+    holder = there.hold("LOCK TABLE airlock.submission IN ACCESS EXCLUSIVE MODE; SELECT 'held'")
+    with ThreadPoolExecutor() as pool:
+        waiting = pool.submit(reset)
+        waits = later(lambda: there.psql("SELECT count(*) FROM pg_stat_activity WHERE usename = 'tre_airlock' AND wait_event_type = 'Lock'") == "1")
+        free, _ = holder.communicate("SELECT extract(epoch FROM clock_timestamp()); COMMIT;\n", timeout=30)
+        check("a reset that waited for the table has the time after the wait",
+              (waits, waiting.result()) == (True, "t") and there.last_reset() >= float(free), (waits, waiting.result(), free, there.last_reset()))  # fmt: skip
 
     fill = ("INSERT INTO airlock.submission (budget, session_role, entrypoint, purpose, code) OVERRIDING SYSTEM VALUE SELECT 1, 'x', 'psql', repeat('x', 20),"
             " (SELECT string_agg(md5(random()::text), '') FROM generate_series(1, 1000) WHERE i > 0) FROM generate_series(1, {}) i;"
@@ -710,10 +730,7 @@ def unusual_rows(there, sessions):
 def crash(there, sessions):
     submit(there, sessions["dave"], "SELECT 'crash'")
     # Somebody holds the row, so that the controller cannot delete it.
-    holder = subprocess.Popen(["docker", "exec", "-i", there.tre.name, *SUPERUSER, "-d", "tre"], text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    holder.stdin.write("SET application_name = 'holder'; BEGIN; SELECT 'held' FROM airlock.submission FOR UPDATE;\n")
-    holder.stdin.flush()
-    assert holder.stdout.readline() == "held\n"
+    holder = there.hold("SELECT 'held' FROM airlock.submission FOR UPDATE")
     there.start_controller()
     check("the export is on record before the row goes", later(lambda: len(there.exports("s.requester = 'dave'")) == 1) and there.waiting() == 1)
     export = newest(there, "dave")

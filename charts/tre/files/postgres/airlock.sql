@@ -47,9 +47,12 @@ BEGIN
   -- Two calls at the same time: the second one waits here, and then sees the first.
   -- Sessions may not take advisory locks (database.sql), so none can hold this one.
   PERFORM pg_advisory_xact_lock(1);
+  IF pg_total_relation_size('airlock.submission') >= 64 * 1024 * 1024 THEN
+    RETURN false;
+  END IF;
+  -- Only now, because the size can wait for a lock on the table.
   moment := extract(epoch FROM clock_timestamp()) * 1000000;
-  IF moment < (SELECT last_value FROM airlock.budget_reset_at) + 60 * 1000000
-     OR pg_total_relation_size('airlock.submission') >= 64 * 1024 * 1024 THEN
+  IF moment < (SELECT last_value FROM airlock.budget_reset_at) + 60 * 1000000 THEN
     RETURN false;
   END IF;
   -- The time first: whatever ends this between the two gives no attempts too many.
