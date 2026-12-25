@@ -10,7 +10,9 @@ FROM unnest(ARRAY['tre_owner', 'tre_reader', 'tre_broker']) AS name
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = name) \gexec
 
 SELECT format('ALTER ROLE postgres WITH PASSWORD %L', :'superuser_password') \gexec
-SELECT format('ALTER ROLE tre_owner WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
+-- Whether it can log in is set by the last step of bootstrap.sh: with the airlock on,
+-- only while a load is open.
+SELECT format('ALTER ROLE tre_owner WITH NOSUPERUSER NOCREATEDB NOCREATEROLE '
   'NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 8 PASSWORD %L', :'owner_password') \gexec
 SELECT format('ALTER ROLE tre_broker WITH LOGIN NOSUPERUSER NOCREATEDB CREATEROLE '
   'NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 8 PASSWORD %L', :'broker_password') \gexec

@@ -317,11 +317,11 @@ def fake_database(test, broker, *roles, live=(), spent=(), airlock=False):
         disabled.append(role)
 
     nothing = mock.AsyncMock(return_value=[])
-    for name, replacement in (
-        ("_run", lambda work: work(cursor)), ("_disable", disable),
-        ("cancel_overdue", nothing),
+    for place, name, replacement in (
+        (broker, "_run", lambda work: work(cursor)), (tre_db, "disable_role", disable),
+        (broker, "cancel_overdue", nothing),
     ):
-        patch = mock.patch.object(broker, name, replacement)
+        patch = mock.patch.object(place, name, replacement)
         patch.start()
         test.addCleanup(patch.stop)
     return disabled
@@ -635,7 +635,7 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(tre_db, "sql", composed), mock.patch.object(tre_db.time, "sleep"), \
                 mock.patch.object(tre_db, "SETTLE_SECONDS", 0):  # fmt: skip
             cursor.execute.side_effect = execute_with(2)
-            tre_db.SessionBroker._disable(cursor, "r")
+            tre_db.disable_role(cursor, "r")
             terminated = [c for c in cursor.execute.call_args_list if "pg_terminate_backend" in str(c.args[0])]
             self.assertEqual(len(terminated), 4)
             self.assertEqual(cursor.connection.rollback.call_count, 2)
@@ -644,7 +644,7 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(tre_db, "LOCK_SECONDS", -1):
                 cursor.execute.side_effect = execute_with(1)
                 with self.assertRaisesRegex(RuntimeError, "r is locked by another transaction"):
-                    tre_db.SessionBroker._disable(cursor, "r")
+                    tre_db.disable_role(cursor, "r")
 
     def test_a_role_without_connections_is_done_only_after_late_logins_would_show(self):
         """A login that was let in just before NOLOGIN may appear a moment after it."""
@@ -655,7 +655,7 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(tre_db.time, "monotonic", lambda: next(clock) / 10), \
                 mock.patch.object(tre_db, "SETTLE_SECONDS", 0.3):  # fmt: skip
             cursor.fetchone.side_effect = [(0,), (1,), (0,), (0,)]
-            tre_db.SessionBroker._disable(cursor, "r")
+            tre_db.disable_role(cursor, "r")
         self.assertEqual(cursor.fetchone.call_count, 3)
         ended = [c for c in cursor.execute.call_args_list if "pg_terminate_backend" in str(c.args[0])]
         self.assertEqual(len(ended), 4)
@@ -675,10 +675,10 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(tre_db, "TERMINATE_SECONDS", -1), \
                 mock.patch.object(tre_db, "SETTLE_SECONDS", 0):  # fmt: skip
             cursor.fetchone.side_effect = [(0,)]
-            tre_db.SessionBroker._disable(cursor, "r")
+            tre_db.disable_role(cursor, "r")
             cursor.fetchone.side_effect = [(1,)] * 9
             with self.assertRaisesRegex(RuntimeError, "r still has 1 open"):
-                tre_db.SessionBroker._disable(cursor, "r")
+                tre_db.disable_role(cursor, "r")
 
 
 class ReaperTest(unittest.IsolatedAsyncioTestCase):

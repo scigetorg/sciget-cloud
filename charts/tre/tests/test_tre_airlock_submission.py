@@ -1,4 +1,4 @@
-"""What charts/tre renders for submissions, and the pure parts of the controller: unit 3 of docs/tre-airlock.md."""
+"""What charts/tre renders for the controller, and its pure parts: units 3 and 4a of docs/tre-airlock.md."""
 import hashlib
 import importlib.util
 import json
@@ -19,15 +19,18 @@ CONTROLLER = {"app": "airlock-controller"}
 WEAK = ("", "x" * 31, "x" * 20 + " " + "x" * 20, "x" * 40 + "\n", "é" * 40)
 
 
-def load_controller():
-    spec = importlib.util.spec_from_file_location("airlock_controller", CHART / "files/airlock_controller.py")
+def load(name, **modules):
+    """A script of the chart, with the other ones that it imports."""
+    spec = importlib.util.spec_from_file_location(name, CHART / f"files/{name}.py")
     module = importlib.util.module_from_spec(spec)
-    with mock.patch.dict(sys.modules, tre_db=tre_db, psycopg2=tre_db.psycopg2):
+    with mock.patch.dict(sys.modules, tre_db=tre_db, psycopg2=tre_db.psycopg2, **modules):
         spec.loader.exec_module(module)
     return module
 
 
-controller = load_controller()
+runs = load("airlock_runs")
+controller = load("airlock_controller", airlock_runs=runs)
+SCRIPTS = ("airlock_controller.py", "airlock_runs.py", "tre_db.py")
 
 
 def by_place(manifests):
@@ -117,20 +120,22 @@ class SubmissionRenderTest(unittest.TestCase):
         })  # fmt: skip
         self.assertEqual(set(controller.PASSWORDS), {name for name, value in variables(self.container).items() if isinstance(value, dict)})
 
-    def test_the_configuration_is_the_list_and_two_addresses(self):
+    def test_the_configuration_is_the_list_a_limit_and_two_addresses(self):
         data = self.on["ConfigMap", "tre-airlock", "airlock-controller"]["data"]
         self.assertEqual(json.loads(data["config.json"]), {
-            "allowedUsers": VALID_VALUES["allowedUsers"],
+            "allowedUsers": VALID_VALUES["allowedUsers"], "statementTimeout": "30min",
             "tre": {"host": "tre-postgres.tre-data.svc.cluster.local", "port": 5432, "database": "tre"},
             "records": {"host": "airlock-postgres.tre-airlock.svc.cluster.local", "port": 5432, "database": "airlock"},
         })  # fmt: skip
-        for name in ("airlock_controller.py", "tre_db.py"):
+        for name in SCRIPTS:
             self.assertEqual(data[name].rstrip("\n"), (CHART / "files" / name).read_text().rstrip("\n"))
-        self.assertEqual(set(data), {"config.json", "airlock_controller.py", "tre_db.py"})
+        self.assertEqual(set(data), {"config.json", *SCRIPTS})
+        limits = {"session": {"database": {"statementTimeout": "7min"}}}
+        self.assertEqual(json.loads(self.changed(**limits)["ConfigMap", "tre-airlock", "airlock-controller"]["data"]["config.json"])["statementTimeout"], "7min")
 
     def test_what_replaces_the_pods(self):
         """A new password, `drain` and another script. The list of users does not: the controller restarts by itself for that."""
-        scripts = {name: (CHART / "files" / name).read_text() for name in ("airlock_controller.py", "tre_db.py")}
+        scripts = {name: (CHART / "files" / name).read_text() for name in SCRIPTS}
         text = json.dumps(scripts, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         for sign in "&<>":  # As Go writes them.
             text = text.replace(sign, f"\\u{ord(sign):04x}")
@@ -161,13 +166,14 @@ class SubmissionRenderTest(unittest.TestCase):
             self.assertIn(there, scripts)
             self.assertNotIn(gone, scripts)
 
-    def test_the_database_lets_the_controller_in_only_while_the_airlock_is_on(self):
+    def test_the_database_lets_the_controller_and_the_collectors_in_only_while_the_airlock_is_on(self):
         on, off = ([line.split() for line in manifests["ConfigMap", "tre-data", "tre-postgres-config"]["data"]["pg_hba.conf"].splitlines()]
                    for manifests in (self.on, self.off))  # fmt: skip
-        rule = ["hostssl", "tre", "tre_airlock", "all", "scram-sha-256"]
-        self.assertNotIn(rule, off)
-        self.assertEqual([line for line in on if line != rule], off)
-        self.assertEqual((on.count(rule), on.index(rule) < on.index(["host", "all", "all", "all", "reject"])), (1, True))
+        rules = [["hostssl", "tre", login, "all", "scram-sha-256"] for login in ("tre_airlock", "+tre_run_writer")]
+        self.assertEqual([line for line in on if line not in rules], off)
+        for rule in rules:
+            self.assertNotIn(rule, off)
+            self.assertEqual((on.count(rule), on.index(rule) < on.index(["host", "all", "all", "all", "reject"])), (1, True))
 
     def test_the_password_is_in_two_secrets_and_nowhere_else(self):
         password = AIRLOCK_SECRETS["postgresAirlockPassword"]
@@ -253,9 +259,9 @@ class ControllerTest(unittest.TestCase):
                 self.assertEqual(controller.fault("SELECT 1", purpose), expected, hex(number))
 
     def test_a_connection_that_is_lost_is_noticed_at_both_ends(self):
-        made = controller.Controller({"allowedUsers": [], "tre": {"host": "h", "port": 5, "database": "d"}}, {"P": "secret"}, False)
+        made = controller.Controller({"allowedUsers": [], "tre": {"host": "h", "port": 5, "database": "d"}}, {"TRE_AIRLOCK_PASSWORD": "secret"}, False)
         with mock.patch.object(tre_db.psycopg2, "connect", mock.MagicMock(), create=True) as connect:
-            connection = made._connect("tre", "tre_airlock", "P")
+            connection = made.connect("tre")
         self.assertIs(connection.autocommit, True)
         connect.assert_called_once_with(
             host="h", port=5, dbname="d", user="tre_airlock", password="secret", sslmode="require", channel_binding="require",

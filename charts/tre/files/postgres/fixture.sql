@@ -1,9 +1,10 @@
 -- GENERATED TEST DATA. Every row is made up by generate_series and describes
--- nobody. Loaded only when postgres.testFixture is true and no CDM exists yet.
+-- nobody. Loaded only when postgres.testFixture is true and no CDM exists yet, in
+-- one transaction with the airlock's file, which looks at `fixture_made`.
 \set VERBOSITY terse
 SELECT to_regclass('cdm.person') IS NULL AS empty_cdm \gset
 \if :empty_cdm
-BEGIN;
+\set fixture_made yes
 INSERT INTO cdm.tre_metadata (key, value) VALUES ('test_fixture', 'generated')
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();
 SET LOCAL ROLE tre_owner;
@@ -63,5 +64,5 @@ INSERT INTO cdm.condition_occurrence
 SELECT n, 1 + n % 1000, 2000000001 + n % 20, DATE '2012-01-01' + n % 2500,
        DATE '2012-01-01' + n % 2500 + n % 30, 32817
 FROM generate_series(1, 5000) AS n;
-COMMIT;
+RESET ROLE;
 \endif

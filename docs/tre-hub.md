@@ -169,7 +169,9 @@ and is a values-only change. It should be in place before sensitive data.
 
 Roles in the TRE database:
 
-- `tre_owner`: owns the schemas; used by operator load jobs only.
+- `tre_owner`: owns the schemas; used by operator load jobs only. With
+  [the airlock](tre-airlock.md) on, it can log in only while a load is open, see
+  [Load data](#load-data).
 - `tre_reader`: `NOLOGIN` group role holding `SELECT` on the CDM and
   vocabulary schemas. Read-only by grants, not by a session setting. With the
   airlock on there is one exception, `tre_submitter` below.
@@ -181,18 +183,28 @@ Roles in the TRE database:
   most one that can log in. Member of `tre_reader` `WITH INHERIT TRUE, SET FALSE`, connection
   limit, temp-file limit, `VALID UNTIL` the maximum session lifetime. The hub
   sends its password to Postgres only as a SCRAM verifier.
-- `tre_submitter`: only with [the airlock](tre-airlock.md) on. `NOLOGIN` group
+- `tre_submitter`: only with the airlock on. `NOLOGIN` group
   role that may insert into three columns of `airlock.submission`, and may read
   nothing there. The broker has it as it has `tre_reader`, and makes each new
   session role a member of both. When it drops a session role, it revokes both.
-- `tre_airlock`: `LOGIN` only with the airlock on, for its controller, which
-  reads and deletes the submissions.
+- `tre_airlock`: `LOGIN CREATEROLE` only with the airlock on, for its controller.
+  It reads and deletes the submissions and what a run leaves, and may make, end and
+  drop the roles of runs as the broker does for sessions. Neither of the two can
+  change the roles of the other.
+- `tre_r_<execution>` and `tre_w_<execution>`: the reader and the writer of one run of
+  the airlock. No run exists yet. The reader has the rights of `tre_reader` with the
+  limits of a session, and `tre_runner`, which may claim a run. The writer has only
+  `tre_run_writer`, which may insert the outputs. The full table of rights is in
+  [the airlock](tre-airlock.md#database-roles).
+- `tre_log_reader`: `NOLOGIN`, with the airlock on. It owns the one function that reads
+  the audit log for the airlock.
 
-The bootstrap makes the schema `airlock`, its tables and these two roles when
+The bootstrap makes the schema `airlock`, its tables and functions, and these roles when
 the airlock is on. When it is off again, the next start of the database takes the
-login of `tre_airlock`, the grants of both roles and the membership of every
-session role, and empties the table of submissions. A database that never had the
-airlock gets none of this. A session from before the airlock was turned on
+login of `tre_airlock`, the grants and memberships of all of them and the membership of
+every session role, drops every run role, empties the tables of submissions and runs, and
+gives `tre_owner` its login back. The table of the loads stays. A database that never had
+the airlock gets none of this. A session from before the airlock was turned on
 cannot submit: its researcher starts a new one.
 
 Postgres lets every role change two things about itself that bear on this,
@@ -245,6 +257,9 @@ and has no setting that forbids either:
   Otherwise, a connection that is idle outside a transaction is left alone. While the hub
   is down, only the session's own timeouts hold, which it can switch off.
 
+  All of this holds for the runs of the airlock too: one of them could hold back what the
+  sessions wait for.
+
   `SET` works in a session as usual. `ALTER ROLE CURRENT_USER SET` works too, but
   each one leaves an old version in the shared catalogs, on the data volume. See
   [What a session can write to the data volume](#what-a-session-can-write-to-the-data-volume).
@@ -290,8 +305,8 @@ everywhere, and `EXECUTE` on large-object, advisory-lock and `pg_notify`
 functions. It also loses `EXECUTE` on two functions that write to the data
 volume with no limit: `pg_export_snapshot` writes a file at each call, and
 `pg_logical_emit_message` writes as much write-ahead log as its argument is
-long. An event trigger refuses `ALTER DEFAULT PRIVILEGES` to sessions, which
-create nothing that it could apply to. A dump of the whole database has this trigger, and
+long. An event trigger refuses `ALTER DEFAULT PRIVILEGES` to sessions and to the runs of
+the airlock, which create nothing that it could apply to. A dump of the whole database has this trigger, and
 only the superuser can restore it: for a restore as `tre_owner`, dump the schemas
 `cdm` and `vocab` only (`pg_dump -n cdm -n vocab`). No `dblink`, FDW or untrusted language is installed.
 
@@ -897,7 +912,8 @@ trigger or setting against it. Each change writes the whole row again. The old v
 stays until Postgres vacuums the table and, if the change was committed, until every
 transaction from before it has ended. A change that is rolled back takes the same space.
 
-**So the database ends every research session when the catalogs have grown by 64 MiB.**
+**So the database ends every research session, and every run of the airlock, when the
+catalogs have grown by 64 MiB.**
 The database container measures `global/` every second, against a base: the smallest size
 since the last cleanup. It keeps the base in the file `tre-catalog-base` on the data
 volume, so a restart does not forget growth. Without that file, the size at the start is
@@ -948,7 +964,7 @@ Look for the sessions that repeat `ALTER ROLE` or `ALTER USER` before the time o
 
 ```bash
 kubectl -n tre-data exec tre-postgres-0 -c postgres -- sh -c \
-  "grep -hiE 'role=tre_s_.*alter' /var/log/tre-audit/audit-*.log | cut -c1-300 | tail -n 50"
+  "grep -hiE 'role=tre_[srw]_.*alter' /var/log/tre-audit/audit-*.log | cut -c1-300 | tail -n 50"
 ```
 
 The hub's log has the user of each role (`TRE session opened`). Remove that user from
@@ -1057,6 +1073,28 @@ Set `tre.dataClassification` to the class of what you loaded. Turn
 `tre.postgres.testFixture` off before you load a real cohort. The fixture does
 not remove itself.
 
+**With the airlock on**, each load has a number, so that a run starts only on the data that it
+was meant for. `tre_owner` can log in only while a load is open. So a load has one command
+before it and two after it, all as the superuser through the socket of the pod:
+
+```bash
+tre_psql() { kubectl -n tre-data exec tre-postgres-0 -c postgres -- psql -U postgres -d tre "$@"; }
+tre_psql -Atc "SELECT generation FROM airlock.dataset WHERE sealed_at IS NULL AND dataset IS NULL"
+tre_psql -Atc "SELECT airlock.open_load()"      # prints the number of a new load
+# the load job, as above. Without it, if the data that is there is what you name
+tre_psql -c "SELECT airlock.close_load(<number>, '<dataset>', '<version>', '<vocabulary version>')"
+kubectl -n tre-data rollout restart statefulset/tre-postgres
+kubectl -n tre-data rollout status statefulset/tre-postgres
+tre_psql -c "SELECT * FROM airlock.dataset ORDER BY generation DESC LIMIT 1"   # sealed_at is set
+```
+
+A load can be open already, as after the airlock was turned on. Then the first command
+prints its number, and you leave the second one out. The restart ends the connections of
+all sessions, so announce it. It is needed: closing the load stops new logins, and only the
+restart ends those that are there. The restart then seals the load with the class in
+`tre.dataClassification`. A test fixture that the database makes itself, while no load is
+open, is sealed already.
+
 ### Check a change
 
 The tests of the gate need `jupyterhub==5.5.5` and are skipped without it, except
@@ -1068,7 +1106,7 @@ python3 charts/tre/tests/verify_postgres.py  # Docker: roles and audit log
 python3 charts/tre/tests/verify_hub.py       # Docker: login, scopes, sessions
 python3 charts/tre/tests/verify_airlock_frame.py  # Docker: the airlock's namespaces and its database in k3s
 python3 charts/tre/tests/verify_airlock_records.py  # Docker: the airlock's records, backup and restore
-python3 charts/tre/tests/verify_airlock_tre_db.py  # Docker: submissions, their budget and the airlock's controller
+python3 charts/tre/tests/verify_airlock_tre_db.py  # Docker: submissions, loads, runs and the airlock's controller
 ```
 
 These run without a cluster. After the change is deployed, check the deployment.

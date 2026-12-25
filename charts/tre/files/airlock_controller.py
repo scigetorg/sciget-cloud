@@ -1,4 +1,5 @@
-"""The controller of the airlock: takes the submissions of the sessions into the records.
+"""The controller of the airlock: takes the submissions of the sessions into the records, and
+closes and removes what a run leaves in the TRE database.
 
 One process. Contract: docs/tre-airlock.md, "Submission" and "The controller". It logs
 ids, states and roles, and an exception by its type only: the text of one can carry the
@@ -16,12 +17,14 @@ import threading
 import time
 
 import psycopg2
+from airlock_runs import Reaper, sweep
 from tre_db import connect, role_prefix
 
 CONFIG = pathlib.Path("/etc/airlock-controller/config.json")
 # Checked here too, because the chart cannot see Secrets the operator created.
 STRONG = r"[!-~]{32,}"
 PASSWORDS = ("AIRLOCK_CONTROLLER_PASSWORD", "TRE_AIRLOCK_PASSWORD")
+LOGINS = {"records": ("airlock_controller", PASSWORDS[0]), "tre": ("tre_airlock", PASSWORDS[1])}
 
 PASS_SECONDS = 10
 WATCH_SECONDS = 5
@@ -80,10 +83,15 @@ class Controller:
         # Open between two passes. Every statement is its own transaction, so when a call
         # has returned it is committed, and no snapshot is kept open.
         self.records = self.tre = None
+        # Set from the first pass that this controller may make. The reaper goes by it, and
+        # goes on when the records are down.
+        self.at_work = threading.Event()
         # The submissions that stay for an operator, each logged once.
         self.refused = set()
 
-    def _connect(self, name, user, password):
+    def connect(self, name):
+        """A new connection to "tre" or "records"."""
+        user, password = LOGINS[name]
         connection = connect(
             **self.settings[name], user=user, password=self.passwords[password],
             application_name="airlock-controller", settings=SERVER_KEEPALIVE, **KEEPALIVE,
@@ -100,18 +108,21 @@ class Controller:
     def run_once(self):
         """One pass. False when another controller is at work."""
         if not self.records:
-            records = self._connect("records", "airlock_controller", "AIRLOCK_CONTROLLER_PASSWORD")
+            records = self.connect("records")
             with records.cursor() as cursor:
                 cursor.execute("SELECT pg_try_advisory_lock(%s)", (CONTROLLER_LOCK,))
                 if not cursor.fetchone()[0]:
                     records.close()
+                    self.at_work.clear()
                     return False
             self.records = records
+            self.at_work.set()
         with self.records.cursor() as records:
             self.fail_removed(records)
+            self.tre = self.tre or self.connect("tre")
+            sweep(self.tre, self.records)
             if self.drain:
                 return True
-            self.tre = self.tre or self._connect("tre", "tre_airlock", "TRE_AIRLOCK_PASSWORD")
             with self.tre.cursor() as tre:
                 self.take_in(records, tre)
         return True
@@ -181,9 +192,13 @@ def main():
     loaded = CONFIG.read_bytes()
     controller = Controller(json.loads(loaded), read_passwords(os.environ), os.environ["AIRLOCK_DRAIN"] == "true")
     log.info("controller starts: drain=%s", controller.drain)
-    worker = threading.Thread(target=controller.run_forever, daemon=True)
-    worker.start()
-    while worker.is_alive():
+    reaper = Reaper(controller.connect, controller.settings["statementTimeout"])
+    threads = [threading.Thread(target=controller.run_forever, daemon=True),
+               threading.Thread(target=reaper.run_forever, args=(controller.at_work,), daemon=True)]  # fmt: skip
+    for thread in threads:
+        thread.start()
+    # Neither ends by itself. Without one of them the process ends, and Kubernetes starts it again.
+    while all(thread.is_alive() for thread in threads):
         time.sleep(WATCH_SECONDS)
         if CONFIG.read_bytes() != loaded:
             log.info("the configuration changed, starting again")

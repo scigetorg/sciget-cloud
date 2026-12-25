@@ -1,0 +1,1018 @@
+"""The database side of a run, used the way the controller, the launcher and the collector will use it.
+
+verify_airlock_tre_db.py runs this in the hub's image with the modules of the chart, beside the
+sockets of both servers, with the audit volume and the processes of the TRE database. There is
+no Job: this container is the pod, and the tests make the rows of the records themselves.
+"""
+import contextlib
+import datetime
+import json
+import os
+import pathlib
+import re
+import signal
+import socket
+import sys
+import threading
+import time
+import traceback
+import uuid
+from unittest import mock
+
+sys.path.insert(0, "/files")
+import airlock_controller
+import airlock_evidence
+import airlock_runs
+import psycopg2
+import tre_db
+
+HOST = "tre-postgres.tre-data.svc.cluster.local"
+AUDIT = pathlib.Path("/var/log/tre-audit")
+LIMITS = {"connectionLimit": 5, "statementTimeout": "5min", "tempFileLimit": "1GB"}
+SETTINGS = {
+    "allowedUsers": ["alice"], "statementTimeout": "5min", "tre": {"host": HOST, "port": 5432, "database": "tre"},
+    "records": {"host": "airlock-postgres", "port": 5432, "database": "airlock"},
+}  # fmt: skip
+IMAGE = "example.org/session@sha256:" + "a" * 64
+MINUTE = datetime.timedelta(minutes=1)
+# Every wait of these tests ends.
+WAIT = 30
+
+failures = []
+
+
+def check(what, passed, found=""):
+    print("ok  " if passed else "FAIL", what, "" if passed else found, flush=True)
+    failures.extend([] if passed else [what])
+
+
+def later(condition, seconds=WAIT):
+    deadline = time.monotonic() + seconds
+    while not (found := condition()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return found
+
+
+def superuser(directory, database):
+    connection = psycopg2.connect(host=directory, user="postgres", dbname=database, options="-c statement_timeout=60000")
+    connection.autocommit = True
+    return connection
+
+
+def controller(drain=False, **settings):
+    return airlock_controller.Controller(SETTINGS | settings, {name: os.environ[name] for name in airlock_controller.PASSWORDS}, drain)
+
+
+RECORDS = superuser("/run/records", "airlock")
+
+
+def connect(tre, airlock):
+    """The superuser, and tre_airlock as the controller has it, which commits each statement."""
+    global TRE, AIRLOCK
+    TRE, AIRLOCK = tre, airlock
+
+
+connect(superuser("/var/run/postgresql", "tre"), controller().connect("tre"))
+
+
+def rows(sql, *values, connection=None):
+    """Without a connection, as the superuser of the TRE database."""
+    with (connection or TRE).cursor() as cursor:
+        cursor.execute(sql, values or None)
+        return cursor.fetchall() if cursor.description else []
+
+
+def one(sql, *values, connection=None):
+    return rows(sql, *values, connection=connection)[0][0]
+
+
+ADDRESS = one("SELECT host(inet_client_addr())", connection=AIRLOCK)
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def login(role, password, autocommit=True, **options):
+    connection = psycopg2.connect(host=HOST, dbname="tre", user=role, password=password, sslmode="require", channel_binding="require",
+                                  connect_timeout=WAIT, **options)  # fmt: skip
+    connection.autocommit = autocommit
+    return connection
+
+
+def error(action):
+    """The SQLSTATE and first line of the refusal, or None."""
+    try:
+        action()
+    except psycopg2.Error as refusal:
+        return f"{refusal.pgcode} {str(refusal).splitlines()[0]}"
+    return None
+
+
+def refused(what, code, action):
+    found = error(action)
+    check(f"refused: {what} ({code})", found is not None and found.startswith(code), found or "it was done")
+
+
+class Run:
+    """One execution with its roles. With `recorded`, an export in the records says that it is running."""
+
+    def __init__(self, deadline=15 * MINUTE, recorded=False):
+        self.execution = uuid.uuid4().hex
+        self.pod = str(uuid.uuid4())
+        self.reader, self.writer = "tre_r_" + self.execution, "tre_w_" + self.execution
+        if recorded:
+            person = "person-" + self.execution
+            # At once: a controller that runs fails what waits of a person who is not in its list.
+            rows("BEGIN", connection=RECORDS)
+            self.export = one("SELECT airlock.take_in(gen_random_uuid(), %s, %s, now(), 'psql', 'Counts by year for the report', 'x', NULL)",
+                              person, f"tre_s_{'0' * 24}_{'0' * 8}", connection=RECORDS)  # fmt: skip
+            rows("SELECT airlock.reserve(%s, %s, 'audit', %s, '{\"generation\": 1}', sha256('x'), now() + interval '15 min')",
+                 self.export, self.execution, IMAGE, connection=RECORDS)  # fmt: skip
+            rows("COMMIT", connection=RECORDS)
+        with airlock_runs.transactions(AIRLOCK), AIRLOCK.cursor() as cursor:
+            self.passwords = airlock_runs.open_run(cursor, self.execution, now() + deadline, LIMITS)
+            AIRLOCK.commit()
+
+    def read(self, **options):
+        return login(self.reader, self.passwords[0], **options)
+
+    def write(self, **options):
+        return login(self.writer, self.passwords[1], **options)
+
+    def claim(self, connection=None, generation=None, pod=None):
+        """As the launcher, with a connection for this alone."""
+        with contextlib.closing(connection or self.read()) as own:
+            rows(f"SELECT airlock.start_run('{pod or self.pod}', {generation or newest()}, 'psql', '{'0' * 64}')", connection=own)
+
+    def collect(self, files=1, name="counts.csv", content="a,b", pod=None):
+        """As the collector."""
+        with contextlib.closing(self.write()) as own, own.cursor() as cursor:
+            cursor.execute("BEGIN")
+            cursor.execute(f"INSERT INTO airlock.collection (pod_uid, files) VALUES ('{pod or self.pod}', {files})")
+            cursor.copy_expert("COPY airlock.output (name, content) FROM STDIN", _Lines([f"{name}\t{content}\n"]))
+            cursor.execute("COMMIT")
+
+    def ends(self):
+        """It is over in the records."""
+        rows("SELECT airlock.fail(%s, 'system', 'a test', '{}')", self.export, connection=RECORDS)
+
+    def left(self):
+        """What there is of it: which roles are open, which are closed, and in which tables it has a row."""
+        found = dict(rows("SELECT rolname, rolcanlogin FROM pg_roles WHERE rolname IN (%s, %s)", self.reader, self.writer))
+        names = {role: {None: "gone", True: "open", False: "closed"}[found.get(role)] for role in (self.reader, self.writer)}
+        tables = one("SELECT concat_ws(' ', (SELECT 'claim' FROM airlock.claim WHERE reader_role = %s),"
+                     " (SELECT 'collection' FROM airlock.collection WHERE writer_role = %s), (SELECT DISTINCT 'output' FROM airlock.output WHERE writer_role = %s))",
+                     self.reader, self.writer, self.writer)  # fmt: skip
+        return names[self.reader], names[self.writer], tables
+
+
+class _Lines:
+    def __init__(self, lines):
+        self.lines = lines
+
+    def read(self, _):
+        return self.lines.pop(0) if self.lines else ""
+
+
+def newest():
+    return one("SELECT max(generation) FROM airlock.dataset")
+
+
+def drop(*runs):
+    """Take the roles away, so that the parts do not see each other's."""
+    for run in runs:
+        for role in (run.reader, run.writer):
+            if rows("SELECT FROM pg_roles WHERE rolname = %s", role):
+                rows(f"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = '{role}'")
+                rows(f"DROP OWNED BY {role}; DROP ROLE {role}")
+        if hasattr(run, "export") and one("SELECT state FROM airlock.export_state WHERE id = %s", run.export, connection=RECORDS) == "running":
+            run.ends()
+    rows("TRUNCATE airlock.claim, airlock.collection, airlock.output")
+
+
+# The roles
+
+def roles():
+    run = Run()
+    found = rows("SELECT rolname, rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls, rolconnlimit,"
+                 " rolvaliduntil - now() BETWEEN '14 min' AND '15 min' FROM pg_roles WHERE rolname LIKE %s ORDER BY 1", "%" + run.execution)  # fmt: skip
+    check("a run gets a reader with the connections of a session and a writer with one, both until the deadline, without any attribute",
+          found == [(run.reader, True, False, False, False, False, False, 5, True), (run.writer, True, False, False, False, False, False, 1, True)], found)  # fmt: skip
+    found = dict(rows("SELECT rolname, rolconfig FROM pg_roles WHERE rolname LIKE %s", "%" + run.execution))
+    check("the reader has the limits of a session and plans that a program can read, the writer has no setting", found == {
+        run.reader: ["statement_timeout=5min", "temp_file_limit=1GB", "auto_explain.log_format=json", "auto_explain.log_verbose=on",
+                     "auto_explain.log_analyze=on", "auto_explain.log_timing=off"], run.writer: None}, found)  # fmt: skip
+    found = rows("SELECT pg_get_userbyid(member), pg_get_userbyid(roleid), admin_option, inherit_option, set_option FROM pg_auth_members"
+                 " WHERE pg_get_userbyid(member) LIKE %s ORDER BY 1, 2", "%" + run.execution)  # fmt: skip
+    check("each is a member of its groups only", found == [
+        (run.reader, "tre_reader", False, True, False), (run.reader, "tre_runner", False, True, False), (run.writer, "tre_run_writer", False, True, False)], found)  # fmt: skip
+    log = "".join(path.read_text(errors="replace") for path in AUDIT.glob("audit-*.log"))
+    check("the audit log has verifiers and no password", "SCRAM-SHA-256$" in log and not any(password in log for password in run.passwords))
+
+    with contextlib.closing(run.read()) as reader, contextlib.closing(run.write()) as writer:
+        check("the reader reads the data, over TLS", one("SELECT count(*) FROM cdm.person", connection=reader) > 0
+              and one("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()", connection=reader))  # fmt: skip
+        for setting in ("log_format = text", "log_verbose = off", "log_analyze = off", "log_timing = on", "log_min_duration = -1", "log_nested_statements = off"):
+            for how in ("SET", "SET LOCAL", f"ALTER ROLE {run.reader} SET"):
+                refused(f"the reader may not {how} auto_explain.{setting}", "42501", lambda: rows(f"{how} auto_explain.{setting}", connection=reader))
+        for what, sql in {
+            "raise the limit on temporary files": "SET temp_file_limit = -1", "make a claim itself": f"INSERT INTO airlock.claim VALUES ('x', '{run.pod}', 1, 'psql', 'x')",
+            "read the claims": "SELECT * FROM airlock.claim", "read the generations": "SELECT * FROM airlock.dataset", "read the outputs": "SELECT * FROM airlock.output",
+            "write a collection": f"INSERT INTO airlock.collection (pod_uid, files) VALUES ('{run.pod}', 1)",
+            "write an output": "INSERT INTO airlock.output (name, content) VALUES ('x', 'x')",
+            "submit": "INSERT INTO airlock.submission (entrypoint, purpose, code) VALUES ('psql', 'Counts by year for the report', 'x')",
+            "read the log": f"SELECT airlock.run_log('{run.execution}', 'audit-20260101T000000.log', '{'0' * 32}', '{{192.0.2.1}}')",
+            "read files": "SELECT pg_read_binary_file('PG_VERSION')", "open a load": "SELECT airlock.open_load()",
+            "close a load": "SELECT airlock.close_load(1, 'x', 'x', 'x')", "reset the budget": "SELECT airlock.reset_budget()",
+            "set default privileges": "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC", "create a table": "CREATE TABLE airlock.x (y int)",
+            "create a temporary table": "CREATE TEMP TABLE x (y int)", "change the data": "DELETE FROM cdm.person", "run a block": "DO $$ BEGIN END $$",
+            "become its group": "SET ROLE tre_runner",
+        }.items():  # fmt: skip
+            refused(f"the reader may not {what}", "42501", lambda: rows(sql, connection=reader))
+        for what, sql in {
+            "read the data": "SELECT count(*) FROM cdm.person", "read an output": "SELECT content FROM airlock.output", "read its collection": "SELECT * FROM airlock.collection",
+            "name another role": f"INSERT INTO airlock.collection (writer_role, pod_uid, files) VALUES ('x', '{run.pod}', 1)",
+            "name another role for an output": "INSERT INTO airlock.output (writer_role, name, content) VALUES ('x', 'x', 'x')",
+            "choose the time": f"INSERT INTO airlock.collection (pod_uid, files, at) VALUES ('{run.pod}', 1, now())",
+            "change an output": "UPDATE airlock.output SET name = 'x'", "delete an output": "DELETE FROM airlock.output",
+            "claim": f"SELECT airlock.start_run('{run.pod}', 1, 'psql', 'x')", "get a value back": "INSERT INTO airlock.output (name, content) VALUES ('x', 'x') RETURNING name",
+        }.items():  # fmt: skip
+            refused(f"the writer may not {what}", "42501", lambda: rows(sql, connection=writer))
+        refused("a second connection of the writer", "None", run.write)
+        others = [run.read() for _ in range(4)]
+        refused("a sixth connection of the reader", "None", run.read)
+        for connection in others:
+            connection.close()
+        for sizes, code in ((0, "23514"), (262145, "23514")):
+            refused(f"an output of {sizes} bytes", code, lambda: rows("INSERT INTO airlock.output (name, content) VALUES ('x', repeat('x', %s)::bytea)", sizes, connection=writer))
+        for files in (0, 11):
+            refused(f"a collection of {files} files", "23514", lambda: rows(f"INSERT INTO airlock.collection (pod_uid, files) VALUES ('{run.pod}', {files})", connection=writer))
+        rows("INSERT INTO airlock.output (name, content) VALUES ('x', repeat('x', 262144)::bytea)", connection=writer)
+    run.collect(files=10)
+    refused("a second collection of the same writer", "23505", run.collect)
+    check("the collection has the writer's name", one("SELECT writer_role FROM airlock.collection") == run.writer)
+
+    # The other login that makes roles
+    session, late = f"tre_s_{'0' * 24}_{'0' * 8}", now() + 10 * MINUTE
+    with contextlib.closing(login("tre_broker", os.environ["TRE_BROKER_PASSWORD"])) as broker:
+        for statement in tre_db.create_statements(session, tre_db.scram_verifier("x" * 32), late, 5, ["tre_reader"], {}):
+            with broker.cursor() as cursor:
+                cursor.execute(statement)
+        for maker, connection, theirs in (("the hub's broker", broker, run.reader), ("tre_airlock", AIRLOCK, session)):
+            for sql in ("ALTER ROLE {} NOLOGIN", "DROP ROLE {}", "ALTER ROLE {} SET work_mem = '1GB'", "REVOKE tre_reader FROM {}", "GRANT {} TO CURRENT_USER"):
+                found = error(lambda: rows(sql.format(theirs), connection=connection))
+                kept = rows("SELECT rolcanlogin, pg_has_role(oid, 'tre_reader', 'USAGE') FROM pg_roles WHERE rolname = %s", theirs) == [(True, True)]
+                # REVOKE of what somebody else granted is a warning.
+                check(f"{maker} cannot change a role of the other: {sql.format('...')}", kept and (sql.startswith("REVOKE") or (found or "").startswith("42501")), found)
+        rows(f"DROP ROLE {session}", connection=broker)
+    drop(run)
+
+
+# The claim
+
+def claims():
+    generation = newest()
+    run = Run()
+    refused("a claim for another generation", "P0001", lambda: run.claim(generation=generation + 1))
+    check("which leaves no claim", run.left() == ("open", "open", ""), run.left())
+    with contextlib.closing(run.read()) as reader:
+        refused("a claim without a generation", "P0001", lambda: rows("SELECT airlock.start_run(%s, NULL, 'psql', 'x')", run.pod, connection=reader))
+        refused("a claim without a pod", "23502", lambda: rows("SELECT airlock.start_run(NULL, %s, 'psql', 'x')", generation, connection=reader))
+    run.claim()
+    found = rows("SELECT reader_role, pod_uid::text, generation, entrypoint, code_sha256, clock_timestamp() - at < '1 min' FROM airlock.claim")
+    check("a claim says who, where, on what data, and what", found == [(run.reader, run.pod, generation, "psql", "0" * 64, True)], found)
+    refused("a second claim of the same reader", "23505", run.claim)
+    drop(run)
+
+
+def second_launcher():
+    """Kubernetes can start the program of a pod twice. The second one was let in, and its connection appears late."""
+    run = Run(recorded=True)
+    run.claim()
+    run.collect()
+    results = {}
+
+    def launch(name, delay):
+        def body():
+            results[name] = error(lambda: run.claim(run.read(options=f"-c post_auth_delay={delay}"))) or "it claimed"
+
+        thread = threading.Thread(target=body, daemon=True)
+        thread.start()
+        return thread
+
+    def let_in(count):
+        """Its password was checked, and it is no connection yet."""
+        text = f"LOG:  connection authorized: user={run.reader} "
+        return later(lambda: sum(path.read_text(errors="replace").count(text) for path in AUDIT.glob("audit-*.log")) >= count, 10)
+
+    seen = sum(path.read_text(errors="replace").count(f"LOG:  connection authorized: user={run.reader} ") for path in AUDIT.glob("audit-*.log"))
+    early, late = launch("before the drop", 4), launch("after the drop", 8)
+    waiting = let_in(seen + 2) and one("SELECT count(*) FROM pg_stat_activity WHERE usename = %s", run.reader) == 0
+    run.ends()
+    airlock_runs.sweep(AIRLOCK, RECORDS)
+    check("while a second launcher waits to appear, its roles are closed and the outputs are swept, and the claim stays",
+          waiting and run.left() == ("closed", "closed", "claim collection"), (waiting, run.left()))  # fmt: skip
+    early.join(WAIT)
+    check("its claim is then refused by the first one", results.get("before the drop", "").startswith("23505"), results)
+    rows(f"ALTER ROLE {run.reader} VALID UNTIL '2020-01-01'; ALTER ROLE {run.writer} VALID UNTIL '2020-01-01'")
+    with airlock_runs.transactions(AIRLOCK), AIRLOCK.cursor() as cursor:
+        airlock_runs.drop_roles(cursor)
+    check("an hour after the deadline the roles go, and the claim with them", run.left() == ("gone", "gone", ""), run.left())
+    late.join(WAIT)
+    found = rows("SELECT count(*) FROM airlock.claim")
+    check("one that appears after that makes no claim", "after the drop" in results and results["after the drop"] != "it claimed" and found == [(0,)], (results, found))
+    drop(run)
+
+
+# The evidence
+
+class Evidence:
+    """What the controller does around one run: the marks, and the reading."""
+
+    def __init__(self, run=None, addresses=(ADDRESS,), claimed=True):
+        self.run, self.addresses = run or Run(), list(addresses)
+        self.file = one("SELECT pg_current_logfile()", connection=AIRLOCK).rsplit("/", 1)[-1]
+        rows(f"SELECT 'airlock begin {self.run.execution}'", connection=AIRLOCK)
+        if claimed:
+            self.run.claim()
+
+    def ended(self):
+        """Every connection of the run has written its last record."""
+        def open_connections():
+            log = b"".join(path.read_bytes() for path in sorted(AUDIT.glob("audit-*.log")) if path.name >= self.file)
+            begun = re.findall(rb"session=(\S+) line=\d+ role=tre_[rw]_%s \S+ \S+ LOG:  connection authorized" % self.run.execution.encode(), log)
+            ended = re.findall(rb"session=(\S+) line=\d+ role=tre_[rw]_%s \S+ \S+ LOG:  disconnection" % self.run.execution.encode(), log)
+            return set(begun) - set(ended)
+
+        return later(lambda: not open_connections())
+
+    def log(self, mark=None, send=True, **changes):
+        """The answer of run_log to a new end mark."""
+        mark = mark or uuid.uuid4().hex
+        if send:
+            rows(f"SELECT 'airlock end {self.run.execution} {mark}'", connection=AIRLOCK)
+        given = {"execution": self.run.execution, "file": self.file, "mark": mark, "addresses": self.addresses} | changes
+        deadline = time.monotonic() + WAIT
+        while True:
+            try:
+                return [line for [line] in rows("SELECT airlock.run_log(%s, %s, %s, %s::inet[])", *given.values(), connection=AIRLOCK)]
+            except psycopg2.errors.NoDataFound:
+                # The collector of the server writes the mark a moment later.
+                if not send or time.monotonic() > deadline:
+                    raise
+                time.sleep(0.02)
+
+    def judge(self, wait=True, **changes):
+        if wait:
+            self.ended()
+        lines = self.log()
+        given = {"execution": self.run.execution, "addresses": self.addresses, "pod_uid": self.run.pod} | changes
+        try:
+            return airlock_evidence.judge("".join(line + "\n" for line in lines).encode(), **given)
+        except airlock_evidence.Refused as refusal:
+            return f"refused: {refusal}"
+
+    def after(self, *statements):
+        """The judgement of a run whose code sends these over one connection."""
+        with contextlib.closing(self.run.read()) as reader:
+            for statement in statements:
+                with contextlib.suppress(psycopg2.Error):
+                    if "TO STDOUT" in statement.upper():
+                        with reader.cursor() as cursor:
+                            cursor.copy_expert(statement, mock.Mock(write=len, spec=["write"]))
+                    else:
+                        rows(statement, connection=reader)
+        self.run.collect()
+        return self.judge()
+
+
+def statements(found):
+    return [(s.text, s.rows, s.returns, s.tables, s.functions) for s in found] if isinstance(found, list) else found
+
+
+def supported():
+    first = "SELECT gender_concept_id, count(*) AS n FROM cdm.person GROUP BY 1"
+    # Text, rows, tables, functions.
+    queries = [
+        (first, 2, ("cdm.person",), ()), (first + ";", 2, ("cdm.person",), ()), ("  \n\t" + first + " ; -- done", 2, ("cdm.person",), ()),
+        ("WITH a AS MATERIALIZED (SELECT * FROM cdm.person LIMIT 7) SELECT a.person_id FROM a JOIN cdm.observation_period USING (person_id)", 7, ("cdm.person", "cdm.observation_period"), ()),
+        ("VALUES (1), (2), (3)", 3, (), ()), ("TABLE vocab.concept", 20, ("vocab.concept",), ()),
+        ("(SELECT 1) UNION ALL (SELECT 2)", 2, (), ()), ("/* a /* nested; */ comment */ select 1 -- and; another", 1, (), ()),
+        ("SELECT 'a;b', \"count;\" FROM (SELECT count(*) AS \"count;\" FROM cdm.person) x", 1, ("cdm.person",), ()),
+        ("SELECT $$;$$, $a$ ; $$ ; $a$", 1, (), ()), ("SELECT 'one\ntime=2026-01-01 00:00:00.000 UTC pid=1 session=1.1 line=1 role= db= client= LOG:  statement: x\n\ttwo'", 1, (), ()),
+        ("SELECT E'\\\\ and \\'' AS x", 1, (), ()), ("SELECT 'naïve €' WHERE 'É' <> 'é'", 1, (), ()),
+        ("SELECT * FROM generate_series(1, 12) AS g", 12, (), ("pg_catalog.generate_series",)),
+        ("SELECT * FROM ROWS FROM (generate_series(1, 2), generate_series(1, 4)) AS g (a, b)", 4, (), (None,)),
+        ("SELECT * FROM xmltable('/a/b' PASSING ('<a><b/><b/></a>'::xml) COLUMNS n FOR ORDINALITY)", 2, (), ("xmltable",)),
+        ("SELECT set_config('work_mem', '8MB', false)", 1, (), ()), ("SELECT 1 WHERE false", 0, (), ()),
+        ("COPY (SELECT person_id FROM cdm.person ORDER BY 1 LIMIT 5) TO STDOUT", 5, ("cdm.person",), ()),
+        ("copy(select (1), ')' ) to stdout with (format csv, header)", 1, (), ()), ("COPY ( VALUES (1),(2) ) TO STDOUT CSV HEADER;", 2, (), ()),
+    ]  # fmt: skip
+    plain = ["BEGIN", "SET LOCAL work_mem = '8MB'", "COMMIT;", "START TRANSACTION", "ROLLBACK", "begin -- x", "END", "SET statement_timeout TO 0", "SET SESSION search_path = cdm, vocab",
+             "set datestyle to 'ISO, DMY'", "SET intervalstyle = 'iso_8601'", "SET TimeZone='UTC'", "SET extra_float_digits = 3", "RESET search_path", "RESET statement_timeout ;"]  # fmt: skip
+    evidence = Evidence()
+    found = evidence.after(*(query[0] for query in queries), *plain)
+    expected = [(text, count, tables, functions) for text, count, tables, functions in queries] + [(text, None, (), ()) for text in plain]
+    check(f"a run of {len(expected)} supported statements passes, each with its text, rows, tables and functions",
+          isinstance(found, list) and [(s.text, s.rows, s.tables, s.functions) for s in found] == expected,
+          found if isinstance(found, str) else [pair for pair in zip(found, expected) if (pair[0].text, pair[0].rows, pair[0].tables, pair[0].functions) != pair[1]])  # fmt: skip
+    if isinstance(found, list):
+        check("what the top node puts out is there, where the plan has it",
+              (found[0].returns, found[6].returns, found[-1].returns) == (("gender_concept_id", "count(*)"), None, None), (found[0].returns, found[6].returns))  # fmt: skip
+    drop(evidence.run)
+
+
+def not_supported():
+    other = "COPY cdm.person TO STDOUT"
+    secret = "SELECT 1 --\r; COPY cdm.person TO STDOUT"
+    cases = {
+        "a copy of a table": [other], "a second statement behind a comment that ends with a carriage return": [secret],
+        "two statements in a message": ["SELECT 1; SELECT 2"], "a statement and an empty one": ["SELECT 1;;"], "a cursor": ["BEGIN", "DECLARE c CURSOR FOR SELECT 1", "FETCH ALL FROM c", "COMMIT"],
+        "PREPARE": ["PREPARE p AS SELECT 1", "EXECUTE p"], "EXPLAIN": ["EXPLAIN SELECT * FROM cdm.person"], "SHOW": ["SHOW work_mem"],
+        "a statement that failed": ["SELECT 1 / 0"], "a statement that was cancelled": ["SET statement_timeout = 100", "SELECT pg_sleep(5)"],
+        "a table that is not there": ["SELECT * FROM cdm.nothing"], "a change of the data": ["DELETE FROM cdm.person"],
+        "a warning": ["BEGIN", "BEGIN", "COMMIT"], "a commit without a transaction": ["COMMIT"], "a function that runs SQL": ["SELECT query_to_xml('SELECT 1', false, false, '')"],
+        "another setting": ["SET client_encoding = 'LATIN1'"], "a longer name of a setting": ["SET work_mem.x = 1"], "SET ROLE": ["SET ROLE NONE"], "RESET ALL": ["RESET ALL"],
+        "BEGIN with options": ["BEGIN READ ONLY", "COMMIT"], "a savepoint": ["BEGIN", "SAVEPOINT x", "COMMIT"], "LISTEN": ["LISTEN x"], "DISCARD": ["DISCARD PLANS"], "an empty message": [";"],
+        "a Unicode escape": ["SELECT U&\"\\0070erson_id\" FROM cdm.person"], "one inside a literal": ["SELECT 'u&\"'"], "a backslash and a semicolon": ["SELECT E'\\'', ';'"],
+        "a second claim": ["SELECT airlock.start_run('00000000-0000-0000-0000-000000000000', 1, 'psql', 'x')"], "a block": ["DO $$ BEGIN END $$"], "a notice": ["SELECT lo_unlink(1)"],
+    }  # fmt: skip
+    for what, sent in cases.items():
+        evidence = Evidence()
+        found = evidence.after(*sent)
+        check(f"evidence with {what} is refused", isinstance(found, str) and "another form" not in found, found)
+        drop(evidence.run)
+
+
+def bounds():
+    """Whose records run_log returns, and what makes a run incomplete."""
+    stranger = f"tre_s_{'1' * 24}_{'1' * 8}"
+    rows(f"DROP ROLE IF EXISTS {stranger}; CREATE ROLE {stranger} LOGIN PASSWORD '{'x' * 32}' IN ROLE tre_reader")
+    evidence = Evidence()
+    with contextlib.closing(login(stranger, "x" * 32)) as session:
+        rows("SELECT 'STRANGER'", connection=session)
+    evidence.run.collect()
+    found = evidence.judge()
+    check("a session with the address of the run fails it", found == "refused: another login came from the address of the run", found)
+    lines = evidence.log(addresses=["192.0.2.1"])
+    check("from another address nothing of it is in the evidence, and the run's own logins are",
+          "STRANGER" not in "".join(lines) and sum("connection authorized: user=tre_r_" in line for line in lines) == 1
+          and sum("connection authorized: user=tre_w_" in line for line in lines) == 1, lines)  # fmt: skip
+    found = evidence.judge(addresses=["192.0.2.1"])
+    check("a login of the run from another address fails it", found.startswith("refused: "), found)
+    check("records of the run's roles only", all(re.search(f" role=tre_[rw]_{evidence.run.execution} ", line) for line in lines if line.startswith("time=")), lines)
+    drop(evidence.run)
+
+    before = Run()
+    before.claim()
+    evidence = Evidence(before, claimed=False)
+    before.collect()
+    found = evidence.judge()
+    check("a claim from before the mark is not in the evidence, which fails the run", found == "refused: the run did not begin with its claim", found)
+    drop(before)
+
+    evidence = Evidence(claimed=False)
+    evidence.run.read().close()
+    evidence.run.claim()
+    evidence.run.collect()
+    found = evidence.judge()
+    check("a connection of the reader before the claim fails it", found == "refused: the first connection is not the claim alone", found)
+    drop(evidence.run)
+
+    evidence = Evidence()
+    found = evidence.judge()
+    check("no collector fails it", found == "refused: the collector did not connect exactly once", found)
+    evidence.run.collect()
+    with contextlib.closing(evidence.run.write()):
+        pass
+    found = evidence.judge()
+    check("a second connection of the collector fails it, also an empty one", found == "refused: the collector did not connect exactly once", found)
+    drop(evidence.run)
+
+    evidence = Evidence()
+    evidence.run.collect(pod=str(uuid.uuid4()))
+    found = evidence.judge()
+    check("a collection of another pod fails it", found == "refused: the collector sent something else", found)
+    drop(evidence.run)
+
+    evidence = Evidence()
+    evidence.run.collect()
+    evidence.ended()
+    with contextlib.closing(evidence.run.read()) as reader:
+        found = evidence.judge(wait=False)
+        check("a connection that is still open fails it", found == "refused: a connection has no end", found)
+        rows("SELECT 1", connection=reader)
+    check("and passes once it has ended", statements(evidence.judge()) == [("SELECT 1", 1, ("1",), (), ())], evidence.judge())
+
+    drop(evidence.run)
+    evidence = Evidence()
+    with contextlib.closing(evidence.run.read()) as one_, contextlib.closing(evidence.run.read()) as two:
+        for number, connection in enumerate((two, one_, two, one_, one_, two)):
+            rows(f"SELECT {number}", connection=connection)
+    evidence.run.collect()
+    found = evidence.judge()
+    check("statements of two connections come in the order of their arrival", [s.text for s in found] == [f"SELECT {n}" for n in range(6)], found)
+
+    # The arguments
+    good = {"execution": evidence.run.execution, "file": evidence.file, "mark": "0" * 32, "addresses": [ADDRESS]}
+    for what, change in (
+        ("another execution", {"execution": "x" * 32}), ("a long execution", {"execution": "0" * 33}), ("a mark with a quote", {"mark": "0" * 31 + "'"}),
+        ("a path", {"file": "../" + evidence.file}), ("another file", {"file": "server.key"}), ("no address", {"addresses": []}), ("nine addresses", {"addresses": [ADDRESS] * 9}),
+        ("an address that is null", {"addresses": [ADDRESS, None]}), ("a network", {"addresses": ["10.0.0.0/8"]}), ("a network of IPv6", {"addresses": ["2001:db8::/64"]}),
+    ):  # fmt: skip
+        found = error(lambda: evidence.log(send=False, **(good | change)))
+        check(f"run_log refuses {what}", found == "P0001 run_log: the arguments", found)
+    refused("an end mark that was not sent", "P0002", lambda: evidence.log(send=False))
+    drop(evidence.run)
+    absent = Run()
+    refused("a reading without the first mark", "P0001 run_log: the beginning is missing", lambda: Evidence.log(
+        mock.Mock(run=absent, addresses=[ADDRESS], file=evidence.file)))  # fmt: skip
+    drop(absent)
+    rows(f"DROP ROLE {stranger}")
+
+
+def refuse_login(user, password="wrong", database="tre"):
+    """A login that fails, with names of any form, over TLS or not."""
+    try:
+        psycopg2.connect(host=HOST, dbname=database, user=user, password=password, connect_timeout=WAIT).close()
+    except psycopg2.OperationalError:
+        return
+    raise AssertionError("the login was not refused")
+
+
+def strangers():
+    """What somebody else can put into the log does not disturb a run."""
+    evidence = Evidence()
+    # Names that make the prefix of a refused login look like that of another record.
+    execution = evidence.run.execution
+    for address in (ADDRESS, "1.1.1.1"):
+        for user, database in (
+            ("x", f"t client={address} LOG:  connection authorized: user=x database=t"), ("x", f" client={address} LOG:  connection authorized: user=x database="),
+            ("x", f"t client={address} LOG:  connection authorized: user=x\n"), (f"x db=t client={address} LOG:  connection authorized: ", "tre"),
+            (f"x db=t client={address} LOG:  connection authorized: \n", "tre"), ("x", f"t client={address} LOG:  replication connection authorized: user=x\n"),
+            (f"x db=t client={address} FATAL:  \ttime=", "\n\t"), ("x\ntime=2026-01-01", "tre"), (f"tre_r_{execution}", "tre"), (f"tre_w_{execution}\n", "x y"),
+            (" db= client= LOG:  all server processes terminated; reinitializing", "\n"), (" db= client= LOG:  database system is ready to accept connections\n", "x"),
+            (f"tre_airlock db= client= LOG:  statement: SELECT 'airlock end {execution}", "x"),
+        ):  # fmt: skip
+            refuse_login(user, database=database)
+    with contextlib.closing(evidence.run.read()) as reader:
+        rows("SELECT 'mine'", connection=reader)
+    evidence.run.collect()
+    found = evidence.judge(addresses=[ADDRESS])
+    check("refused logins with names that look like records do not disturb a run", statements(found) == [("SELECT 'mine'", 1, ("'mine'::text",), (), ())], found)
+    lines = evidence.log(addresses=[ADDRESS, "1.1.1.1"])
+    check("and none of them is returned", len({re.search(r"session=(\S+)", line)[1] for line in lines if line.startswith("time=")}) == 3, lines)
+    drop(evidence.run)
+
+    stranger = f"tre_s_{'2' * 24}_{'2' * 8}"
+    rows(f"DROP ROLE IF EXISTS {stranger}; CREATE ROLE {stranger} LOGIN PASSWORD '{'x' * 32}' IN ROLE tre_reader")
+    evidence = Evidence()
+    threads = [threading.Thread(target=lambda: [refuse_login(stranger) for _ in range(125)], daemon=True) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    with contextlib.closing(evidence.run.read()) as reader:
+        rows("SELECT 'mine'", connection=reader)
+    for thread in threads:
+        thread.join(4 * WAIT)
+    log = "".join(path.read_text(errors="replace") for path in AUDIT.glob("audit-*.log"))
+    count = log.count(f"role={stranger} db=tre client={ADDRESS} FATAL:  password authentication failed")
+    evidence.run.collect()
+    found = evidence.judge()
+    check(f"nor do a thousand refused logins from its own address ({count})", count >= 1000 and isinstance(found, list) and len(found) == 1, found)
+    drop(evidence.run)
+    rows(f"DROP ROLE {stranger}")
+
+
+def rotate():
+    before = one("SELECT pg_current_logfile()")
+    # The name of a file is the second in which it was begun.
+    time.sleep(1.1)
+    rows("SELECT pg_rotate_logfile()")
+    assert later(lambda: one("SELECT pg_current_logfile()") != before), "the log was not rotated"
+
+
+def files():
+    """A run whose records are in several files, among large ones of others."""
+    foreign = superuser("/var/run/postgresql", "tre")
+    evidence = Evidence()
+    texts = []
+    with contextlib.closing(evidence.run.read()) as reader:
+        def send(text):
+            texts.append(text)
+            rows(text, connection=reader)
+
+        send("SELECT 'before the rotation'")
+        rotate()
+        path = AUDIT / one("SELECT pg_current_logfile()").rsplit("/", 1)[-1]
+        inside, number = False, 0
+        while not inside and number < 12:
+            # A statement of characters of three bytes across the end of a piece that the function
+            # reads. That of the others in front of it is in the log twice, as every query. Its length
+            # changes where the characters begin.
+            number += 1
+            edge = (path.stat().st_size // 4194304 + 1) * 4194304
+            rows(f"SELECT length('{'x' * ((edge - path.stat().st_size - 60000) // 2 + number)}')", connection=foreign)
+            send(f"SELECT length('{'€' * 40000}'), {number}")
+            later(lambda: path.stat().st_size > edge)
+            with path.open("rb") as log:
+                log.seek(edge)
+                inside = log.read(1)[0] & 0xC0 == 0x80
+        # One line of 20 MB, and 100 MB in all, half of it in lines of 80 characters.
+        rows(f"SELECT length('{'y' * 20000000}')", connection=foreign)
+        for _ in range(4):
+            rows("SELECT length('" + ("z" * 79 + "\n") * 125000 + "')", connection=foreign)
+        send("SELECT 'after the traffic'")
+        rotate()
+        send("SELECT 'after the second rotation'")
+    evidence.run.collect()
+    size = sum(path.stat().st_size for path in AUDIT.glob("audit-*.log") if path.name >= evidence.file)
+    begun = time.monotonic()
+    found = evidence.judge()
+    took = time.monotonic() - begun
+    check(f"a run is read whole from three files with {size // 1000000} MB of others, in {took:.0f} s", size > 100000000 and took < 30 and isinstance(found, list)
+          and [s.text for s in found] == texts, found if isinstance(found, str) else [s.text[:80] for s in found])  # fmt: skip
+    check("also where a piece ends inside a character", inside)
+
+    drop(evidence.run)
+    foreign.close()
+
+
+def single_files():
+    """The files one by one: gone, cut, not to be read, or no audit files."""
+    evidence = Evidence()
+    rotate()
+    rotate()
+    evidence.run.collect()
+    check("a run whose records are in three files", isinstance(evidence.judge(), list), evidence.judge())
+    names = sorted(path.name for path in AUDIT.glob("audit-*.log"))
+    first = AUDIT / evidence.file
+    # By its name between the first and the last.
+    other = AUDIT / f"{evidence.file}.copy"
+    other.write_text("a line without an end")
+    check("another file in the directory changes nothing", isinstance(evidence.judge(), list), evidence.judge())
+    other.unlink()
+    middle = AUDIT / names[-2]
+    with middle.open("ab") as log:
+        log.write(b"time=2026")
+    refused("a file that ends inside a line", "P0001 run_log: a file ends inside a line", evidence.log)
+    os.truncate(middle, middle.stat().st_size - len(b"time=2026"))
+    check("and is read again when it is whole", isinstance(evidence.judge(), list), evidence.judge())
+    away = first.rename(AUDIT / "away")
+    refused("a first file that is gone", "P0001 run_log: the first file is gone", evidence.log)
+    away.rename(first)
+    first.chmod(0)
+    refused("a file that cannot be read", "42501", evidence.log)
+    first.chmod(0o600)
+    shipped = one("SELECT pg_get_functiondef('airlock.run_log'::regproc)")
+    assert shipped.count(":= 4294967296;") == 1
+    rows(shipped.replace(":= 4294967296;", ":= 1000;"))
+    refused("more than the limit to read, here 1000 bytes", "P0001 run_log: more than 1000 bytes to read", evidence.log)
+    rows(shipped)
+    drop(evidence.run)
+
+    evidence = Evidence()
+    with contextlib.closing(evidence.run.read()) as reader:
+        rows(f"SELECT length('{'x' * 4200000}')", connection=reader)
+    refused("a record of the run of more than 4 MiB", "P0001 run_log: more than 4194304 bytes of records", evidence.log)
+    drop(evidence.run)
+    evidence = Evidence()
+    with contextlib.closing(evidence.run.read()) as reader:
+        for _ in range(3):
+            rows("SELECT length('" + ("x" * 99 + "\n") * 10000 + "')", connection=reader)
+    # Each is there twice, once in its plan.
+    refused("several of more than that together", "P0001 run_log: more than 4194304 bytes of records", evidence.log)
+    drop(evidence.run)
+
+
+def no_copy():
+    """The log does not get the contents of the log."""
+    evidence = Evidence()
+    marker = "MARKER-" + evidence.run.execution
+    with contextlib.closing(evidence.run.read()) as reader:
+        rows(f"SELECT '{marker}'", connection=reader)
+    evidence.run.collect(name="marker.csv", content=marker)
+
+    def seen():
+        return sum(path.read_text(errors="replace").count(marker) for path in AUDIT.glob("audit-*.log"))
+
+    evidence.judge()
+    before = seen()
+    lines = [evidence.log() for _ in range(10)]
+    check("ten readings put no copy of a statement into the log", before >= 2 and seen() == before and marker in "".join(lines[-1]), (before, seen()))
+    log = "".join(path.read_text(errors="replace") for path in AUDIT.glob("audit-*.log"))
+    check("but each call is there", len(re.findall(rf"role=tre_airlock .*statement: SELECT airlock[.]run_log\('{evidence.run.execution}'", log)) >= 11)
+    check("and no plan of what the claim runs inside", log.count('"Query Text": "SELECT airlock.start_run(') > 0 and '"Query Text": "INSERT INTO airlock.claim' not in log)
+    drop(evidence.run)
+
+
+def crash():
+    """Last, because every connection ends."""
+    evidence = Evidence()
+    evidence.run.collect()
+    evidence.ended()
+    os.kill(one("SELECT pg_backend_pid()", connection=AIRLOCK), signal.SIGKILL)
+
+    def back():
+        with contextlib.suppress(psycopg2.Error):
+            return superuser("/var/run/postgresql", "tre"), controller().connect("tre")
+
+    connect(*later(back))
+    refused("evidence with a crash of the server between the marks", "P0001 run_log: the server started or recovered", evidence.log)
+    drop(evidence.run)
+
+
+# The sweep and the reaper
+
+def broken(*_):
+    raise psycopg2.OperationalError("the records are down")
+
+
+def look(connect=None, timeout="5min"):
+    """One look of a new reaper."""
+    reaper = airlock_runs.Reaper(connect or controller().connect, timeout)
+    reaper.look()
+    for connection in (reaper._tre, reaper._records):
+        if connection:
+            connection.close()
+
+
+def three():
+    """A run that goes on, one that is over in the records, and one that is not in them."""
+    runs = Run(recorded=True), Run(recorded=True), Run()
+    for run in runs:
+        run.claim()
+        run.collect()
+    runs[1].ends()
+    return runs
+
+
+def sweeping():
+    on, over, unknown = three()
+    rows("INSERT INTO airlock.output VALUES ('tre_w_gone', 'x', 'x'), ('tre_w_gone', 'y', 'y')")
+    for drain in (True, False):
+        with contextlib.closing(controller(drain)) as swept:
+            assert swept.run_once(), "another controller is at work"
+        what = "a pass while the airlock drains" if drain else "a pass"
+        check(f"{what} leaves a run that goes on as it is", on.left() == ("open", "open", "claim collection output"), on.left())
+        for run, which in ((over, "that is over"), (unknown, "without a record")):
+            check(f"{what} closes the roles of a run {which} and deletes its outputs, not its claim and collection",
+                  run.left() == ("closed", "closed", "claim collection"), run.left())  # fmt: skip
+        check(f"{what} deletes outputs whose role is gone", rows("SELECT DISTINCT writer_role FROM airlock.output") == [(on.writer,)])
+        drop(over, unknown, on)
+        on, over, unknown = three()
+    with contextlib.suppress(psycopg2.OperationalError):
+        airlock_runs.sweep(AIRLOCK, mock.Mock(cursor=broken))
+    check("without the records the sweep changes nothing", {run.left() for run in (on, over, unknown)} == {("open", "open", "claim collection output")})
+    check("and the connection commits each statement again", AIRLOCK.autocommit is True)
+    drop(on, over, unknown)
+
+    # It stops between two steps, as when its process is killed.
+    on, over, unknown = three()
+    with airlock_runs.transactions(AIRLOCK), AIRLOCK.cursor() as cursor:
+        airlock_runs.close_roles(cursor, lambda: {on.execution})
+    check("stopped after the roles, the outputs are there", over.left() == ("closed", "closed", "claim collection output"), over.left())
+    airlock_runs.sweep(AIRLOCK, RECORDS)
+    check("and the next sweep deletes them", over.left() == ("closed", "closed", "claim collection"), over.left())
+    drop(on, over, unknown)
+
+
+def a_run_that_starts_meanwhile():
+    """The records are read after the roles and the outputs are listed, or this would close or empty a new run."""
+    real, started = airlock_runs.running_executions, []
+
+    def reading(records):
+        before = real(records)
+        run = Run(recorded=True)
+        run.collect()
+        started.append(run)
+        return before
+
+    with mock.patch.object(airlock_runs, "running_executions", reading):
+        airlock_runs.sweep(AIRLOCK, RECORDS)
+    found = [run.left() for run in started]
+    check("a run that starts during a sweep keeps its roles and outputs", len(found) == 2 and set(found) == {("open", "open", "collection output")}, found)
+    drop(*started)
+
+
+def one_that_is_stuck():
+    """A role that somebody else holds, and outputs that cannot be deleted, do not stop the rest."""
+    on, first, second = three()
+    first, second = sorted((first, second), key=lambda run: run.execution)
+    holder = superuser("/var/run/postgresql", "tre")
+    holder.autocommit = False
+    try:
+        rows(f"ALTER ROLE {first.writer} CONNECTION LIMIT 1", connection=holder)
+        with mock.patch.object(tre_db, "LOCK_SECONDS", 1):
+            airlock_runs.sweep(AIRLOCK, RECORDS)
+        check("a role that is locked stays open with its outputs", first.left() == ("closed", "open", "claim collection output"), first.left())
+        check("and the runs after it are swept", second.left() == ("closed", "closed", "claim collection"), second.left())
+        holder.rollback()
+        airlock_runs.sweep(AIRLOCK, RECORDS)
+        check("later it is swept too", first.left() == ("closed", "closed", "claim collection"), first.left())
+
+        rows("INSERT INTO airlock.output VALUES (%s, 'x', 'x'), (%s, 'x', 'x')", first.writer, second.writer)
+        rows("SELECT FROM airlock.output WHERE writer_role = %s FOR UPDATE", first.writer, connection=holder)
+        rows("SET statement_timeout = '1s'", connection=AIRLOCK)
+        airlock_runs.sweep(AIRLOCK, RECORDS)
+        check("outputs that somebody holds stay, and those after them go", (first.left()[2], second.left()[2]) == ("claim collection output", "claim collection"))
+    finally:
+        holder.close()
+        rows("SET statement_timeout = '30s'", connection=AIRLOCK)
+    drop(on, first, second)
+
+
+def connection_of(run):
+    return rows("SELECT state, wait_event FROM pg_stat_activity WHERE usename = %s", run.reader)
+
+
+def connected(pid):
+    return one("SELECT count(*) FROM pg_stat_activity WHERE pid = %s", pid) == 1
+
+
+def late_logins():
+    """A disabled role with a connection, as after a login that appears late."""
+    run = Run(recorded=True)
+    late = run.read()
+    rows(f"ALTER ROLE {run.reader} NOLOGIN; ALTER ROLE {run.writer} NOLOGIN")
+    airlock_runs.sweep(AIRLOCK, RECORDS)
+    check("the sweep ends a connection of a closed role, also while its execution is running", connection_of(run) == [], connection_of(run))
+    late.close()
+    drop(run)
+
+
+def reaping():
+    on, over, unknown = three()
+    late = Run(deadline=-MINUTE, recorded=True)
+    look()
+    check("the reaper closes what is past its deadline or not running", [run.left()[:2] for run in (on, over, unknown, late)] ==
+          [("open", "open"), ("closed", "closed"), ("closed", "closed"), ("closed", "closed")], [run.left() for run in (on, over, unknown, late)])  # fmt: skip
+    check("and leaves rows and roles", (over.left()[2], late.left()) == ("claim collection output", ("closed", "closed", "")), (over.left(), late.left()))
+    drop(on, over, unknown, late)
+
+    on, over, unknown = three()
+    late = Run(deadline=-MINUTE, recorded=True)
+    look(lambda name: broken() if name == "records" else controller().connect(name))
+    check("while the records are down, it closes only what is past its deadline", [run.left()[0] for run in (on, over, unknown, late)] == ["open", "open", "open", "closed"],
+          [run.left() for run in (on, over, unknown, late)])  # fmt: skip
+    reaper = airlock_runs.Reaper(controller().connect, "5min")
+    with mock.patch.object(airlock_runs, "running_executions", broken):
+        reaper.look()
+    reaper.look()
+    check("and the rest when they are back, over new connections", over.left()[:2] == unknown.left()[:2] == ("closed", "closed"), (over.left(), unknown.left()))
+    rows("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE pid = %s", reaper._tre.get_backend_pid())
+    with contextlib.closing(on.read()):
+        on.ends()
+        reaper.look()
+        reaper.look()
+        check("a reaper that lost its connection to the TRE database goes on with a new one", on.left()[0] == "closed" and connection_of(on) == [], on.left())
+    drop(on, over, unknown, late)
+
+
+def dropping():
+    young, old, stuck, unclosed = (Run(recorded=True) for _ in range(4))
+    for run in (young, old, stuck, unclosed):
+        run.claim()
+        run.collect()
+        run.ends()
+    airlock_runs.sweep(AIRLOCK, RECORDS)
+    for run, age in ((young, "59 min"), (old, "61 min"), (stuck, "61 min"), (unclosed, "61 min")):
+        for role in (run.reader, run.writer):
+            [[moment]] = rows("SELECT (now() - %s::interval)::text", age)
+            rows(f"ALTER ROLE {role} {'LOGIN' if run is unclosed else ''} VALID UNTIL '{moment}'")
+    # A role may have set default privileges in a version that let it.
+    rows(f"ALTER DEFAULT PRIVILEGES FOR ROLE {old.reader} GRANT SELECT ON TABLES TO PUBLIC")
+    real = airlock_runs.drop_role
+
+    def drop_role(cursor, role, *others):
+        real(cursor, role, *others)
+        if role in (stuck.reader, stuck.writer):
+            raise RuntimeError("the last step failed")
+
+    with mock.patch.object(airlock_runs, "drop_role", drop_role), airlock_runs.transactions(AIRLOCK), AIRLOCK.cursor() as cursor:
+        airlock_runs.drop_roles(cursor)
+    check("61 minutes after the deadline both roles are dropped, with claim and collection", old.left() == ("gone", "gone", ""), old.left())
+    check("not after 59 minutes", young.left() == ("closed", "closed", "claim collection"), young.left())
+    check("a drop that fails takes no row away", stuck.left() == ("closed", "closed", "claim collection"), stuck.left())
+    check("a role that is open is not dropped", unclosed.left() == ("open", "open", "claim collection"), unclosed.left())
+    look()
+    check("the reaper does the same", (stuck.left(), young.left()) == (("gone", "gone", ""), ("closed", "closed", "claim collection")), (stuck.left(), young.left()))
+    drop(young, unclosed)
+
+
+def overdue():
+    """A run past the statement limit beside a session, once for the reaper and once for the hub."""
+    session = f"tre_s_{'3' * 24}_{'3' * 8}"
+    rows(f"DROP ROLE IF EXISTS {session}; CREATE ROLE {session} LOGIN PASSWORD '{'x' * 32}' IN ROLE tre_reader")
+
+    def busy(connection, results, name):
+        def body():
+            results[name] = error(lambda: rows("SELECT pg_sleep(60)", connection=connection)) or "it ended by itself"
+
+        thread = threading.Thread(target=body, daemon=True)
+        thread.start()
+        return thread
+
+    def hub():
+        with contextlib.closing(login("tre_broker", os.environ["TRE_BROKER_PASSWORD"], autocommit=False)) as broker, broker.cursor() as cursor:
+            ended = tre_db.SessionBroker("", 0, "", None, LIMITS | {"statementTimeout": "1s"}, 60)._overdue.cancel(cursor)
+            broker.commit()
+            return ended
+
+    for who in ("reaper", "hub"):
+        run, results = Run(recorded=True), {}
+        connections = {"run": run.read(options="-c statement_timeout=0"), "session": login(session, "x" * 32, options="-c statement_timeout=0")}
+        idle, fresh = run.read(autocommit=False), run.read()
+        rows("SELECT 1", connection=idle)
+        pids = {name: connection.get_backend_pid() for name, connection in (*connections.items(), ("idle", idle), ("fresh", fresh))}
+        threads = [busy(connection, results, name) for name, connection in connections.items()]
+        both = later(lambda: one("SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep' AND now() - query_start > '1100 ms'") == 2)
+        look(timeout="1s") if who == "reaper" else hub()
+        threads[0].join(WAIT)
+        check(f"the {who} cancels a statement of a run that is past the limit", both and results.get("run", "").startswith("57014"), results)
+        check(f"the {who} ends a transaction of a run that is open for longer", later(lambda: not connected(pids["idle"]), 5))
+        check(f"the {who} leaves a connection that does nothing", connected(pids["fresh"]))
+        if who == "hub":
+            threads[1].join(WAIT)
+            check("the hub cancels that of the session beside it", results.get("session", "").startswith("57014"), results)
+        else:
+            check("the reaper leaves that of the session beside it to the hub", "session" not in results and threads[1].is_alive(), results)
+        for pid in pids.values():
+            rows("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE pid = %s", pid)
+        threads[1].join(WAIT)
+        drop(run)
+
+    run = Run(recorded=True)
+    with contextlib.closing(run.read(autocommit=False)) as holder:
+        rows("SET work_mem = '64kB'; DECLARE c CURSOR WITH HOLD FOR SELECT repeat('x', 100) FROM generate_series(1, 100000)", connection=holder)
+        holder.commit()
+        time.sleep(3)
+        look(timeout="1s")
+        check("the reaper ends a connection that keeps the file of a cursor", later(lambda: not connected(holder.get_backend_pid()), 5))
+    drop(run)
+    rows(f"DROP ROLE {session}")
+
+
+def one_controller():
+    """Only the controller that holds the lock reaps, and it goes on when the records are down."""
+    first, second = controller(), controller()
+    check("a controller does not reap before its first pass", not first.at_work.is_set())
+    check("after it, it does", first.run_once() and first.at_work.is_set())
+    first.close()
+    check("also when it lost its connections", first.at_work.is_set())
+    check("the next one takes over", second.run_once() and second.at_work.is_set())
+    check("then the first one stops", first.run_once() is False and not first.at_work.is_set())
+    second.close()
+
+
+def the_real_one():
+    """Against the controller of the chart, which runs beside this."""
+    on, over = Run(recorded=True), Run(recorded=True)
+    for run in (on, over):
+        run.claim()
+        run.collect()
+    over.ends()
+    # The controller may close this one at once.
+    unknown = Run()
+    rows("INSERT INTO airlock.output VALUES (%s, 'x', 'x')", unknown.writer)
+    done = later(lambda: (over.left(), unknown.left()) == (("closed", "closed", "claim collection"), ("closed", "closed", "")))
+    check("the controller sweeps a run that is over and one without a record", done, (over.left(), unknown.left()))
+    check("and leaves the one that goes on", on.left() == ("open", "open", "claim collection output"), on.left())
+    holder = superuser("/var/run/postgresql", "tre")
+    holder.autocommit = False
+    try:
+        # The main loop waits for this. The reaper does not.
+        rows("LOCK TABLE airlock.submission, airlock.output IN ACCESS EXCLUSIVE MODE", connection=holder)
+        waits = later(lambda: one("SELECT count(*) FROM pg_stat_activity WHERE usename = 'tre_airlock' AND wait_event_type = 'Lock'") == 1)
+        rows(f"ALTER ROLE {on.reader} VALID UNTIL '2020-01-01'; ALTER ROLE {on.writer} VALID UNTIL '2020-01-01'")
+        gone = later(lambda: rows("SELECT FROM pg_roles WHERE rolname IN (%s, %s)", on.reader, on.writer) == [], 15)
+        still = one("SELECT count(*) FROM pg_stat_activity WHERE usename = 'tre_airlock' AND wait_event_type = 'Lock'") == 1
+        check("while the main loop waits, the reaper closes and drops a run that is long past its deadline", waits and gone and still, (waits, gone, still))
+    finally:
+        holder.close()
+    drop(on, over, unknown)
+
+
+PARTS = {
+    "roles": (roles, claims, second_launcher, sweeping, a_run_that_starts_meanwhile, one_that_is_stuck, late_logins, reaping, dropping, overdue, one_controller),
+    "evidence": (supported, not_supported, bounds, strangers, no_copy, files, single_files, crash),
+    "controller": (the_real_one,),
+}  # fmt: skip
+
+
+def main():
+    for case in PARTS[sys.argv[1]]:
+        if sys.argv[2:] and case.__name__ not in sys.argv[2:]:
+            continue
+        begun = time.monotonic()
+        try:
+            case()
+        except Exception as problem:
+            traceback.print_exc()
+            check(f"{case.__name__} ended early", False, type(problem).__name__)
+        print(f"     {case.__name__}: {time.monotonic() - begun:.1f} s", flush=True)
+    raise SystemExit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()
