@@ -178,6 +178,7 @@ class Cluster:
         self.web = {}  # {(scheme, method, path): (status, Location) or an exception}, for a browser with no cookie.
         self.answers = {}  # {what a statement contains: its answer}
         self.unaudited = ()  # Statements with one of these texts leave no record.
+        self.statement = None  # What the worker of --slow has written down. None: nobody has cancelled its statement.
         self.broken_exec = lambda pod_name, script: False
         self.audit("audit-old.log", f'role=tre_broker db=tre LOG:  statement: ALTER ROLE "{ROLE}" WITH LOGIN CONNECTION LIMIT 5',
                    at=ISSUED)  # fmt: skip
@@ -233,10 +234,13 @@ class Cluster:
             os.utime(path, (at, at))
 
     def server_process(self, number, title):
-        """A process of the database server, by the title that it gives itself."""
+        """A process of the database server, by the title that it gives itself. None: it cannot be read."""
         folder = self.folder / "proc" / str(number)
         folder.mkdir()
-        (folder / "cmdline").write_bytes(f"postgres: {title}".encode() + b"\0" * 8)
+        if title is None:
+            (folder / "cmdline").mkdir()  # Nobody can read a folder as a file, root neither.
+        else:
+            (folder / "cmdline").write_bytes(f"postgres: {title}".encode() + b"\0" * 8)
 
     # What answers.
 
@@ -315,10 +319,12 @@ class Cluster:
         return self.slow(given)
 
     def slow(self, given):
-        """A statement that nobody cancels. The file says what the script asked for."""
+        """The worker of the statement. The file says what the script asked for."""
         with (self.folder / "slow.txt").open("a") as file:
             file.write(f"{given['do']}\n")
-        return {"left": [], "pid": ""} if given["do"] == "stop" else None
+        if given["do"] == "stop":
+            return {"left": [], "pid": (self.statement or {}).get("pid", "")}
+        return self.statement if given["do"] == "look" else None
 
     def sql(self, statement, env):
         def answer(out="", error=""):
@@ -386,7 +392,7 @@ def main(folder, *args):
     cluster = Cluster.__new__(Cluster)
     cluster.folder = pathlib.Path(folder)
     vars(cluster).update(json.loads((cluster.folder / "cluster.json").read_text()), broken_exec=lambda *_: False,
-                         open={}, network={}, inside={}, routes={}, answers={}, unaudited=())  # fmt: skip
+                         open={}, network={}, inside={}, routes={}, answers={}, unaudited=(), statement=None)  # fmt: skip
     status, out, error = cluster.kubectl(list(args), sys.stdin.read() if "-i" in args else None)
     sys.stdout.write(out)
     sys.stderr.write(error)

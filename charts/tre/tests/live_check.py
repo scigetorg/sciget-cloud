@@ -33,6 +33,7 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import posixpath
 import re
 import secrets
 import shutil
@@ -330,29 +331,39 @@ print(json.dumps(open(given["path"]).read() if os.path.exists(given["path"]) els
 SLOW = r'''
 import json, os, pathlib, signal, subprocess, sys, time
 WAIT = """
-import json, os, signal, subprocess, sys, time
+import json, os, select, signal, subprocess, sys, time
 path, sql, lifetime, keep = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 asked_to_stop = []
 signal.signal(signal.SIGTERM, lambda *_: asked_to_stop.append(True))
 start = time.monotonic()
+end, said = start + lifetime, b""
 
 def say(**answer):
     with open(path + ".new", "w") as file:
         json.dump(answer, file)
     os.replace(path + ".new", path)
 
-def wait(seconds, done):
-    end = time.monotonic() + seconds
+def wait(end, done):
     while not done() and not asked_to_stop and time.monotonic() < end:
         time.sleep(0.1)
+
+def has_answered():
+    # Whether psql has printed a line, or has ended. This never waits, as readline() does.
+    global said
+    if not select.select([client.stdout], [], [], 0)[0]:
+        return False
+    piece = os.read(client.stdout.fileno(), 1000)
+    said += piece
+    return not piece or b"\\n" in said
 
 client = subprocess.Popen(["psql", "-X", "-q", "-A", "-t", "-w", "-v", "VERBOSITY=verbose", "-c", "SET statement_timeout = 0",
                            "-c", "SELECT pg_backend_pid()", "-c", sql], text=True, env=os.environ | {"PGCONNECT_TIMEOUT": "10"},
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 try:
-    pid = client.stdout.readline().strip()
+    wait(end, has_answered)
+    pid = said.partition(b"\\n")[0].decode() if b"\\n" in said else ""
     say(pid=pid)
-    wait(lifetime, lambda: client.poll() is not None)
+    wait(end, lambda: client.poll() is not None)
     seconds, ended_here = time.monotonic() - start, client.poll() is None
     if ended_here:
         client.send_signal(signal.SIGINT)
@@ -364,7 +375,7 @@ try:
     if ended_here:
         error = "the worker ended psql, after its lifetime or when asked to"
     say(pid=pid, error=error.strip(), seconds=seconds)
-    wait(keep, lambda: not os.path.exists(path))
+    wait(time.monotonic() + keep, lambda: not os.path.exists(path))
 finally:
     client.kill()
     for name in (path, path + ".new"):
@@ -423,11 +434,15 @@ print(json.dumps(answer))
 
 # The title of each server process that serves the role $1, which says so in its
 # command line, and of one that always runs, so that no answer is not taken for
-# none. This needs no connection to the database, of which the role may have one.
+# none. A process that is there and shows no command line has "?" for its title.
+# This needs no connection to the database, of which the role may have one.
 SERVER_PROCESSES = r'''
-for file in /proc/[0-9]*/cmdline; do
-  title=$({ tr "\0" " " < "$file"; } 2>/dev/null)
-  case $title in "postgres: $1 "* | "postgres: checkpointer"*) pid=${file#/proc/}; echo "${pid%%/*} $title";; esac
+for process in /proc/[0-9]*; do
+  title=$({ tr "\0" " " < "$process/cmdline"; } 2>/dev/null)
+  case $title in
+    "postgres: $1 "* | "postgres: checkpointer"*) echo "${process##*/} $title";;
+    "") if [ -e "$process" ]; then echo "${process##*/} ?"; fi;;
+  esac
 done
 '''
 
@@ -710,23 +725,23 @@ def node_targets(nodes, services, pods):
 
 
 def database_addresses(services, slices, pods):
-    """{(address, port)} of the TRE database, as the cluster says and not as the session does.
+    """The TRE database, as the cluster says and not as the session does: {(address, port)} of its Service, and of its pod.
 
     These, and only on this port, are what a session may reach.
     """
-    def is_it(metadata, name):
-        return (metadata["namespace"], name) == ("tre-data", "tre-postgres")
+    def named(objects, name):
+        return [o for o in objects if (o["metadata"]["namespace"], o["metadata"]["name"]) == ("tre-data", name)]
 
-    service = [s for s in services if is_it(s["metadata"], s["metadata"]["name"])]
-    found = cluster_targets(service, slices, []).get(("tre-data", "tre-postgres"), set())
-    found = {(address, port) for address, port in found if port == DATABASE_PORT}
-    of_the_service = {address for s in service for address in s["spec"].get("clusterIPs") or []}
-    of_the_pod = {address["ip"] for pod in pods if pod["metadata"]["namespace"] == "tre-data" and has_labels(pod, DATABASE)
-                  for address in pod["status"].get("podIPs") or []}  # fmt: skip
-    behind = {address for address, _ in found} - of_the_service
-    if not found or not behind or not behind <= of_the_pod:
-        raise CannotCheck(f"the Service tre-data/tre-postgres does not lead to TCP {DATABASE_PORT} of the database's pod alone")
-    return found
+    service = {(address, DATABASE_PORT) for s in named(services, "tre-postgres") for address in s["spec"].get("clusterIPs") or []
+               if address != "None" and DATABASE_PORT in port_numbers(s["spec"].get("ports"), "port")}  # fmt: skip
+    if not service:
+        raise CannotCheck(f"there is no Service tre-data/tre-postgres with an address and TCP {DATABASE_PORT}")
+    behind = cluster_targets([], slices, []).get(("tre-data", "tre-postgres"), set())
+    of_the_pod = {address["ip"] for pod in named(pods, "tre-postgres-0") for address in pod["status"].get("podIPs") or []}
+    pod = {(address, port) for address, port in behind if port == DATABASE_PORT}
+    if not pod or not {address for address, _ in behind} <= of_the_pod:
+        raise CannotCheck(f"the Service tre-data/tre-postgres does not lead to TCP {DATABASE_PORT} of the pod tre-postgres-0 alone")
+    return service, pod
 
 
 # ------------------------------------------------------- The network policies
@@ -755,7 +770,7 @@ def identity_providers(config):
     return list(dict.fromkeys(found))
 
 
-def expected_policies(controller, providers, identity=HUB):
+def expected_policies(controller, providers, identity):
     """{namespace: {name: spec}}, the Network table of docs/tre-hub.md as charts/tre writes it.
 
     `controller` is the namespace of the ingress controller, and `identity` the
@@ -840,7 +855,7 @@ def ingress_namespace(policies):
 def identity_labels(policies, providers):
     """identityProvider.podLabels, which only the live policy `hub` has, so check_identity_labels looks at them.
 
-    The default when it has none that will do.
+    None, as {}, when that policy names no pods of a provider in the cluster, which that check then says.
     """
     namespaces = {provider.namespace for provider in providers if provider.namespace}
     for rule in ((policies.get("hub") or {}).get("spec") or {}).get("egress") or []:
@@ -849,7 +864,7 @@ def identity_labels(policies, providers):
             if labels.pop(NAMESPACE, None) in namespaces and labels and not any(
                     ":" in key or key.startswith("io.") for key in labels):  # fmt: skip
                 return labels
-    return HUB
+    return {}
 
 
 def may_select(selector, labels):
@@ -897,10 +912,11 @@ def cilium_labels(pod):
 ALLOY_TOKEN = re.compile(r'\s+|//[^\n]*|/\*.*?\*/|("(?:\\.|[^"\\\n])*"|`[^`]*`|\w+(?:\.\w+)*|.)', re.S)
 # A block with components, wherever it is. Their kinds have a dot.
 ALLOY_BLOCK = re.compile(r'^[ \t]*(?:(?:\w+(?:\.\w+)+|declare)\s*"[^"\n]*"|remotecfg)\s*\{', re.M)
-ALLOY_SOURCES = ("loki.source.kubernetes", "loki.source.kubernetes_events", "loki.source.file")
+ALLOY_SOURCES = ("loki.source.kubernetes", "loki.source.kubernetes_events", "loki.source.file", "loki.source.journal")
 # These read no pod log and no event, or do so only for one of the sources above.
-ALLOY_OTHERS = ("discovery.kubernetes", "discovery.relabel", "loki.source.journal", "loki.relabel", "loki.process", "loki.write",
-                "logging")  # fmt: skip
+ALLOY_OTHERS = ("discovery.kubernetes", "discovery.relabel", "loki.relabel", "loki.process", "loki.write", "logging")
+# What the shipped one has after `run` and its file. Another flag can change how the file is read.
+ALLOY_FLAGS = ("--storage.path=", "--server.http.listen-addr=", "--server.http.ui-path-prefix=", "--stability.level=")
 
 
 def alloy_blocks(text):
@@ -950,6 +966,11 @@ loki.relabel "kubernetes" {
   }
 }
 loki.source.file "auditd" { targets = [{__path__="/var/log/audit/audit.log"}] forward_to }
+loki.source.journal "journal" {
+  forward_to = [loki.process.journal.receiver]
+  relabel_rules = loki.relabel.journal.rules
+  path = "/var/log/journal"
+}
 '''))
 
 
@@ -988,21 +1009,25 @@ def is_alloy(container):
 
 def alloy_config_source(pod, container):
     """(namespace, name, key) of the ConfigMap that holds the file which this container runs with."""
-    words = [*(container.get("command") or []), *(container.get("args") or [])]
-    files = [word for word in words[words.index("run") + 1 :] if not word.startswith("-")] if "run" in words else []
-    if len(files) != 1:
-        raise CannotCheck(f"its arguments name {len(files) or 'no'} files")
-    [path] = files
-    # The innermost mount decides what is at the path.
-    mounts = [m for m in container.get("volumeMounts") or [] if f"{path}/".startswith(m["mountPath"].rstrip("/") + "/")]
-    if not mounts:
-        raise CannotCheck(f"{path} is in no volume")
-    mount = max(mounts, key=lambda m: len(m["mountPath"].rstrip("/")))
+    if container.get("command"):
+        raise CannotCheck("it has a command of its own, and the shipped one has none")
+    args = container.get("args") or []
+    if len(args) < 2 or args[0] != "run" or not args[1].startswith("/") or not all(flag.startswith(ALLOY_FLAGS) for flag in args[2:]):
+        raise CannotCheck("its arguments are not `run`, one file and the flags of the shipped one")
+
+    def normal(path):
+        return posixpath.normpath("/" + path.lstrip("/"))  # normpath() alone keeps two slashes at the start.
+
+    folder, _, key = normal(args[1]).rpartition("/")
+    # One mount, at the folder. A second one there, or one below it, can cover the file.
+    mounts = [m for m in container.get("volumeMounts") or [] if f"{normal(m['mountPath'])}/".startswith(f"{folder}/")]
+    if len(mounts) != 1:
+        raise CannotCheck(f"{len(mounts) or 'no'} volumes are mounted at {folder} or below it")
+    [mount] = mounts
     volume = next(v for v in pod["spec"]["volumes"] if v["name"] == mount["name"])
-    folder, _, key = path.rpartition("/")
-    whole = mount["mountPath"].rstrip("/") == folder and not mount.get("subPath") and not mount.get("subPathExpr")
+    whole = normal(mount["mountPath"]) == folder and not mount.get("subPath") and not mount.get("subPathExpr")
     if not whole or not volume.get("configMap") or volume["configMap"].get("items"):
-        raise CannotCheck(f"{path} is not a key of a ConfigMap that is mounted as a whole at {folder}")
+        raise CannotCheck(f"{args[1]} is not a key of a ConfigMap that is mounted as a whole at {folder}")
     return pod["metadata"]["namespace"], volume["configMap"]["name"], key
 
 
@@ -1118,12 +1143,12 @@ def pod_logs(pod):
 
 
 def server_processes(role):
-    """The process IDs of the database server that serve this role now."""
+    """The process IDs in the database's container that serve this role now, and those that do not show what they are."""
     done = in_database_pod(SERVER_PROCESSES, role)
     lines = [line.split(" ", 1) for line in done.stdout.splitlines()]
     if done.returncode or not any(title.startswith("postgres: checkpointer") for _, title in lines):
         raise CannotCheck(f"the processes of the database server cannot be listed: status {done.returncode} {done.stderr.strip()}")
-    return {pid for pid, title in lines if title.startswith(f"postgres: {role} ")}
+    return {pid for pid, title in lines if title.startswith(f"postgres: {role} ")}, {pid for pid, title in lines if title == "?"}
 
 
 def with_cleanup(work, cleanup):
@@ -1251,13 +1276,18 @@ def check_identity_labels(report, pods, providers, labels):
         with report.trying(what):
             selector = get("service", service, "-n", namespace)["spec"].get("selector") or {}
             # podLabels may leave out which installation it is, because the pods show whether there is another.
-            lacking = {key: value for key, value in selector.items()
-                       if labels.get(key) != value and key not in ("release", "app.kubernetes.io/instance")}  # fmt: skip
-            reached = [pod for pod in pods if pod["metadata"]["namespace"] == namespace and has_labels(pod, labels)]
+            # Not when the Service says nothing else.
+            installation = {"release", "app.kubernetes.io/instance"}
+            optional = installation if selector.keys() - installation else ()
+            lacking = {key: value for key, value in selector.items() if labels.get(key) != value and key not in optional}
+            there = [pod for pod in pods if pod["metadata"]["namespace"] == namespace]
+            reached = [pod for pod in there if has_labels(pod, labels)]
             others = [pod["metadata"]["name"] for pod in reached if not has_labels(pod, selector)]
-            right[-1] = report.check(what, selector and reached and not lacking and not others,
-                                     f"the policy admits {json.dumps(labels)}; the Service has also {json.dumps(lacking)};"
-                                     f" pods admitted: {len(reached)}, not of the Service: {others}")  # fmt: skip
+            missed = [pod["metadata"]["name"] for pod in there if is_ready(pod) and has_labels(pod, selector) and not has_labels(pod, labels)]
+            right[-1] = report.check(what, labels and selector and reached and not lacking and not others and not missed,
+                                     f"the policy admits {json.dumps(labels) if labels else 'no labels of its pods'};"
+                                     f" the Service has also {json.dumps(lacking)}; pods admitted: {len(reached)},"
+                                     f" not of the Service: {others}; pods of the Service that are not admitted: {missed}")  # fmt: skip
     return all(right)
 
 
@@ -1429,13 +1459,13 @@ def cluster_dns(services):
 
 def check_network(report, session, host, pods):
     services, slices = get("services", "-A"), get("endpointslices.discovery.k8s.io", "-A")
-    control, database = session.database(), set()
+    control, service, pod = session.database(), set(), set()
     what = "the address that the session has for its database is the one of the TRE database"
     with report.trying(what):
-        database = database_addresses(services, slices, pods)
-        report.check(what, control in database, f"{control[0]}:{control[1]} is not")
+        service, pod = database_addresses(services, slices, pods)
+        report.check(what, control in service, f"{control[0]}:{control[1]} is not the address of its Service")
 
-    groups = sweep_targets(report, session, host, pods, services, slices, database)
+    groups = sweep_targets(report, session, host, pods, services, slices, service | pod)
     over_udp = cluster_targets(services, slices, [], "UDP")
     resolvers = set().union(*(over_udp.get(("kube-system", name), ()) for name in cluster_dns(services)))
     outside = [("1.1.1.1", 53)] + [("2606:4700:4700::1111", 53)] * session.has_ipv6
@@ -1447,9 +1477,9 @@ def check_network(report, session, host, pods):
     answer = session.run(NETWORK, given, timeout=180 + 2 * wait * (len(tcp) // parallel + 1))
 
     # The control: without it, a probe that cannot connect at all would pass for a sealed session.
-    reached = control in database and answer["database"] == "open"
+    reached = control in service and answer["database"] == "open"
     report.check("the same probe reaches the TRE database", reached,
-                 answer["database"] if control in database else "it was not tried, because the session has another address")  # fmt: skip
+                 answer["database"] if control in service else "it was not tried, because the session has another address")  # fmt: skip
     unless = "" if reached else "the probe did not reach the TRE database, so this shows nothing"
 
     outcomes = dict(zip(tcp, answer["tcp"], strict=True))
@@ -1724,11 +1754,15 @@ def check_time_limit(report, session, limits, marker):
 
     def see_it_gone():
         """In the server, because a client that is gone does not end a statement there."""
-        serving = server_processes(role)
-        if result.get("pid") in serving:
-            raise CannotCheck(f"process {result['pid']} of the server still serves this role")
-        if serving and not result.get("pid"):
+        (serving, unreadable), pid = server_processes(role), result.get("pid")
+        if pid in serving:
+            raise CannotCheck(f"process {pid} of the server still serves this role")
+        if pid in unreadable:
+            raise CannotCheck(f"process {pid} of the server is there and cannot be read")
+        if not pid and serving:
             raise CannotCheck("the server serves this role, and which process ran the statement is not known")
+        if not pid and unreadable:
+            raise CannotCheck(f"processes {sorted(unreadable)} cannot be read, and which process ran the statement is not known")
 
     # The start is part of the work: also one whose answer got lost may have started it.
     with_cleanup(run_statement, end_statement)
