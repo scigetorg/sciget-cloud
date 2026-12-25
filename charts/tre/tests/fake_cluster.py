@@ -179,8 +179,10 @@ class Cluster:
         self.routes = {}  # {(address, method, path under the base): status}
         self.web = {}  # {(scheme, method, path): (status, Location) or an exception}, for a browser with no cookie.
         self.answers = {}  # {what a statement contains: its answer}
-        # Attempts to submit until the budget is used up, and how many fail then until it is set back. None: there is no airlock.
-        self.budget, self.reset_after = 100 if airlock.get("enabled") else None, 3
+        # Attempts to submit until the budget is used up, and the seconds from then until it is set back. None: there is no airlock.
+        self.budget, self.reset_after, self.used_up = 100 if airlock.get("enabled") else None, 60, None
+        # What an insert by the submitter says instead, by its number from 1. Each one takes a second of the clock of the script.
+        self.clock, self.inserts, self.instead, self.insert_takes = 0, 0, {}, 1
         self.unaudited = ()  # Statements with one of these texts leave no record.
         self.statement = None  # What the worker of --slow has written down. None: nobody has cancelled its statement.
         self.broken_exec = lambda pod_name, script: False
@@ -317,6 +319,10 @@ class Cluster:
                 "routes": [self.routes.get((address, method, path), 403) for address, method, path, _ in given["routes"]],
             } | self.inside  # fmt: skip
         if "psql" in program and isinstance(given, list):
+            # Such a statement would put a program into the queue of a real airlock.
+            kept = [query["sql"] for query in given if "airlock." in query["sql"] and not (query["rollback"] and query["semicolon"])]
+            if kept:
+                raise AssertionError(f"not rolled back: {kept}")
             return [self.sql(query["sql"], query["env"]) for query in given]
         if "fsync" in program:
             return given["text"] if given["do"] != "remove" else None
@@ -347,25 +353,32 @@ class Cluster:
                 self.audit("audit-new.log", f"role={ROLE} db=tre client=x {record}")
             return answer(text)
         if self.budget is not None and re.match(r"INSERT INTO airlock.submission \(entrypoint, purpose, code\) (?!.*RETURNING)", statement):
-            return answer(error="" if self.spend(100 if "generate_series" in statement else 1) else "ERROR:  2200H: nextval: reached maximum value")
+            self.inserts += 1
+            self.clock += self.insert_takes
+            worked = self.spend(100 if "generate_series" in statement else 1)
+            return self.instead.get(self.inserts) or answer(error="" if worked else "ERROR:  2200H: nextval: reached maximum value")
         known = {
             "SELECT current_user": f"{ROLE}|1000", "SHOW temp": "256MB", "SHOW statement": "30min",
             "SELECT rolconnlimit": f"5|{ISSUED + 43200}|{NOW}",
             "WITH schemas": json.dumps({"tables": 9, "database": False, "schemas": [], "write": ["airlock.submission"] if self.budget is not None else []}),
+            "WITH things": json.dumps(["schema USAGE", *(f"submission.{column} INSERT" for column in ("entrypoint", "purpose", "code"))]),
         }  # fmt: skip
         out = next((out for start, out in known.items() if statement.startswith(start)), None)
         return answer(out) if out else answer(error="ERROR:  42501: permission denied")
 
     def spend(self, attempts):
         """Whether the budget is enough. A sequence keeps what a failed statement took."""
+        if self.used_up is not None and self.clock - self.used_up >= self.reset_after:
+            self.budget, self.used_up = 100, None
         if attempts <= self.budget:
             self.budget -= attempts
             return True
         self.budget = 0
-        self.reset_after -= 1
-        if not self.reset_after:
-            self.budget = 100
+        self.used_up = self.clock if self.used_up is None else self.used_up
         return False
+
+    def sleep(self, seconds):
+        self.clock += seconds
 
     def ask(self, path, method="GET", headers=None, plain=False):
         """Stands in for Outside.ask. Port 80 is closed."""
@@ -380,9 +393,13 @@ class Cluster:
 
     def check(self, live_check, *options):
         """Run the script on this cluster. Returns its exit status and what it printed."""
+        real = time.monotonic
+        # With --slow the script waits for a thread, which needs real time.
+        moving = "--slow" not in options
         with (mock.patch.object(live_check.subprocess, "run", self.run),
               mock.patch.object(live_check.shutil, "which", return_value="kubectl"),
-              mock.patch.object(live_check.time, "sleep"),
+              mock.patch.object(live_check.time, "sleep", self.sleep),
+              mock.patch.object(live_check.time, "monotonic", lambda: real() + (self.clock if moving else 0)),
               mock.patch.object(live_check.socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("203.0.113.1", 443))]),
               mock.patch.object(live_check.Outside, "ask", lambda _, *args, **more: self.ask(*args, **more)),
               mock.patch.object(live_check.Outside, "certificate_days", return_value=60),

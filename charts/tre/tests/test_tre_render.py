@@ -668,7 +668,6 @@ class RenderTest(unittest.TestCase):
             ["local", "all", "postgres", "peer"],
             ["hostssl", "tre", "tre_owner", "all", "scram-sha-256"],
             ["hostssl", "tre", "tre_broker", "all", "scram-sha-256"],
-            ["hostssl", "tre", "tre_airlock", "all", "scram-sha-256"],
             ["hostssl", "tre", "+tre_reader", "all", "scram-sha-256"],
             ["host", "all", "all", "all", "reject"],
         ])  # fmt: skip
@@ -772,7 +771,7 @@ class AirlockFrameTest(unittest.TestCase):
         there = {place(m) for m in self.off}
         changed = {place(m) for m in self.added} & there
         self.assertEqual(changed, {("CiliumNetworkPolicy", "tre-data", "postgres"), ("ConfigMap", "tre-data", "tre-postgres-scripts"),
-                                   ("StatefulSet", "tre-data", "tre-postgres")})  # fmt: skip
+                                   ("ConfigMap", "tre-data", "tre-postgres-config"), ("StatefulSet", "tre-data", "tre-postgres")})  # fmt: skip
         self.assertEqual([m for m in self.on if m not in self.added], [m for m in self.off if place(m) not in changed])
 
         def annotations(wave):

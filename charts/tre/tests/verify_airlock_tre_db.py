@@ -19,7 +19,9 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from unittest import mock
 
+import live_check
 from docker_airlock import airlock_postgres
 from docker_postgres import CHART, docker, make_readable, postgres, wait_until_ready
 from tre_render import VALID_VALUES, render
@@ -28,9 +30,10 @@ CONTRACT = (CHART.parents[1] / "docs" / "tre-airlock.md").read_text()
 USERS = ["alice", "bob", "carol", "dave", "erin"]
 PURPOSE = "PURPOSE-MARKER counts by year"
 CODE = "SELECT 'CODE-MARKER'"
+OTHER = "OTHER-MARKER"  # in a submission of somebody else, and in no answer to a session
 SUPERUSER = ("psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose", "-h", "/var/run/postgresql", "-U", "postgres")
 
-MANIFESTS = render(VALID_VALUES | {"airlock": {"enabled": True}})
+MANIFESTS, OFF = (render(VALID_VALUES | {"airlock": {"enabled": enabled}}) for enabled in (True, False))
 
 failures = []
 
@@ -79,10 +82,16 @@ class Installation:
         done = subprocess.run(["docker", "run", *map(str, self.tre.bootstrap)], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
         return done.returncode, done.stdout
 
-    def turn(self, settings, times=1):
-        """What a sync does: the pod is replaced."""
+    def replace(self, settings):
+        """The pod goes, and what the next one mounts and gets is there."""
         docker("stop", self.tre.name)
         self.tre.settings.write_text(settings)
+        [config] = [m for m in (MANIFESTS if settings == self.on else OFF) if m["kind"] == "ConfigMap" and m["metadata"]["name"] == "tre-postgres-config"]
+        (self.tre.files / "postgres/pg_hba.conf").write_text(config["data"]["pg_hba.conf"])
+
+    def turn(self, settings, times=1):
+        """What a sync does: the pod is replaced."""
+        self.replace(settings)
         for _ in range(times):
             status, output = self.bootstrap()
             if status:
@@ -92,6 +101,17 @@ class Installation:
     def serve(self):
         docker("start", self.tre.name)
         wait_until_ready(self.tre.name)
+
+    def fails_late(self, settings, name):
+        """A start whose last statement in this file fails. Then the server starts all the same, to look at what is left."""
+        self.replace(settings)
+        file = self.tre.files / "postgres" / name
+        text = file.read_text()
+        file.write_text(text + "\nSELECT 1 / 0;\n")
+        status, output = self.bootstrap()
+        file.write_text(text)
+        self.serve()
+        return status != 0 and "division by zero" in output
 
     def psql(self, sql, database="tre"):
         """As the superuser, through the socket of the pod."""
@@ -123,6 +143,19 @@ class Installation:
 
     def session(self, user):
         return Session(*self.broker(f"result = await broker.open_session({user!r})\nprint(json.dumps([result.role, result.password]))"))
+
+    def last_reset(self):
+        """In seconds since 1970. 0: never."""
+        return float(self.psql("SELECT last_value / 1e6 FROM airlock.budget_reset_at"))
+
+    def reset_was(self, seconds):
+        """Say that the last reset was so many seconds ago, or with None that there was none."""
+        self.psql(f"SELECT setval('airlock.budget_reset_at', {'0' if seconds is None else f'((extract(epoch FROM clock_timestamp()) - {seconds}) * 1000000)::bigint'})")
+
+    def left(self):
+        """How many inserts are left, by the sequence."""
+        last, called = self.psql("SELECT last_value, is_called FROM airlock.submission_budget_seq").split("|")
+        return 100 - (int(last) if called == "t" else 0)
 
     def waiting(self):
         return int(self.psql("SELECT count(*) FROM airlock.submission"))
@@ -237,7 +270,7 @@ RESET = "SELECT airlock.reset_budget()"
 
 def refused(what, code, answer):
     status, output = answer
-    check(f"refused: {what} ({code})", status != 0 and f"ERROR:  {code}:" in output, output or "it was done")
+    check(f"refused: {what} ({code})", status != 0 and f"ERROR:  {code}:" in output and OTHER not in output, output or "it was done")
 
 
 def before_the_airlock(there):
@@ -251,6 +284,11 @@ def before_the_airlock(there):
     there.airlock.stop()
     there.airlock.start()
     return early
+
+
+def a_start_that_fails(there):
+    check("a start that fails at the end of turning on", there.fails_late(there.on, "airlock.sql"))
+    check("leaves nothing of the airlock", there.psql("SELECT to_regnamespace('airlock'), to_regrole('tre_airlock'), to_regrole('tre_submitter')") == "||")
 
 
 def weak_passwords(there):
@@ -300,10 +338,11 @@ def the_controllers_login(there):
     check("and to no other database", status != 0 and "pg_hba.conf rejects connection" in output, output)
     for what, sql in {
         "insert": INSERT.format(PURPOSE, CODE), "change": "UPDATE airlock.submission SET code = 'x'", "truncate": "TRUNCATE airlock.submission",
-        "read the time of the reset": "SELECT * FROM airlock.budget_reset", "read the data": "SELECT count(*) FROM cdm.person",
+        "read the time of the reset": "SELECT * FROM airlock.budget_reset_at", "read the data": "SELECT count(*) FROM cdm.person",
         "create a table": "CREATE TABLE airlock.x (y int)", "create a temporary table": "CREATE TEMP TABLE x (y int)",
         "create a role": "CREATE ROLE x", "act for the session roles": "GRANT tre_submitter TO tre_airlock",
         "set the budget itself": "SELECT setval('airlock.submission_budget_seq', 1, false)",
+        "set the time of the reset": "SELECT setval('airlock.budget_reset_at', 1)",
     }.items():  # fmt: skip
         refused(f"tre_airlock may not {what}", "42501", there.as_controller(sql))
 
@@ -323,6 +362,8 @@ def a_session(there, early):
     check("a session submits", status == 0, output)
     found = there.psql(f"SELECT session_role, entrypoint, purpose, code, budget, clock_timestamp() - submitted_at < '1 min' FROM airlock.submission")
     check("and the database says who and when", found == f"{session.role}|psql|{PURPOSE}|{CODE}|1|t", found)
+    # Now somebody else's waits as well. No refusal may show it.
+    submit(there, there.session("bob"), f"SELECT '{OTHER}'", f"{OTHER} counts by year")
     values = f"'psql', '{PURPOSE}', 'x'"
     for column, value in {"id": "gen_random_uuid()", "budget": "1", "session_role": "'tre_s_x'", "submitted_at": "now()"}.items():
         overriding = "OVERRIDING SYSTEM VALUE " if column == "budget" else ""
@@ -334,8 +375,8 @@ def a_session(there, early):
         "delete a row": "DELETE FROM airlock.submission", "truncate": "TRUNCATE airlock.submission",
         **{f"lock the table in {mode} mode": f"BEGIN; LOCK TABLE airlock.submission IN {mode} MODE" for mode in ("ACCESS SHARE", "ROW EXCLUSIVE", "ACCESS EXCLUSIVE")},
         "reset the budget": RESET, "read the budget": "SELECT last_value FROM airlock.submission_budget_seq",
-        "use the budget up at once": "SELECT setval('airlock.submission_budget_seq', 100)", "read the time of the reset": "SELECT * FROM airlock.budget_reset",
-        "change the time of the reset": "UPDATE airlock.budget_reset SET at = now()", "create a table": "CREATE TABLE airlock.x (y int)",
+        "use the budget up at once": "SELECT setval('airlock.submission_budget_seq', 100)", "read the time of the reset": "SELECT * FROM airlock.budget_reset_at",
+        "change the time of the reset": "SELECT setval('airlock.budget_reset_at', 1)", "create a table": "CREATE TABLE airlock.x (y int)",
         "become the group": "SET ROLE tre_submitter", "give the group to another": "GRANT tre_submitter TO tre_owner",
     }.items():  # fmt: skip
         refused(f"a session may not {what}", "42501", there.as_session(session, sql))
@@ -351,6 +392,22 @@ def a_session(there, early):
     for what, sql in {"read the table": "SELECT code FROM airlock.submission", "change it": "DROP TABLE airlock.submission"}.items():
         refused(f"a load job may not {what}", "42501", there.login("tre_owner", owner, sql))
     there.psql("TRUNCATE airlock.submission")
+
+    def rights():
+        """What the live check of a deployment reads, as the session."""
+        status, output = there.as_session(session, live_check.AIRLOCK_RIGHTS)
+        return status == 0 and set(json.loads(output or "[]"))
+
+    check("the live check finds exactly these rights", rights() == live_check.SUBMITTER_RIGHTS, rights())
+    for right, grant, to in (
+        ("submission TRUNCATE", "TRUNCATE ON airlock.submission", "tre_submitter"), ("submission.code UPDATE", "UPDATE (code) ON airlock.submission", session.role),
+        ("submission.budget INSERT", "INSERT (budget) ON airlock.submission", "tre_submitter"), ("submission.id SELECT", "SELECT (id) ON airlock.submission", "PUBLIC"),
+        ("submission_budget_seq USAGE", "USAGE ON SEQUENCE airlock.submission_budget_seq", "tre_submitter"),
+        ("reset_budget EXECUTE", "EXECUTE ON FUNCTION airlock.reset_budget()", "PUBLIC"), ("schema CREATE", "CREATE ON SCHEMA airlock", session.role),
+    ):  # fmt: skip
+        there.psql(f"GRANT {grant} TO {to}")
+        check(f"and one more: {right}", rights() == live_check.SUBMITTER_RIGHTS | {right}, rights())
+        there.psql(f"REVOKE {grant} FROM {to}")
     return session
 
 
@@ -367,38 +424,61 @@ def from_the_contract(there, session):
 
 
 def budget(there, session):
-    def reset_at(when):
-        there.psql(f"UPDATE airlock.budget_reset SET at = {when}")
-
     def reset():
         return there.as_controller(RESET)[1]
 
-    def left():
-        """How many inserts are left, by the sequence."""
-        last, called = there.psql("SELECT last_value, is_called FROM airlock.submission_budget_seq").split("|")
-        return 100 - (int(last) if called == "t" else 0)
-
-    reset_at("'-infinity'")
-    check("the first reset is done", (reset(), left()) == ("t", 100), left())
+    other = there.session("bob")
+    submit(there, other, f"SELECT '{OTHER}'", f"{OTHER} counts by year")
+    there.reset_was(None)
+    check("the first reset is done", (reset(), there.left()) == ("t", 100), there.left())
     status, output = there.as_session(session, SPEND.format(60))
-    check("inserts that are undone count", (status, left()) == (0, 40), output)
-    there.as_session(session, INSERT.format("short", "x"))
-    check("an insert that is refused counts", left() == 39, left())
+    check("inserts that are undone count", (status, there.left()) == (0, 40), output)
+    refused("a purpose that is too short", "23514", there.as_session(session, INSERT.format("short", "x")))
+    check("and counts", there.left() == 39, there.left())
     status, output = there.as_session(session, SPEND.format(39))
     check("a hundred in all go through", status == 0, output)
     refused("the next one, when the budget is used up", "2200H", there.as_session(session, INSERT.format(PURPOSE, "x")))
     refused("and the one after it", "2200H", there.as_session(session, INSERT.format(PURPOSE, "x")))
-    check("a second reset within 60 seconds is not done", (reset(), left()) == ("f", 0), left())
-    reset_at("clock_timestamp() - interval '57 s'")
-    check("also not after 57 seconds", (reset(), left()) == ("f", 0), left())
-    reset_at("clock_timestamp() - interval '61 s'")
-    check("after 61 seconds it is, and the budget is whole again", (reset(), left()) == ("t", 100), left())
+    check("a second reset within 60 seconds is not done", (reset(), there.left()) == ("f", 0), there.left())
+    there.reset_was(57)
+    check("also not after 57 seconds", (reset(), there.left()) == ("f", 0), there.left())
+    there.reset_was(61)
+    check("after 61 seconds it is, and the budget is whole again", (reset(), there.left()) == ("t", 100), there.left())
     check("the time of this reset counts for the next", reset() == "f")
-    reset_at("clock_timestamp() + interval '1 day'")
-    check("a time in the future, from before the clock went back, does not block", (reset(), reset()) == ("t", "f"))
+    there.as_session(session, SPEND.format(100))
+    there.reset_was(-15)
+    check("after the clock was set back, a reset waits until 60 seconds after the last one", (reset(), there.left()) == ("f", 0), there.left())
+
+    there.reset_was(120)
+    status, output = there.as_controller(f"BEGIN; {RESET}; ROLLBACK")
+    check("a reset that is undone has set the budget back", (status, output, there.left()) == (0, "t", 100), output)
+    there.as_session(session, SPEND.format(100))
+    check("so it counts, and there is no second one within 60 seconds", (reset(), there.left()) == ("f", 0), there.left())
+
+    for _ in range(3):
+        there.psql("SELECT setval('airlock.submission_budget_seq', 99)")
+        results = there.broker(f"""
+import psycopg2, threading
+barrier, results = threading.Barrier(2), []
+def submit(user, password):
+    connection = psycopg2.connect(host=broker.host, dbname="tre", user=user, password=password, sslmode="require", channel_binding="require")
+    barrier.wait()
+    try:
+        connection.cursor().execute({INSERT.format(PURPOSE, "the last one")!r})
+        connection.commit()
+        results.append("done")
+    except psycopg2.Error as error:
+        results.append(error.pgcode)
+threads = [threading.Thread(target=submit, args=person) for person in {[(session.role, session.password), (other.role, other.password)]!r}]
+[thread.start() for thread in threads]
+[thread.join() for thread in threads]
+print(json.dumps(sorted(results)))
+""")
+        check("of two sessions that want the last attempt, one gets it", results == ["2200H", "done"], results)
+    there.psql("TRUNCATE airlock.submission; SELECT setval('airlock.submission_budget_seq', 1, false)")
 
     # An open transaction of a session, and two resets at once.
-    reset_at("'-infinity'")
+    there.reset_was(None)
     results = there.broker(f"""
 import psycopg2
 def connect(user, password):
@@ -420,28 +500,53 @@ print(json.dumps([*results, cursors[2].fetchone()[0]]))
 """)
     check("a reset does not wait for an open insert, a second one waits for it, and is then refused", results == [True, "waits", False], results)
 
-    # The other one takes its time while this one waits. A time from before the wait would make that one look like the future.
-    reset_at("'-infinity'")
+    # The other one takes its time while this one waits, and this one must not go by the time from before that.
+    there.reset_was(None)
     with ThreadPoolExecutor() as pool:
-        other = pool.submit(there.psql, "BEGIN; SELECT FROM airlock.budget_reset FOR UPDATE; SELECT pg_sleep(4);"
-                            " UPDATE airlock.budget_reset SET at = clock_timestamp(); COMMIT")  # fmt: skip
+        other = pool.submit(there.psql, "BEGIN; SELECT pg_advisory_xact_lock(1); SELECT pg_sleep(4); SELECT setval('airlock.budget_reset_at',"
+                            " (extract(epoch FROM clock_timestamp()) * 1000000)::bigint) > 0; COMMIT")  # fmt: skip
         held = later(lambda: there.psql("SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'") == "1", seconds=3)
-        check("a reset that waited for another one sees its time", (held, reset(), other.result()) == (True, "f", ""))
+        check("a reset that waited for another one sees its time", (held, reset(), other.result().split()) == (True, "f", ["t"]))
 
     fill = ("INSERT INTO airlock.submission (budget, session_role, entrypoint, purpose, code) OVERRIDING SYSTEM VALUE SELECT 1, 'x', 'psql', repeat('x', 20),"
             " (SELECT string_agg(md5(random()::text), '') FROM generate_series(1, 1000) WHERE i > 0) FROM generate_series(1, {}) i;"
             " SELECT pg_total_relation_size('airlock.submission') / 1048576")  # fmt: skip
     size = int(there.psql(fill.format(1500)))
-    reset_at("'-infinity'")
+    there.reset_was(None)
     check(f"with {size} MiB in the table a reset is done", 40 < size < 64 and reset() == "t")
     size = int(there.psql(fill.format(700)))
-    reset_at("'-infinity'")
-    check(f"with {size} MiB it is not, and keeps no time", size >= 64 and (reset(), there.psql("SELECT at FROM airlock.budget_reset")) == ("f", "-infinity"))
+    there.reset_was(None)
+    check(f"with {size} MiB it is not, and keeps no time", size >= 64 and (reset(), there.last_reset()) == ("f", 0))
     there.psql("DELETE FROM airlock.submission")
     check("rows that were removed still count, until their space is free", reset() == "f")
     there.psql("VACUUM airlock.submission")
     check("then it is done again", reset() == "t")
-    reset_at("'-infinity'")
+    there.psql("TRUNCATE airlock.submission")
+    # Many small rows, until the table with its index is as large as the limit. The table alone is not.
+    there.psql("""DO $$ BEGIN WHILE pg_total_relation_size('airlock.submission') < 64 * 1024 * 1024 LOOP
+      INSERT INTO airlock.submission (budget, entrypoint, purpose, code) OVERRIDING SYSTEM VALUE SELECT 1, 'psql', repeat('x', 20), 'x' FROM generate_series(1, 5000);
+    END LOOP; END $$""")
+    size = int(there.psql("SELECT pg_table_size('airlock.submission') / 1048576"))
+    there.reset_was(None)
+    check(f"the index counts as well: not with {size} MiB in the table and the rest in the index", 40 < size < 64 and reset() == "f")
+    there.psql("TRUNCATE airlock.submission")
+
+
+def restarted(there, session):
+    """A restart with the airlock on changes nothing that waits or counts."""
+    def state():
+        return there.psql("SELECT json_agg(s) FROM airlock.submission s"), there.left(), there.last_reset()
+
+    there.reset_was(30)
+    there.psql("SELECT setval('airlock.submission_budget_seq', 1, false)")
+    submit(there, session)
+    there.as_session(session, SPEND.format(99))
+    before = state()
+    there.turn(there.on)
+    check("after a restart the submission still waits, the budget is still used up and the last reset is the same",
+          state() == before and before[1] == 0 and "CODE-MARKER" in before[0], (before, state()))  # fmt: skip
+    refused("and the next insert", "2200H", there.as_session(session, INSERT.format(PURPOSE, "x")))
+    there.psql("TRUNCATE airlock.submission; SELECT setval('airlock.submission_budget_seq', 1, false)")
 
 
 def roles_end(there, early):
@@ -520,7 +625,7 @@ def intake(there, sessions):
 
     # A row that disagrees with the record
     known = newest(there, "alice")
-    there.psql("UPDATE airlock.budget_reset SET at = '-infinity'")
+    there.reset_was(None)
     there.stop_controller()
     put_back(there, known, "'other'::bytea")
     submit(there, sessions["bob"], "SELECT 'behind it'")
@@ -529,17 +634,77 @@ def intake(there, sessions):
           later(lambda: there.waiting() == 1 and there.exports("s.requester = 'bob'")[-1][3] == "SELECT 'behind it'"), there.log())  # fmt: skip
     there.pass_ended()
     check("the log says so once", there.log().count("stays for an operator") == 1 and there.waiting() == 1, there.log())
-    check("the budget is not set back while a row stays", there.psql("SELECT at FROM airlock.budget_reset") == "-infinity")
+    check("the budget is not set back while a row stays", there.last_reset() == 0)
     there.psql("DELETE FROM airlock.submission")
-    check("and is when the operator has removed it", later(lambda: there.psql("SELECT at > '-infinity' FROM airlock.budget_reset") == "t"))
+    check("and is when the operator has removed it", later(lambda: there.last_reset() > 0))
 
     # The last reset was 45 seconds ago, so the wait is a short one.
-    later(lambda: there.psql("SELECT at > '-infinity' FROM airlock.budget_reset") == "t")
-    there.psql("UPDATE airlock.budget_reset SET at = clock_timestamp() - interval '45 s'")
+    there.reset_was(45)
     there.as_session(sessions["alice"], SPEND.format(100))
     there.as_session(sessions["alice"], SPEND.format(1))
     refused("when a session has used the budget up, an insert", "2200H", there.as_session(sessions["dave"], INSERT.format(PURPOSE, "x")))
     check("when 60 seconds have passed it works again", later(lambda: there.as_session(sessions["dave"], INSERT.format(PURPOSE, "x"))[0] == 0, 30))
+
+
+def the_live_check(there, sessions):
+    """Test 3 of live_check.py, whose programs run here with the psql of a session, against the shipped database and controller."""
+    session = sessions["erin"]
+    shim = there.files.parent / "bin" / "psql"
+    shim.parent.mkdir()
+    shim.write_text(f'#!/bin/sh\nexec docker exec -i -e PGHOST -e PGDATABASE -e PGUSER -e PGPASSWORD -e PGSSLMODE -e PGCHANNELBINDING {there.desktop} psql "$@"\n')
+    shim.chmod(0o755)
+    env = {"PGHOST": "tre-postgres.tre-data.svc.cluster.local", "PGDATABASE": "tre", "PGUSER": session.role, "PGPASSWORD": session.password,
+           "PGSSLMODE": "require", "PGCHANNELBINDING": "require", "PATH": f"{shim.parent}:{os.environ['PATH']}"}  # fmt: skip
+
+    class InDocker(live_check.Session):
+        def __init__(self):
+            pass
+
+        def run(self, program, given, timeout=120):
+            done = subprocess.run([sys.executable, "-I", "-c", program], input=json.dumps(given), env=os.environ | env, text=True, capture_output=True, check=True)
+            return json.loads(done.stdout)
+
+    def sleep(seconds):
+        there.reset_was(61)
+        time.sleep(2)
+
+    all_taken(there)
+    exports = there.exports()
+    there.as_session(session, SPEND.format(100))  # So that it finds a budget that is used up.
+    report, lines = live_check.Report(), []
+    report._print = lines.append  # Not by way of sys.stdout, which the parts that run beside this one share.
+    deployments = [m for m in MANIFESTS if m["kind"] == "Deployment"]
+    with mock.patch.object(live_check, "get", lambda *_: deployments), mock.patch.object(live_check, "time", mock.Mock(sleep=sleep, monotonic=time.monotonic)):
+        live_check.check_submission(report, InDocker(), "tre-live-check-0123")
+    check("live test 3 passes, after it waited for the budget", not report.failures and report.passed > 15 and len([line for line in lines if line.startswith("SKIP (inconclusive")]) == 1, lines)
+    there.pass_ended()
+    check("and has submitted nothing", (there.waiting(), there.exports()) == (0, exports))
+
+
+def unusual_rows(there, sessions):
+    there.start_controller()
+    code = "\n".join(["SELECT 'x" + "x" * 190] * 163)
+    code += "\n" + "-" * (32768 - len(code) - 1)
+    submit(there, sessions["alice"], code, "é" * 1000)
+    check("a program of 32768 bytes with a purpose of 2000 goes through as it is",
+          all_taken(there) and len(code) == 32768 and there.exports("s.requester = 'alice'") == [["alice", "submitted", None, code]], there.log())  # fmt: skip
+    there.stop_controller()
+
+    # Python has no date for the first three. Two are in front of what a session would write.
+    row = "INSERT INTO airlock.submission (budget, id, session_role, submitted_at, entrypoint, purpose, code) OVERRIDING SYSTEM VALUE "
+    there.psql("".join(f"{row} VALUES (1, DEFAULT, '{sessions['carol'].role}', '{at}', 'psql', '{PURPOSE}', '{at}');"
+                       for at in ("10000-01-01 00:00:00+00", "-infinity", "0044-03-15 12:00:00+00 BC", "2026-01-02 03:04:05.678901+00")))  # fmt: skip
+    # More than one pass takes, the last two at the same time, and written in the other order.
+    there.psql(f"{row} SELECT 1, gen_random_uuid(), 'nobody', '2026-02-01', 'psql', '{PURPOSE}', 'x' FROM generate_series(1, 130)")
+    there.psql("".join(f"{row} VALUES (1, '{n}0000000-0000-4000-8000-000000000000', '{sessions['carol'].role}', '2026-02-02', 'psql', '{PURPOSE}', 'last {n}');" for n in (2, 1)))
+    there.start_controller()
+    check("dates that Python does not have hold nothing up", later(lambda: len(there.exports("s.requester = 'carol'")) >= 4), there.log())
+    check("and a hundred and thirty-six rows are gone after two passes", all_taken(there) and there.log().count("not from a session of an allowed user") == 130, there.log())
+    found = there.airlock.psql("SELECT convert_from(code, 'UTF8'), submitted_at FROM airlock.export WHERE requester = 'carol' ORDER BY at, id").splitlines()
+    check("each with its own time, in the order of the time and then of the id", found == [
+        "-infinity|-infinity", "0044-03-15 12:00:00+00 BC|0044-03-15 12:00:00+00 BC", "2026-01-02 03:04:05.678901+00|2026-01-02 03:04:05.678901+00",
+        "last 1|2026-02-02 00:00:00+00", "last 2|2026-02-02 00:00:00+00", "10000-01-01 00:00:00+00|10000-01-01 00:00:00+00"], found)  # fmt: skip
+    there.stop_controller()
 
 
 def crash(there, sessions):
@@ -626,14 +791,14 @@ def removed_users(there, sessions):
 
 def drained(there, sessions):
     there.stop_controller()
-    there.psql("UPDATE airlock.budget_reset SET at = '-infinity'")
+    there.reset_was(None)
     submit(there, sessions["alice"], "SELECT 'drain'")
     there.configure(MANIFESTS, users=["alice", "dave"])
     there.start_controller(drain="true")
     check("while the airlock drains, what waits of a person who was removed still fails",
           later(lambda: there.exports("s.requester = 'erin'")[-1][1:3] == ["failed", "system"]), there.log())  # fmt: skip
     time.sleep(3)
-    check("but nothing is taken in, dropped or set back", (there.waiting(), there.psql("SELECT at FROM airlock.budget_reset")) == (1, "-infinity"))
+    check("but nothing is taken in, dropped or set back", (there.waiting(), there.last_reset()) == (1, 0))
     there.stop_controller()
     there.start_controller()
     check("afterwards it is taken in", all_taken(there) and there.exports("s.requester = 'alice'")[-1][3] == "SELECT 'drain'", there.log())
@@ -643,34 +808,53 @@ def turned_off_and_on(there):
     session = there.session("alice")
     submit(there, session)
     records = there.airlock.psql("SELECT count(*) FROM airlock.export")
-    there.turn(there.off, times=2)
-    check("off: a submission that was not taken in is deleted", there.waiting() == 0)
-    check("off: no role has a right in the schema or an entry elsewhere", there.psql(GIVEN) + there.psql(ENTRIES) == "", there.psql(GIVEN) + there.psql(ENTRIES))
-    check("off: tre_airlock has neither login nor password", there.psql(ATTRIBUTES) == "tre_airlock|f|f|f|f|f|f|4|f\ntre_submitter|f|f|f|f|f|f|-1|f", there.psql(ATTRIBUTES))
-    status, output = there.as_controller("SELECT 1")
-    check("off: and is refused", status != 0, output)
-    check("off: nobody is a member of tre_submitter, and the broker cannot give it", "tre_submitter" not in there.psql(MEMBERS), there.psql(MEMBERS))
-    refused("off: a submission from a session that had the right", "42501", there.as_session(session, INSERT.format(PURPOSE, CODE)))
-    status, output = there.as_session(session, "SELECT count(*) > 0 FROM cdm.person")
-    check("off: which still reads the data", (status, output) == (0, "t"), output)
-    session = there.session("alice")
-    refused("off: a submission from a new session", "42501", there.as_session(session, INSERT.format(PURPOSE, CODE)))
+    check("a start that fails at the end of turning off", there.fails_late(there.off, "airlock_off.sql"))
+    check("leaves the submission", there.waiting() == 1)
+    rights(there, "after that")
+    check("and the session's right to submit", f"tre_submitter|{session.role}" in there.psql(MEMBERS), there.psql(MEMBERS))
+    for when in ("off", "off, after one more start"):
+        there.turn(there.off)
+        check(f"{when}: a submission that was not taken in is deleted", there.waiting() == 0)
+        found = there.psql(GIVEN) + there.psql(ENTRIES)
+        check(f"{when}: no role has a right in the schema or an entry elsewhere", found == "", found)
+        found = there.psql(ATTRIBUTES)
+        check(f"{when}: tre_airlock has neither login nor password", found == "tre_airlock|f|f|f|f|f|f|4|f\ntre_submitter|f|f|f|f|f|f|-1|f", found)
+        check(f"{when}: nobody is a member of tre_submitter, and the broker cannot give it", "tre_submitter" not in there.psql(MEMBERS), there.psql(MEMBERS))
+        status, output = there.as_controller("SELECT 1")
+        check(f"{when}: the controller is refused", status != 0 and "pg_hba.conf rejects connection" in output, output)
+        refused(f"{when}: a submission from a session that had the right", "42501", there.as_session(session, INSERT.format(PURPOSE, CODE)))
+        status, output = there.as_session(session, "SELECT count(*) > 0 FROM cdm.person")
+        check(f"{when}: which still reads the data", (status, output) == (0, "t"), output)
+    late = there.session("bob")
+    refused("off: a submission from a new session", "42501", there.as_session(late, INSERT.format(PURPOSE, CODE)))
     check("off: the records are as before", there.airlock.psql("SELECT count(*) FROM airlock.export") == records)
+
+    # With the roles and the schema that stayed.
+    there.turn(there.on)
+    rights(there, "on again")
+    status, output = there.as_controller("SELECT count(*) FROM airlock.submission")
+    check("on again: the controller logs in and reads", (status, output) == (0, "0"), output)
+    for person, earlier in (("alice", session), ("bob", late)):
+        refused(f"on again: a submission from the earlier session of {person}", "42501", there.as_session(earlier, INSERT.format(PURPOSE, CODE)))
+    submit(there, there.session("carol"))
+    check("on again: one from a session that starts now waits", there.waiting() == 1)
     # A restored database can have the schema without the roles, or the roles without the schema.
+    there.turn(there.off)
     there.psql("DROP ROLE tre_airlock; DROP ROLE tre_submitter")
     there.turn(there.off)
     there.turn(there.on)
-    rights(there, "on again")
+    rights(there, "on again, without the roles")
     there.psql("DROP SCHEMA airlock CASCADE")
     there.turn(there.off)
     check("off: also without the schema", "tre_submitter" not in there.psql(MEMBERS))
     there.turn(there.on)
     submit(there, there.session("alice"))
-    check("on again: a new session submits", there.waiting() == 1)
+    check("on again, without the schema: a new session submits", there.waiting() == 1)
 
 
 def rights_and_budget(there):
     early = before_the_airlock(there)
+    a_start_that_fails(there)
     weak_passwords(there)
     there.turn(there.on, times=2)
     rights(there, "with the airlock on")
@@ -679,16 +863,21 @@ def rights_and_budget(there):
     session = a_session(there, early)
     from_the_contract(there, session)
     budget(there, session)
+    restarted(there, session)
     roles_end(there, early)
+
+
+def off_and_on(there):
+    there.turn(there.on)
     turned_off_and_on(there)
 
 
 def intake_and_budget(there):
-    with_a_controller(there, intake)
+    with_a_controller(there, intake, the_live_check)
 
 
 def crashes_and_removals(there):
-    with_a_controller(there, crash, outages, recovery, second_controller, removed_users, drained)
+    with_a_controller(there, unusual_rows, crash, outages, recovery, second_controller, removed_users, drained)
 
 
 def with_a_controller(there, *checks):
@@ -732,7 +921,7 @@ def run(part):
 def main():
     # At the same time: most of each is waiting.
     with ThreadPoolExecutor() as pool:
-        list(pool.map(run, (rights_and_budget, intake_and_budget, crashes_and_removals)))
+        list(pool.map(run, (rights_and_budget, off_and_on, intake_and_budget, crashes_and_removals)))
     if failures:
         print("FAIL", *failures, sep="\n  ", file=sys.stderr)
         return 1

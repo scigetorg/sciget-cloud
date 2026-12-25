@@ -32,31 +32,28 @@ CREATE TABLE IF NOT EXISTS airlock.submission (
 GRANT USAGE ON SCHEMA airlock TO tre_submitter;
 GRANT INSERT (entrypoint, purpose, code) ON airlock.submission TO tre_submitter;
 
--- One row: when the budget was last set back.
-CREATE TABLE IF NOT EXISTS airlock.budget_reset (
-  one boolean PRIMARY KEY DEFAULT true CHECK (one),
-  at  timestamptz NOT NULL
-);
-INSERT INTO airlock.budget_reset (at) VALUES ('-infinity') ON CONFLICT DO NOTHING;
+-- When the budget was last set back, in microseconds since 1970. A sequence, as the budget
+-- is one: a reset that is undone or cancelled gives new attempts, so its time must stay too.
+CREATE SEQUENCE IF NOT EXISTS airlock.budget_reset_at MINVALUE 0;
 
--- Sets the budget back, and says whether it did. The budget is a sequence, which no
--- transaction holds, so a session with an open insert cannot stop this. Rows that were
--- removed keep their space while an old snapshot is open: hence the limit on the size.
+-- Sets the budget back, and says whether it did. No transaction holds a sequence, so a
+-- session with an open insert cannot stop this. Rows that were removed keep their space
+-- while an old snapshot is open: hence the limit on the size.
 CREATE OR REPLACE FUNCTION airlock.reset_budget() RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
-  moment timestamptz;
+  moment bigint;
 BEGIN
   -- Two calls at the same time: the second one waits here, and then sees the first.
-  PERFORM FROM airlock.budget_reset FOR UPDATE;
-  moment := clock_timestamp();
-  -- A time in the future comes from a clock that was set back, and must not block.
-  UPDATE airlock.budget_reset SET at = moment
-  WHERE (at <= moment - interval '60 s' OR at > moment)
-    AND pg_total_relation_size('airlock.submission') < 64 * 1024 * 1024;
-  IF NOT FOUND THEN
+  -- Sessions may not take advisory locks (database.sql), so none can hold this one.
+  PERFORM pg_advisory_xact_lock(1);
+  moment := extract(epoch FROM clock_timestamp()) * 1000000;
+  IF moment < (SELECT last_value FROM airlock.budget_reset_at) + 60 * 1000000
+     OR pg_total_relation_size('airlock.submission') >= 64 * 1024 * 1024 THEN
     RETURN false;
   END IF;
+  -- The time first: whatever ends this between the two gives no attempts too many.
+  PERFORM setval('airlock.budget_reset_at', moment);
   PERFORM setval(pg_get_serial_sequence('airlock.submission', 'budget'), 1, false);
   RETURN true;
 END $$;

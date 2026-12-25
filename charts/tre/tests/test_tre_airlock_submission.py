@@ -59,7 +59,7 @@ class SubmissionRenderTest(unittest.TestCase):
         self.assertEqual(added, {(kind, "tre-airlock", "airlock-controller") for kind in ("CiliumNetworkPolicy", "ConfigMap", "Deployment")})
         changed = {place for place in self.on if place in self.off and self.on[place] != self.off[place]}
         self.assertEqual(changed, {(kind, "tre-data", name) for kind, name in (
-            ("CiliumNetworkPolicy", "postgres"), ("ConfigMap", "tre-postgres-scripts"), ("StatefulSet", "tre-postgres"), ("Secret", "tre-data-secrets"))})  # fmt: skip
+            ("CiliumNetworkPolicy", "postgres"), ("ConfigMap", "tre-postgres-scripts"), ("ConfigMap", "tre-postgres-config"), ("StatefulSet", "tre-postgres"), ("Secret", "tre-data-secrets"))})  # fmt: skip
 
     def test_the_policies_are_the_rows_of_the_contract(self):
         """Without the Kubernetes API, which comes with the controller's token, and the pods of `tre-run`, which there are none of."""
@@ -160,6 +160,14 @@ class SubmissionRenderTest(unittest.TestCase):
             scripts = manifests["ConfigMap", "tre-data", "tre-postgres-scripts"]["data"]
             self.assertIn(there, scripts)
             self.assertNotIn(gone, scripts)
+
+    def test_the_database_lets_the_controller_in_only_while_the_airlock_is_on(self):
+        on, off = ([line.split() for line in manifests["ConfigMap", "tre-data", "tre-postgres-config"]["data"]["pg_hba.conf"].splitlines()]
+                   for manifests in (self.on, self.off))  # fmt: skip
+        rule = ["hostssl", "tre", "tre_airlock", "all", "scram-sha-256"]
+        self.assertNotIn(rule, off)
+        self.assertEqual([line for line in on if line != rule], off)
+        self.assertEqual((on.count(rule), on.index(rule) < on.index(["host", "all", "all", "all", "reject"])), (1, True))
 
     def test_the_password_is_in_two_secrets_and_nowhere_else(self):
         password = AIRLOCK_SECRETS["postgresAirlockPassword"]

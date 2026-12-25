@@ -128,8 +128,9 @@ class Controller:
     def take_in(self, records, tre):
         """Move submissions into the records, oldest first, then have the budget set back."""
         tre.execute(
-            "SELECT id::text, session_role::text, submitted_at, entrypoint, purpose, code"
-            " FROM airlock.submission ORDER BY submitted_at, id LIMIT %s", (ROWS_IN_A_PASS,))
+            # The time as text: Python has no date for each one of Postgres.
+            "SELECT id::text, session_role::text, submitted_at::text, entrypoint, purpose, code"
+            " FROM airlock.submission ORDER BY submission.submitted_at, submission.id LIMIT %s", (ROWS_IN_A_PASS,))
         all_gone = True
         for submission, role, submitted_at, entrypoint, purpose, code in tre.fetchall():
             person = requester(role, self.allowed_users)

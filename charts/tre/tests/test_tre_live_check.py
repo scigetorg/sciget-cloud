@@ -755,8 +755,55 @@ def writes(*tables):
     return lambda c: c.answers.update({"WITH schemas": {"out": json.dumps({"tables": 9, "database": False, "schemas": [], "write": tables})}})
 
 
+def holds(*more, without=()):
+    rights = sorted(live_check.SUBMITTER_RIGHTS - set(without)) + list(more)
+    return lambda c: c.answers.update({"WITH things": {"out": json.dumps(rights)}})
+
+
+def drain_entries(*entries):
+    """In place of the one variable that says whether the controller drains."""
+    def change(cluster):
+        [deployment] = [d for d in cluster.objects["deployments"] if d["metadata"]["name"] == "airlock-controller"]
+        [container] = deployment["spec"]["template"]["spec"]["containers"]
+        container["env"] = [e for e in container["env"] if e["name"] != "AIRLOCK_DRAIN"] + [{"name": "AIRLOCK_DRAIN"} | entry for entry in entries]
+    return change
+
+
+def inserts(answers, **more):
+    """What some inserts say, by their number. The first is the probe, 2 uses the budget up, 3 is refused, and the rest wait."""
+    def change(cluster):
+        cluster.instead = answers
+        vars(cluster).update(more)
+    return change
+
+
+SUBMITS, RIGHTS, DRAIN = "the session inserts into airlock.submission", "the session may insert three columns", "the controller is told once whether to drain"
+NEXT_FAILS, BACK = "after the budget is used up with undone inserts, the next one fails", "and it works again within two minutes"
+USED_UP = {"error": "ERROR:  2200H: nextval: reached maximum value", "status": 0, "out": ""}
+KILLED, NO_CONNECTION = {"status": -9, "out": "", "error": ""}, {"status": 2, "out": "", "error": "psql: error: connection to server failed"}
+OTHER_ERROR = {"status": 0, "out": "", "error": "ERROR:  57014: canceling statement due to statement timeout"}
+SPENT = {"budget": 0, "used_up": 0}
+
 BROKEN_AIRLOCK = {
-    "the session cannot submit": (lambda c: c.answers.update({SUBMIT: {"error": "ERROR:  42501: x"}}), "the session inserts into airlock.submission"),
+    "the session cannot submit": (lambda c: c.answers.update({SUBMIT: {"error": "ERROR:  42501: x"}}), SUBMITS),
+    "the first insert is killed": (inserts({1: KILLED}), SUBMITS), "it has no connection": (inserts({1: NO_CONNECTION}), SUBMITS),
+    "the budget was used up before, and is not set back": (inserts({}, **SPENT, reset_after=1000), SUBMITS),
+    "it was used up before, and the insert after that is killed": (inserts({5: KILLED}, **SPENT), SUBMITS),
+    "using the budget up fails for another reason": (inserts({2: OTHER_ERROR, 3: USED_UP}), NEXT_FAILS), "it is killed": (inserts({2: KILLED, 3: USED_UP}), NEXT_FAILS),
+    "the insert after it fails for another reason": (inserts({3: OTHER_ERROR}), NEXT_FAILS), "that one is killed": (inserts({3: KILLED}), NEXT_FAILS),
+    "that one has the right error and is killed": (inserts({3: USED_UP | {"status": -9}}), NEXT_FAILS),
+    "the budget is back too late": (inserts({}, reset_after=121, insert_takes=3), BACK),
+    "an insert during the wait has no connection": (inserts({5: NO_CONNECTION}), BACK), "one is killed": (inserts({5: KILLED}), BACK),
+    "one fails for another reason": (inserts({5: OTHER_ERROR}), BACK),
+    **{f"the drain of the controller is {what}": (drain_entries(*entries), DRAIN) for what, entries in {
+        "missing": (), "empty": ({"value": ""},), "another word": ({"value": "False"},), "from elsewhere": ({"valueFrom": {}},),
+        "there twice": ({"value": "false"}, {"value": "false"}), "both": ({"value": "false"}, {"value": "true"})}.items()},
+    **{f"the session has the right {right}": (holds(right), RIGHTS) for right in (
+        "submission TRUNCATE", "submission.code UPDATE", "submission.budget INSERT", "submission.id SELECT", "submission.code INSERT WITH GRANT OPTION",
+        "submission_budget_seq USAGE", "budget_reset_at SELECT", "reset_budget EXECUTE", "schema CREATE")},
+    "the session lacks a right": (holds(without=["submission.code INSERT"]), RIGHTS), "the session has no right": (lambda c: c.answers.update({"WITH things": {"out": ""}}), RIGHTS),
+    "the rights cannot be read": (lambda c: c.answers.update({"WITH things": {"status": 2, "out": json.dumps(sorted(live_check.SUBMITTER_RIGHTS))}}), RIGHTS),
+    "a refusal that is a lost connection": (lambda c: c.answers.update({"DELETE FROM airlock": {"status": 2, "error": "ERROR:  42501: x"}}), "refused: the session may not delete one"),
     "the session was started before the airlock was on": (writes(), WRITE_CHECK),
     "the session can write to another table": (writes("airlock.submission", "vocab.concept"), WRITE_CHECK),
     **{f"the session can: {what}": (allowed(text), f"refused: the session may not {what}") for what, text in {
@@ -764,8 +811,8 @@ BROKEN_AIRLOCK = {
         "set id": "code, id)", "set session_role": "code, session_role)", "set submitted_at": "code, submitted_at)", "change one": "UPDATE airlock",
         "delete one": "DELETE FROM airlock", "lock the table": "LOCK TABLE airlock", "set the budget back": "reset_budget",
         "read when that was": "budget_reset", "create a table in the schema": "CREATE TABLE airlock", "become tre_submitter": "SET ROLE tre_submitter"}.items()},
-    "undone inserts do not count": (lambda c: setattr(c, "spend", lambda attempts: True), "after the budget is used up"),
-    "nothing sets the budget back": (lambda c: setattr(c, "reset_after", 1000), "and it works again within two minutes"),
+    "undone inserts do not count": (lambda c: setattr(c, "spend", lambda attempts: True), NEXT_FAILS),
+    "nothing sets the budget back": (lambda c: setattr(c, "reset_after", 1000), BACK),
     "the database does not admit the controller": (
         lambda c: c.policy("postgres", "tre-data")["spec"]["ingress"][0]["fromEndpoints"].pop(), POLICIES_OF.format("tre-data", 3)),
     "the records are open to the session": (open_port("10.0.0.31", 5432), "no connection to any other service or pod"),
@@ -805,7 +852,8 @@ class ClusterTest(unittest.TestCase):
         self.assertEqual([line for line in lines if line.startswith("FAIL")], [])
         self.assertEqual(status, 0)
         for line in ("ok   the role can write to no schema and to no table but airlock.submission", "ok   the session inserts into airlock.submission",
-                     "ok   after the budget is used up with undone inserts, the next one fails", "ok   and it works again within two minutes (0 s)"):  # fmt: skip
+                     "ok   after the budget is used up with undone inserts, the next one fails", "ok   and it works again within two minutes (61 s)",
+                     f"ok   {DRAIN}", f"ok   {RIGHTS} of airlock.submission, and has no other right in the schema"):  # fmt: skip
             self.assertIn(line, lines)
 
     def test_each_way_to_break_the_airlock_is_a_failure(self):
@@ -819,8 +867,57 @@ class ClusterTest(unittest.TestCase):
     def test_the_budget_is_left_alone_while_the_airlock_drains(self):
         clusters = []
         status, lines = self.check(clusters.append, enabled=True, drain=True)
-        self.assertEqual((status, clusters[0].budget), (0, 99))
-        self.assertIn("SKIP (the airlock drains, so nothing sets it back): the budget of submissions is used up, and is back within two minutes", lines)
+        self.assertEqual((status, clusters[0].budget, clusters[0].inserts), (0, 100, 0))
+        for what in (SUBMITS, "the budget of submissions is used up, and is back within two minutes"):
+            self.assertIn(f"SKIP (the airlock drains, so nothing sets the budget back): {what}", lines)
+        self.assertFalse([line for line in lines if line.startswith(f"ok   {SUBMITS}")])
+
+    def test_a_drain_that_is_not_known_uses_no_budget(self):
+        def change(cluster):
+            clusters.append(cluster)
+            drain_entries()(cluster)
+
+        clusters = []
+        status, lines = self.check(change, enabled=True)
+        self.assertEqual((status, clusters[0].inserts), (1, 0))
+        self.assertFalse([line for line in lines if "the airlock drains, so" in line or line.startswith(f"ok   {SUBMITS}")])
+
+    def test_a_budget_that_was_used_up_before_proves_nothing_until_an_insert_works(self):
+        status, lines = self.check(inserts({}, **SPENT), enabled=True)
+        self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (0, []))
+        first = next(i for i, line in enumerate(lines) if line.startswith("SKIP (inconclusive: the budget was used up before this check"))
+        self.assertLess(first, lines.index(f"ok   {SUBMITS}"))
+        # And where it does not come back, no insert is called a good one.
+        lines = self.check(inserts({}, **SPENT, reset_after=1000), enabled=True)[1]
+        self.assertFalse([line for line in lines if line.startswith((f"ok   {SUBMITS}", f"ok   {NEXT_FAILS}", f"ok   {BACK}"))])
+
+    def test_the_budget_may_come_back_while_it_is_used_up(self):
+        """Between the batch and the insert after it, so the insert works, and the script tries again."""
+        status, lines = self.check(inserts({3: {"status": 0, "out": "", "error": ""}}), enabled=True)
+        self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (0, []))
+
+    def test_a_submission_that_is_kept_is_a_failure(self):
+        sql = live_check.Session.sql
+        for kept in ({"rollback": False}, {"semicolon": False}):
+            def keeps(session, *statements, **more):
+                return sql(session, *statements, **more | (kept if statements[0].startswith(SUBMIT) else {}))
+
+            with self.subTest(kept), mock.patch.object(live_check.Session, "sql", keeps):
+                status, lines = self.check(enabled=True)
+                self.assertEqual(status, 1)
+                self.assertTrue([line for line in lines if line.startswith("FAIL") and "not rolled back" in line], lines)
+
+    def test_psql_gets_each_statement_between_begin_and_rollback(self):
+        """The program that runs in the session, with a psql that writes down what it reads."""
+        with tempfile.TemporaryDirectory() as folder:
+            psql = pathlib.Path(folder, "psql")
+            psql.write_text(f'#!/bin/sh\ncat >> "{folder}/read"; echo end >> "{folder}/read"; echo said; echo wrong >&2; exit 3\n')
+            psql.chmod(0o755)
+            queries = [{"sql": sql, "env": {}, "rollback": True, "semicolon": True} for sql in ("INSERT 1", "INSERT 2")]
+            done = subprocess.run([sys.executable, "-I", "-c", live_check.SQL], input=json.dumps(queries), text=True, capture_output=True,
+                                  env=os.environ | {"PATH": f"{folder}:{os.environ['PATH']}"}, check=True)  # fmt: skip
+            self.assertEqual(pathlib.Path(folder, "read").read_text(), "BEGIN;\nINSERT 1;\nROLLBACK;\nend\nBEGIN;\nINSERT 2;\nROLLBACK;\nend\n")
+        self.assertEqual(json.loads(done.stdout), [{"status": 3, "out": "said", "error": "wrong"}] * 2)
 
     def test_without_the_airlock_its_test_is_skipped(self):
         self.assertIn("SKIP (the airlock is off): the session can submit to the airlock, and nothing else there", self.check()[1])

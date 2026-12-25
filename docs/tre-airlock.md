@@ -287,8 +287,10 @@ GRANT INSERT (entrypoint, purpose, code) ON airlock.submission TO tre_submitter;
 that is undone or refused still counts. When it is used up, every insert fails until
 `airlock.reset_budget()` sets it back. Only `tre_airlock` may call that, and does so in a pass after it
 has taken in every row that it saw. The function itself holds the two conditions under
-[Limits](#limits), and keeps the time of the last reset in a table. The second condition is there because
-removed rows keep their space while an old snapshot is open.
+[Limits](#limits), and keeps the time of the last reset in a second sequence, `airlock.budget_reset_at`,
+which it sets first: a reset that is undone or cancelled counts as well. After the clock was set back, there is
+no reset until 60 seconds after that time. The second condition is there because removed rows keep their space
+while an old snapshot is open.
 
 ### From a session
 

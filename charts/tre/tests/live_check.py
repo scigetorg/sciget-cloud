@@ -483,6 +483,23 @@ SELECT json_build_object(
     WHEN relkind = 'S' THEN has_sequence_privilege(oid, 'USAGE, UPDATE') END))
 '''.strip()
 
+# Every right that the role holds in the schema of the airlock, by itself or through a group. It uses none of them.
+AIRLOCK_RIGHTS = """
+WITH things AS (SELECT oid, relname, relkind FROM pg_class WHERE relnamespace = to_regnamespace('airlock')),
+held AS (
+  SELECT 'schema' AS thing, p FROM unnest(ARRAY['USAGE', 'CREATE', 'USAGE WITH GRANT OPTION']) p WHERE has_schema_privilege('airlock', p)
+  UNION ALL SELECT relname, p FROM things, unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) p
+    WHERE CASE WHEN relkind IN ('r', 'p', 'v', 'm', 'f') THEN has_table_privilege(oid, p) END
+  UNION ALL SELECT relname || '.' || attname, p FROM things JOIN pg_attribute ON attrelid = oid,
+    unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES', 'INSERT WITH GRANT OPTION']) p
+    WHERE CASE WHEN relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT attisdropped THEN has_column_privilege(oid, attnum, p) END
+  UNION ALL SELECT relname, p FROM things, unnest(ARRAY['USAGE', 'SELECT', 'UPDATE']) p WHERE CASE relkind WHEN 'S' THEN has_sequence_privilege(oid, p) END
+  UNION ALL SELECT proname, 'EXECUTE' FROM pg_proc WHERE pronamespace = to_regnamespace('airlock') AND has_function_privilege(oid, 'EXECUTE'))
+SELECT json_agg(thing || ' ' || p) FROM held
+""".strip()
+# docs/tre-airlock.md, "The table". The identity column is not among them.
+SUBMITTER_RIGHTS = {"schema USAGE", *(f"submission.{column} INSERT" for column in ("entrypoint", "purpose", "code"))}
+
 
 # ------------------------------------------------------------------- Reporting
 
@@ -782,8 +799,8 @@ def expected_policies(controller, providers, identity, airlock=None):
     """{namespace: {name: spec}}, the Network table of docs/tre-hub.md as charts/tre writes it.
 
     `controller` is the namespace of the ingress controller, `identity` the labels of
-    the identity provider's pods when it is in the cluster, and `airlock` what
-    airlock_state() says.
+    the identity provider's pods when it is in the cluster, and `airlock` whether the
+    airlock is on.
     """
     traefik = {NAMESPACE: controller, "app.kubernetes.io/name": "traefik"}
     database = {NAMESPACE: "tre-data"} | DATABASE
@@ -1303,12 +1320,12 @@ def check_identity_labels(report, pods, providers, labels):
     return all(right)
 
 
-def airlock_state():
-    """None while the airlock is off, or whether it is "on" or "draining", from the controller's Deployment."""
+def airlock_controller():
+    """The container of the airlock's controller, as its Deployment has it, or None while the airlock is off."""
     for deployment in get("deployments.apps", "-n", "tre-airlock"):
         if deployment["metadata"]["name"] == "airlock-controller":
             [container] = deployment["spec"]["template"]["spec"]["containers"]
-            return "draining" if {"name": "AIRLOCK_DRAIN", "value": "false"} not in container["env"] else "on"
+            return container
     return None
 
 
@@ -1317,7 +1334,7 @@ def check_policies(report, pods, config):
             for namespace in POLICIES}  # fmt: skip
     providers, controller = identity_providers(config), ingress_namespace(live["tre"])
     identity = identity_labels(live["tre"], providers)
-    expected = expected_policies(controller, providers, identity, airlock_state())
+    expected = expected_policies(controller, providers, identity, airlock_controller())
 
     # These two are not in the configuration of the hub. They are from the policies
     # that are compared below, so the comparison counts only when they are right.
@@ -1619,7 +1636,7 @@ def check_database(report, session, user, limits, marker):
     with report.trying("the role can write to no schema"):
         rights = json.loads(writable["out"] or "null")
         # The one exception, which check_submission looks at. A session from before the airlock was on does not have it.
-        submission = ["airlock.submission"] if airlock_state() else []
+        submission = ["airlock.submission"] if airlock_controller() else []
         report.check("the role can write to no schema and " + ("to no table but airlock.submission" if submission else "no table"),
                      rights and rights["tables"] > 0 and not (rights["database"] or rights["schemas"]) and rights["write"] == submission,
                      f"{writable}{'; a session has the right to submit when it was started after the airlock was turned on' * bool(submission)}")  # fmt: skip
@@ -1675,17 +1692,45 @@ def check_database(report, session, user, limits, marker):
                          f"records of its kind: none; roles: {[r for r, _ in records]}")  # fmt: skip
 
 
+INSERTED, SPENT = "inserted", "the budget is used up"
+
+
+def try_to_submit(session, statement):
+    """(INSERTED, SPENT or, for anything else, None; the answer). It is rolled back, but it counts for the budget."""
+    [answer] = session.sql(statement)
+    # psql ends with 0 after an error of a statement, and with another status when it could not ask or was killed.
+    if answer["status"] == 0 and not answer["error"]:
+        return INSERTED, answer
+    return SPENT if answer["status"] == 0 and sql_state(answer["error"]) == USED_UP else None, answer
+
+
+def until_the_budget_is_back(session, insert, began):
+    """(whether an insert has worked by the deadline, what it said). Anything but a budget that is used up ends the wait."""
+    while True:
+        time.sleep(5)
+        outcome, answer = try_to_submit(session, insert)
+        seconds = time.monotonic() - began
+        if outcome != SPENT or seconds >= BUDGET_IS_BACK:
+            return outcome == INSERTED and seconds <= BUDGET_IS_BACK, f"after {seconds:.0f} s: {answer}"
+
+
 def check_submission(report, session, marker):
     """Test 3 of docs/tre-airlock.md. Every insert is rolled back, so nothing is submitted, but each counts for the budget."""
-    state = airlock_state()
-    if not state:
+    controller = airlock_controller()
+    if not controller:
         report.skip("the session can submit to the airlock, and nothing else there", "the airlock is off")
         return
+    drain = [entry.get("value") for entry in controller.get("env") or [] if entry["name"] == "AIRLOCK_DRAIN"]
+    known = report.check("the controller is told once whether to drain", drain in (["true"], ["false"]), drain)
+
+    [rights] = session.sql(AIRLOCK_RIGHTS)
+    with report.trying("the session may insert three columns of airlock.submission, and has no other right in the schema"):
+        held = json.loads(rights["out"] or "null")
+        report.check("the session may insert three columns of airlock.submission, and has no other right in the schema",
+                     rights["status"] == 0 and held and set(held) == SUBMITTER_RIGHTS,
+                     f"{rights}; a session has the right to submit when it was started after the airlock was turned on")  # fmt: skip
     columns, values = "entrypoint, purpose, code", f"'psql', '{marker}, rolled back', 'SELECT 1'"
     insert = f"INSERT INTO airlock.submission ({columns}) VALUES ({values})"
-    [answer] = session.sql(insert)
-    # A budget that somebody has used up is no fault of the grant.
-    report.check("the session inserts into airlock.submission", not answer["error"] or sql_state(answer["error"]) == USED_UP, answer)
     refused = {
         "read the submissions": "SELECT count(*) FROM airlock.submission",
         "read its own": "SELECT code FROM airlock.submission WHERE session_role = current_user",
@@ -1696,30 +1741,36 @@ def check_submission(report, session, marker):
         "delete one": "DELETE FROM airlock.submission WHERE false",
         "lock the table": "LOCK TABLE airlock.submission IN ACCESS SHARE MODE",
         "set the budget back": "SELECT airlock.reset_budget()",
-        "read when that was": "SELECT at FROM airlock.budget_reset",
+        "read when that was": "SELECT last_value FROM airlock.budget_reset_at",
         "create a table in the schema": "CREATE TABLE airlock.tre_live_check (a int)",
         "become tre_submitter": "SET ROLE tre_submitter",
     }  # fmt: skip
     for what, answer in zip(refused, session.sql(*refused.values()), strict=True):
-        report.check(f"refused: the session may not {what}", sql_state(answer["error"]) == DENIED, answer)
+        report.check(f"refused: the session may not {what}", answer["status"] == 0 and sql_state(answer["error"]) == DENIED, answer)
 
-    if state == "draining":
-        report.skip("the budget of submissions is used up, and is back within two minutes", "the airlock drains, so nothing sets it back")
+    if drain != ["false"]:
+        why = "the airlock drains, so nothing sets the budget back" if known else "whether the airlock drains is not known"
+        report.skip("the session inserts into airlock.submission", why)
+        report.skip("the budget of submissions is used up, and is back within two minutes", why)
+        return
+    outcome, answer = try_to_submit(session, insert)
+    works = outcome == INSERTED
+    if outcome == SPENT:
+        report.skip("the first insert works", "inconclusive: the budget was used up before this check, which now waits for it")
+        works, answer = until_the_budget_is_back(session, insert, time.monotonic())
+    if not report.check("the session inserts into airlock.submission", works, answer):
         return
     use_up = f"INSERT INTO airlock.submission ({columns}) SELECT {values} FROM generate_series(1, {BUDGET})"
     for _ in range(3):  # It can be set back between the two.
-        _, answer = session.sql(use_up, insert)
-        if sql_state(answer["error"]) == USED_UP:
+        undone, batch = try_to_submit(session, use_up)
+        began = time.monotonic()
+        outcome, answer = try_to_submit(session, insert)
+        if not undone or outcome != INSERTED:
             break
-    if not report.check("after the budget is used up with undone inserts, the next one fails", sql_state(answer["error"]) == USED_UP, answer):
+    if not report.check("after the budget is used up with undone inserts, the next one fails", undone and outcome == SPENT, f"{batch}, then {answer}"):
         return
-    began = time.monotonic()
-    for _ in range(BUDGET_IS_BACK // 5):
-        time.sleep(5)
-        [answer] = session.sql(insert)
-        if not answer["error"] or time.monotonic() - began > BUDGET_IS_BACK:
-            break
-    report.check(f"and it works again within two minutes ({time.monotonic() - began:.0f} s)", not answer["error"], answer)
+    works, answer = until_the_budget_is_back(session, insert, began)
+    report.check(f"and it works again within two minutes ({time.monotonic() - began:.0f} s)", works, answer)
 
 
 def check_password(report, session, user):

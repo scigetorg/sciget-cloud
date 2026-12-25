@@ -4,6 +4,9 @@
 {{- end }}
 {{- if .Values.airlock.enabled }}
 {{- $files = omit $files "airlock_off.sql" }}
+{{- /* The login of the controller, before the rule for sessions. */}}
+{{- $sessions := "hostssl  tre       +tre_reader" }}
+{{- $_ := set $files "pg_hba.conf" (get $files "pg_hba.conf" | replace $sessions (printf "hostssl  tre       tre_airlock  all      scram-sha-256\n%s" $sessions)) }}
 {{- else }}
 {{- $files = omit $files "airlock.sql" }}
 {{- end }}
