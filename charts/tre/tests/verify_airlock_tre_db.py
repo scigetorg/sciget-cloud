@@ -645,8 +645,8 @@ def intake(there, sessions):
 
     # A row that disagrees with the record
     known = newest(there, "alice")
-    there.reset_was(None)
     there.stop_controller()
+    there.reset_was(None)
     put_back(there, known, "'other'::bytea")
     submit(there, sessions["bob"], "SELECT 'behind it'")
     there.start_controller()
