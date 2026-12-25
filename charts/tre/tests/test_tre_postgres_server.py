@@ -2,7 +2,9 @@
 
 The commands it calls are fakes here. verify_postgres.py fills a real volume.
 """
+import os
 import pathlib
+import resource
 import signal
 import subprocess
 import tempfile
@@ -15,11 +17,29 @@ SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "files/postgres/server.sh
 FAKES = {
     "du": '#!/usr/bin/env bash\n[ -e "$STATE/du-hangs" ] && exec sleep 15 2>/dev/null\ncat "$STATE/catalogs" 2>/dev/null\n',
     "psql": '#!/usr/bin/env bash\necho "$*" >> "$STATE/queries"\ncat "$STATE/changed"\n',
-    "df": '#!/usr/bin/env bash\n[ -e "$STATE/hang" ] && exec sleep 15 2>/dev/null\ncat "$STATE/used"\n',
+    "df": """#!/usr/bin/env bash
+echo $$ > "$STATE/df_pid"
+[ -e "$STATE/hang" ] && exec sleep 15 2>/dev/null
+if [ -e "$STATE/hang_after_output" ]; then
+  cat "$STATE/used"
+  exec sleep 15 2>/dev/null
+fi
+if [ -e "$STATE/slow_df" ]; then
+  read -r d1 d2 < "$STATE/slow_df"
+  sleep "$d1"
+  head -n 1 "$STATE/used"
+  sleep "$d2"
+  tail -n +2 "$STATE/used"
+  echo x >> "$STATE/df_calls"
+  exit 0
+fi
+cat "$STATE/used"
+echo x >> "$STATE/df_calls"
+""",
     # Reports each signal it receives; a stubborn one ignores the fast shutdown.
     # Not bash, which cannot trap a signal that its parent ignored.
     "postgres": """#!/usr/bin/env python3
-import os, pathlib, signal, sys, time
+import os, pathlib, resource, signal, sys, time
 state = pathlib.Path(os.environ["STATE"])
 def report(word):
     with open(state / "signals", "a") as file:
@@ -30,6 +50,7 @@ def stop(number, frame):
         sys.exit(0)
 for number in (signal.SIGINT, signal.SIGTERM):
     signal.signal(number, stop)
+(state / "core_limit").write_text(f"{resource.getrlimit(resource.RLIMIT_CORE)}\\n")
 report("started")
 for _ in range(400):
     if (state / "crash").exists():
@@ -61,11 +82,11 @@ class ServerTest(unittest.TestCase):
         path = self.state / "signals"
         return path.read_text().split() if path.exists() else []
 
-    def run_script(self):
+    def run_script(self, preexec_fn=None):
         return subprocess.Popen(
             ["bash", str(SCRIPT)],
             env={"PATH": f"{self.state}:/usr/bin:/bin", "STATE": str(self.state)},
-            stderr=subprocess.PIPE, text=True,
+            stderr=subprocess.PIPE, text=True, preexec_fn=preexec_fn,
         )  # fmt: skip
 
     def finish(self, process, timeout=6):
@@ -182,6 +203,81 @@ class ServerTest(unittest.TestCase):
         process = self.start()
         (self.state / "crash").touch()
         self.assertEqual(self.finish(process, timeout=3)[0], 7)
+
+    def test_core_dumps_are_disabled(self):
+        """Even when the container starts with a non-zero core limit, postgres gets 0."""
+        _, hard = resource.getrlimit(resource.RLIMIT_CORE)
+
+        def allow_cores():
+            if hard != 0:
+                soft = 1024 if hard == resource.RLIM_INFINITY else min(1024, hard)
+                resource.setrlimit(resource.RLIMIT_CORE, (soft, hard))
+
+        process = self.run_script(preexec_fn=allow_cores)
+        for _ in range(100):
+            if self.signals():
+                break
+            time.sleep(0.05)
+        else:
+            self.fail(f"the server did not start: {self.finish(process)}")
+        try:
+            self.assertEqual((self.state / "core_limit").read_text().strip(), "(0, 0)")
+        finally:
+            process.send_signal(signal.SIGTERM)
+            self.finish(process)
+
+    def test_a_two_stage_slow_df_shares_one_deadline(self):
+        """Two lines from df share a single 3 s budget, not 3 s per line."""
+        (self.state / "slow_df").write_text("2 2\n")
+        start = time.monotonic()
+        status, errors = self.finish(self.run_script(), timeout=5)
+        elapsed = time.monotonic() - start
+        self.assertEqual((status, self.signals()), (1, []))
+        self.assertIn("not started: the audit volume is ?% full", errors)
+        self.assertLess(elapsed, 4.0)
+
+    def test_a_df_that_hangs_after_printing_is_rejected_and_killed(self):
+        """A df that prints valid output and then hangs without EOF is rejected and SIGKILLed."""
+        (self.state / "hang_after_output").touch()
+        start = time.monotonic()
+        status, errors = self.finish(self.run_script(), timeout=5)
+        elapsed = time.monotonic() - start
+        self.assertEqual((status, self.signals()), (1, []))
+        self.assertIn("not started: the audit volume is ?% full", errors)
+        self.assertLess(elapsed, 4.5)
+        pid = int((self.state / "df_pid").read_text().strip())
+        for _ in range(20):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(pid, signal.SIGKILL)
+            self.fail(f"hung df pid {pid} was not killed")
+
+    def test_a_slow_df_and_stubborn_server_stop_within_the_contract(self):
+        """2 s poll + slow df (under 3 s) + 5 s monotonic stubborn stop fits in 10 s."""
+        process = self.start()
+        calls = self.state / "df_calls"
+        for _ in range(100):
+            if calls.exists() and len(calls.read_text().splitlines()) >= 2:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail(f"first loop check did not run: {self.finish(process)}")
+        # Let the watchdog finish that check and enter its 2 s sleep.
+        time.sleep(0.5)
+        (self.state / "stubborn").touch()
+        (self.state / "slow_df").write_text("1.2 1.2\n")
+        self.fill(95)
+        start = time.monotonic()
+        status, errors = self.finish(process, timeout=10)
+        elapsed = time.monotonic() - start
+        self.assertEqual((status, self.signals()), (1, ["started", "SIGINT"]))
+        self.assertIn("95% full", errors)
+        self.assertLessEqual(elapsed, 10.0)
+        self.assertGreaterEqual(elapsed, 7.0)
 
 
 
