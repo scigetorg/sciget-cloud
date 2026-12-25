@@ -181,18 +181,20 @@ class SessionBroker:
             # it. So end the connections on every round, and take a count of
             # none as final only SETTLE_SECONDS after the commit.
             cursor.execute(terminate, (role,))
-            # A transaction sees one snapshot of pg_stat_activity.
+            # A transaction sees one snapshot of pg_stat_activity, so each
+            # look at it is in its own.
             cursor.connection.commit()
             cursor.execute(
                 "SELECT count(*) FROM pg_stat_activity WHERE usename = %s", (role,)
             )
             [connections] = cursor.fetchone()
+            cursor.connection.commit()
             waited = time.monotonic() - refused
             if not connections and waited >= SETTLE_SECONDS:
                 return
             if connections and waited > TERMINATE_SECONDS:
                 raise RuntimeError(f"{role} still has {connections} open connections")
-            time.sleep(0.2)
+            time.sleep(0.2 if connections else min(0.2, SETTLE_SECONDS - waited))
 
     @staticmethod
     def _exists(cursor, role):

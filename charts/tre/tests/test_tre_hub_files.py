@@ -511,6 +511,14 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cursor.fetchone.call_count, 3)
         ended = [c for c in cursor.execute.call_args_list if "pg_terminate_backend" in str(c.args[0])]
         self.assertEqual(len(ended), 4)
+        # Each look at pg_stat_activity is in a transaction of its own, or it shows the one before.
+        steps = [
+            "commit" if call[0] == "connection.commit" else "look"
+            for call in cursor.mock_calls
+            if call[0] == "connection.commit" or (call[0] == "execute" and "pg_stat_activity" in str(call.args[0]))
+        ]
+        self.assertNotIn(("look", "look"), list(zip(steps, steps[1:])))
+        self.assertEqual(steps[-1], "commit")
 
     def test_disabling_fails_while_a_connection_is_left(self):
         cursor = mock.Mock()
