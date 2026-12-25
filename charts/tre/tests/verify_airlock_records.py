@@ -275,7 +275,8 @@ def backups(airlock):
     check("it keeps the last two, the last one of each of the last 7 days, and what is no dump of its own", set(found) == expected, found)
     on_volume(airlock, "rm other.dump airlock-202601*")
 
-    for what, program, text in (("the free space cannot be read", "df", "exit 1"), ("the free space is no number", "df", "")):
+    for what, program, text in (("the free space cannot be read", "df", "exit 1"), ("the free space is no number", "df", ""),
+                                ("the order of the dumps cannot be read to its end", "cat", f'{REAL}/head -n 1 "$@"; exit 1')):  # fmt: skip
         before, notes = dumps(airlock), airlock.psql(NOTES)
         status, output = airlock.backup(*with_stub(airlock, program, text))
         check(f"when {what}, the backup fails and removes nothing", status != 0 and dumps(airlock) == before and airlock.psql(NOTES) == notes, output)
@@ -286,6 +287,13 @@ def backups(airlock):
     on_volume(airlock, "chmod 600 order")
     check("when the order of the dumps cannot be read, the backup fails and removes nothing", status != 0 and dumps(airlock) == before
           and airlock.psql(NOTES) == notes, output)  # fmt: skip
+    for what, make in (("a directory", "mkdir order; touch order/order.tmp"), ("a pipe", "mkfifo order"), ("a link", "ln -s kept order"),
+                       ("a link to nothing", "ln -s nothing order")):  # fmt: skip
+        on_volume(airlock, f"mv order kept; {make}")
+        status, output = airlock.backup()
+        on_volume(airlock, "rm -r order; mv kept order")
+        check(f"when the order of the dumps is {what}, the backup fails and says so", status != 0 and "order is not a regular file\n" in output
+              and dumps(airlock) == before and airlock.psql(NOTES) == notes, output)  # fmt: skip
 
     newest = ("SELECT to_char(begun AT TIME ZONE 'UTC', 'YYYYMMDD\"T\"HH24MISS\"Z\"') || '-' || encode(sha256, 'hex'), at - begun < interval '1 minute' "
               "FROM airlock.backup ORDER BY at DESC LIMIT 1")  # fmt: skip
@@ -354,7 +362,7 @@ def a_full_volume(airlock):
 
     def fill(count, share, order=None):
         order = names[:count] if order is None else order
-        on_volume(airlock, f"rm -f *; printf '%s\\n' {' '.join(order)} >order", "small")
+        on_volume(airlock, "rm -f *" + (f"; printf '%s\\n' {' '.join(order)} >order" if order else ""), "small")
         on_volume(airlock, f"for name in {' '.join(names[:count])}; do head -c {int((volume - need) * share)} /dev/zero > $name; done", "small")
 
     notes = airlock.psql(NOTES)
@@ -374,7 +382,13 @@ def a_full_volume(airlock):
         status, output = airlock.backup(volume="small")
         left = set(on_volume(airlock, "ls", "small").split())
         check(f"with {what}, a volume without room keeps every file", status != 0 and "no room for a dump" in output
-              and left == {"lock", "other", "link.dump", "order", names[3], *names[:count]}, (output, left))  # fmt: skip
+              and left == {"lock", "other", "link.dump", names[3], *names[:count], *(["order"] if order else [])}, (output, left))  # fmt: skip
+        named = [line.split()[0] for line in output.splitlines() if line.endswith(" is not in the file order, and stays")]
+        check(f"with {what}, the log names each dump that is not in it", named == sorted({*names[:count]} - {*order} | {names[3]}), output)
+    fill(2, 0.45)
+    on_volume(airlock, f"for name in new.tmp order.tmp; do head -c {int((volume - need) * 0.3)} /dev/zero > $name; done", "small")
+    status, output = airlock.backup(volume="small")
+    check("what a killed run left takes no room", status == 0 and dumps(airlock, "small")[:2] == names[:2], output)
     fill(4, 0.45)
     status, output = airlock.backup(volume="small")
     found = dumps(airlock, "small")
@@ -416,13 +430,12 @@ def recovery(airlock):
       GRANT EXECUTE ON FUNCTION airlock.old TO airlock_web; GRANT EXECUTE ON FUNCTION airlock.recover TO PUBLIC;
       CREATE OR REPLACE FUNCTION airlock.enter() RETURNS void LANGUAGE sql AS '';
       GRANT INSERT ON airlock.decision TO airlock_web; GRANT UPDATE (requester) ON airlock.export TO airlock_controller;
-      CREATE VIEW airlock.old_view AS SELECT 1 AS x; GRANT CREATE ON SCHEMA airlock TO airlock_web;
+      GRANT CREATE ON SCHEMA airlock TO airlock_web;
       ALTER ROLE airlock_web SUPERUSER; ALTER TABLE airlock.export DISABLE TRIGGER append_only""")  # fmt: skip
     airlock.stop()
     airlock.start("data2")
     the_shipped_grants(airlock, "after a restore and a restart")
     check("the functions are those of the chart, and nothing else is there", airlock.psql(FUNCTIONS) == functions
-          and airlock.psql("SELECT count(*) FROM pg_class WHERE relname = 'old_view'") == "0"
           and airlock.psql("SELECT has_schema_privilege('airlock_web', 'airlock', 'CREATE'), rolsuper FROM pg_roles WHERE rolname = 'airlock_web'") == "f|f")  # fmt: skip
     refused(airlock, "a change to a restored row", "is never changed or removed", "DELETE FROM airlock.export")
     check("the restored records have the same states, deliveries and manifests", airlock.psql(facts) == before)
@@ -488,56 +501,101 @@ def leftovers(airlock):
     check("no login role is a member of another role", members == "", members)
 
     functions = airlock.psql(FUNCTIONS)
-    airlock.psql("""CREATE VIEW airlock.a AS SELECT * FROM airlock.own_exports('x'); CREATE VIEW airlock.b AS SELECT * FROM airlock.a;
-      CREATE VIEW airlock.z AS SELECT * FROM airlock.export_state;
-      CREATE FUNCTION airlock.c() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM airlock.b; END;
-      CREATE FUNCTION airlock.d(airlock.z) RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT airlock.c(); END;
-      CREATE FUNCTION airlock.e() RETURNS integer LANGUAGE sql AS 'SELECT 1';
-      CREATE FUNCTION airlock.f() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT airlock.e(); END""")  # fmt: skip
+    airlock.psql("""CREATE FUNCTION airlock.a(airlock.export_state) RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM airlock.export_state; END;
+      CREATE FUNCTION airlock.b() RETURNS integer LANGUAGE sql AS 'SELECT 1';
+      CREATE FUNCTION airlock.c() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT airlock.b(); END;
+      CREATE SCHEMA airlock_copy; CREATE TABLE airlock_copy.export AS SELECT 1 AS x""")  # fmt: skip
     airlock.stop()
     airlock.start()
-    check("views and functions that use each other are gone, and those of the chart are back", airlock.psql(FUNCTIONS) == functions
-          and airlock.psql("SELECT string_agg(relname, ' ') FROM pg_class WHERE relnamespace = 'airlock'::regnamespace AND relkind = 'v'") == "export_state")  # fmt: skip
+    check("functions that use each other are gone, and those of the chart are back", airlock.psql(FUNCTIONS) == functions)
+    check("a schema of somebody else stays", airlock.psql("SELECT x FROM airlock_copy.export") == "1")
 
-    # What another role passed on. No membership is needed, and REVOKE by the owner does not reach it.
-    airlock.psql("""CREATE ROLE old_admin; GRANT USAGE ON SCHEMA airlock TO old_admin; GRANT INSERT ON airlock.backup TO old_admin WITH GRANT OPTION;
-      GRANT UPDATE (requester), REFERENCES ON airlock.export TO old_admin WITH GRANT OPTION; GRANT TRIGGER, DELETE ON airlock.output TO old_admin WITH GRANT OPTION;
-      GRANT SELECT ON airlock.failure TO old_admin WITH GRANT OPTION; GRANT CREATE ON SCHEMA airlock TO old_admin WITH GRANT OPTION;
-      SET ROLE old_admin; GRANT CREATE ON SCHEMA airlock TO airlock_web; GRANT INSERT ON airlock.backup TO airlock_web;
-      GRANT UPDATE (requester) ON airlock.export TO airlock_controller; GRANT DELETE ON airlock.output TO airlock_backup;
-      GRANT SELECT ON airlock.failure TO PUBLIC""")  # fmt: skip
+    status, output = airlock.backup()
+    check("but the backup cannot read it, and fails", status != 0 and "permission denied for schema airlock_copy" in output, output)
+
+    airlock.psql("DROP SCHEMA airlock_copy CASCADE")
+    airlock.backup()  # Without one, nothing is delivered.
+    airlock.psql(MAKE + "SELECT pg_temp.make('released')")
+    records = "SELECT (SELECT count(*) FROM airlock.export), (SELECT count(*) FROM airlock.delivery), (SELECT count(*) FROM airlock.backup)"
+    check("there are records of each kind", airlock.psql(records) == "401|1|1", airlock.psql(records))
+
+    # The server is killed while the bootstrap compares the tables.
     airlock.stop()
+    tables = airlock.files / "airlock/tables.sql"
+    text = tables.read_text()
+    tables.write_text(text + "\\! kill -9 -1\n")
     status, output = airlock.bootstrap()
-    check("a start with privileges from another role is refused, and names them", status != 0 and "does not give: airlock_backup DELETE on output, "
-          "airlock_controller UPDATE on export, airlock_web INSERT on backup, airlock_web CREATE on the schema, public SELECT on failure\n" in output, output)  # fmt: skip
-    airlock.serve()
-    airlock.psql("DROP OWNED BY old_admin CASCADE; DROP ROLE old_admin; CREATE SCHEMA airlock_copy; CREATE TABLE airlock_copy.export ()")
-    airlock.stop()
+    tables.write_text(text)
+    check("a bootstrap that is killed fails", status != 0, output)
+    # pg_ctl can take the file of a server that started in the last 2 seconds for that of its own. The kubelet tries again.
+    time.sleep(3)
     airlock.start()
-    check("without them it starts, also with a copy that was left behind", airlock.psql("SELECT to_regnamespace('airlock_copy') IS NULL") == "t")
+    check("and the next one starts, with the records", airlock.psql(records) == "401|1|1", airlock.psql(records))
+
+    def refuses(what, change, message, repair):
+        airlock.psql(change)
+        airlock.stop()
+        status, output = airlock.bootstrap()
+        airlock.serve()
+        check(f"a start with {what} is refused, and the records stay", status != 0 and f"{message}\n" in output
+              and airlock.psql(records) == "401|1|1", (output, airlock.psql(records)))  # fmt: skip
+        airlock.psql(repair)
+
+    not_so = "without parent or child, and its view. Not so: "
+    refuses("a parent that another role may write to", """CREATE TABLE airlock.backup_parent (LIKE airlock.backup) PARTITION BY LIST (generation);
+      ALTER TABLE airlock.backup_parent ATTACH PARTITION airlock.backup DEFAULT; CREATE ROLE old_writer; GRANT USAGE ON SCHEMA airlock TO old_writer;
+      GRANT INSERT ON airlock.backup_parent TO old_writer WITH GRANT OPTION; SET ROLE old_writer; GRANT INSERT ON airlock.backup_parent TO airlock_web""",
+            not_so + "backup, backup_parent", """ALTER TABLE airlock.backup_parent DETACH PARTITION airlock.backup; DROP TABLE airlock.backup_parent;
+      DROP OWNED BY old_writer CASCADE; DROP ROLE old_writer""")  # fmt: skip
+    refuses("a parent in the schema of an older bootstrap", """CREATE SCHEMA airlock_copy; CREATE TABLE airlock_copy.history (LIKE airlock.delivery) PARTITION BY LIST (number);
+      ALTER TABLE airlock_copy.history ATTACH PARTITION airlock.delivery DEFAULT""",
+            not_so + "delivery", "ALTER TABLE airlock_copy.history DETACH PARTITION airlock.delivery; DROP SCHEMA airlock_copy CASCADE")  # fmt: skip
+    # DROP FUNCTION CASCADE takes this parent, and its partition with it.
+    refuses("a parent that uses a function of the schema", """CREATE FUNCTION airlock.k(integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT $1';
+      CREATE TABLE public.history (LIKE airlock.delivery) PARTITION BY LIST (airlock.k(number));
+      ALTER TABLE public.history ATTACH PARTITION airlock.delivery DEFAULT""",
+            not_so + "delivery", "ALTER TABLE public.history DETACH PARTITION airlock.delivery; DROP TABLE public.history")  # fmt: skip
+    refuses("relations of each other kind", """CREATE TABLE airlock.a_table (); CREATE VIEW airlock.b_view AS SELECT 1; CREATE SEQUENCE airlock.c_sequence;
+      CREATE MATERIALIZED VIEW airlock.d_matview AS SELECT 1; CREATE TYPE airlock.e_type AS (x integer);
+      CREATE FOREIGN DATA WRAPPER w; CREATE SERVER s FOREIGN DATA WRAPPER w; CREATE FOREIGN TABLE airlock.f_foreign (x integer) SERVER s;
+      CREATE TABLE public.child () INHERITS (airlock.result); ALTER TABLE airlock.failure SET UNLOGGED""",
+            not_so + "a_table, b_view, c_sequence, d_matview, e_type, f_foreign, failure, result", """DROP TABLE airlock.a_table, public.child;
+      DROP VIEW airlock.b_view; DROP SEQUENCE airlock.c_sequence; DROP MATERIALIZED VIEW airlock.d_matview; DROP TYPE airlock.e_type;
+      DROP FOREIGN DATA WRAPPER w CASCADE; ALTER TABLE airlock.failure SET LOGGED""")  # fmt: skip
+
+    # REVOKE by the owner does not reach what another role passed on, and no membership is needed for it.
+    not_given = "privileges that the chart does not give: "
+    refuses("a SELECT that can be passed on", """CREATE ROLE old_reader; GRANT USAGE ON SCHEMA airlock TO old_reader;
+      GRANT SELECT ON airlock.output TO old_reader WITH GRANT OPTION; SET ROLE old_reader;
+      GRANT SELECT ON airlock.output TO airlock_web WITH GRANT OPTION""",
+            not_given + "airlock_web SELECT on output from old_reader with grant option, old_reader SELECT on output from postgres with grant option, "
+            "old_reader USAGE on the schema from postgres", "DROP OWNED BY old_reader CASCADE; DROP ROLE old_reader")  # fmt: skip
+    refuses("privileges from another role", """CREATE ROLE old_admin; GRANT USAGE, CREATE ON SCHEMA airlock TO old_admin WITH GRANT OPTION;
+      GRANT UPDATE (requester) ON airlock.export TO old_admin WITH GRANT OPTION; GRANT SELECT ON airlock.failure TO old_admin WITH GRANT OPTION;
+      SET ROLE old_admin; GRANT CREATE ON SCHEMA airlock TO airlock_web; GRANT UPDATE (requester) ON airlock.export TO airlock_controller;
+      GRANT SELECT ON airlock.failure TO PUBLIC, airlock_backup""",
+            not_given + "airlock_controller UPDATE on export.requester from old_admin, old_admin UPDATE on export.requester from postgres with grant option, "
+            "public SELECT on failure from old_admin, airlock_backup SELECT on failure from old_admin, "
+            "old_admin SELECT on failure from postgres with grant option, airlock_web CREATE on the schema from old_admin, "
+            "old_admin CREATE on the schema from postgres with grant option, old_admin USAGE on the schema from postgres with grant option",
+            "DROP OWNED BY old_admin CASCADE; DROP ROLE old_admin")  # fmt: skip
 
     # One table for each kind of difference, so the message shows which of them are seen.
-    airlock.psql("""ALTER TABLE airlock.decision DROP CONSTRAINT decision_reason_check;
+    refuses("other columns or constraints", """ALTER TABLE airlock.decision DROP CONSTRAINT decision_reason_check;
       ALTER TABLE airlock.output DROP CONSTRAINT output_export_id_fkey;
       ALTER TABLE airlock.generation ALTER reason DROP NOT NULL; ALTER TABLE airlock.export ALTER at DROP DEFAULT;
-      ALTER TABLE airlock.bundle ADD COLUMN x integer; ALTER TABLE airlock.failure SET UNLOGGED;
-      ALTER TABLE airlock.delivery ALTER number TYPE bigint;
+      ALTER TABLE airlock.bundle ADD COLUMN x integer; ALTER TABLE airlock.delivery ALTER number TYPE bigint;
       ALTER TABLE airlock.backup DROP CONSTRAINT backup_sha256_check;
-      ALTER TABLE airlock.backup ADD CONSTRAINT backup_sha256_check CHECK (octet_length(sha256) = 32) NOT VALID""")  # fmt: skip
-    airlock.stop()
-    status, output = airlock.bootstrap()
-    check("a start with other columns, constraints or persistence is refused, and names the tables", status != 0
-          and "makes them: backup, bundle, decision, delivery, export, failure, generation, output\n" in output, output)  # fmt: skip
-    airlock.serve()
-    airlock.psql("""ALTER TABLE airlock.decision ADD CONSTRAINT decision_reason_check CHECK (length(reason) BETWEEN 10 AND 2000);
+      ALTER TABLE airlock.backup ADD CONSTRAINT backup_sha256_check CHECK (octet_length(sha256) = 32) NOT VALID""",
+            "makes them: backup, bundle, decision, delivery, export, generation, output",
+            """ALTER TABLE airlock.decision ADD CONSTRAINT decision_reason_check CHECK (length(reason) BETWEEN 10 AND 2000);
       ALTER TABLE airlock.output ADD CONSTRAINT output_export_id_fkey FOREIGN KEY (export_id) REFERENCES airlock.check_result;
       ALTER TABLE airlock.generation ALTER reason SET NOT NULL; ALTER TABLE airlock.export ALTER at SET DEFAULT clock_timestamp();
-      ALTER TABLE airlock.bundle DROP COLUMN x; ALTER TABLE airlock.failure SET LOGGED;
-      ALTER TABLE airlock.delivery ALTER number TYPE integer;
+      ALTER TABLE airlock.bundle DROP COLUMN x; ALTER TABLE airlock.delivery ALTER number TYPE integer;
       ALTER TABLE airlock.backup VALIDATE CONSTRAINT backup_sha256_check""")  # fmt: skip
     airlock.stop()
     airlock.start()
-    check("and with those of the chart it starts, with the records", airlock.psql("SELECT count(*) = 400 FROM airlock.export") == "t")
+    check("without all this it starts, with the records", airlock.psql(records) == "401|1|1", airlock.psql(records))
 
 
 def verify(image, *tests):

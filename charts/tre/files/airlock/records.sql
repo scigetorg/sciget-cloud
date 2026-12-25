@@ -1,7 +1,7 @@
 -- The records of the airlock and their rules. docs/tre-airlock.md, "Records", is the contract.
 -- Runs on every start, in one transaction and before any client connects. The tables stay, if
--- they are those of tables.sql. Everything else in the schema is dropped and made again, so
--- that nothing of another version of the chart survives, also not what a restored dump brought back.
+-- they are those of tables.sql. The view, the functions and the triggers are dropped and made
+-- again, and what is not the chart's is refused: also what a restored dump brought back.
 \set VERBOSITY terse
 SET client_min_messages = warning;
 
@@ -9,30 +9,9 @@ REVOKE ALL ON SCHEMA public FROM PUBLIC;
 CREATE SCHEMA IF NOT EXISTS airlock;
 ALTER SCHEMA airlock OWNER TO postgres;
 
-DO $$
-DECLARE command text;
-BEGIN
-  -- The list is complete before the first command, because a command can take more than its own
-  -- object: a view can use a function, and a function the row of a view.
-  FOREACH command IN ARRAY ARRAY(
-    SELECT format('ALTER TABLE %s OWNER TO postgres', oid::regclass) FROM pg_class
-    WHERE relnamespace = 'airlock'::regnamespace AND relkind = 'r'
-    UNION ALL
-    SELECT format('DROP TRIGGER %I ON %s', t.tgname, t.tgrelid::regclass)
-    FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
-    WHERE c.relnamespace = 'airlock'::regnamespace AND NOT t.tgisinternal
-    UNION ALL
-    SELECT format('DROP VIEW IF EXISTS %s CASCADE', oid::regclass) FROM pg_class
-    WHERE relnamespace = 'airlock'::regnamespace AND relkind = 'v'
-    UNION ALL
-    SELECT format('DROP ROUTINE IF EXISTS %s CASCADE', oid::regprocedure) FROM pg_proc
-    WHERE pronamespace = 'airlock'::regnamespace
-  ) LOOP EXECUTE command; END LOOP;
-END $$;
-
--- The persistence, columns and constraints of each table in the first schema of the search_path.
+-- The columns and constraints of each table in the first schema of the search_path.
 CREATE TEMP VIEW shape AS
-SELECT c.relname AS name, c.relpersistence AS persistence,
+SELECT c.relname AS name,
   ARRAY(SELECT concat_ws(' ', a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attidentity, a.attgenerated,
                          a.attcollation::regcollation, pg_get_expr(d.adbin, d.adrelid))
         FROM pg_attribute a LEFT JOIN pg_attrdef d ON (d.adrelid, d.adnum) = (a.attrelid, a.attnum)
@@ -41,15 +20,47 @@ SELECT c.relname AS name, c.relpersistence AS persistence,
         FROM pg_constraint k WHERE k.conrelid = c.oid ORDER BY k.conname) AS constraints
 FROM pg_class c WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind = 'r';
 
--- CREATE TABLE IF NOT EXISTS leaves a table alone that is there, however it looks. So each one
--- is compared with what the same text makes in an empty schema.
-DROP SCHEMA IF EXISTS airlock_copy CASCADE;
-CREATE SCHEMA airlock_copy;
-SET search_path = airlock_copy;
+-- What tables.sql makes, as temporary tables: they need no schema, and end with the session.
+SET search_path = pg_temp;
 \ir tables.sql
-CREATE TEMP TABLE wanted AS TABLE shape;
-DROP SCHEMA airlock_copy CASCADE;
-SET search_path = airlock;
+CREATE TEMP TABLE wanted AS SELECT * FROM shape WHERE name <> 'wanted';
+
+-- The schema has the tables of the chart and its view, and no other relation. This comes before
+-- the first DROP, because CASCADE from a parent of a table would take the table with it.
+DO $$
+DECLARE names text;
+BEGIN
+  SELECT string_agg(c.relname, ', ' ORDER BY c.relname) INTO names
+  FROM pg_class c WHERE c.relnamespace = 'airlock'::regnamespace AND c.relkind NOT IN ('i', 'I')
+    AND NOT (c.relkind = 'v' AND c.relname = 'export_state')
+    AND NOT (c.relkind = 'r' AND c.relpersistence = 'p' AND c.relname IN (SELECT name FROM wanted)
+             AND NOT EXISTS (SELECT FROM pg_inherits i WHERE c.oid IN (i.inhrelid, i.inhparent)));
+  IF names IS NOT NULL THEN
+    RAISE EXCEPTION 'airlock: the schema may have only the tables of the chart, logged and without parent or child, and its view. Not so: %', names;
+  END IF;
+END $$;
+
+DROP VIEW IF EXISTS airlock.export_state CASCADE;
+DO $$
+DECLARE command text;
+BEGIN
+  -- The list is complete before the first command, because CASCADE from a function can take another.
+  FOREACH command IN ARRAY ARRAY(
+    SELECT format('ALTER TABLE %s OWNER TO postgres', oid::regclass) FROM pg_class
+    WHERE relnamespace = 'airlock'::regnamespace AND relkind = 'r'
+    UNION ALL
+    SELECT format('DROP TRIGGER %I ON %s', t.tgname, t.tgrelid::regclass)
+    FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+    WHERE c.relnamespace = 'airlock'::regnamespace AND NOT t.tgisinternal
+    UNION ALL
+    SELECT format('DROP ROUTINE IF EXISTS %s CASCADE', oid::regprocedure) FROM pg_proc
+    WHERE pronamespace = 'airlock'::regnamespace
+  ) LOOP EXECUTE command; END LOOP;
+END $$;
+
+-- CREATE TABLE IF NOT EXISTS leaves a table alone that is there, however it looks. So each one
+-- is compared with its copy. pg_temp is searched last here, or the copies would come first.
+SET search_path = airlock, pg_temp;
 \ir tables.sql
 DO $$
 DECLARE names text;
@@ -438,26 +449,24 @@ GRANT USAGE ON SCHEMA airlock TO airlock_controller, airlock_web, airlock_backup
 GRANT SELECT ON ALL TABLES IN SCHEMA airlock TO airlock_controller, airlock_web, airlock_backup;
 GRANT EXECUTE ON FUNCTION airlock.note_backup TO airlock_backup;
 
--- REVOKE takes back only what the owner gave. What another role passed on is refused here.
+-- REVOKE takes back only what the owner gave, and only from the roles above. So each entry of each
+-- access list has to be one that the chart gives, by the owner and without the right to pass it on.
 DO $$
 DECLARE found text;
 BEGIN
-  WITH roles AS (SELECT * FROM unnest(ARRAY['public', 'airlock_controller', 'airlock_web', 'airlock_backup']) AS r (name)),
-  held AS (
-    SELECT r.name AS role, p.name AS privilege, c.relname::text AS place
-    FROM roles r
-    CROSS JOIN pg_class c
-    CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) AS p (name)
-    WHERE c.relnamespace = 'airlock'::regnamespace AND c.relkind IN ('r', 'v')
-      AND (r.name = 'public' OR p.name <> 'SELECT')
-      -- The first is for the whole table, the second also for one column.
-      AND CASE WHEN p.name IN ('DELETE', 'TRUNCATE', 'TRIGGER') THEN has_table_privilege(r.name, c.oid, p.name)
-               ELSE has_any_column_privilege(r.name, c.oid, p.name) END
-    -- With it, a role could put a table or a function of its own beside those of the chart.
-    UNION ALL
-    SELECT r.name, 'CREATE', 'the schema' FROM roles r WHERE has_schema_privilege(r.name, 'airlock', 'CREATE')
-  )
-  SELECT string_agg(format('%s %s on %s', role, privilege, place), ', ' ORDER BY role, place, privilege) INTO found FROM held;
+  SELECT string_agg(format('%s %s on %s from %s%s', CASE a.grantee WHEN 0 THEN 'public' ELSE pg_get_userbyid(a.grantee) END,
+                           a.privilege_type, o.name, pg_get_userbyid(a.grantor), CASE WHEN a.is_grantable THEN ' with grant option' END),
+                    ', ' ORDER BY o.name, a.grantee, a.privilege_type) INTO found
+  FROM (SELECT 'the schema', nspacl, 'USAGE' FROM pg_namespace WHERE nspname = 'airlock'
+        UNION ALL
+        SELECT relname, relacl, 'SELECT' FROM pg_class WHERE relnamespace = 'airlock'::regnamespace
+        UNION ALL
+        SELECT c.relname || '.' || t.attname, t.attacl, NULL FROM pg_attribute t JOIN pg_class c ON c.oid = t.attrelid
+        WHERE c.relnamespace = 'airlock'::regnamespace AND NOT t.attisdropped) AS o (name, acl, given)
+  CROSS JOIN LATERAL aclexplode(o.acl) a
+  WHERE a.grantor <> 'postgres'::regrole OR a.is_grantable
+    OR a.grantee <> 'postgres'::regrole AND (a.privilege_type = o.given AND a.grantee IN (
+      'airlock_controller'::regrole, 'airlock_web'::regrole, 'airlock_backup'::regrole)) IS NOT TRUE;
   IF found IS NOT NULL THEN
     RAISE EXCEPTION 'airlock: privileges that the chart does not give: %', found;
   END IF;

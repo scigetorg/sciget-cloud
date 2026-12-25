@@ -2,6 +2,7 @@
 # One dump of the records. It gets its name only after it was read back whole and its bytes
 # are on the disk, and its note only after that. docs/tre-airlock.md, "Keep and back up".
 set -Eeuo pipefail
+shopt -s lastpipe
 umask 077
 export LC_ALL=C
 
@@ -17,7 +18,8 @@ flock 9
 
 query() { psql --no-psqlrc --quiet --tuples-only --no-align --set=ON_ERROR_STOP=1 "$@"; }
 
-rm -f new.tmp
+# What a run left that was killed. It takes room.
+rm -f new.tmp order.tmp
 facts=$(query --command="SELECT max(id), to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYYMMDD\"T\"HH24MISS\"Z\"'),
   pg_database_size(current_database()) FROM airlock.generation")
 IFS='|' read -r generation begun size <<<"$facts"
@@ -28,7 +30,14 @@ pattern='^airlock-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{64}\.dump$'
 entries=()
 names=()
 declare -A listed=()
-[ ! -e order ] || mapfile -t entries <order
+if [[ -e order || -L order ]]; then
+  if [[ ! -f order || -L order ]]; then
+    echo "order is not a regular file" >&2
+    exit 1
+  fi
+  # Through cat, because mapfile takes an error while it reads for the end of the file.
+  cat order | mapfile -t entries
+fi
 for name in "${entries[@]}"; do
   if [[ $name =~ $pattern && ! -v listed[$name] && -f $name && ! -L $name ]]; then
     names+=("$name")

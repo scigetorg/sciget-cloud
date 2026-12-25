@@ -1,5 +1,5 @@
 -- The tables of the records, as docs/tre-airlock.md has them. records.sql runs this twice, in
--- the schema that the search_path names: once for a copy to compare with, once for the records.
+-- the schema that the search_path names: once for temporary copies to compare with, once for the records.
 CREATE TABLE IF NOT EXISTS generation (
   id      integer PRIMARY KEY,
   cluster bigint NOT NULL,
