@@ -37,10 +37,12 @@ SESSION_IP, NODE_IP, DATABASE_IP = "10.1.0.9", "192.0.2.10", "10.0.0.5"
 # The pod of each workload in the charts, and the address of each Service.
 PODS = {("tre", "hub"): "10.1.0.2", ("tre", "proxy"): "10.1.0.3", ("tre", "tre-gate"): "10.1.0.4",
         ("tre-data", "tre-postgres"): "10.1.0.5", ("monitoring", "monitoring-alloy"): "10.1.0.7", ("monitoring", "loki"): "10.1.0.8",
-        ("jupyter", "hub"): "10.1.0.20", ("jupyter", "proxy"): "10.1.0.21"}  # fmt: skip
+        ("jupyter", "hub"): "10.1.0.20", ("jupyter", "proxy"): "10.1.0.21",
+        ("tre-airlock", "airlock-controller"): "10.1.0.30", ("tre-airlock", "airlock-postgres"): "10.1.0.31"}  # fmt: skip
 SERVICES = {("tre", "hub"): "10.0.0.2", ("tre", "proxy-public"): "10.0.0.3", ("tre", "proxy-api"): "10.0.0.33",
             ("tre", "tre-gate"): "10.0.0.4", ("tre-data", "tre-postgres"): DATABASE_IP,
             ("monitoring", "monitoring-alloy"): "10.0.0.7", ("monitoring", "loki"): "10.0.0.8",
+            ("tre-airlock", "airlock-postgres"): "10.0.0.31",
             ("jupyter", "hub"): "10.0.0.20", ("jupyter", "proxy-public"): "10.0.0.21", ("jupyter", "proxy-api"): "10.0.0.22"}  # fmt: skip
 DIGEST = "@sha256:" + "a" * 64
 AUDIT = "/var/log/tre-audit"
@@ -64,8 +66,8 @@ def camel(value):
 
 
 @functools.cache
-def parts():
-    """What the charts and the hub's code say: (session spec, {kind: manifests})."""
+def parts(airlock):
+    """What the charts and the hub's code say: (session spec, {kind: manifests}). `airlock` has its values."""
     from test_tre_hub_files import SETTINGS, Record, tre_spawner
     from test_tre_wiring import helm
     from tre_render import VALID_VALUES, render
@@ -74,7 +76,7 @@ def parts():
         Record(node_selector=None, affinity=None, tolerations=None), SETTINGS, BASE,
         {"host": DATABASE_IP, "port": 5432, "name": "tre", "user": ROLE, "password": PASSWORD}, "claim-alice", 43200))  # fmt: skip
     kinds = {}
-    for release, manifests in {"tre": render(VALID_VALUES), "monitoring": helm("monitoring", namespace="monitoring"),
+    for release, manifests in {"tre": render(VALID_VALUES | {"airlock": json.loads(airlock)}), "monitoring": helm("monitoring", namespace="monitoring"),
                                "jupyter": helm("jupyter", namespace="jupyter")}.items():  # fmt: skip
         for manifest in manifests:
             manifest["metadata"].setdefault("namespace", release)
@@ -122,11 +124,11 @@ def behind(port, pods):
 
 
 class Cluster:
-    def __init__(self, folder):
+    def __init__(self, folder, **airlock):
         self.folder = pathlib.Path(folder)
         (self.folder / "audit").mkdir(exist_ok=True)
         (self.folder / "proc").mkdir(exist_ok=True)
-        session, charts = json.loads(parts())
+        session, charts = json.loads(parts(json.dumps(airlock)))
         for policy in charts["CiliumNetworkPolicy"]:
             policy["status"] = {"conditions": [{"type": "Valid", "status": "True"}]}
         for config_map in charts["ConfigMap"]:
@@ -148,7 +150,7 @@ class Cluster:
         notebook = pod("jupyter", "jupyter-bob", self.session["metadata"]["labels"], "notebook", ip="10.1.0.22", port=8888)
         self.objects = {
             "pods": [self.session, *workloads, self.traefik, notebook],
-            "configmaps": charts["ConfigMap"],
+            "configmaps": charts["ConfigMap"], "deployments": charts["Deployment"],
             "ciliumnetworkpolicies": charts["CiliumNetworkPolicy"],
             "ciliumclusterwidenetworkpolicies": [],
             "networkpolicies": [],
@@ -177,6 +179,11 @@ class Cluster:
         self.routes = {}  # {(address, method, path under the base): status}
         self.web = {}  # {(scheme, method, path): (status, Location) or an exception}, for a browser with no cookie.
         self.answers = {}  # {what a statement contains: its answer}
+        # Attempts to submit until the budget is used up, and the seconds from then until it is set back. None: there is no airlock.
+        self.budget, self.reset_after, self.used_up = 100 if airlock.get("enabled") else None, 60, None
+        # What an insert by the submitter says instead, by its number from 1. Each one takes a second of the clock of the script.
+        self.clock, self.inserts, self.instead, self.insert_takes = 0, 0, {}, 1
+        self.statements = []  # all that the script sent to psql in the session
         self.unaudited = ()  # Statements with one of these texts leave no record.
         self.statement = None  # What the worker of --slow has written down. None: nobody has cancelled its statement.
         self.broken_exec = lambda pod_name, script: False
@@ -313,6 +320,11 @@ class Cluster:
                 "routes": [self.routes.get((address, method, path), 403) for address, method, path, _ in given["routes"]],
             } | self.inside  # fmt: skip
         if "psql" in program and isinstance(given, list):
+            # Such a statement would put a program into the queue of a real airlock.
+            kept = [query["sql"] for query in given if "airlock." in query["sql"] and not (query["rollback"] and query["semicolon"])]
+            if kept:
+                raise AssertionError(f"not rolled back: {kept}")
+            self.statements += [query["sql"] for query in given]
             return [self.sql(query["sql"], query["env"]) for query in given]
         if "fsync" in program:
             return given["text"] if given["do"] != "remove" else None
@@ -342,13 +354,33 @@ class Cluster:
             if not any(kind in text for kind in self.unaudited):
                 self.audit("audit-new.log", f"role={ROLE} db=tre client=x {record}")
             return answer(text)
+        if self.budget is not None and re.match(r"INSERT INTO airlock.submission \(entrypoint, purpose, code\) (?!.*RETURNING)", statement):
+            self.inserts += 1
+            self.clock += self.insert_takes
+            worked = self.spend(100 if "generate_series" in statement else 1)
+            return self.instead.get(self.inserts) or answer(error="" if worked else "ERROR:  2200H: nextval: reached maximum value")
         known = {
             "SELECT current_user": f"{ROLE}|1000", "SHOW temp": "256MB", "SHOW statement": "30min",
             "SELECT rolconnlimit": f"5|{ISSUED + 43200}|{NOW}",
-            "WITH schemas": '{"tables": 9, "database": false, "schemas": [], "write": []}',
+            "WITH schemas": json.dumps({"tables": 9, "database": False, "schemas": [], "write": ["airlock.submission"] if self.budget is not None else []}),
+            "WITH things": json.dumps(["schema USAGE", *(f"submission.{column} INSERT" for column in ("entrypoint", "purpose", "code"))]),
         }  # fmt: skip
         out = next((out for start, out in known.items() if statement.startswith(start)), None)
         return answer(out) if out else answer(error="ERROR:  42501: permission denied")
+
+    def spend(self, attempts):
+        """Whether the budget is enough. A sequence keeps what a failed statement took."""
+        if self.used_up is not None and self.clock - self.used_up >= self.reset_after:
+            self.budget, self.used_up = 100, None
+        if attempts <= self.budget:
+            self.budget -= attempts
+            return True
+        self.budget = 0
+        self.used_up = self.clock if self.used_up is None else self.used_up
+        return False
+
+    def sleep(self, seconds):
+        self.clock += seconds
 
     def ask(self, path, method="GET", headers=None, plain=False):
         """Stands in for Outside.ask. Port 80 is closed."""
@@ -363,9 +395,13 @@ class Cluster:
 
     def check(self, live_check, *options):
         """Run the script on this cluster. Returns its exit status and what it printed."""
+        real = time.monotonic
+        # With --slow the script waits for a thread, which needs real time.
+        moving = "--slow" not in options
         with (mock.patch.object(live_check.subprocess, "run", self.run),
               mock.patch.object(live_check.shutil, "which", return_value="kubectl"),
-              mock.patch.object(live_check.time, "sleep"),
+              mock.patch.object(live_check.time, "sleep", self.sleep),
+              mock.patch.object(live_check.time, "monotonic", lambda: real() + (self.clock if moving else 0)),
               mock.patch.object(live_check.socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("203.0.113.1", 443))]),
               mock.patch.object(live_check.Outside, "ask", lambda _, *args, **more: self.ask(*args, **more)),
               mock.patch.object(live_check.Outside, "certificate_days", return_value=60),
@@ -392,7 +428,7 @@ def main(folder, *args):
     cluster = Cluster.__new__(Cluster)
     cluster.folder = pathlib.Path(folder)
     vars(cluster).update(json.loads((cluster.folder / "cluster.json").read_text()), broken_exec=lambda *_: False,
-                         open={}, network={}, inside={}, routes={}, answers={}, unaudited=(), statement=None)  # fmt: skip
+                         open={}, network={}, inside={}, routes={}, answers={}, unaudited=(), statement=None, budget=None, statements=[])  # fmt: skip
     status, out, error = cluster.kubectl(list(args), sys.stdin.read() if "-i" in args else None)
     sys.stdout.write(out)
     sys.stderr.write(error)

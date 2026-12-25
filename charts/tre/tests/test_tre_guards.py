@@ -127,7 +127,7 @@ REFUSED = [
     # Text that counts as true.
     ("postgres.testFixture", "false", "testFixture"),
     ("useExistingSecrets", "false", "useExistingSecrets"),
-    *(("airlock.enabled", value, "airlock") for value in ("false", "true", 1)),
+    *((f"airlock.{name}", value, name) for name in ("enabled", "drain") for value in ("false", "true", 1)),
     *((f"airlock.{name}", value, name) for name in ("dataSize", "backupSize") for value in ("", "500Mi", "20G", "20", 20, "20Gi\n")),
     # More than the guard can multiply and Kubernetes can hold.
     *((f"airlock.{name}", value, name) for name in ("dataSize", "backupSize") for value in ("1000000000Gi", "1000000Ti", "8796093022208Ti")),
@@ -491,7 +491,7 @@ class GuardTest(unittest.TestCase):
 
     def test_no_other_name_under_airlock_renders(self):
         """Those of docs/tre-airlock.md come with the unit that uses them. On or off, with the schema or without it."""
-        for name, value in {"drain": False, "domain": "", "reviewers": [], "run": {},
+        for name, value in {"domain": "", "reviewers": [], "run": {},
                             "extraEnv": {}, "secrets": {"x": "PLAINTEXT"}, "Enabled": None}.items():  # fmt: skip
             for enabled in (True, False):
                 with self.subTest(name=name, enabled=enabled):

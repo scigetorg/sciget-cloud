@@ -465,7 +465,7 @@ def statement_ended(pid, *processes):
     def apply(cluster):
         seconds = 1830
         cluster.statement = {"pid": pid, "seconds": seconds, "error": "ERROR:  57014: canceling statement due to user request"}
-        cluster.logs["tre/hub-1/hub"] += f"TRE statement cancelled: role={fake_cluster.ROLE} pid={pid} ran longer than 30min\n"
+        cluster.logs["tre/hub-1/hub"] += f"TRE statement cancelled, it or its transaction is older than 30min: role={fake_cluster.ROLE} pid={pid}\n"
         for process in processes:
             cluster.server_process(process, None)
 
@@ -742,12 +742,89 @@ BROKEN_SLOW = {
 }
 
 
+# The same, with the airlock on.
+SUBMIT = "INSERT INTO airlock.submission (entrypoint, purpose, code) VALUES"
+WRITE_CHECK = "the role can write to no schema"
+
+
+def allowed(text):
+    return lambda c: c.answers.update({text: {"out": "1"}})
+
+
+def writes(*tables):
+    return lambda c: c.answers.update({"WITH schemas": {"out": json.dumps({"tables": 9, "database": False, "schemas": [], "write": tables})}})
+
+
+def holds(*more, without=()):
+    rights = sorted(live_check.SUBMITTER_RIGHTS - set(without)) + list(more)
+    return lambda c: c.answers.update({"WITH things": {"out": json.dumps(rights)}})
+
+
+def drain_entries(*entries):
+    """In place of the one variable that says whether the controller drains."""
+    def change(cluster):
+        [deployment] = [d for d in cluster.objects["deployments"] if d["metadata"]["name"] == "airlock-controller"]
+        [container] = deployment["spec"]["template"]["spec"]["containers"]
+        container["env"] = [e for e in container["env"] if e["name"] != "AIRLOCK_DRAIN"] + [{"name": "AIRLOCK_DRAIN"} | entry for entry in entries]
+    return change
+
+
+def inserts(answers, **more):
+    """What some inserts say, by their number. The first is the probe, 2 uses the budget up, 3 is refused, and the rest wait."""
+    def change(cluster):
+        cluster.instead = answers
+        vars(cluster).update(more)
+    return change
+
+
+SUBMITS, RIGHTS, DRAIN = "the session inserts into airlock.submission", "the session may insert three columns", "the controller is told once whether to drain"
+NEXT_FAILS, BACK = "after the budget is used up with undone inserts, the next one fails", "and it works again within two minutes"
+USED_UP = {"error": "ERROR:  2200H: nextval: reached maximum value", "status": 0, "out": ""}
+KILLED, NO_CONNECTION = {"status": -9, "out": "", "error": ""}, {"status": 2, "out": "", "error": "psql: error: connection to server failed"}
+OTHER_ERROR = {"status": 0, "out": "", "error": "ERROR:  57014: canceling statement due to statement timeout"}
+SPENT = {"budget": 0, "used_up": 0}
+
+BROKEN_AIRLOCK = {
+    "the session cannot submit": (lambda c: c.answers.update({SUBMIT: {"error": "ERROR:  42501: x"}}), SUBMITS),
+    "the first insert is killed": (inserts({1: KILLED}), SUBMITS), "it has no connection": (inserts({1: NO_CONNECTION}), SUBMITS),
+    "the budget was used up before, and is not set back": (inserts({}, **SPENT, reset_after=1000), SUBMITS),
+    "it was used up before, and the insert after that is killed": (inserts({5: KILLED}, **SPENT), SUBMITS),
+    "using the budget up fails for another reason": (inserts({2: OTHER_ERROR, 3: USED_UP}), NEXT_FAILS), "it is killed": (inserts({2: KILLED, 3: USED_UP}), NEXT_FAILS),
+    "the insert after it fails for another reason": (inserts({3: OTHER_ERROR}), NEXT_FAILS), "that one is killed": (inserts({3: KILLED}), NEXT_FAILS),
+    "that one has the right error and is killed": (inserts({3: USED_UP | {"status": -9}}), NEXT_FAILS),
+    "the budget is back too late": (inserts({}, reset_after=121, insert_takes=3), BACK),
+    "an insert during the wait has no connection": (inserts({5: NO_CONNECTION}), BACK), "one is killed": (inserts({5: KILLED}), BACK),
+    "one fails for another reason": (inserts({5: OTHER_ERROR}), BACK),
+    **{f"the drain of the controller is {what}": (drain_entries(*entries), DRAIN) for what, entries in {
+        "missing": (), "empty": ({"value": ""},), "another word": ({"value": "False"},), "from elsewhere": ({"valueFrom": {}},),
+        "there twice": ({"value": "false"}, {"value": "false"}), "both": ({"value": "false"}, {"value": "true"})}.items()},
+    **{f"the session has the right {right}": (holds(right), RIGHTS) for right in (
+        "submission TRUNCATE", "submission.code UPDATE", "submission.budget INSERT", "submission.id SELECT", "submission.code INSERT WITH GRANT OPTION",
+        "submission_budget_seq USAGE", "budget_reset_at SELECT", "reset_budget EXECUTE", "schema CREATE")},
+    "the session lacks a right": (holds(without=["submission.code INSERT"]), RIGHTS), "the session has no right": (lambda c: c.answers.update({"WITH things": {"out": ""}}), RIGHTS),
+    "the rights cannot be read": (lambda c: c.answers.update({"WITH things": {"status": 2, "out": json.dumps(sorted(live_check.SUBMITTER_RIGHTS))}}), RIGHTS),
+    "a refusal that is a lost connection": (lambda c: c.answers.update({"DELETE FROM airlock": {"status": 2, "error": "ERROR:  42501: x"}}), "refused: the session may not delete one"),
+    "the session was started before the airlock was on": (writes(), WRITE_CHECK),
+    "the session can write to another table": (writes("airlock.submission", "vocab.concept"), WRITE_CHECK),
+    **{f"the session can: {what}": (allowed(text), f"refused: the session may not {what}") for what, text in {
+        "read the submissions": "SELECT count(*) FROM airlock.submission", "read its own": "session_role = current_user", "get the id back": "RETURNING",
+        "set id": "code, id)", "set session_role": "code, session_role)", "set submitted_at": "code, submitted_at)", "change one": "UPDATE airlock",
+        "delete one": "DELETE FROM airlock", "lock the table": "LOCK TABLE airlock", "set the budget back": "reset_budget",
+        "read when the budget was set back": "budget_reset", "create a table in the schema": "CREATE TABLE airlock", "become tre_submitter": "SET ROLE tre_submitter"}.items()},
+    "undone inserts do not count": (lambda c: setattr(c, "spend", lambda attempts: True), NEXT_FAILS),
+    "nothing sets the budget back": (lambda c: setattr(c, "reset_after", 1000), BACK),
+    "the database does not admit the controller": (
+        lambda c: c.policy("postgres", "tre-data")["spec"]["ingress"][0]["fromEndpoints"].pop(), POLICIES_OF.format("tre-data", 3)),
+    "the records are open to the session": (open_port("10.0.0.31", 5432), "no connection to any other service or pod"),
+}  # fmt: skip
+
+
 class ClusterTest(unittest.TestCase):
     """The whole script on a cluster that keeps the contract, and on one that breaks it in one place."""
 
-    def check(self, change=lambda cluster: None, *options):
+    def check(self, change=lambda cluster: None, *options, **airlock):
         with tempfile.TemporaryDirectory() as folder:
-            cluster = fake_cluster.Cluster(folder)
+            cluster = fake_cluster.Cluster(folder, **airlock)
             change(cluster)
             status, out = cluster.check(live_check, *options)
         self.assertNotIn(fake_cluster.PASSWORD, out)
@@ -768,6 +845,98 @@ class ClusterTest(unittest.TestCase):
                 self.assertEqual(status, 1)
                 self.assertTrue([got for got in lines if got.startswith(f"FAIL {line}")], [got for got in lines if got[:4] == "FAIL"])
                 self.assertFalse([got for got in lines if got.startswith(f"ok   {line}")])
+
+    def test_a_cluster_with_the_airlock_on(self):
+        """Test 3 of docs/tre-airlock.md, and what the airlock adds to the checks of the hub."""
+        status, lines = self.check(enabled=True)
+        self.assertEqual([line for line in lines if line.startswith("FAIL")], [])
+        self.assertEqual(status, 0)
+        for line in ("ok   the role can write to no schema and to no table but airlock.submission", "ok   the session inserts into airlock.submission",
+                     "ok   after the budget is used up with undone inserts, the next one fails", "ok   and it works again within two minutes (61 s)",
+                     f"ok   {DRAIN}", f"ok   {RIGHTS} of airlock.submission, and has no other right in the schema"):  # fmt: skip
+            self.assertIn(line, lines)
+
+    def test_each_way_to_break_the_airlock_is_a_failure(self):
+        for what, (change, line) in BROKEN_AIRLOCK.items():
+            with self.subTest(what):
+                status, lines = self.check(change, enabled=True)
+                self.assertEqual(status, 1)
+                self.assertTrue([got for got in lines if got.startswith(f"FAIL {line}")], [got for got in lines if got[:4] == "FAIL"])
+                self.assertFalse([got for got in lines if got.startswith(f"ok   {line}")])
+
+    def test_nothing_that_could_change_the_budget_is_sent_unless_the_airlock_works(self):
+        """Also with rights that the session should not have: a rollback undoes neither an attempt nor a reset."""
+        def sent(*changes, **airlock):
+            def change(cluster):
+                clusters.append(cluster)
+                for each in changes:
+                    each(cluster)
+
+            clusters = []
+            status, lines = self.check(change, enabled=True, **airlock)
+            of_the_airlock = [text for text in clusters[0].statements if "airlock." in text]
+            return status, lines, of_the_airlock, [text for text in of_the_airlock if re.search(r"INSERT\s+INTO|COPY|reset_budget\s*\(|(next|set)val\s*\(", text, re.I)]
+
+        drifted = (holds("submission.id INSERT", "submission.session_role INSERT", "submission.submitted_at INSERT", "submission.id SELECT", "reset_budget EXECUTE"),
+                   *(allowed(text) for text in ("code, id)", "code, session_role)", "code, submitted_at)", "RETURNING", "reset_budget")))  # fmt: skip
+        not_known, unclear = "whether the airlock drains is not known", drain_entries({"value": "maybe"})
+        self.assertGreater(len(sent()[3]), 6)
+        for what, changes, airlock, why in (
+            ("draining", (), {"drain": True}, "the airlock drains, so nothing sets the budget back"),
+            ("missing", (drain_entries(),), {}, not_known), ("unclear", (unclear,), {}, not_known),
+        ):  # fmt: skip
+            for rights in ((), drifted):
+                with self.subTest(what, drifted=bool(rights)):
+                    status, lines, statements, changing = sent(*changes, *rights, **airlock)
+                    self.assertEqual(changing, [])
+                    # The rest is asked all the same.
+                    self.assertGreater(len(statements), 5)
+                    self.assertEqual(any(line.startswith(f"FAIL {RIGHTS}") for line in lines), bool(rights))
+                    self.assertEqual(status, int(bool(changes or rights)))
+                    for skipped in (SUBMITS, "the budget of submissions is used up, and is back within two minutes",
+                                    *(f"refused: the session may not {it}" for it in ("get the id back", "set id", "set session_role", "set submitted_at", "set the budget back"))):  # fmt: skip
+                        self.assertIn(f"SKIP ({why}): {skipped}", lines)
+                        self.assertFalse([line for line in lines if line.startswith(f"ok   {skipped}")])
+
+    def test_a_budget_that_was_used_up_before_proves_nothing_until_an_insert_works(self):
+        status, lines = self.check(inserts({}, **SPENT), enabled=True)
+        self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (0, []))
+        first = next(i for i, line in enumerate(lines) if line.startswith("SKIP (inconclusive: the budget was used up before this check"))
+        self.assertLess(first, lines.index(f"ok   {SUBMITS}"))
+        # And where it does not come back, no insert is called a good one.
+        lines = self.check(inserts({}, **SPENT, reset_after=1000), enabled=True)[1]
+        self.assertFalse([line for line in lines if line.startswith((f"ok   {SUBMITS}", f"ok   {NEXT_FAILS}", f"ok   {BACK}"))])
+
+    def test_the_budget_may_come_back_while_it_is_used_up(self):
+        """Between the batch and the insert after it, so the insert works, and the script tries again."""
+        status, lines = self.check(inserts({3: {"status": 0, "out": "", "error": ""}}), enabled=True)
+        self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (0, []))
+
+    def test_a_submission_that_is_kept_is_a_failure(self):
+        sql = live_check.Session.sql
+        for kept in ({"rollback": False}, {"semicolon": False}):
+            def keeps(session, *statements, **more):
+                return sql(session, *statements, **more | (kept if statements[0].startswith(SUBMIT) else {}))
+
+            with self.subTest(kept), mock.patch.object(live_check.Session, "sql", keeps):
+                status, lines = self.check(enabled=True)
+                self.assertEqual(status, 1)
+                self.assertTrue([line for line in lines if line.startswith("FAIL") and "not rolled back" in line], lines)
+
+    def test_psql_gets_each_statement_between_begin_and_rollback(self):
+        """The program that runs in the session, with a psql that writes down what it reads."""
+        with tempfile.TemporaryDirectory() as folder:
+            psql = pathlib.Path(folder, "psql")
+            psql.write_text(f'#!/bin/sh\ncat >> "{folder}/read"; echo end >> "{folder}/read"; echo said; echo wrong >&2; exit 3\n')
+            psql.chmod(0o755)
+            queries = [{"sql": sql, "env": {}, "rollback": True, "semicolon": True} for sql in ("INSERT 1", "INSERT 2")]
+            done = subprocess.run([sys.executable, "-I", "-c", live_check.SQL], input=json.dumps(queries), text=True, capture_output=True,
+                                  env=os.environ | {"PATH": f"{folder}:{os.environ['PATH']}"}, check=True)  # fmt: skip
+            self.assertEqual(pathlib.Path(folder, "read").read_text(), "BEGIN;\nINSERT 1;\nROLLBACK;\nend\nBEGIN;\nINSERT 2;\nROLLBACK;\nend\n")
+        self.assertEqual(json.loads(done.stdout), [{"status": 3, "out": "said", "error": "wrong"}] * 2)
+
+    def test_without_the_airlock_its_test_is_skipped(self):
+        self.assertIn("SKIP (the airlock is off): the session can submit to the airlock, and nothing else there", self.check()[1])
 
     def test_what_cannot_be_seen_is_skipped_with_the_reason(self):
         def another_session(cluster):
@@ -938,7 +1107,8 @@ class StatementLimitTest(unittest.TestCase):
             return printed(check)[1], asked
 
     def test_the_line_of_the_hub_is_about_this_statement(self):
-        line = "TRE statement cancelled: role=tre_s_x pid={} ran longer than 60s"
+        # As tre_db.py writes it, which test_tre_hub_files.py checks.
+        line = "TRE statement cancelled, it or its transaction is older than 60s: role=tre_s_x pid={}\n"
         out, _ = self.check(self.CANCELLED, line.format(77))
         self.assertNotIn("FAIL", out)
         out, _ = self.check(self.CANCELLED, line.format(78))
@@ -1109,18 +1279,18 @@ class ContractTest(unittest.TestCase):
         outside = {"tokenUrl": "https://login.example.org/token", "userdataUrl": "https://api.example.org:8443/user"}
         inside = {"podLabels": {"app": "keycloak"}, "tokenUrl": "http://keycloak.login.svc.cluster.local/token",
                   "userdataUrl": "http://keycloak.login.svc.cluster.local/user"}  # fmt: skip
-        for provider in ({}, outside, inside):
-            manifests = render(VALID_VALUES | {"identityProvider": VALID_VALUES["identityProvider"] | provider,
+        for provider, airlock in (({}, False), (outside, False), (inside, False), ({}, True)):
+            manifests = render(VALID_VALUES | {"airlock": {"enabled": airlock}, "identityProvider": VALID_VALUES["identityProvider"] | provider,
                                                "ingress": {"controllerNamespace": "edge"}})  # fmt: skip
             [hub] = [m for m in manifests if m["kind"] == "ConfigMap" and m["metadata"]["name"] == "tre-hub"]
             live = {namespace: {} for namespace in POLICIES}
             for manifest in manifests:
-                if manifest["kind"] == "CiliumNetworkPolicy":
+                if manifest["kind"] == "CiliumNetworkPolicy" and manifest["metadata"]["namespace"] in live:
                     live[manifest["metadata"]["namespace"]][manifest["metadata"]["name"]] = manifest
             self.assertEqual({namespace: set(found) for namespace, found in live.items()}, POLICIES)
             providers = live_check.identity_providers(json.loads(hub["data"]["config.json"]))
             expected = live_check.expected_policies(
-                live_check.ingress_namespace(live["tre"]), providers, live_check.identity_labels(live["tre"], providers))  # fmt: skip
+                live_check.ingress_namespace(live["tre"]), providers, live_check.identity_labels(live["tre"], providers), airlock)  # fmt: skip
             for namespace, found in live.items():
                 for name, policy in found.items():
                     self.assertEqual(live_check.policy_differences(policy, expected[namespace][name]), [], name)

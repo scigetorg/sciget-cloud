@@ -264,11 +264,15 @@
       "additionalProperties": false,
       "required": [
         "enabled",
+        "drain",
         "dataSize",
         "backupSize"
       ],
       "properties": {
         "enabled": {
+          "type": "boolean"
+        },
+        "drain": {
           "type": "boolean"
         },
         "dataSize": {
@@ -351,6 +355,9 @@
           "type": "string"
         },
         "airlockBackupPassword": {
+          "type": "string"
+        },
+        "postgresAirlockPassword": {
           "type": "string"
         }
       }

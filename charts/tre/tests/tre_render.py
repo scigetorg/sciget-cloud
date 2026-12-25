@@ -35,7 +35,8 @@ SECRETS = {
 
 # Required with the airlock on.
 AIRLOCK_SECRETS = {
-    key: f"PLAINTEXT-{secrets.token_hex(20)}" for key in ("airlockControllerPassword", "airlockWebPassword", "airlockBackupPassword")
+    key: f"PLAINTEXT-{secrets.token_hex(20)}"
+    for key in ("airlockControllerPassword", "airlockWebPassword", "airlockBackupPassword", "postgresAirlockPassword")
 }
 
 

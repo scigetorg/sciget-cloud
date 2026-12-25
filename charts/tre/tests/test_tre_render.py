@@ -651,12 +651,15 @@ class RenderTest(unittest.TestCase):
         directory = pathlib.PurePosixPath(directory)
         # The queue of NOTIFY, which every role may fill, goes there too.
         self.assertEqual([m for m in server["volumeMounts"] if m["name"] == volume], [
-            {"name": volume, "mountPath": str(directory)},
-            {"name": volume, "mountPath": str(directory.parents[1] / "pg_notify"), "subPath": "pg_notify"},
+            {"name": volume, "mountPath": str(directory), "subPath": "pgsql_tmp"},
+            {"name": volume, "mountPath": str(directory.parents[1] / "pg_notify"), "subPath": "pgsql_tmp.notify"},
         ])  # fmt: skip
-        # The bootstrap makes the directory for the queue, so that Postgres owns it.
+        # The bootstrap makes both directories, so that Postgres owns them.
         self.assertEqual([m for m in bootstrap["volumeMounts"] if m["name"] == volume], [{"name": volume, "mountPath": "/temp"}])
-        self.assertIn("mkdir -p /temp/pg_notify\n", self.one("ConfigMap", "tre-postgres-scripts")["data"]["bootstrap.sh"])
+        scripts = self.one("ConfigMap", "tre-postgres-scripts")["data"]
+        self.assertIn("mkdir -p /temp/pgsql_tmp /temp/pgsql_tmp.notify\n", scripts["bootstrap.sh"])
+        for name in ("bootstrap.sh", "server.sh"):
+            self.assertIn("ulimit -c 0\n", scripts[name])
 
     def test_host_based_authentication(self):
         lines = self.one("ConfigMap", "tre-postgres-config")["data"]["pg_hba.conf"].splitlines()
@@ -754,15 +757,22 @@ class AirlockFrameTest(unittest.TestCase):
         cls.off = render(VALID_VALUES)
         cls.on = render(VALID_VALUES | {"airlock": {"enabled": True}})
         cls.added = [m for m in cls.on if m not in cls.off]
-        # The rest is of unit 2, see test_tre_airlock_records.py.
+        # The rest is of the later units, see test_tre_airlock_records.py and test_tre_airlock_submission.py.
         cls.frame = [m for m in cls.added if m["kind"] in ("Namespace", "ResourceQuota") or m["metadata"]["name"] == "default-deny"]
 
     def test_off_renders_nothing_of_it(self):
         self.assertEqual(render(VALID_VALUES | {"airlock": {"enabled": False}}), self.off)
         self.assertNotRegex(yaml.safe_dump_all(self.off), "tre-airlock|tre-run|ResourceQuota")
 
-    def test_on_adds_these_objects_and_changes_no_other(self):
-        self.assertEqual([m for m in self.on if m not in self.added], self.off)
+    def test_on_adds_these_objects_and_changes_no_other_but_those_of_the_tre_database(self):
+        def place(m):
+            return m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]
+
+        there = {place(m) for m in self.off}
+        changed = {place(m) for m in self.added} & there
+        self.assertEqual(changed, {("CiliumNetworkPolicy", "tre-data", "postgres"), ("ConfigMap", "tre-data", "tre-postgres-scripts"),
+                                   ("ConfigMap", "tre-data", "tre-postgres-config"), ("StatefulSet", "tre-data", "tre-postgres")})  # fmt: skip
+        self.assertEqual([m for m in self.on if m not in self.added], [m for m in self.off if place(m) not in changed])
 
         def annotations(wave):
             return {"argocd.argoproj.io/sync-options": PROTECTED, "argocd.argoproj.io/sync-wave": wave}

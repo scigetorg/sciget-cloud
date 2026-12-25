@@ -111,8 +111,9 @@ class Reaper:
         return roles
 
     async def run_once(self, api):
-        # Neither may keep sessions from being ended, nor one the other.
+        # None may keep sessions from being ended, nor one another.
         for work, failure in (
+            (self.broker.end_cursors, "TRE files of cursors not checked for the time limit, retrying"),
             (self.broker.cancel_overdue, "TRE statements not checked for the time limit, retrying"),
             (self.broker.release_queue, "TRE notification queue not released, retrying"),
         ):

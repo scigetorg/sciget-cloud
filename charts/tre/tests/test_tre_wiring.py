@@ -305,10 +305,17 @@ class AppsTest(unittest.TestCase):
             for value in (30, False, {}, []):
                 self.refused({"airlock": {"enabled": True, name: value}}, f"tre.airlock.{name} must be a string")
 
+    def test_the_drain_of_the_airlock_is_forwarded(self):
+        for drain in (True, False):
+            app = application(helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"airlock": {"enabled": True, "drain": drain}}}), "tre")
+            self.assertEqual(yaml.safe_load(chart_source(app)["helm"]["values"])["airlock"], {"enabled": True, "drain": drain})
+        for value in ("true", 1, {}):
+            self.refused({"airlock": {"enabled": True, "drain": value}}, "tre.airlock.drain must be true or false")
+
     def test_the_airlock_takes_no_other_name(self):
         for tre in (True, False):
             for enabled in (True, False):
-                for name in ("drain", "secrets", "airlockApiToken"):
+                for name in ("domain", "secrets", "airlockApiToken"):
                     self.refused({"enabled": tre, "airlock": {"enabled": enabled, name: "x"}},
                                  f"tre.airlock has keys that charts/tre does not know: {name}")  # fmt: skip
 

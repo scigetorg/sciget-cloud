@@ -180,7 +180,7 @@ quotes around a text that it would read as one of these itself, so this finds th
   "identityProvider.podLabels" "map" "identityProvider.scope" "slice" "ingress" "map" "tls" "map"
   "session.nodeSelector" "map" "session.gateway.resources" "map" "session.desktop.resources" "map"
   "session.database" "map" "postgres.resources" "map" "postgres.testFixture" "bool" "useExistingSecrets" "bool"
-  "airlock" "map" "airlock.enabled" "bool" -}}
+  "airlock" "map" "airlock.enabled" "bool" "airlock.drain" "bool" -}}
 {{- if not (kindIs $kind (include "tre.valueAt" (dict "values" $v "path" $path) | fromJson).value) -}}
 {{- fail (printf "charts/tre: %s must be set, as a %s" $path $kind) -}}
 {{- end -}}
@@ -344,7 +344,7 @@ files/postgres/postgresql.conf. */}}
 {{- end -}}
 
 {{/* docs/tre-airlock.md, "Guards". Its other values come with the unit that uses them. */}}
-{{- with omit $v.airlock "enabled" "dataSize" "backupSize" -}}
+{{- with omit $v.airlock "enabled" "drain" "dataSize" "backupSize" -}}
 {{- fail (printf "charts/tre: airlock has keys that this version of the chart does not know: %s" (keys . | sortAlpha | join ", ")) -}}
 {{- end -}}
 {{- if $v.airlock.enabled -}}
@@ -369,7 +369,7 @@ files/postgres/postgresql.conf. */}}
 {{- if not $v.useExistingSecrets -}}
 {{- $required := list "oauthClientId" "oauthClientSecret" "proxyAuthToken" "gateApiToken" "postgresSuperuserPassword" "postgresOwnerPassword" "postgresBrokerPassword" -}}
 {{- if $v.airlock.enabled -}}
-{{- $required = concat $required (list "airlockControllerPassword" "airlockWebPassword" "airlockBackupPassword") -}}
+{{- $required = concat $required (list "airlockControllerPassword" "airlockWebPassword" "airlockBackupPassword" "postgresAirlockPassword") -}}
 {{- end -}}
 {{- range $key := $required -}}
 {{- if not (get $v.secrets $key) -}}

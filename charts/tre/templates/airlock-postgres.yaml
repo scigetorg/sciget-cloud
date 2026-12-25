@@ -6,8 +6,7 @@ backup. Argo CD keeps the two volumes when the airlock is turned off, and nothin
 {{- $_ := set $files (base $path) (toString $bytes) }}
 {{- end }}
 {{- $database := omit $files "backup.sh" }}
-{{- /* A constant of the contract, for each pod of the namespace. */}}
-{{- $resources := dict "requests" (dict "cpu" "100m" "memory" "256Mi") "limits" (dict "cpu" "1" "memory" "1Gi") }}
+{{- $resources := include "tre.airlockResources" . }}
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -19,6 +18,7 @@ spec:
     matchLabels: { app: airlock-postgres }
   ingress:
     - fromEndpoints:
+        - matchLabels: { app: airlock-controller }
         - matchLabels: { app: airlock-backup }
       toPorts:
         - ports: [{ port: "5432", protocol: TCP }]
@@ -53,6 +53,7 @@ stringData:
   controller-password: {{ include "tre.json" $s.airlockControllerPassword }}
   web-password: {{ include "tre.json" $s.airlockWebPassword }}
   backup-password: {{ include "tre.json" $s.airlockBackupPassword }}
+  postgres-airlock-password: {{ include "tre.json" $s.postgresAirlockPassword }}
 {{- end }}
 ---
 apiVersion: v1
@@ -200,7 +201,7 @@ spec:
                   name: tre-airlock-secrets
                   key: {{ $key }}
             {{- end }}
-          resources: {{ include "tre.json" $resources }}
+          resources: {{ $resources }}
           securityContext: &locked
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -233,7 +234,7 @@ spec:
             exec: *up
             periodSeconds: 30
             timeoutSeconds: 5
-          resources: {{ include "tre.json" $resources }}
+          resources: {{ $resources }}
           securityContext: *locked
           volumeMounts:
             - { name: data, mountPath: /var/lib/postgresql/data }
@@ -306,7 +307,7 @@ spec:
                 - name: PGPASSWORD
                   valueFrom:
                     secretKeyRef: { name: tre-airlock-secrets, key: backup-password }
-              resources: {{ include "tre.json" $resources }}
+              resources: {{ $resources }}
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
