@@ -465,6 +465,8 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
             terminated = [c for c in cursor.execute.call_args_list if "pg_terminate_backend" in str(c.args[0])]
             self.assertEqual(len(terminated), 4)
             self.assertEqual(cursor.connection.rollback.call_count, 2)
+            waits = [c for c in cursor.execute.call_args_list if c.args == ("SET LOCAL lock_timeout = '500ms'",)]
+            self.assertEqual(len(waits), 3)
             with mock.patch.object(tre_db, "LOCK_SECONDS", -1):
                 cursor.execute.side_effect = execute_with(1)
                 with self.assertRaisesRegex(RuntimeError, "r is locked by another transaction"):

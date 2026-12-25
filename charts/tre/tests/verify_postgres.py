@@ -295,6 +295,7 @@ async def main():
     # Postgres lets every role set its own password. It is good for this session only.
     lifetime = "SELECT rolvaliduntil FROM pg_roles WHERE rolname = CURRENT_USER"
     until = one(idle, lifetime)
+    print("SELF_SET_ROLE", frank.role)
     execute(idle, "ALTER ROLE CURRENT_USER PASSWORD 'SELF-CHOSEN-0123456789'")
     check("a self-set password leaves the lifetime as it was", one(idle, lifetime) == until)
     session = connect(frank.role, "SELF-CHOSEN-0123456789")
@@ -542,6 +543,11 @@ def main():
         if secret in audit_log or secret in pod_log
     ]
     failures += check_audit_log(audit_log, audited_role)
+    # Typed by the researcher, so logged like every statement. The hub's own never is.
+    [self_set_role] = [line.split()[1] for line in result.splitlines() if line.startswith("SELF_SET_ROLE")]
+    if not any(f" role={self_set_role} " in line and "PASSWORD 'SELF-CHOSEN-0123456789'" in line
+               for line in audit_log.splitlines()):
+        failures.append("the audit log lacks the password that a session set for itself, under its role")
     if any(line.startswith("role=tre_owner forged") for line in audit_log.splitlines()):
         failures.append("a statement can forge an audit line")
     for failure in failures:

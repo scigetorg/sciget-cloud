@@ -180,8 +180,8 @@ Roles in the TRE database:
   limit, temp-file limit, `VALID UNTIL` the maximum session lifetime. The hub
   sends its password to Postgres only as a SCRAM verifier.
 
-Of these, Postgres lets every role change two for itself, and has no setting
-that forbids either:
+Postgres lets every role change two things about itself that bear on this,
+and has no setting that forbids either:
 
 - **Its statement timeout.** The timeout on the role is therefore only the
   default of a session. The limit is held by the hub: at every reaper pass it
