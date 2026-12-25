@@ -648,8 +648,15 @@ class RenderTest(unittest.TestCase):
         [volume] = [v["name"] for v in pod["volumes"] if v.get("persistentVolumeClaim") == {"claimName": "tre-postgres-temp"}]
         config = self.one("ConfigMap", "tre-postgres-config")["data"]["postgresql.conf"]
         directory = re.search(r"(?m)^data_directory = '(.+)'$", config)[1] + "/base/pgsql_tmp"
-        self.assertEqual([m for m in server["volumeMounts"] if m["name"] == volume], [{"name": volume, "mountPath": directory}])
-        self.assertNotIn(volume, [m["name"] for m in bootstrap["volumeMounts"]])
+        directory = pathlib.PurePosixPath(directory)
+        # The queue of NOTIFY, which every role may fill, goes there too.
+        self.assertEqual([m for m in server["volumeMounts"] if m["name"] == volume], [
+            {"name": volume, "mountPath": str(directory)},
+            {"name": volume, "mountPath": str(directory.parents[1] / "pg_notify"), "subPath": "pg_notify"},
+        ])  # fmt: skip
+        # The bootstrap makes the directory for the queue, so that Postgres owns it.
+        self.assertEqual([m for m in bootstrap["volumeMounts"] if m["name"] == volume], [{"name": volume, "mountPath": "/temp"}])
+        self.assertIn("mkdir -p /temp/pg_notify\n", self.one("ConfigMap", "tre-postgres-scripts")["data"]["bootstrap.sh"])
 
     def test_host_based_authentication(self):
         lines = self.one("ConfigMap", "tre-postgres-config")["data"]["pg_hba.conf"].splitlines()

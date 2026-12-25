@@ -28,6 +28,13 @@ DROP_AFTER_SECONDS = 3600
 # How far past the limit a statement may be before its connection is ended. A
 # backend that waits for its client to read, as in COPY TO STDOUT, sees no cancel.
 STUCK_SECONDS = 120
+# What `cancel_overdue` finds, and how the hub's log says what it did.
+OVERDUE = {
+    "statement": "statement cancelled, it or its transaction is older than",
+    "stuck": "connection ended, its statement went on after the limit of",
+    "transaction": "connection ended, its transaction was open for longer than",
+    "cursor": "connection ended, it kept the file of a cursor for longer than",
+}
 READER_ROLE = "tre_reader"
 BROKER_ROLE = "tre_broker"
 TIMEOUT_UNITS = {"s": 1, "min": 60, "h": 3600}
@@ -86,7 +93,9 @@ def create_statements(role, verifier, valid_until, limits):
     return [
         sql.SQL("CREATE ROLE {} NOLOGIN").format(name),
         # A role may change its own defaults, so statement_timeout is only the
-        # default of a session: `cancel_overdue` is what holds the limit.
+        # default of a session: `cancel_overdue` is what holds the limit. One
+        # transaction for all of these: end_self_changed.sql takes a role whose
+        # rows come from another one for a role that changed itself.
         sql.SQL("ALTER ROLE {} SET statement_timeout = {}").format(
             name, sql.Literal(limits["statementTimeout"])
         ),
@@ -278,16 +287,23 @@ class SessionBroker:
         log.info("TRE session closed: user=%s role=%s", username, ",".join(roles) or "none")
 
     async def cancel_overdue(self):
-        """Cancel each statement of a session that has run for longer than the limit.
+        """End what a session keeps going or open for longer than the limit.
 
-        Postgres lets a role raise its own statement_timeout, so the setting
-        alone does not hold. The clock is query_start: the arrival of the
-        client's message, so the statements of one message count together,
-        and each fetch from a cursor of the extended protocol counts anew. A
-        function called through the fast path has no statement, so it counts
-        from the change of state. A connection whose statement is there
-        STUCK_SECONDS past the limit is ended, cancelled before or not.
-        Returns (role, pid, ended) for each one.
+        Postgres lets a role raise its own statement_timeout and
+        idle_in_transaction_session_timeout, so no setting holds. The clock is
+        the start of the transaction. A session cannot reset that one as it
+        could the time since its last statement, with a small query now and
+        then. For a statement it is query_start if that is earlier: the arrival
+        of the client's message, so the statements of one message count
+        together. A function called through the fast path has no statement, and
+        a transaction that failed has no start, so both count from the change of
+        state. The failure has released what the transaction held.
+
+        A statement is cancelled, and its connection is ended STUCK_SECONDS
+        later if it is still there. A transaction between two statements has
+        nothing to cancel, so its connection is ended. So is one that holds a
+        temporary file from before the limit: that is a cursor WITH HOLD, which
+        no transaction shows. Returns (role, pid, a key of OVERDUE) for each.
         """
         def work(cursor):
             # Without this role the state and start time of other roles read
@@ -296,30 +312,42 @@ class SessionBroker:
             if not cursor.fetchone()[0]:
                 raise RuntimeError(f"{BROKER_ROLE} cannot read pg_stat_activity: pg_read_all_stats is missing")
             # Choose first, then signal: as one more condition, the planner may
-            # call the function for a row that the others would drop.
+            # call the function for a row that the others would drop. The time of
+            # a file has whole seconds, so it gets one more: a statement at the
+            # limit is cancelled, not taken for a cursor.
             cursor.execute(
-                "WITH running AS MATERIALIZED (SELECT usename, pid, now() - CASE state"
-                " WHEN 'active' THEN query_start ELSE state_change END AS age"
+                "WITH holders AS MATERIALIZED (SELECT substring(name FROM '^pgsql_tmp([0-9]+)')::int AS pid"
+                " FROM pg_ls_tmpdir() WHERE modification < now() - make_interval(secs => %(limit)s + 1)),"
+                " sessions AS MATERIALIZED (SELECT usename, pid, state, now() - LEAST(xact_start, CASE state"
+                " WHEN 'active' THEN query_start WHEN 'fastpath function call' THEN state_change"
+                " WHEN 'idle in transaction (aborted)' THEN state_change END) AS age"
                 " FROM pg_stat_activity WHERE starts_with(usename, %(prefix)s)"
-                " AND backend_type = 'client backend'"
-                " AND state IN ('active', 'fastpath function call')),"
-                " overdue AS MATERIALIZED (SELECT usename, pid,"
-                " age > make_interval(secs => %(limit)s + %(stuck)s) AS stuck"
-                " FROM running WHERE age > make_interval(secs => %(limit)s))"
-                " SELECT usename, pid, stuck FROM overdue WHERE CASE WHEN stuck"
-                " THEN pg_terminate_backend(pid) ELSE pg_cancel_backend(pid) END",
+                " AND backend_type = 'client backend'),"
+                " overdue AS MATERIALIZED (SELECT usename, pid, CASE"
+                " WHEN age > make_interval(secs => %(limit)s) THEN CASE"
+                " WHEN state LIKE 'idle in transaction%%' THEN 'transaction'"
+                " WHEN age > make_interval(secs => %(limit)s + %(stuck)s) THEN 'stuck'"
+                " ELSE 'statement' END"
+                " WHEN pid IN (SELECT pid FROM holders) THEN 'cursor' END AS what FROM sessions)"
+                " SELECT usename, pid, what FROM overdue WHERE CASE WHEN what = 'statement'"
+                " THEN pg_cancel_backend(pid) WHEN what IS NOT NULL THEN pg_terminate_backend(pid) END",
                 {"prefix": SESSION_ROLE_PREFIX, "limit": self.statement_seconds, "stuck": STUCK_SECONDS},
             )
             return cursor.fetchall()
 
         signalled = await asyncio.to_thread(self._run, work)
-        for role, pid, ended in signalled:
-            log.warning(
-                "TRE %s: role=%s pid=%s ran longer than %s",
-                "connection ended" if ended else "statement cancelled",
-                role, pid, self.limits["statementTimeout"],
-            )
+        for role, pid, what in signalled:
+            log.warning("TRE %s %s: role=%s pid=%s", OVERDUE[what], self.limits["statementTimeout"], role, pid)
         return signalled
+
+    async def release_queue(self):
+        """Free what NOTIFY has queued and every listener has read or left.
+
+        Postgres does this only when more is queued, or when asked how full it is.
+        """
+        await asyncio.to_thread(
+            self._run, lambda cursor: cursor.execute("SELECT pg_notification_queue_usage()")
+        )
 
     async def reap(self, list_prefixes_with_pods):
         """Disable each role that expired or that no pod or start accounts for.

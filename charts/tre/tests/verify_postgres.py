@@ -171,6 +171,8 @@ async def main():
         "CREATE EXTENSION dblink SCHEMA cdm", "CREATE EXTENSION postgres_fdw SCHEMA cdm", "CREATE ROLE leak",
         "ALTER ROLE CURRENT_USER VALID UNTIL 'infinity'",
         "GRANT tre_reader TO CURRENT_USER WITH SET TRUE",
+        "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC",
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA cdm REVOKE ALL ON TABLES FROM PUBLIC",
     ):
         refused(statement, lambda: execute(session, statement))
     refused("DO LANGUAGE sql", lambda: execute(session, "DO LANGUAGE sql 'SELECT 1'"), "0A000")
@@ -264,7 +266,7 @@ async def main():
     await asyncio.sleep(2.5)
     check("the lenient broker leaves it", await hub.cancel_overdue() == [])
     check("the hub cancels only that statement",
-          [(role, ended) for role, _, ended in await strict.cancel_overdue()] == [(frank.role, False)])
+          [(role, what) for role, _, what in await strict.cancel_overdue()] == [(frank.role, "statement")])
     await endless
     check("the owner's statement past the limit runs to its end", await loading == 1)
     check("its connection and the idle one continue", one(session, "SELECT 1") == one(idle, "SELECT 1") == 1)
@@ -279,7 +281,7 @@ async def main():
     check("a fast-path call that has just begun is left", await strict.cancel_overdue() == [])
     await asyncio.sleep(2)
     check("the hub cancels a fast-path call past the limit",
-          [(role, ended) for role, _, ended in await strict.cancel_overdue()] == [(frank.role, False)])
+          [(role, what) for role, _, what in await strict.cancel_overdue()] == [(frank.role, "statement")])
     check("and it ends as a cancelled statement does", await endless == "57014")
 
     # A statement that outlasts its cancellation by STUCK_SECONDS loses its connection.
@@ -287,7 +289,7 @@ async def main():
     await asyncio.sleep(2.5)
     with mock.patch.object(tre_db, "STUCK_SECONDS", 1):
         check("the hub ends a connection whose statement stayed",
-              [(role, ended) for role, _, ended in await strict.cancel_overdue()] == [(frank.role, True)])
+              [(role, what) for role, _, what in await strict.cancel_overdue()] == [(frank.role, "stuck")])
     try:
         await endless
     except psycopg2.Error:
@@ -295,6 +297,44 @@ async def main():
     # A cancel alone would leave the connection open.
     check("the connection of a statement that stayed is closed", session.closed)
     check("the idle connection continues", one(idle, "SELECT 1") == 1)
+
+    # A transaction left open. What a session sets for itself does not keep it, nor does a query now and then.
+    kept, failed = connect(frank.role, frank.password), connect(frank.role, frank.password)
+    for connection, begin in ((kept, "BEGIN ISOLATION LEVEL REPEATABLE READ"), (failed, "BEGIN")):
+        execute(connection, "SET idle_in_transaction_session_timeout = 0")
+        execute(connection, begin)
+    refused("an error inside a transaction", lambda: execute(failed, "SELECT 1/0"), "22012")
+    check("a transaction that has just begun is left", await strict.cancel_overdue() == [])
+    for _ in range(5):
+        await asyncio.sleep(0.5)
+        one(kept, "SELECT 1")
+    pids = [kept.info.backend_pid, failed.info.backend_pid]
+    check("the lenient broker leaves both", await hub.cancel_overdue() == [])
+    check("the hub ends the connection of each transaction past the limit",
+          sorted(await strict.cancel_overdue()) == sorted((frank.role, pid, "transaction") for pid in pids))
+    try:
+        one(kept, "SELECT 1")
+    except psycopg2.OperationalError as error:
+        check(f"the researcher reads: {str(error).strip()}", "closed" in str(error) or "terminating" in str(error))
+    else:
+        raise SystemExit("FAIL a transaction past the limit goes on")
+    cut("a transaction after an error", failed)
+    check("a connection that is idle outside a transaction is left", one(idle, "SELECT 1") == 1)
+    # A new statement in an old transaction does not start the clock again.
+    kept = connect(frank.role, frank.password)
+    execute(kept, "SET statement_timeout = 0")
+    execute(kept, "BEGIN")
+    await asyncio.sleep(1.5)
+    endless = asyncio.create_task(asyncio.to_thread(
+        refused, "a new statement in a transaction past the limit", lambda: execute(kept, "SELECT pg_sleep(600)"), "57014"))
+    await asyncio.sleep(0.3)
+    check("the hub cancels it", [what for _, _, what in await strict.cancel_overdue()] == ["statement"])
+    await endless
+    # The cancellation made the transaction fail, which released what it held.
+    check("a transaction that has just failed is left", await strict.cancel_overdue() == [])
+    execute(kept, "ROLLBACK")
+    check("and its connection continues after a ROLLBACK", one(kept, "SELECT 1") == 1)
+    kept.close()
 
     # Postgres lets every role set its own password. It is good for this session only.
     lifetime = "SELECT rolvaliduntil FROM pg_roles WHERE rolname = CURRENT_USER"
@@ -372,20 +412,21 @@ async def main():
     short = broker(max_age=2)
     carol = await short.open_session("carol")
     session = connect(carol.role, carol.password)
-    # Postgres drops no role that has default privileges, and a role may give itself some.
-    execute(session, "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC")
+    # Postgres drops no role that has default privileges. A session from before they were refused may have some.
+    as_broker = connect("tre_broker", PASSWORD)
+    execute(as_broker, f"GRANT {carol.role} TO tre_broker WITH INHERIT TRUE, SET FALSE")
+    execute(as_broker, f"ALTER DEFAULT PRIVILEGES FOR ROLE {carol.role} GRANT SELECT ON TABLES TO PUBLIC")
     await asyncio.sleep(2.5)
     no_login("after expiry", "password authentication failed", carol.role, carol.password)
     check("reaper takes expired roles", await short.reap(pods("carol")) == {carol.role: "expired"})
     cut("connection of an expired role", session)
     # A role is dropped only when no late login can appear on it any more.
     exists = "SELECT count(*) FROM pg_roles WHERE rolname = '%s'"
-    as_broker = connect("tre_broker", PASSWORD)
     await short.reap(pods())
     check("a role just past its lifetime is kept", one(as_broker, exists % carol.role) == 1)
     with mock.patch.object(tre_db, "DROP_AFTER_SECONDS", 0):
         await short.reap(pods())
-    check("a spent role is dropped, with the default privileges that it gave itself",
+    check("a spent role is dropped, with the default privileges that it had",
           one(as_broker, exists % carol.role) == 0)
     # To drop it, the broker took the privileges of that role. It has those of no role that is left.
     check("the broker inherits from no session role", one(
@@ -485,7 +526,7 @@ def fill_the_audit_volume(server):
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
     )  # fmt: skip
     time.sleep(1)
-    docker("exec", server.name, "fallocate", "-l", "59M", "/var/log/tre-audit/fill")
+    docker("exec", server.name, "fallocate", "-l", "118M", "/var/log/tre-audit/fill")
     print("     audit volume at", used())
     start = time.monotonic()
     while running() != "false 1" and time.monotonic() - start < 20:
@@ -508,7 +549,7 @@ def fail_a_log_write(server):
         docker("run", "-d", "--name", name, "-v", f"{fake}:/usr/local/sbin/df:ro", *server.start)
         docker("exec", name, "bash", "-c", "for i in $(seq 60); do"
                " pg_isready -q -h /var/run/postgresql && exit; sleep 0.5; done; exit 1")  # fmt: skip
-        fill = "fallocate -l 64M /var/log/tre-audit/fill 2>/dev/null; dd if=/dev/zero of=/var/log/tre-audit/rest bs=1k"
+        fill = "fallocate -l 128M /var/log/tre-audit/fill 2>/dev/null; dd if=/dev/zero of=/var/log/tre-audit/rest bs=1k"
         subprocess.run(["docker", "exec", name, "sh", "-c", fill], capture_output=True, check=False)
         # Longer than the free part of the last page of the current log file.
         subprocess.run(["docker", "exec", name, "psql", "-U", "postgres", "-c", f"SELECT length('{'x' * 9000}')"],
@@ -547,32 +588,35 @@ print("ok  " if one(session, "SELECT count(*) FROM cdm.wide") == 300000 else "FA
 
 
 # Goes on to its next step at each line on stdin.
-OPEN_CURSOR = r'''
+OPEN_CURSORS = r'''
 password_file = pathlib.Path("/dev/shm/broker"); password_file.write_text("PLAINTEXT-broker-0123456789-0123456789")
 limits = {"connectionLimit": 5, "statementTimeout": "1s", "tempFileLimit": "16MB"}
 hub = SessionBroker(HOST, 5432, "tre", password_file, limits, 600)
 reader = asyncio.run(hub.open_session("reader"))
-session = connect(reader.role, reader.password)
-session.autocommit = False
-execute(session, "SET work_mem = '64kB'")
+cursors = {"": connect(reader.role, reader.password), "WITH HOLD": connect(reader.role, reader.password)}
 print("connected", flush=True); sys.stdin.readline()
-execute(session, "DECLARE held CURSOR FOR SELECT * FROM cdm.wide WHERE id <= 15000 ORDER BY pad")
-one(session, "FETCH held")
-time.sleep(2.5)
-print("open, cancelled:", asyncio.run(hub.cancel_overdue()), flush=True); sys.stdin.readline()
-execute(session, "CLOSE held")
-print("closed", flush=True); sys.stdin.readline()
+rows = "SELECT * FROM cdm.wide WHERE id <= 15000 ORDER BY pad"
+for kind, session in cursors.items():
+    for statement in ("SET work_mem = '64kB'", "BEGIN", f"DECLARE held CURSOR {kind} FOR {rows}", "FETCH held"):
+        execute(session, statement)
+execute(cursors["WITH HOLD"], "COMMIT")
+print("open, ended:", asyncio.run(hub.cancel_overdue()), flush=True); sys.stdin.readline()
+for _ in range(7):
+    time.sleep(0.5)
+    for session in cursors.values():
+        one(session, "SELECT 1")
+print("later, ended:", sorted(what for _, _, what in asyncio.run(hub.cancel_overdue())), flush=True); sys.stdin.readline()
 '''
 
 
-def hold_a_cursor(server, hub_image, temporary_files, data):
-    """An open cursor of a session keeps its files past the statement limit, on the volume for them."""
+def hold_cursors(server, hub_image, temporary_files, data):
+    """An open cursor of a session keeps its files on their own volume, and until the statement limit."""
     def kib(directory):
         return int(docker("exec", server.name, "du", "-xsk", "--exclude=pg_wal", directory).split()[0])
 
     client = subprocess.Popen(
         ["docker", "run", "--rm", "-i", "--network", server.network, "-v", f"{server.files}:/files:ro",
-         hub_image, "python3", "-B", "-c", CLIENT + OPEN_CURSOR],
+         hub_image, "python3", "-B", "-c", CLIENT + OPEN_CURSORS],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     )  # fmt: skip
 
@@ -584,12 +628,113 @@ def hold_a_cursor(server, hub_image, temporary_files, data):
     with client:
         yield "a session with a statement limit of 1 s connects", client.stdout.readline().strip() == "connected"
         before = kib(data)
-        yield "the hub finds no statement to cancel 2.5 s after the fetch", go_on() == "open, cancelled: []"
+        yield "the hub leaves two cursors that were just opened", go_on() == "open, ended: []"
         held, grown = kib(f"{data}/base/pgsql_tmp"), kib(data) - before
-        yield f"the open cursor still holds {held} KiB on the volume for temporary files", held > 3072
+        yield f"they hold {held} KiB on the volume for temporary files", held > 6144
         yield f"the data volume without its write-ahead log grew by {grown} KiB meanwhile", grown < 1024
-        yield "they go when the cursor is closed, in the same transaction", go_on() == "closed" and temporary_files() == []
+        yield "past the limit the hub ends both, although each connection was used", (
+            go_on() == "later, ended: ['cursor', 'transaction']")  # fmt: skip
+        yield "their files are gone", wait_for(lambda: temporary_files() == [])
         client.stdin.close()
+
+
+GROW = r'''
+password_file = pathlib.Path("/dev/shm/broker"); password_file.write_text("PLAINTEXT-broker-0123456789-0123456789")
+limits = {"connectionLimit": 5, "statementTimeout": "5min", "tempFileLimit": "6MB"}
+hub = SessionBroker(HOST, 5432, "tre", password_file, limits, 600)
+def check(what, condition):
+    print("ok  " if condition else "FAIL", what)
+def disabled(session):
+    try:
+        connect(session.role, session.password)
+    except psycopg2.OperationalError as error:
+        return "not permitted to log in" in str(error)
+
+# One session holds a snapshot, so that no old version can go. It leaves its settings alone.
+holder, modest = (asyncio.run(hub.open_session(name)) for name in ("holder", "modest"))
+snapshot = connect(holder.role, holder.password)
+execute(snapshot, "BEGIN ISOLATION LEVEL REPEATABLE READ"); one(snapshot, "SELECT 1")
+execute(connect(modest.role, modest.password), "ALTER ROLE CURRENT_USER SET work_mem = '8MB'")
+time.sleep(5)
+check("a role that changed its settings is left while the catalogs are small", not disabled(modest))
+# The value is made on the server, so the audit log sees a short statement. The last one looks as
+# if nothing had changed, whether it restores the settings or rolls everything back.
+grow = "".join("ALTER ROLE CURRENT_USER SET work_mem = '%skB';" % (64 + n) for n in range(5))
+for end in ("ALTER ROLE CURRENT_USER RESET ALL; ALTER ROLE CURRENT_USER SET statement_timeout = '5min'; COMMIT", "ROLLBACK"):
+    grower = asyncio.run(hub.open_session("grower"))
+    session = connect(grower.role, grower.password)
+    one(session, "SELECT length(set_config('search_path', (SELECT string_agg(md5(n::text), '') FROM generate_series(1, 120000) AS n), false))")
+    until = time.monotonic() + 25
+    try:
+        while time.monotonic() < until:
+            execute(session, f"BEGIN; ALTER ROLE CURRENT_USER SET search_path FROM CURRENT; {grow} {end}")
+    except psycopg2.Error as error:
+        check(f"it is ended: {str(error).strip().splitlines()[0]}", error.pgcode in (None, "57P01"))
+    else:
+        check("it is ended", False)
+    time.sleep(1)
+    check(f"and disabled, with {end.split()[-1]} as its last word", disabled(grower))
+check("the one that changed its settings in passing is disabled with them", disabled(modest))
+check("the one that did not continues", one(snapshot, "SELECT 1") == 1 and not disabled(holder))
+'''
+QUEUE = r'''
+password_file = pathlib.Path("/dev/shm/broker"); password_file.write_text("PLAINTEXT-broker-0123456789-0123456789")
+limits = {"connectionLimit": 5, "statementTimeout": "5min", "tempFileLimit": "6MB"}
+notifier = asyncio.run(SessionBroker(HOST, 5432, "tre", password_file, limits, 600).open_session("notifier"))
+listener, session = (connect(notifier.role, notifier.password) for _ in range(2))
+execute(listener, "LISTEN a"); execute(listener, "BEGIN")
+code = None
+try:
+    for number in range(60):
+        execute(session, ";".join(f"NOTIFY a, '{number}-{n}-{'x' * 7900}'" for n in range(50)))
+except psycopg2.Error as error:
+    code = error.pgcode
+print("ok  " if code == "53100" else "FAIL", f"the end of the volume ends NOTIFY: {code}")
+print("ok  " if one(session, "SELECT count(*) FROM cdm.person") == 1000 else "FAIL", "the connection continues")
+'''
+RELEASE = r'''
+password_file = pathlib.Path("/dev/shm/broker"); password_file.write_text("PLAINTEXT-broker-0123456789-0123456789")
+asyncio.run(SessionBroker(HOST, 5432, "tre", password_file, {"statementTimeout": "5min"}, 60).release_queue())
+'''
+
+
+def wait_for(condition):
+    for _ in range(100):
+        if condition():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def grow_the_data_volume(server, hub_image):
+    """A session that may write no row has other ways to make the server write."""
+    data = "/var/lib/postgresql/data/pgdata"
+
+    def mib(directory):
+        return int(docker("exec", server.name, "du", "-sxm", f"{data}/{directory}").split()[0])
+
+    def as_client(script):
+        result = docker("run", "--rm", "-i", "--network", server.network, "-v", f"{server.files}:/files:ro",
+                        hub_image, "python3", "-B", "-", input=CLIENT + script)  # fmt: skip
+        print(result, end="")
+        return result
+
+    before = mib("global")
+    result = as_client(GROW)
+    grown = mib("global") - before
+    yield "sessions that grow the shared catalogs are ended", result.count("ok  ") == 7 and "FAIL" not in result
+    yield f"the shared catalogs grew by {grown} MiB, over the limit of 64 and not far", 60 < grown < 1024
+    named = [line for line in docker("logs", server.name).splitlines() if "had changed themselves: tre_s_" in line]
+    yield "the pod log names them", len(named) >= 2
+
+    # Nearly full, so that the audit volume of this test need not hold as much.
+    docker("exec", server.name, "fallocate", "-l", "58M", f"{data}/base/pgsql_tmp/filler")
+    result = as_client(QUEUE)
+    yield "a session cannot queue more than fits on the volume for temporary files", result.count("ok  ") == 2
+    yield f"the queue takes {mib('pg_notify')} MiB there", mib("pg_notify") >= 4
+    docker("exec", server.name, "rm", f"{data}/base/pgsql_tmp/filler")
+    as_client(RELEASE)
+    yield "the hub frees it when nobody listens any more", mib("pg_notify") <= 1
 
 
 def fill_the_temporary_volume(server, hub_image):
@@ -600,14 +745,7 @@ def fill_the_temporary_volume(server, hub_image):
         return docker("exec", server.name, "psql", "-U", "postgres", "-d", "tre", "-qAtc", statement).strip()
 
     def temporary_files():
-        return docker("exec", server.name, "find", f"{data}/base/pgsql_tmp", "-mindepth", "1").split()
-
-    def wait_for(condition):
-        for _ in range(100):
-            if condition():
-                return True
-            time.sleep(0.1)
-        return False
+        return docker("exec", server.name, "find", f"{data}/base/pgsql_tmp", "-mindepth", "1", "-name", "pgsql_tmp*").split()
 
     psql("SET ROLE tre_owner; CREATE TABLE cdm.wide AS SELECT n AS id, repeat(md5(n::text), 8) AS pad"
          " FROM generate_series(1, 300000) AS n")  # fmt: skip
@@ -631,7 +769,7 @@ def fill_the_temporary_volume(server, hub_image):
     yield f"the data volume without its write-ahead log grew by {grown} KiB meanwhile, in {len(sizes)} looks", len(sizes) > 10 and grown < 2048
     yield "the server stayed up", psql("SELECT pg_postmaster_start_time()") == started
     yield "the files went with the statement", temporary_files() == []
-    yield from hold_a_cursor(server, hub_image, temporary_files, data)
+    yield from hold_cursors(server, hub_image, temporary_files, data)
 
     # The container runtime creates a missing mount point as root. Without the mount,
     # as after a rollback, Postgres could then write no temporary file.
@@ -723,6 +861,9 @@ def main():
             [audited_role] = [line.split()[1] for line in result.splitlines() if line.startswith("AUDITED_ROLE")]
             print("\n".join(l for l in result.splitlines() if "SESSION_PASSWORD" not in l))
             for what, passed in fill_the_temporary_volume(server, hub_image):
+                print("ok  " if passed else "FAIL", what)
+                failures += [] if passed else [what]
+            for what, passed in grow_the_data_volume(server, hub_image):
                 print("ok  " if passed else "FAIL", what)
                 failures += [] if passed else [what]
             for what, passed in refuse_impostors(server, values["postgres"]["image"], hub_image):
