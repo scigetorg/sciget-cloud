@@ -522,9 +522,12 @@ print(json.dumps([*results, cursors[2].fetchone()[0]]))
     there.reset_was(None)
     holder = there.hold("LOCK TABLE airlock.submission IN ACCESS EXCLUSIVE MODE; SELECT 'held'")
     with ThreadPoolExecutor() as pool:
-        waiting = pool.submit(reset)
-        waits = later(lambda: there.psql("SELECT count(*) FROM pg_stat_activity WHERE usename = 'tre_airlock' AND wait_event_type = 'Lock'") == "1")
-        free, _ = holder.communicate("SELECT extract(epoch FROM clock_timestamp()); COMMIT;\n", timeout=30)
+        waiting = pool.submit(lambda: there.as_controller(f"SET statement_timeout = '60s'; {RESET}")[1])
+        # Also when a look fails: the pool waits for the reset, and that for the lock.
+        try:
+            waits = later(lambda: there.psql("SELECT count(*) FROM pg_stat_activity WHERE usename = 'tre_airlock' AND wait_event_type = 'Lock'") == "1")
+        finally:
+            free, _ = holder.communicate("SELECT extract(epoch FROM clock_timestamp()); COMMIT;\n", timeout=30)
         check("a reset that waited for the table has the time after the wait",
               (waits, waiting.result()) == (True, "t") and there.last_reset() >= float(free), (waits, waiting.result(), free, there.last_reset()))  # fmt: skip
 

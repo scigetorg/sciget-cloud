@@ -23,9 +23,14 @@ class AirlockRecordsTest(unittest.TestCase):
     def setUpClass(cls):
         off = render(SOPS_VALUES | {"nodeSelector": ON["nodeSelector"]})
         cls.manifests = [m for m in render(SOPS_VALUES | ON) if m not in off]
+        cls.there_when_off = {cls.place(m) for m in off}
         cls.server = cls.one("StatefulSet", "airlock-postgres")["spec"]["template"]
         cls.job = cls.one("CronJob", "airlock-backup")["spec"]["jobTemplate"]
         cls.backup = cls.job["spec"]["template"]
+
+    @staticmethod
+    def place(manifest):
+        return manifest["kind"], manifest["metadata"].get("namespace"), manifest["metadata"]["name"]
 
     @classmethod
     def one(cls, kind, name):
@@ -33,9 +38,8 @@ class AirlockRecordsTest(unittest.TestCase):
         return found
 
     def test_these_objects_and_no_other(self):
-        """But those of the submission, see test_tre_airlock_submission.py."""
-        objects = [(m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]) for m in self.manifests]
-        objects = [place for place in objects if place[1] != "tre-data" and place[2] != "airlock-controller"]
+        """All that turning on adds, in every namespace. What it changes is in test_tre_airlock_submission.py."""
+        objects = [place for place in map(self.place, self.manifests) if place not in self.there_when_off]
         records = [(kind, "tre-airlock", name) for kind, name in (
             ("CiliumNetworkPolicy", "airlock-postgres"), ("CiliumNetworkPolicy", "airlock-backup"), ("Secret", "tre-airlock-secrets"),
             ("ConfigMap", "airlock-postgres"), ("ConfigMap", "airlock-backup"), ("Issuer", "self-signed"), ("Certificate", "airlock-postgres-tls"),
@@ -43,7 +47,8 @@ class AirlockRecordsTest(unittest.TestCase):
             ("Service", "airlock-postgres"), ("StatefulSet", "airlock-postgres"), ("CronJob", "airlock-backup"))]  # fmt: skip
         frame = [("ResourceQuota", "tre-run", "tre-run"), ("Namespace", None, "tre-airlock"), ("Namespace", None, "tre-run"),
                  ("CiliumNetworkPolicy", "tre-airlock", "default-deny"), ("CiliumNetworkPolicy", "tre-run", "default-deny")]  # fmt: skip
-        self.assertCountEqual(objects, records + frame)
+        submission = [(kind, "tre-airlock", "airlock-controller") for kind in ("CiliumNetworkPolicy", "ConfigMap", "Deployment")]
+        self.assertCountEqual(objects, records + frame + submission)
 
     def test_the_policies_are_the_rows_of_the_contract_for_the_pods_that_exist(self):
         text = (CHART.parents[1] / "docs/tre-airlock.md").read_text()

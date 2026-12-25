@@ -1229,7 +1229,7 @@ def refuse_impostors(server, image, hub_image):
         result = docker("run", "--rm", "-i", "--network", server.network, "-v", f"{server.files}:/files:ro",
                         hub_image, "python3", "-B", "-", server.name, input=CLIENT + TO_IMPOSTORS)  # fmt: skip
     finally:
-        subprocess.run(["docker", "rm", "-f", *names], capture_output=True, check=False)
+        subprocess.run(["docker", "rm", "-fv", *names], capture_output=True, check=False)
     print(result, end="")
     lines = [line for line in result.splitlines() if line.startswith(("ok", "FAIL"))]
     yield "the broker and a session refuse four impostors each", len(lines) == 8 and all(line.startswith("ok") for line in lines)
