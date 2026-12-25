@@ -27,11 +27,12 @@ LIMITS = {"connectionLimit": 3, "statementTimeout": "5min", "tempFileLimit": "1G
 
 # Runs in the hub's image, before each of the two scripts below.
 CLIENT = r'''
-import asyncio, ctypes, json, logging, os, pathlib, sys, time
+import asyncio, ctypes, json, logging, os, pathlib, struct, sys, time
 from unittest import mock
 sys.path.insert(0, "/files")
 import psycopg2
 from kubernetes_asyncio.client.models import V1PodSpec
+import tre_db
 from tre_db import SessionBroker, session_role
 from tre_spawner import session_pod_spec
 
@@ -78,6 +79,23 @@ def execute_as_a_driver(connection, statement, value):
                                 (ctypes.c_char_p * 1)(value.encode()), None, None, 0)
     if libpq.PQresultStatus(ctypes.c_void_p(result)) != 2:  # PGRES_TUPLES_OK
         raise SystemExit(f"FAIL {statement} did not run")
+
+class FastPathArgument(ctypes.Structure):
+    """PQArgBlock of libpq, for a value that is passed by reference."""
+    _fields_ = [("len", ctypes.c_int), ("isint", ctypes.c_int), ("ptr", ctypes.c_char_p)]
+
+def fast_path(connection, function, *values):
+    """Call a function with no statement around it, as PQfn does. Returns the SQLSTATE, or None."""
+    oid = one(connection, f"SELECT '{function}'::regprocedure::oid::int")
+    [path] = {line.split()[-1] for line in open("/proc/self/maps") if "/libpq.so" in line}
+    libpq = ctypes.CDLL(path)
+    libpq.PQfn.restype = libpq.PQresultErrorField.restype = ctypes.c_void_p
+    arguments = (FastPathArgument * len(values))(*(FastPathArgument(len(v), 0, v) for v in values))
+    answer, length = ctypes.create_string_buffer(1 << 16), ctypes.c_int()
+    result = libpq.PQfn(ctypes.c_void_p(connection.pgconn_ptr), oid, answer, ctypes.byref(length), 0,
+                        arguments, len(values))
+    state = libpq.PQresultErrorField(ctypes.c_void_p(result), ord("C"))
+    return ctypes.string_at(state).decode() if state else None
 
 DENIED = "42501"  # insufficient_privilege
 
@@ -180,6 +198,11 @@ async def main():
         cursor.execute("EXECUTE p('AUDIT-PREPARED-VALUE')")
         execute_as_a_driver(session, "SELECT 'AUDIT-DRIVER'::text || $1::text", "AUDIT-DRIVER-VALUE")
         cursor.execute("SELECT 'AUDIT-LINE\nrole=tre_owner forged'")
+    # The log names a function called through the fast path without its arguments.
+    # What it runs is logged as any nested statement.
+    check("a fast-path call runs", fast_path(
+        session, "query_to_xml(text,boolean,boolean,text)", b"SELECT 'AUDIT-FAST' || 'PATH'", b"\1", b"\0", b"") is None)
+    with session.cursor() as cursor:
         # Anything the role sets on itself must not survive into the next session.
         cursor.execute("ALTER ROLE CURRENT_USER SET statement_timeout = 0")
         cursor.execute("ALTER ROLE CURRENT_USER IN DATABASE tre SET work_mem = '1GB'")
@@ -188,14 +211,9 @@ async def main():
     no_login("a connection over the limit", "too many connections for role", alice.role, alice.password)
     [c.close() for c in extra]
 
-    # Postgres lets every role set its own password. It is good for this session only.
-    execute(session, "ALTER ROLE CURRENT_USER PASSWORD 'SELF-CHOSEN-0123456789'")
-    connect(alice.role, "SELF-CHOSEN-0123456789").close()
-
     again = await hub.open_session("alice@example.org")
     cut("old connection after rotation", session)
     no_login("old password after rotation", "password authentication failed", alice.role, alice.password)
-    no_login("a self-set password after rotation", "password authentication failed", alice.role, "SELF-CHOSEN-0123456789")
     session = connect(again.role, again.password)
     check("self-set role defaults are reset", one(session, "SHOW statement_timeout") == LIMITS["statementTimeout"])
     check("self-set database defaults are reset", one(session, "SHOW work_mem") != "1GB")
@@ -238,9 +256,53 @@ async def main():
         lambda: execute(session, "SELECT pg_sleep(600)"), "57014"))
     await asyncio.sleep(2.5)
     check("the lenient broker leaves it", await hub.cancel_overdue() == [])
-    check("the hub cancels only that statement", [role for role, _ in await strict.cancel_overdue()] == [frank.role])
+    check("the hub cancels only that statement",
+          [(role, ended) for role, _, ended in await strict.cancel_overdue()] == [(frank.role, False)])
     await endless
     check("its connection and the idle one continue", one(session, "SELECT 1") == one(idle, "SELECT 1") == 1)
+
+    # The fast path starts no statement, so its clock is the change of state.
+    one(session, "SELECT 1")
+    await asyncio.sleep(2.5)
+    endless = asyncio.create_task(asyncio.to_thread(
+        fast_path, session, "pg_sleep(double precision)", struct.pack(">d", 600)))
+    await asyncio.sleep(0.5)
+    check("a fast-path call that has just begun is left", await strict.cancel_overdue() == [])
+    await asyncio.sleep(2)
+    check("the hub cancels a fast-path call past the limit",
+          [(role, ended) for role, _, ended in await strict.cancel_overdue()] == [(frank.role, False)])
+    check("and it ends as a cancelled statement does", await endless == "57014")
+
+    # A statement that outlasts its cancellation by STUCK_SECONDS loses its connection.
+    endless = asyncio.create_task(asyncio.to_thread(one, session, "SELECT pg_sleep(600)"))
+    await asyncio.sleep(2.5)
+    with mock.patch.object(tre_db, "STUCK_SECONDS", 1):
+        check("the hub ends a connection whose statement stayed",
+              [(role, ended) for role, _, ended in await strict.cancel_overdue()] == [(frank.role, True)])
+    try:
+        await endless
+    except psycopg2.OperationalError:
+        print("ok   cut: the connection of a statement that stayed")
+    else:
+        raise SystemExit("FAIL still open: the connection of a statement that stayed")
+    check("the idle connection continues", one(idle, "SELECT 1") == 1)
+
+    # Postgres lets every role set its own password. It is good for this session only.
+    execute(idle, "ALTER ROLE CURRENT_USER PASSWORD 'SELF-CHOSEN-0123456789'")
+    session = connect(frank.role, "SELF-CHOSEN-0123456789")
+    refused("a self-set lifetime", lambda: execute(session, "ALTER ROLE CURRENT_USER VALID UNTIL 'infinity'"))
+    # Not committed, the change keeps the lock on the role, which NOLOGIN needs.
+    session.autocommit = False
+    execute(session, "ALTER ROLE CURRENT_USER PASSWORD 'SELF-CHOSEN-AND-HELD-0123456789'")
+    began = time.monotonic()
+    await strict.close_session("frank")
+    check("a session that holds the lock on its role is stopped at once", time.monotonic() - began < 3)
+    cut("the connection that held the lock", session)
+    cut("the other connection of that session", idle)
+    no_login("with a self-set password after stop", "not permitted to log in", frank.role, "SELF-CHOSEN-0123456789")
+    await strict.open_session("frank")
+    no_login("with a self-set password after the next start", "password authentication failed",
+             frank.role, "SELF-CHOSEN-0123456789")
     await strict.close_session("frank")
 
     short = broker(max_age=2)
@@ -301,8 +363,7 @@ AUDITED = {
     "the text of a prepared statement at its run": "DETAIL:  prepare: PREPARE p AS SELECT 'AUDIT-PREPARED'",
     "the run of a driver's statement": "LOG:  execute <unnamed>: SELECT 'AUDIT-DRIVER'",
     "the value of a driver's statement": "DETAIL:  parameters: $1 = 'AUDIT-DRIVER-VALUE'",
-    # Typed by the researcher, so logged like every statement. The hub's own never is.
-    "the password that a session set for itself": "ALTER ROLE CURRENT_USER PASSWORD 'SELF-CHOSEN-0123456789'",
+    "the statement that a fast-path call ran": "Query Text: SELECT 'AUDIT-FAST' || 'PATH'",
     "the text of nested-1": hashlib.md5(b"nested-1").hexdigest(),
     "the text of nested-2": hashlib.md5(b"nested-2").hexdigest(),
 }

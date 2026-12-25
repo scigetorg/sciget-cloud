@@ -85,7 +85,12 @@ def load():
         result.__dict__.update(attributes)
         return result
 
-    psycopg2 = module("psycopg2", sql=module("psycopg2.sql"))
+    class LockNotAvailable(Exception):
+        pass
+
+    psycopg2 = module(
+        "psycopg2", sql=module("psycopg2.sql"), errors=module("psycopg2.errors", LockNotAvailable=LockNotAvailable)
+    )
     stubs = {
         "psycopg2": psycopg2,
         "psycopg2.sql": psycopg2.sql,
@@ -358,14 +363,14 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
         broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
         cursor = mock.Mock()
         cursor.fetchone.return_value = (True,)
-        cursor.fetchall.return_value = [("tre_s_a", 7)]
+        cursor.fetchall.return_value = [("tre_s_a", 7, False), ("tre_s_b", 8, True)]
         with mock.patch.object(broker, "_run", lambda work: work(cursor)), \
                 self.assertLogs("JupyterHub.tre", logging.WARNING) as logs:
-            self.assertEqual(await broker.cancel_overdue(), [("tre_s_a", 7)])
+            self.assertEqual(await broker.cancel_overdue(), cursor.fetchall.return_value)
         self.assertIn("TRE statement cancelled: role=tre_s_a pid=7 ran longer than 30min", logs.output[0])
-        statement, arguments = cursor.execute.call_args.args
-        self.assertEqual(arguments, ("tre_s_", 1800))
-        self.assertIn("pg_cancel_backend(pid)", statement)
+        self.assertIn("TRE connection ended: role=tre_s_b pid=8 ran longer than 30min", logs.output[1])
+        _, arguments = cursor.execute.call_args.args
+        self.assertEqual(arguments, {"prefix": "tre_s_", "limit": 1800, "stuck": tre_db.STUCK_SECONDS})
 
     async def test_a_broker_that_cannot_see_the_statements_says_so(self):
         """Without pg_read_all_stats every statement would look as if it had just begun."""
@@ -437,6 +442,32 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await broker.reap(list_pods), {})
         await finished
         self.assertEqual(broker._starting, set())
+
+    def test_disabling_ends_a_session_that_holds_the_lock_on_its_role(self):
+        """verify_postgres.py holds the real lock. Here: how often, and for how long."""
+        locked = tre_db.psycopg2.errors.LockNotAvailable
+        composed = mock.Mock(SQL=mock.Mock(), Identifier=mock.Mock())
+        cursor = mock.Mock()
+        cursor.fetchone.return_value = (0,)
+
+        def execute_with(times):
+            failures = [locked()] * times
+
+            def execute(statement, *arguments):
+                if not isinstance(statement, str) and failures:
+                    raise failures.pop()
+            return execute
+
+        with mock.patch.object(tre_db, "sql", composed), mock.patch.object(tre_db.time, "sleep"):
+            cursor.execute.side_effect = execute_with(2)
+            tre_db.SessionBroker._disable(cursor, "r")
+            terminated = [c for c in cursor.execute.call_args_list if "pg_terminate_backend" in str(c.args[0])]
+            self.assertEqual(len(terminated), 4)
+            self.assertEqual(cursor.connection.rollback.call_count, 2)
+            with mock.patch.object(tre_db, "TERMINATE_SECONDS", -1):
+                cursor.execute.side_effect = execute_with(1)
+                with self.assertRaisesRegex(RuntimeError, "r holds the lock on its own role"):
+                    tre_db.SessionBroker._disable(cursor, "r")
 
     def test_disabling_fails_while_a_connection_is_left(self):
         cursor = mock.Mock()

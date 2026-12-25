@@ -17,6 +17,9 @@ from psycopg2 import sql
 
 SESSION_ROLE_PREFIX = "tre_s_"
 TERMINATE_SECONDS = 5
+# How long a cancelled statement may stay before its connection is ended. A
+# backend that waits for its client to read, as in COPY TO STDOUT, sees no cancel.
+STUCK_SECONDS = 120
 READER_ROLE = "tre_reader"
 BROKER_ROLE = "tre_broker"
 TIMEOUT_UNITS = {"s": 1, "min": 60, "h": 3600}
@@ -137,14 +140,26 @@ class SessionBroker:
     @staticmethod
     def _disable(cursor, role):
         """Refuse new logins, end the connections, and fail if one is left."""
-        cursor.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(role)))
-        # Commit first: a login racing the terminate must already be refused.
-        cursor.connection.commit()
-        cursor.execute(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s",
-            (role,),
-        )
+        terminate = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s"
         deadline = time.monotonic() + TERMINATE_SECONDS
+        while True:
+            # A session that changed its own password and did not commit holds
+            # the lock on its role. Ending it frees the lock, so do that first
+            # and do not wait long.
+            cursor.execute(terminate, (role,))
+            cursor.connection.commit()
+            try:
+                cursor.execute("SET LOCAL lock_timeout = '500ms'")
+                cursor.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(role)))
+            except psycopg2.errors.LockNotAvailable:
+                cursor.connection.rollback()
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f"{role} holds the lock on its own role") from None
+                continue
+            # Commit first: a login racing the terminate must already be refused.
+            cursor.connection.commit()
+            break
+        cursor.execute(terminate, (role,))
         while True:
             # A transaction sees one snapshot of pg_stat_activity.
             cursor.connection.commit()
@@ -208,7 +223,12 @@ class SessionBroker:
         """Cancel each statement of a session that has run for longer than the limit.
 
         Postgres lets a role raise its own statement_timeout, so the setting
-        alone does not hold. Returns the cancelled (role, pid) pairs.
+        alone does not hold. The clock is the one of statement_timeout: it
+        starts when the client's message arrives, so the statements of one
+        message count together. A function called through the fast path has no
+        statement, so it counts from the change of state. A connection whose
+        statement is still there STUCK_SECONDS later is ended.
+        Returns (role, pid, ended) for each one.
         """
         def work(cursor):
             # Without this role the state and start time of other roles read
@@ -216,24 +236,31 @@ class SessionBroker:
             cursor.execute("SELECT pg_has_role('pg_read_all_stats', 'USAGE')")
             if not cursor.fetchone()[0]:
                 raise RuntimeError(f"{BROKER_ROLE} cannot read pg_stat_activity: pg_read_all_stats is missing")
-            # Choose first, then cancel: as one more condition, the planner may
-            # call pg_cancel_backend for a row that the others would drop.
+            # Choose first, then signal: as one more condition, the planner may
+            # call the function for a row that the others would drop.
             cursor.execute(
-                "WITH overdue AS MATERIALIZED (SELECT usename, pid FROM pg_stat_activity"
-                " WHERE starts_with(usename, %s) AND backend_type = 'client backend'"
-                " AND state = 'active' AND query_start <= now() - make_interval(secs => %s))"
-                " SELECT usename, pid FROM overdue WHERE pg_cancel_backend(pid)",
-                (SESSION_ROLE_PREFIX, self.statement_seconds),
+                "WITH running AS MATERIALIZED (SELECT usename, pid, now() - CASE state"
+                " WHEN 'active' THEN query_start ELSE state_change END AS age"
+                " FROM pg_stat_activity WHERE starts_with(usename, %(prefix)s)"
+                " AND backend_type = 'client backend'"
+                " AND state IN ('active', 'fastpath function call')),"
+                " overdue AS MATERIALIZED (SELECT usename, pid,"
+                " age > make_interval(secs => %(limit)s + %(stuck)s) AS stuck"
+                " FROM running WHERE age > make_interval(secs => %(limit)s))"
+                " SELECT usename, pid, stuck FROM overdue WHERE CASE WHEN stuck"
+                " THEN pg_terminate_backend(pid) ELSE pg_cancel_backend(pid) END",
+                {"prefix": SESSION_ROLE_PREFIX, "limit": self.statement_seconds, "stuck": STUCK_SECONDS},
             )
             return cursor.fetchall()
 
-        cancelled = await asyncio.to_thread(self._run, work)
-        for role, pid in cancelled:
+        signalled = await asyncio.to_thread(self._run, work)
+        for role, pid, ended in signalled:
             log.warning(
-                "TRE statement cancelled: role=%s pid=%s ran longer than %s",
+                "TRE %s: role=%s pid=%s ran longer than %s",
+                "connection ended" if ended else "statement cancelled",
                 role, pid, self.limits["statementTimeout"],
             )
-        return cancelled
+        return signalled
 
     async def reap(self, list_roles_with_pods):
         """Disable each role that expired or that no pod or start accounts for.

@@ -186,14 +186,18 @@ that forbids either:
 - **Its statement timeout.** The timeout on the role is therefore only the
   default of a session. The limit is held by the hub: at every reaper pass it
   cancels each statement of a session role that has run for longer than
-  `session.database.statementTimeout`. A statement can so run for the limit
-  plus one pass (60 s). While the hub is down, nothing cancels it before the
-  session ends.
-- **Its password.** A password that a researcher sets works only from session
-  pods, which are all that reach the database, and only until the session
-  stops, expires or starts again, when the hub issues a new one. It extends no
-  right and no lifetime. The statement that sets it is in the audit log like
-  every statement, with the password as typed.
+  `session.database.statementTimeout`, counted as the timeout itself counts,
+  from the arrival of the client's message. A pass comes each minute or, when
+  one is slow, later, so a statement runs for the limit and about a minute
+  more. A connection whose statement is still there two minutes after that is
+  ended. While the hub is down, nothing cancels a statement before the session
+  ends.
+- **Its password.** A password that a researcher sets works only from where
+  the network policy admits a connection to the database (session pods, the
+  hub and the load job), and only until the session stops, expires or starts
+  again, when the hub issues a new one. It extends no right and no lifetime.
+  The statement that sets it is in the audit log like every statement, with
+  the password as typed.
 
 On stop, and from a periodic reaper for anything expired or orphaned, the hub
 sets the role `NOLOGIN` and terminates its connections, retrying until none
