@@ -5,9 +5,9 @@ The unit test of the check reads every case from the table. A change of the chec
 table in the same pull request.
 
 Content is written as in a JSON text. The result is the one word that the requester sees, or
-"passes" when there is no finding. Three more cases stand in the test itself: bytes that are not
-UTF-8, and 200,000 opening brackets, both `form`; and two files in one export, the first with a
-small count and the second with a blank line, `form`.
+"passes" when there is no finding. These cases stand in the test itself: bytes that are not UTF-8, and
+200,000 opening brackets, both `form`; two files in one export, the first with a small count and the
+second with a blank line, `form`; and a table of 50 columns, which passes, and of 51, `form`.
 
 | File | Content | Result |
 |---|---|---|
@@ -107,3 +107,30 @@ small count and the second with a blank line, `form`.
 | one.csv | `year,n\n2020,1\n` | `small-count` |
 | nine.csv | `year,n_persons\n2020,9\n` | `small-count` |
 | small.json | `[{\"n\": 3}]` | `small-count` |
+| two.csv | `year,n\n2020,2\n` | `small-count` |
+| four.csv | `year,n\n2020,4\n` | `small-count` |
+| five.csv | `year,n\n2020,5\n` | `small-count` |
+| six.csv | `year,n\n2020,6\n` | `small-count` |
+| seven.csv | `year,n\n2020,7\n` | `small-count` |
+| eight.csv | `year,n\n2020,8\n` | `small-count` |
+| large-count.csv | `n\n999999999999\n` | passes |
+| larger-count.csv | `n\n1000000000000\n` | `values` |
+| no-key.json | `[{}]` | `form` |
+| no-key-second.json | `[{\"n\": 12}, {}]` | `form` |
+| quarter-as-year.csv | `year,n\n2020-Q1,40\n` | passes |
+| month-alone.csv | `month,n\n3,40\n` | `values` |
+| week-54.csv | `week,n\n2020-W54,40\n` | `values` |
+| rank-zero.csv | `decile,n\n0,40\n` | `values` |
+| plus-mean.csv | `age_mean\n+1\n` | `values` |
+| mean-from-zero.csv | `age_mean\n01\n` | `values` |
+| mean-point.csv | `age_mean\n.5\n` | `values` |
+| mean-widest.csv | `age_mean\n-123456789012.123456e-12\n` | passes |
+| mean-exponent.csv | `age_mean\n1e100\n` | `values` |
+| concept-from-zero.csv | `concept_id,n\n01,40\n` | `values` |
+| band-one-decimal.csv | `category,n\n1.2-3.4,40\n` | passes |
+| band-three-decimals.csv | `category,n\n1.234-5.678,40\n` | `values` |
+| band-of-thousands.csv | `category,n\n1000.5-2000.5,40\n` | `values` |
+| band-of-three.csv | `category,n\n1.2-3.4-5.6,40\n` | `values` |
+| label-months-2.csv | `category,n\nMay 2020,40\nmaybe 3,40\n12 months,40\n1/3,40\n` | passes |
+| label-date-14.csv | `category,n\n3 may,40\n` | `values` |
+| label-date-15.csv | `category,n\nSept 3,40\n` | `values` |

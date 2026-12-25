@@ -1,9 +1,9 @@
 # The airlock of the trusted research environment
 
-Status: design for the first version, revised after two rounds of independent reviews, not
-implemented. This page is the contract that the implementation and its tests follow, together
-with [the cases of the check](tre-airlock-check-cases.md). [The TRE hub](tre-hub.md) is the
-contract of what exists. This page changes the hub's contract only where
+Status: design for the first version, revised after three rounds of independent reviews, not implemented. This
+page, its [notes for implementers](#notes-for-implementers) included, is the contract that the implementation
+and its tests follow, together with [the cases of the check](tre-airlock-check-cases.md).
+[The TRE hub](tre-hub.md) is the contract of what exists. This page changes the hub's contract only where
 [Changes to the hub](#changes-to-the-hub) says so. Four points wait for the owner, see
 [Owner to confirm before real data](#owner-to-confirm-before-real-data).
 
@@ -59,28 +59,21 @@ true. It is off by default. What stays after it was turned off is under
 | Backup, hourly CronJob, own volume | `tre-airlock` | dumps the records | role `airlock_backup` |
 | Run Jobs | `tre-run` | run submitted code, one pod for each execution | two database roles that end with the run |
 
-The controller can start code and read the data, and cannot decide. The page can record a decision, and
-can neither start code nor reach the data. So they are apart.
+`tre-run` holds no Secret, no volume claim and no Service, because whoever creates a pod in a namespace can
+mount what is in it.
 
-`tre-run` holds no Secret, no volume claim and no Service. Whoever creates a pod in
-a namespace can mount what is in it.
-
-Both namespaces enforce the Pod Security level `restricted`. Every pod runs as a
-user that is not root, with a read-only root filesystem, no capabilities, no
-privilege escalation and `RuntimeDefault` seccomp. Only the controller has a
-service-account token. The pods in `tre-airlock` use the chart's `nodeSelector`, and
-their resources are constants of the templates: each asks for 0.1 CPU and 256 MiB
-and may use 1 CPU and 1 GiB.
+Both namespaces enforce the Pod Security level `restricted`. Every pod runs as a user that is not root, with a
+read-only root filesystem, no capabilities, no privilege escalation and `RuntimeDefault` seccomp. Only the
+controller has a service-account token. The pods in `tre-airlock` use the chart's `nodeSelector`. Each asks for
+0.1 CPU and 256 MiB and may use 1 CPU and 1 GiB, as constants of the templates.
 
 ### Images
 
 No image is built for the airlock, and the session image does not change. Every
 image is named by digest.
 
-- The controller, the page and the `collect` container run the stock hub image that
-  the gate uses (`jupyterhub.hub.image`). It has Python, tornado, psycopg2, a
-  Kubernetes client and the hub's login code. The scripts come from ConfigMaps, as for
-  the gate.
+- The controller, the page and the `collect` container run the stock hub image that the gate uses
+  (`jupyterhub.hub.image`). Their scripts come from ConfigMaps, as for the gate.
 - The airlock Postgres, its bootstrap and its backup use `postgres.image`.
 - The `run` container uses `image`, the session image.
 
@@ -122,20 +115,19 @@ their parameter and compare with `==`. Both have a binding with
 
 - On an update, the spec has to equal the old one instead: the Job controller has to remove its
   finalizer, and the scheduler has set `nodeName` by then.
-- The comparison is an allowlist of the whole pod, so a field that nobody thought of makes the objects
-  differ. It works because what changes between runs is in annotations, which the containers get
-  through `fieldRef`.
+- The comparison is an allowlist of the whole pod, so a field that nobody thought of makes the objects differ.
+  What changes between runs is in annotations.
 - The PodTemplate writes out what admission would add: the service account `tre-run`, which has no
   right and no token, the two default tolerations, `priority: 0` and `preemptionPolicy`. A field that it
   leaves out makes every run fail, not pass.
 - The image is part of it, and closes a way out: a node fetches an image under the name that the pod
   gives, so a free choice of names can carry data to an outside registry.
 
-**3. Quota.** `tre-run` has a ResourceQuota: the pods that [Limits](#limits) allows at
-the same time, 20 Jobs, no Secret, no PersistentVolumeClaim, and CPU, memory and local
-disk for exactly these pods. **While nothing may run, it allows 0 pods and 0 Jobs**: before
-the unit that starts runs, while the airlock drains, and after it was turned off. Then no
-process can start anything there, whatever it believes.
+**3. Quota.** `tre-run` has a ResourceQuota: the pods that [Limits](#limits) allows at the same time, 20 Jobs,
+no Secret, no PersistentVolumeClaim, and CPU, memory and local disk for exactly these pods. **While nothing may
+run, it allows 0 pods and 0 Jobs**: before the unit that starts runs, while the airlock drains, and after it was
+turned off. Then the API admits no new pod there, whoever asks. A pod that it admitted before can still start,
+see [Turn off](#turn-off).
 
 The network policy of `tre-run` applies to every pod in it, so no label that the
 controller sets, or leaves out, gives a pod more.
@@ -175,24 +167,21 @@ Two rows of the hub's table get more peers:
 | hub | may receive from the airlock page, TCP 8081 |
 | Postgres | may receive from every pod in `tre-run` and from the airlock controller, TCP 5432 |
 
-- Policies add up, so a unit test asserts that the two namespaces have no policy
-  outside this table.
 - Every port is the port of the pod. Each Service of the airlock uses the same number
   as its pod, because Cilium may check either.
 - The controller and the page have `ndots: 1`, and the controller gives the run the address of the TRE
   Postgres as an IP, both as the hub does. The backup finds its server in
   `AIRLOCK_POSTGRES_SERVICE_HOST`, which `enableServiceLinks: true` sets.
-- **The TRE database has to see the pod's own address**, because the
-  [evidence](#evidence) compares it. Cilium must not masquerade traffic between pods,
-  which is its default. If it does, no run passes: every export fails with `evidence`.
+- **The TRE database has to see the pod's own address**, because the [evidence](#evidence) compares it. Cilium
+  does not masquerade traffic between pods by default. If it does, every export fails with `evidence`.
 
 ## Identity
 
 **The page has a host of its own**, `airlock.domain`, with its own certificate and Ingress. It shows
 the requester's text to the person whose click releases data. A fault in it does not reach the hub.
 
-- The default is `tre-airlock.<domain>`, a sibling of the hub's `tre.<domain>` and not
-  a name below it. The chart refuses a host that is below the hub's or above it.
+- **It is a sibling of the hub's host**: without their first labels the two names are equal, and the first
+  labels differ. The default is the hub's `domain` with `tre-airlock` as its first label.
 - Browsers count all hosts of `<domain>` as one site, and notebooks on the platform's other hub run
   any script there. Such a page can plant cookies for the whole domain, and `SameSite` does not
   stop its requests. So the page reads one cookie, whose `__Host-` prefix no other host can set,
@@ -225,10 +214,9 @@ kind `user`, with the scope of this service and a name in `allowedUsers`, and on
 route also in `airlock.reviewers`. That holds for a view that was opened before, too. If the hub
 does not answer, the page refuses.
 
-**The lists come from the configuration.** The page and the controller watch the
-mounted file and restart when it changes, as the hub does. A person who was removed
-loses their rights about two minutes after the sync. To end them at once, delete the
-page's pod after the sync has changed the ConfigMap.
+**The lists come from the configuration.** The page and the controller watch the mounted file and restart when
+it changes, as the hub does. A person who was removed loses their rights about two minutes after the sync, or at
+once when the page's pod is deleted after it.
 
 **Requesters** are `allowedUsers`. **Reviewers** are the list `airlock.reviewers`, and must also be in
 `allowedUsers`: a reviewer reads output that nobody has released, so they need the same approval as a
@@ -256,7 +244,8 @@ Every number that this contract sets is here, in the SQL below, or in the
 | Attempts to submit, all sessions together | 100 between two resets of the budget. A reset at most every 60 seconds, and only while the table of submissions with its index is below 64 MiB |
 | Exports | 10 for a user in 24 hours, failed ones included |
 | Runs at the same time | 1 for a user, 4 in all |
-| Time of a pod | `airlock.run.maxSeconds`. It covers the start, the code, the collection and the reading of the evidence. The Job and the roles of the execution last 900 seconds longer, for a pod that never starts |
+| Time of a pod | `airlock.run.maxSeconds` from its `startTime`. It covers the start, the code, the collection and the reading of the evidence |
+| Deadline of an execution, its Job and its roles | 900 seconds more, from the reservation, for a pod that never starts |
 | CPU, memory, local disk of `run` | `airlock.run.resources`; all three limits are required |
 | Outputs | 1 to 10 files, 256 KiB together |
 | Evidence | 4 GiB of log to read, 4 MiB of records for one run, 120 seconds for one reading, 30 seconds of trying until it is complete |
@@ -315,11 +304,8 @@ VALUES (:'entrypoint', :'purpose', :'code');
 SQL
 ```
 
-`psql` drops the last line feed of the file. The reviewer's page shows the hash of
-what arrived.
-
-**A session is where a researcher finds out why something fails**, by running the program by hand. The
-page outside gives one word from a fixed list.
+`psql` drops the last line feed of the file. Why a program fails, a researcher finds out by running it in the
+session: the page outside gives one word.
 
 ### Who submitted
 
@@ -352,14 +338,12 @@ commit, and only then deletes the row.
   line feeds, and the Latin letters `U+00C0` to `U+017F` without `×` and `÷`.
   Otherwise the export fails with `code`.
 
-One file and one entrypoint: the reviewer reads one text from top to bottom, and
-one hash names it. Both programs are what the session image has (checked: no R, no
-Python database driver). A Python program gets its data through `psql`.
+One file and one entrypoint, so the reviewer reads one text from top to bottom. The session image has no Python
+database driver: a Python program gets its data through `psql`.
 
-**Accepted:** a session can use up the budget, or hold an old snapshot, so that nobody can submit.
-It is on record under the session's role, and a session can already stop the whole database by
-filling the audit volume. Two sessions can signal through the size of the table or the budget, as
-they can through `NOTIFY`. That stays inside.
+**Accepted:** a session can use up the budget, or hold an old snapshot, so that nobody can submit. It is on
+record, and a session can already stop the whole database by filling the audit volume. Two sessions can signal
+through the budget, as they can through `NOTIFY`. That stays inside.
 
 ## The run
 
@@ -371,9 +355,9 @@ succeed without an answer. So the airlock does not rely on either:
 1. **Read.** The controller reads the newest [generation of the data](#the-data), the name of
    the audit file that is in use (`pg_current_logfile()`), and the PodTemplate from the
    Kubernetes API.
-2. **Reserve.** `airlock.reserve` stores the execution: 32 random hexadecimal digits, the
-   three things just read, the template as its hash, and the deadline. An export has room for
-   one, for good. Nothing exists outside the records yet.
+2. **Reserve.** `airlock.reserve` stores the execution: 32 random hexadecimal digits, the three things just
+   read, the template as its hash and the image of `run` in it, and the deadline. An export has room for one,
+   for good. Nothing exists outside the records yet.
 3. **Mark.** The controller sends the statement
    `SELECT 'airlock begin <execution>'` to the TRE database. It is in the audit log
    and begins the evidence.
@@ -385,12 +369,12 @@ succeed without an answer. So the airlock does not rely on either:
 6. **Collect.** The collector writes the outputs and a row that names its pod, in one
    transaction that also works once.
 
-**The records say what should exist, and the name of the Job says where to look.** From then on
-each pass, also the first one of a new controller, looks for `run-<execution>`. If it is there,
-the run goes on, however the answer to the request was lost: only the controller creates Jobs,
-and nobody else knows the random name. If it is not there, the export ends with `system`. A
-request that arrives even later finds its roles closed, so its claim fails, and the sweep deletes
-it. Nothing starts a second time, and the researcher submits again.
+**The records say what should exist, and the name of the Job says where to look.** From then on each pass, also
+the first one of a new controller, looks for `run-<execution>`. If it is there, the run goes on, however the
+answer to the request was lost: only the controller creates Jobs. If it is not there, the export ends with
+`system`. A request that arrives even later finds its roles closed, so its claim fails, and the sweep deletes
+it. Nothing starts a second time, and the researcher submits again. **A claim stays as long as its role
+exists**: a second launcher may have been let in just before the role was closed, and is refused by it.
 
 ### Database roles
 
@@ -402,7 +386,7 @@ is left.
 
 | Role | Kind | Rights |
 |---|---|---|
-| `tre_airlock` | `LOGIN CREATEROLE`, 4 connections | `CONNECT` on the database and `USAGE` on the schema `airlock`; `ADMIN` on `tre_reader`, `tre_runner` and `tre_run_writer`, without inheriting them; `SELECT` and `DELETE` on `airlock.submission`, `claim`, `collection` and `output`; `SELECT` on `airlock.dataset`; `EXECUTE` on `airlock.reset_budget`, `airlock.run_log` and `pg_current_logfile`; `pg_signal_backend`, `pg_read_all_stats`, `pg_use_reserved_connections`; `SET` on `temp_file_limit` and the four `auto_explain` parameters below |
+| `tre_airlock` | `LOGIN CREATEROLE`, 4 connections | `CONNECT` on the database and `USAGE` on the schema `airlock`; `ADMIN` on `tre_reader`, `tre_runner` and `tre_run_writer`, without inheriting them; `SELECT` and `DELETE` on `airlock.submission`, `claim`, `collection` and `output`; `SELECT` on `airlock.dataset`; `EXECUTE` on `airlock.reset_budget`, `airlock.run_log`, `pg_current_logfile` and `pg_ls_tmpdir`; `pg_signal_backend`, `pg_read_all_stats`, `pg_use_reserved_connections`; `SET` on `temp_file_limit` and the four `auto_explain` parameters below |
 | `tre_runner` | `NOLOGIN` group | `USAGE` on the schema `airlock`, `EXECUTE` on `airlock.start_run`. No right to write to any table |
 | `tre_run_writer` | `NOLOGIN` group | `CONNECT` on the database, `USAGE` on the schema `airlock`, `INSERT (pod_uid, files)` on `airlock.collection`, `INSERT (name, content)` on `airlock.output` |
 | `tre_r_<execution>`, the reader role | one for each execution | member of `tre_reader` and `tre_runner`; connection limit, temp-file limit and default statement timeout of a session; `VALID UNTIL` the deadline |
@@ -413,35 +397,29 @@ is left.
 hub's broker and `tre_airlock` cannot change each other's roles. `PUBLIC` loses
 `EXECUTE` on every function of the schema in the transaction that creates it.
 
-`tre_airlock` can give itself the rights of a reader, as whoever holds the hub's
-broker password can. The controller is inside the trust boundary for this reason.
+`tre_airlock` can give itself the rights of a reader, as the hub's broker can, so the controller is trusted.
 
-Run roles use the 92 connections that the server takes from sessions, and have the limits of a session's
-role. A run can fill the volume for temporary files as a session can: statements that need it then fail,
-and neither the data nor the airlock's tables are affected.
+Run roles share the connections and the volume for temporary files with the sessions, under the same limits.
 
 **How long a role lives.** A reaper, a thread of the controller with its own
 connection, looks every 30 seconds, also while the main loop is busy. It
 
 - closes each `tre_r_` and `tre_w_` role that is past its deadline or whose execution is
   not `running` in the records, also one that is disabled and still has a connection;
-- cancels a statement of a run that is past the limit, and ends its connection two
-  minutes later, with the hub's `cancel_overdue`;
-- drops a closed role an hour after its deadline.
+- ends what a run keeps going or open past the statement limit, with the hub's `cancel_overdue`;
+- drops a closed role an hour after its deadline, and in the same transaction its rows in `claim` and
+  `collection`. Nothing else deletes these while the airlock is on.
 
-So a role is closed about a minute after its run ended, **while the controller and the
-database work**. While the controller is down, three limits still hold: the kubelet
-ends the pod at its deadline, the role accepts no new login after `VALID UNTIL`, and
-the network policy lets only the pod and sessions reach the database. A connection that
-a session opened under the role stays until the controller is back. It can read what the
-session may read anyway, and the export of that role fails.
+While the controller is down, three limits still hold: the kubelet ends the pod at its deadline, the role
+accepts no new login after `VALID UNTIL`, and the network policy lets only the pod and sessions reach the
+database. A connection that a session opened under the role stays until the controller is back. It can read what
+the session may read anyway, and the export of that role fails.
 
 ### The pod
 
-One Job for each execution, in `tre-run`. The pod has two containers, one after the
-other. **`run`** is an init container and the only place that submitted code runs.
-**`collect`** starts when `run` has ended with status 0 and all its processes are
-gone.
+One Job for each execution, in `tre-run`. The pod has two containers, one after the other. **`run`** is an init
+container and the only place that submitted code runs. **`collect`** starts when `run` has ended with status 0
+and all its processes are gone.
 
 | | `run` | `collect` |
 |---|---|---|
@@ -451,32 +429,27 @@ gone.
 | Database role | reader | writer |
 | Resources | `airlock.run.resources` | fixed: 0.1 CPU, 128 MiB of memory, 64 MiB of local disk |
 
-Both texts are in the template itself, so admission also holds them, and one hash on
-record, `template_sha256`, covers images, launcher, collector and limits. It is the SHA-256 of
-the template's pod spec, as the API returns it, in JSON with sorted keys and no spaces. The
-spec of a pod that runs is the same object with the one field `nodeName` added, so the controller can
-[check](#the-controller) what really ran. Kubernetes replaces `$(NAME)` in a command
-when `NAME` is a variable of the container, so neither text may contain that form.
+Both texts are in the template itself, so admission also holds them, and one hash on record, `template_sha256`,
+covers images, launcher, collector and limits. It is the SHA-256 of the template's pod spec, as the API returns
+it, in JSON with sorted keys and no spaces. The spec of a pod that runs is the same object with the one field
+`nodeName` added, so the controller can [check](#the-controller) what really ran. Kubernetes replaces `$(NAME)`
+in a command when `NAME` is a variable of the container, so neither text may contain that form.
 
 The rest of the pod, the same for every run:
 
 - `restartPolicy: Never`, the deadlines under [Limits](#limits), grace period 5 seconds.
-- No service-account token, no service links, `dnsPolicy: None`, no host namespaces, no
-  shared process namespace, `RuntimeDefault` seccomp. In both containers UID 1000,
-  group 100, all capabilities dropped, no privilege escalation, read-only root
-  filesystem.
-- Volumes: `out`, an `emptyDir` in memory of 16 MiB, and `tmp` and `home`, two `emptyDir`
-  that count towards the container's limit of local disk. They are mounted in `run` only: a
-  file that submitted code leaves in a home directory can run in the next Python that starts
-  there. `-I` closes the same hole a second time.
+- No service-account token, no service links, `dnsPolicy: None`, no host namespaces, no shared process
+  namespace, `RuntimeDefault` seccomp. In both containers UID 1000, group 100, all capabilities dropped, no
+  privilege escalation, read-only root filesystem.
+- Volumes: `out`, an `emptyDir` in memory of 16 MiB, and `tmp` and `home`, two `emptyDir` that count towards the
+  container's limit of local disk. They are mounted in `run` only, because a file in a home directory can run in
+  the next Python that starts there. `-I` closes the same hole a second time.
 - Node selector: `session.nodeSelector`, where the session image is already present.
 
-**What differs between runs is in annotations** with the prefix `tre-airlock/`:
-`database`, `generation`, `reader`, `reader-password`, `writer`, `writer-password`,
-`entrypoint` and `code`. `run` gets all but the writer's two, and `collect` only the
-address and the writer's two, each through `fieldRef`. Kubernetes replaces `$(NAME)`
-in a plain value, which could put a password into the code. It does not do so in a
-value from `fieldRef`. The code arrives byte for byte.
+**What differs between runs is in annotations** with the prefix `tre-airlock/`: `database`, `generation`,
+`reader`, `reader-password`, `writer`, `writer-password`, `entrypoint` and `code`. `run` gets all but the
+writer's two, and `collect` only the address and the writer's two, each through `fieldRef`. Kubernetes replaces
+`$(NAME)` in a plain value, but not in one from `fieldRef`, so the code arrives byte for byte.
 
 **The launcher**, in full:
 
@@ -496,44 +469,39 @@ esac
 exit 1
 ```
 
-- **`run` has no output but `/out`.** `command` replaces the entrypoint of the image.
-  Its `tini` would stay process 1 and keep the pod's log open, and any process could
-  write to `/proc/1/fd/1`. Here the shell is process 1, and it gives its output up
+- **`run` has no output but `/out`.** `command` replaces the entrypoint of the image. Its `tini` would stay
+  process 1 and keep the pod's log open for any process. Here the shell is process 1, and it gives its output up
   before anything else.
-- `set -e` ends the container on any error before the code starts: a file that cannot
-  be written, or a claim that is refused.
-- **The claim says what the pod really has**, and not what it was told: the launcher computes
-  the hash from the file that it is about to run.
+- **The claim says what the pod really has**, and not what it was told: the launcher computes the hash from the
+  file that it is about to run.
 - The code also has the variable `TRE_OUT=/out`.
-- The file for the termination message remains writable. It ends in the pod's status,
-  which only the controller and cluster operators can read. The controller does not
-  read the message, and nothing copies a pod's status to a log.
+- The file for the termination message remains writable. It ends in the pod's status, which only the controller
+  and cluster operators can read. The controller does not read it.
 
-**The collector** trusts nothing in `/out`. It looks in this order, and connects to the
-database only after all of it holds:
+**The collector** trusts nothing in `/out`. It looks in this order, and connects to the database only after all
+of it holds:
 
 1. It counts the entries, and stops counting beyond the limit. There is at least one.
 2. Every name matches `[a-z0-9][a-z0-9_-]{0,63}[.](csv|json)`.
-3. It opens each one relative to the directory with `O_NOFOLLOW` and `O_NONBLOCK`, and
-   the open file is a regular file. So a link, a pipe, a directory and a file without
-   read permission are refused, and none can make it wait.
-4. No file is empty, and all together are within the limit. It never reads more than one byte
-   beyond that.
+3. It opens each one relative to the directory with `O_NOFOLLOW` and `O_NONBLOCK`, and the open file is a
+   regular file. So a link, a pipe, a directory and a file without read permission are refused, and none can
+   make it wait.
+4. No file is empty, and all together are within the limit. It never reads more than one byte beyond that.
 
-If a rule does not hold, it ends with status 3 and has written nothing. Otherwise it sends one
-transaction: `INSERT INTO airlock.collection (pod_uid, files)`, one
-`COPY airlock.output (name, content) FROM STDIN` with all files, `COMMIT`. It closes the
-connection and waits, without any exit, until its pod is deleted. On any error it ends with
-another status and never tries again.
+If a rule does not hold, it ends with status 3 and has written nothing. Otherwise it sends one transaction:
+`INSERT INTO airlock.collection (pod_uid, files)`, one `COPY airlock.output (name, content) FROM STDIN` with all
+files, `COMMIT`. It closes the connection and waits, without any exit, until its pod is deleted. On any error it
+ends with another status and never tries again.
 
-**The controller goes by the committed row**, never by the status of `collect`. A collector that lost
-the reply to its `COMMIT` ends, so its address is free, and the export fails with `system`.
+**The controller goes by the committed row.** A collector that lost the reply to its `COMMIT` ends. If the pod's
+status shows that in time, the export fails with `system`. If not, it goes on: the outputs are the ones that
+were committed.
 
-**The pod is held on purpose.** Kubernetes takes the address of a pod away when its
-last container ends, although the pod object stays. The controller deletes the Job
-only after it has closed both roles and read the evidence. Until then the address can
-belong to no other pod, and the comparison in [Evidence](#evidence) needs no
-assumption about how soon an address is used again.
+**The pod is held on purpose**, because Kubernetes takes its address away when its last container ends. So the
+address was the pod's until the collection, which is all the time in which submitted code could use the network.
+The controller deletes the Job only after it has read the evidence. If the pod lost its address before that, a
+login by the next pod that has it fails the export, by the first rule under
+[Whether it is complete](#whether-it-is-complete), and never makes one pass.
 
 ### Why the outputs go through the database
 
@@ -565,16 +533,15 @@ CREATE TABLE airlock.output (
 `output` has no foreign key to `collection`: its check would run a statement inside the
 `COPY` and put a record into the evidence that nobody wrote.
 
-The submitted code never holds the writer's credential. Its container has ended
-before the one that has it does anything, and the API that shows a pod's annotations
-is out of its reach. The content of a `COPY` that succeeds is not in the audit log.
-The content of one that fails can be, in the context of the error. The audit log is as
-sensitive as the data for this and other reasons, and stays on its volume.
+The submitted code never holds the writer's credential. Its container has ended before the one that has it does
+anything, and the API that shows a pod's annotations is out of its reach. The content of a `COPY` that fails can
+be in the audit log, which is as sensitive as the data and stays on its volume.
 
 ### The data
 
-Every load has to move a number forward that a run can compare. The database enforces
-it, because `tre_owner`, the only role that loads, can log in only while a load is open.
+Every load has to move a number forward that a run can compare. The database enforces it, because `tre_owner`,
+the only role that loads, can log in only while a load is open. A generation is **open** without its three
+names, **closed** with all three, and **sealed** with `sealed_at`.
 
 ```sql
 CREATE TABLE airlock.dataset (
@@ -599,7 +566,7 @@ restart none of them exists. Loads are rare and announced, so this is the whole 
 |---|---|---|
 | `airlock.open_load()` | operator | inserts a generation, gives `tre_owner` its login, returns the number |
 | the load | operator | as in the hub's guide |
-| `airlock.close_load(<number>, …)` | operator | writes the three names into that generation and takes the login away. It refuses a number that is not open, so a late call never closes another load |
+| `airlock.close_load(<number>, …)` | operator | writes the three names into that generation and takes the login away. It refuses a number that is not open, also one that was closed before, and a name that is null or empty |
 | restart | operator | the bootstrap, which runs before the server accepts a connection from the network, **seals** the generation: it sets `sealed_at` and the class that the chart gives |
 
 - Both functions are for the superuser only, which is an operator through the socket. The
@@ -607,8 +574,10 @@ restart none of them exists. Loads are rare and announced, so this is the whole 
   sealed, so nobody can open a second load before the first one is sealed.
 - **At each start the bootstrap sets the login of `tre_owner`**: off, unless a load is open that
   was not closed. A restart in the middle of a load changes nothing.
-- An empty table gets an open generation, so the first load has to be closed too. With
-  `postgres.testFixture` on it gets one that is sealed as `generated-fixture` instead.
+- An empty table gets an open generation, so the first load has to be closed too. Only the transaction in which
+  the bootstrap itself creates the test fixture, in a database without a CDM, writes a generation that is sealed
+  at once, as `generated-fixture`. Data that was there before, also an older fixture, has to be closed by an
+  operator.
 - **What is missing stops everything.** Without a sealed newest generation there is nothing to
   reserve and nothing to claim. The class stands in the generation itself, so it can be neither
   missing nor there twice. If it is not the one that the chart permits, exports wait. That also
@@ -631,11 +600,7 @@ BEGIN
 END $f$;
 ```
 
-A load that opens later changes the newest generation. The controller reads it again after the
-run, and the export fails with `data-changed`.
-
-The names of a dataset are the operator's statement. The number is the database's. A
-superuser can change data without either, and is trusted.
+The names are the operator's statement. A superuser can change data without a load, and is trusted.
 
 ## Evidence
 
@@ -643,10 +608,9 @@ The exact SQL of a run is what the audit log of the TRE database has. The databa
 records of one execution, over the connection that the controller has already, so only the database pod
 mounts the volume of the log.
 
-The evidence answers two questions: is this everything that the run asked the database, and does the log
-show the sources and rows of every statement? Any doubt fails the export with `evidence`. **It is read only
-for a run whose outputs were collected.** For every other run the records say what was seen of the pod, and an
-operator finds its statements in the audit log under `tre_r_<execution>`.
+Is this everything that the run asked the database, and does the log show the sources and rows of every
+statement? Any doubt fails the export with `evidence`. **It is read only for a run whose outputs were
+collected.** For every other run an operator finds the statements in the audit log under `tre_r_<execution>`.
 
 ### Reading the log
 
@@ -660,14 +624,13 @@ order, every record of
 A login that Postgres refused is not authorised, so it is neither returned nor counted.
 A session that tries wrong passwords cannot disturb the run of somebody else.
 
-- **Two marks bound it.** It begins at the statement `airlock begin <execution>` and
-  ends at `airlock end <execution> <mark>`, both sent by `tre_airlock`. The controller
-  sends an end mark with new random digits before each call. If the beginning is
-  missing, the call fails. If the end is not there yet, the controller tries again. So
-  no comparison of clocks decides what belongs to the run.
-- `first_file` is the name from the reservation, taken before the first mark was sent. The
-  function reads this file and all with a later name, which is the second in which a file was
-  begun. If the first one is gone, or one of the list cannot be read, it fails.
+- **Two marks bound it.** It begins at the statement `airlock begin <execution>` and ends at
+  `airlock end <execution> <mark>`, both sent by `tre_airlock`. The controller sends an end mark with new random
+  digits before each call. If the beginning is missing, the call fails. If the end is not there yet, the
+  controller tries again. So no comparison between two clocks decides what belongs to the run.
+- `first_file` is the name from the reservation, taken before the first mark was sent. The function reads this
+  file and all with a later name, which is the second in which a file was begun, by the clock of the database's
+  node. If the first one is gone, or one of the list cannot be read, it fails.
 - It fails when a record between the marks says that the server started or recovered.
 - It has the limits on reading and on the result, and the controller sets the statement
   timeout. Beyond any of them the export fails.
@@ -701,23 +664,24 @@ is written, the controller reads again until the limit.
 4. The writer role connected once, and sent exactly `BEGIN`, its insert, its `COPY` and
    `COMMIT`.
 
-A login that waits before it does anything is in the log as authorised and has no end,
-so rule 2 catches it, also when it is not in `pg_stat_activity` yet.
+A login that is still starting is in the log as authorised and has no end, so rule 2 catches it.
 
-Rule 1 can fail a run by accident: when a session ended after the mark and the new pod
-got its address. That is rare, and the researcher submits again.
+Rule 1 can fail a run by accident, when its pod got the address of a session that ended after the mark. The
+researcher submits again.
 
-**What this does not show.** The marks and the line numbers show a gap in the file with a mark
-and inside a connection. A whole connection that is missing, or a whole file between two others,
-leaves no gap. So this contract trusts the audit volume and the log collector of Postgres to keep
-what was written, as the hub's contract does. The server stops when the collector reports a failed
-write, nothing in the chart deletes an audit file, and only the database pod mounts the volume. A
-second record of the log's health would come from the same process and the same disk.
+**What this does not show.** The marks and the line numbers show a gap in the file with a mark and inside a
+connection. A whole connection that is missing, or a whole file between two others, leaves no gap. Nor does a
+file that got an older name than the one before it, because the clock of the node went back past a rotation: it
+is not read. So this contract trusts the audit volume and the log collector of Postgres to keep what was
+written, as the hub's contract does, and that clock not to go back past a rotation. The server stops when the
+collector reports a failed write, nothing in the chart deletes an audit file, and only the database pod mounts
+the volume.
 
 ### What a run may send
 
-The log shows some statements without their sources. So version 1 supports a short list,
-and **every other statement, protocol message or outcome fails the export**.
+The log shows some statements without their sources. So version 1 supports a short list, and **every other
+statement, message or outcome that the log shows fails the export**. The list is for what the submitted code
+sends. The claim and the four statements of the writer have the rules 3 and 4 above.
 
 A message of the simple query protocol, with one statement:
 
@@ -732,8 +696,9 @@ A message of the simple query protocol, with one statement:
   quoted names. If a semicolon is left before the end, the message fails. What a
   backslash does in a literal depends on a setting that the log does not show, so a
   message that has a backslash and a semicolon before its end fails as well.
-- **No Unicode escapes.** A quote directly after `U&`, in either case, fails. Such a name does not
-  show what it names, neither to a reader nor to the [flags](#flags).
+- **No Unicode escapes.** `U&`, in either case, with a quote directly behind it fails anywhere in the text of
+  the statement, also inside a literal or a comment. Such a name does not show what it names, neither to a
+  reader nor to the [flags](#flags).
 - **Nothing changes data.** The claim is the only write of the reader role, and a function does it.
   The role has no right to insert, update or delete anywhere, so an attempt is an error. A
   `ModifyTable` in a plan fails too, also inside a `WITH`.
@@ -741,25 +706,23 @@ A message of the simple query protocol, with one statement:
   `DETAIL` fails the export, because each of them belongs to something whose sources or
   outcome the log does not fully show.
 
-So a `COPY` of a table by name, every cursor, the extended protocol (also psql's `\bind`), `PREPARE`,
-the fast path, a failed or half-read statement, and a function that runs SQL, such as
-`query_to_xml`, all fail: the log has no plan for them, or shows their parts apart. `EXPLAIN` fails
-because it shows estimates from the statistics of the data. `LISTEN`, `NOTIFY`, `SHOW`, `DO` and
-`ALTER ROLE` are not needed for a result.
+So a `COPY` of a table by name, every cursor, the extended protocol (also psql's `\bind`), `PREPARE`, the fast
+path, a statement that failed or that the server did not finish, and a function that runs SQL, such as
+`query_to_xml`, all fail: the log has no plan for them, or shows their parts apart. `EXPLAIN` fails because it
+shows estimates from the statistics of the data.
 
 ### What the reviewer gets from it
 
 For each statement, in the order in which it arrived, and never grouped:
 
 - its text, whole;
-- **rows**: how many rows the top node of the plan returned. This is what the program
-  received. It says nothing about rows that were read;
+- **rows**: how many rows the top node of the plan produced. The log does not show whether the program read them
+  all, nor how many rows were read to make them;
 - **returns**: the expressions that the top node put out, where the plan lists them. It
   does not for a few forms, such as `UNION ALL`, and the page then says so;
 - **tables**: every table and every function in the `FROM` of the plan, with schema.
 
-There is no list of the columns that a statement read. A plan shows neither all of them
-nor only those, and the statement itself is on the page.
+There is no list of the columns that a statement read, because a plan does not show them.
 
 **The records keep the raw evidence and nothing made from it.** The page computes this list from the
 stored bytes each time, with the parser that the controller judged them with. So no summary of
@@ -782,11 +745,11 @@ does not recognise fails.
 | files | done by [the collector](#the-pod) | `files` |
 | characters | UTF-8; only `0x20` to `0x7e`, line feed, carriage return, and the letters `U+00C0` to `U+017F` without `×` and `÷`. No byte order mark, no tab | `form` |
 | CSV | comma, `"` as the quote, doubled inside a quoted cell; line ends `\n` or `\r\n`, the last one optional, and no single `\r`; a header and at least one row; every row as long as the header; no line break in a cell, no blank line | `form` |
-| JSON | one list of at least one object. All objects have the same keys in the same order, and no key twice. A value is a text, a number or null. Nothing is nested. A number counts as the characters that stand in the file, null as an empty cell | `form` |
-| names | at most 50 columns; each name matches `[a-z][a-z0-9_]{0,62}`; none twice | `form` |
+| JSON | one list of at least one object with at least one key. All objects have the same keys in the same order, and no key twice. A value is a text, a number or null. Nothing is nested. A number counts as the characters that stand in the file, null as an empty cell | `form` |
+| names | 1 to 50 columns; each name matches `[a-z][a-z0-9_]{0,62}`; none twice | `form` |
 | kinds | each name fits one of the kinds below. The first one that fits decides | `columns` |
-| cells | each cell fits the grammar of its column's kind. An empty cell always fits | `values` |
-| small cells | no count from 1 to 9 | `small-count` |
+| cells | each cell fits the pattern of its column's kind. An empty cell always fits | `values` |
+| small cells | no count from 1 to 9. Such a cell fits its pattern, so this is its only finding | `small-count` |
 
 **It collects every finding, then names one reason.** A file with a `form` finding has no table to
 look at further. In every other file it looks at all names first, then at all cells of the
@@ -797,26 +760,40 @@ columns.
 A name fits a kind either alone or, where the table says "prefix", with any words and
 `_` before it.
 
-| Kind | Names | A cell |
-|---|---|---|
-| count | `n`, `count`, `n_` with any words behind it, `n` and `count` with a prefix | `0`, a whole number from 10 up to 12 digits, or exactly `<10`. No sign, no zero in front, no point |
-| concept | `concept_id` also with a prefix; `cohort_definition_id`, `analysis_id`, `covariate_id` | a whole number of up to 10 digits |
-| period | `year`, `quarter`, `month`, `week`, also with a prefix | `2020`, `2020-Q1`, `2020-03` or `2020-W09`, from 1800 to 2099 |
-| rank | `decile`, `quintile`, `quartile`, `percentile`, also with a prefix | 1 to 100 |
-| statistic | `mean`, `median`, `sd`, `se`, `variance`, `estimate`, `coefficient`, `ratio`, `rate`, `pct`, `proportion`, `probability`, `p_value`, `z_value`, `t_value`, `chi2`, `df`, `ci_lower`, `ci_upper`, `p25`, `p75`, `auc`, `sensitivity`, `specificity`, `rmse`, `r2`, `smd`, `aic`, `bic`, `log_likelihood`, also with a prefix | a decimal number: up to 12 digits before the point, up to 6 behind it, and an exponent of up to 2 digits after `e` or `E` |
-| label | `group`, `band`, `category`, `sex`, `gender`, `race`, `ethnicity`, `concept_name`, `domain`, `unit`, `term`, `stratum`, `cohort`, `model`, `measure`, `label`, also with a prefix | up to 120 of the letters above, digits, spaces and `.,;:()[]/%&+*'<>=_-`. It starts with a letter, a digit, `(`, `<` or `>`, and ends with a letter, a digit, `)`, `]`, `%`, `+` or `.` |
+| Kind | Names |
+|---|---|
+| count | `n`, `count`, `n_` with any words behind it, `n` and `count` with a prefix |
+| concept | `concept_id` also with a prefix; `cohort_definition_id`, `analysis_id`, `covariate_id` |
+| period | `year`, `quarter`, `month`, `week`, also with a prefix. Each of them takes every form of a period |
+| rank | `decile`, `quintile`, `quartile`, `percentile`, also with a prefix |
+| statistic | `mean`, `median`, `sd`, `se`, `variance`, `estimate`, `coefficient`, `ratio`, `rate`, `pct`, `proportion`, `probability`, `p_value`, `z_value`, `t_value`, `chi2`, `df`, `ci_lower`, `ci_upper`, `p25`, `p75`, `auc`, `sensitivity`, `specificity`, `rmse`, `r2`, `smd`, `aic`, `bic`, `log_likelihood`, also with a prefix |
+| label | `group`, `band`, `category`, `sex`, `gender`, `race`, `ethnicity`, `concept_name`, `domain`, `unit`, `term`, `stratum`, `cohort`, `model`, `measure`, `label`, also with a prefix |
 
-A label also fails when
+**The whole cell has to fit the pattern of its kind.** They are for Python's `re`. `L` is one of the letters
+above, `B` is `[ .,/_-]`, and `M` is the pattern `month-name`:
 
-- it is only a number, or has five digits in a row;
-- it has three numbers with nothing between them but any mix of spaces and `.,/_-`. One form is
-  read as two numbers and passes: a band of two decimals, such as `18.5-24.9`;
-- it has a number of one or two digits beside the name of a month, long or short, also as `1st`,
-  `2nd`, `3rd` or `4th`, and also with `of` between them.
+```text
+count         <10|0|[1-9][0-9]{0,11}
+concept       0|[1-9][0-9]{0,9}
+period        (18|19|20)[0-9]{2}(-(0[1-9]|1[0-2])|-Q[1-4]|-W(0[1-9]|[1-4][0-9]|5[0-3]))?
+rank          [1-9][0-9]?|100
+statistic     -?(0|[1-9][0-9]{0,11})([.][0-9]{1,6})?([eE][+-]?[0-9]{1,2})?
+label         [L0-9(<>][L0-9 .,;:()\[\]/%&+*'<>=_-]{0,118}[L0-9)\]%+.]|[L0-9]
 
-So no column takes a date that has day, month and year in numbers, or a day beside the name of a
-month. Years, quarters, months and weeks pass. `1/3` passes as well: nobody can tell it from a
-ratio.
+only-number   [+-]?[0-9.,]+%?
+decimal-band  (?<![0-9.,/_-])[0-9]{1,3}[.][0-9]{1,2} ?- ?[0-9]{1,3}[.][0-9]{1,2}(?![0-9.,/_-])
+long-number   [0-9]{5}
+three-numbers [0-9]+B+[0-9]+B+[0-9]
+month-name    jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sept?(ember)?|oct(ober)?|nov(ember)?|dec(ember)?
+day-month     (?<![0-9])[0-9]{1,2}(st|nd|rd|th)?B*(ofB+)?(M)(?![a-z])
+month-day     (?<![a-z])(M)B*[0-9]{1,2}(st|nd|rd|th)?(?![0-9a-z])
+```
+
+**A label also fails** when the whole cell fits `only-number`, or when one of the last five but `month-name` is
+found anywhere in it, in either case. For these four, each `decimal-band`, such as `18.5-24.9`, first becomes an
+`x`: it is two numbers and no date. `1.234-5.678` and `1000.5-2000.5` are no such band, and fail.
+
+So no column takes a date with a day in it. `1/3` passes: nobody can tell it from a ratio.
 
 - **There is no `min` and no `max`**: each is the value of one person.
 - An identifier fails because no kind has its name. Under the name `n_x` or `x_mean` it
@@ -846,12 +823,10 @@ list of statements, from the stored files, code and evidence.
 | | many rows | one statement returned more than 1000 rows, or all together did |
 | | packed rows | the text has `string_agg`, `array_agg`, `json_agg`, `jsonb_agg`, `xmlagg` or an `_object_agg`, which put many rows into one |
 
-**What no check can do** is find data that is hidden in low digits, in the order of rows, in the choice
-of labels, or in constants that a researcher read in a session and wrote into the code. It also does
-not notice that the difference between two releases reveals a person. Hiding needs code that does it.
-So the reviewer reads the whole code before the decision form, the flags point at what is suspicious,
-and code, person and decision stay on record. What remains is a requester who encodes data well and a
-reviewer who does not ask. That is an [accepted risk](#threat-model).
+**What no check can do** is find data that is hidden in low digits, in the order of rows, in the choice of
+labels, or in constants that a researcher read in a session and wrote into the code, or notice that the
+difference between two releases reveals a person. Hiding needs code that does it, and the reviewer reads all of
+it. A requester who encodes data well and a reviewer who does not ask are an [accepted risk](#threat-model).
 
 ## States
 
@@ -879,8 +854,8 @@ that fits decides.
   open then is `void` for good, and does not turn into `expired` later.
 - The two times are computed from the time of the approval and of the bundle. No download extends
   one.
-- **What left the TRE** is answered by `first_delivery`, never by the state, which a
-  rejection changes afterwards.
+- **Whether a delivery was authorised** is answered by `first_delivery`, never by the state, which a rejection
+  changes afterwards.
 - A rejection of an approved export is a withdrawal. It stops every delivery that has
   not begun. It cannot call bytes back, and after the window it would change nothing, so it is
   refused.
@@ -892,7 +867,7 @@ Outside the TRE, and before an approval, the requester gets only this:
 | Shown | How exactly |
 |---|---|
 | the id of the export | random, made by the airlock's database |
-| the date of receipt | the day, UTC |
+| the date of receipt | the day of `export.at`, UTC |
 | the state | as above, with `in progress` for both `submitted` and `running` |
 | one word, for `failed`, `rejected` and `withdrawn` | from the two lists below |
 
@@ -905,10 +880,11 @@ current hour in UTC.
 
 - **An export that was received at or after the cutoff does not exist**: it is not in the list, and
   every path with its id is 404, also after a quick approval.
-- For one that was received earlier, a failure or a step into review that was recorded at or after the
-  cutoff shows as `in progress`, without a word.
-- **What a person decided shows at once.** So do `released`, `expired` and `void`, which no program
-  can time.
+- For one that was received earlier, a failure or a step into review that was recorded at or after the cutoff
+  shows as `in progress`, without a word. **A review that ended without a decision at or after the cutoff still
+  shows as `in review`**, because its end has the minute and second of the bundle.
+- **What a person decided shows at once.** So do `released`, `void` and the end of the time for downloads, which
+  no program can time. Reviewers see every state and time as it is.
 - The list goes by the day of receipt, the newest first, and within a day by the id. So it
   does not show in which order a session submitted.
 
@@ -937,8 +913,8 @@ then answers that it has to wait.
 | `purpose-unclear` | the purpose does not explain the output |
 | `ask-the-reviewer` | anything else: ask a reviewer, and name the id. Their page shows who decided and why |
 
-**What remains is a small signal**: the hour of a submission and the word that a program ends with, each
-with its code on record. This page claims no exact number of bits, because nobody has measured one.
+**What remains is a small signal**: the hour of a submission and the word that a program ends with, each with
+its code on record. Nobody has measured how many bits that is.
 
 ## Records
 
@@ -973,6 +949,7 @@ CREATE TABLE airlock.execution (
   export_id       uuid PRIMARY KEY REFERENCES airlock.export,
   execution       text NOT NULL UNIQUE CHECK (execution ~ '^[0-9a-f]{32}$'),
   audit_file      text NOT NULL,
+  image           text NOT NULL CHECK (image ~ '@sha256:[0-9a-f]{64}$'),
   data            jsonb NOT NULL,
   template_sha256 bytea NOT NULL CHECK (octet_length(template_sha256) = 32),
   deadline        timestamptz NOT NULL,
@@ -1076,7 +1053,7 @@ owned by the superuser, and `PUBLIC` has no right on them.
 | `open_view` | page | every state with a bundle | a view: bundle, reviewer, hash of the page | the requester |
 | `approve` | page | `in review` | an approval | a view of somebody else, or another hash of the page |
 | `reject` | page | `in review`, or while the window is open | a rejection with its word and the reviewer's own text | the same |
-| `deliver` | page | while the window is open | a delivery, and returns the bytes | anybody but the requester; an export that does not [exist](#what-the-requester-sees) for them yet; a file that is not in the bundle; no backup of the newest generation that began within the limit |
+| `deliver` | page | while the window is open | a delivery, and returns the bytes | anybody but the requester; an export that does not [exist](#what-the-requester-sees) for them yet; a file that is not in the bundle; no backup of the newest generation that began in the 6 hours before now |
 | `note_backup` | backup | | hash, generation and start of a verified dump | a generation that is not the newest; a start in the future |
 | `recover` | superuser only | | the next generation | see [After a restore](#after-a-restore) |
 
@@ -1092,12 +1069,12 @@ owned by the superuser, and `PUBLIC` has no right on them.
    once, and refuses if the operation is not allowed. Times are compared with
    `clock_timestamp()`, because `now()` is when the transaction began.
 
-So two transitions of one export never run beside each other, and the second one sees
-the first. The limits on exports and runs are counted under one advisory lock.
+The limits on exports and runs are counted under one advisory lock.
 
-When two transitions of one export start from the same state, the one that commits second is refused. There
-are two exceptions: a rejection after an approval or a delivery is a withdrawal, and two deliveries are two
-records. After a `recover`, everything on an older export is refused but a view.
+When two transitions of one export compete for the same state, the one that commits second is refused. There are
+two exceptions: a rejection after an approval or a delivery is a withdrawal, and two deliveries are two records.
+A call that was made for the state which the first one brings about does not compete, and goes on. After a
+`recover`, everything on an older export is refused but a view.
 
 **`finish` is the only way to a bundle**, and takes the findings whatever they are. The records decide
 what they mean, so a caller cannot turn a failed check into a bundle:
@@ -1109,10 +1086,12 @@ what they mean, so a caller cannot turn a failed check into a bundle:
   from the findings in the order of [the check](#the-check).
 
 **`fail` is for everything else.** From `submitted` it takes `system` only. From `running` it takes
-`code-failed`, `time-limit`, `files`, `evidence`, `data-changed` and `system`, together with a
-result in which any field may be empty. It never takes a reason of the check, and never outputs.
-An export has a bundle or a failure, never both. Whether what the controller saw is true, the
-records cannot know.
+`code-failed`, `time-limit`, `files`, `evidence`, `data-changed` and `system`, together with a result in which
+any field may be empty. **The call says for which state it was made:** the result is SQL `NULL` before a run,
+and for a run a JSON object, `{}` when nothing is known. If this does not fit the state that is found behind
+the lock, the call is refused. So a failure that was meant for a waiting export cannot end a run that was
+reserved meanwhile. It never takes a reason of the check, and never outputs. An export has a bundle or a
+failure, never both. Whether what the controller saw is true, the records cannot know.
 
 The records keep what was seen of Job and pod for every run that failed, the evidence if it was read,
 and for a failed check also the outputs and all findings.
@@ -1133,7 +1112,7 @@ order and none twice, times in UTC, lists in a fixed order.
 |---|---|
 | `version` | 1 |
 | `export` | the row of `export`, with the SHA-256 of the code instead of the code |
-| `execution` | the row of `execution`: audit file, data, hash of the template, deadline |
+| `execution` | the row of `execution`: audit file, image, data, hash of the template, deadline |
 | `result` | the row of `result`: Job, pod, addresses, exit status, times, data after the run, with the SHA-256 of the evidence instead of the evidence |
 | `checker_sha256` | the hash of the checker |
 | `outputs` | number, name, size and SHA-256 of each file, by number |
@@ -1159,7 +1138,9 @@ Nothing deletes records, and the chart has no option for it. **They also keep wh
 left**: the outputs of exports that failed the check or were rejected, and their evidence. When
 the volume is full, nothing can be recorded, so nothing starts and nothing is released.
 
-**The backup** runs every hour, one at a time (`concurrencyPolicy: Forbid`):
+**The backup** runs every hour, and when an operator starts it. Before anything else it takes a lock (`flock`)
+on a file of its volume, and holds it to the end. So each run waits for the one before it, also when an operator
+started one of them, which `concurrencyPolicy: Forbid` does not count.
 
 1. As `airlock_backup`, it reads the newest generation, the time and the size of the database.
 2. It makes room: while the volume has less free space than one and a half times that size, it
@@ -1173,21 +1154,22 @@ the volume is full, nothing can be recorded, so nothing starts and nothing is re
 7. It keeps the last two dumps, and the last one of each of the last 7 days that have one. Records
    are only ever added, so a newer dump has everything that an older one has.
 
-A failure at any step leaves the earlier dumps as they are.
+A failure at any step leaves the last two dumps. The daily ones stay while there is room.
 
 **Without a backup of the newest generation that began within the [limit](#limits), no file is
 delivered.** Everything else goes on, a withdrawal above all. The review list shows the age of the last
 one, or that there is none, so a failing backup is seen by people.
 
-- After turning on and after a recovery the first backup has to be made before the first delivery.
-  [Turn on](#turn-on) and [Restore](#restore) have the command.
+- **After each turning on, the page stays away until a new backup was made.** The steps under
+  [Turn on](#turn-on) hold this. The database alone would still take a note from before, within the limit.
 - A note that came back with a restored dump is of an older generation, and so is a backup that was
   running during the recovery. Neither counts.
 
-**What a disaster costs.** When the data volume is lost, everything after the newest dump is lost,
-deliveries and withdrawals included: an hour when the backup works, and at most the limit when it does not.
-This is accepted for synthetic data. Copying dumps to another place is the operator's task. They hold
-outputs that nobody released, so that place needs the protection of the TRE.
+**What a disaster costs.** When the data volume is lost, everything since the start of the newest verified dump
+is lost, deliveries and withdrawals included: a little over an hour while the backup works. **While it fails
+there is no bound**, because runs and withdrawals go on. The limit is on the age of the backup at a delivery,
+not on this loss. This is accepted for synthetic data. Copying dumps to another place is the operator's task.
+They hold outputs that nobody released, so that place needs the protection of the TRE.
 
 ### After a restore
 
@@ -1202,15 +1184,14 @@ of a reviewer, a run. So nothing is taken on trust.
 - **What was unfinished, in review, or approved and never delivered becomes `void`.** A new submission, a
   new run and a new review are needed. What was `failed`, `rejected`, `withdrawn`, `released` or
   `expired` stays that.
-- No Job is adopted. The first sweep deletes all Jobs and closes all run roles, because
-  none belongs to an execution that is `running`.
+- No Job is adopted. The first sweep closes all run roles and deletes all Jobs, because none belongs to an
+  execution that is `running`.
 - Submissions in the TRE database that were already taken in, but are missing in the dump,
   are lost with their export. Those still in the table are taken in as new.
 
-**What remains readable of an export from before a recovery:** everything, and nothing can be done with it.
-A reviewer can open its bundle, which makes a new view, and sees every decision. The requester sees its id,
-day, state and word. Nobody can run it, decide on it, or download it, also not a `released` one whose time
-was not over.
+**An export from before a recovery stays readable, and nothing can be done with it.** A reviewer can open its
+bundle, which makes a new view, and the requester sees its id, day, state and word. Nobody can run it, decide on
+it, or download it, also not a `released` one whose time was not over.
 
 A rollback of the volume itself, for example to a storage snapshot, keeps the system identifier. The
 database cannot see it, so the operator has to call `recover`. A dump has no roles, because PostgreSQL
@@ -1222,8 +1203,8 @@ One process, `replicas: 1` with `Recreate`. It holds an advisory lock in the air
 database, so a second one does nothing. It makes a pass every 10 seconds, and has the
 [reaper](#database-roles) as a second thread:
 
-1. **Sweep.** Every Job in `tre-run` and every row in `claim`, `collection` and `output`
-   that belongs to no `running` execution is deleted, and its roles are closed.
+1. **Sweep.** For every Job in `tre-run`, every row in `output` and every open run role that belongs to no
+   `running` execution, it closes the roles first and then deletes Job and row.
 2. **Take in** the submissions, then ask for the budget to be reset.
 3. **Start** exports while the limits allow and the newest generation is sealed. The oldest waiting
    export whose requester has no run goes first.
@@ -1234,39 +1215,41 @@ database, so a second one does nothing. It makes a pass every 10 seconds, and ha
 more, when its Job has ended or is gone, or when its deadline has passed. That `run` ended with status
 0 means nothing yet: the collector still has to write.
 
-**With a row in `collection`,** the order is fixed, because each step makes the next one trustworthy:
+Then it does this, in this order, because each step makes the next one trustworthy:
 
-1. Close both roles.
-2. Send the end mark and read the evidence with the pod's addresses, until it is complete or the
-   time for it is over.
-3. Read the claim, the collection, the outputs and the newest generation, and the export and its
-   reservation again from the records.
-4. Read Job and pod again and compare **what ran with what was reserved**:
-   - one pod in all, owned by the Job `run-<execution>`; its UID in the claim and in the collection;
-   - the hash of its spec, without `nodeName`, is `template_sha256`;
-   - generation, entrypoint and code hash of the claim are those of the reservation and the
-     export;
-   - as many outputs as the collection says;
-   - `run` ended with status 0, no container was restarted, and `collect` has not ended. **So
-     nobody else had the address while the log was read.** If it has ended, the evidence is thrown
-     away.
-5. Judge the evidence, apply the check, and call `finish`.
-
-**Without a row in `collection`,** or when something above does not hold, it calls `fail`. The first
-line that fits gives the reason:
+1. Close both roles, however the run ended, also when there is no Job.
+2. Read Job and pod, the claim, the collection and the newest generation, and the export and its reservation
+   again from the records.
+3. **Only with a row in `collection`:** send the end mark and read the evidence with the pod's addresses, until
+   it is complete or the time for it is over. Then read the outputs, and Job and pod a second time.
+4. Go through the table below. The first line that fits gives the reason, and it calls `fail`. If none fits, it
+   applies the check and calls `finish`.
+5. Delete the Job and the rows in `output`. The claim and the collection stay with their
+   [roles](#database-roles).
 
 | What was seen | Reason |
 |---|---|
-| the pod's `status.reason` is `DeadlineExceeded` | `time-limit` |
+| the pod's `status.reason` is `DeadlineExceeded`, or its `startTime` is `airlock.run.maxSeconds` or more ago | `time-limit` |
 | the newest generation is not the reserved one | `data-changed` |
+| the deadline of the reservation has passed | `system` |
 | no row in `collection`; a claim; `run` ended with another status than 0 | `code-failed` |
 | no row in `collection`; `collect` ended with status 3 | `files` |
 | no row in `collection`, whatever else | `system` |
-| step 4 found a difference | `system`, and the detail names the field, never a value |
+| what ran is not what was reserved, see below | `system`, and the detail names the field, never a value |
 | the evidence cannot be read, is not complete, or has something that is not supported | `evidence` |
 
-The deadline is read from the pod, because the Job only says `BackoffLimitExceeded`. At the end
-the controller deletes the Job and the rows.
+The time limit is read from the pod, because the Job only says `BackoffLimitExceeded`. When a server does not
+answer, nothing is concluded: the run is held, and the next pass tries again. After the deadline of the
+reservation it is `system`. That a Job or a pod is not there is an answer.
+
+**What ran is what was reserved** when all of this holds:
+
+- one pod in all, owned by the Job `run-<execution>`; its UID in the claim and in the collection;
+- in both readings of the pod: the same UID and the same addresses, `run` ended with status 0, `collect` runs,
+  no container was restarted, and the pod is not being deleted. Otherwise the evidence is thrown away;
+- the hash of its spec, without `nodeName`, is `template_sha256`;
+- generation, entrypoint and code hash of the claim are those of the reservation and the export;
+- as many outputs as the collection says.
 
 **After a crash of the controller:**
 
@@ -1301,11 +1284,11 @@ finding, and exceptions are logged by type only.
 | `POST /views/<view>/approve` | the reviewer of that view | an approval, with a reason |
 | `GET /oauth_callback`, `/healthz`, `/style.css` | everyone | login, probe, layout |
 
-Everything else is 404, also what belongs to somebody else. **No `GET` writes a record**, so
-neither a prefetch nor a picture on another page can. A URL has no file name in it,
-because the Ingress may log URLs. The log may also get the code of a login. It works once, for
-a short time, and only together with the page's own token. The page logs method, path and status, and
-never a query, a form or a header.
+Everything else is 404, also what belongs to somebody else. **No `GET` writes a record**, so neither a prefetch
+nor a picture on another page can. A URL has no file name in it, because the Ingress may log URLs. Its log may
+also get the query of `/oauth_callback`. That is accepted: the Ingress is the platform's, so this chart cannot
+set what it logs, and a code works once, for a short time, and only with the page's own token. The page logs
+method, path and status, and never a query, a form or a header.
 
 **Every `POST`** has an `Origin` that is exactly the page's own, and one form in its body, of at most
 16 KiB, with each expected field once and no other. One field is the form token: an HMAC of
@@ -1347,20 +1330,20 @@ Purpose, code, outputs, their names and the texts of reviewers are only inside a
 
 1. where it stands: state, each decision with reviewer, word, reason and time, the end of the review or
    of the window; the requester's earlier exports, as in the review list;
-2. requester, times, purpose, image, data;
+2. requester, times, purpose, data, and `execution.image`, which is the image that ran and not the chart's;
 3. the flags;
 4. the whole code, and its hash;
 5. every statement in its order, with rows, returned expressions and tables;
 6. every output, and its hash;
 7. the line "No automated review";
-8. the form, with what the state allows: approve and reject while `in review`, reject while the window
-   is open, and nothing otherwise.
+8. the form, with what the state allows: approve and reject while `in review`, reject while the window is open,
+   and nothing otherwise. A view that carries a decision has no form. Where a rejection is still possible, it
+   has a button that opens a new view.
 
 Parts 2 to 7 are the reviewed part, which the view's hash covers. Parts 1 and 8 change with time and
 are not in it.
 
-There is one decision at a time, and no link that decides. The reason stays in the records and in the
-views. The form says that the requester sees only the word.
+The form says that the requester sees only the word, and not the reason.
 
 **Views and deliveries are permissions, on record before anything is sent.** They do not prove that
 somebody read, or that a file arrived. The other direction holds: nothing was shown or sent without a
@@ -1376,9 +1359,8 @@ own [unit](#order-of-delivery), together with its contract. That has to keep the
 - **Everything it reads was written by the requester**, who may address the model. So its answer is
   untrusted text. It changes no state, flag or order, has no field for a recommendation, and the
   requester never sees it.
-- It reads only bundles that are `in review`, writes one result for each, once, and has a bounded
-  number of attempts on record. The record names the model, the input by hash, and what was left out.
-- The person never waits for it, and the view records whether its notes were shown.
+- It reads only bundles that are `in review`, writes one result for each, and names the model and the input by
+  hash. The person never waits for it, and the view records whether its notes were shown.
 - The model runs in this cluster and reaches nothing, and prompts are in no shared log.
 
 ## Threat model
@@ -1404,10 +1386,9 @@ and a program outside.
 | learn about a person from two releases that differ by one | the page lists the requester's earlier exports | accepted for this version |
 | exhaust the database, the nodes or the reviewers | budget, quota, the limit on exports | a session can already stop the database, on record |
 
-**A malicious reviewer** sees unreleased output and can approve what they should not. They cannot
-approve their own export, change what was submitted, or act without a record. Together with a requester
-they can release whatever passes the check. **A careless reviewer** is helped by the flags, by code that
-is never folded away and by one decision at a time. Their free text reaches no requester.
+**A malicious reviewer** sees unreleased output and can approve what they should not. They cannot approve their
+own export, change what was submitted, or act without a record. Together with a requester they can release
+whatever passes the check. **A careless reviewer** is helped by the flags and by code that is never folded away.
 
 **What a component can do when an attacker controls it:**
 
@@ -1416,8 +1397,6 @@ is never folded away and by one decision at a time. Their free text reaches no r
 | Page | show and send every record, unreleased outputs included; record views and decisions under any reviewer's name | reach the TRE data; change or remove a record; start code; deliver a file without an approval on record |
 | Controller | read the TRE data; read the credentials of current runs in their Jobs; create and delete Jobs in `tre-run`, of the one admitted form; record a false run with false evidence and outputs | decide or deliver; run another image or command; send anything outside. What it forges still goes to a person |
 | Backup | read all records | write any of them, but for a false note of a backup |
-| Airlock Postgres | everything about the records | reach anything: it connects to nothing |
-| Run pod | what the submitted code can do | see the first table |
 
 The controller, the page and the airlock Postgres are therefore inside the trust boundary,
 beside the hub, the session image, the nodes, the audit volume and the administrators.
@@ -1435,10 +1414,9 @@ The unit that needs a change makes it, in the chart and in `docs/tre-hub.md`:
   membership beside `tre_reader`. "Read-only by grants" gets this one exception, and live
   test 6 expects one table that a session can insert into and not read.
 - **The hub** has a second OAuth service, and researchers get one more scope.
-- **The Network table** gets the peers [above](#network).
-- **The database bootstrap** creates the schema `airlock` with the tables, functions and
-  roles of this page, seals a closed load, and sets the login of `tre_owner` as under
-  [The data](#the-data). `roles.sql` no longer gives that login by itself.
+- **The database bootstrap** creates the schema `airlock` with the tables, functions and roles of this page,
+  seals a closed load and its own fixture, and sets the login of `tre_owner` as under [The data](#the-data).
+  `roles.sql` no longer gives that login by itself.
 - **With the airlock off**, the bootstrap takes the login of `tre_airlock` and the membership of
   `tre_submitter` from every session role, closes and drops every run role, and empties
   `submission`, `claim`, `collection` and `output`. `tre_owner` has its login as today. If the schema is
@@ -1447,8 +1425,8 @@ The unit that needs a change makes it, in the chart and in `docs/tre-hub.md`:
 - **"Durable, access-controlled evidence storage arrives with the airlock"** becomes: the
   evidence of every run that was collected is in the airlock's records. The log of sessions stays on
   the audit volume.
-- **CLAUDE.md** names this page as part of the contract of `charts/tre`. Its rules on
-  sealing stay. The rule on the log pipeline names all pods of both new namespaces.
+- **CLAUDE.md** names this page as part of the contract of `charts/tre`. The rule on the log pipeline names all
+  pods of both new namespaces.
 
 ## Values and secrets
 
@@ -1456,7 +1434,7 @@ The unit that needs a change makes it, in the chart and in `docs/tre-hub.md`:
 airlock:
   enabled: false
   drain: false            # true: no new work, and running work is ended
-  domain: ""              # charts/apps: tre-airlock.<global.domain>
+  domain: ""              # charts/apps: tre.domain with tre-airlock as its first label
   reviewers: []           # at least one, each also in allowedUsers
   dataSize: 20Gi
   backupSize: 80Gi
@@ -1479,9 +1457,11 @@ airlock:
   [unit](#order-of-delivery) that first uses it.**
 - The rules of the other secrets apply: at least 32 characters, no space or line break,
   either `useSecretsFile` or `useExistingSecrets`, and the existing `sops-guard.yml`.
+- **Each pod checks the keys that it uses before it starts**, in both modes, as the hub's `read_secrets` and the
+  database bootstrap do. The chart can check only the SOPS values: a render sees nothing of a Secret that exists
+  already.
 - Each pod gets only the keys that it uses. Nobody may create a pod in `tre-airlock`, so
   no one can mount the others. `tre-run` has no Secret.
-- The airlock Postgres has no superuser password, so there is no key for one.
 
 ## Guards
 
@@ -1489,16 +1469,15 @@ With `airlock.enabled`, `charts/tre` refuses to render when:
 
 - `reviewers` is empty, or has a name twice or one that is not in `allowedUsers`;
 - `dataClassification` is not `synthetic-and-open-only`;
-- `domain` is missing or no lower-case host name, equals the hub's `domain` or
-  `existingHubHost`, or one of it and the hub's `domain` is below the other;
+- `domain` is missing or no lower-case host name, or equals `existingHubHost`; or it is no sibling of the hub's
+  `domain`: without the first label of each, the two are not equal, or the first labels are;
 - `drain` or `enabled` is not a boolean;
 - `run.maxSeconds` is not a whole number from 60 to 14400; one of the three limits of
   `run.resources` is missing, is no quantity, or is zero;
 - `dataSize` is below 20Gi, or `backupSize` below four times `dataSize`;
-- a secret is missing or weak;
-- Kubernetes is older than 1.30, the first version with ValidatingAdmissionPolicy in its
-  stable API. An offline render compares `.Capabilities.KubeVersion`, because it does not
-  know the kinds of a cluster.
+- a secret in the SOPS file is missing or weak;
+- Kubernetes is older than 1.30, the first version with ValidatingAdmissionPolicy in its stable API. An offline
+  render compares `.Capabilities.KubeVersion`.
 
 **A key under `airlock` that this page does not list is refused**, with the airlock on or
 off. Each rule also holds when Helm skips the schema of the values. All guards of the hub
@@ -1516,57 +1495,62 @@ Outside `charts/tre`, and in place before the airlock is turned on:
 
 **Unit tests** render the chart and run the pure parts:
 
-- Every guard. Every row of the Network table against the rendered policies, both ways, and
-  no policy besides. Security context, image, mounts and variables of every pod. The Role,
-  word for word. No Secret and no claim in `tre-run`. The quota of zero while draining. Nothing
-  rendered while the airlock is off. The rendered `apps` without a secret.
+- Every guard, and the hosts `review.other.example` and `review.extra.lab.example` beside the hub
+  `tre.lab.example`. Every program that reads a secret, with a weak and a missing one.
+- Every row of the Network table against the rendered policies, both ways, and no policy besides. Security
+  context, image, mounts and variables of every pod. The Role, word for word. No Secret and no claim in
+  `tre-run`. The quota of zero while draining. Nothing rendered while the airlock is off. The rendered `apps`
+  without a secret.
 - The PodTemplate and both policies; neither text of a command has the form `$(NAME)`.
 - The check, against [every case](tre-airlock-check-cases.md).
-- The evidence parser: one case for each rule under [Evidence](#evidence), and a statement with a line
-  that looks like a record.
-- The page: **each text comes back from what is visible**, for spaces and blank lines everywhere, line
-  ends of both kinds, controls, bidirectional marks, combining characters, markup, and markers that
-  stand in the text. Each path for each kind of user. Each rule for a `POST`, and an expired login. No
-  query, form or header in the log.
+- The evidence parser: one case for each rule under [Evidence](#evidence), and a statement with a line that
+  looks like a record.
+- The page: **each text comes back from what is visible**, for spaces and blank lines everywhere, line ends of
+  both kinds, controls, bidirectional marks, combining characters, markup and markers. Each path for each kind
+  of user. Each rule for a `POST`, and an expired login. No query, form or header in the log.
 
-**Docker integration tests**, beside `verify_postgres.py` and `verify_hub.py`. Each starts from the
-volumes that the previous unit left, with the airlock on:
+**Docker integration tests**, beside `verify_postgres.py` and `verify_hub.py`. Each starts from the volumes that
+the previous unit left, with the airlock on, and uses the grants of the chart. A suite grows with the units, see
+[Order of delivery](#order-of-delivery):
 
-- `verify_airlock_tre_db.py`: the grants of every role in this page and nothing beyond them; the
-  budget and its two conditions. **Loads:** a writer that is held open over the close, a login that is
-  still starting, a late close of an earlier number, a second open, a restart in the middle, a claim
-  beside an open in both orders, a claim before the seal. **Evidence**, against the real log: every
-  supported and refused statement, a rotation, a first file that is gone, a cut line, a crash and a
-  restart of the server, 100 MB of foreign traffic, 1000 refused logins by another session, and no
-  copy of a statement in the log after ten readings.
-- `verify_airlock_records.py`: every state; every refusal in [Operations](#operations), above all a
-  failed check given to `finish`, a reason that does not fit the state, and changed bytes; **each
-  pair of `reserve`, `finish`, `fail`, `approve`, `reject`, `deliver` and `recover` with two connections, in
-  both orders of commit**; both sides of the
-  end of a window; a withdrawal without a backup; [every route](#what-the-requester-sees) of the
-  requester just before, at and after a cutoff; no role can write a table. **Backup and recovery:** a
-  dump that was cut in half gets no name and no note; a volume without room keeps the last two; a
-  restored dump gives the same manifests, refuses all until `recover`, and delivers nothing before a
-  new backup; a restored note, a backup during a recovery, and a repeated `recover` do not count.
-- `verify_airlock_job.py`, with k3s in one container, on the oldest and the newest supported
-  version, with the controller's service account: the Job as written is admitted; each field that is
-  changed, added or left out is refused, in a Job and in a pod created directly; a quota of zero
-  refuses even the pod as written; the spec of the running pod gives the hash of the template; the
-  hash of code with `$(PGPASSWORD)`, `$$(`, quotes and no last line feed; an empty log after a write to
-  `/proc/1/fd/1`; every case of the collector; a second start of `run` and of `collect`.
+- `verify_airlock_tre_db.py`: the grants of every role in this page and nothing beyond them; the budget and its
+  two conditions. **Loads:** a writer that is held open over the close, a login that is still starting, a late,
+  a repeated and an empty close, a second open, a restart in the middle, the first generation with and without
+  the fixture and with data from before, a claim before the seal, and beside an open in both orders. **A second
+  launcher** whose login waits while the role is closed, its rows are swept and the role is dropped.
+  **Evidence**, against the real log: every supported and refused statement, a rotation, a first file that is
+  gone, a cut line, a crash and a restart of the server, 100 MB of foreign traffic, 1000 refused logins by
+  another session, and no copy of a statement in the log after ten readings.
+- `verify_airlock_records.py`: every state; every refusal in [Operations](#operations); **each pair of
+  `reserve`, `finish`, `fail`, `approve`, `reject`, `deliver` and `recover` with two connections, in both orders
+  of commit**, and a `fail` for a waiting export behind a `reserve`; both sides of the end of a window;
+  [every route](#what-the-requester-sees) of the requester just before, at and after a cutoff, also for a review
+  that ends by itself; no role can write a table. **Backup and recovery:** two backups started together; a dump
+  that was cut in half gets no name and no note; a volume without room keeps the last two; a restored dump gives
+  the same manifests, refuses all until `recover`, and delivers nothing before a new backup; a restored note, a
+  backup during a recovery, and a repeated `recover` do not count.
+- `verify_airlock_job.py`, with k3s in one container, on the oldest and the newest supported version: the Job as
+  written is admitted; each field that is changed, added or left out is refused, in a Job and in a pod created
+  directly; a quota of zero refuses even the pod as written; the spec of the running pod gives the hash of the
+  template; the hash of code with `$(PGPASSWORD)`, `$$(`, quotes and no last line feed; an empty log after a
+  write to `/proc/1/fd/1`; every case of the collector; a second start of `run` and of `collect`.
 - `verify_airlock_controller.py`: one export from submission to bundle; every line of the tables of
-  [reasons and crashes](#the-controller) and each outage there; a lost answer to the create, with and
-  without a Job, and to `finish`; a pause before and after the collector's `COMMIT`; the code of
-  another export with its own right hash; a PodTemplate that changes between reservation and create.
-- `verify_airlock_page.py`, in Chromium and Firefox: hub, page and database. The login on another host
-  and back, a callback that is used twice, a logout, a reviewer who is removed while a view is open;
-  view, decision, download and each refusal; a lost reply to a decision and to a delivery.
+  [reasons and crashes](#the-controller), and each outage there; a load that opens while the Job waits; a
+  collector that has ended while the API still says that it runs; a lost answer to the create, with and without
+  a Job, and to `finish`; a pause before and after the collector's `COMMIT`; the code of another export with its
+  own right hash; a PodTemplate that changes between reservation and create.
+- `verify_airlock_page.py`, in Chromium and Firefox: hub, page and database. The login on another host and back,
+  a callback that is used twice, a logout, a reviewer who is removed while a view is open; view, decision,
+  download and each refusal; a bundle that is opened after the chart got another image; a lost reply to a
+  decision and to a delivery.
 
 ### Live tests
 
-Against a deployed airlock with synthetic data, as two logged-in people: a researcher and a
-reviewer. Before unit 6, results are read from the database, and what a test says about the page waits
-for that unit. The parts that need no browser extend `live_check.py`.
+Against a deployed airlock with synthetic data, as three logged-in people: a researcher and two reviewers.
+**Tests 18 and 19 void approvals and end runs, so they are done only on an installation of its own whose state
+is synthetic and disposable, and before anybody else has access.** Before unit 6, results are read from the
+database, and what a test says about the page waits for that unit. The parts that need no browser extend
+`live_check.py`.
 
 1. A counts-by-year program goes from `psql` in a session to a file on the researcher's
    computer. The hash of the file is the one that the reviewer saw.
@@ -1595,11 +1579,11 @@ for that unit. The parts that need no browser extend `live_check.py`.
 10. The researcher sees no hash, output, name, size, exit status or time before the approval,
     on any path. An export is 404 until the next full hour, also when it was decided before, and
     a failure shows only after the next full hour.
-11. A person who is no reviewer gets 404 for a review, and the reviewer for their own export. A decision
-    without the page's `Origin`, without the form token, with the view of another reviewer or after the
-    login was revoked is refused. A page on another host of the domain cannot open a view.
-12. Another researcher gets 404 for an approved export, and a page on another host cannot cause a
-    delivery. After a rejection of an approved export the next download fails, also while the backup is
+11. A person who is no reviewer gets 404 for a review, and the reviewer for their own export. A decision without
+    the page's `Origin`, without the form token, with the view of the second reviewer or after the login was
+    revoked is refused. A page on another host of the domain cannot open a view.
+12. A reviewer, on the pages of a requester, gets 404 for an approved export, and a page on another host cannot
+    cause a delivery. After a rejection of an approved export the next download fails, also while the backup is
     suspended.
 13. The SQL on the page is that of the audit volume for this execution, statement for
     statement, compared by an operator.
@@ -1615,8 +1599,9 @@ for that unit. The parts that need no browser extend `live_check.py`.
     nothing starts, and afterwards `tre_owner` cannot log in.
 18. The newest backup, restored as under [Restore](#restore): same manifests, no delivery before
     `recover` and a new backup, and none of an old approval ever.
-19. [Turn off](#turn-off) during a run: no pod is left before the policies of the run go, and
-    a pod started by hand in `tre-run`, equal to the template, is refused afterwards.
+19. [Turn off](#turn-off) during a run: no pod is left before the policies of the run go, and a pod started by
+    hand in `tre-run`, equal to the template, is refused while it drains and after the last sync. Turned on
+    again soon, the page stays away until a new backup was made.
 20. The certificate of the page is issued while its namespace enforces `restricted`.
 
 ### Before real data
@@ -1624,16 +1609,14 @@ for that unit. The parts that need no browser extend `live_check.py`.
 The guard on `dataClassification` is removed by a pull request of its own, which nobody
 merges before all of this holds:
 
-- all live tests passed on the versions and the configuration that are deployed, and their
-  record is linked;
+- all live tests passed on the versions and the configuration that are deployed, tests 18 and 19 on a disposable
+  installation with the same, and their record is linked;
 - the custodian has accepted the [accepted risks](#threat-model) in writing;
 - the four points below are confirmed;
 - backups are copied off the cluster, and one was restored;
 - traffic between nodes is encrypted, because the page and the hub speak HTTP inside the
   cluster;
 - the login has the dedicated identity provider that the hub's contract asks for.
-
-A model is not needed for it.
 
 ### Owner to confirm before real data
 
@@ -1649,34 +1632,33 @@ custodian, before real data.**
 
 ## Order of delivery
 
-One pull request each. The rule: **nothing becomes reachable before its guard exists, and no
-value, secret, quota, network peer or test exists before the unit that first uses it.**
-`airlock.enabled` can stay off in any unit. With it on, moving from one unit to the next is a sync: the
-bootstraps bring new tables and grants to the existing volumes when their pods restart, before
-any client connects.
+One pull request each. The rule: **nothing becomes reachable before its guard exists, and no value, secret,
+quota, network peer or test exists before the unit that first uses it.** Suites and live tests are cumulative: a
+unit runs what the units before it brought, and adds what its row names. `airlock.enabled` can stay off in any
+unit. With it on, moving from one unit to the next is a sync: the bootstraps bring new tables and grants to the
+existing volumes when their pods restart, before any client connects.
 
 | Unit | Brings | Verified by | After it |
 |---|---|---|---|
-| 1. Frame | `enabled`; both namespaces with default deny; the quota of `tre-run` at zero; `charts/apps`, `charts/argo`, `charts/monitoring`, CLAUDE.md; what stays when it is turned off | unit tests; in k3s, a Job and a pod are refused | two sealed, empty namespaces |
-| 2. Records | `dataSize`, `backupSize`; airlock Postgres, tables, all functions, backup; the three passwords. No login role has `EXECUTE` on anything but `note_backup` | `verify_airlock_records.py`, with grants that the test makes | a database that nobody uses, and its backups |
-| 3. Submission | `drain`; `submission`, `reset_budget`, the change of the broker; the controller with intake only; its password for the TRE database, its network rows, its grants on `take_in` and `fail` | `verify_airlock_tre_db.py`, `verify_postgres.py`; live test 3 | exports wait as `submitted` |
-| 4a. Run: database | run roles, `claim`, `collection`, `output`, generations of the data, `run_log`, the parser, the reaper, the sweep of rows and roles | `verify_airlock_tre_db.py` | no Job exists yet |
-| 4b. Run: template | `run.*`; PodTemplate, both admission policies, network policy `run`, launcher, collector. The quota stays at zero | unit tests; `verify_airlock_job.py`, with its own quota and a database of fixtures | nothing can start |
-| 4c. Run: execution | the controller's Role, the quota with its totals, the grant on `reserve`, starting, finishing and the sweep of Jobs | `verify_airlock_controller.py`; live tests 4 to 7, 14 to 17, 19 | programs run. A run that fails has its real reason. One that would go on to the check ends with `system` |
-| 5. Check and bundle | check and its cases, the grant on `finish` | unit tests, `verify_airlock_controller.py`; live test 8 | exports wait `in review` |
-| 6. Review | `domain`, `reviewers`; the hub's service and its token, the page, flags, lists and views, grants on `own_exports`, `open_view` and `reject` | `verify_airlock_page.py`, `verify_hub.py`; live tests 2, 4, 7, 9 to 11, 13, 20 | exports can be rejected, and nothing can be approved |
-| 7. Release | approval and download, with the grants on `approve` and `deliver` | `verify_airlock_page.py`; live tests 1, 12, 18 | the airlock works |
+| 1. Frame | `enabled`; both namespaces with default deny; the quota of `tre-run` at zero; `charts/apps`, `charts/argo`, `charts/monitoring`, CLAUDE.md; what stays when it is turned off | unit tests; in k3s, a Job and a pod are refused; default deny, and what stays after turning off | two sealed, empty namespaces |
+| 2. Records | `dataSize`, `backupSize`; airlock Postgres, tables, all functions, backup; the three passwords. No login role has `EXECUTE` on anything but `note_backup` | `verify_airlock_records.py`, on SQL fixtures, with grants that the test makes; the shipped ones by themselves | a database that nobody uses, and its backups |
+| 3. Submission | `drain`; `submission`, `reset_budget`, the change of the broker; the controller with intake only; its password for the TRE database, its network rows, its grants on `take_in` and `fail` | `verify_airlock_tre_db.py`: `submission`, the budget, the broker, intake and their grants; `verify_postgres.py`; live test 3 | exports wait as `submitted` |
+| 4a. Run: database | run roles, `claim`, `collection`, `output`, generations of the data, `run_log`, the parser, the reaper, the sweep of rows and roles | `verify_airlock_tre_db.py`: the rest, with rows made by the test for the sweep | no Job exists yet |
+| 4b. Run: template | `run.*`; PodTemplate, both admission policies, network policy `run`, launcher, collector. The quota stays at zero | unit tests; `verify_airlock_job.py`, with its own quota, a database of fixtures and a Role that the test makes | nothing can start |
+| 4c. Run: execution | the controller's Role, the quota with its totals, the grant on `reserve`, starting, finishing and the sweep of Jobs | `verify_airlock_controller.py`: real failures, crashes, outages, and `system` in place of a check. `verify_airlock_job.py` with the shipped Role. Live tests 4 to 7, 14 to 17, 19, what they say about the page excepted | programs run. A run that fails has its real reason. One that would go on to the check ends with `system` |
+| 5. Check and bundle | check and its cases, the grant on `finish` | unit tests; `verify_airlock_controller.py`: a bundle on record, and a lost reply to `finish`; live test 8 | exports wait `in review` |
+| 6. Review | `domain`, `reviewers`; the hub's service and its token, the page, flags, lists and views, grants on `own_exports`, `open_view` and `reject` | `verify_airlock_page.py`: login, visibility, views, a rejection and its lost reply, and that approval and download are refused; `verify_hub.py`; live tests 2, 4, 7, 9 to 11, 13, 20, with the second reviewer | exports can be rejected, and nothing can be approved |
+| 7. Release | approval and download, with the grants on `approve` and `deliver` | `verify_airlock_page.py`: approval, download and their lost replies, the cutoff with an approved export; live tests 1, 12, 18, and 19 again with an approved export | the airlock works |
 | 8. Agent, optional | the agent, its table, values, secret, policy and role | tests with a stub that lies, never ends or never answers | notes of a model |
 | 9. Real data | the guard on the classification, the status of this page | [Before real data](#before-real-data) | the custodian decides |
 
 - **No file can leave before unit 7.** Two things cross the border from unit 6 on, on purpose and with all
   their rules: a reviewer sees unreleased output, and the requester sees state and word.
 - Approval and delivery come together, so no approval from a test waits for downloads to begin.
-- An export that ended with `system` before unit 5 stays failed.
 
 ## Operating
 
-The commands use these two functions:
+The commands use two functions:
 
 ```bash
 tre_psql() { kubectl -n tre-data exec tre-postgres-0 -c postgres -- psql -U postgres -d tre "$@"; }
@@ -1685,44 +1667,59 @@ airlock_psql() { kubectl -n tre-airlock exec airlock-postgres-0 -c postgres -- p
 
 ### Turn on
 
+The steps are the same for the first and for each later time. **Values reach `tre` only through `apps`, so sync
+that first.**
+
 1. Sync `argo` and `monitoring`, and check that both exclusions are live, as for the hub.
-2. Add the DNS record of the page. Add the secrets, in the SOPS file or, with
-   `tre.useExistingSecrets`, in the three Secrets. In that case sync the two new namespaces
-   first, as step 6 of the hub's guide does for its own.
-3. Set `tre.airlock.enabled: true` with its values and sync `tre`. **The hub and the TRE
-   database restart**, so choose a time without sessions.
-4. Close the load that is open, see [Load data](#load-data). Until then no export starts. With the
-   test fixture it is sealed already.
-5. Make the first backup. Until then no file is delivered:
+2. Add the DNS record of the page. Set `tre.airlock` with its values, `enabled: true` **and `drain: true`**.
+   With `tre.useSecretsFile`, add the secrets to the SOPS file and sync `apps`. With `tre.useExistingSecrets`,
+   go as in step 6 of the [hub's guide](tre-hub.md#enable-the-hub):
 
    ```bash
-   kubectl -n tre-airlock create job --from=cronjob/airlock-backup airlock-backup-first
-   kubectl -n tre-airlock wait --for=condition=complete --timeout=15m job/airlock-backup-first
+   # appAutoSync.tre: false is set together with tre.airlock
+   argocd app sync apps
+   argocd app sync tre --resource :Namespace:tre-airlock --resource :Namespace:tre-run
+   # create tre-airlock/tre-airlock-secrets, add the new keys to the two Secrets of the hub,
+   # remove appAutoSync.tre and sync apps
    ```
 
-6. Researchers start a new session, which has the right to submit.
-7. Run the live tests.
+3. Sync `tre`. **The hub and the TRE database restart**, so choose a time without sessions.
+4. Close the load that is open, see [Load data](#load-data). Until then no export starts.
+5. Make a new backup, also when there are older ones. It ends well only after its note is on record:
+
+   ```bash
+   job=airlock-backup-$(date +%s)
+   kubectl -n tre-airlock create job --from=cronjob/airlock-backup "$job" &&
+   kubectl -n tre-airlock wait --for=condition=complete --timeout=30m "job/$job"
+   ```
+
+6. Only when that has succeeded, set `drain: false` and sync `apps` and `tre`. The page and the runs start.
+7. Run the [live tests](#live-tests), 18 and 19 on a disposable installation only. Then researchers start a new
+   session, which has the right to submit.
 
 ### Turn off
 
 A pod that still runs must never lose its policies. So there are two steps:
 
-1. Set `airlock.drain: true` and sync. The quota of `tre-run` goes to zero first, so nothing can start
-   any more. The page has no pod. The controller restarts, takes nothing in, ends every run with
-   `system`, deletes the Jobs and closes the roles. Wait until the first command returns, the next
-   four show nothing, and the last one shows 0:
+1. Set `airlock.drain: true`, and sync `apps` and `tre`. The quota of `tre-run` goes to zero first, so no new
+   pod is admitted. One that waited for a node can still start and claim until its roles are closed. The page
+   has no pod, and the backup goes on. The controller restarts, takes nothing in, ends every run with `system`,
+   closes the roles and deletes the Jobs. **The airlock is drained when this prints `DRAINED`**, and not before.
+   A command that fails prints it neither:
 
    ```bash
-   kubectl -n tre-airlock rollout status deployment/airlock-controller
-   kubectl -n tre-airlock get pods -l app=airlock-web
-   kubectl -n tre-run get quota tre-run -o jsonpath='{.spec.hard.pods}' | grep -v '^0$'
-   kubectl -n tre-run get jobs,pods
-   tre_psql -Atc "SELECT rolname FROM pg_roles WHERE rolname ~ '^tre_[rw]_' AND (rolcanlogin
-     OR EXISTS (SELECT FROM pg_stat_activity WHERE usename = rolname))"
-   airlock_psql -Atc "SELECT count(*) FROM airlock.export_state WHERE state = 'running'"
+   ( set -eu
+     kubectl -n tre-airlock rollout status deployment/airlock-controller --timeout=5m
+     quota=$(kubectl -n tre-run get quota tre-run -o jsonpath='{.spec.hard.pods} {.spec.hard.count/jobs\.batch} {.status.hard.pods} {.status.hard.count/jobs\.batch}')
+     left=$(kubectl -n tre-airlock get pods -l app=airlock-web -o name && kubectl -n tre-run get jobs,pods -o name &&
+       tre_psql -Atc "SELECT rolname FROM pg_roles WHERE rolname ~ '^tre_[rw]_' AND (rolcanlogin
+         OR EXISTS (SELECT FROM pg_stat_activity WHERE usename = rolname))" &&
+       airlock_psql -Atc "SELECT id FROM airlock.export_state WHERE state = 'running'")
+     echo "quota: $quota; left: $left"
+     [ "$quota" = "0 0 0 0" ] && [ -z "$left" ] && echo DRAINED )
    ```
 
-2. Set `airlock.enabled: false` and `airlock.drain: false`, and sync.
+2. Set `airlock.enabled: false` and `airlock.drain: false`, and sync `apps` and `tre`.
 
 | Goes | Stays, with `Prune=false,Delete=false` |
 |---|---|
@@ -1731,23 +1728,25 @@ A pod that still runs must never lose its policies. So there are two steps:
 | the controller's Role and service account | the quota at zero, both admission policies, their bindings and the PodTemplate |
 | logins and grants of the airlock in the TRE database | the volumes for records and backups |
 
-The exclusions in `charts/monitoring` always stay. Whoever skips the first step loses no seal: the
-bootstrap closes the roles, `default-deny` still holds, and a pod ends at its deadline. Its Job is deleted
-when the airlock is turned on again.
+The exclusions in `charts/monitoring` always stay. **Skipping the first step is not supported**: what is no
+longer rendered keeps its last state, so the quota would still admit pods. Whoever did it sets `enabled` and
+`drain` to true, waits for `DRAINED`, and goes on with step 2.
 
 **What was waiting:** a submission that was not taken in is deleted with the second step. An export on record
-stays, and its times go on. When the airlock is on again, one that waited for a run gets it, one in review can
-be decided, and an approval whose window is still open is good again, after a new backup. What stays may be
+stays, and its times go on. When the airlock is on again, see [Turn on](#turn-on), one that waited for a run
+gets it, one in review can be decided, and an approval whose window is open is good again. What stays may be
 deleted by hand once `tre-run` is empty, and the records only when nobody needs them.
 
 ### Load data
 
-Announce it: the database restarts, which ends the connections of all sessions. With the airlock on,
-a load as in the hub's guide has one command before it and two after it:
+Announce it: the database restarts, which ends the connections of all sessions. With the airlock on, a load as
+in the hub's guide has one command before it and two after it. A load can be open already, as after the first
+turning on. Then the first command prints its number, and the second one is left out:
 
 ```bash
-tre_psql -Atc "SELECT airlock.open_load()"      # prints the number of the load
-# the load job, as in the hub's guide
+tre_psql -Atc "SELECT generation FROM airlock.dataset WHERE sealed_at IS NULL AND dataset IS NULL"
+tre_psql -Atc "SELECT airlock.open_load()"      # prints the number of a new load
+# the load job, as in the hub's guide. Without it, if the data that is there is what you name
 tre_psql -c "SELECT airlock.close_load(<number>, '<dataset>', '<version>', '<vocabulary version>')"
 kubectl -n tre-data rollout restart statefulset/tre-postgres
 kubectl -n tre-data rollout status statefulset/tre-postgres
@@ -1766,10 +1765,16 @@ three are as sensitive as the data.
 
 ### Restore
 
-1. Scale the controller and the page to 0 and suspend the backup, with ArgoCD's automatic
-   sync of `tre` off.
-2. On the data volume, rename the old directory instead of deleting it. Start the airlock
-   Postgres. The bootstrap creates a new cluster with roles and an empty schema.
+1. Turn ArgoCD's automatic sync of `tre` off, scale the controller and the page to 0, and suspend the backup. A
+   Job that runs goes on, so wait until this prints nothing:
+
+   ```bash
+   kubectl -n tre-airlock get jobs -l app=airlock-backup -o jsonpath='{.items[*].status.active}'
+   ```
+
+2. Stop the airlock Postgres. On the data volume, rename the old directory instead of deleting it, or take a new
+   volume if it has no room for both. Start the airlock Postgres. The bootstrap creates a new cluster with roles
+   and an empty schema.
 3. Start a pod that mounts the backup volume read-only. Check that the SHA-256 of the dump is the one
    in its name.
 4. As `postgres`: `airlock_psql -c "DROP SCHEMA airlock CASCADE"`. Then stream the dump. Nothing is
@@ -1781,8 +1786,9 @@ three are as sensitive as the data.
        pg_restore -U postgres -d airlock --exit-on-error
    ```
 
-5. Compare the number of exports and the newest records with what is known, and write down the
-   gap: deliveries after the dump have no record.
+5. Restart the airlock Postgres, so that its bootstrap brings schema and grants to the state of the chart.
+   Compare the number of exports and the newest records with what is known, and write down the gap: deliveries
+   after the dump have no record.
 6. Read the newest generation and go on from it. Without this nothing works:
 
    ```bash
@@ -1790,9 +1796,8 @@ three are as sensitive as the data.
    airlock_psql -c "SELECT airlock.recover(<newest id>, '<what happened>')"
    ```
 
-7. Resume the backup and make the first one, as in step 5 of [Turn on](#turn-on). Until then no file is
-   delivered.
-8. Start the controller and the page.
+7. Resume the backup and make a new one, as in step 5 of [Turn on](#turn-on).
+8. When it has succeeded, start the controller and the page, and turn the automatic sync on again.
 
 ### Change a secret
 
@@ -1808,33 +1813,130 @@ The hub restarts itself for `airlock-api-token`. The next backup reads its new p
 
 ### Size the volumes
 
-Estimates: an export usually takes a few hundred kilobytes, and at most about 10 MB. Ten people with 10 of
-the largest a day fill 20 GiB in about three weeks. A dump of files that do not compress is as large as the
-records, and the backup volume holds two, room for the next one and some more. So it is four times the data
-volume. Enlarge both before 80 %:
+Estimates: an export usually takes a few hundred kilobytes, and at most about 10 MB. Ten people with 10 of the
+largest a day fill 20 GiB in about three weeks. The backup volume holds two dumps, room for the next one and
+some more, so it is four times the data volume. Enlarge both before 80 %:
 
 ```bash
 kubectl -n tre-airlock exec airlock-postgres-0 -c postgres -- df -h /var/lib/postgresql/data
 kubectl -n tre-airlock logs -l app=airlock-backup --tail=5   # each run ends with the space that is left
 ```
 
+## Notes for implementers
+
+This section is normative. It has what the reviews of this contract found easy to get wrong, by the
+[unit](#order-of-delivery) that has to get it right. The design was tried with a prototype. Where that was laxer
+than this contract, the note says so, and the contract holds.
+
+**Unit 2. Records**
+
+- The manifest must name each of its columns. The prototype takes whole rows (`to_jsonb`), so a column that a
+  later version adds would make every older bundle disagree with its text.
+- Each function that is about an export must refuse a null id. The prototype skips lock and state for it.
+- `finish` must refuse an empty list of addresses, a null in it, and an empty log. The prototype takes them.
+- Each function must take the time once, after its lock, and use it for what it allows and for the row that it
+  writes. Windows are half-open, 720 and 336 hours long. `first_delivery` is the smallest `delivery.at`. The
+  tests must have a transaction that waits across a deadline, and two recoveries around one.
+- `own_exports` must use `clock_timestamp()`, and one cutoff for the whole request, also when `deliver` waits
+  for a lock across the full hour.
+- The age of a backup must be tested as `now - 6 hours < begun <= now`, so that a clock that goes back cannot
+  extend it.
+- The start of a dump must be sent as a timestamp with its offset, `+00`, whatever the zone of the session.
+- After the rename the directory of the dumps must be synced, before the note.
+- The Jobs and pods of the backup must carry `app: airlock-backup`, also when an operator starts them.
+- A restore must fail when either side of its pipe fails, and must begin again with an empty schema.
+- The bootstrap must bring a restored schema and its grants to the state of the chart before any client
+  connects, because a dump from before an upgrade brings the old functions back.
+
+**Unit 3. Submission**
+
+- After a recovery the same submission can be in the dump and in the TRE database. Intake must look for its id
+  among all exports first, `void` ones included. Only a row that is not on record becomes a new export.
+- The controller must look at the current list again before it reserves, and fail the export of a removed person
+  with `system`, also after a time in which the airlock was off. An export that is reserved already goes on: for
+  this rule, the reservation is the start.
+
+**Unit 4a. Run: database and evidence**
+
+- The hub's `cancel_overdue`, `end_self_changed.sql` and `refuse_to_sessions` select `tre_s_`. They must cover
+  `tre_r_` and `tre_w_` too, with a test that has an overdue run beside a live session.
+- `U&` must be looked for in the raw text, before literals are removed. The prototype of the second revision
+  looked only outside of them, and `E'\''` hid it.
+- The parser must require exactly one writer connection, also with a row in `collection`, and must refuse a
+  connection of the reader that comes before the claim and is empty. The prototype accepts both.
+- Statements and plans must be matched within each connection, and then listed by their place in the log. The
+  prototype lists one connection after the other.
+- `pg_current_logfile()` gives a path. The reservation must keep its last part only. The last file must be
+  chosen among names of audit files, or another file in the directory makes a good reading fail.
+- The rule for `SET` is about the statement. It must match the whole name of the setting. A `SELECT` that calls
+  `set_config` is a query, has a plan and passes, and changes nothing that the evidence rests on.
+- Flags must be matched without regard to case. A function in `FROM` for which the plan has no name must be
+  shown as unknown and raise "other source". The prototype sees only nodes with a name.
+- The parser must have a version. A later one must give the same list for older evidence, or keep the older
+  parser for it.
+- Evidence of a failed run is kept only as far as it was read and is certainly of this pod. The detail must say
+  why bytes are missing, for example more than 4 MiB or a pod that is gone.
+
+**Unit 4b. Run: template**
+
+- Both containers must get `TRE_POD_UID` from `metadata.uid`, and name database, port, `sslmode` and
+  `channel_binding` themselves. `dnsPolicy: None` must have a nameserver, which may be `127.0.0.1`.
+- The hash of the pod's spec does not cover annotations. The controller must also compare the Job's template,
+  and the annotations that are no secret, with what it meant to create.
+
+**Unit 4c. Run: execution**
+
+- The claim must be looked up by the name of the reader role and the collection by that of the writer role. The
+  addresses that are compared must be those that the reading of the log got.
+- If the first reading of the pod finds none, or `collect` ended, the log must not be read for it.
+- A change of the permitted class restarts the TRE database. Runs that are reserved then must fail, and the
+  controller must read the class again before each reservation.
+- When the reply to `finish` or `fail` is lost, the controller must read the result again before it cleans up.
+  If the export is still `running`, it goes on from the inputs that are still there.
+
+**Unit 5. Check**
+
+- Every exception in the check must become a `form` finding. The prototype catches only its own.
+
+**Unit 6. Review**
+
+- `cache_max_age = 0` of `HubOAuth` means forever. Every protected request must ask with `use_cache=False`.
+- The callback of the hub's classes leads to `/` when the state is gone and the browser is logged in. The page
+  must answer 403 then. The callback's URL must be the registered one, and the cookie of the state must be for
+  this host only.
+- The path after a login must be a local `GET` path of the page. Forms must be read from the body only. The
+  tests must have a cookie that a sibling planted, a field twice in body and query, a callback that is used
+  again after a logout, and both logs, of answers and of errors.
+- The reviewed part must have, for each file, number, name, whole text and hash, and the entrypoint: two files
+  can have the same bytes. The hash in the view must be compared with the manifest computed anew. The tests must
+  open a new view from one that carries an approval.
+- The text must stay readable without the style sheet: the markup must keep spaces by itself, and the end of a
+  last line without a line feed must have a visible mark. The browser tests must include a style sheet that does
+  not load.
+- After a decision without a reply the page must wait for the lock on the export, and then look in a new
+  statement for a decision with this view. Another reviewer may have decided the same.
+- A reason must be trimmed before its length is checked.
+
+**Unit 7. Release**
+
+- An id that does not exist, and a file of somebody else, must be 404 also while no backup is recent. Only after
+  owner, visibility, window and file were checked may the page say that a download has to wait.
+- The page must hold the whole file until the delivery is committed, and only then send it.
+
 ## Decisions made here
 
-The owner decided the frame: run-only exports, one reviewer who is not the requester, an agent
-that only advises, a plain Job with the database as its only path, append-only records, one hard
-check without an override, the whole code in view, and synthetic data until the live tests pass. The
-rest was decided here. This table has what the text above gives no reason for:
+The owner decided the frame: run-only exports, one reviewer who is not the requester, an agent that only
+advises, a plain Job with the database as its only path, append-only records, one hard check without an
+override, the whole code in view, and synthetic data until the live tests pass. The rest was decided here. This
+table has what the text above gives no reason for:
 
 | Decision | Rejected | Why |
 |---|---|---|
-| Submission through an insert-only table with column grants, by a `psql` command | a `SECURITY DEFINER` function; a client in the session; a form in the browser | the same write with more rights; a new mount in every session; nothing can be copied out of a session |
-| A lost answer is settled by the name of the Job | a record of the UID that the API returned | one more state, and a run that failed although nothing was wrong |
+
 | The run and the session are kept apart by evidence: every login from the pod's address counts | pools of addresses, rules in `pg_hba.conf`, client certificates | Cilium gives addresses by node, not by namespace, and the code holds whatever its container holds |
-| Evidence through a function of the database | a sidecar, or the audit volume mounted elsewhere | a new listener beside the data, or the logs of all sessions for the airlock |
+
 | A grammar for tables, with fixed names of columns | rules that look for bad values | such rules let `3.0`, `03` and unnamed columns pass. The price: an honest table may need other names |
-| CSV and JSON only | `.txt` with rules | no rule tells a count from another number in a sentence |
-| The database writes the manifest; the page computes statements and flags | the controller sends them, and others compare | what is not stored twice cannot disagree |
-| No delivery without a recent backup | an alert only | nobody can rebuild a delivery that was lost |
+
 | Two namespaces, one chart | a chart `tre-airlock` | the airlock changes the database, the policies and the services of `charts/tre` |
 | Released outputs are the run's bytes | a cleaned copy | it breaks the plain claim that this file is what the code wrote |
 | No second run against an empty copy of the data | a run that shows what comes from constants | one condition in the code defeats it |
@@ -1848,8 +1950,7 @@ These are tested only on the cluster, or not at all:
 |---|---|---|
 | Cilium lets the database see a pod's own address. k3s with its own network does | every export fails with `evidence`, none passes | live test 5 |
 | Cilium selects every pod of a namespace by the namespace alone | a run reaches something it should not | live test 4 |
-| the audit volume and the log collector lose nothing that was written | a statement is missing on the reviewer's page | nothing. See [Whether it is complete](#whether-it-is-complete) |
+| the audit volume and the log collector lose nothing that was written, and the clock of that node never goes back past a rotation | a statement is missing on the reviewer's page | nothing. See [Whether it is complete](#whether-it-is-complete) |
 | cert-manager's solver runs under `restricted` | the page gets no certificate | live test 20 |
 | no mutating webhook of the cluster changes pods in `tre-run` | every run is refused | live test 4 |
 | Firefox handles `Origin` as Chromium does | decisions are refused there | `verify_airlock_page.py` |
-| the limits and the names of columns are enough for the first users | they complain | the first users |
