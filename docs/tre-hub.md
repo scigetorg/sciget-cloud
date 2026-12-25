@@ -607,10 +607,17 @@ What this bound does not cover:
 - **The owner and the broker.** `tre_owner` and `tre_broker` have no
   `temp_file_limit`. What a load by the owner writes comes out of the other half.
 - **Sessions from before a change.** A limit is set on a role when its session
-  starts, and a connection keeps the limits it began with. Before
-  `tempFileLimit` is lowered, and before an upgrade that lowers its default,
-  stop the running sessions: `kubectl -n tre delete pod -l component=singleuser-server`
-  and wait a minute for the hub to disable their roles.
+  starts, and a connection keeps the limits it began with. After
+  `tempFileLimit` was lowered, or an upgrade lowered its default, wait until the
+  hub has restarted with the new limit. Then stop the sessions that ran before:
+  `kubectl -n tre delete pod -l component=singleuser-server`. A session that
+  starts from then on has the new limit, and the hub disables the roles of the
+  deleted pods within a few minutes. To check, no row may be left of:
+
+  ```sql
+  SELECT rolname, rolconfig FROM pg_roles
+  WHERE rolname LIKE 'tre_s_%' AND rolcanlogin AND NOT rolconfig @> ARRAY['temp_file_limit=<new limit>'];
+  ```
 
 ### Load data
 
