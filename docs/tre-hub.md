@@ -379,6 +379,10 @@ inside `desktop` and from a browser:
   or block device of its own. See [Storage](#storage).
 - A DNS record for the TRE host that points at the ingress.
 - A session image digest, printed by the `tre-desktop` image workflow.
+- Nodes must not write core dumps of container processes. The database scripts
+  set `ulimit -c 0`, which stops file-based core dumps; when a node's
+  `kernel.core_pattern` pipes to a handler (`|...`), Linux does not enforce that
+  limit itself, so the handler must honour it or have core storage disabled.
 
 ### Enable the hub
 

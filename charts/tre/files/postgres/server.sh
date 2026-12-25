@@ -8,6 +8,8 @@
 # grow by changing its own role. Postgres has no privilege that forbids it. When
 # they have grown, every research session ends.
 set -Eeuo pipefail
+# A crashing backend must not write a core file to the data volume.
+ulimit -c 0
 audit=/var/log/tre-audit
 limit=90
 # One failed check may be a storage glitch, which must not end every session.
@@ -18,13 +20,34 @@ catalog_growth=64
 # directory of the cluster, which belongs to Postgres.
 catalog_base=/var/lib/postgresql/data/tre-catalog-base
 
+# Monotonic centiseconds on Linux, wall-clock centiseconds elsewhere.
+now_cs() {
+  local t _
+  if read -r t _ < /proc/uptime 2>/dev/null; then
+    REPLY=$((10#${t/./}))
+  else
+    t=${EPOCHREALTIME/[.,]/}
+    REPLY=$((10#${t%????}))
+  fi
+}
+
 # Sets `used` to the percentage, or to nothing without an answer within 3 s.
 # Does not wait for df, which a storage fault can make impossible to kill.
 measure() {
+  local fd df_pid rc=0 out="" nl=$'\n'
+  local re="^[^${nl}]*${nl}[[:blank:]]*([0-9]+)%[[:blank:]]*${nl}?$"
   used=""
-  { read -r -t 3 _ && read -r -t 3 used; } < <(exec df --output=pcent "$audit" 2>/dev/null) || used=""
-  used=${used%\%}
-  [[ "$used" =~ ^[0-9]+$ ]] || used=""
+  exec {fd}< <(exec df --output=pcent "$audit" 2>/dev/null)
+  df_pid=$!
+  IFS= read -r -u "$fd" -t 3 -d '' out || rc=$?
+  exec {fd}<&-
+  if (( rc != 1 )); then
+    kill -KILL "$df_pid" 2>/dev/null || true
+    return 0
+  fi
+  if [[ "$out" =~ $re ]]; then
+    used=${BASH_REMATCH[1]}
+  fi
 }
 
 say() { echo "$*, see docs/tre-hub.md" >&2; }
@@ -117,9 +140,24 @@ watch_catalogs() {
 
 # Fast shutdown for at most 5 s. The container ends with this script.
 stop_server() {
+  local deadline left timer
   kill -INT "$server" 2>/dev/null || true
-  for _ in {1..25}; do kill -0 "$server" 2>/dev/null || exit 1; sleep 0.2; done
-  kill -KILL "$server" 2>/dev/null || true
+  now_cs
+  deadline=$((REPLY + 500))
+  while kill -0 "$server" 2>/dev/null; do
+    now_cs
+    left=$((deadline - REPLY))
+    if (( left <= 0 )); then
+      kill -KILL "$server" 2>/dev/null || true
+      break
+    fi
+    printf -v left '%d.%02d' $((left / 100)) $((left % 100))
+    LC_ALL=C sleep "$left" 2>/dev/null &
+    timer=$!
+    wait -n "$server" "$timer" 2>/dev/null || true
+    kill "$timer" 2>/dev/null || true
+    wait "$timer" 2>/dev/null || true
+  done
   exit 1
 }
 
@@ -154,8 +192,11 @@ while kill -0 "$server" 2>/dev/null; do
   else
     unread=0
   fi
-  sleep 2 &
+  sleep 2 2>/dev/null &
+  tick=$!
   # Returns early when the server ends or a signal arrives.
-  wait -n "$server" "$!" || true
+  wait -n "$server" "$tick" || true
+  kill "$tick" 2>/dev/null || true
+  wait "$tick" 2>/dev/null || true
 done
 wait "$server"
