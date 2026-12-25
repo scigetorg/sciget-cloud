@@ -1,6 +1,6 @@
 {{- define "auth" }}
 {{- $mon := default (dict) .monitoring }}
-{{ omit .GrafanaGH "client_secret" | toYaml }}
+{{ omit .GrafanaGH "client_secret" "role_attribute_strict" "role_attribute_path" | toYaml }}
 {{- if $mon.strictRoleMapping }}
 role_attribute_strict: true
 role_attribute_path: contains(`{{ toJson .GrafanaAdmins }}`, login) && 'Admin' || ''

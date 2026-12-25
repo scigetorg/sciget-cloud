@@ -119,14 +119,17 @@ sources: {{ include "TreJson" (list $config $chart) }}
 {{- fail "tre: secrets do not belong in the apps values. Put them in secrets/tre.yaml (tre.useSecretsFile=true) or create them yourself (tre.useExistingSecrets=true)" -}}
 {{- end -}}
 {{- /* The settings that the TRE shares, before a helper turns them into text. */ -}}
-{{- $shared := pick $.Values "global" "email" "network" "repo" "platform" "configRepo" "appProjects" "autoSync" "appAutoSync" -}}
+{{- $shared := pick $.Values "global" "email" "network" "repo" "platform" "configRepo" "appProjects" "autoSync" "appAutoSync" "security" "monitoring" -}}
 {{- include "TreCheckTypes" (dict "values" $shared "types" (dict
   "global" "map" "global.domain" "string" "email" "string" "network" "map" "network.cni" "string"
   "repo" "map" "repo.url" "string" "repo.branch" "string"
   "platform" "map" "platform.repo" "string" "platform.revision" "string"
   "configRepo" "map" "configRepo.url" "string" "configRepo.revision" "string" "configRepo.clusterPath" "string"
   "appProjects" "map" "appProjects.tre" "string" "appProjects.workloads" "string"
-  "autoSync" "bool" "appAutoSync" "map" "appAutoSync.tre" "bool")) -}}
+  "autoSync" "bool" "appAutoSync" "map" "appAutoSync.tre" "bool"
+  "security" "map" "security.logging" "bool"
+  "monitoring" "map" "monitoring.strictRoleMapping" "bool"
+  "monitoring.networkPolicy" "map" "monitoring.networkPolicy.enabled" "bool")) -}}
 {{- range $path, $value := dict "tre" . "global.domain" ($shared.global).domain "email" $shared.email "network.cni" ($shared.network).cni
   "repo" $shared.repo "platform" $shared.platform "configRepo" $shared.configRepo "appProjects" $shared.appProjects -}}
 {{- include "TreCheckText" (dict "path" $path "value" $value) -}}
@@ -144,6 +147,17 @@ sources: {{ include "TreJson" (list $config $chart) }}
   "platform.repo or repo.url" $platform.url "platform.revision or repo.branch" $platform.branch "configRepo.url or repo.url" $configUrl -}}
 {{- if or (not $value) (eq $value "<no value>") -}}
 {{- fail (printf "tre: %s must be set" $path) -}}
+{{- end -}}
+{{- end -}}
+{{- /* Host journal and auditd logs still reach the shared log store unfiltered, so
+Grafana and Loki must stay restricted to operators whenever monitoring is on (docs/tre-hub.md). */ -}}
+{{- if ($shared.security).logging -}}
+{{- if not ($shared.monitoring).strictRoleMapping -}}
+{{- fail "tre: monitoring.strictRoleMapping must be true while security.logging is on, so only operators can reach the shared log store (docs/tre-hub.md)" -}}
+{{- end -}}
+{{- $monNetpol := ($shared.monitoring).networkPolicy -}}
+{{- if and (hasKey (default dict $monNetpol) "enabled") (not $monNetpol.enabled) -}}
+{{- fail "tre: monitoring.networkPolicy.enabled must not be false while security.logging is on, so other namespaces cannot query Loki directly (docs/tre-hub.md)" -}}
 {{- end -}}
 {{- end -}}
 {{- $useSecrets := default false .useSecretsFile -}}

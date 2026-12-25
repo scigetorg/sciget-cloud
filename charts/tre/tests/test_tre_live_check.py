@@ -412,6 +412,20 @@ def another_config(text, key="config", name="logs", namespace="team"):
     return lambda cluster: cluster.objects["configmaps"].append({"metadata": {"name": name, "namespace": namespace}, "data": {key: text}})
 
 
+def grafana_ini(edit):
+    def apply(cluster):
+        data = cluster.config_map("grafana.ini")["data"]
+        changed = edit(data["grafana.ini"])
+        assert changed != data["grafana.ini"]
+        data["grafana.ini"] = changed
+
+    return apply
+
+
+def grafana_container(cluster):
+    return next(c for c in cluster.grafana["spec"]["containers"] if c["name"] == "grafana")
+
+
 def alloy_runs(volume=None, mount=None, **container):
     """The container of Alloy with one more volume and mount, or other arguments. The reviewed ConfigMap stays mounted."""
     def apply(cluster):
@@ -534,6 +548,7 @@ OWN_POD = "the gateway refuses its own pod"
 RUNNING_SECTION = "all checks of this section ran"
 ALLOY = "the configuration of Alloy in monitoring/monitoring-alloy/config.alloy"
 TIED = "each running Alloy has its configuration"
+GRAFANA = "Grafana restricts login to operators"
 IDENTITY = "the hub reaches only the identity provider"
 DATABASE = "the address that the session has for its database"
 SHIPPED_ARGS = ["run", "/etc/alloy/config.alloy", "--storage.path=/tmp/alloy"]
@@ -647,6 +662,16 @@ BROKEN = {
                           "/etc/alloy/..data": {}}.items()},
     "a second source reads the journal": (
         alloy_and('loki.source.journal "all" {\n path = "/var/log/pods"\n forward_to = [loki.write.cluster.receiver]\n}\n'), ALLOY),
+    "Grafana does not enforce strict role mapping": (
+        grafana_ini(lambda text: text.replace("role_attribute_strict = true", "role_attribute_strict = false")), GRAFANA),
+    "Grafana falls back to Viewer": (
+        grafana_ini(lambda text: text.replace("|| ''", "|| 'Viewer'")), GRAFANA),
+    "Grafana enables anonymous auth": (
+        grafana_ini(lambda text: text + "\n[auth.anonymous]\nenabled = true\n"), GRAFANA),
+    "Grafana overrides auth via env": (
+        lambda c: grafana_container(c)["env"].append({"name": "GF_AUTH_GITHUB_ROLE_ATTRIBUTE_STRICT", "value": "false"}), GRAFANA),
+    "Grafana runs with a custom command": (
+        lambda c: grafana_container(c).update(command=["/bin/sh", "-c", "grafana server"]), GRAFANA),
     # Network
     "the kubelet answers": (open_port(fake_cluster.NODE_IP, 10250), "no connection to any node"),
     "a nodePort answers": (open_port(fake_cluster.NODE_IP, 30443, outcome="ECONNREFUSED"), "no connection to any node"),
@@ -787,6 +812,9 @@ class ClusterTest(unittest.TestCase):
             (lambda c: status_of(c.alloy, "alloy")["state"]["running"].update(startedAt="2020-01-01T00:00:00Z"),
              "not known for monitoring/monitoring-alloy-1/alloy", "each running Alloy started after"),
             (lambda c: c.objects["pods"].remove(c.alloy), "no running container has an image named alloy", TIED),
+            (lambda c: status_of(c.grafana, "grafana")["state"]["running"].update(startedAt="2020-01-01T00:00:00Z"),
+             "not known for monitoring/monitoring-grafana-1/grafana", "each running Grafana started after"),
+            (lambda c: c.objects["pods"].remove(c.grafana), "no running container has an image named grafana", GRAFANA),
             (another_session, "not read: they are of other researchers", "the password is in no log of the 1 other sessions"),
             (restarted, "removed by the kubelet", "the password is in no log of tre/proxy-1/chp before its restart"),
             (pending, "not started", "the password is in no log of tre/hub-2/hub"),

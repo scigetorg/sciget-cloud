@@ -153,6 +153,7 @@ SETTINGS = {
     "platform": {"repo": "https://git.example.org/fork", "revision": "v1"},
     "configRepo": {"url": "https://git.example.org/fleet", "revision": "live", "clusterPath": "clusters/x"},
     "appProjects": {"tre": "research", "workloads": "workloads"}, "autoSync": True, "appAutoSync": {"tre": False},
+    "security": {"logging": True}, "monitoring": {"strictRoleMapping": True, "networkPolicy": {"enabled": True}},
     "tre": {
         "enabled": True, "useSecretsFile": True, "useExistingSecrets": False, "jupyterhubAuth": {"enabled": True},
         "domain": "tre.example.org", "allowedUsers": ["alice", "mac"], "image": "x@sha256:1", "storageClassName": "encrypted",
@@ -436,6 +437,8 @@ class ForwardingTest(unittest.TestCase):
         for path, value in (
             (("email",), ""), (("global", "domain"), ""), (("global",), {}), (("appProjects", "tre"), ""), (("appProjects", "tre"), None),
             (("autoSync",), None), (("appAutoSync", "tre"), None),
+            (("monitoring", "strictRoleMapping"), False), (("monitoring", "strictRoleMapping"), None),
+            (("monitoring", "networkPolicy", "enabled"), False), (("monitoring", "networkPolicy", "enabled"), None),
         ):  # fmt: skip
             with self.subTest(path=path, value=value):
                 values = fresh(SETTINGS)
@@ -443,10 +446,13 @@ class ForwardingTest(unittest.TestCase):
                 for key in path[:-1]:
                     target = target[key]
                 target[path[-1]] = value
-                self.assertRegex(run(self.scratch / "checked", values=values).stderr, r"tre: [\w.]+ must (be set|not be blank)")
+                self.assertRegex(run(self.scratch / "checked", values=values).stderr, r"tre: [\w.]+ must (be set|not be blank|be true|not be false)")
         # Those with a default, or with repo behind them, may be missing or empty.
-        for path in (("platform",), ("configRepo",), ("platform", "repo"), ("configRepo", "clusterPath"), ("appProjects",), ("network",)):
-            for value in (None, {} if len(path) == 1 else ""):
+        for path, empty in (
+            (("platform",), {}), (("configRepo",), {}), (("platform", "repo"), ""), (("configRepo", "clusterPath"), ""),
+            (("appProjects",), {}), (("network",), {}), (("security",), {}), (("monitoring", "networkPolicy"), {}),
+        ):
+            for value in (None, empty):
                 with self.subTest(path=path, value=value):
                     values = fresh(SETTINGS)
                     target = values

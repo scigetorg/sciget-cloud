@@ -248,10 +248,30 @@ and a line prefix carrying time, role, database and client address.
 so they cannot run `DO` blocks that would hide a statement from the log. Connections require TLS. The logging collector writes to a dedicated audit volume in `tre-data`. These logs
 hold researcher-typed values, so they do not go to the shared log pipeline,
 and session pods and `tre-data` are excluded from it. The Kubernetes events of
-both namespaces are excluded too: an event names the pod of a session. That a
-researcher had a session, and when, is no secret from the platform's operators:
-the hub's own log says it, and so do the node's journal and the pod metrics. A
-watchdog stops
+both namespaces are excluded too: an event names the pod of a session.
+
+Two host log sources (`loki.source.journal` and `loki.source.file "auditd"`)
+still ship to the shared Loki store unfiltered, because their records have no
+Kubernetes namespace label. Kubelet and containerd lines name session pods, and
+kernel, AppArmor or seccomp lines (such as an out-of-memory kill or a seccomp
+denial) carry a process's `comm` and path. Those residual lines stay within the
+operator trust boundary under two requirements:
+
+- **Only cluster and TRE operators may query the shared log store.** When
+  `security.logging` is on, `charts/apps` requires `monitoring.strictRoleMapping:
+  true` (so Grafana grants access only to `GrafanaAdmins`, with no `Viewer`
+  fallback, alongside restricted `GrafanaGH.allowed_organizations`) and refuses
+  `monitoring.networkPolicy.enabled: false` (so pods in other namespaces cannot
+  query Loki directly).
+- **Nodes that run TRE sessions must not run `EXECVE` or `PATH` auditd rules**
+  that log researcher command lines or file paths into
+  `/var/log/audit/audit.log`.
+
+If TRE operators must be separated from platform administrators, run TRE
+sessions on dedicated nodes whose host logs are not shipped to the shared store
+(or are shipped only to a store that TRE operators alone can read).
+
+A watchdog stops
 Postgres within seconds when the audit volume nears its limit, and it refuses
 to start above that. This is a margin, not a guarantee: writes between two
 checks are not covered. Durable, access-controlled evidence storage arrives
@@ -297,6 +317,10 @@ Cilium reserves; a limit of a session's database role is missing or off; the
 temporary files that Postgres counts for one session could exceed half of
 `postgres.tempSize`; or an upstream network policy or single-user egress rule is enabled. Each of these
 also holds when Helm skips the schema of the values.
+
+When `tre.enabled` and `security.logging` are both on, `charts/apps` also
+refuses to render unless `monitoring.strictRoleMapping` is `true` and
+`monitoring.networkPolicy.enabled` is not `false`.
 
 ## Tests
 
@@ -352,6 +376,17 @@ inside `desktop` and from a browser:
   set `ulimit -c 0`, which stops file-based core dumps; when a node's
   `kernel.core_pattern` pipes to a handler (`|...`), Linux does not enforce that
   limit itself, so the handler must honour it or have core storage disabled.
+- Shared Grafana and Loki must be restricted to cluster and TRE operators when
+  `security.logging` is on: set `monitoring.strictRoleMapping: true`, keep
+  `monitoring.networkPolicy.enabled` on, and limit `GrafanaAdmins` and
+  `GrafanaGH.allowed_organizations` to operators.
+- Nodes that run TRE sessions must not enable `EXECVE` or `PATH` auditd rules
+  that record researcher command lines or file paths in
+  `/var/log/audit/audit.log`. Residual kubelet, containerd, kernel, AppArmor
+  and seccomp lines (such as pod names or a process's `comm` on an OOM kill or
+  seccomp denial) remain visible to cluster and TRE operators in the shared log
+  store; if TRE operators must be separated from platform administrators, use
+  dedicated TRE nodes with isolated host logs.
 
 ### Enable the hub
 
@@ -367,19 +402,24 @@ TRE is turned on:
   these namespaces' sessions and database, the other the Kubernetes events of
   both namespaces.
 
-1. Leave the TRE off. Sync the `argo` and `monitoring` Applications. The first
-   lets ArgoCD deploy into the two new namespaces. The second keeps the logs of the
-   sessions and the database, and the events of both namespaces, out of the
-   shared log store.
-2. Check that Alloy runs with that exclusion. The restart rules out a pod that
-   still has the old configuration. Each `grep` must print its rule, or the
-   commands stop:
+1. Leave the TRE off. Set `monitoring.strictRoleMapping: true` (with
+   `GrafanaAdmins` and `GrafanaGH.allowed_organizations` limited to operators)
+   if `security.logging` is on, then sync `apps`, `argo` and `monitoring`. The
+   `argo` Application lets ArgoCD deploy into the two new namespaces. The
+   `monitoring` Application keeps the logs of the sessions and the database, and
+   the events of both namespaces, out of the shared log store, and locks Grafana
+   down to operators before any TRE session starts.
+2. Check that Alloy runs with both exclusions and that Grafana restricts login
+   to operators. The Alloy restart rules out a pod that still has the old
+   configuration. Each `grep` must print its rule, or the commands stop:
 
    ```bash
    kubectl -n monitoring get configmap monitor-alloy \
      -o jsonpath='{.data.config\.alloy}' > alloy.config
    grep -F 'regex = "tre-data;.*|tre;singleuser-server"' alloy.config &&
    grep -F 'regex = "tre|tre-data"' alloy.config &&
+   kubectl -n monitoring get configmap monitor-grafana \
+     -o jsonpath='{.data.grafana\.ini}' | grep -F 'role_attribute_strict = true' &&
    kubectl -n monitoring rollout restart daemonset/monitor-alloy &&
    kubectl -n monitoring rollout status daemonset/monitor-alloy
    ```
@@ -987,7 +1027,11 @@ only the arguments that the chart renders, and one mount at the folder of the fi
 and none below it. Any other source, kind of component, argument or place of the
 configuration is a `FAIL`, also when it would drop the logs of the TRE. Then
 compare it by hand with `charts/monitoring/values.yaml`. Other log collectors are
-not looked for.
+not looked for. When Grafana runs, the script also checks that its mounted
+`grafana.ini` keeps anonymous access off, enables `role_attribute_strict = true`
+with an operator-only `role_attribute_path` (no `Viewer` fallback), has no
+overriding `GF_AUTH_*` environment variables, and that Grafana started after the
+last change of that ConfigMap.
 
 What it leaves to you, it prints as `SKIP (manual)`. These need a browser, a
 second account, a change of the deployment, or the end of the session:
