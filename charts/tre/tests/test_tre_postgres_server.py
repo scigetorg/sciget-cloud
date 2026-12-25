@@ -211,6 +211,15 @@ class ServerTest(unittest.TestCase):
         path.unlink(missing_ok=True)
         return files
 
+    def wait_for_cleanups(self, count):
+        """Return when reclaim_catalogs.sql has run this often. The sessions end more often than that."""
+        path = self.state / "ran"
+        for _ in range(240):
+            if path.exists() and path.read_text().split().count("reclaim_catalogs.sql") >= count:
+                return
+            time.sleep(0.05)
+        self.fail(f"it did not clean up {count} times, but ran {self.ran()}")
+
     def wait_until_ran(self, *files):
         """Return when the last of these has run, after the others, or fail. For a script that is due, and does not look."""
         path = self.state / "ran"
@@ -270,19 +279,35 @@ class ServerTest(unittest.TestCase):
         self.catalogs(1)
         (self.state / "reclaim_catalogs.sql-fails").touch()
         self.set_size(65)
-        both = ["end_sessions.sql", "reclaim_catalogs.sql"]
         began = time.monotonic()
-        self.wait_until_ran(*both * 3)
+        ran = self.state / "ran"
+
+        def cleanups():
+            return ran.read_text().split().count("reclaim_catalogs.sql") if ran.exists() else 0
+
+        for _ in range(240):
+            if cleanups() == 3:
+                break
+            time.sleep(0.05)
+        self.assertEqual(cleanups(), 3)
         self.assertGreater(time.monotonic() - began, 2.5, "it rests for 1 s, then for 2 s")
         self.assertEqual((self.state / "tre-catalog-base").read_text(), "1\n", "the base stays")
+        time.sleep(2.5)
+        self.assertEqual(cleanups(), 3, "the next one comes after 4 s")
         (self.state / "reclaim_catalogs.sql-fails").unlink()
-        self.wait_until_ran(*both * 4)
+        for _ in range(160):
+            if cleanups() == 4:
+                break
+            time.sleep(0.05)
         self.look()
-        self.assertEqual(self.ran(), both * 4, "a success is the last one")
+        files = self.ran()
+        self.assertEqual(files.count("reclaim_catalogs.sql"), 4, "a success is the last one")
+        self.assertEqual(files[-2:], ["end_sessions.sql", "reclaim_catalogs.sql"])
+        self.assertGreater(files.count("end_sessions.sql"), 6, "the sessions end every second while the cleanup waits")
         errors = self.stop(process)
         for pause in (1, 2, 4):
             self.assertIn("the shared catalogs grew from 1 to 65 MiB (limit 64 more). Ended every research session, 2 roles."
-                          f" The cleanup failed, so they end again in {pause} s: ERROR: reclaim_catalogs.sql.", errors)  # fmt: skip
+                          f" The cleanup failed. It is tried again in {pause} s, and they end every second until then: ERROR: reclaim_catalogs.sql.", errors)  # fmt: skip
         self.assertEqual(errors.count("Ended every research session"), 4)
 
     def test_growth_just_after_the_cleanup_counts(self):
@@ -303,12 +328,11 @@ class ServerTest(unittest.TestCase):
         self.catalogs(1)
         (self.state / "reclaim_catalogs.sql-does").write_text('touch "$STATE/du-fails"\n')
         self.set_size(65)
-        both = ["end_sessions.sql", "reclaim_catalogs.sql"]
-        self.wait_until_ran(*both * 2)
+        self.wait_for_cleanups(2)
         (self.state / "reclaim_catalogs.sql-does").write_text('rm -f "$STATE/du-fails"\n')
-        self.wait_until_ran(*both * 3)
+        self.wait_for_cleanups(3)
         self.look()
-        self.assertIn("The cleanup failed, so they end again in 1 s: their size cannot be read.", self.stop(process))
+        self.assertIn("The cleanup failed. It is tried again in 1 s, and they end every second until then: their size cannot be read.", self.stop(process))
 
     def test_a_restart_keeps_the_base(self):
         process = self.start()

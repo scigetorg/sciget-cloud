@@ -959,9 +959,10 @@ These cases take more:
   count as growth. The same holds for a login that Postgres let in just before, which can
   appear up to 36 minutes later on a disabled role. Cleanups took up to 1.7 seconds here,
   and are stopped after ten. At 110 MiB/s, ten seconds make about 1.1 GiB.
-- **While the cleanup fails,** a session that starts between two tries can write until
-  the next one. At 110 MiB/s, the longest wait of 60 seconds is about 6.6 GiB, and each
-  failed try allows it again. So act on that line of the log soon.
+- **While the cleanup fails,** it is tried again after 1, 2, 4 and so on up to 60 seconds,
+  and the sessions end every second in between. A session that starts then has about a
+  second, which is about 110 MiB at 110 MiB/s, and each second allows it again. Each of
+  these seconds is a connection in the audit log. So act on that line of the log soon.
 
 While the catalogs do not grow by 64 MiB, the check only reads the size of the files. It
 opens no connection and writes nothing to the audit log. Each time that it ends the

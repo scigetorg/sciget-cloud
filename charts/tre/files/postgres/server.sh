@@ -100,7 +100,7 @@ set_base() {
 
 # Apart from the checks of the audit volume, so that it cannot delay them.
 watch_catalogs() {
-  local size base="" unread=0 due="" grown pause answer ended
+  local size base="" unread=0 due="" grown pause again answer ended
   { read -r base < "$catalog_base"; } 2>/dev/null || true
   [[ "$base" =~ ^[1-9][0-9]*$ ]] || base=""
   while sleep 1 2>/dev/null && kill -0 "$server" 2>/dev/null; do
@@ -114,7 +114,7 @@ watch_catalogs() {
       unread=0
       if [ -z "$base" ] || [ "$size" -lt "$base" ]; then set_base; fi
       [ $((size - base)) -ge "$catalog_growth" ] || continue
-      due=yes grown=$size pause=1
+      due=yes grown=$size pause=1 again=0
     fi
     # Not while it starts, recovers or stops, when it has no sessions.
     pg_isready --quiet --host=/var/run/postgresql || continue
@@ -123,17 +123,19 @@ watch_catalogs() {
         "trying again: ${answer//$'\n'/ }"
       continue
     fi
+    # While the cleanup fails, the sessions end every second, and only the cleanup waits.
+    [ "$SECONDS" -ge "$again" ] || continue
     ended="the shared catalogs grew from $base to $grown MiB (limit $catalog_growth more). Ended every research session, $answer roles."
     # The new base is what is left at once after the cleanup. Without it, all this is due again.
     if answer=$(run_sql 10 reclaim_catalogs.sql) && { answer="their size cannot be read"; measure_catalogs; }; then
       set_base
       due=""
     else
-      ended+=" The cleanup failed, so they end again in $pause s: ${answer//$'\n'/ }."
+      ended+=" The cleanup failed. It is tried again in $pause s, and they end every second until then: ${answer//$'\n'/ }."
     fi
     say "$ended These ran ALTER, which is only a hint:$(who_ran_alter)" &
     [ -n "$due" ] || continue
-    sleep "$pause" 2>/dev/null
+    again=$((SECONDS + pause))
     pause=$((pause < 30 ? pause * 2 : 60))
   done
 }
