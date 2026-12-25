@@ -1,0 +1,320 @@
+{{- /* The records of the export airlock, docs/tre-airlock.md: a database of its own and its
+backup. Argo CD keeps the two volumes when the airlock is turned off, and nothing else. */ -}}
+{{- if .Values.airlock.enabled }}
+{{- $files := dict }}
+{{- range $path, $bytes := .Files.Glob "files/airlock/*" }}
+{{- $_ := set $files (base $path) (toString $bytes) }}
+{{- end }}
+{{- $database := omit $files "backup.sh" }}
+{{- /* A constant of the contract, for each pod of the namespace. */}}
+{{- $resources := dict "requests" (dict "cpu" "100m" "memory" "256Mi") "limits" (dict "cpu" "1" "memory" "1Gi") }}
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: airlock-postgres
+  namespace: tre-airlock
+  annotations: { argocd.argoproj.io/sync-wave: "-2" }
+spec:
+  endpointSelector:
+    matchLabels: { app: airlock-postgres }
+  ingress:
+    - fromEndpoints:
+        - matchLabels: { app: airlock-backup }
+      toPorts:
+        - ports: [{ port: "5432", protocol: TCP }]
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: airlock-backup
+  namespace: tre-airlock
+  annotations: { argocd.argoproj.io/sync-wave: "-2" }
+spec:
+  endpointSelector:
+    matchLabels: { app: airlock-backup }
+  egress:
+    - toEndpoints:
+        - matchLabels: { app: airlock-postgres }
+      toPorts:
+        - ports: [{ port: "5432", protocol: TCP }]
+{{- if not .Values.useExistingSecrets }}
+{{- $s := .Values.secrets }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: tre-airlock-secrets
+  namespace: tre-airlock
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations: { argocd.argoproj.io/sync-wave: "-1" }
+type: Opaque
+stringData:
+  controller-password: {{ include "tre.json" $s.airlockControllerPassword }}
+  web-password: {{ include "tre.json" $s.airlockWebPassword }}
+  backup-password: {{ include "tre.json" $s.airlockBackupPassword }}
+{{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: airlock-postgres
+  namespace: tre-airlock
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations: { argocd.argoproj.io/sync-wave: "-1" }
+data:
+  {{- range $name, $content := $database }}
+  {{ $name }}: |
+    {{- $content | nindent 4 }}
+  {{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: airlock-backup
+  namespace: tre-airlock
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations: { argocd.argoproj.io/sync-wave: "-1" }
+data:
+  backup.sh: |
+    {{- index $files "backup.sh" | nindent 4 }}
+---
+# As for the TRE's database: clients check the certificate through SCRAM channel binding.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: self-signed
+  namespace: tre-airlock
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations: { argocd.argoproj.io/sync-wave: "-1" }
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: airlock-postgres-tls
+  namespace: tre-airlock
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations: { argocd.argoproj.io/sync-wave: "-1" }
+spec:
+  secretName: airlock-postgres-tls
+  issuerRef:
+    name: self-signed
+    kind: Issuer
+  duration: 87600h
+  privateKey: { algorithm: ECDSA, size: 256 }
+  usages: [server auth]
+  commonName: airlock-postgres.tre-airlock.svc.cluster.local
+  dnsNames: [airlock-postgres.tre-airlock.svc.cluster.local]
+{{- /* No sync wave on the claims, as for the TRE's database. */}}
+{{- range $name, $size := dict "airlock-postgres-data" .Values.airlock.dataSize "airlock-backup" .Values.airlock.backupSize }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}
+  namespace: tre-airlock
+  labels:
+    {{- include "tre.labels" $ | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: {{ $.Values.storageClassName | quote }}
+  resources:
+    requests:
+      storage: {{ $size | quote }}
+{{- end }}
+---
+# Its address reaches the backup as AIRLOCK_POSTGRES_SERVICE_HOST.
+apiVersion: v1
+kind: Service
+metadata:
+  name: airlock-postgres
+  namespace: tre-airlock
+  labels:
+    app: airlock-postgres
+    {{- include "tre.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: airlock-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: airlock-postgres
+  namespace: tre-airlock
+  labels:
+    app: airlock-postgres
+    {{- include "tre.labels" . | nindent 4 }}
+spec:
+  serviceName: airlock-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: airlock-postgres
+  template:
+    metadata:
+      labels:
+        app: airlock-postgres
+        {{- include "tre.labels" . | nindent 8 }}
+      annotations:
+        checksum/files: {{ toJson $database | sha256sum }}
+        {{- if not .Values.useExistingSecrets }}
+        checksum/secrets: {{ pick .Values.secrets "airlockControllerPassword" "airlockWebPassword" "airlockBackupPassword" | mustToJson | sha256sum }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 120
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{ include "tre.json" . }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Only this container sees the passwords, and it never listens on the network.
+        - name: bootstrap
+          image: {{ .Values.postgres.image | quote }}
+          command: [bash, /opt/airlock-postgres/bootstrap.sh]
+          env:
+            {{- range $env, $key := dict "AIRLOCK_CONTROLLER_PASSWORD" "controller-password" "AIRLOCK_WEB_PASSWORD" "web-password" "AIRLOCK_BACKUP_PASSWORD" "backup-password" }}
+            - name: {{ $env }}
+              valueFrom:
+                secretKeyRef:
+                  name: tre-airlock-secrets
+                  key: {{ $key }}
+            {{- end }}
+          resources: {{ include "tre.json" $resources }}
+          securityContext: &locked
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: files, mountPath: /opt/airlock-postgres, readOnly: true }
+            - { name: run, mountPath: /var/run/postgresql }
+      containers:
+        - name: postgres
+          image: {{ .Values.postgres.image | quote }}
+          # Process 1, which the runtime stops with the STOPSIGNAL of the image: SIGINT, the
+          # fast shutdown.
+          command: [postgres, -c, config_file=/opt/airlock-postgres/postgresql.conf]
+          ports:
+            - name: postgres
+              containerPort: 5432
+          startupProbe:
+            exec: &up
+              command: [pg_isready, --quiet, --host=/var/run/postgresql, --username=postgres, --dbname=postgres]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 120
+          readinessProbe:
+            exec: *up
+            periodSeconds: 15
+            timeoutSeconds: 5
+          livenessProbe:
+            exec: *up
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources: {{ include "tre.json" $resources }}
+          securityContext: *locked
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: files, mountPath: /opt/airlock-postgres, readOnly: true }
+            - { name: run, mountPath: /var/run/postgresql }
+            - { name: tls, mountPath: /etc/airlock-postgres-tls, readOnly: true }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: airlock-postgres-data }
+        - name: files
+          configMap: { name: airlock-postgres }
+        - name: tls
+          # Postgres refuses a key that others can read.
+          secret: { secretName: airlock-postgres-tls, defaultMode: 0440 }
+        - name: run
+          emptyDir: {}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: airlock-backup
+  namespace: tre-airlock
+  labels:
+    app: airlock-backup
+    {{- include "tre.labels" . | nindent 4 }}
+spec:
+  schedule: "0 * * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    metadata:
+      # A restore looks for Jobs and pods by this label, also for those that an operator started.
+      labels: &labels
+        app: airlock-backup
+        {{- include "tre.labels" . | nindent 8 }}
+    spec:
+      # A backup that failed is not tried again. The next one is an hour away.
+      backoffLimit: 0
+      template:
+        metadata:
+          labels: *labels
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: true
+          {{- with .Values.nodeSelector }}
+          nodeSelector: {{ include "tre.json" . }}
+          {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            fsGroup: 999
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backup
+              image: {{ .Values.postgres.image | quote }}
+              command: [bash, /opt/airlock-backup/backup.sh]
+              env:
+                # Kubernetes sets the variable; the pod cannot resolve names.
+                - { name: PGHOST, value: $(AIRLOCK_POSTGRES_SERVICE_HOST) }
+                - { name: PGDATABASE, value: airlock }
+                - { name: PGUSER, value: airlock_backup }
+                - { name: PGSSLMODE, value: require }
+                - { name: PGCHANNELBINDING, value: require }
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef: { name: tre-airlock-secrets, key: backup-password }
+              resources: {{ include "tre.json" $resources }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              volumeMounts:
+                - { name: backup, mountPath: /backup }
+                - { name: files, mountPath: /opt/airlock-backup, readOnly: true }
+          volumes:
+            - name: backup
+              persistentVolumeClaim: { claimName: airlock-backup }
+            - name: files
+              configMap: { name: airlock-backup }
+{{- end }}

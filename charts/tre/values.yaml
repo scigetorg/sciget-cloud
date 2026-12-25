@@ -82,9 +82,14 @@ postgres:
   # Load a small CDM generated with generate_series. Test clusters only.
   testFixture: false
 
-# The export airlock. So far it is two namespaces in which nothing can run.
+# The export airlock. So far it is a database for its records with a backup, which
+# nobody uses, and a namespace in which nothing can run.
 airlock:
   enabled: false
+  # At least 20Gi. docs/tre-airlock.md, "Size the volumes".
+  dataSize: 20Gi
+  # At least four times dataSize: two dumps, and room for the next one.
+  backupSize: 80Gi
 
 ingress:
   className: traefik
@@ -94,8 +99,9 @@ tls:
   acmeServer: https://acme-v02.api.letsencrypt.org/directory
 
 # Secrets come from exactly one place: SOPS-decrypted `secrets`, or Secrets the
-# operator created beforehand (tre/tre-secrets and tre-data/tre-data-secrets).
-# docs/tre-hub.md lists the keys.
+# operator created beforehand (tre/tre-secrets and tre-data/tre-data-secrets, and
+# with the airlock tre-airlock/tre-airlock-secrets). docs/tre-hub.md lists the keys,
+# and docs/tre-airlock.md those of the airlock.
 useExistingSecrets: false
 secrets: {}
 

@@ -7,7 +7,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 import yaml
-from tre_render import CHART, SECRETS, VALID_VALUES, helm_template, render
+from tre_render import AIRLOCK_SECRETS, CHART, SECRETS, VALID_VALUES, helm_template, render
 
 DIGEST = "sha256:" + "b" * 64
 DELETE = object()
@@ -128,6 +128,7 @@ REFUSED = [
     ("postgres.testFixture", "false", "testFixture"),
     ("useExistingSecrets", "false", "useExistingSecrets"),
     *(("airlock.enabled", value, "airlock") for value in ("false", "true", 1)),
+    *((f"airlock.{name}", value, name) for name in ("dataSize", "backupSize") for value in ("", "500Mi", "20G", "20", 20, "20Gi\n")),
     # The hub calculates with these.
     *((f"jupyterhub.cull.{name}", value, name) for name, value in (
         ("timeout", "0x1000"), ("timeout", "3600"), ("maxAge", "43200"), ("every", "300"), ("maxAge", 43200.5))),
@@ -488,7 +489,7 @@ class GuardTest(unittest.TestCase):
 
     def test_no_other_name_under_airlock_renders(self):
         """Those of docs/tre-airlock.md come with the unit that uses them. On or off, with the schema or without it."""
-        for name, value in {"drain": False, "domain": "", "reviewers": [], "dataSize": "20Gi", "backupSize": "80Gi", "run": {},
+        for name, value in {"drain": False, "domain": "", "reviewers": [], "run": {},
                             "extraEnv": {}, "secrets": {"x": "PLAINTEXT"}, "Enabled": None}.items():  # fmt: skip
             for enabled in (True, False):
                 with self.subTest(name=name, enabled=enabled):
@@ -506,6 +507,36 @@ class GuardTest(unittest.TestCase):
             result = helm_template(real | {"airlock": {"enabled": True}}, *schema)
             self.assertNotEqual(result.returncode, 0, "the chart rendered")
             self.assertIn("airlock.enabled requires dataClassification=synthetic-and-open-only", result.stderr)
+
+    def test_the_sizes_of_the_airlock(self):
+        for data, backup, message in (
+            ("20Gi", "80Gi", None), ("1Ti", "4Ti", None), ("1Ti", "4096Gi", None), ("30Gi", "120Gi", None),
+            ("19Gi", "80Gi", "airlock.dataSize must be at least 20Gi"), ("1Gi", "80Gi", "airlock.dataSize must be at least 20Gi"),
+            ("20Gi", "79Gi", "must be at least four times airlock.dataSize"), ("1Ti", "4095Gi", "must be at least four times airlock.dataSize"),
+            ("21Gi", "80Gi", "must be at least four times airlock.dataSize"),
+        ):  # fmt: skip
+            for enabled in (True, False):
+                for schema in ((), (NO_SCHEMA,)):
+                    with self.subTest(data=data, backup=backup, enabled=enabled, schema=schema):
+                        values = VALID_VALUES | {"airlock": {"enabled": enabled, "dataSize": data, "backupSize": backup}}
+                        result = helm_template(values, *schema)
+                        self.assertEqual(result.returncode == 0, message is None or not enabled, result.stderr)
+                        if result.returncode:
+                            self.assertIn(message, result.stderr)
+
+    def test_the_secrets_of_the_airlock(self):
+        on = SOPS_VALUES | {"airlock": {"enabled": True}, "secrets": SECRETS | AIRLOCK_SECRETS}
+        for schema in ((), (NO_SCHEMA,)):
+            self.assertEqual(helm_template(on, *schema).returncode, 0)
+            for key in AIRLOCK_SECRETS:
+                with self.subTest(key=key, schema=schema):
+                    self.assertIn(f"secrets.{key} is required", helm_template(changed(f"secrets.{key}", None, on), *schema).stderr)
+                    for value in ("x" * 31, "x" * 40 + "\n", "x" * 20 + " " + "x" * 20, [AIRLOCK_SECRETS[key]]):
+                        for enabled in (True, False):  # A weak one is refused also before it is used.
+                            result = helm_template(changed(f"secrets.{key}", value, changed("airlock.enabled", enabled, on)), *schema)
+                            self.assertNotEqual(result.returncode, 0, (value, enabled))
+                            self.assertRegex(result.stderr, rf"{key}\b")
+                            self.assertNotIn("PLAINTEXT", result.stderr)
 
     def test_the_airlock_needs_kubernetes_1_30(self):
         for version, accepted in (("1.29.15", False), ("1.29.15+k3s1", False), ("1.30.0", True), ("1.30.14-gke.100", True), ("1.37.4+k3s1", True)):
