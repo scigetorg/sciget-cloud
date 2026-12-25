@@ -113,6 +113,7 @@ class Reaper:
     async def run_once(self, api):
         try:
             await self.broker.cancel_overdue()
+            await self.broker.end_earlier_connections()
         except Exception:
             # A statement that runs on must not keep sessions from being ended.
             log.exception("TRE statements not checked for the time limit, retrying")

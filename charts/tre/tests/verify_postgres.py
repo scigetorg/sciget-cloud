@@ -314,6 +314,26 @@ async def main():
              frank.role, "SELF-CHOSEN-0123456789")
     await strict.close_session("frank")
 
+    # A login that Postgres lets in just before a stop, but that takes its time to appear.
+    gina = await hub.open_session("gina")
+    late = asyncio.create_task(asyncio.to_thread(
+        connect, gina.role, gina.password, options="-c post_auth_delay=4"))
+    await asyncio.sleep(1.5)
+    began = time.monotonic()
+    again = await hub.open_session("gina")
+    check("a start does not wait for a login that has not appeared", time.monotonic() - began < 2.5)
+    current = connect(again.role, again.password)
+    late = await late
+    check("the late login got in with the old password", one(late, "SELECT 1") == 1)
+    await hub.start_finished("gina")
+    check("the reaper sees the role in use and leaves it", await hub.reap(pods(again.role)) == {})
+    check("the hub ends the connection from before this session",
+          [role for role, _ in await hub.end_earlier_connections()] == [again.role])
+    cut("the late login", late)
+    check("the connection of this session continues", one(current, "SELECT 1") == 1)
+    check("and nothing else is from before", await hub.end_earlier_connections() == [])
+    await hub.close_session("gina")
+
     short = broker(max_age=2)
     carol = await short.open_session("carol")
     session = connect(carol.role, carol.password)

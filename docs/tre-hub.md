@@ -188,7 +188,9 @@ and has no setting that forbids either:
   cancels each statement of a session role that has run for longer than
   `session.database.statementTimeout`. The time counts from the arrival of
   the client's message: statements sent in one message count together, and
-  each fetch from a cursor counts anew. A pass comes each minute or, when one
+  each fetch from a cursor counts anew. A function called through the fast
+  path counts from its call. A client that leaves a fetch unfinished, with no
+  sync after it, counts as still running. A pass comes each minute or, when one
   is slow, later, so a statement runs for the limit and about a minute more.
   A connection whose statement is two minutes past the limit is ended, as a
   cancel does not reach a statement that waits for its client. While the hub
@@ -202,7 +204,10 @@ and has no setting that forbids either:
 
 On stop, and from a periodic reaper for anything expired or orphaned, the hub
 sets the role `NOLOGIN` and terminates its connections, retrying until none
-remain. Each session pod also carries a hard deadline equal to the maximum
+remain. A login that Postgres accepted just before can appear later than the
+hub waits. The reaper ends it at its next pass, also when the role is in use
+again by then: each role carries the time its session was opened, and no
+connection from before that time is left. Each session pod also carries a hard deadline equal to the maximum
 session age, which the kubelet enforces even if the hub is down. The hub logs
 the mapping from user to role.
 

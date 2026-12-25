@@ -295,16 +295,20 @@ def fake_database(test, broker, *roles):
     """`roles` are the rows of the reaper's query. Returns the roles it disables."""
     disabled, cursor = [], mock.Mock()
     cursor.fetchall.return_value = roles
-    cursor.fetchone.return_value = None
+    # No role exists yet. The one other question is the time.
+    cursor.fetchone.side_effect = lambda: (
+        ("2026-01-01 00:00:00+00",) if "clock_timestamp" in str(cursor.execute.call_args.args[0]) else None
+    )
 
     def disable(cursor, role):
         if role == "stuck":
             raise RuntimeError("stuck still has 1 open connections")
         disabled.append(role)
 
-    nothing_overdue = mock.AsyncMock(return_value=[])
+    nothing = mock.AsyncMock(return_value=[])
     for name, replacement in (
-        ("_run", lambda work: work(cursor)), ("_disable", disable), ("cancel_overdue", nothing_overdue)
+        ("_run", lambda work: work(cursor)), ("_disable", disable),
+        ("cancel_overdue", nothing), ("end_earlier_connections", nothing),
     ):
         patch = mock.patch.object(broker, name, replacement)
         patch.start()
@@ -371,6 +375,28 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("TRE connection ended: role=tre_s_b pid=8 ran longer than 30min", logs.output[1])
         _, arguments = cursor.execute.call_args.args
         self.assertEqual(arguments, {"prefix": "tre_s_", "limit": 1800, "stuck": tre_db.STUCK_SECONDS})
+
+    async def test_connections_from_before_the_session_are_ended_and_logged(self):
+        """verify_postgres.py lets a real late login in. Here: what the hub says."""
+        broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
+        cursor = mock.Mock()
+        cursor.fetchone.return_value = (True,)
+        cursor.fetchall.return_value = [("tre_s_a", 7)]
+        with mock.patch.object(broker, "_run", lambda work: work(cursor)), \
+                self.assertLogs("JupyterHub.tre", logging.WARNING) as logs:
+            self.assertEqual(await broker.end_earlier_connections(), [("tre_s_a", 7)])
+        self.assertIn("TRE connection ended: role=tre_s_a pid=7 is from before this session", logs.output[0])
+        cursor.fetchone.return_value = (False,)
+        with mock.patch.object(broker, "_run", lambda work: work(cursor)):
+            with self.assertRaisesRegex(RuntimeError, "pg_read_all_stats is missing"):
+                await broker.end_earlier_connections()
+
+    async def test_the_time_of_opening_is_the_databases_and_stays_on_the_role(self):
+        broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
+        fake_database(self, broker)
+        with mock.patch.object(tre_db, "rotate_statements", return_value=[]) as rotate:
+            await broker.open_session("alice")
+        self.assertEqual(rotate.call_args.args[4], "2026-01-01 00:00:00+00")
 
     async def test_a_broker_that_cannot_see_the_statements_says_so(self):
         """Without pg_read_all_stats every statement would look as if it had just begun."""
@@ -528,6 +554,7 @@ class ReaperTest(unittest.IsolatedAsyncioTestCase):
         api.list_namespaced_pod.return_value = Record(items=[])
         await self.reaper.run_once(api)
         self.reaper.broker.cancel_overdue.assert_awaited_once_with()
+        self.reaper.broker.end_earlier_connections.assert_awaited_once_with()
 
     async def test_pods_of_unlisted_users_are_deleted(self):
         pod, api = self.pod, mock.AsyncMock()
