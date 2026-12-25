@@ -275,11 +275,13 @@ def backups(airlock):
     check("it keeps the last two, the last one of each of the last 7 days, and what is no dump of its own", set(found) == expected, found)
     on_volume(airlock, "rm other.dump airlock-202601*")
 
-    for what, program, text in (("the free space cannot be read", "df", "exit 1"), ("the free space is no number", "df", ""),
-                                ("the order of the dumps cannot be read to its end", "cat", f'{REAL}/head -n 1 "$@"; exit 1')):  # fmt: skip
+    # The last one says that it gave the first line, so that the run got a part and not nothing.
+    for what, program, text, said in (("the free space cannot be read", "df", "exit 1", ""), ("the free space is no number", "df", "", ""),
+                                      ("the order of the dumps cannot be read to its end", "cat", 'head -n 1 "$@" && echo gave one line >&2; exit 1', "gave one line")):  # fmt: skip
         before, notes = dumps(airlock), airlock.psql(NOTES)
         status, output = airlock.backup(*with_stub(airlock, program, text))
-        check(f"when {what}, the backup fails and removes nothing", status != 0 and dumps(airlock) == before and airlock.psql(NOTES) == notes, output)
+        check(f"when {what}, the backup fails and removes nothing", status != 0 and said in output and dumps(airlock) == before
+              and airlock.psql(NOTES) == notes, output)  # fmt: skip
 
     before, notes = dumps(airlock), airlock.psql(NOTES)
     on_volume(airlock, "chmod 0 order")

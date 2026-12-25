@@ -930,8 +930,8 @@ server restarts. It leaves the schema as it is and refuses to start, and names w
 - the schema has another relation than the tables below and the view of the chart, or one of the tables is
   unlogged or has a parent or a child,
 - a table has other columns or constraints than below, names of constraints included, or
-- the schema, a relation or a column has a privilege that the chart does not give, that can be passed on, or
-  that another role than the owner gave.
+- the schema, a relation or a column still has, after the bootstrap took back what the owner gave, a privilege
+  that the chart does not give, that can be passed on, or that another role than the owner gave.
 
 An operator then repairs the database, with a server that was started by hand, or restores a dump into a new one.
 
