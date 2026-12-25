@@ -616,7 +616,9 @@ What this bound does not cover:
 
   ```sql
   SELECT rolname, rolconfig FROM pg_roles
-  WHERE rolname LIKE 'tre_s_%' AND rolcanlogin AND NOT rolconfig @> ARRAY['temp_file_limit=<new limit>'];
+  WHERE starts_with(rolname, 'tre_s_')
+    AND (rolcanlogin OR EXISTS (SELECT FROM pg_stat_activity WHERE usename = rolname))
+    AND NOT COALESCE(rolconfig @> ARRAY['temp_file_limit=<new limit>'], false);
   ```
 
 ### Load data
