@@ -1,4 +1,5 @@
-# Sealed trusted research environment hub. docs/tre-hub.md is the contract.
+# Sealed trusted research environment hub. docs/tre-hub.md is the contract, and
+# docs/tre-airlock.md for `airlock`.
 # The defaults do not render: every empty value below is required.
 
 # Must be cilium. charts/apps forwards network.cni.
@@ -80,6 +81,10 @@ postgres:
     limits: { cpu: "4", memory: 8Gi }
   # Load a small CDM generated with generate_series. Test clusters only.
   testFixture: false
+
+# The export airlock. So far it is two namespaces in which nothing can run.
+airlock:
+  enabled: false
 
 ingress:
   className: traefik

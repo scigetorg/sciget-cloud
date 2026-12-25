@@ -606,7 +606,10 @@ BROKEN = {
     "no rule drops the pods": (alloy(lambda text: text.replace(DROP_PODS, DROP_PODS.replace("drop", "keep"))), ALLOY),
     "the rule for the pods is a comment": (alloy(lambda text: text.replace(DROP_PODS, f"/* {DROP_PODS} */")), ALLOY),
     "only the pod of the database is dropped": (alloy(lambda text: text.replace("tre-data;.*", "tre-data;database")), ALLOY),
-    "no rule drops the events": (alloy(lambda text: text.replace('regex = "tre|tre-data"', 'regex = "tre"')), ALLOY),
+    "no rule drops the events": (alloy(lambda text: text.replace('regex = "tre|tre-data|', 'regex = "tre|')), ALLOY),
+    **{f"the pods of {name} are not dropped": (alloy(lambda text, name=name: text.replace(f"{name};.*|", "")), ALLOY)
+       for name in ("tre-airlock", "tre-run")},
+    "the events of the airlock are not dropped": (alloy(lambda text: text.replace("|tre-airlock|tre-run", "")), ALLOY),
     "an earlier rule hides the namespace of an event": (alloy(lambda text: text.replace(
         "forward_to = [loki.relabel.job.receiver]\n  // The events", "forward_to = [loki.relabel.job.receiver]\n"
         'rule {\n target_label = "namespace"\n replacement = "other"\n}\n// The events')), ALLOY),

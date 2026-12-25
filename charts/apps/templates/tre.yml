@@ -87,6 +87,7 @@ and later ",type:str]", and all of this is one line. JSON can write the comma as
   "postgres" (pick (default dict $tre.postgres) "image" "dataSize" "tempSize" "auditSize" "resources" "testFixture")
   "ingress" (pick (default dict $tre.ingress) "className" "controllerNamespace")
   "tls" (pick (default dict $tre.tls) "acmeServer")
+  "airlock" $tre.airlock
   "jupyterhub" $jupyterhub -}}
 {{- if or $value (kindIs "string" $value) }}{{ $_ := set $conf $name $value }}{{ end -}}
 {{- end -}}
@@ -111,12 +112,17 @@ sources: {{ include "TreJson" (list $config $chart) }}
   "tre.domain" "string" "tre.image" "string" "tre.storageClassName" "string" "tre.dataClassification" "string"
   "tre.allowedUsers" "slice" "tre.nodeSelector" "map" "tre.session" "map" "tre.ingress" "map" "tre.tls" "map"
   "tre.cull" "map" "tre.postgres" "map" "tre.postgres.testFixture" "bool"
+  "tre.airlock" "map" "tre.airlock.enabled" "bool"
   "tre.identityProvider" "map" "tre.identityProvider.authorizeUrl" "string"
   "tre.hub" "map" "tre.hub.nodeSelector" "map" "tre.hub.storage" "string"
   "tre.proxy" "map" "tre.proxy.nodeSelector" "map")) -}}
 {{- if .enabled }}
 {{- if hasKey . "secrets" -}}
 {{- fail "tre: secrets do not belong in the apps values. Put them in secrets/tre.yaml (tre.useSecretsFile=true) or create them yourself (tre.useExistingSecrets=true)" -}}
+{{- end -}}
+{{- /* charts/tre refuses these as well, but only after the Application has them, a secret included. */ -}}
+{{- with omit (default dict .airlock) "enabled" -}}
+{{- fail (printf "tre: tre.airlock has keys that charts/tre does not know: %s" (keys . | sortAlpha | join ", ")) -}}
 {{- end -}}
 {{- /* The settings that the TRE shares, before a helper turns them into text. */ -}}
 {{- $shared := pick $.Values "global" "email" "network" "repo" "platform" "configRepo" "appProjects" "autoSync" "appAutoSync" -}}

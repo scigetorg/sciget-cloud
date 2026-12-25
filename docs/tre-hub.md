@@ -357,16 +357,18 @@ While `tre.enabled` is off, no TRE object exists and the other charts render as
 they would without it, with two exceptions. Both have to be in place before the
 TRE is turned on:
 
-- `charts/argo` lists `tre` and `tre-data` as destinations of the `workloads`
-  project, when `projects.enabled` is on.
-- `charts/monitoring` always has the two Alloy rules: one drops the logs of
-  these namespaces' sessions and database, the other the Kubernetes events of
-  both namespaces.
+- `charts/argo` lists `tre`, `tre-data` and the two namespaces of
+  [the airlock](tre-airlock.md), `tre-airlock` and `tre-run`, as destinations of the
+  `workloads` project, when `projects.enabled` is on. It also allows that project
+  the admission policies that the airlock will use.
+- `charts/monitoring` always has the two Alloy rules: one drops the logs of the
+  sessions, of the database and of every pod of the airlock, the other the
+  Kubernetes events of all four namespaces.
 
 1. Leave the TRE off. Sync the `argo` and `monitoring` Applications. The first
-   lets ArgoCD deploy into the two new namespaces. The second keeps the logs of the
-   sessions and the database, and the events of both namespaces, out of the
-   shared log store.
+   lets ArgoCD deploy into the new namespaces. The second keeps the logs of the
+   sessions, the database and the airlock, and the events of all four namespaces,
+   out of the shared log store.
 2. Check that Alloy runs with that exclusion. The restart rules out a pod that
    still has the old configuration. Each `grep` must print its rule, or the
    commands stop:
@@ -374,8 +376,8 @@ TRE is turned on:
    ```bash
    kubectl -n monitoring get configmap monitor-alloy \
      -o jsonpath='{.data.config\.alloy}' > alloy.config
-   grep -F 'regex = "tre-data;.*|tre;singleuser-server"' alloy.config &&
-   grep -F 'regex = "tre|tre-data"' alloy.config &&
+   grep -F 'regex = "tre-data;.*|tre-airlock;.*|tre-run;.*|tre;singleuser-server"' alloy.config &&
+   grep -F 'regex = "tre|tre-data|tre-airlock|tre-run"' alloy.config &&
    kubectl -n monitoring rollout restart daemonset/monitor-alloy &&
    kubectl -n monitoring rollout status daemonset/monitor-alloy
    ```
@@ -896,6 +898,7 @@ in CI.
 python3 -m unittest discover -s charts/tre/tests -p 'test_*.py'
 python3 charts/tre/tests/verify_postgres.py  # Docker: roles and audit log
 python3 charts/tre/tests/verify_hub.py       # Docker: login, scopes, sessions
+python3 charts/tre/tests/verify_airlock_frame.py  # Docker: the airlock's namespaces in k3s
 ```
 
 These run without a cluster. After the change is deployed, check the deployment.

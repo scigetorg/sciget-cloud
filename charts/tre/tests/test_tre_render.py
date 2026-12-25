@@ -746,5 +746,61 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(len(re.findall(r"(?m)^kind: ", result.stdout)), len(self.manifests))
 
 
+class AirlockFrameTest(unittest.TestCase):
+    """Unit 1 of docs/tre-airlock.md: two sealed, empty namespaces."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.off = render(VALID_VALUES)
+        cls.on = render(VALID_VALUES | {"airlock": {"enabled": True}})
+        cls.added = [m for m in cls.on if m not in cls.off]
+
+    def test_off_renders_nothing_of_it(self):
+        self.assertEqual(render(VALID_VALUES | {"airlock": {"enabled": False}}), self.off)
+        self.assertNotRegex(yaml.safe_dump_all(self.off), "tre-airlock|tre-run|ResourceQuota")
+
+    def test_on_adds_these_objects_and_changes_no_other(self):
+        self.assertEqual([m for m in self.on if m not in self.added], self.off)
+
+        def annotations(wave):
+            return {"argocd.argoproj.io/sync-options": PROTECTED, "argocd.argoproj.io/sync-wave": wave}
+
+        labels = {"app.kubernetes.io/part-of": "tre", "app.kubernetes.io/managed-by": "Helm"}
+        restricted = {f"pod-security.kubernetes.io/{mode}": "restricted" for mode in ("enforce", "warn", "audit")}
+        expected = [
+            {
+                "apiVersion": "v1", "kind": "ResourceQuota",
+                "metadata": {"name": "tre-run", "namespace": "tre-run", "labels": labels, "annotations": annotations("-2")},
+                "spec": {"hard": {"pods": "0", "count/jobs.batch": "0", "secrets": "0", "persistentvolumeclaims": "0"}},
+            },
+        ]  # fmt: skip
+        for namespace in ("tre-airlock", "tre-run"):
+            expected += [
+                {
+                    "apiVersion": "v1", "kind": "Namespace",
+                    "metadata": {"name": namespace, "labels": labels | restricted, "annotations": annotations("-3")},
+                },
+                {
+                    "apiVersion": "cilium.io/v2", "kind": "CiliumNetworkPolicy",
+                    "metadata": {"name": "default-deny", "namespace": namespace, "annotations": annotations("-2")},
+                    "spec": {"endpointSelector": {}, "enableDefaultDeny": {"ingress": True, "egress": True}, "ingress": [{}], "egress": [{}]},
+                },
+            ]  # fmt: skip
+        self.assertCountEqual(self.added, expected)
+
+    def test_the_policies_are_the_default_deny_of_the_contract(self):
+        text = (CHART.parents[1] / "docs/tre-airlock.md").read_text()
+        rows = [
+            [cell.strip() for cell in line.strip("|").split("|")]
+            for line in text[text.index("## Network"):text.index("## Identity")].splitlines() if line.startswith("| ")
+        ]  # fmt: skip
+        [(_, _, namespaces, *directions)] = [row for row in rows if row[1:2] == ["`default-deny`"]]
+        self.assertEqual(directions, ["nothing", "nothing"])
+        policies = {m["metadata"]["namespace"]: m for m in self.added if m["kind"] == "CiliumNetworkPolicy"}
+        self.assertEqual(set(re.findall(r"`([^`]+)`", namespaces)), set(policies))
+        for policy in policies.values():
+            self.assertEqual(read_policy(policy), ({}, set(), set()))
+
+
 if __name__ == "__main__":
     unittest.main()

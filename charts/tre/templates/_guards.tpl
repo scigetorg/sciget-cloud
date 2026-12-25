@@ -179,7 +179,8 @@ quotes around a text that it would read as one of these itself, so this finds th
 {{- range $path, $kind := dict
   "identityProvider.podLabels" "map" "identityProvider.scope" "slice" "ingress" "map" "tls" "map"
   "session.nodeSelector" "map" "session.gateway.resources" "map" "session.desktop.resources" "map"
-  "session.database" "map" "postgres.resources" "map" "postgres.testFixture" "bool" "useExistingSecrets" "bool" -}}
+  "session.database" "map" "postgres.resources" "map" "postgres.testFixture" "bool" "useExistingSecrets" "bool"
+  "airlock" "map" "airlock.enabled" "bool" -}}
 {{- if not (kindIs $kind (include "tre.valueAt" (dict "values" $v "path" $path) | fromJson).value) -}}
 {{- fail (printf "charts/tre: %s must be set, as a %s" $path $kind) -}}
 {{- end -}}
@@ -337,6 +338,19 @@ files/postgres/postgresql.conf. */}}
 {{- end -}}
 {{- if and $v.postgres.testFixture (ne $v.dataClassification "synthetic-and-open-only") -}}
 {{- fail "charts/tre: postgres.testFixture requires dataClassification=synthetic-and-open-only" -}}
+{{- end -}}
+
+{{/* docs/tre-airlock.md, "Guards". Its other values come with the unit that uses them. */}}
+{{- with omit $v.airlock "enabled" -}}
+{{- fail (printf "charts/tre: airlock has keys that this version of the chart does not know: %s" (keys . | sortAlpha | join ", ")) -}}
+{{- end -}}
+{{- if $v.airlock.enabled -}}
+{{- if ne $v.dataClassification "synthetic-and-open-only" -}}
+{{- fail "charts/tre: airlock.enabled requires dataClassification=synthetic-and-open-only" -}}
+{{- end -}}
+{{- if not (semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version) -}}
+{{- fail (printf "charts/tre: airlock.enabled requires Kubernetes 1.30 or later (got %s)" .Capabilities.KubeVersion.Version) -}}
+{{- end -}}
 {{- end -}}
 
 {{- if and $v.useExistingSecrets $v.secrets -}}

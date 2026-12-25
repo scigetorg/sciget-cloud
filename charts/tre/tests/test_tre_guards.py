@@ -127,6 +127,7 @@ REFUSED = [
     # Text that counts as true.
     ("postgres.testFixture", "false", "testFixture"),
     ("useExistingSecrets", "false", "useExistingSecrets"),
+    *(("airlock.enabled", value, "airlock") for value in ("false", "true", 1)),
     # The hub calculates with these.
     *((f"jupyterhub.cull.{name}", value, name) for name, value in (
         ("timeout", "0x1000"), ("timeout", "3600"), ("maxAge", "43200"), ("every", "300"), ("maxAge", 43200.5))),
@@ -356,7 +357,8 @@ class GuardTest(unittest.TestCase):
         """The hub restarts when its settings change, so they must not have it either."""
         self.assertGreater(set(UNKNOWN), {"extraEnv", "session.desktop.extraEnv", "identityProvider.extraEnv"})
         expected = render(VALID_VALUES)
-        for path in UNKNOWN:
+        # A guard refuses a name under airlock, see below.
+        for path in set(UNKNOWN) - {"airlock.extraEnv"}:
             with self.subTest(path=path):
                 values = changed(path, {"X": "- first: second"})
                 self.assertIn("extraEnv", helm_template(values).stderr)
@@ -483,6 +485,36 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(helm_template(values).returncode, 0)
         result = helm_template(changed("dataClassification", "sensitive", values))
         self.assertIn("testFixture requires dataClassification", result.stderr)
+
+    def test_no_other_name_under_airlock_renders(self):
+        """Those of docs/tre-airlock.md come with the unit that uses them. On or off, with the schema or without it."""
+        for name, value in {"drain": False, "domain": "", "reviewers": [], "dataSize": "20Gi", "backupSize": "80Gi", "run": {},
+                            "extraEnv": {}, "secrets": {"x": "PLAINTEXT"}, "Enabled": None}.items():  # fmt: skip
+            for enabled in (True, False):
+                with self.subTest(name=name, enabled=enabled):
+                    values = VALID_VALUES | {"airlock": {"enabled": enabled, name: value}}
+                    result = helm_template(values, NO_SCHEMA)
+                    self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                    self.assertIn(f"airlock has keys that this version of the chart does not know: {name}", result.stderr)
+                    self.assertNotIn("PLAINTEXT", result.stderr)
+                    self.assertNotEqual(helm_template(values).returncode, 0, "the chart rendered with the schema")
+
+    def test_the_airlock_only_with_the_synthetic_classification(self):
+        real = VALID_VALUES | {"dataClassification": "sensitive"}
+        self.assertEqual(helm_template(real).returncode, 0)
+        for schema in ((), (NO_SCHEMA,)):
+            result = helm_template(real | {"airlock": {"enabled": True}}, *schema)
+            self.assertNotEqual(result.returncode, 0, "the chart rendered")
+            self.assertIn("airlock.enabled requires dataClassification=synthetic-and-open-only", result.stderr)
+
+    def test_the_airlock_needs_kubernetes_1_30(self):
+        for version, accepted in (("1.29.15", False), ("1.29.15+k3s1", False), ("1.30.0", True), ("1.30.14-gke.100", True), ("1.37.4+k3s1", True)):
+            for enabled in (True, False):
+                with self.subTest(version=version, enabled=enabled):
+                    result = helm_template(VALID_VALUES | {"airlock": {"enabled": enabled}}, "--kube-version", version)
+                    self.assertEqual(result.returncode == 0, accepted or not enabled, result.stderr)
+                    if result.returncode:
+                        self.assertIn("airlock.enabled requires Kubernetes 1.30 or later", result.stderr)
 
     def test_defaults_and_wrong_namespace_do_not_render(self):
         self.assertNotEqual(helm_template({}).returncode, 0)
