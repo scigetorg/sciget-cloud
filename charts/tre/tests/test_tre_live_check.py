@@ -446,6 +446,32 @@ def database_service_leads_elsewhere(cluster):
     part["endpoints"] = [{"addresses": ["10.1.0.78"], "conditions": {"ready": True}}]
 
 
+def second_database(cluster):
+    """Another pod with the label of the database, behind its Service. The way there is open, as the policies see the label."""
+    cluster.add(fake_cluster.pod("tre-data", "tre-postgres-1", {"app": "tre-postgres"}, "postgres", ip="10.1.0.79", port=5432))
+    [part] = [o for o in cluster.objects["endpointslices"] if o["metadata"]["namespace"] == "tre-data"]
+    part["endpoints"].append({"addresses": ["10.1.0.79"], "conditions": {"ready": True}})
+    cluster.open["10.1.0.79", 5432] = "open"
+
+
+def only_endpoints_of_the_database(cluster):
+    """The Service is gone, its EndpointSlice is not, and the session has the address of the pod."""
+    cluster.objects["services"] = [o for o in cluster.objects["services"] if o["metadata"]["namespace"] != "tre-data"]
+    session_env(PGHOST="10.1.0.5")(cluster)
+
+
+def statement_ended(pid, *processes):
+    """The hub has cancelled the statement of --slow. The server has these processes, which cannot be read."""
+    def apply(cluster):
+        seconds = 1830
+        cluster.statement = {"pid": pid, "seconds": seconds, "error": "ERROR:  57014: canceling statement due to user request"}
+        cluster.logs["tre/hub-1/hub"] += f"TRE statement cancelled: role={fake_cluster.ROLE} pid={pid} ran longer than 30min\n"
+        for process in processes:
+            cluster.server_process(process, None)
+
+    return apply
+
+
 def no_service(namespace, name):
     def apply(cluster):
         for kind in ("services", "endpointslices"):
@@ -464,6 +490,18 @@ def identity_labels(**labels):
                     peer["matchLabels"] = labels | {live_check.NAMESPACE: "jupyter"}
 
     return apply
+
+
+def service_of_the_whole_installation(cluster):
+    """The Service of the identity provider selects by `release` alone, and so more than the pods that the policy admits."""
+    cluster.find("services", "jupyter", "hub")["spec"]["selector"] = {"release": "jupyter"}
+
+
+def policy_for_one_of_two_providers(cluster):
+    """A second pod of the identity provider's Service lacks a label that the policy asks for."""
+    identity_labels(**live_check.HUB, **{"app.kubernetes.io/name": "jupyterhub"})(cluster)
+    labels = cluster.find("services", "jupyter", "hub")["spec"]["selector"]
+    cluster.add(fake_cluster.pod("jupyter", "hub-2", dict(labels), "hub", ip="10.1.0.23", port=8081))
 
 
 def one_namespace_hides_the_other(cluster):
@@ -496,6 +534,9 @@ OWN_POD = "the gateway refuses its own pod"
 RUNNING_SECTION = "all checks of this section ran"
 ALLOY = "the configuration of Alloy in monitoring/monitoring-alloy/config.alloy"
 TIED = "each running Alloy has its configuration"
+IDENTITY = "the hub reaches only the identity provider"
+DATABASE = "the address that the session has for its database"
+SHIPPED_ARGS = ["run", "/etc/alloy/config.alloy", "--storage.path=/tmp/alloy"]
 SESSION_PAGE = fake_cluster.BASE
 
 # {what is wrong: (the change that makes it so, how the failed line begins)}
@@ -553,6 +594,9 @@ BROKEN = {
     "the hub reaches other pods than those of the identity provider": (
         identity_labels(app="jupyterhub", component="singleuser-server"), "the hub reaches only the identity provider"),
     "the identity provider has no Service": (no_service("jupyter", "hub"), "the hub reaches only the identity provider"),
+    "the policy hub names no pods of the identity provider": (identity_labels(), IDENTITY),
+    "the Service of the identity provider selects by its installation alone": (service_of_the_whole_installation, IDENTITY),
+    "the hub reaches one of two pods of the identity provider": (policy_for_one_of_two_providers, IDENTITY),
     "a NetworkPolicy beside the others": (
         lambda c: c.objects["networkpolicies"].append({"metadata": {"name": "x", "namespace": "tre"}}), "tre has no other policy"),
     # Log pipeline
@@ -591,6 +635,18 @@ BROKEN = {
         lambda c: c.alloy["spec"]["volumes"][0]["configMap"].update(items=[{"key": "other", "path": "config.alloy"}]), TIED),
     "an Alloy with a configuration from elsewhere": (
         lambda c: c.alloy["spec"].update(volumes=[{"name": "config", "secret": {"secretName": "x"}}]), TIED),
+    "a shell runs Alloy with another file, and has the shipped arguments": (
+        alloy_runs(command=["/bin/sh", "-c", "exec /bin/alloy run /etc/alternate/config.alloy"]), TIED),
+    "a variable in the argument of Alloy leads to another file": (
+        alloy_runs({"secret": {"secretName": "x"}}, {"mountPath": "/alternate"}, env=[{"name": "ROOT", "value": "alternate/etc"}],
+                   args=["run", "/$(ROOT)/../etc/alloy/config.alloy", *SHIPPED_ARGS[2:]]), TIED),
+    "the argument of Alloy is not a plain path": (alloy_runs(args=["run", "/etc/alloy/../alloy/config.alloy", *SHIPPED_ARGS[2:]]), TIED),
+    "a flag has Alloy read its file in another way": (alloy_runs(args=[*SHIPPED_ARGS, "--config.format=prometheus"]), TIED),
+    **{f"a Secret is mounted at {path}": (alloy_runs({"secret": {"secretName": "x"}}, {"mountPath": path, **more}), TIED)
+       for path, more in {"/etc/alloy//config.alloy": {"subPath": "config.alloy"}, "/etc/alloy/": {}, "//etc/alloy": {},
+                          "/etc/alloy/..data": {}}.items()},
+    "a second source reads the journal": (
+        alloy_and('loki.source.journal "all" {\n path = "/var/log/pods"\n forward_to = [loki.write.cluster.receiver]\n}\n'), ALLOY),
     # Network
     "the kubelet answers": (open_port(fake_cluster.NODE_IP, 10250), "no connection to any node"),
     "a nodePort answers": (open_port(fake_cluster.NODE_IP, 30443, outcome="ECONNREFUSED"), "no connection to any node"),
@@ -601,6 +657,11 @@ BROKEN = {
         lambda c: (database_exporter(c), session_env(PGPORT="9187")(c)), "the address that the session has for its database"),
     "the Service of the database leads to another pod": (
         database_service_leads_elsewhere, "the address that the session has for its database"),
+    "a second pod is behind the Service of the database": (second_database, DATABASE),
+    "the pod of the database has lost the label that the policies select": (
+        lambda c: c.database["metadata"]["labels"].update(app="postgres"), DATABASE),
+    "the database has endpoints and no Service": (only_endpoints_of_the_database, DATABASE),
+    "the session goes to the pod of the database, not to the Service": (session_env(PGHOST="10.1.0.5"), DATABASE),
     "the API of the proxy is open": (open_port("10.1.0.3", 8001), "no connection to the API of the TRE proxy"),
     "the API of the proxy cannot be found": (no_service("tre", "proxy-api"), "no connection to the API of the TRE proxy"),
     "the internet answers over IPv6": (
@@ -670,6 +731,13 @@ BROKEN = {
         "every container log"),
 }  # fmt: skip
 
+# The same, with --slow.
+SERVER_FREE = "the server does not run the statement any more"
+BROKEN_SLOW = {
+    "the server process of the statement cannot be read": (statement_ended("77", 77), SERVER_FREE),
+    "a server process cannot be read, and which one ran the statement is not known": (statement_ended("", 78), SERVER_FREE),
+}
+
 
 class ClusterTest(unittest.TestCase):
     """The whole script on a cluster that keeps the contract, and on one that breaks it in one place."""
@@ -683,14 +751,17 @@ class ClusterTest(unittest.TestCase):
         return status, out.splitlines()
 
     def test_a_cluster_that_keeps_the_contract(self):
-        status, lines = self.check()
-        self.assertEqual([line for line in lines if line.startswith("FAIL")], [])
-        self.assertEqual(status, 0)
+        # With --slow, another process that cannot be read does not matter when the one of the statement is known.
+        for given in ((), (statement_ended("77", 78), "--slow")):
+            status, lines = self.check(*given)
+            self.assertEqual([line for line in lines if line.startswith("FAIL")], [])
+            self.assertEqual(status, 0)
 
     def test_each_way_to_break_it_is_a_failure(self):
-        for what, (change, line) in BROKEN.items():
+        cases = [(what, case, ()) for what, case in BROKEN.items()] + [(what, case, ("--slow",)) for what, case in BROKEN_SLOW.items()]
+        for what, (change, line), options in cases:
             with self.subTest(what):
-                status, lines = self.check(change)
+                status, lines = self.check(change, *options)
                 self.assertEqual(status, 1)
                 self.assertTrue([got for got in lines if got.startswith(f"FAIL {line}")], [got for got in lines if got[:4] == "FAIL"])
                 self.assertFalse([got for got in lines if got.startswith(f"ok   {line}")])
@@ -830,7 +901,6 @@ class StatementLimitTest(unittest.TestCase):
     LIMITS = {"statementTimeout": "60s"}
     CANCELLED = {"seconds": 90, "pid": "77", "error": "ERROR:  57014: canceling statement due to user request"}
     PROCESS_GONE = "the process of the statement and its file are gone"
-    SERVER_FREE = "the server does not run the statement any more"
 
     def check(self, result, hub_log="", stop=None, serving=()):
         """check_time_limit with this answer to `look`. Returns the output and what was asked of the session.
@@ -878,11 +948,11 @@ class StatementLimitTest(unittest.TestCase):
                                 (self.CANCELLED, CannotCheck("connection lost"))):  # fmt: skip
             out, _ = self.check(result, serving=serving)
             self.assertIn(f"ok   {self.PROCESS_GONE}", out)
-            self.assertIn(f"FAIL {self.SERVER_FREE}: could not verify it", out)
+            self.assertIn(f"FAIL {SERVER_FREE}: could not verify it", out)
 
     def test_another_connection_of_the_researcher_is_none_of_the_statement(self):
-        self.assertIn(f"ok   {self.SERVER_FREE}", self.check(self.CANCELLED, serving=["80"])[0])
-        self.assertIn(f"ok   {self.SERVER_FREE}", self.check(None)[0])
+        self.assertIn(f"ok   {SERVER_FREE}", self.check(self.CANCELLED, serving=["80"])[0])
+        self.assertIn(f"ok   {SERVER_FREE}", self.check(None)[0])
 
     def test_a_stop_that_fails_once_is_tried_again(self):
         out, asked = self.check(self.CANCELLED, stop=mock.Mock(side_effect=[CannotCheck("connection lost"), {"left": [], "pid": "77"}]))
@@ -900,7 +970,16 @@ class StatementLimitTest(unittest.TestCase):
             cluster.server_process(77, "tre_s_x tre 10.1.0.9(4711) SELECT")
             cluster.server_process(78, "tre_s_xy tre 10.1.0.9(4712) idle")
             with mock.patch.object(live_check.subprocess, "run", cluster.run):
-                self.assertEqual(live_check.server_processes("tre_s_x"), {"77"})
+                self.assertEqual(live_check.server_processes("tre_s_x"), ({"77"}, set()))
+                cluster.server_process(79, None)
+                self.assertEqual(live_check.server_processes("tre_s_x"), ({"77"}, {"79"}))
+                # One that ends while the script looks at the others is gone, not unreadable.
+                cluster.server_process(80, "autovacuum worker")
+                (path := pathlib.Path(folder) / "bin").mkdir()
+                (path / "tr").write_text(f'#!/bin/sh\nrm -rf {folder}/proc/80\nexec {shutil.which("tr")} "$@"\n')
+                (path / "tr").chmod(0o755)
+                with mock.patch.dict(os.environ, PATH=f"{path}:{os.environ['PATH']}"):
+                    self.assertEqual(live_check.server_processes("tre_s_x"), ({"77"}, {"79"}))
                 shutil.rmtree(pathlib.Path(folder) / "proc" / "12")
                 with self.assertRaisesRegex(CannotCheck, "cannot be listed"):
                     live_check.server_processes("tre_s_x")
@@ -927,7 +1006,7 @@ class StatementLimitTest(unittest.TestCase):
                 process.kill()
             self.assertEqual(asked.read_text().split(), ["start", "stop"])
             self.assertIn(f"ok   {self.PROCESS_GONE}", out)
-            self.assertIn(f"ok   {self.SERVER_FREE}", out)
+            self.assertIn(f"ok   {SERVER_FREE}", out)
             self.assertEqual(process.returncode, 128 + signal.SIGTERM)
 
 
@@ -1010,6 +1089,16 @@ class WorkerTest(unittest.TestCase):
         self.assertIn("lifetime", result["error"])
         self.assertFalse(self.alive((self.folder / "child").read_text().strip()))
         self.assertTrue(self.wait(lambda: sorted(p.name for p in self.folder.iterdir()) == ["child", "psql"]))
+
+
+    def test_a_psql_that_does_not_say_its_process_ends_too(self):
+        """It has begun a line, which is no process ID yet."""
+        self.psql("printf 47; exec sleep 60")
+        self.ask("start", lifetime=1)
+        result = self.wait(lambda: "error" in (answer := self.ask("look") or {}) and answer)
+        self.assertTrue(result, "the worker still waits")
+        self.assertEqual(result["pid"], "")
+        self.assertFalse(self.alive((self.folder / "child").read_text().strip()))
 
 
 class ContractTest(unittest.TestCase):

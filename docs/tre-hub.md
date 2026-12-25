@@ -1034,7 +1034,7 @@ What the script does in the cluster:
   process in the session, with a file in `/tmp`. It ends the statement, the process
   and the file, also after Ctrl-C or `SIGTERM`, and then looks in the database pod
   whether the server still runs the statement. A `FAIL` says what it could not end
-  or could not verify.
+  or could not verify, for example when it cannot read the server's process.
 - If the connection is lost for good or the script is killed, that process ends
   its statement four minutes at the latest after the limit, and removes its file
   five minutes later. The file in the workspace then stays, as
@@ -1044,16 +1044,28 @@ The sweep of the network tries TCP on each port that a Service with a ready
 endpoint, a ready pod or a node declares. A program that listens on a port that
 nothing declares is not found. UDP is tried on DNS servers only, because other
 services do not answer an unknown datagram. For all of these, the script compares
-each network policy with the table under [Network](#network), rule by rule. The
-labels that the hub's policy has for an identity provider in the cluster must
-select the pods of the provider's Service, and no other pod that runs.
+each network policy with the table under [Network](#network), rule by rule.
+
+The sweep leaves out only TCP 5432 of the Service `tre-postgres` and of its pod.
+The session must have the IP address of that Service, and `tre-postgres-0` must be
+the only ready pod behind it. Anything else is a `FAIL`, also the address of the
+pod itself.
+
+The labels that the hub's policy has for an identity provider in the cluster must
+select every ready pod of the provider's Service, and no other pod. A policy that
+admits only some of these pods is a `FAIL` that names the others: a login fails
+when the Service leads to one of them. The labels may leave out `release` and
+`app.kubernetes.io/instance`, unless the Service selects by nothing else.
 
 The script knows only the configuration of Alloy that `charts/monitoring` ships. It
-compares the sources and the first rule after them word for word, in each ConfigMap
-that has a configuration of Alloy, and checks that each running Alloy uses one of
-these. Any other source, kind of component or place of the configuration is a
-`FAIL`, also when it would drop the logs of the TRE. Then compare it by hand with
-`charts/monitoring/values.yaml`. Other log collectors are not looked for.
+compares the sources, the one of the node's journal included, and the first rule
+after them word for word, in each ConfigMap that has a configuration of Alloy. It
+checks that each running Alloy uses one of these: its container has no `command`,
+only the arguments that the chart renders, and one mount at the folder of the file
+and none below it. Any other source, kind of component, argument or place of the
+configuration is a `FAIL`, also when it would drop the logs of the TRE. Then
+compare it by hand with `charts/monitoring/values.yaml`. Other log collectors are
+not looked for.
 
 What it leaves to you, it prints as `SKIP (manual)`. These need a browser, a
 second account, a change of the deployment, or the end of the session:
