@@ -136,6 +136,8 @@ REFUSED = [
     ("identityProvider.authorizeUrl", "https://idp.example.org:99999/a", "port above 65535"),
     ("identityProvider.tokenUrl", "https://idp.example.org:0/token", "must be a complete URL"),
     ("session.database.tempFileLimit", "1GB", "more than half of postgres.tempSize"),
+    # More than the server's 32-bit count of kB, which would fail every session start.
+    *(("session.database.tempFileLimit", value, "tempFileLimit") for value in ("2097152MB", "2048GB", "99999999MB", "9" * 30 + "GB")),
     ("postgres.tempSize", "6Gi", "more than half of postgres.tempSize"),
     ("postgres.tempSize", "500Mi", "tempSize"),
     ("postgres.dataSize", "500Mi", "dataSize"),
@@ -435,6 +437,23 @@ class GuardTest(unittest.TestCase):
                 with self.subTest(connections=connections, limit=limit, size=size):
                     result = helm_template(changed("postgres.tempSize", f"{size}Gi", values))
                     self.assertEqual(result.returncode == 0, accepted, result.stderr)
+
+    def test_the_largest_temporary_file_limit_of_the_server_renders(self):
+        """The bound is the server's own: one more is refused in the table above."""
+        for limit in ("2097151MB", "2047GB"):
+            with self.subTest(limit=limit):
+                values = changed("postgres.tempSize", "60Ti", changed("session.database.tempFileLimit", limit))
+                result = helm_template(values)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_tre_from_before_the_temporary_volume_must_set_its_size(self):
+        """Values that the chart before this volume took can need more than the default size."""
+        values = changed("session.database.connectionLimit", 43, changed("postgres.dataSize", "50Gi"))
+        refused = helm_template(values)
+        self.assertNotEqual(refused.returncode, 0, "the chart rendered")
+        self.assertIn("more than half of postgres.tempSize", refused.stderr)
+        accepted = helm_template(changed("postgres.tempSize", "26Gi", values))
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
 
     def test_only_upstreams_own_null_defaults_do_not_count(self):
         """A null that is missing from the file locks operators out; one too many hides a change."""

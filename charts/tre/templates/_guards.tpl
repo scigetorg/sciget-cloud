@@ -195,7 +195,7 @@ quotes around a text that it would read as one of these itself, so this finds th
   "identityProvider.usernameClaim" "^[!-~]+$"
   "identityProvider.loginService" "^[^\\x00-\\x1f\\x7f-\\x9f\\x{2028}\\x{2029}]+$"
   "session.database.statementTimeout" "^[1-9][0-9]*(s|min|h)$"
-  "session.database.tempFileLimit" "^[1-9][0-9]*(MB|GB)$"
+  "session.database.tempFileLimit" "^[1-9][0-9]{0,6}(MB|GB)$"
   "ingress.className" $label "ingress.controllerNamespace" $label
   "tls.acmeServer" "^https://[!-~]+$" -}}
 {{- $value := (include "tre.valueAt" (dict "values" $v "path" $path) | fromJson).value -}}
@@ -302,6 +302,10 @@ counts per server process: a connection of the session, of which the server take
 files/postgres/postgresql.conf. */}}
 {{- $database := $v.session.database -}}
 {{- $processes := add (min 92 (int64 $database.connectionLimit)) 8 -}}
+{{/* PostgreSQL keeps temp_file_limit as a 32-bit count of kB. */}}
+{{- if gt (include "tre.mib" $database.tempFileLimit | int) 2097151 -}}
+{{- fail (printf "charts/tre: session.database.tempFileLimit=%s is more than PostgreSQL takes, which is 2097151MB or 2047GB" $database.tempFileLimit) -}}
+{{- end -}}
 {{- $temporary := mul $processes (include "tre.mib" $database.tempFileLimit | int) -}}
 {{- $volume := include "tre.mib" $v.postgres.tempSize | int -}}
 {{- if gt (mul 2 $temporary) $volume -}}

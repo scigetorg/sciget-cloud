@@ -715,7 +715,14 @@ kubectl -n tre-data delete pvc tre-postgres-temp
 Sync `tre`, which creates the volume and starts the database again, and turn
 automatic sync on.
 
-**The upgrade of a TRE from before this volume** needs no migration. The sync
+**The upgrade of a TRE from before this volume** needs no migration, but check
+the values first. The chart now requires
+(min(`connectionLimit`, 92) + 8) x `tempFileLimit` to be at most half of
+`tre.postgres.tempSize`, whose default is 25Gi. A TRE that raised
+`connectionLimit` or `tempFileLimit` can fail this where it passed before: with
+`connectionLimit: 43` and `tempFileLimit: 256MB` it needs 26Gi. Set
+`tre.postgres.tempSize` in the same change that moves to this chart, or the sync
+does not render. The sync
 creates the volume and restarts the database once, which ends the connections of
 all sessions. Temporary files that an earlier crash left on the data volume are
 removed at that start. Then check the sizes as in step 8 of
