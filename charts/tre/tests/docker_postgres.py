@@ -79,9 +79,10 @@ def postgres(image, passwords):
             docker("run", "-d", "--name", f"{run}-hold", "-v", f"{temp}:/temp", "-v", f"{audit}:/audit", "--entrypoint", "sleep", image, "infinity")
             # What a crash left under the earlier charts, which mounted the whole volume: it is full, and
             # the names of the files are longer than the 2 MiB that Linux passes to one command.
-            docker("exec", "-u", "999:999", f"{run}-hold", "bash", "-c", "cd /temp; seq -f 'pgsql_tmp6.%0200.0f' 12000 | xargs touch;"
+            docker("exec", "-u", "999:999", f"{run}-hold", "bash", "-c", "set -eo pipefail; cd /temp;"
+                   " seq -f 'pgsql_tmp6.%0200.0f' 12000 | xargs touch; [ $(ls | wc -l) = 12000 ];"
                    " mkdir pgsql_tmp8.0.fileset pg_notify; echo x"
-                   " | tee pgsql_tmp8.0.fileset/i0of1.p0.0 pg_notify/0001; cat /dev/zero > pgsql_tmp7.0 2>/dev/null; ! echo x > pgsql_tmp7.1 2>/dev/null")
+                   " | tee pgsql_tmp8.0.fileset/i0of1.p0.0 pg_notify/0001; cat /dev/zero > pgsql_tmp7.0 2>/dev/null || true; ! echo x > pgsql_tmp7.1 2>/dev/null")
             # The files, owner and mode that cert-manager and the kubelet produce.
             docker("run", "--rm", "-v", f"{data}:/d", "-v", f"{tls}:/t", "--entrypoint", "bash", image, "-ec",
                    "chown 999:999 /d; cd /t; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256"

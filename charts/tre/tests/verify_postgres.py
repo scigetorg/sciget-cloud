@@ -692,7 +692,8 @@ for kind, session in cursors.items():
         execute(session, statement)
 execute(cursors["WITH HOLD"], "COMMIT")
 for session in (both, sorting):
-    for statement in ("SET work_mem = '64kB'", "SET statement_timeout = 0"):
+    # Far beyond the look at them below, but this test must end when the hub does not cancel them.
+    for statement in ("SET work_mem = '64kB'", "SET statement_timeout = '30s'"):
         execute(session, statement)
 execute(both, f"DECLARE held CURSOR WITH HOLD FOR {rows}")
 def ended():
@@ -928,10 +929,11 @@ def grow_the_catalogs(server, hub_image):
     yield "the pod log says so, once each time, with a hint", (
         log.count(said) == 3 and len(re.findall(r"only a hint: tre_s_\w+", log)) == 3)  # fmt: skip
     yield "and that a role could not be disabled", "could not all be ended, trying again" in log
-    yield "no disabled role keeps a long password, or a setting but its limit for temporary files", psql(
+    # The three limits that the scripts above give to their sessions. A role without a row has NULL.
+    yield "each disabled role keeps its limit for temporary files, no other setting and no long password", psql(
         "SELECT count(*) FROM pg_authid LEFT JOIN pg_db_role_setting ON setrole = pg_authid.oid WHERE NOT rolcanlogin"
-        " AND starts_with(rolname, 'tre_s_') AND (length(rolpassword) > 1000 OR array_length(setconfig, 1) > 1"
-        " OR NOT starts_with(setconfig[1], 'temp_file_limit='))") == "0"  # fmt: skip
+        " AND starts_with(rolname, 'tre_s_') AND (length(rolpassword) > 1000 OR (setdatabase = 0 AND setconfig IN ("
+        "'{temp_file_limit=1GB}', '{temp_file_limit=6MB}', '{temp_file_limit=16MB}')) IS NOT TRUE)") == "0"  # fmt: skip
 
     passed, peak, left = attack("pinned", 4)
     yield f"growth that the owner's transaction keeps ends the sessions once: at most {peak} MiB, {left} are left", (

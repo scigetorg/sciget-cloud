@@ -188,7 +188,8 @@ and has no setting that forbids either:
   therefore only the default of a session, and the hub holds the limit of
   `session.database.statementTimeout`, 30 minutes by default. It looks at every
   reaper pass. A pass comes each minute or, when one is slow, later, so
-  everything below can last for the limit and about a minute more:
+  everything below can last for the limit and about a minute more, or longer where it
+  says so:
   - **A statement** that has run for longer is cancelled. The time counts from
     the start of its transaction or, if that is earlier, from the arrival of the
     client's message: statements sent in one message count together. A function
@@ -210,15 +211,22 @@ and has no setting that forbids either:
     failed in between. A pass that finds it in any other state ends the count, and a hub
     that restarts counts anew.
   - **A cursor `WITH HOLD`** that has kept a file for longer than the limit has
-    its connection ended, also while a later statement runs. One whose rows fit in
-    memory has no file, and stays.
-  - **A queue of `NOTIFY` that is held back** for longer than the limit ends the
-    connection of every session that has a statement or a transaction at that moment,
+    its connection ended, also while a later statement runs. The time of a file has
+    whole seconds. So if a statement began within about a second after the file and is past
+    the limit too, the hub cannot tell which of the two the file belongs to. It then only
+    cancels the statement, and ends the connection at the next pass. A cursor whose rows
+    fit in memory has no file, and stays.
+  - **A queue of `NOTIFY` that is held back** for longer than the limit ends every
+    session connection that has a statement or a transaction at that moment,
     or that waits for its client to take what it sent, **also of researchers who did
     not use `NOTIFY`**. Postgres does not show which
     connection holds the queue back. Held back means that at every pass more than 1
     percent of it, about 80 MiB, waited for a listener. A listener that is idle reads
-    at once, so normal use stays far below that.
+    at once, so normal use stays far below that. The time counts from the first pass
+    that sees the queue so. The connections therefore end at the latest two passes after
+    the limit, about two minutes, and a hub that restarts counts anew. Of the idle
+    connections, this ends those with an open transaction and those that wait to write to
+    their client. It leaves those that only wait for the next message of their client.
 
   Otherwise, a connection that is idle outside a transaction is left alone. While the hub
   is down, only the session's own timeouts hold, which it can switch off.
@@ -724,7 +732,8 @@ any session and of a load. Statements that fit in memory continue, and so does t
 hub. The files of a statement go when it ends. The files of a cursor stay until the
 cursor is closed, for an ordinary one at the latest with its transaction. The hub
 ends the connection of a cursor that keeps a file for longer than the statement
-limit, so a file stays for that limit and about a minute more. Files count
+limit, so a file stays for that limit and about a minute more, or two if a statement
+began [within about a second after it](#data-access-and-audit). Files count
 against `tempFileLimit` as long as they stay. After a crash, Postgres removes all
 temporary files when it starts.
 
@@ -869,9 +878,11 @@ transaction from before it has ended. A change that is rolled back takes the sam
 **So the database ends every research session when the catalogs have grown by 64 MiB.**
 The database container measures `global/` every second, against a base: the smallest size
 since the last cleanup. It keeps the base in the file `tre-catalog-base` on the data
-volume, so a restart forgets neither growth nor a cleanup that is due. Without that file,
-the size at the start is the base. A session in normal use adds less than 1 KiB. When the
-limit is passed, the container:
+volume, so a restart does not forget growth. Without that file, the size at the start is
+the base. Only the base is kept, not that a cleanup is due. After a restart, a cleanup is
+due again only if the size is still 64 MiB above the base. One that failed half-way, with
+the `VACUUM` done and a `REINDEX` not, is then not repeated if the `VACUUM` gave enough
+back. A session in normal use adds less than 1 KiB. When the limit is passed, the container:
 
 1. ends the connections of all session roles and disables these roles, whoever made the
    catalogs grow. The owner, the hub and a running load are not touched. If a connection
@@ -899,17 +910,19 @@ not permitted to log in`. The desktop stays open. Files in the workspace are kep
 result of a running query is lost. The researcher stops the session in the hub and
 starts it again.
 
-**What the operator does:** the pod log has one line for each time that the sessions
-ended, and for each try that failed.
+**What the operator does:** the pod log has one line for each cleanup, whether it
+succeeded or failed, for each try of step 1 that failed, and for each time that step 1
+disabled a role while the cleanup waits. It also says when the size cannot be read or the
+base cannot be saved.
 
 ```bash
 kubectl -n tre-data logs tre-postgres-0 -c postgres | grep "shared catalogs"
 ```
 
-It names up to five roles with `ALTER` in their statements in the two newest files of
-the audit log. That is only a hint. A harmless `ALTER ROLE` is named too, and a session
-can write the statement so that it is not found. The audit log has the proof. Look for the
-sessions that repeat `ALTER ROLE` or `ALTER USER` before the time of that line:
+The line of a cleanup names up to five roles with `ALTER` in their statements in the two
+newest files of the audit log. That is only a hint. A harmless `ALTER ROLE` is named too,
+and a session can write the statement so that it is not found. The audit log has the proof.
+Look for the sessions that repeat `ALTER ROLE` or `ALTER USER` before the time of that line:
 
 ```bash
 kubectl -n tre-data exec tre-postgres-0 -c postgres -- sh -c \
@@ -919,8 +932,10 @@ kubectl -n tre-data exec tre-postgres-0 -c postgres -- sh -c \
 The hub's log has the user of each role (`TRE session opened`). Remove that user from
 `tre.allowedUsers`. Otherwise the next session can do the same again.
 
-If the line says `The cleanup failed`, it also has the error of Postgres. Remove the
-cause. With `canceling statement due to lock timeout`, something holds a lock on the
+If the line says `The cleanup failed`, it also has the error of Postgres, with two
+exceptions. With `their size cannot be read`, the cleanup worked and step 3 failed: look at
+the data volume. With no reason at all, the cleanup took longer than ten seconds. Remove
+the cause. With `canceling statement due to lock timeout`, something holds a lock on the
 catalogs: look for an old transaction of `tre_owner` in `pg_stat_activity`. With a full
 volume, enlarge `tre.postgres.dataSize`. The container tries again by itself, within
 about a minute. To see the error at once, run the cleanup by hand with the command below.
@@ -958,8 +973,10 @@ These cases take more:
 - **A session that starts during the cleanup** is not ended by it, because the sessions
   end first. What it writes until the cleanup is done is in the new base, and does not
   count as growth. The same holds for a login that Postgres let in just before, which can
-  appear up to 36 minutes later on a disabled role. Cleanups took up to 1.7 seconds here,
-  and are stopped after ten. At 110 MiB/s, ten seconds make about 1.1 GiB.
+  appear up to 36 minutes later on a disabled role. Cleanups took up to 1.7 seconds here.
+  The container waits for ten, and then the try has failed. At 110 MiB/s, ten seconds make
+  about 1.1 GiB. This stops only the client. The server has its own limit, eight seconds
+  for each statement, so a `REINDEX` that began late can run on after the client is gone.
 - **While the cleanup fails,** it is tried again after 1, 2, 4 and so on up to 60 seconds,
   and the sessions end every second in between. A session that starts then has about a
   second, which is about 110 MiB at 110 MiB/s, and each second allows it again. Each of
