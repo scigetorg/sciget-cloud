@@ -142,7 +142,7 @@ def rules(airlock):
         ["docker", "run", "--rm", "--name", f"{airlock.name}-cases", "--network", "none", "--user", "999:999",
          "-v", f"{airlock.volume('run')}:/var/run/postgresql", "-v", f"{airlock.files}:/files:ro", "--entrypoint", "python3", f"{hub['name']}:{hub['tag']}",
          "-B", "/files/airlock_records_cases.py"],
-        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=5 * DEADLINE,
     )  # fmt: skip
     print(done.stdout, end="")
     failed = [line for line in done.stdout.splitlines() if line.startswith("FAIL")]
