@@ -398,6 +398,21 @@ class ArgoAndMonitoringTest(unittest.TestCase):
         for source in re.findall(r'loki\.source\.kubernetes "[^"]+" {(.*?)}', config, re.S):
             self.assertIn("discovery.relabel.pods.output", source)
 
+    def test_alloy_drops_the_events_of_both_namespaces(self):
+        """An event names the pod of a session, and so who worked when."""
+        manifests = helm("monitoring", namespace="monitoring")
+        config = next(m["data"]["config.alloy"] for m in manifests if "config.alloy" in m.get("data", {}))
+        block = config[config.index('loki.relabel "kubernetes"'):]
+        rule = block[block.index("rule {"):block.index("}")]
+        self.assertIn('action = "drop"', rule)
+        self.assertIn('source_labels = ["namespace"]', rule)
+        expression = re.search(r'regex = "([^"]+)"', rule)[1]
+        for namespace, dropped in {"tre": True, "tre-data": True, "jupyter": False, "tre-other": False, "": False}.items():
+            self.assertEqual(bool(re.fullmatch(expression, namespace)), dropped, namespace)
+        # Every event goes through that block.
+        for source in re.findall(r'loki\.source\.kubernetes_events "[^"]+" {(.*?)}', config, re.S):
+            self.assertIn("loki.relabel.kubernetes.receiver", source)
+
 
 if __name__ == "__main__":
     unittest.main()

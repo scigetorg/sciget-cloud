@@ -221,7 +221,9 @@ and a line prefix carrying time, role, database and client address.
 `auto_explain` logs nested statements, and session roles cannot use PL/pgSQL,
 so they cannot run `DO` blocks that would hide a statement from the log. Connections require TLS. The logging collector writes to a dedicated audit volume in `tre-data`. These logs
 hold researcher-typed values, so they do not go to the shared log pipeline,
-and session pods and `tre-data` are excluded from it. A watchdog stops
+and session pods and `tre-data` are excluded from it. The Kubernetes events of
+both namespaces are excluded too: an event names the pod of a session, and so
+who worked when. A watchdog stops
 Postgres within seconds when the audit volume nears its limit, and it refuses
 to start above that. This is a margin, not a guarantee: writes between two
 checks are not covered. Durable, access-controlled evidence storage arrives
@@ -314,11 +316,11 @@ TRE is turned on:
    lets ArgoCD deploy into the two new namespaces. The second keeps the logs of the
    sessions and the database out of the shared log store.
 2. Check that Alloy runs with that exclusion. The restart rules out a pod that
-   still has the old configuration. The `grep` must print the rule:
+   still has the old configuration. The `grep` must print both rules:
 
    ```bash
    kubectl -n monitoring get configmap monitoring-alloy \
-     -o jsonpath='{.data.config\.alloy}' | grep 'tre-data;.*|tre;singleuser-server'
+     -o jsonpath='{.data.config\.alloy}' | grep -e 'tre-data;.*|tre;singleuser-server' -e '"tre|tre-data"'
    kubectl -n monitoring rollout restart daemonset/monitoring-alloy
    kubectl -n monitoring rollout status daemonset/monitoring-alloy
    ```
