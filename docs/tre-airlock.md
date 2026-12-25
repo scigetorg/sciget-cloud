@@ -1488,8 +1488,8 @@ Outside `charts/tre`, and in place before the airlock is turned on:
 - `charts/argo` lists `tre-airlock` and `tre-run` as destinations of `workloads`, and allows
   that project the kinds `ValidatingAdmissionPolicy` and
   `ValidatingAdmissionPolicyBinding`.
-- `charts/monitoring` drops the logs of every pod and all events of both namespaces, in its
-  two Alloy rules for the TRE. These rules do not depend on `airlock.enabled`.
+- `charts/monitoring` drops the logs of every pod and all events of both namespaces, in its two Alloy rules
+  for the TRE, and `live_check.py` compares with the new text. These rules do not depend on `airlock.enabled`.
 
 ## Tests
 
