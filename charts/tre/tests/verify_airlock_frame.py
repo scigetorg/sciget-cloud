@@ -87,6 +87,7 @@ class Cluster:
             try:
                 if condition(deadline):
                     return
+                failure = ""
             except AssertionError as error:
                 failure = f"{error}\n"
             time.sleep(1)
