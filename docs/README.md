@@ -15,6 +15,7 @@ This directory contains operator and architecture documentation for NeuroCloud. 
 - `omop-vre-workshop.md`: staging and checking the OMOP desktop workshop, lost-session evidence, and faults owned by other repositories.
 - `tre-hub.md`: sealed trusted research environment hub: threat model, design contract, and operation.
 - `tre-airlock.md`: design contract of the TRE airlock, the only way a result leaves the TRE. Not implemented yet.
+- `tre-airlock-check-cases.md`: the files that the check of the airlock has to pass or refuse. Normative, read by its unit test.
 - `home-nfs.md`: in-cluster NFS home pilot, migration, gates and rollback.
 - `monitoring.md`: Prometheus/Grafana/Loki layout and long-retention JupyterHub analytics.
 - `cvmfs.md`: CVMFS CSI, health probe, Squid proxy, and proxy rollout notes.
