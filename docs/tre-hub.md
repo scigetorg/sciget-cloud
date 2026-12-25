@@ -311,12 +311,14 @@ TRE is turned on:
 
 - `charts/argo` lists `tre` and `tre-data` as destinations of the `workloads`
   project, when `projects.enabled` is on.
-- `charts/monitoring` always has the Alloy rule that drops the logs of these
-  namespaces' sessions and database.
+- `charts/monitoring` always has the two Alloy rules: one drops the logs of
+  these namespaces' sessions and database, the other the Kubernetes events of
+  both namespaces.
 
 1. Leave the TRE off. Sync the `argo` and `monitoring` Applications. The first
    lets ArgoCD deploy into the two new namespaces. The second keeps the logs of the
-   sessions and the database out of the shared log store.
+   sessions and the database, and the events of both namespaces, out of the
+   shared log store.
 2. Check that Alloy runs with that exclusion. The restart rules out a pod that
    still has the old configuration. Each `grep` must print its rule, or the
    commands stop:

@@ -402,6 +402,8 @@ class ArgoAndMonitoringTest(unittest.TestCase):
         """What the TRE's pods log stays out, and so does what Kubernetes says about them."""
         manifests = helm("monitoring", namespace="monitoring")
         config = next(m["data"]["config.alloy"] for m in manifests if "config.alloy" in m.get("data", {}))
+        # A rule in a comment is no rule.
+        config = re.sub(r"(?m)^\s*//.*$", "", config)
         block = config[config.index('loki.relabel "kubernetes"'):]
         rule = block[block.index("rule {"):block.index("}")]
         self.assertIn('action = "drop"', rule)
@@ -413,7 +415,7 @@ class ArgoAndMonitoringTest(unittest.TestCase):
         }.items():  # fmt: skip
             self.assertEqual(bool(re.fullmatch(expression, namespace)), dropped, namespace)
         # Every event goes through that block, and nowhere else.
-        sources = re.findall(r'loki\.source\.kubernetes_events "[^"]+" {(.*?)}', config, re.S)
+        sources = re.findall(r'loki\.source\.kubernetes_events\s+"[^"]+"\s*{(.*?)}', config, re.S)
         self.assertTrue(sources)
         for source in sources:
             self.assertEqual(re.findall(r"forward_to\s*=\s*\[(.*?)\]", source), ["loki.relabel.kubernetes.receiver"])
