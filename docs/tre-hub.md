@@ -1028,10 +1028,11 @@ and none below it. Any other source, kind of component, argument or place of the
 configuration is a `FAIL`, also when it would drop the logs of the TRE. Then
 compare it by hand with `charts/monitoring/values.yaml`. Other log collectors are
 not looked for. When Grafana runs, the script also checks that its mounted
-`grafana.ini` keeps anonymous access off, enables `role_attribute_strict = true`
-with an operator-only `role_attribute_path` (no `Viewer` fallback), has no
-overriding `GF_AUTH_*` environment variables, and that Grafana started after the
-last change of that ConfigMap.
+`grafana.ini` keeps anonymous access and every other login provider off, keeps
+`skip_org_role_sync` off and `org_mapping` empty, enables
+`role_attribute_strict = true` with an operator-only `role_attribute_path` (no
+`Viewer` fallback), has no overriding `GF_AUTH_*` environment variables, and
+that Grafana started after the last change of that ConfigMap.
 
 What it leaves to you, it prints as `SKIP (manual)`. These need a browser, a
 second account, a change of the deployment, or the end of the session:

@@ -153,7 +153,8 @@ SETTINGS = {
     "platform": {"repo": "https://git.example.org/fork", "revision": "v1"},
     "configRepo": {"url": "https://git.example.org/fleet", "revision": "live", "clusterPath": "clusters/x"},
     "appProjects": {"tre": "research", "workloads": "workloads"}, "autoSync": True, "appAutoSync": {"tre": False},
-    "security": {"logging": True}, "monitoring": {"strictRoleMapping": True, "networkPolicy": {"enabled": True}},
+    "security": {"logging": True}, "GrafanaAdmins": ["example-admin"],
+    "monitoring": {"strictRoleMapping": True, "networkPolicy": {"enabled": True}},
     "tre": {
         "enabled": True, "useSecretsFile": True, "useExistingSecrets": False, "jupyterhubAuth": {"enabled": True},
         "domain": "tre.example.org", "allowedUsers": ["alice", "mac"], "image": "x@sha256:1", "storageClassName": "encrypted",
@@ -438,6 +439,7 @@ class ForwardingTest(unittest.TestCase):
             (("email",), ""), (("global", "domain"), ""), (("global",), {}), (("appProjects", "tre"), ""), (("appProjects", "tre"), None),
             (("autoSync",), None), (("appAutoSync", "tre"), None),
             (("monitoring", "strictRoleMapping"), False), (("monitoring", "strictRoleMapping"), None),
+            (("monitoring", "networkPolicy"), None),
             (("monitoring", "networkPolicy", "enabled"), False), (("monitoring", "networkPolicy", "enabled"), None),
         ):  # fmt: skip
             with self.subTest(path=path, value=value):
@@ -446,11 +448,14 @@ class ForwardingTest(unittest.TestCase):
                 for key in path[:-1]:
                     target = target[key]
                 target[path[-1]] = value
-                self.assertRegex(run(self.scratch / "checked", values=values).stderr, r"tre: [\w.]+ must (be set|not be blank|be true|not be false)")
+                self.assertRegex(
+                    run(self.scratch / "checked", values=values).stderr,
+                    r"tre: [\w.]+ must (be set|not be blank|be true|not be false|not be null)",
+                )
         # Those with a default, or with repo behind them, may be missing or empty.
         for path, empty in (
             (("platform",), {}), (("configRepo",), {}), (("platform", "repo"), ""), (("configRepo", "clusterPath"), ""),
-            (("appProjects",), {}), (("network",), {}), (("security",), {}), (("monitoring", "networkPolicy"), {}),
+            (("appProjects",), {}), (("network",), {}), (("security",), {}), (("GrafanaAdmins",), []),
         ):
             for value in (None, empty):
                 with self.subTest(path=path, value=value):
@@ -460,6 +465,9 @@ class ForwardingTest(unittest.TestCase):
                         target = target[key]
                     target[path[-1]] = value
                     self.assertIsNone(self.check("checked", values))
+        values = fresh(SETTINGS)
+        values["monitoring"]["networkPolicy"] = {}
+        self.assertIsNone(self.check("checked", values))
         values = fresh(SETTINGS)
         del values["repo"], values["platform"]
         self.assertIn("tre: platform.repo or repo.url must be set", run(self.scratch / "checked", values=values).stderr)

@@ -1096,9 +1096,17 @@ def grafana_operator_only(text, env):
     def is_true(section, option):
         return parser.get(section, option, fallback="false").strip().lower() in ("true", "1", "yes")
 
-    if is_true("auth.anonymous", "enabled"):
-        problems.append("auth.anonymous is enabled")
-    if is_true("users", "allow_sign_up"):
+    def is_off(section, option):
+        return parser.get(section, option, fallback="false").strip().lower() in ("false", "0", "no", "off")
+
+    for section in parser.sections():
+        if section.startswith("auth.") and section not in ("auth.github", "auth.basic") and not is_off(section, "enabled"):
+            problems.append(f"{section} is enabled")
+    if not is_off("auth.github", "skip_org_role_sync"):
+        problems.append("auth.github.skip_org_role_sync is not false, so roles are not checked at login")
+    if parser.get("auth.github", "org_mapping", fallback="").strip():
+        problems.append("auth.github.org_mapping gives roles to others than operators")
+    if not is_off("users", "allow_sign_up"):
         problems.append("users.allow_sign_up is enabled")
     if not is_true("auth.github", "enabled"):
         problems.append("auth.github is not enabled")
@@ -1509,12 +1517,10 @@ def check_grafana(report, pods, config_maps):
     if not running:
         report.skip(what, "no running container has an image named grafana")
         return
-    report.check(f"{what} ({running} running)", not problems, problems)
-    what = "each running Grafana started after the last change of its configuration"
-    if old:
-        report.skip(what, f"not known for {', '.join(old)}; restart it")
-    else:
-        report.check(what, True, unless="a Grafana does not restrict login to operators" if problems else "")
+    stale = f"restart {', '.join(old)} so it loads the current grafana.ini" if old else ""
+    report.check(f"{what} ({running} running)", not problems, problems, unless=stale)
+    report.check("each running Grafana started after the last change of its configuration", not old, stale,
+                 unless="a Grafana does not restrict login to operators" if problems else "")  # fmt: skip
 
 
 def started_after_change(pod, container, config_map):

@@ -359,6 +359,7 @@ print(json.dumps([service["oauth_client_id"] for service in c.JupyterHub.service
             ({"strictRoleMapping": "true"}, "tre: monitoring.strictRoleMapping must be true or false"),
             ({"strictRoleMapping": "false"}, "tre: monitoring.strictRoleMapping must be true or false"),
             ({"strictRoleMapping": 1}, "tre: monitoring.strictRoleMapping must be true or false"),
+            ({"strictRoleMapping": True, "networkPolicy": None}, "monitoring.networkPolicy must not be null"),
             ({"strictRoleMapping": True, "networkPolicy": {"enabled": False}}, "monitoring.networkPolicy.enabled must not be false"),
             ({"strictRoleMapping": True, "networkPolicy": {"enabled": None}}, "monitoring.networkPolicy.enabled must not be false"),
             ({"strictRoleMapping": True, "networkPolicy": {"enabled": "false"}}, "tre: monitoring.networkPolicy.enabled must be true or false"),
@@ -368,21 +369,37 @@ print(json.dumps([service["oauth_client_id"] for service in c.JupyterHub.service
                 self.assertNotEqual(result.returncode, 0, "the Application rendered")
                 self.assertIn(message, result.stderr)
 
+        # GrafanaAdmins must be a list, not a string (which would turn contains() into a substring match).
+        result = helm("apps", *CLUSTER, EXAMPLE / "tre.yaml", values={"GrafanaAdmins": "example-admin"}, check=False)
+        self.assertNotEqual(result.returncode, 0, "the Application rendered")
+        self.assertIn("tre: GrafanaAdmins must be a slice", result.stderr)
+
         # Without security.logging, no monitoring Application is rendered.
         manifests = helm("apps", *CLUSTER, values={"tre": self.tre["tre"], "security": {"logging": False}})
         self.assertIsNotNone(application(manifests, "tre"))
         self.assertIsNone(application(manifests, "monitoring"))
 
-        # GrafanaGH cannot override or shadow strict role mapping.
+        # GrafanaGH cannot override or shadow strict role mapping, skip_org_role_sync, or org_mapping.
         manifests = helm(
             "apps",
             *CLUSTER,
             EXAMPLE / "tre.yaml",
-            values={"GrafanaGH": {"role_attribute_strict": False, "role_attribute_path": "'Viewer'"}},
+            values={
+                "GrafanaGH": {
+                    "role_attribute_strict": False,
+                    "role_attribute_path": "'Viewer'",
+                    "skip_org_role_sync": True,
+                    "org_mapping": "*:1:Viewer",
+                }
+            },
         )
         mon_values = chart_source(application(manifests, "monitoring"))["helm"]["values"]
         self.assertIn("role_attribute_strict: true", mon_values)
+        self.assertIn("skip_org_role_sync: false", mon_values)
+        self.assertIn('org_mapping: ""', mon_values)
         self.assertNotIn("role_attribute_strict: false", mon_values)
+        self.assertNotIn("skip_org_role_sync: true", mon_values)
+        self.assertNotIn("*:1:Viewer", mon_values)
         self.assertNotIn("'Viewer'", mon_values)
 
 

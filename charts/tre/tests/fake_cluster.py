@@ -80,6 +80,8 @@ def parts():
             "grafana": {
                 "grafana.ini": {
                     "auth.github": {
+                        "skip_org_role_sync": False,
+                        "org_mapping": "",
                         "role_attribute_strict": True,
                         "role_attribute_path": "contains(`[\"ops\"]`, login) && 'Admin' || ''",
                     }
