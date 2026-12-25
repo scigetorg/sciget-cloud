@@ -924,7 +924,9 @@ The airlock has a PostgreSQL of its own, started, encrypted and reached as the T
 the bootstrap, SCRAM with channel binding over TLS, a self-signed certificate from cert-manager. **Its
 superuser has no password**, logs in through the socket of the pod only (`peer`), and owns the database
 `airlock` and everything in it. The bootstrap brings schema, functions and grants to the state of the chart
-at each start of the pod, which a sync of a new chart causes.
+at each start of the pod, which a sync of a new chart causes. It does not run when only the container of the
+server restarts. It refuses to start, and says why, when a table is not as the chart makes it, names of
+constraints included, or when a login role has a privilege on a table that the chart does not give.
 
 ### Tables
 
@@ -1146,7 +1148,7 @@ started one of them, which `concurrencyPolicy: Forbid` does not count.
 
 1. As `airlock_backup`, it reads the newest generation, the time and the size of the database.
 2. It makes room: while the volume has less free space than one and a half times that size, it
-   removes the oldest dump. It never removes the last two, and stops with an error instead.
+   removes the dump that ended first. It never removes the last two, and stops with an error instead.
 3. It writes `pg_dump -Fc` into a temporary file on its own volume.
 4. **It reads the whole file back**: `pg_restore --exit-on-error --file=/dev/null`. The list of contents
    (`--list`) proves nothing: it also succeeds for a dump that was cut in half.
@@ -1155,6 +1157,13 @@ started one of them, which `concurrencyPolicy: Forbid` does not count.
 6. It calls `airlock.note_backup` with the hash, the generation and the start from step 1.
 7. It keeps the last two dumps, and the last one of each of the last 7 days that have one. Records
    are only ever added, so a newer dump has everything that an older one has.
+
+"Last" is the order in which the dumps ended, which the file `order` on the volume has, one name in each line.
+It is not the time in the names, because the clock of the database can go back. So the 7 days are the 7
+different dates that come last in that order, also when an earlier run has a later date.
+
+**A dump that is not in `order` is never removed by a run**, and each run names it in its log. An operator
+removes it, or writes its name into `order` at its place while no backup runs.
 
 A failure at any step leaves the last two dumps. The daily ones stay while there is room.
 

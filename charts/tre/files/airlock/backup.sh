@@ -2,7 +2,6 @@
 # One dump of the records. It gets its name only after it was read back whole and its bytes
 # are on the disk, and its note only after that. docs/tre-airlock.md, "Keep and back up".
 set -Eeuo pipefail
-shopt -s inherit_errexit
 umask 077
 export LC_ALL=C
 
@@ -18,27 +17,30 @@ flock 9
 
 query() { psql --no-psqlrc --quiet --tuples-only --no-align --set=ON_ERROR_STOP=1 "$@"; }
 
-# The verified dumps, the oldest first: in the order in which they ended, which is that of the
-# file `order`. The names have the database's clock, which can go back. A dump that is not in
-# the file counts as older than all that are.
-dumps() {
-  local order='' name
-  [ ! -e order ] || order=$(cat order)
-  for name in airlock-*.dump; do
-    [[ ! $name =~ ^airlock-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{64}\.dump$ || $'\n'$order$'\n' == *$'\n'$name$'\n'* ]] || printf '%s\n' "$name"
-  done
-  while IFS= read -r name; do
-    [[ -z $name || ! -e $name ]] || printf '%s\n' "$name"
-  done <<<"$order"
-}
-
 rm -f new.tmp
 facts=$(query --command="SELECT max(id), to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYYMMDD\"T\"HH24MISS\"Z\"'),
   pg_database_size(current_database()) FROM airlock.generation")
 IFS='|' read -r generation begun size <<<"$facts"
-found=$(dumps)
+
+# The verified dumps, the oldest first: in the order in which they ended, which is that of the
+# file `order`. The names have the database's clock, which can go back.
+pattern='^airlock-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{64}\.dump$'
+entries=()
 names=()
-[ -z "$found" ] || mapfile -t names <<<"$found"
+declare -A listed=()
+[ ! -e order ] || mapfile -t entries <order
+for name in "${entries[@]}"; do
+  if [[ $name =~ $pattern && ! -v listed[$name] && -f $name && ! -L $name ]]; then
+    names+=("$name")
+    listed[$name]=1
+  fi
+done
+# Nobody knows the place of any other dump, so no run removes it. An operator can.
+for name in airlock-*.dump; do
+  if [[ $name =~ $pattern && ! -v listed[$name] ]]; then
+    echo "$name is not in the file order, and stays"
+  fi
+done
 
 # Room for a dump as large as the database and half as much again.
 while true; do
@@ -62,7 +64,7 @@ pg_restore --exit-on-error --file=/dev/null new.tmp
 sha=$(sha256sum new.tmp | cut -d ' ' -f 1)
 dump=airlock-$begun-$sha.dump
 # Two dumps in one second without a change between them are the same file.
-[[ " ${names[*]} " == *" $dump "* ]] || names+=("$dump")
+[[ -v listed[$dump] ]] || names+=("$dump")
 printf '%s\n' "${names[@]}" >order.tmp
 sync new.tmp order.tmp
 mv order.tmp order
@@ -71,7 +73,8 @@ sync .
 query --command="SELECT airlock.note_backup(decode('$sha', 'hex'), $generation,
   '${begun:0:4}-${begun:4:2}-${begun:6:2} ${begun:9:2}:${begun:11:2}:${begun:13:2}+00')" >/dev/null
 
-# Keep the last two, and the last one of each of the last 7 days that have one.
+# Keep the last two, and the last one of each of 7 days: the last 7 different days in the
+# order in which the dumps ended, whatever their dates are.
 declare -A days=()
 for ((i = ${#names[@]} - 1; i >= 0; i--)); do
   day=${names[i]:8:8}

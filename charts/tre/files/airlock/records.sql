@@ -30,9 +30,9 @@ BEGIN
   ) LOOP EXECUTE command; END LOOP;
 END $$;
 
--- The columns and constraints of each table in the first schema of the search_path.
+-- The persistence, columns and constraints of each table in the first schema of the search_path.
 CREATE TEMP VIEW shape AS
-SELECT c.relname AS name,
+SELECT c.relname AS name, c.relpersistence AS persistence,
   ARRAY(SELECT concat_ws(' ', a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attidentity, a.attgenerated,
                          a.attcollation::regcollation, pg_get_expr(d.adbin, d.adrelid))
         FROM pg_attribute a LEFT JOIN pg_attrdef d ON (d.adrelid, d.adnum) = (a.attrelid, a.attnum)
@@ -43,6 +43,7 @@ FROM pg_class c WHERE c.relnamespace = current_schema()::regnamespace AND c.relk
 
 -- CREATE TABLE IF NOT EXISTS leaves a table alone that is there, however it looks. So each one
 -- is compared with what the same text makes in an empty schema.
+DROP SCHEMA IF EXISTS airlock_copy CASCADE;
 CREATE SCHEMA airlock_copy;
 SET search_path = airlock_copy;
 \ir tables.sql
@@ -56,7 +57,7 @@ BEGIN
   SELECT string_agg(w.name, ', ' ORDER BY w.name) INTO names
   FROM wanted w LEFT JOIN shape s ON s.name = w.name WHERE s IS DISTINCT FROM w;
   IF names IS NOT NULL THEN
-    RAISE EXCEPTION 'airlock: not the columns and constraints that this version of the chart gives to: %', names;
+    RAISE EXCEPTION 'airlock: tables that are not as this version of the chart makes them: %', names;
   END IF;
 END $$;
 RESET search_path;
@@ -436,3 +437,21 @@ REVOKE ALL ON SCHEMA airlock FROM :everyone CASCADE;
 GRANT USAGE ON SCHEMA airlock TO airlock_controller, airlock_web, airlock_backup;
 GRANT SELECT ON ALL TABLES IN SCHEMA airlock TO airlock_controller, airlock_web, airlock_backup;
 GRANT EXECUTE ON FUNCTION airlock.note_backup TO airlock_backup;
+
+-- REVOKE takes back only what the owner gave. What another role passed on is refused here.
+DO $$
+DECLARE found text;
+BEGIN
+  SELECT string_agg(format('%s %s on %s', r.name, p.name, c.relname), ', ' ORDER BY r.name, c.relname, p.name) INTO found
+  FROM unnest(ARRAY['public', 'airlock_controller', 'airlock_web', 'airlock_backup']) AS r (name)
+  CROSS JOIN pg_class c
+  CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) AS p (name)
+  WHERE c.relnamespace = 'airlock'::regnamespace AND c.relkind IN ('r', 'v')
+    AND (r.name = 'public' OR p.name <> 'SELECT')
+    -- The first is for the whole table, the second also for one column.
+    AND CASE WHEN p.name IN ('DELETE', 'TRUNCATE', 'TRIGGER') THEN has_table_privilege(r.name, c.oid, p.name)
+             ELSE has_any_column_privilege(r.name, c.oid, p.name) END;
+  IF found IS NOT NULL THEN
+    RAISE EXCEPTION 'airlock: privileges that the chart does not give: %', found;
+  END IF;
+END $$;

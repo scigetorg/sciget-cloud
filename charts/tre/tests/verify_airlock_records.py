@@ -263,7 +263,7 @@ def backups(airlock):
           and "new.tmp" not in on_volume(airlock, "rm -f held; ls"), output)  # fmt: skip
 
     fake = [f"airlock-202601{day:02}T{hour:02}0000Z-{'0' * 64}.dump" for day in range(1, 10) for hour in (1, 2, 3)]
-    on_volume(airlock, f"touch other.dump {' '.join(fake)}")
+    on_volume(airlock, f"touch other.dump {' '.join(fake)}; printf '%s\\n' {' '.join(fake)} | cat - order >new; mv new order")
     before = set(dumps(airlock))
     # Also when a program that could choose among the dumps fails.
     airlock.backup(*with_stub(airlock, "sort", "exit 1"))
@@ -275,11 +275,17 @@ def backups(airlock):
     check("it keeps the last two, the last one of each of the last 7 days, and what is no dump of its own", set(found) == expected, found)
     on_volume(airlock, "rm other.dump airlock-202601*")
 
-    for what, program, text in (("the free space cannot be read", "df", "exit 1"), ("the free space is no number", "df", ""),
-                                ("the order of the dumps cannot be read", "cat", "exit 1")):  # fmt: skip
+    for what, program, text in (("the free space cannot be read", "df", "exit 1"), ("the free space is no number", "df", "")):
         before, notes = dumps(airlock), airlock.psql(NOTES)
         status, output = airlock.backup(*with_stub(airlock, program, text))
         check(f"when {what}, the backup fails and removes nothing", status != 0 and dumps(airlock) == before and airlock.psql(NOTES) == notes, output)
+
+    before, notes = dumps(airlock), airlock.psql(NOTES)
+    on_volume(airlock, "chmod 0 order")
+    status, output = airlock.backup()
+    on_volume(airlock, "chmod 600 order")
+    check("when the order of the dumps cannot be read, the backup fails and removes nothing", status != 0 and dumps(airlock) == before
+          and airlock.psql(NOTES) == notes, output)  # fmt: skip
 
     newest = ("SELECT to_char(begun AT TIME ZONE 'UTC', 'YYYYMMDD\"T\"HH24MISS\"Z\"') || '-' || encode(sha256, 'hex'), at - begun < interval '1 minute' "
               "FROM airlock.backup ORDER BY at DESC LIMIT 1")  # fmt: skip
@@ -313,7 +319,31 @@ def order_of_the_dumps(airlock):
     found = [name for name in dumps(airlock) if name.startswith("airlock-202603")]
     # The last two, and the last one of the day before in that order.
     check("the last two that ended stay, and the last one that ended of each day", set(found) == {ended[3], *ended[-2:]}, (ended, found))
-    on_volume(airlock, "rm airlock-202603*")
+
+    def arrange(names, order):
+        on_volume(airlock, f"rm airlock-*; touch {' '.join(names)}; printf '%s\\n' {' '.join(order)} >order")
+
+    def fake(day, hour="10"):
+        return f"airlock-202603{day:02}T{hour}0000Z-{'0' * 64}.dump"
+
+    days = [fake(day) for day in range(2, 9)]
+    arrange(days, days)
+    new = run("20260301T100000Z")
+    check("eight days after the clock went back: the first of them in the order of the ends goes", set(dumps(airlock)) == {*days[1:], new}, dumps(airlock))
+
+    # C ended last, and its name is between the others. The list has lost it.
+    a, b, c = fake(2, "10"), fake(2, "12"), fake(2, "11")
+    arrange([a, b, c], [a, b])
+    status, output = airlock.backup(*clock, "-e", "START=20260302T130000Z")
+    found = set(dumps(airlock))
+    check("a dump that is not in the list stays, and the log names it", status == 0 and len(found) == 3 and {b, c} < found
+          and f"{c} is not in the file order" in output and b not in output, (output, found))  # fmt: skip
+
+    # Ten days with a hundred dumps each, 96 KB of names. The pod has no other place to write to than its volume.
+    on_volume(airlock, "rm airlock-*; for i in $(seq 0 999); do printf 'airlock-202601%02dT000000Z-%064d.dump\\n' $((1 + i / 100)) $i; done >order; xargs touch <order")
+    new = run("20260301T100000Z")
+    kept = {f"airlock-202601{1 + i // 100:02}T000000Z-{i:064}.dump" for i in (999, 899, 799, 699, 599, 499)}
+    check("a list of 1000 dumps is read, and cleaned", set(dumps(airlock)) == {*kept, new}, len(dumps(airlock)))
 
 
 def a_full_volume(airlock):
@@ -322,8 +352,9 @@ def a_full_volume(airlock):
     volume, need = 48 * 2**20, size * 3 // 2
     names = [f"airlock-2026010{day}T000000Z-{'0' * 64}.dump" for day in range(1, 5)]
 
-    def fill(count, share, order=""):
-        on_volume(airlock, f"rm -f *; printf '%s\\n' {order} >order", "small")
+    def fill(count, share, order=None):
+        order = names[:count] if order is None else order
+        on_volume(airlock, f"rm -f *; printf '%s\\n' {' '.join(order)} >order", "small")
         on_volume(airlock, f"for name in {' '.join(names[:count])}; do head -c {int((volume - need) * share)} /dev/zero > $name; done", "small")
 
     notes = airlock.psql(NOTES)
@@ -331,9 +362,19 @@ def a_full_volume(airlock):
     status, output = airlock.backup(volume="small")
     check("a volume without room keeps the last two, and the backup fails", status != 0 and "no room for a dump" in output
           and dumps(airlock, "small") == names[1:3] and airlock.psql(NOTES) == notes, (output, dumps(airlock, "small")))  # fmt: skip
-    fill(3, 0.6, f"{names[2]} {names[0]} {names[1]}")
+    fill(3, 0.6, [names[2], names[0], names[1]])
     airlock.backup(volume="small")
     check("the one that ended first goes first", dumps(airlock, "small") == names[:2], dumps(airlock, "small"))
+    for what, count, share, order in (
+        ("no list at all", 3, 0.6, ()), ("a list without the last one", 3, 0.6, names[:2]), ("a list with a name twice", 2, 1.05, [names[0], names[1], names[1]]),
+        ("a list with other files", 2, 1.05, ["lock", "other", "link.dump", names[3], names[0], names[1]]),
+    ):  # fmt: skip
+        fill(count, share, order)
+        on_volume(airlock, f"touch lock other link.dump; [ -e {names[3]} ] || ln -s other {names[3]}", "small")
+        status, output = airlock.backup(volume="small")
+        left = set(on_volume(airlock, "ls", "small").split())
+        check(f"with {what}, a volume without room keeps every file", status != 0 and "no room for a dump" in output
+              and left == {"lock", "other", "link.dump", "order", names[3], *names[:count]}, (output, left))  # fmt: skip
     fill(4, 0.45)
     status, output = airlock.backup(volume="small")
     found = dumps(airlock, "small")
@@ -458,22 +499,40 @@ def leftovers(airlock):
     check("views and functions that use each other are gone, and those of the chart are back", airlock.psql(FUNCTIONS) == functions
           and airlock.psql("SELECT string_agg(relname, ' ') FROM pg_class WHERE relnamespace = 'airlock'::regnamespace AND relkind = 'v'") == "export_state")  # fmt: skip
 
+    # What another role passed on. No membership is needed, and REVOKE by the owner does not reach it.
+    airlock.psql("""CREATE ROLE old_admin; GRANT USAGE ON SCHEMA airlock TO old_admin; GRANT INSERT ON airlock.backup TO old_admin WITH GRANT OPTION;
+      GRANT UPDATE (requester), REFERENCES ON airlock.export TO old_admin WITH GRANT OPTION; GRANT TRIGGER, DELETE ON airlock.output TO old_admin WITH GRANT OPTION;
+      GRANT SELECT ON airlock.failure TO old_admin WITH GRANT OPTION; SET ROLE old_admin; GRANT INSERT ON airlock.backup TO airlock_web;
+      GRANT UPDATE (requester) ON airlock.export TO airlock_controller; GRANT DELETE ON airlock.output TO airlock_backup;
+      GRANT SELECT ON airlock.failure TO PUBLIC""")  # fmt: skip
+    airlock.stop()
+    status, output = airlock.bootstrap()
+    check("a start with privileges from another role is refused, and names them", status != 0 and "does not give: airlock_backup DELETE on output, "
+          "airlock_controller UPDATE on export, airlock_web INSERT on backup, public SELECT on failure\n" in output, output)  # fmt: skip
+    airlock.serve()
+    airlock.psql("DROP OWNED BY old_admin CASCADE; DROP ROLE old_admin; CREATE SCHEMA airlock_copy; CREATE TABLE airlock_copy.export ()")
+    airlock.stop()
+    airlock.start()
+    check("without them it starts, also with a copy that was left behind", airlock.psql("SELECT to_regnamespace('airlock_copy') IS NULL") == "t")
+
     # One table for each kind of difference, so the message shows which of them are seen.
     airlock.psql("""ALTER TABLE airlock.decision DROP CONSTRAINT decision_reason_check;
       ALTER TABLE airlock.output DROP CONSTRAINT output_export_id_fkey;
       ALTER TABLE airlock.generation ALTER reason DROP NOT NULL; ALTER TABLE airlock.export ALTER at DROP DEFAULT;
-      ALTER TABLE airlock.failure ADD COLUMN x integer; ALTER TABLE airlock.delivery ALTER number TYPE bigint;
+      ALTER TABLE airlock.bundle ADD COLUMN x integer; ALTER TABLE airlock.failure SET UNLOGGED;
+      ALTER TABLE airlock.delivery ALTER number TYPE bigint;
       ALTER TABLE airlock.backup DROP CONSTRAINT backup_sha256_check;
       ALTER TABLE airlock.backup ADD CONSTRAINT backup_sha256_check CHECK (octet_length(sha256) = 32) NOT VALID""")  # fmt: skip
     airlock.stop()
     status, output = airlock.bootstrap()
-    check("a start with other columns or constraints is refused, and names the tables", status != 0
-          and "gives to: backup, decision, delivery, export, failure, generation, output\n" in output, output)  # fmt: skip
+    check("a start with other columns, constraints or persistence is refused, and names the tables", status != 0
+          and "makes them: backup, bundle, decision, delivery, export, failure, generation, output\n" in output, output)  # fmt: skip
     airlock.serve()
     airlock.psql("""ALTER TABLE airlock.decision ADD CONSTRAINT decision_reason_check CHECK (length(reason) BETWEEN 10 AND 2000);
       ALTER TABLE airlock.output ADD CONSTRAINT output_export_id_fkey FOREIGN KEY (export_id) REFERENCES airlock.check_result;
       ALTER TABLE airlock.generation ALTER reason SET NOT NULL; ALTER TABLE airlock.export ALTER at SET DEFAULT clock_timestamp();
-      ALTER TABLE airlock.failure DROP COLUMN x; ALTER TABLE airlock.delivery ALTER number TYPE integer;
+      ALTER TABLE airlock.bundle DROP COLUMN x; ALTER TABLE airlock.failure SET LOGGED;
+      ALTER TABLE airlock.delivery ALTER number TYPE integer;
       ALTER TABLE airlock.backup VALIDATE CONSTRAINT backup_sha256_check""")  # fmt: skip
     airlock.stop()
     airlock.start()
