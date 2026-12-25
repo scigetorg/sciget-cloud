@@ -458,22 +458,38 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
                     raise failures.pop()
             return execute
 
-        with mock.patch.object(tre_db, "sql", composed), mock.patch.object(tre_db.time, "sleep"):
+        with mock.patch.object(tre_db, "sql", composed), mock.patch.object(tre_db.time, "sleep"), \
+                mock.patch.object(tre_db, "SETTLE_SECONDS", 0):  # fmt: skip
             cursor.execute.side_effect = execute_with(2)
             tre_db.SessionBroker._disable(cursor, "r")
             terminated = [c for c in cursor.execute.call_args_list if "pg_terminate_backend" in str(c.args[0])]
             self.assertEqual(len(terminated), 4)
             self.assertEqual(cursor.connection.rollback.call_count, 2)
-            with mock.patch.object(tre_db, "TERMINATE_SECONDS", -1):
+            with mock.patch.object(tre_db, "LOCK_SECONDS", -1):
                 cursor.execute.side_effect = execute_with(1)
-                with self.assertRaisesRegex(RuntimeError, "r holds the lock on its own role"):
+                with self.assertRaisesRegex(RuntimeError, "r is locked by another transaction"):
                     tre_db.SessionBroker._disable(cursor, "r")
+
+    def test_a_role_without_connections_is_done_only_after_late_logins_would_show(self):
+        """A login that was let in just before NOLOGIN may appear a moment after it."""
+        cursor = mock.Mock()
+        composed = mock.Mock(SQL=mock.Mock(), Identifier=mock.Mock())
+        clock = iter(range(100))
+        with mock.patch.object(tre_db, "sql", composed), mock.patch.object(tre_db.time, "sleep"), \
+                mock.patch.object(tre_db.time, "monotonic", lambda: next(clock) / 10), \
+                mock.patch.object(tre_db, "SETTLE_SECONDS", 0.3):  # fmt: skip
+            cursor.fetchone.side_effect = [(0,), (1,), (0,), (0,)]
+            tre_db.SessionBroker._disable(cursor, "r")
+        self.assertEqual(cursor.fetchone.call_count, 3)
+        ended = [c for c in cursor.execute.call_args_list if "pg_terminate_backend" in str(c.args[0])]
+        self.assertEqual(len(ended), 4)
 
     def test_disabling_fails_while_a_connection_is_left(self):
         cursor = mock.Mock()
         composed = mock.Mock(SQL=mock.Mock(), Identifier=mock.Mock())
         with mock.patch.object(tre_db, "sql", composed), mock.patch.object(tre_db.time, "sleep"), \
-                mock.patch.object(tre_db, "TERMINATE_SECONDS", 0):  # fmt: skip
+                mock.patch.object(tre_db, "TERMINATE_SECONDS", -1), \
+                mock.patch.object(tre_db, "SETTLE_SECONDS", 0):  # fmt: skip
             cursor.fetchone.side_effect = [(0,)]
             tre_db.SessionBroker._disable(cursor, "r")
             cursor.fetchone.side_effect = [(1,)] * 9

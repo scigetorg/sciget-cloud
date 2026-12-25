@@ -17,7 +17,11 @@ from psycopg2 import sql
 
 SESSION_ROLE_PREFIX = "tre_s_"
 TERMINATE_SECONDS = 5
-# How long a cancelled statement may stay before its connection is ended. A
+# How long to try for the lock on a role that someone else holds.
+LOCK_SECONDS = 20
+# A login that passed the check of the role appears in pg_stat_activity within this.
+SETTLE_SECONDS = 0.5
+# How far past the limit a statement may be before its connection is ended. A
 # backend that waits for its client to read, as in COPY TO STDOUT, sees no cancel.
 STUCK_SECONDS = 120
 READER_ROLE = "tre_reader"
@@ -143,11 +147,11 @@ class SessionBroker:
     def _disable(cursor, role):
         """Refuse new logins, end the connections, and fail if one is left."""
         terminate = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s"
-        deadline = time.monotonic() + TERMINATE_SECONDS
+        lock_deadline = time.monotonic() + LOCK_SECONDS
         while True:
             # A session that changed its own password and did not commit holds
             # the lock on its role. Ending it frees the lock, so do that first
-            # and do not wait long.
+            # and wait for the lock a short time only.
             cursor.execute(terminate, (role,))
             cursor.connection.commit()
             try:
@@ -155,23 +159,28 @@ class SessionBroker:
                 cursor.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(role)))
             except psycopg2.errors.LockNotAvailable:
                 cursor.connection.rollback()
-                if time.monotonic() > deadline:
-                    raise RuntimeError(f"{role} holds the lock on its own role") from None
+                if time.monotonic() > lock_deadline:
+                    raise RuntimeError(f"{role} is locked by another transaction") from None
                 continue
             # Commit first: a login racing the terminate must already be refused.
             cursor.connection.commit()
             break
-        cursor.execute(terminate, (role,))
+        refused = time.monotonic()
         while True:
+            # A login that was let in just before the commit can appear after
+            # it. So end the connections on every round, and take a count of
+            # none as final only SETTLE_SECONDS after the commit.
+            cursor.execute(terminate, (role,))
             # A transaction sees one snapshot of pg_stat_activity.
             cursor.connection.commit()
             cursor.execute(
                 "SELECT count(*) FROM pg_stat_activity WHERE usename = %s", (role,)
             )
             [connections] = cursor.fetchone()
-            if not connections:
+            waited = time.monotonic() - refused
+            if not connections and waited >= SETTLE_SECONDS:
                 return
-            if time.monotonic() > deadline:
+            if connections and waited > TERMINATE_SECONDS:
                 raise RuntimeError(f"{role} still has {connections} open connections")
             time.sleep(0.2)
 
@@ -225,11 +234,12 @@ class SessionBroker:
         """Cancel each statement of a session that has run for longer than the limit.
 
         Postgres lets a role raise its own statement_timeout, so the setting
-        alone does not hold. The clock is the one of statement_timeout: it
-        starts when the client's message arrives, so the statements of one
-        message count together. A function called through the fast path has no
-        statement, so it counts from the change of state. A connection whose
-        statement is still there STUCK_SECONDS later is ended.
+        alone does not hold. The clock is query_start: the arrival of the
+        client's message, so the statements of one message count together,
+        and each fetch from a cursor of the extended protocol counts anew. A
+        function called through the fast path has no statement, so it counts
+        from the change of state. A connection whose statement is there
+        STUCK_SECONDS past the limit is ended, cancelled before or not.
         Returns (role, pid, ended) for each one.
         """
         def work(cursor):

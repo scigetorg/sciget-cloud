@@ -84,9 +84,8 @@ class FastPathArgument(ctypes.Structure):
     """PQArgBlock of libpq, for a value that is passed by reference."""
     _fields_ = [("len", ctypes.c_int), ("isint", ctypes.c_int), ("ptr", ctypes.c_char_p)]
 
-def fast_path(connection, function, *values):
-    """Call a function with no statement around it, as PQfn does. Returns the SQLSTATE, or None."""
-    oid = one(connection, f"SELECT '{function}'::regprocedure::oid::int")
+def fast_path(connection, oid, *values):
+    """Call the function with no statement around it, as PQfn does. Returns the SQLSTATE, or None."""
     [path] = {line.split()[-1] for line in open("/proc/self/maps") if "/libpq.so" in line}
     libpq = ctypes.CDLL(path)
     libpq.PQfn.restype = libpq.PQresultErrorField.restype = ctypes.c_void_p
@@ -201,7 +200,8 @@ async def main():
     # The log names a function called through the fast path without its arguments.
     # What it runs is logged as any nested statement.
     check("a fast-path call runs", fast_path(
-        session, "query_to_xml(text,boolean,boolean,text)", b"SELECT 'AUDIT-FAST' || 'PATH'", b"\1", b"\0", b"") is None)
+        session, one(session, "SELECT 'query_to_xml(text,boolean,boolean,text)'::regprocedure::oid::int"),
+        b"SELECT 'AUDIT-FAST' || 'PATH'", b"\1", b"\0", b"") is None)
     with session.cursor() as cursor:
         # Anything the role sets on itself must not survive into the next session.
         cursor.execute("ALTER ROLE CURRENT_USER SET statement_timeout = 0")
@@ -266,10 +266,11 @@ async def main():
     check("its connection and the idle one continue", one(session, "SELECT 1") == one(idle, "SELECT 1") == 1)
 
     # The fast path starts no statement, so its clock is the change of state.
+    # Its last statement is past the limit by then, and must not count.
     one(session, "SELECT 1")
+    sleep = one(idle, "SELECT 'pg_sleep(double precision)'::regprocedure::oid::int")
     await asyncio.sleep(2.5)
-    endless = asyncio.create_task(asyncio.to_thread(
-        fast_path, session, "pg_sleep(double precision)", struct.pack(">d", 600)))
+    endless = asyncio.create_task(asyncio.to_thread(fast_path, session, sleep, struct.pack(">d", 600)))
     await asyncio.sleep(0.5)
     check("a fast-path call that has just begun is left", await strict.cancel_overdue() == [])
     await asyncio.sleep(2)
@@ -285,10 +286,10 @@ async def main():
               [(role, ended) for role, _, ended in await strict.cancel_overdue()] == [(frank.role, True)])
     try:
         await endless
-    except psycopg2.OperationalError:
-        print("ok   cut: the connection of a statement that stayed")
-    else:
-        raise SystemExit("FAIL still open: the connection of a statement that stayed")
+    except psycopg2.Error:
+        pass
+    # A cancel alone would leave the connection open.
+    check("the connection of a statement that stayed is closed", session.closed)
     check("the idle connection continues", one(idle, "SELECT 1") == 1)
 
     # Postgres lets every role set its own password. It is good for this session only.
