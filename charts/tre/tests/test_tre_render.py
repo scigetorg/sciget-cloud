@@ -656,7 +656,10 @@ class RenderTest(unittest.TestCase):
         ])  # fmt: skip
         # The bootstrap makes the directory for the queue, so that Postgres owns it.
         self.assertEqual([m for m in bootstrap["volumeMounts"] if m["name"] == volume], [{"name": volume, "mountPath": "/temp"}])
-        self.assertIn("mkdir -p /temp/pg_notify\n", self.one("ConfigMap", "tre-postgres-scripts")["data"]["bootstrap.sh"])
+        scripts = self.one("ConfigMap", "tre-postgres-scripts")["data"]
+        self.assertIn("mkdir -p /temp/pg_notify\n", scripts["bootstrap.sh"])
+        for name in ("bootstrap.sh", "server.sh"):
+            self.assertIn("ulimit -c 0\n", scripts[name])
 
     def test_host_based_authentication(self):
         lines = self.one("ConfigMap", "tre-postgres-config")["data"]["pg_hba.conf"].splitlines()

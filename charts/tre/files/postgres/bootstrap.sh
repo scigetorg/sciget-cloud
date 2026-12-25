@@ -2,6 +2,8 @@
 # Create or converge the cluster before the server accepts network connections.
 # Runs in an init container on every pod start, so every step is repeatable.
 set -Eeuo pipefail
+# A crashing process must not write a core file to the data volume.
+ulimit -c 0
 umask 077
 export LC_ALL=C
 : "${TRE_SUPERUSER_PASSWORD:?}" "${TRE_OWNER_PASSWORD:?}" "${TRE_BROKER_PASSWORD:?}"
