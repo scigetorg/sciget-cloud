@@ -37,9 +37,14 @@ log = logging.getLogger("JupyterHub.tre")
 
 
 def role_prefix(username):
-    """What the name of every session role of this user begins with."""
+    """What the name of every session role of this user begins with.
+
+    It is also the whole name of the one role that a user had before each
+    session got its own. The digest has a fixed length, so no other user's
+    role begins with it.
+    """
     digest = hashlib.sha256(username.encode()).hexdigest()[:24]
-    return f"{SESSION_ROLE_PREFIX}{digest}_"
+    return f"{SESSION_ROLE_PREFIX}{digest}"
 
 
 def scram_verifier(password, salt=None, iterations=4096):
@@ -151,6 +156,26 @@ class SessionBroker:
         finally:
             connection.close()
 
+    async def _finish(self, work):
+        """Run `work` on the database and wait for its end, also when cancelled.
+
+        The thread cannot be stopped. If a cancelled caller let go of `_lock`
+        while it ran, the next start would not see the role that it is about
+        to commit, and the user would have two.
+        """
+        thread = asyncio.ensure_future(asyncio.to_thread(self._run, work))
+        cancelled = False
+        while not thread.done():
+            try:
+                await asyncio.wait([thread])
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            # Take the result, so that an error in it is not reported as lost.
+            thread.exception()
+            raise asyncio.CancelledError
+        return thread.result()
+
     @staticmethod
     def _disable(cursor, role):
         """Refuse new logins, end the connections, and fail if one is left.
@@ -211,7 +236,7 @@ class SessionBroker:
 
     async def open_session(self, username):
         prefix = role_prefix(username)
-        role = prefix + secrets.token_hex(4)
+        role = f"{prefix}_{secrets.token_hex(4)}"
         password = secrets.token_urlsafe(32)
         verifier = scram_verifier(password)
         valid_until = datetime.datetime.now(datetime.timezone.utc) + self.max_age
@@ -223,7 +248,7 @@ class SessionBroker:
                 cursor.execute(statement)
 
         async with self._lock:
-            await asyncio.to_thread(self._run, work)
+            await self._finish(work)
             self._starting.add(prefix)
         log.info(
             "TRE session opened: user=%s role=%s valid_until=%s",
@@ -247,7 +272,7 @@ class SessionBroker:
 
         async with self._lock:
             self._starting.discard(prefix)
-            roles = await asyncio.to_thread(self._run, work)
+            roles = await self._finish(work)
         log.info("TRE session closed: user=%s role=%s", username, ",".join(roles) or "none")
 
     async def cancel_overdue(self):
@@ -320,12 +345,22 @@ class SessionBroker:
             return [role for [role] in cursor.fetchall()]
 
         def drop(role):
-            return lambda cursor: cursor.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+            # A role may give itself default privileges, and Postgres drops no
+            # role that has any. Removing them takes the privileges of the
+            # role, so the role first loses those of the reader.
+            name, broker = sql.Identifier(role), sql.Identifier(BROKER_ROLE)
+            statements = [
+                sql.SQL("REVOKE {} FROM {}").format(sql.Identifier(READER_ROLE), name),
+                sql.SQL("GRANT {} TO {} WITH INHERIT TRUE, SET FALSE").format(name, broker),
+                sql.SQL("DROP OWNED BY {}").format(name),
+                sql.SQL("DROP ROLE {}").format(name),
+            ]
+            return lambda cursor: [cursor.execute(statement) for statement in statements]
 
         reaped = {}
         async with self._lock:
             in_use = tuple(await list_prefixes_with_pods() | self._starting)
-            for role, can_login, expired in await asyncio.to_thread(self._run, candidates):
+            for role, can_login, expired in await self._finish(candidates):
                 if not can_login:
                     reason = "still connected"
                 elif expired:
@@ -335,16 +370,16 @@ class SessionBroker:
                 else:
                     continue
                 try:
-                    await asyncio.to_thread(self._run, lambda cursor: self._disable(cursor, role))
+                    await self._finish(lambda cursor: self._disable(cursor, role))
                 except Exception:
                     # One stuck role must not shield the others.
                     log.exception("TRE session not reaped, retrying: role=%s reason=%s", role, reason)
                 else:
                     log.warning("TRE session reaped: role=%s reason=%s", role, reason)
                     reaped[role] = reason
-            for role in await asyncio.to_thread(self._run, spent):
+            for role in await self._finish(spent):
                 try:
-                    await asyncio.to_thread(self._run, drop(role))
+                    await self._finish(drop(role))
                 except Exception:
                     log.exception("TRE role not dropped, retrying: role=%s", role)
                 else:

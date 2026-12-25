@@ -490,8 +490,13 @@ Every session has its own role. For a session whose hub log is gone, the roles
 of a user are those whose name begins with:
 
 ```bash
-echo "tre_s_$(printf %s researcher@example.org | sha256sum | cut -c1-24)_"
+echo "tre_s_$(printf %s researcher@example.org | sha256sum | cut -c1-24)"
 ```
+
+A hub from before every session had its own role gave each user one role, with
+exactly that name. After an upgrade such a role is still that user's: a session
+that runs keeps it, the next start or stop of that user disables it, and it is
+dropped as any other.
 
 ### When the audit volume fills
 

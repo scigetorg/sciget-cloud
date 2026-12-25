@@ -27,7 +27,7 @@ LIMITS = {"connectionLimit": 3, "statementTimeout": "5min", "tempFileLimit": "1G
 
 # Runs in the hub's image, before each of the two scripts below.
 CLIENT = r'''
-import asyncio, ctypes, json, logging, os, pathlib, struct, sys, time
+import asyncio, ctypes, datetime, json, logging, os, pathlib, struct, sys, time
 from unittest import mock
 sys.path.insert(0, "/files")
 import psycopg2
@@ -129,11 +129,11 @@ def no_login(what, reason, *arguments, **options):
     else:
         raise SystemExit(f"FAIL logged in: {what}")
 
-def pods(*roles):
-    """The reaper's list of roles that have a pod."""
-    async def list_roles():
-        return set(roles)
-    return list_roles
+def pods(*users):
+    """The reaper's list: what the role names of the users with a pod begin with."""
+    async def list_prefixes():
+        return {role_prefix(user) for user in users}
+    return list_prefixes
 
 def check(what, condition):
     if not condition:
@@ -213,7 +213,7 @@ async def main():
 
     again = await hub.open_session("alice@example.org")
     check("a new start has a role of its own", again.role != alice.role
-          and {again.role[:-8], alice.role[:-8]} == {role_prefix("alice@example.org")})
+          and {again.role[:-8], alice.role[:-8]} == {role_prefix("alice@example.org") + "_"})
     cut("old connection after a new start", session)
     no_login("with the old role after a new start", "not permitted to log in", alice.role, alice.password)
     no_login("with the old password and the new role", "password authentication failed", again.role, alice.password)
@@ -224,7 +224,7 @@ async def main():
     # One broker throughout, as in one hub process.
     check("reaper leaves a role whose pod is starting", await hub.reap(pods()) == {})
     await hub.start_finished("alice@example.org")
-    check("reaper leaves a role with a pod", await hub.reap(pods(again.role)) == {})
+    check("reaper leaves a role with a pod", await hub.reap(pods("alice@example.org")) == {})
     check("session continues", one(session, "SELECT 1") == 1)
     check("reaper takes a role whose start failed or whose pod is gone",
           await hub.reap(pods()) == {again.role: "orphaned"})
@@ -244,9 +244,9 @@ async def main():
     session = connect(erin.role, erin.password)
     execute(connect("tre_broker", PASSWORD), f"ALTER ROLE {erin.role} NOLOGIN")
     check("a disabled role keeps its connection", one(session, "SELECT 1") == 1)
-    check("reaper ends it", await hub.reap(pods(erin.role)) == {erin.role: "still connected"})
+    check("reaper ends it", await hub.reap(pods("erin")) == {erin.role: "still connected"})
     cut("connection of a disabled role", session)
-    check("and is done", await hub.reap(pods(erin.role)) == {})
+    check("and is done", await hub.reap(pods("erin")) == {})
 
     # A session may raise its own statement_timeout. The hub still ends the statement.
     strict = SessionBroker(HOST, 5432, "tre", password_file, {**LIMITS, "statementTimeout": "1s"}, 3600)
@@ -337,17 +337,43 @@ async def main():
              again.role, "LATE-CHOSEN-0123456789")
     await hub.start_finished("gina")
     check("the reaper ends the late login and leaves the new session",
-          await hub.reap(pods(again.role)) == {gina.role: "still connected"})
+          await hub.reap(pods("gina")) == {gina.role: "still connected"})
     cut("the late login", late)
     check("the connection of the new session continues", one(current, "SELECT 1") == 1)
     await hub.close_session("gina")
 
+    # A hub from before each session had its own role left one role per user,
+    # named with what is now only the beginning. It is that user's role still.
+    legacy, legacy_password = role_prefix("henry"), "LEGACY-0123456789-0123456789"
+    valid_until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)
+    as_the_broker = connect("tre_broker", PASSWORD)
+    for statement in tre_db.create_statements(
+            legacy, tre_db.scram_verifier(legacy_password), valid_until, LIMITS):
+        execute(as_the_broker, statement)
+    session = connect(legacy, legacy_password)
+    check("the reaper leaves a role of the old form while its pod runs", await hub.reap(pods("henry")) == {})
+    check("its session continues", one(session, "SELECT 1") == 1)
+    henry = await hub.open_session("henry")
+    cut("a connection on a role of the old form after a new start", session)
+    no_login("with a role of the old form after a new start", "not permitted to log in", legacy, legacy_password)
+    check("the new role works", one(connect(henry.role, henry.password), "SELECT 1") == 1)
+    await hub.close_session("henry")
+    execute(as_the_broker, f"ALTER ROLE {legacy} LOGIN")
+    session = connect(legacy, legacy_password)
+    await hub.close_session("henry")
+    cut("a connection on a role of the old form after a stop", session)
+    execute(as_the_broker, f"ALTER ROLE {legacy} LOGIN")
+    check("the reaper takes a role of the old form without a pod",
+          await hub.reap(pods("alice@example.org")) == {legacy: "orphaned"})
+
     short = broker(max_age=2)
     carol = await short.open_session("carol")
     session = connect(carol.role, carol.password)
+    # Postgres drops no role that has default privileges, and a role may give itself some.
+    execute(session, "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC")
     await asyncio.sleep(2.5)
     no_login("after expiry", "password authentication failed", carol.role, carol.password)
-    check("reaper takes expired roles", await short.reap(pods(carol.role)) == {carol.role: "expired"})
+    check("reaper takes expired roles", await short.reap(pods("carol")) == {carol.role: "expired"})
     cut("connection of an expired role", session)
     # A role is dropped only when no late login can appear on it any more.
     exists = "SELECT count(*) FROM pg_roles WHERE rolname = '%s'"
@@ -356,7 +382,12 @@ async def main():
     check("a role just past its lifetime is kept", one(as_broker, exists % carol.role) == 1)
     with mock.patch.object(tre_db, "DROP_AFTER_SECONDS", 0):
         await short.reap(pods())
-    check("a spent role is dropped", one(as_broker, exists % carol.role) == 0)
+    check("a spent role is dropped, with the default privileges that it gave itself",
+          one(as_broker, exists % carol.role) == 0)
+    # To drop it, the broker took the privileges of that role. It has those of no role that is left.
+    check("the broker inherits from no session role", one(
+        as_broker, "SELECT count(*) FROM pg_auth_members WHERE member = 'tre_broker'::regrole"
+                   " AND inherit_option AND roleid::regrole::text LIKE 'tre_s_%'") == 0)
     check("a disabled role within its lifetime is kept", one(as_broker, exists % alice.role) == 1)
 
     # Researchers hold every ordinary connection; the broker must still get in.
