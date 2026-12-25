@@ -20,6 +20,23 @@ WHERE pronamespace = 'pg_catalog'::regnamespace
 REVOKE USAGE ON LANGUAGE plpgsql FROM PUBLIC;
 GRANT USAGE ON LANGUAGE plpgsql TO tre_owner;
 
+-- The name of a temporary file has the process ID of its owner. With it, the
+-- broker ends a session that keeps the file of a cursor past the limit.
+GRANT EXECUTE ON FUNCTION pg_ls_tmpdir() TO tre_broker;
+
+-- Every role may set default privileges for itself. A session creates nothing
+-- that they could apply to, and one statement writes hundreds of catalog rows.
+CREATE OR REPLACE FUNCTION public.refuse_to_sessions() RETURNS event_trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+  IF starts_with(session_user, 'tre_s_') THEN
+    RAISE insufficient_privilege USING MESSAGE = 'permission denied: a session cannot set default privileges';
+  END IF;
+END $$;
+DROP EVENT TRIGGER IF EXISTS refuse_default_privileges;
+CREATE EVENT TRIGGER refuse_default_privileges ON ddl_command_start
+  WHEN TAG IN ('ALTER DEFAULT PRIVILEGES') EXECUTE FUNCTION public.refuse_to_sessions();
+
 CREATE SCHEMA IF NOT EXISTS cdm;
 CREATE SCHEMA IF NOT EXISTS vocab;
 ALTER SCHEMA cdm OWNER TO tre_owner;

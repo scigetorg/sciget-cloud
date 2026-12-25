@@ -64,21 +64,24 @@ def postgres(image, passwords):
                 docker("volume", "create", volume)
             # Small and separate, so that a test can fill it.
             docker("volume", "create", "--opt", "type=tmpfs", "--opt", "device=tmpfs",
-                   "--opt", "o=size=64m,uid=999,gid=999", audit)  # fmt: skip
+                   "--opt", "o=size=128m,uid=999,gid=999", audit)  # fmt: skip
             # Owned as fsGroup leaves a volume.
             docker("volume", "create", "--opt", "type=tmpfs", "--opt", "device=tmpfs",
                    "--opt", "o=size=64m,gid=999,mode=2775", temp)  # fmt: skip
+            # A volume in memory is empty again when no container has it. A claim is not.
+            docker("run", "-d", "--name", f"{run}-hold", "-v", f"{temp}:/temp", "--entrypoint", "sleep", image, "infinity")
             # The files, owner and mode that cert-manager and the kubelet produce.
             docker("run", "--rm", "-v", f"{data}:/d", "-v", f"{tls}:/t", "--entrypoint", "bash", image, "-ec",
                    "chown 999:999 /d; cd /t; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256"
                    " -nodes -days 2 -subj /CN=tre-postgres -keyout tls.key -out tls.crt 2>/dev/null;"
                    " chown 0:999 tls.*; chmod 0440 tls.*")  # fmt: skip
             log = "".join(
-                docker("run", "--rm", "--network", "none", *server_args, *env, image,
+                docker("run", "--rm", "--network", "none", "-v", f"{temp}:/temp", *server_args, *env, image,
                        "/opt/tre-postgres/bootstrap.sh")
                 for _ in range(2)
             )  # fmt: skip
-            start = ["-v", f"{temp}:/var/lib/postgresql/data/pgdata/base/pgsql_tmp",
+            start = ["-v", f"{temp}:/var/lib/postgresql/data/pgdata/base/pgsql_tmp", "--mount",
+                     f"type=volume,src={temp},dst=/var/lib/postgresql/data/pgdata/pg_notify,volume-subpath=pg_notify",
                      *server_args, image, "/opt/tre-postgres/server.sh"]  # fmt: skip
             docker("run", "-d", "--name", run, "--network", run, "--network-alias",
                    "tre-postgres.tre-data.svc.cluster.local", *start)  # fmt: skip
@@ -87,5 +90,5 @@ def postgres(image, passwords):
                    " sleep 0.5; done; exit 1")  # fmt: skip
             yield Server(run, run, files, log, data, start)
         finally:
-            for command in (["rm", "-f", run], ["volume", "rm", data, audit, temp, tls], ["network", "rm", run]):
+            for command in (["rm", "-f", run, f"{run}-hold"], ["volume", "rm", data, audit, temp, tls], ["network", "rm", run]):
                 subprocess.run(["docker", *command], capture_output=True, check=False)

@@ -464,12 +464,19 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
         broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
         cursor = mock.Mock()
         cursor.fetchone.return_value = (True,)
-        cursor.fetchall.return_value = [("tre_s_a", 7, False), ("tre_s_b", 8, True)]
+        cursor.fetchall.return_value = [
+            ("tre_s_a", 7, "statement"), ("tre_s_b", 8, "stuck"), ("tre_s_c", 9, "transaction"), ("tre_s_d", 10, "cursor"),
+        ]
         with mock.patch.object(broker, "_run", lambda work: work(cursor)), \
                 self.assertLogs("JupyterHub.tre", logging.WARNING) as logs:
             self.assertEqual(await broker.cancel_overdue(), cursor.fetchall.return_value)
-        self.assertIn("TRE statement cancelled: role=tre_s_a pid=7 ran longer than 30min", logs.output[0])
-        self.assertIn("TRE connection ended: role=tre_s_b pid=8 ran longer than 30min", logs.output[1])
+        for line, (did, whose) in zip(logs.output, (
+            ("statement cancelled, it or its transaction is older than 30min", "role=tre_s_a pid=7"),
+            ("connection ended, its statement went on after the limit of 30min", "role=tre_s_b pid=8"),
+            ("connection ended, its transaction was open for longer than 30min", "role=tre_s_c pid=9"),
+            ("connection ended, it kept the file of a cursor for longer than 30min", "role=tre_s_d pid=10"),
+        ), strict=True):
+            self.assertIn(f"TRE {did}: {whose}", line)
         _, arguments = cursor.execute.call_args.args
         self.assertEqual(arguments, {"prefix": "tre_s_", "limit": 1800, "stuck": tre_db.STUCK_SECONDS})
 
@@ -637,6 +644,17 @@ class ReaperTest(unittest.IsolatedAsyncioTestCase):
         api.list_namespaced_pod.return_value = Record(items=[])
         await self.reaper.run_once(api)
         self.reaper.broker.cancel_overdue.assert_awaited_once_with()
+        self.reaper.broker.release_queue.assert_awaited_once_with()
+
+    async def test_sessions_are_reaped_when_the_queue_cannot_be_released(self):
+        """As while its volume is full."""
+        api = mock.AsyncMock()
+        api.list_namespaced_pod.return_value = Record(items=[])
+        self.reaper.broker.release_queue.side_effect = RuntimeError("No space left on device")
+        with self.assertLogs("JupyterHub.tre", logging.ERROR) as logs:
+            await self.reaper.run_once(api)
+        self.assertIn("TRE notification queue not released", logs.output[0])
+        self.reaper.broker.reap.assert_awaited_once()
 
     async def test_pods_of_unlisted_users_are_deleted(self):
         pod, api = self.pod, mock.AsyncMock()
