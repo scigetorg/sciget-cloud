@@ -29,9 +29,10 @@ fi
 # The runtime would create a missing one as root, and Postgres could not write to
 # it without the mount.
 mkdir -p "$data/base/pgsql_tmp"
-# An earlier chart mounted the whole volume there. What a crash left of that would
-# stay, and may fill the volume, so it goes first.
-rm -rf /temp/pgsql_tmp[0-9]*
+# Earlier charts mounted the whole volume there, and one of them kept the queue of
+# NOTIFY in pg_notify. What a crash left of that would stay, and may fill the volume,
+# so it goes first.
+rm -rf /temp/pgsql_tmp[0-9]* /temp/pg_notify
 # For temporary files, and for the queue of NOTIFY. After a rollback, Postgres finds
 # both among its temporary files, and removes what is named like one, with its content.
 mkdir -p /temp/pgsql_tmp /temp/pgsql_tmp.notify

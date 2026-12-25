@@ -788,7 +788,8 @@ ends with its connection.
 
 - The volume for temporary files was mounted as a whole before, and now two of its
   directories are. The bootstrap makes them, after it has removed the temporary files
-  that a crash left. So the upgrade also works when these had filled the volume.
+  and the queue of `NOTIFY` that a crash left. So the upgrade also works when these had
+  filled the volume.
 - The hub and the database restart independently. Until the database has restarted,
   the new hub logs `TRE files of cursors not checked for the time limit`. All its
   other checks work meanwhile.
@@ -796,7 +797,8 @@ ends with its connection.
 **A rollback of that upgrade** needs no preparation. The earlier chart mounts the
 whole volume at `base/pgsql_tmp` again. The names of the two directories begin like
 those of temporary files, so Postgres removes them with all they hold when it starts,
-also from a full volume. The event trigger stays, and so does the right of the hub to
+also from a full volume. Only a chart whose bootstrap makes `pg_notify` on that volume
+cannot start on a full one: replace the volume first, as described above. The event trigger stays, and so does the right of the hub to
 list the temporary files. Neither has an effect on the earlier chart.
 
 **Before a rollback to a chart without this volume**, restore values that it
