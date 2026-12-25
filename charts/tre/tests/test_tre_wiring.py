@@ -71,9 +71,16 @@ class AppsTest(unittest.TestCase):
 
     def test_the_tre_changes_no_other_application(self):
         def others(manifests):
-            return [m for m in manifests if m["metadata"]["name"] not in ("tre", "jupyter", "apps")]
+            return [m for m in manifests if m["metadata"]["name"] not in ("tre", "jupyter", "apps", "monitoring")]
 
         self.assertEqual(others(self.on), others(self.off))
+        # The example TRE overlay also locks Grafana down to operators.
+        off_strict = helm("apps", *CLUSTER, values={"monitoring": self.tre["monitoring"]})
+        self.assertEqual(application(self.on, "monitoring"), application(off_strict, "monitoring"))
+        mon_values = chart_source(application(self.on, "monitoring"))["helm"]["values"]
+        self.assertIn("role_attribute_strict: true", mon_values)
+        self.assertIn("&& 'Admin' || ''", mon_values)
+        self.assertNotIn("|| 'Viewer'", mon_values)
 
     def test_application(self):
         app = application(self.on, "tre")
@@ -241,7 +248,7 @@ class AppsTest(unittest.TestCase):
 
     def refused(self, change, message):
         with self.subTest(change=change):
-            result = helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | change}, check=False)
+            result = helm("apps", *CLUSTER, values={"monitoring": self.tre["monitoring"], "tre": self.tre["tre"] | change}, check=False)
             self.assertNotEqual(result.returncode, 0, "the Application rendered")
             self.assertIn(message, result.stderr)
 
@@ -267,7 +274,7 @@ class AppsTest(unittest.TestCase):
             self.assertIsNone(application(manifests, "tre"))
             self.assertEqual(application(manifests, "jupyter"), application(self.off, "jupyter"))
         for off in ({}, {"enabled": False}, {"enabled": None}, None):
-            manifests = helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"jupyterhubAuth": off}})
+            manifests = helm("apps", *CLUSTER, values={"monitoring": self.tre["monitoring"], "tre": self.tre["tre"] | {"jupyterhubAuth": off}})
             forwarded = yaml.safe_load(chart_source(application(manifests, "tre"))["helm"]["values"])
             self.assertNotIn("identityProvider", forwarded)
             self.assertEqual(application(manifests, "jupyter"), application(self.off, "jupyter"))
@@ -294,7 +301,7 @@ class AppsTest(unittest.TestCase):
             ({"useExistingSecrets": True}, "exactly one of"),
             ({"useSecretsFile": False}, "exactly one of"),
         ):
-            result = helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | change}, check=False)
+            result = helm("apps", *CLUSTER, values={"monitoring": self.tre["monitoring"], "tre": self.tre["tre"] | change}, check=False)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(message, result.stderr)
 
@@ -342,6 +349,58 @@ print(json.dumps([service["oauth_client_id"] for service in c.JupyterHub.service
         values["tre"]["identityProvider"] = {"authorizeUrl": "https://idp.example.org/authorize"}
         manifests = helm("apps", *CLUSTER, values=values)
         self.assertEqual(application(manifests, "jupyter"), application(self.off, "jupyter"))
+
+    def test_shared_log_store_must_be_operator_only_when_tre_is_enabled(self):
+        """Host journal and auditd logs still reach Loki unfiltered (docs/tre-hub.md)."""
+        for monitoring, message in (
+            ({}, "monitoring.strictRoleMapping must be true"),
+            ({"strictRoleMapping": False}, "monitoring.strictRoleMapping must be true"),
+            ({"strictRoleMapping": None}, "monitoring.strictRoleMapping must be true"),
+            ({"strictRoleMapping": "true"}, "tre: monitoring.strictRoleMapping must be true or false"),
+            ({"strictRoleMapping": "false"}, "tre: monitoring.strictRoleMapping must be true or false"),
+            ({"strictRoleMapping": 1}, "tre: monitoring.strictRoleMapping must be true or false"),
+            ({"strictRoleMapping": True, "networkPolicy": None}, "monitoring.networkPolicy must not be null"),
+            ({"strictRoleMapping": True, "networkPolicy": {"enabled": False}}, "monitoring.networkPolicy.enabled must not be false"),
+            ({"strictRoleMapping": True, "networkPolicy": {"enabled": None}}, "monitoring.networkPolicy.enabled must not be false"),
+            ({"strictRoleMapping": True, "networkPolicy": {"enabled": "false"}}, "tre: monitoring.networkPolicy.enabled must be true or false"),
+        ):
+            with self.subTest(monitoring=monitoring):
+                result = helm("apps", *CLUSTER, values={"tre": self.tre["tre"], "monitoring": monitoring}, check=False)
+                self.assertNotEqual(result.returncode, 0, "the Application rendered")
+                self.assertIn(message, result.stderr)
+
+        # GrafanaAdmins must be a list, not a string (which would turn contains() into a substring match).
+        result = helm("apps", *CLUSTER, EXAMPLE / "tre.yaml", values={"GrafanaAdmins": "example-admin"}, check=False)
+        self.assertNotEqual(result.returncode, 0, "the Application rendered")
+        self.assertIn("tre: GrafanaAdmins must be a slice", result.stderr)
+
+        # Without security.logging, no monitoring Application is rendered.
+        manifests = helm("apps", *CLUSTER, values={"tre": self.tre["tre"], "security": {"logging": False}})
+        self.assertIsNotNone(application(manifests, "tre"))
+        self.assertIsNone(application(manifests, "monitoring"))
+
+        # GrafanaGH cannot override or shadow strict role mapping, skip_org_role_sync, or org_mapping.
+        manifests = helm(
+            "apps",
+            *CLUSTER,
+            EXAMPLE / "tre.yaml",
+            values={
+                "GrafanaGH": {
+                    "role_attribute_strict": False,
+                    "role_attribute_path": "'Viewer'",
+                    "skip_org_role_sync": True,
+                    "org_mapping": "*:1:Viewer",
+                }
+            },
+        )
+        mon_values = chart_source(application(manifests, "monitoring"))["helm"]["values"]
+        self.assertIn("role_attribute_strict: true", mon_values)
+        self.assertIn("skip_org_role_sync: false", mon_values)
+        self.assertIn('org_mapping: ""', mon_values)
+        self.assertNotIn("role_attribute_strict: false", mon_values)
+        self.assertNotIn("skip_org_role_sync: true", mon_values)
+        self.assertNotIn("*:1:Viewer", mon_values)
+        self.assertNotIn("'Viewer'", mon_values)
 
 
 class HubTest(unittest.TestCase):

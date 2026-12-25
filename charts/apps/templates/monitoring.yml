@@ -1,7 +1,13 @@
 {{- define "auth" }}
 {{- $mon := default (dict) .monitoring }}
-{{ omit .GrafanaGH "client_secret" | toYaml }}
+{{- $github := omit .GrafanaGH "client_secret" "role_attribute_strict" "role_attribute_path" }}
 {{- if $mon.strictRoleMapping }}
+{{- $github = omit $github "skip_org_role_sync" "org_mapping" }}
+{{- end }}
+{{ $github | toYaml }}
+{{- if $mon.strictRoleMapping }}
+skip_org_role_sync: false
+org_mapping: ""
 role_attribute_strict: true
 role_attribute_path: contains(`{{ toJson .GrafanaAdmins }}`, login) && 'Admin' || ''
 {{- else }}

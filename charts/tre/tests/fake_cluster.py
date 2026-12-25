@@ -36,11 +36,13 @@ ISSUED = CREATED - 10  # The role is there before the pod.
 SESSION_IP, NODE_IP, DATABASE_IP = "10.1.0.9", "192.0.2.10", "10.0.0.5"
 # The pod of each workload in the charts, and the address of each Service.
 PODS = {("tre", "hub"): "10.1.0.2", ("tre", "proxy"): "10.1.0.3", ("tre", "tre-gate"): "10.1.0.4",
-        ("tre-data", "tre-postgres"): "10.1.0.5", ("monitoring", "monitoring-alloy"): "10.1.0.7", ("monitoring", "loki"): "10.1.0.8",
+        ("tre-data", "tre-postgres"): "10.1.0.5", ("monitoring", "monitoring-alloy"): "10.1.0.7",
+        ("monitoring", "loki"): "10.1.0.8", ("monitoring", "monitoring-grafana"): "10.1.0.12",
         ("jupyter", "hub"): "10.1.0.20", ("jupyter", "proxy"): "10.1.0.21"}  # fmt: skip
 SERVICES = {("tre", "hub"): "10.0.0.2", ("tre", "proxy-public"): "10.0.0.3", ("tre", "proxy-api"): "10.0.0.33",
             ("tre", "tre-gate"): "10.0.0.4", ("tre-data", "tre-postgres"): DATABASE_IP,
             ("monitoring", "monitoring-alloy"): "10.0.0.7", ("monitoring", "loki"): "10.0.0.8",
+            ("monitoring", "monitoring-grafana"): "10.0.0.12",
             ("jupyter", "hub"): "10.0.0.20", ("jupyter", "proxy-public"): "10.0.0.21", ("jupyter", "proxy-api"): "10.0.0.22"}  # fmt: skip
 DIGEST = "@sha256:" + "a" * 64
 AUDIT = "/var/log/tre-audit"
@@ -73,8 +75,22 @@ def parts():
     spec = camel(tre_spawner.session_pod_spec(
         Record(node_selector=None, affinity=None, tolerations=None), SETTINGS, BASE,
         {"host": DATABASE_IP, "port": 5432, "name": "tre", "user": ROLE, "password": PASSWORD}, "claim-alice", 43200))  # fmt: skip
+    monitoring_values = {
+        "kube-prometheus-stack": {
+            "grafana": {
+                "grafana.ini": {
+                    "auth.github": {
+                        "skip_org_role_sync": False,
+                        "org_mapping": "",
+                        "role_attribute_strict": True,
+                        "role_attribute_path": "contains(`[\"ops\"]`, login) && 'Admin' || ''",
+                    }
+                }
+            }
+        }
+    }
     kinds = {}
-    for release, manifests in {"tre": render(VALID_VALUES), "monitoring": helm("monitoring", namespace="monitoring"),
+    for release, manifests in {"tre": render(VALID_VALUES), "monitoring": helm("monitoring", namespace="monitoring", values=monitoring_values),
                                "jupyter": helm("jupyter", namespace="jupyter")}.items():  # fmt: skip
         for manifest in manifests:
             manifest["metadata"].setdefault("namespace", release)
@@ -141,6 +157,7 @@ class Cluster:
         of = {(each["metadata"]["namespace"], each["metadata"]["name"]): each for each in workloads}
         self.hub, self.proxy, self.database = of["tre", "hub-1"], of["tre", "proxy-1"], of["tre-data", "tre-postgres-0"]
         self.alloy = of["monitoring", "monitoring-alloy-1"]
+        self.grafana = of["monitoring", "monitoring-grafana-1"]
         self.session = pod("tre", "jupyter-alice", {"app": "jupyterhub", "component": "singleuser-server"}, ip=SESSION_IP, **session)
         self.session["metadata"]["annotations"] = {"hub.jupyter.org/username": USER}
         self.traefik = pod("traefik", "traefik-1", {"app.kubernetes.io/name": "traefik"}, "traefik", ip="10.1.0.6", port=8443)

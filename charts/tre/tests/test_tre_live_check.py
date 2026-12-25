@@ -289,6 +289,36 @@ class AlloyTest(unittest.TestCase):
             self.assertFalse(found("any", text), text)
 
 
+class GrafanaAuthTest(unittest.TestCase):
+    BASE = (
+        "[auth.github]\n"
+        "enabled = true\n"
+        "skip_org_role_sync = false\n"
+        "org_mapping =\n"
+        "role_attribute_strict = true\n"
+        "role_attribute_path = contains(`[\"ops\"]`, login) && 'Admin' || ''\n"
+    )
+
+    def test_operator_only_config_passes(self):
+        self.assertEqual(live_check.grafana_operator_only(self.BASE, []), [])
+
+    def test_bypass_settings_produce_specific_problems(self):
+        for ini, expected in (
+            (self.BASE.replace("skip_org_role_sync = false", "skip_org_role_sync = true"), "skip_org_role_sync"),
+            (self.BASE.replace("skip_org_role_sync = false", "skip_org_role_sync = on"), "skip_org_role_sync"),
+            (self.BASE.replace("org_mapping =", "org_mapping = *:1:Viewer"), "org_mapping"),
+            (self.BASE + "[auth.anonymous]\nenabled = on\n", "auth.anonymous is enabled"),
+            (self.BASE + "[auth.anonymous]\nenabled = true ; comment\n", "auth.anonymous is enabled"),
+            (self.BASE + "[auth.proxy]\nenabled = true\n", "auth.proxy is enabled"),
+            (self.BASE + "[auth.google]\nenabled = true\n", "auth.google is enabled"),
+            (self.BASE + "[auth.jwt]\nenabled = true\n", "auth.jwt is enabled"),
+            (self.BASE + "[users]\nallow_sign_up = on\n", "users.allow_sign_up is enabled"),
+        ):
+            with self.subTest(expected=expected):
+                problems = live_check.grafana_operator_only(ini, [])
+                self.assertTrue(any(expected in p for p in problems), problems)
+
+
 def change(value, **more):
     """A change to a cluster: sets attributes or items, whichever it has."""
     def apply(cluster):
@@ -410,6 +440,20 @@ def alloy_and(more):
 
 def another_config(text, key="config", name="logs", namespace="team"):
     return lambda cluster: cluster.objects["configmaps"].append({"metadata": {"name": name, "namespace": namespace}, "data": {key: text}})
+
+
+def grafana_ini(edit):
+    def apply(cluster):
+        data = cluster.config_map("grafana.ini")["data"]
+        changed = edit(data["grafana.ini"])
+        assert changed != data["grafana.ini"]
+        data["grafana.ini"] = changed
+
+    return apply
+
+
+def grafana_container(cluster):
+    return next(c for c in cluster.grafana["spec"]["containers"] if c["name"] == "grafana")
 
 
 def alloy_runs(volume=None, mount=None, **container):
@@ -534,6 +578,7 @@ OWN_POD = "the gateway refuses its own pod"
 RUNNING_SECTION = "all checks of this section ran"
 ALLOY = "the configuration of Alloy in monitoring/monitoring-alloy/config.alloy"
 TIED = "each running Alloy has its configuration"
+GRAFANA = "Grafana restricts login to operators"
 IDENTITY = "the hub reaches only the identity provider"
 DATABASE = "the address that the session has for its database"
 SHIPPED_ARGS = ["run", "/etc/alloy/config.alloy", "--storage.path=/tmp/alloy"]
@@ -647,6 +692,38 @@ BROKEN = {
                           "/etc/alloy/..data": {}}.items()},
     "a second source reads the journal": (
         alloy_and('loki.source.journal "all" {\n path = "/var/log/pods"\n forward_to = [loki.write.cluster.receiver]\n}\n'), ALLOY),
+    "Grafana does not enforce strict role mapping": (
+        grafana_ini(lambda text: text.replace("role_attribute_strict = true", "role_attribute_strict = false")), GRAFANA),
+    "Grafana falls back to Viewer": (
+        grafana_ini(lambda text: text.replace("|| ''", "|| 'Viewer'")), GRAFANA),
+    "Grafana skips org role sync": (
+        grafana_ini(lambda text: text.replace("skip_org_role_sync = false", "skip_org_role_sync = true")), GRAFANA),
+    "Grafana maps orgs to Viewer": (
+        grafana_ini(lambda text: text.replace("org_mapping =", "org_mapping = *:1:Viewer")), GRAFANA),
+    "Grafana enables anonymous auth": (
+        grafana_ini(lambda text: text + "\n[auth.anonymous]\nenabled = true\n"), GRAFANA),
+    "Grafana enables anonymous auth with on": (
+        grafana_ini(lambda text: text + "\n[auth.anonymous]\nenabled = on\n"), GRAFANA),
+    "Grafana enables anonymous auth with inline comment": (
+        grafana_ini(lambda text: text + "\n[auth.anonymous]\nenabled = true ; allow\n"), GRAFANA),
+    "Grafana enables auth.proxy": (
+        grafana_ini(lambda text: text + "\n[auth.proxy]\nenabled = true\n"), GRAFANA),
+    "Grafana enables auth.google": (
+        grafana_ini(lambda text: text + "\n[auth.google]\nenabled = true\n"), GRAFANA),
+    "Grafana enables auth.jwt": (
+        grafana_ini(lambda text: text + "\n[auth.jwt]\nenabled = true\n"), GRAFANA),
+    "Grafana overrides auth via env": (
+        lambda c: grafana_container(c)["env"].append({"name": "GF_AUTH_GITHUB_ROLE_ATTRIBUTE_STRICT", "value": "false"}), GRAFANA),
+    "Grafana runs with a custom command": (
+        lambda c: grafana_container(c).update(command=["/bin/sh", "-c", "grafana server"]), GRAFANA),
+    "Grafana ConfigMap is missing": (
+        lambda c: c.objects["configmaps"].remove(c.config_map("grafana.ini")), GRAFANA),
+    "Grafana started before its ConfigMap changed": (
+        lambda c: status_of(c.grafana, "grafana")["state"]["running"].update(startedAt="2020-01-01T00:00:00Z"),
+        "each running Grafana started after"),
+    "Grafana ConfigMap has no managedFields timestamp": (
+        lambda c: c.config_map("grafana.ini")["metadata"].pop("managedFields"),
+        "each running Grafana started after"),
     # Network
     "the kubelet answers": (open_port(fake_cluster.NODE_IP, 10250), "no connection to any node"),
     "a nodePort answers": (open_port(fake_cluster.NODE_IP, 30443, outcome="ECONNREFUSED"), "no connection to any node"),
@@ -787,6 +864,7 @@ class ClusterTest(unittest.TestCase):
             (lambda c: status_of(c.alloy, "alloy")["state"]["running"].update(startedAt="2020-01-01T00:00:00Z"),
              "not known for monitoring/monitoring-alloy-1/alloy", "each running Alloy started after"),
             (lambda c: c.objects["pods"].remove(c.alloy), "no running container has an image named alloy", TIED),
+            (lambda c: c.objects["pods"].remove(c.grafana), "no running container has an image named grafana", GRAFANA),
             (another_session, "not read: they are of other researchers", "the password is in no log of the 1 other sessions"),
             (restarted, "removed by the kubelet", "the password is in no log of tre/proxy-1/chp before its restart"),
             (pending, "not started", "the password is in no log of tre/hub-2/hub"),
@@ -806,6 +884,8 @@ class ClusterTest(unittest.TestCase):
              ("the configuration of Alloy in", "each running Alloy"), "the configuration of Alloy in team/logs/config"),
             (identity_labels(app="jupyterhub"), ("tre has the 6 network policies",), "the hub reaches only the identity provider"),
             (change(lambda c: c.inside, bind_any="EACCES"), ("desktop cannot bind",), "desktop can bind a port at all"),
+            (lambda c: status_of(c.grafana, "grafana")["state"]["running"].update(startedAt="2020-01-01T00:00:00Z"),
+             (GRAFANA,), "each running Grafana started after"),
         ):  # fmt: skip
             status, lines = self.check(broken)
             self.assertEqual(status, 1)

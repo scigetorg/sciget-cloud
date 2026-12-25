@@ -71,6 +71,12 @@ kube-state-metrics. Grafana datasources are mounted from chart-managed
 `datasources` config, not the datasource sidecar, so datasource changes roll the
 Grafana pod instead of depending on a runtime sidecar reload.
 
+Setting `monitoring.strictRoleMapping: true` enables `role_attribute_strict` in
+Grafana's GitHub OAuth configuration and drops the `Viewer` fallback, restricting
+Grafana (and its Loki datasource) to users listed in `GrafanaAdmins`. This is
+required by `charts/apps` whenever `tre.enabled` and `security.logging` are both
+enabled (see `docs/tre-hub.md`).
+
 ## Operator Checks
 
 Check the analytics Prometheus:

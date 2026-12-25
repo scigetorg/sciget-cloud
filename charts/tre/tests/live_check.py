@@ -27,6 +27,7 @@ Contract: docs/tre-hub.md, "Tests".
 """
 import argparse
 import collections
+import configparser
 import contextlib
 import datetime
 import hashlib
@@ -1036,6 +1037,94 @@ def alloy_config_source(pod, container):
     return pod["metadata"]["namespace"], volume["configMap"]["name"], key
 
 
+GRAFANA_STRICT_PATH = re.compile(r"^contains\(`(\[[^\n`]*\])`, login\) && 'Admin' \|\| ''$")
+GRAFANA_ALLOWED_ENV = {"GF_AUTH_GITHUB_CLIENT_SECRET"}
+
+
+def is_grafana(container):
+    return bool(re.search(r"/grafana(?:-(?:oss|enterprise))?(?:[:@]|$)", f"/{container['image']}"))
+
+
+def grafana_config_source(pod, container):
+    """(namespace, name, key) of the ConfigMap that holds grafana.ini for this container."""
+    if container.get("command") or container.get("args"):
+        raise CannotCheck("it has a command or arguments of its own, and the shipped one has none")
+    if container.get("envFrom"):
+        raise CannotCheck("it reads environment variables from a whole Secret or ConfigMap (envFrom)")
+
+    def normal(path):
+        return posixpath.normpath("/" + path.lstrip("/"))
+
+    for item in container.get("env") or []:
+        if item.get("name") == "GF_PATHS_CONFIG" and item.get("value") != "/etc/grafana/grafana.ini":
+            raise CannotCheck(f"GF_PATHS_CONFIG points to {item.get('value')!r}")
+
+    mounts = [m for m in container.get("volumeMounts") or [] if normal(m["mountPath"]) in ("/etc/grafana", "/etc/grafana/grafana.ini")]
+    if len(mounts) != 1:
+        raise CannotCheck(f"{len(mounts) or 'no'} volumes are mounted at /etc/grafana or /etc/grafana/grafana.ini")
+    [mount] = mounts
+    volume = next((v for v in pod["spec"].get("volumes") or [] if v["name"] == mount["name"]), None)
+    if not volume or not volume.get("configMap") or volume["configMap"].get("items"):
+        raise CannotCheck("/etc/grafana/grafana.ini is not mounted directly from a ConfigMap")
+    path = normal(mount["mountPath"])
+    if path == "/etc/grafana/grafana.ini":
+        if mount.get("subPath") != "grafana.ini" or mount.get("subPathExpr"):
+            raise CannotCheck("/etc/grafana/grafana.ini does not mount key grafana.ini")
+    elif mount.get("subPath") or mount.get("subPathExpr"):
+        raise CannotCheck("/etc/grafana is not mounted as a whole")
+    return pod["metadata"]["namespace"], volume["configMap"]["name"], "grafana.ini"
+
+
+def grafana_operator_only(text, env):
+    """Problems that let a non-operator into Grafana, or [] when login is restricted to operators."""
+    problems = []
+    for item in env or []:
+        name = item.get("name") or ""
+        if name.startswith("GF_AUTH_") and name not in GRAFANA_ALLOWED_ENV:
+            problems.append(f"env overrides auth setting {name}")
+        elif name in ("GF_USERS_AUTO_ASSIGN_ORG_ROLE", "GF_USERS_ALLOW_SIGN_UP"):
+            problems.append(f"env overrides user setting {name}")
+        elif name == "GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION" and (item.get("value") or "").strip().lower() != "true":
+            problems.append("GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION is not true")
+
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read_string(text)
+    except configparser.Error as error:
+        return [f"grafana.ini cannot be parsed: {error}"]
+
+    def is_true(section, option):
+        return parser.get(section, option, fallback="false").strip().lower() in ("true", "1", "yes")
+
+    def is_off(section, option):
+        return parser.get(section, option, fallback="false").strip().lower() in ("false", "0", "no", "off")
+
+    for section in parser.sections():
+        if section.startswith("auth.") and section not in ("auth.github", "auth.basic") and not is_off(section, "enabled"):
+            problems.append(f"{section} is enabled")
+    if not is_off("auth.github", "skip_org_role_sync"):
+        problems.append("auth.github.skip_org_role_sync is not false, so roles are not checked at login")
+    if parser.get("auth.github", "org_mapping", fallback="").strip():
+        problems.append("auth.github.org_mapping gives roles to others than operators")
+    if not is_off("users", "allow_sign_up"):
+        problems.append("users.allow_sign_up is enabled")
+    if not is_true("auth.github", "enabled"):
+        problems.append("auth.github is not enabled")
+    if not is_true("auth.github", "role_attribute_strict"):
+        problems.append("auth.github.role_attribute_strict is not true")
+    role_path = parser.get("auth.github", "role_attribute_path", fallback="").strip()
+    match = GRAFANA_STRICT_PATH.fullmatch(role_path)
+    admins = None
+    if match:
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(match[1])
+            if isinstance(parsed, list) and all(isinstance(user, str) for user in parsed):
+                admins = parsed
+    if admins is None:
+        problems.append(f"auth.github.role_attribute_path is not operator-only ({role_path or 'missing'})")
+    return problems
+
+
 # ----------------------------------------------------- The session and the logs
 
 
@@ -1390,13 +1479,48 @@ def check_log_pipeline(report, pods):
     what = "each running Alloy has its configuration from one of these ConfigMaps"
     if not running:
         report.skip(what, "no running container has an image named alloy")
-        return
-    report.check(f"{what} ({running} running)", not untied, untied)
-    what = "each running Alloy started after the last change of its configuration"
-    if old:
-        report.skip(what, f"not known for {', '.join(old)}; restart them, as in docs/tre-hub.md, Enable the hub, step 2")
     else:
-        report.check(what, True, unless=unless)
+        report.check(f"{what} ({running} running)", not untied, untied)
+        what = "each running Alloy started after the last change of its configuration"
+        if old:
+            report.skip(what, f"not known for {', '.join(old)}; restart them, as in docs/tre-hub.md, Enable the hub, step 2")
+        else:
+            report.check(what, True, unless=unless)
+    check_grafana(report, pods, config_maps)
+
+
+def check_grafana(report, pods, config_maps):
+    running, problems, old = 0, {}, []
+    for pod in pods:
+        if pod["status"].get("phase") != "Running":
+            continue
+        for _, container in containers(pod):
+            if not is_grafana(container):
+                continue
+            running += 1
+            where = f"{pod['metadata']['namespace']}/{pod['metadata']['name']}/{container['name']}"
+            try:
+                source = grafana_config_source(pod, container)
+                config_map = config_maps.get(source[:2])
+                if not config_map or source[2] not in (config_map.get("data") or {}):
+                    raise CannotCheck(f"{'/'.join(source)} was not found")
+            except CannotCheck as error:
+                problems[where] = str(error)
+                continue
+            found = grafana_operator_only(config_map["data"][source[2]], container.get("env") or [])
+            if found:
+                problems[where] = "; ".join(found)
+            if not started_after_change(pod, container, config_map):
+                old.append(where)
+
+    what = "Grafana restricts login to operators"
+    if not running:
+        report.skip(what, "no running container has an image named grafana")
+        return
+    stale = f"restart {', '.join(old)} so it loads the current grafana.ini" if old else ""
+    report.check(f"{what} ({running} running)", not problems, problems, unless=stale)
+    report.check("each running Grafana started after the last change of its configuration", not old, stale,
+                 unless="a Grafana does not restrict login to operators" if problems else "")  # fmt: skip
 
 
 def started_after_change(pod, container, config_map):
