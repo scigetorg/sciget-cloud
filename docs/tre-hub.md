@@ -745,7 +745,7 @@ transactions, if its client takes what it sends. The hub ends a transaction that
 old. It also ends every connection at work when the queue was above 1 percent at each
 pass for longer than the limit, because a client can begin a new transaction in the same
 message that ends the last one. [Data access and audit](#data-access-and-audit) has the
-times. Then the hub frees the queue at its next pass. Below 1 percent, about 80 MiB, the
+times. At its next pass the hub frees what every listener that is left has read. Below 1 percent, about 80 MiB, the
 entries can stay for as long as the session. If the volume is full
 first, `NOTIFY` fails with `could not access status of transaction 0`, and so does a
 connection that listens. Others continue. While no byte is free, Postgres cannot free
@@ -831,7 +831,7 @@ those of temporary files, so Postgres removes them with all they hold when it st
 also from a full volume. Only a chart whose bootstrap makes `pg_notify` on that volume
 cannot start on a full one: replace the volume first, as described above. The event trigger stays, and so does the right of the hub to
 list the temporary files. Neither has an effect on the earlier chart, nor has the file
-`tre-catalog-base` on the data volume. If this chart comes back, growth meanwhile counts.
+`tre-catalog-base` on the data volume. If this chart comes back, growth meanwhile counts, from the base that was last saved.
 
 **Before a rollback to a chart without this volume**, restore values that it
 accepts, or it does not render:

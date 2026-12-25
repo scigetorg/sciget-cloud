@@ -364,16 +364,23 @@ async def main():
     socket.socket(fileno=os.dup(deaf.fileno())).setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     # A third one got so little at a time that it read all, ended its transaction, and then could not send.
     # It waits to write, with no transaction and no statement, and reads nothing more.
-    stuck, seeing = connect(ivan.role, ivan.password), connect(ivan.role, ivan.password)
-    socket.socket(fileno=os.dup(stuck.fileno())).setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-    execute(stuck, "LISTEN b")
-    # A role sees this of its own connections only.
-    waits = ("SELECT state = 'idle' AND xact_start IS NULL AND wait_event = 'ClientWrite'"
-             f" FROM pg_stat_activity WHERE pid = {stuck.info.backend_pid}")
-    for n in range(4000):
-        execute(notifier, f"NOTIFY b, '{n}-{'x' * 3500}'")
-        if n % 20 == 19 and one(seeing, waits):
+    # When it fell behind by more than its buffer takes, it could not send inside the transaction, as the
+    # other one. Then another one tries.
+    seeing = connect(ivan.role, ivan.password)
+    for _ in range(5):
+        stuck = connect(ivan.role, ivan.password)
+        socket.socket(fileno=os.dup(stuck.fileno())).setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        execute(stuck, "LISTEN b")
+        # A role sees this of its own connections only.
+        writes = f"SELECT wait_event = 'ClientWrite' FROM pg_stat_activity WHERE pid = {stuck.info.backend_pid}"
+        waits = writes.replace("SELECT ", "SELECT state = 'idle' AND xact_start IS NULL AND ")
+        for n in range(4000):
+            execute(notifier, f"NOTIFY b, '{n}-{'x' * 3500}'")
+            if n % 20 == 19 and one(seeing, writes):
+                break
+        if one(seeing, waits):
             break
+        stuck.close()
     check("a listener that got little at a time waits to write, idle and without a transaction",
           one(seeing, waits))
     for connection in (looping, deaf):

@@ -402,7 +402,7 @@ class SessionBroker:
         no such moment, and each transaction is new, so `cancel_overdue` finds
         nothing. No view shows who holds the queue back. So if that lasts for
         longer than the limit, every connection of a session is ended that has a
-        statement or a transaction, or does not wait for its client's next message.
+        statement or a transaction, or waits for its client to take what it sent.
         The others have read all. Returns the same as
         `cancel_overdue`.
         """
@@ -420,7 +420,7 @@ class SessionBroker:
             # none when what it sent was small, and then it waits to write and not to read.
             cursor.execute(
                 f"WITH overdue AS MATERIALIZED (SELECT usename, pid FROM ({CONNECTIONS}) AS connections"
-                " WHERE state <> 'idle' OR age IS NOT NULL OR wait_event IS DISTINCT FROM 'ClientRead')"
+                " WHERE state <> 'idle' OR age IS NOT NULL OR wait_event = 'ClientWrite')"
                 " SELECT usename, pid, 'queue' FROM overdue WHERE pg_terminate_backend(pid)",
                 {"prefix": SESSION_ROLE_PREFIX},
             )

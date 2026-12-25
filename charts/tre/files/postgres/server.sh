@@ -109,6 +109,8 @@ watch_catalogs() {
   [[ "$base" =~ ^[1-9][0-9]*$ ]] || base=""
   saved=$base
   while sleep 1 2>/dev/null && kill -0 "$server" 2>/dev/null; do
+    # A start with an older, larger base would not see what has grown since. Also while a cleanup is due.
+    [ "$base" = "$saved" ] || save_base || true
     # Once due, it is done, whatever the size is as the first sessions end.
     if [ -z "$due" ]; then
       if ! measure_catalogs; then
@@ -118,8 +120,6 @@ watch_catalogs() {
       fi
       unread=0
       if [ -z "$base" ] || [ "$size" -lt "$base" ]; then set_base; fi
-      # A start with an older, larger base would not see what has grown since.
-      [ "$base" = "$saved" ] || save_base || true
       [ $((size - base)) -ge "$catalog_growth" ] || continue
       due=yes grown=$size pause=1 again=0
     fi
@@ -133,7 +133,7 @@ watch_catalogs() {
     # While the cleanup fails, the sessions end every second, and only the cleanup waits.
     now_cs
     if [ "$REPLY" -lt "$again" ]; then
-      [ "$answer" = 0 ] || say "the cleanup of the shared catalogs waits. Ended $answer research sessions that began meanwhile"
+      [ "$answer" = 0 ] || say "the cleanup of the shared catalogs waits. Ended the research sessions that began meanwhile, $answer roles or more"
       continue
     fi
     ended="the shared catalogs grew from $base to $grown MiB (limit $catalog_growth more). Ended every research session, $answer roles."

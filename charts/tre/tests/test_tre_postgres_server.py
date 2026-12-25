@@ -326,11 +326,10 @@ class ServerTest(unittest.TestCase):
     def test_without_a_size_after_the_cleanup_it_is_due_again(self):
         process = self.start()
         self.catalogs(1)
-        (self.state / "reclaim_catalogs.sql-does").write_text('touch "$STATE/du-fails"\n')
+        # The size cannot be read after the first cleanup, and can after the next.
+        (self.state / "reclaim_catalogs.sql-does").write_text(
+            'if [ -e "$STATE/failed" ]; then rm -f "$STATE/du-fails"; else touch "$STATE/du-fails" "$STATE/failed"; fi\n')
         self.set_size(65)
-        self.wait_for_cleanups(1)
-        self.assertEqual((self.state / "tre-catalog-base").read_text(), "1\n", "the base stays")
-        (self.state / "reclaim_catalogs.sql-does").write_text('rm -f "$STATE/du-fails"\n')
         for _ in range(160):
             if (self.state / "tre-catalog-base").read_text() == "65\n":
                 break
@@ -365,6 +364,23 @@ class ServerTest(unittest.TestCase):
         self.look()
         self.assertEqual((self.state / "tre-catalog-base").read_text(), "10\n", "the size has not changed since")
         self.assertEqual(self.stop(process).count("could not be saved, trying again"), 1)
+
+    def test_a_base_is_saved_also_while_a_cleanup_is_due(self):
+        process = self.start()
+        self.catalogs(100)
+        (self.state / "tre-catalog-base.new").mkdir()
+        self.catalogs(10)
+        (self.state / "reclaim_catalogs.sql-fails").touch()
+        self.set_size(74)
+        self.wait_for_cleanups(1)
+        self.assertEqual((self.state / "tre-catalog-base").read_text(), "100\n")
+        (self.state / "tre-catalog-base.new").rmdir()
+        for _ in range(100):
+            if (self.state / "tre-catalog-base").read_text() == "10\n":
+                break
+            time.sleep(0.05)
+        self.assertEqual((self.state / "tre-catalog-base").read_text(), "10\n", "or the next start would not see the growth")
+        self.stop(process)
 
     def test_a_size_that_lacks_a_file_does_not_count(self):
         process = self.start()
