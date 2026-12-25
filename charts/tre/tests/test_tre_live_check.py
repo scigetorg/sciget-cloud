@@ -465,7 +465,7 @@ def statement_ended(pid, *processes):
     def apply(cluster):
         seconds = 1830
         cluster.statement = {"pid": pid, "seconds": seconds, "error": "ERROR:  57014: canceling statement due to user request"}
-        cluster.logs["tre/hub-1/hub"] += f"TRE statement cancelled: role={fake_cluster.ROLE} pid={pid} ran longer than 30min\n"
+        cluster.logs["tre/hub-1/hub"] += f"TRE statement cancelled, it or its transaction is older than 30min: role={fake_cluster.ROLE} pid={pid}\n"
         for process in processes:
             cluster.server_process(process, None)
 
