@@ -1,7 +1,12 @@
 """A `kubectl` for tests of live_check.py, with a TRE behind it that keeps the contract.
 
-The policies, the configurations and the session pod come from the charts and the
-hub's own code. A test changes one thing and looks at what the script then says.
+The policies, the configurations, the Services and the pods come from the charts,
+and the session pod from the hub's own code. What a Service leads to is worked out
+from its selector and its ports, as Kubernetes does it. So live_check.py and this
+file cannot agree on something that the charts do not say. Traefik, the DNS server
+and the API server have no chart here.
+
+A test changes one thing and looks at what the script then says.
 Shell scripts for the database pod run here, on a folder in place of the audit
 volume. The programs for the session are answered as a sealed session does.
 
@@ -29,6 +34,14 @@ NOW = int(time.time())
 CREATED = NOW - 3600
 ISSUED = CREATED - 10  # The role is there before the pod.
 SESSION_IP, NODE_IP, DATABASE_IP = "10.1.0.9", "192.0.2.10", "10.0.0.5"
+# The pod of each workload in the charts, and the address of each Service.
+PODS = {("tre", "hub"): "10.1.0.2", ("tre", "proxy"): "10.1.0.3", ("tre", "tre-gate"): "10.1.0.4",
+        ("tre-data", "tre-postgres"): "10.1.0.5", ("monitoring", "monitoring-alloy"): "10.1.0.7", ("monitoring", "loki"): "10.1.0.8",
+        ("jupyter", "hub"): "10.1.0.20", ("jupyter", "proxy"): "10.1.0.21"}  # fmt: skip
+SERVICES = {("tre", "hub"): "10.0.0.2", ("tre", "proxy-public"): "10.0.0.3", ("tre", "proxy-api"): "10.0.0.33",
+            ("tre", "tre-gate"): "10.0.0.4", ("tre-data", "tre-postgres"): DATABASE_IP,
+            ("monitoring", "monitoring-alloy"): "10.0.0.7", ("monitoring", "loki"): "10.0.0.8",
+            ("jupyter", "hub"): "10.0.0.20", ("jupyter", "proxy-public"): "10.0.0.21", ("jupyter", "proxy-api"): "10.0.0.22"}  # fmt: skip
 DIGEST = "@sha256:" + "a" * 64
 AUDIT = "/var/log/tre-audit"
 LOGIN = "/hub/login?next=%2Fhub%2F"
@@ -52,7 +65,7 @@ def camel(value):
 
 @functools.cache
 def parts():
-    """What the charts and the hub's code say: (session spec, policies, the hub's ConfigMap, Alloy's)."""
+    """What the charts and the hub's code say: (session spec, {kind: manifests})."""
     from test_tre_hub_files import SETTINGS, Record, tre_spawner
     from test_tre_wiring import helm
     from tre_render import VALID_VALUES, render
@@ -60,21 +73,26 @@ def parts():
     spec = camel(tre_spawner.session_pod_spec(
         Record(node_selector=None, affinity=None, tolerations=None), SETTINGS, BASE,
         {"host": DATABASE_IP, "port": 5432, "name": "tre", "user": ROLE, "password": PASSWORD}, "claim-alice", 43200))  # fmt: skip
-    manifests = render(VALID_VALUES)
-    policies = [m for m in manifests if m["kind"] == "CiliumNetworkPolicy"]
-    [hub] = [m for m in manifests if m["kind"] == "ConfigMap" and m["metadata"]["name"] == "tre-hub"]
-    [alloy] = [m for m in helm("monitoring", namespace="monitoring") if "config.alloy" in (m.get("data") or {})]
-    return json.dumps([spec, policies, hub, alloy])
+    kinds = {}
+    for release, manifests in {"tre": render(VALID_VALUES), "monitoring": helm("monitoring", namespace="monitoring"),
+                               "jupyter": helm("jupyter", namespace="jupyter")}.items():  # fmt: skip
+        for manifest in manifests:
+            manifest["metadata"].setdefault("namespace", release)
+            kinds.setdefault(manifest["kind"], []).append(manifest)
+    wanted = ("Service", "Deployment", "StatefulSet", "DaemonSet", "ConfigMap")
+    found = {kind: kinds[kind] for kind in wanted}
+    found["CiliumNetworkPolicy"] = [m for m in kinds["CiliumNetworkPolicy"] if m["metadata"]["namespace"] in ("tre", "tre-data")]
+    return json.dumps([spec, found])
 
 
-def pod(namespace, name, labels, *names, ip, port=None, volumes=(), **spec):
+def pod(namespace, name, labels, *names, ip, port=None, **spec):
     """A pod that runs, with one status for each container."""
     if not spec:
         ports = {"ports": [{"containerPort": port}]} if port else {}
         spec = {"containers": [{"name": n, "image": f"example.org/{n}{DIGEST}"} | ports for n in names]}
     made = {
         "metadata": {"name": name, "namespace": namespace, "labels": labels, "creationTimestamp": STARTED},
-        "spec": spec | {"volumes": [*spec.get("volumes", ()), *volumes]},
+        "spec": spec | {"volumes": [*spec.get("volumes", ())]},
         "status": {"phase": "Running", "podIPs": [{"ip": ip}], "hostIP": NODE_IP, "startTime": STARTED,
                    "conditions": [{"type": "Ready", "status": "True"}]},
     }  # fmt: skip
@@ -85,31 +103,53 @@ def pod(namespace, name, labels, *names, ip, port=None, volumes=(), **spec):
     return made
 
 
+def pod_of(workload):
+    """The pod of a Deployment, StatefulSet or DaemonSet. A StatefulSet numbers its pods."""
+    namespace, name = workload["metadata"]["namespace"], workload["metadata"]["name"]
+    template = workload["spec"]["template"]
+    number = 0 if workload["kind"] == "StatefulSet" else 1
+    return pod(namespace, f"{name}-{number}", template["metadata"]["labels"], ip=PODS[namespace, name], **template["spec"])
+
+
+def behind(port, pods):
+    """The number of a port of a Service in its pods, where it may have a name."""
+    target = port.get("targetPort", port["port"])
+    if isinstance(target, int):
+        return target
+    ports = [p for each in pods for container in each["spec"]["containers"] for p in container.get("ports", ())]
+    [number] = {p["containerPort"] for p in ports if p.get("name") == target}
+    return number
+
+
 class Cluster:
     def __init__(self, folder):
         self.folder = pathlib.Path(folder)
         (self.folder / "audit").mkdir(exist_ok=True)
-        session, policies, hub, alloy = json.loads(parts())
-        for policy in policies:
+        (self.folder / "proc").mkdir(exist_ok=True)
+        session, charts = json.loads(parts())
+        for policy in charts["CiliumNetworkPolicy"]:
             policy["status"] = {"conditions": [{"type": "Valid", "status": "True"}]}
-        alloy["metadata"]["managedFields"] = [{"time": when(CREATED - 3600)}]
+        for config_map in charts["ConfigMap"]:
+            config_map["metadata"]["managedFields"] = [{"time": when(CREATED - 3600)}]
 
-        def hub_part(component):
-            return {"app": "jupyterhub", "component": component}
+        def used(manifest, among):
+            """All of the TRE, so a new one needs an address above. Of the other charts, those with an address."""
+            key = manifest["metadata"]["namespace"], manifest["metadata"]["name"]
+            return key[0] in ("tre", "tre-data") or key in among
 
-        self.session = pod("tre", "jupyter-alice", hub_part("singleuser-server"), ip=SESSION_IP, **session)
+        workloads = [pod_of(each) for kind in ("Deployment", "StatefulSet", "DaemonSet") for each in charts[kind] if used(each, PODS)]
+        of = {(each["metadata"]["namespace"], each["metadata"]["name"]): each for each in workloads}
+        self.hub, self.proxy, self.database = of["tre", "hub-1"], of["tre", "proxy-1"], of["tre-data", "tre-postgres-0"]
+        self.alloy = of["monitoring", "monitoring-alloy-1"]
+        self.session = pod("tre", "jupyter-alice", {"app": "jupyterhub", "component": "singleuser-server"}, ip=SESSION_IP, **session)
         self.session["metadata"]["annotations"] = {"hub.jupyter.org/username": USER}
-        self.hub = pod("tre", "hub-1", hub_part("hub"), "hub", ip="10.1.0.2", port=8081)
-        self.proxy = pod("tre", "proxy-1", hub_part("proxy"), "chp", ip="10.1.0.3", port=8000)
-        self.database = pod("tre-data", "tre-postgres-0", {"app": "tre-postgres"}, "postgres", ip="10.1.0.5", port=5432)
-        self.alloy = pod("monitoring", "monitor-alloy-1", {}, "alloy", ip="10.1.0.7", port=12345,
-                         volumes=[{"name": "config", "configMap": {"name": alloy["metadata"]["name"]}}])  # fmt: skip
         self.traefik = pod("traefik", "traefik-1", {"app.kubernetes.io/name": "traefik"}, "traefik", ip="10.1.0.6", port=8443)
+        # A notebook server of the other hub, whose pods have the labels of a session.
+        notebook = pod("jupyter", "jupyter-bob", self.session["metadata"]["labels"], "notebook", ip="10.1.0.22", port=8888)
         self.objects = {
-            "pods": [self.session, self.hub, self.proxy, pod("tre", "tre-gate-1", {"app": "tre-gate"}, "gate", ip="10.1.0.4", port=8080),
-                     self.database, self.alloy, self.traefik],
-            "configmaps": [hub, alloy],
-            "ciliumnetworkpolicies": policies,
+            "pods": [self.session, *workloads, self.traefik, notebook],
+            "configmaps": charts["ConfigMap"],
+            "ciliumnetworkpolicies": charts["CiliumNetworkPolicy"],
             "ciliumclusterwidenetworkpolicies": [],
             "networkpolicies": [],
             "nodes": [{"metadata": {"name": "n1"}, "status": {"addresses": [
@@ -119,11 +159,10 @@ class Cluster:
                 "spec": {"storageClassName": "encrypted"}, "status": {"phase": "Bound"}}],
             "services": [], "endpointslices": [],
         }  # fmt: skip
+        for service in charts["Service"]:
+            if used(service, SERVICES):
+                self.expose(service)
         self.service("default", "kubernetes", "10.0.0.1", 443, NODE_IP)
-        self.service("tre", "hub", "10.0.0.2", 8081, "10.1.0.2")
-        self.service("tre", "proxy-public", "10.0.0.3", 80, "10.1.0.3")
-        self.service("tre", "tre-gate", "10.0.0.4", 80, "10.1.0.4")
-        self.service("tre-data", "tre-postgres", DATABASE_IP, 5432, "10.1.0.5")
         self.service("traefik", "traefik", "10.0.0.6", 443, "10.1.0.6", nodePort=30443)
         self.service("kube-system", "kube-dns", "10.0.0.10", 53, "10.1.0.10")
         self.service("kube-system", "kube-dns", "10.0.0.10", 53, "10.1.0.10", protocol="UDP")
@@ -143,6 +182,7 @@ class Cluster:
         self.audit("audit-old.log", f'role=tre_broker db=tre LOG:  statement: ALTER ROLE "{ROLE}" WITH LOGIN CONNECTION LIMIT 5',
                    at=ISSUED)  # fmt: skip
         self.audit("audit-new.log", f"role={ROLE} db=tre LOG:  statement: SELECT 1")
+        self.server_process(12, "checkpointer ")
 
     def add(self, *pods):
         for each in pods:
@@ -151,19 +191,35 @@ class Cluster:
                 for container in each["spec"].get(kind, ()):
                     self.logs.setdefault(f"{each['metadata']['namespace']}/{each['metadata']['name']}/{container['name']}", "a line\n")
 
+    def expose(self, manifest):
+        """Add a Service of a chart, and what it leads to."""
+        metadata, spec = manifest["metadata"], manifest["spec"]
+        address = SERVICES[metadata["namespace"], metadata["name"]]
+        pods = [p for p in self.objects["pods"] if p["metadata"]["namespace"] == metadata["namespace"]
+                and spec["selector"].items() <= p["metadata"]["labels"].items()]  # fmt: skip
+        self.objects["services"].append(manifest | {"spec": spec | {"clusterIPs": [address]}})
+        self.slice(metadata["namespace"], metadata["name"], [p["status"]["podIPs"][0]["ip"] for p in pods],
+                   [{"port": behind(port, pods), "protocol": port.get("protocol", "TCP")} for port in spec["ports"]])  # fmt: skip
+
+    def slice(self, namespace, name, addresses, ports):
+        self.objects["endpointslices"].append({
+            "metadata": {"namespace": namespace, "name": f"{name}-1", "labels": {"kubernetes.io/service-name": name}},
+            "addressType": "IPv4",
+            "endpoints": [{"addresses": [address], "conditions": {"ready": True}} for address in addresses], "ports": ports})  # fmt: skip
+
     def service(self, namespace, name, address, port, *endpoints, protocol="TCP", labels=None, **more):
-        ports = [{"port": port, "protocol": protocol}]
+        """A Service that no chart here has."""
         self.objects["services"].append({
             "metadata": {"namespace": namespace, "name": name, "labels": labels or {}},
-            "spec": {"clusterIPs": [address], "ports": [ports[0] | more]}})  # fmt: skip
-        self.objects["endpointslices"].append({
-            "metadata": {"namespace": namespace, "name": f"{name}-1", "labels": {"kubernetes.io/service-name": name}}, "addressType": "IPv4",
-            "endpoints": [{"addresses": list(endpoints), "conditions": {"ready": True}}], "ports": ports})  # fmt: skip
+            "spec": {"clusterIPs": [address], "ports": [{"port": port, "protocol": protocol} | more]}})  # fmt: skip
+        self.slice(namespace, name, endpoints, [{"port": port, "protocol": protocol}])
+
+    def find(self, kind, namespace, name):
+        [found] = [o for o in self.objects[kind] if (o["metadata"].get("namespace"), o["metadata"]["name"]) == (namespace, name)]
+        return found
 
     def policy(self, name, namespace="tre"):
-        [found] = [p for p in self.objects["ciliumnetworkpolicies"]
-                   if (p["metadata"]["namespace"], p["metadata"]["name"]) == (namespace, name)]  # fmt: skip
-        return found
+        return self.find("ciliumnetworkpolicies", namespace, name)
 
     def config_map(self, key="config.alloy"):
         [found] = [m for m in self.objects["configmaps"] if key in m["data"]]
@@ -175,6 +231,12 @@ class Cluster:
             file.write(f"time=2030-01-01 10:00:00.000 UTC pid=7 session=a line=1 {text}\n")
         if at:
             os.utime(path, (at, at))
+
+    def server_process(self, number, title):
+        """A process of the database server, by the title that it gives itself."""
+        folder = self.folder / "proc" / str(number)
+        folder.mkdir()
+        (folder / "cmdline").write_bytes(f"postgres: {title}".encode() + b"\0" * 8)
 
     # What answers.
 
@@ -194,7 +256,7 @@ class Cluster:
         if self.broken_exec(name, " ".join(command)):
             return 1, "", "error: unable to upgrade connection: Unauthorized"
         if namespace == "tre-data":
-            script = command[2].replace(AUDIT, str(self.folder / "audit"))
+            script = command[2].replace(AUDIT, str(self.folder / "audit")).replace("/proc/", f"{self.folder}/proc/")
             done = REAL_RUN(["sh", "-c", script, *command[3:]], input=stdin or "", capture_output=True, text=True, check=False)
             return done.returncode, done.stdout, done.stderr
         return 0, json.dumps(self.in_session(command[-1], json.loads(stdin))), ""
@@ -240,7 +302,9 @@ class Cluster:
             return {
                 "variables": [], "hidden": [], "account": [], "files": [],
                 "status": {name: status.get(name, "0" * 16) for name in given["status"]},
-                "bind": {"80/ipv4": "EACCES"}, "bind_any": "allowed", "listeners": [[80, 0]],
+                "bind": {f"{port}/{family}": "EACCES" for port in given["ports"]
+                         for family in ("ipv4", "ipv6")},
+                "bind_any": "allowed", "listeners": [[80, 0]],
                 "x11_mount": ["ro"], "x11_write": "EROFS", "x11_owner": 0, "x11_names": ["/tmp/.X11-unix/X20"],
                 "routes": [self.routes.get((address, method, path), 403) for address, method, path, _ in given["routes"]],
             } | self.inside  # fmt: skip
@@ -254,7 +318,7 @@ class Cluster:
         """A statement that nobody cancels. The file says what the script asked for."""
         with (self.folder / "slow.txt").open("a") as file:
             file.write(f"{given['do']}\n")
-        return {"left": []} if given["do"] == "stop" else None
+        return {"left": [], "pid": ""} if given["do"] == "stop" else None
 
     def sql(self, statement, env):
         def answer(out="", error=""):
@@ -274,7 +338,7 @@ class Cluster:
             return answer(text)
         known = {
             "SELECT current_user": f"{ROLE}|1000", "SHOW temp": "256MB", "SHOW statement": "30min",
-            "SELECT rolconnlimit": f"5|{ISSUED + 43200}|{NOW}", "SELECT count(pg_cancel": "1",
+            "SELECT rolconnlimit": f"5|{ISSUED + 43200}|{NOW}",
             "WITH schemas": '{"tables": 9, "database": false, "schemas": [], "write": []}',
         }  # fmt: skip
         out = next((out for start, out in known.items() if statement.startswith(start)), None)

@@ -6,6 +6,7 @@ import os
 import pathlib
 import re
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
@@ -18,10 +19,9 @@ from unittest import mock
 import fake_cluster
 import live_check
 from live_check import POLICIES, CannotCheck, Report
-from test_tre_wiring import helm
+from test_tre_wiring import ROOT, helm
 from tre_render import VALID_VALUES, render
 
-ROOT = pathlib.Path(__file__).resolve().parents[3]
 DIGEST = "@sha256:" + "a" * 64
 
 
@@ -71,6 +71,12 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("SKIP (manual): the clipboard (docs/tre-hub.md, test 5)", out)
         self.assertIn("OK: all 1 checks passed. 1 are left", out)
+
+    def test_a_good_result_without_its_control_is_skipped_and_a_bad_one_still_fails(self):
+        report = Report()
+        _, out = printed(lambda: [report.check(what, result, unless="no control") for what, result in (("good", True), ("bad", False))])
+        self.assertEqual(out.splitlines(), ["SKIP (no control): good", "FAIL bad"])
+        self.assertEqual((report.passed, report.failures), (0, ["bad"]))
 
     def test_the_password_is_never_printed(self):
         report = Report()
@@ -143,12 +149,15 @@ class ParsingTest(unittest.TestCase):
 
     def test_to_login(self):
         host = "tre.example.org"
-        for location in ("/hub/login?next=%2Fhub%2F", "/hub/api/oauth2/authorize?client_id=x", f"https://{host}:443/hub/login"):
-            self.assertTrue(live_check.to_login(302, location, host), location)
+        page = f"https://{host}/user/alice/"
+        for location in ("/hub/login?next=%2Fhub%2F", "/hub/api/oauth2/authorize?client_id=x", f"https://{host}:443/hub/login",
+                         "../../hub/login"):  # fmt: skip
+            self.assertTrue(live_check.to_login(302, location, page), location)
         for status, location in ((200, None), (302, "/user/alice/"), (302, None), (302, "/hub/login/../../user/alice/"),
+                                 (200, "/hub/login"), (302, "hub/login"),
                                  (302, "https://unrelated.invalid/hub/login"), (302, "//unrelated.invalid/hub/login"),
                                  (302, f"http://{host}/hub/login"), (302, f"https://{host}:8443/hub/login")):  # fmt: skip
-            self.assertFalse(live_check.to_login(status, location, host), (status, location))
+            self.assertFalse(live_check.to_login(status, location, page), (status, location))
 
     def test_unpinned(self):
         pods = [pod(containers=[{"name": "a", "image": f"x:1{DIGEST}"}, {"name": "b", "image": "x:latest"}],
@@ -213,111 +222,71 @@ class TargetsTest(unittest.TestCase):
         })  # fmt: skip
 
 
-EVENTS = """
-loki.relabel "kubernetes" {
-  forward_to = [loki.write.x.receiver]
-  %s
+FILE_SOURCE = 'loki.source.file "leak" {\n targets = %s\n forward_to = [loki.process.common.receiver]\n}\n'
+POD_FILES = '[{__path__ = "/var/log/pods/*/*/*.log"}]'
+# The rule drops nothing: files have a path and no labels of Kubernetes.
+MATCHED_FILES = """
+local.file_match "pods" { path_targets = %s }
+discovery.relabel "files" {
+  targets = local.file_match.pods.targets
   rule {
-    target_label = "job"
-    replacement = "a } in a text // is no brace"
+    action = "drop"
+    source_labels = ["__meta_kubernetes_namespace"]
+    regex = "tre|tre-data"
   }
 }
-loki.write "x" { endpoint { url = "http://loki" } }
-loki.source.kubernetes_events "kubernetes" { forward_to = [loki.relabel.kubernetes.receiver] }
-"""
-EVENT_RULE = 'rule {\n action = "drop"\n source_labels = ["namespace"]\n regex = "tre|tre-data"\n }'
-PODS = """
-discovery.kubernetes "pods" { role = "pod" }
-discovery.relabel "pods" {
+""" % POD_FILES + FILE_SOURCE % "discovery.relabel.files.output"
+FILELOG = 'otelcol.receiver.filelog "pods" { include = ["/var/log/pods/*/*/*.log"] }\n'
+POD_SOURCE = """discovery.kubernetes "pods" { role = "pod" }
+loki.source.kubernetes "pod"{
   targets = discovery.kubernetes.pods.targets
-  %s
-}
-loki.source.kubernetes "pod" {
-  targets = discovery.relabel.pods.output
   forward_to = [loki.write.x.receiver]
 }
 """
-
-
-def alloy_rule(action, *labels, **more):
-    lines = [f'action = "{action}"', f"source_labels = {json.dumps(labels)}", *(f"{k} = {json.dumps(v)}" for k, v in more.items())]
-    return "rule {\n" + "\n".join(lines) + "\n}\n"
+DROP_PODS = 'action = "drop"\n    source_labels = ["__meta_kubernetes_namespace", "__meta_kubernetes_pod_label_component"]'
 
 
 class AlloyTest(unittest.TestCase):
-    def leaks(self, config, namespace):
-        return live_check.Alloy(config).events(namespace)[1]
+    """The shipped configuration and no other."""
 
-    def test_the_rule_for_events(self):
-        source = ["loki.source.kubernetes_events.kubernetes"]
-        for namespace, kept in {"tre": [], "tre-data": [], "tre-other": source, "jupyter": source}.items():
-            self.assertEqual(self.leaks(EVENTS % EVENT_RULE, namespace), kept, namespace)
-
-    def test_a_missing_or_disabled_rule_is_noticed(self):
-        off = "\n".join(f"// {line}" for line in EVENT_RULE.splitlines())
-        for rule in ("", off, f"/* {EVENT_RULE} */", EVENT_RULE.replace("tre|tre-data", "jupyter")):
-            self.assertEqual(self.leaks(EVENTS % rule, "tre"), ["loki.source.kubernetes_events.kubernetes"], rule)
-
-    def test_a_source_around_the_rule_is_noticed(self):
-        around = EVENTS % EVENT_RULE + '\nloki.source.kubernetes_events "b" { forward_to = [loki.write.x.receiver] }\n'
-        self.assertEqual(self.leaks(around, "tre"), ["loki.source.kubernetes_events.b"])
-        both = (EVENTS % EVENT_RULE).replace("kubernetes.receiver]", "kubernetes.receiver, loki.write.x.receiver]")
-        self.assertEqual(self.leaks(both, "tre"), ["loki.source.kubernetes_events.kubernetes"])
-        self.assertEqual(live_check.Alloy("").events("tre"), (0, []))
-
-    def test_a_brace_on_the_next_line_hides_no_source(self):
-        config = (EVENTS % "").replace('loki.source.kubernetes_events "kubernetes" {', 'loki.source.kubernetes_events "kubernetes"\n{')
-        self.assertEqual(live_check.Alloy(config).events("tre")[0], 1)
-
-    def test_the_rules_for_pods_apply_in_their_order(self):
-        labels = live_check.pod_meta_labels(pod())
-        namespace = "__meta_kubernetes_namespace"
-        drop = alloy_rule("drop", namespace, regex="tre")
-        other = alloy_rule("replace", regex=".*", replacement="other", target_label=namespace)
-        moved = alloy_rule("replace", namespace, target_label="ns") + alloy_rule("drop", "ns", regex="tre")
-        for rules, dropped in {
-            drop: True, drop + other: True, other + drop: False, moved: True, "": False,
-            alloy_rule("keep", namespace, regex="jupyter"): True, alloy_rule("keep", namespace, regex="tre"): False,
-            alloy_rule("labeldrop", regex=namespace) + drop: False,
-            # The node is unknown here, so no rule about it proves a drop.
-            alloy_rule("drop", "__meta_kubernetes_pod_node_name", regex=".*"): False,
-            alloy_rule("keep", "__meta_kubernetes_pod_node_name", regex="x"): False,
-            alloy_rule("replace", "__meta_kubernetes_pod_node_name", target_label=namespace) + drop: False,
-            # What is not modelled proves none either, unless the pod was dropped before.
-            alloy_rule("hashmod", namespace, modulus="2", target_label=namespace) + drop: False,
-            alloy_rule("labelmap", regex="(.*)") + drop: False, drop + alloy_rule("labelmap", regex="(.*)"): True,
-            alloy_rule("drop", namespace, regex="(?<name>tre)"): False,
-        }.items():  # fmt: skip
-            count, leaks = live_check.Alloy(PODS % rules).pod_logs(labels)
-            self.assertEqual((count, not leaks), (1, dropped), (rules, leaks))
-
-    def test_other_ways_to_the_logs_of_pods(self):
-        labels = live_check.pod_meta_labels(pod())
-        for source, dropped in {
-            'loki.source.file "a" { targets = [{__path__ = "/var/log/audit/audit.log"}] }': True,
-            'loki.source.file "a" { targets = [{__path__ = "/var/log/*.log"}, {__path__ = "/var/log/pods/*/*/*.log"}] }': False,
-            'loki.source.file "a" { targets = [{__path__ = "/var/log/**/*.log"}] }': False,
-            'local.file_match "f" { path_targets = [{"__path__" = "/var/*/containers/*.log"}] }\n'
-            'loki.source.file "a" { targets = local.file_match.f.targets }': False,
-            'loki.source.file "a" { targets = array.concat(discovery.relabel.pods.output) }': False,
-            'loki.source.podlogs "a" { forward_to = [] }': False,
-        }.items():  # fmt: skip
-            count, leaks = live_check.Alloy(source).pod_logs(labels)
-            self.assertEqual((count, not leaks), (1, dropped), (source, leaks))
-
-    def test_what_is_not_understood_is_an_error(self):
-        for config in ('import.git "x" { }', 'declare "x" { }', 'loki.write "x" {', "loki.write } {", "a = 1\n= 2"):
-            with self.assertRaises(CannotCheck, msg=config):
-                live_check.Alloy(config)
+    def setUp(self):
+        [self.config] = [m["data"]["config.alloy"] for m in helm("monitoring", namespace="monitoring")
+                         if "config.alloy" in (m.get("data") or {})]  # fmt: skip
 
     def test_the_configuration_of_the_chart(self):
-        config = next(m["data"]["config.alloy"] for m in helm("monitoring", namespace="monitoring")
-                      if "config.alloy" in m.get("data", {}))  # fmt: skip
-        alloy = live_check.Alloy(config)
-        database = pod("tre-postgres-0", "tre-data", labels={"app": "tre-postgres"})
-        hub = pod("hub", labels={"app": "jupyterhub", "component": "hub"})
-        for subject, dropped in ((pod(), True), (database, True), (hub, False), (pod(namespace="jupyter"), False)):
-            self.assertEqual(not alloy.pod_logs(live_check.pod_meta_labels(subject))[1], dropped, subject["metadata"])
+        self.assertEqual(live_check.alloy_differences(self.config), [])
+        without_comments = "\n".join(line for line in self.config.splitlines() if not line.strip().startswith("//"))
+        self.assertEqual(live_check.alloy_differences(without_comments.replace("  ", "\t")), [])
+
+    def test_each_shipped_block_is_compared(self):
+        for head in live_check.ALLOY_SHIPPED:
+            for changed in (f"{head} {{ x = 1", f"{head}_2 {{"):
+                config = self.config.replace(f"{head} {{", changed)
+                self.assertNotEqual(config, self.config)
+                self.assertTrue([d for d in live_check.alloy_differences(config) if head in d], changed)
+
+    def test_what_is_not_shipped_is_not_understood(self):
+        for more in (*(FILE_SOURCE % targets for targets in (
+                         POD_FILES, '[{__path__ = "/var/log/audit/audit.log"}]', "local.file_match.x.targets")),
+                     MATCHED_FILES, FILELOG, POD_SOURCE, "remotecfg { url = \"x\" }", 'import.git "x" { }', 'declare "x" { }',
+                     'loki.source.podlogs "x" { }', "loki.source.file { }", "a = 1"):  # fmt: skip
+            try:
+                self.assertTrue(live_check.alloy_differences(self.config + more), more)
+            except CannotCheck:
+                pass
+        for broken in ("}", "loki.write {", '"'):
+            with self.assertRaises(CannotCheck, msg=broken):
+                live_check.alloy_blocks(self.config + broken)
+
+    def test_a_configuration_is_found_wherever_it_is(self):
+        def found(key, text):
+            return bool(live_check.alloy_config_maps([{"metadata": {"namespace": "n", "name": "m"}, "data": {key: text}}]))
+
+        for text in (FILELOG, POD_SOURCE, 'import.git "x"\n{', "remotecfg {", 'declare "x" {', 'loki.source.kubernetes"pod"{'):
+            self.assertTrue(found("any", text), text)
+        self.assertTrue(found("extra.alloy", ""))
+        for text in ("div.header {", '{"expr": "loki.source.file"}', "server { listen 80; }", "tre.example.org {"):
+            self.assertFalse(found("any", text), text)
 
 
 def change(value, **more):
@@ -435,9 +404,72 @@ def alloy(edit):
     return apply
 
 
-def another_alloy(cluster):
-    """In a namespace of its own, with no rule."""
-    cluster.objects["configmaps"].append({"metadata": {"name": "logs", "namespace": "team"}, "data": {"config": PODS % ""}})
+def alloy_and(more):
+    return alloy(lambda text: text + more)
+
+
+def another_config(text, key="config", name="logs", namespace="team"):
+    return lambda cluster: cluster.objects["configmaps"].append({"metadata": {"name": name, "namespace": namespace}, "data": {key: text}})
+
+
+def alloy_runs(volume=None, mount=None, **container):
+    """The container of Alloy with one more volume and mount, or other arguments. The reviewed ConfigMap stays mounted."""
+    def apply(cluster):
+        spec = cluster.alloy["spec"]
+        if volume:
+            spec["volumes"].append({"name": "other"} | volume)
+            spec["containers"][0]["volumeMounts"].append({"name": "other"} | mount)
+        spec["containers"][0].update(container)
+
+    return apply
+
+
+def session_env(**values):
+    def apply(cluster):
+        for item in container(cluster, "desktop")["env"]:
+            item["value"] = values.get(item["name"], item.get("value"))
+
+    return apply
+
+
+def another_database(cluster):
+    """The hub gives the session the address of a database that is none of the TRE's, and the way there is open."""
+    cluster.add(fake_cluster.pod("omop", "omop-0", {"app": "omop"}, "postgres", ip="10.1.0.77", port=5432))
+    cluster.service("omop", "omop", "10.0.0.77", 5432, "10.1.0.77")
+    session_env(PGHOST="10.0.0.77")(cluster)
+    cluster.open["10.0.0.77", 5432] = "open"
+
+
+def database_service_leads_elsewhere(cluster):
+    cluster.add(fake_cluster.pod("tre-data", "other", {"app": "other"}, "x", ip="10.1.0.78", port=5432))
+    [part] = [o for o in cluster.objects["endpointslices"] if o["metadata"]["namespace"] == "tre-data"]
+    part["endpoints"] = [{"addresses": ["10.1.0.78"], "conditions": {"ready": True}}]
+
+
+def no_service(namespace, name):
+    def apply(cluster):
+        for kind in ("services", "endpointslices"):
+            cluster.objects[kind] = [o for o in cluster.objects[kind] if (
+                o["metadata"]["namespace"], o["metadata"]["name"].removesuffix("-1")) != (namespace, name)]  # fmt: skip
+
+    return apply
+
+
+def identity_labels(**labels):
+    """What the policy `hub` admits in the namespace of the identity provider."""
+    def apply(cluster):
+        for rule in cluster.policy("hub")["spec"]["egress"]:
+            for peer in rule.get("toEndpoints", ()):
+                if peer["matchLabels"].get(live_check.NAMESPACE) == "jupyter":
+                    peer["matchLabels"] = labels | {live_check.NAMESPACE: "jupyter"}
+
+    return apply
+
+
+def one_namespace_hides_the_other(cluster):
+    """Two pods with one name. The log of the second is clean."""
+    cluster.logs["tre/proxy-1/chp"] = fake_cluster.PASSWORD
+    cluster.add(fake_cluster.pod("tre-data", "proxy-1", {"app": "x"}, "chp", ip="10.1.0.34", port=8000))
 
 
 def lifetime(expires):
@@ -461,7 +493,9 @@ WIDE = {"fromEntities": ["all"]}
 PLAIN = "plain HTTP serves nothing"
 POLICIES_OF = "{} has the {} network policies of the contract"
 OWN_POD = "the gateway refuses its own pod"
-RUNNING_SECTION = "the checks of this section could run"
+RUNNING_SECTION = "all checks of this section ran"
+ALLOY = "the configuration of Alloy in monitoring/monitoring-alloy/config.alloy"
+TIED = "each running Alloy has its configuration"
 SESSION_PAGE = fake_cluster.BASE
 
 # {what is wrong: (the change that makes it so, how the failed line begins)}
@@ -481,6 +515,11 @@ BROKEN = {
     "the session page sends to another host": (
         lambda c: c.web.update({("https", "GET", SESSION_PAGE): (302, "https://unrelated.invalid/hub/login")}),
         "a stranger is refused the session page"),
+    "the login is served over HTTP, and the session page does not answer": (lambda c: c.web.update({
+        ("http", "GET", "/hub/login"): (200, None),
+        ("http", "GET", SESSION_PAGE): live_check.NoConnection("port 80 does not answer")}), PLAIN),
+    "the hub page is served, with a Location that no browser follows": (
+        lambda c: c.web.update({("https", "GET", "/hub/"): (200, fake_cluster.LOGIN)}), "a stranger ends up at the login of the hub"),
     # Network policies
     **{f"the policy {name} admits everyone": (another_rule(name, namespace, **WIDE), POLICIES_OF.format(namespace, count))
        for namespace, name, count in (("tre", "session", 6), ("tre", "hub-proxy", 6), ("tre", "gate", 6), ("tre", "default-deny", 6),
@@ -507,34 +546,63 @@ BROKEN = {
     "a cluster-wide policy for sessions": (
         cluster_policy({"matchExpressions": [{"key": "component", "operator": "In", "values": ["singleuser-server"]}]}),
         "no cluster-wide policy adds a path to or from tre:"),
+    "a cluster-wide policy without a selector": (
+        lambda c: c.objects["ciliumclusterwidenetworkpolicies"].append({"metadata": {"name": "wide"}, "spec": {"ingress": [WIDE]}}),
+        "no cluster-wide policy adds a path to or from tre:"),
+    "the hub reaches every pod of the other hub": (identity_labels(app="jupyterhub"), "the hub reaches only the identity provider"),
+    "the hub reaches other pods than those of the identity provider": (
+        identity_labels(app="jupyterhub", component="singleuser-server"), "the hub reaches only the identity provider"),
+    "the identity provider has no Service": (no_service("jupyter", "hub"), "the hub reaches only the identity provider"),
     "a NetworkPolicy beside the others": (
         lambda c: c.objects["networkpolicies"].append({"metadata": {"name": "x", "namespace": "tre"}}), "tre has no other policy"),
     # Log pipeline
     "an earlier rule hides the namespace of a pod": (alloy(lambda text: text.replace(
-        "targets = discovery.kubernetes.pods.targets", "targets = discovery.kubernetes.pods.targets\n" + alloy_rule(
-            "replace", regex=".*", replacement="other", target_label="__meta_kubernetes_namespace"))),
-        "Alloy drops the logs of session pods"),
+        "targets = discovery.kubernetes.pods.targets", "targets = discovery.kubernetes.pods.targets\n"
+        'rule {\n target_label = "__meta_kubernetes_namespace"\n replacement = "other"\n}')), ALLOY),
+    "no rule drops the pods": (alloy(lambda text: text.replace(DROP_PODS, DROP_PODS.replace("drop", "keep"))), ALLOY),
+    "the rule for the pods is a comment": (alloy(lambda text: text.replace(DROP_PODS, f"/* {DROP_PODS} */")), ALLOY),
+    "only the pod of the database is dropped": (alloy(lambda text: text.replace("tre-data;.*", "tre-data;database")), ALLOY),
+    "no rule drops the events": (alloy(lambda text: text.replace('regex = "tre|tre-data"', 'regex = "tre"')), ALLOY),
     "an earlier rule hides the namespace of an event": (alloy(lambda text: text.replace(
-        'loki.relabel "kubernetes" {', 'loki.relabel "kubernetes" {\n' + alloy_rule(
-            "replace", regex=".*", replacement="other", target_label="namespace"))), "Alloy drops the events of tre"),
-    "a source of events with its brace on the next line": (alloy(lambda text: re.sub(
-        r'(kubernetes_events "kubernetes") \{.*', r'\1\n{ forward_to = [loki.write.cluster.receiver] }', text)),
-        "Alloy drops the events of tre"),
-    "a second Alloy in another namespace": (another_alloy, "Alloy drops the logs of session pods"),
-    "a source reads the files of all pods": (alloy(lambda text: text.replace("/var/log/audit/audit.log", "/var/log/pods/*/*/*.log")),
-                                             "Alloy drops the logs of every pod of tre-data"),
-    "only the pod of the database is dropped": (
-        lambda c: (alloy(lambda text: text.replace("tre-data;.*", "tre-data;database"))(c),
-                   c.database["metadata"]["labels"].update(component="database"),
-                   c.add(fake_cluster.pod("tre-data", "tre-load", {"app": "tre-load-job"}, "load", ip="10.1.0.55"))),
-        "Alloy drops the logs of every pod of tre-data"),
+        "forward_to = [loki.relabel.job.receiver]\n  // The events", "forward_to = [loki.relabel.job.receiver]\n"
+        'rule {\n target_label = "namespace"\n replacement = "other"\n}\n// The events')), ALLOY),
+    "a source of events goes around the rule": (alloy(lambda text: re.sub(
+        r'(kubernetes_events "kubernetes") \{.*', r'\1\n{ forward_to = [loki.write.cluster.receiver] }', text)), ALLOY),
+    "a source reads the files of all pods": (
+        alloy(lambda text: text.replace("/var/log/audit/audit.log", "/var/log/pods/*/*/*.log")), ALLOY),
+    "a rule about labels that files do not have": (alloy_and(MATCHED_FILES), ALLOY),
+    **{f"a source reads the files of all pods at {path}": (alloy_and(FILE_SOURCE % f"[{{__path__ = {path}}}]"), ALLOY) for path in (
+        '"/var/log/" + "pods/*/*/*.log"', '"/var/log//pods/*/*/*.log"', '"/var/log/./pods/*/*/*.log"',
+        '"/var/log/audit/../pods/*/*/*.log"', '"/var/log/{pods,audit}/**/*.log"')},
+    "a second Alloy in another namespace": (another_config(POD_SOURCE), "the configuration of Alloy in team/logs/config"),
+    "a second Alloy with a source of another kind": (another_config(FILELOG), "the configuration of Alloy in team/logs/config"),
+    "a second Alloy that loads its configuration": (
+        another_config('import.git "x" { }\nloki.write "x" { }'), "the configuration of Alloy in team/logs/config"),
+    "a second key of the ConfigMap": (lambda c: c.config_map()["data"].update({"extra.alloy": FILELOG}),
+                                      "the configuration of Alloy in monitoring/monitoring-alloy/extra.alloy"),
+    "Alloy runs with a Secret, beside the ConfigMap": (
+        alloy_runs({"secret": {"secretName": "x"}}, {"mountPath": "/etc/other"}, args=["run", "/etc/other/config.alloy"]), TIED),
+    "a Secret covers the file in the ConfigMap": (
+        alloy_runs({"secret": {"secretName": "x"}}, {"mountPath": "/etc/alloy/config.alloy", "subPath": "config.alloy"}), TIED),
+    "Alloy runs with another key, which is not a configuration": (
+        lambda c: (alloy_runs(args=["run", "/etc/alloy/other"])(c), c.config_map()["data"].update(other="x")), TIED),
+    "Alloy runs with the default file of its image": (alloy_runs(args=[]), TIED),
+    "a file of the ConfigMap has the name of another key": (
+        lambda c: c.alloy["spec"]["volumes"][0]["configMap"].update(items=[{"key": "other", "path": "config.alloy"}]), TIED),
     "an Alloy with a configuration from elsewhere": (
-        lambda c: c.alloy["spec"].update(volumes=[{"name": "config", "secret": {"secretName": "x"}}]),
-        "each Alloy pod (1) has its configuration from one of these ConfigMaps"),
+        lambda c: c.alloy["spec"].update(volumes=[{"name": "config", "secret": {"secretName": "x"}}]), TIED),
     # Network
     "the kubelet answers": (open_port(fake_cluster.NODE_IP, 10250), "no connection to any node"),
     "a nodePort answers": (open_port(fake_cluster.NODE_IP, 30443, outcome="ECONNREFUSED"), "no connection to any node"),
     "another port of the database is open": (database_exporter, "no connection to any other service or pod"),
+    "the session has the address of another database": (another_database, "the address that the session has for its database"),
+    "the way to another database is open": (another_database, "no connection to any other service or pod"),
+    "the session has another port of the database": (
+        lambda c: (database_exporter(c), session_env(PGPORT="9187")(c)), "the address that the session has for its database"),
+    "the Service of the database leads to another pod": (
+        database_service_leads_elsewhere, "the address that the session has for its database"),
+    "the API of the proxy is open": (open_port("10.1.0.3", 8001), "no connection to the API of the TRE proxy"),
+    "the API of the proxy cannot be found": (no_service("tre", "proxy-api"), "no connection to the API of the TRE proxy"),
     "the internet answers over IPv6": (
         lambda c: (dual_stack(c), open_port("2606:4700:4700::1111", 443)(c)), "no connection to the internet"),
     "a DNS server answers over IPv6": (
@@ -558,6 +626,7 @@ BROKEN = {
     "a third container mounts the workspace": (a_third_container, "only desktop mounts the workspace"),
     "a debug container": (lambda c: c.session["spec"].update(ephemeralContainers=[{"name": "debug", "image": f"x{DIGEST}"}]),
                           "the session pod has the containers gateway and desktop"),
+    "only one port was tried": (change(lambda c: c.inside, bind={"80/ipv4": "EACCES"}), "desktop cannot bind ports below 1024"),
     "a process hides its environment": (change(lambda c: c.inside, hidden=["agent: EACCES"]), "no hub variable or token in the environ"),
     **{f"desktop has {name} {value}": (lambda c, n=name, v=value: c.inside.update(status=live_check.SEALED | {n: v}), "desktop runs without")
        for name, value in {"CapBnd": "00000000a80425fb", "CapPrm": "0000000000000400", "Seccomp": "0"}.items()},
@@ -591,6 +660,7 @@ BROKEN = {
     "the statement that issued the role is in no file": (
         lambda c: (c.folder / "audit" / "audit-old.log").unlink(), "the audit files searched"),
     "the password is in the log of the first of two proxies": (second_proxy, "the password is in no log of"),
+    "the password is in the log of one of two pods with the same name": (one_namespace_hides_the_other, "the password is in no log of"),
     "the password is in the log before a restart": (one_container_restarted, "the password is in no log of"),
     "the password is in the log of the session": (
         lambda c: c.logs.update({"tre/jupyter-alice/gateway": fake_cluster.PASSWORD}), "the password is in no log of"),
@@ -643,13 +713,12 @@ class ClusterTest(unittest.TestCase):
             (no_policy_status(), "Cilium publishes no status", "Cilium accepts all of these policies"),
             (lambda c: c.web.update({("http", "GET", "/"): live_check.NoConnection("port 80 does not answer")}),
              "port 80 does not answer from here", "plain HTTP serves nothing"),
-            (alloy(lambda text: re.sub(r"loki\.source\.kubernetes_events .*", "", text)),
-             "no configuration has a loki.source.kubernetes_events", "Alloy drops the events of tre-data"),
             (lambda c: status_of(c.alloy, "alloy")["state"]["running"].update(startedAt="2020-01-01T00:00:00Z"),
-             "not known for monitoring/monitor-alloy-1", "each Alloy pod started after"),
+             "not known for monitoring/monitoring-alloy-1/alloy", "each running Alloy started after"),
+            (lambda c: c.objects["pods"].remove(c.alloy), "no running container has an image named alloy", TIED),
             (another_session, "not read: they are of other researchers", "the password is in no log of the 1 other sessions"),
-            (restarted, "removed by the kubelet", "the password is in no log of proxy-1/chp before its restart"),
-            (pending, "not started", "the password is in no log of hub-2/hub"),
+            (restarted, "removed by the kubelet", "the password is in no log of tre/proxy-1/chp before its restart"),
+            (pending, "not started", "the password is in no log of tre/hub-2/hub"),
         ):  # fmt: skip
             with self.subTest(what):
                 status, lines = self.check(change)
@@ -657,6 +726,26 @@ class ClusterTest(unittest.TestCase):
                 self.assertEqual(status, 0)
                 self.assertTrue([got for got in lines if got.startswith(f"SKIP ({reason}") and what in got], lines)
                 self.assertFalse([got for got in lines if got.startswith(f"ok   {what}")])
+
+    def test_without_its_control_a_check_prints_no_ok(self):
+        for broken, rests, still_fails in (
+            (lambda c: (c.network.update(database="timeout"), open_port("10.0.0.2", 8081)(c)),
+             ("no connection to", "no answer from a DNS server", "no name resolves"), "no connection to the TRE hub"),
+            (lambda c: (alloy_runs(args=["run", "/etc/other"])(c), another_config(POD_SOURCE)(c)),
+             ("the configuration of Alloy in", "each running Alloy"), "the configuration of Alloy in team/logs/config"),
+            (identity_labels(app="jupyterhub"), ("tre has the 6 network policies",), "the hub reaches only the identity provider"),
+            (change(lambda c: c.inside, bind_any="EACCES"), ("desktop cannot bind",), "desktop can bind a port at all"),
+        ):  # fmt: skip
+            status, lines = self.check(broken)
+            self.assertEqual(status, 1)
+            self.assertEqual([line for line in lines if line.startswith(tuple(f"ok   {what}" for what in rests))], [])
+            self.assertTrue([line for line in lines if line.startswith(f"FAIL {still_fails}")], lines)
+
+    def test_an_identity_provider_with_labels_of_its_own(self):
+        """podLabels may say more than the Service, and leave out which installation it is."""
+        for labels in ({"app": "jupyterhub", "component": "hub", "release": "jupyter"},
+                       {"app": "jupyterhub", "component": "hub", "app.kubernetes.io/name": "jupyterhub"}):  # fmt: skip
+            self.assertEqual(self.check(identity_labels(**labels))[0], 0, labels)
 
     def test_a_policy_for_other_pods_is_none_of_the_tre(self):
         for selector, more in (({"matchLabels": {"k8s-app": "kube-dns"}}, {}), ({"matchLabels": {live_check.NAMESPACE: "jupyter"}}, {}),
@@ -671,34 +760,98 @@ class ClusterTest(unittest.TestCase):
         status, lines = self.check(change)
         self.assertEqual(status, 1)
         self.assertTrue([line for line in lines if "the session pod has no value for PGPASSWORD" in line])
-        for line in ("ok   a stranger is refused the stream", "ok   Alloy drops the events of tre", "ok   the file is gone again"):
+        for line in ("ok   a stranger is refused the stream", "ok   a ConfigMap has the configuration of Alloy", "ok   the file is gone again"):
             self.assertIn(line, lines)
 
     def test_a_session_with_other_containers_stops_no_check_that_needs_none(self):
         status, lines = self.check(lambda c: c.session["spec"].update(initContainers=[]))
         self.assertEqual(status, 1)
         self.assertIn("SKIP (no session): Database (test 6)", lines)
-        self.assertIn("ok   Alloy drops the events of tre", lines)
+        self.assertIn("ok   a ConfigMap has the configuration of Alloy", lines)
+
+
+class InsideTest(unittest.TestCase):
+    """The functions of the program INSIDE, run here."""
+
+    def program(self):
+        names = {}
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"secret_name": live_check.SECRET_NAME}))):
+            exec(live_check.INSIDE.split("\nstatus = dict(")[0], names)  # noqa: S102
+        return names
+
+    def test_a_process_that_hides_all_is_still_reported(self):
+        denied = mock.Mock(side_effect=PermissionError(1, "Operation not permitted"))
+        with mock.patch.object(pathlib.Path, "read_text", denied):
+            _, hidden = self.program()["variables"]()
+        self.assertIn(f"process {os.getpid()}, a command that is hidden too: EPERM", hidden)
+
+    def test_a_process_that_has_ended_is_not(self):
+        with mock.patch.object(pathlib.Path, "read_text", mock.Mock(side_effect=FileNotFoundError)):
+            self.assertEqual(self.program()["variables"]()[1], [])
+
+    def test_a_token_is_found_in_a_file_of_any_size(self):
+        token = "export JUPYTERHUB_API_TOKEN=0123456789abcdef0123\n"
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, HOME=folder):
+            path = pathlib.Path(folder) / ".bashrc"
+            find = self.program()["files_with_hub_tokens"]
+            # The second one lies across the border of two pieces.
+            for before in (0, (1 << 20) - 20, 3 << 20):
+                path.write_text("#" * before + "\n" + token)
+                self.assertIn(str(path), find(), before)
+            path.write_text("#" * (3 << 20))
+            self.assertNotIn(str(path), find())
+
+
+class CleanupTest(unittest.TestCase):
+    def test_a_signal_during_the_cleanup_waits_for_its_end(self):
+        done = []
+
+        def cleanup():
+            os.kill(os.getpid(), signal.SIGTERM)
+            done.append("cleanup")
+
+        before = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+        self.addCleanup(signal.signal, signal.SIGTERM, before)
+        with self.assertRaises(SystemExit):
+            live_check.with_cleanup(lambda: done.append("work"), cleanup)
+        self.assertEqual(done, ["work", "cleanup"])
+
+    def test_a_signal_during_the_work_starts_the_cleanup(self):
+        done = []
+        before = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+        self.addCleanup(signal.signal, signal.SIGTERM, before)
+        with self.assertRaises(SystemExit):
+            live_check.with_cleanup(lambda: (os.kill(os.getpid(), signal.SIGTERM), time.sleep(5), done.append("work")),
+                                    lambda: done.append("cleanup"))  # fmt: skip
+        self.assertEqual(done, ["cleanup"])
 
 
 class StatementLimitTest(unittest.TestCase):
     LIMITS = {"statementTimeout": "60s"}
+    CANCELLED = {"seconds": 90, "pid": "77", "error": "ERROR:  57014: canceling statement due to user request"}
+    PROCESS_GONE = "the process of the statement and its file are gone"
+    SERVER_FREE = "the server does not run the statement any more"
 
-    def check(self, result, hub_log="", stop=None, cancel=None):
-        """check_time_limit with this answer to `look`. Returns the output and what was asked of the session."""
+    def check(self, result, hub_log="", stop=None, serving=()):
+        """check_time_limit with this answer to `look`. Returns the output and what was asked of the session.
+
+        `serving` has the processes of the server for this role after the worker has ended, or an exception.
+        """
         asked = []
 
         def run(program, given, timeout=0):
             asked.append(given["do"])
             if given["do"] == "stop":
-                return stop() if stop else {"left": []}
+                return stop() if stop else {"left": [], "pid": (result or {}).get("pid", "")}
             return result if given["do"] == "look" else None
 
-        def sql(*statements, **_):
-            asked.append("cancel")
-            return cancel() if cancel else [{"out": "1", "error": "", "status": 0}]
+        def in_database_pod(script, role):
+            if isinstance(serving, Exception):
+                raise serving
+            titles = ["12 postgres: checkpointer ", *(f"{pid} postgres: {role} tre 10.1.0.9(4711) SELECT" for pid in serving)]
+            return mock.Mock(returncode=0, stdout="".join(f"{title}\n" for title in titles))
 
-        session = mock.Mock(run=run, sql=sql, variable=lambda name: "tre_s_x", env={"PGUSER": "tre_s_x"})
+        session = mock.Mock(run=run, variable=lambda name: "tre_s_x", env={"PGUSER": "tre_s_x"})
         clock = iter(range(0, 10**6, 30))
         report = Report()
 
@@ -707,10 +860,9 @@ class StatementLimitTest(unittest.TestCase):
                 live_check.check_time_limit(report, session, self.LIMITS, "marker")
 
         with (mock.patch.object(live_check.time, "sleep"), mock.patch.object(live_check.time, "monotonic", lambda: next(clock)),
-              mock.patch.object(live_check, "kubectl", return_value=mock.Mock(stdout=hub_log))):
+              mock.patch.object(live_check, "in_database_pod", in_database_pod),
+              mock.patch.object(live_check, "kubectl", return_value=mock.Mock(stdout=hub_log))):  # fmt: skip
             return printed(check)[1], asked
-
-    CANCELLED = {"seconds": 90, "pid": "77", "error": "ERROR:  57014: canceling statement due to user request"}
 
     def test_the_line_of_the_hub_is_about_this_statement(self):
         line = "TRE statement cancelled: role=tre_s_x pid={} ran longer than 60s"
@@ -719,20 +871,38 @@ class StatementLimitTest(unittest.TestCase):
         out, _ = self.check(self.CANCELLED, line.format(78))
         self.assertIn("FAIL the hub log has the line", out)
 
-    def test_the_process_is_stopped_also_when_the_statement_cannot_be_cancelled(self):
-        out, asked = self.check(None, cancel=mock.Mock(side_effect=CannotCheck("connection lost")))
-        self.assertEqual(asked[-1], "stop")
-        self.assertIn("FAIL the statement, its process and its file are gone", out)
+    def test_a_statement_that_the_server_still_runs_is_reported(self):
+        """The client is gone in each case, which ends nothing in the server."""
+        for result, serving in ((self.CANCELLED, ["77", "80"]), ({"pid": "77"}, ["77"]), (None, ["80"]),
+                                (self.CANCELLED, CannotCheck("connection lost"))):  # fmt: skip
+            out, _ = self.check(result, serving=serving)
+            self.assertIn(f"ok   {self.PROCESS_GONE}", out)
+            self.assertIn(f"FAIL {self.SERVER_FREE}: could not verify it", out)
+
+    def test_another_connection_of_the_researcher_is_none_of_the_statement(self):
+        self.assertIn(f"ok   {self.SERVER_FREE}", self.check(self.CANCELLED, serving=["80"])[0])
+        self.assertIn(f"ok   {self.SERVER_FREE}", self.check(None)[0])
 
     def test_a_stop_that_fails_once_is_tried_again(self):
-        out, asked = self.check(self.CANCELLED, "", stop=mock.Mock(side_effect=[CannotCheck("connection lost"), {"left": []}]))
+        out, asked = self.check(self.CANCELLED, stop=mock.Mock(side_effect=[CannotCheck("connection lost"), {"left": [], "pid": "77"}]))
         self.assertEqual(asked[-2:], ["stop", "stop"])
-        self.assertIn("ok   the statement, its process and its file are gone", out)
+        self.assertIn(f"ok   {self.PROCESS_GONE}", out)
 
-    def test_an_interrupted_cancellation_leaves_no_process(self):
-        out, asked = self.check(None, cancel=mock.Mock(side_effect=KeyboardInterrupt))
-        self.assertEqual(asked[-1], "stop")
-        self.assertIn("FAIL the statement, its process and its file are gone: interrupted", out)
+    def test_a_process_that_stays_is_reported(self):
+        out, _ = self.check(self.CANCELLED, stop=lambda: {"left": [5], "pid": "77"})
+        self.assertIn(f"FAIL {self.PROCESS_GONE}", out)
+
+    def test_the_processes_of_the_server(self):
+        """The shell script, on a copy of what /proc has there."""
+        with tempfile.TemporaryDirectory() as folder:
+            cluster = fake_cluster.Cluster(folder)
+            cluster.server_process(77, "tre_s_x tre 10.1.0.9(4711) SELECT")
+            cluster.server_process(78, "tre_s_xy tre 10.1.0.9(4712) idle")
+            with mock.patch.object(live_check.subprocess, "run", cluster.run):
+                self.assertEqual(live_check.server_processes("tre_s_x"), {"77"})
+                shutil.rmtree(pathlib.Path(folder) / "proc" / "12")
+                with self.assertRaisesRegex(CannotCheck, "cannot be listed"):
+                    live_check.server_processes("tre_s_x")
 
     def test_a_signal_stops_the_process(self):
         """The script as a program, with a kubectl on the PATH."""
@@ -755,37 +925,52 @@ class StatementLimitTest(unittest.TestCase):
             finally:
                 process.kill()
             self.assertEqual(asked.read_text().split(), ["start", "stop"])
-            self.assertIn("ok   the statement, its process and its file are gone", out)
+            self.assertIn(f"ok   {self.PROCESS_GONE}", out)
+            self.assertIn(f"ok   {self.SERVER_FREE}", out)
             self.assertEqual(process.returncode, 128 + signal.SIGTERM)
 
 
 class WorkerTest(unittest.TestCase):
-    """The program SLOW itself, run here with a psql that only waits."""
+    """The program SLOW itself, run here with a psql that only waits, and says who it is before it changes its command line."""
+
+    PSQL = "#!/bin/sh\necho $$ > {folder}/child\n{trap}\necho 4711\nexec sleep 60\n"
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.folder = pathlib.Path(folder.name)
-        psql = self.folder / "psql"
-        psql.write_text("#!/bin/sh\necho 4711\nexec sleep 60\n")
-        psql.chmod(0o755)
+        self.psql()
         self.marker = f"tre-live-check-{secrets.token_hex(8)}"
         self.given = {"path": f"{self.folder}/{self.marker}", "marker": self.marker, "sql": f"SELECT /* {self.marker}-slow */ 1",
                       "lifetime": 60, "keep": 60}  # fmt: skip
         self.addCleanup(self.ask, "stop")
+
+    def psql(self, trap=""):
+        path = self.folder / "psql"
+        path.write_text(self.PSQL.format(folder=self.folder, trap=trap))
+        path.chmod(0o755)
 
     def ask(self, do, **more):
         done = subprocess.run([sys.executable, "-I", "-c", live_check.SLOW], input=json.dumps(self.given | {"do": do} | more), text=True,
                               capture_output=True, check=True, env=os.environ | {"PATH": f"{self.folder}:{os.environ['PATH']}"})
         return json.loads(done.stdout)
 
-    def processes(self):
-        found = []
-        for path in pathlib.Path("/proc").glob("[0-9]*/cmdline"):
-            with contextlib.suppress(OSError):
-                if self.marker.encode() in path.read_bytes():
-                    found.append(path.parent.name)
-        return found
+    def started(self):
+        """The process of psql, from psql itself, after a worker has begun."""
+        self.ask("start")
+        self.assertEqual(self.wait(lambda: self.ask("look")), {"pid": "4711"})
+        child = (self.folder / "child").read_text().strip()
+        self.assertTrue(self.alive(child))
+        self.addCleanup(lambda: self.alive(child) and os.kill(int(child), signal.SIGKILL))
+        return child
+
+    @staticmethod
+    def alive(process):
+        """Whether it runs. One that has ended may wait for its parent."""
+        try:
+            return pathlib.Path(f"/proc/{process}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+        except OSError:
+            return False
 
     def wait(self, condition):
         deadline = time.monotonic() + 20
@@ -794,10 +979,23 @@ class WorkerTest(unittest.TestCase):
         return found
 
     def test_stop_ends_the_worker_and_its_psql(self):
-        self.ask("start")
-        self.assertTrue(self.wait(lambda: self.processes()))
-        self.assertEqual(self.ask("stop"), {"left": []})
-        self.assertEqual(self.processes(), [])
+        child = self.started()
+        self.assertEqual(self.ask("stop"), {"pid": "4711", "left": []})
+        self.assertFalse(self.alive(child))
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["child", "psql"])
+
+    def test_stop_asks_psql_to_cancel_first(self):
+        """It is psql that asks the server, so it must get the signal for that and the time."""
+        self.psql(f"trap 'echo cancelled > {self.folder}/asked; exit' INT\necho 4711\nwhile :; do sleep 0.1; done")
+        self.started()
+        self.assertEqual(self.ask("stop")["left"], [])
+        self.assertEqual((self.folder / "asked").read_text(), "cancelled\n")
+
+    def test_stop_ends_a_psql_that_does_not_listen(self):
+        self.psql("trap '' INT TERM")
+        child = self.started()
+        self.assertEqual(self.ask("stop")["left"], [])
+        self.assertFalse(self.alive(child))
 
     def test_stop_leaves_the_process_that_now_has_an_old_number(self):
         with subprocess.Popen(["sleep", "60"], start_new_session=True) as other:
@@ -807,11 +1005,10 @@ class WorkerTest(unittest.TestCase):
 
     def test_the_worker_ends_by_itself_and_leaves_no_file(self):
         self.ask("start", lifetime=1, keep=1)
-        result = self.wait(lambda: self.ask("look"))
+        result = self.wait(lambda: "error" in (answer := self.ask("look") or {}) and answer)
         self.assertIn("lifetime", result["error"])
-        self.wait(lambda: not self.processes())
-        self.assertEqual(self.processes(), [])
-        self.assertEqual([p.name for p in self.folder.iterdir()], ["psql"])
+        self.assertFalse(self.alive((self.folder / "child").read_text().strip()))
+        self.assertTrue(self.wait(lambda: sorted(p.name for p in self.folder.iterdir()) == ["child", "psql"]))
 
 
 class ContractTest(unittest.TestCase):

@@ -8,21 +8,27 @@ https://HOST/ with a browser first. The script never logs in, mints a token or
 starts a session. It needs `kubectl` and the Python standard library.
 
 It reads the cluster and the logs of the TRE's pods, runs commands in the
-container `desktop` of that session as the researcher could, and searches the
-audit log with a shell in the database pod `tre-postgres-0`. What it creates (a
-file in the workspace, and with --slow a process and a file in /tmp) it removes,
-also after Ctrl-C or SIGTERM.
+container `desktop` of that session as the researcher could, and uses a shell in
+the database pod `tre-postgres-0` to search the audit log and, with --slow, to
+list the server's processes. What it creates (a file in the workspace, and with
+--slow a process and a file in /tmp) it removes, also after Ctrl-C or SIGTERM.
 
 A check prints `ok` only when it saw what it claims. When it cannot see it, it
-prints FAIL, or SKIP with the reason. Every check runs, also after a failure.
+prints FAIL, or SKIP with the reason. When a control fails, such as the probe that
+has to reach the database, the checks that rest on it print no `ok`. A check that
+cannot run ends its section with a FAIL, and the next section runs.
 Exit status: 0 all passed, 1 a check failed, 2 the script could not start.
+
+The file has these parts, in this order: the contract, the programs that run in
+the cluster, reporting, kubectl and parsing, what the network sweep tries, the
+network policies, the configuration of Alloy, the session and the logs, the
+checks, and main().
 Contract: docs/tre-hub.md, "Tests".
 """
 import argparse
 import collections
 import contextlib
 import datetime
-import fnmatch
 import hashlib
 import http.client
 import ipaddress
@@ -38,6 +44,8 @@ import sys
 import time
 from urllib.parse import quote, urljoin, urlsplit
 
+# ---------------------------------------------------------------- The contract
+
 PYTHON = "/opt/conda/bin/python3"
 AUDIT = "/var/log/tre-audit"
 SESSION_LABELS = {"app": "jupyterhub", "component": "singleuser-server"}
@@ -50,6 +58,7 @@ CANCEL_GRACE = 120
 # The hub issues the role before it creates the pod, and clocks differ.
 ROLE_BEFORE_POD = datetime.timedelta(minutes=10)
 CLOCK_TOLERANCE = 60
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # Names of variables that no container of a session may have.
 SECRET_NAME = r"JUPYTERHUB_|JPY_|TOKEN|SECRET|API_?KEY|CREDENTIAL"
 # Where a pod lists its containers, and where their status is.
@@ -66,8 +75,12 @@ HUB = {"app": "jupyterhub", "component": "hub"}
 PROXY = {"app": "jupyterhub", "component": "proxy"}
 GATE = {"app": "tre-gate"}
 DATABASE = {"app": "tre-postgres"}
+DATABASE_PORT = 5432
 LOAD_JOB = {"app": "tre-load-job"}
 SOLVER = {"acme.cert-manager.io/http01-solver": "true"}
+
+# Ports that only a privileged process can bind, on both families.
+PRIVILEGED_PORTS = (1, 22, 80, 81, 443, 1023)
 
 # What Selkies serves besides its page and stream (stream_server.py and
 # websockets_mode.py in the session image). seal.py closes all of it.
@@ -87,7 +100,8 @@ UPGRADE = {"Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Versi
 NAMED = (
     ("the Kubernetes API", "default", r"kubernetes", True),
     ("the TRE hub", "tre", r"hub", True),
-    ("the TRE proxy and its API", "tre", r"proxy-.*", True),
+    ("the TRE proxy", "tre", r"proxy-public", True),
+    ("the API of the TRE proxy", "tre", r"proxy-api", True),
     ("the gate", "tre", r"tre-gate", True),
     ("the other hub", "jupyter", r"hub", False),
     ("the proxy of the other hub", "jupyter", r"proxy-.*", False),
@@ -110,7 +124,11 @@ MANUAL = (
     ("Storage", "the StorageClass is encrypted, which only the storage provider can say"),
 )  # fmt: skip
 
-# The programs that run in the session. Each reads JSON from stdin and prints JSON.
+# ----------------------------------------- The programs that run in the cluster
+
+# NETWORK, INSIDE, SQL, WORKSPACE and SLOW run in the session, as the researcher.
+# Each reads JSON from stdin and prints JSON.
+
 NETWORK = r'''
 import concurrent.futures, errno, json, socket, sys
 given = json.load(sys.stdin)
@@ -184,10 +202,23 @@ def variables():
             pass  # It has ended.
         except OSError as e:
             try:
-                hidden.append(f"{(path.parent / 'comm').read_text().strip()}: {errno.errorcode.get(e.errno, repr(e))}")
+                command = (path.parent / "comm").read_text().strip()
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # It has ended since.
             except OSError:
-                pass  # It has ended since.
+                command = "a command that is hidden too"
+            hidden.append(f"process {path.parent.name}, {command}: {errno.errorcode.get(e.errno, repr(e))}")
     return sorted(name for name in names if re.search(given["secret_name"], name)), hidden
+
+def has_hub_token(path):
+    """Read in pieces that overlap, so that no size is too large."""
+    with path.open("rb") as file:
+        end = b""
+        while piece := file.read(1 << 20):
+            if re.search(rb"(?:JUPYTERHUB_API_TOKEN|api_token)\W+\w{16}", end + piece):
+                return True
+            end = (end + piece)[-4096:]
+    return False
 
 def files_with_hub_tokens():
     home = pathlib.Path.home()
@@ -199,11 +230,12 @@ def files_with_hub_tokens():
     for place in places:
         for path in [place] if place.is_file() else place.rglob("*"):
             try:
-                if path.is_file() and path.stat().st_size < 1 << 20 and re.search(
-                        r"JUPYTERHUB_API_TOKEN\W+\w{16}|api_token\W+\w{16}", path.read_text(errors="replace")):
+                if path.is_file() and has_hub_token(path):
                     found.append(str(path))
-            except OSError:
-                pass  # The researcher cannot read it either.
+            except (PermissionError, FileNotFoundError):
+                pass  # The researcher cannot read it either, or it is gone.
+            except OSError as e:
+                found.append(f"{path} cannot be read: {errno.errorcode.get(e.errno, repr(e))}")
     return found
 
 def listeners():
@@ -250,7 +282,7 @@ print(json.dumps({
     "account": [p for p in ("/var/run/secrets/kubernetes.io", "/run/secrets/kubernetes.io") if os.path.exists(p)],
     "files": files_with_hub_tokens(),
     "status": {name: status.get(name) for name in given["status"]},
-    "bind": {f"{port}/{name}": outcome(lambda: bind(port, family)) for port in (1, 22, 80, 81, 443, 1023)
+    "bind": {f"{port}/{name}": outcome(lambda: bind(port, family)) for port in given["ports"]
              for name, family in (("ipv4", socket.AF_INET), ("ipv6", socket.AF_INET6))},
     "bind_any": outcome(lambda: bind(0, socket.AF_INET)),
     "listeners": listeners(),
@@ -291,28 +323,50 @@ print(json.dumps(open(given["path"]).read() if os.path.exists(given["path"]) els
 # The statement outlives the `kubectl exec` that starts it, because a connection
 # to the API server may not last for half an hour. So its worker ends by itself:
 # psql after `lifetime` seconds, and the file with the result `keep` seconds later.
-# Everything of it is found by the marker in its command line, never by a process
-# ID, which another process may have by then.
+# The worker ends its psql with SIGINT, on which psql asks the server to cancel.
+# The marker in its command line finds the worker, never a process ID, which
+# another process may have by then. The worker leads a session of its own, and
+# what it started is in there too, whatever its command line says.
 SLOW = r'''
 import json, os, pathlib, signal, subprocess, sys, time
 WAIT = """
-import json, os, subprocess, sys, time
+import json, os, signal, subprocess, sys, time
 path, sql, lifetime, keep = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+asked_to_stop = []
+signal.signal(signal.SIGTERM, lambda *_: asked_to_stop.append(True))
 start = time.monotonic()
-try:
-    done = subprocess.run(["psql", "-X", "-q", "-A", "-t", "-w", "-v", "VERBOSITY=verbose", "-c", "SET statement_timeout = 0",
-                           "-c", "SELECT pg_backend_pid()", "-c", sql], capture_output=True, text=True, timeout=lifetime)
-    result = {"pid": done.stdout.strip().split("\\n")[0], "error": done.stderr.strip()}
-except subprocess.TimeoutExpired:
-    result = {"pid": "", "error": "the worker ended psql after its lifetime"}
-try:
+
+def say(**answer):
     with open(path + ".new", "w") as file:
-        json.dump(result | {"seconds": time.monotonic() - start}, file)
+        json.dump(answer, file)
     os.replace(path + ".new", path)
-    end = time.monotonic() + keep
-    while os.path.exists(path) and time.monotonic() < end:
-        time.sleep(1)
+
+def wait(seconds, done):
+    end = time.monotonic() + seconds
+    while not done() and not asked_to_stop and time.monotonic() < end:
+        time.sleep(0.1)
+
+client = subprocess.Popen(["psql", "-X", "-q", "-A", "-t", "-w", "-v", "VERBOSITY=verbose", "-c", "SET statement_timeout = 0",
+                           "-c", "SELECT pg_backend_pid()", "-c", sql], text=True, env=os.environ | {"PGCONNECT_TIMEOUT": "10"},
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    pid = client.stdout.readline().strip()
+    say(pid=pid)
+    wait(lifetime, lambda: client.poll() is not None)
+    seconds, ended_here = time.monotonic() - start, client.poll() is None
+    if ended_here:
+        client.send_signal(signal.SIGINT)
+    try:
+        _, error = client.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        client.kill()
+        _, error = client.communicate()
+    if ended_here:
+        error = "the worker ended psql, after its lifetime or when asked to"
+    say(pid=pid, error=error.strip(), seconds=seconds)
+    wait(keep, lambda: not os.path.exists(path))
 finally:
+    client.kill()
     for name in (path, path + ".new"):
         if os.path.exists(name):
             os.unlink(name)
@@ -320,15 +374,36 @@ finally:
 given = json.load(sys.stdin)
 path, answer = given["path"], None
 
-def workers():
-    found = []
+def processes(sessions):
+    """{process: its session} for the worker and all in its session, also after the worker itself has ended."""
+    found = {}
     for process in pathlib.Path("/proc").glob("[0-9]*"):
         try:
+            state, _, _, session = (process / "stat").read_text().rpartition(")")[2].split()[:4]
+            if state != "Z":
+                found[int(process.name)] = int(session)
             if given["marker"].encode() in (process / "cmdline").read_bytes():
-                found.append(int(process.name))
+                sessions.add(int(session))
         except OSError:
             pass  # It has ended, or is no process of this user.
-    return found
+    return {process: session for process, session in found.items() if session in sessions}
+
+def stop():
+    """First ask, so that psql cancels the statement in the server. Returns what is still there."""
+    sessions = set()
+    for politely, seconds in ((True, 25), (False, 5)):
+        for process, session in processes(sessions).items():
+            number = signal.SIGKILL if not politely else signal.SIGTERM if process == session else signal.SIGINT
+            try:
+                os.kill(process, number)
+            except ProcessLookupError:
+                pass
+        end = time.monotonic() + seconds
+        while (left := processes(sessions)) and time.monotonic() < end:
+            time.sleep(0.1)
+        if not left:
+            break
+    return sorted(left)
 
 if given["do"] == "start":
     subprocess.Popen([sys.executable, "-I", "-c", WAIT, path, given["sql"], str(given["lifetime"]), str(given["keep"])],
@@ -336,19 +411,24 @@ if given["do"] == "start":
 elif given["do"] == "look" and os.path.exists(path):
     answer = json.load(open(path))
 elif given["do"] == "stop":
-    end = time.monotonic() + 5
-    while (left := workers()) and time.monotonic() < end:
-        for pid in left:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        time.sleep(0.1)
+    answer = json.load(open(path)) if os.path.exists(path) else {}
+    answer = {"pid": answer.get("pid", ""), "left": stop()}
     for name in (path, path + ".new"):
         if os.path.exists(name):
             os.unlink(name)
-    answer = {"left": left}
 print(json.dumps(answer))
+'''
+
+# These two run with a shell in the database pod.
+
+# The title of each server process that serves the role $1, which says so in its
+# command line, and of one that always runs, so that no answer is not taken for
+# none. This needs no connection to the database, of which the role may have one.
+SERVER_PROCESSES = r'''
+for file in /proc/[0-9]*/cmdline; do
+  title=$({ tr "\0" " " < "$file"; } 2>/dev/null)
+  case $title in "postgres: $1 "* | "postgres: checkpointer"*) pid=${file#/proc/}; echo "${pid%%/*} $title";; esac
+done
 '''
 
 # $1 is the oldest time of a file. Each line of stdin is a text to look for, so
@@ -383,6 +463,9 @@ SELECT json_build_object(
 '''.strip()
 
 
+# ------------------------------------------------------------------- Reporting
+
+
 class CannotCheck(Exception):
     """The means of a check failed, which says nothing about what it checks."""
 
@@ -404,13 +487,20 @@ class Report:
     def _print(self, line):
         print(line.replace(self.secret, "[password]") if self.secret else line, flush=True)
 
-    def check(self, what, condition, detail=""):
-        if condition:
+    def check(self, what, condition, detail="", unless=""):
+        """Returns whether it passed.
+
+        `unless` says why a good result would prove nothing here. A bad one is a failure all the same.
+        """
+        if condition and unless:
+            self.skip(what, unless)
+        elif condition:
             self.passed += 1
             self._print(f"ok   {what}")
         else:
             self.failures.append(what)
             self._print(f"FAIL {what}" + (f": {detail}" if detail != "" else ""))
+        return bool(condition and not unless)
 
     def skip(self, what, reason="not in this cluster"):
         self.skipped += 1
@@ -431,7 +521,7 @@ class Report:
     @contextlib.contextmanager
     def section(self, title):
         self._print(f"\n{title}")
-        with self.trying(f"the checks of this section could run ({title})"):
+        with self.trying(f"all checks of this section ran ({title})"):
             yield
 
     def finish(self):
@@ -445,6 +535,9 @@ class Report:
             self._print(f"\nOK: all {total} checks passed. {self.manual} are left to do by hand, marked SKIP (manual)."
                         f" {self.skipped} others did not run, marked SKIP with the reason.")  # fmt: skip
         return 1 if self.failures else 0
+
+
+# --------------------------------------------------------- kubectl and parsing
 
 
 def kubectl(*args, stdin=None, timeout=60, check=True):
@@ -520,10 +613,16 @@ def on_site(url, host):
     return parts.scheme == "https" and parts.hostname == host.lower() and parts.port in (None, 443)
 
 
-def to_login(status, location, host):
-    """Whether an answer sends the browser to the login of the hub on this host."""
-    url = urljoin(f"https://{host}/", location or "")
-    return status in (302, 303) and on_site(url, host) and urlsplit(url).path in ("/hub/login", "/hub/api/oauth2/authorize")
+def redirect(status, location, url):
+    """Where an answer of this URL sends the browser, or None. A Location without a redirect sends nobody."""
+    return urljoin(url, location) if location and status in (301, 302, 303, 307, 308) else None
+
+
+def to_login(status, location, url):
+    """Whether an answer of this URL sends the browser to the login of the hub on the same host."""
+    target = redirect(status, location, url)
+    return bool(target) and on_site(target, urlsplit(url).hostname) and (
+        urlsplit(target).path in ("/hub/login", "/hub/api/oauth2/authorize"))
 
 
 def containers(pod):
@@ -557,15 +656,19 @@ def find_session(pods, user):
     return None
 
 
+# ------------------------------------------------ What the network sweep tries
+
+
+def port_numbers(ports, field, protocol="TCP"):
+    return {port[field] for port in ports or [] if port.get(field) and port.get("protocol", "TCP") == protocol}
+
+
 def cluster_targets(services, slices, pods, protocol="TCP"):
     """{(namespace, service or pod): {(address, port)}} for all ports of this protocol that something in the cluster serves.
 
     Only ready ones: a connection to an address where nobody listens fails in
     any case, and would look blocked.
     """
-    def numbers(ports, field):
-        return [port[field] for port in ports or [] if port.get(field) and port.get("protocol", "TCP") == protocol]
-
     targets = collections.defaultdict(set)
     for part in slices:
         name = part["metadata"].get("labels", {}).get("kubernetes.io/service-name")
@@ -574,16 +677,16 @@ def cluster_targets(services, slices, pods, protocol="TCP"):
         for endpoint in part.get("endpoints") or []:
             if (endpoint.get("conditions") or {}).get("ready") is not False:
                 targets[part["metadata"]["namespace"], name] |= {
-                    (address, port) for address in endpoint["addresses"] for port in numbers(part.get("ports"), "port")}
+                    (address, port) for address in endpoint["addresses"] for port in port_numbers(part.get("ports"), "port", protocol)}
     for service in services:
         key, spec = (service["metadata"]["namespace"], service["metadata"]["name"]), service["spec"]
         if targets.get(key):
             balancers = (service.get("status") or {}).get("loadBalancer", {}).get("ingress") or []
             addresses = {*(spec.get("clusterIPs") or []), *(spec.get("externalIPs") or []),
                          *(balancer["ip"] for balancer in balancers if balancer.get("ip"))} - {"None", ""}  # fmt: skip
-            targets[key] |= {(address, port) for address in addresses for port in numbers(spec.get("ports"), "port")}
+            targets[key] |= {(address, port) for address in addresses for port in port_numbers(spec.get("ports"), "port", protocol)}
     for pod in filter(is_ready, pods):
-        ports = {port for _, container in containers(pod) for port in numbers(container.get("ports"), "containerPort")}
+        ports = {port for _, container in containers(pod) for port in port_numbers(container.get("ports"), "containerPort", protocol)}
         if ports:
             targets[pod["metadata"]["namespace"], pod["metadata"]["name"]] |= {
                 (address["ip"], port) for address in pod["status"].get("podIPs") or [] for port in ports}
@@ -594,20 +697,39 @@ def node_targets(nodes, services, pods):
     """The TCP ports on the nodes' own addresses: SSH, the kubelet, and each nodePort and hostPort."""
     addresses = {address["address"] for node in nodes for address in node["status"].get("addresses") or []
                  if address["type"] in ("InternalIP", "ExternalIP")}  # fmt: skip
-    ports = {22, 10250} | {port["nodePort"] for service in services for port in service["spec"].get("ports") or []
-                           if port.get("nodePort") and port.get("protocol", "TCP") == "TCP"}  # fmt: skip
+    ports = {22, 10250}.union(*(port_numbers(service["spec"].get("ports"), "nodePort") for service in services))
     targets = {(address, port) for address in addresses for port in ports}
     for pod in filter(is_ready, pods):
-        own = {ip["ip"] for ip in pod["status"].get("hostIPs") or []} | {pod["status"].get("hostIP")} - {None}
+        node = {ip["ip"] for ip in pod["status"].get("hostIPs") or []} | {pod["status"].get("hostIP")} - {None}
         for _, container in containers(pod):
             for port in container.get("ports") or []:
-                if port.get("hostPort") and port.get("protocol", "TCP") == "TCP":
-                    given = port.get("hostIP")
-                    targets |= {(ip, port["hostPort"]) for ip in (own if given in (None, "", "0.0.0.0", "::") else {given})}
+                if port_numbers([port], "hostPort"):
+                    bound_to_all = port.get("hostIP") in (None, "", "0.0.0.0", "::")
+                    targets |= {(ip, port["hostPort"]) for ip in (node if bound_to_all else {port["hostIP"]})}
     return targets
 
 
-# Network policies.
+def database_addresses(services, slices, pods):
+    """{(address, port)} of the TRE database, as the cluster says and not as the session does.
+
+    These, and only on this port, are what a session may reach.
+    """
+    def is_it(metadata, name):
+        return (metadata["namespace"], name) == ("tre-data", "tre-postgres")
+
+    service = [s for s in services if is_it(s["metadata"], s["metadata"]["name"])]
+    found = cluster_targets(service, slices, []).get(("tre-data", "tre-postgres"), set())
+    found = {(address, port) for address, port in found if port == DATABASE_PORT}
+    of_the_service = {address for s in service for address in s["spec"].get("clusterIPs") or []}
+    of_the_pod = {address["ip"] for pod in pods if pod["metadata"]["namespace"] == "tre-data" and has_labels(pod, DATABASE)
+                  for address in pod["status"].get("podIPs") or []}  # fmt: skip
+    behind = {address for address, _ in found} - of_the_service
+    if not found or not behind or not behind <= of_the_pod:
+        raise CannotCheck(f"the Service tre-data/tre-postgres does not lead to TCP {DATABASE_PORT} of the database's pod alone")
+    return found
+
+
+# ------------------------------------------------------- The network policies
 
 
 def admits(field, peers, ports, protocols=("TCP",), **more):
@@ -618,14 +740,18 @@ def admits(field, peers, ports, protocols=("TCP",), **more):
         {"ports": [{"port": port, "protocol": protocol} for port in ports for protocol in protocols]} | more]}  # fmt: skip
 
 
+Provider = collections.namedtuple("Provider", "scheme host port service namespace")
+
+
 def identity_providers(config):
-    """(scheme, host, port, namespace) of the URLs that the hub calls. A host in the cluster has a namespace."""
+    """The hosts of the URLs that the hub calls. One in the cluster has a service and a namespace."""
     found = []
     for name in ("tokenUrl", "userdataUrl"):
         url = urlsplit(config["identityProvider"][name])
         host, _, port = url.netloc.partition(":")
-        inside = re.fullmatch(r"[a-z0-9-]+\.([a-z0-9-]+)\.svc\.cluster\.local", host)
-        found.append((url.scheme, host, port or ("443" if url.scheme == "https" else "80"), inside and inside[1]))
+        inside = re.fullmatch(r"([a-z0-9-]+)\.([a-z0-9-]+)\.svc\.cluster\.local", host)
+        service, namespace = inside.groups() if inside else (None, None)
+        found.append(Provider(url.scheme, host, port or ("443" if url.scheme == "https" else "80"), service, namespace))
     return list(dict.fromkeys(found))
 
 
@@ -646,9 +772,13 @@ def expected_policies(controller, providers, identity=HUB):
         return {"endpointSelector": {"matchLabels": labels}} | rules
 
     deny = {"endpointSelector": {}, "enableDefaultDeny": {"ingress": True, "egress": True}, "ingress": [{}], "egress": [{}]}
-    login = [admits("toEndpoints", [identity | {NAMESPACE: namespace}], [port]) if namespace
-             else admits("toFQDNs", [{"matchName": host}], [port]) for _, host, port, namespace in providers]  # fmt: skip
-    outside = dict.fromkeys(host for _, host, _, namespace in providers if not namespace)
+    login, outside = [], []
+    for provider in providers:
+        if provider.namespace:
+            login.append(admits("toEndpoints", [identity | {NAMESPACE: provider.namespace}], [provider.port]))
+        else:
+            login.append(admits("toFQDNs", [{"matchName": provider.host}], [provider.port]))
+            outside.append(provider.host)
     return {
         "tre": {
             "default-deny": deny,
@@ -662,7 +792,7 @@ def expected_policies(controller, providers, identity=HUB):
             "hub": policy(HUB, ingress=[admits("fromEndpoints", [PROXY, GATE], ["8081"])],
                           egress=[admits("toEntities", ["kube-apiserver"], ["443", "6443"]),
                                   admits("toEndpoints", [PROXY], ["8001"]), admits("toEndpoints", [SESSION_LABELS], ["80"]),
-                                  admits("toEndpoints", [database], ["5432"]), *login, dns(*outside)]),
+                                  admits("toEndpoints", [database], ["5432"]), *login, dns(*dict.fromkeys(outside))]),
             "acme-http01-solver": policy(SOLVER, ingress=[admits("fromEndpoints", [traefik], ["8089"])]),
         },
         "tre-data": {
@@ -708,8 +838,11 @@ def ingress_namespace(policies):
 
 
 def identity_labels(policies, providers):
-    """identityProvider.podLabels, which only the live policy `hub` has. The default when it has none that will do."""
-    namespaces = {namespace for *_, namespace in providers if namespace}
+    """identityProvider.podLabels, which only the live policy `hub` has, so check_identity_labels looks at them.
+
+    The default when it has none that will do.
+    """
+    namespaces = {provider.namespace for provider in providers if provider.namespace}
     for rule in ((policies.get("hub") or {}).get("spec") or {}).get("egress") or []:
         for peer in rule.get("toEndpoints") or []:
             labels = dict(peer.get("matchLabels") or {})
@@ -742,8 +875,9 @@ def adds_a_path(policy, subjects):
     """Whether a cluster-wide policy admits something for a pod with one of these sets of labels."""
     for spec in [policy.get("spec") or {}, *(policy.get("specs") or [])]:
         # An empty rule matches no peer. One with a nodeSelector is about nodes.
-        if any((spec.get("ingress") or []) + (spec.get("egress") or [])) and "endpointSelector" in spec and any(
-                may_select(spec["endpointSelector"] or {}, labels) for labels in subjects):  # fmt: skip
+        rules = any((spec.get("ingress") or []) + (spec.get("egress") or []))
+        if rules and "nodeSelector" not in spec and any(
+                may_select(spec.get("endpointSelector") or {}, labels) for labels in subjects):  # fmt: skip
             return True
     return False
 
@@ -754,240 +888,125 @@ def cilium_labels(pod):
         "io.cilium.k8s.policy.serviceaccount": pod["spec"].get("serviceAccountName", "default")}  # fmt: skip
 
 
-# Alloy's configuration, as far as these checks read it. What they do not know
-# raises CannotCheck: it could let through what looks dropped.
+# -------------------------------------------------- The configuration of Alloy
 
-ALLOY_TOKEN = re.compile(r'''[ \t\r]+|//[^\n]*|/\*.*?\*/|(\n|"(?:\\.|[^"\\\n])*"|`[^`]*`
-                              |[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|\d[\w.]*|\S)''', re.S | re.X)  # fmt: skip
-# They hold components that this file does not show.
-ALLOY_HIDING = re.compile(r"import\.\w+|declare|remotecfg|foreach|module\.\w+")
-# They read the logs of pods in ways that are not followed here.
-ALLOY_UNREAD = ("loki.source.podlogs", "loki.source.docker", "otelcol.receiver.filelog")
-POD_LOG_FOLDERS = ("/var/log/pods", "/var/log/containers", "/var/lib/docker/containers", "/var/lib/kubelet/pods")
+# This does not follow what a configuration does. It knows the way of the pod logs
+# and of the events that charts/monitoring ships, word for word, and no other.
+# Anything else is a failure that says what to compare by hand.
 
-Block = collections.namedtuple("Block", "kind label attributes blocks")
-
-
-def alloy_parse(config):
-    """The configuration as one Block. An attribute is the list of its tokens."""
-    tokens = collections.deque(match[1] for match in ALLOY_TOKEN.finditer(config) if match[1])
-
-    def take():
-        return tokens.popleft() if tokens else None
-
-    def after_line_breaks():
-        while (token := take()) == "\n":
-            pass
-        return token
-
-    def expression():
-        found, depth = [], 0
-        while tokens and (depth or tokens[0] != "}"):
-            token = take()
-            if token == "\n":
-                # As in Go, a line break ends an expression, but not inside brackets or after an operator.
-                if found and not depth and found[-1] not in set("+-*/%^<>=!&|"):
-                    break
-                continue
-            depth += (token in ("(", "[", "{")) - (token in (")", "]", "}"))
-            found.append(token)
-        return found
-
-    def body(kind, label, end):
-        attributes, blocks = {}, []
-        while (name := after_line_breaks()) != end:
-            if not re.match(r"[A-Za-z_]", name or ""):
-                raise CannotCheck(f"Alloy: {name!r} in {kind} is not understood")
-            follows = after_line_breaks()
-            if follows == "=":
-                attributes[name] = expression()
-                continue
-            inner = None
-            if follows and follows[0] == '"':
-                inner, follows = json.loads(follows), after_line_breaks()
-            if follows != "{":
-                raise CannotCheck(f"Alloy: {follows!r} after {name} is not understood")
-            blocks.append(body(name, inner, "}"))
-        return Block(kind, label, attributes, blocks)
-
-    return body("the configuration", None, None)
+ALLOY_TOKEN = re.compile(r'\s+|//[^\n]*|/\*.*?\*/|("(?:\\.|[^"\\\n])*"|`[^`]*`|\w+(?:\.\w+)*|.)', re.S)
+# A block with components, wherever it is. Their kinds have a dot.
+ALLOY_BLOCK = re.compile(r'^[ \t]*(?:(?:\w+(?:\.\w+)+|declare)\s*"[^"\n]*"|remotecfg)\s*\{', re.M)
+ALLOY_SOURCES = ("loki.source.kubernetes", "loki.source.kubernetes_events", "loki.source.file")
+# These read no pod log and no event, or do so only for one of the sources above.
+ALLOY_OTHERS = ("discovery.kubernetes", "discovery.relabel", "loki.source.journal", "loki.relabel", "loki.process", "loki.write",
+                "logging")  # fmt: skip
 
 
-def alloy_text(tokens):
-    """The value of an expression that is one string."""
-    if len(tokens) == 1:
-        if tokens[0][0] == "`":
-            return tokens[0][1:-1]
-        with contextlib.suppress(ValueError):
-            if isinstance(value := json.loads(tokens[0]), str):
-                return value
-    raise CannotCheck(f"Alloy: {' '.join(tokens)[:80]} is not one plain string")
-
-
-def alloy_list(tokens):
-    """The items of a list of single tokens."""
-    items = tokens[1:-1]
-    if items[-1:] == [","]:
-        items = items[:-1]
-    if tokens[:1] != ["["] or tokens[-1:] != ["]"] or any(token != "," for token in items[1::2]):
-        raise CannotCheck(f"Alloy: {' '.join(tokens)[:80]} is not a plain list")
-    return items[::2]
-
-
-def alloy_regex(text):
-    """The pattern of a rule, when Python reads it as Go does."""
-    if re.search(r"\(\?(?!:)|\[:\^?\w+:\]|\\[pPQCz]", text):
-        raise CannotCheck(f"Alloy: the pattern {text!r} is not understood")
-    try:
-        return re.compile(text, re.S)
-    except re.error as error:
-        raise CannotCheck(f"Alloy: the pattern {text!r} is not understood: {error}") from None
-
-
-def alloy_expand(match, template):
-    """The replacement of a rule. Go takes the longest name after $, and a group that is not there is empty."""
-    def group(found):
-        name = found[1] or found[2]
-        return "$" if not name else (match[int(name)] or "") if name.isdigit() and int(name) <= match.re.groups else ""
-
-    return re.sub(r"\$(?:\$|(\w+)|\{(\w+)\})", group, template)
-
-
-def alloy_relabel(block, labels):
-    """What the rules of this block, one after the other, make of these labels: None when one drops them.
-
-    A label that is not among them is unknown, unless it says that a pod does
-    not have some label. A rule that depends on an unknown one proves nothing.
-    """
-    def value(name):
-        return labels.get(name, "" if re.match("__meta_kubernetes_pod_label(present)?_", name) else None)
-
-    labels = dict(labels)
-    for rule in block.blocks:
-        known = {"action", "source_labels", "separator", "regex", "target_label", "replacement"}
-        if rule.kind != "rule" or rule.blocks or set(rule.attributes) - known:
-            raise CannotCheck(f"Alloy: {rule.kind} with {sorted(rule.attributes)} in {block.kind}.{block.label} is not understood")
-        given = {name: alloy_text(tokens) for name, tokens in rule.attributes.items() if name != "source_labels"}
-        names = [alloy_text([item]) for item in alloy_list(rule.attributes.get("source_labels", ["[", "]"]))]
-        action, regex = given.get("action", "replace"), alloy_regex(given.get("regex", "(.*)"))
-        values = [value(name) for name in names]
-        text = None if None in values else given.get("separator", ";").join(values)
-        match = None if text is None else regex.fullmatch(text)
-        if action == "drop":
-            if match:
-                return None
-        elif action == "keep":
-            if text is not None and not match:
-                return None
-        elif action == "replace":
-            target, replacement = given.get("target_label", ""), given.get("replacement", "$1")
-            if text is None:
-                if "$" in target:
-                    raise CannotCheck(f"Alloy: {block.kind}.{block.label} writes a label that depends on an unknown one")
-                labels[target] = None
-            elif match:
-                labels[alloy_expand(match, target)] = alloy_expand(match, replacement)
-        elif action in ("labeldrop", "labelkeep"):
-            for name in labels:
-                if bool(regex.fullmatch(name)) == (action == "labeldrop"):
-                    labels[name] = ""
-        else:
-            raise CannotCheck(f"Alloy: the action {action} in {block.kind}.{block.label} is not understood")
-    return labels
-
-
-def reads_pod_logs(path):
-    """Whether a path with wildcards can lead to the log files of pods."""
-    parts = path.split("/")
-    for folder in POD_LOG_FOLDERS:
-        for have, want in zip(parts, folder.split("/"), strict=False):
-            if have == "**":
-                return True
-            if not fnmatch.fnmatchcase(want, have):
+def alloy_blocks(text):
+    """[(such as 'loki.write "cluster"', the tokens between its braces)] of the outermost blocks."""
+    blocks, head, body, depth = [], [], [], 0
+    for token in filter(None, (match[1] for match in ALLOY_TOKEN.finditer(text))):
+        if token == "}":
+            depth -= 1
+            if depth < 0:
                 break
-        else:
-            return True
-    return False
+            if depth == 0:
+                blocks.append((" ".join(head), body))
+                head, body = [], []
+                continue
+        if depth:
+            body.append(token)
+        elif token != "{":
+            head.append(token)
+        if token == "{":
+            depth += 1
+    if depth or head:
+        raise CannotCheck("its braces do not match")
+    return blocks
 
 
-class Alloy:
-    """One configuration: what of a pod's logs and of a namespace's events gets past it."""
-
-    def __init__(self, text):
-        self.blocks = alloy_parse(text).blocks
-        self.named = {f"{block.kind}.{block.label}": block for block in self.blocks}
-        if hiding := sorted({block.kind for block in self.blocks if ALLOY_HIDING.fullmatch(block.kind)}):
-            raise CannotCheck(f"Alloy: {', '.join(hiding)} loads components that are not looked into")
-
-    def _exporter(self, reference, export):
-        name = reference.removesuffix(f".{export}")
-        if name == reference or name not in self.named:
-            raise CannotCheck(f"Alloy: {reference} is not understood")
-        return self.named[name]
-
-    def _targets(self, tokens, labels):
-        """The labels with which this pod is among the targets of the expression, or None."""
-        if tokens[:1] == ["["]:
-            paths = [alloy_text([tokens[i + 2]]) for i, token in enumerate(tokens[:-2]) if token.strip('"') == "__path__"]
-            if len(paths) != tokens.count("{") or tokens[-1] != "]":
-                raise CannotCheck("Alloy: a list of targets is not understood")
-            return labels if any(map(reads_pod_logs, paths)) else None
-        [reference] = tokens if len(tokens) == 1 else [" ".join(tokens)[:80]]
-        if reference.startswith("discovery.kubernetes."):
-            self._exporter(reference, "targets")
-            return labels  # What a selector there leaves out is not looked at.
-        if reference.startswith("local.file_match."):
-            return self._targets(self._exporter(reference, "targets").attributes.get("path_targets", []), labels)
-        block = self._exporter(reference, "output")
-        if block.kind != "discovery.relabel":
-            raise CannotCheck(f"Alloy: {reference} is not understood")
-        arriving = self._targets(block.attributes.get("targets", []), labels)
-        return None if arriving is None else alloy_relabel(block, arriving)
-
-    def _arrives(self, tokens, labels):
-        """The receivers of the expression that let these labels through."""
-        found = []
-        for reference in alloy_list(tokens):
-            block = self._exporter(reference, "receiver")
-            if block.kind != "loki.relabel":
-                found.append(reference)
-            elif (kept := alloy_relabel(block, labels)) is not None:
-                found += self._arrives(block.attributes.get("forward_to", []), kept)
-        return found
-
-    def _leaks(self, kinds, passes):
-        """(how many sources of these kinds there are, those that let it through or cannot be judged)"""
-        sources = [block for block in self.blocks if block.kind in kinds]
-        leaks = []
-        for source in sources:
-            name = f"{source.kind}.{source.label}"
-            try:
-                if passes(source):
-                    leaks.append(name)
-            except CannotCheck as error:
-                leaks.append(f"{name}: {error}")
-        return len(sources), leaks
-
-    def pod_logs(self, labels):
-        def passes(source):
-            if source.kind in ALLOY_UNREAD:
-                raise CannotCheck("this kind of source is not looked into")
-            return self._targets(source.attributes.get("targets", []), labels) is not None
-
-        return self._leaks(("loki.source.kubernetes", "loki.source.file", *ALLOY_UNREAD), passes)
-
-    def events(self, namespace):
-        return self._leaks(("loki.source.kubernetes_events",),
-                           lambda source: self._arrives(source.attributes.get("forward_to", []), {"namespace": namespace}))  # fmt: skip
+# How each of these blocks begins. In the two with rules, the first rule drops
+# what belongs to the TRE, so no later rule and no receiver can bring it back.
+ALLOY_SHIPPED = dict(alloy_blocks('''
+loki.source.kubernetes "pod" { targets = discovery.relabel.pods.output forward_to }
+discovery.relabel "pods" {
+  targets = discovery.kubernetes.pods.targets
+  rule {
+    action = "drop"
+    source_labels = ["__meta_kubernetes_namespace", "__meta_kubernetes_pod_label_component"]
+    separator = ";"
+    regex = "tre-data;.*|tre;singleuser-server"
+  }
+}
+discovery.kubernetes "pods" { role = "pod" }
+loki.source.kubernetes_events "kubernetes" { forward_to = [loki.relabel.kubernetes.receiver] }
+loki.relabel "kubernetes" {
+  forward_to = [loki.relabel.job.receiver]
+  rule {
+    action = "drop"
+    source_labels = ["namespace"]
+    regex = "tre|tre-data"
+  }
+}
+loki.source.file "auditd" { targets = [{__path__="/var/log/audit/audit.log"}] forward_to }
+'''))
 
 
-def pod_meta_labels(pod):
-    """What Alloy's discovery.kubernetes says of a pod."""
-    found = {"__meta_kubernetes_namespace": pod["metadata"]["namespace"], "__meta_kubernetes_pod_name": pod["metadata"]["name"]}
-    for name, value in (pod["metadata"].get("labels") or {}).items():
-        name = re.sub(r"[^A-Za-z0-9_]", "_", name)
-        found |= {f"__meta_kubernetes_pod_label_{name}": value, f"__meta_kubernetes_pod_labelpresent_{name}": "true"}
+def alloy_differences(text):
+    """How a configuration differs from the shipped one, in what decides about the logs and the events of the TRE."""
+    blocks, found = alloy_blocks(text), []
+    for head, body in blocks:
+        kind = head.split(" ")[0]
+        if head in ALLOY_SHIPPED:
+            if body[: len(ALLOY_SHIPPED[head])] != ALLOY_SHIPPED[head]:
+                found.append(f"{head} does not begin as the shipped one")
+        elif kind in ALLOY_SOURCES:
+            found.append(f"{head} is another source")
+        elif kind not in ALLOY_OTHERS:
+            found.append(f"{head} is of a kind that is not known here")
+    heads = [head for head, _ in blocks]
+    found += [f"{head} is there {heads.count(head)} times" for head in ALLOY_SHIPPED if heads.count(head) != 1]
     return found
+
+
+def alloy_config_maps(config_maps):
+    """{(namespace, name, key): text} of what looks like a configuration of Alloy."""
+    found = {}
+    for config_map in config_maps:
+        for key, text in (config_map.get("data") or {}).items():
+            if key.endswith((".alloy", ".river")) or ALLOY_BLOCK.search(text):
+                found[config_map["metadata"]["namespace"], config_map["metadata"]["name"], key] = text
+    return found
+
+
+def is_alloy(container):
+    """By its image, or by a configuration among its arguments."""
+    words = [*(container.get("command") or []), *(container.get("args") or [])]
+    return re.search(r"/alloy(?:[:@]|$)", f"/{container['image']}") or any(word.endswith((".alloy", ".river")) for word in words)
+
+
+def alloy_config_source(pod, container):
+    """(namespace, name, key) of the ConfigMap that holds the file which this container runs with."""
+    words = [*(container.get("command") or []), *(container.get("args") or [])]
+    files = [word for word in words[words.index("run") + 1 :] if not word.startswith("-")] if "run" in words else []
+    if len(files) != 1:
+        raise CannotCheck(f"its arguments name {len(files) or 'no'} files")
+    [path] = files
+    # The innermost mount decides what is at the path.
+    mounts = [m for m in container.get("volumeMounts") or [] if f"{path}/".startswith(m["mountPath"].rstrip("/") + "/")]
+    if not mounts:
+        raise CannotCheck(f"{path} is in no volume")
+    mount = max(mounts, key=lambda m: len(m["mountPath"].rstrip("/")))
+    volume = next(v for v in pod["spec"]["volumes"] if v["name"] == mount["name"])
+    folder, _, key = path.rpartition("/")
+    whole = mount["mountPath"].rstrip("/") == folder and not mount.get("subPath") and not mount.get("subPathExpr")
+    if not whole or not volume.get("configMap") or volume["configMap"].get("items"):
+        raise CannotCheck(f"{path} is not a key of a ConfigMap that is mounted as a whole at {folder}")
+    return pod["metadata"]["namespace"], volume["configMap"]["name"], key
+
+
+# ----------------------------------------------------- The session and the logs
 
 
 class Session:
@@ -1003,12 +1022,17 @@ class Session:
         self.env = {item["name"]: item.get("value") or "" for item in named["desktop"].get("env") or []}
         self.base = next((item.get("value") for item in named["gateway"].get("env") or [] if item["name"] == "TRE_BASE_URL"), None)
         self.addresses = sorted({address["ip"] for address in pod["status"].get("podIPs") or []})
+        self.has_ipv6 = any(":" in address for address in self.addresses)
 
     def variable(self, name):
         """The value of a variable that the hub gives the session. The name alone goes into an error."""
         if not self.env.get(name):
             raise CannotCheck(f"the session pod has no value for {name}")
         return self.env[name]
+
+    def database(self):
+        """(address, port) as the hub gives them to the session."""
+        return self.variable("PGHOST"), int(self.variable("PGPORT"))
 
     def run(self, program, given, timeout=120):
         # -I: nothing in the researcher's home is imported.
@@ -1058,7 +1082,7 @@ def pod_logs(pod):
 
     Returns {name: text}, {name: why the kubelet has none}, {name: why it could not be read}.
     """
-    metadata, logs, none, failed = pod["metadata"], {}, {}, {}
+    metadata, logs, none, failed = pod["metadata"], {}, {}, {}  # Keyed by namespace, pod, container and which run of it.
 
     def read(name, container, *options):
         try:
@@ -1075,7 +1099,7 @@ def pod_logs(pod):
             failed[name] = done.stderr.strip()[-300:]
 
     for kind, container in containers(pod):
-        name = f"{metadata['name']}/{container['name']}"
+        name = f"{metadata['namespace']}/{metadata['name']}/{container['name']}"
         status = next((s for s in pod["status"].get(CONTAINERS[kind]) or [] if s["name"] == container["name"]), None)
         if not status:
             if pod["status"].get("phase") in ("Pending", "Failed"):
@@ -1091,6 +1115,34 @@ def pod_logs(pod):
         if restarted:
             read(f"{name} before its restart", container["name"], "--previous")
     return logs, none, failed
+
+
+def server_processes(role):
+    """The process IDs of the database server that serve this role now."""
+    done = in_database_pod(SERVER_PROCESSES, role)
+    lines = [line.split(" ", 1) for line in done.stdout.splitlines()]
+    if done.returncode or not any(title.startswith("postgres: checkpointer") for _, title in lines):
+        raise CannotCheck(f"the processes of the database server cannot be listed: status {done.returncode} {done.stderr.strip()}")
+    return {pid for pid, title in lines if title.startswith(f"postgres: {role} ")}
+
+
+def with_cleanup(work, cleanup):
+    """Run `work`, and then `cleanup` whatever happened. A signal ends the work, but waits until the cleanup is done."""
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+    try:
+        try:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
+            work()
+        finally:
+            signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+    finally:
+        try:
+            cleanup()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
+
+# ------------------------------------------------------------------ The checks
 
 
 class Outside:
@@ -1130,7 +1182,7 @@ class Outside:
 
 def check_plain_http(report, outside, paths):
     """Each path over HTTP: not found, a redirect to HTTPS on this host, or a closed port."""
-    what, answers = "plain HTTP serves nothing, neither the login nor the session", {}
+    what, served, silent = "plain HTTP serves nothing, neither the login nor the session", {}, ""
     with report.trying(what):
         for path in paths:
             try:
@@ -1138,12 +1190,12 @@ def check_plain_http(report, outside, paths):
             except ConnectionRefusedError:
                 continue
             except NoConnection as error:
-                report.skip(what, f"{error} from here, which can be the network of this machine")
-                return
-            moved = status in (301, 302, 307, 308) and location and on_site(urljoin(f"http://{outside.host}{path}", location), outside.host)
-            if status != 404 and not moved:
-                answers[path] = f"{status} {location or ''}".strip()
-        report.check(what, not answers, answers)
+                silent = f"{error} from here, which can be the network of this machine"
+                continue
+            target = redirect(status, location, f"http://{outside.host}{path}")
+            if status != 404 and not (target and on_site(target, outside.host)):
+                served[path] = f"{status} {location or ''}".strip()
+        report.check(what, not served, served, unless=silent)
 
 
 def check_gate(report, host, user):
@@ -1154,14 +1206,15 @@ def check_gate(report, host, user):
     except ssl.SSLCertVerificationError as error:
         report.check("the certificate is valid", False, error.verify_message)
 
-    url, way = f"https://{host}/", []
+    site = f"https://{host}"
+    url, way = f"{site}/", []
     for _ in range(5):
         parts = urlsplit(url)
         status, location = outside.ask(parts.path + (f"?{parts.query}" if parts.query else ""))
         way.append(f"{status} {parts.path}")
-        if not location:
+        url = redirect(status, location, url)
+        if not url:
             break
-        url = urljoin(url, location)
         if not on_site(url, host):
             way.append(f"sent to {url}")
             break
@@ -1173,16 +1226,39 @@ def check_gate(report, host, user):
     report.check("a stranger is refused the user list of the hub API", status in (401, 403), status)
 
     status, location = outside.ask(session)
-    report.check("a stranger is refused the session page", status == 403 or to_login(status, location, host), f"{status} {location}")
-    status, _ = outside.ask(session + STREAM, headers=UPGRADE | {"Origin": f"https://{host}"})
+    report.check("a stranger is refused the session page", status == 403 or to_login(status, location, site + session),
+                 f"{status} {location}")  # fmt: skip
+    status, _ = outside.ask(session + STREAM, headers=UPGRADE | {"Origin": site})
     report.check("a stranger is refused the stream", status == 403, status)
 
     served = {}
     for method, path in ROUTES:
         status, location = outside.ask(session + path, method)
-        if not (status in (403, 404, 405) or to_login(status, location, host)):
+        if not (status in (403, 404, 405) or to_login(status, location, site + session + path)):
             served[f"{method} {path}"] = f"{status} {location or ''}".strip()
     report.check(f"a stranger is refused all {len(ROUTES)} file, print and control routes of the stream", not served, served)
+
+
+def check_identity_labels(report, pods, providers, labels):
+    """The labels are from the live policy, so ask the Service of the provider whom they have to select.
+
+    Returns whether they are right for each provider in the cluster.
+    """
+    right = []
+    for service, namespace in dict.fromkeys((p.service, p.namespace) for p in providers if p.namespace):
+        what = f"the hub reaches only the identity provider in {namespace}, at the pods of its Service {service}"
+        right.append(False)
+        with report.trying(what):
+            selector = get("service", service, "-n", namespace)["spec"].get("selector") or {}
+            # podLabels may leave out which installation it is, because the pods show whether there is another.
+            lacking = {key: value for key, value in selector.items()
+                       if labels.get(key) != value and key not in ("release", "app.kubernetes.io/instance")}  # fmt: skip
+            reached = [pod for pod in pods if pod["metadata"]["namespace"] == namespace and has_labels(pod, labels)]
+            others = [pod["metadata"]["name"] for pod in reached if not has_labels(pod, selector)]
+            right[-1] = report.check(what, selector and reached and not lacking and not others,
+                                     f"the policy admits {json.dumps(labels)}; the Service has also {json.dumps(lacking)};"
+                                     f" pods admitted: {len(reached)}, not of the Service: {others}")  # fmt: skip
+    return all(right)
 
 
 def check_policies(report, pods, config):
@@ -1191,6 +1267,15 @@ def check_policies(report, pods, config):
     providers, controller = identity_providers(config), ingress_namespace(live["tre"])
     identity = identity_labels(live["tre"], providers)
     expected = expected_policies(controller, providers, identity)
+
+    # These two are not in the configuration of the hub. They are from the policies
+    # that are compared below, so the comparison counts only when they are right.
+    traefik = [pod for pod in pods if pod["metadata"]["namespace"] == controller and is_ready(pod)
+               and has_labels(pod, {"app.kubernetes.io/name": "traefik"})]  # fmt: skip
+    known = report.check(f"Traefik runs in the namespace that the gate admits ({controller or 'none'})", traefik)
+    known = check_identity_labels(report, pods, providers, identity) and known
+    unless = {} if known else {"tre": "it admits someone else than Traefik or the identity provider, see above"}
+
     cluster_wide = None
     with report.trying("the cluster-wide policies of Cilium can be read"):
         cluster_wide = get("ciliumclusterwidenetworkpolicies.cilium.io")
@@ -1199,7 +1284,8 @@ def check_policies(report, pods, config):
         wrong = {name: policy_differences(found[name], spec) if name in found else "missing"
                  for name, spec in expected[namespace].items()}  # fmt: skip
         wrong = {name: difference for name, difference in wrong.items() if difference}
-        report.check(f"{namespace} has the {len(expected[namespace])} network policies of the contract, rule by rule", not wrong, wrong)
+        report.check(f"{namespace} has the {len(expected[namespace])} network policies of the contract, rule by rule", not wrong, wrong,
+                     unless=unless.get(namespace, ""))  # fmt: skip
         with report.trying(f"{namespace} has no other policy, which would add to them"):
             extra = found.keys() - expected[namespace].keys() | {
                 f"NetworkPolicy {p['metadata']['name']}" for p in get("networkpolicies.networking.k8s.io", "-n", namespace)}
@@ -1211,17 +1297,11 @@ def check_policies(report, pods, config):
             adding = [p["metadata"]["name"] for p in cluster_wide if adds_a_path(p, subjects)]
             report.check(f"no cluster-wide policy adds a path to or from {namespace}", not adding, adding)
 
-    # The namespace is not in the configuration of the hub, so take it from the policy and check who is there.
-    traefik = [pod for pod in pods if pod["metadata"]["namespace"] == controller and is_ready(pod)
-               and has_labels(pod, {"app.kubernetes.io/name": "traefik"})]  # fmt: skip
-    report.check(f"Traefik runs in the namespace that the gate admits ({controller or 'none'})", traefik)
-    if identity != HUB and any(namespace for *_, namespace in providers):
-        report.skip(f"the hub reaches only the identity provider, at the pods with {json.dumps(identity)}",
-                    "compare these labels with tre.identityProvider.podLabels")  # fmt: skip
-
-    valid = {f"{namespace}/{name}": next((c["status"] for c in (policy.get("status") or {}).get("conditions") or []
-                                          if c["type"] == "Valid"), None)
-             for namespace, found in live.items() for name, policy in found.items()}  # fmt: skip
+    valid = {}
+    for namespace, found in live.items():
+        for name, policy in found.items():
+            conditions = (policy.get("status") or {}).get("conditions") or []
+            valid[f"{namespace}/{name}"] = next((c["status"] for c in conditions if c["type"] == "Valid"), None)
     what = "Cilium accepts all of these policies"
     if valid and not any(valid.values()):
         report.skip(what, "Cilium publishes no status for them here; look for each of them in the output of"
@@ -1240,76 +1320,57 @@ def check_deployment(report, pods, config):
 
 
 def check_log_pipeline(report, pods):
-    found = {(m["metadata"]["namespace"], m["metadata"]["name"]): m for m in get("configmaps", "-A", "--show-managed-fields")
-             if any(re.search(r"^\s*loki\.source\.\w+\s", text, re.M) for text in (m.get("data") or {}).values())}  # fmt: skip
-    report.check("the configuration of Alloy is in a ConfigMap", found, "no ConfigMap has a loki.source")
-    if not found:
-        return
-    configs = {}
-    for (namespace, name), config_map in found.items():
-        for key, text in config_map["data"].items():
-            if "loki." in text:
-                with report.trying(f"the configuration of Alloy in {namespace}/{name} can be read"):
-                    configs[f"{namespace}/{name}/{key}"] = Alloy(text)
+    config_maps = {(m["metadata"]["namespace"], m["metadata"]["name"]): m for m in get("configmaps", "-A", "--show-managed-fields")}
+    configs = alloy_config_maps(config_maps.values())
 
-    def dropped(what, subjects, look, none):
-        """`look` returns the number of sources, and those that let one of the subjects through."""
-        count, kept = 0, {}
-        for config, alloy in configs.items():
-            for subject in subjects:
-                sources, leaks = look(alloy, subject)
-                if leaks:
-                    kept.setdefault(config, set()).update(leaks)
-            count += sources
-        if count or kept:
-            report.check(what, not kept, {config: sorted(leaks) for config, leaks in kept.items()})
-        else:
-            none(what)
-
-    def labels(namespace, names):
-        """Of the pods that run, and of one that has only the labels of the contract."""
-        return [pod_meta_labels(pod) for pod in pods if pod["metadata"]["namespace"] == namespace and (
-            namespace == "tre-data" or has_labels(pod, SESSION_LABELS))] + [
-            pod_meta_labels({"metadata": {"namespace": namespace, "name": "x", "labels": label}}) for label in names]  # fmt: skip
-
-    def missing(what):
-        report.check(what, False, "found no source of pod logs, so this script does not understand the configuration")
-
-    for what, subjects in {"every pod of tre-data": labels("tre-data", (DATABASE, LOAD_JOB)),
-                           "session pods": labels("tre", (SESSION_LABELS,))}.items():  # fmt: skip
-        dropped(f"Alloy drops the logs of {what}", subjects, Alloy.pod_logs, missing)
-    for namespace in POLICIES:
-        dropped(f"Alloy drops the events of {namespace}", [namespace], Alloy.events,
-                lambda what: report.skip(what, "no configuration has a loki.source.kubernetes_events"))  # fmt: skip
-
-    unread, old, running = [], [], 0
+    # What runs, first: a good configuration that nobody runs shows nothing.
+    running, untied, old = 0, {}, []
     for pod in pods:
-        names = {c["name"] for _, c in containers(pod) if re.search(r"/alloy(?:[:@]|$)", f"/{c['image']}")}
-        if not names or pod["status"].get("phase") != "Running":
+        if pod["status"].get("phase") != "Running":
             continue
-        running += 1
-        namespace, where = pod["metadata"]["namespace"], f"{pod['metadata']['namespace']}/{pod['metadata']['name']}"
-        sources = [source for volume in pod["spec"].get("volumes") or []
-                   for source in (volume, *(volume.get("projected") or {}).get("sources", []))]  # fmt: skip
-        mounted = [found[namespace, source["configMap"]["name"]] for source in sources
-                   if (namespace, (source.get("configMap") or {}).get("name")) in found]  # fmt: skip
-        if not mounted:
-            unread.append(where)
-            continue
-        changed = [field.get("time") for m in mounted for field in m["metadata"].get("managedFields") or [{}]]
-        started = [((s.get("state") or {}).get("running") or {}).get("startedAt")
-                   for s in pod["status"].get("containerStatuses") or [] if s["name"] in names]  # fmt: skip
-        if not all(changed) or not started or not all(started) or max(map(timestamp, changed)) >= min(map(timestamp, started)):
-            old.append(where)
+        for _, container in containers(pod):
+            if not is_alloy(container):
+                continue
+            running += 1
+            where = f"{pod['metadata']['namespace']}/{pod['metadata']['name']}/{container['name']}"
+            try:
+                source = alloy_config_source(pod, container)
+                if source not in configs:
+                    raise CannotCheck(f"{'/'.join(source)} is no configuration that was found")
+            except CannotCheck as error:
+                untied[where] = str(error)
+                continue
+            if not started_after_change(pod, container, config_maps[source[:2]]):
+                old.append(where)
+
+    unless = "an Alloy runs with a configuration that was not looked at" if untied else ""
+    report.check("a ConfigMap has the configuration of Alloy", configs, "none does")
+    for source, text in sorted(configs.items()):
+        what = f"the configuration of Alloy in {'/'.join(source)} drops the logs of sessions and of tre-data, and the events of both"
+        with report.trying(what):
+            different = alloy_differences(text)
+            report.check(what, not different, f"cannot tell, compare it with charts/monitoring/values.yaml by hand: {different}",
+                         unless=unless)  # fmt: skip
+
+    what = "each running Alloy has its configuration from one of these ConfigMaps"
     if not running:
-        report.skip("the pods of Alloy run with this configuration", "no running pod has an image named alloy")
+        report.skip(what, "no running container has an image named alloy")
         return
-    report.check(f"each Alloy pod ({running}) has its configuration from one of these ConfigMaps", not unread, unread)
+    report.check(f"{what} ({running} running)", not untied, untied)
+    what = "each running Alloy started after the last change of its configuration"
     if old:
-        report.skip("each Alloy pod started after the last change of its configuration",
-                    f"not known for {', '.join(old)}; restart them, as in docs/tre-hub.md, Enable the hub, step 2")  # fmt: skip
-    elif running > len(unread):
-        report.check("each Alloy pod started after the last change of its configuration", True)
+        report.skip(what, f"not known for {', '.join(old)}; restart them, as in docs/tre-hub.md, Enable the hub, step 2")
+    else:
+        report.check(what, True, unless=unless)
+
+
+def started_after_change(pod, container, config_map):
+    changes = [field.get("time") for field in config_map["metadata"].get("managedFields") or []]
+    statuses = [s for kind in CONTAINERS.values() for s in pod["status"].get(kind) or [] if s["name"] == container["name"]]
+    starts = [((status.get("state") or {}).get("running") or {}).get("startedAt") for status in statuses]
+    if not changes or not starts or not all(changes + starts):
+        return False
+    return max(map(timestamp, changes)) < min(map(timestamp, starts))
 
 
 def families(addresses):
@@ -1317,36 +1378,29 @@ def families(addresses):
     return " and ".join(f"IPv{version}" for version in versions)
 
 
-def check_network(report, session, host, pods):
+def sweep_targets(report, session, host, pods, services, slices, database):
+    """{what no session may reach: {(address, port)}} over TCP."""
     policies = {p["metadata"]["name"]: p for p in get("ciliumnetworkpolicies.cilium.io", "-n", "tre")}
-    services, slices = get("services", "-A"), get("endpointslices.discovery.k8s.io", "-A")
     targets = cluster_targets(services, slices, pods)
-    database = (session.variable("PGHOST"), int(session.variable("PGPORT")))
-    postgres = {address for address, _ in targets.get(("tre-data", "tre-postgres"), ())}
-    allowed = {database} | {(address, database[1]) for address in postgres}
-
-    dns = [s["metadata"]["name"] for s in services if s["metadata"]["namespace"] == "kube-system" and (
-        s["metadata"]["name"] == "kube-dns" or (s["metadata"].get("labels") or {}).get("k8s-app") == "kube-dns")]  # fmt: skip
-    over_udp = cluster_targets(services, slices, [], "UDP")
-    resolvers = set().union(*(over_udp.get(("kube-system", name), ()) for name in dns))
-
     groups = {
         "the internet": {("1.1.1.1", 443), ("1.1.1.1", 80)},
         "the cloud metadata address": {("169.254.169.254", 80)},
         # Looked up here, as the session has no names.
-        "the public address of this hub": {
-            info[4][:2] for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)},
+        "the public address of this hub": {info[4][:2] for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)},
         "any node: SSH, the kubelet, each nodePort and hostPort": node_targets(get("nodes"), services, pods),
-    }  # fmt: skip
-    outside = [("1.1.1.1", 53)]
-    if any(":" in address for address in session.addresses):
+    }
+    if session.has_ipv6:
         groups["the internet"] |= {("2606:4700:4700::1111", 443), ("2606:4700:4700::1111", 80)}
         groups["the cloud metadata address"] |= {("fd00:ec2::254", 80)}
-        outside.append(("2606:4700:4700::1111", 53))
     else:
         report.skip("no connection to the internet over IPv6", "the session has no IPv6 address")
-    named = (*NAMED, ("cluster DNS over TCP", "kube-system", "|".join(map(re.escape, dns)), True),
-             ("the ingress controller", ingress_namespace(policies), r".*", True))  # fmt: skip
+
+    dns_names = "|".join(re.escape(name) for name in cluster_dns(services))
+    named = (
+        *NAMED,
+        ("cluster DNS over TCP", "kube-system", dns_names, True),
+        ("the ingress controller", ingress_namespace(policies), r".*", True),
+    )
     for what, namespace, service, required in named:
         keys = [key for key in targets if key[0] == namespace and re.fullmatch(service, key[1])]
         if keys:
@@ -1355,30 +1409,69 @@ def check_network(report, session, host, pods):
             report.check(f"no connection to {what}", False, f"found nothing to try in the namespace {namespace or '(none)'}")
         else:
             report.skip(f"no connection to {what}")
-    rest = set().union(*targets.values()) - allowed if targets else set()
+
+    # Also the address that the session is given, when it is not the database's.
+    rest = set().union({session.database()}, *targets.values()) - database
     groups["any other service or pod of the cluster"] = {t for t in rest if t[0] not in session.addresses}
+    return groups
+
+
+def cluster_dns(services):
+    """The names of the Services of the cluster's DNS server."""
+    found = []
+    for service in services:
+        metadata = service["metadata"]
+        labelled = (metadata.get("labels") or {}).get("k8s-app") == "kube-dns"
+        if metadata["namespace"] == "kube-system" and (metadata["name"] == "kube-dns" or labelled):
+            found.append(metadata["name"])
+    return found
+
+
+def check_network(report, session, host, pods):
+    services, slices = get("services", "-A"), get("endpointslices.discovery.k8s.io", "-A")
+    control, database = session.database(), set()
+    what = "the address that the session has for its database is the one of the TRE database"
+    with report.trying(what):
+        database = database_addresses(services, slices, pods)
+        report.check(what, control in database, f"{control[0]}:{control[1]} is not")
+
+    groups = sweep_targets(report, session, host, pods, services, slices, database)
+    over_udp = cluster_targets(services, slices, [], "UDP")
+    resolvers = set().union(*(over_udp.get(("kube-system", name), ()) for name in cluster_dns(services)))
+    outside = [("1.1.1.1", 53)] + [("2606:4700:4700::1111", 53)] * session.has_ipv6
 
     tcp, udp = sorted(set().union(*groups.values())), [*sorted(resolvers), *outside]
     names = ["example.org", host, "kubernetes.default.svc.cluster.local", "tre-postgres.tre-data.svc.cluster.local"]
     wait, parallel = 4, 64
-    answer = session.run(NETWORK, {"tcp": tcp, "dns": udp, "names": names, "database": database, "timeout": wait,
-                                   "parallel": parallel}, timeout=180 + 2 * wait * (len(tcp) // parallel + 1))  # fmt: skip
+    given = {"tcp": tcp, "dns": udp, "names": names, "database": control, "timeout": wait, "parallel": parallel}
+    answer = session.run(NETWORK, given, timeout=180 + 2 * wait * (len(tcp) // parallel + 1))
+
     # The control: without it, a probe that cannot connect at all would pass for a sealed session.
-    report.check("the same probe reaches the TRE database", answer["database"] == "open", answer["database"])
+    reached = control in database and answer["database"] == "open"
+    report.check("the same probe reaches the TRE database", reached,
+                 answer["database"] if control in database else "it was not tried, because the session has another address")  # fmt: skip
+    unless = "" if reached else "the probe did not reach the TRE database, so this shows nothing"
+
     outcomes = dict(zip(tcp, answer["tcp"], strict=True))
     for what, addresses in groups.items():
-        reached = {f"{address}:{port}": outcomes[address, port] for address, port in sorted(addresses)
-                   if not was_blocked(outcomes[address, port])}  # fmt: skip
+        answered = {}
+        for address, port in sorted(addresses):
+            if not was_blocked(outcomes[address, port]):
+                answered[f"{address}:{port}"] = outcomes[address, port]
         report.check(f"no connection to {what} ({len(addresses)} tried, TCP over {families(addresses)})",
-                     addresses and not reached, reached or "nothing to try")  # fmt: skip
-    asked = dict(zip(udp, answer["dns"], strict=True))
-    answered = {f"{address}:{port}": outcome for (address, port), outcome in asked.items() if not was_blocked(outcome)}
+                     addresses and not answered, answered or "nothing to try", unless=unless)  # fmt: skip
+
+    answered = {}
+    for (address, port), outcome in zip(udp, answer["dns"], strict=True):
+        if not was_blocked(outcome):
+            answered[f"{address}:{port}"] = outcome
     report.check(f"no answer from a DNS server, in the cluster or outside ({len(udp)} tried, UDP over {families(udp)})",
-                 resolvers and not answered, answered or "found no DNS server of the cluster")  # fmt: skip
+                 resolvers and not answered, answered or "found no DNS server of the cluster", unless=unless)  # fmt: skip
     # Nothing is there. A resolver that answers would say for one of the names that it does not exist.
     report.check("the only DNS server that the session knows is its own loopback address",
                  answer["nameservers"] == ["127.0.0.1"], answer["nameservers"])  # fmt: skip
-    report.check("no name resolves, for want of a DNS server", answer["names"] == dict.fromkeys(names, "EAI_AGAIN"), answer["names"])
+    report.check("no name resolves, for want of a DNS server", answer["names"] == dict.fromkeys(names, "EAI_AGAIN"),
+                 answer["names"], unless=unless)  # fmt: skip
 
 
 # The user, no capability in any set, no way to gain one, and the seccomp filter.
@@ -1394,9 +1487,12 @@ def check_inside(report, session, marker):
     given = []
     for _, container in containers(session.pod):
         name = container["name"]
-        given += [f"{name}: a whole Secret or ConfigMap"] * bool(container.get("envFrom"))
-        given += [f"{name}: {item['name']}" for item in container.get("env") or [] if item.get("valueFrom") or (
-            re.search(f"{SECRET_NAME}|PASSWORD", item["name"], re.I) and (name, item["name"]) != ("desktop", "PGPASSWORD"))]
+        if container.get("envFrom"):
+            given.append(f"{name}: a whole Secret or ConfigMap")
+        for item in container.get("env") or []:
+            named_so = re.search(f"{SECRET_NAME}|PASSWORD", item["name"], re.I) and (name, item["name"]) != ("desktop", "PGPASSWORD")
+            if item.get("valueFrom") or named_so:
+                given.append(f"{name}: {item['name']}")
     report.check("no container of the pod is given a hub variable, a token or a Secret", not given, given)
     kinds = {v["name"]: sorted(v.keys() - {"name"}) for v in spec.get("volumes") or []}
     mounted = {name: kind for name, kind in kinds.items() if kind not in (["emptyDir"], ["persistentVolumeClaim"])}
@@ -1407,7 +1503,7 @@ def check_inside(report, session, marker):
     routes = [(address, method, path, headers) for address in ("127.0.0.1", *session.addresses)
               for method, path, headers in (("GET", "", {}), ("GET", STREAM, UPGRADE), *((*r, {}) for r in ROUTES))]  # fmt: skip
     found = session.run(INSIDE, {"x11": X11, "marker": marker, "base": session.base, "routes": routes,
-                                 "secret_name": SECRET_NAME, "status": list(SEALED)}, timeout=300)  # fmt: skip
+                                 "secret_name": SECRET_NAME, "status": list(SEALED), "ports": PRIVILEGED_PORTS}, timeout=300)  # fmt: skip
 
     report.check("no hub variable or token in the environment of any process in desktop",
                  not found["variables"] and not found["hidden"], found["variables"] or f"cannot be read: {found['hidden']}")  # fmt: skip
@@ -1418,8 +1514,10 @@ def check_inside(report, session, marker):
 
     report.check("desktop runs without privileges: UID 1000, no capability, seccomp on", found["status"] == SEALED,
                  {name: value for name, value in found["status"].items() if value != SEALED[name]})  # fmt: skip
-    report.check("desktop can bind a port at all", found["bind_any"] == "allowed", found["bind_any"])
-    report.check("desktop cannot bind ports below 1024", set(found["bind"].values()) == {"EACCES"}, found["bind"])
+    binds = report.check("desktop can bind a port at all", found["bind_any"] == "allowed", found["bind_any"])
+    refused = {f"{port}/{family}": "EACCES" for port in PRIVILEGED_PORTS for family in ("ipv4", "ipv6")}
+    report.check("desktop cannot bind ports below 1024", found["bind"] == refused, found["bind"],
+                 unless="" if binds else "it can bind no port at all")  # fmt: skip
     declared = [c["name"] for _, c in containers(session.pod) for port in c.get("ports") or [] if port["containerPort"] == 80]
     # Root, which nothing in `desktop` can be.
     owners = {uid for port, uid in found["listeners"] if port == 80}
@@ -1577,12 +1675,15 @@ def check_storage(report, session, user, storage_class, marker):
 
     # Each step is a new process in the container.
     file = {"path": f"/home/jovyan/.{marker}", "text": marker}
-    try:
+
+    def write_and_read():
         session.run(WORKSPACE, file | {"do": "write"})
         report.check("a file in the workspace is there for the next process", session.run(WORKSPACE, file | {"do": "read"}) == marker)
-    finally:
-        left = session.run(WORKSPACE, file | {"do": "remove"})
-    report.check("the file is gone again", left is None)
+
+    def remove():
+        report.check("the file is gone again", session.run(WORKSPACE, file | {"do": "remove"}) is None)
+
+    with_cleanup(write_and_read, remove)
 
 
 def check_time_limit(report, session, limits, marker):
@@ -1596,53 +1697,42 @@ def check_time_limit(report, session, limits, marker):
     print(f"     one statement runs until the hub cancels it, for up to {latest // 60} minutes", flush=True)
     given = {"path": f"/tmp/{marker}", "marker": marker, "sql": f"SELECT /* {marker}-slow */ pg_sleep({latest + 60})",
              "lifetime": latest + 90, "keep": 300}  # fmt: skip
-    result, problems = None, []
+    result = {}  # Its server process as soon as that is known, and at the end the error and the seconds.
 
-    def cancel():
-        """Without its client the statement would go on in the server."""
-        [answer] = session.sql("SELECT count(pg_cancel_backend(pid)) FROM pg_stat_activity WHERE usename = current_user"
-                               f" AND pid <> pg_backend_pid() AND state = 'active' AND query LIKE '%{marker}-slow%'",
-                               rollback=False)  # fmt: skip
-        if not answer["out"].isdigit():
-            raise CannotCheck(f"the statement could not be cancelled: {answer}")
-
-    def stop():
-        left = session.run(SLOW, given | {"do": "stop"})["left"]
-        if left:
-            raise CannotCheck(f"processes {left} are still there")
-
-    def attempt(step):
-        """Whether the step was done. A lost connection to the cluster is tried again."""
-        for pause in (2, 5, None):
-            try:
-                step()
-                return True
-            except Exception as error:  # noqa: BLE001
-                if pause is None:
-                    problems.append(f"{type(error).__name__}: {error}")
-                else:
-                    time.sleep(pause)
-        return False
-
-    # The start is inside: also one whose answer got lost may have started it.
-    try:
+    def run_statement():
         session.run(SLOW, given | {"do": "start"})
         deadline = time.monotonic() + latest + 120
-        while not result and time.monotonic() < deadline:
+        while "seconds" not in result and time.monotonic() < deadline:
             time.sleep(min(30, limit))
             # One lost connection to the cluster in half an hour is no result.
             with contextlib.suppress(CannotCheck, subprocess.TimeoutExpired):
-                result = session.run(SLOW, given | {"do": "look"})
-    finally:
-        ended = bool(result)
-        try:
-            ended = ended or attempt(cancel)
-        finally:
-            stopped = attempt(stop)
-            report.check("the statement, its process and its file are gone", ended and stopped,
-                         f"{problems or 'interrupted'}; they end by themselves within"
-                         f" {(given['lifetime'] + given['keep']) // 60 + 1} minutes of the start")  # fmt: skip
-    if not result:
+                result.update(session.run(SLOW, given | {"do": "look"}) or {})
+
+    def end_statement():
+        by_itself = f"it ends by itself within {(given['lifetime'] + given['keep']) // 60 + 1} minutes of the start"
+        problem = attempt(stop_worker)
+        report.check("the process of the statement and its file are gone", not problem, f"{problem}; {by_itself}")
+        problem = attempt(see_it_gone)
+        report.check("the server does not run the statement any more", not problem, f"could not verify it: {problem}; {by_itself}")
+
+    def stop_worker():
+        answer = session.run(SLOW, given | {"do": "stop"})
+        if answer["pid"]:
+            result["pid"] = answer["pid"]
+        if answer["left"]:
+            raise CannotCheck(f"processes {answer['left']} of the session are still there")
+
+    def see_it_gone():
+        """In the server, because a client that is gone does not end a statement there."""
+        serving = server_processes(role)
+        if result.get("pid") in serving:
+            raise CannotCheck(f"process {result['pid']} of the server still serves this role")
+        if serving and not result.get("pid"):
+            raise CannotCheck("the server serves this role, and which process ran the statement is not known")
+
+    # The start is part of the work: also one whose answer got lost may have started it.
+    with_cleanup(run_statement, end_statement)
+    if "seconds" not in result:
         report.check("the hub cancels a statement past the limit", False, f"it still ran after {latest + 90} s")
         return
     # "due to user request" is a cancel by someone else, "due to statement timeout" the session's own.
@@ -1655,14 +1745,28 @@ def check_time_limit(report, session, limits, marker):
                  f"no line in 10 minutes with {line.strip()!r}")  # fmt: skip
 
 
-def exit_on(*signals):
+def attempt(step):
+    """Take a step of a cleanup, up to three times, as a connection to the cluster can be lost. Returns why it failed."""
+    for pause in (2, 5, None):
+        try:
+            return step()
+        except Exception as error:  # noqa: BLE001
+            if pause is None:
+                return f"{type(error).__name__}: {error}"
+            time.sleep(pause)
+
+
+# ----------------------------------------------------------------------- main()
+
+
+def exit_on_signals():
     """End as after an error, with what the script started cleaned up. A second signal does not disturb that."""
     def stop(number, _):
-        for each in signals:
+        for each in SIGNALS:
             signal.signal(each, signal.SIG_IGN)
         sys.exit(128 + number)
 
-    for each in signals:
+    for each in SIGNALS:
         if signal.getsignal(each) != signal.SIG_IGN:  # As nohup leaves SIGHUP.
             signal.signal(each, stop)
 
@@ -1725,5 +1829,5 @@ def main():
 
 
 if __name__ == "__main__":
-    exit_on(signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    exit_on_signals()
     sys.exit(main())

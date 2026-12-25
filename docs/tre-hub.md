@@ -838,11 +838,11 @@ session image, and of anything that changes the cluster's network:
 
 3. After a change to the hub, the database or their limits, add `--slow`. The
    script then also waits for the hub to cancel a statement that has switched its
-   own timeout off. This takes as long as `session.database.statementTimeout` and
-   up to two minutes more.
+   own timeout off. This takes as long as `session.database.statementTimeout`, and
+   normally up to two minutes more. When the hub does not cancel the statement, the
+   script waits four minutes past the limit, and then cleans up.
 
-Each check prints one of these. The exit status is not 0 when one failed, and
-every check runs also after a failure:
+Each check prints one of these. The exit status is not 0 when one failed:
 
 - `ok`: the script saw what the line claims.
 - `FAIL`: it saw something else, or a command that it needs did not work.
@@ -850,26 +850,49 @@ every check runs also after a failure:
   lines. Some name a check to do by hand, for example when Cilium publishes no
   status for its policies.
 
+A failure stops no other check, except in these cases:
+
+- The user has no session: every check that needs one is `SKIP`.
+- A command that a check needs does not work: the rest of its section may not run.
+  The line `FAIL all checks of this section ran` then says so.
+- A control fails, for example the probe in the session does not reach the TRE
+  database: the checks that rest on it are `SKIP`, or `FAIL` where they saw something.
+
 What the script does in the cluster:
 
 - It reads objects of the whole cluster, and the logs of the pods in `tre` and
   `tre-data`. Of the sessions, it reads only the log of the one that it tests.
 - It runs commands in the container `desktop` of that session, as the researcher
-  could. Its statements stay in the audit log, with the text `tre-live-check`.
+  could. Its statements stay in the audit log under the role of that session. Only
+  some of them have the text `tre-live-check`.
 - It searches the audit log with a shell in the database pod, `tre-postgres-0`.
   The password of the session goes there through standard input, and is in no
-  argument, output or log.
+  argument and no output of the script. With `--slow`, that shell also lists the
+  server processes of the session's role.
 - It writes a file in the workspace and removes it. With `--slow` it also starts a
-  process in the session, with a file in `/tmp`, and removes both, also after
-  Ctrl-C or `SIGTERM`. If the connection is lost for good or the script is killed,
-  the process and its file go by themselves, a few minutes after the statement
-  would have ended. The file in the workspace then stays, as
+  process in the session, with a file in `/tmp`. It ends the statement, the process
+  and the file, also after Ctrl-C or `SIGTERM`, and then looks in the database pod
+  whether the server still runs the statement. A `FAIL` says what it could not end
+  or could not verify.
+- If the connection is lost for good or the script is killed, that process ends
+  its statement four minutes at the latest after the limit, and removes its file
+  five minutes later. The file in the workspace then stays, as
   `.tre-live-check-<random>`.
 
-The sweep of the network tries TCP on every address that something in the cluster
-serves, and UDP on DNS servers only, because other services do not answer an
-unknown datagram. For everything else, the script compares each network policy
-with the table under [Network](#network), rule by rule.
+The sweep of the network tries TCP on each port that a Service with a ready
+endpoint, a ready pod or a node declares. A program that listens on a port that
+nothing declares is not found. UDP is tried on DNS servers only, because other
+services do not answer an unknown datagram. For all of these, the script compares
+each network policy with the table under [Network](#network), rule by rule. The
+labels that the hub's policy has for an identity provider in the cluster must
+select the pods of the provider's Service, and no other pod that runs.
+
+The script knows only the configuration of Alloy that `charts/monitoring` ships. It
+compares the sources and the first rule after them word for word, in each ConfigMap
+that has a configuration of Alloy, and checks that each running Alloy uses one of
+these. Any other source, kind of component or place of the configuration is a
+`FAIL`, also when it would drop the logs of the TRE. Then compare it by hand with
+`charts/monitoring/values.yaml`. Other log collectors are not looked for.
 
 What it leaves to you, it prints as `SKIP (manual)`. These need a browser, a
 second account, a change of the deployment, or the end of the session:
