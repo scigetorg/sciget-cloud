@@ -1424,6 +1424,7 @@ The unit that needs a change makes it, in the chart and in `docs/tre-hub.md`:
   `tre_submitter` from every session role, closes and drops every run role, and empties
   `submission`, `claim`, `collection` and `output`. `tre_owner` has its login as today. If the schema is
   there, an open generation is there too, so a later turning on needs a load to be closed.
+- **The Network table** gets the peers [above](#network).
 - **Load data** in `docs/tre-hub.md` gets the commands under [Load data](#load-data).
 - **"Durable, access-controlled evidence storage arrives with the airlock"** becomes: the
   evidence of every run that was collected is in the airlock's records. The log of sessions stays on
@@ -1687,8 +1688,8 @@ that first.**
    ```
 
 3. Sync `tre`. **The hub and the TRE database restart**, so choose a time without sessions.
-4. Close the load that is open, see [Load data](#load-data). Until then no export starts. Skip this when the
-   bootstrap sealed its own fixture.
+4. If a load is open, close it, see [Load data](#load-data). A test fixture that this start created is sealed
+   already. Until a generation is sealed, no export starts.
 5. Make a new backup, also when there are older ones. It ends well only after its note is on record:
 
    ```bash
@@ -1943,11 +1944,8 @@ table has what the text above gives no reason for:
 
 | Decision | Rejected | Why |
 |---|---|---|
-
 | The run and the session are kept apart by evidence: every login from the pod's address counts | pools of addresses, rules in `pg_hba.conf`, client certificates | Cilium gives addresses by node, not by namespace, and the code holds whatever its container holds |
-
 | A grammar for tables, with fixed names of columns | rules that look for bad values | such rules let `3.0`, `03` and unnamed columns pass. The price: an honest table may need other names |
-
 | Two namespaces, one chart | a chart `tre-airlock` | the airlock changes the database, the policies and the services of `charts/tre` |
 | Released outputs are the run's bytes | a cleaned copy | it breaks the plain claim that this file is what the code wrote |
 | No second run against an empty copy of the data | a run that shows what comes from constants | one condition in the code defeats it |
