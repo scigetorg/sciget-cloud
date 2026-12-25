@@ -704,7 +704,7 @@ session image, and of anything that changes the cluster's network:
 1. Log in at the hub with a browser and wait for the desktop. The script does not
    log in and starts no session.
 2. Run the script with the public host and the name of that user. It needs
-   `kubectl`, with access to the whole cluster, and takes about a minute:
+   `kubectl`, with access to the whole cluster, and takes a few minutes:
 
    ```bash
    export KUBECONFIG=<path>
@@ -716,18 +716,56 @@ session image, and of anything that changes the cluster's network:
    own timeout off. This takes as long as `session.database.statementTimeout` and
    up to two minutes more.
 
-Every check runs, also after one has failed. Each prints `ok` or `FAIL`, and the
-exit status is not 0 when one failed. The script reads the cluster and runs
-commands in that one session, as the researcher could. It removes the files that
-it creates. Its statements stay in the audit log, with the text `tre-live-check`.
+Each check prints one of these. The exit status is not 0 when one failed, and
+every check runs also after a failure:
 
-It prints what it does not cover as `SKIP (manual)`, with the number of the test:
+- `ok`: the script saw what the line claims.
+- `FAIL`: it saw something else, or a command that it needs did not work.
+- `SKIP`, with the reason: this cluster or this run cannot show it. Read these
+  lines. Some name a check to do by hand, for example when Cilium publishes no
+  status for its policies.
 
-- What needs a browser: the rendered desktop, the clipboard, and the file routes
-  with a login cookie. From inside the session, the stream gateway refuses every
-  request because of where it comes from, so that says nothing about the routes.
-- What needs a second account: another user's session with a valid cookie, and a
-  user who is not on the list.
-- What changes the deployment or ends the session: a restart of the gateway or of
-  the session, the role after a stop, and a removal from the allowlist.
-- Whether the StorageClass encrypts, which only the storage provider can say.
+What the script does in the cluster:
+
+- It reads objects of the whole cluster, and the logs of the pods in `tre` and
+  `tre-data`. Of the sessions, it reads only the log of the one that it tests.
+- It runs commands in the container `desktop` of that session, as the researcher
+  could. Its statements stay in the audit log, with the text `tre-live-check`.
+- It searches the audit log with a shell in the database pod, `tre-postgres-0`.
+  The password of the session goes there through standard input, and is in no
+  argument, output or log.
+- It writes a file in the workspace and removes it. With `--slow` it also starts a
+  process in the session, with a file in `/tmp`, and removes both, also after
+  Ctrl-C or `SIGTERM`. If the connection is lost for good or the script is killed,
+  the process and its file go by themselves, a few minutes after the statement
+  would have ended. The file in the workspace then stays, as
+  `.tre-live-check-<random>`.
+
+The sweep of the network tries TCP on every address that something in the cluster
+serves, and UDP on DNS servers only, because other services do not answer an
+unknown datagram. For everything else, the script compares each network policy
+with the table under [Network](#network), rule by rule.
+
+What it leaves to you, it prints as `SKIP (manual)`. These need a browser, a
+second account, a change of the deployment, or the end of the session:
+
+- Test 1: the desktop shows and works in a browser, and a user who is not on the
+  list is refused.
+- Test 1: another user's session is refused with a valid cookie of one's own.
+- Test 3: a hub token minted in the browser is of no use in the session.
+- Test 4: port 80 and the X11 socket stay out of reach while the gateway restarts,
+  also when a program in the session holds the abstract name of that socket.
+- Test 4: a server on another port of the session cannot be reached through the
+  hub.
+- Test 5: no download, upload or file panel, no clipboard in either direction, and
+  no file route with a login cookie.
+- Test 5: forged WebSocket settings messages are refused.
+- Test 6: the role cannot log in after the session has stopped.
+- Test 7: removing a user from the allowlist ends their session and access.
+- Test 8: the workspace survives a restart of the session and cannot be mounted
+  from another namespace.
+- Storage: the StorageClass is encrypted, which only the storage provider can say.
+
+From inside the session, the stream gateway refuses every request because of where
+it comes from. So the script proves that for each route, but not what the routes
+answer to a browser that is logged in.
