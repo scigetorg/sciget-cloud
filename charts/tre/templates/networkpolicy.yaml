@@ -1,17 +1,4 @@
-{{- $dns := `
-- toEndpoints:
-    - matchLabels:
-        k8s:io.kubernetes.pod.namespace: kube-system
-        k8s-app: kube-dns
-  toPorts:
-    - ports:
-        - { port: "53", protocol: UDP }
-        - { port: "53", protocol: TCP }
-      rules:
-        dns:
-          # Any name in the cluster domain, at any depth (Cilium 1.19 or later),
-          # so that a name with a search domain appended gets a proper answer.
-          - matchPattern: "**.cluster.local"` }}
+{{- $dns := include "tre.clusterDns" . }}
 {{- $idp := list }}
 {{- range $url := list .Values.identityProvider.tokenUrl .Values.identityProvider.userdataUrl }}
 {{- $idp = append $idp (include "tre.endpoint" $url) }}
@@ -208,6 +195,11 @@ spec:
             app: jupyterhub
             component: hub
         - matchLabels: { app: tre-load-job }
+        {{- if .Values.airlock.enabled }}
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: tre-airlock
+            app: airlock-controller
+        {{- end }}
       toPorts:
         - ports: [{ port: "5432", protocol: TCP }]
 ---

@@ -140,7 +140,7 @@ policies are disabled so nothing widens these rules.
 | hub proxy | `hub-proxy` | `tre` | gate, TCP 8000; hub, TCP 8001 (the proxy's API with the route table) | hub, TCP 8081; session, TCP 80 |
 | hub | `hub` | `tre` | hub proxy and gate, TCP 8081 | Kubernetes API, TCP 443 and 6443; hub proxy, TCP 8001 (its API); session, TCP 80 (readiness check); Postgres, TCP 5432; identity provider, TCP 8081 (the existing hub; for another provider the port of its URLs); DNS, UDP and TCP 53 (cluster names and the names of an external identity provider) |
 | certificate solver of cert-manager, while it runs | `acme-http01-solver` | `tre` | Traefik, TCP 8089 | nothing |
-| Postgres | `postgres` | `tre-data` | session, hub and load job, TCP 5432 | nothing |
+| Postgres | `postgres` | `tre-data` | session, hub and load job (with the airlock on, also the airlock controller of `tre-airlock`), TCP 5432 | nothing |
 | load job | `load-job` | `tre-data` | nothing | Postgres, TCP 5432 |
 | every pod, also one without a row | `default-deny` | `tre` and `tre-data` | nothing | nothing |
 
@@ -171,7 +171,8 @@ Roles in the TRE database:
 
 - `tre_owner`: owns the schemas; used by operator load jobs only.
 - `tre_reader`: `NOLOGIN` group role holding `SELECT` on the CDM and
-  vocabulary schemas. Read-only by grants, not by a session setting.
+  vocabulary schemas. Read-only by grants, not by a session setting. With the
+  airlock on there is one exception, `tre_submitter` below.
 - `tre_broker`: `LOGIN CREATEROLE`, no data grants, member of `tre_reader`
   `WITH ADMIN TRUE, INHERIT FALSE, SET FALSE`, plus `pg_signal_backend`,
   `pg_read_all_stats` and `EXECUTE` on `pg_ls_tmpdir`.
@@ -180,6 +181,19 @@ Roles in the TRE database:
   most one that can log in. Member of `tre_reader` `WITH INHERIT TRUE, SET FALSE`, connection
   limit, temp-file limit, `VALID UNTIL` the maximum session lifetime. The hub
   sends its password to Postgres only as a SCRAM verifier.
+- `tre_submitter`: only with [the airlock](tre-airlock.md) on. `NOLOGIN` group
+  role that may insert into three columns of `airlock.submission`, and may read
+  nothing there. The broker has it as it has `tre_reader`, and makes each new
+  session role a member of both. When it drops a session role, it revokes both.
+- `tre_airlock`: `LOGIN` only with the airlock on, for its controller, which
+  reads and deletes the submissions.
+
+The bootstrap makes the schema `airlock`, its tables and these two roles when
+the airlock is on. When it is off again, the next start of the database takes the
+login of `tre_airlock`, the grants of both roles and the membership of every
+session role, and empties the table of submissions. A database that never had the
+airlock gets none of this. A session from before the airlock was turned on
+cannot submit: its researcher starts a new one.
 
 Postgres lets every role change two things about itself that bear on this,
 and has no setting that forbids either:
@@ -361,7 +375,8 @@ inside `desktop` and from a browser:
    desktop does not reach the local clipboard and local text does not arrive.
    Forged WebSocket settings messages and direct file-transfer requests are
    refused.
-6. The session role can read the CDM; cannot write, create large objects,
+6. The session role can read the CDM; cannot write, except that with the airlock
+   on there is one table that it can insert into and not read; cannot create large objects,
    connect to another database, or assume the group role; expires; and cannot
    log in after the session stops. A `DO` block is refused. Statements,
    including prepared statements and those run through a function, appear in
@@ -491,7 +506,8 @@ Set exactly one of these:
 | `postgresOwnerPassword` | | `postgres-owner-password` |
 | `postgresSuperuserPassword` | | `postgres-superuser-password` |
 
-With `tre.airlock.enabled: true` there are more, in `tre-airlock/tre-airlock-secrets`. See
+With `tre.airlock.enabled: true` there are more, in `tre-airlock/tre-airlock-secrets`. One of them,
+`postgresAirlockPassword`, is also in `tre-data-secrets`, as `postgres-airlock-password`. See
 [the airlock](tre-airlock.md#values-and-secrets).
 
 Generate each value with `openssl rand -hex 32`. The cookie secret must have
@@ -512,6 +528,7 @@ modes. With `tre.useSecretsFile`, the gate and the database restart too. With
 ```bash
 kubectl -n tre rollout restart deployment/tre-gate          # gate-api-token
 kubectl -n tre-data rollout restart statefulset/tre-postgres # a postgres-* key
+kubectl -n tre-airlock rollout restart deployment/airlock-controller # postgres-airlock-password, with the airlock on
 ```
 
 ### Database encryption
@@ -1051,6 +1068,7 @@ python3 charts/tre/tests/verify_postgres.py  # Docker: roles and audit log
 python3 charts/tre/tests/verify_hub.py       # Docker: login, scopes, sessions
 python3 charts/tre/tests/verify_airlock_frame.py  # Docker: the airlock's namespaces and its database in k3s
 python3 charts/tre/tests/verify_airlock_records.py  # Docker: the airlock's records, backup and restore
+python3 charts/tre/tests/verify_airlock_tre_db.py  # Docker: submissions, their budget and the airlock's controller
 ```
 
 These run without a cluster. After the change is deployed, check the deployment.
@@ -1103,6 +1121,10 @@ What the script does in the cluster:
   The password of the session goes there through standard input, and is in no
   argument and no output of the script. With `--slow`, that shell also lists the
   server processes of the session's role.
+- With the airlock on, it inserts submissions as the session and rolls each back, so
+  nothing is submitted. It uses up the budget of all sessions on purpose, and waits until
+  the controller has set it back: for up to two minutes nobody can submit. While the
+  airlock drains, it leaves this part out.
 - It writes a file in the workspace and removes it. With `--slow` it also starts a
   process in the session, with a file in `/tmp`. It ends the statement, the process
   and the file, also after Ctrl-C or `SIGTERM`, and then looks in the database pod

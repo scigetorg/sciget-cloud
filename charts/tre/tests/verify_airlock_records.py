@@ -4,7 +4,7 @@
 Bootstraps the pinned Postgres image as the chart does and checks the shipped tables, logins
 and grants. Runs airlock_records_cases.py, with grants of its own, on a clock that a test
 sets. Then it makes real backups, breaks some of them, and restores one into a new cluster.
-Needs Docker. Contract: docs/tre-airlock.md, unit 2.
+Needs Docker. Contract: docs/tre-airlock.md, units 2 and 3.
 """
 import hashlib
 import re
@@ -56,8 +56,9 @@ FUNCTIONS = "SELECT md5(string_agg(pg_get_functiondef(oid), '' ORDER BY oid::reg
 
 
 def the_shipped_grants(airlock, when):
-    check(f"{when}: the backup may call note_backup, and nobody may call anything else",
-          airlock.psql(EXECUTE) == "airlock_backup|note_backup", airlock.psql(EXECUTE))  # fmt: skip
+    check(f"{when}: the backup may call note_backup, the controller take_in and fail, and nobody may call anything else",
+          airlock.psql(EXECUTE).splitlines() == ["airlock_backup|note_backup", "airlock_controller|fail", "airlock_controller|take_in"],
+          airlock.psql(EXECUTE))  # fmt: skip
     check(f"{when}: no role may write a table", airlock.psql(WRITE) == "", airlock.psql(WRITE))
     check(f"{when}: each role reads every table and the view", airlock.psql(READ).splitlines()
           == [f"{role}|{RELATIONS}" for role in sorted(ROLES)], airlock.psql(READ))  # fmt: skip

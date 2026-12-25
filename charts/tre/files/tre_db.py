@@ -51,6 +51,8 @@ CONNECTIONS = (
     " FROM pg_stat_activity WHERE starts_with(usename, %(prefix)s) AND backend_type = 'client backend'"
 )
 READER_ROLE = "tre_reader"
+# Whose members may submit to the airlock. It exists from the first time that is on.
+SUBMITTER_ROLE = "tre_submitter"
 BROKER_ROLE = "tre_broker"
 TIMEOUT_UNITS = {"s": 1, "min": 60, "h": 3600}
 
@@ -102,8 +104,41 @@ class SessionCredentials:
         return f"SessionCredentials(role={self.role!r})"
 
 
-def create_statements(role, verifier, valid_until, limits):
-    """SQL that creates `role`, able to log in until `valid_until`."""
+def connect(host, port, database, user, password, application_name, settings="", **keepalives):
+    """A connection to a Postgres of this chart, with more server `settings` as "-c name=value"."""
+    return psycopg2.connect(
+        host=host,
+        port=port,
+        dbname=database,
+        user=user,
+        password=password,
+        application_name=application_name,
+        # Channel binding proves that the certificate belongs to a server
+        # that knows this role's verifier, without a CA to distribute.
+        sslmode="require",
+        channel_binding="require",
+        connect_timeout=10,
+        tcp_user_timeout=30000,
+        options=f"-c statement_timeout=30000 {settings}".strip(),
+        **keepalives,
+    )
+
+
+def session_groups(cursor):
+    """The groups of a session role: the reader, and while the airlock is on the submitter.
+
+    The bootstrap of the database lets the broker give the second one only while the
+    airlock is on. So the database decides, and not a copy of the setting.
+    """
+    cursor.execute(
+        "SELECT rolname FROM pg_roles WHERE rolname = %s AND pg_has_role(oid, 'MEMBER WITH ADMIN OPTION')",
+        (SUBMITTER_ROLE,),
+    )
+    return [READER_ROLE, *(name for [name] in cursor.fetchall())]
+
+
+def create_statements(role, verifier, valid_until, limits, groups):
+    """SQL that creates `role`, a member of `groups`, able to log in until `valid_until`."""
     name = sql.Identifier(role)
     return [
         sql.SQL("CREATE ROLE {} NOLOGIN").format(name),
@@ -116,7 +151,7 @@ def create_statements(role, verifier, valid_until, limits):
             name, sql.Literal(limits["tempFileLimit"])
         ),
         sql.SQL("GRANT {} TO {} WITH INHERIT TRUE, SET FALSE").format(
-            sql.Identifier(READER_ROLE), name
+            sql.SQL(", ").join(map(sql.Identifier, groups)), name
         ),
         sql.SQL(
             "ALTER ROLE {} WITH LOGIN CONNECTION LIMIT {} PASSWORD {} VALID UNTIL {}"
@@ -163,20 +198,9 @@ class SessionBroker:
         self._queue_held = None
 
     def _run(self, work):
-        connection = psycopg2.connect(
-            host=self.host,
-            port=self.port,
-            dbname=self.database,
-            user=BROKER_ROLE,
-            password=self.password_file.read_text().strip(),
-            application_name="tre-hub",
-            # Channel binding proves that the certificate belongs to a server
-            # that knows this role's verifier, without a CA to distribute.
-            sslmode="require",
-            channel_binding="require",
-            connect_timeout=10,
-            tcp_user_timeout=30000,
-            options="-c statement_timeout=30000",
+        connection = connect(
+            self.host, self.port, self.database, BROKER_ROLE,
+            self.password_file.read_text().strip(), "tre-hub",
         )
         try:
             with connection, connection.cursor() as cursor:
@@ -274,7 +298,8 @@ class SessionBroker:
         def work(cursor):
             for earlier in self._live_roles(cursor, prefix):
                 self._disable(cursor, earlier)
-            for statement in create_statements(role, verifier, valid_until, self.limits):
+            groups = session_groups(cursor)
+            for statement in create_statements(role, verifier, valid_until, self.limits, groups):
                 cursor.execute(statement)
 
         async with self._lock:
@@ -457,15 +482,21 @@ class SessionBroker:
         def drop(role):
             # A role may give itself default privileges, and Postgres drops no
             # role that has any. Removing them takes the privileges of the
-            # role, so the role first loses those of the reader.
+            # role, so the role first loses those of its groups.
             name, broker = sql.Identifier(role), sql.Identifier(BROKER_ROLE)
             statements = [
-                sql.SQL("REVOKE {} FROM {}").format(sql.Identifier(READER_ROLE), name),
                 sql.SQL("GRANT {} TO {} WITH INHERIT TRUE, SET FALSE").format(name, broker),
                 sql.SQL("DROP OWNED BY {}").format(name),
                 sql.SQL("DROP ROLE {}").format(name),
             ]
-            return lambda cursor: [cursor.execute(statement) for statement in statements]
+
+            def work(cursor):
+                for group in session_groups(cursor):
+                    cursor.execute(sql.SQL("REVOKE {} FROM {}").format(sql.Identifier(group), name))
+                for statement in statements:
+                    cursor.execute(statement)
+
+            return work
 
         reaped = {}
         async with self._lock:

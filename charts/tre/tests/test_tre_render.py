@@ -668,6 +668,7 @@ class RenderTest(unittest.TestCase):
             ["local", "all", "postgres", "peer"],
             ["hostssl", "tre", "tre_owner", "all", "scram-sha-256"],
             ["hostssl", "tre", "tre_broker", "all", "scram-sha-256"],
+            ["hostssl", "tre", "tre_airlock", "all", "scram-sha-256"],
             ["hostssl", "tre", "+tre_reader", "all", "scram-sha-256"],
             ["host", "all", "all", "all", "reject"],
         ])  # fmt: skip
@@ -757,15 +758,22 @@ class AirlockFrameTest(unittest.TestCase):
         cls.off = render(VALID_VALUES)
         cls.on = render(VALID_VALUES | {"airlock": {"enabled": True}})
         cls.added = [m for m in cls.on if m not in cls.off]
-        # The rest is of unit 2, see test_tre_airlock_records.py.
+        # The rest is of the later units, see test_tre_airlock_records.py and test_tre_airlock_submission.py.
         cls.frame = [m for m in cls.added if m["kind"] in ("Namespace", "ResourceQuota") or m["metadata"]["name"] == "default-deny"]
 
     def test_off_renders_nothing_of_it(self):
         self.assertEqual(render(VALID_VALUES | {"airlock": {"enabled": False}}), self.off)
         self.assertNotRegex(yaml.safe_dump_all(self.off), "tre-airlock|tre-run|ResourceQuota")
 
-    def test_on_adds_these_objects_and_changes_no_other(self):
-        self.assertEqual([m for m in self.on if m not in self.added], self.off)
+    def test_on_adds_these_objects_and_changes_no_other_but_those_of_the_tre_database(self):
+        def place(m):
+            return m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]
+
+        there = {place(m) for m in self.off}
+        changed = {place(m) for m in self.added} & there
+        self.assertEqual(changed, {("CiliumNetworkPolicy", "tre-data", "postgres"), ("ConfigMap", "tre-data", "tre-postgres-scripts"),
+                                   ("StatefulSet", "tre-data", "tre-postgres")})  # fmt: skip
+        self.assertEqual([m for m in self.on if m not in self.added], [m for m in self.off if place(m) not in changed])
 
         def annotations(wave):
             return {"argocd.argoproj.io/sync-options": PROTECTED, "argocd.argoproj.io/sync-wave": wave}

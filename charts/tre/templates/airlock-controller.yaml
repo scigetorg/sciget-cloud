@@ -1,0 +1,121 @@
+{{- /* The controller of the export airlock, docs/tre-airlock.md. So far it takes submissions
+in, and nothing runs them. It gets its token and the Kubernetes API with the unit that starts runs. */ -}}
+{{- if .Values.airlock.enabled }}
+{{- $scripts := dict }}
+{{- range $file := list "airlock_controller.py" "tre_db.py" }}
+{{- $_ := set $scripts $file ($.Files.Get (printf "files/%s" $file)) }}
+{{- end }}
+{{- $hub := .Values.jupyterhub.hub.image }}
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: airlock-controller
+  namespace: tre-airlock
+  annotations: { argocd.argoproj.io/sync-wave: "-2" }
+spec:
+  endpointSelector:
+    matchLabels: { app: airlock-controller }
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: tre-data
+            app: tre-postgres
+        - matchLabels: { app: airlock-postgres }
+      toPorts:
+        - ports: [{ port: "5432", protocol: TCP }]
+    {{- include "tre.clusterDns" . | nindent 4 }}
+---
+# Mounted whole. The controller restarts when config.json changes, and a change of a script
+# replaces its pod.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: airlock-controller
+  namespace: tre-airlock
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations: { argocd.argoproj.io/sync-wave: "-1" }
+data:
+  config.json: |
+    {{- dict
+      "allowedUsers" .Values.allowedUsers
+      "tre" (dict "host" "tre-postgres.tre-data.svc.cluster.local" "port" 5432 "database" "tre")
+      "records" (dict "host" "airlock-postgres.tre-airlock.svc.cluster.local" "port" 5432 "database" "airlock")
+      | mustToPrettyJson | nindent 4 }}
+  {{- range $name, $content := $scripts }}
+  {{ $name }}: |
+    {{- $content | nindent 4 }}
+  {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: airlock-controller
+  namespace: tre-airlock
+  labels:
+    app: airlock-controller
+    {{- include "tre.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels:
+      app: airlock-controller
+  template:
+    metadata:
+      labels:
+        app: airlock-controller
+        {{- include "tre.labels" . | nindent 8 }}
+      annotations:
+        checksum/scripts: {{ toJson $scripts | sha256sum }}
+        {{- if not .Values.useExistingSecrets }}
+        checksum/secrets: {{ pick .Values.secrets "airlockControllerPassword" "postgresAirlockPassword" | mustToJson | sha256sum }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # As for the hub (values.yaml): the full name first.
+      dnsConfig:
+        options: [{ name: ndots, value: "1" }]
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{ include "tre.json" . }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          # The stock hub image, as for the gate.
+          image: {{ printf "%s:%s" $hub.name $hub.tag | quote }}
+          command: [python3, /etc/airlock-controller/airlock_controller.py]
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            # Here and not in config.json, so that a rollout is over only when a controller
+            # with the new value runs.
+            - name: AIRLOCK_DRAIN
+              value: {{ .Values.airlock.drain | quote }}
+            {{- range $env, $key := dict "AIRLOCK_CONTROLLER_PASSWORD" "controller-password" "TRE_AIRLOCK_PASSWORD" "postgres-airlock-password" }}
+            - name: {{ $env }}
+              valueFrom:
+                secretKeyRef:
+                  name: tre-airlock-secrets
+                  key: {{ $key }}
+            {{- end }}
+          resources: {{ include "tre.airlockResources" . }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - { name: files, mountPath: /etc/airlock-controller, readOnly: true }
+      volumes:
+        - name: files
+          configMap: { name: airlock-controller }
+{{- end }}

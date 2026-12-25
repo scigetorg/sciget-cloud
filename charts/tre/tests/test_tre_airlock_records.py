@@ -12,8 +12,9 @@ from tre_render import AIRLOCK_SECRETS, CHART, SECRETS, VALID_VALUES, render
 SOPS_VALUES = {k: v for k, v in VALID_VALUES.items() if k != "useExistingSecrets"} | {"secrets": SECRETS | AIRLOCK_SECRETS}
 ON = {"airlock": {"enabled": True, "dataSize": "30Gi", "backupSize": "120Gi"}, "nodeSelector": {"pool": "tre"}}
 POSTGRES, BACKUP = {"app": "airlock-postgres"}, {"app": "airlock-backup"}
-# The pods of the Network table that exist so far.
-PODS = {"airlock Postgres": POSTGRES, "airlock backup": BACKUP}
+# The pods of the Network table that exist so far, and of these the ones that this file is about.
+PODS = {"airlock Postgres": POSTGRES, "airlock backup": BACKUP, "airlock controller": {"app": "airlock-controller"}}
+OF_THE_RECORDS = ("airlock Postgres", "airlock backup")
 PASSWORDS = {"airlock_controller": "controller-password", "airlock_web": "web-password", "airlock_backup": "backup-password"}
 
 
@@ -32,7 +33,9 @@ class AirlockRecordsTest(unittest.TestCase):
         return found
 
     def test_these_objects_and_no_other(self):
+        """But those of the submission, see test_tre_airlock_submission.py."""
         objects = [(m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]) for m in self.manifests]
+        objects = [place for place in objects if place[1] != "tre-data" and place[2] != "airlock-controller"]
         records = [(kind, "tre-airlock", name) for kind, name in (
             ("CiliumNetworkPolicy", "airlock-postgres"), ("CiliumNetworkPolicy", "airlock-backup"), ("Secret", "tre-airlock-secrets"),
             ("ConfigMap", "airlock-postgres"), ("ConfigMap", "airlock-backup"), ("Issuer", "self-signed"), ("Certificate", "airlock-postgres-tls"),
@@ -55,7 +58,8 @@ class AirlockRecordsTest(unittest.TestCase):
             names, port = re.fullmatch(r"(.+), TCP (\d+)", re.sub(r" \([^)]*\)", "", cell)).groups()
             return {(*peer(PODS[name]), f"{port}/TCP") for name in re.split(", | and ", names) if name in PODS}
 
-        for name, labels in PODS.items():
+        for name in OF_THE_RECORDS:
+            labels = PODS[name]
             with self.subTest(pod=name):
                 policy, namespace, receives, connects = rows[name]
                 self.assertEqual(namespace, "`tre-airlock`")
@@ -130,7 +134,8 @@ class AirlockRecordsTest(unittest.TestCase):
         self.assertIs(self.backup["spec"]["enableServiceLinks"], True)
 
     def test_the_secrets(self):
-        values = {"controller-password": "airlockControllerPassword", "web-password": "airlockWebPassword", "backup-password": "airlockBackupPassword"}
+        values = {"controller-password": "airlockControllerPassword", "web-password": "airlockWebPassword", "backup-password": "airlockBackupPassword",
+                  "postgres-airlock-password": "postgresAirlockPassword"}  # fmt: skip
         self.assertEqual(self.one("Secret", "tre-airlock-secrets")["stringData"], {key: AIRLOCK_SECRETS[name] for key, name in values.items()})
         for m in self.manifests:
             if m["kind"] != "Secret":

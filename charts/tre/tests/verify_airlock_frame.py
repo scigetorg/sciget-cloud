@@ -4,13 +4,15 @@
 Applies what the chart renders for the airlock and asks a real API server and a
 real Cilium: no Job and no pod is admitted to `tre-run`, and no pod of the two
 namespaces connects to anything or is reached. The database of the records starts
-and gets a backup, and only the backup reaches it. Then it turns the airlock off, as
-Argo CD would, and asks the same again, and on again, with the records that stayed.
+and gets a backup, and only the backup and the controller reach it. The controller takes a
+submission from the TRE database into the records, and reaches nothing else. Then it turns
+the airlock off, as Argo CD would, and asks the same again, and on again, with the records
+that stayed.
 Last it deletes the default denies, and what was refused must work, or the refusals
 above showed nothing.
 
 Runs the oldest and the newest supported version side by side, each in one
-container. Needs Docker and Helm. Contract: docs/tre-airlock.md, units 1 and 2.
+container. Needs Docker and Helm. Contract: docs/tre-airlock.md, units 1 to 3.
 """
 import contextlib
 import json
@@ -25,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import yaml
 from docker_postgres import docker
+from test_tre_hub_files import tre_db
 from tre_render import VALID_VALUES, render
 
 # (k3s, the Cilium that runs in it). docs/tre-hub.md asks for Cilium 1.19 or later.
@@ -202,36 +205,61 @@ def expect_sealed(k3s):
 
 
 def made_by_others(postgres_image):
-    """What a cluster has besides the chart: a storage class, the Secret of the operator, and that of cert-manager."""
+    """What a cluster has besides the chart: a storage class, the Secrets of the operator, and those of cert-manager."""
     certificate = docker(
         "run", "--rm", "--entrypoint", "bash", postgres_image, "-ec",
-        "cd /tmp; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=airlock-postgres"
+        "cd /tmp; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=postgres"
         " -keyout tls.key -out tls.crt 2>/dev/null; cat tls.key tls.crt",
     )  # fmt: skip
     key, end, certificate = certificate.partition("-----END PRIVATE KEY-----\n")
 
-    def secret(name, data):
-        return {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": name, "namespace": "tre-airlock"}, "stringData": data}
+    def secret(namespace, name, data):
+        return {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": name, "namespace": namespace}, "stringData": data}
+
+    shared = {"postgres-airlock-password": secrets.token_hex(32)}
+    certificate = {"tls.key": key + end, "tls.crt": certificate}
 
     return [
         {"apiVersion": "storage.k8s.io/v1", "kind": "StorageClass", "metadata": {"name": VALID_VALUES["storageClassName"]},
          "provisioner": "rancher.io/local-path", "volumeBindingMode": "WaitForFirstConsumer"},
-        secret("tre-airlock-secrets", {f"{role}-password": secrets.token_hex(32) for role in ("controller", "web", "backup")}),
-        secret("airlock-postgres-tls", {"tls.key": key + end, "tls.crt": certificate}),
+        secret("tre-airlock", "tre-airlock-secrets", shared | {f"{role}-password": secrets.token_hex(32) for role in ("controller", "web", "backup")}),
+        secret("tre-airlock", "airlock-postgres-tls", certificate),
+        secret("tre-data", "tre-data-secrets", shared | {f"postgres-{role}-password": secrets.token_hex(32) for role in ("superuser", "owner", "broker")}),
+        secret("tre-data", "tre-postgres-tls", certificate),
     ]  # fmt: skip
 
 
-def start_records(k3s, records):
-    k3s.apply(records)
-    k3s.kubectl("-n", "tre-airlock", "rollout", "status", "statefulset/airlock-postgres", "--timeout=300s", deadline=within(310))
+def start(k3s, manifests):
+    k3s.apply(manifests)
+    for m in manifests:
+        if m["kind"] in ("StatefulSet", "Deployment"):
+            k3s.kubectl("-n", m["metadata"]["namespace"], "rollout", "status", f"{m['kind'].lower()}/{m['metadata']['name']}", "--timeout=300s",
+                        deadline=within(310))  # fmt: skip
 
 
-def records_work(k3s, records):
-    """The database starts as the chart has it, a backup that an operator starts is kept, and nobody else gets in.
+def psql(k3s, database, sql):
+    """As the superuser of one of the two servers, in its pod."""
+    namespace, name = {"tre": ("tre-data", "tre-postgres-0"), "airlock": ("tre-airlock", "airlock-postgres-0")}[database]
+    return k3s.kubectl("-n", namespace, "exec", name, "-c", "postgres", "--", "psql", "-h", "/var/run/postgresql", "-U", "postgres",
+                       "-d", database, "-v", "ON_ERROR_STOP=1", "-XqAtc", sql).split()  # fmt: skip
+
+
+def a_submission_arrives(k3s, code):
+    """As a session of an allowed user writes it. The controller finds both servers by name."""
+    person = VALID_VALUES["allowedUsers"][0]
+    psql(k3s, "tre", "INSERT INTO airlock.submission (session_role, entrypoint, purpose, code)"
+         f" VALUES ('{tre_db.role_prefix(person)}_0123abcd', 'psql', 'Counts by year for a test', '{code}')")  # fmt: skip
+    k3s.until("the submission is on record", lambda deadline: psql(
+        k3s, "airlock", f"SELECT state || ' ' || requester FROM airlock.export JOIN airlock.export_state USING (id, requester) WHERE code = '{code}'"
+    ) == ["submitted", person], seconds=60)  # fmt: skip
+    k3s.until("and gone from the TRE database", lambda deadline: psql(k3s, "tre", "SELECT count(*) FROM airlock.submission") == ["0"], seconds=30)
+
+
+def records_work(k3s):
+    """A backup that an operator starts is kept, and nobody else but the controller gets in, who gets nowhere else.
 
     Returns the hash of that backup.
     """
-    start_records(k3s, records)
     job = f"by-hand-{uuid.uuid4().hex[:6]}"
     k3s.kubectl("-n", "tre-airlock", "create", "job", job, "--from=cronjob/airlock-backup")
     selected = ["-n", "tre-airlock", "get", "jobs,pods", "-l", "app=airlock-backup", "-o", "name"]
@@ -251,36 +279,53 @@ def records_work(k3s, records):
     if f"job.batch/{job}\n" not in listed or f"pod/{job}-" not in listed:
         raise AssertionError(f"a backup that an operator started is missing in the lists of the restore: {listed}")
 
-    # The probe of the namespace, the pod outside, and one with the labels of the backup.
-    backup = pod("as-backup", "tre-airlock")
-    backup["metadata"]["labels"] = {"app": "airlock-backup"}
-    k3s.apply([backup])
-    k3s.kubectl("-n", "tre-airlock", "wait", "--for=condition=Ready", "pod/as-backup", "--timeout=120s", deadline=within(130))
+    # The probe of the namespace, the pod outside, and one with the labels of each client of the records.
+    clients = {"as-backup": "airlock-backup", "as-controller": "airlock-controller"}
+    for name, label in clients.items():
+        client = pod(name, "tre-airlock")
+        client["metadata"]["labels"] = {"app": label}
+        k3s.apply([client])
+    for name in clients:
+        k3s.kubectl("-n", "tre-airlock", "wait", "--for=condition=Ready", f"pod/{name}", "--timeout=120s", deadline=within(130))
     server, probe = k3s.address("airlock-postgres-0", "tre-airlock"), k3s.address("probe", "tre-airlock")
-    api = k3s.kubectl("get", "service", "kubernetes", "-o", "jsonpath={.spec.clusterIP}")
-    [service] = [m for m in records if m["kind"] == "Service"]
-    address = k3s.kubectl("-n", "tre-airlock", "get", "service", service["metadata"]["name"], "-o", "jsonpath={.spec.clusterIP}")
+    data, outside, controller = k3s.address("tre-postgres-0", "tre-data"), k3s.address("outside", "outside"), k3s.address("as-controller", "tre-airlock")
+
+    def service(namespace, name):
+        return k3s.kubectl("-n", namespace, "get", "service", name, "-o", "jsonpath={.spec.clusterIP}")
+
+    api, address, data_address = service("default", "kubernetes"), service("tre-airlock", "airlock-postgres"), service("tre-data", "tre-postgres")
     open_ = {("tre-airlock", "as-backup", server, "5432"), ("tre-airlock", "as-backup", address, "5432"),
+             ("tre-airlock", "as-controller", server, "5432"), ("tre-airlock", "as-controller", address, "5432"),
+             ("tre-airlock", "as-controller", data, "5432"), ("tre-airlock", "as-controller", data_address, "5432"),
              ("tre-airlock", "airlock-postgres-0", "127.0.0.1", "5432")}  # fmt: skip
     closed = {
         ("tre-airlock", "probe", server, "5432"), ("outside", "outside", server, "5432"), ("outside", "outside", address, "5432"),
+        ("tre-airlock", "probe", data, "5432"), ("outside", "outside", data, "5432"), ("tre-airlock", "as-backup", data, "5432"),
         ("tre-airlock", "as-backup", probe, "8080"), ("tre-airlock", "as-backup", api, "443"),
+        ("tre-airlock", "as-controller", probe, "8080"), ("tre-airlock", "as-controller", outside, "8080"), ("tre-airlock", "as-controller", api, "443"),
+        ("tre-airlock", "probe", controller, "8080"), ("outside", "outside", controller, "8080"),
         ("tre-airlock", "airlock-postgres-0", probe, "8080"), ("tre-airlock", "airlock-postgres-0", api, "443"),
+        ("tre-data", "tre-postgres-0", controller, "8080"),
     }  # fmt: skip
-    found = set()
-    for namespace, name, target, port in open_ | closed:
+
+    def connects(attempt):
+        namespace, name, target, port = attempt
         # Bash for the image of Postgres, which has no nc.
-        command = f"exec 3<>/dev/tcp/{target}/{port}" if name == "airlock-postgres-0" else f"nc -w 3 {target} {port} </dev/null"
-        shell = "bash" if name == "airlock-postgres-0" else "sh"
+        in_postgres = "postgres" in name
+        command = f"exec 3<>/dev/tcp/{target}/{port}" if in_postgres else f"nc -w 3 {target} {port} </dev/null"
+        shell = "bash" if in_postgres else "sh"
         output = k3s.kubectl("-n", namespace, "exec", name, "--", shell, "-c",
                              f"if timeout 4 {shell} -c '{command}' >/dev/null 2>&1; then echo probe-connected; else echo probe-refused; fi")  # fmt: skip
-        if "probe-connected" in output:
-            found.add((namespace, name, target, port))
-        elif "probe-refused" not in output:
+        if ("probe-connected" in output) == ("probe-refused" in output):
             raise AssertionError(f"{name} did not say whether it connected: {output!r}")
+        return "probe-connected" in output
+
+    attempts = sorted(open_ | closed)
+    with ThreadPoolExecutor(4) as pool:
+        found = {attempt for attempt, works in zip(attempts, pool.map(connects, attempts)) if works}
     if found != open_:
-        raise AssertionError(f"the way to the records: open {sorted(found - open_)}, closed {sorted(open_ - found)}")
-    k3s.kubectl("-n", "tre-airlock", "delete", "pod", "as-backup")
+        raise AssertionError(f"the ways of the airlock: open {sorted(found - open_)}, closed {sorted(open_ - found)}")
+    k3s.kubectl("-n", "tre-airlock", "delete", "pod", *clients)
     return recorded[1]
 
 
@@ -289,8 +334,8 @@ def claims(k3s):
     return {claim["metadata"]["name"]: (claim["metadata"]["uid"], claim["spec"].get("volumeName")) for claim in listed}
 
 
-def turn_off(k3s, manifests):
-    """Argo CD deletes what is no longer rendered, unless it says Prune=false."""
+def turn_off(k3s, manifests, others):
+    """Argo CD deletes what is no longer rendered, unless it says Prune=false, and applies the others."""
     for m in reversed(manifests):
         options = m["metadata"].get("annotations", {}).get("argocd.argoproj.io/sync-options", "").split(",")
         if "Prune=false" not in options:
@@ -298,19 +343,30 @@ def turn_off(k3s, manifests):
                         deadline=within(160))  # fmt: skip
     k3s.until("the pods of the airlock are gone", lambda deadline: "airlock-" not in k3s.kubectl(
         "-n", "tre-airlock", "get", "pods", "-o", "name", deadline=deadline), seconds=150)  # fmt: skip
+    start(k3s, others)
+    if psql(k3s, "tre", "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'tre_airlock'") != ["f"]:
+        raise AssertionError("the login of the controller is still there")
 
 
 def verify(image, cilium):
-    on = render(VALID_VALUES | {"airlock": {"enabled": True}})
-    off = render(VALID_VALUES)
-    added = [m for m in on if m not in off]
-    added.sort(key=lambda m: int(m["metadata"].get("annotations", {}).get("argocd.argoproj.io/sync-wave", 0)))
-    frame = [m for m in added if m["kind"] in ("Namespace", "ResourceQuota") or m["metadata"]["name"] == "default-deny"]
+    def place(m):
+        return m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]
+
+    def wave(m):
+        return int(m["metadata"].get("annotations", {}).get("argocd.argoproj.io/sync-wave", 0))
+
     # There is no cert-manager here.
-    records = [m for m in added if m not in frame and m["kind"] not in ("Issuer", "Certificate")]
+    on, off = ([m for m in sorted(render(VALID_VALUES | {"airlock": {"enabled": enabled}}), key=wave) if m["kind"] not in ("Issuer", "Certificate")]
+               for enabled in (True, False))  # fmt: skip
+    before = {place(m) for m in off}
+    added = [m for m in on if place(m) not in before]
+    frame = [m for m in added if m["kind"] in ("Namespace", "ResourceQuota") or m["metadata"]["name"] == "default-deny"]
+    records = [m for m in added if m not in frame]
+    # The TRE database, which gets another peer and another bootstrap.
+    data, data_off = ([m for m in manifests if "tre-data" in place(m)] for manifests in (on, off))
     [postgres_image] = {m["spec"]["template"]["spec"]["containers"][0]["image"] for m in records if m["kind"] == "StatefulSet"}
     with cluster(image, cilium) as k3s:
-        k3s.apply(frame)
+        k3s.apply([*(m for m in data if m["kind"] == "Namespace"), *frame])
         nothing_is_admitted(k3s)
 
         # The probes. The one in tre-run needs a quota of the test's own, which the chart's then replaces.
@@ -325,27 +381,29 @@ def verify(image, cilium):
         expect_sealed(k3s)
 
         k3s.apply(made_by_others(postgres_image))
-        backup = records_work(k3s, records)
+        start(k3s, [*data, *records])
+        a_submission_arrives(k3s, "SELECT 1")
+        backup = records_work(k3s)
         expect_sealed(k3s)
         volumes = claims(k3s)
         if set(volumes) != {"airlock-postgres-data", "airlock-backup"}:
             raise AssertionError(f"not the two claims: {volumes}")
 
-        turn_off(k3s, [*frame, *records])
+        turn_off(k3s, [*frame, *records], data_off)
         nothing_is_admitted(k3s)
         expect_sealed(k3s)
-        start_records(k3s, records)
-        kept = k3s.kubectl("-n", "tre-airlock", "exec", "airlock-postgres-0", "-c", "postgres", "--", "psql", "-h", "/var/run/postgresql",
-                           "-U", "postgres", "-d", "airlock", "-XAtc", "SELECT encode(sha256, 'hex') FROM airlock.backup")  # fmt: skip
-        if backup not in kept.split():
+        start(k3s, [*data, *records])
+        kept = psql(k3s, "airlock", "SELECT encode(sha256, 'hex') FROM airlock.backup")
+        if backup not in kept:
             raise AssertionError(f"the note of the backup {backup} is gone: {kept}")
+        a_submission_arrives(k3s, "SELECT 2")
         if claims(k3s) != volumes:
             raise AssertionError(f"the volumes did not stay: {volumes} before, {claims(k3s)} after")
 
         for namespace in NAMESPACES:
             k3s.kubectl("-n", namespace, "delete", "ciliumnetworkpolicy", "default-deny")
         k3s.until("all connections work without the default denies", lambda deadline: all(connections(k3s, deadline).values()), seconds=60)
-    return f"OK: the frame of the airlock holds and its records stay in {image.partition('@')[0]} with Cilium {cilium}, on, off and on again."
+    return f"OK: the frame of the airlock holds, a submission arrives and the records stay in {image.partition('@')[0]} with Cilium {cilium}, on, off and on again."
 
 
 def main():

@@ -492,7 +492,7 @@ async def main():
     valid_until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)
     as_the_broker = connect("tre_broker", PASSWORD)
     for statement in tre_db.create_statements(
-            legacy, tre_db.scram_verifier(legacy_password), valid_until, LIMITS):
+            legacy, tre_db.scram_verifier(legacy_password), valid_until, LIMITS, [tre_db.READER_ROLE]):
         execute(as_the_broker, statement)
     session = connect(legacy, legacy_password)
     check("the reaper leaves a role of the old form while its pod runs", await hub.reap(pods("henry")) == {})

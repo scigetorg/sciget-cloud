@@ -9,8 +9,13 @@ export LC_ALL=C
 : "${TRE_SUPERUSER_PASSWORD:?}" "${TRE_OWNER_PASSWORD:?}" "${TRE_BROKER_PASSWORD:?}"
 : "${TRE_DATA_CLASSIFICATION:?}" "${TRE_TEST_FIXTURE:?}"
 
-for name in TRE_SUPERUSER_PASSWORD TRE_OWNER_PASSWORD TRE_BROKER_PASSWORD; do
-  if [[ ! ${!name} =~ ^[[:graph:]]{32,}$ ]]; then
+names=(TRE_SUPERUSER_PASSWORD TRE_OWNER_PASSWORD TRE_BROKER_PASSWORD)
+# The chart sets this only while the airlock is on.
+if [ "${TRE_AIRLOCK:-}" = true ]; then
+  names+=(TRE_AIRLOCK_PASSWORD)
+fi
+for name in "${names[@]}"; do
+  if [[ ! ${!name:-} =~ ^[[:graph:]]{32,}$ ]]; then
     echo "$name must have at least 32 characters and no space or line break" >&2
     exit 1
   fi
@@ -56,3 +61,8 @@ psql --no-psqlrc --quiet --set=ON_ERROR_STOP=1 --dbname=tre --file="$sql/databas
 if [ "$TRE_TEST_FIXTURE" = true ]; then
   psql --no-psqlrc --quiet --set=ON_ERROR_STOP=1 --dbname=tre --file="$sql/fixture.sql"
 fi
+airlock=airlock_off.sql
+if [ "${TRE_AIRLOCK:-}" = true ]; then
+  airlock=airlock.sql
+fi
+psql --no-psqlrc --quiet --set=ON_ERROR_STOP=1 --single-transaction --dbname=tre --file="$sql/$airlock"

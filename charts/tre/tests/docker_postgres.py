@@ -34,6 +34,7 @@ class Server:
     name: str
     network: str
     files: pathlib.Path
+    settings: pathlib.Path  # the environment of the bootstrap, a line for each variable
     bootstrap_log: str
     data: str  # the name of the data volume
     temp: str  # the name of the volume for temporary files
@@ -50,11 +51,13 @@ def postgres(image, passwords):
         "TRE_DATA_CLASSIFICATION": "synthetic-and-open-only",
         "TRE_TEST_FIXTURE": "true",
     }
-    env = [arg for key, value in settings.items() for arg in ("-e", f"{key}={value}")]
     with tempfile.TemporaryDirectory() as scratch:
         files = pathlib.Path(scratch) / "files"
         shutil.copytree(CHART / "files", files)
         make_readable(pathlib.Path(scratch))
+        # Not as arguments: a command that fails is printed.
+        environment = pathlib.Path(scratch) / "bootstrap.env"
+        environment.write_text("".join(f"{key}={value}\n" for key, value in settings.items()))
         server_args = [
             "--user", "999:999", "--cap-drop", "ALL", "--read-only",
             "--security-opt", "no-new-privileges", "--entrypoint", "bash",
@@ -88,7 +91,7 @@ def postgres(image, passwords):
                    "chown 999:999 /d; cd /t; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256"
                    " -nodes -days 2 -subj /CN=tre-postgres -keyout tls.key -out tls.crt 2>/dev/null;"
                    " chown 0:999 tls.*; chmod 0440 tls.*")  # fmt: skip
-            bootstrap = ["--rm", "--network", "none", "-v", f"{temp}:/temp", *server_args, *env, image,
+            bootstrap = ["--rm", "--network", "none", "-v", f"{temp}:/temp", *server_args, "--env-file", environment, image,
                          "/opt/tre-postgres/bootstrap.sh"]  # fmt: skip
             log = "".join(docker("run", *bootstrap) for _ in range(2))
             mounts = [
@@ -99,7 +102,7 @@ def postgres(image, passwords):
             docker("run", "-d", "--name", run, "--network", run, "--network-alias",
                    "tre-postgres.tre-data.svc.cluster.local", *start)  # fmt: skip
             wait_until_ready(run)
-            yield Server(run, run, files, log, data, temp, bootstrap, start)
+            yield Server(run, run, files, environment, log, data, temp, bootstrap, start)
         finally:
             for command in (["rm", "-f", run, f"{run}-hold"], ["volume", "rm", data, audit, temp, tls], ["network", "rm", run]):
                 subprocess.run(["docker", *command], capture_output=True, check=False)

@@ -52,3 +52,25 @@ and GB, which are powers of two as well. */}}
 {{- $unit := regexFind "[A-Z]" . -}}
 {{- mul $number (get (dict "M" 1 "G" 1024 "T" 1048576) $unit) -}}
 {{- end -}}
+
+{{/* An egress rule to the DNS server, for names of the cluster only. */}}
+{{- define "tre.clusterDns" }}
+- toEndpoints:
+    - matchLabels:
+        k8s:io.kubernetes.pod.namespace: kube-system
+        k8s-app: kube-dns
+  toPorts:
+    - ports:
+        - { port: "53", protocol: UDP }
+        - { port: "53", protocol: TCP }
+      rules:
+        dns:
+          # Any name in the cluster domain, at any depth (Cilium 1.19 or later),
+          # so that a name with a search domain appended gets a proper answer.
+          - matchPattern: "**.cluster.local"
+{{- end -}}
+
+{{/* A constant of docs/tre-airlock.md, for each pod of tre-airlock. */}}
+{{- define "tre.airlockResources" -}}
+{{- dict "requests" (dict "cpu" "100m" "memory" "256Mi") "limits" (dict "cpu" "1" "memory" "1Gi") | toJson -}}
+{{- end -}}

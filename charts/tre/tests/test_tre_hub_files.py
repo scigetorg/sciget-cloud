@@ -292,8 +292,9 @@ class SessionPodTest(unittest.IsolatedAsyncioTestCase):
 LIMITS = {"connectionLimit": 5, "statementTimeout": "30min", "tempFileLimit": "512MB"}
 
 
-def fake_database(test, broker, *roles, live=(), spent=()):
+def fake_database(test, broker, *roles, live=(), spent=(), airlock=False):
     """`roles` are the rows of the reaper's query, `live` one user's roles, `spent` those to drop.
+    With the airlock on, the broker may give the group that submits.
 
     Returns the roles it disables.
     """
@@ -303,6 +304,8 @@ def fake_database(test, broker, *roles, live=(), spent=()):
         statement = str(cursor.execute.call_args.args[0])
         if "rolvaliduntil <= now()" in statement:
             return roles
+        if "MEMBER WITH ADMIN OPTION" in statement:
+            return [("tre_submitter",)] * airlock
         return [(role,) for role in (spent if "NOT rolcanlogin" in statement else live)]
 
     cursor.fetchall.side_effect = rows
@@ -386,6 +389,23 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"TRE session closed: user=alice role={prefix},{prefix}_2", logs.output[0])
         self.assertEqual(self.cursor.execute.call_args.args[1], (prefix,))
 
+    async def test_a_session_may_submit_while_the_airlock_is_on(self):
+        """Its role is a member of both groups before it can log in, and loses both before it is dropped."""
+        composed = mock.Mock()
+        composed.SQL.side_effect = lambda text: mock.Mock(format=text.format, join=text.join)
+        composed.Identifier.side_effect = composed.Literal.side_effect = str
+        for airlock, groups in ((True, ["tre_reader", "tre_submitter"]), (False, ["tre_reader"])):
+            broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
+            fake_database(self, broker, spent=["tre_s_a"], airlock=airlock)
+            with mock.patch.object(tre_db, "sql", composed):
+                role = (await broker.open_session("alice")).role
+                await broker.reap(mock.AsyncMock(return_value=set()))
+            statements = [str(call.args[0]) for call in self.cursor.execute.call_args_list]
+            [given] = [place for place, text in enumerate(statements) if text.startswith("GRANT tre_reader")]
+            self.assertEqual(statements[given], f"GRANT {', '.join(groups)} TO {role} WITH INHERIT TRUE, SET FALSE")
+            self.assertIn(f"ALTER ROLE {role} WITH LOGIN", statements[given + 1])
+            self.assertEqual([text for text in statements if text.startswith("REVOKE")], [f"REVOKE {group} FROM tre_s_a" for group in groups])
+
     async def test_spent_roles_are_dropped_and_one_failure_keeps_no_other(self):
         broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
         fake_database(self, broker, spent=["tre_s_a", "tre_s_b", "tre_s_c"])
@@ -407,7 +427,7 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await broker.reap(mock.AsyncMock(return_value=set())), {})
         self.assertEqual(list(dropped), ["tre_s_a", "tre_s_b", "tre_s_c"])
         # What a role gave itself as default privileges would keep it from being dropped.
-        self.assertEqual(dropped["tre_s_a"], [
+        self.assertEqual(dropped["tre_s_a"][1:], [
             "REVOKE tre_reader FROM tre_s_a",
             "GRANT tre_s_a TO tre_broker WITH INHERIT TRUE, SET FALSE",
             "DROP OWNED BY tre_s_a",

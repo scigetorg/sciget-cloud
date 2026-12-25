@@ -61,7 +61,8 @@ class Airlock:
 
     def serve(self, data="data"):
         """The server without a bootstrap."""
-        docker("run", "-d", "--name", self.name, "--network", self.name, "--network-alias", HOST, *self.server_args(data),
+        docker("run", "-d", "--name", self.name, "--network", self.name, "--network-alias", HOST,
+               "--network-alias", f"{HOST}.tre-airlock.svc.cluster.local", *self.server_args(data),
                "--entrypoint", "postgres", self.image, "-c", "config_file=/opt/airlock-postgres/postgresql.conf")  # fmt: skip
         docker("exec", self.name, "bash", "-c",
                "for i in $(seq 120); do pg_isready -q -h /var/run/postgresql && exit; sleep 0.25; done; exit 1")  # fmt: skip

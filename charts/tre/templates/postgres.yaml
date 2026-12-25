@@ -2,6 +2,11 @@
 {{- range $path, $bytes := .Files.Glob "files/postgres/*" }}
 {{- $_ := set $files (base $path) (toString $bytes) }}
 {{- end }}
+{{- if .Values.airlock.enabled }}
+{{- $files = omit $files "airlock_off.sql" }}
+{{- else }}
+{{- $files = omit $files "airlock.sql" }}
+{{- end }}
 {{- $settings := list "postgresql.conf" "pg_hba.conf" }}
 apiVersion: v1
 kind: ConfigMap
@@ -122,7 +127,11 @@ spec:
       annotations:
         checksum/files: {{ toJson $files | sha256sum }}
         {{- if not .Values.useExistingSecrets }}
-        checksum/secrets: {{ pick .Values.secrets "postgresSuperuserPassword" "postgresOwnerPassword" "postgresBrokerPassword" | mustToJson | sha256sum }}
+        {{- $passwords := pick .Values.secrets "postgresSuperuserPassword" "postgresOwnerPassword" "postgresBrokerPassword" }}
+        {{- if .Values.airlock.enabled }}
+        {{- $_ := set $passwords "postgresAirlockPassword" .Values.secrets.postgresAirlockPassword }}
+        {{- end }}
+        checksum/secrets: {{ $passwords | mustToJson | sha256sum }}
         {{- end }}
     spec:
       automountServiceAccountToken: false
@@ -151,6 +160,15 @@ spec:
                 secretKeyRef:
                   name: tre-data-secrets
                   key: {{ $key }}
+            {{- end }}
+            {{- if .Values.airlock.enabled }}
+            - name: TRE_AIRLOCK
+              value: "true"
+            - name: TRE_AIRLOCK_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: tre-data-secrets
+                  key: postgres-airlock-password
             {{- end }}
             - name: TRE_DATA_CLASSIFICATION
               value: {{ .Values.dataClassification | quote }}

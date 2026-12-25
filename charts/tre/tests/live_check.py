@@ -23,7 +23,8 @@ The file has these parts, in this order: the contract, the programs that run in
 the cluster, reporting, kubectl and parsing, what the network sweep tries, the
 network policies, the configuration of Alloy, the session and the logs, the
 checks, and main().
-Contract: docs/tre-hub.md, "Tests".
+Contract: docs/tre-hub.md, "Tests", and with the airlock on test 3 of
+docs/tre-airlock.md, "Live tests".
 """
 import argparse
 import collections
@@ -54,6 +55,10 @@ USERNAME = "hub.jupyter.org/username"
 X11 = "/tmp/.X11-unix"
 DENIED = "42501"  # insufficient_privilege
 CANCELED = "57014"  # query_canceled
+USED_UP = "2200H"  # sequence_generator_limit_exceeded
+# docs/tre-airlock.md: attempts to submit between two resets of the budget, and how long a test waits for one.
+BUDGET = 100
+BUDGET_IS_BACK = 120
 # The hub looks at the statements each minute, and a pass can be late.
 CANCEL_GRACE = 120
 # The hub issues the role before it creates the pod, and clocks differ.
@@ -78,6 +83,7 @@ GATE = {"app": "tre-gate"}
 DATABASE = {"app": "tre-postgres"}
 DATABASE_PORT = 5432
 LOAD_JOB = {"app": "tre-load-job"}
+AIRLOCK = {NAMESPACE: "tre-airlock", "app": "airlock-controller"}
 SOLVER = {"acme.cert-manager.io/http01-solver": "true"}
 
 # Ports that only a privileged process can bind, on both families.
@@ -772,11 +778,12 @@ def identity_providers(config):
     return list(dict.fromkeys(found))
 
 
-def expected_policies(controller, providers, identity):
+def expected_policies(controller, providers, identity, airlock=None):
     """{namespace: {name: spec}}, the Network table of docs/tre-hub.md as charts/tre writes it.
 
-    `controller` is the namespace of the ingress controller, and `identity` the
-    labels of the identity provider's pods when it is in the cluster.
+    `controller` is the namespace of the ingress controller, `identity` the labels of
+    the identity provider's pods when it is in the cluster, and `airlock` what
+    airlock_state() says.
     """
     traefik = {NAMESPACE: controller, "app.kubernetes.io/name": "traefik"}
     database = {NAMESPACE: "tre-data"} | DATABASE
@@ -815,7 +822,7 @@ def expected_policies(controller, providers, identity):
         "tre-data": {
             "default-deny": deny,
             "postgres": policy(DATABASE, ingress=[admits("fromEndpoints", [
-                {NAMESPACE: "tre"} | SESSION_LABELS, {NAMESPACE: "tre"} | HUB, LOAD_JOB], ["5432"])]),
+                {NAMESPACE: "tre"} | SESSION_LABELS, {NAMESPACE: "tre"} | HUB, LOAD_JOB, *([AIRLOCK] if airlock else [])], ["5432"])]),
             "load-job": policy(LOAD_JOB, egress=[admits("toEndpoints", [DATABASE], ["5432"])]),
         },
     }  # fmt: skip
@@ -1296,12 +1303,21 @@ def check_identity_labels(report, pods, providers, labels):
     return all(right)
 
 
+def airlock_state():
+    """None while the airlock is off, or whether it is "on" or "draining", from the controller's Deployment."""
+    for deployment in get("deployments.apps", "-n", "tre-airlock"):
+        if deployment["metadata"]["name"] == "airlock-controller":
+            [container] = deployment["spec"]["template"]["spec"]["containers"]
+            return "draining" if {"name": "AIRLOCK_DRAIN", "value": "false"} not in container["env"] else "on"
+    return None
+
+
 def check_policies(report, pods, config):
     live = {namespace: {p["metadata"]["name"]: p for p in get("ciliumnetworkpolicies.cilium.io", "-n", namespace)}
             for namespace in POLICIES}  # fmt: skip
     providers, controller = identity_providers(config), ingress_namespace(live["tre"])
     identity = identity_labels(live["tre"], providers)
-    expected = expected_policies(controller, providers, identity)
+    expected = expected_policies(controller, providers, identity, airlock_state())
 
     # These two are not in the configuration of the hub. They are from the policies
     # that are compared below, so the comparison counts only when they are right.
@@ -1600,10 +1616,13 @@ def check_database(report, session, user, limits, marker):
         report.check("the role expires with the session", times and deadline
                      and int(times[2]) < int(times[1]) <= deadline + CLOCK_TOLERANCE,
                      f"the role: {lifetime}, the pod: started {start}, may run {seconds} s")  # fmt: skip
-    with report.trying("the role can write to no schema and no table"):
+    with report.trying("the role can write to no schema"):
         rights = json.loads(writable["out"] or "null")
-        report.check("the role can write to no schema and no table", rights and rights["tables"] > 0 and not (
-            rights["database"] or rights["schemas"] or rights["write"]), writable)  # fmt: skip
+        # The one exception, which check_submission looks at. A session from before the airlock was on does not have it.
+        submission = ["airlock.submission"] if airlock_state() else []
+        report.check("the role can write to no schema and " + ("to no table but airlock.submission" if submission else "no table"),
+                     rights and rights["tables"] > 0 and not (rights["database"] or rights["schemas"]) and rights["write"] == submission,
+                     f"{writable}{'; a session has the right to submit when it was started after the airlock was turned on' * bool(submission)}")  # fmt: skip
 
     # Harmless also where one is let through: no row matches, and all is rolled back.
     refused = {
@@ -1654,6 +1673,53 @@ def check_database(report, session, user, limits, marker):
             report.check(f"the audit log has {what} under the role", {r for r, _ in records} == {role}
                          and any(re.search(record, found) for _, found in records),
                          f"records of its kind: none; roles: {[r for r, _ in records]}")  # fmt: skip
+
+
+def check_submission(report, session, marker):
+    """Test 3 of docs/tre-airlock.md. Every insert is rolled back, so nothing is submitted, but each counts for the budget."""
+    state = airlock_state()
+    if not state:
+        report.skip("the session can submit to the airlock, and nothing else there", "the airlock is off")
+        return
+    columns, values = "entrypoint, purpose, code", f"'psql', '{marker}, rolled back', 'SELECT 1'"
+    insert = f"INSERT INTO airlock.submission ({columns}) VALUES ({values})"
+    [answer] = session.sql(insert)
+    # A budget that somebody has used up is no fault of the grant.
+    report.check("the session inserts into airlock.submission", not answer["error"] or sql_state(answer["error"]) == USED_UP, answer)
+    refused = {
+        "read the submissions": "SELECT count(*) FROM airlock.submission",
+        "read its own": "SELECT code FROM airlock.submission WHERE session_role = current_user",
+        "get the id back": f"{insert} RETURNING id",
+        **{f"set {column}": f"INSERT INTO airlock.submission ({columns}, {column}) VALUES ({values}, {value})" for column, value in (
+            ("id", "gen_random_uuid()"), ("session_role", "current_user"), ("submitted_at", "now()"))},
+        "change one": "UPDATE airlock.submission SET code = code WHERE false",
+        "delete one": "DELETE FROM airlock.submission WHERE false",
+        "lock the table": "LOCK TABLE airlock.submission IN ACCESS SHARE MODE",
+        "set the budget back": "SELECT airlock.reset_budget()",
+        "read when that was": "SELECT at FROM airlock.budget_reset",
+        "create a table in the schema": "CREATE TABLE airlock.tre_live_check (a int)",
+        "become tre_submitter": "SET ROLE tre_submitter",
+    }  # fmt: skip
+    for what, answer in zip(refused, session.sql(*refused.values()), strict=True):
+        report.check(f"refused: the session may not {what}", sql_state(answer["error"]) == DENIED, answer)
+
+    if state == "draining":
+        report.skip("the budget of submissions is used up, and is back within two minutes", "the airlock drains, so nothing sets it back")
+        return
+    use_up = f"INSERT INTO airlock.submission ({columns}) SELECT {values} FROM generate_series(1, {BUDGET})"
+    for _ in range(3):  # It can be set back between the two.
+        _, answer = session.sql(use_up, insert)
+        if sql_state(answer["error"]) == USED_UP:
+            break
+    if not report.check("after the budget is used up with undone inserts, the next one fails", sql_state(answer["error"]) == USED_UP, answer):
+        return
+    began = time.monotonic()
+    for _ in range(BUDGET_IS_BACK // 5):
+        time.sleep(5)
+        [answer] = session.sql(insert)
+        if not answer["error"] or time.monotonic() - began > BUDGET_IS_BACK:
+            break
+    report.check(f"and it works again within two minutes ({time.monotonic() - began:.0f} s)", not answer["error"], answer)
 
 
 def check_password(report, session, user):
@@ -1846,6 +1912,7 @@ def main():
         "Network from inside the session (tests 2 and 3)": lambda: check_network(report, session, args.host, pods),
         "Credentials, stream and routes (tests 3, 4 and 5)": lambda: check_inside(report, session, marker),
         "Database (test 6)": lambda: check_database(report, session, args.user, limits, marker),
+        "Submission to the airlock (test 3 of docs/tre-airlock.md)": lambda: check_submission(report, session, marker),
         "The password in the logs (test 6)": lambda: check_password(report, session, args.user),
         "Workspace (test 8)": lambda: check_storage(report, session, args.user, config["storageClassName"], marker),
         "Statement limit (test 6)": lambda: check_time_limit(report, session, limits, marker),
