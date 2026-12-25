@@ -17,7 +17,7 @@ import threading
 import time
 
 import psycopg2
-from airlock_runs import Reaper, sweep
+from airlock_runs import Reaper, session_of, sweep
 from tre_db import connect, role_prefix
 
 CONFIG = pathlib.Path("/etc/airlock-controller/config.json")
@@ -83,9 +83,10 @@ class Controller:
         # Open between two passes. Every statement is its own transaction, so when a call
         # has returned it is committed, and no snapshot is kept open.
         self.records = self.tre = None
-        # Set from the first pass that this controller may make. The reaper goes by it, and
-        # goes on when the records are down.
+        # For the reaper. Set while no other controller was seen with the lock since this one had
+        # it, and which connection to the records got the lock.
         self.at_work = threading.Event()
+        self.lock_holder = None
         # The submissions that stay for an operator, each logged once.
         self.refused = set()
 
@@ -115,6 +116,7 @@ class Controller:
                     records.close()
                     self.at_work.clear()
                     return False
+            self.lock_holder = session_of(records)
             self.records = records
             self.at_work.set()
         with self.records.cursor() as records:
@@ -192,7 +194,7 @@ def main():
     loaded = CONFIG.read_bytes()
     controller = Controller(json.loads(loaded), read_passwords(os.environ), os.environ["AIRLOCK_DRAIN"] == "true")
     log.info("controller starts: drain=%s", controller.drain)
-    reaper = Reaper(controller.connect, controller.settings["statementTimeout"])
+    reaper = Reaper(controller.connect, lambda: controller.lock_holder, controller.settings["statementTimeout"])
     threads = [threading.Thread(target=controller.run_forever, daemon=True),
                threading.Thread(target=reaper.run_forever, args=(controller.at_work,), daemon=True)]  # fmt: skip
     for thread in threads:

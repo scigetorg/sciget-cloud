@@ -22,6 +22,9 @@ PLAN = re.compile(r"duration: \d+\.\d+ ms  plan:\n(.*)", re.ASCII | re.DOTALL)
 STATEMENT = "statement: "
 CLAIM = re.compile(r"SELECT airlock\.start_run\('([0-9a-f-]{36})', ([1-9][0-9]*), '(psql|python3)', '([0-9a-f]{64})'\)")
 COLLECTION = re.compile(r"INSERT INTO airlock\.collection \(pod_uid, files\) VALUES \('([0-9a-f-]{36})', ([1-9]|10)\)")
+# The plan of the collection, as the server writes it for a role without settings of its own.
+COST = r"\(cost=\d+\.\d\d\.\.\d+\.\d\d rows=\d+ width=\d+\)"
+COLLECTED = re.compile(rf"Query Text: (.*)\nInsert on collection  {COST}\n  ->  Result  {COST}", re.ASCII)
 OUTPUTS = "COPY airlock.output (name, content) FROM STDIN"
 
 SPACE = " \t\n\r\f\v"
@@ -254,8 +257,17 @@ def check_claim(statements, pod_uid):
     claim = CLAIM.fullmatch(text)
     if not claim or claim[1] != pod_uid:
         raise Refused("the run did not begin with its claim")
-    if len(plans) != 1 or json.loads(plans[0])["Query Text"] != text:
+    if len(plans) != 1 or not is_plan_of(claim, json.loads(plans[0])):
         raise Refused("the claim did not succeed")
+
+
+def is_plan_of(claim, explained):
+    """Whether it says that this claim ran to its end: one call, of this function with these values."""
+    pod, generation, entrypoint, code = claim.groups()
+    top = explained.get("Plan", {})
+    return (explained.get("Query Text") == claim[0] and top.get("Node Type") == "Result" and "Plans" not in top
+            and top.get("Actual Rows") == top.get("Actual Loops") == 1
+            and top.get("Output") == [f"airlock.start_run('{pod}'::uuid, {generation}, '{entrypoint}'::text, '{code}'::text)"])
 
 
 def check_collector(statements, pod_uid):
@@ -267,6 +279,9 @@ def check_collector(statements, pod_uid):
         raise Refused("the collector sent something else")
     if [len(plans) for _, _, plans in statements] != [0, 1, 0, 0]:
         raise Refused("the collector has a plan too many or too few")
+    plan = COLLECTED.fullmatch(statements[1][2][0])
+    if not plan or plan[1] != texts[1]:
+        raise Refused("the plan of the collector is not that of its insert")
 
 
 def judge(evidence, execution, addresses, pod_uid):

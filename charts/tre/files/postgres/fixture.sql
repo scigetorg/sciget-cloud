@@ -1,10 +1,13 @@
 -- GENERATED TEST DATA. Every row is made up by generate_series and describes
 -- nobody. Loaded only when postgres.testFixture is true and no CDM exists yet, in
--- one transaction with the airlock's file, which looks at `fixture_made`.
+-- one transaction with the airlock's file, which looks at `fixture_alone`: whether the
+-- data schemas had nothing to read but the table that the bootstrap keeps there.
 \set VERBOSITY terse
-SELECT to_regclass('cdm.person') IS NULL AS empty_cdm \gset
+SELECT to_regclass('cdm.person') IS NULL AS empty_cdm,
+  NOT EXISTS (SELECT FROM pg_class WHERE relnamespace IN ('cdm'::regnamespace, 'vocab'::regnamespace)
+    AND relkind IN ('r', 'p', 'v', 'm', 'f') AND oid <> 'cdm.tre_metadata'::regclass) AS nothing_else \gset
 \if :empty_cdm
-\set fixture_made yes
+\set fixture_alone :nothing_else
 INSERT INTO cdm.tre_metadata (key, value) VALUES ('test_fixture', 'generated')
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();
 SET LOCAL ROLE tre_owner;

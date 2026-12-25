@@ -5,8 +5,10 @@ sockets of both servers, with the audit volume and the processes of the TRE data
 no Job: this container is the pod, and the tests make the rows of the records themselves.
 """
 import contextlib
+import ctypes
 import datetime
 import json
+import logging
 import os
 import pathlib
 import re
@@ -38,7 +40,27 @@ MINUTE = datetime.timedelta(minutes=1)
 # Every wait of these tests ends.
 WAIT = 30
 
+# In an output of a run and in the text of each error that a case makes up: in no line of a log.
+OUTPUT = "OUTPUT-MARKER"
+
 failures = []
+
+
+class Said(logging.Handler):
+    """What the controller's code logged in these cases, as it is written."""
+
+    def __init__(self):
+        super().__init__()
+        self.lines = []
+        self.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+
+    def emit(self, record):
+        self.lines.append(self.format(record))
+
+
+SAID = Said()
+airlock_runs.log.addHandler(SAID)
+airlock_runs.log.setLevel(logging.INFO)
 
 
 def check(what, passed, found=""):
@@ -86,6 +108,8 @@ def one(sql, *values, connection=None):
     return rows(sql, *values, connection=connection)[0][0]
 
 
+# As if this were the connection of a controller that holds the lock.
+HOLDER = controller().connect("records")
 ADDRESS = one("SELECT host(inet_client_addr())", connection=AIRLOCK)
 
 
@@ -121,6 +145,8 @@ class Run:
         self.execution = uuid.uuid4().hex
         self.pod = str(uuid.uuid4())
         self.reader, self.writer = "tre_r_" + self.execution, "tre_w_" + self.execution
+        # How many logins of either role succeeded.
+        self.connections = 0
         if recorded:
             person = "person-" + self.execution
             # At once: a controller that runs fails what waits of a person who is not in its list.
@@ -135,17 +161,21 @@ class Run:
             AIRLOCK.commit()
 
     def read(self, **options):
-        return login(self.reader, self.passwords[0], **options)
+        return self._counted(login(self.reader, self.passwords[0], **options))
 
     def write(self, **options):
-        return login(self.writer, self.passwords[1], **options)
+        return self._counted(login(self.writer, self.passwords[1], **options))
+
+    def _counted(self, connection):
+        self.connections += 1
+        return connection
 
     def claim(self, connection=None, generation=None, pod=None):
         """As the launcher, with a connection for this alone."""
         with contextlib.closing(connection or self.read()) as own:
             rows(f"SELECT airlock.start_run('{pod or self.pod}', {generation or newest()}, 'psql', '{'0' * 64}')", connection=own)
 
-    def collect(self, files=1, name="counts.csv", content="a,b", pod=None):
+    def collect(self, files=1, name="counts.csv", content=OUTPUT, pod=None):
         """As the collector."""
         with contextlib.closing(self.write()) as own, own.cursor() as cursor:
             cursor.execute("BEGIN")
@@ -265,6 +295,19 @@ def roles():
                 kept = rows("SELECT rolcanlogin, pg_has_role(oid, 'tre_reader', 'USAGE') FROM pg_roles WHERE rolname = %s", theirs) == [(True, True)]
                 # REVOKE of what somebody else granted is a warning.
                 check(f"{maker} cannot change a role of the other: {sql.format('...')}", kept and (sql.startswith("REVOKE") or (found or "").startswith("42501")), found)
+        # Postgres looks at the group only when one is granted. So the names of the groups are what holds here.
+        for maker, connection, theirs, own, others in (
+            ("the hub's broker", broker, run.reader, ("tre_reader", "tre_submitter"), ("tre_runner", "tre_run_writer")),
+            ("tre_airlock", AIRLOCK, session, ("tre_reader", "tre_runner", "tre_run_writer"), ("tre_submitter",)),
+        ):  # fmt: skip
+            for group in own:
+                found = error(lambda: rows(f"GRANT {group} TO {theirs}", connection=connection))
+                check(f"{maker} could give its group {group} to a role of the other", found is None and one("SELECT pg_has_role(%s, %s, 'MEMBER')", theirs, group), found)
+                rows(f"REVOKE {group} FROM {theirs}", connection=connection)
+            for group in others:
+                refused(f"{maker} may not give {group}, a group of the other", "42501", lambda: rows(f"GRANT {group} TO {theirs}", connection=connection))
+            held = {group for [group] in rows("SELECT pg_get_userbyid(roleid)::text FROM pg_auth_members WHERE member = %s::regrole", theirs)}
+            check(f"which leaves the role its own groups, given by its maker: {maker}", held == ({"tre_reader", "tre_runner"} if theirs == run.reader else {"tre_reader"}), held)
         rows(f"DROP ROLE {session}", connection=broker)
     drop(run)
 
@@ -295,7 +338,13 @@ def second_launcher():
 
     def launch(name, delay):
         def body():
-            results[name] = error(lambda: run.claim(run.read(options=f"-c post_auth_delay={delay}"))) or "it claimed"
+            try:
+                connection = run.read(options=f"-c post_auth_delay={delay}")
+            except psycopg2.Error as refusal:
+                results[name] = time.monotonic(), f"no connection: {refusal}"
+                return
+            appeared = time.monotonic()
+            results[name] = appeared, error(lambda: run.claim(connection)) or "it claimed"
 
         thread = threading.Thread(target=body, daemon=True)
         thread.start()
@@ -307,21 +356,26 @@ def second_launcher():
         return later(lambda: sum(path.read_text(errors="replace").count(text) for path in AUDIT.glob("audit-*.log")) >= count, 10)
 
     seen = sum(path.read_text(errors="replace").count(f"LOG:  connection authorized: user={run.reader} ") for path in AUDIT.glob("audit-*.log"))
-    early, late = launch("before the drop", 4), launch("after the drop", 8)
+    early, late = launch("before the drop", 6), launch("after the drop", 14)
     waiting = let_in(seen + 2) and one("SELECT count(*) FROM pg_stat_activity WHERE usename = %s", run.reader) == 0
     run.ends()
     airlock_runs.sweep(AIRLOCK, RECORDS)
+    swept = time.monotonic()
     check("while a second launcher waits to appear, its roles are closed and the outputs are swept, and the claim stays",
           waiting and run.left() == ("closed", "closed", "claim collection"), (waiting, run.left()))  # fmt: skip
     early.join(WAIT)
-    check("its claim is then refused by the first one", results.get("before the drop", "").startswith("23505"), results)
+    dropping_at = time.monotonic()
+    moment, found = results.get("before the drop", (0, "it did not end"))
+    check("its claim is then refused by the first one", swept < moment < dropping_at and found.startswith("23505"), (swept, dropping_at, results))
     rows(f"ALTER ROLE {run.reader} VALID UNTIL '2020-01-01'; ALTER ROLE {run.writer} VALID UNTIL '2020-01-01'")
     with airlock_runs.transactions(AIRLOCK), AIRLOCK.cursor() as cursor:
         airlock_runs.drop_roles(cursor)
+    dropped = time.monotonic()
     check("an hour after the deadline the roles go, and the claim with them", run.left() == ("gone", "gone", ""), run.left())
     late.join(WAIT)
-    found = rows("SELECT count(*) FROM airlock.claim")
-    check("one that appears after that makes no claim", "after the drop" in results and results["after the drop"] != "it claimed" and found == [(0,)], (results, found))
+    moment, found = results.get("after the drop", (0, "it did not end"))
+    check("one that appears after that has no right to claim", moment > dropped and found.startswith("42501 permission denied for schema airlock"), (dropped, results))
+    check("and there is no claim", one("SELECT count(*) FROM airlock.claim") == 0)
     drop(run)
 
 
@@ -338,14 +392,15 @@ class Evidence:
             self.run.claim()
 
     def ended(self):
-        """Every connection of the run has written its last record."""
-        def open_connections():
+        """Wait until every connection that the run had is in the log with its last record."""
+        def are_there():
             log = b"".join(path.read_bytes() for path in sorted(AUDIT.glob("audit-*.log")) if path.name >= self.file)
             begun = re.findall(rb"session=(\S+) line=\d+ role=tre_[rw]_%s \S+ \S+ LOG:  connection authorized" % self.run.execution.encode(), log)
             ended = re.findall(rb"session=(\S+) line=\d+ role=tre_[rw]_%s \S+ \S+ LOG:  disconnection" % self.run.execution.encode(), log)
-            return set(begun) - set(ended)
+            return len(set(begun)) == self.run.connections and set(begun) == set(ended)
 
-        return later(lambda: not open_connections())
+        if not later(are_there):
+            raise AssertionError(f"not all {self.run.connections} connections of the run are in the log with their end")
 
     def log(self, mark=None, send=True, **changes):
         """The answer of run_log to a new end mark."""
@@ -443,6 +498,23 @@ def not_supported():
         found = evidence.after(*sent)
         check(f"evidence with {what} is refused", isinstance(found, str) and "another form" not in found, found)
         drop(evidence.run)
+
+
+def fast_path():
+    """A call without a statement, as PQfn of libpq makes it. psycopg2 cannot, but its libpq can."""
+    [path] = {line.split()[-1] for line in pathlib.Path("/proc/self/maps").read_text().splitlines() if "/libpq.so" in line}
+    libpq = ctypes.CDLL(path)
+    libpq.PQfn.restype = ctypes.c_void_p
+    evidence = Evidence()
+    with contextlib.closing(evidence.run.read()) as reader:
+        answer, length = ctypes.c_int(), ctypes.c_int()
+        libpq.PQfn(ctypes.c_void_p(reader.pgconn_ptr), one("SELECT 'pg_backend_pid'::regproc::oid::int"), ctypes.byref(answer), ctypes.byref(length), 1, None, 0)
+        ran = answer.value == reader.get_backend_pid()
+    evidence.run.collect()
+    found = evidence.judge()
+    sent = [line for line in evidence.log() if 'LOG:  fastpath function call: "pg_backend_pid"' in line]
+    check("a call through the fast path fails the run", ran and len(sent) == 1 and found == "refused: a record is not supported", (ran, sent, found))
+    drop(evidence.run)
 
 
 def bounds():
@@ -666,9 +738,22 @@ def single_files():
     first.chmod(0o600)
     shipped = one("SELECT pg_get_functiondef('airlock.run_log'::regproc)")
     assert shipped.count(":= 4294967296;") == 1
-    rows(shipped.replace(":= 4294967296;", ":= 1000;"))
-    refused("more than the limit to read, here 1000 bytes", "P0001 run_log: more than 1000 bytes to read", evidence.log)
-    rows(shipped)
+    with contextlib.closing(superuser("/var/run/postgresql", "tre")) as foreign:
+        rows(f"SELECT length('{'x' * 5000000}')", connection=foreign)
+    *earlier, last = [path for path in sorted(AUDIT.glob("audit-*.log")) if path.name >= evidence.file]
+    assert later(lambda: last.stat().st_size > 2 * 4194304), "the log did not grow"
+    # A thousand bytes behind the first piece of the last file.
+    limit = sum(path.stat().st_size for path in earlier) + 4194304 + 1000
+    process = pathlib.Path(f"/proc/{AIRLOCK.get_backend_pid()}/io")
+    try:
+        rows(shipped.replace(":= 4294967296;", f":= {limit};"))
+        before = process.read_text()
+        refused("more than the limit to read", f"P0001 run_log: no end within {limit} bytes", evidence.log)
+        before, after = (int(re.match(r"rchar: (\d+)", text)[1]) for text in (before, process.read_text()))
+        # The rest is what the server reads for itself.
+        check("and it reads no more than that", limit <= after - before < limit + 1000000, (limit, after - before))
+    finally:
+        rows(shipped)
     drop(evidence.run)
 
     evidence = Evidence()
@@ -725,14 +810,19 @@ def crash():
 # The sweep and the reaper
 
 def broken(*_):
-    raise psycopg2.OperationalError("the records are down")
+    raise psycopg2.OperationalError(f"it is down, {OUTPUT}")
+
+
+def new_reaper(connect=None, holder=None, timeout="5min"):
+    return airlock_runs.Reaper(connect or controller().connect, holder or (lambda: airlock_runs.session_of(HOLDER)), timeout)
 
 
 def look(connect=None, timeout="5min"):
-    """One look of a new reaper."""
-    reaper = airlock_runs.Reaper(connect or controller().connect, timeout)
+    """One look of a new reaper, whose controller holds the lock."""
+    reaper = new_reaper(connect, timeout=timeout)
     reaper.look()
-    for connection in (reaper._tre, reaper._records):
+    # A question that is still open ends by itself, and closing its connection would wait for that.
+    for connection in (reaper._tre, None if reaper._asking.is_alive() else reaper._records):
         if connection:
             connection.close()
 
@@ -769,8 +859,9 @@ def sweeping():
 
     # It stops between two steps, as when its process is killed.
     on, over, unknown = three()
-    with airlock_runs.transactions(AIRLOCK), AIRLOCK.cursor() as cursor:
-        airlock_runs.close_roles(cursor, lambda: {on.execution})
+    answers = iter([{on.execution}])
+    with mock.patch.object(airlock_runs, "running_executions", lambda _: next(answers)), contextlib.suppress(StopIteration):
+        airlock_runs.sweep(AIRLOCK, RECORDS)
     check("stopped after the roles, the outputs are there", over.left() == ("closed", "closed", "claim collection output"), over.left())
     airlock_runs.sweep(AIRLOCK, RECORDS)
     check("and the next sweep deletes them", over.left() == ("closed", "closed", "claim collection"), over.left())
@@ -797,19 +888,23 @@ def a_run_that_starts_meanwhile():
 
 def one_that_is_stuck():
     """A role that somebody else holds, and outputs that cannot be deleted, do not stop the rest."""
-    on, first, second = three()
-    first, second = sorted((first, second), key=lambda run: run.execution)
     holder = superuser("/var/run/postgresql", "tre")
     holder.autocommit = False
     try:
-        rows(f"ALTER ROLE {first.writer} CONNECTION LIMIT 1", connection=holder)
-        with mock.patch.object(tre_db, "LOCK_SECONDS", 1):
+        for kind, there_is in (("reader", ("open", "closed")), ("writer", ("closed", "open"))):
+            on, first, second = three()
+            first, second = sorted((first, second), key=lambda run: run.execution)
+            rows(f"ALTER ROLE {getattr(first, kind)} CONNECTION LIMIT 1", connection=holder)
+            with mock.patch.object(tre_db, "LOCK_SECONDS", 1):
+                airlock_runs.sweep(AIRLOCK, RECORDS)
+            check(f"a {kind} that is locked stays open, and the outputs of the run stay", first.left() == (*there_is, "claim collection output"), first.left())
+            check("and the runs after it are swept", second.left() == ("closed", "closed", "claim collection"), second.left())
+            holder.rollback()
             airlock_runs.sweep(AIRLOCK, RECORDS)
-        check("a role that is locked stays open with its outputs", first.left() == ("closed", "open", "claim collection output"), first.left())
-        check("and the runs after it are swept", second.left() == ("closed", "closed", "claim collection"), second.left())
-        holder.rollback()
-        airlock_runs.sweep(AIRLOCK, RECORDS)
-        check("later it is swept too", first.left() == ("closed", "closed", "claim collection"), first.left())
+            check("later it is swept too", first.left() == ("closed", "closed", "claim collection"), first.left())
+            check("but not the one that goes on", on.left() == ("open", "open", "claim collection output"), on.left())
+            if kind == "reader":
+                drop(on, first, second)
 
         rows("INSERT INTO airlock.output VALUES (%s, 'x', 'x'), (%s, 'x', 'x')", first.writer, second.writer)
         rows("SELECT FROM airlock.output WHERE writer_role = %s FOR UPDATE", first.writer, connection=holder)
@@ -855,7 +950,7 @@ def reaping():
     look(lambda name: broken() if name == "records" else controller().connect(name))
     check("while the records are down, it closes only what is past its deadline", [run.left()[0] for run in (on, over, unknown, late)] == ["open", "open", "open", "closed"],
           [run.left() for run in (on, over, unknown, late)])  # fmt: skip
-    reaper = airlock_runs.Reaper(controller().connect, "5min")
+    reaper = new_reaper()
     with mock.patch.object(airlock_runs, "running_executions", broken):
         reaper.look()
     reaper.look()
@@ -900,8 +995,47 @@ def dropping():
     drop(young, unclosed)
 
 
+def while_the_records_block():
+    """The records take connections and answer no question about the runs. What needs none of them goes on."""
+    late, busy = Run(deadline=-MINUTE, recorded=True), Run(recorded=True)
+    results = []
+    statement = busy.read(options="-c statement_timeout=0")
+    sleeping = threading.Thread(target=lambda: results.append(error(lambda: rows("SELECT pg_sleep(60)", connection=statement))), daemon=True)
+    sleeping.start()
+    holder, main = superuser("/run/records", "airlock"), controller()
+    connections = main.connect("tre"), main.connect("records")
+    holder.autocommit = False
+
+    def sweep():
+        with contextlib.suppress(psycopg2.Error):
+            airlock_runs.sweep(*connections)
+
+    main_loop = threading.Thread(target=sweep, daemon=True)
+    try:
+        rows("LOCK TABLE airlock.execution IN ACCESS EXCLUSIVE MODE", connection=holder)
+        main_loop.start()
+        blocked = later(lambda: one("SELECT count(*) FROM pg_stat_activity WHERE usename = 'airlock_controller' AND wait_event_type = 'Lock'", connection=RECORDS) == 1)
+        old = later(lambda: one("SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep' AND now() - query_start > '1100 ms'") == 1)
+        begun = time.monotonic()
+        look(timeout="1s")
+        took = time.monotonic() - begun
+        sleeping.join(WAIT)
+        check(f"a look goes on while the main loop and its own question wait for the records, and took {took:.0f} s",
+              blocked and old and main_loop.is_alive() and took < 20, (blocked, old, main_loop.is_alive(), took))  # fmt: skip
+        check("it closed what is past its deadline", late.left()[:2] == ("closed", "closed"), late.left())
+        check("it cancelled a statement past the limit", (results or [""])[0].startswith("57014"), results)
+        check("and left what only the records can tell", busy.left()[:2] == ("open", "open"), busy.left())
+    finally:
+        holder.close()
+        main_loop.join(2 * WAIT)
+    check("the main loop ends its sweep when the records answer", not main_loop.is_alive() and busy.left()[:2] == ("open", "open"), busy.left())
+    for connection in (statement, *connections):
+        connection.close()
+    drop(late, busy)
+
+
 def overdue():
-    """A run past the statement limit beside a session, once for the reaper and once for the hub."""
+    """Runs past the statement limit beside a session, once for the reaper and once for the hub."""
     session = f"tre_s_{'3' * 24}_{'3' * 8}"
     rows(f"DROP ROLE IF EXISTS {session}; CREATE ROLE {session} LOGIN PASSWORD '{'x' * 32}' IN ROLE tre_reader")
 
@@ -913,56 +1047,181 @@ def overdue():
         thread.start()
         return thread
 
-    def hub():
+    def the_hubs():
+        """The checks as the hub's broker has them, with a limit of a second."""
+        return tre_db.SessionBroker("", 0, "", None, LIMITS | {"statementTimeout": "1s"}, 60)._overdue
+
+    def hub(check):
         with contextlib.closing(login("tre_broker", os.environ["TRE_BROKER_PASSWORD"], autocommit=False)) as broker, broker.cursor() as cursor:
-            ended = tre_db.SessionBroker("", 0, "", None, LIMITS | {"statementTimeout": "1s"}, 60)._overdue.cancel(cursor)
+            ended = check(cursor)
             broker.commit()
             return ended
 
     for who in ("reaper", "hub"):
         run, results = Run(recorded=True), {}
-        connections = {"run": run.read(options="-c statement_timeout=0"), "session": login(session, "x" * 32, options="-c statement_timeout=0")}
+        options = {"options": "-c statement_timeout=0"}
+        connections = {"reader": run.read(**options), "writer": run.write(**options), "session": login(session, "x" * 32, **options)}
         idle, fresh = run.read(autocommit=False), run.read()
         rows("SELECT 1", connection=idle)
         pids = {name: connection.get_backend_pid() for name, connection in (*connections.items(), ("idle", idle), ("fresh", fresh))}
-        threads = [busy(connection, results, name) for name, connection in connections.items()]
-        both = later(lambda: one("SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep' AND now() - query_start > '1100 ms'") == 2)
-        look(timeout="1s") if who == "reaper" else hub()
-        threads[0].join(WAIT)
-        check(f"the {who} cancels a statement of a run that is past the limit", both and results.get("run", "").startswith("57014"), results)
+        threads = {name: busy(connection, results, name) for name, connection in connections.items()}
+        all_busy = later(lambda: one("SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep' AND now() - query_start > '1100 ms'") == 3)
+        look(timeout="1s") if who == "reaper" else hub(the_hubs().cancel)
+        for role in ("reader", "writer"):
+            threads[role].join(WAIT)
+            check(f"the {who} cancels a statement of a {role} that is past the limit", all_busy and results.get(role, "").startswith("57014"), results)
         check(f"the {who} ends a transaction of a run that is open for longer", later(lambda: not connected(pids["idle"]), 5))
         check(f"the {who} leaves a connection that does nothing", connected(pids["fresh"]))
         if who == "hub":
-            threads[1].join(WAIT)
+            threads["session"].join(WAIT)
             check("the hub cancels that of the session beside it", results.get("session", "").startswith("57014"), results)
         else:
-            check("the reaper leaves that of the session beside it to the hub", "session" not in results and threads[1].is_alive(), results)
+            check("the reaper leaves that of the session beside it to the hub", "session" not in results and threads["session"].is_alive(), results)
         for pid in pids.values():
             rows("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE pid = %s", pid)
-        threads[1].join(WAIT)
+        threads["session"].join(WAIT)
+
+        for role, log_in in (("reader", run.read), ("writer", run.write)):
+            with contextlib.closing(log_in(autocommit=False)) as holder:
+                rows("SET work_mem = '64kB'; DECLARE c CURSOR WITH HOLD FOR SELECT repeat('x', 100) FROM generate_series(1, 100000)", connection=holder)
+                holder.commit()
+                time.sleep(3)
+                look(timeout="1s") if who == "reaper" else hub(the_hubs().end_cursors)
+                check(f"the {who} ends a connection of a {role} that keeps the file of a cursor", later(lambda: not connected(holder.get_backend_pid()), 5))
         drop(run)
 
+    # The queue of NOTIFY is held back by a listener in a transaction. The hub frees it, and the reaper does not look.
     run = Run(recorded=True)
-    with contextlib.closing(run.read(autocommit=False)) as holder:
-        rows("SET work_mem = '64kB'; DECLARE c CURSOR WITH HOLD FOR SELECT repeat('x', 100) FROM generate_series(1, 100000)", connection=holder)
-        holder.commit()
-        time.sleep(3)
-        look(timeout="1s")
-        check("the reaper ends a connection that keeps the file of a cursor", later(lambda: not connected(holder.get_backend_pid()), 5))
+    for role, log_in in (("reader", run.read), ("writer", run.write)):
+        with contextlib.closing(log_in(autocommit=False)) as listener:
+            rows("LISTEN x", connection=listener)
+            listener.commit()
+            rows("SELECT 1", connection=listener)
+            for number in range(4):
+                rows("SELECT pg_notify('x', %s)", str(number) + "y" * 7000)
+            checks, pid = the_hubs(), listener.get_backend_pid()
+            with mock.patch.object(tre_db, "QUEUE_HELD", 0):
+                first = hub(checks.release_queue)
+                time.sleep(1.2)
+                with mock.patch.object(tre_db.Overdue, "release_queue", side_effect=AssertionError) as asked:
+                    look()
+                check("the reaper leaves the queue of NOTIFY to the hub", not asked.called and connected(pid))
+                second = hub(checks.release_queue)
+            check(f"the hub ends a {role} that holds the queue of NOTIFY back", (first, second) == ([], [(getattr(run, role), pid, "queue")]), (first, second))
     drop(run)
     rows(f"DROP ROLE {session}")
 
 
+class Stopped(Exception):
+    pass
+
+
+def a_pass_that_ends(of):
+    """One pass of the main loop that ends with an error, which gives the lock back."""
+    with mock.patch.object(airlock_controller, "sweep", broken), mock.patch.object(airlock_controller.time, "sleep", side_effect=Stopped), contextlib.suppress(Stopped):
+        of.run_forever()
+
+
 def one_controller():
-    """Only the controller that holds the lock reaps, and it goes on when the records are down."""
+    """Only the controller that holds the lock reaps. It goes on when the records are down, and stops when they say that the lock is gone."""
     first, second = controller(), controller()
     check("a controller does not reap before its first pass", not first.at_work.is_set())
     check("after it, it does", first.run_once() and first.at_work.is_set())
-    first.close()
-    check("also when it lost its connections", first.at_work.is_set())
-    check("the next one takes over", second.run_once() and second.at_work.is_set())
-    check("then the first one stops", first.run_once() is False and not first.at_work.is_set())
+    asked = []
+
+    def connect(name):
+        asked.append(name)
+        return first.connect(name)
+
+    reaper = new_reaper(connect, lambda: first.lock_holder)
+
+    def looks():
+        """What a look does to a run past its deadline, one that is over, and one whose roles can be dropped."""
+        late, over, spent = Run(deadline=-MINUTE, recorded=True), Run(), Run(deadline=-90 * MINUTE)
+        rows(f"ALTER ROLE {spent.reader} NOLOGIN; ALTER ROLE {spent.writer} NOLOGIN")
+        asked.clear()
+        reaper.look()
+        found = [run.left()[0] for run in (late, over, spent)]
+        drop(late, over, spent)
+        return found
+
+    everything, nothing, by_deadline = ["closed", "closed", "gone"], ["open", "open", "closed"], ["closed", "open", "gone"]
+    found = looks()
+    check("the reaper of the controller with the lock closes and drops", found == everything, found)
+    a_pass_that_ends(first)
+    check("a pass that ends with an error gives the lock back", first.records is None and first.at_work.is_set())
+    reaper._tre = airlock_runs._closed(reaper._tre)
+    found = looks()
+    check("until the next pass its reaper does nothing, and does not log in to the TRE database", found == nothing and "tre" not in asked, (found, asked))
+    check("the next controller takes over", second.run_once() and second.at_work.is_set())
+    found = looks()
+    check("the reaper of the first one does nothing beside it", found == nothing, found)
+    with mock.patch.object(first, "connect", lambda name: broken() if name == "records" else controller().connect(name)):
+        reaper._records = airlock_runs._closed(reaper._records)
+        found = looks()
+        check("while the records are down, nobody can say so, and it keeps the deadlines", found == by_deadline, found)
+    check("then the first one sees the second, and its reaper waits", first.run_once() is False and not first.at_work.is_set())
     second.close()
+    check("when the second is gone, the first one takes over", first.run_once() and first.at_work.is_set())
+    found = looks()
+    check("and its reaper works again", found == everything, found)
+    # The server ends the connection with the lock, and the main loop has not used it since.
+    rows("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE pid = %s", first.lock_holder[0], connection=RECORDS)
+    found = looks()
+    check("a lock that is lost without a word stops it too", found == nothing, found)
+    with contextlib.suppress(psycopg2.Error):
+        first.run_once()
+    first.close()
+    first.run_once()
+    found = looks()
+    check("until the lock is there again", found == everything, found)
+    real = airlock_runs.drop_roles
+
+    def the_lock_goes(cursor):
+        real(cursor)
+        rows("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE pid = %s", first.lock_holder[0], connection=RECORDS)
+
+    with mock.patch.object(airlock_runs, "drop_roles", the_lock_goes):
+        found = looks()
+    check("a look during which the lock goes closes nothing after that", found == by_deadline, found)
+    first.close()
+
+
+def failures_say_no_more():
+    """Each step of a look and of a sweep can fail, the others go on, and the log has names and types of errors only."""
+    for step, line in (("open_roles", "run roles not closed: OperationalError"), ("drop_roles", "run roles not dropped: OperationalError"),
+                       ("cancel", "a check of the reaper failed: OperationalError"), ("end_cursors", "a check of the reaper failed: OperationalError")):  # fmt: skip
+        late, spent = Run(deadline=-MINUTE, recorded=True), Run(deadline=-90 * MINUTE)
+        rows(f"ALTER ROLE {spent.reader} NOLOGIN; ALTER ROLE {spent.writer} NOLOGIN")
+        before = len(SAID.lines)
+        with mock.patch.object(airlock_runs if hasattr(airlock_runs, step) else tre_db.Overdue, step, broken):
+            look()
+        done = late.left()[0], spent.left()[0]
+        check(f"a look whose step {step} fails does the others", done == ("open" if step == "open_roles" else "closed", "closed" if step == "drop_roles" else "gone"), done)
+        check("and says so", any(line in said.replace(", trying again", "") for said in SAID.lines[before:]), SAID.lines[before:])
+        drop(late, spent)
+    on, over, unknown = three()
+    before = len(SAID.lines)
+    look(broken)
+    rows(f"ALTER ROLE {unknown.reader} NOLOGIN VALID UNTIL '2020-01-01'")
+    with mock.patch.object(airlock_runs, "disable_role", broken), mock.patch.object(airlock_runs, "drop_role", broken):
+        look()
+    # A row whose text is in the error of the delete.
+    rows("CREATE FUNCTION airlock.refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'not this one: %', convert_from(OLD.content, 'UTF8'); END $$;"
+         " CREATE TRIGGER refuse BEFORE DELETE ON airlock.output FOR EACH ROW EXECUTE FUNCTION airlock.refuse()")  # fmt: skip
+    try:
+        airlock_runs.sweep(AIRLOCK, RECORDS)
+    finally:
+        rows("DROP TRIGGER refuse ON airlock.output; DROP FUNCTION airlock.refuse()")
+    said = SAID.lines[before:]
+    for line in ("ERROR look of the reaper ended, trying again: OperationalError", "ERROR the reaper cannot read the records: OperationalError",
+                 f"ERROR run role not closed: role={over.writer} reason=not running, trying again: OperationalError",
+                 f"ERROR run role not dropped: role={unknown.reader}, trying again: OperationalError", f"ERROR outputs not removed: role={over.writer}, trying again: RaiseException"):  # fmt: skip
+        check(f"the log has: {re.sub('[0-9a-f]{32}', '...', line)}", line in said, said)
+    drop(on, over, unknown)
+    text = "\n".join(SAID.lines)
+    found = [word for word in (OUTPUT, "it is down", "not this one", "SELECT", "DELETE", "ALTER", "canceling", "permission denied", "connection to server", "locked by", "Traceback") if word in text]
+    check(f"no output, SQL or text of an error is in the {len(SAID.lines)} lines that these cases logged", not found and len(SAID.lines) > 5, found)
 
 
 def the_real_one():
@@ -988,14 +1247,24 @@ def the_real_one():
         gone = later(lambda: rows("SELECT FROM pg_roles WHERE rolname IN (%s, %s)", on.reader, on.writer) == [], 15)
         still = one("SELECT count(*) FROM pg_stat_activity WHERE usename = 'tre_airlock' AND wait_event_type = 'Lock'") == 1
         check("while the main loop waits, the reaper closes and drops a run that is long past its deadline", waits and gone and still, (waits, gone, still))
+        holder.close()
+        # Nor for the records, while they answer no question about the runs.
+        late, holder = Run(deadline=MINUTE, recorded=True), superuser("/run/records", "airlock")
+        holder.autocommit = False
+        rows("LOCK TABLE airlock.execution IN ACCESS EXCLUSIVE MODE", connection=holder)
+        waits = later(lambda: one("SELECT count(*) FROM pg_stat_activity WHERE usename = 'airlock_controller' AND wait_event_type = 'Lock'", connection=RECORDS) >= 1)
+        rows(f"ALTER ROLE {late.reader} VALID UNTIL '2020-01-01'; ALTER ROLE {late.writer} VALID UNTIL '2020-01-01'")
+        gone = later(lambda: rows("SELECT FROM pg_roles WHERE rolname IN (%s, %s)", late.reader, late.writer) == [], 20)
+        check("the same while both of its threads wait for the records", waits and gone, (waits, gone))
     finally:
         holder.close()
-    drop(on, over, unknown)
+    drop(on, over, unknown, late)
 
 
 PARTS = {
-    "roles": (roles, claims, second_launcher, sweeping, a_run_that_starts_meanwhile, one_that_is_stuck, late_logins, reaping, dropping, overdue, one_controller),
-    "evidence": (supported, not_supported, bounds, strangers, no_copy, files, single_files, crash),
+    "roles": (roles, claims, second_launcher, sweeping, a_run_that_starts_meanwhile, one_that_is_stuck, late_logins, reaping, dropping,
+              while_the_records_block, overdue, one_controller, failures_say_no_more),
+    "evidence": (supported, not_supported, fast_path, bounds, strangers, no_copy, files, single_files, crash),
     "controller": (the_real_one,),
 }  # fmt: skip
 

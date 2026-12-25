@@ -25,6 +25,17 @@ def plan(text, **top):
     return "duration: 0.123 ms  plan:\n" + json.dumps({"Query Text": text, "Plan": TOP | top}, indent=2)
 
 
+def claimed(text=CLAIM, **top):
+    """The two records of a claim that ended well."""
+    pod, rest = re.fullmatch(r"SELECT airlock.start_run\('(.*?)', (.*)\)", text).groups()
+    generation, entrypoint, code = rest.split(", ")
+    return query(text, **{"Output": [f"airlock.start_run('{pod}'::uuid, {generation}, {entrypoint}::text, {code}::text)"]} | top)
+
+
+COST = "(cost=0.00..0.01 rows={} width={})"
+INSERTED = f"duration: 0.123 ms  plan:\nQuery Text: {INSERT}\nInsert on collection  {COST.format(0, 0)}\n  ->  Result  {COST.format(1, 92)}"
+
+
 def query(text, **top):
     """The two records of a query that ended well."""
     return [f"statement: {text}", plan(text, **top)]
@@ -36,11 +47,11 @@ class Log:
     def __init__(self, *messages, claim=True, collect=True):
         self.records, self.sessions = [], 0
         if claim:
-            self.connect(READER, query(CLAIM))
+            self.connect(READER, claimed())
         if messages:
             self.connect(READER, messages)
         if collect:
-            self.connect(WRITER, ["statement: BEGIN", f"statement: {INSERT}", f"duration: 0.123 ms  plan:\nQuery Text: {INSERT}\nInsert on airlock.collection",
+            self.connect(WRITER, ["statement: BEGIN", f"statement: {INSERT}", INSERTED,
                                   f"statement: {OUTPUTS}", "statement: COMMIT"])  # fmt: skip
 
     def connect(self, role, messages, client=HERE, first=3):
@@ -147,14 +158,18 @@ class ParserTest(unittest.TestCase):
         """Rule 3."""
         first, claim = "the first connection is not the claim alone", "the run did not begin with its claim"
         for reason, messages in (
-            (first, []), (first, [*query(CLAIM), *query("SELECT 1")]), (first, [*query(CLAIM), *query(CLAIM)]), (claim, query("SELECT 1")), (claim, query(CLAIM + ";")),
-            (claim, query(CLAIM.replace(POD, POD.replace("1", "2")))), (claim, query(CLAIM.replace("psql", "bash"))), (claim, query(CLAIM.replace(" 7,", " 0,"))),
-            (claim, query(CLAIM.replace("a" * 64, "a" * 63))), ("the claim did not succeed", query(CLAIM)[:1]), ("the claim did not succeed", [*query(CLAIM), plan(CLAIM)]),
-            ("the claim did not succeed", [f"statement: {CLAIM}", plan("SELECT 1")]),
+            (first, []), (first, [*claimed(), *query("SELECT 1")]), (first, [*claimed(), *claimed()]), (claim, query("SELECT 1")), (claim, query(CLAIM + ";")),
+            (claim, claimed(CLAIM.replace(POD, POD.replace("1", "2")))), (claim, claimed(CLAIM.replace("psql", "bash"))), (claim, claimed(CLAIM.replace(" 7,", " 0,"))),
+            (claim, claimed(CLAIM.replace("a" * 64, "a" * 63))), *(("the claim did not succeed", messages) for messages in (
+                claimed()[:1], [*claimed(), claimed()[1]], [f"statement: {CLAIM}", plan("SELECT 1")], query(CLAIM), claimed(Output=None), claimed(Output=[]),
+                [claimed()[0], claimed(CLAIM.replace(" 7,", " 8,"))[1]], claimed(**{"Actual Rows": 0}), claimed(**{"Actual Loops": 0}), claimed(**{"Node Type": "Seq Scan"}),
+                claimed(Plans=[TOP]), *([claimed()[0], "duration: 0.123 ms  plan:\n" + json.dumps(body)] for body in (
+                    {}, {"Query Text": CLAIM}, {"Query Text": CLAIM, "Plan": {}}, {"Plan": json.loads(claimed()[1].split("\n", 1)[1])["Plan"]})))),
+            ("the evidence has another form: JSONDecodeError", [claimed()[0], "duration: 0.123 ms  plan:\n"]),
         ):  # fmt: skip
             log = Log(claim=False, collect=False)
             log.connect(READER, messages)
-            log.connect(READER, query(CLAIM))
+            log.connect(READER, claimed())
             log.connect(WRITER, [record["message"] for record in Log(claim=False).records[1:-1]])
             self.assert_refused(reason, log)
         self.assert_refused(claim, Log(claim=False))
@@ -181,6 +196,13 @@ class ParserTest(unittest.TestCase):
         log = Log(collect=False)
         log.connect(WRITER, [message.replace("', 1)", "', 10)") for message in sent])
         self.assertEqual(log.judge(), [])
+        header, text, insert, result = INSERTED.split("\n")
+        for body in ([], [""], [text], [insert, result], [text, insert], [text, result, insert], [text, insert, result, result], [f"Query Text: {CLAIM}", insert, result],
+                     [text.replace("', 1)", "', 2)"), insert, result], [text, insert.replace("collection", "output"), result], [text, insert.replace("Insert", "Update"), result],
+                     [text, insert, result.replace("Result", "Seq Scan on person")], [text, "Insert on collection", "  ->  Result"], [json.dumps({"Query Text": INSERT, "Plan": TOP})]):  # fmt: skip
+            log = Log(collect=False)
+            log.connect(WRITER, [*sent[:2], "\n".join([header, *body]), *sent[3:]])
+            self.assert_refused("a record is not supported" if not body else "the plan of the collector is not that of its insert", log)
 
     def test_queries_need_one_plan_that_is_their_own(self):
         for text in ("SELECT 1", "select 1;", "WITH a AS (SELECT 1) TABLE a", "VALUES (1)", "TABLE a", "(SELECT 1)", " ( (SELECT 1) UNION VALUES (2) ) ;", "-- x\nSELECT 1", "/* x */SELECT/**/1",

@@ -17,6 +17,8 @@ from tre_db import (
 )  # fmt: skip
 
 REAP_SECONDS = 30
+# How long the reaper waits for the records. Then it does what needs none of them.
+ANSWER_SECONDS = 5
 CONTROLLER_ROLE = "tre_airlock"
 READER, WRITER = "tre_r_", "tre_w_"
 # What a role of each kind is a member of, and the table whose rows go with it.
@@ -30,8 +32,9 @@ READABLE_PLANS = {
 IS_OPEN = "(rolcanlogin OR EXISTS (SELECT FROM pg_stat_activity WHERE usename = rolname))"
 
 log = logging.getLogger("airlock")
-# The main loop and the reaper both close roles, and Postgres lets only one change a role.
-_closing = threading.Lock()
+# The main loop and the reaper both change roles, and Postgres lets only one change a role. It is
+# held for the change of one role, never while the records are asked.
+_changing = threading.Lock()
 
 
 def open_run(cursor, execution, deadline, limits):
@@ -80,31 +83,27 @@ def apart(cursor, what, *names):
         cursor.connection.rollback()
 
 
-def close_roles(cursor, read_running):
-    """Close each run role that is past its deadline or whose execution is not running.
+def open_roles(cursor):
+    """The run roles that can log in or have a connection, each with the reason to close it that
+    needs no records, or None.
 
-    Without the records, when `read_running` returns None, only the first. A role that is
-    closed already but has a connection is one whose login appeared late.
+    A role that is closed already but has a connection is one whose login appeared late.
     """
-    with _closing:
-        cursor.execute(
-            "SELECT rolname, rolcanlogin, COALESCE(rolvaliduntil <= now(), false) FROM pg_roles"
-            f" WHERE rolname ~ %s AND {IS_OPEN} ORDER BY rolname", (RUN_ROLES,))
-        found = cursor.fetchall()
-        cursor.connection.commit()
-        running = read_running()
-        for role, can_login, expired in found:
-            if not can_login:
-                reason = "still connected"
-            elif expired:
-                reason = "expired"
-            elif running is not None and role[len(READER):] not in running:
-                reason = "not running"
-            else:
-                continue
-            with apart(cursor, "run role not closed: role=%s reason=%s", role, reason):
-                disable_role(cursor, role)
-                log.info("run role closed: role=%s reason=%s", role, reason)
+    cursor.execute(
+        "SELECT rolname, CASE WHEN NOT rolcanlogin THEN 'still connected' WHEN rolvaliduntil <= now() THEN 'expired' END"
+        f" FROM pg_roles WHERE rolname ~ %s AND {IS_OPEN} ORDER BY rolname", (RUN_ROLES,))
+    found = cursor.fetchall()
+    cursor.connection.commit()
+    return found
+
+
+def close_role(cursor, role, reason):
+    with _changing, apart(cursor, "run role not closed: role=%s reason=%s", role, reason):
+        # The other thread can have closed or dropped it since it was listed.
+        cursor.execute(f"SELECT FROM pg_roles WHERE rolname = %s AND {IS_OPEN}", (role,))
+        if cursor.rowcount:
+            disable_role(cursor, role)
+            log.info("run role closed: role=%s reason=%s", role, reason)
 
 
 def drop_roles(cursor):
@@ -116,7 +115,7 @@ def drop_roles(cursor):
     spent = [role for [role] in cursor.fetchall()]
     cursor.connection.commit()
     for role in spent:
-        with apart(cursor, "run role not dropped: role=%s", role):
+        with _changing, apart(cursor, "run role not dropped: role=%s", role):
             if role.startswith(READER):
                 cursor.execute("DELETE FROM airlock.claim WHERE reader_role = %s", (role,))
             else:
@@ -129,11 +128,16 @@ def drop_roles(cursor):
 def sweep(tre, records):
     """Remove what belongs to no running execution: first the logins, then the outputs."""
     with transactions(tre), tre.cursor() as cursor:
-        close_roles(cursor, lambda: running_executions(records))
-        # Only of roles that are closed, so that no row can come after this.
+        found = open_roles(cursor)
+        running = running_executions(records)
+        for role, reason in found:
+            if reason or role[len(READER):] not in running:
+                close_role(cursor, role, reason or "not running")
+        # Only where both roles are closed: the reader's rights end before the outputs go, and
+        # with the writer closed no row can come after this.
         cursor.execute(
-            "SELECT DISTINCT writer_role::text FROM airlock.output WHERE NOT EXISTS"
-            f" (SELECT FROM pg_roles WHERE rolname = writer_role AND {IS_OPEN}) ORDER BY 1")
+            "SELECT DISTINCT writer_role::text FROM airlock.output WHERE NOT EXISTS (SELECT FROM pg_roles"
+            f" WHERE rolname IN (writer_role, regexp_replace(writer_role, '^{WRITER}', '{READER}')) AND {IS_OPEN}) ORDER BY 1")
         found = [role for [role] in cursor.fetchall()]
         tre.commit()
         running = running_executions(records)
@@ -146,30 +150,67 @@ def sweep(tre, records):
                     log.info("outputs removed: role=%s files=%s", role, files)
 
 
+def session_of(connection):
+    """What tells this connection from every other one, also from a later one with its process ID."""
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pid, backend_start::text FROM pg_stat_activity WHERE pid = pg_backend_pid()")
+        return cursor.fetchone()
+
+
 class Reaper:
     """Looks every REAP_SECONDS, on connections of its own, also while the main loop is busy.
 
-    It goes on while the records are down, because deadlines and the statement limit need
-    none of them.
+    It works only for the controller that holds the lock in the records. If they say that the
+    connection with the lock is gone, another controller can be at work, and this one does
+    nothing until it has the lock again. If they do not answer, it goes on with what needs none
+    of them: the deadlines and the statement limit.
     """
 
-    def __init__(self, connect, statement_timeout):
+    def __init__(self, connect, holder, statement_timeout):
         # connect(name) is a new connection to "tre" or "records".
         self._connect = connect
+        # holder() is the `session_of` the connection that got the lock last.
+        self._holder = holder
         self._statement_timeout = statement_timeout
         self._overdue = Overdue(RUN_ROLES, statement_timeout)
-        self._tre = self._records = None
+        self._tre = self._records = self._asking = None
 
-    def _running(self):
-        try:
-            self._records = self._records or self._connect("records")
-            return running_executions(self._records)
-        except Exception as error:
-            log.error("the reaper cannot read the records: %s", type(error).__name__)
-            self._records = _closed(self._records)
-            return None
+    def _ask(self, question):
+        """What question(records) returns, or None without an answer within ANSWER_SECONDS.
+
+        In a thread of its own, because a call can wait for much longer. While one does, there
+        is no second one.
+        """
+        answers = []
+
+        def ask():
+            try:
+                self._records = self._records or self._connect("records")
+                answers.append(question(self._records))
+            except Exception as error:
+                log.error("the reaper cannot read the records: %s", type(error).__name__)
+                self._records = _closed(self._records)
+
+        if not (self._asking and self._asking.is_alive()):
+            self._asking = threading.Thread(target=ask, daemon=True)
+            self._asking.start()
+            self._asking.join(ANSWER_SECONDS)
+        if self._asking.is_alive():
+            log.error("the reaper has no answer from the records yet")
+        return answers[0] if answers else None
+
+    def _holds_lock(self, records):
+        with records.cursor() as cursor:
+            cursor.execute("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid = %s AND backend_start::text = %s)", self._holder())
+            return cursor.fetchone()[0]
+
+    def _running(self, records):
+        return running_executions(records) if self._holds_lock(records) else None
 
     def look(self):
+        if self._ask(self._holds_lock) is False:
+            log.warning("the reaper does nothing, this controller does not hold the lock")
+            return
         try:
             if not self._tre:
                 self._tre = self._connect("tre")
@@ -181,20 +222,33 @@ class Reaper:
                     with apart(cursor, "a check of the reaper failed"):
                         for role, pid, what in check(cursor):
                             log.warning("run %s %s: role=%s pid=%s", OVERDUE[what], self._statement_timeout, role, pid)
+                others = []
                 with apart(cursor, "run roles not closed"):
-                    close_roles(cursor, self._running)
+                    for role, reason in open_roles(cursor):
+                        if reason:
+                            close_role(cursor, role, reason)
+                        else:
+                            others.append(role)
                 with apart(cursor, "run roles not dropped"):
                     drop_roles(cursor)
+                # Last, because the records can say now that the lock is gone. They are asked
+                # after the roles are listed.
+                running = self._ask(self._running) if others else None
+                if running is not None:
+                    for role in others:
+                        if role[len(READER):] not in running:
+                            close_role(cursor, role, "not running")
         except Exception as error:
             log.error("look of the reaper ended, trying again: %s", type(error).__name__)
             self._tre = _closed(self._tre)
 
     def run_forever(self, at_work):
-        """`at_work` is set while this controller is the one that works."""
+        """`at_work` is set while this controller had the lock last."""
         while True:
             at_work.wait()
+            begun = time.monotonic()
             self.look()
-            time.sleep(REAP_SECONDS)
+            time.sleep(max(1, REAP_SECONDS - (time.monotonic() - begun)))
 
 
 def _closed(connection):

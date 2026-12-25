@@ -395,8 +395,11 @@ is left.
 | `tre_w_<execution>`, the writer role | one for each execution | member of `tre_run_writer`; one connection; the same expiry |
 | `tre_log_reader` | `NOLOGIN`, owns `airlock.run_log` | `EXECUTE` on `pg_ls_logdir` and `pg_read_binary_file`, `SET` on `auto_explain.log_min_duration` |
 
-`pg_hba.conf` gets one line for `tre_airlock` and one for `+tre_run_writer`. The
-hub's broker and `tre_airlock` cannot change each other's roles. `PUBLIC` loses
+`pg_hba.conf` gets one line for `tre_airlock` and one for `+tre_run_writer`. **Each of the two
+trusted logins, the hub's broker and `tre_airlock`, administers its own groups and the roles that it
+made.** It cannot alter or drop a role of the other, or take a group from it. PostgreSQL asks only for
+`ADMIN` on the group when a group is granted, so each could grant one of its groups to a role of the
+other. The code of neither does. `PUBLIC` loses
 `EXECUTE` on every function of the schema in the transaction that creates it.
 
 `tre_airlock` can give itself the rights of a reader, as the hub's broker can, so the controller is trusted.
@@ -577,22 +580,28 @@ restart none of them exists. Loads are rare and announced, so this is the whole 
 - **At each start the bootstrap sets the login of `tre_owner`**: off, unless a load is open that
   was not closed. A restart in the middle of a load changes nothing.
 - An empty table gets an open generation, so the first load has to be closed too. Only the transaction in which
-  the bootstrap itself creates the test fixture, in a database without a CDM, writes a generation that is sealed
-  at once, as `generated-fixture`. Data that was there before, also an older fixture, has to be closed by an
-  operator.
+  the bootstrap itself creates the test fixture, while the schemas `cdm` and `vocab` have no table or view but
+  its own `cdm.tre_metadata`, writes a generation that is sealed at once, as `generated-fixture`. Data that was
+  there before, also an older fixture or one table beside the new one, has to be closed by an operator.
 - **What is missing stops everything.** Without a sealed newest generation there is nothing to
   reserve and nothing to claim. The class stands in the generation itself, so it can be neither
   missing nor there twice. If it is not the one that the chart permits, exports wait. That also
   holds after the value has changed without a load, until the next load is sealed.
 
 **A run starts on the generation that was reserved, or not at all.** The claim compares under the
-lock that an open load needs too, so one waits for the other:
+lock that an open load needs too, so one waits for the other. It refuses every isolation level but
+`read committed`, which is the default and what the launcher uses. Under another one it could wait for a load
+to be opened, and then still compare with what was there before:
 
 ```sql
 CREATE FUNCTION airlock.start_run(pod_uid uuid, generation integer, entrypoint text, code_sha256 text)
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp SET auto_explain.log_min_duration = -1 AS $f$
 BEGIN
+  -- With a snapshot from before the lock, a claim could miss a load that was opened meanwhile.
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'a claim needs the isolation level read committed';
+  END IF;
   LOCK TABLE airlock.dataset IN SHARE MODE;
   IF $2 IS DISTINCT FROM (SELECT CASE WHEN d.sealed_at IS NOT NULL THEN d.generation END
                           FROM airlock.dataset d ORDER BY d.generation DESC LIMIT 1) THEN
@@ -698,6 +707,9 @@ A message of the simple query protocol, with one statement:
   quoted names. If a semicolon is left before the end, the message fails. What a
   backslash does in a literal depends on a setting that the log does not show, so a
   message that has a backslash and a semicolon before its end fails as well.
+- **`SET` in its plain form only.** `SET`, `SET LOCAL` or `SET SESSION`, the name without quotes, `=` or `TO`,
+  and a value. `RESET` and the name without quotes. `SET "work_mem" = '8MB'` and `SET search_path FROM CURRENT`
+  fail, although Postgres takes them for the same settings.
 - **No Unicode escapes.** `U&`, in either case, with a quote directly behind it fails anywhere in the text of
   the statement, also inside a literal or a comment. Such a name does not show what it names, neither to a
   reader nor to the [flags](#flags).

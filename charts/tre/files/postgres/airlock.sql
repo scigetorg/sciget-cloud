@@ -149,6 +149,10 @@ CREATE OR REPLACE FUNCTION airlock.start_run(pod_uid uuid, generation integer, e
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp SET auto_explain.log_min_duration = -1 AS $f$
 BEGIN
+  -- With a snapshot from before the lock, a claim could miss a load that was opened meanwhile.
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'a claim needs the isolation level read committed';
+  END IF;
   LOCK TABLE airlock.dataset IN SHARE MODE;
   IF $2 IS DISTINCT FROM (SELECT CASE WHEN d.sealed_at IS NOT NULL THEN d.generation END
                           FROM airlock.dataset d ORDER BY d.generation DESC LIMIT 1) THEN
@@ -213,13 +217,13 @@ BEGIN
     place := 0;
     rest := '';
     LOOP
-      bytes := pg_read_binary_file('/var/log/tre-audit/' || file, place, piece_size, false);
+      IF have_read >= most_read THEN
+        RAISE EXCEPTION 'run_log: no end within % bytes', most_read;
+      END IF;
+      bytes := pg_read_binary_file('/var/log/tre-audit/' || file, place, least(piece_size, most_read - have_read), false);
       EXIT WHEN octet_length(bytes) = 0;
       place := place + octet_length(bytes);
       have_read := have_read + octet_length(bytes);
-      IF have_read > most_read THEN
-        RAISE EXCEPTION 'run_log: more than % bytes to read', most_read;
-      END IF;
       -- LATIN1 has a character for every byte, so a piece can end anywhere.
       piece := rest || convert_from(bytes, 'LATIN1');
       rest := CASE position(E'\n' IN piece) WHEN 0 THEN piece
@@ -294,12 +298,17 @@ GRANT EXECUTE ON FUNCTION airlock.run_log(text, text, text, inet[]), pg_current_
 -- was closed: seal it. The class is that of the chart.
 UPDATE airlock.dataset SET sealed_at = clock_timestamp(), data_classification = :'data_classification'
 WHERE sealed_at IS NULL AND dataset IS NOT NULL;
--- The fixture that this transaction made needs no operator. Beside a load that is open it
--- is a part of that, and older data has to be closed by an operator.
-\if :{?fixture_made}
+-- The fixture that this transaction made needs no operator, if it is all the data there is.
+-- Beside a load that is open it is a part of that. Beside older data it is a load that an
+-- operator has to close.
+\if :{?fixture_alone}
+\if :fixture_alone
 INSERT INTO airlock.dataset (dataset, dataset_version, vocabulary_version, data_classification, sealed_at)
 SELECT 'generated-fixture', '1', '1', :'data_classification', clock_timestamp()
 WHERE NOT EXISTS (SELECT FROM airlock.dataset WHERE sealed_at IS NULL);
+\else
+INSERT INTO airlock.dataset SELECT WHERE NOT EXISTS (SELECT FROM airlock.dataset WHERE sealed_at IS NULL);
+\endif
 \endif
 INSERT INTO airlock.dataset SELECT WHERE NOT EXISTS (SELECT FROM airlock.dataset);
 -- The only role that loads data can log in only while a load is open.

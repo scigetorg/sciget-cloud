@@ -7,11 +7,13 @@ broker and the controller, with outages and crashes, the loads of the data, and 
 when it is off again. Runs airlock_run_cases.py for the roles, rows and evidence of a run.
 Needs Docker. Contract: docs/tre-airlock.md, units 3 and 4a.
 """
+import contextlib
 import json
 import os
 import pathlib
 import re
 import secrets
+import select
 import subprocess
 import sys
 import tempfile
@@ -48,8 +50,8 @@ def check(what, passed, found=""):
     failures.extend([] if passed else [what])
 
 
-# Seconds for airlock_run_cases.py.
-DEADLINE = 300
+# Seconds for airlock_run_cases.py, and for one client of a database. Beyond them the part has failed.
+DEADLINE, CLIENT_DEADLINE = 400, 90
 
 
 def later(condition, seconds=40):
@@ -95,7 +97,7 @@ class Installation:
         """The pod goes, and what the next one mounts and gets is there."""
         docker("stop", self.tre.name)
         self.tre.settings.write_text(settings)
-        [config] = [m for m in (MANIFESTS if settings == self.on else OFF) if m["kind"] == "ConfigMap" and m["metadata"]["name"] == "tre-postgres-config"]
+        [config] = [m for m in (MANIFESTS if "TRE_AIRLOCK=true" in settings.splitlines() else OFF) if m["kind"] == "ConfigMap" and m["metadata"]["name"] == "tre-postgres-config"]
         (self.tre.files / "postgres/pg_hba.conf").write_text(config["data"]["pg_hba.conf"])
 
     def turn(self, settings, times=1):
@@ -126,17 +128,37 @@ class Installation:
         """As the superuser, through the socket of the pod."""
         return docker("exec", "-i", self.tre.name, *SUPERUSER, "-d", database, input=sql).strip()
 
-    def hold(self, sql):
-        """A transaction of the superuser that has said "held" and stays open, for its next commands."""
-        holder = subprocess.Popen(["docker", "exec", "-i", self.tre.name, *SUPERUSER, "-d", "tre"], text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        holder.stdin.write(f"BEGIN; {sql};\n")
-        holder.stdin.flush()
-        assert holder.stdout.readline() == "held\n"
-        return holder
+    @contextlib.contextmanager
+    def hold(self, sql, begin="BEGIN"):
+        """A transaction of the superuser that has said "held" and stays open. `end` sends the rest and returns the answer.
+
+        Whatever happens, it is gone at the end of the block, before anybody waits for a client that it blocks.
+        """
+        holder = subprocess.Popen(["docker", "exec", "-i", self.tre.name, *SUPERUSER, "-d", "tre"], text=True,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)  # fmt: skip
+
+        def end(rest):
+            output, _ = holder.communicate(rest, timeout=30)
+            return holder.returncode, output.strip()
+
+        try:
+            holder.stdin.write(f"SET application_name = 'holder'; {begin}; {sql};\n")
+            holder.stdin.flush()
+            said = holder.stdout.readline() if select.select([holder.stdout], [], [], 30)[0] else "nothing"
+            if said != "held\n":
+                raise AssertionError(f"the transaction that should wait said {said!r}")
+            yield end
+        finally:
+            if holder.poll() is None:
+                # Its client in the container does not end with this one.
+                holder.kill()
+                self.psql("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'holder'")
+            holder.wait()
 
     def answer(self, sql):
         """(exit status, output) of the superuser's psql."""
-        done = subprocess.run(["docker", "exec", "-i", self.tre.name, *SUPERUSER, "-d", "tre"], input=sql, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+        done = subprocess.run(["docker", "exec", "-i", self.tre.name, *SUPERUSER, "-d", "tre"], input=sql, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=CLIENT_DEADLINE)  # fmt: skip
         return done.returncode, done.stdout.strip()
 
     def logged(self, pattern):
@@ -149,7 +171,7 @@ class Installation:
                "PGSSLMODE": "require", "PGCHANNELBINDING": "require", "PGOPTIONS": options}  # fmt: skip
         done = subprocess.run(
             ["docker", "exec", "-i", *(arg for name in env for arg in ("-e", name)), self.desktop, *command, *args],
-            env=os.environ | env, input=sql, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)  # fmt: skip
+            env=os.environ | env, input=sql, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=CLIENT_DEADLINE)  # fmt: skip
         return done.returncode, done.stdout.strip()
 
     def as_controller(self, sql, **options):
@@ -362,6 +384,26 @@ MEMBERS = f"""SELECT pg_get_userbyid(roleid), pg_get_userbyid(member), admin_opt
 WHERE pg_get_userbyid(roleid) IN {ROLES} OR pg_get_userbyid(member) IN {ROLES} OR pg_get_userbyid(member) ~ '^tre_[srw]_' ORDER BY 1, 2"""
 MEMBERS_SHIPPED = ["pg_read_all_stats|tre_airlock|f|t|t", "pg_signal_backend|tre_airlock|f|t|t", "pg_use_reserved_connections|tre_airlock|f|t|t",
                    "tre_reader|tre_airlock|t|f|f", "tre_run_writer|tre_airlock|t|f|f", "tre_runner|tre_airlock|t|f|f", "tre_submitter|tre_broker|t|f|f"]  # fmt: skip
+# The same of unit 3, as its own check had them.
+UNIT_3 = {
+    GIVEN: """tre_airlock|reset_budget|EXECUTE|f
+tre_airlock|schema|USAGE|f
+tre_airlock|submission|DELETE|f
+tre_airlock|submission|SELECT|f
+tre_submitter|schema|USAGE|f
+tre_submitter|submission.code|INSERT|f
+tre_submitter|submission.entrypoint|INSERT|f
+tre_submitter|submission.purpose|INSERT|f""",
+    ELSEWHERE: "tre_airlock|tre|CONNECT|f",
+    ENTRIES: """tre_airlock|pg_class|a|1
+tre_airlock|pg_database|a|1
+tre_airlock|pg_namespace|a|1
+tre_airlock|pg_proc|a|1
+tre_submitter|pg_class|a|3
+tre_submitter|pg_namespace|a|1""",
+    ATTRIBUTES: "tre_airlock|t|f|f|f|f|f|4|t\ntre_submitter|f|f|f|f|f|f|-1|f",
+    MEMBERS: "tre_submitter|tre_broker|t|f|f",
+}
 # What a role may write, in every schema.
 WRITES = """SELECT c.oid::regclass, a.attname, p FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
 CROSS JOIN unnest(ARRAY['INSERT', 'UPDATE', 'REFERENCES']) p WHERE c.relkind IN ('r', 'v', 'm', 'p') AND c.relnamespace <> 'pg_catalog'::regnamespace
@@ -999,7 +1041,12 @@ def turned_off_and_on(there):
     # What the unit before this one left.
     there.psql("DROP TABLE airlock.claim, airlock.collection, airlock.output, airlock.dataset; DROP FUNCTION airlock.open_load, airlock.close_load, airlock.start_run, airlock.run_log;"
                " DROP OWNED BY tre_runner, tre_run_writer, tre_log_reader; DROP ROLE tre_runner, tre_run_writer, tre_log_reader;"
-               " REVOKE pg_signal_backend, pg_read_all_stats, pg_use_reserved_connections, tre_reader FROM tre_airlock; ALTER ROLE tre_airlock NOCREATEROLE")  # fmt: skip
+               " REVOKE pg_signal_backend, pg_read_all_stats, pg_use_reserved_connections, tre_reader FROM tre_airlock; ALTER ROLE tre_airlock NOCREATEROLE;"
+               " REVOKE EXECUTE ON FUNCTION pg_ls_tmpdir(), pg_current_logfile() FROM tre_airlock; REVOKE SET ON PARAMETER temp_file_limit, auto_explain.log_format,"
+               " auto_explain.log_verbose, auto_explain.log_analyze, auto_explain.log_timing FROM tre_airlock; ALTER ROLE tre_owner LOGIN")  # fmt: skip
+    for query, before in UNIT_3.items():
+        found = "\n".join(line for line in there.psql(query).splitlines() if not line.startswith("tre_reader|tre_s_") and not re.match(r"tre_submitter\|tre_s_", line))
+        check("the rights are again those that the unit before gave", found == before, found)
     there.turn(there.on)
     rights(there, "from the unit before")
     check("the submission that waited is still there, and a load is open", (there.waiting(), there.psql(LOADS)) == (1, "1|||t"), there.psql(LOADS))
@@ -1049,19 +1096,22 @@ def loads(there):
     write = "INSERT INTO cdm.tre_metadata VALUES ('{}', 'x')"
     there.psql("GRANT INSERT ON cdm.tre_metadata TO tre_owner")
     with ThreadPoolExecutor() as pool:
-        held = pool.submit(there.login, "tre_owner", owner, f"{write.format('held')};\nBEGIN; {write.format('not committed')}; SELECT pg_sleep(30)")
-        slow = pool.submit(there.login, "tre_owner", owner, write.format("late"), options="-c post_auth_delay=4")
+        held = pool.submit(there.login, "tre_owner", owner, f"{write.format('held')};\nBEGIN; {write.format('not committed')}; SELECT pg_sleep(80)")
+        slow = pool.submit(there.login, "tre_owner", owner, write.format("late"), options="-c post_auth_delay=15")
         ready = later(lambda: there.psql("SELECT count(*) FROM pg_stat_activity WHERE usename = 'tre_owner' AND wait_event = 'PgSleep'") == "1"
                       and there.logged("connection authorized: user=tre_owner") - there.logged("disconnection: .*user=tre_owner") == 2)  # fmt: skip
         status, output = names(1, "first", "1", "words 1")
-        check("a close with all names", (ready, status) == (True, 0), output)
+        closed_at = there.psql("SELECT clock_timestamp()")
+        check("a close with all names", (ready, status) == (True, 0), (ready, output))
         check("new logins of tre_owner are refused, and the load is not sealed yet", state() == ("1|first||f", False), state())
         refused("a claim before the seal", "P0001", claim(1))
         refused("a repeated close", "P0001", names(1, "other", "1", "words 1"))
         refused("an open before the seal", "23505", there.answer(OPEN_LOAD))
         check("a login that was let in before the close still writes, which is why the restart comes", slow.result()[0] == 0, slow.result())
+        check("and it did so after the close", there.psql(f"SELECT updated_at > '{closed_at}' FROM cdm.tre_metadata WHERE key = 'late'") == "t")
         there.turn(there.on)
-        check("the restart ends the writer", held.result()[0] != 0, held.result())
+        status, output = held.result()
+        check("the restart ends the writer", status != 0 and "terminating connection due to administrator command" in output, output)
     check("and seals what was closed, with the class of the chart", state() == ("1|first|synthetic-and-open-only|f", False), state())
     found = there.psql("SELECT string_agg(key, ' ' ORDER BY key) FROM cdm.tre_metadata WHERE value = 'x'")
     check("with all that was written before it, and nothing after", found == "held late", found)
@@ -1072,28 +1122,48 @@ def loads(there):
     check("one more restart changes nothing", state() == ("1|first|synthetic-and-open-only|f", False), state())
 
     # Beside each other, in both orders, and with an open that is undone.
-    def beside(first, second):
-        """Hold one transaction open, start the other, and see it wait. Returns (it waited, its answer)."""
-        holder = there.hold(first)
-        with ThreadPoolExecutor() as pool:
+    def beside(first, second, end):
+        """Hold one transaction open, start the other, and see it wait or end. Returns (it waited, its answer)."""
+        with ThreadPoolExecutor() as pool, there.hold(first) as finish:
             other = pool.submit(second)
-            try:
-                waits = later(lambda: there.psql("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'") == "1", 10)
-            finally:
-                holder.communicate(end, timeout=30)
+            waits = later(lambda: other.done() or there.psql("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'") == "1", 20)
+            waits = waits and not other.done()
+            status, output = finish(end)
+            check("the first of the two ends well", status == 0, output)
             return waits, other.result()
+
+    def undone():
+        """As if the load that is open had never been opened, but for its number."""
+        there.psql("DELETE FROM airlock.dataset WHERE sealed_at IS NULL; ALTER ROLE tre_owner NOLOGIN")
 
     held = "SELECT 'held' FROM airlock.start_run(gen_random_uuid(), 1, 'psql', 'x')"
     opened = "DO $$ BEGIN PERFORM airlock.open_load(); END $$; SELECT 'held'"
-    end = "ROLLBACK;\n"
-    waits, (status, output) = beside(held, lambda: there.answer("BEGIN; SELECT airlock.open_load(); ROLLBACK"))
+    waits, (status, output) = beside(held, lambda: there.answer("BEGIN; SELECT airlock.open_load(); ROLLBACK"), "ROLLBACK;\n")
     check("an open waits for a claim, and is then done", (waits, status) == (True, 0), output)
-    waits, (status, output) = beside(opened, lambda: claim(1))
+    waits, (status, output) = beside(opened, lambda: claim(1), "ROLLBACK;\n")
     check("a claim waits for an open, and is good when that is undone", (waits, status) == (True, 0), output)
-    end = "COMMIT;\n"
-    waits, answer = beside(opened, lambda: claim(1))
+    # With a snapshot from before the open, the claim would not see it. So it takes no such snapshot.
+    start = "SELECT airlock.start_run(gen_random_uuid(), 1, 'psql', 'x'); COMMIT;\n"
+    for level in ("REPEATABLE READ", "SERIALIZABLE", "READ UNCOMMITTED"):
+        begin, needs = f"BEGIN ISOLATION LEVEL {level}", "a claim needs the isolation level read committed"
+        answer = there.answer(f"{begin}; {start}")
+        refused(f"a claim under {level} that comes before an open", "P0001", answer)
+        check("for its level", needs in answer[1], answer)
+        _, answer = beside(opened, lambda: there.answer(f"{begin}; {start}"), "COMMIT;\n")
+        refused("one that comes during an open that is then committed", "P0001", answer)
+        check("for its level", needs in answer[1], answer)
+        undone()
+        with there.hold("SELECT 'held'", begin) as finish:
+            status, output = there.answer(OPEN_LOAD)
+            check("an open while such a transaction has its snapshot", status == 0, output)
+            answer = finish(start)
+        refused("the claim of that transaction", "P0001", answer)
+        check("for its level", needs in answer[1], answer)
+        undone()
+        check("and none of these is there", there.psql("SELECT count(*) FROM airlock.claim") == "0")
+    waits, answer = beside(opened, lambda: claim(1), "COMMIT;\n")
     refused("a claim that waited for an open that is committed", "P0001", answer)
-    check("it did wait", waits)
+    check("it did wait, and the data has changed", waits and "the data has changed" in answer[1], (waits, answer))
     number = int(there.psql("SELECT max(generation) FROM airlock.dataset"))
     check("an open gives tre_owner its login, and a refused or undone one uses a number up", number > 2 and logs_in() and there.psql(LOADS).endswith(f"\n{number}|||t"), there.psql(LOADS))
     [commands] = re.findall(r"^```bash\n(tre_psql -Atc .*?)^```", CONTRACT.split("\n### Load data\n")[1], re.S | re.M)
@@ -1108,6 +1178,12 @@ def loads(there):
     check("a load gets the class of the start that seals it, and an older one keeps its own",
           there.psql(LOADS) == f"1|first|synthetic-and-open-only|f\n{number}|it is second|another-class|f", there.psql(LOADS))  # fmt: skip
     check("the newest is the one that counts", claim(number)[0] == 0 and claim(1)[0] != 0)
+    status, output = there.as_controller("SELECT max(generation) FROM airlock.dataset")
+    check("and with that class the controller still logs in", (status, output) == (0, str(number)), output)
+    there.psql("BEGIN; CREATE ROLE tre_w_0 LOGIN PASSWORD 'x'; GRANT tre_run_writer TO tre_w_0; COMMIT")
+    status, output = there.login("tre_w_0", "x", "SELECT 1")
+    check("and so does a writer", (status, output) == (0, "1"), output)
+    there.psql("DROP ROLE tre_w_0")
 
     # The first generation, in a database without a CDM. Then the fixture beside a load that is open.
     empty = "DROP SCHEMA cdm, vocab, airlock CASCADE"
@@ -1117,6 +1193,20 @@ def loads(there):
     there.turn(there.on)
     check("the fixture that comes while a load is open is a part of that load",
           there.psql("SELECT count(*) > 0 FROM cdm.person") == "t" and state() == ("1|||t", True), state())  # fmt: skip
+    # A fixture beside other data, at the first start with the airlock and later. Nobody can say what that data is but an operator.
+    has_fixture = "SELECT count(*) > 0 FROM cdm.person"
+    for what, other in (("a table", "CREATE TABLE cdm.measurement AS SELECT 1 AS measurement_id"), ("a table of the vocabulary", "CREATE TABLE vocab.source AS SELECT 1 AS id"),
+                        ("a view", "CREATE VIEW cdm.report AS SELECT 1 AS n")):  # fmt: skip
+        there.psql(f"{empty}; CREATE SCHEMA cdm; CREATE SCHEMA vocab; {other}")
+        there.turn(there.on)
+        check(f"a fixture beside {what} from before leaves a load open", there.psql(has_fixture) == "t" and state() == ("1|||t", True), state())
+        refused("a claim on that", "P0001", claim(1))
+    there.seal()
+    check("until an operator closes it", state() == ("1|data|synthetic-and-open-only|f", False) and claim(1)[0] == 0, state())
+    there.psql("DROP SCHEMA cdm, vocab CASCADE; CREATE SCHEMA cdm; CREATE SCHEMA vocab; CREATE TABLE cdm.measurement AS SELECT 1 AS measurement_id")
+    there.turn(there.on)
+    check("one that comes after a generation that was sealed opens the next one", there.psql(has_fixture) == "t" and state() == ("1|data|synthetic-and-open-only|t\n2|||t", True), state())
+    refused("a claim on the older one", "P0001", claim(1))
     there.psql(empty)
     check("a start that fails after the fixture", there.fails_late(there.on, "airlock.sql"))
     check("leaves neither the fixture nor a generation", there.psql("SELECT to_regclass('cdm.person'), to_regnamespace('airlock')") == "|")
@@ -1145,7 +1235,7 @@ def a_restart_in_the_evidence(there):
 def with_psql(there):
     """What psql really sends for the statements that the contract names."""
     def evidence(script):
-        """The judgement of a run of this program, whose pod is the container of a session."""
+        """The log of a run of this program, whose pod is the container of a session, and the judgement of it."""
         there.files.mkdir(exist_ok=True)
         execution, mark, pod = secrets.token_hex(16), secrets.token_hex(16), str(uuid.uuid4())
         password = secrets.token_hex(16)
@@ -1165,7 +1255,7 @@ def with_psql(there):
         ):  # fmt: skip
             status, output = there.login(f"tre_{role}_{execution}", password, sent, command=("bash", "-c", command))
             if status:
-                return output
+                raise AssertionError(f"the program of the {role} ended with {status}: {output}")
         address = there.as_controller("SELECT host(client_addr) FROM pg_stat_activity WHERE pid = pg_backend_pid()")[1]
 
         def complete():
@@ -1174,20 +1264,30 @@ def with_psql(there):
             return status == 0 and output.count("LOG:  disconnection") == output.count("LOG:  connection authorized") == 3 and output
 
         found = later(complete)
+        if not found:
+            raise AssertionError("the evidence of the run is not complete in the log")
         try:
-            return airlock_evidence.judge(f"{found}\n".encode(), execution, [address], pod)
+            return found, airlock_evidence.judge(f"{found}\n".encode(), execution, [address], pod)
         except airlock_evidence.Refused as refusal:
-            return f"refused: {refusal}"
+            return found, f"refused: {refusal}"
 
     program = "\\copy (SELECT person_id FROM cdm.person LIMIT 3) to 'a.csv' csv header\nSELECT 1 AS x; SELECT 2;\n\\o b.csv\nTABLE vocab.concept;\n"
-    found = evidence(program)
+    _, found = evidence(program)
     check("a psql program with \\copy ( query ) and \\o passes, one statement at a time", isinstance(found, list) and [(s.text, s.rows) for s in found] == [
         ("COPY  ( SELECT person_id FROM cdm.person LIMIT 3 ) TO STDOUT csv header", 3), ("SELECT 1 AS x;", 1), ("SELECT 2;", 1), ("TABLE vocab.concept;", 20)], found)  # fmt: skip
-    for what, program in {"\\bind": "SELECT $1 \\bind 1 \\g\n", "\\copy of a table": "\\copy cdm.person to 'a.csv'\n", "\\d": "\\d cdm.person\n",
-                          "two statements with \\;": "SELECT 1\\; SELECT 2;\n", "a cursor of psql": "\\set FETCH_COUNT 10\nSELECT * FROM cdm.person;\n"}.items():  # fmt: skip
-        found = evidence(program)
-        # \\d reads only the catalog, with plans, so it passes.
-        check(f"a psql program with {what} " + ("passes" if what == "\\d" else "is refused"), isinstance(found, list) if what == "\\d" else str(found).startswith("refused: "), found)
+    # The program, a record that psql made of it, and why that fails.
+    for what, (program, sent, reason) in {
+        "\\bind": ("SELECT $1 \\bind 1 \\g\n", "execute <unnamed>: SELECT $1", "a record is not supported"),
+        "\\copy of a table": ("\\copy cdm.person to 'a.csv'\n", "statement: COPY  cdm.person TO STDOUT", "a statement is not supported"),
+        "two statements with \\;": ("SELECT 1\\; SELECT 2;\n", "statement: SELECT 1; SELECT 2;", "a message has more than one statement"),
+        "a cursor of psql": ("\\set FETCH_COUNT 10\nSELECT * FROM cdm.person;\n", "statement: DECLARE _psql_cursor", "a statement is not supported"),
+    }.items():  # fmt: skip
+        log, found = evidence(program)
+        check(f"psql sends {what} as expected", f"LOG:  {sent}" in log, log)
+        check("and it is refused for that", found == f"refused: {reason}", found)
+    # Reads only the catalog, with plans.
+    log, found = evidence("\\d cdm.person\n")
+    check("a psql program with \\d passes", "FROM pg_catalog.pg_class c" in log and isinstance(found, list) and len(found) > 3, found)
 
 
 def rights_and_budget(there):
@@ -1297,6 +1397,11 @@ def runs(there):
     there.start_controller()
     there.cases("controller")
     there.stop_controller()
+    # What the hub's guide says to find the person behind a role of a run.
+    [query] = re.findall(r'^  "(SELECT e\.requester, .*)"$', (CHART.parents[1] / "docs/tre-hub.md").read_text(), re.M)
+    execution = there.airlock.psql("SELECT execution FROM airlock.execution ORDER BY at DESC LIMIT 1").strip()
+    found = there.airlock.psql(query.replace("<execution>", execution))
+    check("the command of the guide names the requester of an execution", re.fullmatch(rf"person-{execution}\|[0-9a-f-]{{36}}", found.strip()), found)
     found = [word for word in ("SELECT", "DELETE", "ALTER", "output VALUES") if word in there.controller_logs]
     check("the controller's log names roles and no SQL", not found and "run role closed: role=tre_r_" in there.controller_logs, found)
 

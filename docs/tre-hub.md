@@ -189,8 +189,9 @@ Roles in the TRE database:
   session role a member of both. When it drops a session role, it revokes both.
 - `tre_airlock`: `LOGIN CREATEROLE` only with the airlock on, for its controller.
   It reads and deletes the submissions and what a run leaves, and may make, end and
-  drop the roles of runs as the broker does for sessions. Neither of the two can
-  change the roles of the other.
+  drop the roles of runs as the broker does for sessions. Each of the two administers its
+  own groups and the roles that it made, and cannot alter or drop those of the other. Postgres
+  would let each grant one of its groups to a role of the other. The code of neither does.
 - `tre_r_<execution>` and `tre_w_<execution>`: the reader and the writer of one run of
   the airlock. No run exists yet. The reader has the rights of `tre_reader` with the
   limits of a session, and `tre_runner`, which may claim a run. The writer has only
@@ -255,10 +256,12 @@ and has no setting that forbids either:
     their client. It leaves those that only wait for the next message of their client.
 
   Otherwise, a connection that is idle outside a transaction is left alone. While the hub
-  is down, only the session's own timeouts hold, which it can switch off.
+  is down, only a session's own timeouts hold for it, which it can switch off.
 
-  All of this holds for the runs of the airlock too: one of them could hold back what the
-  sessions wait for.
+  The hub does all of this for the runs of the airlock too: one of them could hold back what
+  the sessions wait for. The airlock's controller does the same for the runs alone, except for
+  the queue of `NOTIFY`. So while the hub is down, their statements, transactions and cursors
+  still end.
 
   `SET` works in a session as usual. `ALTER ROLE CURRENT_USER SET` works too, but
   each one leaves an old version in the shared catalogs, on the data volume. See
@@ -926,11 +929,12 @@ back. A session in normal use adds less than 1 KiB. When the limit is passed, th
    catalogs grow. The owner, the hub and a running load are not touched. If a connection
    or a role that can log in is left, or anything else fails, it logs the error and tries
    again after a second, until it has succeeded.
-2. resets the settings of the disabled roles, except their limit for temporary files,
-   and gives the space back with `VACUUM` and with `REINDEX` of each index over 1 MiB.
-   A login can wait meanwhile: for up to two seconds while a `REINDEX` waits for its
-   lock, and then until that index is rebuilt. Both together take at most eight seconds
-   for each index. Measured under constant logins, the slowest took 0.16 seconds.
+2. resets the settings of the disabled roles, except their limit for temporary files and
+   what makes the plans of a run readable (`auto_explain`), and gives the space back with
+   `VACUUM` and with `REINDEX` of each index over 1 MiB. A login can wait meanwhile: for up
+   to two seconds while a `REINDEX` waits for its lock, and then until that index is
+   rebuilt. Both together take at most eight seconds for each index. Measured under constant
+   logins, the slowest took 0.16 seconds.
 3. measures again at once. That size is the new base.
 
 **If step 2 or 3 fails,** the base stays. The container tries these two steps again after
@@ -967,8 +971,17 @@ kubectl -n tre-data exec tre-postgres-0 -c postgres -- sh -c \
   "grep -hiE 'role=tre_[srw]_.*alter' /var/log/tre-audit/audit-*.log | cut -c1-300 | tail -n 50"
 ```
 
-The hub's log has the user of each role (`TRE session opened`). Remove that user from
-`tre.allowedUsers`. Otherwise the next session can do the same again.
+The hub's log has the user of each session role, `tre_s_…` (`TRE session opened`). It does
+not have the roles of a run of the airlock, `tre_r_<execution>` and `tre_w_<execution>`. The
+airlock's records say whose execution that is:
+
+```bash
+kubectl -n tre-airlock exec airlock-postgres-0 -c postgres -- psql -U postgres -d airlock -c \
+  "SELECT e.requester, e.id AS export FROM airlock.execution x JOIN airlock.export_state e ON e.id = x.export_id WHERE x.execution = '<execution>'"
+```
+
+Remove that user from `tre.allowedUsers`. Otherwise their next session or export can do the
+same again.
 
 If the line says `The cleanup failed`, it also has the error of Postgres, with two
 exceptions. With `their size cannot be read`, the cleanup worked and step 3 failed: look at
