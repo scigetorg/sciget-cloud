@@ -195,7 +195,7 @@ class Installation:
         """`kill` leaves no time for a word to either database."""
         docker(how, self.controllers[name])
         self.controller_logs += self.log(name)
-        docker("rm", "-f", self.controllers.pop(name))
+        docker("rm", "-fv", self.controllers.pop(name))
 
     def pass_ended(self):
         """Wait for two more passes, so that at least one saw what is there now. Each looks for submissions."""

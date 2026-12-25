@@ -104,5 +104,5 @@ def postgres(image, passwords):
             wait_until_ready(run)
             yield Server(run, run, files, environment, log, data, temp, bootstrap, start)
         finally:
-            for command in (["rm", "-f", run, f"{run}-hold"], ["volume", "rm", data, audit, temp, tls], ["network", "rm", run]):
+            for command in (["rm", "-fv", run, f"{run}-hold"], ["volume", "rm", data, audit, temp, tls], ["network", "rm", run]):
                 subprocess.run(["docker", *command], capture_output=True, check=False)
