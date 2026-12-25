@@ -470,7 +470,7 @@ class RenderTest(unittest.TestCase):
 
     def test_every_claim_is_protected_and_encrypted(self):
         claims = {m["metadata"]["name"]: m for m in self.manifests if m["kind"] == "PersistentVolumeClaim"}
-        self.assertEqual(sorted(claims), ["hub-db-dir", "tre-postgres-audit", "tre-postgres-data"])
+        self.assertEqual(sorted(claims), ["hub-db-dir", "tre-postgres-audit", "tre-postgres-data", "tre-postgres-temp"])
         for name, claim in claims.items():
             self.assertEqual(claim["metadata"]["annotations"]["argocd.argoproj.io/sync-options"], PROTECTED)
             self.assertEqual(claim["spec"]["storageClassName"], "encrypted")
@@ -641,6 +641,16 @@ class RenderTest(unittest.TestCase):
             volumes[mounts["/var/log/tre-audit"]]["persistentVolumeClaim"]["claimName"], "tre-postgres-audit"
         )
 
+    def test_temporary_files_have_a_volume_of_their_own(self):
+        """Where Postgres writes them, in the server only: initdb needs an empty directory."""
+        pod = self.pod("StatefulSet", "tre-postgres")
+        [bootstrap], [server] = pod["initContainers"], pod["containers"]
+        [volume] = [v["name"] for v in pod["volumes"] if v.get("persistentVolumeClaim") == {"claimName": "tre-postgres-temp"}]
+        config = self.one("ConfigMap", "tre-postgres-config")["data"]["postgresql.conf"]
+        directory = re.search(r"(?m)^data_directory = '(.+)'$", config)[1] + "/base/pgsql_tmp"
+        self.assertEqual([m for m in server["volumeMounts"] if m["name"] == volume], [{"name": volume, "mountPath": directory}])
+        self.assertNotIn(volume, [m["name"] for m in bootstrap["volumeMounts"]])
+
     def test_host_based_authentication(self):
         lines = self.one("ConfigMap", "tre-postgres-config")["data"]["pg_hba.conf"].splitlines()
         rules = [line.split() for line in lines if line and not line.startswith("#")]
@@ -701,7 +711,8 @@ class RenderTest(unittest.TestCase):
             self.assertIn(statement, roles)
         for statement in (
             "REVOKE ALL ON SCHEMA public FROM PUBLIC;", "REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC",
-            "'^(lo_|pg_advisory_|pg_try_advisory_)'", "'pg_notify'", "'data_classification'",
+            "'^(lo_|pg_advisory_|pg_try_advisory_)'", "'pg_notify'", "'pg_export_snapshot'", "'pg_logical_emit_message'",
+            "'data_classification'",
             "REVOKE USAGE ON LANGUAGE plpgsql FROM PUBLIC;", "GRANT USAGE ON LANGUAGE plpgsql TO tre_owner;",
         ):  # fmt: skip
             self.assertIn(statement, database)

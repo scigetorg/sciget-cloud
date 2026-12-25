@@ -84,7 +84,7 @@ and later ",type:str]", and all of this is one line. JSON can write the comma as
   "nodeSelector" $tre.nodeSelector
   "identityProvider" $idp
   "session" (pick (default dict $tre.session) "nodeSelector" "workspaceSize" "gateway" "desktop" "database")
-  "postgres" (pick (default dict $tre.postgres) "image" "dataSize" "auditSize" "resources" "testFixture")
+  "postgres" (pick (default dict $tre.postgres) "image" "dataSize" "tempSize" "auditSize" "resources" "testFixture")
   "ingress" (pick (default dict $tre.ingress) "className" "controllerNamespace")
   "tls" (pick (default dict $tre.tls) "acmeServer")
   "jupyterhub" $jupyterhub -}}

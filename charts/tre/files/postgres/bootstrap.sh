@@ -25,6 +25,10 @@ if [ ! -d "$data" ]; then
     --pwfile=<(printf '%s\n' "$TRE_SUPERUSER_PASSWORD")
   mv "$data.init" "$data"
 fi
+# The server container mounts the volume for temporary files here. The runtime
+# would create a missing directory as root, and Postgres could not write to it
+# without the mount.
+mkdir -p "$data/base/pgsql_tmp"
 
 # Socket only, and statement logging off: the role statements carry passwords.
 stop() { pg_ctl --pgdata="$data" --mode=fast --wait stop; }

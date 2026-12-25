@@ -135,9 +135,11 @@ REFUSED = [
     ("identityProvider.userdataUrl", "https://idp.example.org:99999/me", "port above 65535"),
     ("identityProvider.authorizeUrl", "https://idp.example.org:99999/a", "port above 65535"),
     ("identityProvider.tokenUrl", "https://idp.example.org:0/token", "must be a complete URL"),
-    ("session.database.tempFileLimit", "5GB", "more than half of postgres.dataSize"),
-    ("session.database.tempFileLimit", "257MB", "more than half of postgres.dataSize"),
-    ("postgres.dataSize", "10Gi", "more than half of postgres.dataSize"),
+    ("session.database.tempFileLimit", "1GB", "more than half of postgres.tempSize"),
+    # More than the server's 32-bit count of kB, which would fail every session start.
+    *(("session.database.tempFileLimit", value, "tempFileLimit") for value in ("2097152MB", "2048GB", "99999999MB", "9" * 30 + "GB")),
+    ("postgres.tempSize", "6Gi", "more than half of postgres.tempSize"),
+    ("postgres.tempSize", "500Mi", "tempSize"),
     ("postgres.dataSize", "500Mi", "dataSize"),
     ("postgres.auditSize", "49Gi", "auditSize must be at least 50Gi"),
     # Upstream's own safeToShowValues=false and nothing else.
@@ -422,22 +424,43 @@ class GuardTest(unittest.TestCase):
                     self.assertNotIn(secret, result.stderr)
 
     def test_the_temporary_file_bound_matches_the_server(self):
-        """The guard's numbers are the server's, and the defaults stay below half the volume."""
+        """The guard's numbers are the server's, and one session stays below half the volume."""
         settings = dict(re.findall(r"(?m)^(\w+) = (\d+)$", (CHART / "files/postgres/postgresql.conf").read_text()))
         ordinary = (int(settings["max_connections"]) - int(settings["superuser_reserved_connections"])
                     - int(settings["reserved_connections"]))  # fmt: skip
         guard = (CHART / "templates/_guards.tpl").read_text()
-        self.assertIn(f"$connections := {ordinary} -", guard)
-        self.assertIn(f"(add $connections {settings['max_worker_processes']})", guard)
-        # The bound is that of the server, whatever the researchers and their connection limit:
-        # a late login is on the role of the session before, beside the new session's connections.
-        # 100 processes at 256 MiB are 25 GiB of 50 GiB.
-        crowd = changed("session.database.connectionLimit", 1, changed("allowedUsers", ["one", "two"]))
-        self.assertEqual(helm_template(crowd).returncode, 0)
-        for values in (VALID_VALUES, crowd):
-            larger = changed("session.database.tempFileLimit", "512MB", values)
-            self.assertEqual(helm_template(changed("postgres.dataSize", "100Gi", larger)).returncode, 0)
-            self.assertNotEqual(helm_template(changed("postgres.dataSize", "99Gi", larger)).returncode, 0)
+        self.assertIn(f"$processes := add (min {ordinary} (int64 $database.connectionLimit)) {settings['max_worker_processes']} -", guard)
+        # Processes, tempFileLimit, and the smallest volume: 2 x processes x limit.
+        for connections, limit, smallest in ((5, "256MB", 7), (5, "1GB", 26), (24, "256MB", 16), (92, "256MB", 50), (1000, "256MB", 50)):
+            values = changed("session.database.connectionLimit", connections, changed("session.database.tempFileLimit", limit))
+            for size, accepted in ((smallest, True), (smallest - 1, False)):
+                with self.subTest(connections=connections, limit=limit, size=size):
+                    result = helm_template(changed("postgres.tempSize", f"{size}Gi", values))
+                    self.assertEqual(result.returncode == 0, accepted, result.stderr)
+
+    def test_the_largest_temporary_file_limit_of_the_server_renders(self):
+        """The bound is the server's own: one more is refused in the table above."""
+        for limit in ("2097151MB", "2047GB"):
+            with self.subTest(limit=limit):
+                values = changed("postgres.tempSize", "60Ti", changed("session.database.tempFileLimit", limit))
+                result = helm_template(values)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        for limit in ("2097152MB", "2048GB"):
+            for schema in ((), (NO_SCHEMA,)):
+                with self.subTest(limit=limit, schema=schema):
+                    values = changed("postgres.tempSize", "60Ti", changed("session.database.tempFileLimit", limit))
+                    result = helm_template(values, *schema)
+                    self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                    self.assertIn("more than PostgreSQL takes", result.stderr)
+
+    def test_a_tre_from_before_the_temporary_volume_must_set_its_size(self):
+        """Values that the chart before this volume took can need more than the default size."""
+        values = changed("session.database.connectionLimit", 43, changed("postgres.dataSize", "50Gi"))
+        refused = helm_template(values)
+        self.assertNotEqual(refused.returncode, 0, "the chart rendered")
+        self.assertIn("more than half of postgres.tempSize", refused.stderr)
+        accepted = helm_template(changed("postgres.tempSize", "26Gi", values))
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
 
     def test_only_upstreams_own_null_defaults_do_not_count(self):
         """A null that is missing from the file locks operators out; one too many hides a change."""

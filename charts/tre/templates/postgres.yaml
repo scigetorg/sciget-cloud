@@ -64,7 +64,7 @@ spec:
   dnsNames: [tre-postgres.tre-data.svc.cluster.local]
 {{- /* No sync wave on the claims: ArgoCD waits until a wave is healthy, and a
 claim may stay pending until a pod uses it. */}}
-{{- range $name, $size := dict "tre-postgres-data" .Values.postgres.dataSize "tre-postgres-audit" .Values.postgres.auditSize }}
+{{- range $name, $size := dict "tre-postgres-data" .Values.postgres.dataSize "tre-postgres-audit" .Values.postgres.auditSize "tre-postgres-temp" .Values.postgres.tempSize }}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -193,6 +193,9 @@ spec:
           securityContext: *locked
           volumeMounts:
             - { name: data, mountPath: /var/lib/postgresql/data }
+            # Where Postgres puts every temporary file. The bootstrap goes without:
+            # initdb needs an empty directory.
+            - { name: temp, mountPath: /var/lib/postgresql/data/pgdata/base/pgsql_tmp }
             - { name: audit, mountPath: /var/log/tre-audit }
             - { name: config, mountPath: /etc/tre-postgres, readOnly: true }
             - { name: scripts, mountPath: /opt/tre-postgres, readOnly: true }
@@ -205,6 +208,8 @@ spec:
           persistentVolumeClaim: { claimName: tre-postgres-data }
         - name: audit
           persistentVolumeClaim: { claimName: tre-postgres-audit }
+        - name: temp
+          persistentVolumeClaim: { claimName: tre-postgres-temp }
         - name: config
           configMap: { name: tre-postgres-config }
         - name: scripts
