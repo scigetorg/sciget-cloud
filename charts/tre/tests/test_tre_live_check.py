@@ -865,7 +865,8 @@ class StatementLimitTest(unittest.TestCase):
             return printed(check)[1], asked
 
     def test_the_line_of_the_hub_is_about_this_statement(self):
-        line = "TRE statement cancelled: role=tre_s_x pid={} ran longer than 60s"
+        # As tre_db.py writes it, which test_tre_hub_files.py checks.
+        line = "TRE statement cancelled, it or its transaction is older than 60s: role=tre_s_x pid={}\n"
         out, _ = self.check(self.CANCELLED, line.format(77))
         self.assertNotIn("FAIL", out)
         out, _ = self.check(self.CANCELLED, line.format(78))
