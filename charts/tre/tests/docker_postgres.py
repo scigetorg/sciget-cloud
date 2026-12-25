@@ -30,6 +30,7 @@ class Server:
     network: str
     files: pathlib.Path
     bootstrap_log: str
+    data: str  # the name of the data volume
     start: list  # docker run arguments that start one more server on the volumes
 
 
@@ -37,7 +38,7 @@ class Server:
 def postgres(image, passwords):
     """Bootstrap twice, start the server and yield it on its own network."""
     run = f"tre-verify-{uuid.uuid4().hex[:8]}"
-    data, audit, tls = (f"{run}-{part}" for part in ("data", "audit", "tls"))
+    data, audit, temp, tls = (f"{run}-{part}" for part in ("data", "audit", "temp", "tls"))
     settings = passwords | {
         "TRE_DATA_CLASSIFICATION": "synthetic-and-open-only",
         "TRE_TEST_FIXTURE": "true",
@@ -64,6 +65,9 @@ def postgres(image, passwords):
             # Small and separate, so that a test can fill it.
             docker("volume", "create", "--opt", "type=tmpfs", "--opt", "device=tmpfs",
                    "--opt", "o=size=64m,uid=999,gid=999", audit)  # fmt: skip
+            # Owned as fsGroup leaves a volume.
+            docker("volume", "create", "--opt", "type=tmpfs", "--opt", "device=tmpfs",
+                   "--opt", "o=size=64m,gid=999,mode=2775", temp)  # fmt: skip
             # The files, owner and mode that cert-manager and the kubelet produce.
             docker("run", "--rm", "-v", f"{data}:/d", "-v", f"{tls}:/t", "--entrypoint", "bash", image, "-ec",
                    "chown 999:999 /d; cd /t; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256"
@@ -74,13 +78,14 @@ def postgres(image, passwords):
                        "/opt/tre-postgres/bootstrap.sh")
                 for _ in range(2)
             )  # fmt: skip
-            start = [*server_args, image, "/opt/tre-postgres/server.sh"]
+            start = ["-v", f"{temp}:/var/lib/postgresql/data/pgdata/base/pgsql_tmp",
+                     *server_args, image, "/opt/tre-postgres/server.sh"]  # fmt: skip
             docker("run", "-d", "--name", run, "--network", run, "--network-alias",
                    "tre-postgres.tre-data.svc.cluster.local", *start)  # fmt: skip
             docker("exec", run, "bash", "-c",
                    "for i in $(seq 60); do pg_isready -q -h /var/run/postgresql && exit;"
                    " sleep 0.5; done; exit 1")  # fmt: skip
-            yield Server(run, run, files, log, start)
+            yield Server(run, run, files, log, data, start)
         finally:
-            for command in (["rm", "-f", run], ["volume", "rm", data, audit, tls], ["network", "rm", run]):
+            for command in (["rm", "-f", run], ["volume", "rm", data, audit, temp, tls], ["network", "rm", run]):
                 subprocess.run(["docker", *command], capture_output=True, check=False)
