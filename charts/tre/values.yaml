@@ -17,7 +17,8 @@ allowedUsers: []
 # The session image (images/tre-desktop), as name@sha256:digest. There is one.
 image: ""
 
-# Encrypted StorageClass for every volume: workspaces, hub, database, audit log.
+# Encrypted StorageClass for every volume: workspaces, hub, database, temporary
+# files, audit log. It must enforce the size of each claim.
 storageClassName: ""
 
 # Size of the hub's own database volume.

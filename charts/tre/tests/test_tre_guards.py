@@ -445,6 +445,13 @@ class GuardTest(unittest.TestCase):
                 values = changed("postgres.tempSize", "60Ti", changed("session.database.tempFileLimit", limit))
                 result = helm_template(values)
                 self.assertEqual(result.returncode, 0, result.stderr)
+        for limit in ("2097152MB", "2048GB"):
+            for schema in ((), (NO_SCHEMA,)):
+                with self.subTest(limit=limit, schema=schema):
+                    values = changed("postgres.tempSize", "60Ti", changed("session.database.tempFileLimit", limit))
+                    result = helm_template(values, *schema)
+                    self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                    self.assertIn("more than PostgreSQL takes", result.stderr)
 
     def test_a_tre_from_before_the_temporary_volume_must_set_its_size(self):
         """Values that the chart before this volume took can need more than the default size."""
