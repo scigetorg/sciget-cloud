@@ -168,6 +168,7 @@ SETTINGS = {
             "database": {"connectionLimit": 5, "statementTimeout": "30min", "tempFileLimit": "512MB"},
         },
         "postgres": {"image": "x@sha256:2", "dataSize": "50Gi", "tempSize": "25Gi", "auditSize": "50Gi", "resources": QUANTITIES, "testFixture": True},
+        "airlock": {"enabled": True},
     },
 }  # fmt: skip
 
@@ -201,6 +202,7 @@ def expected_application(values):
         "postgres": pick(tre.get("postgres") or {}, "image", "dataSize", "tempSize", "auditSize", "resources", "testFixture"),
         "ingress": pick(tre.get("ingress") or {}, "className", "controllerNamespace"),
         "tls": pick(tre.get("tls") or {}, "acmeServer"), "jupyterhub": jupyterhub,
+        "airlock": tre.get("airlock"),
     }  # fmt: skip
     chart = {
         "cni": section("network").get("cni") or "standard", "domain": tre.get("domain") or f"tre.{host}", "existingHubHost": host,
@@ -311,7 +313,8 @@ class ForwardingTest(unittest.TestCase):
     def test_all_arrives_as_it_is_or_the_render_fails(self):
         with ThreadPoolExecutor(6) as pool:
             for chart, seed in (("checked", 1), ("unchecked", 2)):
-                cases = [values for values in self.cases(seed) if (values.get("tre") or {}).get("enabled") is True]
+                cases = [values for values in self.cases(seed)
+                         if isinstance(values.get("tre"), dict) and values["tre"].get("enabled") is True]  # fmt: skip
                 results = list(zip(cases, pool.map(lambda values: self.attempt(chart, values), cases)))
                 messages = [message for _, (message, _) in results if message]
                 for values, (_, failure) in results:
@@ -516,6 +519,7 @@ class ChartTest(unittest.TestCase):
         },
         "postgres": {"image": IMAGE, "dataSize": "60Gi", "tempSize": "40Gi", "auditSize": "70Gi", "resources": RESOURCES, "testFixture": False},
         "ingress": {"className": "edge", "controllerNamespace": "edge"}, "tls": {"acmeServer": "https://acme.example.org/directory"},
+        "airlock": {"enabled": False},
         "jupyterhub": {
             "hub": {"resources": OF_THE_HUB, "nodeSelector": LABELS}, "proxy": {"chp": {"resources": OF_THE_HUB, "nodeSelector": LABELS}},
             "cull": {"timeout": 3600, "every": 200, "maxAge": 7200},
@@ -589,6 +593,7 @@ class ChartTest(unittest.TestCase):
             "postgres.testFixture": [{"true": True, "false": False}[database["TRE_TEST_FIXTURE"]]],
             "ingress.className": [ingress["ingressClassName"], issuer["solvers"][0]["http01"]["ingress"]["class"]],
             "ingress.controllerNamespace": controllers, "tls.acmeServer": [issuer["server"]],
+            "airlock.enabled": [any(m["kind"] == "ResourceQuota" for m in objects)],
             "secrets.hubCookieSecret": [secrets["cookie-secret"]], "secrets.proxyAuthToken": [secrets["proxy-auth-token"]],
             "secrets.gateApiToken": [secrets["gate-api-token"]], "secrets.oauthClientId": [secrets["oauth-client-id"]],
             "secrets.oauthClientSecret": [secrets["oauth-client-secret"]],

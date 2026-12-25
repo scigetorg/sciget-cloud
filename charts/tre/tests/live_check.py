@@ -954,7 +954,7 @@ discovery.relabel "pods" {
     action = "drop"
     source_labels = ["__meta_kubernetes_namespace", "__meta_kubernetes_pod_label_component"]
     separator = ";"
-    regex = "tre-data;.*|tre;singleuser-server"
+    regex = "tre-data;.*|tre-airlock;.*|tre-run;.*|tre;singleuser-server"
   }
 }
 discovery.kubernetes "pods" { role = "pod" }
@@ -964,7 +964,7 @@ loki.relabel "kubernetes" {
   rule {
     action = "drop"
     source_labels = ["namespace"]
-    regex = "tre|tre-data"
+    regex = "tre|tre-data|tre-airlock|tre-run"
   }
 }
 loki.source.file "auditd" { targets = [{__path__="/var/log/audit/audit.log"}] forward_to }
@@ -1381,7 +1381,7 @@ def check_log_pipeline(report, pods):
     unless = "an Alloy runs with a configuration that was not looked at" if untied else ""
     report.check("a ConfigMap has the configuration of Alloy", configs, "none does")
     for source, text in sorted(configs.items()):
-        what = f"the configuration of Alloy in {'/'.join(source)} drops the logs of sessions and of tre-data, and the events of both"
+        what = f"the configuration of Alloy in {'/'.join(source)} drops the logs of sessions, of tre-data and of the airlock, and the events of all four"
         with report.trying(what):
             different = alloy_differences(text)
             report.check(what, not different, f"cannot tell, compare it with charts/monitoring/values.yaml by hand: {different}",

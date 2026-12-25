@@ -303,7 +303,7 @@ alloy:
           rule {
             action = "drop"
             source_labels = ["namespace"]
-            regex = "tre|tre-data"
+            regex = "tre|tre-data|tre-airlock|tre-run"
           }
           rule {
             source_labels = ["type"]
@@ -343,12 +343,13 @@ alloy:
         discovery.relabel "pods" {
           targets = discovery.kubernetes.pods.targets
           // TRE sessions and the TRE database print what researchers type and
-          // read. That stays in the audit volume (docs/tre-hub.md).
+          // read. That stays in the audit volume (docs/tre-hub.md). The airlock and
+          // its runs stay out as well (docs/tre-airlock.md).
           rule {
             action = "drop"
             source_labels = ["__meta_kubernetes_namespace", "__meta_kubernetes_pod_label_component"]
             separator = ";"
-            regex = "tre-data;.*|tre;singleuser-server"
+            regex = "tre-data;.*|tre-airlock;.*|tre-run;.*|tre;singleuser-server"
           }
           rule {
             action = "labelmap"

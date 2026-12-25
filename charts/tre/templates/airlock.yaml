@@ -1,0 +1,53 @@
+{{- /* The frame of the export airlock, docs/tre-airlock.md: two namespaces that nothing
+connects to or from. No pod is admitted to tre-run. Argo CD keeps all of it when the
+airlock is turned off, so that a pod that still runs never loses its policies. */ -}}
+{{- if .Values.airlock.enabled }}
+{{- range $namespace := list "tre-airlock" "tre-run" }}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $namespace }}
+  labels:
+    {{- include "tre.labels" $ | nindent 4 }}
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    argocd.argoproj.io/sync-wave: "-3"
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: default-deny
+  namespace: {{ $namespace }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  endpointSelector: {}
+  enableDefaultDeny: { ingress: true, egress: true }
+  # In Cilium an empty rule matches no peer.
+  ingress: [{}]
+  egress: [{}]
+{{- end }}
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: tre-run
+  namespace: tre-run
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  hard:
+    pods: "0"
+    count/jobs.batch: "0"
+    # Whoever creates a pod in a namespace can mount what is in it.
+    secrets: "0"
+    persistentvolumeclaims: "0"
+{{- end }}

@@ -258,6 +258,7 @@ class AppsTest(unittest.TestCase):
             ({"jupyterhubAuth": {"enabled": "false"}}, "jupyterhubAuth.enabled"),
             ({"enabled": False, "jupyterhubAuth": {"enabled": "false"}}, "jupyterhubAuth.enabled"),
             ({"postgres": {"testFixture": "false"}}, "postgres.testFixture"),
+            ({"airlock": {"enabled": "false"}}, "airlock.enabled"),
         ):  # fmt: skip
             self.refused(change, f"tre.{switch} must be true or false")
 
@@ -274,7 +275,7 @@ class AppsTest(unittest.TestCase):
 
     def test_a_wrong_type_does_not_count_as_missing(self):
         """The chart would then use its default in silence."""
-        for name in ("hub", "proxy", "identityProvider", "jupyterhubAuth", "session", "postgres", "ingress", "tls", "cull", "nodeSelector"):
+        for name in ("hub", "proxy", "identityProvider", "jupyterhubAuth", "session", "postgres", "ingress", "tls", "cull", "nodeSelector", "airlock"):
             for value in (False, "", 0, [], "x"):
                 self.refused({name: value}, f"tre.{name} must be a map")
         for name in ("domain", "image", "storageClassName", "dataClassification"):
@@ -286,6 +287,22 @@ class AppsTest(unittest.TestCase):
             self.refused({pod: {"nodeSelector": False}}, f"tre.{pod}.nodeSelector must be a map")
         self.refused({"hub": {"storage": 0}}, "tre.hub.storage must be a string")
         self.refused({"identityProvider": {"authorizeUrl": False}}, "tre.identityProvider.authorizeUrl must be a string")
+
+    def test_the_airlock_is_forwarded(self):
+        self.assertNotIn("airlock", yaml.safe_load(chart_source(application(self.on, "tre"))["helm"]["values"]))
+        for enabled in (True, False):
+            app = application(helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"airlock": {"enabled": enabled}}}), "tre")
+            values = yaml.safe_load(chart_source(app)["helm"]["values"])
+            self.assertEqual(values["airlock"], {"enabled": enabled})
+            quotas = [m for m in render(values | {"secrets": SECRETS}) if m["kind"] == "ResourceQuota"]
+            self.assertEqual(len(quotas), int(enabled))
+
+    def test_the_airlock_takes_no_other_name(self):
+        for tre in (True, False):
+            for enabled in (True, False):
+                for name in ("drain", "secrets", "airlockApiToken"):
+                    self.refused({"enabled": tre, "airlock": {"enabled": enabled, name: "x"}},
+                                 f"tre.airlock has keys that charts/tre does not know: {name}")  # fmt: skip
 
     def test_no_secret_in_an_application(self):
         self.assertNotRegex(yaml.safe_dump(application(self.on, "tre")), r"(?i)password|clientSecret|token:|cookie")
@@ -373,14 +390,24 @@ class HubTest(unittest.TestCase):
         self.assertNotIn("treOAuth", text)
 
 
-class ArgoAndMonitoringTest(unittest.TestCase):
-    def test_the_project_allows_both_namespaces(self):
-        text = (ROOT / "charts/argo/templates/projects.yml").read_text()
-        workloads = text[text.index("name: workloads"):]
-        for namespace in ("tre", "tre-data"):
-            self.assertIn(f"  - namespace: {namespace}\n    name: in-cluster\n", workloads)
+def workloads_project():
+    projects = helm("argo", values={"projects": {"enabled": True, "platformRepo": "https://git.example.org/p", "configRepo": "https://git.example.org/c"}})
+    [workloads] = [m for m in projects if m["kind"] == "AppProject" and m["metadata"]["name"] == "workloads"]
+    return workloads
 
-    def test_alloy_drops_sessions_and_the_database(self):
+
+class ArgoAndMonitoringTest(unittest.TestCase):
+    def test_the_project_allows_the_namespaces(self):
+        destinations = workloads_project()["spec"]["destinations"]
+        for namespace in ("tre", "tre-data", "tre-airlock", "tre-run"):
+            self.assertIn({"namespace": namespace, "name": "in-cluster"}, destinations)
+
+    def test_the_project_allows_the_admission_policies_of_the_airlock(self):
+        allowed = [kind["kind"] for kind in workloads_project()["spec"]["clusterResourceWhitelist"] if kind["group"] == "admissionregistration.k8s.io"]
+        self.assertLessEqual({"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"}, set(allowed))
+        self.assertNotIn("*", allowed)
+
+    def test_alloy_drops_sessions_the_database_and_the_airlock(self):
         manifests = helm("monitoring", namespace="monitoring")
         config = next(m["data"]["config.alloy"] for m in manifests if "config.alloy" in m.get("data", {}))
         block = config[config.index('discovery.relabel "pods"'):]
@@ -390,6 +417,8 @@ class ArgoAndMonitoringTest(unittest.TestCase):
         expression = re.search(r'regex = "([^"]+)"', rule)[1]
         for labels, dropped in {
             "tre-data;": True, "tre-data;anything": True, "tre;singleuser-server": True,
+            "tre-airlock;": True, "tre-airlock;x": True, "tre-run;": True, "tre-run;singleuser-server": True,
+            "tre-airlocks;": False, "tre-runner;": False, "x-tre-run;": False,
             "tre;hub": False, "tre;": False, "jupyter;singleuser-server": False, "tre-database;": False,
         }.items():  # fmt: skip
             # Alloy anchors the expression at both ends.
@@ -398,7 +427,7 @@ class ArgoAndMonitoringTest(unittest.TestCase):
         for source in re.findall(r'loki\.source\.kubernetes "[^"]+" {(.*?)}', config, re.S):
             self.assertIn("discovery.relabel.pods.output", source)
 
-    def test_alloy_drops_the_events_of_both_namespaces(self):
+    def test_alloy_drops_the_events_of_all_four_namespaces(self):
         """What the TRE's pods log stays out, and so does what Kubernetes says about them."""
         manifests = helm("monitoring", namespace="monitoring")
         config = next(m["data"]["config.alloy"] for m in manifests if "config.alloy" in m.get("data", {}))
@@ -410,7 +439,8 @@ class ArgoAndMonitoringTest(unittest.TestCase):
         self.assertIn('source_labels = ["namespace"]', rule)
         expression = re.search(r'regex = "([^"]+)"', rule)[1]
         for namespace, dropped in {
-            "tre": True, "tre-data": True,
+            "tre": True, "tre-data": True, "tre-airlock": True, "tre-run": True,
+            "tre-airlock2": False, "tre-runner": False,
             "jupyter": False, "tre-other": False, "tre-database": False, "tre-data2": False, "": False,
         }.items():  # fmt: skip
             self.assertEqual(bool(re.fullmatch(expression, namespace)), dropped, namespace)
