@@ -332,6 +332,9 @@ inside `desktop` and from a browser:
 7. Removing a user from the allowlist ends their session and access.
 8. The workspace survives a restart and cannot be mounted from `jupyter`.
 
+`charts/tre/tests/live_check.py` runs the parts of these that a program can do.
+[Check a deployment](#check-a-deployment) says how, and what it leaves to you.
+
 ## Operating
 
 ### Requirements
@@ -412,7 +415,8 @@ TRE is turned on:
    `tre.postgres.dataSize`, `tempSize` and `auditSize`. A little less is normal. If
    two rows have the same file system, or a row has the size of the whole storage,
    the sizes are not enforced. Do not load data then, and use another StorageClass.
-9. Run the live tests under [Tests](#tests).
+9. [Check the deployment](#check-a-deployment), and do the live tests under
+   [Tests](#tests) that the script leaves to you.
 
 `charts/tre` refuses every change under `jupyterhub:` other than resources, node
 selectors and the culling times. `tre.hub`, `tre.proxy` and `tre.cull` set those,
@@ -893,3 +897,102 @@ python3 -m unittest discover -s charts/tre/tests -p 'test_*.py'
 python3 charts/tre/tests/verify_postgres.py  # Docker: roles and audit log
 python3 charts/tre/tests/verify_hub.py       # Docker: login, scopes, sessions
 ```
+
+These run without a cluster. After the change is deployed, check the deployment.
+
+### Check a deployment
+
+Run this after each deploy of `charts/tre` or `charts/monitoring`, of a new
+session image, and of anything that changes the cluster's network:
+
+1. Log in at the hub with a browser and wait for the desktop. The script does not
+   log in and starts no session.
+2. Run the script with the public host and the name of that user. It needs
+   `kubectl`, with access to the whole cluster, and takes a few minutes:
+
+   ```bash
+   export KUBECONFIG=<path>
+   python3 charts/tre/tests/live_check.py tre.example.org researcher
+   ```
+
+3. After a change to the hub, the database or their limits, add `--slow`. The
+   script then also waits for the hub to cancel a statement that has switched its
+   own timeout off. This takes as long as `session.database.statementTimeout`, and
+   normally up to two minutes more. When the hub does not cancel the statement, the
+   script waits four minutes past the limit, and then cleans up.
+
+Each check prints one of these. The exit status is not 0 when one failed:
+
+- `ok`: the script saw what the line claims.
+- `FAIL`: it saw something else, or a command that it needs did not work.
+- `SKIP`, with the reason: this cluster or this run cannot show it. Read these
+  lines. Some name a check to do by hand, for example when Cilium publishes no
+  status for its policies.
+
+A failure stops no other check, except in these cases:
+
+- The user has no session: every check that needs one is `SKIP`.
+- A command that a check needs does not work: the rest of its section may not run.
+  The line `FAIL all checks of this section ran` then says so.
+- A control fails, for example the probe in the session does not reach the TRE
+  database: the checks that rest on it are `SKIP`, or `FAIL` where they saw something.
+
+What the script does in the cluster:
+
+- It reads objects of the whole cluster, and the logs of the pods in `tre` and
+  `tre-data`. Of the sessions, it reads only the log of the one that it tests.
+- It runs commands in the container `desktop` of that session, as the researcher
+  could. Its statements stay in the audit log under the role of that session. Only
+  some of them have the text `tre-live-check`.
+- It searches the audit log with a shell in the database pod, `tre-postgres-0`.
+  The password of the session goes there through standard input, and is in no
+  argument and no output of the script. With `--slow`, that shell also lists the
+  server processes of the session's role.
+- It writes a file in the workspace and removes it. With `--slow` it also starts a
+  process in the session, with a file in `/tmp`. It ends the statement, the process
+  and the file, also after Ctrl-C or `SIGTERM`, and then looks in the database pod
+  whether the server still runs the statement. A `FAIL` says what it could not end
+  or could not verify.
+- If the connection is lost for good or the script is killed, that process ends
+  its statement four minutes at the latest after the limit, and removes its file
+  five minutes later. The file in the workspace then stays, as
+  `.tre-live-check-<random>`.
+
+The sweep of the network tries TCP on each port that a Service with a ready
+endpoint, a ready pod or a node declares. A program that listens on a port that
+nothing declares is not found. UDP is tried on DNS servers only, because other
+services do not answer an unknown datagram. For all of these, the script compares
+each network policy with the table under [Network](#network), rule by rule. The
+labels that the hub's policy has for an identity provider in the cluster must
+select the pods of the provider's Service, and no other pod that runs.
+
+The script knows only the configuration of Alloy that `charts/monitoring` ships. It
+compares the sources and the first rule after them word for word, in each ConfigMap
+that has a configuration of Alloy, and checks that each running Alloy uses one of
+these. Any other source, kind of component or place of the configuration is a
+`FAIL`, also when it would drop the logs of the TRE. Then compare it by hand with
+`charts/monitoring/values.yaml`. Other log collectors are not looked for.
+
+What it leaves to you, it prints as `SKIP (manual)`. These need a browser, a
+second account, a change of the deployment, or the end of the session:
+
+- Test 1: the desktop shows and works in a browser, and a user who is not on the
+  list is refused.
+- Test 1: another user's session is refused with a valid cookie of one's own.
+- Test 3: a hub token minted in the browser is of no use in the session.
+- Test 4: port 80 and the X11 socket stay out of reach while the gateway restarts,
+  also when a program in the session holds the abstract name of that socket.
+- Test 4: a server on another port of the session cannot be reached through the
+  hub.
+- Test 5: no download, upload or file panel, no clipboard in either direction, and
+  no file route with a login cookie.
+- Test 5: forged WebSocket settings messages are refused.
+- Test 6: the role cannot log in after the session has stopped.
+- Test 7: removing a user from the allowlist ends their session and access.
+- Test 8: the workspace survives a restart of the session and cannot be mounted
+  from another namespace.
+- Storage: the StorageClass is encrypted, which only the storage provider can say.
+
+From inside the session, the stream gateway refuses every request because of where
+it comes from. So the script proves that for each route, but not what the routes
+answer to a browser that is logged in.
