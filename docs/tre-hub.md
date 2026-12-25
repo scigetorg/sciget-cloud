@@ -221,7 +221,11 @@ and a line prefix carrying time, role, database and client address.
 `auto_explain` logs nested statements, and session roles cannot use PL/pgSQL,
 so they cannot run `DO` blocks that would hide a statement from the log. Connections require TLS. The logging collector writes to a dedicated audit volume in `tre-data`. These logs
 hold researcher-typed values, so they do not go to the shared log pipeline,
-and session pods and `tre-data` are excluded from it. A watchdog stops
+and session pods and `tre-data` are excluded from it. The Kubernetes events of
+both namespaces are excluded too: an event names the pod of a session. That a
+researcher had a session, and when, is no secret from the platform's operators:
+the hub's own log says it, and so do the node's journal and the pod metrics. A
+watchdog stops
 Postgres within seconds when the audit volume nears its limit, and it refuses
 to start above that. This is a margin, not a guarantee: writes between two
 checks are not covered. Durable, access-controlled evidence storage arrives
@@ -310,20 +314,25 @@ TRE is turned on:
 
 - `charts/argo` lists `tre` and `tre-data` as destinations of the `workloads`
   project, when `projects.enabled` is on.
-- `charts/monitoring` always has the Alloy rule that drops the logs of these
-  namespaces' sessions and database.
+- `charts/monitoring` always has the two Alloy rules: one drops the logs of
+  these namespaces' sessions and database, the other the Kubernetes events of
+  both namespaces.
 
 1. Leave the TRE off. Sync the `argo` and `monitoring` Applications. The first
    lets ArgoCD deploy into the two new namespaces. The second keeps the logs of the
-   sessions and the database out of the shared log store.
+   sessions and the database, and the events of both namespaces, out of the
+   shared log store.
 2. Check that Alloy runs with that exclusion. The restart rules out a pod that
-   still has the old configuration. The `grep` must print the rule:
+   still has the old configuration. Each `grep` must print its rule, or the
+   commands stop:
 
    ```bash
-   kubectl -n monitoring get configmap monitoring-alloy \
-     -o jsonpath='{.data.config\.alloy}' | grep 'tre-data;.*|tre;singleuser-server'
-   kubectl -n monitoring rollout restart daemonset/monitoring-alloy
-   kubectl -n monitoring rollout status daemonset/monitoring-alloy
+   kubectl -n monitoring get configmap monitor-alloy \
+     -o jsonpath='{.data.config\.alloy}' > alloy.config
+   grep -F 'regex = "tre-data;.*|tre;singleuser-server"' alloy.config &&
+   grep -F 'regex = "tre|tre-data"' alloy.config &&
+   kubectl -n monitoring rollout restart daemonset/monitor-alloy &&
+   kubectl -n monitoring rollout status daemonset/monitor-alloy
    ```
 
 3. If the existing hub is the login, create the Secret `jupyter/tre-oauth-secret`
