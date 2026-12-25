@@ -222,8 +222,10 @@ and a line prefix carrying time, role, database and client address.
 so they cannot run `DO` blocks that would hide a statement from the log. Connections require TLS. The logging collector writes to a dedicated audit volume in `tre-data`. These logs
 hold researcher-typed values, so they do not go to the shared log pipeline,
 and session pods and `tre-data` are excluded from it. The Kubernetes events of
-both namespaces are excluded too: an event names the pod of a session, and so
-who worked when. A watchdog stops
+both namespaces are excluded too: an event names the pod of a session. That a
+researcher had a session, and when, is no secret from the platform's operators:
+the hub's own log says it, and so do the node's journal and the pod metrics. A
+watchdog stops
 Postgres within seconds when the audit volume nears its limit, and it refuses
 to start above that. This is a margin, not a guarantee: writes between two
 checks are not covered. Durable, access-controlled evidence storage arrives
@@ -316,13 +318,16 @@ TRE is turned on:
    lets ArgoCD deploy into the two new namespaces. The second keeps the logs of the
    sessions and the database out of the shared log store.
 2. Check that Alloy runs with that exclusion. The restart rules out a pod that
-   still has the old configuration. The `grep` must print both rules:
+   still has the old configuration. Each `grep` must print its rule, or the
+   commands stop:
 
    ```bash
-   kubectl -n monitoring get configmap monitoring-alloy \
-     -o jsonpath='{.data.config\.alloy}' | grep -e 'tre-data;.*|tre;singleuser-server' -e '"tre|tre-data"'
-   kubectl -n monitoring rollout restart daemonset/monitoring-alloy
-   kubectl -n monitoring rollout status daemonset/monitoring-alloy
+   kubectl -n monitoring get configmap monitor-alloy \
+     -o jsonpath='{.data.config\.alloy}' > alloy.config
+   grep -F 'regex = "tre-data;.*|tre;singleuser-server"' alloy.config &&
+   grep -F 'regex = "tre|tre-data"' alloy.config &&
+   kubectl -n monitoring rollout restart daemonset/monitor-alloy &&
+   kubectl -n monitoring rollout status daemonset/monitor-alloy
    ```
 
 3. If the existing hub is the login, create the Secret `jupyter/tre-oauth-secret`

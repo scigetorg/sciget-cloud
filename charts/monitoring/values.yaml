@@ -299,8 +299,7 @@ alloy:
         
         loki.relabel "kubernetes" {
           forward_to = [loki.relabel.job.receiver]
-          // An event of the TRE names the pod of a session, and so who worked
-          // when (docs/tre-hub.md).
+          // The events of the TRE stay out, as its pod logs do (docs/tre-hub.md).
           rule {
             action = "drop"
             source_labels = ["namespace"]

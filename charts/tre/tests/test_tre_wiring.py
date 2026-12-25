@@ -399,7 +399,7 @@ class ArgoAndMonitoringTest(unittest.TestCase):
             self.assertIn("discovery.relabel.pods.output", source)
 
     def test_alloy_drops_the_events_of_both_namespaces(self):
-        """An event names the pod of a session, and so who worked when."""
+        """What the TRE's pods log stays out, and so does what Kubernetes says about them."""
         manifests = helm("monitoring", namespace="monitoring")
         config = next(m["data"]["config.alloy"] for m in manifests if "config.alloy" in m.get("data", {}))
         block = config[config.index('loki.relabel "kubernetes"'):]
@@ -407,11 +407,16 @@ class ArgoAndMonitoringTest(unittest.TestCase):
         self.assertIn('action = "drop"', rule)
         self.assertIn('source_labels = ["namespace"]', rule)
         expression = re.search(r'regex = "([^"]+)"', rule)[1]
-        for namespace, dropped in {"tre": True, "tre-data": True, "jupyter": False, "tre-other": False, "": False}.items():
+        for namespace, dropped in {
+            "tre": True, "tre-data": True,
+            "jupyter": False, "tre-other": False, "tre-database": False, "tre-data2": False, "": False,
+        }.items():  # fmt: skip
             self.assertEqual(bool(re.fullmatch(expression, namespace)), dropped, namespace)
-        # Every event goes through that block.
-        for source in re.findall(r'loki\.source\.kubernetes_events "[^"]+" {(.*?)}', config, re.S):
-            self.assertIn("loki.relabel.kubernetes.receiver", source)
+        # Every event goes through that block, and nowhere else.
+        sources = re.findall(r'loki\.source\.kubernetes_events "[^"]+" {(.*?)}', config, re.S)
+        self.assertTrue(sources)
+        for source in sources:
+            self.assertEqual(re.findall(r"forward_to\s*=\s*\[(.*?)\]", source), ["loki.relabel.kubernetes.receiver"])
 
 
 if __name__ == "__main__":
