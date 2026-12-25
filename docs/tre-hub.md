@@ -584,13 +584,16 @@ chart refuses limits with which all of them together could exceed half of
 `tre.postgres.dataSize`:
 
 ```text
-(researchers x connectionLimit, at most 92, + 8 parallel workers) x tempFileLimit
+(92 connections + 8 parallel workers) x tempFileLimit
 ```
 
-The defaults allow 8 researchers: (8 x 5 + 8) x 512 MiB = 24 GiB of 50 GiB. For
-more, raise `tre.postgres.dataSize`. The
-server has 92 connections for researchers, so 100Gi is enough for any number. The
-other half has to hold the loaded data, its indexes and the write-ahead log.
+The server takes 92 connections from sessions, however many researchers there
+are. `connectionLimit` gives no lower number: it counts per role, and a login
+that arrives late is on the role of the session before, beside the connections
+of the new session, until the hub ends it. With the defaults that is
+100 x 256 MiB = 25 GiB of 50 GiB. For a `tempFileLimit` of 512MB, set
+`tre.postgres.dataSize` to 100Gi. The other half has to hold the loaded data,
+its indexes and the write-ahead log.
 
 ### Load data
 

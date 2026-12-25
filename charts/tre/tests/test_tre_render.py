@@ -292,7 +292,7 @@ class RenderTest(unittest.TestCase):
                 "userdataUrl": "http://idp.other.svc.cluster.local:9000/me", "podLabels": {"app": "other"},
             },
             "session": {"nodeSelector": {"pool": "x"}, "workspaceSize": "1Gi"},
-            "postgres": {"testFixture": True, "dataSize": "20Gi"},
+            "postgres": {"testFixture": True, "dataSize": "60Gi"},
             "jupyterhub": {"cull": {"timeout": 60}, "hub": {"nodeSelector": {"pool": "x"}}},
         })  # fmt: skip
         for manifests in (self.manifests, altered):

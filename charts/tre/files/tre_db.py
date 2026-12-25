@@ -163,7 +163,9 @@ class SessionBroker:
         while it ran, the next start would not see the role that it is about
         to commit, and the user would have two.
         """
-        thread = asyncio.ensure_future(asyncio.to_thread(self._run, work))
+        # Not `asyncio.to_thread`: that is a task, and a hub that shuts down
+        # cancels every task, which would end the wait here.
+        thread = asyncio.get_running_loop().run_in_executor(None, self._run, work)
         cancelled = False
         while not thread.done():
             try:

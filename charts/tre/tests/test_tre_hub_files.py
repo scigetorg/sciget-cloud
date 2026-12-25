@@ -363,11 +363,18 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
             start.cancel()
             await asyncio.sleep(0.05)
             self.assertFalse(start.done())
+            # A hub that shuts down cancels every task.
+            for task in asyncio.all_tasks() - {asyncio.current_task()}:
+                task.cancel()
+            await asyncio.sleep(0.05)
+            self.assertFalse(start.done())
             self.assertTrue(broker._lock.locked())
             release.set()
             with self.assertRaises(asyncio.CancelledError):
                 await start
         self.assertFalse(broker._lock.locked())
+        # The start has no claim: the reaper takes the role that it left.
+        self.assertEqual(broker._starting, set())
 
     async def test_a_stop_disables_every_role_of_the_user_that_is_alive(self):
         broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)

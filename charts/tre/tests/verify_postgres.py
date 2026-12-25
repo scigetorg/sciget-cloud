@@ -344,7 +344,9 @@ async def main():
 
     # A hub from before each session had its own role left one role per user,
     # named with what is now only the beginning. It is that user's role still.
-    legacy, legacy_password = role_prefix("henry"), "LEGACY-0123456789-0123456789"
+    # The name is written out: it is what the earlier hub put into databases that exist.
+    legacy, legacy_password = "tre_s_927a3aed189d610b2e151c42", "LEGACY-0123456789-0123456789"
+    check("a role of the old form is named as its user's roles begin", legacy == role_prefix("henry"))
     valid_until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)
     as_the_broker = connect("tre_broker", PASSWORD)
     for statement in tre_db.create_statements(
