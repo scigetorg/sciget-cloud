@@ -793,7 +793,9 @@ month-day     (?<![a-z])(M)B*[0-9]{1,2}(st|nd|rd|th)?(?![0-9a-z])
 found anywhere in it, in either case. For these four, each `decimal-band`, such as `18.5-24.9`, first becomes an
 `x`: it is two numbers and no date. `1.234-5.678` and `1000.5-2000.5` are no such band, and fail.
 
-So no column takes a date with a day in it. `1/3` passes: nobody can tell it from a ratio.
+The check refuses the forms of a date that are listed here. Other dates can occur in a label, such as
+`3 avril 2020` or `March the 1st 2020`, and the reviewer looks for them. `1/3` passes: nobody can tell it from a
+ratio.
 
 - **There is no `min` and no `max`**: each is the value of one person.
 - An identifier fails because no kind has its name. Under the name `n_x` or `x_mean` it
@@ -1165,8 +1167,9 @@ one, or that there is none, so a failing backup is seen by people.
 - A note that came back with a restored dump is of an older generation, and so is a backup that was
   running during the recovery. Neither counts.
 
-**What a disaster costs.** When the data volume is lost, everything since the start of the newest verified dump
-is lost, deliveries and withdrawals included: a little over an hour while the backup works. **While it fails
+**What a disaster costs.** When the data volume is lost, everything since the snapshot of the newest
+verified dump that survives may be lost, deliveries and withdrawals included: about an hour and the time of a
+dump while the backup works. **While it fails
 there is no bound**, because runs and withdrawals go on. The limit is on the age of the backup at a delivery,
 not on this loss. This is accepted for synthetic data. Copying dumps to another place is the operator's task.
 They hold outputs that nobody released, so that place needs the protection of the TRE.
@@ -1684,7 +1687,8 @@ that first.**
    ```
 
 3. Sync `tre`. **The hub and the TRE database restart**, so choose a time without sessions.
-4. Close the load that is open, see [Load data](#load-data). Until then no export starts.
+4. Close the load that is open, see [Load data](#load-data). Until then no export starts. Skip this when the
+   bootstrap sealed its own fixture.
 5. Make a new backup, also when there are older ones. It ends well only after its note is on record:
 
    ```bash
@@ -1765,12 +1769,18 @@ three are as sensitive as the data.
 
 ### Restore
 
-1. Turn ArgoCD's automatic sync of `tre` off, scale the controller and the page to 0, and suspend the backup. A
-   Job that runs goes on, so wait until this prints nothing:
+1. Turn ArgoCD's automatic sync of `tre` off, scale the controller and the page to 0, and suspend the backup. From
+   here on, start no backup by hand. A Job that runs goes on, and a Job whose pod failed waits to try again
+   with no pod at all, so go on only when both lists come without an error, every Job in the first is
+   `Complete` or `Failed`, and the second is empty:
 
    ```bash
-   kubectl -n tre-airlock get jobs -l app=airlock-backup -o jsonpath='{.items[*].status.active}'
+   kubectl -n tre-airlock get jobs -l app=airlock-backup
+   kubectl -n tre-airlock get pods -l app=airlock-backup --field-selector=status.phase!=Succeeded,status.phase!=Failed
    ```
+
+   A Job that is neither must be deleted, or waited for. Otherwise it can back up the empty database of step 2
+   and leave that as the newest verified dump.
 
 2. Stop the airlock Postgres. On the data volume, rename the old directory instead of deleting it, or take a new
    volume if it has no room for both. Start the airlock Postgres. The bootstrap creates a new cluster with roles
@@ -1781,6 +1791,7 @@ three are as sensitive as the data.
    stored on the way:
 
    ```bash
+   set -o pipefail  # without it, a source that fails after the receiver ended well looks like success
    kubectl -n tre-airlock exec <pod> -- cat <dump> |
      kubectl -n tre-airlock exec -i airlock-postgres-0 -c postgres -- \
        pg_restore -U postgres -d airlock --exit-on-error
@@ -1839,8 +1850,8 @@ than this contract, the note says so, and the contract holds.
   tests must have a transaction that waits across a deadline, and two recoveries around one.
 - `own_exports` must use `clock_timestamp()`, and one cutoff for the whole request, also when `deliver` waits
   for a lock across the full hour.
-- The age of a backup must be tested as `now - 6 hours < begun <= now`, so that a clock that goes back cannot
-  extend it.
+- The age of a backup must be tested as `now - 6 hours < begun <= now`, so that a start in the future cannot
+  count. A clock of the database that goes back makes an older dump count again.
 - The start of a dump must be sent as a timestamp with its offset, `+00`, whatever the zone of the session.
 - After the rename the directory of the dumps must be synced, before the note.
 - The Jobs and pods of the backup must carry `app: airlock-backup`, also when an operator starts them.
