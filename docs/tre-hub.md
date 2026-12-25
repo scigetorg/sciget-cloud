@@ -205,11 +205,21 @@ and has no setting that forbids either:
     its locks and files, but a connection that listens still holds back the queue of
     `NOTIFY`. Further statements do not extend the time. Together with the time before
     the error, such a transaction can last for twice the limit and about three minutes.
-    A hub that restarts counts anew.
+    The hub sees only the state at each pass. If every pass finds the connection in a
+    failed transaction, they count as one, also when it was rolled back and another one
+    failed in between. A pass that finds it in any other state ends the count, and a hub
+    that restarts counts anew.
   - **A cursor `WITH HOLD`** that has kept a file for longer than the limit has
-    its connection ended. One whose rows fit in memory has no file, and stays.
+    its connection ended, also while a later statement runs. One whose rows fit in
+    memory has no file, and stays.
+  - **A queue of `NOTIFY` that is held back** for longer than the limit ends the
+    connection of every session that has a statement or a transaction at that moment,
+    **also of researchers who did not use `NOTIFY`**. Postgres does not show which
+    connection holds the queue back. Held back means that at every pass more than 1
+    percent of it, about 80 MiB, waited for a listener. A listener that is idle reads
+    at once, so normal use stays far below that.
 
-  A connection that is idle outside a transaction is left alone. While the hub
+  Otherwise, a connection that is idle outside a transaction is left alone. While the hub
   is down, only the session's own timeouts hold, which it can switch off.
 
   `SET` works in a session as usual. `ALTER ROLE CURRENT_USER SET` works too, but
@@ -716,9 +726,13 @@ temporary files when it starts.
 **The notification queue** is on this volume too. Postgres stops it at 8 GiB, and
 `NOTIFY` then fails with `too many notifications in the NOTIFY queue`. Measured, four
 connections wrote 0.3 GiB/s to it, so a session can reach that within a minute. The
-entries stay while a listener has not read them, so until its transaction ends or the
-hub ends it. [Data access and audit](#data-access-and-audit) has the times. Then the
-hub frees them at its next pass. If the volume is full
+entries stay while a listener has not read them. A listener reads between two
+transactions, if its client takes what it sends. The hub ends a transaction that is too
+old. It also ends every connection at work when the queue was above 1 percent at each
+pass for longer than the limit, because a client can begin a new transaction in the same
+message that ends the last one. [Data access and audit](#data-access-and-audit) has the
+times. Then the hub frees the queue at its next pass. Below 1 percent, about 80 MiB, the
+entries can stay for as long as the session. If the volume is full
 first, `NOTIFY` fails with `could not access status of transaction 0`, and so does a
 connection that listens. Others continue. While no byte is free, Postgres cannot free
 the queue either. It can as soon as another file goes. With a `tempSize` below 9Gi
@@ -726,12 +740,15 @@ the queue alone can fill the volume, and then only a restart of the database emp
 it. So keep `tempSize` at 16Gi or more, with which the queue fits into the half that
 the rule above leaves free.
 
-To see the fill level and who holds a file, whose name has the process ID:
+To see the fill level, what takes the space, and who holds a file:
 
 ```bash
 kubectl -n tre-data exec tre-postgres-0 -c postgres -- sh -c \
-  'cd /var/lib/postgresql/data/pgdata/base/pgsql_tmp && df -h . && du -a . | sort -n | tail'
+  'cd /var/lib/postgresql/data/pgdata && df -h pg_notify && du -sh base/pgsql_tmp pg_notify && du -a base/pgsql_tmp | sort -n | tail'
 ```
+
+`base/pgsql_tmp` has the temporary files, each with the process ID in its name.
+`pg_notify` is the queue of `NOTIFY`, whose files do not show who filled it.
 
 **For a load**, plan both volumes. `tre_owner` has no `temp_file_limit`.
 
@@ -799,7 +816,8 @@ whole volume at `base/pgsql_tmp` again. The names of the two directories begin l
 those of temporary files, so Postgres removes them with all they hold when it starts,
 also from a full volume. Only a chart whose bootstrap makes `pg_notify` on that volume
 cannot start on a full one: replace the volume first, as described above. The event trigger stays, and so does the right of the hub to
-list the temporary files. Neither has an effect on the earlier chart.
+list the temporary files. Neither has an effect on the earlier chart, nor has the file
+`tre-catalog-base` on the data volume. If this chart comes back, growth meanwhile counts.
 
 **Before a rollback to a chart without this volume**, restore values that it
 accepts, or it does not render:
@@ -836,7 +854,7 @@ A session may write no row, no temporary file and no notification there. What is
 |---|---|
 | Old versions of its own role and settings in the shared catalogs (`global/`) | All sessions end when it has grown by 64 MiB, see below |
 | Write-ahead log of these changes (`pg_wal/`) | No hard one. Postgres aims at `max_wal_size`, 1 GB. Measured, 45 seconds of small changes without a pause took it to 1.0 GiB |
-| The number of each transaction (`pg_subtrans/`, `pg_xact/`) | 4 bytes for each since the oldest one that is still open, and 2 bits for each until Postgres has frozen the tables. Measured, four connections made 37,000 in a second, so about 400 MiB in the 31 minutes that a transaction can stay open. The audit log grew four times as fast |
+| The number of each transaction (`pg_subtrans/`, `pg_xact/`) | 4 bytes for each since the oldest one that is still open, and 2 bits for each until Postgres has frozen the tables. Measured, four connections made 37,000 in a second. At that rate the 31 minutes that a transaction can stay open make 69 million, which is about 279 MiB by calculation: 263 MiB in `pg_subtrans/` and 16 MiB in `pg_xact/`. The audit log grew four times as fast |
 
 Postgres lets a role change its own settings and password and has no privilege,
 trigger or setting against it. Each change writes the whole row again. The old version
@@ -844,17 +862,28 @@ stays until Postgres vacuums the table and, if the change was committed, until e
 transaction from before it has ended. A change that is rolled back takes the same space.
 
 **So the database ends every research session when the catalogs have grown by 64 MiB.**
-The database container measures `global/` every second, against the smallest size since
-the last cleanup. A session in normal use adds less than 1 KiB. When the limit is passed,
-the container:
+The database container measures `global/` every second, against a base: the smallest size
+since the last cleanup. It keeps the base in the file `tre-catalog-base` on the data
+volume, so a restart forgets neither growth nor a cleanup that is due. Without that file,
+the size at the start is the base. A session in normal use adds less than 1 KiB. When the
+limit is passed, the container:
 
 1. ends the connections of all session roles and disables these roles, whoever made the
-   catalogs grow. The owner, the hub and a running load are not touched. If this fails,
-   it logs the error and tries again after a second, until it has succeeded.
+   catalogs grow. The owner, the hub and a running load are not touched. If a connection
+   or a role that can log in is left, or anything else fails, it logs the error and tries
+   again after a second, until it has succeeded.
 2. resets the settings of the disabled roles, except their limit for temporary files,
-   and gives the space back with `VACUUM` and, for indexes over 1 MiB, `REINDEX`.
-   A login can wait for up to two seconds meanwhile.
-3. measures again. That size is the new base.
+   and gives the space back with `VACUUM` and with `REINDEX` of each index over 1 MiB.
+   A login can wait meanwhile: for up to two seconds while a `REINDEX` waits for its
+   lock, and then until that index is rebuilt. Both together take at most eight seconds
+   for each index. Measured under constant logins, the slowest took 0.16 seconds.
+3. measures again at once. That size is the new base.
+
+**If step 2 or 3 fails,** the base stays and the container starts again with step 1. It
+waits for 1 second before that, then for 2, 4 and so on, up to 60. **So research sessions
+stay closed until the cleanup succeeds:** one that is started meanwhile ends at the next
+try. A `VACUUM` that runs but cannot give the space back, because an older transaction
+is open, is no failure.
 
 This does not need the hub. It ends the sessions of researchers who did nothing, because
 Postgres cannot tell who did it: a change that was rolled back leaves no trace in the
@@ -865,7 +894,8 @@ not permitted to log in`. The desktop stays open. Files in the workspace are kep
 result of a running query is lost. The researcher stops the session in the hub and
 starts it again.
 
-**What the operator does:** the pod log has one line for each time.
+**What the operator does:** the pod log has one line for each time that the sessions
+ended, and for each try that failed.
 
 ```bash
 kubectl -n tre-data logs tre-postgres-0 -c postgres | grep "shared catalogs"
@@ -884,6 +914,12 @@ kubectl -n tre-data exec tre-postgres-0 -c postgres -- sh -c \
 The hub's log has the user of each role (`TRE session opened`). Remove that user from
 `tre.allowedUsers`. Otherwise the next session can do the same again.
 
+If the line says `The cleanup failed`, it also has the error of Postgres. Remove the
+cause. With `canceling statement due to lock timeout`, something holds a lock on the
+catalogs: look for an old transaction of `tre_owner` in `pg_stat_activity`. With a full
+volume, enlarge `tre.postgres.dataSize`. The container tries again by itself, within
+about a minute. To see the error at once, run the cleanup by hand with the command below.
+
 **How much can be added.** Measured on a test server with 8 CPUs, until the space was
 given back:
 
@@ -897,8 +933,10 @@ given back:
 
 These are observations, not a guarantee. The worst case is 64 MiB plus what is written
 until the sessions have ended, which took up to two seconds. The fastest writers reached
-about 110 MiB/s here, which makes about 300 MiB. A faster disk and processor make it more. Each
-second that a try fails adds to it, although every try first ends the connections.
+about 110 MiB/s here, which makes about 300 MiB. That is for the sessions that were there
+when the limit was passed, and for a first try that succeeds. A faster disk and processor
+make it more. Each second that ending the sessions fails adds to it, although every try
+first ends the connections.
 
 These cases take more:
 
@@ -912,9 +950,14 @@ These cases take more:
     -U postgres -d tre -f /opt/tre-postgres/reclaim_catalogs.sql
   ```
 
-- **A login that Postgres let in just before** can appear up to 36 minutes later, on a
-  disabled role. If it makes the catalogs grow, it is ended in the same way. What it adds
-  during a cleanup, which takes up to ten seconds, is in the new base.
+- **A session that starts during the cleanup** is not ended by it, because the sessions
+  end first. What it writes until the cleanup is done is in the new base, and does not
+  count as growth. The same holds for a login that Postgres let in just before, which can
+  appear up to 36 minutes later on a disabled role. Cleanups took up to 1.7 seconds here,
+  and are stopped after ten. At 110 MiB/s, ten seconds make about 1.1 GiB.
+- **While the cleanup fails,** a session that starts between two tries can write until
+  the next one. At 110 MiB/s, the longest wait of 60 seconds is about 6.6 GiB, and each
+  failed try allows it again. So act on that line of the log soon.
 
 While the catalogs do not grow by 64 MiB, the check only reads the size of the files. It
 opens no connection and writes nothing to the audit log. Each time that it ends the

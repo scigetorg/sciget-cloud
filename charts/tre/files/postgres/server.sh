@@ -14,6 +14,9 @@ limit=90
 max_unread=3
 # In MiB, since the last cleanup. A session in normal use adds less than 1 KiB.
 catalog_growth=64
+# The size after the last cleanup, for the next start of this script. Not in the
+# directory of the cluster, which belongs to Postgres.
+catalog_base=/var/lib/postgresql/data/tre-catalog-base
 
 # Sets `used` to the percentage, or to nothing without an answer within 3 s.
 # Does not wait for df, which a storage fault can make impossible to kill.
@@ -57,35 +60,58 @@ who_ran_alter() {
   echo "${names:- nobody}"
 }
 
+# Sets `size` to the MiB of the shared catalogs, and fails without an answer within 5 s.
+# When du fails, it may have left out a file, so its total does not count.
+measure_catalogs() {
+  size=""
+  { read -r -t 5 size _ && read -r -t 5 _; } < <(exec 2>/dev/null; du -sm /var/lib/postgresql/data/pgdata/global && echo done) || size=""
+  [[ "$size" =~ ^[0-9]+$ ]]
+}
+
+# Makes `size` the base, here and for the next start.
+set_base() {
+  base=$size
+  { echo "$base" > "$catalog_base.new" && mv "$catalog_base.new" "$catalog_base"; } 2>/dev/null ||
+    say "the size of the shared catalogs could not be saved"
+}
+
 # Apart from the checks of the audit volume, so that it cannot delay them.
 watch_catalogs() {
-  local size base="" unread=0 due="" answer
+  local size base="" unread=0 due="" grown pause answer ended
+  { read -r base < "$catalog_base"; } 2>/dev/null || true
+  [[ "$base" =~ ^[1-9][0-9]*$ ]] || base=""
   while sleep 1 2>/dev/null && kill -0 "$server" 2>/dev/null; do
-    size=""
-    # The total comes also when a file goes while du looks.
-    read -r -t 5 size _ < <(exec du -sm /var/lib/postgresql/data/pgdata/global 2>/dev/null) || true
-    if ! [[ "$size" =~ ^[0-9]+$ ]]; then
-      unread=$((unread + 1))
-      [ $((unread % 60)) -ne 3 ] || say "the size of the shared catalogs cannot be read"
-      continue
+    # Once due, it is done, whatever the size is as the first sessions end.
+    if [ -z "$due" ]; then
+      if ! measure_catalogs; then
+        unread=$((unread + 1))
+        [ $((unread % 60)) -ne 3 ] || say "the size of the shared catalogs cannot be read"
+        continue
+      fi
+      unread=0
+      if [ -z "$base" ] || [ "$size" -lt "$base" ]; then set_base; fi
+      [ $((size - base)) -ge "$catalog_growth" ] || continue
+      due=yes grown=$size pause=1
     fi
-    unread=0
-    if [ -z "$base" ] || [ "$size" -lt "$base" ]; then base=$size; fi
-    # Once due, it is done, also when the files get smaller as the first sessions end.
-    [ -n "$due" ] || [ $((size - base)) -ge "$catalog_growth" ] || continue
-    due=yes
     # Not while it starts, recovers or stops, when it has no sessions.
     pg_isready --quiet --host=/var/run/postgresql || continue
     if ! answer=$(run_sql 10 end_sessions.sql); then
-      say "the shared catalogs grew from $base to $size MiB and the research sessions could not all be ended," \
+      say "the shared catalogs grew from $base to $grown MiB and the research sessions could not all be ended," \
         "trying again: ${answer//$'\n'/ }"
       continue
     fi
-    say "the shared catalogs grew from $base to $size MiB (limit $catalog_growth more)." \
-      "Ended every research session, $answer roles. These ran ALTER, which is only a hint:$(who_ran_alter)" &
-    answer=$(run_sql 10 reclaim_catalogs.sql) || say "the space in the shared catalogs was not given back: ${answer//$'\n'/ }"
-    # The next look is the new base, also when the space could not be given back.
-    base="" due=""
+    ended="the shared catalogs grew from $base to $grown MiB (limit $catalog_growth more). Ended every research session, $answer roles."
+    # The new base is what is left at once after the cleanup. Without it, all this is due again.
+    if answer=$(run_sql 10 reclaim_catalogs.sql) && { answer="their size cannot be read"; measure_catalogs; }; then
+      set_base
+      due=""
+    else
+      ended+=" The cleanup failed, so they end again in $pause s: ${answer//$'\n'/ }."
+    fi
+    say "$ended These ran ALTER, which is only a hint:$(who_ran_alter)" &
+    [ -n "$due" ] || continue
+    sleep "$pause" 2>/dev/null
+    pause=$((pause < 30 ? pause * 2 : 60))
   done
 }
 

@@ -31,8 +31,9 @@ fi
 mkdir -p "$data/base/pgsql_tmp"
 # Earlier charts mounted the whole volume there, and one of them kept the queue of
 # NOTIFY in pg_notify. What a crash left of that would stay, and may fill the volume,
-# so it goes first.
-rm -rf /temp/pgsql_tmp[0-9]* /temp/pg_notify
+# so it goes first. There can be more files than fit into the arguments of one command.
+find /temp -mindepth 1 -maxdepth 1 -name 'pgsql_tmp[0-9]*' -exec rm -rf -- {} +
+rm -rf /temp/pg_notify
 # For temporary files, and for the queue of NOTIFY. After a rollback, Postgres finds
 # both among its temporary files, and removes what is named like one, with its content.
 mkdir -p /temp/pgsql_tmp /temp/pgsql_tmp.notify

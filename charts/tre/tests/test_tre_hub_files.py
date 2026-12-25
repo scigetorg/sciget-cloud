@@ -475,7 +475,7 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
             ("statement cancelled, it or its transaction is older than 30min", "role=tre_s_a pid=7"),
             ("connection ended, its statement went on after the limit of 30min", "role=tre_s_b pid=8"),
             ("connection ended, its transaction was open for longer than 30min", "role=tre_s_c pid=9"),
-            ("connection ended, its transaction had failed and stayed open for longer than 30min", "role=tre_s_d pid=10"),
+            ("connection ended, every check found it in a failed transaction, the same or another, for longer than 30min", "role=tre_s_d pid=10"),
             ("connection ended, it kept the file of a cursor for longer than 30min", "role=tre_s_e pid=11"),
         ), strict=True):
             self.assertIn(f"TRE {did}: {whose}", line)
@@ -500,6 +500,31 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await overdue(1000, (7, early), (7, late)), [])
             self.assertEqual(await overdue(1901, (7, early), (7, late), (8, early)), [(7, early)])
             self.assertEqual(await overdue(2801, (7, late), (8, early)), [(7, late)])
+
+    async def test_a_queue_held_back_for_longer_than_the_limit_ends_what_is_at_work(self):
+        broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
+        cursor, clock = mock.Mock(), mock.Mock()
+        cursor.fetchall.return_value = [("tre_s_a", 7, "queue")]
+
+        async def ended(at, held):
+            clock.monotonic.return_value = at
+            cursor.fetchone.return_value = (held,)
+            return await broker.release_queue()
+
+        with mock.patch.object(broker, "_run", lambda work: work(cursor)), mock.patch.object(tre_db, "time", clock), \
+                self.assertLogs("JupyterHub.tre", logging.WARNING) as logs:  # fmt: skip
+            self.assertEqual(await ended(100, True), [])
+            self.assertEqual(await ended(1000, False), [])
+            self.assertEqual(await ended(1950, True), [], "it was free in between")
+            self.assertEqual(await ended(3750, True), [], "the limit is not passed yet")
+            # A pass that fails neither stops the clock nor starts it again.
+            with mock.patch.object(broker, "_run", side_effect=OSError), self.assertRaises(OSError):
+                await broker.release_queue()
+            self.assertEqual(await ended(3751, True), [("tre_s_a", 7, "queue")])
+            self.assertEqual(await ended(3811, True), [], "the clock starts again")
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("TRE connection ended, it was at work while the queue of NOTIFY had been held back for longer than"
+                      " 30min: role=tre_s_a pid=7", logs.output[0])  # fmt: skip
 
     async def test_a_broker_that_cannot_see_the_statements_says_so(self):
         """Without pg_read_all_stats every statement would look as if it had just begun."""

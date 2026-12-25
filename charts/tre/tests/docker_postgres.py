@@ -77,8 +77,10 @@ def postgres(image, passwords):
                    "--opt", "o=size=64m,gid=999,mode=2775", temp)  # fmt: skip
             # A volume in memory is empty again when no container has it. A claim is not.
             docker("run", "-d", "--name", f"{run}-hold", "-v", f"{temp}:/temp", "-v", f"{audit}:/audit", "--entrypoint", "sleep", image, "infinity")
-            # What a crash left under the earlier charts, which mounted the whole volume: it is full.
-            docker("exec", "-u", "999:999", f"{run}-hold", "bash", "-c", "cd /temp; mkdir pgsql_tmp8.0.fileset pg_notify; echo x"
+            # What a crash left under the earlier charts, which mounted the whole volume: it is full, and
+            # the names of the files are longer than the 2 MiB that Linux passes to one command.
+            docker("exec", "-u", "999:999", f"{run}-hold", "bash", "-c", "cd /temp; seq -f 'pgsql_tmp6.%0200.0f' 12000 | xargs touch;"
+                   " mkdir pgsql_tmp8.0.fileset pg_notify; echo x"
                    " | tee pgsql_tmp8.0.fileset/i0of1.p0.0 pg_notify/0001; cat /dev/zero > pgsql_tmp7.0 2>/dev/null; ! echo x > pgsql_tmp7.1 2>/dev/null")
             # The files, owner and mode that cert-manager and the kubelet produce.
             docker("run", "--rm", "-v", f"{data}:/d", "-v", f"{tls}:/t", "--entrypoint", "bash", image, "-ec",

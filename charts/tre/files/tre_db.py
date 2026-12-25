@@ -28,13 +28,18 @@ DROP_AFTER_SECONDS = 3600
 # How far past the limit a statement may be before its connection is ended. A
 # backend that waits for its client to read, as in COPY TO STDOUT, sees no cancel.
 STUCK_SECONDS = 120
-# What `cancel_overdue` and `end_cursors` find, and how the hub's log says what was done.
+# From this fill level on, the queue of NOTIFY counts as held back. Of its 8 GiB this
+# is about 80 MiB, little on a volume of 16 GiB or more. A listener in normal use reads
+# what is queued at once, so the level stays near zero.
+QUEUE_HELD = 0.01
+# What the checks below find, and how the hub's log says what was done.
 OVERDUE = {
     "statement": "statement cancelled, it or its transaction is older than",
     "stuck": "connection ended, its statement went on after the limit of",
     "transaction": "connection ended, its transaction was open for longer than",
-    "failed": "connection ended, its transaction had failed and stayed open for longer than",
+    "failed": "connection ended, every check found it in a failed transaction, the same or another, for longer than",
     "cursor": "connection ended, it kept the file of a cursor for longer than",
+    "queue": "connection ended, it was at work while the queue of NOTIFY had been held back for longer than",
 }
 # The connections of the sessions. `age` is what the time limit applies to: see
 # `cancel_overdue`. A transaction that has failed has no start any more. That shows
@@ -153,6 +158,9 @@ class SessionBroker:
         # When a pass first saw a connection in a failed transaction, by process
         # ID and start of the connection. Only `cancel_overdue` uses it.
         self._failed = {}
+        # The first of the passes in a row that found the queue of NOTIFY held
+        # back, or None. Only `release_queue` uses it.
+        self._queue_held = None
 
     def _run(self, work):
         connection = psycopg2.connect(
@@ -313,7 +321,8 @@ class SessionBroker:
         connection still holds back the queue of NOTIFY if it listens. Every
         further statement, though refused, is a change of state. So the clock is
         the first pass that saw the connection like that, and a pass that does
-        not see it like that stops it.
+        not see it like that stops it. A rollback between two passes is not seen,
+        so transactions that fail one after the other can count as one.
 
         A statement is cancelled, and its connection is ended STUCK_SECONDS
         later if it is still there. A transaction between two statements has
@@ -356,19 +365,21 @@ class SessionBroker:
     async def end_cursors(self):
         """End each connection that keeps a temporary file from before the limit.
 
-        That is a cursor WITH HOLD, which no transaction shows. What is itself
-        past the limit is left to `cancel_overdue`. So this comes before it: just
-        after, the file of a statement that it cancelled could look like one of a
-        cursor. Apart from it, because a database from before this check does not
-        let the broker list the files. Returns the same as `cancel_overdue`.
+        That is a cursor WITH HOLD, which no transaction shows. Work that is itself
+        past the limit is left to `cancel_overdue`, unless the file is older than
+        that work. So this comes before it: just after, the file of a statement
+        that it cancelled could look like one of a cursor. Apart from it, because
+        a database from before this check does not let the broker list the files.
+        Returns the same as `cancel_overdue`.
         """
         def work(cursor):
-            # The time of a file has whole seconds, so it gets one more.
+            # The time of a file is cut to whole seconds, so it gets one more.
             cursor.execute(
-                "WITH holders AS MATERIALIZED (SELECT substring(name FROM '^pgsql_tmp([0-9]+)')::int AS pid"
-                " FROM pg_ls_tmpdir() WHERE modification < now() - make_interval(secs => %(limit)s + 1)),"
+                "WITH holders AS MATERIALIZED (SELECT substring(name FROM '^pgsql_tmp([0-9]+)')::int AS pid,"
+                " now() - min(modification) - interval '1 s' AS held FROM pg_ls_tmpdir() GROUP BY 1),"
                 f" overdue AS MATERIALIZED (SELECT usename, pid FROM ({CONNECTIONS}) AS connections"
-                " WHERE pid IN (SELECT pid FROM holders) AND (age > make_interval(secs => %(limit)s)) IS NOT TRUE)"
+                " JOIN holders USING (pid) WHERE held > make_interval(secs => %(limit)s)"
+                " AND (age > make_interval(secs => %(limit)s) AND age >= held) IS NOT TRUE)"
                 " SELECT usename, pid, 'cursor' FROM overdue WHERE pg_terminate_backend(pid)",
                 {"prefix": SESSION_ROLE_PREFIX, "limit": self.statement_seconds},
             )
@@ -385,10 +396,36 @@ class SessionBroker:
         """Free what NOTIFY has queued and every listener has read or left.
 
         Postgres does this only when more is queued, or when asked how full it is.
+
+        A listener reads only between two transactions, and when its client takes
+        what it sends. One message such as "COMMIT; BEGIN" after the other leaves
+        no such moment, and each transaction is new, so `cancel_overdue` finds
+        nothing. No view shows who holds the queue back. So if that lasts for
+        longer than the limit, every connection of a session is ended that has a
+        statement or a transaction. The others have read all. Returns the same as
+        `cancel_overdue`.
         """
-        await asyncio.to_thread(
-            self._run, lambda cursor: cursor.execute("SELECT pg_notification_queue_usage()")
-        )
+        def work(cursor):
+            cursor.execute("SELECT pg_notification_queue_usage() > %s", (QUEUE_HELD,))
+            now = time.monotonic()
+            if not cursor.fetchone()[0]:
+                self._queue_held = None
+                return []
+            if self._queue_held is None:
+                self._queue_held = now
+            if now - self._queue_held <= self.statement_seconds:
+                return []
+            # A listener whose client does not read is "idle", with a transaction.
+            cursor.execute(
+                f"WITH overdue AS MATERIALIZED (SELECT usename, pid FROM ({CONNECTIONS}) AS connections"
+                " WHERE state <> 'idle' OR age IS NOT NULL)"
+                " SELECT usename, pid, 'queue' FROM overdue WHERE pg_terminate_backend(pid)",
+                {"prefix": SESSION_ROLE_PREFIX},
+            )
+            self._queue_held = None
+            return cursor.fetchall()
+
+        return self._report(await asyncio.to_thread(self._run, work))
 
     async def reap(self, list_prefixes_with_pods):
         """Disable each role that expired or that no pod or start accounts for.

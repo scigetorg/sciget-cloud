@@ -16,7 +16,18 @@ SELECT format('ALTER ROLE %I NOLOGIN %s', rolname, CASE WHEN length(rolpassword)
 FROM pg_authid
 WHERE starts_with(rolname, 'tre_s_') AND (rolcanlogin OR length(rolpassword) > 1000)
 ORDER BY random() \gexec
--- For the logins in between. This one waits for their end.
+-- For the logins in between. This one waits for their end, but not for longer.
 SELECT count(pg_terminate_backend(pid, 2000)) AS ended FROM pg_stat_activity
 WHERE starts_with(usename, 'tre_s_') \gset
+-- What is left calls for another run: a connection that has not ended in that time, or
+-- a role that the hub has made meanwhile.
+DO $$
+DECLARE
+  roles int := (SELECT count(*) FROM pg_roles WHERE starts_with(rolname, 'tre_s_') AND rolcanlogin);
+  connections int := (SELECT count(*) FROM pg_stat_activity WHERE starts_with(usename, 'tre_s_'));
+BEGIN
+  IF roles + connections > 0 THEN
+    RAISE EXCEPTION 'left are % session roles that can log in and % connections', roles, connections;
+  END IF;
+END $$;
 \echo :enabled
