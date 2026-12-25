@@ -737,7 +737,9 @@ def database_addresses(services, slices, pods):
     if not service:
         raise CannotCheck(f"there is no Service tre-data/tre-postgres with an address and TCP {DATABASE_PORT}")
     behind = cluster_targets([], slices, []).get(("tre-data", "tre-postgres"), set())
-    of_the_pod = {address["ip"] for pod in named(pods, "tre-postgres-0") for address in pod["status"].get("podIPs") or []}
+    # The pod by its name and by the label that the network policies select it with.
+    of_the_pod = {address["ip"] for pod in named(pods, "tre-postgres-0") if has_labels(pod, DATABASE)
+                  for address in pod["status"].get("podIPs") or []}  # fmt: skip
     pod = {(address, port) for address, port in behind if port == DATABASE_PORT}
     if not pod or not {address for address, _ in behind} <= of_the_pod:
         raise CannotCheck(f"the Service tre-data/tre-postgres does not lead to TCP {DATABASE_PORT} of the pod tre-postgres-0 alone")
@@ -1018,6 +1020,9 @@ def alloy_config_source(pod, container):
     def normal(path):
         return posixpath.normpath("/" + path.lstrip("/"))  # normpath() alone keeps two slashes at the start.
 
+    # Kubernetes expands $(NAME) in an argument, and what it expands to is not here to read.
+    if "$" in args[1] or args[1] != normal(args[1]):
+        raise CannotCheck(f"its configuration {args[1]} is not a plain path")
     folder, _, key = normal(args[1]).rpartition("/")
     # One mount, at the folder. A second one there, or one below it, can cover the file.
     mounts = [m for m in container.get("volumeMounts") or [] if f"{normal(m['mountPath'])}/".startswith(f"{folder}/")]

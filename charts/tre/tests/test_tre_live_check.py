@@ -637,6 +637,10 @@ BROKEN = {
         lambda c: c.alloy["spec"].update(volumes=[{"name": "config", "secret": {"secretName": "x"}}]), TIED),
     "a shell runs Alloy with another file, and has the shipped arguments": (
         alloy_runs(command=["/bin/sh", "-c", "exec /bin/alloy run /etc/alternate/config.alloy"]), TIED),
+    "a variable in the argument of Alloy leads to another file": (
+        alloy_runs({"secret": {"secretName": "x"}}, {"mountPath": "/alternate"}, env=[{"name": "ROOT", "value": "alternate/etc"}],
+                   args=["run", "/$(ROOT)/../etc/alloy/config.alloy", *SHIPPED_ARGS[2:]]), TIED),
+    "the argument of Alloy is not a plain path": (alloy_runs(args=["run", "/etc/alloy/../alloy/config.alloy", *SHIPPED_ARGS[2:]]), TIED),
     "a flag has Alloy read its file in another way": (alloy_runs(args=[*SHIPPED_ARGS, "--config.format=prometheus"]), TIED),
     **{f"a Secret is mounted at {path}": (alloy_runs({"secret": {"secretName": "x"}}, {"mountPath": path, **more}), TIED)
        for path, more in {"/etc/alloy//config.alloy": {"subPath": "config.alloy"}, "/etc/alloy/": {}, "//etc/alloy": {},
@@ -654,6 +658,8 @@ BROKEN = {
     "the Service of the database leads to another pod": (
         database_service_leads_elsewhere, "the address that the session has for its database"),
     "a second pod is behind the Service of the database": (second_database, DATABASE),
+    "the pod of the database has lost the label that the policies select": (
+        lambda c: c.database["metadata"]["labels"].update(app="postgres"), DATABASE),
     "the database has endpoints and no Service": (only_endpoints_of_the_database, DATABASE),
     "the session goes to the pod of the database, not to the Service": (session_env(PGHOST="10.1.0.5"), DATABASE),
     "the API of the proxy is open": (open_port("10.1.0.3", 8001), "no connection to the API of the TRE proxy"),
