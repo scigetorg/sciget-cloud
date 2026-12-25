@@ -29,6 +29,9 @@ fi
 # would create a missing directory as root, and Postgres could not write to it
 # without the mount.
 mkdir -p "$data/base/pgsql_tmp"
+# The notification queue goes to that volume too. The server container mounts
+# this directory of it as pg_notify.
+mkdir -p /temp/pg_notify
 
 # Socket only, and statement logging off: the role statements carry passwords.
 stop() { pg_ctl --pgdata="$data" --mode=fast --wait stop; }

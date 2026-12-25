@@ -4,11 +4,15 @@
 # its queries by filling it. The server therefore stops while there should still
 # be room for what is written until it has stopped, and also when its log
 # collector reports a failed write.
+# It also watches the shared catalogs, on the data volume, which a session can
+# grow by changing its own role. Postgres has no privilege that forbids it.
 set -Eeuo pipefail
 audit=/var/log/tre-audit
 limit=90
 # One failed check may be a storage glitch, which must not end every session.
 max_unread=3
+# In MiB. New, they take 1, and each session adds less than 1 KiB.
+catalog_limit=64
 
 # Sets `used` to the percentage, or to nothing without an answer within 3 s.
 # Does not wait for df, which a storage fault can make impossible to kill.
@@ -32,6 +36,21 @@ pass_stderr_on() {
   done
 }
 
+# Apart from the checks of the audit volume, so that it cannot delay them.
+watch_catalogs() {
+  local size roles
+  while sleep 2 2>/dev/null; do
+    # Without an answer there is nothing to act on. Files may go while du looks.
+    size=$(exec 2>/dev/null; du -sm /var/lib/postgresql/data/pgdata/global | cut -f1) || true
+    [ "${size:-0}" -ge "$catalog_limit" ] || continue
+    roles=$(psql --no-psqlrc --quiet --tuples-only --no-align --host=/var/run/postgresql \
+      --username=postgres --dbname=tre --file=/opt/tre-postgres/end_self_changed.sql) ||
+      say "the sessions that grow the shared catalogs could not be looked up"
+    [ -z "$roles" ] || say "the shared catalogs take $size MiB (limit $catalog_limit)." \
+      "Disabled the session roles that had changed themselves:" $roles
+  done
+}
+
 # Fast shutdown for at most 5 s. The container ends with this script.
 stop_server() {
   kill -INT "$server" 2>/dev/null || true
@@ -49,6 +68,9 @@ write_failed=""
 trap 'write_failed=yes' USR1
 postgres -c config_file=/etc/tre-postgres/postgresql.conf 2> >(pass_stderr_on) &
 server=$!
+watch_catalogs &
+catalogs=$!
+trap 'kill "$catalogs" 2>/dev/null || true' EXIT
 # SIGINT is Postgres's fast shutdown: it ends every connection.
 trap 'kill -INT "$server" 2>/dev/null || true' TERM INT
 unread=0
