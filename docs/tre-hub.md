@@ -49,7 +49,7 @@ One chart, `charts/tre`, renders everything into two namespaces.
 | Component | Namespace | Notes |
 |---|---|---|
 | Hub, proxy, gate, session pods | `tre` | upstream `jupyterhub` chart as a dependency |
-| CDM Postgres, audit-log volume | `tre-data` | small purpose-built StatefulSet, stock digest-pinned image |
+| CDM Postgres, volumes for its audit log and its temporary files | `tre-data` | small purpose-built StatefulSet, stock digest-pinned image |
 | Session image | n/a | `images/tre-desktop`, a thin layer on a digest-pinned `omopdesktop` |
 | Login | n/a | the existing hub acts as the OAuth identity provider |
 
@@ -214,7 +214,8 @@ the mapping from user to role.
 
 `PUBLIC` loses `CONNECT` on every other database, `TEMP` and `CREATE`
 everywhere, and `EXECUTE` on large-object, advisory-lock and `pg_notify`
-functions. No `dblink`, FDW or untrusted language is installed.
+functions, and on `pg_export_snapshot`, which writes a file to the data volume
+at each call. No `dblink`, FDW or untrusted language is installed.
 
 Postgres runs with `log_statement=all`, connection and disconnection logging,
 and a line prefix carrying time, role, database and client address.
@@ -236,6 +237,13 @@ Each researcher gets one workspace volume in `tre`, on an encrypted storage
 class, mounted only into `desktop`. The Postgres data and audit volumes, the
 workspace volumes and both namespaces are prune- and delete-protected.
 
+The temporary files of Postgres have a volume of their own on the same storage
+class, `tre-postgres-temp`, mounted at `base/pgsql_tmp` in the data directory.
+Its size, `postgres.tempSize`, is the limit of all of them together. No session
+can write a temporary file anywhere else, so none can fill the volume that holds
+the data and the write-ahead log with them. The volume is protected as the others
+are, but losing it loses nothing: Postgres empties it at each start.
+
 ## Guards
 
 `charts/tre` fails to render when: `cni` is not `cilium`; `allowedUsers` is
@@ -247,8 +255,9 @@ change on the way; a whole number is so large that Helm rounds it; a node
 selector or a resource of the hub or its proxy is written in a way that the hub
 would read as another value, such as the date `2026-02-30`;
 `identityProvider.podLabels` selects by namespace or by another property that
-Cilium reserves; a limit of a session's database role is missing or off; or an
-upstream network policy or single-user egress rule is enabled. Each of these
+Cilium reserves; a limit of a session's database role is missing or off; the
+temporary files that one session's limits allow exceed half of
+`postgres.tempSize`; or an upstream network policy or single-user egress rule is enabled. Each of these
 also holds when Helm skips the schema of the values.
 
 ## Tests
@@ -577,49 +586,93 @@ Check the archive (`tar -tzf tre-audit.tar.gz`) and store it. Then delete the
 copied files in the pod, delete the pod, scale the database back to 1 and turn
 automatic sync on.
 
-### Size the data volume
+### Size the data volume and the volume for temporary files
 
-A query that does not fit in memory writes temporary files to the data volume. The
-chart refuses limits with which all of them together could exceed half of
-`tre.postgres.dataSize`:
+`tre.postgres.dataSize` holds the loaded data, its indexes and the write-ahead log.
+
+`tre.postgres.tempSize` holds the temporary files: what a sort, a join, an index
+build or a cursor `WITH HOLD` does not keep in memory. Two limits apply to them:
+
+- **`tempFileLimit`, for each server process of a session.** A statement that
+  passes it fails with `temporary file size exceeds temp_file_limit`. It is there
+  so that one statement does not take the volume from the others.
+- **The size of the volume, for everything together.** A statement that finds it
+  full fails with `could not write to file "base/pgsql_tmp/...": No space left on
+  device`. The connection, the server and the data volume are not affected.
+
+The first limit alone is not enough. PostgreSQL stops counting a file that several
+processes share when a process closes it, while the file stays on the volume until
+the statement ends. A parallel hash join can so hold far more than `tempFileLimit`,
+and no setting that a session cannot change prevents it. It can fill this volume,
+and no other.
+
+The chart refuses limits with which one session could count for more than half of
+the volume:
 
 ```text
-(92 connections + 8 parallel workers) x tempFileLimit
+(connectionLimit + 8 parallel workers) x tempFileLimit
 ```
 
-The server takes 92 connections from sessions, however many researchers there
-are. `connectionLimit` gives no lower number: it counts per role, and a login
-that arrives late is on the role of the session before, beside the connections
-of the new session, until the hub ends it. With the defaults that is
-100 x 256 MiB = 25 GiB of 50 GiB. For a `tempFileLimit` of 512MB, set
-`tre.postgres.dataSize` to 100Gi. The other half has to hold the loaded data,
-its indexes and the write-ahead log.
+With the defaults that is 13 x 256 MiB = 3.25 GiB of 25 GiB.
 
-What this bound does not cover:
+While the volume is full, every statement that needs a temporary file fails, of
+any session and of a load. Statements that fit in memory continue, and so does the
+hub. The files of a statement go when it ends, at the latest at the statement
+limit. The file of a cursor `WITH HOLD` stays until the cursor or its connection
+is closed, and counts against `tempFileLimit`. After a crash, Postgres removes all
+of them when it starts. To see the fill level and who holds a file, whose name
+has the process ID:
 
-- **Parallel hash joins.** PostgreSQL stops counting a temporary file that
-  several processes share when a process closes it, while the file stays on the
-  volume until the statement ends. A session can so hold more than
-  `tempFileLimit`, and no setting that a session cannot change prevents it. What
-  ends such a statement is the statement limit. If the volume fills, statements
-  fail and the server may restart, which removes every temporary file. The
-  statements are in the audit log under the session's role.
-- **The owner and the broker.** `tre_owner` and `tre_broker` have no
-  `temp_file_limit`. What a load by the owner writes comes out of the other half.
-- **Sessions from before a change.** A limit is set on a role when its session
-  starts, and a connection keeps the limits it began with. After
-  `tempFileLimit` was lowered, or an upgrade lowered its default, wait until the
-  hub has restarted with the new limit. Then stop the sessions that ran before:
-  `kubectl -n tre delete pod -l component=singleuser-server`. A session that
-  starts from then on has the new limit, and the hub disables the roles of the
-  deleted pods within a few minutes. To check, no row may be left of:
+```bash
+kubectl -n tre-data exec tre-postgres-0 -c postgres -- sh -c \
+  'cd /var/lib/postgresql/data/pgdata/base/pgsql_tmp && df -h . && du -a . | sort -n | tail'
+```
 
-  ```sql
-  SELECT rolname, rolconfig FROM pg_roles
-  WHERE starts_with(rolname, 'tre_s_')
-    AND (rolcanlogin OR EXISTS (SELECT FROM pg_stat_activity WHERE usename = rolname))
-    AND NOT COALESCE(rolconfig @> ARRAY['temp_file_limit=<new limit>'], false);
-  ```
+On a file system with a `lost+found` directory, the audit log has the line
+`unexpected file found in temporary-files directory` at each start. It means
+nothing.
+
+**For a load**, the volume must hold the temporary files of the largest statement.
+`tre_owner` has no `temp_file_limit`, and its files go to the same volume. An index
+build needs about 16 bytes for each row, plus the width of the indexed columns.
+Measured: 20 bytes for an integer and 52 for a text of 32 characters, with and
+without parallel workers. An index on an integer column of one billion rows so
+needs about 20 GB. A sort or a hash join needs about the size of the rows that go
+into it. If a load fails because the volume is full, enlarge the volume, or load
+while no session runs.
+
+To enlarge the volume, set `tre.postgres.tempSize` and sync. If the StorageClass
+does not allow expansion, or to make the volume smaller, replace it. Turn off
+automatic sync of the `tre` Application first, or ArgoCD scales the database up
+again. Then set the size and run:
+
+```bash
+kubectl -n tre-data scale statefulset/tre-postgres --replicas=0
+kubectl -n tre-data delete pvc tre-postgres-temp
+```
+
+Sync `tre`, which creates the volume and starts the database again, and turn
+automatic sync on.
+
+**The upgrade of a TRE from before this volume** needs no migration. The sync
+creates the volume and restarts the database once, which ends the connections of
+all sessions. Temporary files that an earlier crash left on the data volume are
+removed at that start.
+
+**Sessions from before a change.** A limit is set on a role when its session
+starts, and a connection keeps the limits it began with. After
+`tempFileLimit` was lowered, or an upgrade lowered its default, wait until the
+hub has restarted with the new limit. Then stop the sessions that ran before:
+`kubectl -n tre delete pod -l component=singleuser-server`. A session that
+starts from then on has the new limit, and the hub disables the roles of the
+deleted pods within a few minutes. To check, no row may be left of:
+
+```sql
+SELECT rolname, rolconfig FROM pg_roles
+WHERE starts_with(rolname, 'tre_s_')
+  AND (rolcanlogin OR EXISTS (SELECT FROM pg_stat_activity WHERE usename = rolname))
+  AND NOT COALESCE(rolconfig @> ARRAY['temp_file_limit=<new limit>'], false);
+```
 
 ### Load data
 

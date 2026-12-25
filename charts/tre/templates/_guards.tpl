@@ -190,7 +190,7 @@ quotes around a text that it would read as one of these itself, so this finds th
 {{- range $path, $pattern := dict
   "email" "^[!-~]+@[!-~]+$"
   "storageClassName" "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
-  "hubStorageSize" $size "session.workspaceSize" $size "postgres.dataSize" $large "postgres.auditSize" $large
+  "hubStorageSize" $size "session.workspaceSize" $size "postgres.dataSize" $large "postgres.tempSize" $large "postgres.auditSize" $large
   "dataClassification" "^[ -~]+$"
   "identityProvider.usernameClaim" "^[!-~]+$"
   "identityProvider.loginService" "^[^\\x00-\\x1f\\x7f-\\x9f\\x{2028}\\x{2029}]+$"
@@ -295,18 +295,17 @@ is before a colon as the source of a label, and "$" or "reserved." as the source
 {{- include "tre.checkUpstream" (dict "path" $path "value" (pick $pod "nodeSelector" "resources")) -}}
 {{- end -}}
 
-{{/* temp_file_limit counts per server process. A process is a session's
-connection, of which there are at most max_connections less the two reserved
-kinds, or a parallel worker, at most max_worker_processes. The numbers are those
-of files/postgres/postgresql.conf. The connection limit of a role gives no lower
-number: a login that arrives late is on the role of the session before, beside
-the connections of the new one. */}}
+{{/* The volume bounds the temporary files of all sessions together. This keeps
+half of it for the others while one session stays within temp_file_limit, which
+counts per server process: a connection of the session, of which the server takes
+92 at most, or a parallel worker. The numbers are those of
+files/postgres/postgresql.conf. */}}
 {{- $database := $v.session.database -}}
-{{- $connections := 92 -}}
-{{- $temporary := mul (add $connections 8) (include "tre.mib" $database.tempFileLimit | int) -}}
-{{- $data := include "tre.mib" $v.postgres.dataSize | int -}}
-{{- if gt (mul 2 $temporary) $data -}}
-{{- fail (printf "charts/tre: %d connections and 8 parallel workers with session.database.tempFileLimit=%s can write %d MiB of temporary files, more than half of postgres.dataSize (%d MiB). Raise postgres.dataSize or lower the limits" $connections $database.tempFileLimit $temporary $data) -}}
+{{- $processes := add (min 92 (int64 $database.connectionLimit)) 8 -}}
+{{- $temporary := mul $processes (include "tre.mib" $database.tempFileLimit | int) -}}
+{{- $volume := include "tre.mib" $v.postgres.tempSize | int -}}
+{{- if gt (mul 2 $temporary) $volume -}}
+{{- fail (printf "charts/tre: the %d processes of one session with session.database.tempFileLimit=%s can write %d MiB of temporary files, more than half of postgres.tempSize (%d MiB). Raise postgres.tempSize or lower the limits" $processes $database.tempFileLimit $temporary $volume) -}}
 {{- end -}}
 {{- if lt (include "tre.mib" $v.postgres.auditSize | int) 51200 -}}
 {{- fail "charts/tre: postgres.auditSize must be at least 50Gi, so that the last 10% holds what is logged until the server has stopped" -}}

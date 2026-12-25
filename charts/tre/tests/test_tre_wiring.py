@@ -126,7 +126,7 @@ class AppsTest(unittest.TestCase):
     def every_text(self, text):
         """The TRE values with `text` in each place that charts/tre gets, and what charts/tre must get."""
         resources = {"requests": {text: text}, "limits": {text: text}}
-        sizes = {"dataSize": text, "auditSize": text}
+        sizes = {"dataSize": text, "tempSize": text, "auditSize": text}
         postgres = {"image": text, "resources": resources, "testFixture": False} | sizes
         session = {
             "nodeSelector": {text: text}, "workspaceSize": text, "gateway": {"resources": resources},
