@@ -442,15 +442,22 @@ GRANT EXECUTE ON FUNCTION airlock.note_backup TO airlock_backup;
 DO $$
 DECLARE found text;
 BEGIN
-  SELECT string_agg(format('%s %s on %s', r.name, p.name, c.relname), ', ' ORDER BY r.name, c.relname, p.name) INTO found
-  FROM unnest(ARRAY['public', 'airlock_controller', 'airlock_web', 'airlock_backup']) AS r (name)
-  CROSS JOIN pg_class c
-  CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) AS p (name)
-  WHERE c.relnamespace = 'airlock'::regnamespace AND c.relkind IN ('r', 'v')
-    AND (r.name = 'public' OR p.name <> 'SELECT')
-    -- The first is for the whole table, the second also for one column.
-    AND CASE WHEN p.name IN ('DELETE', 'TRUNCATE', 'TRIGGER') THEN has_table_privilege(r.name, c.oid, p.name)
-             ELSE has_any_column_privilege(r.name, c.oid, p.name) END;
+  WITH roles AS (SELECT * FROM unnest(ARRAY['public', 'airlock_controller', 'airlock_web', 'airlock_backup']) AS r (name)),
+  held AS (
+    SELECT r.name AS role, p.name AS privilege, c.relname::text AS place
+    FROM roles r
+    CROSS JOIN pg_class c
+    CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) AS p (name)
+    WHERE c.relnamespace = 'airlock'::regnamespace AND c.relkind IN ('r', 'v')
+      AND (r.name = 'public' OR p.name <> 'SELECT')
+      -- The first is for the whole table, the second also for one column.
+      AND CASE WHEN p.name IN ('DELETE', 'TRUNCATE', 'TRIGGER') THEN has_table_privilege(r.name, c.oid, p.name)
+               ELSE has_any_column_privilege(r.name, c.oid, p.name) END
+    -- With it, a role could put a table or a function of its own beside those of the chart.
+    UNION ALL
+    SELECT r.name, 'CREATE', 'the schema' FROM roles r WHERE has_schema_privilege(r.name, 'airlock', 'CREATE')
+  )
+  SELECT string_agg(format('%s %s on %s', role, privilege, place), ', ' ORDER BY role, place, privilege) INTO found FROM held;
   IF found IS NOT NULL THEN
     RAISE EXCEPTION 'airlock: privileges that the chart does not give: %', found;
   END IF;

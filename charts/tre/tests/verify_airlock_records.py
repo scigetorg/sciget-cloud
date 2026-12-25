@@ -502,13 +502,14 @@ def leftovers(airlock):
     # What another role passed on. No membership is needed, and REVOKE by the owner does not reach it.
     airlock.psql("""CREATE ROLE old_admin; GRANT USAGE ON SCHEMA airlock TO old_admin; GRANT INSERT ON airlock.backup TO old_admin WITH GRANT OPTION;
       GRANT UPDATE (requester), REFERENCES ON airlock.export TO old_admin WITH GRANT OPTION; GRANT TRIGGER, DELETE ON airlock.output TO old_admin WITH GRANT OPTION;
-      GRANT SELECT ON airlock.failure TO old_admin WITH GRANT OPTION; SET ROLE old_admin; GRANT INSERT ON airlock.backup TO airlock_web;
+      GRANT SELECT ON airlock.failure TO old_admin WITH GRANT OPTION; GRANT CREATE ON SCHEMA airlock TO old_admin WITH GRANT OPTION;
+      SET ROLE old_admin; GRANT CREATE ON SCHEMA airlock TO airlock_web; GRANT INSERT ON airlock.backup TO airlock_web;
       GRANT UPDATE (requester) ON airlock.export TO airlock_controller; GRANT DELETE ON airlock.output TO airlock_backup;
       GRANT SELECT ON airlock.failure TO PUBLIC""")  # fmt: skip
     airlock.stop()
     status, output = airlock.bootstrap()
     check("a start with privileges from another role is refused, and names them", status != 0 and "does not give: airlock_backup DELETE on output, "
-          "airlock_controller UPDATE on export, airlock_web INSERT on backup, public SELECT on failure\n" in output, output)  # fmt: skip
+          "airlock_controller UPDATE on export, airlock_web INSERT on backup, airlock_web CREATE on the schema, public SELECT on failure\n" in output, output)  # fmt: skip
     airlock.serve()
     airlock.psql("DROP OWNED BY old_admin CASCADE; DROP ROLE old_admin; CREATE SCHEMA airlock_copy; CREATE TABLE airlock_copy.export ()")
     airlock.stop()
