@@ -152,16 +152,24 @@ def drop_roles(cursor):
 
 
 def delete_jobs(cursor, kubernetes, names, running):
-    """Delete each of these Jobs that belongs to no running execution, once its roles are closed.
+    """Delete each of these Jobs that belongs to no running execution, once its roles are closed. Returns how many could not be.
 
     The one of a run that was just reserved is not in the list: it was made after the list.
     """
+    left = 0
     for name in names:
         execution = name.removeprefix(JOB_PREFIX)
         if name == JOB_PREFIX + execution and (execution in running or any(there_is(cursor, role + execution, IS_OPEN) for role in GROUPS)):
             continue
-        kubernetes.delete_job(name)
-        log.info("Job deleted: name=%s", name)
+        # Each by itself: one that cannot be deleted keeps no other one.
+        try:
+            kubernetes.delete_job(name)
+        except NoAnswer as error:
+            left += 1
+            log.error("Job not deleted: name=%s answer=%s", name, error)
+        else:
+            log.info("Job deleted: name=%s", name)
+    return left
 
 
 def sweep(tre, records, kubernetes):
@@ -169,6 +177,8 @@ def sweep(tre, records, kubernetes):
 
     Only for the controller that holds the lock, on that connection to the records. If the lock is
     lost after an answer, the work on that answer still ends, beside the next controller.
+
+    Returns how many Jobs it could not delete, which the next pass tries again.
     """
     jobs = []
     with without_kubernetes("Jobs not listed"):
@@ -179,8 +189,7 @@ def sweep(tre, records, kubernetes):
         for role, reason in found:
             if reason or role[len(READER):] not in running:
                 close_role(cursor, role, reason or "not running")
-        with without_kubernetes("Jobs not deleted"):
-            delete_jobs(cursor, kubernetes, jobs, running)
+        left = delete_jobs(cursor, kubernetes, jobs, running)
         # Only where both roles are closed: the reader's rights end before the outputs go, and
         # with the writer closed no row can come after this.
         cursor.execute(
@@ -197,6 +206,7 @@ def sweep(tre, records, kubernetes):
                     tre.commit()
                     if files:
                         log.info("outputs removed: role=%s files=%s", role, files)
+    return left
 
 
 class Reaper:

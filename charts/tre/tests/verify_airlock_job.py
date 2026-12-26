@@ -26,15 +26,15 @@ import sys
 import tempfile
 import threading
 import time
-import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
+import safe
 import yaml
-from docker_postgres import docker
+from docker_postgres import clean_up, docker
 from test_tre_hub_files import FILES
 from tre_render import VALID_VALUES, render
-from verify_airlock_frame import BUSYBOX, VERSIONS, cluster, expect_refused, made_by_others, pod, quota_of, start, within
+from verify_airlock_frame import BUSYBOX, VERSIONS, cluster, expect_refused, made_by_others, pod, probe, quota_of, start, within
 
 sys.path.insert(0, str(FILES))
 import airlock_evidence
@@ -57,7 +57,7 @@ USER jovyan
 """
 # In code, outputs and errors of the runs: nowhere in a log of Kubernetes or in an event.
 MARKER = f"MARKER{secrets.token_hex(8)}"
-# Every password that was made here. None may be in what this prints.
+# Every password that was made here: nowhere in a log of Kubernetes or in an event either.
 PASSWORDS = set()
 
 # With the chart's modules, in the pod of the controller.
@@ -100,13 +100,11 @@ print(json.dumps({"begin": begin, "evidence": evidence}[what](*given)))
 def stand_in(hub, postgres, archive):
     """Build the image into `archive`, and return its name there."""
     name = f"tre-run-stand-in:{uuid.uuid4().hex[:8]}"
-    docker("build", "-q", "-t", name, "-", input=STAND_IN.format(hub=hub, postgres=postgres))
     try:
+        docker("build", "-q", "-t", name, "-", input=STAND_IN.format(hub=hub, postgres=postgres))
         docker("save", "-o", archive, name)
     finally:
-        # Python keeps an earlier failure as the context of this one, and prints both.
-        removal = subprocess.run(["docker", "rmi", "-f", name], text=True, capture_output=True, check=False, timeout=60)
-        expect(f"docker removes the image {name}", removal.returncode == 0, removal.stderr)
+        clean_up(["rmi", "-f", name])
     return f"docker.io/library/{name}"
 
 
@@ -124,7 +122,7 @@ def import_image(k3s, archive, name):
 
 def expect(what, holds, found=""):
     if not holds:
-        raise AssertionError(f"{what}: {found}")
+        raise safe.Failed(what, *([] if isinstance(found, str) and not found else [found]))
 
 
 def denied(k3s, manifest, reason, deadline=None):
@@ -480,7 +478,7 @@ def controller(k3s, what, *given):
     with CONNECTIONS[k3s.name]:
         result = subprocess.run(["docker", "exec", "-i", k3s.name, "kubectl", "-n", "tre-airlock", "exec", "-i", "deploy/airlock-controller", "--", "python3", "-c", AS_CONTROLLER],
                                 input=json.dumps([what, *given]), text=True, capture_output=True, check=False, timeout=90)  # fmt: skip
-    expect(f"the controller's {what}", result.returncode == 0, result.stderr[-1500:])
+    expect(f"the controller's {what}", result.returncode == 0, result.stderr)
     return json.loads(result.stdout)
 
 
@@ -812,12 +810,10 @@ def nobody_reaches_a_run(k3s):
     run = Run(k3s, "python3", LISTENS + "until_told()\nopen('/out/x.csv', 'w').write('x')").start().until_it_listens()
 
     def from_outside(address):
-        said = k3s.kubectl("-n", "outside", "exec", "outside", "--", "sh", "-c",
-                           f"if wget -q -T 3 -O /dev/null http://{address}:8080/hostname 2>/dev/null; then echo probe-connected; else echo probe-refused; fi")  # fmt: skip
-        return [answer for answer in ("probe-connected", "probe-refused") if answer in said]
+        return probe(k3s, "outside", "outside", "wget", "-q", "-T", "3", "-O", "/dev/null", f"http://{address}:8080/hostname")
 
-    expect("the probe of the pod outside works, for its own server", from_outside(k3s.address("outside", "outside")) == ["probe-connected"])
-    expect("a pod outside does not reach it", from_outside(run.pod()["status"]["podIP"]) == ["probe-refused"])
+    expect("the probe of the pod outside works, for its own server", from_outside(k3s.address("outside", "outside")))
+    expect("a pod outside does not reach it", not from_outside(run.pod()["status"]["podIP"]))
     expect("while it listens", run.answers("end"))
     run.until_collected().delete()
 
@@ -910,7 +906,7 @@ def a_process_that_stays_behind(k3s):
 
     def is_left():
         status, processes = k3s.run("ps", "-o", "args")
-        expect("the node lists its processes", status == 0 and "k3s" in processes, processes[-500:])
+        expect("the node lists its processes", status == 0 and "k3s" in processes, processes)
         return mark in processes
 
     run = Run(k3s, "python3", LISTENS + behind).start().until_it_listens()
@@ -1089,6 +1085,7 @@ def verify(image, cilium, archive, session):
 
 
 def main():
+    safe.catch_all()
     images = [m["spec"]["template"]["spec"]["containers"][0]["image"] for m in render(VALID_VALUES) if (m["kind"], m["metadata"]["name"]) in (("Deployment", "hub"), ("StatefulSet", "tre-postgres"))]
     [postgres] = [image for image in images if "postgres" in image]
     [hub] = [image for image in images if image != postgres]
@@ -1101,12 +1098,9 @@ def main():
         for versions, run, error in zip(VERSIONS, runs, errors):
             if error:
                 failed = 1
-                text = "".join(traceback.format_exception(error))
-                for password in PASSWORDS:
-                    text = text.replace(password, "***")
-                print(f"FAIL: {' with Cilium '.join(versions)}\n{text}", file=sys.stderr)
+                safe.write(f"FAIL: {' with Cilium '.join(versions)}", *safe.trace(error))
             else:
-                print(run.result())
+                safe.write(run.result())
     return failed
 
 

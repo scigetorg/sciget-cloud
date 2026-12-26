@@ -8,6 +8,7 @@ Only for the controller that holds the lock. It logs ids, states and reasons.
 """
 
 import base64
+import collections
 import hashlib
 import json
 import logging
@@ -28,6 +29,7 @@ TRYING_SECONDS = 30
 AGAIN_SECONDS = 0.5
 AUDIT_FILE = re.compile(r"audit-\d{8}T\d{6}\.log", re.ASCII)
 NOT_ALLOWED = 3
+NO_JOB = "there is no Job"
 DATA = ("generation", "dataset", "dataset_version", "vocabulary_version", "data_classification")
 # Those of the annotations that are no secret.
 OPEN_ANNOTATIONS = ("database", "generation", "reader", "writer", "entrypoint", "code")
@@ -74,6 +76,10 @@ def job_has_ended(job):
     return any(condition["type"] in ("Complete", "Failed") and condition["status"] == "True" for condition in job.get("status", {}).get("conditions", []))
 
 
+# What was asked of the API about a run. `unknown` says what it did not answer, or None.
+Look = collections.namedtuple("Look", "job pods unknown", defaults=(None,))
+
+
 def pod_of(pods, claim):
     """The pod that this is about: the one that has the claim, or else the only one."""
     if claim:
@@ -94,8 +100,9 @@ def not_as_held(pod):
 
 
 def changed_meanwhile(first, second):
-    """What differs between two looks at (Job, pods), each with one pod, or None."""
-    (job, [pod]), (job_after, pods_after) = first, second
+    """What differs between two looks, the first one with one pod, or None."""
+    job, [pod], _ = first
+    job_after, pods_after, _ = second
     if not job or not job_after or job["metadata"]["uid"] != job_after["metadata"]["uid"]:
         return "the Job in the second reading"
     if len(pods_after) != 1 or pods_after[0]["metadata"]["uid"] != pod["metadata"]["uid"]:
@@ -137,7 +144,7 @@ def not_as_reserved(reserved, databases, job, pods, claim, collection, outputs):
     ) if not holds), None)  # fmt: skip
 
 
-def reason_of(pod, too_long, same_data, late, claim, collection, difference, refusal):
+def reason_of(pod, too_long, same_data, late, came_late, claim, collection, difference, refusal):
     """(reason, detail) of the first line of the contract's table that fits."""
     pod = pod or {}
     if too_long or pod.get("status", {}).get("reason") == "DeadlineExceeded":
@@ -147,6 +154,8 @@ def reason_of(pod, too_long, same_data, late, claim, collection, difference, ref
     if late:
         return "system", "the deadline of the reservation has passed"
     if not collection:
+        if came_late:
+            return "system", "the Job came after there was none, and its roles were closed"
         if claim and run_of(pod).get("exitCode", 0) != 0:
             return "code-failed", "the program ended with another status than 0"
         if ended(pod, "containerStatuses", "collect").get("exitCode") == NOT_ALLOWED:
@@ -183,16 +192,27 @@ class Executions:
                 return
             self._start(waiting[0], data, records, tre, prove_lock)
 
+    @staticmethod
+    def _audit_file(tre):
+        """The file that the evidence of a new run begins in. Without one nothing starts, and what runs still ends."""
+        try:
+            tre.execute("SELECT pg_current_logfile()")
+        except psycopg2.Error as error:
+            if tre.connection.closed:
+                raise
+            raise NoAnswer(f"the file of the audit log: {type(error).__name__}") from None
+        file = (tre.fetchone()[0] or "").rpartition("/")[2]
+        if not AUDIT_FILE.fullmatch(file):
+            raise NoAnswer("the audit log has no file, or one with another name")
+        return file
+
     def _start(self, export, data, records, tre, prove_lock):
         # All that can fail without a trace comes before the reservation: an export has room for one.
         template = self.kubernetes.template()
         database = addresses_of(self.database)[0]
-        tre.execute("SELECT pg_current_logfile()")
-        audit_file = tre.fetchone()[0].rpartition("/")[2]
-        if not AUDIT_FILE.fullmatch(audit_file):
-            raise RuntimeError("the audit log has another name")
+        audit_file = self._audit_file(tre)
         execution, spec = secrets.token_hex(16), template["spec"]
-        [run] = spec["initContainers"]
+        run = spec["initContainers"][0]
         records.execute(
             "SELECT airlock.reserve(%s, %s, %s, %s, %s, %s, clock_timestamp() + make_interval(secs => %s))",
             (export, execution, audit_file, run["image"], json.dumps(data), spec_sha256(spec), spec["activeDeadlineSeconds"] + EXTRA_SECONDS))
@@ -231,27 +251,34 @@ class Executions:
     def finish(self, records, tre):
         """End at most one run that is over."""
         for execution, export, late in self._running(records):
+            missing = False
             try:
-                if not late and not self._is_over(execution, tre):
-                    continue
+                if not late:
+                    over = self._is_over(execution, tre)
+                    if not over:
+                        continue
+                    missing = over == NO_JOB
             except NoAnswer as error:
                 log.warning("no answer whether this run is over: execution=%s answer=%s", execution, error)
                 continue
             self.tried[execution] = max(self.tried.values(), default=0) + 1
             try:
-                self._finish(execution, export, late, records, tre)
+                self._finish(execution, export, late, missing, records, tre)
             except NoAnswer as error:
                 log.warning("run held without an answer: execution=%s answer=%s", execution, error)
             return
 
     def _is_over(self, execution, tre):
+        """Why it is over, or None. That there is no Job is believed only when it is still so behind closed roles."""
         tre.execute(
             "SELECT EXISTS (SELECT FROM airlock.collection WHERE writer_role = %(role)s)"
             " AND NOT EXISTS (SELECT FROM pg_stat_activity WHERE usename = %(role)s)", {"role": WRITER + execution})
         if tre.fetchone()[0]:
-            return True
+            return "it is collected"
         job = self.kubernetes.job(execution)
-        return job is None or job_has_ended(job)
+        if job is None:
+            return NO_JOB
+        return "its Job has ended" if job_has_ended(job) else None
 
     def _close(self, execution, tre):
         """Whether both roles are closed now."""
@@ -262,13 +289,21 @@ class Executions:
             return not any(there_is(tre, role, IS_OPEN) for role in roles)
 
     def _look(self, execution, late):
-        """(Job, pods). Without an answer the run is held, but not beyond its deadline."""
+        """Without an answer the run is held, but not beyond its deadline. Then what one of them said counts by itself."""
+        job, pods, unknown = None, [], []
         try:
-            return self.kubernetes.job(execution), self.kubernetes.pods(execution)
+            job = self.kubernetes.job(execution)
         except NoAnswer:
             if not late:
                 raise
-            return None, []
+            unknown.append("the Job")
+        try:
+            pods = self.kubernetes.pods(execution)
+        except NoAnswer:
+            if not late:
+                raise
+            unknown.append("the pods")
+        return Look(job, pods, " and ".join(unknown) or None)
 
     def _databases(self, late):
         """The addresses that a run could have been given, in the same way."""
@@ -279,28 +314,33 @@ class Executions:
                 raise
             return []
 
-    def _finish(self, execution, export, late, records, tre):
-        """Each step makes the next one trustworthy, see the contract."""
+    def _finish(self, execution, export, late, missing, records, tre):
+        """Each step makes the next one trustworthy, see the contract.
+
+        `missing`: there was no Job when this began. One that is there now came too late: its roles were closed under it.
+        """
         if not self._close(execution, tre):
             log.error("run held, its roles are not closed: execution=%s", execution)
             return
-        first = job, pods = self._look(execution, late)
+        first = job, pods, unknown = self._look(execution, late)
         claim, collection = self._rows(execution, tre)
         data_after, _ = newest_data(tre)
         reserved = self._reserved(execution, records)
         pod = pod_of(pods, claim)
 
-        evidence = refusal = difference = None
+        evidence = refusal = difference = outputs = None
         if collection and job and pod and len(pods) == 1:
             difference = not_as_held(pod)
             if not difference:
                 evidence, refusal = self._evidence(execution, reserved["audit_file"], pod, tre)
-                difference = changed_meanwhile(first, self._look(execution, late))
+                outputs = self._outputs(execution, tre)
+                # Last, so that what is read above was read while the pod was held.
+                second = self._look(execution, late)
+                difference, unknown = changed_meanwhile(first, second), unknown or second.unknown
                 if difference:
                     evidence = None
         if collection and not difference:
-            tre.execute("SELECT count(*) FROM airlock.output WHERE writer_role = %s", (WRITER + execution,))
-            difference = not_as_reserved(reserved, self._databases(late), job, pods, claim, collection, tre.fetchone()[0])
+            difference = not_as_reserved(reserved, self._databases(late), job, pods, claim, collection, outputs)
 
         # Only now, so that the time which the evidence took counts as well.
         status = pod.get("status", {}) if pod else {}
@@ -309,9 +349,16 @@ class Executions:
             " FROM airlock.execution x, (SELECT clock_timestamp() AS now OFFSET 0) clock WHERE x.execution = %s",
             (status.get("startTime"), pod["spec"].get("activeDeadlineSeconds") if pod else None, execution))
         late, too_long = records.fetchone()
-        reason, detail = reason_of(pod, too_long, data_after["generation"] == reserved["data"]["generation"], late, claim, collection, difference, refusal)
+        reason, detail = reason_of(
+            pod, too_long, data_after["generation"] == reserved["data"]["generation"], late, missing and job, claim, collection, difference, refusal)
+        detail += no_answer_about(unknown)
         self._fail(export, execution, reason, detail, seen(job, pod, data_after, evidence), records)
         self._remove(execution, tre)
+
+    @staticmethod
+    def _outputs(execution, tre):
+        tre.execute("SELECT count(*) FROM airlock.output WHERE writer_role = %s", (WRITER + execution,))
+        return tre.fetchone()[0]
 
     @staticmethod
     def _rows(execution, tre):
@@ -351,7 +398,8 @@ class Executions:
                 # Of another error only the type: its text can have a part of a record.
                 text = error.diag.message_primary or ""
                 refusal = text if text.startswith("run_log: ") else f"the evidence cannot be read: {type(error).__name__}"
-            if not again or time.monotonic() >= limit:
+            # No reading begins after the time for it.
+            if not again or time.monotonic() + AGAIN_SECONDS >= limit:
                 return evidence, refusal
             time.sleep(AGAIN_SECONDS)
 
@@ -383,10 +431,10 @@ class Executions:
             if not self._close(execution, tre):
                 log.error("run not ended, its roles are not closed: execution=%s", execution)
                 continue
-            job, pods = self._look(execution, late=True)
+            job, pods, unknown = self._look(execution, late=True)
             claim, _ = self._rows(execution, tre)
             data_after, _ = newest_data(tre)
-            self._fail(export, execution, "system", "the airlock drains", seen(job, pod_of(pods, claim), data_after), records)
+            self._fail(export, execution, "system", "the airlock drains" + no_answer_about(unknown), seen(job, pod_of(pods, claim), data_after), records)
             self._remove(execution, tre)
 
     def give_up(self, records):
@@ -394,6 +442,11 @@ class Executions:
         for execution, export, late in self._running(records):
             if late:
                 self._fail(export, execution, "system", "the deadline of the reservation has passed, without the TRE database", {}, records)
+
+
+def no_answer_about(unknown):
+    """What the detail says when something is not on record because nobody answered, and not because it was not there."""
+    return f", and Kubernetes gave no answer about {unknown}" if unknown else ""
 
 
 def seen(job, pod, data_after, evidence=None):

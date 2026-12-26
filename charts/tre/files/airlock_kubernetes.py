@@ -2,14 +2,18 @@
 
 Contract: docs/tre-airlock.md, "Kubernetes permissions" and "One execution". Each request goes out
 once, on a connection of its own, and nothing here sends one again. A Job has the code of a
-submission and two passwords, so an error has the status of an answer, and never its text.
+submission and two passwords, so an error has the status of an answer and a reason of REASONS,
+and never its text.
+
+An answer counts only when it is what was asked for: an object of this kind, with this name, in
+tre-run, and with each field that the controller reads in the form that it reads it in. Everything
+else is no answer, and never says that something is not there.
 """
 
 import hashlib
 import http.client
 import json
 import pathlib
-import re
 import ssl
 from urllib.parse import quote
 
@@ -22,10 +26,35 @@ PREFIX = "tre-airlock/"
 EXECUTION_LABEL = PREFIX + "execution"
 JOBS = f"/apis/batch/v1/namespaces/{NAMESPACE}/jobs"
 PODS = f"/api/v1/namespaces/{NAMESPACE}/pods"
+TEMPLATES = f"/api/v1/namespaces/{NAMESPACE}/podtemplates"
 # The names of the Jobs, without their content.
 NAMES_ONLY = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"
 # What a pod that never starts gets on top of the time of a pod, from the reservation.
 EXTRA_SECONDS = 900
+# An API server that gives a list in more parts than this has something else in mind.
+MOST_PARTS = 100
+# The reasons of the API that are named in an error. Every other one is "another reason".
+REASONS = {
+    "AlreadyExists", "BadRequest", "Conflict", "Expired", "Forbidden", "Gone", "InternalError", "Invalid", "MethodNotAllowed", "NotAcceptable", "NotFound",
+    "RequestEntityTooLarge", "ServerTimeout", "ServiceUnavailable", "Timeout", "TooManyRequests", "Unauthorized", "UnsupportedMediaType",
+}  # fmt: skip
+
+# The form of what is read. {name: form}, with "?" before the name of a field that can be left out, [form
+# of each item], a type, or a tuple of types.
+OBJECT = {"name": str, "namespace": str, "uid": str}
+WHEN = (str, type(None))
+STATUS_OF_A_CONTAINER = {"name": str, "restartCount": int, "?state": {
+    "?waiting": dict, "?running": dict, "?terminated": {"exitCode": int, "?startedAt": WHEN, "?finishedAt": WHEN}}}  # fmt: skip
+OF_A_RUN = {"?labels": dict, "?annotations": dict}
+JOB = {
+    "metadata": OBJECT, "spec": {"template": {"metadata": OF_A_RUN, "spec": dict}}, "?status": {"?conditions": [{"type": str, "status": str}]},
+}  # fmt: skip
+POD = {
+    "metadata": OBJECT | OF_A_RUN | {"?ownerReferences": [{"kind": str, "name": str, "uid": str}], "?deletionTimestamp": str}, "spec": {"?activeDeadlineSeconds": int},
+    "?status": {"?reason": str, "?startTime": str, "?podIPs": [{"ip": str}], "?initContainerStatuses": [STATUS_OF_A_CONTAINER], "?containerStatuses": [STATUS_OF_A_CONTAINER]},
+}  # fmt: skip
+POD_TEMPLATE = {"metadata": OBJECT, "template": {"metadata": {"labels": dict}, "spec": {"activeDeadlineSeconds": int, "initContainers": [{"image": str}]}}}
+A_NAME = {"metadata": {"name": str, "namespace": str}}
 
 
 class NoAnswer(Exception):
@@ -34,6 +63,16 @@ class NoAnswer(Exception):
 
 class NotThere(Exception):
     pass
+
+
+def fits(found, form):
+    """Whether what the API gave has this form. It can have more fields."""
+    if isinstance(form, dict):
+        return isinstance(found, dict) and all(
+            fits(found[name.lstrip("?")], inner) if name.lstrip("?") in found else name.startswith("?") for name, inner in form.items())
+    if isinstance(form, list):
+        return isinstance(found, list) and all(fits(item, form[0]) for item in found)
+    return isinstance(found, form) and not (form is int and isinstance(found, bool))
 
 
 class Kubernetes:
@@ -52,48 +91,85 @@ class Kubernetes:
                 status, found = answer.status, json.loads(answer.read())
             finally:
                 connection.close()
-        except (OSError, http.client.HTTPException, ValueError) as error:
+        except (OSError, http.client.HTTPException, ValueError, RecursionError) as error:
             raise NoAnswer(type(error).__name__) from None
         if 200 <= status < 300:
             return found
-        reason = str(found.get("reason")) if isinstance(found, dict) else ""
-        # Not every 404: the server says the same of a path that it does not know.
-        if status == 404 and reason == "NotFound" and (found.get("details") or {}).get("name") == path.rpartition("/")[2]:
-            raise NotThere
-        raise NoAnswer(f"{status} {reason if re.fullmatch('[A-Za-z]{1,40}', reason) else ''}".strip())
+        reason = found.get("reason") if isinstance(found, dict) and found.get("kind") == "Status" else None
+        if status == 404 and reason == "NotFound" and isinstance(found.get("details"), dict):
+            raise NotThere(found["details"].get("kind"), found["details"].get("name"))
+        raise NoAnswer(f"{status} {reason if isinstance(reason, str) and reason in REASONS else 'another reason'}")
+
+    def _object(self, method, path, kind, name, form, *body):
+        """This object. NotThere only if the server says so of this very one: it says the same of a path that it does not know."""
+        resource = path.rpartition("/")[2]
+        try:
+            found = self._ask(method, path if method == "POST" else f"{path}/{quote(name, safe='')}", *body)
+        except NotThere as said:
+            if method != "POST" and said.args == (resource, name):
+                raise
+            raise NoAnswer("404 of something else") from None
+        # What was deleted at once is not in the answer.
+        if method == "DELETE" and fits(found, {"kind": str, "status": str, "details": {"name": str, "kind": str}}) and (
+                found["kind"], found["status"], found["details"]["name"], found["details"]["kind"]) == ("Status", "Success", name, resource):  # fmt: skip
+            return None
+        if fits(found, {"kind": str} | form) and (found["kind"], found["metadata"]["name"], found["metadata"]["namespace"]) == (kind, name, NAMESPACE):
+            return found
+        raise NoAnswer(f"not a {kind} as it was asked for")
+
+    def _list(self, path, kind, form, query="", accept="application/json"):
+        """All of it, also when the server gives it in parts. It writes `null` for an empty list of names only."""
+        items, following, seen = [], "", set()
+        while True:
+            options = "&".join(filter(None, (query, following and f"continue={quote(following, safe='')}")))
+            try:
+                found = self._ask("GET", f"{path}?{options}" if options else path, accept=accept)
+            except NotThere:
+                raise NoAnswer("404 of something else") from None
+            if accept == NAMES_ONLY and fits(found, {"items": type(None)}):
+                found["items"] = []
+            if not fits(found, {"kind": str, "metadata": {"?continue": str}, "items": [form]}) or found["kind"] != kind or any(
+                    item["metadata"]["namespace"] != NAMESPACE for item in found["items"]):  # fmt: skip
+                raise NoAnswer(f"not a {kind} as it was asked for")
+            items += found["items"]
+            following = found["metadata"].get("continue", "")
+            if not following:
+                return items
+            if following in seen or len(seen) == MOST_PARTS:
+                raise NoAnswer("a list without an end")
+            seen.add(following)
 
     def template(self):
         """The metadata and the spec of the pod of every run."""
         try:
-            return self._ask("GET", f"/api/v1/namespaces/{NAMESPACE}/podtemplates/{TEMPLATE}")["template"]
+            return self._object("GET", TEMPLATES, "PodTemplate", TEMPLATE, POD_TEMPLATE)["template"]
         except NotThere:
             raise NoAnswer("there is no PodTemplate") from None
 
-    def _list(self, path, **options):
-        """The server writes `null` for an empty list of names. A list that is not in the answer at all is an error."""
-        return self._ask("GET", path, **options)["items"] or []
-
     def jobs(self):
         """The names of all Jobs."""
-        return [item["metadata"]["name"] for item in self._list(JOBS, accept=NAMES_ONLY)]
+        return [item["metadata"]["name"] for item in self._list(JOBS, "PartialObjectMetadataList", A_NAME, accept=NAMES_ONLY)]
 
     def job(self, execution):
         try:
-            return self._ask("GET", f"{JOBS}/{JOB_PREFIX}{execution}")
+            return self._object("GET", JOBS, "Job", JOB_PREFIX + execution, JOB)
         except NotThere:
             return None
 
     def pods(self, execution):
         """Every pod with the label of this execution, whoever made it."""
-        return self._list(f"{PODS}?labelSelector={quote(f'{EXECUTION_LABEL}={execution}', safe='')}")
+        found = self._list(PODS, "PodList", POD, f"labelSelector={quote(f'{EXECUTION_LABEL}={execution}', safe='')}")
+        if any(pod["metadata"].get("labels", {}).get(EXECUTION_LABEL) != execution for pod in found):
+            raise NoAnswer("pods of another execution")
+        return found
 
     def create_job(self, job):
-        self._ask("POST", JOBS, job)
+        self._object("POST", JOBS, "Job", job["metadata"]["name"], JOB, job)
 
     def delete_job(self, name):
         """And its pod, which the API's default for a Job would leave behind."""
         try:
-            self._ask("DELETE", f"{JOBS}/{name}", {"apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Background"})
+            self._object("DELETE", JOBS, "Job", name, JOB, {"apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Background"})
         except NotThere:
             pass
 

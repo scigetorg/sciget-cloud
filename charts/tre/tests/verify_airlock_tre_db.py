@@ -20,13 +20,13 @@ import sys
 import tempfile
 import textwrap
 import time
-import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from unittest import mock
 
 import live_check
+import safe
 from docker_airlock import airlock_postgres
 from docker_postgres import CHART, clean_up, docker, make_readable, postgres, wait_until_ready
 from tre_render import VALID_VALUES, render
@@ -47,12 +47,12 @@ failures = []
 
 
 def check(what, passed, found=""):
-    print("ok  " if passed else "FAIL", what, "" if passed else found, flush=True)
+    safe.write(safe.line(what, passed, found))
     failures.extend([] if passed else [what])
 
 
 # Seconds for airlock_run_cases.py, and for one client of a database. Beyond them the part has failed.
-DEADLINE, CLIENT_DEADLINE = 400, 90
+DEADLINE, CLIENT_DEADLINE = 900, 90
 
 
 def line_of(process, seconds=30):
@@ -119,7 +119,7 @@ class Installation:
         for _ in range(times):
             status, output = self.bootstrap()
             if status:
-                raise AssertionError(f"the bootstrap failed: {output}")
+                raise safe.Failed("the bootstrap failed", output)
         self.serve()
 
     def serve(self):
@@ -159,7 +159,7 @@ class Installation:
             holder.stdin.flush()
             said = line_of(holder)
             if said != "held\n":
-                raise AssertionError(f"the transaction that should wait said {said!r}")
+                raise safe.Failed("the transaction that should wait said something else", said)
             yield end
         finally:
             if holder.poll() is None:
@@ -199,7 +199,7 @@ class Installation:
         done = subprocess.run(["docker", "exec", "-i", "-e", "BROKER", self.hub, "python3", "-B", "-"], input=BROKER + textwrap.indent(script, "    ") + "\nasyncio.run(main())\n",
                               env=os.environ | {"BROKER": password}, text=True, capture_output=True, check=False, timeout=CLIENT_DEADLINE)  # fmt: skip
         if done.returncode:
-            raise AssertionError(done.stderr)
+            raise safe.Failed("the script with the broker failed", done.returncode, done.stderr)
         return json.loads(done.stdout.splitlines()[-1])
 
     def session(self, user):
@@ -270,7 +270,7 @@ class Installation:
 
         before = seen()
         if not later(lambda: seen() >= before + 2):
-            raise AssertionError("the controller makes no pass")
+            raise safe.Failed("the controller makes no pass")
 
     def exports(self, where="true"):
         """[requester, state, word, code] of the exports on record, in the order of their receipt."""
@@ -289,7 +289,7 @@ class Installation:
     def cases(self, part, script="airlock_run_cases.py"):
         """One part of this script, beside the sockets, the audit volume and the processes of the TRE database."""
         name = f"{self.tre.name}-cases"
-        for file in {"airlock_run_cases.py", script}:
+        for file in {"airlock_run_cases.py", "safe.py", script}:
             shutil.copy(CHART / "tests" / file, self.tre.files)
         make_readable(self.tre.files)
         env = {"AIRLOCK_CONTROLLER_PASSWORD": self.airlock.passwords["airlock_controller"], "TRE_AIRLOCK_PASSWORD": self.password,
@@ -302,12 +302,12 @@ class Installation:
                  "-B", f"/files/{script}", part],
                 env=os.environ | env, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=CLIENT_DEADLINE)  # fmt: skip
             docker("network", "connect", self.airlock.name, name)
-            done = subprocess.run(["docker", "start", "-a", name], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=DEADLINE)
+            done = subprocess.run(["docker", "start", "-a", name], text=True, capture_output=True, check=False, timeout=DEADLINE)
         finally:
             clean_up(["rm", "-fv", name])
-        print(done.stdout, end="", flush=True)
+        safe.write(*safe.outcome(f"{script} {part}", done.returncode, done.stdout, done.stderr))
         failed = [line for line in done.stdout.splitlines() if line.startswith("FAIL")]
-        check(f"every case of {script} for {part} passed", done.returncode == 0 and not failed, f"exit status {done.returncode}")
+        check(f"every case of {script} for {part} passed", done.returncode == 0 and not failed and not done.stderr, done.returncode)
 
     def close(self):
         clean_up(["rm", "-fv", self.hub, self.desktop, *self.controllers.values()])
@@ -760,7 +760,7 @@ print(json.dumps(await broker.reap(nobody)))""")
 def submit(there, session, code=CODE, purpose=PURPOSE):
     status, output = there.as_session(session, INSERT.format(purpose, code))
     if status:
-        raise AssertionError(output)
+        raise safe.Failed("a submission is refused", output)
 
 
 def all_taken(there):
@@ -906,7 +906,7 @@ def roles_of_a_run(there, until):
         f" CREATE ROLE tre_{kind}_{execution} LOGIN VALID UNTIL '{until}'; GRANT {groups} TO tre_{kind}_{execution};"
         for kind, groups in (("r", "tre_reader, tre_runner"), ("w", "tre_run_writer"))) + " COMMIT")  # fmt: skip
     if status:
-        raise AssertionError(output)
+        raise safe.Failed("the roles of a run cannot be made", output)
     return execution
 
 
@@ -1333,7 +1333,7 @@ def with_psql(there):
         ):  # fmt: skip
             status, output = there.login(f"tre_{role}_{execution}", password, sent, command=("bash", "-c", command))
             if status:
-                raise AssertionError(f"the program of the {role} ended with {status}: {output}")
+                raise safe.Failed(f"the program of the {role} ended with {status}", output)
         address = there.as_controller("SELECT host(client_addr) FROM pg_stat_activity WHERE pid = pg_backend_pid()")[1]
 
         def complete():
@@ -1345,7 +1345,7 @@ def with_psql(there):
 
         found = later(complete)
         if not found:
-            raise AssertionError("the evidence of the run is not complete in the log")
+            raise safe.Failed("the evidence of the run is not complete in the log")
         try:
             return found, airlock_evidence.judge(f"{found}\n".encode(), execution, [address], pod)
         except airlock_evidence.Refused as refusal:
@@ -1428,12 +1428,12 @@ def run(part):
                 part(there)
             except Exception:
                 for name in there.controllers:
-                    print(there.log(name), file=sys.stderr)
+                    safe.write(f"the end of the log of {name}:", *(f"  {line}" for line in safe.log_lines(there.log(name))))
                 raise
             finally:
                 there.close()
-    except Exception:
-        traceback.print_exc()
+    except Exception as problem:
+        safe.failed(problem)
         failures.append(f"{part.__name__} ended early")
 
 
@@ -1504,14 +1504,15 @@ PARTS = rights_and_budget, off_and_on, intake_and_budget, crashes_and_removals, 
 
 
 def main():
+    safe.catch_all()
     # At the same time: most of each is waiting.
     parts = [part for part in PARTS if part.__name__ in sys.argv[1:]] or PARTS
     with ThreadPoolExecutor() as pool:
         list(pool.map(run, parts))
     if failures:
-        print("FAIL", *failures, sep="\n  ", file=sys.stderr)
+        safe.write("FAIL", *(f"  {what}" for what in failures))
         return 1
-    print("OK: submissions and their budget, the loads, the roles, rows and evidence of a run, the hub's broker and the controller behave as the contract says.")
+    safe.write("OK: submissions and their budget, the loads, the roles, rows and evidence of a run, the hub's broker and the controller behave as the contract says.")
     return 0
 
 

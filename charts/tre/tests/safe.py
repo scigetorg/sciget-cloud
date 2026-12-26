@@ -1,0 +1,183 @@
+"""What a check may print when it fails: never a credential, code of a submission or bytes of an output.
+
+Every script that has one of these at hand prints through `line`, `trace` and `log_lines` only. Of a
+text they show its length and a short hash, so that two of them can be compared, and the SQLSTATEs in
+it. As it is they show only what is written in the chart's own programs (a reason, a detail, the name
+of a field), a UUID, the name of a role, numbers and the types of errors. What Python itself writes
+before `catch_all` ran, or a program that a script starts, goes to stderr: who starts a script reads
+that apart, and shows its length.
+"""
+
+import ast
+import datetime
+import hashlib
+import pathlib
+import re
+import sys
+import threading
+
+HERE = pathlib.Path(__file__).resolve().parent
+# In the container of the cases this file is beside the programs.
+FILES = HERE.parent / "files" if (HERE.parent / "files" / "airlock_runs.py").exists() else HERE
+STATES = {"submitted", "running", "failed", "refused", "held", "passed", "released", "yes", "no", "unknown", "true", "false", "t", "f", ""}
+NAMED = re.compile(r"tre_[srw]_[0-9a-f_]{1,40}|tre_(?:airlock|broker|owner|reader|runner|run_writer|submitter)|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.ASCII)
+SQLSTATE = re.compile(r"\b(?:ERROR|FATAL|PANIC):  ([0-9A-Z]{5}):", re.ASCII)
+# Of an answer of kubectl or docker: which of these are in it.
+KNOWN = ("NotFound", "Forbidden", "exceeded quota", "ValidatingAdmissionPolicy", "violates PodSecurity", "AlreadyExists", "Conflict", "is invalid", "timed out",
+         "Unable to connect", "connection refused", "No such container", "executable file not found")  # fmt: skip
+MOST = 40
+
+
+class Plain(str):
+    """A text that cannot have any of these, such as the table of `kubectl get pods`."""
+
+
+class Failed(AssertionError):
+    """A check that did not hold. `what` is a fixed text, and `found` goes through `shown`."""
+
+    def __init__(self, what, *found):
+        super().__init__(what if not found else f"{what}: {shown(found[0] if len(found) == 1 else found)}")
+
+
+def literals():
+    """The texts in the chart's own programs, all of which are public."""
+    found = set()
+    for path in FILES.glob("airlock_*.py"):
+        if not path.name.endswith("_cases.py"):
+            found |= {node.value for node in ast.walk(ast.parse(path.read_text())) if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+    for path in (*FILES.glob("postgres/airlock*.sql"), *FILES.glob("airlock/*.sql")):
+        found |= set(re.findall(r"'([^'\n]+)'", path.read_text()))
+    return found
+
+
+FIXED = literals() | STATES
+
+
+def templates():
+    """The lines that the controller logs, with what each of them has in its places."""
+    calls = [node for path in FILES.glob("airlock_*.py") for node in ast.walk(ast.parse(path.read_text())) if isinstance(node, ast.Call) and node.args]
+    found = {node.args[0].value for node in calls if isinstance(node.func, ast.Attribute) and node.func.attr in ("info", "warning", "error") and isinstance(node.args[0], ast.Constant)}
+    return [(text, re.compile(re.sub(r"%[sdr]", "(.*?)", re.escape(text).replace("%%", "%")) + r"\Z", re.S)) for text in sorted(found, key=len, reverse=True) if isinstance(text, str)]
+
+
+TEMPLATES = templates()
+# The type of an error.
+TYPE = re.compile(r"[A-Z][A-Za-z]{2,40}(?:Error|Found|Answer|Canceled|Shutdown)", re.ASCII)
+
+
+def fixed(found):
+    return found in FIXED or bool(NAMED.fullmatch(found))
+
+
+def shown(found, depth=0):
+    """`found` without the texts in it that nobody has written into the chart."""
+    if found is None or isinstance(found, (bool, int, float, datetime.date, datetime.timedelta)):
+        return repr(found) if not isinstance(found, (datetime.date, datetime.timedelta)) else str(found)
+    if isinstance(found, BaseException):
+        return error(found)
+    if isinstance(found, Plain):
+        return str(found)
+    if isinstance(found, type):
+        return found.__name__
+    if isinstance(found, (str, bytes, bytearray, memoryview)):
+        return text(found)
+    if depth > 6:
+        return "..."
+    if isinstance(found, dict):
+        items = [f"{shown(key, depth + 1)}: {shown(value, depth + 1)}" for key, value in list(found.items())[:MOST]]
+        return "{" + ", ".join(items + ["..."] * (len(found) > MOST)) + "}"
+    if isinstance(found, (list, tuple, set, frozenset)):
+        items = [shown(item, depth + 1) for item in list(found)[:MOST]]
+        begin, end = {list: "[]", tuple: "()"}.get(type(found), "()" if isinstance(found, tuple) else "{}")
+        return begin + ", ".join(items + ["..."] * (len(found) > MOST)) + end
+    return f"<{type(found).__name__}>"
+
+
+def text(found):
+    if isinstance(found, str):
+        if fixed(found):
+            return repr(found)
+        # A detail that has something at its end, which is fixed as well or not.
+        begin = max((known for known in FIXED if len(known) > 9 and known.endswith((": ", " about ")) and found.startswith(known)), key=len, default="")
+        if begin:
+            return f"{begin!r} + {text(found[len(begin):])}"
+    raw = found.encode(errors="surrogatepass") if isinstance(found, str) else bytes(found)
+    plain = raw.decode(errors="replace")
+    states = [f"SQLSTATE {state}" for state in sorted(set(SQLSTATE.findall(plain)))]
+    return f"<{', '.join([f'{type(found).__name__} of {len(raw)}', hashlib.sha256(raw).hexdigest()[:8], *states, *(known for known in KNOWN if known in plain)])}>"
+
+
+def error(problem):
+    """Its type, and what is known to be harmless of the rest."""
+    more = [str(problem)] if isinstance(problem, Failed) or getattr(problem, "is_safe", False) is True else []
+    code = getattr(problem, "pgcode", None)
+    if isinstance(code, str) and re.fullmatch("[0-9A-Z]{5}", code):
+        more.append(f"SQLSTATE {code}")
+    if isinstance(getattr(problem, "returncode", None), int):
+        more.append(f"exit status {problem.returncode}")
+    if isinstance(getattr(problem, "timeout", None), (int, float)):
+        more.append(f"after {problem.timeout:.0f} seconds")
+    # Of a command that failed, which can have its reason in either.
+    more += [f"{name} {shown(getattr(problem, name))}" for name in ("stdout", "stderr") if getattr(problem, name, None)]
+    return ": ".join([type(problem).__name__, ", ".join(more)] if more else [type(problem).__name__])
+
+
+def trace(problem, indent=""):
+    """The lines of a traceback: where it was, and no line of the program, no argument and no text of an error."""
+    lines, frame = [], problem.__traceback__
+    while frame:
+        code = frame.tb_frame.f_code
+        lines.append(f"{indent}  {pathlib.Path(code.co_filename).name}:{frame.tb_lineno} {code.co_name}")
+        frame = frame.tb_next
+    lines.append(f"{indent}{error(problem)}")
+    for part in getattr(problem, "exceptions", ()):
+        lines += trace(part, indent + "  | ")
+    before = problem.__cause__ or (None if problem.__suppress_context__ else problem.__context__)
+    if before:
+        lines += [f"{indent}  before that:", *trace(before, indent + "  ")]
+    return lines
+
+
+def log_lines(log, last=MOST):
+    """The end of a log of the controller: each line that it has a form for, with `shown` in its places, and else its length."""
+    found = []
+    for line in log.splitlines()[-last:]:
+        for template, form in TEMPLATES:
+            match = form.search(line)
+            if match:
+                places = iter(match.groups())
+                found.append(re.sub(r"%[sdr]", lambda _: number_or(next(places)), template))  # noqa: B023
+                break
+        else:
+            found.append(text(line))
+    return found
+
+
+def number_or(value):
+    return value if re.fullmatch(r"\d{1,9}", value, re.ASCII) or TYPE.fullmatch(value) else shown(value)
+
+
+def line(what, passed, found=""):
+    """The line of a check. `what` is a fixed text."""
+    return f"{'ok  ' if passed else 'FAIL'} {what}" + ("" if passed or isinstance(found, str) and not found else f" {shown(found)}")
+
+
+def write(*lines):
+    """In one piece, because several threads write at the same time."""
+    sys.stdout.write("".join(f"{line}\n" for line in lines))
+    sys.stdout.flush()
+
+
+def failed(problem):
+    write(*trace(problem))
+
+
+def catch_all():
+    """Also what nobody catches, in any thread."""
+    sys.excepthook = lambda _, problem, __: failed(problem)
+    threading.excepthook = lambda given: failed(given.exc_value) if given.exc_value else None
+
+
+def outcome(name, status, said, complaints):
+    """The lines about a script that ended: what it printed through this file, and of the rest how much it was."""
+    return [*said.splitlines(), *([f"     {name} ended with {status}, and stderr has {shown(complaints)}"] if status or complaints else [])]

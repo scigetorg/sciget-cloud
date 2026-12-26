@@ -1,11 +1,14 @@
 """The TRE database in Docker, started the way templates/postgres.yaml starts it."""
 import contextlib
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
 import uuid
 from dataclasses import dataclass
+
+import safe
 
 CHART = pathlib.Path(__file__).resolve().parents[1]
 
@@ -23,10 +26,23 @@ def docker(*args, timeout=DOCKER_DEADLINE, **kwargs):
 
 
 def clean_up(*commands):
-    """Each of these docker commands, whatever becomes of the others."""
+    """Each of these docker commands, whatever becomes of the others. One that did not work is an error after the last one.
+
+    What is not there does not have to be removed. Python keeps an earlier failure as the context of this one.
+    """
+    failed = []
     for command in commands:
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            subprocess.run(["docker", *command], capture_output=True, check=False, timeout=60)
+        try:
+            done = subprocess.run(["docker", *command], text=True, capture_output=True, check=False, timeout=60)
+        except subprocess.TimeoutExpired:
+            failed.append(safe.Plain(f"docker {command[0]}: no end within 60 seconds"))
+            continue
+        # As in "Error response from daemon: No such container: x", or "get x: no such volume", or "network x not found".
+        why = [line for line in done.stderr.splitlines() if line.strip() and not re.search(r"no such (container|volume|image)|(network|endpoint) .* not found|^exit status \d+$", line, re.I)]
+        if done.returncode and why:
+            failed.append((safe.Plain(f"docker {command[0]}: status {done.returncode}"), "\n".join(why)))
+    if failed:
+        raise safe.Failed("docker did not remove everything", failed)
 
 
 def make_readable(root):

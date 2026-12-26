@@ -522,6 +522,7 @@ class Report:
         self.manual = 0
         self.skipped = 0
         self.secrets = set()  # Never printed, whatever a program answers.
+        self.left_behind = []
 
     def _print(self, line):
         for secret in self.secrets:
@@ -551,6 +552,11 @@ class Report:
         self.manual += 1
         self._print(f"SKIP (manual): {what} (docs/tre-hub.md, {where})")
 
+    def leave_behind(self, what):
+        """What a test changed or stopped in, and what an operator has to do about it now. At once, and first in the result."""
+        self.left_behind.append(what)
+        self._print(f"TO DO BY HAND: {what}")
+
     @contextlib.contextmanager
     def trying(self, what):
         """A check that cannot run is a failure, and the ones after it still run."""
@@ -568,14 +574,16 @@ class Report:
     def finish(self):
         """Print the result and return the exit status."""
         total = self.passed + len(self.failures)
-        if self.failures:
+        for what in self.left_behind:
+            self._print(f"TO DO BY HAND: {what}")
+        if self.failures or self.left_behind:
             self._print(f"\nFAILED: {len(self.failures)} of {total} checks")
             for what in self.failures:
                 self._print(f"  {what}")
         else:
             self._print(f"\nOK: all {total} checks passed. {self.manual} are left to do by hand, marked SKIP (manual)."
                         f" {self.skipped} others did not run, marked SKIP with the reason.")  # fmt: skip
-        return 1 if self.failures else 0
+        return 1 if self.failures or self.left_behind else 0
 
 
 # --------------------------------------------------------- kubectl and parsing
@@ -1101,9 +1109,9 @@ class Session:
         return self.run(SQL, [{"sql": s, "env": env, "rollback": rollback, "semicolon": semicolon} for s in statements])
 
 
-def in_database_pod(script, *args, stdin=None):
+def in_database_pod(script, *args, stdin=None, timeout=600):
     return kubectl("-n", "tre-data", "exec", "-i", "tre-postgres-0", "-c", "postgres", "--", "sh", "-c", script, "sh",
-                   *args, stdin=stdin, timeout=600, check=False)  # fmt: skip
+                   *args, stdin=stdin, timeout=timeout, check=False)  # fmt: skip
 
 
 def audit_search(texts, since):
@@ -1122,15 +1130,16 @@ def audit_search(texts, since):
     return files, counts
 
 
-def audit_log_of(marker):
-    """The records with the marker, from the files of the last hour."""
+def audit_log_of(marker, since=None, timeout=600):
+    """The records with the marker, from the files that were written to since then, or in the last hour."""
+    since = since or datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)
     done = in_database_pod(
-        f'find {AUDIT} -name "*.log" -mmin -60 -exec awk -v marker="$1" '
+        f'find {AUDIT} -name "*.log" -newermt "$2" -exec awk -v marker="$1" '
         """'/^time=/ { if (hit) printf "%s", record; record = ""; hit = 0 }
             { record = record $0 "\\n" } index($0, marker) { hit = 1 } END { if (hit) printf "%s", record }' {} +""",
-        marker)  # fmt: skip
+        marker, since.strftime("%Y-%m-%dT%H:%M:%SZ"), timeout=timeout)  # fmt: skip
     if done.returncode:
-        raise CannotCheck(f"the audit log cannot be read: {done.stderr.strip()}")
+        raise CannotCheck(f"the audit log cannot be read: status {done.returncode}")
     return audit_records(done.stdout)
 
 
@@ -1959,8 +1968,11 @@ def main():
     parser.add_argument("user", help="name of a user whose session runs now")
     parser.add_argument("--slow", action="store_true", help="also wait for the hub to cancel a statement past the limit (half an hour)")
     parser.add_argument("--airlock", metavar="OTHER", help="also run programs in the airlock, as USER and as this other user, whose session runs"
-                        " too. This deletes pods of the airlock, drains a node of one run and RESTARTS THE TRE DATABASE. Nobody else may work then")
-    parser.add_argument("--turn-off", action="store_true", help="with --airlock: also watch you turn the airlock off during a run, on a disposable installation")
+                        " too. This deletes pods of the airlock, drains a node of one run and RESTARTS THE TRE DATABASE. Nobody else may work then, and the"
+                        " data must be synthetic. It uses 8 of the 10 exports that USER has in 24 hours, and 3 of those of OTHER")  # fmt: skip
+    parser.add_argument("--turn-off", action="store_true", help="with --airlock: also watch you turn the airlock off during a run. Only on an installation"
+                        " of its own whose state is synthetic and disposable. You do both syncs, when the script says so, and the airlock is off afterwards."
+                        " It uses 4 exports of OTHER in place of 3")  # fmt: skip
     args = parser.parse_args()
     if args.turn_off and not args.airlock or args.airlock == args.user:
         parser.error("--airlock needs another user than USER, and --turn-off needs --airlock")
@@ -2009,7 +2021,13 @@ def main():
             report.skip(title, "no session")
 
     if args.airlock:
-        run_airlock(report, session, args, get("pods", "-A"))
+        try:
+            run_airlock(report, session, args, get("pods", "-A"))
+        except SystemExit:
+            # A signal. What was undone before this gets here says itself what is left.
+            report.check("the tests of the airlock ran to their end", False, "they were stopped")
+            report.finish()
+            raise
 
     print("\nLeft to do by hand")
     if not args.slow:

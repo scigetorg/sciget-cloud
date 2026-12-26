@@ -394,8 +394,22 @@ succeed without an answer. So the airlock does not rely on either:
 **The records say what should exist, and the name of the Job says where to look.** From then on each pass, also the
 first one of a new controller, looks for `run-<execution>`. If it is there, the run goes on, however the answer to the
 request was lost: only the controller creates Jobs. If it is not there, the export ends, with `system` while the data
-is unchanged. A request that arrives even later finds its roles closed, so its claim fails, and the sweep deletes it.
-Nothing starts a second time, and the researcher submits again.
+is unchanged. Nothing starts a second time, and the researcher submits again.
+
+**That there is no Job is believed only behind closed roles.** The first answer that it is not there makes the
+controller close both roles, and then it looks again. So a request that arrives late has one of three ends, and in none
+of them does the export go on:
+
+- **after the roles were closed:** the claim of its launcher fails, so no submitted code runs. If the Job is there
+  at the second look, the controller deletes it when it ends the export. If it comes later, the next
+  [sweep](#the-controller) does;
+- **between the first look and the close, and its launcher has claimed:** the program loses its database when the roles
+  close. The second look finds the Job. The export ends with `system`, because the controller ended the run and not the
+  code, and the Job is deleted with it. Only if the collection had committed as well is it a run like any other;
+- **the same, and the controller stops between the close and the end of the export:** the next one finds a Job like any
+  other, waits for its end or its deadline, and gives the reason that the pod shows. That can be `code-failed`.
+
+There is one claim at most in each case, because a reader role claims once.
 
 **A controller that lost the [lock](#the-controller) creates nothing from its reservation.** After `reserve` has
 committed, it proves the lock before it creates the two roles, and once more before it asks for the Job. **If a
@@ -406,7 +420,7 @@ over which the former one could still make the roles.
 
 **The lock can also go after the last proof, before the request for the Job arrives.** No proof prevents that, and
 the end of a connection to the TRE database does not stop a request to Kubernetes. So the Job may still be created
-after the next holder found none. It has closed the roles, so no claim succeeds, and the sweep deletes the Job.
+after the next holder found none. Then it has one of the three ends above.
 
 **A claim stays as long as its role
 exists**: a second launcher may have been let in just before the role was closed, and is refused by it.
@@ -1308,7 +1322,8 @@ controller does, with the lock or without it, is to enforce deadlines and the st
 1. **Sweep.** For every Job in `tre-run`, every row in `output` and every open run role that belongs to no
    `running` execution, it closes the roles first and then deletes Job and row. It lists what there is, then
    reads the records in this pass, on the connection that holds the lock. It also closes every run role past its
-   deadline.
+   deadline. A Job that cannot be deleted keeps no other one: each failure is logged with the name of its Job, the pass
+   says at its end how many are left, and the next one tries them again.
 2. **Take in** the submissions, then ask for the budget to be reset.
 3. **Start** exports while the limits allow and the newest generation is sealed. The oldest waiting
    export whose requester has no run goes first.
@@ -1355,6 +1370,7 @@ Then it does this, in this order, because each step makes the next one trustwort
 | the pod's `status.reason` is `DeadlineExceeded`, or its `startTime` is `airlock.run.maxSeconds` or more ago | `time-limit` |
 | the newest generation is not the reserved one | `data-changed` |
 | the deadline of the reservation has passed | `system` |
+| no row in `collection`; there was no Job at the first look, and one behind the closed roles | `system` |
 | no row in `collection`; a claim; `run` ended with another status than 0 | `code-failed` |
 | no row in `collection`; `collect` ended with status 3 | `files` |
 | no row in `collection`, whatever else | `system` |
@@ -1365,16 +1381,24 @@ The time limit is read from the pod, because the Job only says `BackoffLimitExce
 records, and it is read after the evidence, so that the time for it counts. When a server does not
 answer, nothing is concluded: the run is held, and the next pass tries again. After the deadline of the
 reservation it is `system`, also when only the records are left to ask. That a Job or a pod is not there is an
-answer, but only when the API server says so of this very name. A 404 of something on the way, or of a path that the
-server does not know, is none.
+answer, but only when the API server says so of this very object, by its kind and its name. A 404 of something on the
+way, or of a path that the server does not know, is none. **Any other answer counts only when it is what was asked for**:
+an object of the right kind, with the right name, in `tre-run`, and with each field that the controller reads in its form.
+A list is followed to its last part. `null` in place of an answer, a list without its items or one part that does not
+come is no answer.
 
 - **Each request to Kubernetes goes out once**, on a connection of its own, with 10 seconds for the connection and
   for each wait on it. The next pass asks again, but never for a Job that was asked for.
 - **A run whose roles cannot be closed is held**, also after its deadline: nothing is read from it before. Only when
   the TRE database does not answer at all does it end without this. Its roles have expired by then.
-- **The runs take turns.** One that is held does not keep the others from ending.
+- **The runs take turns.** One that is held does not keep the others from ending. Neither does what keeps new ones from
+  starting, such as an audit log without a file: that is logged, and the pass goes on to its last step.
+- Past the deadline, what one answer said stays on record when the next one is missing: a Job that was seen has its UID
+  there. The detail then says about what there was no answer, so that it does not look as if nothing had been there.
 - Exit status, start and end on record are those of the container `run`. The detail names what was wrong, and never a
   value. It is for the operator, and the controller logs the reason only.
+- Of an answer of Kubernetes, a log has the status, and the reason if it is one of those that the API names itself.
+  Never another text of a server.
 
 **What ran is what was reserved** when all of this holds:
 
@@ -1398,10 +1422,13 @@ server does not know, is none.
 | while finishing | everything is read again, with a new end mark. The pod is still there, or the export fails | the same |
 | after `finish` or `fail` | the export has its end, and nothing changes it | closes the roles, deletes the Job and the rows in `output` |
 
-A test stops the controller at each request that it sends to a database or to Kubernetes from the submission to the
-end of the sweep, in three ways: before the request, after it without its answer, and with the loss of the lock. In
-each case there is one reservation, at most one Job and one claim, the export ends once, and no open role, no Job
-and no output is left. A run that got its Job goes on to where the check will be, and one that never got it ends with `system`.
+A test stops the controller at each request that it sends to a database or to Kubernetes, from the row in
+`submission` to the end of the sweep, in four ways: it is killed before the request; an error comes in place of the
+request; an error comes in place of the answer; and it loses the lock while it goes on, with another controller that
+makes a whole pass in between. In each case there is one reservation, at most one Job and one claim, the export ends
+once, and no open role, no Job and no output is left. Which end that is depends on the step, and is written down in the
+test: a run that got its Job goes on to where the check will be, and one that never got it, or got it too late, ends
+with `system`. This was seen with a stand-in for Kubernetes. In k3s the controller is stopped during the finish only.
 
 **When something else is down,** nothing starts and nothing is released that needs it. Without the
 controller, a pod ends at its deadline and its roles expire. A restart of the TRE database ends the
@@ -1693,7 +1720,8 @@ the previous unit left, with the airlock on, and uses the grants of the chart. A
   a Job, and to `finish`; **a proof of the lock that fails after `reserve`**, before the roles and before the Job:
   the next holder ends the export with `system`, or with `data-changed` after a load was opened, and no role or Job
   comes later; **a request for the Job that is delayed after the last proof**, until the next holder has ended the
-  export: the Job may come, no claim succeeds, and the sweep deletes it; a pause before and after the collector's
+  export: the Job may come, no claim succeeds, and the sweep deletes it; **a Job that arrives after it was not
+  found**, before and after the roles are closed for that; a pause before and after the collector's
   `COMMIT`; the code of another export with its own right hash; a PodTemplate that changes between reservation
   and create.
 - `verify_airlock_page.py`, in Chromium and Firefox: hub, page and database. The login on another host and back,

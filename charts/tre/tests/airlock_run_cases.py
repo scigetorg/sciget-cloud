@@ -18,7 +18,6 @@ import socket
 import sys
 import threading
 import time
-import traceback
 import uuid
 from unittest import mock
 
@@ -28,6 +27,7 @@ import airlock_evidence
 import airlock_kubernetes
 import airlock_runs
 import psycopg2
+import safe
 import tre_db
 
 HOST = "tre-postgres.tre-data.svc.cluster.local"
@@ -66,7 +66,7 @@ airlock_runs.log.setLevel(logging.INFO)
 
 
 def check(what, passed, found=""):
-    print("ok  " if passed else "FAIL", what, "" if passed else found, flush=True)
+    safe.write(safe.line(what, passed, found))
     failures.extend([] if passed else [what])
 
 
@@ -120,6 +120,8 @@ connect(superuser("/var/run/postgresql", "tre"), controller().connect("tre", "ai
 
 def rows(sql, *values, connection=None):
     """Without a connection, as the superuser of the TRE database."""
+    if sql.startswith("SELECT FROM"):
+        raise safe.Failed("psycopg2 does not tell whether an answer without a column has a row")
     with (connection or TRE).cursor() as cursor:
         cursor.execute(sql, values or None)
         return cursor.fetchall() if cursor.description else []
@@ -232,7 +234,7 @@ def drop(*runs):
     """Take the roles away, so that the parts do not see each other's."""
     for run in runs:
         for role in (run.reader, run.writer):
-            if rows("SELECT FROM pg_roles WHERE rolname = %s", role):
+            if rows("SELECT 1 FROM pg_roles WHERE rolname = %s", role):
                 rows(f"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = '{role}'")
                 rows(f"DROP OWNED BY {role}; DROP ROLE {role}")
         if hasattr(run, "export") and one("SELECT state FROM airlock.export_state WHERE id = %s", run.export, connection=RECORDS) == "running":
@@ -419,7 +421,7 @@ class Evidence:
             return len(set(begun)) == self.run.connections and set(begun) == set(ended)
 
         if not later(are_there):
-            raise AssertionError(f"not all {self.run.connections} connections of the run are in the log with their end")
+            raise safe.Failed("not all connections of the run are in the log with their end", self.run.connections)
 
     def log(self, mark=None, send=True, **changes):
         """The answer of run_log to a new end mark."""
@@ -629,7 +631,7 @@ def refuse_login(user, password="wrong", database="tre"):
         psycopg2.connect(host=HOST, dbname=database, user=user, password=password, connect_timeout=WAIT).close()
     except psycopg2.OperationalError:
         return
-    raise AssertionError("the login was not refused")
+    raise safe.Failed("the login was not refused")
 
 
 def strangers():
@@ -957,7 +959,7 @@ def one_that_is_stuck():
                 drop(on, first, second)
 
         rows("INSERT INTO airlock.output VALUES (%s, 'x', 'x'), (%s, 'x', 'x')", first.writer, second.writer)
-        rows("SELECT FROM airlock.output WHERE writer_role = %s FOR UPDATE", first.writer, connection=holder)
+        rows("SELECT 1 FROM airlock.output WHERE writer_role = %s FOR UPDATE", first.writer, connection=holder)
         rows("SET statement_timeout = '1s'", connection=AIRLOCK)
         airlock_runs.sweep(AIRLOCK, RECORDS, KUBERNETES)
         check("outputs that somebody holds stay, and those after them go", (first.left()[2], second.left()[2]) == ("claim collection output", "claim collection"))
@@ -1119,7 +1121,7 @@ def two_reapers():
     try:
         for what, make, hold, after in (
             ("a role to close", lambda: Run(deadline=-MINUTE), lambda run: f"ALTER ROLE {run.reader} CONNECTION LIMIT 1", closed),
-            ("a role to drop", spent_run, lambda run: f"SELECT FROM airlock.claim WHERE reader_role = '{run.reader}' FOR UPDATE", dropped),
+            ("a role to drop", spent_run, lambda run: f"SELECT 1 FROM airlock.claim WHERE reader_role = '{run.reader}' FOR UPDATE", dropped),
         ):  # fmt: skip
             run, before = make(), len(SAID.lines)
             rows(hold(run), connection=holder)
@@ -1161,7 +1163,7 @@ def one_role_that_waits():
     try:
         for what, make, hold, done in (
             ("closed", lambda: Run(deadline=-MINUTE), lambda run: f"ALTER ROLE {run.reader} CONNECTION LIMIT 1", "closed"),
-            ("dropped", spent_run, lambda run: f"SELECT FROM airlock.claim WHERE reader_role = '{run.reader}' FOR UPDATE", "gone"),
+            ("dropped", spent_run, lambda run: f"SELECT 1 FROM airlock.claim WHERE reader_role = '{run.reader}' FOR UPDATE", "gone"),
         ):  # fmt: skip
             first, second = sorted((make(), make()), key=lambda run: run.execution)
             was = first.left()[0]
@@ -1200,7 +1202,7 @@ def one_role_that_waits():
 
         # One lock after the other, each for less than the time of a role: first the claim, then the role itself.
         run, other, before = spent_run(), superuser("/var/run/postgresql", "tre"), len(SAID.lines)
-        rows(f"SELECT FROM airlock.claim WHERE reader_role = '{run.reader}' FOR UPDATE", connection=holder)
+        rows(f"SELECT 1 FROM airlock.claim WHERE reader_role = '{run.reader}' FOR UPDATE", connection=holder)
         with contextlib.closing(other):
             other.autocommit = False
             rows(f"ALTER ROLE {run.reader} CONNECTION LIMIT 1", connection=other)
@@ -1666,7 +1668,7 @@ def the_real_one():
         rows("LOCK TABLE airlock.submission, airlock.output IN ACCESS EXCLUSIVE MODE", connection=holder)
         waits = later(lambda: one("SELECT count(*) FROM pg_stat_activity WHERE usename = 'tre_airlock' AND wait_event_type = 'Lock'") == 1)
         rows(f"ALTER ROLE {on.reader} VALID UNTIL '2020-01-01'; ALTER ROLE {on.writer} VALID UNTIL '2020-01-01'")
-        gone = later(lambda: rows("SELECT FROM pg_roles WHERE rolname IN (%s, %s)", on.reader, on.writer) == [], 15)
+        gone = later(lambda: rows("SELECT 1 FROM pg_roles WHERE rolname IN (%s, %s)", on.reader, on.writer) == [], 15)
         still = one("SELECT count(*) FROM pg_stat_activity WHERE usename = 'tre_airlock' AND wait_event_type = 'Lock'") == 1
         check("while the main loop waits, the reaper closes and drops a run that is long past its deadline", waits and gone and still, (waits, gone, still))
         holder.close()
@@ -1676,7 +1678,7 @@ def the_real_one():
         rows("LOCK TABLE airlock.execution IN ACCESS EXCLUSIVE MODE", connection=holder)
         waits = later(lambda: one("SELECT count(*) FROM pg_stat_activity WHERE usename = 'airlock_controller' AND wait_event_type = 'Lock'", connection=RECORDS) >= 1)
         rows(f"ALTER ROLE {late.reader} VALID UNTIL '2020-01-01'; ALTER ROLE {late.writer} VALID UNTIL '2020-01-01'")
-        gone = later(lambda: rows("SELECT FROM pg_roles WHERE rolname IN (%s, %s)", late.reader, late.writer) == [], 20)
+        gone = later(lambda: rows("SELECT 1 FROM pg_roles WHERE rolname IN (%s, %s)", late.reader, late.writer) == [], 20)
         check("the same while the main loop waits for the records", waits and gone, (waits, gone))
     finally:
         holder.close()
@@ -1694,6 +1696,7 @@ PARTS = {
 
 
 def main():
+    safe.catch_all()
     for case in PARTS[sys.argv[1]]:
         if sys.argv[2:] and case.__name__ not in sys.argv[2:]:
             continue
@@ -1701,9 +1704,9 @@ def main():
         try:
             case()
         except Exception as problem:
-            traceback.print_exc()
-            check(f"{case.__name__} ended early", False, type(problem).__name__)
-        print(f"     {case.__name__}: {time.monotonic() - begun:.1f} s", flush=True)
+            safe.failed(problem)
+            check(f"{case.__name__} ended early", False, problem)
+        safe.write(f"     {case.__name__}: {time.monotonic() - begun:.1f} s")
     raise SystemExit(1 if failures else 0)
 
 

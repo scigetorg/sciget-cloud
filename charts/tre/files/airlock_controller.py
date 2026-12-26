@@ -132,15 +132,17 @@ class Controller:
                     self.executions.give_up(records)
                     raise
                 self.end_former_holder(records)
-            sweep(self.tre, self.records, self.kubernetes)
+            left = sweep(self.tre, self.records, self.kubernetes)
             with self.tre.cursor() as tre:
                 if self.drain:
                     self.executions.drain(records, tre)
-                    return True
-                self.take_in(records, tre)
-                with without_kubernetes("nothing more is started"):
-                    self.executions.start(records, tre, self.prove_lock)
-                self.executions.finish(records, tre)
+                else:
+                    self.take_in(records, tre)
+                    with without_kubernetes("nothing more is started"):
+                        self.executions.start(records, tre, self.prove_lock)
+                    self.executions.finish(records, tre)
+            if left:
+                log.error("pass ended with Jobs that could not be deleted, the next one tries again: jobs=%s", left)
         return True
 
     def end_former_holder(self, records):

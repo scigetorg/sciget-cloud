@@ -10,7 +10,7 @@ Two halves, at the same time:
   chart's Role, quota, policies and databases, runs that are real pods, and the live tests of
   live_airlock.py with stand-ins for the hub and for two sessions, until the airlock is turned off.
 
-Names of parts as arguments run those only: ends, outages, handoffs, killed, unanswered, lost, k3s.
+Names of parts as arguments run those only: ends, outages, handoffs, killed, unanswered, lost, lock, k3s.
 Needs Docker and Helm. Contract: docs/tre-airlock.md, unit 4c.
 """
 import base64
@@ -24,15 +24,17 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import live_airlock
 import live_check
+import safe
 import verify_airlock_tre_db as databases
-import yaml
-from docker_postgres import docker
+from docker_postgres import clean_up, docker
 from test_tre_hub_files import tre_db
+from test_tre_live_airlock import CHECKS, CHECKS_OFF
 from tre_render import VALID_VALUES, render
 from verify_airlock_frame import VERSIONS, cluster, made_by_others, pod, psql, start, turn_off
 from verify_airlock_job import RESOURCES, expect, import_image, stand_in
@@ -42,8 +44,17 @@ HOST = VALID_VALUES["domain"]
 PEOPLE = ("alice@example.org", "bob", "carol", "dave", "erin")
 # Long enough for the longest of the other runs on a slow machine, and the time that test 16 takes.
 SECONDS = 120
+# How long one version may take before it is ended, and then how long its clean-up may.
+LONGEST, ENDING = 2400, 180
+# What the live tests ask of a cluster and k3s here does not have, one by one. Everything else has to pass.
+# That these two are failures there, and no skips, is what this shows.
+NOT_HERE = {
+    "there is a log store to look into",  # No Loki. The chart's Alloy is checked in test_tre_live_check.py, and the queries in test_tre_live_airlock.py.
+    "one of them was on another node than the TRE database",  # One node.
+}
+AFTER_LOKI = {"the log store has a log and an event from after the end of the run", "it has no log and no event of tre-run and tre-airlock", "and no line with what the run printed"}
 # Of airlock_controller_cases.py, which only the image of the hub can import.
-IN_MEMORY = ("ends", "outages", "handoffs", "killed", "unanswered", "lost")
+IN_MEMORY = ("ends", "outages", "handoffs", "killed", "unanswered", "lost", "lock")
 
 
 # ------------------------------------------- With a stand-in for Kubernetes
@@ -56,11 +67,11 @@ def part_of(name):
         [template] = [m["template"] for m in databases.MANIFESTS if m["kind"] == "PodTemplate"]
         (there.tre.files / "template.json").write_text(json.dumps(template))
         # Another address for the controller than for the pods, as in a cluster.
-        docker("network", "connect", "--alias", "tre-for-the-controller", there.airlock.name, there.tre.name)
         try:
+            docker("network", "connect", "--alias", "tre-for-the-controller", there.airlock.name, there.tre.name)
             there.cases(name, "airlock_controller_cases.py")
         finally:
-            docker("network", "disconnect", there.airlock.name, there.tre.name)
+            clean_up(["network", "disconnect", "-f", there.airlock.name, there.tre.name])
 
     part.__name__ = name
     return part
@@ -130,7 +141,7 @@ class There:
         self.log, self.secrets = "", set()
         # Also of those that a live test deletes.
         delete = self.airlock.delete_controller
-        self.airlock.delete_controller = lambda **how: (self.keep_log(), delete(**how))
+        self.airlock.delete_controller = lambda name, at_once=False: (self.keep_log(), delete(name, at_once))
 
     def controller(self, *manifests):
         """Apply these, and have a new controller. What the one before it said is kept."""
@@ -153,9 +164,14 @@ class There:
     def until(self, what, look, seconds=120):
         began = time.monotonic()
         while not (found := look()):
-            expect(f"{what}, within {seconds} seconds", time.monotonic() - began < seconds, self.k3s.run("kubectl", "-n", "tre-run", "get", "jobs,pods")[1])
+            expect(f"{what}, within {seconds} seconds", time.monotonic() - began < seconds, safe.Plain(self.k3s.run("kubectl", "-n", "tre-run", "get", "jobs,pods")[1]))
             time.sleep(0.5)
         return found
+
+    def passes(self, number=3):
+        """The controller has gone through all that it does so many times since now."""
+        moment = self.airlock.clock()
+        self.until("the controller goes on", lambda: self.airlock.passes_since(moment) >= number)
 
     def ends_with(self, what, export, reason, detail):
         state = self.until(f"{what}: it ends", lambda: (state := self.airlock.state(export)) and state["state"] not in ("submitted", "running") and state)
@@ -207,7 +223,7 @@ def the_quota(there):
 
     def four_run():
         """The pod itself is `Pending` while its first container runs."""
-        pods = live_airlock.items("pods", "-n", "tre-run")
+        pods = live_airlock.get("pods", "-n", "tre-run")
         return len(pods) == 4 and all("running" in status["state"] for pod in pods for status in pod["status"].get("initContainerStatuses", [{"state": {}}]))
 
     # The totals of the quota have room for the resources of four.
@@ -215,8 +231,8 @@ def the_quota(there):
     for person, state in states.items():
         there.until(f"the program of {person} has started", lambda: there.airlock.rows_left(state["execution"])[0] == 1)  # noqa: B023
     created, said = there.airlock.creates(live_airlock.as_written(there.airlock.template)[1])
-    expect("a fifth pod is refused by the quota", not created and "exceeded quota: tre-run" in said, said)
-    time.sleep(3)
+    expect("a fifth pod is refused by the quota", not created and re.search(r"exceeded quota: tre-run, requested: \S*\bpods=1\b.* limited: \S*\bpods=4\b", said), said)
+    there.passes()
     expect("the fifth export waits", there.airlock.state(fifth)["state"] == "submitted" and four_run(), there.airlock.state(fifth))
     for person, export in exports.items():
         there.secrets.add(there.airlock.credential(states[person]["execution"])[1])
@@ -262,12 +278,27 @@ def stopped_in_the_middle(there):
     there.until("the run waits for its end", lambda: waits(2))
     state = there.airlock.state(export)
     [pod] = there.airlock.pods_of(state["execution"])
-    there.airlock.delete_controller(at_once=True)
+    [name] = there.airlock.controllers().values()
+    there.airlock.delete_controller(name, at_once=True)
     expect("the export has not ended", there.airlock.state(export)["state"] == "running", there.airlock.state(export))
     there.airlock.controller_is_back()
     ended = there.ends_with("a run whose controller was gone during the finish", export, "system", live_airlock.NO_CHECK)
     expect("it had one claim, one collection and one pod", there.airlock.rows_left(state["execution"]) == (1, 1) and ended["pod_uid"] == pod["metadata"]["uid"], ended)
     there.until("no Job and no pod is left", lambda: not there.airlock.in_tre_run())
+
+    # What refuses the request below, and what it lets through, by the same rule.
+    form = "the spec of the pod is not that of the PodTemplate tre-run"
+
+    def admits(seconds):
+        changed = json.loads(json.dumps(there.airlock.template))
+        changed["spec"]["activeDeadlineSeconds"] = seconds
+        job = live_airlock.as_written(changed)[0]
+        # The deadline of the Job itself is written into the policy, and stays.
+        job["spec"]["activeDeadlineSeconds"] = SECONDS + 900
+        created, said = there.airlock.creates(job, "--as", live_airlock.CONTROLLER)
+        return created or (f"ValidatingAdmissionPolicy 'tre-run-jobs' with binding 'tre-run-jobs' denied request: {form}" in said and "refused")
+
+    expect("before the change the old form is admitted, and the new one is refused", (admits(SECONDS), admits(SECONDS + 1)) == (True, "refused"))
 
     # An upgrade of the chart comes between the reservation and the request for the Job. The policies refuse the form before it.
     [template] = [m for m in there.manifests if m["kind"] == "PodTemplate"]
@@ -277,8 +308,9 @@ def stopped_in_the_middle(there):
     there.ends_with("a run whose template changed after the reservation", export, "system", "nothing was collected, and the pod is not there")
     expect("it had no claim, and there is no Job", there.airlock.rows_left(state["execution"]) == (0, 0) and not there.airlock.in_tre_run())
     there.keep_log()
-    refused = f"the request for the Job got no good answer: execution={state['execution']} answer="
-    expect("the API server refused the request", re.search(re.escape(refused) + r"4\d\d \w+$", there.log, re.M), [line for line in there.log.splitlines() if "answer=" in line])
+    refused = f"the request for the Job got no good answer: execution={state['execution']} answer=422 Invalid"
+    expect("the API server refused the request", any(line.endswith(refused) for line in there.log.splitlines()), [safe.log_lines(line) for line in there.log.splitlines() if "answer=" in line])
+    expect("and after it the old form is refused, and the new one is admitted", (admits(SECONDS), admits(SECONDS + 1)) == ("refused", True))
     there.controller(scripts, template)
 
 
@@ -310,19 +342,18 @@ def the_live_tests(there, session_image):
     pods = live_check.get("pods", "-A")
     sessions = {person: live_check.Session(live_check.find_session(pods, person)) for person in PEOPLE[:2]}
     report.secrets.update(session.variable("PGPASSWORD") for session in sessions.values())
-    live_airlock.PASSES = 5
     live_airlock.ask_operator = sync
     with ThreadPoolExecutor(1) as pool:
         live_airlock.check_airlock(report, there.airlock, sessions, HOST, turn_off=True)
         for each in running:
             each.result()
     there.secrets |= report.secrets
-    print("\n".join(f"     {line}" for line in lines if line))
-    skipped = [line for line in lines if line.startswith("SKIP")]
-    # One node, and no Loki.
-    allowed = ("another node", "Loki", "deleted during the finish")
-    expect("the live tests pass", not report.failures and report.passed > 60, report.failures)
-    expect("and skip only what is not here", all(any(word in line for word in allowed) for line in skipped), skipped)
+    # Each line went through safe.shown, and `what` is a fixed text.
+    safe.write(*(f"     {line}" for line in lines if line))
+    expect("the live tests fail for what is not here, and for nothing else", set(report.failures) == NOT_HERE and len(report.failures) == len(NOT_HERE), safe.Plain(report.failures))
+    passed = [line[5:] for line in lines if line.startswith("ok   ")]
+    expect("each other check passed, once", sorted(passed) == sorted((CHECKS | CHECKS_OFF) - NOT_HERE - AFTER_LOKI), safe.Plain(sorted({*passed} ^ ((CHECKS | CHECKS_OFF) - NOT_HERE - AFTER_LOKI))))
+    expect("none was skipped, and nothing was left behind", not report.skipped and not report.left_behind, (report.skipped, safe.Plain(report.left_behind)))
     expect("both syncs were asked for", not syncs)
     return report.passed
 
@@ -335,7 +366,11 @@ def nothing_is_told(there):
     expect("there are passwords to look for", len(there.secrets) > 6)
     for what, text in (("the log of the controller", there.log), ("an event", events), ("the log of the node", log)):
         found = [word for word in ("tre-live-check-", "until_told", "cdm.person") if word in text]
-        expect(f"{what} has no password and no code", not found and not any(secret in text or base64.b64encode(secret.encode()).decode() in text for secret in there.secrets), found)
+        expect(f"{what} has no password and no code", not found and not any(secret in text or base64.b64encode(secret.encode()).decode() in text for secret in there.secrets), safe.Plain(found))
+    # The one with which test 7 asks for a new line in the log store. Without Loki it does not get there.
+    there.k3s.apply([{"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "monitoring"}}])
+    there.airlock.make_event("a control of verify_airlock_controller.py")
+    expect("the control of test 7 is an event", "a control of verify_airlock_controller.py" in there.airlock.events())
 
 
 def in_k3s(number, archive, name):
@@ -344,7 +379,7 @@ def in_k3s(number, archive, name):
     began = time.monotonic()
 
     def done(what):
-        print(f"ok   {what} ({time.monotonic() - began:.0f} s)", flush=True)
+        safe.write(f"ok   {what} ({time.monotonic() - began:.0f} s)")
 
     with cluster(image, cilium) as k3s, tempfile.TemporaryDirectory() as folder:
         shim = pathlib.Path(folder, "kubectl")
@@ -375,9 +410,9 @@ def in_k3s(number, archive, name):
         except Exception:
             with contextlib.suppress(Exception):
                 there.keep_log()
-            print("the controller:", *there.log.splitlines()[-40:], sep="\n  ", file=sys.stderr)
+            safe.write("the controller:", *(f"  {line}" for line in safe.log_lines(there.log)))
             raise
-    print(f"OK: {image.partition('@')[0]} with Cilium {cilium}: runs start and end as the contract says, and {passed} checks of the live tests pass.")
+    safe.write(f"OK: {image.partition('@')[0]} with Cilium {cilium}: runs start and end as the contract says, and {passed} checks of the live tests pass.")
 
 
 # --------------------------------------------------------------------- main()
@@ -386,10 +421,29 @@ def in_k3s(number, archive, name):
 def one_version(number, archive, name):
     """Returns whether all is well. Each line says which version it is of, because two of them write at the same time."""
     [version] = re.findall(r"v([\d.]+)-", VERSIONS[number][0])
-    process = subprocess.Popen([sys.executable, "-u", __file__, "--version", str(number), archive, name], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    for line in process.stdout:
-        print(f"{version}: {line}", end="", flush=True)
-    return process.wait() == 0
+    command = [sys.executable, "-u", __file__, "--version", str(number), archive, name]
+    with tempfile.TemporaryFile("w+") as complaints, subprocess.Popen(command, text=True, stdout=subprocess.PIPE, stderr=complaints) as process:
+        # Its own clean-up runs after SIGTERM, which comes as an exception there.
+        ends = [threading.Timer(LONGEST, process.terminate), threading.Timer(LONGEST + ENDING, process.kill)]
+        for end in ends:
+            end.start()
+        try:
+            for line in process.stdout:
+                safe.write(f"{version}: {line.rstrip()}")
+            status = process.wait()
+        except BaseException:
+            process.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(ENDING)
+            raise
+        finally:
+            for end in ends:
+                end.cancel()
+        complaints.seek(0)
+        said = complaints.read()
+    if status or said:
+        safe.write(*(f"{version}: {line}" for line in safe.outcome("the script", status, "", said)))
+    return status == 0 and not said
 
 
 def every_version():
@@ -411,14 +465,16 @@ def main(*names):
         list(pool.map(databases.run, [part_of(name) for name in names if name != "k3s"]))
         in_order = versions.result() if versions else True
     if databases.failures or not in_order:
-        print("FAIL", *databases.failures, *["k3s"] * (not in_order), sep="\n  ", file=sys.stderr)
+        safe.write("FAIL", *(f"  {name}" for name in [*databases.failures, *["k3s"] * (not in_order)]))
         return 1
-    print(f"OK: the controller starts and ends runs as the contract says, in {', '.join(names)}.")
+    safe.write(f"OK: the controller starts and ends runs as the contract says, in {', '.join(names)}.")
     return 0
 
 
 if __name__ == "__main__":
+    safe.catch_all()
     if sys.argv[1:2] == ["--version"]:
+        live_check.exit_on_signals()
         in_k3s(int(sys.argv[2]), *sys.argv[3:])
     else:
         raise SystemExit(main(*sys.argv[1:]))

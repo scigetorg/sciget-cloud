@@ -21,14 +21,13 @@ import json
 import re
 import secrets
 import subprocess
-import sys
 import time
-import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
+import safe
 import yaml
-from docker_postgres import docker
+from docker_postgres import clean_up, docker
 from test_tre_hub_files import tre_db
 from tre_render import VALID_VALUES, render
 
@@ -67,6 +66,12 @@ def pod(name, namespace):
     }  # fmt: skip
 
 
+def verb_of(args):
+    """What a kubectl command does, and to which kind of object."""
+    words = [word for before, word in zip(("", *args), args) if before not in ("-n", "-c", "-l", "--as") and not word.startswith("-")]
+    return " ".join(word for word in words[:2] if re.fullmatch("[a-z,./-]{2,40}", word))
+
+
 class Cluster:
     def __init__(self, name):
         self.name = name
@@ -84,7 +89,8 @@ class Cluster:
     def kubectl(self, *args, stdin=None, deadline=None):
         status, output = self.run("kubectl", *args, stdin=stdin, deadline=deadline)
         if status:
-            raise AssertionError(f"kubectl {' '.join(args)}: {output}")
+            # An argument can be SQL or a patch.
+            raise safe.Failed(f"kubectl {verb_of(args)} ended with {status}", output)
         return output
 
     def apply(self, manifests):
@@ -93,16 +99,17 @@ class Cluster:
 
     def until(self, what, condition, seconds=240):
         """`condition` gets the deadline, for the commands that it runs. One that fails is tried again."""
-        deadline, failure = within(seconds), ""
+        deadline, failure = within(seconds), None
         while time.monotonic() < deadline:
             try:
                 if condition(deadline):
                     return
-                failure = ""
+                failure = None
             except AssertionError as error:
-                failure = f"{error}\n"
+                failure = error
             time.sleep(1)
-        raise AssertionError(f"{what}: not within {seconds} seconds\n{failure}{self.run('kubectl', 'get', 'pods', '-A')[1]}")
+        # The table has names, phases and restarts only.
+        raise safe.Failed(f"{what}: not within {seconds} seconds", failure, safe.Plain("\n" + self.run("kubectl", "get", "pods", "-A")[1]))
 
     def address(self, name, namespace, deadline=None):
         return json.loads(self.kubectl("-n", namespace, "get", "pod", name, "-o", "json", deadline=deadline))["status"]["podIP"]
@@ -129,7 +136,9 @@ def cluster(image, cilium):
                timeout=300)  # fmt: skip
         k3s = Cluster(name)
         # Cilium's pods mount these and pass on what they mount below.
-        k3s.run("sh", "-ec", "mount --make-rshared /; mount -t bpf bpf /sys/fs/bpf; mount --make-rshared /sys/fs/bpf")
+        status, output = k3s.run("sh", "-ec", "mount --make-rshared /; mount -t bpf bpf /sys/fs/bpf; mount --make-rshared /sys/fs/bpf")
+        if status:
+            raise safe.Failed(f"the mounts for Cilium ended with {status}", output)
         k3s.until("the API server answers", lambda deadline: k3s.run("kubectl", "get", "--raw", "/readyz", deadline=deadline)[0] == 0)
         k3s.kubectl("apply", "--server-side", "-f", "-", stdin=manifests)
         k3s.until("Cilium knows its policies",
@@ -137,16 +146,13 @@ def cluster(image, cilium):
         k3s.kubectl("-n", "kube-system", "rollout", "status", "ds/cilium", "deploy/coredns", "--timeout=240s", deadline=within(250))
         yield k3s
     finally:
-        # Python keeps an earlier failure as the context of this one, and main() prints both.
-        removal = subprocess.run(["docker", "rm", "-fv", name], text=True, capture_output=True, check=False, timeout=60)
-        if removal.returncode:
-            raise AssertionError(f"docker did not remove the container {name}: {removal.stderr}")
+        clean_up(["rm", "-fv", name])
 
 
 def expect_refused(k3s, manifest, reason):
     status, output = k3s.run("kubectl", "create", "-f", "-", stdin=yaml.safe_dump(manifest))
     if status == 0 or reason not in output:
-        raise AssertionError(f"{manifest['kind']} in {manifest['metadata']['namespace']}: expected {reason!r}, got {output}")
+        raise safe.Failed(f"{manifest['kind']} in {manifest['metadata']['namespace']}: expected {reason!r}, got {status}", output)
 
 
 def as_written():
@@ -199,6 +205,38 @@ def nothing_is_admitted(k3s, hard, policies=False):
         expect_refused(k3s, plain, 'violates PodSecurity "restricted:latest"')
 
 
+# How the program of a probe ends when nothing lets it through: (status, a part of what it says, the least seconds).
+# The packets are dropped, so each waits. busybox's nc says nothing, and one that is refused ends at once.
+CLOSED = {"wget": [(1, "timed out", 2)], "nslookup": [(143, "", 4), (1, "timed out", 2)], "nc": [(1, "", 2)], "bash": [(124, "", 3)]}
+PROBE = """
+began=$(cut -d. -f1 /proc/uptime); found=$("$@" 2>&1 </dev/null); status=$?
+echo "probe $status $(( $(cut -d. -f1 /proc/uptime) - began ))"; echo "$found" | tail -n 3
+"""
+
+
+def how_it_went(what, output, program):
+    """Whether the program of a probe connected.
+
+    Every way to end that is not in CLOSED is an error of this test: a program that is not there, one
+    that did not wait, or a target that refuses. None of these says that a policy is in force.
+    """
+    said = re.search(r"^probe (\d+) (\d+)$", output, re.M)
+    if not said:
+        raise safe.Failed(f"{what}: the pod did not say how it went", output)
+    status, seconds, more = int(said[1]), int(said[2]), output[said.end():]
+    if status and not any(status == expected and text in more and seconds >= least for expected, text, least in CLOSED[program]):
+        raise safe.Failed(f"{what}: the probe ended with {status} after {seconds} s, which says nothing about a policy", more)
+    return status == 0
+
+
+def probe(k3s, namespace, name, *command, deadline=None):
+    """Whether this connects, from a pod. `command` can begin with timeout(1)."""
+    program = command[2] if command[0] == "timeout" else command[0]
+    # Bash for the image of Postgres, which has no nc.
+    output = k3s.kubectl("-n", namespace, "exec", name, "--", "bash" if program == "bash" else "sh", "-c", PROBE, "sh", *command, deadline=deadline)
+    return how_it_went(f"{program} from {namespace}/{name}", output, program)
+
+
 def connections(k3s, deadline=None):
     """{what: whether it works} for each way into and out of the probes, and for the same from outside of them."""
     everywhere = {"outside": "outside"} | dict.fromkeys(NAMESPACES, "probe")
@@ -210,19 +248,11 @@ def connections(k3s, deadline=None):
     }  # fmt: skip
     for source in everywhere:
         tries[source, "a name"] = ["timeout", "5", "nslookup", "kubernetes.default.svc.cluster.local"]
-        tries[source, "the API server"] = ["timeout", "3", "nc", "-w", "3", api, "443"]
+        tries[source, "the API server"] = ["nc", "-w", "3", api, "443"]
 
     def works(attempt):
         (source, _), command = attempt
-        # The shell in the pod says how it went. An exec that fails says nothing about the network,
-        # and kubectl can write warnings beside the answer.
-        output = k3s.kubectl("-n", source, "exec", everywhere[source], "--", "sh", "-c",
-                             'if "$@" >/dev/null 2>&1; then echo probe-connected; else echo probe-refused; fi', "sh", *command,
-                             deadline=deadline)  # fmt: skip
-        connected, refused = "probe-connected" in output, "probe-refused" in output
-        if connected == refused:
-            raise AssertionError(f"{attempt}: the pod did not say whether it connected: {output!r}")
-        return connected
+        return probe(k3s, source, everywhere[source], *command, deadline=deadline)
 
     with ThreadPoolExecutor(4) as pool:
         found = dict(zip(tries, pool.map(works, tries.items())))
@@ -238,7 +268,7 @@ def expect_sealed(k3s):
     controls = {("the node", namespace) for namespace in ("outside", *NAMESPACES)} | {("outside", "a name"), ("outside", "the API server")}
     working = {attempt for attempt, works in found.items() if works}
     if working != controls:
-        raise AssertionError(f"open: {sorted(working - controls)}; controls that failed: {sorted(controls - working)}")
+        raise safe.Failed(f"open: {sorted(working - controls)}; controls that failed: {sorted(controls - working)}")
 
 
 def made_by_others(postgres_image):
@@ -311,10 +341,10 @@ def records_work(k3s):
     log = k3s.kubectl("-n", "tre-airlock", "logs", f"job/{job}")
     recorded = re.search(r"^airlock-\w+-([0-9a-f]{64})\.dump is on record", log, re.M)
     if ends != {"Complete"} or not recorded:
-        raise AssertionError(f"the backup ended as {ends}: {log}")
+        raise safe.Failed(f"the backup ended as {ends}", log)
     listed = k3s.kubectl(*selected)
     if f"job.batch/{job}\n" not in listed or f"pod/{job}-" not in listed:
-        raise AssertionError(f"a backup that an operator started is missing in the lists of the restore: {listed}")
+        raise safe.Failed("a backup that an operator started is missing in the lists of the restore", safe.Plain(listed))
 
     # The probe of the namespace, the pod outside, and one with the labels of each client of the records.
     clients = {"as-backup": "airlock-backup", "as-controller": "airlock-controller"}
@@ -324,7 +354,7 @@ def records_work(k3s):
         k3s.apply([client])
     for name in clients:
         k3s.kubectl("-n", "tre-airlock", "wait", "--for=condition=Ready", f"pod/{name}", "--timeout=120s", deadline=within(130))
-    server, probe = k3s.address("airlock-postgres-0", "tre-airlock"), k3s.address("probe", "tre-airlock")
+    server, inside = k3s.address("airlock-postgres-0", "tre-airlock"), k3s.address("probe", "tre-airlock")
     data, outside, controller = k3s.address("tre-postgres-0", "tre-data"), k3s.address("outside", "outside"), k3s.address("as-controller", "tre-airlock")
 
     def service(namespace, name):
@@ -339,30 +369,22 @@ def records_work(k3s):
     closed = {
         ("tre-airlock", "probe", server, "5432"), ("outside", "outside", server, "5432"), ("outside", "outside", address, "5432"),
         ("tre-airlock", "probe", data, "5432"), ("outside", "outside", data, "5432"), ("tre-airlock", "as-backup", data, "5432"),
-        ("tre-airlock", "as-backup", probe, "8080"), ("tre-airlock", "as-backup", api, "443"),
-        ("tre-airlock", "as-controller", probe, "8080"), ("tre-airlock", "as-controller", outside, "8080"),
+        ("tre-airlock", "as-backup", inside, "8080"), ("tre-airlock", "as-backup", api, "443"),
+        ("tre-airlock", "as-controller", inside, "8080"), ("tre-airlock", "as-controller", outside, "8080"),
         ("tre-airlock", "probe", controller, "8080"), ("outside", "outside", controller, "8080"),
-        ("tre-airlock", "airlock-postgres-0", probe, "8080"), ("tre-airlock", "airlock-postgres-0", api, "443"),
+        ("tre-airlock", "airlock-postgres-0", inside, "8080"), ("tre-airlock", "airlock-postgres-0", api, "443"),
         ("tre-data", "tre-postgres-0", controller, "8080"),
     }  # fmt: skip
 
     def connects(attempt):
         namespace, name, target, port = attempt
-        # Bash for the image of Postgres, which has no nc.
-        in_postgres = "postgres" in name
-        command = f"exec 3<>/dev/tcp/{target}/{port}" if in_postgres else f"nc -w 3 {target} {port} </dev/null"
-        shell = "bash" if in_postgres else "sh"
-        output = k3s.kubectl("-n", namespace, "exec", name, "--", shell, "-c",
-                             f"if timeout 4 {shell} -c '{command}' >/dev/null 2>&1; then echo probe-connected; else echo probe-refused; fi")  # fmt: skip
-        if ("probe-connected" in output) == ("probe-refused" in output):
-            raise AssertionError(f"{name} did not say whether it connected: {output!r}")
-        return "probe-connected" in output
+        return probe(k3s, namespace, name, *(("timeout", "4", "bash", "-c", f"exec 3<>/dev/tcp/{target}/{port}") if "postgres" in name else ("nc", "-w", "3", target, port)))
 
     attempts = sorted(open_ | closed)
     with ThreadPoolExecutor(4) as pool:
         found = {attempt for attempt, works in zip(attempts, pool.map(connects, attempts)) if works}
     if found != open_:
-        raise AssertionError(f"the ways of the airlock: open {sorted(found - open_)}, closed {sorted(open_ - found)}")
+        raise safe.Failed(f"the ways of the airlock: open {sorted(found - open_)}, closed {sorted(open_ - found)}")
     k3s.kubectl("-n", "tre-airlock", "delete", "pod", *clients)
     return recorded[1]
 
@@ -375,11 +397,10 @@ def claims(k3s):
 def reaches_the_tre_database(k3s):
     """Whether the probe of tre-run does, at the address of the pod and at that of the Service."""
     addresses = [k3s.address("tre-postgres-0", "tre-data"), k3s.kubectl("-n", "tre-data", "get", "service", "tre-postgres", "-o", "jsonpath={.spec.clusterIP}")]
-    found = {k3s.kubectl("-n", "tre-run", "exec", "probe", "--", "sh", "-c",
-                         f"if nc -w 3 {address} 5432 </dev/null >/dev/null 2>&1; then echo connected; else echo refused; fi").strip() for address in addresses}  # fmt: skip
-    if len(found) != 1 or not found <= {"connected", "refused"}:
-        raise AssertionError(f"the probe of tre-run and the TRE database: {found}")
-    return found == {"connected"}
+    found = [probe(k3s, "tre-run", "probe", "nc", "-w", "3", address, "5432") for address in addresses]
+    if len(set(found)) != 1:
+        raise safe.Failed("the probe of tre-run reaches the TRE database at one of its addresses only", found)
+    return found[0]
 
 
 def turn_off(k3s, manifests, others):
@@ -393,7 +414,7 @@ def turn_off(k3s, manifests, others):
         "-n", "tre-airlock", "get", "pods", "-o", "name", deadline=deadline), seconds=150)  # fmt: skip
     start(k3s, others)
     if psql(k3s, "tre", "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'tre_airlock'") != ["f"]:
-        raise AssertionError("the login of the controller is still there")
+        raise safe.Failed("the login of the controller is still there")
 
 
 def verify(image, cilium):
@@ -436,10 +457,10 @@ def verify(image, cilium):
         expect_sealed(k3s)
         nothing_is_admitted(k3s, room, policies=True)
         if not reaches_the_tre_database(k3s):
-            raise AssertionError("a pod of tre-run does not reach the TRE database")
+            raise safe.Failed("a pod of tre-run does not reach the TRE database")
         volumes = claims(k3s)
         if set(volumes) != {"airlock-postgres-data", "airlock-backup"}:
-            raise AssertionError(f"not the two claims: {volumes}")
+            raise safe.Failed("not the two claims", volumes)
 
         # The two steps of the guide. The quota of the first one stays.
         start(k3s, [m for m in draining if place(m) not in before])
@@ -448,14 +469,14 @@ def verify(image, cilium):
         nothing_is_admitted(k3s, no_room, policies=True)
         expect_sealed(k3s)
         if reaches_the_tre_database(k3s):
-            raise AssertionError("a pod of tre-run reaches the TRE database with the airlock off")
+            raise safe.Failed("a pod of tre-run reaches the TRE database with the airlock off")
         start(k3s, [*data, *frame, *records])
         kept = psql(k3s, "airlock", "SELECT encode(sha256, 'hex') FROM airlock.backup")
         if backup not in kept:
-            raise AssertionError(f"the note of the backup {backup} is gone: {kept}")
+            raise safe.Failed("the note of the backup is gone", backup, kept)
         a_submission_arrives(k3s, "SELECT 2")
         if claims(k3s) != volumes:
-            raise AssertionError(f"the volumes did not stay: {volumes} before, {claims(k3s)} after")
+            raise safe.Failed("the volumes did not stay", volumes, claims(k3s))
 
         for namespace in NAMESPACES:
             k3s.kubectl("-n", namespace, "delete", "ciliumnetworkpolicy", "default-deny")
@@ -466,16 +487,16 @@ def verify(image, cilium):
 
 
 def main():
+    safe.catch_all()
     with ThreadPoolExecutor(len(VERSIONS)) as pool:
         runs = [pool.submit(verify, *versions) for versions in VERSIONS]
     failed = 0
     for versions, run in zip(VERSIONS, runs):
         if error := run.exception():
             failed = 1
-            print(f"FAIL: {' with Cilium '.join(versions)}", file=sys.stderr)
-            traceback.print_exception(error)
+            safe.write(f"FAIL: {' with Cilium '.join(versions)}", *safe.trace(error))
         else:
-            print(run.result())
+            safe.write(run.result())
     return failed
 
 

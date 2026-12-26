@@ -1155,11 +1155,17 @@ session image, and of anything that changes the cluster's network:
 4. With the airlock on, announce a break and add `--airlock <another user>`, whose session runs as well.
    The script then submits programs as both, which are the live tests 4 to 7 and 14 to 17 of
    [the airlock](tre-airlock.md#live-tests). **It deletes pods of the airlock, drains the node of one run
-   and restarts the TRE database**, which ends the connections of all sessions. It needs 8 exports of the first
-   user and 3 of the second, of the 10 that each has in 24 hours, a sealed load, and about
-   `airlock.run.maxSeconds` and 20 minutes. Nobody else may submit meanwhile.
-5. On a disposable installation only, add `--turn-off` too, for live test 19. The script starts a run, and then
-   asks you for the two syncs of [Turn off](tre-airlock.md#turn-off), while it looks. It waits up to an hour for each.
+   and restarts the TRE database**, which ends the connections of all sessions. The data must be synthetic. It needs
+   8 exports of the first user and 3 of the second, of the 10 that each has in 24 hours, a sealed load, and about
+   `airlock.run.maxSeconds` and 20 minutes. Nobody else may submit meanwhile. Three of its checks need something
+   of the cluster: Loki in `monitoring`, a run on the node of one of the two sessions, and a run on another node than the
+   TRE database. The scheduler decides the last two. **Without them the script fails**, and says which one was not there.
+5. On an installation of its own only, whose state is synthetic and disposable, add `--turn-off` too, for live test
+   19. The second user then needs 4 exports. **You make both changes of the values and both syncs** of
+   [Turn off](tre-airlock.md#turn-off), each when the script asks for it. The script changes no value. It starts a run,
+   waits up to an hour for each sync, and checks after the first one that the airlock is drained as `DRAINED` says, with
+   the policies of the run still there. After a failure in that step it does not ask for the second one. After the
+   second it checks what is gone and what stays. The airlock is off when it ends.
 
 Each check prints one of these. The exit status is not 0 when one failed:
 
@@ -1194,11 +1200,18 @@ What the script does in the cluster:
   budget was used up before, it first waits for that, up to two minutes more. While the
   airlock drains, or when the controller's setting for that is not clear, it sends no
   insert and no reset at all, not even one that must be refused, and says so with `SKIP`.
+- With `--airlock` it first reads the state, and submits nothing unless the airlock is told not to drain, the load is
+  sealed, nothing waits or runs, `tre-run` is empty, its quota has room, and the exports are enough. It looks again before
+  it deletes, drains or restarts anything. When a section does not come to its end, no other one begins.
 - With `--airlock` it submits programs that end as failed exports. They stay in the records and their backups, with
   their code, which has the password of the session and that of a run in one of them each. Both logins are over by
   the end of that session and of that run. It opens a load and closes it with the names that the data
   had, so the generation goes up by one, also when a check in between fails. It uncordons the node that it drained,
-  from which it evicts only the pod of its own run. If it is killed in between, close the load and uncordon by hand.
+  from which it evicts only the pod of its own run. Twice it holds the controller in the finish of a run, with a lock on
+  `airlock.claim` that the server ends by itself after two minutes. It makes one event in `monitoring`, to see that events
+  arrive in the log store. At its end, after a failure and after Ctrl-C or `SIGTERM` it undoes all of this and ends
+  its runs, and reads whether that worked. **What it could not undo is the first line of the result, `TO DO BY HAND`,**
+  with what you have to do. If it is killed, look for the same: an open load, a cordoned node and runs that wait.
 - It writes a file in the workspace and removes it. With `--slow` it also starts a
   process in the session, with a file in `/tmp`. It ends the statement, the process
   and the file, also after Ctrl-C or `SIGTERM`, and then looks in the database pod

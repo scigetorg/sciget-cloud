@@ -9,7 +9,8 @@ import tempfile
 import uuid
 from dataclasses import dataclass, field
 
-from docker_postgres import CHART, docker, make_readable
+import safe
+from docker_postgres import CHART, clean_up, docker, make_readable
 
 ROLES = ("airlock_controller", "airlock_web", "airlock_backup")
 # Seconds for one container that ends by itself.
@@ -56,7 +57,7 @@ class Airlock:
         """Bootstrap and start the server, as each start of the pod does."""
         status, output = self.bootstrap(data)
         if status:
-            raise AssertionError(f"the bootstrap failed: {output}")
+            raise safe.Failed("the bootstrap failed", output)
         self.serve(data)
 
     def serve(self, data="data"):
@@ -129,15 +130,10 @@ def airlock_postgres(image):
                    " chown 0:999 tls.*; chmod 0440 tls.*")  # fmt: skip
             status, output = airlock.bootstrap()
             if status:
-                raise AssertionError(f"the first bootstrap failed: {output}")
+                raise safe.Failed("the first bootstrap failed", output)
             airlock.start()
             yield airlock
         finally:
             # A client that hangs or was killed is among them.
             left = docker("ps", "-aq", "--filter", f"name={name}").split()
-            errors = ""
-            for command in (["rm", "-fv", *left], ["volume", "rm", *volumes], ["network", "rm", name]):
-                done = subprocess.run(["docker", *command], text=True, capture_output=True, check=False, timeout=DEADLINE)
-                errors += done.stderr if done.returncode else ""
-            if errors:
-                raise AssertionError(f"the cleanup failed: {errors}")
+            clean_up(["rm", "-fv", *left], ["volume", "rm", *volumes], ["network", "rm", name])
