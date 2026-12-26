@@ -357,10 +357,17 @@ class CollectorTest(unittest.TestCase):
         """As the container starts it, but with another psycopg2."""
         (self.out / "x.csv").write_text("SECRET")
         text = COLLECTOR.replace('OUT = "/out"', f"OUT = {str(self.out)!r}")
-        fake = ("import os, sys, types\ndef connect(_):\n    os.write(1, b'SECRET')\n    os.write(2, b'SECRET')\n    raise RuntimeError('SECRET')\n"
+        # It leaves a note of which files are open, so that a program that never came so far does not count.
+        note = self.out.parent / f"{self.out.name}-note"
+        self.addCleanup(note.unlink, missing_ok=True)
+        fake = ("import os, sys, types\ndef connect(_):\n    os.write(1, b'SECRET')\n    os.write(2, b'SECRET')\n"
+                "    links = {name: os.readlink('/proc/self/fd/' + name) for name in os.listdir('/proc/self/fd') if os.path.exists('/proc/self/fd/' + name)}\n"
+                f"    open({str(note)!r}, 'w').write(repr(links))\n    raise RuntimeError('SECRET')\n"
                 "sys.modules['psycopg2'] = types.SimpleNamespace(connect=connect)\nexec(sys.argv[1])")  # fmt: skip
         done = subprocess.run([sys.executable, "-I", "-c", fake, text], env={"TRE_POD_UID": self.UID}, capture_output=True, check=False, timeout=30)
         self.assertEqual((done.returncode, done.stdout, done.stderr), (1, b"", b""))
+        self.assertTrue(note.exists(), "the library was not asked for a connection")
+        self.assertEqual(note.read_text(), repr(dict.fromkeys("012", "/dev/null")))
 
     def test_a_directory_that_is_not_there(self):
         self.out = self.out / "gone"

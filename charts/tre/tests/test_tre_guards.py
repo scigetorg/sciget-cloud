@@ -32,6 +32,13 @@ def changed(path, value, base=VALID_VALUES):
 
 
 # path, value, text the error must contain
+# Forms that Kubernetes knows, but that cannot all be compared as whole numbers, and no quantities.
+NO_QUANTITY_OF_A_RUN = {
+    "cpu": (0, "0", "0m", -1, "-1", 0.5, "0.5", "1.0", "1.0000000000000001", "1.5m", "1e3", "1k", "2 ", "02", "+2", "1n", "1Gi", "1x", "", True, 1000000, "1000000", "1000000m"),
+    **dict.fromkeys(("memory", "ephemeral-storage"), (
+        "0Gi", "0Mi", "-1Gi", "1.5Gi", "16777216.000000001G", "4G", "4M", "1T", "1Ti", "4k", "4Ki", "1e9", "4e3Mi", "1073741824", 1073741824, 4, "4", "04Gi", "4gi", "4 Gi", "4GiB", "ten", "",
+        "1000000Gi", "1000000Mi", False)),
+}  # fmt: skip
 REFUSED = [
     # The Guards section of the contract.
     ("cni", "standard", "cni must be cilium"),
@@ -132,10 +139,7 @@ REFUSED = [
     *(("airlock.run.maxSeconds", value, "maxSeconds") for value in (59, 14401, 0, -3600, 3600.5, "3600", "", 2**63, True)),
     *((f"airlock.run.resources.limits.{name}", DELETE, f"missing property '{name}'") for name in ("cpu", "memory", "ephemeral-storage")),
     ("airlock.run.resources.limits", DELETE, "missing property 'limits'"),
-    *((f"airlock.run.resources.{resource}", value, f"airlock.run.resources.{resource} must be a positive quantity") for resource, value in (
-        ("limits.cpu", 0), ("limits.cpu", "0m"), ("limits.cpu", -1), ("limits.memory", "0Gi"), ("limits.ephemeral-storage", "0Gi"), ("requests.memory", "0Gi"))),
-    *((f"airlock.run.resources.{resource}", value, "does not match pattern") for resource, value in (
-        ("limits.cpu", "1x"), ("limits.memory", "-1Gi"), ("limits.ephemeral-storage", "ten"), ("requests.memory", ""))),
+    *((f"airlock.run.resources.{part}.{name}", value, name) for part in ("requests", "limits") for name, values in NO_QUANTITY_OF_A_RUN.items() for value in values),
     # More than the guard can multiply and Kubernetes can hold.
     *((f"airlock.{name}", value, name) for name in ("dataSize", "backupSize") for value in ("1000000000Gi", "1000000Ti", "8796093022208Ti")),
     # The hub calculates with these.
@@ -531,19 +535,34 @@ class GuardTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, "the chart rendered")
                 self.assertIn(f"airlock.run.resources.limits.{name} must be set, so that one session or run cannot take a node", result.stderr)
 
+    def test_a_run_takes_whole_numbers_of_four_units(self):
+        """Without the schema too, and with a message that says which."""
+        cases = [(f"{part}.{name}", value, enabled) for part in ("requests", "limits") for name, values in NO_QUANTITY_OF_A_RUN.items()
+                 for value in values for enabled in (True, False)]  # fmt: skip
+        with ThreadPoolExecutor(6) as pool:
+            for (path, value, _), result in zip(cases, pool.map(lambda case: helm_template(
+                    changed(f"airlock.run.resources.{case[0]}", case[1], changed("airlock.enabled", case[2])), NO_SCHEMA), cases)):  # fmt: skip
+                with self.subTest(path=path, value=value):
+                    forms = "whole cores or millicores, such as 2 or 500m" if path.endswith("cpu") else "a whole number of Mi or Gi, such as 512Mi or 4Gi"
+                    self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                    self.assertIn(f"airlock.run.resources.{path} must be {forms}, with at most 6 digits", result.stderr)
+
     def test_a_run_asks_for_no_more_than_its_limits(self):
         """Else no pod of a run could be created. The defaults ask for 1 CPU and 4Gi, and have limits of 4, 16Gi and 10Gi."""
         for changes, refused in (
             ({"limits.memory": "2Gi"}, "memory (4Gi) is above airlock.run.resources.limits.memory (2Gi)"),
             ({"limits.cpu": "500m"}, "cpu (1) is above airlock.run.resources.limits.cpu (500m)"),
-            ({"limits.cpu": 0.5}, "cpu (1) is above"), ({"requests.cpu": 8}, "cpu (8) is above"), ({"requests.cpu": "4001m"}, "cpu (4001m) is above"),
+            ({"requests.cpu": 8}, "cpu (8) is above"), ({"requests.cpu": "4001m"}, "cpu (4001m) is above"), ({"limits.cpu": "999m"}, "cpu (1) is above"),
             ({"requests.memory": "32Gi"}, "memory (32Gi) is above"), ({"requests.ephemeral-storage": "20Gi"}, "ephemeral-storage (20Gi) is above"),
-            ({"requests.memory": "1Ti"}, "memory (1Ti) is above"), ({"requests.memory": "16.5Gi"}, "memory (16.5Gi) is above"),
-            # A binary unit is more than the decimal one of the same letter.
-            ({"requests.memory": "16Gi", "limits.memory": "17G"}, "memory (16Gi) is above"), ({"requests.memory": "1Mi", "limits.memory": "1M"}, "memory (1Mi) is above"),
-            ({"requests.memory": "1Ti", "limits.memory": "1T"}, "memory (1Ti) is above"), ({"requests.memory": "1001M", "limits.memory": "1G"}, "memory (1001M) is above"),
-            ({"limits.memory": "4Gi"}, None), ({"limits.cpu": "1000m"}, None), ({"requests.memory": "16384Mi"}, None), ({"requests.cpu": "4.0"}, None),
-            ({"requests.memory": "16Gi", "limits.memory": "18G"}, None), ({"requests.ephemeral-storage": "10000M"}, None), ({"requests.cpu": "0.1", "limits.cpu": "100m"}, None),
+            ({"requests.memory": "16385Mi"}, "memory (16385Mi) is above"), ({"requests.ephemeral-storage": "10241Mi"}, "ephemeral-storage (10241Mi) is above"),
+            ({"requests.memory": "1Gi", "limits.memory": "1023Mi"}, "memory (1Gi) is above"), ({"requests.memory": "1025Mi", "limits.memory": "1Gi"}, "memory (1025Mi) is above"),
+            # The largest numbers that are accepted.
+            ({"requests.memory": "999999Gi", "limits.memory": "999998Gi"}, "memory (999999Gi) is above"), ({"requests.memory": "999999Gi", "limits.memory": "999999Mi"}, "memory (999999Gi) is above"),
+            ({"requests.cpu": 999999, "limits.cpu": "999998"}, "cpu (999999) is above"), ({"requests.cpu": "1000", "limits.cpu": "999999m"}, "cpu (1000) is above"),
+            ({"requests.cpu": 999999, "limits.cpu": "999999"}, None), ({"requests.memory": "999999Gi", "limits.memory": "999999Gi"}, None),
+            ({"requests.cpu": "999999m", "limits.cpu": 1000}, None), ({"requests.ephemeral-storage": "999999Mi", "limits.ephemeral-storage": "977Gi"}, None),
+            ({"requests.cpu": "4000m"}, None), ({"requests.cpu": 4}, None), ({"limits.cpu": "1000m"}, None), ({"limits.memory": "4Gi"}, None), ({"limits.memory": "4096Mi"}, None),
+            ({"requests.memory": "1Gi", "limits.memory": "1024Mi"}, None), ({"requests.memory": "1024Mi", "limits.memory": "1Gi"}, None),
             ({"requests.memory": DELETE, "limits.memory": "1Gi"}, None), ({"requests": DELETE, "limits.memory": "1Gi", "limits.cpu": "100m"}, None),
         ):  # fmt: skip
             for enabled in (True, False):

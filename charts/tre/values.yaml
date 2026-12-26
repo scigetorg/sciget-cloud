@@ -97,7 +97,8 @@ airlock:
     # From the start of a run's pod, 60 to 14400. Its Job has 900 seconds more.
     maxSeconds: 3600
     # Of the container with the submitted program. All three limits are required, and no request
-    # may be above its limit: whoever lowers a limit below a request sets both.
+    # may be above its limit: whoever lowers a limit below a request sets both. CPU in whole
+    # cores or millicores (2, 500m), the others in whole Mi or Gi (512Mi, 4Gi).
     resources:
       requests: { cpu: "1", memory: 4Gi }
       limits: { cpu: "4", memory: 16Gi, ephemeral-storage: 10Gi }

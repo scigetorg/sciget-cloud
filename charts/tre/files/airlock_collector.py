@@ -91,8 +91,12 @@ def send(outputs, pod_uid):
 def say_nothing():
     """As the launcher. psycopg2 prints some errors by itself, and one can have a part of a file."""
     nothing = os.open(os.devnull, os.O_RDWR)
-    for stream in range(3):
-        os.dup2(nothing, stream)
+    try:
+        for stream in range(3):
+            os.dup2(nothing, stream)
+    finally:
+        if nothing > 2:
+            os.close(nothing)
 
 
 def main():

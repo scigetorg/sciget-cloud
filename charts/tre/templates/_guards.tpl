@@ -281,7 +281,11 @@ is before a colon as the source of a label, and "$" or "reserved." as the source
 {{- if ne (include "tre.isName" $resource) "true" -}}
 {{- fail (printf "charts/tre: %s.resources.%s has an invalid name %q" $owner $part $resource) -}}
 {{- end -}}
-{{- if and (not (kindIs "invalid" $value)) (not (and (regexMatch $quantity $text) (regexMatch "^[+]?[0-9.]*[1-9]" $text))) -}}
+{{- if eq $owner "airlock.run" -}}
+{{- if not (or (kindIs "invalid" $value) (regexMatch (ternary "^[1-9][0-9]{0,5}m?$" "^[1-9][0-9]{0,5}[MG]i$" (eq $resource "cpu")) $text)) -}}
+{{- fail (printf "charts/tre: airlock.run.resources.%s.%s must be %s, with at most 6 digits" $part $resource (ternary "whole cores or millicores, such as 2 or 500m" "a whole number of Mi or Gi, such as 512Mi or 4Gi" (eq $resource "cpu"))) -}}
+{{- end -}}
+{{- else if and (not (kindIs "invalid" $value)) (not (and (regexMatch $quantity $text) (regexMatch "^[+]?[0-9.]*[1-9]" $text))) -}}
 {{- fail (printf "charts/tre: %s.resources.%s.%s must be a positive quantity such as 2, 500m or 4Gi (got %q)" $owner $part $resource $text) -}}
 {{- end -}}
 {{- end -}}
@@ -360,7 +364,7 @@ files/postgres/postgresql.conf. */}}
 {{- range $name := list "cpu" "memory" "ephemeral-storage" -}}
 {{- $limit := index $resources.limits $name | toString -}}
 {{- $request := index (default dict $resources.requests) $name -}}
-{{- if and (not (kindIs "invalid" $request)) (gt (include "tre.quantity" (toString $request) | float64) (include "tre.quantity" $limit | float64)) -}}
+{{- if and (not (kindIs "invalid" $request)) (gt (include "tre.quantity" (toString $request) | int64) (include "tre.quantity" $limit | int64)) -}}
 {{- fail (printf "charts/tre: airlock.run.resources.requests.%s (%s) is above airlock.run.resources.limits.%s (%s). Set both" $name (toString $request) $name $limit) -}}
 {{- end -}}
 {{- end -}}

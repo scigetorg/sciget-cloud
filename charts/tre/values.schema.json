@@ -311,26 +311,26 @@
                     "cpu": {
                       "type": [
                         "string",
-                        "number",
+                        "integer",
                         "null"
                       ],
-                      "pattern": "^[+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]+)?$"
+                      "minimum": 1,
+                      "maximum": 999999,
+                      "pattern": "^[1-9][0-9]{0,5}m?$"
                     },
                     "memory": {
                       "type": [
                         "string",
-                        "number",
                         "null"
                       ],
-                      "pattern": "^[+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]+)?$"
+                      "pattern": "^[1-9][0-9]{0,5}[MG]i$"
                     },
                     "ephemeral-storage": {
                       "type": [
                         "string",
-                        "number",
                         "null"
                       ],
-                      "pattern": "^[+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]+)?$"
+                      "pattern": "^[1-9][0-9]{0,5}[MG]i$"
                     }
                   }
                 },
@@ -341,26 +341,19 @@
                     "cpu": {
                       "type": [
                         "string",
-                        "number",
-                        "null"
+                        "integer"
                       ],
-                      "pattern": "^[+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]+)?$"
+                      "minimum": 1,
+                      "maximum": 999999,
+                      "pattern": "^[1-9][0-9]{0,5}m?$"
                     },
                     "memory": {
-                      "type": [
-                        "string",
-                        "number",
-                        "null"
-                      ],
-                      "pattern": "^[+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]+)?$"
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]{0,5}[MG]i$"
                     },
                     "ephemeral-storage": {
-                      "type": [
-                        "string",
-                        "number",
-                        "null"
-                      ],
-                      "pattern": "^[+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]+)?$"
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]{0,5}[MG]i$"
                     }
                   },
                   "required": [

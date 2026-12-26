@@ -131,6 +131,18 @@ sources: {{ include "TreJson" (list $config $chart) }}
 {{- fail (printf "tre: tre.%s has keys that charts/tre does not know: %s" $path (keys $rest | sortAlpha | join ", ")) -}}
 {{- end -}}
 {{- end -}}
+{{- /* Helm would take a null here for "no default", and charts/tre needs these. Without a request it takes the limit. */ -}}
+{{- range $path, $map := dict
+  "airlock" (pick $airlock "run")
+  "airlock.run" $run
+  "airlock.run.resources" (pick $resources "limits")
+  "airlock.run.resources.limits" (default dict $resources.limits) -}}
+{{- range $name, $value := $map -}}
+{{- if kindIs "invalid" $value -}}
+{{- fail (printf "tre: tre.%s.%s must not be null. Leave it out for the default of charts/tre" $path $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- /* No message has the value: what is no number and no quantity may be a secret. */ -}}
 {{- $seconds := $run.maxSeconds -}}
 {{- if not (kindIs "invalid" $seconds) -}}
@@ -141,10 +153,9 @@ sources: {{ include "TreJson" (list $config $chart) }}
 {{- range $part := list "requests" "limits" -}}
 {{- range $name, $value := index $resources $part -}}
 {{- if not (kindIs "invalid" $value) -}}
-{{- $quantity := printf "^[0-9]+([.][0-9]+)?(%s)$" (ternary "m?" "[MGT]i?" (eq $name "cpu")) -}}
-{{- /* A map or a list is none either: as a text it begins with "map[" or "[". */ -}}
-{{- if not (and (regexMatch $quantity (toString $value)) (regexMatch "^[0-9.]*[1-9]" (toString $value))) -}}
-{{- fail (printf "tre: tre.airlock.run.resources.%s.%s must be a positive quantity such as 2, 500m or 4Gi" $part $name) -}}
+{{- /* As in charts/tre. A map or a list does not match: as a text it begins with "map[" or "[". */ -}}
+{{- if not (regexMatch (ternary "^[1-9][0-9]{0,5}m?$" "^[1-9][0-9]{0,5}[MG]i$" (eq $name "cpu")) (toString $value)) -}}
+{{- fail (printf "tre: tre.airlock.run.resources.%s.%s must be %s, with at most 6 digits" $part $name (ternary "whole cores or millicores, such as 2 or 500m" "a whole number of Mi or Gi, such as 512Mi or 4Gi" (eq $name "cpu"))) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

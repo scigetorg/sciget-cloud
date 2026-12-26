@@ -157,14 +157,22 @@ def job(spec, execution="0" * 32, **given):
     }  # fmt: skip
 
 
-def as_pod(manifest):
-    """The pod of a Job, created directly."""
+def as_pod(manifest, name="direct"):
+    """The pod of a Job, created directly, with a name that says nothing about its execution."""
     inner = manifest["spec"]["template"]
-    return {"apiVersion": "v1", "kind": "Pod", "metadata": manifest["metadata"] | copy.deepcopy(inner.get("metadata", {})), "spec": inner["spec"]}
+    metadata = {"name": name, "namespace": "tre-run"} | copy.deepcopy(inner.get("metadata", {}))
+    return {"apiVersion": "v1", "kind": "Pod", "metadata": metadata, "spec": inner["spec"]}
+
+
+def is_gone(k3s, name, *who):
+    """Whether the API server says so of this Job. Not whether kubectl failed."""
+    status, output = k3s.run("kubectl", "-n", "tre-run", "get", "job", name, *who)
+    return status != 0 and f'jobs.batch "{name}" not found' in output
 
 
 # What is admitted
 
+NO_EXECUTION = ("", "x", "0" * 31, "0" * 33, "g" + "0" * 31, "A" * 32, "0" * 30 + ".0")
 # Another value that the API takes, where a longer text would be none.
 OTHER = {
     "Never": "OnFailure", "IfNotPresent": "Always", "None": "ClusterFirst", "ALL": "CHOWN", "RuntimeDefault": "Unconfined", "Memory": "HugePages",
@@ -275,7 +283,7 @@ def other_metadata(manifest):
     yield "with another app", with_("labels", lambda found: found.update(app="tre-postgres"))
     for name in ("x", "tre-airlock/more", "app.kubernetes.io/name", "io.cilium.k8s.policy.name"):
         yield f"with the label {name}", with_("labels", lambda found, name=name: found.update({name: "x"}))
-    for execution in ("", "x", "0" * 31, "0" * 33, "g" + "0" * 31, "A" * 32, "0" * 30 + ".0"):
+    for execution in NO_EXECUTION:
         named = with_("labels", lambda found, execution=execution: found.update({"tre-airlock/execution": execution}))
         # The Job has the name that belongs to it, so that only the form of the label is wrong.
         yield f"for the execution {execution!r}", named | {"metadata": named["metadata"] | {"name": f"run-{execution}"}}
@@ -358,10 +366,10 @@ def only_the_form_is_admitted(k3s):
         specs = [*changed(inner["spec"]), *extended(inner["spec"])]
         of_the_pod = [(what, job(spec)) for what, spec in specs] + list(other_metadata(good))
         for kind, cases, who in (
-            ("jobs", of_the_pod + list(other_jobs(good)), ("--as", CONTROLLER)), ("pods", [(what, as_pod(manifest)) for what, manifest in of_the_pod], ()),
+            ("jobs", [(what, for_execution(manifest, number)) for number, (what, manifest) in enumerate(of_the_pod + list(other_jobs(good)), 1)], ("--as", CONTROLLER)),
+            ("pods", [(what, as_pod(manifest, f"direct-{number}")) for number, (what, manifest) in enumerate(of_the_pod)], ()),
         ):  # fmt: skip
             written = as_pod(good) if kind == "pods" else good
-            cases = [(what, for_execution(manifest, number)) for number, (what, manifest) in enumerate(cases, 1)]
             named = {manifest["metadata"]["name"]: what for what, manifest in cases}
             answers = dry_run(k3s, [written, *(manifest for _, manifest in cases)], *who)
             stored = answers.pop(written["metadata"]["name"])
@@ -369,9 +377,11 @@ def only_the_form_is_admitted(k3s):
             stored_spec = as_stored(stored)
             expect(f"{kind}: and stored as the template has it", stored_spec[-1] == inner["spec"], stored_spec)
             refused = f"denied the request: ValidatingAdmissionPolicy 'tre-run-{kind}' with binding 'tre-run-{kind}' denied request: "
-            by_policy = 0
+            by_policy, by_the_label = 0, set()
             for name, answer in answers.items():
                 what = f"{kind}: {named[name]}"
+                if named[name].startswith("for the execution") and refused.partition("denied the request: ")[2] + "the pod has other labels" in str(answer):
+                    by_the_label.add(named[name])
                 if isinstance(answer, dict):
                     # Left out, and the API filled in what the template has. Or a field that this version does not know.
                     expect(what, as_stored(answer) == stored_spec, "it was admitted")
@@ -380,6 +390,9 @@ def only_the_form_is_admitted(k3s):
                 else:
                     # What no namespace admits.
                     expect(what, " is invalid: " in answer or "priority admission controller computed" in answer, answer)
+            # A Job has the name of its execution, and the API takes neither an empty end nor capital letters there.
+            expected = {f"for the execution {execution!r}" for execution in NO_EXECUTION if kind == "pods" or execution not in ("", "A" * 32)}
+            expect(f"{kind}: the policy refuses each label that names no execution", by_the_label == expected, expected ^ by_the_label)
             counts[kind] = by_policy
         # As the Job controller creates it.
         tracked = as_pod(good)
@@ -393,14 +406,13 @@ def only_the_form_is_admitted(k3s):
 
 
 def for_execution(manifest, number):
-    """The Job or the pod for an execution of its own, unless its name is what is wrong with it."""
+    """The Job for an execution of its own, unless its name is what is wrong with it."""
     was, now = "0" * 32, f"{number:032x}"
     if manifest["metadata"]["name"] != f"run-{was}":
         return manifest
     copied = copy.deepcopy(manifest)
     copied["metadata"]["name"] = f"run-{now}"
-    metadata = copied if copied["kind"] == "Pod" else copied["spec"]["template"]
-    labels = metadata.get("metadata", {}).get("labels", {})
+    labels = copied["spec"]["template"].get("metadata", {}).get("labels", {})
     if labels.get("tre-airlock/execution") == was:
         labels["tre-airlock/execution"] = now
     return copied
@@ -411,8 +423,8 @@ def as_stored(stored):
     def about(metadata):
         labels = {name: value for name, value in metadata.get("labels", {}).items() if not name.endswith(("controller-uid", "job-name"))}
         execution = labels.pop("tre-airlock/execution", "")
-        named = bool(re.fullmatch("[0-9a-f]{32}", execution)) and stored["metadata"]["name"] == f"run-{execution}"
-        return named, labels, metadata.get("annotations"), metadata.get("finalizers")
+        fits = bool(re.fullmatch("[0-9a-f]{32}", execution)) and (stored["kind"] == "Pod" or stored["metadata"]["name"] == f"run-{execution}")
+        return fits, labels, metadata.get("annotations"), metadata.get("finalizers")
 
     if stored["kind"] == "Pod":
         return about(stored["metadata"]), stored["spec"]
@@ -630,7 +642,7 @@ class Run:
         self.until("the pods are gone", lambda: not json.loads(self.k3s.kubectl(
             "-n", "tre-run", "get", "pods", "-l", selected, "-o", "json", "--as", CONTROLLER))["items"], seconds=60)  # fmt: skip
         for name in self.names:
-            self.until("the Job is gone", lambda: "NotFound" in self.k3s.run("kubectl", "-n", "tre-run", "get", "job", name, "--as", CONTROLLER)[1], seconds=60)  # noqa: B023
+            self.until("the Job is gone", lambda: is_gone(self.k3s, name, "--as", CONTROLLER), seconds=60)  # noqa: B023
 
 
 # {name of the cluster: the address of the TRE database}, and who may use the login of the controller there.
@@ -803,9 +815,14 @@ def surroundings(k3s):
 
 def nobody_reaches_a_run(k3s):
     run = Run(k3s, "python3", LISTENS + "until_told()\nopen('/out/x.csv', 'w').write('x')").start().until_it_listens()
-    tried = k3s.kubectl("-n", "outside", "exec", "outside", "--", "sh", "-c",
-                        f"if wget -q -T 3 -O /dev/null http://{run.pod()['status']['podIP']}:8080/ 2>/dev/null; then echo probe-connected; else echo probe-refused; fi")  # fmt: skip
-    expect("a pod outside does not reach it", "probe-refused" in tried and "probe-connected" not in tried, tried)
+
+    def from_outside(address):
+        said = k3s.kubectl("-n", "outside", "exec", "outside", "--", "sh", "-c",
+                           f"if wget -q -T 3 -O /dev/null http://{address}:8080/hostname 2>/dev/null; then echo probe-connected; else echo probe-refused; fi")  # fmt: skip
+        return [answer for answer in ("probe-connected", "probe-refused") if answer in said]
+
+    expect("the probe of the pod outside works, for its own server", from_outside(k3s.address("outside", "outside")) == ["probe-connected"])
+    expect("a pod outside does not reach it", from_outside(run.pod()["status"]["podIP"]) == ["probe-refused"])
     expect("while it listens", run.answers("end"))
     run.until_collected().delete()
 
@@ -964,7 +981,7 @@ def every_way_to_delete(k3s):
         run = Run(k3s, "python3", code).start().until_collected()
         [name], pod_name = run.names, run.pod()["metadata"]["name"]
         k3s.kubectl("-n", "tre-run", "delete", "job", name, f"--cascade={way}", "--wait=false")
-        run.until(f"the Job is gone, {way}", lambda: "NotFound" in k3s.run("kubectl", "-n", "tre-run", "get", "job", name)[1], seconds=60)  # noqa: B023
+        run.until(f"the Job is gone, {way}", lambda: is_gone(k3s, name), seconds=60)  # noqa: B023
         if way == "orphan":
             run.until("the pod has no finalizer any more", lambda: "finalizers" not in run.pod()["metadata"], seconds=60)  # noqa: B023
             expect("the pod is left, without an owner", "ownerReferences" not in run.pod()["metadata"] and run.ended() == (0, None), run.ended())
