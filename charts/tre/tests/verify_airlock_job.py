@@ -606,7 +606,7 @@ class Run:
         status, listed = self.k3s.run("crictl", "ps", "-q", "--name", f"^{container}$", "--label", f"io.kubernetes.pod.uid={self.pod()['metadata']['uid']}")
         expect("the node lists its containers", status == 0, listed)
         [found] = listed.split()
-        status, output = self.k3s.run("crictl", "stop", "--timeout", "0", found)
+        status, output = self.k3s.run("crictl", "--timeout", "30s", "stop", "--timeout", "0", found)
         expect("the container is killed", status == 0, output)
 
     def logs(self):
