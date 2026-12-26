@@ -180,7 +180,7 @@ quotes around a text that it would read as one of these itself, so this finds th
   "identityProvider.podLabels" "map" "identityProvider.scope" "slice" "ingress" "map" "tls" "map"
   "session.nodeSelector" "map" "session.gateway.resources" "map" "session.desktop.resources" "map"
   "session.database" "map" "postgres.resources" "map" "postgres.testFixture" "bool" "useExistingSecrets" "bool"
-  "airlock" "map" "airlock.enabled" "bool" "airlock.drain" "bool" -}}
+  "airlock" "map" "airlock.enabled" "bool" "airlock.drain" "bool" "airlock.run.resources" "map" -}}
 {{- if not (kindIs $kind (include "tre.valueAt" (dict "values" $v "path" $path) | fromJson).value) -}}
 {{- fail (printf "charts/tre: %s must be set, as a %s" $path $kind) -}}
 {{- end -}}
@@ -209,7 +209,7 @@ quotes around a text that it would read as one of these itself, so this finds th
 {{- end -}}
 {{/* The hub calculates with these. The ranges of the culling times are below. */}}
 {{- range $path, $pattern := dict
-  "session.database.connectionLimit" "^[1-9][0-9]*$"
+  "session.database.connectionLimit" "^[1-9][0-9]*$" "airlock.run.maxSeconds" "^[1-9][0-9]*$"
   "jupyterhub.cull.timeout" "^[0-9]+$" "jupyterhub.cull.every" "^[0-9]+$" "jupyterhub.cull.maxAge" "^[0-9]+$" -}}
 {{- $value := (include "tre.valueAt" (dict "values" $v "path" $path) | fromJson).value -}}
 {{- if not (and (kindIs "float64" $value) (regexMatch $pattern (toString $value))) -}}
@@ -263,7 +263,7 @@ is before a colon as the source of a label, and "$" or "reserved." as the source
 {{- include "tre.checkLabels" (dict "path" $path "labels" $labels) -}}
 {{- end -}}
 
-{{- range $owner, $resources := dict "session.gateway" $v.session.gateway.resources "session.desktop" $v.session.desktop.resources "postgres" $v.postgres.resources "jupyterhub.hub" $jh.hub.resources "jupyterhub.proxy.chp" $jh.proxy.chp.resources -}}
+{{- range $owner, $resources := dict "session.gateway" $v.session.gateway.resources "session.desktop" $v.session.desktop.resources "postgres" $v.postgres.resources "airlock.run" $v.airlock.run.resources "jupyterhub.hub" $jh.hub.resources "jupyterhub.proxy.chp" $jh.proxy.chp.resources -}}
 {{- include "tre.checkMap" (dict "path" (print $owner ".resources") "value" $resources) -}}
 {{- if omit $resources "requests" "limits" -}}
 {{- fail (printf "charts/tre: %s.resources may have requests and limits only" $owner) -}}
@@ -286,10 +286,10 @@ is before a colon as the source of a label, and "$" or "reserved." as the source
 {{- end -}}
 {{- end -}}
 {{- end -}}
-{{- if hasPrefix "session." $owner -}}
+{{- if or (hasPrefix "session." $owner) (eq $owner "airlock.run") -}}
 {{- range $resource := list "cpu" "memory" "ephemeral-storage" -}}
 {{- if kindIs "invalid" (index (default dict $resources.limits) $resource) -}}
-{{- fail (printf "charts/tre: %s.resources.limits.%s must be set, so that one session cannot take a node" $owner $resource) -}}
+{{- fail (printf "charts/tre: %s.resources.limits.%s must be set, so that one session or run cannot take a node" $owner $resource) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -344,8 +344,20 @@ files/postgres/postgresql.conf. */}}
 {{- end -}}
 
 {{/* docs/tre-airlock.md, "Guards". Its other values come with the unit that uses them. */}}
-{{- with omit $v.airlock "enabled" "drain" "dataSize" "backupSize" -}}
+{{- with omit $v.airlock "enabled" "drain" "dataSize" "backupSize" "run" -}}
 {{- fail (printf "charts/tre: airlock has keys that this version of the chart does not know: %s" (keys . | sortAlpha | join ", ")) -}}
+{{- end -}}
+{{- with omit $v.airlock.run "maxSeconds" "resources" -}}
+{{- fail (printf "charts/tre: airlock.run has keys that this version of the chart does not know: %s" (keys . | sortAlpha | join ", ")) -}}
+{{- end -}}
+{{- range $part, $values := $v.airlock.run.resources -}}
+{{- with omit (default dict $values) "cpu" "memory" "ephemeral-storage" -}}
+{{- fail (printf "charts/tre: airlock.run.resources.%s may have cpu, memory and ephemeral-storage only" $part) -}}
+{{- end -}}
+{{- end -}}
+{{- $seconds := int $v.airlock.run.maxSeconds -}}
+{{- if or (lt $seconds 60) (gt $seconds 14400) -}}
+{{- fail "charts/tre: airlock.run.maxSeconds must be between 60 and 14400" -}}
 {{- end -}}
 {{- if $v.airlock.enabled -}}
 {{- if ne $v.dataClassification "synthetic-and-open-only" -}}

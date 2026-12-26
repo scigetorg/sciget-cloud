@@ -74,3 +74,24 @@ and GB, which are powers of two as well. */}}
 {{- define "tre.airlockResources" -}}
 {{- dict "requests" (dict "cpu" "100m" "memory" "256Mi") "limits" (dict "cpu" "1" "memory" "1Gi") | toJson -}}
 {{- end -}}
+
+{{/* The variables of a container of a run. The values of . are names of annotations: Kubernetes
+replaces $(NAME) in a value that is written here, but not in one from fieldRef. */}}
+{{- define "tre.runEnv" -}}
+- { name: PGPORT, value: "5432" }
+- { name: PGDATABASE, value: tre }
+- { name: PGSSLMODE, value: require }
+- { name: PGCHANNELBINDING, value: require }
+{{- range $name, $annotation := set . "PGHOST" "database" }}
+- name: {{ $name }}
+  valueFrom:
+    fieldRef:
+      apiVersion: v1
+      fieldPath: metadata.annotations['tre-airlock/{{ $annotation }}']
+{{- end }}
+- name: TRE_POD_UID
+  valueFrom:
+    fieldRef:
+      apiVersion: v1
+      fieldPath: metadata.uid
+{{- end -}}

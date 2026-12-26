@@ -15,6 +15,9 @@ POSTGRES, BACKUP = {"app": "airlock-postgres"}, {"app": "airlock-backup"}
 # The pods of the Network table that exist so far, and of these the ones that this file is about.
 PODS = {"airlock Postgres": POSTGRES, "airlock backup": BACKUP, "airlock controller": {"app": "airlock-controller"}}
 OF_THE_RECORDS = ("airlock Postgres", "airlock backup")
+# Unit 4b, see test_tre_airlock_job.py.
+OF_A_RUN = [("CiliumNetworkPolicy", "tre-run", "run"), ("ServiceAccount", "tre-run", "tre-run"), ("PodTemplate", "tre-run", "tre-run"),
+            *((kind, None, name) for kind in ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding") for name in ("tre-run-jobs", "tre-run-pods"))]  # fmt: skip
 PASSWORDS = {"airlock_controller": "controller-password", "airlock_web": "web-password", "airlock_backup": "backup-password"}
 
 
@@ -48,7 +51,7 @@ class AirlockRecordsTest(unittest.TestCase):
         frame = [("ResourceQuota", "tre-run", "tre-run"), ("Namespace", None, "tre-airlock"), ("Namespace", None, "tre-run"),
                  ("CiliumNetworkPolicy", "tre-airlock", "default-deny"), ("CiliumNetworkPolicy", "tre-run", "default-deny")]  # fmt: skip
         submission = [(kind, "tre-airlock", "airlock-controller") for kind in ("CiliumNetworkPolicy", "ConfigMap", "Deployment")]
-        self.assertCountEqual(objects, records + frame + submission)
+        self.assertCountEqual(objects, records + frame + submission + OF_A_RUN)
 
     def test_the_policies_are_the_rows_of_the_contract_for_the_pods_that_exist(self):
         text = (CHART.parents[1] / "docs/tre-airlock.md").read_text()
@@ -168,6 +171,8 @@ class AirlockRecordsTest(unittest.TestCase):
         protected = [m for m in self.manifests if "argocd.argoproj.io/sync-options" in m["metadata"].get("annotations", {})]
         self.assertTrue(all(m["metadata"]["annotations"]["argocd.argoproj.io/sync-options"] == PROTECTED for m in protected))
         frame = {("Namespace", "tre-airlock"), ("Namespace", "tre-run"), ("CiliumNetworkPolicy", "default-deny"), ("ResourceQuota", "tre-run")}
+        # Nobody can mount or read anything of these. They say what a run is, as long as the namespace is there.
+        frame |= {(kind, name) for kind, _, name in OF_A_RUN if kind not in ("CiliumNetworkPolicy", "ServiceAccount")}
         claims = {"airlock-postgres-data": "30Gi", "airlock-backup": "120Gi"}
         self.assertEqual({(m["kind"], m["metadata"]["name"]) for m in protected} - frame, {("PersistentVolumeClaim", name) for name in claims})
         for name, size in claims.items():

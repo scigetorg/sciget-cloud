@@ -199,6 +199,8 @@ spec:
         - matchLabels:
             k8s:io.kubernetes.pod.namespace: tre-airlock
             app: airlock-controller
+        # Every pod of the namespace, which is every run.
+        - matchLabels: { k8s:io.kubernetes.pod.namespace: tre-run }
         {{- end }}
       toPorts:
         - ports: [{ port: "5432", protocol: TCP }]

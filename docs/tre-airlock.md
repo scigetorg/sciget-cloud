@@ -1854,6 +1854,16 @@ stays, and its times go on. When the airlock is on again, see [Turn on](#turn-on
 gets it, one in review can be decided, and an approval whose window is open is good again. What stays may be
 deleted by hand once `tre-run` is empty, and the records only when nobody needs them.
 
+Two things about deleting by hand:
+
+- **While a pod is left, neither the PodTemplate nor `tre-run` may go.** Without the template the policies refuse
+  every change of a pod, so Kubernetes cannot remove its finalizer, and pod and namespace stay. To write the
+  template again helps, or to delete the binding `tre-run-pods`.
+- **When both policies were deleted, restart the API servers before the airlock is turned on again.** Kubernetes
+  stops following the PodTemplates with the last policy that has one as its parameter, and begins no more when
+  there is one again (seen in 1.30 and 1.37). It then compares with the template from before. As soon as that is
+  another one, every run is refused.
+
 ### Load data
 
 Announce it: the database restarts, which ends the connections of all sessions. With the airlock on, a load as

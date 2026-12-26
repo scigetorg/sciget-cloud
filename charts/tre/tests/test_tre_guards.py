@@ -129,6 +129,13 @@ REFUSED = [
     ("useExistingSecrets", "false", "useExistingSecrets"),
     *((f"airlock.{name}", value, name) for name in ("enabled", "drain") for value in ("false", "true", 1)),
     *((f"airlock.{name}", value, name) for name in ("dataSize", "backupSize") for value in ("", "500Mi", "20G", "20", 20, "20Gi\n")),
+    *(("airlock.run.maxSeconds", value, "maxSeconds") for value in (59, 14401, 0, -3600, 3600.5, "3600", "", 2**63, True)),
+    *((f"airlock.run.resources.limits.{name}", DELETE, f"missing property '{name}'") for name in ("cpu", "memory", "ephemeral-storage")),
+    ("airlock.run.resources.limits", DELETE, "missing property 'limits'"),
+    *((f"airlock.run.resources.{resource}", value, f"airlock.run.resources.{resource} must be a positive quantity") for resource, value in (
+        ("limits.cpu", 0), ("limits.cpu", "0m"), ("limits.cpu", -1), ("limits.memory", "0Gi"), ("limits.ephemeral-storage", "0Gi"), ("requests.memory", "0Gi"))),
+    *((f"airlock.run.resources.{resource}", value, "does not match pattern") for resource, value in (
+        ("limits.cpu", "1x"), ("limits.memory", "-1Gi"), ("limits.ephemeral-storage", "ten"), ("requests.memory", ""))),
     # More than the guard can multiply and Kubernetes can hold.
     *((f"airlock.{name}", value, name) for name in ("dataSize", "backupSize") for value in ("1000000000Gi", "1000000Ti", "8796093022208Ti")),
     # The hub calculates with these.
@@ -189,7 +196,7 @@ NO_SCHEMA = "--skip-schema-validation"
 # do without them, or because that is how an operator replaces a default.
 OPTIONAL = re.compile(
     r"nodeSelector|secrets|identityProvider\.podLabels\..+"
-    r"|postgres\.resources\..+|session\.\w+\.resources\.requests(\..+)?"
+    r"|postgres\.resources\..+|(session\.\w+|airlock\.run)\.resources\.requests(\..+)?"
 )
 
 
@@ -361,7 +368,7 @@ class GuardTest(unittest.TestCase):
         self.assertGreater(set(UNKNOWN), {"extraEnv", "session.desktop.extraEnv", "identityProvider.extraEnv"})
         expected = render(VALID_VALUES)
         # A guard refuses a name under airlock, see below.
-        for path in set(UNKNOWN) - {"airlock.extraEnv"}:
+        for path in {path for path in UNKNOWN if not path.startswith("airlock.")}:
             with self.subTest(path=path):
                 values = changed(path, {"X": "- first: second"})
                 self.assertIn("extraEnv", helm_template(values).stderr)
@@ -491,7 +498,7 @@ class GuardTest(unittest.TestCase):
 
     def test_no_other_name_under_airlock_renders(self):
         """Those of docs/tre-airlock.md come with the unit that uses them. On or off, with the schema or without it."""
-        for name, value in {"domain": "", "reviewers": [], "run": {},
+        for name, value in {"domain": "", "reviewers": [], "image": "x",
                             "extraEnv": {}, "secrets": {"x": "PLAINTEXT"}, "Enabled": None}.items():  # fmt: skip
             for enabled in (True, False):
                 with self.subTest(name=name, enabled=enabled):
@@ -501,6 +508,24 @@ class GuardTest(unittest.TestCase):
                     self.assertIn(f"airlock has keys that this version of the chart does not know: {name}", result.stderr)
                     self.assertNotIn("PLAINTEXT", result.stderr)
                     self.assertNotEqual(helm_template(values).returncode, 0, "the chart rendered with the schema")
+
+    def test_a_run_takes_two_settings_and_three_resources(self):
+        for path, message in (
+            ("", "airlock.run has keys that this version of the chart does not know: more"), ("resources.", "airlock.run.resources may have requests and limits only"),
+            ("resources.requests.", "airlock.run.resources.requests may have cpu, memory and ephemeral-storage only"),
+            ("resources.limits.", "airlock.run.resources.limits may have cpu, memory and ephemeral-storage only"),
+        ):  # fmt: skip
+            for enabled in (True, False):
+                with self.subTest(path=path, enabled=enabled):
+                    values = changed(f"airlock.run.{path}more", "1Gi", changed("airlock.enabled", enabled))
+                    self.assertIn(message, helm_template(values, NO_SCHEMA).stderr)
+                    self.assertNotEqual(helm_template(values).returncode, 0, "the chart rendered with the schema")
+
+    def test_a_run_needs_all_three_limits(self):
+        for name in ("cpu", "memory", "ephemeral-storage"):
+            for enabled in (True, False):
+                values = changed(f"airlock.run.resources.limits.{name}", DELETE, changed("airlock.enabled", enabled))
+                self.assertIn(f"airlock.run.resources.limits.{name} must be set, so that one session or run cannot take a node", helm_template(values, NO_SCHEMA).stderr)
 
     def test_the_airlock_only_with_the_synthetic_classification(self):
         real = VALID_VALUES | {"dataClassification": "sensitive"}

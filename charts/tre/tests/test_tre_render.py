@@ -757,7 +757,7 @@ class AirlockFrameTest(unittest.TestCase):
         cls.off = render(VALID_VALUES)
         cls.on = render(VALID_VALUES | {"airlock": {"enabled": True}})
         cls.added = [m for m in cls.on if m not in cls.off]
-        # The rest is of the later units, see test_tre_airlock_records.py and test_tre_airlock_submission.py.
+        # The rest is of the later units, see test_tre_airlock_records.py, test_tre_airlock_submission.py and test_tre_airlock_job.py.
         cls.frame = [m for m in cls.added if m["kind"] in ("Namespace", "ResourceQuota") or m["metadata"]["name"] == "default-deny"]
 
     def test_off_renders_nothing_of_it(self):

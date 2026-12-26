@@ -312,6 +312,20 @@ class AppsTest(unittest.TestCase):
         for value in ("true", 1, {}):
             self.refused({"airlock": {"enabled": True, "drain": value}}, "tre.airlock.drain must be true or false")
 
+    def test_the_limits_of_a_run_are_forwarded(self):
+        airlock = {"enabled": True, "run": {"maxSeconds": 600, "resources": {"requests": {"cpu": 1}, "limits": {"cpu": "2", "memory": "3Gi", "ephemeral-storage": "4Gi"}}}}
+        app = application(helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"airlock": airlock}}), "tre")
+        self.assertEqual(yaml.safe_load(chart_source(app)["helm"]["values"])["airlock"], airlock)
+        for run, message in (
+            ("x", "tre.airlock.run must be a map"), ({"resources": []}, "tre.airlock.run.resources must be a map"),
+            ({"resources": {"limits": 1}}, "tre.airlock.run.resources.limits must be a map"), ({"resources": {"requests": False}}, "tre.airlock.run.resources.requests must be a map"),
+            ({"secrets": "x"}, "tre.airlock.run has keys that charts/tre does not know: secrets"),
+            ({"resources": {"claims": []}}, "tre.airlock.run.resources has keys that charts/tre does not know: claims"),
+            ({"resources": {"requests": {"x": 1}}}, "tre.airlock.run.resources.requests has keys that charts/tre does not know: x"),
+            ({"resources": {"limits": {"example.org/x": 1}}}, "tre.airlock.run.resources.limits has keys that charts/tre does not know: example.org/x"),
+        ):  # fmt: skip
+            self.refused({"airlock": {"enabled": True, "run": run}}, message)
+
     def test_the_airlock_takes_no_other_name(self):
         for tre in (True, False):
             for enabled in (True, False):

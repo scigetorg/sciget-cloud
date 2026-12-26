@@ -2,8 +2,9 @@
 """Integration check: the frame of the airlock in k3s with Cilium, and what runs in it.
 
 Applies what the chart renders for the airlock and asks a real API server and a
-real Cilium: no Job and no pod is admitted to `tre-run`, and no pod of the two
-namespaces connects to anything or is reached. The database of the records starts
+real Cilium: no Job and no pod is admitted to `tre-run`, not even a run as it is written
+(verify_airlock_job.py has the rest of that), and no pod of the two namespaces connects to
+anything or is reached, but one in `tre-run` to the TRE database while the airlock is on. The database of the records starts
 and gets a backup, and only the backup and the controller reach it. The controller takes a
 submission from the TRE database into the records, and reaches nothing else. Then it turns
 the airlock off, as Argo CD would, and asks the same again, and on again, with the records
@@ -12,7 +13,7 @@ Last it deletes the default denies, and what was refused must work, or the refus
 above showed nothing.
 
 Runs the oldest and the newest supported version side by side, each in one
-container. Needs Docker and Helm. Contract: docs/tre-airlock.md, units 1 to 3.
+container. Needs Docker and Helm. Contract: docs/tre-airlock.md, units 1 to 3 and 4b.
 """
 import contextlib
 import json
@@ -145,13 +146,36 @@ def expect_refused(k3s, manifest, reason):
         raise AssertionError(f"{manifest['kind']} in {manifest['metadata']['namespace']}: expected {reason!r}, got {output}")
 
 
-def nothing_is_admitted(k3s):
+def as_written():
+    """The Job of a run, and its pod created directly, from what the chart renders."""
+    manifests = render(VALID_VALUES | {"airlock": {"enabled": True}})
+    [template] = [m["template"] for m in manifests if m["kind"] == "PodTemplate"]
+    names = ("database", "generation", "reader", "reader-password", "writer", "writer-password", "entrypoint", "code")
+    inner = {"labels": template["metadata"]["labels"] | {"tre-airlock/execution": "x"}, "annotations": {f"tre-airlock/{name}": "x" for name in names}}
+    metadata = {"name": "refused", "namespace": "tre-run"}
+    limits = {"backoffLimit": 0, "completions": 1, "parallelism": 1, "activeDeadlineSeconds": template["spec"]["activeDeadlineSeconds"] + 900}
+    return [
+        {"apiVersion": "batch/v1", "kind": "Job", "metadata": metadata, "spec": limits | {"template": {"metadata": inner, "spec": template["spec"]}}},
+        {"apiVersion": "v1", "kind": "Pod", "metadata": metadata | inner, "spec": template["spec"]},
+    ]  # fmt: skip
+
+
+def nothing_is_admitted(k3s, policies=False):
+    """With the admission policies, the quota refuses only what they let through."""
     k3s.expect_quota(NOTHING)
     metadata = {"name": "refused", "namespace": "tre-run"}
-    template = {"spec": pod("x", "tre-run")["spec"]}
-    expect_refused(k3s, pod("refused", "tre-run"), "exceeded quota: tre-run, requested: pods=1")
-    expect_refused(k3s, {"apiVersion": "batch/v1", "kind": "Job", "metadata": metadata, "spec": {"template": template}},
-                   "exceeded quota: tre-run, requested: count/jobs.batch=1")  # fmt: skip
+    others = [{"apiVersion": "batch/v1", "kind": "Job", "metadata": metadata, "spec": {"template": {"spec": pod("x", "tre-run")["spec"]}}}, pod("refused", "tre-run")]
+    for manifest, kind, counted in zip(others, ("jobs", "pods"), ("count/jobs.batch", "pods")):
+        by_policy = f"ValidatingAdmissionPolicy 'tre-run-{kind}' with binding 'tre-run-{kind}' denied request: "
+        if policies:
+            k3s.until(f"the policy for {kind} is in force", lambda deadline: by_policy in k3s.run(
+                "kubectl", "create", "--dry-run=server", "-f", "-", stdin=yaml.safe_dump(manifest), deadline=deadline)[1], seconds=60)  # noqa: B023  # fmt: skip
+        expect_refused(k3s, manifest, by_policy if policies else f"exceeded quota: tre-run, requested: {counted}=1")
+    if policies:
+        job, direct = as_written()
+        expect_refused(k3s, job, "exceeded quota: tre-run, requested: count/jobs.batch=1")
+        there = "serviceaccount/tre-run\n" in k3s.kubectl("-n", "tre-run", "get", "serviceaccounts", "-o", "name")
+        expect_refused(k3s, direct, "exceeded quota: tre-run, requested: pods=1" if there else 'serviceaccount "tre-run" not found')
     expect_refused(k3s, {"apiVersion": "v1", "kind": "Secret", "metadata": metadata}, "exceeded quota: tre-run, requested: secrets=1")
     claim = {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Mi"}}}
     expect_refused(k3s, {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": metadata, "spec": claim},
@@ -334,6 +358,16 @@ def claims(k3s):
     return {claim["metadata"]["name"]: (claim["metadata"]["uid"], claim["spec"].get("volumeName")) for claim in listed}
 
 
+def reaches_the_tre_database(k3s):
+    """Whether the probe of tre-run does, at the address of the pod and at that of the Service."""
+    addresses = [k3s.address("tre-postgres-0", "tre-data"), k3s.kubectl("-n", "tre-data", "get", "service", "tre-postgres", "-o", "jsonpath={.spec.clusterIP}")]
+    found = {k3s.kubectl("-n", "tre-run", "exec", "probe", "--", "sh", "-c",
+                         f"if nc -w 3 {address} 5432 </dev/null >/dev/null 2>&1; then echo connected; else echo refused; fi").strip() for address in addresses}  # fmt: skip
+    if len(found) != 1 or not found <= {"connected", "refused"}:
+        raise AssertionError(f"the probe of tre-run and the TRE database: {found}")
+    return found == {"connected"}
+
+
 def turn_off(k3s, manifests, others):
     """Argo CD deletes what is no longer rendered, unless it says Prune=false, and applies the others."""
     for m in reversed(manifests):
@@ -385,13 +419,18 @@ def verify(image, cilium):
         a_submission_arrives(k3s, "SELECT 1")
         backup = records_work(k3s)
         expect_sealed(k3s)
+        nothing_is_admitted(k3s, policies=True)
+        if not reaches_the_tre_database(k3s):
+            raise AssertionError("a pod of tre-run does not reach the TRE database")
         volumes = claims(k3s)
         if set(volumes) != {"airlock-postgres-data", "airlock-backup"}:
             raise AssertionError(f"not the two claims: {volumes}")
 
         turn_off(k3s, [*frame, *records], data_off)
-        nothing_is_admitted(k3s)
+        nothing_is_admitted(k3s, policies=True)
         expect_sealed(k3s)
+        if reaches_the_tre_database(k3s):
+            raise AssertionError("a pod of tre-run reaches the TRE database with the airlock off")
         start(k3s, [*data, *records])
         kept = psql(k3s, "airlock", "SELECT encode(sha256, 'hex') FROM airlock.backup")
         if backup not in kept:
@@ -402,6 +441,8 @@ def verify(image, cilium):
 
         for namespace in NAMESPACES:
             k3s.kubectl("-n", namespace, "delete", "ciliumnetworkpolicy", "default-deny")
+        # It is for every pod of the namespace, so it denies the rest by itself.
+        k3s.kubectl("-n", "tre-run", "delete", "ciliumnetworkpolicy", "run")
         k3s.until("all connections work without the default denies", lambda deadline: all(connections(k3s, deadline).values()), seconds=60)
     return f"OK: the frame of the airlock holds, a submission arrives and the records stay in {image.partition('@')[0]} with Cilium {cilium}, on, off and on again."
 
