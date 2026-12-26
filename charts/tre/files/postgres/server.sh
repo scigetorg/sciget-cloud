@@ -69,14 +69,14 @@ run_sql() {
     --host=/var/run/postgresql --username=postgres --dbname=tre --file="/opt/tre-postgres/$2" 2>&1
 }
 
-# The session roles with ALTER in a statement in the newest of the audit log, most often
+# The roles of sessions and runs with ALTER in a statement in the newest of the audit log, most often
 # first. The server puts a tab before every line that continues a record. A failed login
 # has a name that its sender chose, which has no room for all that is asked for here.
 who_ran_alter() {
   local files names
   mapfile -t files < <(ls -t "$audit"/audit-*.log 2>/dev/null | head -n 2)
   names=$(timeout 10 awk '
-    /^time=/ { who = / role=tre_s_[0-9a-f_]+ db=tre client=[^ ]+ LOG:  (statement|execute)/ ? substr($7, 6) : "" }
+    /^time=/ { who = / role=tre_[srw]_[0-9a-f_]+ db=tre client=[^ ]+ LOG:  (statement|execute)/ ? substr($7, 6) : "" }
     who && tolower($0) ~ /alter/ { count[who]++ }
     END { for (who in count) print count[who], who }' "${files[@]}" /dev/null |
     sort -rn | awk 'NR <= 5 { printf " %s", $2 }') || true

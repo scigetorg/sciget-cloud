@@ -86,11 +86,19 @@ def load():
         result.__dict__.update(attributes)
         return result
 
+    class InternalError_(Exception):
+        """With the text of the server where psycopg2 has it."""
+        diag = property(lambda self: types.SimpleNamespace(message_primary=str(self)))
+
     class LockNotAvailable(Exception):
         pass
 
+    class QueryCanceled(Exception):
+        pass
+
     psycopg2 = module(
-        "psycopg2", sql=module("psycopg2.sql"), errors=module("psycopg2.errors", LockNotAvailable=LockNotAvailable)
+        "psycopg2", sql=module("psycopg2.sql"),
+        errors=module("psycopg2.errors", LockNotAvailable=LockNotAvailable, QueryCanceled=QueryCanceled, InternalError_=InternalError_),
     )
     stubs = {
         "psycopg2": psycopg2,
@@ -317,11 +325,11 @@ def fake_database(test, broker, *roles, live=(), spent=(), airlock=False):
         disabled.append(role)
 
     nothing = mock.AsyncMock(return_value=[])
-    for name, replacement in (
-        ("_run", lambda work: work(cursor)), ("_disable", disable),
-        ("cancel_overdue", nothing),
+    for place, name, replacement in (
+        (broker, "_run", lambda work: work(cursor)), (tre_db, "disable_role", disable),
+        (broker, "cancel_overdue", nothing),
     ):
-        patch = mock.patch.object(broker, name, replacement)
+        patch = mock.patch.object(place, name, replacement)
         patch.start()
         test.addCleanup(patch.stop)
     return disabled
@@ -635,7 +643,7 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(tre_db, "sql", composed), mock.patch.object(tre_db.time, "sleep"), \
                 mock.patch.object(tre_db, "SETTLE_SECONDS", 0):  # fmt: skip
             cursor.execute.side_effect = execute_with(2)
-            tre_db.SessionBroker._disable(cursor, "r")
+            tre_db.disable_role(cursor, "r")
             terminated = [c for c in cursor.execute.call_args_list if "pg_terminate_backend" in str(c.args[0])]
             self.assertEqual(len(terminated), 4)
             self.assertEqual(cursor.connection.rollback.call_count, 2)
@@ -644,7 +652,77 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(tre_db, "LOCK_SECONDS", -1):
                 cursor.execute.side_effect = execute_with(1)
                 with self.assertRaisesRegex(RuntimeError, "r is locked by another transaction"):
-                    tre_db.SessionBroker._disable(cursor, "r")
+                    tre_db.disable_role(cursor, "r")
+
+    def altering(self, *outcomes):
+        """A cursor whose ALTER ROLE has these outcomes, one after the other, on a role without connections."""
+        outcomes, cursor = list(outcomes), mock.Mock(altered=0)
+        cursor.fetchone.return_value = (0,)
+
+        def execute(statement, *arguments):
+            if not isinstance(statement, str):
+                cursor.altered += 1
+                if outcome := outcomes.pop(0):
+                    raise outcome
+
+        cursor.execute.side_effect = execute
+        for place, name, value in ((tre_db, "sql", mock.Mock(SQL=mock.Mock(), Identifier=mock.Mock())), (tre_db.time, "sleep", mock.Mock()), (tre_db, "SETTLE_SECONDS", 0)):
+            patch = mock.patch.object(place, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        return cursor
+
+    def test_only_a_role_that_somebody_changed_meanwhile_is_tried_again(self):
+        """Both have the code XX000, which is that of every internal error."""
+        errors = tre_db.psycopg2.errors
+        cursor = self.altering(errors.InternalError_("tuple concurrently updated"), errors.LockNotAvailable(), None)
+        tre_db.disable_role(cursor, "r")
+        self.assertEqual(cursor.altered, 3)
+        for text in ("cache lookup failed for role 1", "tuple concurrently deleted", "x: tuple concurrently updated", ""):
+            for seconds in (None, 3):
+                cursor = self.altering(errors.InternalError_(text), None)
+                with self.assertRaisesRegex(errors.InternalError_, f"^{text}$"):
+                    tre_db.disable_role(cursor, "r", seconds)
+                self.assertEqual(cursor.altered, 1)
+
+    async def test_an_error_that_is_not_the_lock_is_reported_at_the_end_of_a_session(self):
+        """On both ways of the hub: the user stops the session, and the reaper finds it."""
+        errors = tre_db.psycopg2.errors
+        broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
+        role = tre_db.role_prefix("alice") + "_0123abcd"
+        for error, text in ((errors.InternalError_, "cache lookup failed for role 1"), (errors.QueryCanceled, "canceling statement due to user request")):
+            with self.subTest(text):
+                cursor = self.altering(error(text), None)
+                with mock.patch.object(broker, "_run", lambda work: work(cursor)), mock.patch.object(broker, "_live_roles", lambda *_: [role]):  # noqa: B023
+                    with self.assertRaisesRegex(error, text):
+                        await broker.close_session("alice")
+                self.assertEqual(cursor.altered, 1)
+                cursor = self.altering(error(text), None)
+                cursor.fetchall.side_effect = [[(role, True, True)], []]
+                with mock.patch.object(broker, "_run", lambda work: work(cursor)), mock.patch.object(broker, "cancel_overdue", mock.AsyncMock(return_value=[])), \
+                        self.assertLogs("JupyterHub.tre", "ERROR") as logged:  # fmt: skip  # noqa: B023
+                    self.assertEqual(await broker.reap(mock.AsyncMock(return_value=set())), {})
+                self.assertEqual(cursor.altered, 1)
+                self.assertIn(text, logged.output[0])
+
+    def test_the_time_for_a_role_is_one_for_all_attempts(self):
+        """Each statement gets what the ones before it left. The last one ends by that, and the role counts as locked."""
+        clock = [100.0]
+        cursor = self.altering(None)
+        given = []
+
+        def execute(statement, *arguments):
+            if "statement_timeout" in str(statement):
+                given.append(arguments[0][0])
+            if not isinstance(statement, str):
+                cursor.altered += 1
+                clock[0] += 0.75
+                raise tre_db.psycopg2.errors.QueryCanceled if clock[0] >= 103 else tre_db.psycopg2.errors.LockNotAvailable
+
+        cursor.execute.side_effect = execute
+        with mock.patch.object(tre_db.time, "monotonic", lambda: clock[0]), self.assertRaisesRegex(RuntimeError, "r is locked"):
+            tre_db.disable_role(cursor, "r", 3)
+        self.assertEqual(given, ["3000ms", "2250ms", "1500ms", "750ms"])
 
     def test_a_role_without_connections_is_done_only_after_late_logins_would_show(self):
         """A login that was let in just before NOLOGIN may appear a moment after it."""
@@ -655,7 +733,7 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(tre_db.time, "monotonic", lambda: next(clock) / 10), \
                 mock.patch.object(tre_db, "SETTLE_SECONDS", 0.3):  # fmt: skip
             cursor.fetchone.side_effect = [(0,), (1,), (0,), (0,)]
-            tre_db.SessionBroker._disable(cursor, "r")
+            tre_db.disable_role(cursor, "r")
         self.assertEqual(cursor.fetchone.call_count, 3)
         ended = [c for c in cursor.execute.call_args_list if "pg_terminate_backend" in str(c.args[0])]
         self.assertEqual(len(ended), 4)
@@ -675,10 +753,10 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(tre_db, "TERMINATE_SECONDS", -1), \
                 mock.patch.object(tre_db, "SETTLE_SECONDS", 0):  # fmt: skip
             cursor.fetchone.side_effect = [(0,)]
-            tre_db.SessionBroker._disable(cursor, "r")
+            tre_db.disable_role(cursor, "r")
             cursor.fetchone.side_effect = [(1,)] * 9
             with self.assertRaisesRegex(RuntimeError, "r still has 1 open"):
-                tre_db.SessionBroker._disable(cursor, "r")
+                tre_db.disable_role(cursor, "r")
 
 
 class ReaperTest(unittest.IsolatedAsyncioTestCase):

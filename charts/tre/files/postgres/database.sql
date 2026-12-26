@@ -29,7 +29,8 @@ GRANT EXECUTE ON FUNCTION pg_ls_tmpdir() TO tre_broker;
 CREATE OR REPLACE FUNCTION public.refuse_to_sessions() RETURNS event_trigger
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
-  IF starts_with(session_user, 'tre_s_') THEN
+  -- The runs of the airlock too.
+  IF session_user ~ '^tre_[srw]_' THEN
     RAISE insufficient_privilege USING MESSAGE = 'permission denied: a session cannot set default privileges';
   END IF;
 END $$;

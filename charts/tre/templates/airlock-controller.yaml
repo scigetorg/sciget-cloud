@@ -1,8 +1,9 @@
 {{- /* The controller of the export airlock, docs/tre-airlock.md. So far it takes submissions
-in, and nothing runs them. It gets its token and the Kubernetes API with the unit that starts runs. */ -}}
+in, and closes and removes the roles and rows of runs, of which there are none yet. It gets
+its token and the Kubernetes API with the unit that starts runs. */ -}}
 {{- if .Values.airlock.enabled }}
 {{- $scripts := dict }}
-{{- range $file := list "airlock_controller.py" "tre_db.py" }}
+{{- range $file := list "airlock_controller.py" "airlock_runs.py" "tre_db.py" }}
 {{- $_ := set $scripts $file ($.Files.Get (printf "files/%s" $file)) }}
 {{- end }}
 {{- $hub := .Values.jupyterhub.hub.image }}
@@ -39,6 +40,7 @@ data:
   config.json: |
     {{- dict
       "allowedUsers" .Values.allowedUsers
+      "statementTimeout" .Values.session.database.statementTimeout
       "tre" (dict "host" "tre-postgres.tre-data.svc.cluster.local" "port" 5432 "database" "tre")
       "records" (dict "host" "airlock-postgres.tre-airlock.svc.cluster.local" "port" 5432 "database" "airlock")
       | mustToPrettyJson | nindent 4 }}

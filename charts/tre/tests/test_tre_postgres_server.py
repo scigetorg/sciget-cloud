@@ -237,7 +237,7 @@ class ServerTest(unittest.TestCase):
     def test_all_sessions_end_when_the_catalogs_have_grown(self):
         log = "time=2026-01-01 00:00:00.000 UTC pid=7 session=6a.7 line=1 role={} db=tre client=192.0.2.7 LOG:  statement: {}\n"
         (self.audit / "audit-20260101T000000.log").write_text(
-            log.format("tre_s_a1", "SELECT 1") + log.format("tre_s_b1", "SELECT\n\talter role") + log.format("tre_owner", "ALTER TABLE x")
+            log.format("tre_s_a1", "SELECT 1") + log.format("tre_s_b1", "SELECT\n\talter role") * 2 + log.format("tre_r_c1", "ALTER ROLE x") + log.format("tre_owner", "ALTER TABLE x")
             # A login that failed, with a name that is meant to accuse another session.
             + log.format("tre_s_c db=tre client=a LOG:  alter", "").replace("LOG:  statement: ", "FATAL:  no such role"))
         process = self.start()
@@ -253,7 +253,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.ran(), ["end_sessions.sql", "reclaim_catalogs.sql"])
         errors = self.stop(process)
         self.assertIn("the shared catalogs grew from 10 to 74 MiB (limit 64 more). Ended every research session, 2 roles."
-                      " These ran ALTER, which is only a hint: tre_s_b1, see docs/tre-hub.md\n", errors)  # fmt: skip
+                      " These ran ALTER, which is only a hint: tre_s_b1 tre_r_c1, see docs/tre-hub.md\n", errors)  # fmt: skip
         self.assertEqual(errors.count("Ended every research session"), 2)
 
     def test_sessions_that_could_not_be_ended_are_tried_again(self):

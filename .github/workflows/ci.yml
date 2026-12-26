@@ -92,7 +92,7 @@ jobs:
         run: python3 charts/tre/tests/verify_airlock_frame.py
       - name: Verify the records of the TRE airlock, their backup and a restore
         run: python3 charts/tre/tests/verify_airlock_records.py
-      - name: Verify submissions to the TRE airlock, their budget and the controller
+      - name: Verify the TRE airlock in the database, submissions, loads and runs, and its controller
         run: python3 charts/tre/tests/verify_airlock_tre_db.py
       - name: Verify Helm renders for all example clusters
         run: |

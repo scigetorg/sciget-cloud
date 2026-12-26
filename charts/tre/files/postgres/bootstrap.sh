@@ -58,11 +58,15 @@ pg_ctl --pgdata="$data" --wait --timeout=300 --options="\
 export PGHOST=/var/run/postgresql PGUSER=postgres
 psql --no-psqlrc --quiet --set=ON_ERROR_STOP=1 --dbname=postgres --file="$sql/roles.sql"
 psql --no-psqlrc --quiet --set=ON_ERROR_STOP=1 --dbname=tre --file="$sql/database.sql"
+# One transaction: a start that is interrupted leaves no fixture without its generation of
+# the data, and an airlock that is all on or all off.
+files=()
 if [ "$TRE_TEST_FIXTURE" = true ]; then
-  psql --no-psqlrc --quiet --set=ON_ERROR_STOP=1 --dbname=tre --file="$sql/fixture.sql"
+  files+=(--file="$sql/fixture.sql")
 fi
-airlock=airlock_off.sql
 if [ "${TRE_AIRLOCK:-}" = true ]; then
-  airlock=airlock.sql
+  files+=(--file="$sql/airlock.sql")
+else
+  files+=(--file="$sql/airlock_off.sql")
 fi
-psql --no-psqlrc --quiet --set=ON_ERROR_STOP=1 --single-transaction --dbname=tre --file="$sql/$airlock"
+psql --no-psqlrc --quiet --set=ON_ERROR_STOP=1 --single-transaction --dbname=tre "${files[@]}"

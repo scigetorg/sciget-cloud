@@ -10,12 +10,23 @@ from dataclasses import dataclass
 CHART = pathlib.Path(__file__).resolve().parents[1]
 
 
-def docker(*args, **kwargs):
+# Seconds for one docker command. The longest are the scripts of verify_postgres.py.
+DOCKER_DEADLINE = 300
+
+
+def docker(*args, timeout=DOCKER_DEADLINE, **kwargs):
     """Run docker and return its output, stderr included."""
     return subprocess.run(
         ["docker", *map(str, args)],
-        text=True, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs,
+        text=True, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout, **kwargs,
     ).stdout  # fmt: skip
+
+
+def clean_up(*commands):
+    """Each of these docker commands, whatever becomes of the others."""
+    for command in commands:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            subprocess.run(["docker", *command], capture_output=True, check=False, timeout=60)
 
 
 def make_readable(root):
@@ -36,17 +47,20 @@ class Server:
     files: pathlib.Path
     settings: pathlib.Path  # the environment of the bootstrap, a line for each variable
     bootstrap_log: str
-    data: str  # the name of the data volume
-    temp: str  # the name of the volume for temporary files
+    # Names of volumes
+    data: str
+    audit: str
+    temp: str  # for temporary files
+    socket: str  # only for the superuser
     bootstrap: list  # docker run arguments for one more bootstrap on the volumes
     start: list  # and for one more server
 
 
 @contextlib.contextmanager
-def postgres(image, passwords):
+def postgres(image, passwords, audit_size="128m"):
     """Bootstrap twice, start the server and yield it on its own network."""
     run = f"tre-verify-{uuid.uuid4().hex[:8]}"
-    data, audit, temp, tls = (f"{run}-{part}" for part in ("data", "audit", "temp", "tls"))
+    data, audit, temp, tls, socket = (f"{run}-{part}" for part in ("data", "audit", "temp", "tls", "socket"))
     settings = passwords | {
         "TRE_DATA_CLASSIFICATION": "synthetic-and-open-only",
         "TRE_TEST_FIXTURE": "true",
@@ -61,7 +75,7 @@ def postgres(image, passwords):
         server_args = [
             "--user", "999:999", "--cap-drop", "ALL", "--read-only",
             "--security-opt", "no-new-privileges", "--entrypoint", "bash",
-            "--tmpfs", "/var/run/postgresql:uid=999,mode=0775", "--tmpfs", "/tmp",
+            "-v", f"{socket}:/var/run/postgresql", "--tmpfs", "/tmp",
             "-v", f"{data}:/var/lib/postgresql/data",
             "-v", f"{audit}:/var/log/tre-audit",
             "-v", f"{tls}:/etc/tre-postgres-tls:ro",
@@ -74,7 +88,9 @@ def postgres(image, passwords):
                 docker("volume", "create", volume)
             # Small and separate, so that a test can fill it.
             docker("volume", "create", "--opt", "type=tmpfs", "--opt", "device=tmpfs",
-                   "--opt", "o=size=128m,uid=999,gid=999", audit)  # fmt: skip
+                   "--opt", f"o=size={audit_size},uid=999,gid=999", audit)  # fmt: skip
+            # Empty again at each start, unless a test shares it.
+            docker("volume", "create", "--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt", "o=uid=999,mode=0775", socket)
             # Owned as fsGroup leaves a volume.
             docker("volume", "create", "--opt", "type=tmpfs", "--opt", "device=tmpfs",
                    "--opt", "o=size=64m,gid=999,mode=2775", temp)  # fmt: skip
@@ -102,7 +118,6 @@ def postgres(image, passwords):
             docker("run", "-d", "--name", run, "--network", run, "--network-alias",
                    "tre-postgres.tre-data.svc.cluster.local", *start)  # fmt: skip
             wait_until_ready(run)
-            yield Server(run, run, files, environment, log, data, temp, bootstrap, start)
+            yield Server(run, run, files, environment, log, data, audit, temp, socket, bootstrap, start)
         finally:
-            for command in (["rm", "-fv", run, f"{run}-hold"], ["volume", "rm", data, audit, temp, tls], ["network", "rm", run]):
-                subprocess.run(["docker", *command], capture_output=True, check=False)
+            clean_up(["rm", "-fv", run, f"{run}-hold"], ["volume", "rm", data, audit, temp, tls, socket], ["network", "rm", run])
