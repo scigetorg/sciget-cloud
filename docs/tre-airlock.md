@@ -440,7 +440,9 @@ again at the next look. Two things come on top: after a role was closed, the che
 login appears, and the ordinary reads of `pg_roles` and `pg_stat_activity`, which end after 5 seconds each. If
 connections are left after the close, the reaper waits for their end for what is left of the 3 seconds, or for that
 half second if it is longer. A role that is open and more than an hour past its deadline can be closed and dropped
-in one look, with up to 3 seconds of waiting for each.
+in one look, with up to 3 seconds of waiting for each. Postgres timeouts round up to at least one millisecond, and
+the last check for a remaining connection can follow the allowance by one polling interval of 0.2 seconds. If the
+database cannot list the roles or recheck one after an error, the rest of that batch waits for the next look.
 
 A run that ended before its deadline is closed by the [sweep](#the-controller), because only the
 records can tell.
@@ -1302,7 +1304,8 @@ in, the call of `take_in` is the proof.
 lists the connections of other main loops, which have another `application_name` than that of a reaper. Then it
 proves the lock, so nobody in the list is the holder. Only then it ends those in the list, by process ID and start
 time, and waits until they are gone. If another main loop is there after that, its pass ends. So a former holder
-that comes late ends nothing of the next one. A main loop connects only in a pass, and reads the records before it
+that comes late ends nothing of the next one. The warning in the log reports what the call that ends a connection
+confirmed, and the new count alone decides whether the pass continues. A main loop connects only in a pass, and reads the records before it
 writes. So a former holder writes nothing there once the next one has begun, and what it still does between its
 last proof and that moment is harmless: it is as if the lock had changed hands that moment later.
 
