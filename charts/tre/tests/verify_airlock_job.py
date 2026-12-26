@@ -6,12 +6,13 @@ with each field changed, added or left out, and for the same in a pod, and expec
 one form is admitted. Then it runs programs, good and bad ones, against the chart's TRE database
 with the generated test data, and reads their evidence with the chart's parser.
 
-The controller cannot start a run yet. So this test makes the Role of the contract and a quota
-of its own, and starts the Jobs with that Role. The pod of the controller only sleeps here, and
-makes the roles of each run with the chart's code when the test asks. There are no records.
+The Jobs start with the chart's Role, and the quota is the test's own, because more of them run at
+the same time than the chart allows. The pod of the controller only sleeps here, and makes the roles
+of each run with the chart's code when the test asks. There are no records.
+verify_airlock_controller.py has the controller at work.
 
 Runs the oldest and the newest supported version side by side, as verify_airlock_frame.py does.
-Needs Docker and Helm. Contract: docs/tre-airlock.md, unit 4b.
+Needs Docker and Helm. Contract: docs/tre-airlock.md, units 4b and 4c.
 """
 import contextlib
 import copy
@@ -33,19 +34,13 @@ import yaml
 from docker_postgres import docker
 from test_tre_hub_files import FILES
 from tre_render import VALID_VALUES, render
-from verify_airlock_frame import BUSYBOX, NOTHING, VERSIONS, cluster, expect_refused, made_by_others, pod, start, within
+from verify_airlock_frame import BUSYBOX, VERSIONS, cluster, expect_refused, made_by_others, pod, quota_of, start, within
 
 sys.path.insert(0, str(FILES))
 import airlock_evidence
 
 CONTROLLER = "system:serviceaccount:tre-airlock:airlock-controller"
-# docs/tre-airlock.md, "Kubernetes permissions", word for word.
-ROLE = [
-    {"apiGroups": ["batch"], "resources": ["jobs"], "verbs": ["create", "get", "list", "delete"]},
-    {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list"]},
-    {"apiGroups": [""], "resources": ["podtemplates"], "resourceNames": ["tre-run"], "verbs": ["get"]},
-]
-QUOTA = NOTHING | {"pods": "30", "count/jobs.batch": "30"}
+QUOTA = {"pods": "30", "count/jobs.batch": "30", "secrets": "0", "persistentvolumeclaims": "0"}
 # Small, so that many runs fit on one node.
 RESOURCES = {"requests": {"cpu": "10m", "memory": "64Mi"}, "limits": {"cpu": "1", "memory": "512Mi", "ephemeral-storage": "200Mi"}}
 SECONDS = 600
@@ -57,7 +52,7 @@ FROM {hub}
 COPY --from=postgres /usr/lib/postgresql/16/bin/psql /usr/local/bin/
 COPY --from=postgres /usr/lib/*-linux-gnu/libpq.so.5* /usr/local/lib/
 USER root
-RUN ldconfig
+RUN ldconfig && mkdir -p /opt/conda/bin && ln -s "$(command -v python3)" /opt/conda/bin/python3
 USER jovyan
 """
 # In code, outputs and errors of the runs: nowhere in a log of Kubernetes or in an event.
@@ -1005,7 +1000,7 @@ def verify(image, cilium, archive, session):
     def rendered(session_image):
         # The nodeSelector is a part of the pod as well.
         values = VALID_VALUES | {
-            "image": session_image, "airlock": {"enabled": True, "run": {"maxSeconds": SECONDS, "resources": RESOURCES}},
+            "image": session_image, "airlock": {"enabled": True, "drain": True, "run": {"maxSeconds": SECONDS, "resources": RESOURCES}},
             "session": {"nodeSelector": {"kubernetes.io/os": "linux"}}, "dataClassification": "synthetic-and-open-only", "postgres": {"testFixture": True},
         }  # fmt: skip
         # Without cert-manager, the hub and the records.
@@ -1028,25 +1023,20 @@ def verify(image, cilium, archive, session):
                 m["spec"]["template"]["spec"]["containers"][0]["command"] = ["sleep", "infinity"]
         starting = pool.submit(start, k3s, manifests)
 
-        # As it is shipped: nobody may create a Job, and the quota refuses even the pod as written.
+        # While the airlock drains, the quota refuses even the pod as written, and the Job of the controller itself.
         somebody = pod("x", "tre-run")
         in_a_job = {"apiVersion": "batch/v1", "kind": "Job", "metadata": somebody["metadata"], "spec": {"template": {"spec": somebody["spec"]}}}
         for kind, manifest in (("pods", somebody), ("jobs", in_a_job)):
             k3s.until(f"the policy for {kind} is in force", lambda deadline: denied(k3s, manifest, f"ValidatingAdmissionPolicy 'tre-run-{kind}'", deadline))  # noqa: B023
-        k3s.expect_quota(NOTHING)
+        shipped = quota_of(manifests)
+        expect("the quota has no room for a pod or a Job", (shipped["pods"], shipped["count/jobs.batch"]) == ("0", "0"), shipped)
+        k3s.expect_quota(shipped)
         written = job(template(k3s)["spec"])
         status, output = k3s.run("kubectl", "create", "-f", "-", "--as", CONTROLLER, stdin=yaml.safe_dump(written))
-        expect("the controller has no right yet", status != 0 and "cannot create resource" in output, output)
-        expect_refused(k3s, written, "exceeded quota: tre-run, requested: count/jobs.batch=1")
+        expect("the Job of the controller is refused", status != 0 and "exceeded quota: tre-run, requested: count/jobs.batch=1" in output, output)
         expect_refused(k3s, as_pod(written), "exceeded quota: tre-run, requested: pods=1")
 
-        k3s.apply([
-            {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": {"name": "of-the-test", "namespace": "tre-run"}, "rules": ROLE},
-            {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "metadata": {"name": "of-the-test", "namespace": "tre-run"},
-             "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "of-the-test"},
-             "subjects": [{"kind": "ServiceAccount", "name": "airlock-controller", "namespace": "tre-airlock"}]},
-        ])  # fmt: skip
-        k3s.kubectl("-n", "tre-run", "patch", "quota", "tre-run", "--type=merge", "-p", json.dumps({"spec": {"hard": QUOTA}}))
+        k3s.kubectl("-n", "tre-run", "patch", "quota", "tre-run", "--type=merge", "-p", json.dumps({"spec": {"hard": dict.fromkeys(shipped) | QUOTA}}))
         k3s.expect_quota(QUOTA)
         # What a policy cannot refuse, because no object is stored.
         for verb, resource, *part in (

@@ -53,6 +53,10 @@ class Refused(Exception):
     """Why the evidence does not count, without a part of it."""
 
 
+class NotYet(Refused):
+    """A connection has no end so far. Its last record is written after the server stopped to list it."""
+
+
 @dataclass(frozen=True)
 class Statement:
     text: str
@@ -250,7 +254,7 @@ def read_connection(records, addresses):
     if not first.message.startswith("connection authorized: "):
         raise Refused("a connection has no beginning")
     if not records[-1][1].message.startswith("disconnection: ") or len(records) < 2:
-        raise Refused("a connection has no end")
+        raise NotYet("a connection has no end")
     statements = []
     for number, (place, record) in enumerate(records):
         if (record.role, record.client) != (first.role, first.client):

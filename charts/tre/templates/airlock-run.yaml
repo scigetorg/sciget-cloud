@@ -1,20 +1,10 @@
 {{- /* What a run of the export airlock is, docs/tre-airlock.md, "The pod" and "Kubernetes
-permissions". Nothing starts one yet: nobody may create a Job, and the quota of tre-run is
-zero. The policy that opens a path goes when the airlock is turned off. The template and the
-admission policies stay, as the quota does. */ -}}
+permissions". The policy that opens a path goes when the airlock is turned off, and so does the
+right to start one. The template and the admission policies stay, as the quota does. */ -}}
 {{- if .Values.airlock.enabled }}
 {{- $run := .Values.airlock.run }}
 {{- $hub := .Values.jupyterhub.hub.image }}
-{{- /* The API gives a pod a request for each limit, but not a template. */}}
-{{- $requests := default dict $run.resources.requests }}
-{{- $resources := dict "requests" dict "limits" dict }}
-{{- range $name := list "cpu" "memory" "ephemeral-storage" }}
-{{- $limit := index $run.resources.limits $name }}
-{{- $request := index $requests $name }}
-{{- $_ := set $resources.limits $name $limit }}
-{{- $_ := set $resources.requests $name (ternary $limit $request (kindIs "invalid" $request)) }}
-{{- end }}
-{{- $small := dict "cpu" "100m" "memory" "128Mi" "ephemeral-storage" "64Mi" }}
+{{- $resources := include "tre.runResources" . | fromJson }}
 {{- $annotations := list "code" "database" "entrypoint" "generation" "reader" "reader-password" "writer" "writer-password" }}
 {{- $names := list }}
 {{- range $name := $annotations }}
@@ -97,7 +87,7 @@ template:
         env:
           {{- include "tre.runEnv" (dict "PGUSER" "reader" "PGPASSWORD" "reader-password" "TRE_CODE" "code" "TRE_ENTRYPOINT" "entrypoint" "TRE_GENERATION" "generation") | nindent 10 }}
           - { name: TRE_OUT, value: /out }
-        resources: {{ include "tre.json" $resources }}
+        resources: {{ include "tre.json" $resources.run }}
         securityContext: &locked
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
@@ -115,7 +105,7 @@ template:
         command: [python3, -I, -c, {{ .Files.Get "files/airlock_collector.py" | include "tre.json" }}]
         env:
           {{- include "tre.runEnv" (dict "PGUSER" "writer" "PGPASSWORD" "writer-password") | nindent 10 }}
-        resources: {{ dict "requests" $small "limits" $small | include "tre.json" }}
+        resources: {{ include "tre.json" $resources.collect }}
         securityContext: *locked
         volumeMounts:
           - { name: out, mountPath: /out, readOnly: true }

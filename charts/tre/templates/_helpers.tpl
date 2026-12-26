@@ -59,6 +59,36 @@ and GB, which are powers of two as well. */}}
 {{- mul $number (get (dict "" 1000 "m" 1 "Mi" 1 "Gi" 1024) (regexFind "[a-zA-Z]*$" .)) -}}
 {{- end -}}
 
+{{/* The same, back in the form in which the API gives it. `unit` is "m" or "Mi". */}}
+{{- define "tre.quantityText" -}}
+{{- $number := .number -}}
+{{- $unit := .unit -}}
+{{- $step := ternary 1000 1024 (eq $unit "m") -}}
+{{- range $next := ternary (list "") (list "Gi" "Ti") (eq $unit "m") -}}
+{{- if eq (mod $number $step) 0 -}}
+{{- $number = div $number $step -}}
+{{- $unit = $next -}}
+{{- end -}}
+{{- end -}}
+{{- printf "%d%s" $number $unit -}}
+{{- end -}}
+
+{{/* The resources of the two containers of a run, as JSON. The API gives a pod a request for each
+limit, but not a template. */}}
+{{- define "tre.runResources" -}}
+{{- $given := .Values.airlock.run.resources -}}
+{{- $requests := default dict $given.requests -}}
+{{- $run := dict "requests" dict "limits" dict -}}
+{{- range $name := list "cpu" "memory" "ephemeral-storage" -}}
+{{- $limit := index $given.limits $name -}}
+{{- $request := index $requests $name -}}
+{{- $_ := set $run.limits $name $limit -}}
+{{- $_ := set $run.requests $name (ternary $limit $request (kindIs "invalid" $request)) -}}
+{{- end -}}
+{{- $small := dict "cpu" "100m" "memory" "128Mi" "ephemeral-storage" "64Mi" -}}
+{{- dict "run" $run "collect" (dict "requests" $small "limits" $small) | mustToJson -}}
+{{- end -}}
+
 {{/* An egress rule to the DNS server, for names of the cluster only. */}}
 {{- define "tre.clusterDns" }}
 - toEndpoints:

@@ -1,0 +1,1045 @@
+"""Runs from their reservation to their end, with the shipped controller and both databases.
+
+verify_airlock_controller.py runs this beside the databases, as verify_airlock_tre_db.py runs
+airlock_run_cases.py. Kubernetes is in memory here: its Jobs change only when a case says so, so that
+a pass can be stopped before each single step. The test of the same name has a real API server too.
+
+The controller logs in over another network than the pods, because the evidence counts every login
+from the address of a pod.
+"""
+import contextlib
+import copy
+import datetime
+import functools
+import hashlib
+import itertools
+import json
+import logging
+import os
+import pathlib
+import re
+import sys
+import threading
+import time
+import traceback
+import uuid
+from unittest import mock
+
+import airlock_run_cases as base
+from airlock_run_cases import RECORDS, SAID, check, login, now, one, rows
+
+# airlock_run_cases.py has made the modules of the chart importable.
+import airlock_controller  # isort: skip
+import airlock_evidence  # isort: skip
+import airlock_execution  # isort: skip
+import airlock_runs  # isort: skip
+import psycopg2  # isort: skip
+import tre_db  # isort: skip
+from airlock_kubernetes import NoAnswer, spec_sha256  # isort: skip
+
+TEMPLATE = json.loads(pathlib.Path("/files/template.json").read_text())
+PEOPLE = [f"person-{number}" for number in range(600)]
+CLASS = "synthetic-and-open-only"
+SETTINGS = base.SETTINGS | {"allowedUsers": PEOPLE, "dataClassification": CLASS, "tre": base.SETTINGS["tre"] | {"host": "tre-for-the-controller"}}
+CODE = "SELECT 'CODE-MARKER'"
+NO_CHECK = "this version of the airlock has no check of outputs"
+NO_POD = "nothing was collected, and the pod is not there"
+STEPS = {"template", "jobs", "job", "pods", "create_job", "delete_job"}
+
+people = iter(PEOPLE)
+# Every password that a Job had.
+passwords = set()
+
+
+class Killed(BaseException):
+    """The process ends here: no `except Exception` of the controller sees it."""
+
+
+class Steps:
+    """Counts what a controller asks of the databases and of Kubernetes, and stops it at one of them.
+
+    `killed`: before the step, and the process is gone. `unanswered`: the step is not done, and that is
+    an error. `lost`: the step is done, and that is an error too, because the reply is lost.
+
+    A step is (what, the how manieth of these). A wait that asks once more than the last time changes
+    the number of all later steps, and not this.
+    """
+
+    def __init__(self, how=None, at=None):
+        self.how, self.at, self.taken, self.stopped = how, at, [], False
+
+    def take(self, what, do, lose, error):
+        step = what, sum(what == other for other, _ in self.taken) + 1
+        self.taken.append(step)
+        if step != self.at:
+            return do()
+        self.stopped = True
+        if self.how == "killed":
+            raise Killed
+        if self.how == "lost":
+            do()
+        lose()
+        raise error
+
+
+steps = Steps()
+
+
+class Cursor(psycopg2.extensions.cursor):
+    def execute(self, sql, values=None):
+        what = re.sub("[0-9a-f]{32}", "<id>", " ".join(sql.split()[:4])) if isinstance(sql, str) else "SQL"
+        return steps.take(what, lambda: super(Cursor, self).execute(sql, values), self.connection.close, psycopg2.OperationalError("lost"))
+
+
+class Connection(psycopg2.extensions.connection):
+    def __init__(self, *args, **options):
+        super().__init__(*args, **options)
+        self.cursor_factory = Cursor
+
+    def commit(self):
+        return steps.take("COMMIT", super().commit, self.close, psycopg2.OperationalError("lost"))
+
+
+class Cluster:
+    """tre-run, with what the Job controller and the kubelet do when a case asks."""
+
+    def __init__(self):
+        self.spec, self.all_jobs, self.all_pods = copy.deepcopy(TEMPLATE), {}, {}
+        # How often a Job was asked for, the names of those that arrived, and the calls that get no answer.
+        self.asked, self.posted, self.down = 0, [], set()
+
+    def _ask(self, what, do):
+        if what in self.down:
+            raise NoAnswer("503")
+        return steps.take(what, do, lambda: None, NoAnswer("lost"))
+
+    # As airlock_kubernetes.Kubernetes
+
+    def template(self):
+        return self._ask("template", lambda: copy.deepcopy(self.spec))
+
+    def jobs(self):
+        return self._ask("jobs", lambda: list(self.all_jobs))
+
+    def job(self, execution):
+        return self._ask("job", lambda: copy.deepcopy(self.all_jobs.get(f"run-{execution}")))
+
+    def pods(self, execution):
+        return self._ask("pods", lambda: [copy.deepcopy(pod.found) for pod in self.all_pods.values() if pod.execution == execution])
+
+    def create_job(self, job):
+        self.asked += 1
+        annotations = job["spec"]["template"]["metadata"]["annotations"]
+        passwords.update(annotations[f"tre-airlock/{name}-password"] for name in ("reader", "writer"))
+        self._ask("create_job", lambda: self.arrives(job))
+
+    def delete_job(self, name):
+        self._ask("delete_job", lambda: self.gone(name))
+
+    # What happens to it
+
+    def arrives(self, job):
+        if job["metadata"]["name"] in self.all_jobs or job["spec"]["template"]["spec"] != self.spec["spec"]:
+            raise NoAnswer("refused")
+        self.posted.append(job["metadata"]["name"])
+        self.all_jobs[job["metadata"]["name"]] = copy.deepcopy(job) | {"metadata": job["metadata"] | {"uid": str(uuid.uuid4())}}
+
+    def gone(self, name):
+        self.all_jobs.pop(name, None)
+        self.all_pods = {key: pod for key, pod in self.all_pods.items() if f"run-{pod.execution}" != name}
+
+    def job_ends(self, name):
+        self.all_jobs[name]["status"] = {"conditions": [{"type": "Failed", "status": "True"}]}
+
+    def launch(self, export=None):
+        """The pod of the Job of this export, or of the only Job."""
+        [name] = [f"run-{execution_of(export)}"] if export else self.all_jobs
+        pod = Pod(self, self.all_jobs[name])
+        self.all_pods[pod.pod] = pod
+        return pod
+
+
+class Pod(base.Run):
+    """The pod of a run, with the launcher and the collector as they behave towards the database."""
+
+    def __init__(self, cluster, job):
+        inner = copy.deepcopy(job["spec"]["template"])
+        self.cluster, self.annotations = cluster, {name.removeprefix("tre-airlock/"): value for name, value in inner["metadata"]["annotations"].items()}
+        self.execution, self.pod, self.connections = inner["metadata"]["labels"]["tre-airlock/execution"], str(uuid.uuid4()), 0
+        self.reader, self.writer = self.annotations["reader"], self.annotations["writer"]
+        self.passwords = self.annotations["reader-password"], self.annotations["writer-password"]
+        owner = {"apiVersion": "batch/v1", "kind": "Job", "name": job["metadata"]["name"], "uid": job["metadata"]["uid"]}
+        self.found = {
+            "metadata": inner["metadata"] | {"uid": self.pod, "name": f"{job['metadata']['name']}-x", "ownerReferences": [owner]}, "spec": inner["spec"] | {"nodeName": "node"},
+            "status": {"phase": "Pending", "startTime": now().isoformat(), "podIPs": [{"ip": base.ADDRESS}], "initContainerStatuses": [], "containerStatuses": []},
+        }  # fmt: skip
+        self.state("run", running={})
+        self.state("collect", waiting={})
+
+    def state(self, name, **state):
+        kind = "initContainerStatuses" if name == "run" else "containerStatuses"
+        self.found["status"][kind] = [{"name": name, "restartCount": 0, "state": state}]
+
+    def ends(self, name, status):
+        self.state(name, terminated={"exitCode": status, "startedAt": now().isoformat(), "finishedAt": now().isoformat()})
+        if name == "collect" or status:
+            self.found["status"]["phase"] = "Failed"
+            if f"run-{self.execution}" in self.cluster.all_jobs:
+                self.cluster.job_ends(f"run-{self.execution}")
+
+    def starts(self, code=None):
+        """The launcher claims, with the hash of what the pod has."""
+        code = self.annotations["code"] if code is None else code
+        with contextlib.closing(self.read()) as own:
+            rows(f"SELECT airlock.start_run('{self.pod}', {self.annotations['generation']}, '{self.annotations['entrypoint']}', '{hashlib.sha256(code.encode()).hexdigest()}')", connection=own)
+        return self
+
+    def sends(self, *statements):
+        with contextlib.closing(self.read()) as own:
+            for statement in statements:
+                rows(statement, connection=own)
+        return self
+
+    def writes(self, files=1, **options):
+        """`run` has ended well, and the collector sends the files."""
+        self.ends("run", 0)
+        self.state("collect", running={})
+        self.collect(files, **options)
+        return self
+
+    def whole(self):
+        return self.starts().sends(self.annotations["code"]).writes()
+
+
+# The records
+
+
+def submit(code=CODE, person=None):
+    """An export that waits, of a person who has no other one."""
+    return one("SELECT airlock.take_in(gen_random_uuid(), %s, %s, now(), 'psql', 'Counts by year for the report', %s, NULL)::text", person or next(people),
+               f"tre_s_{'0' * 24}_{'0' * 8}", psycopg2.Binary(code.encode()), connection=RECORDS)  # fmt: skip
+
+
+def state(export):
+    """state, reason and detail."""
+    [found] = rows("SELECT s.state, s.word, f.detail FROM airlock.export_state s LEFT JOIN airlock.failure f ON f.export_id = s.id WHERE s.id = %s", export, connection=RECORDS)
+    return found
+
+
+def execution_of(export):
+    found = rows("SELECT execution FROM airlock.execution WHERE export_id = %s", export, connection=RECORDS)
+    return found[0][0] if found else None
+
+
+def result(export):
+    names = ("job_uid", "pod_uid", "pod_addresses", "exit_code", "started_at", "finished_at", "data_after", "log")
+    found = rows(f"SELECT {', '.join(name + ('::text' if name.endswith('uid') or name == 'pod_addresses' else '') for name in names)} FROM airlock.result WHERE export_id = %s",
+                 export, connection=RECORDS)  # fmt: skip
+    return dict(zip(names, found[0])) if found else None
+
+
+def deadline_passes(export):
+    """The only change of a record in these cases, by the superuser: time cannot be waited for."""
+    rows("ALTER TABLE airlock.execution DISABLE TRIGGER append_only", connection=RECORDS)
+    rows("UPDATE airlock.execution SET deadline = clock_timestamp() WHERE export_id = %s", export, connection=RECORDS)
+    rows("ALTER TABLE airlock.execution ENABLE TRIGGER append_only", connection=RECORDS)
+
+
+def left(execution):
+    """What there is of a run in the TRE database: open roles, and rows."""
+    roles = [role for [role] in rows(f"SELECT rolname FROM pg_roles WHERE rolname ~ %s AND {airlock_runs.IS_OPEN}", f"^tre_[rw]_{execution}$")]
+    counts = [one(f"SELECT count(*) FROM airlock.{table} WHERE {column} = %s", prefix + execution)
+              for table, column, prefix in (("claim", "reader_role", "tre_r_"), ("collection", "writer_role", "tre_w_"), ("output", "writer_role", "tre_w_"))]  # fmt: skip
+    return roles, *counts
+
+
+def roles_ever(execution):
+    return one("SELECT count(*) FROM pg_roles WHERE rolname IN (%s, %s)", f"tre_r_{execution}", f"tre_w_{execution}")
+
+
+@contextlib.contextmanager
+def load():
+    """A load that is open here and sealed afterwards. The restart in between is that of the operator."""
+    number = one("SELECT airlock.open_load()")
+    try:
+        yield number
+    finally:
+        rows("SELECT airlock.close_load(%s, 'data', '1', 'words 1')", number)
+        rows("UPDATE airlock.dataset SET sealed_at = clock_timestamp(), data_classification = %s WHERE generation = %s", CLASS, number)
+
+
+# The controllers
+
+
+def new(cluster, drain=False, **settings):
+    return airlock_controller.Controller(SETTINGS | settings, {name: os.environ[name] for name in airlock_controller.PASSWORDS}, drain, cluster)
+
+
+@contextlib.contextmanager
+def at_work(cluster=None, **options):
+    """(the controller that holds the lock, its Kubernetes)"""
+    controller = new(cluster or Cluster(), **options)
+    try:
+        yield controller, controller.kubernetes
+    finally:
+        controller.close()
+
+
+def passes(controller, count=1):
+    for _ in range(count):
+        if not controller.run_once():
+            raise AssertionError("another controller has the lock")
+
+
+def loses_the_lock(controller):
+    rows("SELECT pg_terminate_backend(%s, 5000)", controller.records.get_backend_pid(), connection=RECORDS)
+
+
+def ends_with(what, export, reason, detail):
+    found = state(export)
+    check(f"{what}: {reason}, {detail}", found == ("failed", reason, detail), found)
+
+
+def cleaned_up(what, cluster, export, claims=1, collections=1):
+    execution = execution_of(export)
+    found = left(execution), [name for name in cluster.all_jobs if name.endswith(execution)]
+    check(f"{what}: no role is open, no Job and no output is left, and the claim and the collection stay", found == (([], claims, collections, 0), []), found)
+
+
+# The cases
+
+
+def a_good_run():
+    export = submit()
+    with at_work() as (controller, cluster):
+        passes(controller)
+        execution = execution_of(export)
+        [audit_file, image, data, template, seconds] = rows(
+            "SELECT audit_file, image, data, template_sha256, extract(epoch FROM deadline - at)::integer FROM airlock.execution WHERE export_id = %s", export, connection=RECORDS)[0]
+        check("the reservation has the file of the log, the image of `run`, the newest generation, the hash of the template and the deadline",
+              audit_file == one("SELECT pg_current_logfile()").rsplit("/", 1)[-1] and image == TEMPLATE["spec"]["initContainers"][0]["image"] and bytes(template) == spec_sha256(TEMPLATE["spec"])
+              and data == {"generation": base.newest(), "dataset": "data", "dataset_version": "1", "vocabulary_version": "words 1", "data_classification": CLASS}
+              and abs(seconds - TEMPLATE["spec"]["activeDeadlineSeconds"] - 900) <= 5, (audit_file, image, data, seconds))  # fmt: skip
+        log = b"".join(path.read_bytes() for path in sorted(base.AUDIT.glob("audit-*.log")) if path.name >= audit_file).decode()
+        check("the log has the first mark, and after it the two roles",
+              0 < log.find(f"statement: SELECT 'airlock begin {execution}'") < log.find(f'CREATE ROLE "tre_r_{execution}"'), execution)  # fmt: skip
+        annotations = cluster.all_jobs[f"run-{execution}"]["spec"]["template"]["metadata"]["annotations"]
+        check("the Job has the eight annotations", {name: value for name, value in annotations.items() if "password" not in name} == {
+            "tre-airlock/database": airlock_execution.addresses_of(SETTINGS["tre"]["host"])[0], "tre-airlock/generation": str(base.newest()), "tre-airlock/entrypoint": "psql", "tre-airlock/code": CODE,
+            "tre-airlock/reader": f"tre_r_{execution}", "tre-airlock/writer": f"tre_w_{execution}"} and len(annotations) == 8)  # fmt: skip
+        [limits] = rows("SELECT rolconnlimit, extract(epoch FROM rolvaliduntil)::bigint, rolconfig FROM pg_roles WHERE rolname = %s", f"tre_r_{execution}")
+        until = one("SELECT extract(epoch FROM deadline)::bigint FROM airlock.execution WHERE export_id = %s", export, connection=RECORDS)
+        check("the reader has the limits of a session and the deadline of the reservation",
+              limits[0] == 5 and abs(limits[1] - until) <= 1 and {"statement_timeout=5min", "temp_file_limit=1GB"} <= set(limits[2]), limits)  # fmt: skip
+        passes(controller, 2)
+        check("while its pod waits for a node nothing changes, and no second Job is asked for", (state(export)[0], len(cluster.posted), len(cluster.all_jobs)) == ("running", 1, 1))
+        pod = cluster.launch()
+        pod.starts().sends(CODE, "SELECT count(*) FROM cdm.person")
+        passes(controller)
+        check("nor while the program runs", state(export)[0] == "running" and len(left(execution)[0]) == 2, state(export))
+        pod.writes(2, name="a.csv\tx\nb.csv", content="x")
+        passes(controller)
+        ends_with("a good run ends for want of a check", export, "system", NO_CHECK)
+        cleaned_up("a good run", cluster, export)
+        found = result(export)
+        check("the records keep the Job, the pod, its address, its status, its times and the data",
+              (found["pod_uid"], found["pod_addresses"], found["exit_code"], found["data_after"]) == (pod.pod, f"{{{base.ADDRESS}}}", 0, data)
+              and found["job_uid"] == pod.found["metadata"]["ownerReferences"][0]["uid"] and found["started_at"] <= found["finished_at"], found | {"log": "..."})  # fmt: skip
+        judged = airlock_evidence.judge(bytes(found["log"]), execution, [base.ADDRESS], pod.pod)
+        check("and the evidence, which gives the statements of the program", [statement.text for statement in judged] == [CODE, "SELECT count(*) FROM cdm.person"], judged)
+        passes(controller, 2)
+        check("what has ended stays as it is", (state(export)[2], len(cluster.posted)) == (NO_CHECK, 1))
+
+
+def reasons():
+    """Each line of the table, with what the databases and the pod really show then."""
+    def runs(what, reason, detail, happens, claims=1, collections=0, kept=None):
+        export = submit()
+        with at_work() as (controller, cluster):
+            passes(controller)
+            pod = cluster.launch()
+            happens(pod, cluster, export)
+            passes(controller)
+            ends_with(what, export, reason, detail)
+            cleaned_up(what, cluster, export, claims, collections)
+            found = result(export)
+            if kept:
+                check(f"{what}: the records keep {kept}", found["pod_uid"] == pod.pod and (found["log"] is not None) == (kept == "the evidence"), found["log"] is None)
+            return found
+
+    def fails(pod, *_):
+        pod.starts().sends(CODE).ends("run", 3)
+
+    def too_long(pod, *_):
+        fails(pod)
+        pod.found["status"]["reason"] = "DeadlineExceeded"
+
+    def started_long_ago(pod, *_):
+        pod.whole()
+        pod.found["status"]["startTime"] = (now() - datetime.timedelta(seconds=pod.found["spec"]["activeDeadlineSeconds"] + 5)).isoformat()
+
+    def nothing_allowed(pod, *_):
+        pod.starts().ends("run", 0)
+        pod.ends("collect", 3)
+
+    def another_error(pod, *_):
+        pod.starts().ends("run", 0)
+        pod.ends("collect", 1)
+
+    def no_claim(pod, *_):
+        pod.ends("run", 2)
+
+    def deleted(pod, cluster, _):
+        pod.starts()
+        cluster.all_pods.clear()
+        cluster.job_ends(f"run-{pod.execution}")
+
+    def job_deleted(pod, cluster, _):
+        pod.starts()
+        cluster.gone(f"run-{pod.execution}")
+
+    def late(pod, _, export):
+        pod.starts()
+        deadline_passes(export)
+
+    found = runs("a program that fails", "code-failed", "the program ended with another status than 0", fails, kept="no evidence")
+    check("its status is on record", found["exit_code"] == 3, found["exit_code"])
+    runs("a pod at its limit", "time-limit", "the pod reached its time limit", too_long)
+    runs("a pod that started too long ago, whose outputs are there", "time-limit", "the pod reached its time limit", started_long_ago, collections=1, kept="the evidence")
+    runs("files that are not allowed", "files", "the collector refused the files", nothing_allowed)
+    runs("another error of the collector", "system", "nothing was collected", another_error)
+    runs("a launcher that did not claim", "system", "nothing was collected", no_claim, claims=0)
+    runs("a pod that an operator deleted", "system", NO_POD, deleted)
+    runs("a Job that is gone", "system", NO_POD, job_deleted)
+    runs("a run past the deadline of its reservation", "system", "the deadline of the reservation has passed", late)
+
+    with contextlib.ExitStack() as stack:
+        runs("a load that was opened while the program ran", "data-changed", "the newest generation of the data is not the reserved one",
+             lambda pod, *_: (pod.starts().sends(CODE), stack.enter_context(load()), pod.writes()), collections=1, kept="the evidence")  # fmt: skip
+
+    def refused(statement):
+        def happens(pod, *_):
+            pod.starts().sends(statement).writes()
+        return happens
+
+    runs("a statement that is not supported", "evidence", "a statement is not supported", refused("PREPARE x AS SELECT 1"), collections=1, kept="the evidence")
+    runs("more than 4 MiB of records", "evidence", "run_log: more than 4194304 bytes of records", refused(f"SELECT length('{'x' * 4200000}')"), collections=1, kept="no evidence")
+
+    def strange(pod, *_):
+        pod.starts().sends(CODE)
+        login("tre_broker", os.environ["TRE_BROKER_PASSWORD"]).close()
+        pod.writes()
+
+    runs("another login from the address of the pod", "evidence", "another login came from the address of the run", strange, collections=1, kept="the evidence")
+    with mock.patch.object(airlock_execution, "READING", "1ms"):
+        runs("a reading that takes too long", "evidence", "the evidence cannot be read: QueryCanceled", lambda pod, *_: pod.whole(), collections=1, kept="no evidence")
+
+
+def the_time_for_evidence():
+    """A connection whose last record is late, and one whose end never comes."""
+    real = airlock_execution.Executions._read_log
+
+    def cut(evidence):
+        """Without the last record of the collector."""
+        return b"".join(line for line in evidence.splitlines(keepends=True) if b"disconnection" not in line or b"role=tre_w_" not in line)
+
+    for what, late, detail, kept in (("comes at the third reading", 2, NO_CHECK, True), ("never comes", 10**9, "a connection has no end", True)):
+        asked, export = [], submit()
+        with at_work() as (controller, cluster), mock.patch.object(airlock_execution, "TRYING_SECONDS", 2):
+            def reads(*args):
+                asked.append(1)
+                evidence = real(*args)
+                return cut(evidence) if len(asked) <= late else evidence  # noqa: B023
+
+            controller.executions._read_log = reads
+            passes(controller)
+            cluster.launch().whole()
+            begun = time.monotonic()
+            passes(controller)
+            took = time.monotonic() - begun
+            ends_with(f"the end of a connection {what}", export, "system" if detail == NO_CHECK else "evidence", detail)
+            check(f"the end of a connection {what}: it is read again, and not for ever", (len(asked) == 3) if late == 2 else (len(asked) > 1 and 2 <= took < 20), (len(asked), took))
+            log = b"".join(path.read_bytes() for path in base.AUDIT.glob("audit-*.log"))
+            marks = re.findall(rb"LOG:  statement: SELECT 'airlock end %s ([0-9a-f]{32})'" % execution_of(export).encode(), log)
+            check("each time after a new end mark", len(marks) == len(set(marks)) == len(asked), (len(marks), len(set(marks)), len(asked)))
+            check("and the evidence that was read is on record", (result(export)["log"] is not None) == kept)
+
+
+def what_ran():
+    """The pod or the claim is not what was reserved."""
+    other = submit("SELECT 'the code of another export'")
+    [others] = rows("SELECT convert_from(code, 'UTF8') FROM airlock.export WHERE id = %s", other, connection=RECORDS)[0]
+    rows("SELECT airlock.fail(%s, 'system', 'a test', NULL)", other, connection=RECORDS)
+
+    def another_code(pod, cluster):
+        pod.starts(others).sends(others).writes()
+
+    def another_code_everywhere(pod, cluster):
+        for found in (pod.found, cluster.all_jobs[f"run-{pod.execution}"]["spec"]["template"]):
+            found["metadata"]["annotations"]["tre-airlock/code"] = others
+        another_code(pod, cluster)
+
+    def another_image(pod, cluster):
+        pod.found["spec"]["initContainers"][0]["image"] = "other"
+        pod.whole()
+
+    def two_pods(pod, cluster):
+        cluster.all_pods["second"] = copy.copy(pod)
+        cluster.all_pods["second"].found = copy.deepcopy(pod.found) | {"metadata": pod.found["metadata"] | {"uid": str(uuid.uuid4())}}
+        pod.whole()
+
+    def fewer_outputs(pod, cluster):
+        pod.whole()
+        rows("DELETE FROM airlock.output WHERE writer_role = %s", pod.writer)
+
+    def restarted(pod, cluster):
+        pod.whole().found["status"]["containerStatuses"][0]["restartCount"] = 1
+
+    def second_reading(change):
+        """The API shows this only from the second look on."""
+        def happens(pod, cluster):
+            pod.whole()
+            real, looks = cluster.pods, []
+
+            def pods(execution):
+                looks.append(1)
+                if len(looks) == 2:
+                    change(pod)
+                return real(execution)
+
+            cluster.pods = pods
+        return happens
+
+    for what, field, happens, kept in (
+        ("the code of another export, with its own right hash in the claim", "the code in the claim", another_code, True),
+        ("the same in the annotations of the Job and the pod", "the annotations of the pod in the Job", another_code_everywhere, True),
+        ("another image", "the spec of the pod", another_image, True), ("a second pod", "the number of pods", two_pods, False),
+        ("an output that is gone", "the number of outputs", fewer_outputs, True), ("a container that was restarted", "the restarts of the containers", restarted, False),
+        ("a collector that ended during the reading", "the state of collect", second_reading(lambda pod: pod.ends("collect", 1)), False),
+        ("another address after the reading", "the addresses of the pod", second_reading(lambda pod: pod.found["status"].update(podIPs=[{"ip": "192.0.2.9"}])), False),
+        ("a pod that is deleted during the reading", "the deletion of the pod", second_reading(lambda pod: pod.found["metadata"].update(deletionTimestamp="x")), False),
+    ):  # fmt: skip
+        export = submit()
+        with at_work() as (controller, cluster):
+            passes(controller)
+            happens(cluster.launch(), cluster)
+            passes(controller)
+            ends_with(what, export, "system", f"what ran is not what was reserved: {field}")
+            check(f"{what}: the evidence is {'kept' if kept else 'thrown away or not read'}", (result(export)["log"] is not None) == kept)
+            cleaned_up(what, cluster, export)
+
+
+def without_an_answer():
+    """Kubernetes, the records or the TRE database are down. Nothing is concluded before the deadline."""
+    collected = "a run with a collection"
+    for call in ("job", "pods", "job and pods in the second reading"):
+        export = submit()
+        with at_work() as (controller, cluster):
+            passes(controller)
+            cluster.launch().whole()
+            if "second" in call:
+                real = cluster.pods
+                cluster.pods = lambda execution: [cluster.down.add("job"), real(execution)][1]  # noqa: B023
+            else:
+                cluster.down = {call}
+            passes(controller, 2)
+            check(f"{collected} is held while Kubernetes has no answer to {call}", state(export)[0] == "running" and result(export) is None, state(export))
+            check("its roles are closed all the same, and its rows and its Job stay", (left(execution_of(export)), len(cluster.all_jobs)) == (([], 1, 1, 1), 1), left(execution_of(export)))
+            if "second" in call:
+                cluster.pods = real
+            cluster.down = set()
+            passes(controller)
+            ends_with(f"and it goes on after that ({call})", export, "system", NO_CHECK)
+
+    # Until the deadline.
+    export = submit()
+    with at_work() as (controller, cluster):
+        passes(controller)
+        cluster.launch().whole()
+        cluster.down = STEPS
+        passes(controller)
+        check("a run is held without Kubernetes", state(export)[0] == "running")
+        deadline_passes(export)
+        passes(controller)
+        ends_with("when the deadline has passed first", export, "system", "the deadline of the reservation has passed")
+        found = result(export)
+        check("the result says that nothing was seen of the Job", found["job_uid"] is None and found["pod_uid"] is None and found["data_after"]["generation"] == base.newest(), found)
+        check("its Job is still there", len(cluster.all_jobs) == 1)
+        cluster.down = set()
+        passes(controller)
+        cleaned_up("the sweep deletes it when Kubernetes is back", cluster, export)
+
+    # A run that waits for its pod is not over because nobody answers.
+    waits = submit()
+    with at_work() as (controller, cluster):
+        passes(controller)
+        cluster.down = STEPS
+        new_one = submit()
+        passes(controller, 2)
+        check("while Kubernetes is down no run ends, and none is reserved", (state(waits)[0], len(left(execution_of(waits))[0]), state(new_one)[0]) == ("running", 2, "submitted"), state(new_one))
+        cluster.down = set()
+        passes(controller)
+        check("and both go on after that", [state(export)[0] for export in (waits, new_one)] == ["running", "running"] and len(cluster.all_jobs) == 2)
+
+        # The TRE database.
+        def connect(name, *others, real=controller.connect):
+            if name == "tre":
+                raise psycopg2.OperationalError("it is down")
+            return real(name, *others)
+
+        deadline_passes(waits)
+        controller.connect = connect
+        controller.close()
+        said = base.error(controller.run_once)
+        check("without the TRE database a pass ends with an error", said is not None, said)
+        ends_with("but a run past its deadline ends", waits, "system", "the deadline of the reservation has passed, without the TRE database")
+        check("and the other one is held", state(new_one)[0] == "running", state(new_one))
+        del controller.connect
+        controller.close()
+        passes(controller)
+        cleaned_up("the sweep closes its roles and deletes its Job when the database is back", cluster, waits, 0, 0)
+        cluster.launch(new_one).whole()
+        passes(controller)
+        ends_with("and the other one goes on to its end", new_one, "system", NO_CHECK)
+
+
+def turns():
+    """The limits, the order, and one that is held beside others."""
+    with at_work() as (controller, cluster):
+        first, *others = [submit(person=person) for person in ("person-0", "person-0", *itertools.islice(people, 5))]
+        passes(controller)
+        running = [export for export in (first, *others) if state(export)[0] == "running"]
+        check("four run, the oldest first, and one for each person", running == [first, *others[1:4]], running)
+        passes(controller)
+        check("a fifth waits", len(cluster.all_jobs) == 4 and len(cluster.posted) == 4)
+        pods = {export: cluster.launch(export).whole() for export in running}
+        # The oldest one is held: its pod cannot be asked about.
+        real, held = cluster.pods, pods[first].execution
+
+        def answers(execution):
+            if execution == held:
+                raise NoAnswer("503")
+            return real(execution)
+
+        cluster.pods = answers
+        ended = []
+        for _ in range(4):
+            passes(controller)
+            ended.append([export for export in running if state(export)[0] == "failed"])
+        check("a pass ends one run at most, and one that is held does not keep the turn", list(map(len, ended)) == [0, 1, 2, 3], list(map(len, ended)))
+        check("as soon as there is room, the next ones start", [state(export)[0] for export in others] == ["submitted", "failed", "failed", "failed", "running", "running"], [state(export)[0] for export in others])
+        cluster.pods = real
+        passes(controller)
+        # All pods have one address here, so the logins of the others are in its evidence.
+        ends_with("the one that was held ends", first, "evidence", "another login came from the address of the run")
+        passes(controller)
+        check("and only then the same person gets the next run", state(others[0])[0] == "running", state(others[0]))
+        for export in (others[0], *others[4:]):
+            cluster.gone(f"run-{execution_of(export)}")
+        passes(controller, 3)
+        check("nothing is left", not cluster.all_jobs and not rows("SELECT FROM airlock.export_state WHERE state IN ('submitted', 'running')", connection=RECORDS))
+
+
+def waiting():
+    """What keeps an export waiting leaves no trace: it has room for one execution."""
+    export = submit()
+    with at_work(dataClassification="another class") as (controller, cluster):
+        passes(controller)
+        check("no run starts on data of another class than the chart permits", state(export)[0] == "submitted" and not cluster.posted)
+    with load() as number, at_work() as (controller, cluster):
+        passes(controller)
+        check("nor while a load is open", state(export)[0] == "submitted")
+        rows("SELECT airlock.close_load(%s, 'data', '1', 'words 1')", number)
+        passes(controller)
+        rows("UPDATE airlock.dataset SET data_classification = %s WHERE generation = %s", CLASS, number)
+        passes(controller)
+        check("nor before it is sealed, also with its class", state(export)[0] == "submitted")
+        rows("UPDATE airlock.dataset SET dataset = NULL, dataset_version = NULL, vocabulary_version = NULL WHERE generation = %s", number)
+    with at_work() as (controller, cluster):
+        for what, patch in (
+            ("without an answer about the template", mock.patch.object(cluster, "down", {"template"})),
+            ("without the address of the database", mock.patch.object(controller.executions, "database", "nobody.invalid")),
+        ):  # fmt: skip
+            with patch:
+                passes(controller)
+            check(f"nor {what}", state(export)[0] == "submitted" and execution_of(export) is None)
+        with mock.patch.object(airlock_execution, "AUDIT_FILE", re.compile("x")):
+            check("nor when the log has another name", isinstance(raised(lambda: passes(controller)), RuntimeError) and state(export)[0] == "submitted")
+        controller.close()
+        passes(controller)
+        check("and then it starts", state(export)[0] == "running" and len(cluster.posted) == 1)
+        cluster.gone(cluster.posted[0])
+        passes(controller)
+    gone = submit(person="person-1")
+    with at_work(allowedUsers=[person for person in PEOPLE if person != "person-1"]) as (controller, cluster):
+        passes(controller)
+        check("an export of a person who is not in the list fails and never runs", state(gone)[:2] == ("failed", "system") and not cluster.posted, state(gone))
+
+
+def raised(action):
+    try:
+        action()
+    except Exception as error:
+        return error
+    return None
+
+
+def a_lost_lock():
+    """A proof that fails after `reserve`, before the roles and before the Job, with and without a load after it."""
+    for number, before in ((1, "the roles"), (2, "the Job")):
+        for loads in (False, True):
+            what = f"the lock is lost before {before}" + (", and a load is opened" if loads else "")
+            export = submit()
+            cluster = Cluster()
+            with contextlib.ExitStack() as stack, at_work(cluster) as (first, _), contextlib.closing(new(cluster)) as second:
+                real, proofs = first.executions.start, []
+
+                def start(records, tre, prove, real=real, first=first, number=number, proofs=proofs):
+                    def proof(cursor):
+                        proofs.append(1)
+                        if len(proofs) == number:
+                            loses_the_lock(first)
+                        prove(cursor)
+
+                    real(records, tre, proof)
+
+                first.executions.start = start
+                error = raised(first.run_once)
+                execution = execution_of(export)
+                check(f"{what}: the pass ends at the proof", isinstance(error, psycopg2.OperationalError) and len(proofs) == number, (type(error).__name__, len(proofs)))
+                check(f"{what}: {'no role' if number == 1 else 'both roles'} and no Job", (roles_ever(execution), cluster.posted) == ([0, 2][number - 1], []), roles_ever(execution))
+                if loads:
+                    stack.enter_context(load())
+                passes(second)
+                ends_with(f"{what}: the next holder ends the export", export, *(
+                    ("data-changed", "the newest generation of the data is not the reserved one") if loads else ("system", NO_POD)))  # fmt: skip
+                check(f"{what}: the former one does not get the lock", first.close() or not first.run_once())
+                passes(second, 2)
+                check(f"{what}: no role or Job came later", (left(execution)[0], roles_ever(execution), cluster.posted) == ([], [0, 2][number - 1], []), left(execution))
+
+
+def a_run_that_begins_during_a_sweep():
+    """Its Job can be in the list of the sweep, and its roles can be closed again. The records say that it runs."""
+    export, cluster = submit(), Cluster()
+    with at_work(cluster) as (controller, _):
+        real = cluster.jobs
+
+        def jobs():
+            cluster.jobs = real
+            # On a connection of its own: the sweep can have a transaction on the other one.
+            with contextlib.closing(controller.connect("tre")) as own, own.cursor() as tre, controller.records.cursor() as records:
+                controller.executions.start(records, tre, controller.prove_lock)
+                controller.executions._close(execution_of(export), tre)
+            return real()
+
+        cluster.jobs = jobs
+        passes(controller)
+        check("a sweep keeps the Job of a run that began while it asked for the Jobs",
+              (state(export)[0], list(cluster.all_jobs), left(execution_of(export))[0]) == ("running", [f"run-{execution_of(export)}"], []), (state(export), list(cluster.all_jobs)))  # fmt: skip
+        cluster.gone(f"run-{execution_of(export)}")
+        passes(controller)
+
+
+def a_late_request():
+    """The lock is lost after the last proof, and the request for the Job arrives after the next holder has ended the export."""
+    for loads in (False, True):
+        what = "a request for the Job that is late" + (", after a load" if loads else "")
+        export, cluster = submit(), Cluster()
+        on_the_way, may_arrive = threading.Event(), threading.Event()
+
+        class Slow:
+            """The Kubernetes of the former holder: its request takes long."""
+
+            def __getattr__(self, name):
+                return getattr(cluster, name)  # noqa: B023
+
+            def create_job(self, job):
+                on_the_way.set()  # noqa: B023
+                may_arrive.wait(60)  # noqa: B023
+                cluster.create_job(job)  # noqa: B023
+
+        with contextlib.ExitStack() as stack, at_work(Slow()) as (first, _), contextlib.closing(new(cluster)) as second:
+            ended = []
+            former = threading.Thread(target=lambda: ended.append(raised(first.run_once)), daemon=True)  # noqa: B023
+            former.start()
+            check(f"{what}: it is on its way", on_the_way.wait(30))
+            execution = execution_of(export)
+            check(f"{what}: another controller waits for the lock", not second.run_once() and len(left(execution)[0]) == 2)
+            loses_the_lock(first)
+            if loads:
+                stack.enter_context(load())
+            passes(second)
+            ends_with(f"{what}: the next holder finds no Job", export, *(
+                ("data-changed", "the newest generation of the data is not the reserved one") if loads else ("system", NO_POD)))  # fmt: skip
+            check(f"{what}: and has closed the roles", left(execution)[0] == [])
+            may_arrive.set()
+            former.join(30)
+            check(f"{what}: then the Job is there, and the pass of the former holder ends with an error",
+                  list(cluster.all_jobs) == [f"run-{execution}"] and len(ended) == 1 and isinstance(ended[0], psycopg2.Error), (cluster.posted, ended))  # fmt: skip
+            pod = cluster.launch()
+            base.refused(f"{what}: the claim of its launcher", "None", lambda pod=pod: pod.starts())
+            passes(second)
+            cleaned_up(f"{what}: the sweep deletes it", cluster, export, 0, 0)
+            check(f"{what}: once was asked for it", len(cluster.posted) == 1 and state(export)[0] == "failed")
+
+
+def the_collector():
+    """Around its COMMIT, and with a status that the API shows late or in time."""
+    export = submit()
+    with at_work() as (controller, cluster):
+        passes(controller)
+        pod = cluster.launch().starts().sends(CODE)
+        pod.ends("run", 0)
+        pod.state("collect", running={})
+        with contextlib.closing(pod.write()) as own, own.cursor() as cursor:
+            cursor.execute("BEGIN")
+            cursor.execute(f"INSERT INTO airlock.collection (pod_uid, files) VALUES ('{pod.pod}', 1)")
+            cursor.copy_expert("COPY airlock.output (name, content) FROM STDIN", base._Lines(["a.csv\tx\n"]))
+            passes(controller, 2)
+            check("before the COMMIT of the collector the run goes on", state(export)[0] == "running" and len(left(pod.execution)[0]) == 2)
+            cursor.execute("COMMIT")
+            passes(controller, 2)
+            check("and after it while the connection is there", state(export)[0] == "running" and left(pod.execution)[1:] == (1, 1, 1) and len(left(pod.execution)[0]) == 2)
+        passes(controller)
+        ends_with("a pause before and after the COMMIT", export, "system", NO_CHECK)
+
+    # The connection is lost before the COMMIT.
+    export = submit()
+    with at_work() as (controller, cluster):
+        passes(controller)
+        pod = cluster.launch().starts()
+        pod.ends("run", 0)
+        with contextlib.closing(pod.write()) as own, own.cursor() as cursor:
+            cursor.execute("BEGIN")
+            cursor.execute(f"INSERT INTO airlock.collection (pod_uid, files) VALUES ('{pod.pod}', 1)")
+        pod.ends("collect", 1)
+        passes(controller)
+        ends_with("a collector that ended before the COMMIT", export, "system", "nothing was collected")
+
+    for what, shown, detail in (
+        ("that the API still shows as running", False, NO_CHECK), ("that the API shows", True, "what ran is not what was reserved: the state of collect"),
+    ):  # fmt: skip
+        export = submit()
+        with at_work() as (controller, cluster):
+            passes(controller)
+            pod = cluster.launch().whole()
+            if shown:
+                pod.ends("collect", 1)
+            passes(controller)
+            ends_with(f"a collector that ended after its COMMIT, {what}", export, "system", detail)
+
+
+def after_a_crash():
+    """Each state in which a controller can leave a run, and what the next one makes of it."""
+    # A reservation without roles and Job.
+    export, cluster = submit(), Cluster()
+    with at_work(cluster) as (first, _):
+        with mock.patch.object(airlock_execution, "open_run", side_effect=Killed), contextlib.suppress(Killed):
+            first.run_once()
+    check("killed after `reserve`: reserved, and no Job", state(export)[0] == "running" and not cluster.posted)
+    with at_work(cluster) as (second, _):
+        passes(second)
+    ends_with("a reservation without a Job", export, "system", NO_POD)
+
+    # Killed between the request for the Job and any note of it, before the claim.
+    export, cluster = submit(), Cluster()
+    with at_work(cluster) as (first, _):
+        real = cluster.create_job
+        cluster.create_job = lambda job: real(job) or (_ for _ in ()).throw(Killed)
+        with contextlib.suppress(Killed):
+            first.run_once()
+        cluster.create_job = real
+    with at_work(cluster) as (second, _):
+        passes(second, 2)
+        check("a Job without a claim goes on", state(export)[0] == "running" and len(left(execution_of(export))[0]) == 2 and len(cluster.posted) == 1)
+        pod = cluster.launch()
+        # The next one is killed with a finished run, whose reason is not on record.
+        pod.whole()
+        real = second.executions._fail
+        second.executions._fail = mock.Mock(side_effect=Killed)
+        with contextlib.suppress(Killed):
+            second.run_once()
+    check("a finished run whose end is not on record has its Job and its outputs", (state(export)[0], len(cluster.all_jobs), left(pod.execution)) == ("running", 1, ([], 1, 1, 1)), left(pod.execution))
+    with at_work(cluster) as (third, _):
+        third.executions._remove = mock.Mock(side_effect=Killed)
+        with contextlib.suppress(Killed):
+            third.run_once()
+    ends_with("the next one reads all of it again", export, "system", NO_CHECK)
+    check("killed after `fail`: the Job and the outputs are there", (len(cluster.all_jobs), left(pod.execution)) == (1, ([], 1, 1, 1)))
+    with at_work(cluster) as (fourth, _):
+        passes(fourth)
+    cleaned_up("and the sweep of the next one cleans up", cluster, export)
+
+
+def one_stop(how, at):
+    """A run with one stop at this step of its controller, or with none. Returns its steps."""
+    global steps
+    export, cluster, stop = submit(), Cluster(), Steps(how, at)
+    lines, kinds, ended = len(SAID.lines), [], 0
+    with mock.patch.object(airlock_controller, "connect", functools.partial(tre_db.connect, connection_factory=Connection)):
+        controller = new(cluster)
+        steps = stop
+        try:
+            for _ in range(10):
+                try:
+                    controller.run_once()
+                except Killed:
+                    controller.close()
+                    controller = new(cluster)
+                except Exception as error:
+                    # As run_forever does.
+                    kinds.append(type(error).__name__)
+                    controller.close()
+                for name, job in cluster.all_jobs.items():
+                    if not any(f"run-{pod.execution}" == name for pod in cluster.all_pods.values()):
+                        with contextlib.suppress(psycopg2.Error):
+                            cluster.all_pods[name] = Pod(cluster, job)
+                            cluster.all_pods[name].whole()
+                # Two more, for what the one that ended it could not remove.
+                ended += state(export)[0] == "failed"
+                if ended == 3:
+                    break
+        finally:
+            steps = Steps()
+            controller.close()
+    execution, found = execution_of(export), state(export)
+    there_was_a_job = bool(cluster.posted)
+    expected = ("failed", "system", NO_CHECK if there_was_a_job else NO_POD)
+    remains = left(execution)
+    if found != expected or cluster.asked > 1 or cluster.all_jobs or remains[0] or remains[1:] != ((1, 1, 0) if there_was_a_job else (0, 0, 0)):
+        check(f"{how} at {at}", False, (found, cluster.posted, list(cluster.all_jobs), remains, kinds, SAID.lines[lines:]))
+    return stop
+
+
+def every_step(how):
+    """The run ends the same way wherever its controller is stopped once, and leaves nothing."""
+    stopped = set()
+    # For the speed: no server crashes here, and a reading of the evidence begins with the file that was in use.
+    rows("ALTER DATABASE tre SET synchronous_commit = off")
+    rows("ALTER DATABASE airlock SET synchronous_commit = off", connection=RECORDS)
+    # The wait for a late login is a matter of airlock_run_cases.py.
+    with mock.patch.object(tre_db, "SETTLE_SECONDS", 0.01), mock.patch.object(airlock_execution, "AGAIN_SECONDS", 0.05):
+        steps_of_a_run = one_stop(how, None).taken
+        for number, step in enumerate(steps_of_a_run):
+            if one_stop(how, step).stopped:
+                stopped.add(step)
+            if number % 10 == 0:
+                rows("SELECT pg_rotate_logfile()")
+    wanted = {*STEPS, "COMMIT", "SELECT airlock.reserve(%s, %s, %s,", "SELECT airlock.fail(%s, %s, %s,", "SELECT airlock.run_log(%s, %s, %s,"}
+    # Another one of the same kind can be missing: a wait can take fewer questions than in the first run.
+    missing = {step for step in steps_of_a_run if step[1] == 1} | {(what, 1) for what in wanted}
+    check(f"a run ends as it should with its controller {how} at each of {len(stopped)} steps", missing <= stopped and len(stopped) > 50, missing - stopped)
+
+
+def killed():
+    every_step("killed")
+
+
+def unanswered():
+    every_step("unanswered")
+
+
+def lost():
+    every_step("lost")
+
+
+def draining():
+    """Every run ends with `system`, whatever it does, and what waits stays."""
+    cluster = Cluster()
+    exports = [submit() for _ in range(5)]
+    with at_work(cluster) as (controller, _):
+        passes(controller)
+        check("four run and one waits", [state(export)[0] for export in exports] == ["running"] * 4 + ["submitted"])
+    pending, runs, collected, failed, waits = exports
+    pod = cluster.launch(runs).starts()
+    cluster.launch(collected).whole()
+    cluster.launch(failed).starts().ends("run", 1)
+    with contextlib.closing(pod.read()) as own, at_work(cluster, drain=True) as (controller, _):
+        cluster.down = {"job", "pods"}
+        passes(controller)
+        ended = [state(export) for export in exports]
+        check("draining ends all of them with `system` in one pass, also without an answer about their Jobs",
+              ended == [("failed", "system", "the airlock drains")] * 4 + [("submitted", None, None)], ended)  # fmt: skip
+        check("the connection of a program is ended", isinstance(raised(lambda: rows("SELECT 1", connection=own)), psycopg2.Error))
+        for export, rows_left in ((pending, (0, 0)), (runs, (1, 0)), (collected, (1, 1)), (failed, (1, 0))):
+            cleaned_up("a run that was drained", cluster, export, *rows_left)
+        passes(controller, 2)
+        check("nothing starts while it drains", state(waits)[0] == "submitted" and len(cluster.posted) == 4)
+    cluster.down = set()
+    with at_work(cluster) as (controller, _):
+        passes(controller)
+        check("and what waited runs when it is on again", state(waits)[0] == "running" and len(cluster.posted) == 5)
+        cluster.launch(waits).starts()
+    with at_work(cluster, drain=True) as (controller, _):
+        passes(controller)
+        found = result(waits)
+        check("what was seen of a run that was drained is on record", found["job_uid"] and found["pod_uid"] and found["data_after"] and found["log"] is None, found)
+
+
+def the_sweep_of_jobs():
+    cluster = Cluster()
+    on = submit()
+    with at_work(cluster) as (controller, _):
+        passes(controller)
+        [mine] = cluster.all_jobs
+        pod = cluster.launch().starts()
+        unknown = {"metadata": {"uid": "x"}}
+        cluster.all_jobs |= {f"run-{'0' * 32}": unknown, "by-hand": unknown, on: unknown, pod.execution: unknown, f"run-run-{pod.execution}": unknown}
+        rows("INSERT INTO airlock.output VALUES ('tre_w_x', 'x', 'x')")
+        cluster.down = {"jobs"}
+        passes(controller)
+        check("without a list of the Jobs the sweep of the rows goes on", len(cluster.all_jobs) == 6 and one("SELECT count(*) FROM airlock.output") == 0)
+        cluster.down = {"delete_job"}
+        passes(controller)
+        check("the same when a Job cannot be deleted", len(cluster.all_jobs) == 6 and state(on)[0] == "running")
+        cluster.down = set()
+        passes(controller)
+        check("every Job goes that is not that of a running execution", list(cluster.all_jobs) == [mine] and state(on)[0] == "running", list(cluster.all_jobs))
+
+        # A role that cannot be closed now: somebody holds its row.
+        rows("SELECT airlock.fail(%s, 'system', 'a test', '{}')", on, connection=RECORDS)
+        with contextlib.closing(base.superuser("/var/run/postgresql", "tre")) as holder:
+            holder.autocommit = False
+            rows(f"ALTER ROLE {pod.reader} CONNECTION LIMIT 5", connection=holder)
+            with mock.patch.object(tre_db, "LOCK_SECONDS", 1):
+                passes(controller)
+            check("a Job stays while a role of its run is open", list(cluster.all_jobs) == [mine] and left(pod.execution)[0] == [pod.reader], left(pod.execution)[0])
+        passes(controller)
+        cleaned_up("and goes after that", cluster, on, 1, 0)
+
+
+def nothing_is_told():
+    text = "\n".join(SAID.lines)
+    found = [word for word in ("MARKER", "SELECT", "it is down", "Counts by year", "Traceback") if word in text]
+    check(f"no code, purpose, SQL or text of an error is in the {len(SAID.lines)} lines that these cases logged", not found and len(SAID.lines) > 5, found)
+    check(f"and none of {len(passwords)} passwords", passwords and not any(password in text for password in passwords))
+    ends = [line for line in SAID.lines if "run ended" in line]
+    check(f"each of {len(ends)} lines about the end of a run has the reason and nothing of the detail",
+          ends and all(re.fullmatch(r"INFO run ended: export=[0-9a-f-]{36} execution=[0-9a-f]{32} state=failed reason=[a-z-]+", line) for line in ends), ends[:1])  # fmt: skip
+    details = "\n".join(detail for [detail] in rows("SELECT detail FROM airlock.failure", connection=RECORDS))
+    check("nor in the details on record", not any(password in details for password in passwords) and "MARKER" not in details)
+
+
+PARTS = {
+    "ends": (a_good_run, the_time_for_evidence, reasons, what_ran),
+    "outages": (without_an_answer, turns, waiting, the_sweep_of_jobs, draining),
+    "handoffs": (a_lost_lock, a_run_that_begins_during_a_sweep, a_late_request, the_collector, after_a_crash),
+    "killed": (killed,), "unanswered": (unanswered,), "lost": (lost,),
+}  # fmt: skip
+
+
+def main():
+    logging.getLogger("airlock").setLevel(logging.INFO)
+    for case in (*PARTS[sys.argv[1]], nothing_is_told):
+        begun = time.monotonic()
+        try:
+            case()
+        except Exception as problem:
+            traceback.print_exc()
+            check(f"{case.__name__} ended early", False, type(problem).__name__)
+        print(f"     {case.__name__}: {time.monotonic() - begun:.1f} s", flush=True)
+    raise SystemExit(1 if base.failures else 0)
+
+
+if __name__ == "__main__":
+    main()

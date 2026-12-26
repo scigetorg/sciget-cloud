@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""Integration check: the controller of the airlock starts and ends runs, and what is left after each crash.
+
+Two halves, at the same time:
+
+- **The controller's own code against real databases**, with a stand-in for Kubernetes that keeps
+  Jobs and pods in memory (airlock_controller_cases.py). There every line of the tables of reasons and
+  crashes is made to happen, and a controller is stopped at each request that it sends.
+- **The shipped controller in k3s with Cilium**, on the oldest and the newest supported version: the
+  chart's Role, quota, policies and databases, runs that are real pods, and the live tests of
+  live_airlock.py with stand-ins for the hub and for two sessions, until the airlock is turned off.
+
+Names of parts as arguments run those only: ends, outages, handoffs, killed, unanswered, lost, k3s.
+Needs Docker and Helm. Contract: docs/tre-airlock.md, unit 4c.
+"""
+import base64
+import contextlib
+import datetime
+import json
+import os
+import pathlib
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import live_airlock
+import live_check
+import verify_airlock_tre_db as databases
+import yaml
+from docker_postgres import docker
+from test_tre_hub_files import tre_db
+from tre_render import VALID_VALUES, render
+from verify_airlock_frame import VERSIONS, cluster, made_by_others, pod, psql, start, turn_off
+from verify_airlock_job import RESOURCES, expect, import_image, stand_in
+
+HOST = VALID_VALUES["domain"]
+# The first two have a session. Five, because four may run at the same time.
+PEOPLE = ("alice@example.org", "bob", "carol", "dave", "erin")
+# Long enough for the longest of the other runs on a slow machine, and the time that test 16 takes.
+SECONDS = 120
+# Of airlock_controller_cases.py, which only the image of the hub can import.
+IN_MEMORY = ("ends", "outages", "handoffs", "killed", "unanswered", "lost")
+
+
+# ------------------------------------------- With a stand-in for Kubernetes
+
+
+def part_of(name):
+    def part(there):
+        there.turn(there.on)
+        there.seal()
+        [template] = [m["template"] for m in databases.MANIFESTS if m["kind"] == "PodTemplate"]
+        (there.tre.files / "template.json").write_text(json.dumps(template))
+        # Another address for the controller than for the pods, as in a cluster.
+        docker("network", "connect", "--alias", "tre-for-the-controller", there.airlock.name, there.tre.name)
+        try:
+            there.cases(name, "airlock_controller_cases.py")
+        finally:
+            docker("network", "disconnect", there.airlock.name, there.tre.name)
+
+    part.__name__ = name
+    return part
+
+
+# --------------------------------------------------------------------- In k3s
+
+
+def rendered(session_image, **airlock):
+    """What the chart has for the databases and the airlock, and the policies of the sessions. Without cert-manager, the hub and the backup."""
+    values = VALID_VALUES | {
+        "image": session_image, "allowedUsers": list(PEOPLE), "session": {"nodeSelector": {"kubernetes.io/os": "linux"}},
+        "airlock": {"enabled": True, "run": {"maxSeconds": SECONDS, "resources": RESOURCES}} | airlock,
+        "dataClassification": "synthetic-and-open-only", "postgres": {"testFixture": True},
+    }  # fmt: skip
+
+    def wave(m):
+        return int(m["metadata"].get("annotations", {}).get("argocd.argoproj.io/sync-wave", 0))
+
+    def is_here(m):
+        if m["kind"] in ("Issuer", "Certificate", "CronJob"):
+            return False
+        return m["metadata"].get("namespace") in ("tre-data", "tre-run", "tre-airlock") or m["kind"] in ("Namespace", "CiliumNetworkPolicy") or (
+            m["kind"].startswith("Validating"))  # fmt: skip
+
+    manifests = [m for m in sorted(render(values), key=wave) if is_here(m)]
+    for m in manifests:
+        if m["kind"] == "ConfigMap" and "airlock_controller.py" in m["data"]:
+            # A pass each second, so that this takes minutes.
+            expect("the script has its pause", m["data"]["airlock_controller.py"].count("\nPASS_SECONDS = 10\n") == 1)
+            m["data"]["airlock_controller.py"] = m["data"]["airlock_controller.py"].replace("\nPASS_SECONDS = 10\n", "\nPASS_SECONDS = 1\n")
+    return manifests
+
+
+def a_session(person, image, address):
+    """(the SQL that makes its role, as the hub does it, and its pod). The gateway and the program of the desktop only wait."""
+    role, password = f"{tre_db.role_prefix(person)}_{secrets.token_hex(4)}", secrets.token_urlsafe(32)
+    until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=2)
+    statements = (
+        f"CREATE ROLE {role} NOLOGIN; GRANT {tre_db.READER_ROLE}, {tre_db.SUBMITTER_ROLE} TO {role} WITH INHERIT TRUE, SET FALSE;"
+        f" ALTER ROLE {role} WITH LOGIN CONNECTION LIMIT 5 PASSWORD '{tre_db.scram_verifier(password)}' VALID UNTIL '{until.isoformat()}'")
+    made = pod(f"jupyter-{person.partition('@')[0]}", "tre")
+    made["metadata"] |= {"labels": live_check.SESSION_LABELS, "annotations": {live_check.USERNAME: person}}
+    [web] = made["spec"]["containers"]
+    env = {"PGHOST": address, "PGPORT": "5432", "PGDATABASE": "tre", "PGUSER": role, "PGPASSWORD": password, "PGSSLMODE": "require", "PGCHANNELBINDING": "require"}
+    made["spec"]["containers"] = [
+        web | {"name": "gateway", "command": ["httpd", "-f", "-p", "8000", "-h", "/etc"]},
+        web | {"name": "desktop", "image": image, "command": ["sleep", "infinity"], "env": [{"name": name, "value": value} for name, value in env.items()],
+               "securityContext": web["securityContext"] | {"runAsUser": 1000}},
+    ]  # fmt: skip
+    return statements, made
+
+
+def the_hub():
+    made = pod("hub", "tre")
+    made["metadata"]["labels"] = live_check.HUB
+    made["spec"]["containers"][0]["command"] = ["httpd", "-f", "-p", "8081", "-h", "/etc"]
+    return [made, {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "hub", "namespace": "tre"}, "spec": {"selector": live_check.HUB, "ports": [{"port": 8081}]}}]
+
+
+class There:
+    """The cluster, and the controller's log for as long as this looks."""
+
+    def __init__(self, k3s, manifests):
+        self.k3s, self.manifests = k3s, manifests
+        self.airlock = live_airlock.Airlock()
+        self.log, self.secrets = "", set()
+        # Also of those that a live test deletes.
+        delete = self.airlock.delete_controller
+        self.airlock.delete_controller = lambda **how: (self.keep_log(), delete(**how))
+
+    def controller(self, *manifests):
+        """Apply these, and have a new controller. What the one before it said is kept."""
+        self.keep_log()
+        self.k3s.apply(manifests)
+        self.k3s.kubectl("-n", "tre-airlock", "rollout", "restart", "deployment/airlock-controller")
+        self.airlock.controller_is_back()
+
+    def keep_log(self):
+        self.log += self.k3s.kubectl("-n", "tre-airlock", "logs", "deployment/airlock-controller", "--tail=-1")
+
+    def submit(self, person, entrypoint, code):
+        """As the row of a session, which this person does not need to have here."""
+        marker = f"tre-live-check-{secrets.token_hex(8)}"
+        code = f"{'--' if entrypoint == 'psql' else '#'} {marker}\n{code}"
+        live_airlock.lines_of("tre", "INSERT INTO airlock.submission (session_role, entrypoint, purpose, code) VALUES"
+                              f" ('{tre_db.role_prefix(person)}_0123abcd', '{entrypoint}', 'Counts by gender for a test', $program${code}$program$)")  # fmt: skip
+        return live_airlock.Export(marker, 0, person)
+
+    def until(self, what, look, seconds=120):
+        began = time.monotonic()
+        while not (found := look()):
+            expect(f"{what}, within {seconds} seconds", time.monotonic() - began < seconds, self.k3s.run("kubectl", "-n", "tre-run", "get", "jobs,pods")[1])
+            time.sleep(0.5)
+        return found
+
+    def ends_with(self, what, export, reason, detail):
+        state = self.until(f"{what}: it ends", lambda: (state := self.airlock.state(export)) and state["state"] not in ("submitted", "running") and state)
+        expect(what, (state["state"], state["reason"], state["detail"]) == ("failed", reason, detail), state)
+        return state
+
+
+def the_role(there):
+    """What the service account may do in each namespace, compared with one that has no Role at all."""
+    def rights(who, namespace):
+        listed = there.k3s.kubectl("auth", "can-i", "--list", "--no-headers", "-n", namespace, "--as", f"system:serviceaccount:{who}")
+        return {tuple(re.split(r"\s{2,}", line.strip())) for line in listed.splitlines() if line.strip()}
+
+    namespaces = there.k3s.kubectl("get", "namespaces", "-o", "name").replace("namespace/", "").split()
+    expect("there are other namespaces", {"tre", "tre-data", "tre-airlock", "tre-run", "default", "kube-system"} <= set(namespaces), namespaces)
+    for namespace in namespaces:
+        more = rights("tre-airlock:airlock-controller", namespace) ^ rights("tre-airlock:nobody", namespace)
+        found = {(line[0], line[-2] if len(line) == 4 else "[]", frozenset(line[-1].strip("[]").split())) for line in more}
+        expected = {("jobs.batch", "[]", frozenset(("create", "get", "list", "delete"))), ("pods", "[]", frozenset(("get", "list"))),
+                    ("podtemplates", "[tre-run]", frozenset(("get",)))} if namespace == "tre-run" else set()  # fmt: skip
+        expect(f"the rights of the controller in {namespace}", found == expected, found)
+    for verb, resource, allowed in (
+        ("create", "jobs.batch", True), ("delete", "jobs.batch", True), ("list", "pods", True), ("get", "podtemplates/tre-run", True),
+        ("patch", "jobs.batch", False), ("update", "jobs.batch", False), ("deletecollection", "jobs.batch", False), ("watch", "jobs.batch", False), ("create", "cronjobs.batch", False),
+        ("create", "pods", False), ("delete", "pods", False), ("patch", "pods", False), ("get", "podtemplates/other", False), ("update", "podtemplates/tre-run", False),
+        ("get", "secrets", False), ("list", "secrets", False), ("get", "configmaps", False), ("get", "events", False),
+        *((verb, "pods --subresource=" + part, False) for verb in ("create", "get") for part in ("log", "exec", "attach", "portforward", "ephemeralcontainers", "eviction")),
+    ):  # fmt: skip
+        status, said = there.k3s.run("kubectl", "-n", "tre-run", "auth", "can-i", verb, *resource.split(), "--as", live_airlock.CONTROLLER)
+        answer = said.splitlines()[-1:]
+        expect(f"the controller may {'' if allowed else 'not '}{verb} {resource}", (status, answer) == ((0, ["yes"]) if allowed else (1, ["no"])), said)
+
+
+def the_quota(there):
+    """Four runs at the same time, and what they leave is what the records say, with statuses of real containers."""
+    ends = {
+        "alice@example.org": ("leave()", "system", live_airlock.NO_CHECK),
+        "bob": ("leave(); sys.exit(7)", "code-failed", "the program ended with another status than 0"),
+        "carol": ("open('/out/x.txt', 'w').write('x')", "files", "the collector refused the files"),
+        "dave": ("ask('PREPARE x AS SELECT 1'); leave()", "evidence", "a statement is not supported"),
+    }
+    keys = {person: number for number, person in enumerate(ends, 1)}
+    exports = {person: there.submit(person, "python3", live_airlock.program("a-test", keys[person], f"until_told()\n{body}\n")) for person, (body, *_) in ends.items()}
+    states = {person: there.until(f"the run of {person} starts", lambda: (state := there.airlock.state(export)) and state["execution"] and state)
+              for person, export in exports.items()}  # fmt: skip
+    # In the order of their receipt, so this one is the fifth.
+    fifth = there.submit("erin", "psql", "\\copy (SELECT gender_concept_id, count(*) AS n FROM cdm.person GROUP BY 1) TO 'counts.csv' CSV HEADER\n")
+    there.until("the fifth is on record", lambda: there.airlock.state(fifth))
+
+    def four_run():
+        """The pod itself is `Pending` while its first container runs."""
+        pods = live_airlock.items("pods", "-n", "tre-run")
+        return len(pods) == 4 and all("running" in status["state"] for pod in pods for status in pod["status"].get("initContainerStatuses", [{"state": {}}]))
+
+    # The totals of the quota have room for the resources of four.
+    there.until("four pods run", four_run)
+    for person, state in states.items():
+        there.until(f"the program of {person} has started", lambda: there.airlock.rows_left(state["execution"])[0] == 1)  # noqa: B023
+    created, said = there.airlock.creates(live_airlock.as_written(there.airlock.template)[1])
+    expect("a fifth pod is refused by the quota", not created and "exceeded quota: tre-run" in said, said)
+    time.sleep(3)
+    expect("the fifth export waits", there.airlock.state(fifth)["state"] == "submitted" and four_run(), there.airlock.state(fifth))
+    for person, export in exports.items():
+        there.secrets.add(there.airlock.credential(states[person]["execution"])[1])
+        there.airlock.tell(export._replace(key=keys[person]))
+    for person, (_, reason, detail) in ends.items():
+        there.ends_with(f"the program of {person}", exports[person], reason, detail)
+    there.ends_with("the fifth, with psql", fifth, "system", live_airlock.NO_CHECK)
+    [kept] = live_airlock.rows_of("records", "SELECT r.exit_code, r.started_at < r.finished_at OR r.started_at = r.finished_at AS times, octet_length(r.log) AS log,"
+                                  " r.data_after = x.data AS data, cardinality(r.pod_addresses) AS addresses FROM airlock.result r JOIN airlock.execution x USING (export_id)"
+                                  f" JOIN airlock.export e ON e.id = r.export_id WHERE position(convert_to('{fifth.marker}', 'UTF8') IN e.code) > 0")  # fmt: skip
+    expect("the records keep what was seen of a run", kept.pop("log") > 500 and kept == {"exit_code": 0, "times": True, "data": True, "addresses": 1}, kept)
+    [failed] = live_airlock.rows_of("records", f"SELECT r.exit_code FROM airlock.result r JOIN airlock.export e ON e.id = r.export_id WHERE position(convert_to('{exports['bob'].marker}', 'UTF8') IN e.code) > 0")
+    expect("and the exit status of the program that failed", failed == {"exit_code": 7}, failed)
+    there.until("no Job and no pod is left", lambda: not there.airlock.in_tre_run())
+
+
+def a_restart_of_the_database(there):
+    code = ("import os, subprocess, time\ndef ask(sql):\n    return subprocess.run(['psql', '-XAtqc', sql], capture_output=True, text=True).stdout.strip()\n"
+            "began = ask('SELECT pg_postmaster_start_time()')\nwhile ask('SELECT pg_postmaster_start_time()') in ('', began):\n    time.sleep(1)\n"
+            "open(os.environ['TRE_OUT'] + '/counts.csv', 'w').write('n\\n20\\n')\n")  # fmt: skip
+    export = there.submit("carol", "python3", code)
+    there.until("it runs", lambda: (state := there.airlock.state(export)) and state["execution"] and there.airlock.rows_left(state["execution"])[0])
+    there.k3s.kubectl("-n", "tre-data", "delete", "pod", "tre-postgres-0", "--wait=true")
+    there.k3s.kubectl("-n", "tre-data", "rollout", "status", "statefulset/tre-postgres", "--timeout=120s", deadline=time.monotonic() + 130)
+    state = there.until("it ends", lambda: (state := there.airlock.state(export))["state"] == "failed" and state)
+    expect("a run fails with evidence when its database was restarted", state["reason"] == "evidence" and state["detail"].startswith("run_log: "), state)
+
+
+def stopped_in_the_middle(there):
+    """With a controller that waits before its request for a Job and before the end of an export, so that something can come between."""
+    [scripts] = [m for m in there.manifests if m["kind"] == "ConfigMap" and "airlock_controller.py" in m["data"]]
+    slow = scripts["data"]["airlock_execution.py"]
+    for line in ("        try:\n            self.kubernetes.create_job(job)\n", "        self._fail(export, execution, reason, detail, seen(job, pod, data_after, evidence), records)\n"):
+        expect("the script has this once", slow.count(line) == 1, line)
+        slow = slow.replace(line, f"        log.info('waits')\n        time.sleep(7)\n{line}")
+    there.controller(scripts | {"data": scripts["data"] | {"airlock_execution.py": slow}})
+
+    def waits(times):
+        return there.k3s.kubectl("-n", "tre-airlock", "logs", "deployment/airlock-controller", "--tail=-1").count(" INFO waits\n") == times
+
+    # The controller is gone while it finishes a run, as when its node is lost. The next one reads all of it again.
+    export = there.submit("carol", "psql", "\\copy (SELECT count(*) AS n FROM cdm.person) TO 'counts.csv' CSV HEADER\n")
+    there.until("the run waits for its end", lambda: waits(2))
+    state = there.airlock.state(export)
+    [pod] = there.airlock.pods_of(state["execution"])
+    there.airlock.delete_controller(at_once=True)
+    expect("the export has not ended", there.airlock.state(export)["state"] == "running", there.airlock.state(export))
+    there.airlock.controller_is_back()
+    ended = there.ends_with("a run whose controller was gone during the finish", export, "system", live_airlock.NO_CHECK)
+    expect("it had one claim, one collection and one pod", there.airlock.rows_left(state["execution"]) == (1, 1) and ended["pod_uid"] == pod["metadata"]["uid"], ended)
+    there.until("no Job and no pod is left", lambda: not there.airlock.in_tre_run())
+
+    # An upgrade of the chart comes between the reservation and the request for the Job. The policies refuse the form before it.
+    [template] = [m for m in there.manifests if m["kind"] == "PodTemplate"]
+    export = there.submit("dave", "psql", "SELECT 1")
+    state = there.until("it is reserved", lambda: (state := there.airlock.state(export)) and state["execution"] and state)
+    there.k3s.kubectl("-n", "tre-run", "patch", "podtemplate", "tre-run", "-p", json.dumps({"template": {"spec": {"activeDeadlineSeconds": SECONDS + 1}}}))
+    there.ends_with("a run whose template changed after the reservation", export, "system", "nothing was collected, and the pod is not there")
+    expect("it had no claim, and there is no Job", there.airlock.rows_left(state["execution"]) == (0, 0) and not there.airlock.in_tre_run())
+    there.keep_log()
+    refused = f"the request for the Job got no good answer: execution={state['execution']} answer="
+    expect("the API server refused the request", re.search(re.escape(refused) + r"4\d\d \w+$", there.log, re.M), [line for line in there.log.splitlines() if "answer=" in line])
+    there.controller(scripts, template)
+
+
+def the_live_tests(there, session_image):
+    """As live_check.py runs them. An operator syncs when it says so."""
+    others = {m["kind"]: None for m in there.manifests}
+    expect("there is something to turn off", {"Role", "Deployment", "PodTemplate"} <= others.keys())
+    draining, off = rendered(session_image, drain=True), rendered(session_image, enabled=False)
+    kept = {(m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]) for m in off}
+    syncs, running = [
+        lambda: start(there.k3s, draining),
+        lambda: turn_off(there.k3s, [m for m in draining if (m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]) not in kept], off),
+    ], []  # fmt: skip
+
+    def sync(_):
+        for before in running:
+            before.result()
+        there.keep_log()
+        running.append(pool.submit(syncs.pop(0)))
+
+    lines, report = [], live_check.Report()
+
+    def said(line):
+        for secret in report.secrets:
+            line = line.replace(secret, "[password]")
+        lines.append(line)
+
+    report._print = said
+    pods = live_check.get("pods", "-A")
+    sessions = {person: live_check.Session(live_check.find_session(pods, person)) for person in PEOPLE[:2]}
+    report.secrets.update(session.variable("PGPASSWORD") for session in sessions.values())
+    live_airlock.PASSES = 5
+    live_airlock.ask_operator = sync
+    with ThreadPoolExecutor(1) as pool:
+        live_airlock.check_airlock(report, there.airlock, sessions, HOST, turn_off=True)
+        for each in running:
+            each.result()
+    there.secrets |= report.secrets
+    print("\n".join(f"     {line}" for line in lines if line))
+    skipped = [line for line in lines if line.startswith("SKIP")]
+    # One node, and no Loki.
+    allowed = ("another node", "Loki", "deleted during the finish")
+    expect("the live tests pass", not report.failures and report.passed > 60, report.failures)
+    expect("and skip only what is not here", all(any(word in line for word in allowed) for line in skipped), skipped)
+    expect("both syncs were asked for", not syncs)
+    return report.passed
+
+
+def nothing_is_told(there):
+    """Neither the controller nor Kubernetes says a password, or a part of a program."""
+    log, events = docker("logs", there.k3s.name), there.k3s.kubectl("get", "events", "-A", "-o", "json")
+    expect("the log of the controller has its runs", there.log.count("run started: execution=") > 10, there.log.count("run started"))
+    expect("there are events of the runs", '"namespace": "tre-run"' in events)
+    expect("there are passwords to look for", len(there.secrets) > 6)
+    for what, text in (("the log of the controller", there.log), ("an event", events), ("the log of the node", log)):
+        found = [word for word in ("tre-live-check-", "until_told", "cdm.person") if word in text]
+        expect(f"{what} has no password and no code", not found and not any(secret in text or base64.b64encode(secret.encode()).decode() in text for secret in there.secrets), found)
+
+
+def in_k3s(number, archive, name):
+    """One version, in a process of its own: live_check.py asks the kubectl of the PATH."""
+    image, cilium = VERSIONS[number]
+    began = time.monotonic()
+
+    def done(what):
+        print(f"ok   {what} ({time.monotonic() - began:.0f} s)", flush=True)
+
+    with cluster(image, cilium) as k3s, tempfile.TemporaryDirectory() as folder:
+        shim = pathlib.Path(folder, "kubectl")
+        shim.write_text(f'#!/bin/sh\nexec docker exec -i {k3s.name} kubectl "$@"\n')
+        shim.chmod(0o755)
+        os.environ["PATH"] = f"{folder}:{os.environ['PATH']}"
+        session_image = import_image(k3s, archive, name)
+        manifests = rendered(session_image)
+        k3s.apply([m for m in manifests if m["kind"] == "Namespace"])
+        [postgres] = {m["spec"]["template"]["spec"]["containers"][0]["image"] for m in manifests if m["kind"] == "StatefulSet"}
+        k3s.apply(made_by_others(postgres))
+        start(k3s, manifests)
+        address = k3s.kubectl("-n", "tre-data", "get", "service", "tre-postgres", "-o", "jsonpath={.spec.clusterIP}")
+        made = [a_session(person, session_image, address) for person in PEOPLE[:2]]
+        for statements, _ in made:
+            live_airlock.lines_of("tre", statements)
+        k3s.apply([*the_hub(), *(session for _, session in made)])
+        k3s.kubectl("-n", "tre", "wait", "--for=condition=Ready", "pod", "--all", "--timeout=120s", deadline=time.monotonic() + 130)
+        there = There(k3s, manifests)
+        done("the airlock is on")
+        try:
+            for part in (the_role, the_quota, a_restart_of_the_database, stopped_in_the_middle):
+                part(there)
+                done(part.__name__)
+            passed = the_live_tests(there, session_image)
+            done("the live tests")
+            nothing_is_told(there)
+        except Exception:
+            with contextlib.suppress(Exception):
+                there.keep_log()
+            print("the controller:", *there.log.splitlines()[-40:], sep="\n  ", file=sys.stderr)
+            raise
+    print(f"OK: {image.partition('@')[0]} with Cilium {cilium}: runs start and end as the contract says, and {passed} checks of the live tests pass.")
+
+
+# --------------------------------------------------------------------- main()
+
+
+def one_version(number, archive, name):
+    """Returns whether all is well. Each line says which version it is of, because two of them write at the same time."""
+    [version] = re.findall(r"v([\d.]+)-", VERSIONS[number][0])
+    process = subprocess.Popen([sys.executable, "-u", __file__, "--version", str(number), archive, name], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    for line in process.stdout:
+        print(f"{version}: {line}", end="", flush=True)
+    return process.wait() == 0
+
+
+def every_version():
+    images = {m["spec"]["template"]["spec"]["containers"][0]["image"] for m in databases.MANIFESTS
+              if (m["kind"], m["metadata"]["name"]) in (("Deployment", "hub"), ("StatefulSet", "tre-postgres"))}  # fmt: skip
+    [postgres] = [image for image in images if "postgres" in image]
+    [hub] = images - {postgres}
+    with tempfile.NamedTemporaryFile() as archive, ThreadPoolExecutor(len(VERSIONS)) as pool:
+        name = stand_in(hub, postgres, archive.name)
+        return all(list(pool.map(lambda number: one_version(number, archive.name, name), range(len(VERSIONS)))))
+
+
+def main(*names):
+    names = names or (*IN_MEMORY, "k3s")
+    if unknown := set(names) - {*IN_MEMORY, "k3s"}:
+        raise SystemExit(f"no part named {', '.join(sorted(unknown))}")
+    with ThreadPoolExecutor() as pool:
+        versions = pool.submit(every_version) if "k3s" in names else None
+        list(pool.map(databases.run, [part_of(name) for name in names if name != "k3s"]))
+        in_order = versions.result() if versions else True
+    if databases.failures or not in_order:
+        print("FAIL", *databases.failures, *["k3s"] * (not in_order), sep="\n  ", file=sys.stderr)
+        return 1
+    print(f"OK: the controller starts and ends runs as the contract says, in {', '.join(names)}.")
+    return 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--version"]:
+        in_k3s(int(sys.argv[2]), *sys.argv[3:])
+    else:
+        raise SystemExit(main(*sys.argv[1:]))

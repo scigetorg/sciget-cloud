@@ -14,6 +14,7 @@ import logging
 import secrets
 import time
 
+from airlock_kubernetes import JOB_PREFIX, NoAnswer
 from tre_db import (
     DROP_AFTER_SECONDS, OVERDUE, READER_ROLE, RUN_ROLES, Overdue,
     create_statements, disable_role, drop_role, end_by, scram_verifier, session_settings,
@@ -89,6 +90,15 @@ def apart(cursor, what, *names, to_do=None):
             log.error(f"{what}, trying again: %s", *names, failed)
 
 
+@contextlib.contextmanager
+def without_kubernetes(what):
+    """What the next pass does again, so that the rest of this one goes on while the API is down."""
+    try:
+        yield
+    except NoAnswer as error:
+        log.error("%s, trying again: %s", what, error)
+
+
 def open_roles(cursor):
     """The run roles that can log in or have a connection, each with the reason to close it that
     needs no records, or None.
@@ -141,18 +151,36 @@ def drop_roles(cursor):
             log.info("run role dropped: role=%s", role)
 
 
-def sweep(tre, records):
-    """Remove what belongs to no running execution: first the logins, then the outputs.
+def delete_jobs(cursor, kubernetes, names, running):
+    """Delete each of these Jobs that belongs to no running execution, once its roles are closed.
+
+    The one of a run that was just reserved is not in the list: it was made after the list.
+    """
+    for name in names:
+        execution = name.removeprefix(JOB_PREFIX)
+        if name == JOB_PREFIX + execution and (execution in running or any(there_is(cursor, role + execution, IS_OPEN) for role in GROUPS)):
+            continue
+        kubernetes.delete_job(name)
+        log.info("Job deleted: name=%s", name)
+
+
+def sweep(tre, records, kubernetes):
+    """Remove what belongs to no running execution: first the logins, then the Jobs and the outputs.
 
     Only for the controller that holds the lock, on that connection to the records. If the lock is
     lost after an answer, the work on that answer still ends, beside the next controller.
     """
+    jobs = []
+    with without_kubernetes("Jobs not listed"):
+        jobs = kubernetes.jobs()
     with transactions(tre), tre.cursor() as cursor:
         found = open_roles(cursor)
         running = running_executions(records)
         for role, reason in found:
             if reason or role[len(READER):] not in running:
                 close_role(cursor, role, reason or "not running")
+        with without_kubernetes("Jobs not deleted"):
+            delete_jobs(cursor, kubernetes, jobs, running)
         # Only where both roles are closed: the reader's rights end before the outputs go, and
         # with the writer closed no row can come after this.
         cursor.execute(

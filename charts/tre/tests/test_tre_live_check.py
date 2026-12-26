@@ -80,7 +80,7 @@ class ReportTest(unittest.TestCase):
 
     def test_the_password_is_never_printed(self):
         report = Report()
-        report.secret = "PLAINTEXT-session"
+        report.secrets.add("PLAINTEXT-session")
         _, out = printed(lambda: report.check("x", False, "server said PLAINTEXT-session"))
         self.assertNotIn("PLAINTEXT", out)
 

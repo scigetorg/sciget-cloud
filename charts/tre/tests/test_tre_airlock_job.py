@@ -19,11 +19,10 @@ from unittest import mock
 
 import yaml
 from test_tre_airlock_records import ON, SOPS_VALUES
-from test_tre_airlock_submission import CONTRACT, by_place, load
+from test_tre_airlock_submission import CONTRACT, by_place, evidence, execution
 from test_tre_render import IN_DATA, PROTECTED, expect, read_policy
 from tre_render import CHART, render
 
-evidence = load("airlock_evidence")
 LAUNCHER = (CHART / "files/airlock_launcher.sh").read_text()
 COLLECTOR = (CHART / "files/airlock_collector.py").read_text()
 RUN = {"maxSeconds": 1200, "resources": {"requests": {"cpu": "500m", "memory": "2Gi"}, "limits": {"cpu": "2", "memory": "3Gi", "ephemeral-storage": "4Gi"}}}
@@ -132,18 +131,46 @@ class RunRenderTest(unittest.TestCase):
         self.assertEqual(found, ({}, set(), expect((IN_DATA | {"app": "tre-postgres"}, "5432/TCP"))))
         self.assertEqual({name for kind, namespace, name in self.on if (kind, namespace) == ("CiliumNetworkPolicy", "tre-run")}, {"default-deny", "run"})
 
-    def test_nothing_can_start_a_run(self):
-        """That comes with unit 4c: the quota is zero, and the controller has no right and no token."""
+    def test_what_is_in_the_namespace_of_the_runs(self):
         here = {(kind, name) for kind, namespace, name in self.on if namespace == "tre-run"}
         self.assertEqual(here, {("CiliumNetworkPolicy", "default-deny"), ("CiliumNetworkPolicy", "run"), ("ResourceQuota", "tre-run"),
-                                ("ServiceAccount", "tre-run"), ("PodTemplate", "tre-run")})  # fmt: skip
-        self.assertEqual(self.on["ResourceQuota", "tre-run", "tre-run"]["spec"], {"hard": dict.fromkeys(("pods", "count/jobs.batch", "secrets", "persistentvolumeclaims"), "0")})
-        for (kind, _, name), manifest in self.on.items():
-            if kind in ("Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding"):
-                self.assertNotRegex(json.dumps(manifest), "tre-run|airlock", name)
-        self.assertFalse([place for place in self.on if place[0] == "ServiceAccount" and place[1] == "tre-airlock"])
-        self.assertNotRegex((CHART / "files/postgres/airlock.sql").read_text() + (CHART / "files/airlock/records.sql").read_text(), r"GRANT EXECUTE[^;]*\breserve\b")
+                                ("ServiceAccount", "tre-run"), ("PodTemplate", "tre-run"), ("Role", "airlock-controller"), ("RoleBinding", "airlock-controller")})  # fmt: skip
         self.assertEqual(self.on["ServiceAccount", "tre-run", "tre-run"]["automountServiceAccountToken"], False)
+
+    def test_the_quota_is_for_exactly_the_pods_of_the_contract(self):
+        most = int(re.search(r"\| Runs at the same time \| 1 for a user, (\d+) in all \|", CONTRACT)[1])
+        jobs = re.search(r"the pods that \[Limits\]\(#limits\) allows at the same time, (\d+) Jobs", CONTRACT)[1]
+        self.assertEqual((execution.MOST_RUNS, most), (4, 4))
+        nothing = {"secrets": "0", "persistentvolumeclaims": "0"}
+
+        def hard(**airlock):
+            return by_place(render(VALUES | {"airlock": VALUES["airlock"] | airlock}))["ResourceQuota", "tre-run", "tre-run"]["spec"]
+
+        def total(run, collect, unit):
+            return max(run, collect) * most, unit
+
+        def read(text):
+            """In millicores or Mi."""
+            number, unit = re.fullmatch(r"(\d+)(|m|Mi|Gi|Ti)", text).groups()
+            return int(number) * {"": 1000, "m": 1, "Mi": 1, "Gi": 1024, "Ti": 1024**2}[unit], "m" if unit in ("", "m") else "Mi"
+
+        totals = {"requests.cpu": "2", "requests.memory": "8Gi", "requests.ephemeral-storage": "16Gi", "limits.cpu": "8", "limits.memory": "12Gi", "limits.ephemeral-storage": "16Gi"}
+        self.assertEqual(hard(), {"hard": {"pods": str(most), "count/jobs.batch": jobs} | nothing | totals})
+        # Zero pods and Jobs, whatever they ask for.
+        self.assertEqual(hard(drain=True), {"hard": {"pods": "0", "count/jobs.batch": "0"} | nothing | totals})
+        # A program that gets less than the collector: the pod needs what the larger one has.
+        small = {"requests": {"cpu": "50m", "memory": "100Mi", "ephemeral-storage": "1Mi"}, "limits": {"cpu": "1300m", "memory": "129Mi", "ephemeral-storage": "63Mi"}}
+        found = {name: read(value) for name, value in hard(run=RUN | {"resources": small})["hard"].items() if "." in name and "/" not in name}
+        self.assertEqual(found, {
+            "requests.cpu": total(50, 100, "m"), "requests.memory": total(100, 128, "Mi"), "requests.ephemeral-storage": total(1, 64, "Mi"),
+            "limits.cpu": total(1300, 100, "m"), "limits.memory": total(129, 128, "Mi"), "limits.ephemeral-storage": total(63, 64, "Mi"),
+        })  # fmt: skip
+        # Numbers instead of text, and the largest that the guard lets through.
+        large = {"requests": {"cpu": 1, "memory": "999999Mi"}, "limits": {"cpu": 999999, "memory": "999999Gi", "ephemeral-storage": "1Mi"}}
+        self.assertEqual({name: value for name, value in hard(run=RUN | {"resources": large})["hard"].items() if "." in name and "/" not in name}, {
+            "requests.cpu": "4", "requests.memory": "3999996Mi", "requests.ephemeral-storage": "256Mi",
+            "limits.cpu": "3999996", "limits.memory": "3999996Gi", "limits.ephemeral-storage": "256Mi",
+        })  # fmt: skip
 
     def test_the_pod_has_no_secret(self):
         text = json.dumps([manifest for (_, _, name), manifest in self.on.items() if name.startswith("tre-run")])
@@ -158,9 +185,12 @@ class RunRenderTest(unittest.TestCase):
             ("ValidatingAdmissionPolicy", None, "tre-run-jobs"), ("ValidatingAdmissionPolicyBinding", None, "tre-run-jobs"),
             ("ValidatingAdmissionPolicy", None, "tre-run-pods"), ("ValidatingAdmissionPolicyBinding", None, "tre-run-pods"),
         })  # fmt: skip
-        for place in (("CiliumNetworkPolicy", "tre-run", "run"), ("ServiceAccount", "tre-run", "tre-run")):
+        goes = {("CiliumNetworkPolicy", "tre-run", "run"), ("ServiceAccount", "tre-run", "tre-run"), ("Role", "tre-run", "airlock-controller"), ("RoleBinding", "tre-run", "airlock-controller")}
+        self.assertEqual(set(added), stays | goes)
+        for place in goes:
             self.assertNotIn("argocd.argoproj.io/sync-options", added[place])
-        self.assertTrue(all(int(annotations["argocd.argoproj.io/sync-wave"]) <= -2 for annotations in added.values()), added)
+        # The right to start a run comes after what says no to other ones.
+        self.assertEqual({place[0] for place, annotations in added.items() if int(annotations["argocd.argoproj.io/sync-wave"]) > -2}, {"Role", "RoleBinding"})
 
 
 class Stop(Exception):

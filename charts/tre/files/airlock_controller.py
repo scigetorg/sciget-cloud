@@ -1,5 +1,5 @@
-"""The controller of the airlock: takes the submissions of the sessions into the records, and
-closes and removes what a run leaves in the TRE database.
+"""The controller of the airlock: takes the submissions of the sessions into the records, starts
+and ends their runs, and closes and removes what a run leaves.
 
 One process. Contract: docs/tre-airlock.md, "Submission" and "The controller". It logs
 ids, states and roles, and an exception by its type only: the text of one can carry the
@@ -17,7 +17,9 @@ import threading
 import time
 
 import psycopg2
-from airlock_runs import Reaper, sweep
+from airlock_execution import Executions
+from airlock_kubernetes import Kubernetes
+from airlock_runs import Reaper, sweep, without_kubernetes
 from tre_db import connect, role_prefix
 
 CONFIG = pathlib.Path("/etc/airlock-controller/config.json")
@@ -81,11 +83,13 @@ def fault(code, purpose):
 
 
 class Controller:
-    def __init__(self, settings, passwords, drain):
+    def __init__(self, settings, passwords, drain, kubernetes):
         self.settings = settings
         self.passwords = passwords
         self.drain = drain
         self.allowed_users = settings["allowedUsers"]
+        self.kubernetes = kubernetes
+        self.executions = Executions(settings, kubernetes)
         # Open between two passes. Every statement is its own transaction, so when a call
         # has returned it is committed, and no snapshot is kept open.
         self.records = self.tre = None
@@ -122,13 +126,21 @@ class Controller:
             self.fail_removed(records)
             # New after each time that this one got the lock, because `close` ends both.
             if not self.tre:
-                self.tre = self.connect("tre")
+                try:
+                    self.tre = self.connect("tre")
+                except psycopg2.OperationalError:
+                    self.executions.give_up(records)
+                    raise
                 self.end_former_holder(records)
-            sweep(self.tre, self.records)
-            if self.drain:
-                return True
+            sweep(self.tre, self.records, self.kubernetes)
             with self.tre.cursor() as tre:
+                if self.drain:
+                    self.executions.drain(records, tre)
+                    return True
                 self.take_in(records, tre)
+                with without_kubernetes("nothing more is started"):
+                    self.executions.start(records, tre, self.prove_lock)
+                self.executions.finish(records, tre)
         return True
 
     def end_former_holder(self, records):
@@ -227,7 +239,8 @@ def main():
     # Process 1 gets no default action for a signal. A pass may stop at any point.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit())
     loaded = CONFIG.read_bytes()
-    controller = Controller(json.loads(loaded), read_passwords(os.environ), os.environ["AIRLOCK_DRAIN"] == "true")
+    kubernetes = Kubernetes(os.environ["KUBERNETES_SERVICE_HOST"], os.environ["KUBERNETES_SERVICE_PORT"])
+    controller = Controller(json.loads(loaded), read_passwords(os.environ), os.environ["AIRLOCK_DRAIN"] == "true", kubernetes)
     log.info("controller starts: drain=%s", controller.drain)
     # The deadlines hold without the lock and without the records.
     reaper = Reaper(lambda: controller.connect("tre", REAPER), controller.settings["statementTimeout"])

@@ -3,12 +3,10 @@ import json
 import re
 import unittest
 
-from test_tre_airlock_records import ON, SOPS_VALUES
-from test_tre_airlock_submission import CONTRACT, SCRIPTS, by_place, load, runs
+from test_tre_airlock_submission import CONTRACT, evidence, runs
 from test_tre_hub_files import tre_db
-from tre_render import CHART, render
+from tre_render import CHART
 
-evidence = load("airlock_evidence")
 Statement = evidence.Statement
 
 RUN, POD = "0123456789abcdef" * 2, "11111111-2222-3333-4444-555555555555"
@@ -341,12 +339,6 @@ class RunTest(unittest.TestCase):
         self.assertEqual(int(re.search(r"looks every (\d+) seconds, also while the main loop is busy", CONTRACT)[1]), runs.REAP_SECONDS)
         self.assertIn("drops a closed role an hour after its deadline", CONTRACT)
         self.assertEqual(tre_db.DROP_AFTER_SECONDS, 3600)
-
-    def test_the_parser_waits_for_the_unit_that_reads_evidence(self):
-        self.assertNotIn("airlock_evidence.py", SCRIPTS)
-        for manifest in by_place(render(SOPS_VALUES | ON)).values():
-            if manifest["kind"] == "ConfigMap":
-                self.assertNotIn("airlock_evidence.py", manifest["data"])
 
 
 if __name__ == "__main__":

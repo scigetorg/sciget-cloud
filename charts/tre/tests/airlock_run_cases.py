@@ -2,7 +2,8 @@
 
 verify_airlock_tre_db.py runs this in the hub's image with the modules of the chart, beside the
 sockets of both servers, with the audit volume and the processes of the TRE database. There is
-no Job: this container is the pod, and the tests make the rows of the records themselves.
+no Job: this container is the pod, and the tests make the rows of the records themselves. What
+needs Kubernetes is in verify_airlock_controller.py.
 """
 import contextlib
 import ctypes
@@ -24,6 +25,7 @@ from unittest import mock
 sys.path.insert(0, "/files")
 import airlock_controller
 import airlock_evidence
+import airlock_kubernetes
 import airlock_runs
 import psycopg2
 import tre_db
@@ -32,7 +34,7 @@ HOST = "tre-postgres.tre-data.svc.cluster.local"
 AUDIT = pathlib.Path("/var/log/tre-audit")
 LIMITS = {"connectionLimit": 5, "statementTimeout": "5min", "tempFileLimit": "1GB"}
 SETTINGS = {
-    "allowedUsers": ["alice"], "statementTimeout": "5min", "tre": {"host": HOST, "port": 5432, "database": "tre"},
+    "allowedUsers": ["alice"], "dataClassification": "none", **LIMITS, "tre": {"host": HOST, "port": 5432, "database": "tre"},
     "records": {"host": "airlock-postgres", "port": 5432, "database": "airlock"},
 }  # fmt: skip
 IMAGE = "example.org/session@sha256:" + "a" * 64
@@ -81,8 +83,26 @@ def superuser(directory, database):
     return connection
 
 
+class NoRuns:
+    """A Kubernetes API that has no Job, and no answer to anything else. So the controller starts no run."""
+
+    def jobs(self):
+        return []
+
+    def job(self, *_):
+        raise airlock_kubernetes.NoAnswer("not here")
+
+    pods = template = delete_job = job
+
+
+KUBERNETES = NoRuns()
+
+
 def controller(drain=False, **settings):
-    return airlock_controller.Controller(SETTINGS | settings, {name: os.environ[name] for name in airlock_controller.PASSWORDS}, drain)
+    """Without what ends runs, which are never over here: also not when their outputs are there, or while it drains."""
+    made = airlock_controller.Controller(SETTINGS | settings, {name: os.environ[name] for name in airlock_controller.PASSWORDS}, drain, KUBERNETES)
+    made.executions.finish = made.executions.drain = lambda *_: None
+    return made
 
 
 RECORDS = superuser("/run/records", "airlock")
@@ -358,7 +378,7 @@ def second_launcher():
     early, late = launch("before the drop", 6), launch("after the drop", 14)
     waiting = let_in(seen + 2) and one("SELECT count(*) FROM pg_stat_activity WHERE usename = %s", run.reader) == 0
     run.ends()
-    airlock_runs.sweep(AIRLOCK, RECORDS)
+    airlock_runs.sweep(AIRLOCK, RECORDS, KUBERNETES)
     swept = time.monotonic()
     check("while a second launcher waits to appear, its roles are closed and the outputs are swept, and the claim stays",
           waiting and run.left() == ("closed", "closed", "claim collection"), (waiting, run.left()))  # fmt: skip
@@ -882,7 +902,7 @@ def sweeping():
         drop(over, unknown, on)
         on, over, unknown = three()
     with contextlib.suppress(psycopg2.OperationalError):
-        airlock_runs.sweep(AIRLOCK, mock.Mock(cursor=broken))
+        airlock_runs.sweep(AIRLOCK, mock.Mock(cursor=broken), KUBERNETES)
     check("without the records the sweep changes nothing", {run.left() for run in (on, over, unknown)} == {("open", "open", "claim collection output")})
     check("and the connection commits each statement again", AIRLOCK.autocommit is True)
     drop(on, over, unknown)
@@ -891,9 +911,9 @@ def sweeping():
     on, over, unknown = three()
     answers = iter([{on.execution}])
     with mock.patch.object(airlock_runs, "running_executions", lambda _: next(answers)), contextlib.suppress(StopIteration):
-        airlock_runs.sweep(AIRLOCK, RECORDS)
+        airlock_runs.sweep(AIRLOCK, RECORDS, KUBERNETES)
     check("stopped after the roles, the outputs are there", over.left() == ("closed", "closed", "claim collection output"), over.left())
-    airlock_runs.sweep(AIRLOCK, RECORDS)
+    airlock_runs.sweep(AIRLOCK, RECORDS, KUBERNETES)
     check("and the next sweep deletes them", over.left() == ("closed", "closed", "claim collection"), over.left())
     drop(on, over, unknown)
 
@@ -910,7 +930,7 @@ def a_run_that_starts_meanwhile():
         return before
 
     with mock.patch.object(airlock_runs, "running_executions", reading):
-        airlock_runs.sweep(AIRLOCK, RECORDS)
+        airlock_runs.sweep(AIRLOCK, RECORDS, KUBERNETES)
     found = [run.left() for run in started]
     check("a run that starts during a sweep keeps its roles and outputs", len(found) == 2 and set(found) == {("open", "open", "collection output")}, found)
     drop(*started)
@@ -926,11 +946,11 @@ def one_that_is_stuck():
             first, second = sorted((first, second), key=lambda run: run.execution)
             rows(f"ALTER ROLE {getattr(first, kind)} CONNECTION LIMIT 1", connection=holder)
             with mock.patch.object(tre_db, "LOCK_SECONDS", 1):
-                airlock_runs.sweep(AIRLOCK, RECORDS)
+                airlock_runs.sweep(AIRLOCK, RECORDS, KUBERNETES)
             check(f"a {kind} that is locked stays open, and the outputs of the run stay", first.left() == (*there_is, "claim collection output"), first.left())
             check("and the runs after it are swept", second.left() == ("closed", "closed", "claim collection"), second.left())
             holder.rollback()
-            airlock_runs.sweep(AIRLOCK, RECORDS)
+            airlock_runs.sweep(AIRLOCK, RECORDS, KUBERNETES)
             check("later it is swept too", first.left() == ("closed", "closed", "claim collection"), first.left())
             check("but not the one that goes on", on.left() == ("open", "open", "claim collection output"), on.left())
             if kind == "reader":
@@ -939,7 +959,7 @@ def one_that_is_stuck():
         rows("INSERT INTO airlock.output VALUES (%s, 'x', 'x'), (%s, 'x', 'x')", first.writer, second.writer)
         rows("SELECT FROM airlock.output WHERE writer_role = %s FOR UPDATE", first.writer, connection=holder)
         rows("SET statement_timeout = '1s'", connection=AIRLOCK)
-        airlock_runs.sweep(AIRLOCK, RECORDS)
+        airlock_runs.sweep(AIRLOCK, RECORDS, KUBERNETES)
         check("outputs that somebody holds stay, and those after them go", (first.left()[2], second.left()[2]) == ("claim collection output", "claim collection"))
     finally:
         holder.close()
@@ -964,7 +984,7 @@ def late_logins():
     run = Run(recorded=True)
     late = run.read()
     rows(f"ALTER ROLE {run.reader} NOLOGIN; ALTER ROLE {run.writer} NOLOGIN")
-    airlock_runs.sweep(AIRLOCK, RECORDS)
+    airlock_runs.sweep(AIRLOCK, RECORDS, KUBERNETES)
     check("the sweep ends a connection of a closed role, also while its execution is running", connection_of(run) == [], connection_of(run))
     late.close()
     drop(run)
@@ -1207,7 +1227,7 @@ def dropping():
         run.claim()
         run.collect()
         run.ends()
-    airlock_runs.sweep(AIRLOCK, RECORDS)
+    airlock_runs.sweep(AIRLOCK, RECORDS, KUBERNETES)
     for run, age in ((young, "59 min"), (old, "61 min"), (stuck, "61 min"), (unclosed, "61 min")):
         for role in (run.reader, run.writer):
             [[moment]] = rows("SELECT (now() - %s::interval)::text", age)
@@ -1247,7 +1267,7 @@ def while_the_records_block():
 
     def sweep():
         try:
-            airlock_runs.sweep(*connections)
+            airlock_runs.sweep(*connections, KUBERNETES)
             swept.append("it ended")
         except Exception as problem:
             swept.append(f"{type(problem).__name__}: {problem}")
@@ -1605,12 +1625,12 @@ def failures_say_no_more():
     late = Run(deadline=-MINUTE)
     with mock.patch.object(airlock_runs, "disable_role", broken), mock.patch.object(airlock_runs, "drop_role", broken):
         look()
-        airlock_runs.sweep(AIRLOCK, RECORDS)
+        airlock_runs.sweep(AIRLOCK, RECORDS, KUBERNETES)
     # A row whose text is in the error of the delete.
     rows("CREATE FUNCTION airlock.refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'not this one: %', convert_from(OLD.content, 'UTF8'); END $$;"
          " CREATE TRIGGER refuse BEFORE DELETE ON airlock.output FOR EACH ROW EXECUTE FUNCTION airlock.refuse()")  # fmt: skip
     try:
-        airlock_runs.sweep(AIRLOCK, RECORDS)
+        airlock_runs.sweep(AIRLOCK, RECORDS, KUBERNETES)
     finally:
         rows("DROP TRIGGER refuse ON airlock.output; DROP FUNCTION airlock.refuse()")
     said = SAID.lines[before:]
@@ -1629,14 +1649,16 @@ def the_real_one():
     on, over = Run(recorded=True), Run(recorded=True)
     for run in (on, over):
         run.claim()
-        run.collect()
+    over.collect()
+    # Outputs without a collection, which no run has: that one would be over.
+    rows("INSERT INTO airlock.output VALUES (%s, 'x', 'x')", on.writer)
     over.ends()
     # The controller may close this one at once.
     unknown = Run()
     rows("INSERT INTO airlock.output VALUES (%s, 'x', 'x')", unknown.writer)
     done = later(lambda: (over.left(), unknown.left()) == (("closed", "closed", "claim collection"), ("closed", "closed", "")))
     check("the controller sweeps a run that is over and one without a record", done, (over.left(), unknown.left()))
-    check("and leaves the one that goes on", on.left() == ("open", "open", "claim collection output"), on.left())
+    check("and leaves the one that goes on", on.left() == ("open", "open", "claim output"), on.left())
     holder = superuser("/var/run/postgresql", "tre")
     holder.autocommit = False
     try:
@@ -1663,8 +1685,9 @@ def the_real_one():
 
 PARTS = {
     "roles": (roles, claims, second_launcher, sweeping, a_run_that_starts_meanwhile, one_that_is_stuck, late_logins, reaping, a_reaper_that_lost_its_connection, the_cadence, dropping,
-              two_reapers, one_role_that_waits, while_the_records_block, overdue, one_controller, a_handoff_during_a_sweep,
-              a_handoff_before_intake, a_former_holder_that_connects_late, the_former_connection, a_read_that_hangs, failures_say_no_more),
+              two_reapers, one_role_that_waits),
+    "controllers": (while_the_records_block, overdue, one_controller, a_handoff_during_a_sweep, a_handoff_before_intake, a_former_holder_that_connects_late,
+                    the_former_connection, a_read_that_hangs, failures_say_no_more),
     "evidence": (supported, not_supported, fast_path, bounds, strangers, no_copy, files, single_files, crash),
     "controller": (the_real_one,),
 }  # fmt: skip

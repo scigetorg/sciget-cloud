@@ -1,4 +1,4 @@
-"""What charts/tre renders for the controller, and its pure parts: units 3 and 4a of docs/tre-airlock.md."""
+"""What charts/tre renders for the controller, and its intake: units 3 to 4c of docs/tre-airlock.md."""
 import hashlib
 import importlib.util
 import json
@@ -28,9 +28,13 @@ def load(name, **modules):
     return module
 
 
-runs = load("airlock_runs")
-controller = load("airlock_controller", airlock_runs=runs)
-SCRIPTS = ("airlock_controller.py", "airlock_runs.py", "tre_db.py")
+evidence = load("airlock_evidence")
+kubernetes = load("airlock_kubernetes")
+runs = load("airlock_runs", airlock_kubernetes=kubernetes)
+execution = load("airlock_execution", airlock_evidence=evidence, airlock_kubernetes=kubernetes, airlock_runs=runs)
+controller = load("airlock_controller", airlock_execution=execution, airlock_kubernetes=kubernetes, airlock_runs=runs)
+SCRIPTS = ("airlock_controller.py", "airlock_evidence.py", "airlock_execution.py", "airlock_kubernetes.py", "airlock_runs.py", "tre_db.py")
+RIGHTS = {"tre-airlock": ("ServiceAccount",), "tre-run": ("Role", "RoleBinding")}
 
 
 def by_place(manifests):
@@ -59,25 +63,25 @@ class SubmissionRenderTest(unittest.TestCase):
 
     def test_these_objects_and_no_other(self):
         added = {place for place in self.on if place[2] == "airlock-controller"}
-        self.assertEqual(added, {(kind, "tre-airlock", "airlock-controller") for kind in ("CiliumNetworkPolicy", "ConfigMap", "Deployment")})
+        expected = {"tre-airlock": ("CiliumNetworkPolicy", "ConfigMap", "Deployment", *RIGHTS["tre-airlock"]), "tre-run": RIGHTS["tre-run"]}
+        self.assertEqual(added, {(kind, namespace, "airlock-controller") for namespace, kinds in expected.items() for kind in kinds})
         changed = {place for place in self.on if place in self.off and self.on[place] != self.off[place]}
         self.assertEqual(changed, {(kind, "tre-data", name) for kind, name in (
             ("CiliumNetworkPolicy", "postgres"), ("ConfigMap", "tre-postgres-scripts"), ("ConfigMap", "tre-postgres-config"), ("StatefulSet", "tre-postgres"), ("Secret", "tre-data-secrets"))})  # fmt: skip
 
     def test_the_policies_are_the_rows_of_the_contract(self):
-        """Without the Kubernetes API, which comes with the controller's token."""
         rows = [[cell.strip() for cell in line.strip("|").split("|")]
                 for line in CONTRACT[CONTRACT.index("## Network"):CONTRACT.index("## Identity")].splitlines() if line.startswith("| ")]  # fmt: skip
         [(policy, namespace, receives, connects)] = [row[1:] for row in rows if row[0] == "airlock controller"]
         self.assertEqual((policy, namespace, receives), ("`airlock-controller`", "`tre-airlock`", "nothing"))
-        later = "Kubernetes API, TCP 443 and 6443; "
-        self.assertIn(later, connects)
         names = {"airlock Postgres": {"app": "airlock-postgres"}, "Postgres": IN_THE_CONTRACT["Postgres"]}
         with mock.patch.dict(IN_THE_CONTRACT, names):
-            documented = set(contract_peers(connects.replace(later, "")))
+            documented = set(contract_peers(connects))
         found = read_policy(self.on["CiliumNetworkPolicy", "tre-airlock", "airlock-controller"])
         self.assertEqual(found, (CONTROLLER, set(), documented))
-        self.assertEqual(documented, expect((IN_DATA | {"app": "tre-postgres"}, "5432/TCP"), ({"app": "airlock-postgres"}, "5432/TCP"), *DNS))
+        api = ("Entities", "kube-apiserver")
+        self.assertEqual(documented, expect(
+            (api, "443/TCP"), (api, "6443/TCP"), (IN_DATA | {"app": "tre-postgres"}, "5432/TCP"), ({"app": "airlock-postgres"}, "5432/TCP"), *DNS))
 
         [added] = [row[1] for row in rows if row[0] == "Postgres"]
         self.assertEqual(added, "may receive from every pod in `tre-run` and from the airlock controller, TCP 5432")
@@ -97,8 +101,9 @@ class SubmissionRenderTest(unittest.TestCase):
         self.assertEqual(self.deployment["selector"]["matchLabels"], CONTROLLER)
         self.assertLessEqual(CONTROLLER.items(), self.template["metadata"]["labels"].items())
         pod = self.template["spec"]
-        self.assertEqual(set(pod), {"automountServiceAccountToken", "enableServiceLinks", "dnsConfig", "nodeSelector", "securityContext", "containers", "volumes"})
-        self.assertIs(pod["automountServiceAccountToken"], False)
+        self.assertEqual(set(pod), {"serviceAccountName", "automountServiceAccountToken", "enableServiceLinks", "dnsConfig", "nodeSelector", "securityContext", "containers", "volumes"})
+        self.assertEqual((pod["serviceAccountName"], pod["automountServiceAccountToken"]), ("airlock-controller", True))
+        self.assertIs(self.on["ServiceAccount", "tre-airlock", "airlock-controller"]["automountServiceAccountToken"], False)
         self.assertIs(pod["enableServiceLinks"], False)
         self.assertEqual(pod["dnsConfig"], {"options": [{"name": "ndots", "value": "1"}]})
         self.assertEqual(pod["nodeSelector"], {"pool": "tre"})
@@ -120,18 +125,34 @@ class SubmissionRenderTest(unittest.TestCase):
         })  # fmt: skip
         self.assertEqual(set(controller.PASSWORDS), {name for name, value in variables(self.container).items() if isinstance(value, dict)})
 
-    def test_the_configuration_is_the_list_a_limit_and_two_addresses(self):
+    def test_the_configuration_is_the_list_the_limits_the_class_and_two_addresses(self):
         data = self.on["ConfigMap", "tre-airlock", "airlock-controller"]["data"]
         self.assertEqual(json.loads(data["config.json"]), {
-            "allowedUsers": VALID_VALUES["allowedUsers"], "statementTimeout": "30min",
+            "allowedUsers": VALID_VALUES["allowedUsers"], "connectionLimit": 5, "statementTimeout": "30min", "tempFileLimit": "256MB", "dataClassification": "synthetic-and-open-only",
             "tre": {"host": "tre-postgres.tre-data.svc.cluster.local", "port": 5432, "database": "tre"},
             "records": {"host": "airlock-postgres.tre-airlock.svc.cluster.local", "port": 5432, "database": "airlock"},
         })  # fmt: skip
         for name in SCRIPTS:
             self.assertEqual(data[name].rstrip("\n"), (CHART / "files" / name).read_text().rstrip("\n"))
         self.assertEqual(set(data), {"config.json", *SCRIPTS})
-        limits = {"session": {"database": {"statementTimeout": "7min"}}}
-        self.assertEqual(json.loads(self.changed(**limits)["ConfigMap", "tre-airlock", "airlock-controller"]["data"]["config.json"])["statementTimeout"], "7min")
+        limits = {"connectionLimit": 3, "statementTimeout": "7min", "tempFileLimit": "64MB"}
+        config = json.loads(self.changed(session={"database": limits})["ConfigMap", "tre-airlock", "airlock-controller"]["data"]["config.json"])
+        self.assertEqual({name: config[name] for name in limits}, limits)
+
+    def test_the_rights_are_those_of_the_contract_word_for_word(self):
+        table = CONTRACT[CONTRACT.index("**1. RBAC.**"):CONTRACT.index("**2. Admission.**")]
+        rows = [re.fullmatch(r"\| `(\w+)`(?: \(`(\w+)`\))?(?:, only the one named `([\w-]+)`)? \| (.+) \|", line) for line in table.splitlines() if line.startswith("| `")]
+        documented = [{"apiGroups": [row[2] or ""], "resources": [row[1]], "verbs": re.findall(r"`(\w+)`", row[4])} | ({"resourceNames": [row[3]]} if row[3] else {}) for row in rows]
+        self.assertEqual(len(documented), 3)
+        self.assertEqual(self.on["Role", "tre-run", "airlock-controller"]["rules"], documented)
+        binding = self.on["RoleBinding", "tre-run", "airlock-controller"]
+        self.assertEqual(binding["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "airlock-controller"})
+        self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": "airlock-controller", "namespace": "tre-airlock"}])
+        # And nobody else gets anything there, nor this one anything elsewhere.
+        for (kind, namespace, name), manifest in self.on.items():
+            if kind in ("Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding") and name != "airlock-controller":
+                self.assertNotRegex(json.dumps(manifest), "tre-run|airlock", name)
+                self.assertNotIn(namespace, ("tre-run", "tre-airlock"))
 
     def test_what_replaces_the_pods(self):
         """A new password, `drain` and another script. The list of users does not: the controller restarts by itself for that."""
@@ -184,11 +205,12 @@ class SubmissionRenderTest(unittest.TestCase):
         self.assertNotIn("postgres-airlock-password", self.off["Secret", "tre-data", "tre-data-secrets"]["stringData"])
 
     def test_the_policy_comes_first_and_the_controller_last(self):
-        def wave(kind):
-            return int(self.on[kind, "tre-airlock", "airlock-controller"]["metadata"].get("annotations", {}).get("argocd.argoproj.io/sync-wave", 0))
+        def wave(kind, namespace="tre-airlock"):
+            return int(self.on[kind, namespace, "airlock-controller"]["metadata"].get("annotations", {}).get("argocd.argoproj.io/sync-wave", 0))
 
         self.assertLess(wave("CiliumNetworkPolicy"), wave("ConfigMap"))
-        self.assertLess(wave("ConfigMap"), wave("Deployment"))
+        for place in (("ConfigMap",), *((kind, namespace) for namespace, kinds in RIGHTS.items() for kind in kinds)):
+            self.assertLess(wave(*place), wave("Deployment"))
 
     def test_nothing_that_the_controller_has_stays_when_the_airlock_is_off(self):
         for (kind, namespace, name), manifest in self.on.items():
@@ -259,7 +281,8 @@ class ControllerTest(unittest.TestCase):
                 self.assertEqual(controller.fault("SELECT 1", purpose), expected, hex(number))
 
     def test_a_connection_that_is_lost_is_noticed_at_both_ends(self):
-        made = controller.Controller({"allowedUsers": [], "tre": {"host": "h", "port": 5, "database": "d"}}, {"TRE_AIRLOCK_PASSWORD": "secret"}, False)
+        settings = {"allowedUsers": [], "tre": {"host": "h", "port": 5, "database": "d"}, "dataClassification": "x"} | dict.fromkeys(("connectionLimit", "statementTimeout", "tempFileLimit"))
+        made = controller.Controller(settings, {"TRE_AIRLOCK_PASSWORD": "secret"}, False, None)
         with mock.patch.object(tre_db.psycopg2, "connect", mock.MagicMock(), create=True) as connect:
             connection = made.connect("tre")
         self.assertIs(connection.autocommit, True)

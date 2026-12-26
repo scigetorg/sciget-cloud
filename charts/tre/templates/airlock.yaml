@@ -1,7 +1,9 @@
 {{- /* The frame of the export airlock, docs/tre-airlock.md: two namespaces that nothing
-connects to or from. No pod is admitted to tre-run. Argo CD keeps all of it when the
-airlock is turned off, so that a pod that still runs never loses its policies. */ -}}
+connects to or from, and what tre-run admits. Argo CD keeps all of it when the airlock is
+turned off, so that a pod that still runs never loses its policies. */ -}}
 {{- if .Values.airlock.enabled }}
+{{- $pods := 4 }}
+{{- $resources := include "tre.runResources" . | fromJson }}
 {{- range $namespace := list "tre-airlock" "tre-run" }}
 ---
 apiVersion: v1
@@ -45,8 +47,19 @@ metadata:
     argocd.argoproj.io/sync-wave: "-2"
 spec:
   hard:
-    pods: "0"
-    count/jobs.batch: "0"
+    # Zero before the airlock is turned off, or the last sync would leave room for a pod.
+    pods: {{ ternary 0 $pods .Values.airlock.drain | quote }}
+    count/jobs.batch: {{ ternary 0 20 .Values.airlock.drain | quote }}
+    # For exactly these pods. The two containers of one run after each other.
+    {{- range $kind := list "requests" "limits" }}
+    {{- range $name, $unit := dict "cpu" "m" "memory" "Mi" "ephemeral-storage" "Mi" }}
+    {{- $of := list }}
+    {{- range $container := list "run" "collect" }}
+    {{- $of = append $of (index $resources $container $kind $name | toString | include "tre.quantity" | int64) }}
+    {{- end }}
+    {{ $kind }}.{{ $name }}: {{ dict "number" (max (first $of) (last $of) | mul $pods) "unit" $unit | include "tre.quantityText" | quote }}
+    {{- end }}
+    {{- end }}
     # Whoever creates a pod in a namespace can mount what is in it.
     secrets: "0"
     persistentvolumeclaims: "0"

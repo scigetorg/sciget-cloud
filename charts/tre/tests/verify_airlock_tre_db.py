@@ -14,6 +14,7 @@ import pathlib
 import re
 import secrets
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -241,7 +242,9 @@ class Installation:
     def start_controller(self, name="controller", drain="false", restart="always", **env):
         """As the Deployment has it, on the networks of both databases."""
         env = {"AIRLOCK_CONTROLLER_PASSWORD": self.airlock.passwords["airlock_controller"], "TRE_AIRLOCK_PASSWORD": self.password,
-               "AIRLOCK_DRAIN": drain, "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1"} | env  # fmt: skip
+               "AIRLOCK_DRAIN": drain, "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1",
+               # Nobody listens there. So no run starts: verify_airlock_controller.py has a Kubernetes API.
+               "KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "1"} | env  # fmt: skip
         container = self.controllers[name] = f"{self.tre.name}-{name}"
         subprocess.run(
             ["docker", "create", "--name", container, "--network", self.tre.network, "--restart", restart, "--user", "1000:1000", "--cap-drop", "ALL",
@@ -283,12 +286,12 @@ class Installation:
         self.psql("SELECT airlock.close_load(max(generation), 'data', '1', 'words 1') FROM airlock.dataset")
         self.turn(self.on)
 
-    def cases(self, part):
-        """One part of airlock_run_cases.py, beside the sockets, the audit volume and the processes of the TRE database."""
+    def cases(self, part, script="airlock_run_cases.py"):
+        """One part of this script, beside the sockets, the audit volume and the processes of the TRE database."""
         name = f"{self.tre.name}-cases"
-        cases = self.tre.files / "airlock_run_cases.py"
-        cases.write_text((CHART / "tests" / cases.name).read_text())
-        cases.chmod(0o644)
+        for file in {"airlock_run_cases.py", script}:
+            shutil.copy(CHART / "tests" / file, self.tre.files)
+        make_readable(self.tre.files)
         env = {"AIRLOCK_CONTROLLER_PASSWORD": self.airlock.passwords["airlock_controller"], "TRE_AIRLOCK_PASSWORD": self.password,
                "TRE_BROKER_PASSWORD": dict(line.split("=", 1) for line in self.off.splitlines())["TRE_BROKER_PASSWORD"]}  # fmt: skip
         try:
@@ -296,7 +299,7 @@ class Installation:
                 ["docker", "create", "--name", name, "--network", self.tre.network, "--pid", f"container:{self.tre.name}", "--user", "999:999",
                  *(arg for key in env for arg in ("-e", key)), "-v", f"{self.tre.socket}:/var/run/postgresql", "-v", f"{self.tre.audit}:/var/log/tre-audit",
                  "-v", f"{self.airlock.volume('run')}:/run/records", "-v", f"{self.tre.files}:/files:ro", "--entrypoint", "python3", self.images["hub"],
-                 "-B", "/files/airlock_run_cases.py", part],
+                 "-B", f"/files/{script}", part],
                 env=os.environ | env, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=CLIENT_DEADLINE)  # fmt: skip
             docker("network", "connect", self.airlock.name, name)
             done = subprocess.run(["docker", "start", "-a", name], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=DEADLINE)
@@ -304,7 +307,7 @@ class Installation:
             clean_up(["rm", "-fv", name])
         print(done.stdout, end="", flush=True)
         failed = [line for line in done.stdout.splitlines() if line.startswith("FAIL")]
-        check(f"every case of airlock_run_cases.py for {part} passed", done.returncode == 0 and not failed, f"exit status {done.returncode}")
+        check(f"every case of {script} for {part} passed", done.returncode == 0 and not failed, f"exit status {done.returncode}")
 
     def close(self):
         clean_up(["rm", "-fv", self.hub, self.desktop, *self.controllers.values()])
@@ -1483,6 +1486,12 @@ def runs(there):
     check("the controller's log names roles and no SQL", not found and "run role closed: role=tre_r_" in there.controller_logs, found)
 
 
+def controllers(there):
+    there.turn(there.on)
+    there.seal()
+    there.cases("controllers")
+
+
 def the_evidence(there):
     there.turn(there.on)
     there.seal()
@@ -1491,7 +1500,7 @@ def the_evidence(there):
     there.cases("evidence")
 
 
-PARTS = rights_and_budget, off_and_on, intake_and_budget, crashes_and_removals, loads, runs, the_evidence
+PARTS = rights_and_budget, off_and_on, intake_and_budget, crashes_and_removals, loads, runs, controllers, the_evidence
 
 
 def main():

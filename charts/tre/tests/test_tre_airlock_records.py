@@ -50,8 +50,9 @@ class AirlockRecordsTest(unittest.TestCase):
             ("Service", "airlock-postgres"), ("StatefulSet", "airlock-postgres"), ("CronJob", "airlock-backup"))]  # fmt: skip
         frame = [("ResourceQuota", "tre-run", "tre-run"), ("Namespace", None, "tre-airlock"), ("Namespace", None, "tre-run"),
                  ("CiliumNetworkPolicy", "tre-airlock", "default-deny"), ("CiliumNetworkPolicy", "tre-run", "default-deny")]  # fmt: skip
-        submission = [(kind, "tre-airlock", "airlock-controller") for kind in ("CiliumNetworkPolicy", "ConfigMap", "Deployment")]
-        self.assertCountEqual(objects, records + frame + submission + OF_A_RUN)
+        submission = [(kind, "tre-airlock", "airlock-controller") for kind in ("CiliumNetworkPolicy", "ConfigMap", "Deployment", "ServiceAccount")]
+        rights = [(kind, "tre-run", "airlock-controller") for kind in ("Role", "RoleBinding")]
+        self.assertCountEqual(objects, records + frame + submission + rights + OF_A_RUN)
 
     def test_the_policies_are_the_rows_of_the_contract_for_the_pods_that_exist(self):
         text = (CHART.parents[1] / "docs/tre-airlock.md").read_text()

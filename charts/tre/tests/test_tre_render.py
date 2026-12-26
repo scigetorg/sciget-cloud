@@ -783,7 +783,11 @@ class AirlockFrameTest(unittest.TestCase):
             {
                 "apiVersion": "v1", "kind": "ResourceQuota",
                 "metadata": {"name": "tre-run", "namespace": "tre-run", "labels": labels, "annotations": annotations("-2")},
-                "spec": {"hard": {"pods": "0", "count/jobs.batch": "0", "secrets": "0", "persistentvolumeclaims": "0"}},
+                "spec": {"hard": {
+                    "pods": "4", "count/jobs.batch": "20", "secrets": "0", "persistentvolumeclaims": "0",
+                    "requests.cpu": "4", "requests.memory": "16Gi", "requests.ephemeral-storage": "40Gi",
+                    "limits.cpu": "16", "limits.memory": "64Gi", "limits.ephemeral-storage": "40Gi",
+                }},
             },
         ]  # fmt: skip
         for namespace in ("tre-airlock", "tre-run"):

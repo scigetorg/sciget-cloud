@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live check: a deployed TRE hub, seen from outside and from inside a session.
 
-    KUBECONFIG=... python3 charts/tre/tests/live_check.py HOST USER [--slow]
+    KUBECONFIG=... python3 charts/tre/tests/live_check.py HOST USER [--slow] [--airlock OTHER [--turn-off]]
 
 HOST is the public host of the hub. USER needs a running session: log in at
 https://HOST/ with a browser first. The script never logs in, mints a token or
@@ -12,6 +12,7 @@ container `desktop` of that session as the researcher could, and uses a shell in
 the database pod `tre-postgres-0` to search the audit log and, with --slow, to
 list the server's processes. What it creates (a file in the workspace, and with
 --slow a process and a file in /tmp) it removes, also after Ctrl-C or SIGTERM.
+With --airlock it does much more: see live_airlock.py, and docs/tre-hub.md, "Check a deployment".
 
 A check prints `ok` only when it saw what it claims. When it cannot see it, it
 prints FAIL, or SKIP with the reason. When a control fails, such as the probe that
@@ -23,8 +24,8 @@ The file has these parts, in this order: the contract, the programs that run in
 the cluster, reporting, kubectl and parsing, what the network sweep tries, the
 network policies, the configuration of Alloy, the session and the logs, the
 checks, and main().
-Contract: docs/tre-hub.md, "Tests", and with the airlock on test 3 of
-docs/tre-airlock.md, "Live tests".
+Contract: docs/tre-hub.md, "Tests", and with the airlock on tests 3 to 7, 14 to
+17 and 19 of docs/tre-airlock.md, "Live tests".
 """
 import argparse
 import collections
@@ -520,10 +521,12 @@ class Report:
         self.failures = []
         self.manual = 0
         self.skipped = 0
-        self.secret = None  # Never printed, whatever a program answers.
+        self.secrets = set()  # Never printed, whatever a program answers.
 
     def _print(self, line):
-        print(line.replace(self.secret, "[password]") if self.secret else line, flush=True)
+        for secret in self.secrets:
+            line = line.replace(secret, "[password]")
+        print(line, flush=True)
 
     def check(self, what, condition, detail="", unless=""):
         """Returns whether it passed.
@@ -1909,6 +1912,21 @@ def check_time_limit(report, session, limits, marker):
                  f"no line in 10 minutes like {line!r}")  # fmt: skip
 
 
+def run_airlock(report, session, args, pods):
+    """The tests of docs/tre-airlock.md that run programs. They come last: one of them ends the connections of every session."""
+    import live_airlock  # It needs what is above, which is __main__ here.
+
+    with report.section("The airlock runs programs"):
+        pod = find_session(pods, args.airlock)
+        if not report.check("the other user has a running session too", session and pod, f"start one as {args.airlock}, and run this again"):
+            return
+        if not report.check("the airlock is on", airlock_controller()):
+            return
+        other = Session(pod)
+        report.secrets.add(other.variable("PGPASSWORD"))
+        live_airlock.check_airlock(report, live_airlock.Airlock(), {args.user: session, args.airlock: other}, args.host, args.turn_off)
+
+
 def attempt(step):
     """Take a step of a cleanup, up to three times, as a connection to the cluster can be lost. Returns why it failed."""
     for pause in (2, 5, None):
@@ -1940,7 +1958,12 @@ def main():
     parser.add_argument("host", help="public host of the TRE hub")
     parser.add_argument("user", help="name of a user whose session runs now")
     parser.add_argument("--slow", action="store_true", help="also wait for the hub to cancel a statement past the limit (half an hour)")
+    parser.add_argument("--airlock", metavar="OTHER", help="also run programs in the airlock, as USER and as this other user, whose session runs"
+                        " too. This deletes pods of the airlock, drains a node of one run and RESTARTS THE TRE DATABASE. Nobody else may work then")
+    parser.add_argument("--turn-off", action="store_true", help="with --airlock: also watch you turn the airlock off during a run, on a disposable installation")
     args = parser.parse_args()
+    if args.turn_off and not args.airlock or args.airlock == args.user:
+        parser.error("--airlock needs another user than USER, and --turn-off needs --airlock")
     if not shutil.which("kubectl"):
         parser.exit(2, "kubectl is not installed\n")
     try:
@@ -1959,7 +1982,7 @@ def main():
     if pod:
         with report.trying("the session pod has what the checks need"):
             session = Session(pod)
-            report.secret = session.env.get("PGPASSWORD")
+            report.secrets |= {session.env["PGPASSWORD"]} if session.env.get("PGPASSWORD") else set()
 
     with report.section("Gate and login (test 1)"):
         check_gate(report, args.host, args.user)
@@ -1984,6 +2007,9 @@ def main():
                 run()
         else:
             report.skip(title, "no session")
+
+    if args.airlock:
+        run_airlock(report, session, args, get("pods", "-A"))
 
     print("\nLeft to do by hand")
     if not args.slow:
