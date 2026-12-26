@@ -989,9 +989,14 @@ jupyterhub:
 
             async def progress(self):
                 async for event in super().progress():
-                    event['message'] = self._friendly_message(event.get('message', ''))
+                    message = event.get('message', '')
+                    event['message'] = self._friendly_message(message)
                     if 'html_message' in event:
-                        event['html_message'] = self._friendly_message(event['html_message'])
+                        # The waiting page prefers HTML, which may split the scheduler text across tags.
+                        if event['message'] != message:
+                            event['html_message'] = escape(event['message'])
+                        else:
+                            event['html_message'] = self._friendly_message(event['html_message'])
                     yield event
 
             def _friendly_message(self, msg):
@@ -999,10 +1004,17 @@ jupyterhub:
                     return msg
                 lower = msg.lower()
                 if 'insufficient cpu' in lower or 'insufficient memory' in lower or 'nodes are available' in lower:
+                    # The selected profile can override the Hub's startup timeout.
+                    seconds = int(self.start_timeout or 0)
+                    limit = ''
+                    if seconds > 0:
+                        amount, unit = (seconds, 'second') if seconds % 60 else (seconds // 60, 'minute')
+                        duration = f"{amount} {unit}{'s' if amount != 1 else ''}"
+                        limit = f'Startup can take up to {duration} from your initial request. '
                     return (
-                        'We are starting a machine for your session. '
-                        'This can take up to 20 minutes. '
-                        'Your session will start automatically when the machine is ready.'
+                        'Waiting for a machine to become available. '
+                        f'{limit}'
+                        'Keep this page open. Your session will start automatically.'
                     )
                 if 'unschedulable' in lower:
                     return (
