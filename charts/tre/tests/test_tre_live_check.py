@@ -291,6 +291,10 @@ class AlloyTest(unittest.TestCase):
 
 class GrafanaAuthTest(unittest.TestCase):
     BASE = (
+        "[auth]\n"
+        "disable_login_form = true\n"
+        "[auth.basic]\n"
+        "enabled = false\n"
         "[auth.github]\n"
         "enabled = true\n"
         "skip_org_role_sync = false\n"
@@ -304,9 +308,14 @@ class GrafanaAuthTest(unittest.TestCase):
 
     def test_bypass_settings_produce_specific_problems(self):
         for ini, expected in (
+            (self.BASE.replace("disable_login_form = true", "disable_login_form = false"), "auth.disable_login_form is not true"),
+            (self.BASE.replace("[auth.basic]\nenabled = false\n", ""), "auth.basic is not disabled"),
+            (self.BASE.replace("[auth.basic]\nenabled = false\n", "[auth.basic]\nenabled = true\n"), "auth.basic is enabled"),
+            (self.BASE.replace("[auth.basic]\nenabled = false\n", "[auth.basic]\n"), "auth.basic is enabled"),
             (self.BASE.replace("skip_org_role_sync = false", "skip_org_role_sync = true"), "skip_org_role_sync"),
             (self.BASE.replace("skip_org_role_sync = false", "skip_org_role_sync = on"), "skip_org_role_sync"),
             (self.BASE.replace("org_mapping =", "org_mapping = *:1:Viewer"), "org_mapping"),
+            (self.BASE.replace('["ops"]', '[""]'), "role_attribute_path is not operator-only"),
             (self.BASE + "[auth.anonymous]\nenabled = on\n", "auth.anonymous is enabled"),
             (self.BASE + "[auth.anonymous]\nenabled = true ; comment\n", "auth.anonymous is enabled"),
             (self.BASE + "[auth.proxy]\nenabled = true\n", "auth.proxy is enabled"),
@@ -700,6 +709,12 @@ BROKEN = {
         grafana_ini(lambda text: text.replace("skip_org_role_sync = false", "skip_org_role_sync = true")), GRAFANA),
     "Grafana maps orgs to Viewer": (
         grafana_ini(lambda text: text.replace("org_mapping =", "org_mapping = *:1:Viewer")), GRAFANA),
+    "Grafana enables auth.basic": (
+        grafana_ini(lambda text: text.replace("[auth.basic]\nenabled = false", "[auth.basic]\nenabled = true")), GRAFANA),
+    "Grafana omits auth.basic": (
+        grafana_ini(lambda text: text.replace("[auth.basic]\nenabled = false\n", "")), GRAFANA),
+    "Grafana enables login form": (
+        grafana_ini(lambda text: text.replace("disable_login_form = true", "disable_login_form = false")), GRAFANA),
     "Grafana enables anonymous auth": (
         grafana_ini(lambda text: text + "\n[auth.anonymous]\nenabled = true\n"), GRAFANA),
     "Grafana enables anonymous auth with on": (
@@ -718,6 +733,8 @@ BROKEN = {
         lambda c: grafana_container(c).update(command=["/bin/sh", "-c", "grafana server"]), GRAFANA),
     "Grafana ConfigMap is missing": (
         lambda c: c.objects["configmaps"].remove(c.config_map("grafana.ini")), GRAFANA),
+    "Grafana is not running": (
+        lambda c: c.objects["pods"].remove(c.grafana), GRAFANA),
     "Grafana started before its ConfigMap changed": (
         lambda c: status_of(c.grafana, "grafana")["state"]["running"].update(startedAt="2020-01-01T00:00:00Z"),
         "each running Grafana started after"),
@@ -864,7 +881,6 @@ class ClusterTest(unittest.TestCase):
             (lambda c: status_of(c.alloy, "alloy")["state"]["running"].update(startedAt="2020-01-01T00:00:00Z"),
              "not known for monitoring/monitoring-alloy-1/alloy", "each running Alloy started after"),
             (lambda c: c.objects["pods"].remove(c.alloy), "no running container has an image named alloy", TIED),
-            (lambda c: c.objects["pods"].remove(c.grafana), "no running container has an image named grafana", GRAFANA),
             (another_session, "not read: they are of other researchers", "the password is in no log of the 1 other sessions"),
             (restarted, "removed by the kubelet", "the password is in no log of tre/proxy-1/chp before its restart"),
             (pending, "not started", "the password is in no log of tre/hub-2/hub"),

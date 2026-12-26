@@ -62,6 +62,10 @@ kube-prometheus-stack:
         enable_gzip: true
         serve_from_sub_path: true
         root_url: https://%(domain)s/grafana/
+      auth:
+        disable_login_form: true
+      auth.basic:
+        enabled: false
       auth.github:
         enabled: true
         auto_login: true

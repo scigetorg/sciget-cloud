@@ -441,6 +441,8 @@ class ForwardingTest(unittest.TestCase):
             (("monitoring", "strictRoleMapping"), False), (("monitoring", "strictRoleMapping"), None),
             (("monitoring", "networkPolicy"), None),
             (("monitoring", "networkPolicy", "enabled"), False), (("monitoring", "networkPolicy", "enabled"), None),
+            (("GrafanaAdmins",), None), (("GrafanaAdmins",), [123]), (("GrafanaAdmins",), [None]),
+            (("GrafanaAdmins",), [""]), (("GrafanaAdmins",), [{}]),
         ):  # fmt: skip
             with self.subTest(path=path, value=value):
                 values = fresh(SETTINGS)
@@ -450,12 +452,12 @@ class ForwardingTest(unittest.TestCase):
                 target[path[-1]] = value
                 self.assertRegex(
                     run(self.scratch / "checked", values=values).stderr,
-                    r"tre: [\w.]+ must (be set|not be blank|be true|not be false|not be null)",
+                    r"tre: [\w.]+ must (be set|not be blank|be true|not be false|not be null|contain only non-empty strings)",
                 )
         # Those with a default, or with repo behind them, may be missing or empty.
         for path, empty in (
             (("platform",), {}), (("configRepo",), {}), (("platform", "repo"), ""), (("configRepo", "clusterPath"), ""),
-            (("appProjects",), {}), (("network",), {}), (("security",), {}), (("GrafanaAdmins",), []),
+            (("appProjects",), {}), (("network",), {}), (("security",), {}),
         ):
             for value in (None, empty):
                 with self.subTest(path=path, value=value):
@@ -467,6 +469,9 @@ class ForwardingTest(unittest.TestCase):
                     self.assertIsNone(self.check("checked", values))
         values = fresh(SETTINGS)
         values["monitoring"]["networkPolicy"] = {}
+        self.assertIsNone(self.check("checked", values))
+        values = fresh(SETTINGS)
+        values["GrafanaAdmins"] = []
         self.assertIsNone(self.check("checked", values))
         values = fresh(SETTINGS)
         del values["repo"], values["platform"]

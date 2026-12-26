@@ -369,10 +369,24 @@ print(json.dumps([service["oauth_client_id"] for service in c.JupyterHub.service
                 self.assertNotEqual(result.returncode, 0, "the Application rendered")
                 self.assertIn(message, result.stderr)
 
-        # GrafanaAdmins must be a list, not a string (which would turn contains() into a substring match).
-        result = helm("apps", *CLUSTER, EXAMPLE / "tre.yaml", values={"GrafanaAdmins": "example-admin"}, check=False)
-        self.assertNotEqual(result.returncode, 0, "the Application rendered")
-        self.assertIn("tre: GrafanaAdmins must be a slice", result.stderr)
+        # GrafanaAdmins must be a list of non-empty strings (not a scalar string, null, or invalid entries).
+        for admins, message in (
+            ("example-admin", "tre: GrafanaAdmins must be a slice"),
+            (None, "tre: GrafanaAdmins must be set to a list of non-empty strings"),
+            ([123], "tre: GrafanaAdmins must contain only non-empty strings"),
+            ([None], "tre: GrafanaAdmins must contain only non-empty strings"),
+            ([""], "tre: GrafanaAdmins must contain only non-empty strings"),
+            (["   "], "tre: GrafanaAdmins must contain only non-empty strings"),
+            ([{}], "tre: GrafanaAdmins must contain only non-empty strings"),
+        ):
+            with self.subTest(GrafanaAdmins=admins):
+                result = helm("apps", *CLUSTER, EXAMPLE / "tre.yaml", values={"GrafanaAdmins": admins}, check=False)
+                self.assertNotEqual(result.returncode, 0, "the Application rendered")
+                self.assertIn(message, result.stderr)
+
+        # An empty list is valid and fails closed (no user gets Admin).
+        manifests = helm("apps", *CLUSTER, EXAMPLE / "tre.yaml", values={"GrafanaAdmins": []})
+        self.assertIn("contains(`[]`, login) && 'Admin' || ''", chart_source(application(manifests, "monitoring"))["helm"]["values"])
 
         # Without security.logging, no monitoring Application is rendered.
         manifests = helm("apps", *CLUSTER, values={"tre": self.tre["tre"], "security": {"logging": False}})
@@ -394,6 +408,9 @@ print(json.dumps([service["oauth_client_id"] for service in c.JupyterHub.service
             },
         )
         mon_values = chart_source(application(manifests, "monitoring"))["helm"]["values"]
+        mon_ini = yaml.safe_load(mon_values)["kube-prometheus-stack"]["grafana"]["grafana.ini"]
+        self.assertIs(mon_ini["auth"]["disable_login_form"], True)
+        self.assertIs(mon_ini["auth.basic"]["enabled"], False)
         self.assertIn("role_attribute_strict: true", mon_values)
         self.assertIn("skip_org_role_sync: false", mon_values)
         self.assertIn('org_mapping: ""', mon_values)

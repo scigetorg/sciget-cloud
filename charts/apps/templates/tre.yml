@@ -163,6 +163,16 @@ Grafana and Loki must stay restricted to operators whenever monitoring is on (do
 {{- if and (hasKey (default dict $monNetpol) "enabled") (not $monNetpol.enabled) -}}
 {{- fail "tre: monitoring.networkPolicy.enabled must not be false while security.logging is on, so other namespaces cannot query Loki directly (docs/tre-hub.md)" -}}
 {{- end -}}
+{{- if not (kindIs "slice" $shared.GrafanaAdmins) -}}
+{{- fail "tre: GrafanaAdmins must be set to a list of non-empty strings while security.logging is on, so Grafana restricts login to operators (docs/tre-hub.md)" -}}
+{{- end -}}
+{{- range $admin := $shared.GrafanaAdmins -}}
+{{- if not (kindIs "string" $admin) -}}
+{{- fail "tre: GrafanaAdmins must contain only non-empty strings while security.logging is on, so Grafana restricts login to operators (docs/tre-hub.md)" -}}
+{{- else if eq (trim $admin) "" -}}
+{{- fail "tre: GrafanaAdmins must contain only non-empty strings while security.logging is on, so Grafana restricts login to operators (docs/tre-hub.md)" -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- $useSecrets := default false .useSecretsFile -}}
 {{- if eq $useSecrets (default false .useExistingSecrets) -}}

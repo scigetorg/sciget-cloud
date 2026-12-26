@@ -1096,12 +1096,18 @@ def grafana_operator_only(text, env):
     def is_true(section, option):
         return parser.get(section, option, fallback="false").strip().lower() in ("true", "1", "yes")
 
-    def is_off(section, option):
-        return parser.get(section, option, fallback="false").strip().lower() in ("false", "0", "no", "off")
+    def is_off(section, option, default="false"):
+        return parser.get(section, option, fallback=default).strip().lower() in ("false", "0", "no", "off")
 
     for section in parser.sections():
-        if section.startswith("auth.") and section not in ("auth.github", "auth.basic") and not is_off(section, "enabled"):
+        if section.startswith("auth.") and section != "auth.github" and not is_off(
+            section, "enabled", default="true" if section == "auth.basic" else "false"
+        ):
             problems.append(f"{section} is enabled")
+    if not parser.has_section("auth.basic"):
+        problems.append("auth.basic is not disabled")
+    if not is_true("auth", "disable_login_form"):
+        problems.append("auth.disable_login_form is not true")
     if not is_off("auth.github", "skip_org_role_sync"):
         problems.append("auth.github.skip_org_role_sync is not false, so roles are not checked at login")
     if parser.get("auth.github", "org_mapping", fallback="").strip():
@@ -1118,7 +1124,7 @@ def grafana_operator_only(text, env):
     if match:
         with contextlib.suppress(ValueError):
             parsed = json.loads(match[1])
-            if isinstance(parsed, list) and all(isinstance(user, str) for user in parsed):
+            if isinstance(parsed, list) and all(isinstance(user, str) and user.strip() for user in parsed):
                 admins = parsed
     if admins is None:
         problems.append(f"auth.github.role_attribute_path is not operator-only ({role_path or 'missing'})")
@@ -1515,7 +1521,7 @@ def check_grafana(report, pods, config_maps):
 
     what = "Grafana restricts login to operators"
     if not running:
-        report.skip(what, "no running container has an image named grafana")
+        report.check(what, False, "no running container has an image named grafana")
         return
     stale = f"restart {', '.join(old)} so it loads the current grafana.ini" if old else ""
     report.check(f"{what} ({running} running)", not problems, problems, unless=stale)
