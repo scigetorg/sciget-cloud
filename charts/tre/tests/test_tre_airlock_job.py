@@ -17,6 +17,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import leaks
 import yaml
 from test_tre_airlock_records import ON, SOPS_VALUES
 from test_tre_airlock_submission import CONTRACT, by_place, evidence, execution
@@ -174,7 +175,7 @@ class RunRenderTest(unittest.TestCase):
 
     def test_the_pod_has_no_secret(self):
         text = json.dumps([manifest for (_, _, name), manifest in self.on.items() if name.startswith("tre-run")])
-        self.assertNotRegex(text, "PLAINTEXT|secretKeyRef|secretName|JUPYTERHUB|KUBERNETES_|serviceAccountToken|hostPath")
+        leaks.without(self, text, ("PLAINTEXT", "secretKeyRef", "secretName", "JUPYTERHUB", "KUBERNETES_", "serviceAccountToken", "hostPath"))
 
     def test_what_stays_when_the_airlock_is_off(self):
         """The way to the database goes. What says no stays."""

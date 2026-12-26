@@ -42,10 +42,30 @@ NAMESPACES = ("tre-airlock", "tre-run")
 CILIUM = "operator.replicas=1,ipam.mode=kubernetes,envoy.enabled=false,hubble.enabled=false"
 
 
-# How kubectl on the node says that it had no connection to the API server, in its own words or in those of its HTTP client.
-# Every other error is one of the request or of the server, which can have the same words about another address.
-NOT_CONNECTED = re.compile(r"^(Unable to connect to the server: |The connection to the server \S+ was refused)"
-                           r'|"https://127\.0\.0\.1:6443/[^"\s]*": (dial tcp 127\.0\.0\.1:6443: |net/http: TLS handshake timeout|read tcp \S+: read: connection reset by peer)', re.M)  # fmt: skip
+# How kubectl on the node says that it had no connection to the API server there, in its own words or in those of its HTTP client.
+# A certificate that is not trusted, another address and every answer of a server are something else.
+TRANSPORT = (r"(?:dial tcp 127\.0\.0\.1:6443: (?:connect: connection refused|i/o timeout)|net/http: TLS handshake timeout"
+             r"|read tcp 127\.0\.0\.1:\d+->127\.0\.0\.1:6443: read: connection reset by peer)")
+# Seconds between two tries of the first apply.
+PAUSE = 2
+NOT_CONNECTED = re.compile(
+    rf"Unable to connect to the server: {TRANSPORT}"
+    r"|The connection to the server 127\.0\.0\.1:6443 was refused - did you specify the right host or port\?"
+    r'|error: error validating "STDIN": error validating data: failed to download openapi: Get "https://127\.0\.0\.1:6443/[^"\s]*": '
+    rf"{TRANSPORT}; if you choose to ignore these errors, turn validation off with --validate=false"
+    rf'|(?:error|unable to recognize "STDIN"): (?:Get|Patch) "https://127\.0\.0\.1:6443/[^"\s]*": {TRANSPORT}', re.ASCII)
+# What may stand beside it: that an object was applied, a warning, and the line that the client library logs about each try.
+NO_ERROR = re.compile(rf'[a-z0-9./-]+ serverside-applied|Warning: .*|E\d{{4}} [\d:.]+ +\d+ memcache\.go:\d+\] .*Get \\?"https://127\.0\.0\.1:6443/[^"\s]*": {TRANSPORT}"?', re.ASCII)
+
+
+def had_no_connection(output):
+    """Whether that is all that went wrong. Each object can have an error of its own, and a second apply would hide the others."""
+    errors = [line for line in map(str.strip, output.splitlines()) if line and not NO_ERROR.fullmatch(line)]
+    return bool(errors) and all(NOT_CONNECTED.fullmatch(line) for line in errors)
+
+
+# What a command said is a class of its own, see safe.Raw, and can be a part of a manifest.
+yaml.SafeDumper.add_multi_representer(str, yaml.representer.SafeRepresenter.represent_str)
 
 
 def within(seconds):
@@ -83,14 +103,21 @@ class Cluster:
         self.name = name
 
     def run(self, *args, stdin=None, deadline=None):
-        """(exit status, output) of a command on the node. As timeout(1), 124 if it does not end in time."""
-        deadline = deadline or within(60)
+        """(exit status, output) of a command on the node. As timeout(1), 124 if it does not end in time. After the deadline none begins."""
+        left = (deadline or within(60)) - time.monotonic()
+        if left <= 0:
+            return 124, "the time for it was over before it began"
         try:
-            result = subprocess.run(["docker", "exec", "-i", self.name, *args], input=stdin, text=True, check=False,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=max(0, deadline - time.monotonic()))  # fmt: skip
+            result = safe.raw(subprocess.run(["docker", "exec", "-i", self.name, *args], input=stdin, text=True, check=False,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=left))  # fmt: skip
         except subprocess.TimeoutExpired as stalled:
             return 124, f"no answer within {stalled.timeout:.0f} seconds"
         return result.returncode, result.stdout
+
+    def table(self, *args):
+        """What `kubectl get` has of these, which are names, phases, counts and ages. Any other answer is an error, and only measured."""
+        status, output = self.run("kubectl", "get", *args)
+        return safe.Plain(f"\n{output}") if status == 0 and output.startswith(("NAMESPACE ", "NAME ")) else output
 
     def kubectl(self, *args, stdin=None, deadline=None):
         status, output = self.run("kubectl", *args, stdin=stdin, deadline=deadline)
@@ -107,22 +134,23 @@ class Cluster:
         """Wait until the API server answers, and apply. On a busy machine it can answer once and not a moment later.
 
         So this one apply is sent again when kubectl had no connection, and for no other reason. The same objects twice are the
-        same as once. No other command of these scripts is sent again.
+        same as once. No other command of these scripts is sent again. All of it, with the pauses, ends at one deadline.
         """
         deadline = within(seconds)
         for number in range(1, tries + 1):
-            self.until("the API server answers", lambda end: self.run("kubectl", "get", "--raw", "/readyz", deadline=end)[0] == 0, seconds=max(1, round(deadline - time.monotonic())))
-            status, output = self.run("kubectl", "apply", "--server-side", "-f", "-", stdin=manifests)
+            self.until("the API server answers", lambda end: self.run("kubectl", "get", "--raw", "/readyz", deadline=end)[0] == 0, deadline=deadline)
+            status, output = self.run("kubectl", "apply", "--server-side", "-f", "-", stdin=manifests, deadline=min(deadline, within(60)))
             if not status:
                 return
-            if number == tries or time.monotonic() >= deadline or not NOT_CONNECTED.search(output):
+            if number == tries or time.monotonic() + PAUSE >= deadline or not had_no_connection(output):
                 raise safe.Failed(f"the first kubectl apply ended with {status}", output)
             safe.write(f"     the first apply had no connection to the API server, and is sent again: {number} of {tries} were sent")
-            time.sleep(2)
+            time.sleep(PAUSE)
 
-    def until(self, what, condition, seconds=240):
+    def until(self, what, condition, seconds=240, deadline=None):
         """`condition` gets the deadline, for the commands that it runs. One that fails is tried again."""
-        deadline, failure = within(seconds), None
+        began, failure = time.monotonic(), None
+        deadline = deadline or began + seconds
         while time.monotonic() < deadline:
             try:
                 if condition(deadline):
@@ -132,7 +160,7 @@ class Cluster:
                 failure = error
             time.sleep(1)
         # The table has names, phases and restarts only.
-        raise safe.Failed(f"{what}: not within {seconds} seconds", failure, safe.Plain("\n" + self.run("kubectl", "get", "pods", "-A")[1]))
+        raise safe.Failed(f"{what}: not within {deadline - began:.0f} seconds", failure, self.table("pods", "-A"))
 
     def address(self, name, namespace, deadline=None):
         return json.loads(self.kubectl("-n", namespace, "get", "pod", name, "-o", "json", deadline=deadline))["status"]["podIP"]
@@ -149,10 +177,10 @@ class Cluster:
 @contextlib.contextmanager
 def cluster(image, cilium):
     name = f"tre-frame-{uuid.uuid4().hex[:8]}"
-    manifests = subprocess.run(
+    manifests = safe.raw(subprocess.run(
         ["helm", "template", "cilium", "cilium", "--repo", "https://helm.cilium.io", "--version", cilium, "-n", "kube-system",
          "--set", CILIUM], text=True, capture_output=True, check=True, timeout=120,
-    ).stdout  # fmt: skip
+    )).stdout  # fmt: skip
     try:
         docker("run", "-d", "--name", name, "--privileged", "--tmpfs", "/run", "--tmpfs", "/var/run", image, "server",
                "--flannel-backend=none", "--disable-network-policy", "--disable=traefik,servicelb,metrics-server",
@@ -316,6 +344,12 @@ def made_by_others(postgres_image):
         secret("tre-data", "tre-data-secrets", shared | {f"postgres-{role}-password": secrets.token_hex(32) for role in ("superuser", "owner", "broker")}),
         secret("tre-data", "tre-postgres-tls", certificate),
     ]  # fmt: skip
+
+
+def logins_of(manifests):
+    """What is secret in the Secrets among these: the passwords, and of a key the line after its first one."""
+    given = [item for m in manifests if m["kind"] == "Secret" for item in m["stringData"].items()]
+    return {value if name.endswith("-password") else value.splitlines()[1] for name, value in given if name != "tls.crt"}
 
 
 def start(k3s, manifests):

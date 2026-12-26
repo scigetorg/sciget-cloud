@@ -36,7 +36,7 @@ from docker_postgres import clean_up, docker
 from test_tre_hub_files import tre_db
 from test_tre_live_airlock import CHECKS, CHECKS_OFF
 from tre_render import VALID_VALUES, render
-from verify_airlock_frame import VERSIONS, cluster, made_by_others, pod, psql, start, turn_off
+from verify_airlock_frame import VERSIONS, cluster, logins_of, made_by_others, pod, start, turn_off
 from verify_airlock_job import RESOURCES, expect, import_image, stand_in
 
 HOST = VALID_VALUES["domain"]
@@ -132,13 +132,58 @@ def the_hub():
     return [made, {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "hub", "namespace": "tre"}, "spec": {"selector": live_check.HUB, "ports": [{"port": 8081}]}}]
 
 
-class There:
-    """The cluster, and the controller's log for as long as this looks."""
+class Runs:
+    """{execution: both passwords of its run}, of every Job that there is in tre-run from now on, however short it is there.
 
-    def __init__(self, k3s, manifests):
-        self.k3s, self.manifests = k3s, manifests
+    The controller gives them to the Job and keeps them nowhere, so they are read while it is there, in a thread of its own.
+    """
+
+    def __init__(self, airlock):
+        self.found, self.problem, self.is_over = {}, None, threading.Event()
+        self.version, _ = airlock.jobs_listed()
+        self.thread = threading.Thread(target=self.follow, daemon=True)
+        self.thread.start()
+
+    def look(self, seconds):
+        """All changes since the last one that arrived. The server keeps them for a time, and says so when it does not have them all."""
+        path = f"{live_airlock.JOBS}?watch=1&allowWatchBookmarks=true&resourceVersion={self.version}&timeoutSeconds={seconds}"
+        for line in live_airlock.raw(path, seconds + 30).splitlines():
+            change = json.loads(line)
+            if change["type"] not in ("ADDED", "MODIFIED", "DELETED", "BOOKMARK"):
+                raise safe.Failed("the API server does not have all changes of the Jobs any more")
+            if change["type"] != "BOOKMARK":
+                inner = change["object"]["spec"]["template"]["metadata"]
+                self.found[inner["labels"][live_airlock.EXECUTION]] = {inner["annotations"].get(f"tre-airlock/{whose}-password") for whose in ("reader", "writer")}
+            self.version = change["object"]["metadata"]["resourceVersion"]
+
+    def follow(self):
+        while not self.is_over.is_set():
+            try:
+                self.look(10)
+            except (live_check.CannotCheck, subprocess.TimeoutExpired, json.JSONDecodeError):
+                # The next look goes on from the last change that arrived.
+                time.sleep(1)
+            except Exception as error:  # noqa: BLE001
+                self.problem = error
+                return
+
+    def all(self):
+        """Once, after the last run."""
+        self.is_over.set()
+        self.thread.join(60)
+        if self.problem or self.thread.is_alive():
+            raise safe.Failed("the Jobs could not be followed", self.problem)
+        self.look(3)
+        return self.found
+
+
+class There:
+    """The cluster, and the controller's log for as long as this looks. `logins` are the passwords of the databases and the sessions."""
+
+    def __init__(self, k3s, manifests, logins):
+        self.k3s, self.manifests, self.logins = k3s, manifests, logins
         self.airlock = live_airlock.Airlock()
-        self.log, self.secrets = "", set()
+        self.log, self.runs = "", Runs(self.airlock)
         # Also of those that a live test deletes.
         delete = self.airlock.delete_controller
         self.airlock.delete_controller = lambda name, at_once=False: (self.keep_log(), delete(name, at_once))
@@ -164,7 +209,7 @@ class There:
     def until(self, what, look, seconds=120):
         began = time.monotonic()
         while not (found := look()):
-            expect(f"{what}, within {seconds} seconds", time.monotonic() - began < seconds, safe.Plain(self.k3s.run("kubectl", "-n", "tre-run", "get", "jobs,pods")[1]))
+            expect(f"{what}, within {seconds} seconds", time.monotonic() - began < seconds, self.k3s.table("jobs,pods", "-n", "tre-run"))
             time.sleep(0.5)
         return found
 
@@ -234,9 +279,13 @@ def the_quota(there):
     expect("a fifth pod is refused by the quota", not created and re.search(r"exceeded quota: tre-run, requested: \S*\bpods=1\b.* limited: \S*\bpods=4\b", said), said)
     there.passes()
     expect("the fifth export waits", there.airlock.state(fifth)["state"] == "submitted" and four_run(), there.airlock.state(fifth))
-    for person, export in exports.items():
-        there.secrets.add(there.airlock.credential(states[person]["execution"])[1])
-        there.airlock.tell(export._replace(key=keys[person]))
+    # First one, and the others when the fifth runs: until then it could get the address of a pod whose login ended after its own
+    # first mark, and would fail with `evidence`, as the contract says under "Whether it is complete".
+    first, *others = exports
+    there.airlock.tell(exports[first]._replace(key=keys[first]))
+    there.until("the fifth has started", lambda: (state := there.airlock.state(fifth)) and state["execution"] and there.airlock.rows_left(state["execution"])[0] == 1)
+    for person in others:
+        there.airlock.tell(exports[person]._replace(key=keys[person]))
     for person, (_, reason, detail) in ends.items():
         there.ends_with(f"the program of {person}", exports[person], reason, detail)
     there.ends_with("the fifth, with psql", fifth, "system", live_airlock.NO_CHECK)
@@ -335,30 +384,32 @@ def which_connection_ends(there):
     def named():
         return int(live_airlock.one_of("tre", f"SELECT count(*) FROM pg_stat_activity WHERE application_name = '{name}'"))
 
-    def another():
-        return subprocess.Popen(["kubectl", *live_airlock.psql_in("tre", "-d", f"dbname=tre application_name={name}", "-c", "SELECT pg_sleep(60)")],
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # fmt: skip
+    # Each connection here says which one it is, and only those are ended, as in live_airlock.py. This one ends by itself, too.
+    which = "SELECT pid, backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()"
+    another = ["kubectl", *live_airlock.psql_in("tre", "-d", f"dbname=tre application_name={name}", "-c", which, "-c", "SELECT pg_sleep(60)")]
+    holder = live_airlock.Airlock()
+    with subprocess.Popen(another, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as other, contextlib.ExitStack() as ends:
+        # In whatever way this ends, and each of them whatever became of the others.
+        ends.callback(there.airlock.let_go, name)
+        ends.callback(holder.let_go, f"{name}-2")
+        said = re.fullmatch(r"(\d+)\|([\d :.+-]+)\n", other.stdout.readline())
+        expect("another connection says which one it is", said)
+        its_own = live_airlock.Airlock.is_connection(said.groups(), name)
+        ends.callback(live_airlock.lines_of, "tre", f"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE {its_own}")
+        expect("and has the name", named() == 1, named())
+        there.airlock.hold_finish(name)
+        there.until("the finish is held", lambda: there.airlock.is_holding(name))
+        expect("two connections have the name, and one is not gone", named() == 2 and not there.airlock.has_let_go(name), named())
+        there.airlock.let_go(name)
+        expect("only that of the live tests has ended", named() == 1 and other.poll() is None and there.airlock.has_let_go(name), named())
 
-    with another() as other:
-        try:
-            there.until("another connection has the name", lambda: named() == 1)
-            there.airlock.hold_finish(name)
-            there.until("the finish is held", lambda: there.airlock.is_holding(name))
-            expect("two connections have the name, and one is not gone", named() == 2 and not there.airlock.has_let_go(name), named())
-            there.airlock.let_go(name)
-            expect("only that of the live tests has ended", named() == 1 and other.poll() is None and there.airlock.has_let_go(name), named())
-
-            # Behind a lock of somebody else the end of its input ends nothing.
-            holder = live_airlock.Airlock()
-            holder.hold_finish(f"{name}-2")
-            there.until("somebody else has the lock", lambda: holder.is_holding(f"{name}-2"))
-            there.airlock.hold_finish(name)
-            expect("one that waits does not hold it", not there.airlock.is_holding(name))
-            there.airlock.let_go(name)
-            expect("and is ended as well", there.airlock.has_let_go(name) and named() == 1 and holder.is_holding(f"{name}-2"), named())
-            holder.let_go(f"{name}-2")
-        finally:
-            live_airlock.lines_of("tre", f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name LIKE '{name}%'")
+        # Behind a lock of somebody else the end of its input ends nothing.
+        holder.hold_finish(f"{name}-2")
+        there.until("somebody else has the lock", lambda: holder.is_holding(f"{name}-2"))
+        there.airlock.hold_finish(name)
+        expect("one that waits does not hold it", not there.airlock.is_holding(name))
+        there.airlock.let_go(name)
+        expect("and is ended as well", there.airlock.has_let_go(name) and named() == 1 and holder.is_holding(f"{name}-2"), named())
 
 
 def the_live_tests(there, session_image):
@@ -378,18 +429,28 @@ def the_live_tests(there, session_image):
         there.keep_log()
         running.append(pool.submit(syncs.pop(0)))
 
-    lines, report = [], live_check.Report()
+    def a_report():
+        lines, report = [], live_check.Report()
 
-    def said(line):
-        for secret in report.secrets:
-            line = line.replace(secret, "[password]")
-        lines.append(line)
+        def said(line):
+            for secret in report.secrets:
+                line = line.replace(secret, "[password]")
+            lines.append(line)
 
-    report._print = said
+        report._print = said
+        return lines, report
+
+    lines, report = a_report()
     pods = live_check.get("pods", "-A")
     sessions = {person: live_check.Session(live_check.find_session(pods, person)) for person in PEOPLE[:2]}
     report.secrets.update(session.variable("PGPASSWORD") for session in sessions.values())
     live_airlock.ask_operator = sync
+    # What live_check.py does before them as the two sessions, on the real database. The budget is used up and comes back.
+    before, first = a_report()
+    with contextlib.suppress(live_check.Unsafe), first.trying("test 3 with both sessions"):
+        live_check.check_submission(first, sessions[PEOPLE[0]], f"tre-live-check-{secrets.token_hex(8)}", PEOPLE[1], sessions[PEOPLE[1]])
+    refused = {whose: sum(line.startswith(f"ok   refused: {whose} may not ") for line in before) for whose in ("the session", "the other session")}
+    expect("both sessions may submit and nothing else", not first.failures and not first.skipped and set(refused.values()) == {13}, (safe.Plain(first.failures), first.skipped, refused))
     with ThreadPoolExecutor(1) as pool:
         # In the order of live_check.py: the first one says whether anything may begin.
         expect("the state is one in which the live tests may begin", live_airlock.check_state(report, there.airlock, sessions, turn_off=True), safe.Plain(report.failures))
@@ -399,7 +460,7 @@ def the_live_tests(there, session_image):
             live_airlock.check_airlock(report, there.airlock, sessions, HOST, turn_off=True)
         for each in running:
             each.result()
-    there.secrets |= report.secrets
+    there.logins |= report.secrets
     # Each line went through safe.shown, and `what` is a fixed text.
     safe.write(*(f"     {line}" for line in lines if line))
     expect("the live tests fail for what is not here, and for nothing else", set(report.failures) == NOT_HERE and len(report.failures) == len(NOT_HERE), safe.Plain(report.failures))
@@ -417,14 +478,26 @@ def nothing_is_in(what, text, passwords):
     expect(f"{what} has no password and no code", not code and not known, {safe.Plain("parts of code"): code, safe.Plain("passwords"): known})
 
 
+def to_look_for(log, runs, logins):
+    """All that must be nowhere: both passwords of each run, `runs`, and `logins`. It is an error when one of a run that the controller started is not known."""
+    started = set(re.findall(r" INFO run started: execution=([0-9a-f]{32})$", log, re.M))
+    expect("the log of the controller has its runs", len(started) > 10, len(started))
+    whole = [execution for execution, given in runs.items() if len(given) == 2 and all(isinstance(password, str) and len(password) >= 32 for password in given)]
+    expect("both passwords of every run are known", started <= runs.keys() and len(whole) == len(runs), (len(started - runs.keys()), len(runs) - len(whole)))
+    found = logins.union(*runs.values())
+    expect("they are all there, and those of the sessions and of the databases as well", len(found) == len(logins) + 2 * len(runs) and len(logins) > 8, (len(found), len(logins), len(runs)))
+    return found
+
+
 def nothing_is_told(there):
     """Neither the controller nor Kubernetes says a password, or a part of a program."""
     log, events = docker("logs", there.k3s.name), there.k3s.kubectl("get", "events", "-A", "-o", "json")
-    expect("the log of the controller has its runs", there.log.count("run started: execution=") > 10, there.log.count("run started"))
     expect("there are events of the runs", '"namespace": "tre-run"' in events)
-    expect("there are passwords to look for", len(there.secrets) > 6)
+    runs = there.runs.all()
+    # What the live tests knew of their runs is among the others.
+    passwords = to_look_for(there.log, runs, there.logins.difference(*runs.values()))
     for what, text in (("the log of the controller", there.log), ("an event", events), ("the log of the node", log)):
-        nothing_is_in(what, text, there.secrets)
+        nothing_is_in(what, text, passwords)
     # The one with which test 7 asks for a new line in the log store. Without Loki it does not get there.
     there.k3s.apply([{"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "monitoring"}}])
     control = "tre-live-check-of-the-verifier"
@@ -451,7 +524,8 @@ def in_k3s(number, archive, name):
         manifests = rendered(session_image)
         k3s.apply([m for m in manifests if m["kind"] == "Namespace"])
         [postgres] = {m["spec"]["template"]["spec"]["containers"][0]["image"] for m in manifests if m["kind"] == "StatefulSet"}
-        k3s.apply(made_by_others(postgres))
+        others = made_by_others(postgres)
+        k3s.apply(others)
         start(k3s, manifests)
         address = k3s.kubectl("-n", "tre-data", "get", "service", "tre-postgres", "-o", "jsonpath={.spec.clusterIP}")
         made = [a_session(person, session_image, address) for person in PEOPLE[:2]]
@@ -459,7 +533,8 @@ def in_k3s(number, archive, name):
             live_airlock.lines_of("tre", statements)
         k3s.apply([*the_hub(), *(session for _, session in made)])
         k3s.kubectl("-n", "tre", "wait", "--for=condition=Ready", "pod", "--all", "--timeout=120s", deadline=time.monotonic() + 130)
-        there = There(k3s, manifests)
+        passwords = {item["value"] for _, session in made for container in session["spec"]["containers"] for item in container.get("env", ()) if item["name"] == "PGPASSWORD"}
+        there = There(k3s, manifests, logins_of(others) | passwords)
         done("the airlock is on")
         try:
             for part in (the_role, the_quota, a_restart_of_the_database, stopped_in_the_middle, which_connection_ends):

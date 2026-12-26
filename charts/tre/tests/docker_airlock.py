@@ -45,11 +45,11 @@ class Airlock:
         env = {f"{role.upper()}_PASSWORD": value for role, value in (self.passwords if passwords is None else passwords).items()}
         # Without the values: a command that fails is printed.
         names = [arg for name in env for arg in ("-e", name)]
-        done = subprocess.run(
+        done = safe.raw(subprocess.run(
             ["docker", "run", "--rm", "--network", "none", *self.server_args(data), *names, "--entrypoint", "bash", self.image,
              "/opt/airlock-postgres/bootstrap.sh"],
             env=os.environ | env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=DEADLINE,
-        )  # fmt: skip
+        ))  # fmt: skip
         self.logs += done.stdout
         return done.returncode, done.stdout
 
@@ -93,7 +93,7 @@ class Airlock:
         if not wait:
             return process
         output, _ = process.communicate(timeout=DEADLINE)
-        return process.returncode, output
+        return process.returncode, safe.Raw(output)
 
     def backup(self, *args, volume="backup", **options):
         """The container of the CronJob."""

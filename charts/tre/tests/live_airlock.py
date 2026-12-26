@@ -216,7 +216,7 @@ def described(problem):
     if isinstance(problem, Stopped):
         return str(problem)
     if isinstance(problem, CannotCheck):
-        return f"{safe.error(problem)} {safe.shown(str(problem))}"
+        return f"{safe.error(problem)} {safe.measured(str(problem))}"
     return ", at ".join(reversed(safe.trace(problem)[-2:])).replace("  ", "")
 
 
@@ -247,7 +247,7 @@ CLOCK = Clock()
 
 def kubectl(*args, stdin=None, timeout=60, check=True):
     """live_check.kubectl within the time that is left. An error has no text of the server or of an argument."""
-    done = live_check.kubectl(*args, stdin=stdin, timeout=CLOCK.left(timeout), check=False)
+    done = safe.raw(live_check.kubectl(*args, stdin=stdin, timeout=CLOCK.left(timeout), check=False))
     if check and done.returncode:
         words = [word for before, word in zip(("", *args), args) if before not in ("-n", "-c", "-l", "--as") and re.fullmatch("[a-z][a-z,./-]*", word)]
         raise Stopped(f"kubectl {' '.join(words[:2])} ended with {done.returncode}", done.stderr)
@@ -330,6 +330,11 @@ class Airlock:
             raise Stopped("one submission is on record more than once")
         return found[0] if found else None
 
+    def addresses_on_record(self, export):
+        """Those of the pod of this export, as the controller saw it."""
+        return [row["address"] for row in rows_of("records", "SELECT host(unnest(r.pod_addresses)) AS address FROM airlock.result r JOIN airlock.export e ON e.id = r.export_id"
+                                                  f" WHERE position(convert_to('{export.marker}', 'UTF8') IN e.code) > 0")]  # fmt: skip
+
     def unfinished(self, but=()):
         """{state: how many exports}, and how many submissions nobody has taken in. Without these exports."""
         def other(code, of="{}"):
@@ -376,9 +381,9 @@ class Airlock:
                 found.append((said[1], json.loads(base64.b64decode(said[2]))))
         return found
 
-    def session_addresses(self, marker):
-        """From which addresses the statement with this marker came."""
-        return {match[1] for _, record in audit_log_of(marker) if (match := re.search(r" client=(\S+) ", record))}
+    def clients_of(self, marker):
+        """{(role, address)} from which the statement with this marker came."""
+        return {(role, match[1]) for role, record in audit_log_of(marker) if (match := re.search(r" client=(\S+) ", record))}
 
     def tell(self, export):
         """Say it for five seconds. The lock ends with this connection. Whether the program heard it, it says itself."""
@@ -534,6 +539,8 @@ class Airlock:
         """(role, password) of the reader of a run, which only the cluster's administrator can read. Never printed."""
         [pod] = self.pods_of(execution)
         given = pod["metadata"]["annotations"]
+        if given["tre-airlock/reader"] != f"tre_r_{execution}":
+            raise Stopped("the login of a run is not that of its execution")
         return given["tre-airlock/reader"], given["tre-airlock/reader-password"]
 
     def in_tre_run(self):
@@ -709,11 +716,12 @@ class Final(Stopped):
     """Waiting longer changes nothing."""
 
 
-class Run(collections.namedtuple("Run", "export execution address found pod")):
-    """A run whose program has said something: from which address, and what. The pod is as it was then."""
+class Run(collections.namedtuple("Run", "export execution found pod")):
+    """A run whose program has said something. The pod is as it was then, with its addresses."""
 
 
 UNFINISHED = ("submitted", "running")
+EVERY_RUN = "every run was in the audit log with exactly the address of its pod"
 
 
 class Undo:
@@ -782,7 +790,9 @@ class Test:
 
     def __init__(self, report, airlock, sessions, host):
         self.report, self.airlock, self.sessions, self.host = Said(report), airlock, sessions, host
-        self.undo, self.exports, self.seen, self.stopped = Undo(report), [], [], False
+        self.undo, self.exports, self.stopped = Undo(report), [], False
+        # For test 5, of each run: the nodes of its pod and of the TRE database, and {export: the addresses of the pod}.
+        self.places, self.own = [], {}
         # The number of the load that these tests opened, while it is not sealed.
         self.load = None
 
@@ -872,8 +882,20 @@ class Test:
         self.airlock.submit(self.sessions[person], export, body, given)
         return export
 
+    def same_address(self, own, addresses):
+        """Test 5, as soon as both are known: after another address nothing more is sent. One that is right gets its line at the end, with all others."""
+        if {*addresses} != {*own}:
+            self.report.check(EVERY_RUN, False, safe.Plain(f"the audit log has {sorted({*addresses})}, the pod has {own}"), unsafe=True)
+
+    def said(self, export, what, since=None):
+        """airlock.said of a run whose pod is known, with the address of each time looked at."""
+        said = self.airlock.said(export, what, since)
+        if said:
+            self.same_address(self.own[export], [address for address, _ in said])
+        return said
+
     def until_it_said(self, export, what, seconds=SOON):
-        """The Run, as soon as its program got there. Where each of them ran is kept for test 5."""
+        """The Run, as soon as its program got there."""
         def look():
             state = self.airlock.state(export)
             if state and state["state"] not in UNFINISHED:
@@ -883,10 +905,14 @@ class Test:
                 return None
             [pod] = self.airlock.pods_of(state["execution"]) or [None]
             # The kubelet can be later than the program with the address.
-            return pod and pod["status"].get("podIPs") and Run(export, state["execution"], *said[0], pod)
+            return pod and pod["status"].get("podIPs") and (Run(export, state["execution"], said[0][1], pod), [address for address, _ in said])
 
-        run = self.until("a program gets to where it says something", look, seconds)
-        self.seen.append((self.airlock.where(run.pod), run.address, own_addresses(run.pod, self.database_address())))
+        run, addresses = self.until("a program gets to where it says something", look, seconds)
+        given = run.pod["metadata"]["annotations"]
+        self.report.secrets.update(given[f"tre-airlock/{whose}-password"] for whose in ("reader", "writer"))
+        self.own[export] = own_addresses(run.pod, self.database_address())
+        self.same_address(self.own[export], addresses)
+        self.places.append(self.airlock.where(run.pod))
         return run
 
     def begin(self, person):
@@ -899,7 +925,7 @@ class Test:
         """Until the program says that it heard it."""
         def look():
             self.airlock.tell(export)
-            return self.airlock.said(export, "was told")
+            return self.said(export, "was told")
 
         self.until("the program hears that it may go on", look, pause=1)
 
@@ -940,9 +966,13 @@ class Test:
         self.until("the runs end", self.no_run_is_left)
 
 
+def of_the_family(addresses, database):
+    """Those with which a pod reaches the database. It can have one of each family."""
+    return [address for address in addresses if (":" in address) == (":" in database)]
+
+
 def own_addresses(pod, database):
-    """Those of the family in which it reaches the database. A pod can have one of each."""
-    return [entry["ip"] for entry in pod["status"]["podIPs"] if (":" in entry["ip"]) == (":" in database)]
+    return of_the_family([entry["ip"] for entry in pod["status"]["podIPs"]], database)
 
 
 class Jobs:
@@ -1067,6 +1097,16 @@ def targets_of_a_run(test, neighbour_pod):
 
 def check_a_run(test, person, other, kept):
     report, airlock = test.report, test.airlock
+    # Test 5 for the sessions, which are there from the beginning. That of each run comes as soon as it says something.
+    for whose, session in zip(("the first", "the second"), test.sessions.values()):
+        marker = f"tre-live-check-{secrets.token_hex(8)}"
+        [answer] = session.sql(f"SELECT '{marker} session'", rollback=False)
+        if answer["status"] or answer["error"]:
+            raise Stopped("the session cannot ask the database", answer)
+        clients, own, role = airlock.clients_of(marker), own_addresses(session.pod, test.database_address()), session.variable("PGUSER")
+        report.check(f"the audit log shows {whose} session with exactly its role and the address of its pod", clients == {(role, address) for address in own},
+                     safe.Plain(f"{sorted(address for _, address in clients)}, the pod has {own}; {len({each for each, _ in clients} - {role})} other roles"), unsafe=True)  # fmt: skip
+
     neighbour = kept["neighbour"] = test.until_it_said(test.submit(other, LISTENS), "listens")
     groups = targets_of_a_run(test, neighbour.pod)
     targets = sorted(set().union(*groups.values()))
@@ -1084,17 +1124,6 @@ def check_a_run(test, person, other, kept):
         answered = [f"{host}:{port} {outcomes[host, port]}" for host, port in sorted(addresses) if not was_blocked(outcomes[host, port])]
         report.check(f"no connection from a run to {what}", addresses and not answered, safe.Plain(answered or "nothing to try"), unless=unless, unsafe=bool(answered))
     report.check("no name resolves in a run", found["names"] == dict.fromkeys(names, "EAI_AGAIN"), safe.Plain(found["names"]), unless=unless, unsafe=True)
-
-    # Test 5. What the log says of a session has the same source.
-    own = own_addresses(run.pod, test.database_address())
-    report.check("the audit log shows the run with exactly the address of its pod", [run.address] == own, safe.Plain(f"{run.address}, the pod has {own}"), unsafe=True)
-    for whose, session in zip(("the first", "the second"), test.sessions.values()):
-        marker = f"tre-live-check-{secrets.token_hex(8)}"
-        [answer] = session.sql(f"SELECT '{marker} session'", rollback=False)
-        if answer["status"] or answer["error"]:
-            raise Stopped("the session cannot ask the database", answer)
-        clients, own = airlock.session_addresses(marker), own_addresses(session.pod, test.database_address())
-        report.check(f"and {whose} session with exactly its own", clients == set(own), safe.Plain(f"{sorted(clients)}, the pod has {own}"), unsafe=True)
 
     # Test 6, the end of it: the run goes on as if nothing had happened.
     role = f"tre_r_{run.execution}"
@@ -1124,7 +1153,11 @@ def check_logins(test, person, neighbour):
         report.secrets.add(credential[1])
         export = test.submit(person, ANOTHER_LOGIN, json.dumps(credential).encode())
         state = test.until_it_ended(export)
-        report.check(f"a run can log in {what}", [said for _, said in airlock.said(export, "logged in")] == [[0, True]], state)
+        said = airlock.said(export, "logged in")
+        report.check(f"a run can log in {what}", [found for _, found in said] == [[0, True]], state)
+        # This one has ended by itself, so its pod can be gone. The records have what the controller saw of it.
+        if said:
+            test.same_address(of_the_family(airlock.addresses_on_record(export), test.database_address()), [address for address, _ in said])
         test.ends_with(f"and fails with evidence: it logged in {what}", export, "evidence", detail=OTHER_LOGIN)
 
     one_that_logs_in("as a live session", (session.variable("PGUSER"), session.variable("PGPASSWORD")))
@@ -1221,7 +1254,7 @@ def check_time_limit(test, person, kept):
     def message():
         [pod] = airlock.pods_of(run.execution)
         [status] = [each for each in pod["status"]["initContainerStatuses"] if each["name"] == "run"]
-        return "terminated" in status["state"] and (status["state"]["terminated"].get("message") or "",)
+        return "terminated" in status["state"] and (safe.Raw(status["state"]["terminated"].get("message") or ""),)
 
     [found] = test.until("its container has ended", message)
     kept["ended"] = airlock.now()
@@ -1395,7 +1428,7 @@ def started_once(test, jobs, run, what):
     """After some passes of the controller. The Jobs are all that there were in tre-run, whatever their names are, and the database has its own record of a start."""
     test.passes()
     jobs.look()
-    started, said = test.airlock.started(run.execution), test.airlock.said(run.export, "started")
+    started, said = test.airlock.started(run.execution), test.said(run.export, "started")
     test.report.check(f"there was one Job, one pod and one start of the program: {what}", jobs.found == jobs.ours and started == ({run.pod["metadata"]["uid"]}, 1) and len(said) == 1,
                       len(jobs.found), len(jobs.ours), started, len(said))  # fmt: skip
 
@@ -1517,11 +1550,12 @@ class Load:
 def check_places(test):
     """Test 5 asks for both. Nothing here can choose a node, so a place that no run had is a failure that says so."""
     report = test.report
-    report.check("every run was in the audit log with exactly the address of its pod", test.seen and all([address] == own for _, address, own in test.seen), safe.Plain(test.seen))
+    # With another address the tests stopped there.
+    report.check(EVERY_RUN, test.own and len(test.own) == len(test.places), len(test.own))
     of_sessions = {session.pod["spec"]["nodeName"] for session in test.sessions.values()}
-    report.check("one of them was on the node of a session", any(run in of_sessions for (run, _), *_ in test.seen), safe.Plain(
+    report.check("one of them was on the node of a session", any(run in of_sessions for run, _ in test.places), safe.Plain(
         "no run was. Start a session on a node on which runs are placed, and run this again"), lacks=True)  # fmt: skip
-    report.check("one of them was on another node than the TRE database", any(run != database for (run, database), *_ in test.seen), safe.Plain(
+    report.check("one of them was on another node than the TRE database", any(run != database for run, database in test.places), safe.Plain(
         "no run was. This needs a cluster in which a run can be placed on another node. Run this again there"), lacks=True)  # fmt: skip
 
 
@@ -1559,7 +1593,7 @@ def check_turn_off(test, person):
         report.check(f"a {what} equal to the template is admitted while the airlock is on", admitted, said)
     since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=5)
     run = test.begin(person)
-    report.check("its program has started once before the first sync", len(airlock.said(run.export, "started", since)) == 1)
+    report.check("its program has started once before the first sync", len(test.said(run.export, "started", since)) == 1)
     uncovered = []
 
     def look(condition):
@@ -1615,7 +1649,7 @@ def check_turn_off(test, person):
         gone = airlock.admission_that_is_gone()
         report.check("both admission policies, their bindings and the PodTemplate stay as they were", not gone, safe.Plain(gone))
         # The database restarts with the last sync, at a moment that nobody here knows.
-        started = test.until("the audit log can be read", lambda: airlock.said(run.export, "started", since), RESTART)
+        started = test.until("the audit log can be read", lambda: test.said(run.export, "started", since), RESTART)
         report.check("nothing of it started a second time", len(started) == 1, len(started))
         nothing_failed()
 

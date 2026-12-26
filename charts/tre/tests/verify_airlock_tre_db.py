@@ -64,7 +64,7 @@ def line_of(process, seconds=30):
         if not byte:
             break
         found += byte
-    return found.decode()
+    return safe.Raw(found.decode())
 
 
 def later(condition, seconds=40):
@@ -103,7 +103,7 @@ class Installation:
         """(exit status, output) of the init container, with some variables changed or, with None, left out."""
         env = dict(line.split("=", 1) for line in self.tre.settings.read_text().splitlines()) | changes
         self.tre.settings.write_text("".join(f"{key}={value}\n" for key, value in env.items() if value is not None))
-        done = subprocess.run(["docker", "run", *map(str, self.tre.bootstrap)], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=CLIENT_DEADLINE)
+        done = safe.raw(subprocess.run(["docker", "run", *map(str, self.tre.bootstrap)], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=CLIENT_DEADLINE))
         return done.returncode, done.stdout
 
     def replace(self, settings):
@@ -152,7 +152,7 @@ class Installation:
 
         def end(rest):
             output, _ = holder.communicate(rest, timeout=30)
-            return holder.returncode, output.strip()
+            return holder.returncode, safe.Raw(output).strip()
 
         try:
             holder.stdin.write(f"SET application_name = 'holder'; {begin}; {sql};\n")
@@ -170,8 +170,8 @@ class Installation:
 
     def answer(self, sql):
         """(exit status, output) of the superuser's psql."""
-        done = subprocess.run(["docker", "exec", "-i", self.tre.name, *SUPERUSER, "-d", "tre"], input=sql, text=True,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=CLIENT_DEADLINE)  # fmt: skip
+        done = safe.raw(subprocess.run(["docker", "exec", "-i", self.tre.name, *SUPERUSER, "-d", "tre"], input=sql, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=CLIENT_DEADLINE))  # fmt: skip
         return done.returncode, done.stdout.strip()
 
     def logged(self, pattern):
@@ -182,9 +182,9 @@ class Installation:
         """(exit status, output) of psql with the environment of a session."""
         env = {"PGHOST": "tre-postgres.tre-data.svc.cluster.local", "PGDATABASE": database, "PGUSER": role, "PGPASSWORD": password,
                "PGSSLMODE": "require", "PGCHANNELBINDING": "require", "PGOPTIONS": options}  # fmt: skip
-        done = subprocess.run(
+        done = safe.raw(subprocess.run(
             ["docker", "exec", "-i", *(arg for name in env for arg in ("-e", name)), self.desktop, *command, *args],
-            env=os.environ | env, input=sql, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=CLIENT_DEADLINE)  # fmt: skip
+            env=os.environ | env, input=sql, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=CLIENT_DEADLINE))  # fmt: skip
         return done.returncode, done.stdout.strip()
 
     def as_controller(self, sql, **options):
@@ -196,8 +196,8 @@ class Installation:
     def broker(self, script):
         """Run a script with the hub's own broker, and return its last line as JSON."""
         password = dict(line.split("=", 1) for line in self.off.splitlines())["TRE_BROKER_PASSWORD"]
-        done = subprocess.run(["docker", "exec", "-i", "-e", "BROKER", self.hub, "python3", "-B", "-"], input=BROKER + textwrap.indent(script, "    ") + "\nasyncio.run(main())\n",
-                              env=os.environ | {"BROKER": password}, text=True, capture_output=True, check=False, timeout=CLIENT_DEADLINE)  # fmt: skip
+        done = safe.raw(subprocess.run(["docker", "exec", "-i", "-e", "BROKER", self.hub, "python3", "-B", "-"], input=BROKER + textwrap.indent(script, "    ") + "\nasyncio.run(main())\n",
+                              env=os.environ | {"BROKER": password}, text=True, capture_output=True, check=False, timeout=CLIENT_DEADLINE))  # fmt: skip
         if done.returncode:
             raise safe.Failed("the script with the broker failed", done.returncode, done.stderr)
         return json.loads(done.stdout.splitlines()[-1])
@@ -246,11 +246,11 @@ class Installation:
                # Nobody listens there. So no run starts: verify_airlock_controller.py has a Kubernetes API.
                "KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "1"} | env  # fmt: skip
         container = self.controllers[name] = f"{self.tre.name}-{name}"
-        subprocess.run(
+        safe.raw(subprocess.run(
             ["docker", "create", "--name", container, "--network", self.tre.network, "--restart", restart, "--user", "1000:1000", "--cap-drop", "ALL",
              "--read-only", "--security-opt", "no-new-privileges", *(arg for key in env for arg in ("-e", key)),
              "-v", f"{self.files}:/etc/airlock-controller:ro", "--entrypoint", "python3", self.images["hub"], "/etc/airlock-controller/airlock_controller.py"],
-            env=os.environ | env, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=CLIENT_DEADLINE)  # fmt: skip
+            env=os.environ | env, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=CLIENT_DEADLINE))  # fmt: skip
         docker("network", "connect", self.airlock.name, container)
         docker("start", container)
 
@@ -281,6 +281,11 @@ class Installation:
 
     # A run
 
+    def logins(self):
+        """Every password of both databases, which the bootstraps were given."""
+        given = dict(line.split("=", 1) for line in self.on.splitlines())
+        return {value for name, value in given.items() if name.endswith("_PASSWORD")} | {self.password, *self.airlock.passwords.values()}
+
     def seal(self):
         """Close the load that is open, as an operator does."""
         self.psql("SELECT airlock.close_load(max(generation), 'data', '1', 'words 1') FROM airlock.dataset")
@@ -295,14 +300,14 @@ class Installation:
         env = {"AIRLOCK_CONTROLLER_PASSWORD": self.airlock.passwords["airlock_controller"], "TRE_AIRLOCK_PASSWORD": self.password,
                "TRE_BROKER_PASSWORD": dict(line.split("=", 1) for line in self.off.splitlines())["TRE_BROKER_PASSWORD"]} | mark  # fmt: skip
         try:
-            subprocess.run(
+            safe.raw(subprocess.run(
                 ["docker", "create", "--name", name, "--network", self.tre.network, "--pid", f"container:{self.tre.name}", "--user", "999:999",
                  *(arg for key in env for arg in ("-e", key)), "-v", f"{self.tre.socket}:/var/run/postgresql", "-v", f"{self.tre.audit}:/var/log/tre-audit",
                  "-v", f"{self.airlock.volume('run')}:/run/records", "-v", f"{self.tre.files}:/files:ro", "--entrypoint", "python3", self.images["hub"],
                  "-B", f"/files/{script}", part],
-                env=os.environ | env, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=CLIENT_DEADLINE)  # fmt: skip
+                env=os.environ | env, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=CLIENT_DEADLINE))  # fmt: skip
             docker("network", "connect", self.airlock.name, name)
-            done = subprocess.run(["docker", "start", "-a", name], text=True, capture_output=True, check=False, timeout=DEADLINE)
+            done = safe.raw(subprocess.run(["docker", "start", "-a", name], text=True, capture_output=True, check=False, timeout=DEADLINE))
         finally:
             clean_up(["rm", "-fv", name])
         lines, good = safe.outcome(f"{script} {part}", done.returncode, done.stdout, done.stderr, mark)
@@ -853,7 +858,7 @@ def the_live_check(there, sessions):
             pass
 
         def run(self, program, given, timeout=120):
-            done = subprocess.run([sys.executable, "-I", "-c", program], input=json.dumps(given), env=os.environ | env, text=True, capture_output=True, check=True)
+            done = safe.raw(subprocess.run([sys.executable, "-I", "-c", program], input=json.dumps(given), env=os.environ | env, text=True, capture_output=True, check=True))
             return json.loads(done.stdout)
 
     def sleep(seconds):
@@ -1406,9 +1411,11 @@ def with_a_controller(there, *checks):
         step(there, sessions)
     there.stop_controller()
     log = there.controller_logs
-    found = [name for name, text in {"code": "CODE-MARKER", "purpose": "PURPOSE-MARKER", "SQL": "SELECT", "text of an error": "connection to server",
-                                     "password": there.password, "password of the records": there.airlock.passwords["airlock_controller"]}.items() if text in log]  # fmt: skip
-    check("no code, purpose, SQL, text of an error or password is in the controller's log", not found and log.count("taken in") > 5, found)
+    logins = there.logins() | {session.password for session in sessions.values()}
+    found = [name for name, text in {"code": "CODE-MARKER", "purpose": "PURPOSE-MARKER", "SQL": "SELECT", "text of an error": "connection to server"}.items() if text in log]
+    check("no code, purpose, SQL or text of an error is in the controller's log", not found and log.count("taken in") > 5, found)
+    known = sum(password in log for password in logins)
+    check(f"and none of {len(logins)} passwords", not known and there.password in logins and len(logins) > len(sessions) + 5, known)
 
 
 def run(part):

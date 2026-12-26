@@ -18,10 +18,10 @@ DOCKER_DEADLINE = 300
 
 def docker(*args, timeout=DOCKER_DEADLINE, **kwargs):
     """Run docker and return its output, stderr included."""
-    return subprocess.run(
+    return safe.raw(subprocess.run(
         ["docker", *map(str, args)],
         text=True, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout, **kwargs,
-    ).stdout  # fmt: skip
+    )).stdout  # fmt: skip
 
 
 # What docker says when one of the things that a command removes is not there, by the first word of the command. `{}` is its name.
@@ -30,11 +30,12 @@ NOT_THERE = {"rm": "No such container: {}", "volume": "get {}: no such volume", 
 
 def is_not_there(command, line):
     """Whether this line says it of one that this command names."""
-    form, names = NOT_THERE[command[0]], [word for word in command[1:] if not word.startswith("-")]
+    # `docker volume` and `docker network` have a word more before the names.
+    form, names = NOT_THERE[command[0]], [word for word in command[1 + (command[0] in ("volume", "network")):] if not word.startswith("-")]
     said = [form.format(name) for name in names]
     if command[:2] == ["network", "disconnect"]:
         # The network, and then the container that is to leave it.
-        said = [form.format(names[1]), f"endpoint {names[2]} not found"]
+        said = [form.format(names[0]), f"endpoint {names[1]} not found"]
     return any(line == what or line.endswith(f": {what}") for what in said)
 
 
@@ -47,7 +48,7 @@ def clean_up(*commands):
     failed = []
     for command in commands:
         try:
-            done = subprocess.run(["docker", *command], text=True, capture_output=True, check=False, timeout=60)
+            done = safe.raw(subprocess.run(["docker", *command], text=True, capture_output=True, check=False, timeout=60))
         except subprocess.TimeoutExpired:
             failed.append(safe.Plain(f"docker {command[0]}: no end within 60 seconds"))
             continue

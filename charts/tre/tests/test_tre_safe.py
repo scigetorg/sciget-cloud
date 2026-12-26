@@ -10,6 +10,7 @@ import base64
 import contextlib
 import datetime
 import io
+import json
 import pathlib
 import signal
 import subprocess
@@ -73,6 +74,10 @@ PROBLEMS = {
 }
 
 
+# `shown` lets each of these through where the chart's own programs or records have it. In a stream or a log it can be a password or a submission.
+HARMLESS_ELSEWHERE = (next(text for text in sorted(safe.FIXED) if len(text) > 9), "01234567-89ab-cdef-0123-456789abcdef", "SELECT 1", "tre_r_0123", "true")
+
+
 class SafeTest(unittest.TestCase):
     def nothing_of_it(self, text):
         without(self, text)
@@ -124,6 +129,44 @@ fails()
         self.assertEqual(done.stdout.count("ValueError"), 2)
         self.nothing_of_it(done.stdout)
 
+    def test_what_a_command_wrote(self):
+        """Nothing of it as it is, also not what would be harmless elsewhere: nobody knows here whose text it is. Wherever it goes on to."""
+        for past in HARMLESS_ELSEWHERE:
+            self.assertTrue(safe.shown(past) == repr(past))
+            for said in (past, f"{past}\n", f"  {past}  "):
+                command = ["kubectl", past]
+                problems = [subprocess.CalledProcessError(1, command, *streams) for streams in ((said, None), (None, said), (said, said), (said.encode(), said.encode()))]
+                problems += [subprocess.TimeoutExpired(command, 5, *streams) for streams in ((said, None), (None, said.encode()))]
+                problems.append(safe.Failed("a check", safe.Raw(said)))
+                for number, problem in enumerate(problems):
+                    with self.subTest(number=number):
+                        out, _ = self.said(lambda: safe.failed(raised(problem)))  # noqa: B023
+                        without(self, out, (past,))
+                done = safe.raw(subprocess.CompletedProcess(command, 1, said, said))
+                for number, found in enumerate((done.stdout, done.stderr.strip(), done.stdout + "", done.stdout[:-1], done.stdout.splitlines(), done.stdout.split("|"), done.stdout.partition("|"),
+                                                (1, done.stderr), {"run": done.stdout}, {"status": 0, "out": said, "error": said}, [{"stderr": said.encode()}],
+                                                {done.stdout.strip(): 1})):  # fmt: skip
+                    with self.subTest(found=number):
+                        without(self, safe.shown(found), (past,))
+        self.assertIsNone(safe.raw(subprocess.CompletedProcess([], 0)).stdout)
+        # What it has of the server's own is still there.
+        has(self, safe.shown(safe.Raw(FOUND["after a line of the server"])), "SQLSTATE 22P02")
+        with mock.patch.object(live_check, "kubectl", lambda *_, **__: subprocess.CompletedProcess([], 1, "SELECT 1", "SELECT 1")):
+            for number, ask in enumerate((lambda: live_airlock.kubectl("get", "pods"), lambda: live_airlock.lines_of("tre", "x"))):
+                with self.subTest(ask=number), self.assertRaises(live_airlock.Stopped) as caught:
+                    ask()
+                without(self, str(caught.exception), ("SELECT 1",))
+            without(self, safe.shown(live_airlock.Airlock.creates(None, {})), ("SELECT 1",))
+            without(self, safe.shown(live_airlock.Airlock.as_controller(None, "get", "pods")), ("SELECT 1",))
+        without(self, live_airlock.described(live_check.CannotCheck("SELECT 1")), ("SELECT 1",))
+        with mock.patch.object(subprocess, "run", lambda *_, **__: subprocess.CompletedProcess([], 1, "SELECT 1", "SELECT 1")):
+            without(self, safe.shown(verify_airlock_frame.Cluster("x").run("true")), ("SELECT 1",))
+            without(self, safe.shown(docker_postgres.docker("ps")), ("SELECT 1",))
+        # The table of the pods is shown as it is, and an error in its place is not.
+        for status, said, is_shown in ((0, "NAME READY\nx 1/1", True), (1, "NAME READY\nx 1/1", False), (0, "SELECT 1", False), (1, "SELECT 1", False)):
+            with self.subTest(status=status, is_shown=is_shown), mock.patch.object(verify_airlock_frame.Cluster, "run", lambda *_, **__: (status, safe.Raw(said))):  # noqa: B023
+                self.assertEqual(said in safe.shown(verify_airlock_frame.Cluster("x").table("pods")), is_shown)
+
     def test_a_script_that_another_one_starts(self):
         """What it wrote past safe.py, such as an error of the interpreter, is only measured, on both streams."""
         mark = safe.marked()
@@ -148,9 +191,7 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
                 self.assertEqual((good, len(lines)), (how == "well", 3 + (how != "well")))
                 self.assertTrue(good or f"the script ended with {status}, " in lines[3])
         # Not even what would be harmless elsewhere: nobody knows here whose text it is.
-        known, uid = "SELECT 1", "01234567-89ab-cdef-0123-456789abcdef"
-        self.assertTrue(safe.shown(uid) == repr(uid) and safe.fixed(next(text for text in safe.FIXED if len(text) > 9)))
-        for past in (next(text for text in sorted(safe.FIXED) if len(text) > 9), uid, known, "tre_r_0123", "true"):
+        for past in HARMLESS_ELSEWHERE:
             for streams in ((past, ""), (f"{past}\n", ""), ("", past), ("", f"{past}\n")):
                 lines, good = safe.outcome("the script", 0, *streams, mark)
                 without(self, "\n".join(lines), (past,))
@@ -222,6 +263,10 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
         self.assertEqual(len(lines), 5)
         self.assertEqual(lines[3:], ["pass ended, trying again: OperationalError", "another controller is at work, waiting"])
         self.assertTrue(lines[1].startswith("no answer whether this run is over: execution="))
+        # A line that has none of these forms can be anything, wherever it stands.
+        for past in HARMLESS_ELSEWHERE:
+            for log in (past, f"{past}\n", f"  {past}\n", f"2030-01-01 10:00:00,000 INFO {past}\n", f"Traceback (most recent call last):\n{past}\n"):
+                without(self, "\n".join(safe.log_lines(log)), (past,))
 
     def test_the_live_tests(self):
         """Every way in which they print something that they found."""
@@ -259,6 +304,7 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
         for name in SCRIPTS:
             tree = ast.parse((HERE / name).read_text())
             allowed = {node.lineno for part in ast.walk(tree) if isinstance(part, ast.FunctionDef) and part.name == "ask_operator" for node in ast.walk(part) if hasattr(node, "lineno")}
+            wrapped = {each.lineno for node in ast.walk(tree) if isinstance(node, ast.Call) and ast.unparse(node.func) == "safe.raw" for each in node.args}
             for node in ast.walk(tree):
                 where = f"{name}:{getattr(node, 'lineno', 0)}"
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -266,6 +312,9 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                     self.assertFalse(node.func.id == "print" and node.lineno not in allowed, where)
                     self.assertFalse(node.func.id in ("AssertionError", "RuntimeError", "Exception") and any(not isinstance(each, ast.Constant) for each in node.args), where)
+                # What a command wrote is measured, wherever it goes on to.
+                if isinstance(node, ast.Call) and ast.unparse(node.func) == "subprocess.run":
+                    self.assertIn(node.lineno, wrapped, where)
                 if isinstance(node, ast.Assert):
                     self.assertTrue(node.msg is None or isinstance(node.msg, ast.Constant), where)
 
@@ -273,6 +322,87 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
         """A new script of the airlock is on the list."""
         there = {path.name for pattern in ("verify_airlock_*.py", "airlock_*_cases.py", "live_airlock.py") for path in HERE.glob(pattern)}
         self.assertEqual(there, set(SCRIPTS) - {"docker_airlock.py", "docker_postgres.py"})
+
+
+class RunsTest(unittest.TestCase):
+    """What verify_airlock_controller.py looks for in the log of the node, in the events and in that of the controller."""
+
+    EXECUTIONS = [f"{number:032x}" for number in range(12)]
+    LOGIN = {f"PLAINTEXT-login-{number}" for number in range(9)}
+
+    @staticmethod
+    def password(execution, whose):
+        return f"PLAINTEXT-{whose}-{execution}"
+
+    def log(self, *executions):
+        return "".join(f"2030-01-01 10:00:00,000 INFO run started: execution={execution}\n" for execution in executions)
+
+    def known(self, **changes):
+        """The passwords of each run."""
+        return {execution: {self.password(execution, whose) for whose in ("reader", "writer")} for execution in self.EXECUTIONS} | changes
+
+    def test_the_passwords_of_both_roles_are_looked_for(self):
+        words = verify_airlock_controller.to_look_for(self.log(*self.EXECUTIONS), self.known(), self.LOGIN)
+        self.assertEqual(len(words), 9 + 24)
+        for whose in ("reader", "writer"):
+            for execution in self.EXECUTIONS:
+                for text in (self.password(execution, whose), base64.b64encode(self.password(execution, whose).encode()).decode()):
+                    with self.subTest(whose=whose, execution=self.EXECUTIONS.index(execution)), self.assertRaises(safe.Failed) as caught:
+                        verify_airlock_controller.nothing_is_in("an event", f"x {text} y", words)
+                    without(self, str(caught.exception), ("PLAINTEXT", execution))
+        verify_airlock_controller.nothing_is_in("an event", "x", words)
+
+    def test_one_that_is_not_known_is_an_error(self):
+        """However many others there are."""
+        log, one = self.log(*self.EXECUTIONS), self.EXECUTIONS[3]
+        reader = self.password(one, "reader")
+        many = self.LOGIN | {f"PLAINTEXT-more-{number}" for number in range(100)}
+        ways = {f"{what}": (log, self.known(**{one: given}), many) for what, given in (("only the reader", {reader}), ("no writer", {reader, None}), ("an empty one", {reader, ""}), ("none", set()))}
+        ways["a run is missing"] = log, {execution: given for execution, given in self.known().items() if execution != one}, many
+        ways["one of another run"] = log, self.known(**{one: {reader, self.password(self.EXECUTIONS[4], "writer")}}), many
+        ways["the databases are missing"] = log, self.known(), set()
+        ways["no run was logged"] = "", self.known(), many
+        for what, given in ways.items():
+            with self.subTest(what), self.assertRaises(safe.Failed) as caught:
+                verify_airlock_controller.to_look_for(*given)
+            without(self, str(caught.exception), ("PLAINTEXT",))
+
+    def followed(self, *answers):
+        """What it finds when the API server gives these answers, one to each look, and then nothing new."""
+        left, asked = list(answers), []
+
+        def raw(path, *_):
+            asked.append(path)
+            answer = left.pop(0) if left else ""
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        listed = mock.Mock(jobs_listed=lambda: ("5", {}))
+        with mock.patch.object(live_airlock, "raw", raw), mock.patch.object(verify_airlock_controller.time, "sleep"):
+            runs = verify_airlock_controller.Runs(listed)
+            while left and runs.thread.is_alive():
+                runs.thread.join(0.01)
+            return runs.all(), [path.partition("resourceVersion=")[2].partition("&")[0] for path in asked]
+
+    def change(self, version, kind="ADDED", execution=EXECUTIONS[0], **changes):
+        annotations = {f"tre-airlock/{whose}-password": self.password(execution, whose) for whose in ("reader", "writer")} | changes
+        return json.dumps({"type": kind, "object": {"metadata": {"resourceVersion": version}, "spec": {"template": {"metadata": {
+            "labels": {live_airlock.EXECUTION: execution}, "annotations": annotations}}}}}) + "\n"  # fmt: skip
+
+    def test_each_job_is_seen(self):
+        """Also one that was there between two looks, and when an answer is lost or ends in the middle."""
+        first, second, third = self.EXECUTIONS[:3]
+        half = self.change("8", execution=second)[:-40]
+        mark = json.dumps({"type": "BOOKMARK", "object": {"metadata": {"resourceVersion": "9"}}}) + "\n"
+        found, asked = self.followed(self.change("6") + self.change("7", "DELETED"), live_check.CannotCheck("x"), self.change("7", "MODIFIED") + half, self.change("8", execution=second) + mark,
+                                     self.change("11", "DELETED", execution=third))  # fmt: skip
+        self.assertTrue(found == {each: self.known()[each] for each in (first, second, third)})
+        self.assertEqual(asked[:5], ["5", "7", "7", "7", "9"])
+        self.assertEqual(asked[-1], "11")
+        # What the server has thrown away is an error, and no gap.
+        with self.assertRaises(safe.Failed):
+            self.followed(json.dumps({"type": "ERROR", "object": {"code": 410}}))
 
 
 class ProbeTest(unittest.TestCase):
@@ -295,55 +425,92 @@ class ProbeTest(unittest.TestCase):
 class FirstApplyTest(unittest.TestCase):
     """The first apply to a new cluster is sent again when there was no connection, and for no other reason."""
 
-    INVALID = 'error: error validating "STDIN": error validating data: '
-    # As kubectl 1.30.14 and 1.37.4 said it, when the port refused and when it dropped the packets.
+    URL, OFF = "https://127.0.0.1:6443/openapi/v2?timeout=32s", "; if you choose to ignore these errors, turn validation off with --validate=false\n"
+    INVALID = f'error: error validating "STDIN": error validating data: failed to download openapi: Get "{URL}": '
+    REFUSED, DROPPED = "dial tcp 127.0.0.1:6443: connect: connection refused", "dial tcp 127.0.0.1:6443: i/o timeout"
+    # As kubectl 1.30.14 and 1.37.4 say it, when the port refuses and when it drops the packets. The first two lines of the last ones are of the library.
     NO_CONNECTION = (
-        INVALID + 'failed to download openapi: Get "https://127.0.0.1:6443/openapi/v2?timeout=32s": dial tcp 127.0.0.1:6443: connect: connection refused; if you choose to ignore these errors\n',
-        INVALID + 'failed to download openapi: Get "https://127.0.0.1:6443/openapi/v2?timeout=32s": dial tcp 127.0.0.1:6443: i/o timeout; if you choose to ignore these errors\n',
-        "Unable to connect to the server: net/http: TLS handshake timeout\n", "E1226 memcache.go:265\nThe connection to the server 127.0.0.1:6443 was refused - did you specify the right host or port?\n",
-    )  # fmt: skip
+        INVALID + REFUSED + OFF, INVALID + DROPPED + OFF, "Unable to connect to the server: net/http: TLS handshake timeout\n",
+        f'E1226 21:44:57.647806       1 memcache.go:265] couldn\'t get current server API group list: Get "https://127.0.0.1:6443/api?timeout=32s": {REFUSED}\n'
+        "The connection to the server 127.0.0.1:6443 was refused - did you specify the right host or port?\n",
+        f'E1226 21:45:02.023025       1 memcache.go:381] "Couldn\'t get current server API group list" err="Get \\"https://127.0.0.1:6443/api?timeout=32s\\": {REFUSED}"\n'
+        f'unable to recognize "STDIN": Get "https://127.0.0.1:6443/api?timeout=32s": {REFUSED}\n',
+        f'namespace/x serverside-applied\nWarning: x is deprecated\nerror: Patch "https://127.0.0.1:6443/api/v1/namespaces/y": {REFUSED}\n',
+    )
     OTHERS = (
         (1, 'error: resource mapping not found for name: "x" namespace: "" from "STDIN": no matches for kind "Nothing" in version "v1"\n'), (1, 'The ConfigMap "X_" is invalid: metadata.name\n'),
         (1, 'Error from server (InternalError): failed calling webhook "x": Post "https://x.default.svc:443/": dial tcp 10.0.0.1:443: connect: connection refused\n'),
         (1, 'Error from server (InternalError): failed calling webhook "x": Post "https://x.default.svc:443/": net/http: TLS handshake timeout\n'),
+        (1, f'Error from server (InternalError): failed calling webhook "x": Post "https://127.0.0.1:6443/x": {REFUSED}\n'),
         (1, "Error from server (Forbidden): the text says Unable to connect to the server: x\n"), (1, ""), (124, "no answer within 60 seconds"), (137, ""),
-    )  # fmt: skip
+        # There was a connection, or it is another server.
+        (1, "Unable to connect to the server: tls: failed to verify certificate: x509: certificate signed by unknown authority\n"),
+        (1, "The connection to the server 10.0.0.1:6443 was refused - did you specify the right host or port?\n"), (1, "Unable to connect to the server: dial tcp 10.0.0.1:6443: i/o timeout\n"),
+        (1, INVALID.replace("127.0.0.1", "10.0.0.1") + REFUSED + OFF), (1, INVALID + "tls: failed to verify certificate" + OFF), (1, f"{REFUSED}\n"),
+        # No error at all is no reason either.
+        (1, "namespace/x serverside-applied\n"), (1, "Warning: Unable to connect to the server: net/http: TLS handshake timeout\n"),
+    )
 
-    def went(self, *answers, **options):
-        """(whether it applied, how often it was sent, what was printed). The API server always answers before it."""
-        k3s, sent, left = verify_airlock_frame.Cluster("x"), [], list(answers)
+    def went(self, *answers, takes=0, **options):
+        """(whether it applied, how often it was sent, what was printed). The API server always answers before it. One apply takes so many seconds."""
+        k3s, sent, left, clock = verify_airlock_frame.Cluster("x"), [], list(answers), [1000.0]
+        self.sent_at, self.slept = [], []
 
-        def run(*args, stdin=None, deadline=None):
-            if args[1] == "get":
+        def sleep(seconds):
+            self.slept.append((clock[0] - 1000, seconds))
+            clock[0] += seconds
+
+        def run(*command, stdin=None, deadline=None):
+            if command[1] == "get":
                 return 0, "ok"
             sent.append(stdin)
+            self.sent_at.append((clock[0] - 1000, deadline - 1000))
+            clock[0] += takes
             return left.pop(0)
 
         out = io.StringIO()
-        with mock.patch.object(k3s, "run", run), mock.patch.object(verify_airlock_frame.time, "sleep"), contextlib.redirect_stdout(out):
+        with mock.patch.object(k3s, "run", run), mock.patch.object(verify_airlock_frame, "time", mock.Mock(
+                monotonic=lambda: clock[0], sleep=sleep)), contextlib.redirect_stdout(out):  # fmt: skip
             try:
                 k3s.first_apply("objects", **options)
                 good = True
             except safe.Failed:
                 good = False
-        self.assertEqual(set(sent), {"objects"})
+        self.assertEqual(set(sent), {"objects"} if sent else set())
         return good, len(sent), out.getvalue()
 
     def test_no_connection(self):
-        for said in self.NO_CONNECTION:
-            with self.subTest(said):
+        for number, said in enumerate(self.NO_CONNECTION):
+            with self.subTest(number):
                 good, sent, out = self.went((1, said), (1, said), (0, ""))
                 self.assertEqual((good, sent, len(out.splitlines())), (True, 3, 2))
                 self.assertEqual(self.went(*[(1, said)] * 9)[:2], (False, 5))
-                # Nor after the time for it, however many are left.
-                self.assertEqual(self.went(*[(1, said)] * 9, seconds=0)[:2], (False, 1))
+
+    def test_it_ends_at_one_deadline(self):
+        """The pauses, the wait for the API server and each apply. None begins that has no time left, and no apply may take longer than to it."""
+        said = self.NO_CONNECTION[0]
+        for takes, seconds, sent_at in (
+            (100, 240, [(0, 60), (102, 162), (204, 240)]), (238, 240, [(0, 60)]), (237, 240, [(0, 60), (239, 240)]), (0, 1, [(0, 1)]), (0, 5, [(0, 5), (2, 5), (4, 5)]), (0, 0, []),
+        ):  # fmt: skip
+            with self.subTest(takes=takes, seconds=seconds):
+                self.assertEqual(self.went(*[(1, said)] * 9, takes=takes, seconds=seconds)[:2], (False, len(sent_at)))
+                self.assertEqual(self.sent_at, sent_at)
+                self.assertFalse([at for at, pause in self.slept if at + pause >= seconds])
+        # And a command whose time is over before it begins is not sent.
+        with mock.patch.object(verify_airlock_frame.subprocess, "run") as begun:
+            self.assertEqual(verify_airlock_frame.Cluster("x").run("true", deadline=verify_airlock_frame.time.monotonic())[0], 124)
+        self.assertEqual(begun.call_count, 0)
 
     def test_every_other_error(self):
         self.assertEqual(self.went((0, "")), (True, 1, ""))
-        for answer in self.OTHERS:
-            with self.subTest(answer):
+        for number, answer in enumerate(self.OTHERS):
+            with self.subTest(number):
                 self.assertEqual(self.went(answer, (0, "")), (False, 1, ""))
                 self.assertEqual(self.went((1, self.NO_CONNECTION[0]), answer, (0, ""))[:2], (False, 2))
+                # Beside one that is a reason, whichever comes first: the second apply would hide it.
+                if answer[1] and " serverside-applied" not in answer[1] and "Warning: " not in answer[1]:
+                    for said in (self.NO_CONNECTION[3] + answer[1], answer[1] + self.NO_CONNECTION[2]):
+                        self.assertEqual(self.went((1, said), (0, "")), (False, 1, ""))
 
     def test_no_other_command_is_sent_again(self):
         k3s, sent = verify_airlock_frame.Cluster("x"), []
@@ -380,6 +547,11 @@ class CleanUpTest(unittest.TestCase):
                     self.assertEqual(went(1, answer, command), other == command)
             with self.subTest(number, another=True):
                 self.assertFalse(went(1, said.replace(" x", " another").replace(" z", " another"), command))
+        # `rm` is what the command does, and no name of one.
+        self.assertFalse(went(1, "Error response from daemon: network rm not found", network))
+        self.assertFalse(went(1, "Error response from daemon: get rm: no such volume", volume))
+        self.assertFalse(went(1, "Error response from daemon: endpoint w not found", ("network", "disconnect", "-f", "w", "z")))
+        self.assertTrue(went(1, "Error response from daemon: network w not found", ("network", "disconnect", "-f", "w", "z")))
         self.assertTrue(went(1, none[container] + "\nError response from daemon: No such container: y"))
         self.assertFalse(went(1, none[container] + "\nError response from daemon: No such container: another"))
         # Silent, or with something else beside it.

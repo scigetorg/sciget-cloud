@@ -758,8 +758,8 @@ is written, the controller reads again until the limit.
 
 A login that is still starting is in the log as authorised and has no end, so rule 2 catches it.
 
-Rule 1 can fail a run by accident, when its pod got the address of a session that ended after the mark. The
-researcher submits again.
+Rule 1 can fail a run by accident, when its pod got the address of a session or of another run whose login ended
+after the mark. The researcher submits again.
 
 **What this does not show.** The marks and the line numbers show a gap in the file with a mark and inside a
 connection. A whole connection that is missing, or a whole file between two others, leaves no gap. Nor does a
@@ -1397,9 +1397,12 @@ before its roles were closed. A reservation that has no roles and nothing else o
 The time limit is read from the pod, because the Job only says `BackoffLimitExceeded`. The clock is that of the
 records, and it is read after the evidence, so that the time for it counts. When a server does not
 answer, nothing is concluded: the run is held, and the next pass tries again. After the deadline of the
-reservation it is `system`, also when only the records are left to ask. That a Job or a pod is not there is an
-answer, but only when the API server says so of this very object. That is a response with status 404 whose body is
-this, and no other is one:
+reservation it is held no longer, and the table above decides on what is known: a pod that shows its time limit
+gives `time-limit` and a newer generation gives `data-changed`, also when the rest is not known. With neither of
+them it is `system`. It is always `system` when the TRE database does not answer, so that only the records are left.
+
+**That something is not there is an answer, but only when the API server says so.** For an object that was asked for by its
+name, which are the Job and the PodTemplate, that is a response with status 404 whose body is this, and no other is one:
 
 | Field | Value | May be left out |
 |---|---|---|
@@ -1413,6 +1416,9 @@ this, and no other is one:
 
 A field that is there has this value and this type, and `null` is not left out. **Everything else is no answer.** Fields that
 are not in the table are not read.
+
+**That there are no pods, or no Jobs, is said by a list**: a response with status 200 that is the whole list, in the form below,
+and has no item. A 404 for a list is no answer, whatever its body is.
 
 **Any other answer counts only when it is what was asked for**: an object of the right version and kind, with the right name, in
 `tre-run`, and with each field that the controller reads in its form. What goes on into a database, a path or a log is checked before:

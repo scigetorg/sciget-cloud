@@ -5,6 +5,10 @@ text they show its length and a short hash, so that two of them can be compared,
 it. As it is they show only what is written in the chart's own programs (a reason, a detail, the name
 of a field), a UUID, the name of a role, numbers and the types of errors.
 
+What a command wrote (`Raw`, which `raw` makes of it) and a line of a log that has no known form can be
+anything, also a password that looks like a UUID or a submission that is `SELECT 1`. So of these nothing is
+shown as it is, whatever it is.
+
 A script that starts another one gives it a mark (`marked`). `write` puts it before each line, and
 `passed_on` lets only those lines through. Of all else, such as what Python itself writes before
 `catch_all` ran, or a program that the script starts, on stdout or stderr, it shows the length and
@@ -36,6 +40,30 @@ MARK = "TRE_SAFE_MARK"
 
 class Plain(str):
     """A text that cannot have any of these, such as the table of `kubectl get pods`."""
+
+
+class Raw(str):
+    """What a command wrote, or a part of it. It is only measured."""
+
+
+def keeps_raw(name):
+    def method(self, *args, **options):
+        found = getattr(str, name)(self, *args, **options)
+        return type(found)(map(Raw, found)) if isinstance(found, (list, tuple)) else Raw(found)
+
+    return method
+
+
+for _name in ("__add__", "__getitem__", "strip", "rstrip", "split", "splitlines", "partition", "removeprefix", "removesuffix"):
+    setattr(Raw, _name, keeps_raw(_name))
+# The names under which an answer of psql in a session, or of a command, has the same.
+STREAMS = {"out", "error", "stdout", "stderr"}
+
+
+def raw(done):
+    """The result of subprocess.run, with both of its streams as `Raw`."""
+    done.stdout, done.stderr = (Raw(stream) if isinstance(stream, str) else stream for stream in (done.stdout, done.stderr))
+    return done
 
 
 class Failed(AssertionError):
@@ -83,6 +111,8 @@ def shown(found, depth=0):
         return error(found)
     if isinstance(found, Plain):
         return str(found)
+    if isinstance(found, Raw):
+        return measured(found)
     if isinstance(found, type):
         return found.__name__
     if isinstance(found, (str, bytes, bytearray, memoryview)):
@@ -90,7 +120,7 @@ def shown(found, depth=0):
     if depth > 6:
         return "..."
     if isinstance(found, dict):
-        items = [f"{shown(key, depth + 1)}: {shown(value, depth + 1)}" for key, value in list(found.items())[:MOST]]
+        items = [f"{shown(key, depth + 1)}: {measured(value) if key in STREAMS and isinstance(value, (str, bytes)) else shown(value, depth + 1)}" for key, value in list(found.items())[:MOST]]
         return "{" + ", ".join(items + ["..."] * (len(found) > MOST)) + "}"
     if isinstance(found, (list, tuple, set, frozenset)):
         items = [shown(item, depth + 1) for item in list(found)[:MOST]]
@@ -107,10 +137,15 @@ def text(found):
         begin = max((known for known in FIXED if len(known) > 9 and known.endswith((": ", " about ")) and found.startswith(known)), key=len, default="")
         if begin:
             return f"{begin!r} + {text(found[len(begin):])}"
-    raw = found.encode(errors="surrogatepass") if isinstance(found, str) else bytes(found)
-    plain = raw.decode(errors="replace")
+    return measured(found)
+
+
+def measured(found):
+    """Nothing of it but the SQLSTATEs and the fixed words that are in it."""
+    data = found.encode(errors="surrogatepass") if isinstance(found, str) else bytes(found)
+    plain = data.decode(errors="replace")
     states = [f"SQLSTATE {state}" for state in sorted(set(SQLSTATE.findall(plain)))]
-    return f"<{', '.join([f'{type(found).__name__} of {len(raw)}', hashlib.sha256(raw).hexdigest()[:8], *states, *(known for known in KNOWN if known in plain)])}>"
+    return f"<{', '.join([f'{type(found).__name__} of {len(data)}', hashlib.sha256(data).hexdigest()[:8], *states, *(known for known in KNOWN if known in plain)])}>"
 
 
 def error(problem):
@@ -124,7 +159,7 @@ def error(problem):
     if isinstance(getattr(problem, "timeout", None), (int, float)):
         more.append(f"after {problem.timeout:.0f} seconds")
     # Of a command that failed, which can have its reason in either.
-    more += [f"{name} {shown(getattr(problem, name))}" for name in ("stdout", "stderr") if getattr(problem, name, None)]
+    more += [f"{name} {measured(getattr(problem, name))}" for name in ("stdout", "stderr") if getattr(problem, name, None)]
     return ": ".join([type(problem).__name__, ", ".join(more)] if more else [type(problem).__name__])
 
 
@@ -145,7 +180,7 @@ def trace(problem, indent=""):
 
 
 def log_lines(log, last=MOST):
-    """The end of a log of the controller: each line that it has a form for, with `shown` in its places, and else its length."""
+    """The end of a log of the controller: each line that it has a form for, with `shown` in its places. Any other one is only measured."""
     found = []
     for line in log.splitlines()[-last:]:
         for template, form in TEMPLATES:
@@ -155,7 +190,7 @@ def log_lines(log, last=MOST):
                 found.append(re.sub(r"%[sdr]", lambda _: number_or(next(places)), template))  # noqa: B023
                 break
         else:
-            found.append(text(line))
+            found.append(measured(line))
     return found
 
 

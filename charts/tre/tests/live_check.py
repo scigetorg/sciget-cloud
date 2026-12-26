@@ -34,6 +34,7 @@ import datetime
 import hashlib
 import http.client
 import ipaddress
+import itertools
 import json
 import posixpath
 import re
@@ -519,8 +520,10 @@ class Unsafe(Exception):
     These are the checks of this kind. Each says that what these tests send from then on, which is programs and in test 6
     the login of a live session, could be read, changed or sent on by somebody who must not:
 
-    - test 3: the session has a right in the schema `airlock` that it must not have, or something works, or cannot be
-      seen to be refused, that must be refused. Then a session may read or change the programs of others.
+    - test 3: a session that submits, which are both with --airlock, has a right in the schema `airlock` that it must not
+      have, or something works, or cannot be seen to be refused, that must be refused. Then it may read or change the
+      programs of others. Or the login of the second one is not that of its user, on the same database. Then none of this
+      says anything about what is sent as that user.
     - test 4: a run reaches something else than its database, or a name resolves. Then a program can send on what it has.
     - test 5: the audit log has another address for a run or a session than its pod. Then the evidence shows nothing.
     - test 6: a wrong password for the role of a run is not seen to be refused. Then its login is no protection.
@@ -1659,10 +1662,14 @@ def check_inside(report, session, marker):
                  f" at 127.0.0.1 and {', '.join(session.addresses)}", not served, served)  # fmt: skip
 
 
+def is_role_of(role, user):
+    """Whether the hub gives a role with this name to a session of this user."""
+    return re.fullmatch(f"tre_s_{hashlib.sha256(user.encode()).hexdigest()[:24]}_[0-9a-f]{{8}}", role)
+
+
 def check_database(report, session, user, limits, marker):
     role = session.variable("PGUSER")
-    expected = f"tre_s_{hashlib.sha256(user.encode()).hexdigest()[:24]}_"
-    report.check("the role is of this session and this user", re.fullmatch(re.escape(expected) + "[0-9a-f]{8}", role), role)
+    report.check("the role is of this session and this user", is_role_of(role, user), role)
 
     person, temp, timeout, lifetime, writable = session.sql(
         "SELECT current_user, count(*) FROM cdm.person", "SHOW temp_file_limit", "SHOW statement_timeout",
@@ -1770,8 +1777,33 @@ def until_the_budget_is_back(session, insert, began):
             return outcome == INSERTED and seconds <= BUDGET_IS_BACK, f"after {seconds:.0f} s: {about(answer)}"
 
 
-def check_submission(report, session, marker):
-    """Test 3 of docs/tre-airlock.md. Every insert is rolled back, so nothing is submitted, but each counts for the budget."""
+def check_rights_to_submit(report, session, whose):
+    what = f"{whose} may insert three columns of airlock.submission, and has no other right in the schema"
+    [rights] = session.sql(AIRLOCK_RIGHTS)
+    with report.trying(what):
+        try:
+            held = set(json.loads(rights["out"] or "null") or ())
+        except ValueError:
+            raise CannotCheck(f"the answer is no list: {about(rights)}") from None
+        report.check(what, rights["status"] == 0 and held == SUBMITTER_RIGHTS,
+                     f"{about(rights)}, {len(held - SUBMITTER_RIGHTS)} rights too many and {len(SUBMITTER_RIGHTS - held)} too few; a session has the right to submit when it was started after the airlock was turned on",
+                     unsafe=bool(held - SUBMITTER_RIGHTS))  # fmt: skip
+
+
+def check_refusals(report, session, whose, refused):
+    """All of them are sent at once, so each gets its line before this stops."""
+    let = [f"refused: {whose} may not {what}" for what, answer in zip(refused, session.sql(*refused.values()), strict=True)
+           if not report.check(f"refused: {whose} may not {what}", answer["status"] == 0 and sql_state(answer["error"]) == DENIED, about(answer))]  # fmt: skip
+    if let:
+        report.stop(let[0])
+
+
+def check_submission(report, session, marker, user=None, other=None):
+    """Test 3 of docs/tre-airlock.md. Every insert is rolled back, so nothing is submitted, but each counts for the budget.
+
+    `other` is the second session that is to submit programs, that of `user`. What it may do is looked at in the same way before anything is
+    submitted as either of them. The budget is one for all of them.
+    """
     controller = airlock_controller()
     if not controller:
         report.skip("the session can submit to the airlock, and nothing else there", "the airlock is off")
@@ -1779,16 +1811,16 @@ def check_submission(report, session, marker):
     drain = [entry.get("value") for entry in controller.get("env") or [] if entry["name"] == "AIRLOCK_DRAIN"]
     known = report.check("the controller is told once whether to drain", drain in (["true"], ["false"]), f"{len(drain)} times, or to do something else")
 
-    [rights] = session.sql(AIRLOCK_RIGHTS)
-    with report.trying("the session may insert three columns of airlock.submission, and has no other right in the schema"):
-        try:
-            held = set(json.loads(rights["out"] or "null") or ())
-        except ValueError:
-            raise CannotCheck(f"the answer is no list: {about(rights)}") from None
-        report.check("the session may insert three columns of airlock.submission, and has no other right in the schema",
-                     rights["status"] == 0 and held == SUBMITTER_RIGHTS,
-                     f"{about(rights)}, {len(held - SUBMITTER_RIGHTS)} rights too many and {len(SUBMITTER_RIGHTS - held)} too few; a session has the right to submit when it was started after the airlock was turned on",
-                     unsafe=bool(held - SUBMITTER_RIGHTS))  # fmt: skip
+    submitters = {"the session": session}
+    if other:
+        submitters["the other session"] = other
+        # What the tests below find is about this login, and what the first session has shown is about this database.
+        report.check("the login of the other session is that of its user, on the same database",
+                     is_role_of(other.variable("PGUSER"), user) and other.variable("PGUSER") != session.variable("PGUSER") and other.database() == session.database(),
+                     f"{other.variable('PGUSER')} at {other.database()}, and the first one at {session.database()}", unsafe=True)  # fmt: skip
+    # First the rights of all of them: with one too many, some of what comes next would change something.
+    for whose, each in submitters.items():
+        check_rights_to_submit(report, each, whose)
     columns, values = "entrypoint, purpose, code", f"'psql', '{marker}, rolled back', 'SELECT 1'"
     insert = f"INSERT INTO airlock.submission ({columns}) VALUES ({values})"
     refused = {
@@ -1809,18 +1841,14 @@ def check_submission(report, session, marker):
         "set the budget back": "SELECT airlock.reset_budget()",
     }  # fmt: skip
     may_use_the_budget = drain == ["false"]
-    if may_use_the_budget:
-        refused |= of_the_budget
-    # All of them were sent at once, so each gets its line before this stops.
-    let = [f"refused: the session may not {what}" for what, answer in zip(refused, session.sql(*refused.values()), strict=True)
-           if not report.check(f"refused: the session may not {what}", answer["status"] == 0 and sql_state(answer["error"]) == DENIED, about(answer))]  # fmt: skip
-    if let:
-        report.stop(let[0])
+    for more in (refused, *[of_the_budget] * may_use_the_budget):
+        for whose, each in submitters.items():
+            check_refusals(report, each, whose, more)
 
     if not may_use_the_budget:
         why = "the airlock drains, so nothing sets the budget back" if known else "whether the airlock drains is not known"
-        for what in of_the_budget:
-            report.skip(f"refused: the session may not {what}", why)
+        for whose, what in itertools.product(submitters, of_the_budget):
+            report.skip(f"refused: {whose} may not {what}", why)
         report.skip("the session inserts into airlock.submission", why)
         report.skip("the budget of submissions is used up, and is back within two minutes", why)
         return
@@ -2102,7 +2130,8 @@ def run_checks(report, args, session, prepared, config, pods, marker):
         "Network from inside the session (tests 2 and 3)": lambda: check_network(report, session, args.host, pods),
         "Credentials, stream and routes (tests 3, 4 and 5)": lambda: check_inside(report, session, marker),
         "Database (test 6)": lambda: check_database(report, session, args.user, limits, marker),
-        "Submission to the airlock (test 3 of docs/tre-airlock.md)": lambda: (still_ready(report, prepared), check_submission(report, session, marker)),
+        "Submission to the airlock (test 3 of docs/tre-airlock.md)": lambda: (still_ready(report, prepared), check_submission(
+            report, session, marker, args.airlock, prepared[1][args.airlock] if prepared else None)),
         "The password in the logs (test 6)": lambda: check_password(report, session, args.user),
         "Workspace (test 8)": lambda: check_storage(report, session, args.user, config["storageClassName"], marker),
         "Statement limit (test 6)": lambda: check_time_limit(report, session, limits, marker),

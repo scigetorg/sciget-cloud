@@ -3,6 +3,7 @@ import json
 import re
 import unittest
 
+import leaks
 from test_tre_airlock_submission import CONTRACT, evidence, runs
 from test_tre_hub_files import tre_db
 from tre_render import CHART
@@ -313,7 +314,7 @@ class ParserTest(unittest.TestCase):
                      json.dumps({"Query Text": secret, "Plan": TOP | {"Relation Name": secret}}), "[" * 100000):  # fmt: skip
             with self.assertRaises(evidence.Refused) as refusal:
                 Log(f"statement: SELECT '{secret}'", "duration: 0.123 ms  plan:\n" + text).judge()
-            self.assertNotIn(secret, str(refusal.exception))
+            leaks.without(self, str(refusal.exception), (secret,))
             self.assertIsNone(refusal.exception.__cause__)
 
     def test_a_large_statement_takes_no_long_time(self):

@@ -2,8 +2,10 @@
 
 verify_airlock_controller.py runs programs with it, on a real API server and both databases.
 """
+import contextlib
 import copy
 import hashlib
+import http.client
 import http.server
 import json
 import pathlib
@@ -17,6 +19,7 @@ import time
 import unittest
 from unittest import mock
 
+import leaks
 from test_tre_airlock_submission import CONTRACT, execution, kubernetes, runs
 
 EXECUTION = "0123456789abcdef" * 2
@@ -25,6 +28,8 @@ SPEC = {"activeDeadlineSeconds": 600, "initContainers": [{"name": "run", "image"
 # By sha256sum, of {"activeDeadlineSeconds":600,"containers":[{"name":"collect"}],"initContainers":[{"image":"x","name":"run"}]}
 SPEC_SHA256 = "ba017a2a986e6140748394aae9da8e1f349fcff91bd377b77eb61699455e0418"
 CODE = "SELECT $(1);\n"
+# The limits of the contract for what is asked of Kubernetes, and not those of the client: a client with others is wrong.
+BYTES, ITEMS, PARTS, SECONDS = 4_194_304, 1000, 100, 10
 CODE_SHA256 = "adbfedbd78f0b5deac27b0df038afa905da9ae4e5ab466dee0c32f7a4f06b6a1"
 ANNOTATIONS = {
     "database": "10.0.0.1", "generation": "3", "reader": f"tre_r_{EXECUTION}", "reader-password": "SECRET", "writer": f"tre_w_{EXECUTION}", "writer-password": "SECRET",
@@ -455,6 +460,11 @@ class KubernetesTest(unittest.TestCase):
             with self.assertRaisesRegex(kubernetes.NoAnswer, "^not a PartialObjectMetadataList as it was asked for$"):
                 self.asked.jobs()
 
+    def test_the_limits_are_those_of_the_contract(self):
+        for text, value in ((r"with more than (\d+) MiB in all its parts", BYTES // 2**20), (r"with more than (\d+) items", ITEMS), (r"whose (\d+)th part says", PARTS),
+                            (r"on a connection of its own, with (\d+) seconds for the connection", SECONDS)):  # fmt: skip
+            self.assertEqual(int(re.search(text, CONTRACT)[1]), value, text)
+
     def test_a_list_that_is_too_long(self):
         """Nothing of it counts, also when each part by itself is short."""
         def parts(*sizes, note=""):
@@ -463,8 +473,8 @@ class KubernetesTest(unittest.TestCase):
                     for number, size in enumerate(sizes, 1)]  # fmt: skip
 
         self.server.answers = parts(600, 400)
-        self.assertEqual(len(self.asked.jobs()), kubernetes.MOST_ITEMS)
-        third = "x" * (kubernetes.MOST_BYTES // 3)
+        self.assertEqual(len(self.asked.jobs()), ITEMS)
+        third = "x" * (BYTES // 3)
         self.server.answers = parts(1, 1, note=third)
         self.assertEqual(len(self.asked.jobs()), 2)
         for answers, error in (
@@ -475,10 +485,35 @@ class KubernetesTest(unittest.TestCase):
             with self.assertRaisesRegex(kubernetes.NoAnswer, f"^{error}$"):
                 self.asked.jobs()
 
+    def test_the_last_byte_that_there_is_room_for(self):
+        """In one answer, and in the parts of a list together."""
+        def of_length(found, length):
+            """This object in exactly so many bytes."""
+            short = json.dumps(found | {"note": ""})
+            return 200, (short[:-2] + "x" * (length - len(short)) + short[-2:]).encode()
+
+        first, last = names("a") | {"metadata": {"continue": "1"}}, names("b")
+        for more, whole in ((0, True), (1, False)):
+            for call, wanted, answers in (
+                (lambda: self.asked.job(EXECUTION), a_job(), [of_length(a_job(), BYTES + more)]),
+                (self.asked.jobs, ["b"], [of_length(last, BYTES + more)]),
+                (self.asked.jobs, ["a", "b"], [of_length(first, BYTES // 2), of_length(last, BYTES // 2 + more)]),
+                (self.asked.jobs, ["a", "b"], [of_length(first, BYTES - 1000), of_length(last, 1000 + more)]),
+            ):  # fmt: skip
+                with self.subTest(more=more, answers=len(answers), wanted=len(wanted)):
+                    self.assertEqual(sum(len(body) for _, body in answers), BYTES + more)
+                    self.server.answers = answers
+                    if whole:
+                        found = call()
+                        self.assertTrue(found == wanted or {name: value for name, value in found.items() if name != "note"} == wanted)
+                    else:
+                        with self.assertRaisesRegex(kubernetes.NoAnswer, "^an answer that is too long$"):
+                            call()
+
     def test_an_answer_that_is_too_long(self):
         """It is not read to its end, whatever it is, and of an error it is not either."""
         for status in (200, 404, 500):
-            self.server.answer = status, json.dumps(a_job() | {"note": "x" * kubernetes.MOST_BYTES}).encode()
+            self.server.answer = status, json.dumps(a_job() | {"note": "x" * BYTES}).encode()
             for name, call in self.calls().items():
                 with self.subTest(status=status, call=name), self.assertRaisesRegex(kubernetes.NoAnswer, "^an answer that is too long$"):
                     call()
@@ -502,8 +537,7 @@ class KubernetesTest(unittest.TestCase):
         self.assertEqual(self.asked.pods(EXECUTION), [])
         self.assertEqual([seen[1].partition("?")[2] for seen in self.server.seen], [f"labelSelector=tre-airlock%2Fexecution%3D{EXECUTION}" + more for more in ("", "&continue=1")])
         # As many parts as there may be, and one more. The last one has no token.
-        self.assertEqual(kubernetes.MOST_PARTS, 100)
-        for number, whole in ((99, True), (100, True), (101, False)):
+        for number, whole in ((PARTS - 1, True), (PARTS, True), (PARTS + 1, False)):
             self.server.seen.clear()
             self.server.answers = [(200, json.dumps(part("a", str(place) if place < number else None)).encode()) for place in range(1, number + 1)]
             if whole:
@@ -511,7 +545,7 @@ class KubernetesTest(unittest.TestCase):
             else:
                 with self.assertRaisesRegex(kubernetes.NoAnswer, "^a list without an end$"):
                     self.asked.jobs()
-            self.assertEqual(len(self.server.seen), min(number, 100))
+            self.assertEqual(len(self.server.seen), min(number, PARTS))
         expired = json.dumps({"kind": "Status", "reason": "Expired", "message": "SECRET"}).encode()
         for answers, error in (
             ([(200, json.dumps(part("a", "1")).encode()), (410, expired)], "410 Expired"),
@@ -565,7 +599,7 @@ class KubernetesTest(unittest.TestCase):
             for call_name, call in self.calls().items():
                 with self.subTest(answer=answer, call=call_name), self.assertRaises(kubernetes.NoAnswer) as raised:
                     call()
-                self.assertNotIn("SECRET", str(raised.exception))
+                leaks.without(self, str(raised.exception), ("SECRET",))
 
     def test_the_table_of_a_404(self):
         """Each field left out, right, wrong, null and of another type, alone and with every other field left out that can be."""
@@ -656,6 +690,22 @@ class KubernetesTest(unittest.TestCase):
         for call in self.calls().values():
             with self.assertRaisesRegex(kubernetes.NoAnswer, "^JSONDecodeError$"):
                 call()
+
+    def test_how_long_a_request_waits(self):
+        """The time that each connection has when it is opened, which the requests on it keep. The test below shows that a wait ends with it."""
+        self.answers(200, names())
+        given, connect = [], http.client.HTTPSConnection.connect
+
+        def opened(connection):
+            given.append(connection.timeout)
+            connect(connection)
+            self.assertEqual(connection.sock.gettimeout(), SECONDS)
+
+        with mock.patch.object(http.client.HTTPSConnection, "connect", opened):
+            for number, call in enumerate(self.calls().values(), 1):
+                with contextlib.suppress(kubernetes.NoAnswer):
+                    call()
+                self.assertEqual(given, [SECONDS] * number)
 
     def test_a_request_without_an_answer_ends_and_is_not_sent_again(self):
         self.server.answer = None, b""

@@ -179,6 +179,8 @@ class Cluster:
         self.routes = {}  # {(address, method, path under the base): status}
         self.web = {}  # {(scheme, method, path): (status, Location) or an exception}, for a browser with no cookie.
         self.answers = {}  # {what a statement contains: its answer}
+        self.answers_of = {}  # The same for one session, by the name of its pod.
+        self.asking = None  # The pod of the session that asks now.
         # Attempts to submit until the budget is used up, and the seconds from then until it is set back. None: there is no airlock.
         self.budget, self.reset_after, self.used_up = 100 if airlock.get("enabled") else None, 60, None
         # What an insert by the submitter says instead, by its number from 1. Each one takes a second of the clock of the script.
@@ -270,6 +272,7 @@ class Cluster:
             script = command[2].replace(AUDIT, str(self.folder / "audit")).replace("/proc/", f"{self.folder}/proc/")
             done = REAL_RUN(["sh", "-c", script, *command[3:]], input=stdin or "", capture_output=True, text=True, check=False)
             return done.returncode, done.stdout, done.stderr
+        self.asking = name
         return 0, json.dumps(self.in_session(command[-1], json.loads(stdin))), ""
 
     def get(self, args):
@@ -342,7 +345,7 @@ class Cluster:
         def answer(out="", error=""):
             return {"status": 0, "out": out, "error": error}
 
-        for text, given in self.answers.items():
+        for text, given in (self.answers | self.answers_of.get(self.asking, {})).items():
             if text in statement:
                 return answer() | given
         if env:
@@ -428,7 +431,7 @@ def main(folder, *args):
     cluster = Cluster.__new__(Cluster)
     cluster.folder = pathlib.Path(folder)
     vars(cluster).update(json.loads((cluster.folder / "cluster.json").read_text()), broken_exec=lambda *_: False,
-                         open={}, network={}, inside={}, routes={}, answers={}, unaudited=(), statement=None, budget=None, statements=[])  # fmt: skip
+                         open={}, network={}, inside={}, routes={}, answers={}, answers_of={}, unaudited=(), statement=None, budget=None, statements=[])  # fmt: skip
     status, out, error = cluster.kubectl(list(args), sys.stdin.read() if "-i" in args else None)
     sys.stdout.write(out)
     sys.stderr.write(error)

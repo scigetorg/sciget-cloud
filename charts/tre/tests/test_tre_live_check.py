@@ -1,5 +1,6 @@
 """live_check.py without a cluster: its parts, and the whole script on the stand-in of fake_cluster.py."""
 import contextlib
+import functools
 import io
 import json
 import os
@@ -18,6 +19,7 @@ from unittest import mock
 
 import fake_cluster
 import live_check
+from leaks import without
 from live_check import POLICIES, CannotCheck, Report
 from test_tre_wiring import ROOT, helm
 from tre_render import VALID_VALUES, render
@@ -82,7 +84,17 @@ class ReportTest(unittest.TestCase):
         report = Report()
         report.secrets.add("PLAINTEXT-session")
         _, out = printed(lambda: report.check("x", False, "server said PLAINTEXT-session"))
-        self.assertNotIn("PLAINTEXT", out)
+        without(self, out, ("PLAINTEXT", "session"))
+        # Not only of the end of a check: also what is left to do, and the result.
+        def every_way():
+            report.check("PLAINTEXT-session", False, "PLAINTEXT-session")
+            for say in (report.leave_behind, functools.partial(report.leave, where="PLAINTEXT-session"), functools.partial(report.skip, reason="PLAINTEXT-session")):
+                say("PLAINTEXT-session")
+            report.finish()
+
+        _, out = printed(every_way)
+        without(self, out, ("PLAINTEXT", "session"))
+        self.assertGreater(out.count("FAIL"), 1)
 
 
 class BlockedOrMissingTest(unittest.TestCase):
@@ -747,6 +759,10 @@ SUBMIT = "INSERT INTO airlock.submission (entrypoint, purpose, code) VALUES"
 WRITE_CHECK = "the role can write to no schema"
 
 
+# All that the contract gives a session in the schema `airlock`, and not what the script thinks that this is.
+RIGHTS_TO_SUBMIT = ["schema USAGE", "submission.entrypoint INSERT", "submission.purpose INSERT", "submission.code INSERT"]
+
+
 def allowed(text):
     return lambda c: c.answers.update({text: {"out": "1"}})
 
@@ -756,7 +772,7 @@ def writes(*tables):
 
 
 def holds(*more, without=()):
-    rights = sorted(live_check.SUBMITTER_RIGHTS - set(without)) + list(more)
+    rights = [right for right in RIGHTS_TO_SUBMIT if right not in without] + list(more)
     return lambda c: c.answers.update({"WITH things": {"out": json.dumps(rights)}})
 
 
@@ -802,7 +818,7 @@ BROKEN_AIRLOCK = {
         "submission TRUNCATE", "submission.code UPDATE", "submission.budget INSERT", "submission.id SELECT", "submission.code INSERT WITH GRANT OPTION",
         "submission_budget_seq USAGE", "budget_reset_at SELECT", "reset_budget EXECUTE", "schema CREATE")},
     "the session lacks a right": (holds(without=["submission.code INSERT"]), RIGHTS), "the session has no right": (lambda c: c.answers.update({"WITH things": {"out": ""}}), RIGHTS),
-    "the rights cannot be read": (lambda c: c.answers.update({"WITH things": {"status": 2, "out": json.dumps(sorted(live_check.SUBMITTER_RIGHTS))}}), RIGHTS),
+    "the rights cannot be read": (lambda c: c.answers.update({"WITH things": {"status": 2, "out": json.dumps(RIGHTS_TO_SUBMIT)}}), RIGHTS),
     "a refusal that is a lost connection": (lambda c: c.answers.update({"DELETE FROM airlock": {"status": 2, "error": "ERROR:  42501: x"}}), "refused: the session may not delete one"),
     "the session was started before the airlock was on": (writes(), WRITE_CHECK),
     "the session can write to another table": (writes("airlock.submission", "vocab.concept"), WRITE_CHECK),
@@ -828,7 +844,7 @@ class ClusterTest(unittest.TestCase):
             cluster = fake_cluster.Cluster(folder, **airlock)
             change(cluster)
             status, out = cluster.check(live_check, *options)
-        self.assertNotIn(fake_cluster.PASSWORD, out)
+        without(self, out, (fake_cluster.PASSWORD, "PLAINTEXT"))
         return status, out.splitlines()
 
     def test_a_cluster_that_keeps_the_contract(self):

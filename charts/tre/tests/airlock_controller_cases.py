@@ -49,8 +49,9 @@ CUT = "its roles had been closed before, and nothing was collected"
 STEPS = {"template", "jobs", "job", "pods", "create_job", "delete_job"}
 
 people = iter(PEOPLE)
-# Every password that a Job had.
+# Every password that a Job had, and those of the logins that the controller and the hub have themselves.
 passwords = set()
+LOGINS = {value for name, value in os.environ.items() if name.endswith("_PASSWORD")}
 
 
 class Killed(BaseException):
@@ -1537,12 +1538,13 @@ def nothing_is_told():
     text = "\n".join(SAID.lines)
     found = [word for word in ("MARKER", "SELECT", "it is down", "Counts by year", "Traceback") if word in text]
     check(f"no code, purpose, SQL or text of an error is in the {len(SAID.lines)} lines that these cases logged", not found and len(SAID.lines) > 5, len(found))
-    check(f"and none of {len(passwords)} passwords", passwords and not any(password in text for password in passwords))
+    forbidden = passwords | LOGINS
+    check(f"and none of {len(forbidden)} passwords", passwords and len(LOGINS) == 3 and not any(password in text for password in forbidden))
     ends = [line for line in SAID.lines if "run ended" in line]
     check(f"each of {len(ends)} lines about the end of a run has the reason and nothing of the detail",
           ends and all(re.fullmatch(r"INFO run ended: export=[0-9a-f-]{36} execution=[0-9a-f]{32} state=failed reason=[a-z-]+", line) for line in ends), ends[:1])  # fmt: skip
     details = "\n".join(detail for [detail] in rows("SELECT detail FROM airlock.failure", connection=RECORDS))
-    check("nor in the details on record", details and not any(password in details for password in passwords) and "MARKER" not in details)
+    check("nor in the details on record", details and not any(password in details for password in forbidden) and "MARKER" not in details)
 
 
 PARTS = {

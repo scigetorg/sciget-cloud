@@ -5,6 +5,7 @@ import re
 import subprocess
 import unittest
 
+import leaks
 import yaml
 from test_tre_render import DROP_ALL, PROTECTED, peer, read_policy
 from tre_render import AIRLOCK_SECRETS, CHART, SECRETS, VALID_VALUES, render
@@ -148,7 +149,7 @@ class AirlockRecordsTest(unittest.TestCase):
         self.assertEqual(self.one("Secret", "tre-airlock-secrets")["stringData"], {key: AIRLOCK_SECRETS[name] for key, name in values.items()})
         for m in self.manifests:
             if m["kind"] != "Secret":
-                self.assertNotIn("PLAINTEXT", json.dumps(m), m["metadata"]["name"])
+                leaks.without(self, json.dumps(m), ("PLAINTEXT",), m["metadata"]["name"])
         existing = render(VALID_VALUES | ON)
         self.assertFalse([m for m in existing if m["kind"] == "Secret" and m["metadata"].get("namespace") == "tre-airlock"])
         # A new password restarts the server, whose bootstrap sets it.

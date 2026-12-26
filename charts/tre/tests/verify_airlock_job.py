@@ -34,7 +34,7 @@ import yaml
 from docker_postgres import clean_up, docker
 from test_tre_hub_files import FILES
 from tre_render import VALID_VALUES, render
-from verify_airlock_frame import BUSYBOX, VERSIONS, cluster, expect_refused, made_by_others, pod, probe, quota_of, start, within
+from verify_airlock_frame import BUSYBOX, VERSIONS, cluster, expect_refused, logins_of, made_by_others, pod, probe, quota_of, start, within
 
 sys.path.insert(0, str(FILES))
 import airlock_evidence
@@ -58,7 +58,8 @@ USER jovyan
 # In code, outputs and errors of the runs: nowhere in a log of Kubernetes or in an event.
 MARKER = f"MARKER{secrets.token_hex(8)}"
 # Every password that was made here: nowhere in a log of Kubernetes or in an event either.
-PASSWORDS = set()
+# {execution: both passwords of its run}, and those of the databases.
+PASSWORDS, LOGINS = {}, set()
 
 # With the chart's modules, in the pod of the controller.
 AS_CONTROLLER = """
@@ -321,8 +322,8 @@ def dry_run(k3s, manifests, *who):
     def ask(some):
         # JSON, because YAML has words that kubectl reads as another type than PyYAML does.
         text = "\n".join(map(json.dumps, some))
-        result = subprocess.run(["docker", "exec", "-i", k3s.name, "kubectl", "create", "--dry-run=server", "-o", "json", "-f", "-", *who],
-                                input=text, text=True, capture_output=True, check=False, timeout=120)  # fmt: skip
+        result = safe.raw(subprocess.run(["docker", "exec", "-i", k3s.name, "kubectl", "create", "--dry-run=server", "-o", "json", "-f", "-", *who],
+                                input=text, text=True, capture_output=True, check=False, timeout=120))  # fmt: skip
         names = [m["metadata"]["name"] for m in some]
         answers, refused, place, decoder = [], False, 0, json.JSONDecoder()
         while (place := next((at for at in range(place, len(result.stdout)) if not result.stdout[at].isspace()), None)) is not None:
@@ -476,17 +477,17 @@ def controller(k3s, what, *given):
     """One of the two calls of AS_CONTROLLER. What it returns and what it fails with can have a password."""
     # Its role may have four connections.
     with CONNECTIONS[k3s.name]:
-        result = subprocess.run(["docker", "exec", "-i", k3s.name, "kubectl", "-n", "tre-airlock", "exec", "-i", "deploy/airlock-controller", "--", "python3", "-c", AS_CONTROLLER],
-                                input=json.dumps([what, *given]), text=True, capture_output=True, check=False, timeout=90)  # fmt: skip
+        result = safe.raw(subprocess.run(["docker", "exec", "-i", k3s.name, "kubectl", "-n", "tre-airlock", "exec", "-i", "deploy/airlock-controller", "--", "python3", "-c", AS_CONTROLLER],
+                                input=json.dumps([what, *given]), text=True, capture_output=True, check=False, timeout=90))  # fmt: skip
     expect(f"the controller's {what}", result.returncode == 0, result.stderr)
     return json.loads(result.stdout)
 
 
 def sql(k3s, statement):
     """The lines of the answer, as the superuser of the TRE database. Without what kubectl says beside it."""
-    result = subprocess.run(["docker", "exec", k3s.name, "kubectl", "-n", "tre-data", "exec", "tre-postgres-0", "-c", "postgres", "--",
+    result = safe.raw(subprocess.run(["docker", "exec", k3s.name, "kubectl", "-n", "tre-data", "exec", "tre-postgres-0", "-c", "postgres", "--",
                              "psql", "-h", "/var/run/postgresql", "-U", "postgres", "-d", "tre", "-v", "ON_ERROR_STOP=1", "-XqAtc", statement],
-                            text=True, capture_output=True, check=False, timeout=60)  # fmt: skip
+                            text=True, capture_output=True, check=False, timeout=60))  # fmt: skip
     expect("the TRE database answers", result.returncode == 0, result.stderr)
     return result.stdout.splitlines()
 
@@ -498,7 +499,7 @@ def held(k3s, statement):
                                 "psql", "-h", "/var/run/postgresql", "-U", "postgres", "-d", "tre", "-v", "ON_ERROR_STOP=1", "-XqAt"],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)  # fmt: skip
     said = queue.Queue()
-    threading.Thread(target=lambda: [said.put(line) for line in session.stdout], daemon=True).start()
+    threading.Thread(target=lambda: [said.put(safe.Raw(line)) for line in session.stdout], daemon=True).start()
     try:
         # The lock ends by itself, too, should this process be killed.
         session.stdin.write(f"SET idle_in_transaction_session_timeout = '2min'; BEGIN; {statement}; SELECT 'it is held';\n")
@@ -525,7 +526,7 @@ class Run:
         self.execution = uuid.uuid4().hex
         self.reader, self.writer = "tre_r_" + self.execution, "tre_w_" + self.execution
         reader_password, writer_password, self.file = controller(k3s, "begin", self.execution)
-        PASSWORDS.update((reader_password, writer_password))
+        PASSWORDS[self.execution] = {reader_password, writer_password}
         self.given = {
             "database": DATABASE[k3s.name], "generation": "1", "reader": self.reader, "reader_password": reader_password,
             "writer": self.writer, "writer_password": writer_password, "entrypoint": entrypoint, "code": code,
@@ -992,9 +993,11 @@ def nothing_was_said(k3s):
     events = k3s.kubectl("-n", "tre-run", "get", "events", "-o", "json")
     expect("there are events of the runs", '"reason": "Started"' in events)
     log = docker("logs", k3s.name)
-    expect("and a log of the node, and passwords to look for", len(log) > 10000 and len(PASSWORDS) > 1, (len(log), len(PASSWORDS)))
+    passwords = LOGINS.union(*PASSWORDS.values())
+    expect("and a log of the node, and passwords to look for, two of each run and those of the databases",
+           len(log) > 10000 and len(PASSWORDS) > 1 and len(LOGINS) > 6 and len(passwords) == len(LOGINS) + 2 * len(PASSWORDS), (len(log), len(PASSWORDS), len(LOGINS)))  # fmt: skip
     for what, text in (("an event", events), ("the log of the node", log)):
-        expect(f"{what} has no password and no code", not any(secret in text for secret in (*PASSWORDS, MARKER, "airlock.start_run")))
+        expect(f"{what} has no password and no code", not any(secret in text for secret in (*passwords, MARKER, "airlock.start_run")))
 
 
 def verify(image, cilium, archive, session):
@@ -1021,7 +1024,9 @@ def verify(image, cilium, archive, session):
         k3s.apply([m for m in manifests if m["kind"] == "Namespace"])
         k3s.kubectl("create", "namespace", "outside")
         [postgres] = [m for m in manifests if m["kind"] == "StatefulSet"]
-        k3s.apply([outside("outside"), *made_by_others(postgres["spec"]["template"]["spec"]["containers"][0]["image"])])
+        others = made_by_others(postgres["spec"]["template"]["spec"]["containers"][0]["image"])
+        LOGINS.update(logins_of(others))
+        k3s.apply([outside("outside"), *others])
         for m in manifests:
             if m["kind"] == "Deployment":
                 m["spec"]["template"]["spec"]["containers"][0]["command"] = ["sleep", "infinity"]

@@ -1245,7 +1245,7 @@ def one_role_that_waits():
             look()
         check("a role whose lock goes after 2.8 s is closed in that look, and so are the ones after it",
               (first.left()[:2], second.left()[:2]) == (("closed", "closed"),) * 2 and errors(before) == [], (first.left(), second.left(), errors(before)))  # fmt: skip
-        check(f"the half second for late logins came on top: {closings[0][1]:.1f} s", closings[0][0] == first.reader and 2.8 + tre_db.SETTLE_SECONDS <= closings[0][1] < 4.5, closings)
+        check(f"the half second for late logins came on top: {closings[0][1]:.1f} s", closings[0][0] == first.reader and 3.3 <= closings[0][1] < 4.5, closings)
         drop(first, second)
 
         # One lock after the other, each for less than the time of a role: first the claim, then the role itself.

@@ -38,7 +38,7 @@ def refused(airlock, what, reason, sql):
     try:
         found = airlock.psql(sql)
     except subprocess.CalledProcessError as error:
-        check(f"refused: {what}", reason in error.stdout, error.stdout)
+        check(f"refused: {what}", reason in error.stdout, safe.Raw(error.stdout))
     else:
         check(f"refused: {what}", False, found)
 
@@ -141,12 +141,12 @@ def rules(airlock):
       AS $$ BEGIN RETURN (SELECT frozen FROM public.clock); END $$;""", "clocked")  # fmt: skip
     docker("exec", airlock.name, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-h", "/var/run/postgresql", "-U", "postgres", "-d", "clocked",
            "--single-transaction", "-f", "/opt/airlock-postgres/records.sql")  # fmt: skip
-    done = subprocess.run(
+    done = safe.raw(subprocess.run(
         ["docker", "run", "--rm", "--name", f"{airlock.name}-cases", "--network", "none", "--user", "999:999", "-e", safe.MARK,
          "-v", f"{airlock.volume('run')}:/var/run/postgresql", "-v", f"{airlock.files}:/files:ro", "--entrypoint", "python3", f"{hub['name']}:{hub['tag']}",
          "-B", "/files/airlock_records_cases.py"],
         env=os.environ | mark, text=True, capture_output=True, check=False, timeout=5 * DEADLINE,
-    )  # fmt: skip
+    ))  # fmt: skip
     lines, good = safe.outcome(cases.name, done.returncode, done.stdout, done.stderr, mark)
     safe.write(*lines)
     check("every case of airlock_records_cases.py passed", good and any(line.startswith("ok ") for line in lines) and not any(line.startswith("FAIL") for line in lines), done.returncode)
@@ -250,7 +250,7 @@ def backups(airlock):
     time.sleep(3)
     check("a second backup waits for the first", second.poll() is None and first.poll() is None and airlock.psql(NOTES) == "1")
     on_volume(airlock, "touch go")
-    outputs = [process.communicate(timeout=DEADLINE)[0] for process in (first, second)]
+    outputs = [safe.Raw(process.communicate(timeout=DEADLINE)[0]) for process in (first, second)]
     order = airlock.psql("SELECT bool_and(ok) FROM (SELECT begun >= date_trunc('second', lag(at) OVER (ORDER BY at)) AS ok FROM airlock.backup) x")
     check("two backups started together both end, one after the other", (first.returncode, second.returncode) == (0, 0)
           and airlock.psql(NOTES) == "3" and order == "t" and len(dumps(airlock)) == 2, outputs)  # fmt: skip
@@ -263,7 +263,7 @@ def backups(airlock):
     killed.communicate(timeout=DEADLINE)
     output, _ = waiting.communicate(timeout=DEADLINE)
     check("a backup that was killed holds nobody up, and leaves nothing", waiting.returncode == 0
-          and "new.tmp" not in on_volume(airlock, "rm -f held; ls"), output)  # fmt: skip
+          and "new.tmp" not in on_volume(airlock, "rm -f held; ls"), safe.Raw(output))  # fmt: skip
 
     fake = [f"airlock-202601{day:02}T{hour:02}0000Z-{'0' * 64}.dump" for day in range(1, 10) for hour in (1, 2, 3)]
     on_volume(airlock, f"touch other.dump {' '.join(fake)}; printf '%s\\n' {' '.join(fake)} | cat - order >new; mv new order")
@@ -404,7 +404,7 @@ def restore(airlock, source):
     """The pipe of the contract, from a command in the directory of the dumps. Returns its exit status."""
     script = (f'set -o pipefail; docker run --rm -v {airlock.volume("backup")}:/backup:ro -w /backup --entrypoint sh {airlock.image} -c "{source}" |'
               f" docker exec -i {airlock.name} pg_restore -h /var/run/postgresql -U postgres -d airlock --exit-on-error")  # fmt: skip
-    return subprocess.run(["bash", "-c", script], capture_output=True, check=False).returncode
+    return safe.raw(subprocess.run(["bash", "-c", script], capture_output=True, check=False)).returncode
 
 
 def recovery(airlock):
@@ -467,7 +467,7 @@ def recovery(airlock):
     airlock.psql("SELECT airlock.recover(2, 'during a backup')")
     on_volume(airlock, "touch go")
     output, _ = held.communicate(timeout=DEADLINE)
-    check("a backup during a recovery gets no note", held.returncode != 0 and "not a backup of the newest generation" in output, output)
+    check("a backup during a recovery gets no note", held.returncode != 0 and "not a backup of the newest generation" in output, safe.Raw(output))
     approved = airlock.psql(MAKE + "SELECT pg_temp.make('approved')")
     refused(airlock, "a download after it", "no recent backup", DELIVER.format(approved))
     status, output = airlock.backup()
