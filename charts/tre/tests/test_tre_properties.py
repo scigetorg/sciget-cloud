@@ -378,6 +378,8 @@ class ForwardingTest(unittest.TestCase):
                         self.assertIsNone(failure)
                         if chart == "checked":
                             refused = text in REFUSED_TEXTS or "<no value>" in text or key and (text == "<<" or path[:2] == ("tre", "airlock"))
+                            # The values under it are numbers and quantities.
+                            refused = refused or path[:3] == ("tre", "airlock", "run")
                             self.assertEqual(bool(message), refused or path[-1] == "clusterPath" and "$" in text, message)
 
     def test_helm_secrets_does_not_take_the_values_for_an_encrypted_file(self):
@@ -587,9 +589,9 @@ class ChartTest(unittest.TestCase):
                       for container in (*pods[name].get("initContainers", []), *pods[name]["containers"])]  # fmt: skip
             runs = [one("PodTemplate", "tre-run")["template"]["spec"]]
             [run] = runs[0]["initContainers"]
+            [seconds] = re.findall(r"activeDeadlineSeconds == (\d+)", json.dumps(one("ValidatingAdmissionPolicy", "tre-run-jobs")))
             airlock = {
-                "airlock.run.maxSeconds": [runs[0]["activeDeadlineSeconds"], *(int(seconds) - 900 for seconds in re.findall(
-                    r"activeDeadlineSeconds == (\d+)", json.dumps(one("ValidatingAdmissionPolicy", "tre-run-jobs"))))],
+                "airlock.run.maxSeconds": [runs[0]["activeDeadlineSeconds"], int(seconds) - 900],
                 "airlock.run.resources": [run["resources"]],
                 "airlock.dataSize": [sizes["airlock-postgres-data"]], "airlock.backupSize": [sizes["airlock-backup"]],
                 "airlock.drain": [{"true": True, "false": False}[controller["AIRLOCK_DRAIN"]]],

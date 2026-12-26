@@ -1,5 +1,6 @@
 """How the platform charts connect the TRE: apps, jupyter, argo and monitoring."""
 import copy
+import itertools
 import json
 import pathlib
 import re
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 import yaml
 from tre_render import AIRLOCK_SECRETS, SECRETS, Quoted, render
@@ -325,6 +327,27 @@ class AppsTest(unittest.TestCase):
             ({"resources": {"limits": {"example.org/x": 1}}}, "tre.airlock.run.resources.limits has keys that charts/tre does not know: example.org/x"),
         ):  # fmt: skip
             self.refused({"airlock": {"enabled": True, "run": run}}, message)
+
+    def test_a_limit_of_a_run_that_is_no_number_or_quantity_stays_out(self):
+        """charts/tre refuses it as well, but then the Application has it, with what somebody put there by mistake."""
+        wrong = ({"password": "PLAINTEXT"}, {"a": {"b": ["PLAINTEXT"]}}, ["PLAINTEXT"], [{"password": "PLAINTEXT"}], {}, [], "PLAINTEXT", "", True, False, 0, -1)
+        quantities = {"cpu": ("1Gi", "0.0", "1e3", "1\n", " 1", "PLAINTEXT 1"), "memory": (4, "4", "4gi", "500m", "0Gi", "4Gi\n"), "ephemeral-storage": (4, "4Ki", "+4Gi")}
+        cases = [({"maxSeconds": value}, "maxSeconds must be a whole number from 60 to 14400") for value in (*wrong, "600", 59, 14401, 600.5, 1e9)]
+        cases += [({"resources": {part: {name: value}}}, f"resources.{part}.{name} must be a positive quantity")
+                  for part in ("requests", "limits") for name, more in quantities.items() for value in (*wrong, *more)]  # fmt: skip
+
+        def check(case):
+            (run, message), (tre, airlock) = case
+            result = helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"enabled": tre, "airlock": {"enabled": airlock, "run": run}}}, check=False)
+            return case, result.returncode != 0 and f"tre.airlock.run.{message}" in result.stderr and "PLAINTEXT" not in result.stdout + result.stderr
+
+        # The switches do not matter. Each is off with some of the values.
+        switches = itertools.cycle([(True, True), (True, False), (False, True)])
+        with ThreadPoolExecutor() as pool:
+            self.assertEqual([case for case, refused in pool.map(check, zip(cases, switches)) if not refused], [])
+        # What is left out has the default of charts/tre.
+        for run in ({"maxSeconds": None}, {"resources": {"limits": {"cpu": None}}}, {"maxSeconds": 14400, "resources": {"requests": {"cpu": "0.5", "memory": "1.5G"}}}):
+            helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"airlock": {"enabled": True, "run": run}}})
 
     def test_the_airlock_takes_no_other_name(self):
         for tre in (True, False):

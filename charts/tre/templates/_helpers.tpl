@@ -53,6 +53,12 @@ and GB, which are powers of two as well. */}}
 {{- mul $number (get (dict "M" 1 "G" 1024 "T" 1048576) $unit) -}}
 {{- end -}}
 
+{{/* A quantity of a run as a number: CPUs, or bytes. The guard has checked its form. */}}
+{{- define "tre.quantity" -}}
+{{- $unit := regexFind "[a-zA-Z]+$" . -}}
+{{- mulf (trimSuffix $unit .) (get (dict "" 1 "m" 0.001 "M" 1e6 "G" 1e9 "T" 1e12 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776) $unit) -}}
+{{- end -}}
+
 {{/* An egress rule to the DNS server, for names of the cluster only. */}}
 {{- define "tre.clusterDns" }}
 - toEndpoints:

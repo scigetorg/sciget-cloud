@@ -355,6 +355,15 @@ files/postgres/postgresql.conf. */}}
 {{- fail (printf "charts/tre: airlock.run.resources.%s may have cpu, memory and ephemeral-storage only" $part) -}}
 {{- end -}}
 {{- end -}}
+{{- /* As the pod gets them, so also the request of values.yaml beside a lower limit. */ -}}
+{{- $resources := $v.airlock.run.resources -}}
+{{- range $name := list "cpu" "memory" "ephemeral-storage" -}}
+{{- $limit := index $resources.limits $name | toString -}}
+{{- $request := index (default dict $resources.requests) $name -}}
+{{- if and (not (kindIs "invalid" $request)) (gt (include "tre.quantity" (toString $request) | float64) (include "tre.quantity" $limit | float64)) -}}
+{{- fail (printf "charts/tre: airlock.run.resources.requests.%s (%s) is above airlock.run.resources.limits.%s (%s). Set both" $name (toString $request) $name $limit) -}}
+{{- end -}}
+{{- end -}}
 {{- $seconds := int $v.airlock.run.maxSeconds -}}
 {{- if or (lt $seconds 60) (gt $seconds 14400) -}}
 {{- fail "charts/tre: airlock.run.maxSeconds must be between 60 and 14400" -}}

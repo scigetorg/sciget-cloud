@@ -151,8 +151,8 @@ def as_written():
     manifests = render(VALID_VALUES | {"airlock": {"enabled": True}})
     [template] = [m["template"] for m in manifests if m["kind"] == "PodTemplate"]
     names = ("database", "generation", "reader", "reader-password", "writer", "writer-password", "entrypoint", "code")
-    inner = {"labels": template["metadata"]["labels"] | {"tre-airlock/execution": "x"}, "annotations": {f"tre-airlock/{name}": "x" for name in names}}
-    metadata = {"name": "refused", "namespace": "tre-run"}
+    inner = {"labels": template["metadata"]["labels"] | {"tre-airlock/execution": "0" * 32}, "annotations": {f"tre-airlock/{name}": "x" for name in names}}
+    metadata = {"name": "run-" + "0" * 32, "namespace": "tre-run"}
     limits = {"backoffLimit": 0, "completions": 1, "parallelism": 1, "activeDeadlineSeconds": template["spec"]["activeDeadlineSeconds"] + 900}
     return [
         {"apiVersion": "batch/v1", "kind": "Job", "metadata": metadata, "spec": limits | {"template": {"metadata": inner, "spec": template["spec"]}}},
@@ -168,8 +168,11 @@ def nothing_is_admitted(k3s, policies=False):
     for manifest, kind, counted in zip(others, ("jobs", "pods"), ("count/jobs.batch", "pods")):
         by_policy = f"ValidatingAdmissionPolicy 'tre-run-{kind}' with binding 'tre-run-{kind}' denied request: "
         if policies:
-            k3s.until(f"the policy for {kind} is in force", lambda deadline: by_policy in k3s.run(
-                "kubectl", "create", "--dry-run=server", "-f", "-", stdin=yaml.safe_dump(manifest), deadline=deadline)[1], seconds=60)  # noqa: B023  # fmt: skip
+            def in_force(deadline):
+                status, output = k3s.run("kubectl", "create", "--dry-run=server", "-f", "-", stdin=yaml.safe_dump(manifest), deadline=deadline)  # noqa: B023
+                return status != 0 and by_policy in output  # noqa: B023
+
+            k3s.until(f"the policy for {kind} is in force", in_force, seconds=60)
         expect_refused(k3s, manifest, by_policy if policies else f"exceeded quota: tre-run, requested: {counted}=1")
     if policies:
         job, direct = as_written()

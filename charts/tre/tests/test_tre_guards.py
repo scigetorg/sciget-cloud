@@ -518,14 +518,43 @@ class GuardTest(unittest.TestCase):
             for enabled in (True, False):
                 with self.subTest(path=path, enabled=enabled):
                     values = changed(f"airlock.run.{path}more", "1Gi", changed("airlock.enabled", enabled))
-                    self.assertIn(message, helm_template(values, NO_SCHEMA).stderr)
+                    result = helm_template(values, NO_SCHEMA)
+                    self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                    self.assertIn(message, result.stderr)
                     self.assertNotEqual(helm_template(values).returncode, 0, "the chart rendered with the schema")
 
     def test_a_run_needs_all_three_limits(self):
         for name in ("cpu", "memory", "ephemeral-storage"):
             for enabled in (True, False):
                 values = changed(f"airlock.run.resources.limits.{name}", DELETE, changed("airlock.enabled", enabled))
-                self.assertIn(f"airlock.run.resources.limits.{name} must be set, so that one session or run cannot take a node", helm_template(values, NO_SCHEMA).stderr)
+                result = helm_template(values, NO_SCHEMA)
+                self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                self.assertIn(f"airlock.run.resources.limits.{name} must be set, so that one session or run cannot take a node", result.stderr)
+
+    def test_a_run_asks_for_no_more_than_its_limits(self):
+        """Else no pod of a run could be created. The defaults ask for 1 CPU and 4Gi, and have limits of 4, 16Gi and 10Gi."""
+        for changes, refused in (
+            ({"limits.memory": "2Gi"}, "memory (4Gi) is above airlock.run.resources.limits.memory (2Gi)"),
+            ({"limits.cpu": "500m"}, "cpu (1) is above airlock.run.resources.limits.cpu (500m)"),
+            ({"limits.cpu": 0.5}, "cpu (1) is above"), ({"requests.cpu": 8}, "cpu (8) is above"), ({"requests.cpu": "4001m"}, "cpu (4001m) is above"),
+            ({"requests.memory": "32Gi"}, "memory (32Gi) is above"), ({"requests.ephemeral-storage": "20Gi"}, "ephemeral-storage (20Gi) is above"),
+            ({"requests.memory": "1Ti"}, "memory (1Ti) is above"), ({"requests.memory": "16.5Gi"}, "memory (16.5Gi) is above"),
+            # A binary unit is more than the decimal one of the same letter.
+            ({"requests.memory": "16Gi", "limits.memory": "17G"}, "memory (16Gi) is above"), ({"requests.memory": "1Mi", "limits.memory": "1M"}, "memory (1Mi) is above"),
+            ({"requests.memory": "1Ti", "limits.memory": "1T"}, "memory (1Ti) is above"), ({"requests.memory": "1001M", "limits.memory": "1G"}, "memory (1001M) is above"),
+            ({"limits.memory": "4Gi"}, None), ({"limits.cpu": "1000m"}, None), ({"requests.memory": "16384Mi"}, None), ({"requests.cpu": "4.0"}, None),
+            ({"requests.memory": "16Gi", "limits.memory": "18G"}, None), ({"requests.ephemeral-storage": "10000M"}, None), ({"requests.cpu": "0.1", "limits.cpu": "100m"}, None),
+            ({"requests.memory": DELETE, "limits.memory": "1Gi"}, None), ({"requests": DELETE, "limits.memory": "1Gi", "limits.cpu": "100m"}, None),
+        ):  # fmt: skip
+            for enabled in (True, False):
+                values = changed("airlock.enabled", enabled)
+                for path, value in changes.items():
+                    values = changed(f"airlock.run.resources.{path}", value, values)
+                for schema in ((), (NO_SCHEMA,)):
+                    with self.subTest(changes=changes, enabled=enabled, schema=schema):
+                        result = helm_template(values, *schema)
+                        self.assertEqual(result.returncode != 0, refused is not None, result.stderr)
+                        self.assertIn(f"airlock.run.resources.requests.{refused}" if refused else "", result.stderr)
 
     def test_the_airlock_only_with_the_synthetic_classification(self):
         real = VALID_VALUES | {"dataClassification": "sensitive"}

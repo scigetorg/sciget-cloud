@@ -131,6 +131,24 @@ sources: {{ include "TreJson" (list $config $chart) }}
 {{- fail (printf "tre: tre.%s has keys that charts/tre does not know: %s" $path (keys $rest | sortAlpha | join ", ")) -}}
 {{- end -}}
 {{- end -}}
+{{- /* No message has the value: what is no number and no quantity may be a secret. */ -}}
+{{- $seconds := $run.maxSeconds -}}
+{{- if not (kindIs "invalid" $seconds) -}}
+{{- if not (and (has (kindOf $seconds) (list "float64" "int" "int64")) (regexMatch "^[1-9][0-9]{1,4}$" (toString $seconds)) (ge (int $seconds) 60) (le (int $seconds) 14400)) -}}
+{{- fail "tre: tre.airlock.run.maxSeconds must be a whole number from 60 to 14400, without quotes" -}}
+{{- end -}}
+{{- end -}}
+{{- range $part := list "requests" "limits" -}}
+{{- range $name, $value := index $resources $part -}}
+{{- if not (kindIs "invalid" $value) -}}
+{{- $quantity := printf "^[0-9]+([.][0-9]+)?(%s)$" (ternary "m?" "[MGT]i?" (eq $name "cpu")) -}}
+{{- /* A map or a list is none either: as a text it begins with "map[" or "[". */ -}}
+{{- if not (and (regexMatch $quantity (toString $value)) (regexMatch "^[0-9.]*[1-9]" (toString $value))) -}}
+{{- fail (printf "tre: tre.airlock.run.resources.%s.%s must be a positive quantity such as 2, 500m or 4Gi" $part $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- if .enabled }}
 {{- if hasKey . "secrets" -}}
 {{- fail "tre: secrets do not belong in the apps values. Put them in secrets/tre.yaml (tre.useSecretsFile=true) or create them yourself (tre.useExistingSecrets=true)" -}}

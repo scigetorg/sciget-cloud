@@ -152,8 +152,12 @@ class RunRenderTest(unittest.TestCase):
     def test_what_stays_when_the_airlock_is_off(self):
         """The way to the database goes. What says no stays."""
         added = {place: manifest["metadata"].get("annotations", {}) for place, manifest in self.on.items() if place not in self.off and "tre-run" in (place[1], place[2][:7])}
-        stays = {place[0] for place, annotations in added.items() if annotations.get("argocd.argoproj.io/sync-options") == PROTECTED and place[2] != "default-deny"}
-        self.assertEqual(stays, {"Namespace", "ResourceQuota", "PodTemplate", "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"})
+        stays = {place for place, annotations in added.items() if annotations.get("argocd.argoproj.io/sync-options") == PROTECTED}
+        self.assertEqual(stays, {
+            ("Namespace", None, "tre-run"), ("CiliumNetworkPolicy", "tre-run", "default-deny"), ("ResourceQuota", "tre-run", "tre-run"), ("PodTemplate", "tre-run", "tre-run"),
+            ("ValidatingAdmissionPolicy", None, "tre-run-jobs"), ("ValidatingAdmissionPolicyBinding", None, "tre-run-jobs"),
+            ("ValidatingAdmissionPolicy", None, "tre-run-pods"), ("ValidatingAdmissionPolicyBinding", None, "tre-run-pods"),
+        })  # fmt: skip
         for place in (("CiliumNetworkPolicy", "tre-run", "run"), ("ServiceAccount", "tre-run", "tre-run")):
             self.assertNotIn("argocd.argoproj.io/sync-options", added[place])
         self.assertTrue(all(int(annotations["argocd.argoproj.io/sync-wave"]) <= -2 for annotations in added.values()), added)
@@ -215,14 +219,18 @@ class CollectorTest(unittest.TestCase):
         # So that a collector that waits for the other end of a pipe fails the test.
         signal.alarm(20)
         self.addCleanup(signal.alarm, 0)
-        with (mock.patch.object(module, "OUT", self.out), mock.patch.dict(os.environ, TRE_POD_UID=self.UID), mock.patch.object(module.signal, "pause", side_effect=Stop),
+        descriptors = os.listdir("/proc/self/fd")
+        with (mock.patch.object(module, "OUT", self.out), mock.patch.dict(os.environ, TRE_POD_UID=self.UID), mock.patch.object(module.signal, "pause", side_effect=[None, Stop]),
               contextlib.redirect_stdout(said), contextlib.redirect_stderr(said)):  # fmt: skip
             try:
                 module.main()
             except SystemExit as end:
                 return end.code, said.getvalue()
             except Stop:
+                # A signal that it can catch does not end it, so it paused twice.
                 return "waits", said.getvalue()
+            finally:
+                self.assertEqual(os.listdir("/proc/self/fd"), descriptors, "a file is left open")
 
     def test_what_it_sends_is_what_the_parser_accepts(self):
         every = bytes(range(256))
@@ -244,10 +252,13 @@ class CollectorTest(unittest.TestCase):
         self.assertIn(f"`{module.NAME.pattern}`", CONTRACT)
 
     def test_exactly_the_limits(self):
-        for number in range(9):
-            (self.out / f"{number}.csv").write_text("x")
-        (self.out / f"{'a' * 64}.json").write_bytes(b"x" * (262144 - 9))
-        self.assertEqual(self.collect(Database()), ("waits", ""))
+        files = {f"{number}.csv": f"{number}".encode() for number in range(9)} | {f"{'a' * 64}.json": b"x" * (262144 - 9)}
+        for name, content in files.items():
+            (self.out / name).write_bytes(content)
+        database = Database()
+        self.assertEqual(self.collect(database), ("waits", ""))
+        [copied] = database.copied
+        self.assertEqual(dict(line.split("\t") for line in copied.splitlines()), {name: f"\\\\x{content.hex()}" for name, content in files.items()})
 
     def refused(self, what):
         with self.subTest(what=what):
@@ -271,6 +282,12 @@ class CollectorTest(unittest.TestCase):
         self.refused("a link")
         place.symlink_to(self.out)
         self.refused("a link to a directory")
+        for first in ("x.csv", "outside"):
+            other = self.out.parent / f"{self.out.name}-outside" if first == "outside" else self.out / "a.csv"
+            other.write_text("x")
+            place.hardlink_to(other)
+            self.refused(f"a file with a second name, {first}")
+            other.unlink(missing_ok=True)
         os.mkfifo(place)
         self.refused("a pipe, which has no other end")
         place.mkdir()
@@ -288,19 +305,45 @@ class CollectorTest(unittest.TestCase):
             self.refused("a file without read permission")
 
     def test_it_reads_no_more_than_a_byte_beyond_the_limit(self):
-        (self.out / "a.csv").write_bytes(b"x" * 100)
+        """Where the descriptor stands says what was read of the file, also by a buffer."""
         with (self.out / "b.csv").open("wb") as hole:
             hole.truncate(1 << 40)
-        module, sizes = collector(None), []
+        for first, rest in ((100, 262045), (262143, 2), (262144, 1)):
+            with self.subTest(first=first):
+                (self.out / "a.csv").write_bytes(b"x" * first)
+                module, read = collector(None), []
 
-        def opening(*args):
-            opened = open(*args)
-            read = opened.read
-            return contextlib.nullcontext(mock.Mock(read=lambda size: sizes.append(size) or read(size), spec=["read"]))
+                def opening(*args, **options):
+                    opened = open(*args, **options)
+                    close = opened.close
 
-        with mock.patch.object(module, "open", opening, create=True), self.assertRaises(module.NotAllowed):
-            module.read_outputs(self.out)
-        self.assertEqual(sizes, [262145, 262045])
+                    def closing():
+                        if not opened.closed:
+                            read.append(os.lseek(opened.fileno(), 0, os.SEEK_CUR))  # noqa: B023
+                        close()
+
+                    opened.close = closing
+                    return opened
+
+                with mock.patch.object(module, "open", opening, create=True), self.assertRaises(module.NotAllowed):
+                    module.read_outputs(self.out)
+                self.assertEqual(read, [first, rest])
+
+    def test_a_read_that_returns_less_is_not_the_end(self):
+        content = bytes(range(256)) * 4
+        (self.out / "x.csv").write_bytes(content)
+        module = collector(None)
+
+        class Slow(io.FileIO):
+            def read(self, size):
+                return super().read(min(size, 100))
+
+        def opening(name, mode, buffering, opener):
+            self.assertEqual((mode, buffering), ("rb", 0))
+            return Slow(name, opener=opener)
+
+        with mock.patch.object(module, "open", opening, create=True):
+            self.assertEqual(module.read_outputs(self.out), {"x.csv": content})
 
     def test_any_other_error_is_another_status_and_no_second_try(self):
         (self.out / "x.csv").write_text("x")

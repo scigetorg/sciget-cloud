@@ -170,11 +170,13 @@ class AirlockRecordsTest(unittest.TestCase):
     def test_the_claims_stay_and_nothing_else_does(self):
         protected = [m for m in self.manifests if "argocd.argoproj.io/sync-options" in m["metadata"].get("annotations", {})]
         self.assertTrue(all(m["metadata"]["annotations"]["argocd.argoproj.io/sync-options"] == PROTECTED for m in protected))
-        frame = {("Namespace", "tre-airlock"), ("Namespace", "tre-run"), ("CiliumNetworkPolicy", "default-deny"), ("ResourceQuota", "tre-run")}
+        frame = {("Namespace", None, "tre-airlock"), ("Namespace", None, "tre-run"), ("CiliumNetworkPolicy", "tre-airlock", "default-deny"),
+                 ("CiliumNetworkPolicy", "tre-run", "default-deny"), ("ResourceQuota", "tre-run", "tre-run")}  # fmt: skip
         # Nobody can mount or read anything of these. They say what a run is, as long as the namespace is there.
-        frame |= {(kind, name) for kind, _, name in OF_A_RUN if kind not in ("CiliumNetworkPolicy", "ServiceAccount")}
+        frame |= {place for place in OF_A_RUN if place[0] not in ("CiliumNetworkPolicy", "ServiceAccount")}
         claims = {"airlock-postgres-data": "30Gi", "airlock-backup": "120Gi"}
-        self.assertEqual({(m["kind"], m["metadata"]["name"]) for m in protected} - frame, {("PersistentVolumeClaim", name) for name in claims})
+        self.assertEqual({(m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]) for m in protected},
+                         frame | {("PersistentVolumeClaim", "tre-airlock", name) for name in claims})  # fmt: skip
         for name, size in claims.items():
             self.assertEqual(self.one("PersistentVolumeClaim", name)["spec"], {
                 "accessModes": ["ReadWriteOnce"], "storageClassName": "encrypted", "resources": {"requests": {"storage": size}},

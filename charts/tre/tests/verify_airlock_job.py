@@ -105,11 +105,13 @@ print(json.dumps({"begin": begin, "evidence": evidence}[what](*given)))
 def stand_in(hub, postgres, archive):
     """Build the image into `archive`, and return its name there."""
     name = f"tre-run-stand-in:{uuid.uuid4().hex[:8]}"
+    docker("build", "-q", "-t", name, "-", input=STAND_IN.format(hub=hub, postgres=postgres))
     try:
-        docker("build", "-q", "-t", name, "-", input=STAND_IN.format(hub=hub, postgres=postgres))
         docker("save", "-o", archive, name)
     finally:
-        subprocess.run(["docker", "rmi", "-f", name], capture_output=True, check=False, timeout=60)
+        # Python keeps an earlier failure as the context of this one, and prints both.
+        removal = subprocess.run(["docker", "rmi", "-f", name], text=True, capture_output=True, check=False, timeout=60)
+        expect(f"docker removes the image {name}", removal.returncode == 0, removal.stderr)
     return f"docker.io/library/{name}"
 
 
@@ -130,8 +132,14 @@ def expect(what, holds, found=""):
         raise AssertionError(f"{what}: {found}")
 
 
-def template(k3s):
-    return json.loads(k3s.kubectl("-n", "tre-run", "get", "podtemplate", "tre-run", "-o", "json"))["template"]
+def denied(k3s, manifest, reason, deadline=None):
+    """Whether the API server refuses it for this reason. A command that fails for another one says nothing."""
+    status, output = k3s.run("kubectl", "create", "--dry-run=server", "-f", "-", stdin=yaml.safe_dump(manifest), deadline=deadline)
+    return status != 0 and reason in output
+
+
+def template(k3s, *who):
+    return json.loads(k3s.kubectl("-n", "tre-run", "get", "podtemplate", "tre-run", "-o", "json", *who))["template"]
 
 
 def annotations(**changes):
@@ -139,11 +147,11 @@ def annotations(**changes):
     return {f"tre-airlock/{name}": changes.get(name.replace("-", "_"), "x") for name in names}
 
 
-def job(name, spec, execution="0" * 32, **given):
+def job(spec, execution="0" * 32, **given):
     """The Job of a run, as the controller will write it."""
     metadata = {"labels": {"app": "tre-run", "tre-airlock/execution": execution}, "annotations": annotations(**given)}
     return {
-        "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": name, "namespace": "tre-run"},
+        "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": f"run-{execution}", "namespace": "tre-run"},
         "spec": {"backoffLimit": 0, "completions": 1, "parallelism": 1, "activeDeadlineSeconds": SECONDS + 900,
                  "template": {"metadata": metadata, "spec": spec}},
     }  # fmt: skip
@@ -267,6 +275,14 @@ def other_metadata(manifest):
     yield "with another app", with_("labels", lambda found: found.update(app="tre-postgres"))
     for name in ("x", "tre-airlock/more", "app.kubernetes.io/name", "io.cilium.k8s.policy.name"):
         yield f"with the label {name}", with_("labels", lambda found, name=name: found.update({name: "x"}))
+    for execution in ("", "x", "0" * 31, "0" * 33, "g" + "0" * 31, "A" * 32, "0" * 30 + ".0"):
+        named = with_("labels", lambda found, execution=execution: found.update({"tre-airlock/execution": execution}))
+        # The Job has the name that belongs to it, so that only the form of the label is wrong.
+        yield f"for the execution {execution!r}", named | {"metadata": named["metadata"] | {"name": f"run-{execution}"}}
+    for finalizers in (["x.example/y"], ["foregroundDeletion"], ["batch.kubernetes.io/job-tracking", "x.example/y"]):
+        held_back = copy.deepcopy(manifest)
+        held_back["spec"]["template"]["metadata"]["finalizers"] = finalizers
+        yield f"its pod with the finalizers {finalizers}", held_back
     empty = copy.deepcopy(manifest)
     del empty["spec"]["template"]["metadata"]
     yield "without metadata of the pod", empty
@@ -287,6 +303,13 @@ def other_jobs(manifest):
     yield "an indexed Job with a limit for each index", manifest | {"spec": manifest["spec"] | {"completionMode": "Indexed", "backoffLimitPerIndex": 0, "maxFailedIndexes": 1}}
     yield "an indexed Job with successPolicy", manifest | {
         "spec": manifest["spec"] | {"completionMode": "Indexed", "successPolicy": {"rules": [{"succeededCount": 1}]}}}  # fmt: skip
+    for finalizer in ("x.example/y", "foregroundDeletion", "orphan", "batch.kubernetes.io/job-tracking"):
+        yield f"the Job with the finalizer {finalizer}", manifest | {"metadata": manifest["metadata"] | {"finalizers": [finalizer]}}
+    tracked = copy.deepcopy(manifest)
+    tracked["spec"]["template"]["metadata"]["finalizers"] = ["batch.kubernetes.io/job-tracking"]
+    yield "its pod with the finalizer that the Job controller adds", tracked
+    for name in ("run-" + "f" * 32, "0" * 32, "run", "export-1"):
+        yield f"the Job with the name {name}", manifest | {"metadata": manifest["metadata"] | {"name": name}}
     chosen = copy.deepcopy(manifest)
     chosen["spec"] |= {"manualSelector": True, "selector": {"matchLabels": {"app": "tre-run"}}}
     yield "the Job with manualSelector", chosen
@@ -299,18 +322,20 @@ def dry_run(k3s, manifests, *who):
         text = "\n".join(map(json.dumps, some))
         result = subprocess.run(["docker", "exec", "-i", k3s.name, "kubectl", "create", "--dry-run=server", "-o", "json", "-f", "-", *who],
                                 input=text, text=True, capture_output=True, check=False, timeout=120)  # fmt: skip
-        found, place, decoder = {}, 0, json.JSONDecoder()
+        names = [m["metadata"]["name"] for m in some]
+        answers, refused, place, decoder = [], False, 0, json.JSONDecoder()
         while (place := next((at for at in range(place, len(result.stdout)) if not result.stdout[at].isspace()), None)) is not None:
             stored, place = decoder.raw_decode(result.stdout, place)
-            for item in stored["items"] if stored["kind"] == "List" else [stored]:
-                found[item["metadata"]["name"]] = item
-        # Each refusal names its object, and can have more than one line.
+            answers += [(item["metadata"]["name"], item) for item in (stored["items"] if stored["kind"] == "List" else [stored])]
+        # Each refusal names its object first, and can have more than one line.
         for refusal in re.split(r"^(?=Error from server|The (?:Pod|Job) )", result.stderr, flags=re.M):
-            if named := re.search(r'"(case-\d+)"', refusal):
-                found[named[1]] = refusal
-        missing = [m["metadata"]["name"] for m in some if m["metadata"]["name"] not in found]
-        expect("each object got an answer", not missing, (missing, [line for line in result.stderr.splitlines() if "case-" not in line]))
-        return found
+            if refusal.startswith(("Error from server", "The ")):
+                refused = True
+                answers.append((next((name for name in re.findall(r'"([^"]*)"', refusal) if name in names), "nobody"), refusal))
+        expect("each object got one answer", sorted(name for name, _ in answers) == sorted(names), [
+            (name, sum(name == other for other, _ in answers)) for name in {*names, *(name for name, _ in answers)} if [other for other, _ in answers].count(name) != 1])  # fmt: skip
+        expect("kubectl ends with an error if one was refused, and only then", result.returncode == int(refused), (result.returncode, refused))
+        return dict(answers)
 
     pieces = [manifests[at:at + 50] for at in range(0, len(manifests), 50)]
     with ThreadPoolExecutor(4) as pool:
@@ -320,7 +345,7 @@ def dry_run(k3s, manifests, *who):
 def only_the_form_is_admitted(k3s):
     """Returns how many objects each policy refused."""
     inner = template(k3s)
-    good = job("as-written", inner["spec"])
+    good = job(inner["spec"])
     # Pod Security refuses many of these as well, and comes first. Here the policies are on their own.
     k3s.kubectl("label", "--overwrite", "namespace", "tre-run", "pod-security.kubernetes.io/enforce=privileged")
     others = [
@@ -331,24 +356,22 @@ def only_the_form_is_admitted(k3s):
     counts = {}
     try:
         specs = [*changed(inner["spec"]), *extended(inner["spec"])]
-        of_the_pod = [(what, job("x", spec)) for what, spec in specs] + list(other_metadata(good))
+        of_the_pod = [(what, job(spec)) for what, spec in specs] + list(other_metadata(good))
         for kind, cases, who in (
             ("jobs", of_the_pod + list(other_jobs(good)), ("--as", CONTROLLER)), ("pods", [(what, as_pod(manifest)) for what, manifest in of_the_pod], ()),
         ):  # fmt: skip
-            named = {f"case-{number}": (what, copy.deepcopy(manifest)) for number, (what, manifest) in enumerate(cases)}
-            for name, (_, manifest) in named.items():
-                manifest["metadata"] = manifest["metadata"] | {"name": name}
             written = as_pod(good) if kind == "pods" else good
-            written = written | {"metadata": written["metadata"] | {"name": "case-9999"}}
-            answers = dry_run(k3s, [written, *(manifest for _, manifest in named.values())], *who)
-            stored = answers.pop("case-9999")
+            cases = [(what, for_execution(manifest, number)) for number, (what, manifest) in enumerate(cases, 1)]
+            named = {manifest["metadata"]["name"]: what for what, manifest in cases}
+            answers = dry_run(k3s, [written, *(manifest for _, manifest in cases)], *who)
+            stored = answers.pop(written["metadata"]["name"])
             expect(f"{kind}: the form as written is admitted", isinstance(stored, dict), stored)
             stored_spec = as_stored(stored)
             expect(f"{kind}: and stored as the template has it", stored_spec[-1] == inner["spec"], stored_spec)
             refused = f"denied the request: ValidatingAdmissionPolicy 'tre-run-{kind}' with binding 'tre-run-{kind}' denied request: "
             by_policy = 0
             for name, answer in answers.items():
-                what = f"{kind}: {named[name][0]}"
+                what = f"{kind}: {named[name]}"
                 if isinstance(answer, dict):
                     # Left out, and the API filled in what the template has. Or a field that this version does not know.
                     expect(what, as_stored(answer) == stored_spec, "it was admitted")
@@ -358,20 +381,44 @@ def only_the_form_is_admitted(k3s):
                     # What no namespace admits.
                     expect(what, " is invalid: " in answer or "priority admission controller computed" in answer, answer)
             counts[kind] = by_policy
+        # As the Job controller creates it.
+        tracked = as_pod(good)
+        tracked["metadata"]["finalizers"] = ["batch.kubernetes.io/job-tracking"]
+        [stored] = dry_run(k3s, [tracked]).values()
+        expect("a pod with the finalizer of the Job controller is admitted", isinstance(stored, dict), stored)
     finally:
         k3s.kubectl("label", "--overwrite", "namespace", "tre-run", "pod-security.kubernetes.io/enforce=restricted")
         k3s.kubectl("delete", "-f", "-", stdin=yaml.safe_dump_all(others))
     return counts
 
 
+def for_execution(manifest, number):
+    """The Job or the pod for an execution of its own, unless its name is what is wrong with it."""
+    was, now = "0" * 32, f"{number:032x}"
+    if manifest["metadata"]["name"] != f"run-{was}":
+        return manifest
+    copied = copy.deepcopy(manifest)
+    copied["metadata"]["name"] = f"run-{now}"
+    metadata = copied if copied["kind"] == "Pod" else copied["spec"]["template"]
+    labels = metadata.get("metadata", {}).get("labels", {})
+    if labels.get("tre-airlock/execution") == was:
+        labels["tre-airlock/execution"] = now
+    return copied
+
+
 def as_stored(stored):
-    """What the policies are about, of an object that the API would store."""
+    """What the policies are about, of an object that the API would store. The same for each execution."""
+    def about(metadata):
+        labels = {name: value for name, value in metadata.get("labels", {}).items() if not name.endswith(("controller-uid", "job-name"))}
+        execution = labels.pop("tre-airlock/execution", "")
+        named = bool(re.fullmatch("[0-9a-f]{32}", execution)) and stored["metadata"]["name"] == f"run-{execution}"
+        return named, labels, metadata.get("annotations"), metadata.get("finalizers")
+
     if stored["kind"] == "Pod":
-        return stored["metadata"].get("labels"), stored["metadata"].get("annotations"), stored["spec"]
+        return about(stored["metadata"]), stored["spec"]
     own = {name: value for name, value in stored["spec"].items() if name not in ("template", "selector")}
-    metadata = stored["spec"]["template"]["metadata"]
-    labels = {name: value for name, value in metadata["labels"].items() if not name.endswith(("controller-uid", "job-name"))}
-    return own, labels, metadata.get("annotations"), stored["spec"]["template"]["spec"]
+    inner = stored["spec"]["template"]
+    return own, stored["metadata"].get("finalizers"), about(inner["metadata"]), inner["spec"]
 
 
 def nothing_can_be_changed(k3s, name, uid):
@@ -382,7 +429,13 @@ def nothing_can_be_changed(k3s, name, uid):
     spec = json.loads(was)["spec"]
     more = {"name": "more", "image": BUSYBOX, "command": ["sleep", "600"], "securityContext": spec["containers"][0]["securityContext"]}
     ephemeral = json.dumps(json.loads(was) | {"spec": spec | {"ephemeralContainers": [more]}})
-    of_the_spec = "the spec cannot be changed"
+    of_the_spec, of_a_finalizer = "the spec cannot be changed", "a finalizer can only be removed"
+    tracking = "batch.kubernetes.io/job-tracking"
+    expect("the pod has the finalizer of the Job controller", json.loads(was)["metadata"].get("finalizers") == [tracking])
+
+    def finalizers(*names):
+        return json.dumps({"metadata": {"finalizers": names}})
+
     refusals = {
         "an ephemeral container": (["replace", "--raw", f"{path}/ephemeralcontainers", "-f", "-"], ephemeral, of_the_spec),
         "the image": (["patch", "pod", name, "--type=json", "-p", json.dumps([{"op": "replace", "path": "/spec/containers/0/image", "value": BUSYBOX}])], None, of_the_spec),
@@ -391,6 +444,10 @@ def nothing_can_be_changed(k3s, name, uid):
         "a label": (["label", "pod", name, "x=y"], None, "the labels and annotations cannot be changed"),
         "the app": (["label", "--overwrite", "pod", name, "app=tre-postgres"], None, "the labels and annotations cannot be changed"),
         "the code": (["annotate", "--overwrite", "pod", name, "tre-airlock/code=x"], None, "the labels and annotations cannot be changed"),
+        "a finalizer more": (["patch", "pod", name, "--type=merge", "-p", finalizers(tracking, "x.example/y")], None, of_a_finalizer),
+        "a finalizer for another": (["patch", "pod", name, "--type=merge", "-p", finalizers("foregroundDeletion")], None, of_a_finalizer),
+        "a finalizer of the Job": (["patch", "job", owner["name"], "--type=merge", "-p", finalizers("x.example/y")], None, of_a_finalizer),
+        "a built-in finalizer of the Job": (["patch", "job", owner["name"], "--type=merge", "-p", finalizers("foregroundDeletion")], None, of_a_finalizer),
         "the number of pods": (["patch", "job", owner["name"], "-p", '{"spec":{"parallelism":2}}'], None, of_the_spec),
         "the Job to a suspended one": (["patch", "job", owner["name"], "-p", '{"spec":{"suspend":true}}'], None, of_the_spec),
         "the deadline of the Job": (["patch", "job", owner["name"], "-p", '{"spec":{"activeDeadlineSeconds":60}}'], None, of_the_spec),
@@ -456,7 +513,7 @@ def held(k3s, statement):
 
 
 class Run:
-    """One execution: its roles, its Job, and what became of its pod."""
+    """One execution: its roles, its Job, and what became of its pod. A second Job, with the same roles, is one for another execution."""
 
     def __init__(self, k3s, entrypoint, code, **changes):
         self.k3s, self.code = k3s, code
@@ -472,9 +529,9 @@ class Run:
 
     def start(self):
         """With the rights of the controller, as every call about a Job below."""
-        name = f"run-{self.execution[:20]}-{len(self.names)}"
-        self.names.append(name)
-        manifest = job(name, template(self.k3s)["spec"], self.execution, **self.given)
+        execution = uuid.uuid4().hex if self.names else self.execution
+        manifest = job(template(self.k3s, "--as", CONTROLLER)["spec"], execution, **self.given)
+        self.names.append(manifest["metadata"]["name"])
         self.k3s.kubectl("create", "-f", "-", "--as", CONTROLLER, stdin=json.dumps(manifest))
         return self
 
@@ -509,8 +566,20 @@ class Run:
             return self.left()[1:] == (1, 1) and not sql(self.k3s, f"SELECT FROM pg_stat_activity WHERE usename = '{self.writer}'")
 
         self.until("the outputs are there", lambda: self.pod() and is_there())
-        expect("the collector waits", (self.ended(), self.pod()["status"]["phase"]) == ((0, None), "Running"), self.ended())
+        self.expect_waiting()
         return self
+
+    def expect_waiting(self):
+        [collect] = self.pod()["status"]["containerStatuses"]
+        expect("the collector waits", self.ended() == (0, None) and "running" in collect["state"], (self.ended(), collect))
+
+    def answers(self, path=""):
+        """Whether a program with LISTENS does, to the node, which reaches each of its pods."""
+        address = self.pod()["status"].get("podIP")
+        return bool(address) and self.k3s.run("wget", "-q", "-T", "5", "-O", "-", f"http://{address}:8080/{path}") == (0, "it listens")
+
+    def until_it_listens(self):
+        return self.until("the program listens", lambda: self.pod() and self.answers(), seconds=150)
 
     def waits_for_a_lock(self, role):
         self.until(f"{role[:6]} waits for the lock", lambda: sql(self.k3s, f"SELECT count(*) FROM pg_stat_activity WHERE usename = '{role}' AND wait_event_type = 'Lock'") == ["1"])
@@ -534,7 +603,9 @@ class Run:
 
     def kill(self, container):
         """As the node does for a container that has too much memory. Nobody can catch this."""
-        [found] = self.k3s.run("crictl", "ps", "-q", "--name", f"^{container}$", "--label", f"io.kubernetes.pod.uid={self.pod()['metadata']['uid']}")[1].split()
+        status, listed = self.k3s.run("crictl", "ps", "-q", "--name", f"^{container}$", "--label", f"io.kubernetes.pod.uid={self.pod()['metadata']['uid']}")
+        expect("the node lists its containers", status == 0, listed)
+        [found] = listed.split()
         status, output = self.k3s.run("crictl", "stop", "--timeout", "0", found)
         expect("the container is killed", status == 0, output)
 
@@ -552,8 +623,14 @@ class Run:
         """As the controller does it. The collector ignores the first signal, and the pod is gone all the same."""
         for name in self.names:
             self.k3s.kubectl("-n", "tre-run", "delete", "job", name, "--cascade=background", "--wait=false", "--as", CONTROLLER)
+        self.until_gone()
+
+    def until_gone(self):
+        selected = f"batch.kubernetes.io/job-name in ({','.join(self.names)})"
         self.until("the pods are gone", lambda: not json.loads(self.k3s.kubectl(
-            "-n", "tre-run", "get", "pods", "-l", f"tre-airlock/execution={self.execution}", "-o", "json", "--as", CONTROLLER))["items"], seconds=60)  # fmt: skip
+            "-n", "tre-run", "get", "pods", "-l", selected, "-o", "json", "--as", CONTROLLER))["items"], seconds=60)  # fmt: skip
+        for name in self.names:
+            self.until("the Job is gone", lambda: "NotFound" in self.k3s.run("kubectl", "-n", "tre-run", "get", "job", name, "--as", CONTROLLER)[1], seconds=60)  # noqa: B023
 
 
 # {name of the cluster: the address of the TRE database}, and who may use the login of the controller there.
@@ -599,14 +676,30 @@ found = {
 json.dump(found, open("/out/found.json", "w"))
 """
 
+# A program that goes on until the test tells it to end, and says so to whoever connects.
+LISTENS = """
+import socket
+def until_told():
+    with socket.create_server(("", 8080)) as server:
+        while True:
+            with server.accept()[0] as asked:
+                asked.settimeout(5)
+                try:
+                    said = asked.recv(1000)
+                    asked.sendall(b"HTTP/1.0 200 OK\\r\\n\\r\\nit listens")
+                except OSError:
+                    continue
+                if said.startswith(b"GET /end "):
+                    return
+"""
+
 NOISE = f"""
-import os, subprocess, sys
+import json, os, subprocess, sys
 print("{MARKER} said", flush=True)
 print("{MARKER} said", file=sys.stderr, flush=True)
-for path in ("/proc/1/fd/1", "/proc/1/fd/2", "/dev/termination-log", "/dev/stdout"):
-    subprocess.run(["sh", "-c", f"echo {MARKER} > {{path}}"], stderr=subprocess.DEVNULL)
-subprocess.run(["psql", "-X", "-c", "SELECT '{MARKER}'::int"])
-open("/out/x.csv", "w").write("{MARKER}")
+ends = [subprocess.run(["sh", "-c", f"echo {MARKER} > {{path}}"]).returncode for path in ("/proc/1/fd/1", "/proc/1/fd/2", "/dev/termination-log", "/dev/stdout")]
+ends.append(subprocess.run(["psql", "-X", "-c", "SELECT '{MARKER}'::int"]).returncode)
+json.dump(["{MARKER}", *ends], open("/out/x.json", "w"))
 """
 
 # {what a program leaves: how}. The collector refuses each with status 3 and does not log in.
@@ -624,6 +717,7 @@ NOT_ALLOWED = {
     "a good one and a bad one": "write('a.csv'); write('b')",
     "a link to a file": "os.symlink('/etc/passwd', '/out/x.csv')",
     "a link to another output": "write('a.csv'); os.symlink('a.csv', '/out/x.csv')",
+    "a second name of another output": "write('a.csv'); os.link('/out/a.csv', '/out/x.csv')",
     "a pipe": "os.mkfifo('/out/x.csv')",
     "a socket": "import socket; socket.socket(socket.AF_UNIX).bind('/out/x.csv')",
     "a directory": "os.mkdir('/out/x.csv')",
@@ -659,7 +753,7 @@ def as_written(k3s):
     [claim] = sql(k3s, f"SELECT pod_uid, generation, entrypoint, code_sha256 FROM airlock.claim WHERE reader_role = '{run.reader}'")
     expect("the claim names the pod and what it runs", claim == f"{found['metadata']['uid']}|1|psql|{hashlib.sha256(code.encode()).hexdigest()}", claim)
     changes = nothing_can_be_changed(k3s, found["metadata"]["name"], found["metadata"]["uid"])
-    expect("and the collector waits still", run.ended() == (0, None), run.ended())
+    run.expect_waiting()
     run.delete()
     return changes
 
@@ -704,15 +798,24 @@ def surroundings(k3s):
     [collect] = run.pod()["spec"]["containers"]
     reads = {entry["name"]: entry["valueFrom"]["fieldRef"]["fieldPath"] for entry in collect["env"] if "valueFrom" in entry}
     expect("the collector gets no text of the submission", not any(name in path for path in reads.values() for name in ("code", "reader", "entrypoint")), reads)
-    address = run.pod()["status"]["podIP"]
-    connected, _ = k3s.run("kubectl", "-n", "outside", "exec", "outside", "--", "nc", "-z", "-w", "3", address, "8080")
-    expect("nobody reaches a run", connected != 0)
     run.delete()
+
+
+def nobody_reaches_a_run(k3s):
+    run = Run(k3s, "python3", LISTENS + "until_told()\nopen('/out/x.csv', 'w').write('x')").start().until_it_listens()
+    tried = k3s.kubectl("-n", "outside", "exec", "outside", "--", "sh", "-c",
+                        f"if wget -q -T 3 -O /dev/null http://{run.pod()['status']['podIP']}:8080/ 2>/dev/null; then echo probe-connected; else echo probe-refused; fi")  # fmt: skip
+    expect("a pod outside does not reach it", "probe-refused" in tried and "probe-connected" not in tried, tried)
+    expect("while it listens", run.answers("end"))
+    run.until_collected().delete()
 
 
 def silence(k3s):
     run = Run(k3s, "python3", NOISE).start().until_collected()
-    expect("the outputs arrived", run.outputs() == {"x.csv": MARKER.encode()}, run.outputs())
+    expect("each write worked, and psql ended with the error of its statement", {name: json.loads(text) for name, text in run.outputs().items()} == {
+        "x.json": [MARKER, 0, 0, 0, 0, 1]}, run.outputs())  # fmt: skip
+    [ended] = run.pod()["status"]["initContainerStatuses"]
+    expect("the termination message is in the status of the pod", ended["state"]["terminated"].get("message") == f"{MARKER}\n", ended)
     expect("both logs are empty", run.logs() == "", run.logs())
     refused = Run(k3s, "psql", f"SELECT '{MARKER}'::int;").start()
     status = refused.until_over()
@@ -733,10 +836,11 @@ def not_allowed(k3s, what):
 
 
 def exact_limits(k3s):
-    code = LEAVES + "for n in range(9): write(f'{n}.json', 'x')\nwrite('a' + '_-' * 31 + 'z.csv', 'x' * (262144 - 9))\nos.chmod('/out/0.json', 0o400)"
+    code = LEAVES + "for n in range(9): write(f'{n}.json', f'{n}')\nwrite('a' + '_-' * 31 + 'z.csv', 'x' * (262144 - 9))\nos.chmod('/out/0.json', 0o400)"
     run = Run(k3s, "python3", code).start().until_collected()
     found = run.outputs()
-    expect("ten files of 256 KiB together arrive", len(found) == 10 and sum(map(len, found.values())) == 262144, {name: len(content) for name, content in found.items()})
+    expect("ten files of 256 KiB together arrive as they are", found == {f"{n}.json": f"{n}".encode() for n in range(9)} | {"a" + "_-" * 31 + "z.csv": b"x" * (262144 - 9)},
+           {name: len(content) for name, content in found.items()})  # fmt: skip
     run.judge()
     run.delete()
     every = bytes(range(256))
@@ -749,9 +853,11 @@ def exact_limits(k3s):
 def second_start(k3s):
     """Kubernetes can start a program twice, and a lost answer can make the controller create a Job twice."""
     said = f"SELECT 'a second {uuid.uuid4().hex}'"
-    run = Run(k3s, "python3", f"import subprocess\nsubprocess.run(['psql', '-Xc', {said!r}])\nopen('/out/x.csv', 'w').write('first')").start().until_collected()
+    run = Run(k3s, "python3", f"import subprocess\nsubprocess.run(['psql', '-Xc', {said!r}], check=True)\nopen('/out/x.csv', 'w').write('first')").start().until_collected()
     first, collected, evidence = run.outputs(), sql(k3s, f"SELECT * FROM airlock.collection WHERE writer_role = '{run.writer}'"), run.evidence()
     expect("the program ran", evidence.count(f"LOG:  statement: {said}\n") == 1)
+    status, output = k3s.run("kubectl", "create", "-f", "-", "--as", CONTROLLER, stdin=json.dumps(job(template(k3s)["spec"], run.execution, **run.given)))
+    expect("there is no second Job for an execution", status != 0 and "already exists" in output, output)
     run.start()
     status = run.until_over()
     expect("a second start of `run` ends with its claim", status[0] not in (0, None) and status[1] is None, status)
@@ -781,12 +887,26 @@ def failures(k3s):
         # A signal from inside does not reach process 1.
         expect("a program that fails is not collected", status == (expected, None) and run.left() == (1, 0, 0), (status, run.left()))
         run.delete()
-    # A process that stays behind ends with the first one, and cannot change a file under the collector.
-    behind = ("import subprocess\nopen('/out/x.csv', 'w').write('x')\n"
-              "subprocess.Popen(['sh', '-c', 'while :; do echo later > /out/x.csv; echo later > /out/y.csv; sleep 0.01; done'], start_new_session=True)\n"
-              "import time; time.sleep(1)\n")  # fmt: skip
-    run = Run(k3s, "python3", behind).start().until_collected()
-    expect("what is there at the end is collected", set(run.outputs()) == {"x.csv", "y.csv"}, run.outputs())
+
+
+def a_process_that_stays_behind(k3s):
+    """It ends with the first one, and cannot change a file under the collector."""
+    mark = f"behind-{uuid.uuid4().hex}"
+    behind = (f"import subprocess\nopen('/out/x.csv', 'w').write('first')\nsubprocess.Popen(['sh', '-c', 'until [ -e /tmp/end ]; do sleep 0.1; done; sleep 1;"
+              f" while :; do echo later > /out/x.csv; echo later > /out/y.csv; sleep 0.1; done', '{mark}'], start_new_session=True)\n"
+              "until_told()\nopen('/tmp/end', 'w').close()\n")  # fmt: skip
+
+    def is_left():
+        status, processes = k3s.run("ps", "-o", "args")
+        expect("the node lists its processes", status == 0 and "k3s" in processes, processes[-500:])
+        return mark in processes
+
+    run = Run(k3s, "python3", LISTENS + behind).start().until_it_listens()
+    expect("the process runs beside the program", is_left())
+    expect("the program is told to end", run.answers("end"))
+    run.until_collected()
+    expect("the process is gone while the collector is there", not is_left())
+    expect("the outputs are those of the program", run.outputs() == {"x.csv": b"first"}, run.outputs())
     run.delete()
 
 
@@ -837,6 +957,21 @@ def killed_collector(k3s):
     run.delete()
 
 
+def every_way_to_delete(k3s):
+    """The API server and the garbage collector set and remove finalizers of a Job, and the Job controller that of its pod."""
+    code = "open('/out/x.csv', 'w').write('x')"
+    for way in ("foreground", "orphan"):
+        run = Run(k3s, "python3", code).start().until_collected()
+        [name], pod_name = run.names, run.pod()["metadata"]["name"]
+        k3s.kubectl("-n", "tre-run", "delete", "job", name, f"--cascade={way}", "--wait=false")
+        run.until(f"the Job is gone, {way}", lambda: "NotFound" in k3s.run("kubectl", "-n", "tre-run", "get", "job", name)[1], seconds=60)  # noqa: B023
+        if way == "orphan":
+            run.until("the pod has no finalizer any more", lambda: "finalizers" not in run.pod()["metadata"], seconds=60)  # noqa: B023
+            expect("the pod is left, without an owner", "ownerReferences" not in run.pod()["metadata"] and run.ended() == (0, None), run.ended())
+            k3s.kubectl("-n", "tre-run", "delete", "pod", pod_name, "--wait=false")
+        run.until_gone()
+
+
 def nothing_was_said(k3s):
     """Not to Kubernetes: no event and no line of the node's log has a password, code or output of a run."""
     events = k3s.kubectl("-n", "tre-run", "get", "events", "-o", "json")
@@ -877,10 +1012,12 @@ def verify(image, cilium, archive, session):
         starting = pool.submit(start, k3s, manifests)
 
         # As it is shipped: nobody may create a Job, and the quota refuses even the pod as written.
-        k3s.until("the policies are in force", lambda deadline: "ValidatingAdmissionPolicy" in k3s.run(
-            "kubectl", "create", "--dry-run=server", "-f", "-", stdin=yaml.safe_dump(pod("x", "tre-run")), deadline=deadline)[1])  # fmt: skip
+        somebody = pod("x", "tre-run")
+        in_a_job = {"apiVersion": "batch/v1", "kind": "Job", "metadata": somebody["metadata"], "spec": {"template": {"spec": somebody["spec"]}}}
+        for kind, manifest in (("pods", somebody), ("jobs", in_a_job)):
+            k3s.until(f"the policy for {kind} is in force", lambda deadline: denied(k3s, manifest, f"ValidatingAdmissionPolicy 'tre-run-{kind}'", deadline))  # noqa: B023
         k3s.expect_quota(NOTHING)
-        written = job("as-written", template(k3s)["spec"])
+        written = job(template(k3s)["spec"])
         status, output = k3s.run("kubectl", "create", "-f", "-", "--as", CONTROLLER, stdin=yaml.safe_dump(written))
         expect("the controller has no right yet", status != 0 and "cannot create resource" in output, output)
         expect_refused(k3s, written, "exceeded quota: tre-run, requested: count/jobs.batch=1")
@@ -901,6 +1038,9 @@ def verify(image, cilium, archive, session):
         ):  # fmt: skip
             status, output = k3s.run("kubectl", "-n", "tre-run", "auth", "can-i", verb, resource, *(f"--subresource={name}" for name in part), "--as", CONTROLLER)
             expect(f"the controller cannot {verb} {resource} {part}", status != 0 and output.splitlines()[-1:] == ["no"], output)
+        k3s.apply([{"apiVersion": "v1", "kind": "PodTemplate", "metadata": {"name": "of-somebody", "namespace": "tre-run"}, "template": template(k3s)}])
+        status, output = k3s.run("kubectl", "-n", "tre-run", "get", "podtemplate", "of-somebody", "--as", CONTROLLER)
+        expect("the controller reads no other template", status != 0 and 'podtemplates "of-somebody" is forbidden' in output, output)
         refused = only_the_form_is_admitted(k3s)
         for kind in ("jobs", "pods"):
             # A comparison that the API server cannot check for its types would show here.
@@ -919,7 +1059,7 @@ def verify(image, cilium, archive, session):
         DATABASE[k3s.name] = k3s.kubectl("-n", "tre-data", "get", "service", "tre-postgres", "-o", "jsonpath={.spec.clusterIP}")
         # As a cloud has it. Newer versions copy these labels to a pod when it gets its node.
         k3s.kubectl("label", "nodes", "--all", "topology.kubernetes.io/zone=zone-1", "topology.kubernetes.io/region=region-1")
-        parts = [as_written, awkward_code, surroundings, silence, exact_limits, second_start, another_generation, failures, killed_launcher, killed_collector]
+        parts = [as_written, awkward_code, surroundings, nobody_reaches_a_run, every_way_to_delete, silence, exact_limits, second_start, another_generation, failures, a_process_that_stays_behind, killed_launcher, killed_collector]
         running = [pool.submit(part, k3s) for part in parts] + [pool.submit(not_allowed, k3s, what) for what in NOT_ALLOWED]
         errors = [error for error in (run.exception() for run in running) if error]
         if errors:
@@ -928,16 +1068,15 @@ def verify(image, cilium, archive, session):
 
         # After an upgrade of the chart that changes the template, the form before it is refused.
         k3s.kubectl("-n", "tre-run", "patch", "podtemplate", "tre-run", "-p", json.dumps({"template": {"spec": {"activeDeadlineSeconds": SECONDS + 1}}}))
-        after = job("as-written", template(k3s)["spec"])
+        after = job(template(k3s)["spec"])
         for before, now, kind in ((written, after, "jobs"), (as_pod(written), as_pod(after), "pods")):
-            k3s.until("the form before is refused", lambda deadline: f"ValidatingAdmissionPolicy 'tre-run-{kind}'" in k3s.run(
-                "kubectl", "create", "--dry-run=server", "-f", "-", stdin=yaml.safe_dump(before), deadline=deadline)[1], seconds=30)  # noqa: B023  # fmt: skip
+            reason = f"ValidatingAdmissionPolicy 'tre-run-{kind}' with binding 'tre-run-{kind}' denied request: the spec of the pod is not that of the PodTemplate"
+            k3s.until("the form before is refused", lambda deadline: denied(k3s, before, reason, deadline), seconds=30)  # noqa: B023
             k3s.kubectl("create", "--dry-run=server", "-f", "-", stdin=yaml.safe_dump(now))
         # Without the template, not even the pod as written.
         k3s.kubectl("-n", "tre-run", "delete", "podtemplate", "tre-run")
         for manifest in (after, as_pod(after)):
-            k3s.until("nothing is admitted without the template", lambda deadline: "no params found" in k3s.run(
-                "kubectl", "create", "--dry-run=server", "-f", "-", stdin=yaml.safe_dump(manifest), deadline=deadline)[1], seconds=30)  # noqa: B023  # fmt: skip
+            k3s.until("nothing is admitted without the template", lambda deadline: denied(k3s, manifest, "no params found", deadline), seconds=30)  # noqa: B023
     return (f"OK: {image.partition('@')[0]} with Cilium {cilium}: only a run as written is admitted ({refused['jobs']} other Jobs, {refused['pods']} other pods and"
             f" {running[0].result()} changes refused by the policies), and {len(running)} parts of runs hold.")  # fmt: skip
 
@@ -950,8 +1089,10 @@ def main():
     with tempfile.NamedTemporaryFile() as archive, ThreadPoolExecutor(len(VERSIONS)) as pool:
         session = stand_in(hub, postgres, archive.name)
         runs = [pool.submit(verify, *versions, archive.name, session) for versions in VERSIONS]
-        for versions, run in zip(VERSIONS, runs):
-            if error := run.exception():
+        # Both are over then, and make no more passwords.
+        errors = [run.exception() for run in runs]
+        for versions, run, error in zip(VERSIONS, runs, errors):
+            if error:
                 failed = 1
                 text = "".join(traceback.format_exception(error))
                 for password in PASSWORDS:

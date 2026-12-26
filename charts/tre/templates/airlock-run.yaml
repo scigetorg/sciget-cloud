@@ -171,9 +171,19 @@ spec:
         request.operation != 'CREATE' || (has({{ $pod }}.metadata.labels)
         && {{ $pod }}.metadata.labels.all(name, name in {{ concat (list "app" "tre-airlock/execution") $ofTheJobController | toJson }})
         && 'app' in {{ $pod }}.metadata.labels && {{ $pod }}.metadata.labels['app'] == params.template.metadata.labels['app']
-        && 'tre-airlock/execution' in {{ $pod }}.metadata.labels)
+        && 'tre-airlock/execution' in {{ $pod }}.metadata.labels
+        && {{ $pod }}.metadata.labels['tre-airlock/execution'].matches('^[0-9a-f]{32}$'))
       message: the pod has other labels than those of a run
+    # One that nobody removes would keep the object, with the code and two passwords, for good.
     {{- if eq $kind "jobs" }}
+    - expression: >-
+        request.operation != 'CREATE' || (object.metadata.?finalizers.orValue([]).size() == 0
+        && object.spec.template.metadata.?finalizers.orValue([]).size() == 0)
+      message: the Job or its pod has a finalizer
+    - expression: >-
+        request.operation != 'CREATE'
+        || object.metadata.name == 'run-' + object.spec.template.metadata.?labels[?'tre-airlock/execution'].orValue('')
+      message: the Job does not have the name of its execution
     # By their names, so that a field of a later version of Kubernetes is refused as well.
     - expression: >-
         request.operation != 'CREATE' || dyn(object.spec).all(name, name in ["activeDeadlineSeconds", "backoffLimit",
@@ -189,10 +199,19 @@ spec:
         && (!has(object.spec.completionMode) || object.spec.completionMode == 'NonIndexed')
         && (!has(object.spec.podReplacementPolicy) || object.spec.podReplacementPolicy == 'TerminatingOrFailed'))
       message: the Job does not run one pod once, within the deadline
+    {{- else }}
+    - expression: >-
+        request.operation != 'CREATE'
+        || object.metadata.?finalizers.orValue([]).all(name, name == 'batch.kubernetes.io/job-tracking')
+      message: the pod has another finalizer than that of the Job controller
     {{- end }}
     # The Job controller removes its finalizer, and the scheduler has set nodeName by then.
     - expression: request.operation != 'UPDATE' || object.spec == oldObject.spec
       message: the spec cannot be changed
+    - expression: >-
+        request.operation != 'UPDATE' || object.metadata.?finalizers.orValue([]).all(name,
+        name in oldObject.metadata.?finalizers.orValue([]))
+      message: a finalizer can only be removed
     {{- if eq $kind "pods" }}
     - expression: >-
         request.operation != 'UPDATE' || (object.metadata.?labels == oldObject.metadata.?labels

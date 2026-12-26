@@ -31,6 +31,17 @@ class NotAllowed(Exception):
 def read_outputs(path):
     """{name: content} of every file in the directory, or NotAllowed."""
     directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        return read_directory(directory)
+    finally:
+        os.close(directory)
+
+
+def read_directory(directory):
+    # Neither follows a link nor waits for the other end of a pipe.
+    def opener(name, _):
+        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+
     names = []
     with os.scandir(directory) as entries:
         for entry in entries:
@@ -42,14 +53,19 @@ def read_outputs(path):
     outputs, left = {}, MOST_BYTES
     for name in sorted(names):
         try:
-            # Neither follows a link nor waits for the other end of a pipe.
-            file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            # A buffer would read beyond what is asked of it.
+            opened = open(name, "rb", buffering=0, opener=opener)
         except OSError:
             raise NotAllowed from None
-        if not stat.S_ISREG(os.fstat(file).st_mode):
-            raise NotAllowed
-        with open(file, "rb") as opened:
-            content = opened.read(left + 1)
+        with opened:
+            found = os.fstat(opened.fileno())
+            # A second name is a link as well.
+            if not stat.S_ISREG(found.st_mode) or found.st_nlink != 1:
+                raise NotAllowed
+            content = b""
+            # One read may return less than there is.
+            while piece := opened.read(left + 1 - len(content)):
+                content += piece
         if not 0 < len(content) <= left:
             raise NotAllowed
         outputs[name] = content
