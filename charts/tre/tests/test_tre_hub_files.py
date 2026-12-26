@@ -86,11 +86,14 @@ def load():
         result.__dict__.update(attributes)
         return result
 
+    class InternalError_(Exception):
+        pass
+
     class LockNotAvailable(Exception):
         pass
 
     psycopg2 = module(
-        "psycopg2", sql=module("psycopg2.sql"), errors=module("psycopg2.errors", LockNotAvailable=LockNotAvailable)
+        "psycopg2", sql=module("psycopg2.sql"), errors=module("psycopg2.errors", LockNotAvailable=LockNotAvailable, InternalError_=InternalError_)
     )
     stubs = {
         "psycopg2": psycopg2,

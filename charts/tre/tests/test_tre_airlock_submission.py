@@ -211,7 +211,7 @@ class ControllerTest(unittest.TestCase):
     def test_the_numbers_are_those_of_the_contract(self):
         """A test with a clock of its own cannot see a wrong one."""
         for text, value in (
-            (r"It makes a pass every (\d+) seconds", controller.PASS_SECONDS), (r"at most (\d+) in a\s+pass", controller.ROWS_IN_A_PASS),
+            (r"makes a pass every (\d+) seconds", controller.PASS_SECONDS), (r"at most (\d+) in a\s+pass", controller.ROWS_IN_A_PASS),
             (r"32 KiB, (\d+) characters in a line", controller.LINE_LENGTH), (r"with a tab counted as (\d+)", controller.TAB_LENGTH),
         ):  # fmt: skip
             self.assertEqual(int(re.search(text, CONTRACT)[1]), value, text)

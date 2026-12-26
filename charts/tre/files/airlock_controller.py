@@ -17,7 +17,7 @@ import threading
 import time
 
 import psycopg2
-from airlock_runs import Reaper, session_of, sweep
+from airlock_runs import Reaper, sweep
 from tre_db import connect, role_prefix
 
 CONFIG = pathlib.Path("/etc/airlock-controller/config.json")
@@ -83,10 +83,6 @@ class Controller:
         # Open between two passes. Every statement is its own transaction, so when a call
         # has returned it is committed, and no snapshot is kept open.
         self.records = self.tre = None
-        # For the reaper. Set while no other controller was seen with the lock since this one had
-        # it, and which connection to the records got the lock.
-        self.at_work = threading.Event()
-        self.lock_holder = None
         # The submissions that stay for an operator, each logged once.
         self.refused = set()
 
@@ -114,11 +110,8 @@ class Controller:
                 cursor.execute("SELECT pg_try_advisory_lock(%s)", (CONTROLLER_LOCK,))
                 if not cursor.fetchone()[0]:
                     records.close()
-                    self.at_work.clear()
                     return False
-            self.lock_holder = session_of(records)
             self.records = records
-            self.at_work.set()
         with self.records.cursor() as records:
             self.fail_removed(records)
             self.tre = self.tre or self.connect("tre")
@@ -194,9 +187,9 @@ def main():
     loaded = CONFIG.read_bytes()
     controller = Controller(json.loads(loaded), read_passwords(os.environ), os.environ["AIRLOCK_DRAIN"] == "true")
     log.info("controller starts: drain=%s", controller.drain)
-    reaper = Reaper(controller.connect, lambda: controller.lock_holder, controller.settings["statementTimeout"])
-    threads = [threading.Thread(target=controller.run_forever, daemon=True),
-               threading.Thread(target=reaper.run_forever, args=(controller.at_work,), daemon=True)]  # fmt: skip
+    # The deadlines hold without the lock and without the records.
+    reaper = Reaper(lambda: controller.connect("tre"), controller.settings["statementTimeout"])
+    threads = [threading.Thread(target=loop, daemon=True) for loop in (controller.run_forever, reaper.run_forever)]
     for thread in threads:
         thread.start()
     # Neither ends by itself. Without one of them the process ends, and Kubernetes starts it again.

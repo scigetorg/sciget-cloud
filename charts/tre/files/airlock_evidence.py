@@ -175,6 +175,25 @@ def is_copy_of_a_query(statement):
     return False
 
 
+def read_json(plan):
+    """A plan as the server wrote it. Of two equal keys, nobody can say which one counts."""
+    def once(pairs):
+        found = dict(pairs)
+        if len(found) != len(pairs):
+            raise Refused("a plan has a key twice")
+        return found
+
+    return json.loads(plan, object_pairs_hook=once)
+
+
+def count(node, name):
+    found = node[name]
+    # Not isinstance: true is an int as well.
+    if type(found) is not int or found < 0:
+        raise Refused("a plan has a count that is no number")
+    return found
+
+
 def nodes(plan):
     """Every node of a plan, the top one first."""
     waiting = [plan]
@@ -186,7 +205,7 @@ def nodes(plan):
 
 def read_plan(text, plan):
     """What the reviewer sees of the statement `text`, whose plan this is."""
-    explained = json.loads(plan)
+    explained = read_json(plan)
     if explained["Query Text"] != text:
         raise Refused("a plan is of another statement")
     top = explained["Plan"]
@@ -194,6 +213,8 @@ def read_plan(text, plan):
     tables, functions = {}, {}
     for node in nodes(top):
         kind = node["Node Type"]
+        if not isinstance(kind, str) or not kind:
+            raise Refused("a plan has a node without a type")
         if kind == "ModifyTable":
             raise Refused("a statement changes data")
         if "Relation Name" in node:
@@ -205,7 +226,7 @@ def read_plan(text, plan):
             functions[node.get("Table Function Name")] = None
     returns = top.get("Output")
     return Statement(
-        text=text, rows=round(top["Actual Rows"] * top["Actual Loops"]), returns=None if returns is None else tuple(returns),
+        text=text, rows=count(top, "Actual Rows") * count(top, "Actual Loops"), returns=None if returns is None else tuple(returns),
         tables=tuple(tables), functions=tuple(functions))
 
 
@@ -257,7 +278,7 @@ def check_claim(statements, pod_uid):
     claim = CLAIM.fullmatch(text)
     if not claim or claim[1] != pod_uid:
         raise Refused("the run did not begin with its claim")
-    if len(plans) != 1 or not is_plan_of(claim, json.loads(plans[0])):
+    if len(plans) != 1 or not is_plan_of(claim, read_json(plans[0])):
         raise Refused("the claim did not succeed")
 
 
@@ -266,7 +287,7 @@ def is_plan_of(claim, explained):
     pod, generation, entrypoint, code = claim.groups()
     top = explained.get("Plan", {})
     return (explained.get("Query Text") == claim[0] and top.get("Node Type") == "Result" and "Plans" not in top
-            and top.get("Actual Rows") == top.get("Actual Loops") == 1
+            and count(top, "Actual Rows") == count(top, "Actual Loops") == 1
             and top.get("Output") == [f"airlock.start_run('{pod}'::uuid, {generation}, '{entrypoint}'::text, '{code}'::text)"])
 
 

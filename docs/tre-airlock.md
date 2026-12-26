@@ -407,13 +407,21 @@ other. The code of neither does. `PUBLIC` loses
 Run roles share the connections and the volume for temporary files with the sessions, under the same limits.
 
 **How long a role lives.** A reaper, a thread of the controller with its own
-connection, looks every 30 seconds, also while the main loop is busy. It
+connection to the TRE database, looks every 30 seconds, also while the main loop is busy. It
 
-- closes each `tre_r_` and `tre_w_` role that is past its deadline or whose execution is
-  not `running` in the records, also one that is disabled and still has a connection;
+- closes each `tre_r_` and `tre_w_` role that is past its deadline, and ends the connections of one that is
+  closed already;
 - ends what a run keeps going or open past the statement limit, with the hub's `cancel_overdue`;
 - drops a closed role an hour after its deadline, and in the same transaction its rows in `claim` and
   `collection`. Nothing else deletes these while the airlock is on.
+
+**The reaper asks nothing but the TRE database.** So every controller does these three things, with or without
+the [lock](#the-controller), and whether the records are up, slow or down, with the limit of its own
+configuration. They only end what is over already, so two controllers that do them at the same time have one
+outcome. The 30 seconds count from the start of a look, and after a longer one the next begins at once. For a
+role that somebody else holds, the reaper waits a few seconds, goes on to the next one, and tries again at the
+next look. A run that ended before its deadline is closed by the [sweep](#the-controller), because only the
+records can tell.
 
 While the controller is down, three limits still hold: the kubelet ends the pod at its deadline, the role
 accepts no new login after `VALID UNTIL`, and the network policy lets only the pod and sessions reach the
@@ -580,9 +588,14 @@ restart none of them exists. Loads are rare and announced, so this is the whole 
 - **At each start the bootstrap sets the login of `tre_owner`**: off, unless a load is open that
   was not closed. A restart in the middle of a load changes nothing.
 - An empty table gets an open generation, so the first load has to be closed too. Only the transaction in which
-  the bootstrap itself creates the test fixture, while the schemas `cdm` and `vocab` have no table or view but
-  its own `cdm.tre_metadata`, writes a generation that is sealed at once, as `generated-fixture`. Data that was
-  there before, also an older fixture or one table beside the new one, has to be closed by an operator.
+  the bootstrap itself creates the test fixture, while no load is open and the schemas `cdm` and `vocab` have no
+  table or view but its own `cdm.tre_metadata`, writes a generation that is sealed at once, as
+  `generated-fixture`. That table is its own only when the bootstrap's role owns it, with the columns and no other keys
+  than the bootstrap writes. Data that was there before, also an older fixture or one table beside the new one, has
+  to be closed by an operator.
+- **A seal is not checked again later.** A volume that got its seal from a version before this rule, or that went
+  back to the version of unit 3, in which `tre_owner` can always log in, and forward again, keeps that seal. If the
+  data may have changed in between, an operator opens and closes a new load before exports go on.
 - **What is missing stops everything.** Without a sealed newest generation there is nothing to
   reserve and nothing to claim. The class stands in the generation itself, so it can be neither
   missing nor there twice. If it is not the one that the chart permits, exports wait. That also
@@ -713,6 +726,7 @@ A message of the simple query protocol, with one statement:
 - **No Unicode escapes.** `U&`, in either case, with a quote directly behind it fails anywhere in the text of
   the statement, also inside a literal or a comment. Such a name does not show what it names, neither to a
   reader nor to the [flags](#flags).
+- **A plan that is plain.** No key twice in one object, a type for each node, and whole numbers as counts.
 - **Nothing changes data.** The claim is the only write of the reader role, and a function does it.
   The role has no right to insert, update or delete anywhere, so an attempt is an error. A
   `ModifyTable` in a plan fails too, also inside a `WITH`.
@@ -1242,16 +1256,25 @@ keeps them outside the database: the bootstrap creates them before the restore.
 ## The controller
 
 One process, `replicas: 1` with `Recreate`. It holds an advisory lock in the airlock's
-database, so a second one does nothing. It makes a pass every 10 seconds, and has the
-[reaper](#database-roles) as a second thread:
+database. **A controller without the lock takes nothing in, starts nothing and sweeps nothing.** What every
+controller does, with the lock or without it, is to enforce deadlines and the statement limit: that is the
+[reaper](#database-roles), a second thread. The one with the lock makes a pass every 10 seconds:
 
 1. **Sweep.** For every Job in `tre-run`, every row in `output` and every open run role that belongs to no
-   `running` execution, it closes the roles first and then deletes Job and row.
+   `running` execution, it closes the roles first and then deletes Job and row. It lists what there is, then
+   reads the records in this pass, on the connection that holds the lock. It also closes every run role past its
+   deadline.
 2. **Take in** the submissions, then ask for the budget to be reset.
 3. **Start** exports while the limits allow and the newest generation is sealed. The oldest waiting
    export whose requester has no run goes first.
 4. **Finish** at most one run. So a long reading of the log delays the others by its
    timeout and no more.
+
+**After a handoff, the sweep of the former holder may finish the batch that it read**, beside the controller that
+has the lock now. This is allowed, because no check in one database can bind a write in the other. Two rules
+make it harmless: an execution that has ended never runs again, and the name of a role is never used twice. The
+batch has only what was there before the records were read, so nothing of a run that the next holder starts is
+in it. The same closes and deletes by two controllers have one outcome.
 
 **A run is over** when its row in `collection` is there and the writer role has no connection any
 more, when its Job has ended or is gone, or when its deadline has passed. That `run` ended with status
@@ -1457,7 +1480,8 @@ The unit that needs a change makes it, in the chart and in `docs/tre-hub.md`:
   test 6 expects one table that a session can insert into and not read.
 - **The hub** has a second OAuth service, and researchers get one more scope.
 - **The database bootstrap** creates the schema `airlock` with the tables, functions and roles of this page,
-  seals a closed load and its own fixture, and sets the login of `tre_owner` as under [The data](#the-data).
+  seals a closed load, and its own fixture where there was no other data, and sets the login of `tre_owner`, as
+  under [The data](#the-data).
   `roles.sql` no longer gives that login by itself.
 - **With the airlock off**, the bootstrap takes the login of `tre_airlock` and the membership of
   `tre_submitter` from every session role, closes and drops every run role, and empties
@@ -1561,6 +1585,8 @@ the previous unit left, with the airlock on, and uses the grants of the chart. A
   a repeated and an empty close, a second open, a restart in the middle, the first generation with and without
   the fixture and with data from before, a claim before the seal, and beside an open in both orders. **A second
   launcher** whose login waits while the role is closed, its rows are swept and the role is dropped.
+  **Two controllers** that close and drop the same roles at once; one without the lock, or without the records,
+  which keeps the deadlines and sweeps nothing; a handoff in the middle of a sweep; a role that somebody holds.
   **Evidence**, against the real log: every supported and refused statement, a rotation, a first file that is
   gone, a cut line, a crash and a restart of the server, 100 MB of foreign traffic, 1000 refused logins by
   another session, and no copy of a statement in the log after ten readings.
@@ -1728,7 +1754,9 @@ that first.**
 
 3. Sync `tre`. **The hub and the TRE database restart**, so choose a time without sessions.
 4. If a load is open, close it, see [Load data](#load-data). A test fixture that this start created is sealed
-   already. Until a generation is sealed, no export starts.
+   already only if there was no other table or view in `cdm` and `vocab` and no load was open. Until the newest
+   generation is sealed, no export starts. If the data may have changed since an older seal, open and close a
+   new load, see [The data](#the-data).
 5. Make a new backup, also when there are older ones. It ends well only after its note is on record:
 
    ```bash

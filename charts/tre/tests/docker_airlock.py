@@ -47,7 +47,7 @@ class Airlock:
         done = subprocess.run(
             ["docker", "run", "--rm", "--network", "none", *self.server_args(data), *names, "--entrypoint", "bash", self.image,
              "/opt/airlock-postgres/bootstrap.sh"],
-            env=os.environ | env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
+            env=os.environ | env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=DEADLINE,
         )  # fmt: skip
         self.logs += done.stdout
         return done.returncode, done.stdout

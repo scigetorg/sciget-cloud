@@ -87,9 +87,34 @@ class ParserTest(unittest.TestCase):
                 {"Node Type": "Hash Join", "Plans": [scan, scan | {"Schema": "vocab", "Relation Name": "concept"}, scan]},
                 {"Node Type": "Function Scan", "Schema": "pg_catalog", "Function Name": "generate_series"}, {"Node Type": "Function Scan", "Alias": "x"},
                 {"Node Type": "Table Function Scan", "Table Function Name": "xmltable"}, {"Node Type": "CTE Scan", "CTE Name": "a"}],
-        }), *query("SELECT y", Output=None, **{"Actual Rows": 0.4})).judge()  # fmt: skip
+        }), *query("SELECT y", Output=None, **{"Actual Rows": 0})).judge()  # fmt: skip
         self.assertEqual(found, [
             Statement("SELECT x", 24, ("a", "count(*)"), ("cdm.person", "vocab.concept"), ("pg_catalog.generate_series", None, "xmltable")), Statement("SELECT y", 0)])
+
+    def test_a_plan_that_no_server_writes(self):
+        """In the claim and in a query. Python takes true for 1, and the last one of two equal keys."""
+        number, other = "a plan has a count that is no number", "the claim did not succeed"
+        for name in ("Actual Rows", "Actual Loops"):
+            for value in (True, False, 1.0, "1", None, -1, [1]):
+                self.assert_refused(number, Log(*query("SELECT 1", **{name: value})))
+                log = Log()
+                log.records[2]["message"] = claimed(**{name: value})[1]
+                self.assert_refused(number, log)
+        self.assertEqual(Log(*query("SELECT 1", **{"Actual Rows": 3, "Actual Loops": 2})).judge()[0].rows, 6)
+        for kind in ("", None, 1, True, ["Result"]):
+            for top in ({"Node Type": kind}, {"Plans": [TOP | {"Node Type": kind}]}):
+                self.assert_refused("a plan has a node without a type", Log(*query("SELECT 1", **top)))
+            log = Log()
+            log.records[2]["message"] = claimed(**{"Node Type": kind})[1]
+            self.assert_refused(other, log)
+        twice = "a plan has a key twice"
+        for key, before in (('"Query Text"', '"Query Text": "SELECT 2", '), ('"Node Type"', '"Node Type": "ModifyTable", '), ('"Actual Rows"', '"Actual Rows": 1, ')):
+            for place, message in ((2, claimed()[1]), (6, plan("SELECT 1")), (6, plan("SELECT 1", Plans=[TOP]))):
+                log = Log(*query("SELECT 1"))
+                # The last one, which is in the deepest node.
+                start, end = message.rsplit(key, 1)
+                log.records[place]["message"] = start + before + key + end
+                self.assert_refused(twice, log)
 
     def test_statements_are_listed_by_their_place_in_the_log(self):
         """Two connections at the same time. Each plan belongs to the statement before it in its own connection."""

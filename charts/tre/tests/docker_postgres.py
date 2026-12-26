@@ -10,12 +10,23 @@ from dataclasses import dataclass
 CHART = pathlib.Path(__file__).resolve().parents[1]
 
 
-def docker(*args, **kwargs):
+# Seconds for one docker command. The longest are the scripts of verify_postgres.py.
+DOCKER_DEADLINE = 300
+
+
+def docker(*args, timeout=DOCKER_DEADLINE, **kwargs):
     """Run docker and return its output, stderr included."""
     return subprocess.run(
         ["docker", *map(str, args)],
-        text=True, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs,
+        text=True, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout, **kwargs,
     ).stdout  # fmt: skip
+
+
+def clean_up(*commands):
+    """Each of these docker commands, whatever becomes of the others."""
+    for command in commands:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            subprocess.run(["docker", *command], capture_output=True, check=False, timeout=60)
 
 
 def make_readable(root):
@@ -109,5 +120,4 @@ def postgres(image, passwords, audit_size="128m"):
             wait_until_ready(run)
             yield Server(run, run, files, environment, log, data, audit, temp, socket, bootstrap, start)
         finally:
-            for command in (["rm", "-fv", run, f"{run}-hold"], ["volume", "rm", data, audit, temp, tls, socket], ["network", "rm", run]):
-                subprocess.run(["docker", *command], capture_output=True, check=False)
+            clean_up(["rm", "-fv", run, f"{run}-hold"], ["volume", "rm", data, audit, temp, tls, socket], ["network", "rm", run])

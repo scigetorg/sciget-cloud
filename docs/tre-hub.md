@@ -260,7 +260,8 @@ and has no setting that forbids either:
 
   The hub does all of this for the runs of the airlock too: one of them could hold back what
   the sessions wait for. The airlock's controller does the same for the runs alone, except for
-  the queue of `NOTIFY`. So while the hub is down, their statements, transactions and cursors
+  the queue of `NOTIFY`. Every controller does it, also one that waits for another or has no connection to
+  the airlock's records. So while the hub is down, their statements, transactions and cursors
   still end.
 
   `SET` works in a session as usual. `ALTER ROLE CURRENT_USER SET` works too, but
@@ -1105,8 +1106,12 @@ A load can be open already, as after the airlock was turned on. Then the first c
 prints its number, and you leave the second one out. The restart ends the connections of
 all sessions, so announce it. It is needed: closing the load stops new logins, and only the
 restart ends those that are there. The restart then seals the load with the class in
-`tre.dataClassification`. A test fixture that the database makes itself, while no load is
-open, is sealed already.
+`tre.dataClassification`. A test fixture that the database makes itself is sealed already
+only if no load was open and `cdm` and `vocab` had no other table or view. Otherwise you close the load.
+
+If the data may have changed while an older version of the chart ran, for example after a
+rollback, the seal from before says nothing about it. Then open and close a new load before
+exports go on.
 
 ### Check a change
 

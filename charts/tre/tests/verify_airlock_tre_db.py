@@ -27,7 +27,7 @@ from unittest import mock
 
 import live_check
 from docker_airlock import airlock_postgres
-from docker_postgres import CHART, docker, make_readable, postgres, wait_until_ready
+from docker_postgres import CHART, clean_up, docker, make_readable, postgres, wait_until_ready
 from tre_render import VALID_VALUES, render
 
 sys.path.insert(0, str(CHART / "files"))
@@ -52,6 +52,18 @@ def check(what, passed, found=""):
 
 # Seconds for airlock_run_cases.py, and for one client of a database. Beyond them the part has failed.
 DEADLINE, CLIENT_DEADLINE = 400, 90
+
+
+def line_of(process, seconds=30):
+    """The next line that it writes, or the part of it that came until then."""
+    deadline, found = time.monotonic() + seconds, b""
+    # Byte by byte from the pipe itself, so that nothing is left in a buffer of Python.
+    while not found.endswith(b"\n") and select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+        byte = os.read(process.stdout.fileno(), 1)
+        if not byte:
+            break
+        found += byte
+    return found.decode()
 
 
 def later(condition, seconds=40):
@@ -90,7 +102,7 @@ class Installation:
         """(exit status, output) of the init container, with some variables changed or, with None, left out."""
         env = dict(line.split("=", 1) for line in self.tre.settings.read_text().splitlines()) | changes
         self.tre.settings.write_text("".join(f"{key}={value}\n" for key, value in env.items() if value is not None))
-        done = subprocess.run(["docker", "run", *map(str, self.tre.bootstrap)], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+        done = subprocess.run(["docker", "run", *map(str, self.tre.bootstrap)], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=CLIENT_DEADLINE)
         return done.returncode, done.stdout
 
     def replace(self, settings):
@@ -144,7 +156,7 @@ class Installation:
         try:
             holder.stdin.write(f"SET application_name = 'holder'; {begin}; {sql};\n")
             holder.stdin.flush()
-            said = holder.stdout.readline() if select.select([holder.stdout], [], [], 30)[0] else "nothing"
+            said = line_of(holder)
             if said != "held\n":
                 raise AssertionError(f"the transaction that should wait said {said!r}")
             yield end
@@ -153,7 +165,7 @@ class Installation:
                 # Its client in the container does not end with this one.
                 holder.kill()
                 self.psql("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'holder'")
-            holder.wait()
+            holder.wait(timeout=30)
 
     def answer(self, sql):
         """(exit status, output) of the superuser's psql."""
@@ -184,7 +196,7 @@ class Installation:
         """Run a script with the hub's own broker, and return its last line as JSON."""
         password = dict(line.split("=", 1) for line in self.off.splitlines())["TRE_BROKER_PASSWORD"]
         done = subprocess.run(["docker", "exec", "-i", "-e", "BROKER", self.hub, "python3", "-B", "-"], input=BROKER + textwrap.indent(script, "    ") + "\nasyncio.run(main())\n",
-                              env=os.environ | {"BROKER": password}, text=True, capture_output=True, check=False)  # fmt: skip
+                              env=os.environ | {"BROKER": password}, text=True, capture_output=True, check=False, timeout=CLIENT_DEADLINE)  # fmt: skip
         if done.returncode:
             raise AssertionError(done.stderr)
         return json.loads(done.stdout.splitlines()[-1])
@@ -235,7 +247,7 @@ class Installation:
             ["docker", "create", "--name", container, "--network", self.tre.network, "--restart", restart, "--user", "1000:1000", "--cap-drop", "ALL",
              "--read-only", "--security-opt", "no-new-privileges", *(arg for key in env for arg in ("-e", key)),
              "-v", f"{self.files}:/etc/airlock-controller:ro", "--entrypoint", "python3", self.images["hub"], "/etc/airlock-controller/airlock_controller.py"],
-            env=os.environ | env, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)  # fmt: skip
+            env=os.environ | env, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=CLIENT_DEADLINE)  # fmt: skip
         docker("network", "connect", self.airlock.name, container)
         docker("start", container)
 
@@ -285,18 +297,17 @@ class Installation:
                  *(arg for key in env for arg in ("-e", key)), "-v", f"{self.tre.socket}:/var/run/postgresql", "-v", f"{self.tre.audit}:/var/log/tre-audit",
                  "-v", f"{self.airlock.volume('run')}:/run/records", "-v", f"{self.tre.files}:/files:ro", "--entrypoint", "python3", self.images["hub"],
                  "-B", "/files/airlock_run_cases.py", part],
-                env=os.environ | env, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)  # fmt: skip
+                env=os.environ | env, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=CLIENT_DEADLINE)  # fmt: skip
             docker("network", "connect", self.airlock.name, name)
             done = subprocess.run(["docker", "start", "-a", name], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=DEADLINE)
         finally:
-            subprocess.run(["docker", "rm", "-fv", name], capture_output=True, check=False)
+            clean_up(["rm", "-fv", name])
         print(done.stdout, end="", flush=True)
         failed = [line for line in done.stdout.splitlines() if line.startswith("FAIL")]
         check(f"every case of airlock_run_cases.py for {part} passed", done.returncode == 0 and not failed, f"exit status {done.returncode}")
 
     def close(self):
-        for name in [self.hub, self.desktop, *self.controllers.values()]:
-            subprocess.run(["docker", "rm", "-fv", name], capture_output=True, check=False)
+        clean_up(["rm", "-fv", self.hub, self.desktop, *self.controllers.values()])
 
 
 BROKER = """
@@ -885,6 +896,26 @@ def unusual_rows(there, sessions):
     there.stop_controller()
 
 
+def roles_of_a_run(there, until):
+    """Both roles of a run that the records do not know, as tre_airlock makes them. Returns their digits."""
+    execution = secrets.token_hex(16)
+    status, output = there.as_controller("BEGIN;" + "".join(
+        f" CREATE ROLE tre_{kind}_{execution} LOGIN VALID UNTIL '{until}'; GRANT {groups} TO tre_{kind}_{execution};"
+        for kind, groups in (("r", "tre_reader, tre_runner"), ("w", "tre_run_writer"))) + " COMMIT")  # fmt: skip
+    if status:
+        raise AssertionError(output)
+    return execution
+
+
+def roles_left(there, execution):
+    """How many of them there are, and how many can log in."""
+    return there.psql(f"SELECT count(*), count(*) FILTER (WHERE rolcanlogin) FROM pg_roles WHERE rolname ~ '^tre_[rw]_{execution}$'")
+
+
+def just_expired(there):
+    return there.psql("SELECT now() - interval '1 min'")
+
+
 def crash(there, sessions):
     submit(there, sessions["dave"], "SELECT 'crash'")
     # Somebody holds the row, so that the controller cannot delete it.
@@ -909,6 +940,12 @@ def outages(there, sessions):
           later(lambda: "pass ended, trying again: OperationalError\n" in there.log()), there.log())  # fmt: skip
     time.sleep(3)
     check("and nothing is taken from the TRE database", there.waiting() == 1)
+    there.stop_controller()
+    late, old, goes_on = (roles_of_a_run(there, until) for until in (just_expired(there), "2020-01-01", "2100-01-01"))
+    there.start_controller()
+    done = later(lambda: (roles_left(there, late), roles_left(there, old)) == ("2|0", "0|0"), 15)
+    check("a controller that starts without the records closes and drops what is past its deadline", done, (roles_left(there, late), roles_left(there, old), there.log()))
+    check("and leaves other runs and the submissions", (roles_left(there, goes_on), there.waiting()) == ("2|2", 1), (roles_left(there, goes_on), there.log()))
     there.airlock.start()
     check("when they are back, it goes on", all_taken(there) and there.exports("s.requester = 'dave'")[-1][3] == "SELECT 'outage'", there.log())
     docker("stop", there.tre.name)
@@ -937,6 +974,18 @@ def second_controller(there, sessions):
     all_taken(there)
     time.sleep(3)
     check("and does nothing, also not again and again in the log", there.log("second").count("\n") == 2 and "taken in" not in there.log("second"), there.log("second"))
+    # The first one keeps its connection and the lock, and does nothing any more.
+    docker("pause", there.controllers["controller"])
+    late, old, goes_on = (roles_of_a_run(there, until) for until in (just_expired(there), "2020-01-01", "2100-01-01"))
+    there.psql(f"INSERT INTO airlock.output VALUES ('tre_w_{goes_on}', 'x', 'x')")
+    submit(there, sessions["dave"], "SELECT 'nobody'")
+    done = later(lambda: (roles_left(there, late), roles_left(there, old)) == ("2|0", "0|0"), 15)
+    check("without the lock, it still closes and drops what is past its deadline", done, (roles_left(there, late), roles_left(there, old), there.log("second")))
+    time.sleep(3)
+    found = roles_left(there, goes_on), there.psql(f"SELECT count(*) FROM airlock.output WHERE writer_role = 'tre_w_{goes_on}'"), there.waiting()
+    check("it takes nothing in, and leaves to the other one what only the records can tell", found == ("2|2", "1", 1), found)
+    docker("unpause", there.controllers["controller"])
+    check("which sweeps when it goes on", later(lambda: roles_left(there, goes_on) == "2|0") and all_taken(there), there.log())
     there.stop_controller(how="kill")
     submit(there, sessions["dave"], "SELECT 'the second'")
     check("when the first is gone, it takes over", all_taken(there) and "submission taken in" in there.log("second"), there.log("second"))
@@ -1199,12 +1248,35 @@ def loads(there):
         there.turn(there.on)
         check(f"a fixture beside {what} from before leaves a load open", there.psql(has_fixture) == "t" and state() == ("1|||t", True), state())
         refused("a claim on that", "P0001", claim(1))
+    # The bootstrap's own table is no data, but one in its place is, and so is what somebody added to its own.
+    own_table = f"{empty}; CREATE SCHEMA cdm; CREATE SCHEMA vocab; CREATE TABLE cdm.tre_metadata (key text PRIMARY KEY, value text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())"
+    before = there.off.replace("TRE_TEST_FIXTURE=true", "TRE_TEST_FIXTURE=false")
+    there.psql(empty)
+    there.turn(before)
+    replaced = f"DROP TABLE cdm.tre_metadata; {own_table.rsplit('; ', 1)[1]}; INSERT INTO cdm.tre_metadata VALUES ('source', 'a loader wrote this')"
+    status, output = there.login("tre_owner", owner, replaced)
+    check("before the airlock, a loader puts a table of its own in the place of tre_metadata", status == 0, output)
+    check("a first start with the airlock that fails", there.fails_late(there.on, "airlock.sql"))
+    there.turn(there.on)
+    kept = there.psql("SELECT pg_get_userbyid(relowner), (SELECT string_agg(key, ' ' ORDER BY key) FROM cdm.tre_metadata) FROM pg_class WHERE oid = 'cdm.tre_metadata'::regclass")
+    check("the next one keeps that table", kept == "tre_owner|data_classification source test_fixture", kept)
+    check("and leaves a load open beside it", there.psql(has_fixture) == "t" and state() == ("1|||t", True), state())
+    refused("a claim on that", "P0001", claim(1))
+    for what, other in (("with another owner", "ALTER TABLE cdm.tre_metadata OWNER TO tre_owner"), ("with a row more", "INSERT INTO cdm.tre_metadata VALUES ('source', 'x')"),
+                        ("with a column more", "ALTER TABLE cdm.tre_metadata ADD source text"), ("with a column of another type", "ALTER TABLE cdm.tre_metadata ALTER value TYPE varchar")):  # fmt: skip
+        there.psql(f"{own_table}; {other}")
+        there.turn(there.on)
+        check(f"a fixture beside a tre_metadata {what} leaves a load open", there.psql(has_fixture) == "t" and state() == ("1|||t", True), state())
     there.seal()
     check("until an operator closes it", state() == ("1|data|synthetic-and-open-only|f", False) and claim(1)[0] == 0, state())
     there.psql("DROP SCHEMA cdm, vocab CASCADE; CREATE SCHEMA cdm; CREATE SCHEMA vocab; CREATE TABLE cdm.measurement AS SELECT 1 AS measurement_id")
     there.turn(there.on)
     check("one that comes after a generation that was sealed opens the next one", there.psql(has_fixture) == "t" and state() == ("1|data|synthetic-and-open-only|t\n2|||t", True), state())
     refused("a claim on the older one", "P0001", claim(1))
+    there.psql(empty)
+    there.turn(before)
+    there.turn(there.on)
+    check("the table that the bootstrap made at an earlier start is no other data", state() == ("1|generated-fixture|synthetic-and-open-only|f", False), state())
     there.psql(empty)
     check("a start that fails after the fixture", there.fails_late(there.on, "airlock.sql"))
     check("leaves neither the fixture nor a generation", there.psql("SELECT to_regclass('cdm.person'), to_regnamespace('airlock')") == "|")
@@ -1235,7 +1307,7 @@ def with_psql(there):
     def evidence(script):
         """The log of a run of this program, whose pod is the container of a session, and the judgement of it."""
         there.files.mkdir(exist_ok=True)
-        execution, mark, pod = secrets.token_hex(16), secrets.token_hex(16), str(uuid.uuid4())
+        execution, pod = secrets.token_hex(16), str(uuid.uuid4())
         password = secrets.token_hex(16)
         there.as_controller(f"BEGIN; CREATE ROLE tre_r_{execution} LOGIN PASSWORD '{password}'; GRANT tre_reader, tre_runner TO tre_r_{execution};"
                             + "".join(f" ALTER ROLE tre_r_{execution} SET auto_explain.{setting};" for setting in ("log_format = 'json'", "log_verbose = on", "log_timing = off", "log_analyze = on"))
@@ -1257,6 +1329,8 @@ def with_psql(there):
         address = there.as_controller("SELECT host(client_addr) FROM pg_stat_activity WHERE pid = pg_backend_pid()")[1]
 
         def complete():
+            # A new mark each time: what is written after a mark is not in the evidence that ends with it.
+            mark = secrets.token_hex(16)
             there.as_controller(f"SELECT 'airlock end {execution} {mark}'")
             status, output = there.as_controller(f"SELECT airlock.run_log('{execution}', '{file}', '{mark}', '{{192.0.2.1}}')")
             return status == 0 and output.count("LOG:  disconnection") == output.count("LOG:  connection authorized") == 3 and output

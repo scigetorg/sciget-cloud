@@ -173,15 +173,17 @@ def create_statements(role, verifier, valid_until, connections, groups, settings
     ]
 
 
-def disable_role(cursor, role):
+def disable_role(cursor, role, lock_seconds=None):
     """Refuse new logins, end the connections, and fail if one is left.
+
+    `lock_seconds` is how long to try for the lock on the role, LOCK_SECONDS without it.
 
     A login that takes longer than SETTLE_SECONDS to appear, as with
     post_auth_delay, which every client may set, is left to the reaper:
     the role stays disabled, so it is ended there as "still connected".
     """
     terminate = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s"
-    lock_deadline = time.monotonic() + LOCK_SECONDS
+    lock_deadline = time.monotonic() + (LOCK_SECONDS if lock_seconds is None else lock_seconds)
     while True:
         # A session that changed its own password and did not commit holds
         # the lock on its role. Ending it frees the lock, so do that first
@@ -191,7 +193,9 @@ def disable_role(cursor, role):
         try:
             cursor.execute("SET LOCAL lock_timeout = '500ms'")
             cursor.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(role)))
-        except psycopg2.errors.LockNotAvailable:
+        except (psycopg2.errors.LockNotAvailable, psycopg2.errors.InternalError_):
+            # The second one is "tuple concurrently updated": the lock came, after somebody
+            # else had changed the role.
             cursor.connection.rollback()
             if time.monotonic() > lock_deadline:
                 raise RuntimeError(f"{role} is locked by another transaction") from None
