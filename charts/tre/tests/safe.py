@@ -3,16 +3,20 @@
 Every script that has one of these at hand prints through `line`, `trace` and `log_lines` only. Of a
 text they show its length and a short hash, so that two of them can be compared, and the SQLSTATEs in
 it. As it is they show only what is written in the chart's own programs (a reason, a detail, the name
-of a field), a UUID, the name of a role, numbers and the types of errors. What Python itself writes
-before `catch_all` ran, or a program that a script starts, goes to stderr: who starts a script reads
-that apart, and shows its length.
+of a field), a UUID, the name of a role, numbers and the types of errors.
+
+A script that starts another one gives it a mark (`marked`). `write` puts it before each line, and
+`passed_on` lets only those lines through. Of all else, such as what Python itself writes before
+`catch_all` ran, or a program that the script starts, on stdout or stderr, it shows the length.
 """
 
 import ast
 import datetime
 import hashlib
+import os
 import pathlib
 import re
+import secrets
 import sys
 import threading
 
@@ -26,6 +30,7 @@ SQLSTATE = re.compile(r"\b(?:ERROR|FATAL|PANIC):  ([0-9A-Z]{5}):", re.ASCII)
 KNOWN = ("NotFound", "Forbidden", "exceeded quota", "ValidatingAdmissionPolicy", "violates PodSecurity", "AlreadyExists", "Conflict", "is invalid", "timed out",
          "Unable to connect", "connection refused", "No such container", "executable file not found")  # fmt: skip
 MOST = 40
+MARK = "TRE_SAFE_MARK"
 
 
 class Plain(str):
@@ -164,7 +169,8 @@ def line(what, passed, found=""):
 
 def write(*lines):
     """In one piece, because several threads write at the same time."""
-    sys.stdout.write("".join(f"{line}\n" for line in lines))
+    mark = os.environ.get(MARK, "")
+    sys.stdout.write("".join(f"{mark}{part}\n" for line in lines for part in line.split("\n")))
     sys.stdout.flush()
 
 
@@ -178,6 +184,19 @@ def catch_all():
     threading.excepthook = lambda given: failed(given.exc_value) if given.exc_value else None
 
 
-def outcome(name, status, said, complaints):
-    """The lines about a script that ended: what it printed through this file, and of the rest how much it was."""
-    return [*said.splitlines(), *([f"     {name} ended with {status}, and stderr has {shown(complaints)}"] if status or complaints else [])]
+def marked():
+    """The variable for the environment of a script that another one starts, with a value for this one start."""
+    return {MARK: f"{secrets.token_hex(8)} "}
+
+
+def passed_on(said, given):
+    """(the lines that a script with this mark wrote through this file, all else of what it said)"""
+    lines, mark = said.splitlines(), given[MARK]
+    return [line.removeprefix(mark) for line in lines if line.startswith(mark)], "\n".join(line for line in lines if not line.startswith(mark))
+
+
+def outcome(name, status, said, complaints, given):
+    """(the lines about a script that ended, whether it ended well and wrote nothing past this file)"""
+    lines, past = passed_on(said, given)
+    good = status == 0 and not past and not complaints
+    return [*lines, *([] if good else [f"     {name} ended with {status}, past safe.py it wrote {shown(past)}, and on stderr {shown(complaints)}"])], good

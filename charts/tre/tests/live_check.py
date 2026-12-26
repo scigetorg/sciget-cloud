@@ -613,7 +613,8 @@ def probe_answer(status, out, error):
     try:
         return json.loads(out)
     except ValueError:
-        raise CannotCheck(f"the probe in the session printed no JSON but {out[:200]!r}") from None
+        # Not what it is: a part of an answer can be a part of what somebody submitted.
+        raise CannotCheck(f"the probe in the session printed no JSON but {len(out)} characters") from None
 
 
 def was_blocked(outcome):
@@ -1332,9 +1333,9 @@ def check_identity_labels(report, pods, providers, labels):
     return all(right)
 
 
-def airlock_controller():
+def airlock_controller(ask=None):
     """The container of the airlock's controller, as its Deployment has it, or None while the airlock is off."""
-    for deployment in get("deployments.apps", "-n", "tre-airlock"):
+    for deployment in (ask or get)("deployments.apps", "-n", "tre-airlock"):
         if deployment["metadata"]["name"] == "airlock-controller":
             [container] = deployment["spec"]["template"]["spec"]["containers"]
             return container
@@ -1707,6 +1708,12 @@ def check_database(report, session, user, limits, marker):
 INSERTED, SPENT = "inserted", "the budget is used up"
 
 
+def about(answer):
+    """An answer of the session's psql without what it says: a right that the session should not have shows the code of other people."""
+    out, error = answer["out"], answer["error"]
+    return f"status {answer['status']}, SQLSTATE {sql_state(error) or 'none'}, {len(out.splitlines())} lines of output, {len(error.splitlines())} of errors"
+
+
 def try_to_submit(session, statement):
     """(INSERTED, SPENT or, for anything else, None; the answer). It is rolled back, but it counts for the budget."""
     [answer] = session.sql(statement)
@@ -1723,7 +1730,7 @@ def until_the_budget_is_back(session, insert, began):
         outcome, answer = try_to_submit(session, insert)
         seconds = time.monotonic() - began
         if outcome != SPENT or seconds >= BUDGET_IS_BACK:
-            return outcome == INSERTED and seconds <= BUDGET_IS_BACK, f"after {seconds:.0f} s: {answer}"
+            return outcome == INSERTED and seconds <= BUDGET_IS_BACK, f"after {seconds:.0f} s: {about(answer)}"
 
 
 def check_submission(report, session, marker):
@@ -1733,14 +1740,17 @@ def check_submission(report, session, marker):
         report.skip("the session can submit to the airlock, and nothing else there", "the airlock is off")
         return
     drain = [entry.get("value") for entry in controller.get("env") or [] if entry["name"] == "AIRLOCK_DRAIN"]
-    known = report.check("the controller is told once whether to drain", drain in (["true"], ["false"]), drain)
+    known = report.check("the controller is told once whether to drain", drain in (["true"], ["false"]), f"{len(drain)} times, or to do something else")
 
     [rights] = session.sql(AIRLOCK_RIGHTS)
     with report.trying("the session may insert three columns of airlock.submission, and has no other right in the schema"):
-        held = json.loads(rights["out"] or "null")
+        try:
+            held = set(json.loads(rights["out"] or "null") or ())
+        except ValueError:
+            raise CannotCheck(f"the answer is no list: {about(rights)}") from None
         report.check("the session may insert three columns of airlock.submission, and has no other right in the schema",
-                     rights["status"] == 0 and held and set(held) == SUBMITTER_RIGHTS,
-                     f"{rights}; a session has the right to submit when it was started after the airlock was turned on")  # fmt: skip
+                     rights["status"] == 0 and held == SUBMITTER_RIGHTS,
+                     f"{about(rights)}, {len(held - SUBMITTER_RIGHTS)} rights too many and {len(SUBMITTER_RIGHTS - held)} too few; a session has the right to submit when it was started after the airlock was turned on")  # fmt: skip
     columns, values = "entrypoint, purpose, code", f"'psql', '{marker}, rolled back', 'SELECT 1'"
     insert = f"INSERT INTO airlock.submission ({columns}) VALUES ({values})"
     refused = {
@@ -1764,7 +1774,7 @@ def check_submission(report, session, marker):
     if may_use_the_budget:
         refused |= of_the_budget
     for what, answer in zip(refused, session.sql(*refused.values()), strict=True):
-        report.check(f"refused: the session may not {what}", answer["status"] == 0 and sql_state(answer["error"]) == DENIED, answer)
+        report.check(f"refused: the session may not {what}", answer["status"] == 0 and sql_state(answer["error"]) == DENIED, about(answer))
 
     if not may_use_the_budget:
         why = "the airlock drains, so nothing sets the budget back" if known else "whether the airlock drains is not known"
@@ -1777,8 +1787,10 @@ def check_submission(report, session, marker):
     works = outcome == INSERTED
     if outcome == SPENT:
         report.skip("the first insert works", "inconclusive: the budget was used up before this check, which now waits for it")
-        works, answer = until_the_budget_is_back(session, insert, time.monotonic())
-    if not report.check("the session inserts into airlock.submission", works, answer):
+        works, said = until_the_budget_is_back(session, insert, time.monotonic())
+    else:
+        said = about(answer)
+    if not report.check("the session inserts into airlock.submission", works, said):
         return
     use_up = f"INSERT INTO airlock.submission ({columns}) SELECT {values} FROM generate_series(1, {BUDGET})"
     for _ in range(3):  # It can be set back between the two.
@@ -1787,10 +1799,10 @@ def check_submission(report, session, marker):
         outcome, answer = try_to_submit(session, insert)
         if not undone or outcome != INSERTED:
             break
-    if not report.check("after the budget is used up with undone inserts, the next one fails", undone and outcome == SPENT, f"{batch}, then {answer}"):
+    if not report.check("after the budget is used up with undone inserts, the next one fails", undone and outcome == SPENT, f"{about(batch)}, then {about(answer)}"):
         return
-    works, answer = until_the_budget_is_back(session, insert, began)
-    report.check(f"and it works again within two minutes ({time.monotonic() - began:.0f} s)", works, answer)
+    works, said = until_the_budget_is_back(session, insert, began)
+    report.check(f"and it works again within two minutes ({time.monotonic() - began:.0f} s)", works, said)
 
 
 def check_password(report, session, user):
@@ -1921,19 +1933,38 @@ def check_time_limit(report, session, limits, marker):
                  f"no line in 10 minutes like {line!r}")  # fmt: skip
 
 
-def run_airlock(report, session, args, pods):
-    """The tests of docs/tre-airlock.md that run programs. They come last: one of them ends the connections of every session."""
+def before_the_airlock(report, session, args, pods):
+    """(the airlock, the sessions of both people) for the tests of docs/tre-airlock.md that run programs, or None when they may not begin. Nothing is changed before this."""
     import live_airlock  # It needs what is above, which is __main__ here.
 
-    with report.section("The airlock runs programs"):
+    with report.section("The state before anything is changed"):
         pod = find_session(pods, args.airlock)
         if not report.check("the other user has a running session too", session and pod, f"start one as {args.airlock}, and run this again"):
-            return
+            return None
         if not report.check("the airlock is on", airlock_controller()):
-            return
+            return None
         other = Session(pod)
         report.secrets.add(other.variable("PGPASSWORD"))
-        live_airlock.check_airlock(report, live_airlock.Airlock(), {args.user: session, args.airlock: other}, args.host, args.turn_off)
+        found = live_airlock.Airlock(), {args.user: session, args.airlock: other}
+        if live_airlock.check_state(report, *found, args.turn_off):
+            return found
+    return None
+
+
+def still_ready(report, prepared):
+    """Before the first check that uses up something that others share."""
+    if prepared:
+        import live_airlock
+
+        live_airlock.still_ready(report, *prepared)
+
+
+def run_airlock(report, args, airlock, sessions):
+    """They come last: one of them ends the connections of every session."""
+    import live_airlock
+
+    with report.section("The airlock runs programs"):
+        live_airlock.check_airlock(report, airlock, sessions, args.host, args.turn_off)
 
 
 def attempt(step):
@@ -1996,6 +2027,11 @@ def main():
             session = Session(pod)
             report.secrets |= {session.env["PGPASSWORD"]} if session.env.get("PGPASSWORD") else set()
 
+    prepared = before_the_airlock(report, session, args, pods) if args.airlock else None
+    if args.airlock and not prepared:
+        print("\nNothing was changed, and no other check ran: the state is not the one that the tests of --airlock need. The failed checks above say why.")
+        return report.finish()
+
     with report.section("Gate and login (test 1)"):
         check_gate(report, args.host, args.user)
     with report.section("Network policies and images"):
@@ -2006,7 +2042,7 @@ def main():
         "Network from inside the session (tests 2 and 3)": lambda: check_network(report, session, args.host, pods),
         "Credentials, stream and routes (tests 3, 4 and 5)": lambda: check_inside(report, session, marker),
         "Database (test 6)": lambda: check_database(report, session, args.user, limits, marker),
-        "Submission to the airlock (test 3 of docs/tre-airlock.md)": lambda: check_submission(report, session, marker),
+        "Submission to the airlock (test 3 of docs/tre-airlock.md)": lambda: (still_ready(report, prepared), check_submission(report, session, marker)),
         "The password in the logs (test 6)": lambda: check_password(report, session, args.user),
         "Workspace (test 8)": lambda: check_storage(report, session, args.user, config["storageClassName"], marker),
         "Statement limit (test 6)": lambda: check_time_limit(report, session, limits, marker),
@@ -2020,9 +2056,9 @@ def main():
         else:
             report.skip(title, "no session")
 
-    if args.airlock:
+    if prepared:
         try:
-            run_airlock(report, session, args, get("pods", "-A"))
+            run_airlock(report, args, *prepared)
         except SystemExit:
             # A signal. What was undone before this gets here says itself what is left.
             report.check("the tests of the airlock ran to their end", False, "they were stopped")

@@ -1153,7 +1153,8 @@ session image, and of anything that changes the cluster's network:
    script waits four minutes past the limit, and then cleans up.
 
 4. With the airlock on, announce a break and add `--airlock <another user>`, whose session runs as well.
-   The script then submits programs as both, which are the live tests 4 to 7 and 14 to 17 of
+   The script first reads whether everything is as these tests need it. **If not, it changes nothing, runs no other check
+   either, and says what is wrong.** It then submits programs as both, which are the live tests 4 to 7 and 14 to 17 of
    [the airlock](tre-airlock.md#live-tests). **It deletes pods of the airlock, drains the node of one run
    and restarts the TRE database**, which ends the connections of all sessions. The data must be synthetic. It needs
    8 exports of the first user and 3 of the second, of the 10 that each has in 24 hours, a sealed load, and about
@@ -1200,16 +1201,20 @@ What the script does in the cluster:
   budget was used up before, it first waits for that, up to two minutes more. While the
   airlock drains, or when the controller's setting for that is not clear, it sends no
   insert and no reset at all, not even one that must be refused, and says so with `SKIP`.
-- With `--airlock` it first reads the state, and submits nothing unless the airlock is told not to drain, the load is
-  sealed, nothing waits or runs, `tre-run` is empty, its quota has room, and the exports are enough. It looks again before
-  it deletes, drains or restarts anything. When a section does not come to its end, no other one begins.
+- With `--airlock` it first reads the state, and goes on only when both sessions are there, the controller runs and is told not
+  to drain, the load is sealed, nothing waits or runs, `tre-run` is empty, its quota has room, and the exports are enough. It
+  looks again before it uses up the budget, before each submission, and before it deletes, drains or restarts anything, and then
+  only its own runs and its own load may be there. When a section does not come to its end, no other one begins. After any check that
+  failed it disrupts nothing more, except when it failed for want of something in the cluster, such as Loki.
 - With `--airlock` it submits programs that end as failed exports. They stay in the records and their backups, with
   their code, which has the password of the session and that of a run in one of them each. Both logins are over by
   the end of that session and of that run. It opens a load and closes it with the names that the data
-  had, so the generation goes up by one, also when a check in between fails. It uncordons the node that it drained,
+  had, so the generation goes up by one, also when a check in between fails. It closes only the load that it can prove to be its
+  own, by the number and the transaction that the audit log has beside its marker. When it cannot, because its connection was
+  lost and somebody else opened one, it closes and restarts nothing, and tells you what to look at. It uncordons the node that it drained,
   from which it evicts only the pod of its own run. Twice it holds the controller in the finish of a run, with a lock on
   `airlock.claim` that the server ends by itself after two minutes. It makes one event in `monitoring`, to see that events
-  arrive in the log store. At its end, after a failure and after Ctrl-C or `SIGTERM` it undoes all of this and ends
+  arrive in the log store, and deletes it. At its end, after a failure and after Ctrl-C or `SIGTERM` it undoes all of this and ends
   its runs, and reads whether that worked. **What it could not undo is the first line of the result, `TO DO BY HAND`,**
   with what you have to do. If it is killed, look for the same: an open load, a cordoned node and runs that wait.
 - It writes a file in the workspace and removes it. With `--slow` it also starts a

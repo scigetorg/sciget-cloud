@@ -144,8 +144,8 @@ def not_as_reserved(reserved, databases, job, pods, claim, collection, outputs):
     ) if not holds), None)  # fmt: skip
 
 
-def reason_of(pod, too_long, same_data, late, came_late, claim, collection, difference, refusal):
-    """(reason, detail) of the first line of the contract's table that fits."""
+def reason_of(pod, too_long, same_data, late, cut, claim, collection, difference, refusal):
+    """(reason, detail) of the first line of the contract's table that fits. `cut`: how a controller ended the run before it was over, or None."""
     pod = pod or {}
     if too_long or pod.get("status", {}).get("reason") == "DeadlineExceeded":
         return "time-limit", "the pod reached its time limit"
@@ -154,8 +154,8 @@ def reason_of(pod, too_long, same_data, late, came_late, claim, collection, diff
     if late:
         return "system", "the deadline of the reservation has passed"
     if not collection:
-        if came_late:
-            return "system", "the Job came after there was none, and its roles were closed"
+        if cut:
+            return "system", cut
         if claim and run_of(pod).get("exitCode", 0) != 0:
             return "code-failed", "the program ended with another status than 0"
         if ended(pod, "containerStatuses", "collect").get("exitCode") == NOT_ALLOWED:
@@ -281,12 +281,13 @@ class Executions:
         return "its Job has ended" if job_has_ended(job) else None
 
     def _close(self, execution, tre):
-        """Whether both roles are closed now."""
+        """Whether both roles are closed now, and whether the program could still log in until then."""
         roles = [READER + execution, WRITER + execution]
         with transactions(tre.connection):
+            was_open = there_is(tre, roles[0], "rolcanlogin")
             for role in roles:
                 close_role(tre, role, "the run is over")
-            return not any(there_is(tre, role, IS_OPEN) for role in roles)
+            return not any(there_is(tre, role, IS_OPEN) for role in roles), was_open
 
     def _look(self, execution, late):
         """Without an answer the run is held, but not beyond its deadline. Then what one of them said counts by itself."""
@@ -318,8 +319,10 @@ class Executions:
         """Each step makes the next one trustworthy, see the contract.
 
         `missing`: there was no Job when this began. One that is there now came too late: its roles were closed under it.
+        A reader that was closed before is what a controller leaves that stopped after this step, here or in an earlier pass.
         """
-        if not self._close(execution, tre):
+        closed, was_open = self._close(execution, tre)
+        if not closed:
             log.error("run held, its roles are not closed: execution=%s", execution)
             return
         first = job, pods, unknown = self._look(execution, late)
@@ -349,8 +352,13 @@ class Executions:
             " FROM airlock.execution x, (SELECT clock_timestamp() AS now OFFSET 0) clock WHERE x.execution = %s",
             (status.get("startTime"), pod["spec"].get("activeDeadlineSeconds") if pod else None, execution))
         late, too_long = records.fetchone()
+        cut = None
+        if missing and job:
+            cut = "the Job came after there was none, and its roles were closed"
+        elif pod and not was_open:
+            cut = "its roles had been closed before, and nothing was collected"
         reason, detail = reason_of(
-            pod, too_long, data_after["generation"] == reserved["data"]["generation"], late, missing and job, claim, collection, difference, refusal)
+            pod, too_long, data_after["generation"] == reserved["data"]["generation"], late, cut, claim, collection, difference, refusal)
         detail += no_answer_about(unknown)
         self._fail(export, execution, reason, detail, seen(job, pod, data_after, evidence), records)
         self._remove(execution, tre)
@@ -402,6 +410,9 @@ class Executions:
             if not again or time.monotonic() + AGAIN_SECONDS >= limit:
                 return evidence, refusal
             time.sleep(AGAIN_SECONDS)
+            # That can have taken longer than it was asked to.
+            if time.monotonic() >= limit:
+                return evidence, refusal
 
     @staticmethod
     def _read_log(execution, audit_file, pod_addresses, tre):
@@ -428,7 +439,8 @@ class Executions:
     def drain(self, records, tre):
         """End every run, whatever it does."""
         for execution, export, _ in self._running(records):
-            if not self._close(execution, tre):
+            closed, _ = self._close(execution, tre)
+            if not closed:
                 log.error("run not ended, its roles are not closed: execution=%s", execution)
                 continue
             job, pods, unknown = self._look(execution, late=True)

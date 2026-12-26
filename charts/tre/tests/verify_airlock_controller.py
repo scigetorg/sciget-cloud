@@ -250,15 +250,29 @@ def the_quota(there):
 
 
 def a_restart_of_the_database(there):
-    code = ("import os, subprocess, time\ndef ask(sql):\n    return subprocess.run(['psql', '-XAtqc', sql], capture_output=True, text=True).stdout.strip()\n"
-            "began = ask('SELECT pg_postmaster_start_time()')\nwhile ask('SELECT pg_postmaster_start_time()') in ('', began):\n    time.sleep(1)\n"
-            "open(os.environ['TRE_OUT'] + '/counts.csv', 'w').write('n\\n20\\n')\n")  # fmt: skip
+    # The program says when it knows the start of the server, by a statement in the audit log. Before that a restart would show nothing.
+    # The word is in the submission as well, which another role sent.
+    knows = f"knows-{secrets.token_hex(8)}"
+    code = f"""import os, subprocess, time
+def ask(sql):
+    done = subprocess.run(["psql", "-XAtqc", sql], capture_output=True, text=True)
+    return done.stdout.strip() if done.returncode == 0 else ""
+def start():
+    return ask("SELECT pg_postmaster_start_time()")
+while not (began := start()):
+    time.sleep(1)
+ask("SELECT '{knows}'")
+while start() in ("", began):
+    time.sleep(1)
+open(os.environ["TRE_OUT"] + "/counts.csv", "w").write("n\\n20\\n")
+"""
     export = there.submit("carol", "python3", code)
-    there.until("it runs", lambda: (state := there.airlock.state(export)) and state["execution"] and there.airlock.rows_left(state["execution"])[0])
+    there.until("its program has read the start of the server", lambda: any(
+        role.startswith("tre_r_") and " LOG:  statement: SELECT " in record for role, record in live_airlock.audit_log_of(knows)))
     there.k3s.kubectl("-n", "tre-data", "delete", "pod", "tre-postgres-0", "--wait=true")
     there.k3s.kubectl("-n", "tre-data", "rollout", "status", "statefulset/tre-postgres", "--timeout=120s", deadline=time.monotonic() + 130)
     state = there.until("it ends", lambda: (state := there.airlock.state(export))["state"] == "failed" and state)
-    expect("a run fails with evidence when its database was restarted", state["reason"] == "evidence" and state["detail"].startswith("run_log: "), state)
+    expect("a run fails with evidence when its database was restarted", (state["reason"], state["detail"]) == ("evidence", "run_log: the server started or recovered"), state)
 
 
 def stopped_in_the_middle(there):
@@ -344,6 +358,9 @@ def the_live_tests(there, session_image):
     report.secrets.update(session.variable("PGPASSWORD") for session in sessions.values())
     live_airlock.ask_operator = sync
     with ThreadPoolExecutor(1) as pool:
+        # In the order of live_check.py: the first one says whether anything may begin.
+        expect("the state is one in which the live tests may begin", live_airlock.check_state(report, there.airlock, sessions, turn_off=True), safe.Plain(report.failures))
+        live_airlock.still_ready(report, there.airlock, sessions)
         live_airlock.check_airlock(report, there.airlock, sessions, HOST, turn_off=True)
         for each in running:
             each.result()
@@ -358,6 +375,13 @@ def the_live_tests(there, session_image):
     return report.passed
 
 
+def nothing_is_in(what, text, passwords):
+    """It says how much there is and never what: it would tell it itself."""
+    code = sum(word in text for word in ("tre-live-check-", "until_told", "cdm.person"))
+    known = sum(password in text or base64.b64encode(password.encode()).decode() in text for password in passwords)
+    expect(f"{what} has no password and no code", not code and not known, {safe.Plain("parts of code"): code, safe.Plain("passwords"): known})
+
+
 def nothing_is_told(there):
     """Neither the controller nor Kubernetes says a password, or a part of a program."""
     log, events = docker("logs", there.k3s.name), there.k3s.kubectl("get", "events", "-A", "-o", "json")
@@ -365,12 +389,14 @@ def nothing_is_told(there):
     expect("there are events of the runs", '"namespace": "tre-run"' in events)
     expect("there are passwords to look for", len(there.secrets) > 6)
     for what, text in (("the log of the controller", there.log), ("an event", events), ("the log of the node", log)):
-        found = [word for word in ("tre-live-check-", "until_told", "cdm.person") if word in text]
-        expect(f"{what} has no password and no code", not found and not any(secret in text or base64.b64encode(secret.encode()).decode() in text for secret in there.secrets), safe.Plain(found))
+        nothing_is_in(what, text, there.secrets)
     # The one with which test 7 asks for a new line in the log store. Without Loki it does not get there.
     there.k3s.apply([{"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "monitoring"}}])
-    there.airlock.make_event("a control of verify_airlock_controller.py")
-    expect("the control of test 7 is an event", "a control of verify_airlock_controller.py" in there.airlock.events())
+    control = "tre-live-check-of-the-verifier"
+    there.airlock.make_event(control)
+    expect("the control of test 7 is an event", there.airlock.has_event(control) and control in there.airlock.events())
+    there.airlock.delete_event(control)
+    expect("and it can be removed", not there.airlock.has_event(control))
 
 
 def in_k3s(number, archive, name):
@@ -422,28 +448,33 @@ def one_version(number, archive, name):
     """Returns whether all is well. Each line says which version it is of, because two of them write at the same time."""
     [version] = re.findall(r"v([\d.]+)-", VERSIONS[number][0])
     command = [sys.executable, "-u", __file__, "--version", str(number), archive, name]
-    with tempfile.TemporaryFile("w+") as complaints, subprocess.Popen(command, text=True, stdout=subprocess.PIPE, stderr=complaints) as process:
+    past, mark = [], safe.marked()
+    with tempfile.TemporaryFile("w+") as complaints, subprocess.Popen(command, text=True, stdout=subprocess.PIPE, stderr=complaints, env=os.environ | mark) as process:
         # Its own clean-up runs after SIGTERM, which comes as an exception there.
         ends = [threading.Timer(LONGEST, process.terminate), threading.Timer(LONGEST + ENDING, process.kill)]
         for end in ends:
             end.start()
         try:
-            for line in process.stdout:
-                safe.write(f"{version}: {line.rstrip()}")
+            for said in process.stdout:
+                lines, other = safe.passed_on(said, mark)
+                safe.write(*(f"{version}: {line}" for line in lines))
+                past.append(other)
             status = process.wait()
         except BaseException:
             process.terminate()
-            with contextlib.suppress(subprocess.TimeoutExpired):
+            try:
                 process.wait(ENDING)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
             raise
         finally:
             for end in ends:
                 end.cancel()
         complaints.seek(0)
-        said = complaints.read()
-    if status or said:
-        safe.write(*(f"{version}: {line}" for line in safe.outcome("the script", status, "", said)))
-    return status == 0 and not said
+        lines, good = safe.outcome("the script", status, "\n".join(filter(None, past)), complaints.read(), mark)
+    safe.write(*(f"{version}: {line}" for line in lines))
+    return good
 
 
 def every_version():

@@ -7,16 +7,17 @@ sets. Then it makes real backups, breaks some of them, and restores one into a n
 Needs Docker. Contract: docs/tre-airlock.md, units 2 and 3.
 """
 import hashlib
+import os
 import re
+import shutil
 import subprocess
-import sys
 import time
-import traceback
 from concurrent.futures import ThreadPoolExecutor
 
+import safe
 import yaml
 from docker_airlock import DEADLINE, ROLES, airlock_postgres
-from docker_postgres import CHART, docker
+from docker_postgres import CHART, docker, make_readable
 
 DOCS = CHART.parents[1] / "docs"
 MARKER = "LEAK-MARKER"
@@ -29,7 +30,7 @@ failures = []
 
 
 def check(what, passed, found=""):
-    print("ok  " if passed else "FAIL", what, "" if passed else found, flush=True)
+    safe.write(safe.line(what, passed, found))
     failures.extend([] if passed else [what])
 
 
@@ -39,7 +40,7 @@ def refused(airlock, what, reason, sql):
     except subprocess.CalledProcessError as error:
         check(f"refused: {what}", reason in error.stdout, error.stdout)
     else:
-        check(f"refused: {what}", False, f"it returned {found!r}")
+        check(f"refused: {what}", False, found)
 
 
 # What the chart ships
@@ -128,9 +129,10 @@ def weak_passwords(airlock):
 def rules(airlock):
     """airlock_records_cases.py, in the hub's image, on a database whose clock a test sets."""
     hub = yaml.safe_load((CHART / "values.yaml").read_text())["jupyterhub"]["hub"]["image"]
-    cases = airlock.files / "airlock_records_cases.py"
-    cases.write_text((CHART / "tests" / cases.name).read_text())
-    cases.chmod(0o644)
+    cases, mark = airlock.files / "airlock_records_cases.py", safe.marked()
+    for name in (cases.name, "safe.py"):
+        shutil.copy(CHART / "tests" / name, cases.parent)
+    make_readable(airlock.files)
     airlock.psql("CREATE DATABASE clocked", "postgres")
     airlock.psql("""CREATE TABLE public.clock (frozen timestamptz); INSERT INTO public.clock VALUES (now());
       GRANT USAGE ON SCHEMA public TO PUBLIC; GRANT SELECT ON public.clock TO PUBLIC;
@@ -140,14 +142,14 @@ def rules(airlock):
     docker("exec", airlock.name, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-h", "/var/run/postgresql", "-U", "postgres", "-d", "clocked",
            "--single-transaction", "-f", "/opt/airlock-postgres/records.sql")  # fmt: skip
     done = subprocess.run(
-        ["docker", "run", "--rm", "--name", f"{airlock.name}-cases", "--network", "none", "--user", "999:999",
+        ["docker", "run", "--rm", "--name", f"{airlock.name}-cases", "--network", "none", "--user", "999:999", "-e", safe.MARK,
          "-v", f"{airlock.volume('run')}:/var/run/postgresql", "-v", f"{airlock.files}:/files:ro", "--entrypoint", "python3", f"{hub['name']}:{hub['tag']}",
          "-B", "/files/airlock_records_cases.py"],
-        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=5 * DEADLINE,
+        env=os.environ | mark, text=True, capture_output=True, check=False, timeout=5 * DEADLINE,
     )  # fmt: skip
-    print(done.stdout, end="")
-    failed = [line for line in done.stdout.splitlines() if line.startswith("FAIL")]
-    check("every case of airlock_records_cases.py passed", done.returncode == 0 and not failed, f"exit status {done.returncode}")
+    lines, good = safe.outcome(cases.name, done.returncode, done.stdout, done.stderr, mark)
+    safe.write(*lines)
+    check("every case of airlock_records_cases.py passed", good and any(line.startswith("ok ") for line in lines) and not any(line.startswith("FAIL") for line in lines), done.returncode)
     airlock.psql("DROP DATABASE clocked", "postgres")
 
 
@@ -607,7 +609,7 @@ def verify(image, *tests):
         for test in tests:
             started = time.monotonic()
             test(airlock)
-            print(f"--  {test.__name__}: {time.monotonic() - started:.0f} seconds", flush=True)
+            safe.write(f"--  {test.__name__}: {time.monotonic() - started:.0f} seconds")
         the_shipped_grants(airlock, "at the end")
         refused(airlock, "a text as a number", MARKER, f"SELECT '{MARKER}'::integer")
         airlock.stop()
@@ -623,14 +625,13 @@ def main():
     for part, run in zip(parts, runs):
         if error := run.exception():
             failures.append(f"{part[0].__name__} did not end")
-            print(getattr(error, "stdout", None) or "", file=sys.stderr)
-            traceback.print_exception(error)
-    for failure in failures:
-        print("FAIL", failure, file=sys.stderr)
+            safe.failed(error)
+    safe.write(*(f"FAIL {failure}" for failure in failures))
     if not failures:
-        print("OK: the records, their rules, their backup and a restore behave as specified.")
+        safe.write("OK: the records, their rules, their backup and a restore behave as specified.")
     return 1 if failures else 0
 
 
 if __name__ == "__main__":
+    safe.catch_all()
     raise SystemExit(main())

@@ -288,12 +288,12 @@ class Installation:
 
     def cases(self, part, script="airlock_run_cases.py"):
         """One part of this script, beside the sockets, the audit volume and the processes of the TRE database."""
-        name = f"{self.tre.name}-cases"
+        name, mark = f"{self.tre.name}-cases", safe.marked()
         for file in {"airlock_run_cases.py", "safe.py", script}:
             shutil.copy(CHART / "tests" / file, self.tre.files)
         make_readable(self.tre.files)
         env = {"AIRLOCK_CONTROLLER_PASSWORD": self.airlock.passwords["airlock_controller"], "TRE_AIRLOCK_PASSWORD": self.password,
-               "TRE_BROKER_PASSWORD": dict(line.split("=", 1) for line in self.off.splitlines())["TRE_BROKER_PASSWORD"]}  # fmt: skip
+               "TRE_BROKER_PASSWORD": dict(line.split("=", 1) for line in self.off.splitlines())["TRE_BROKER_PASSWORD"]} | mark  # fmt: skip
         try:
             subprocess.run(
                 ["docker", "create", "--name", name, "--network", self.tre.network, "--pid", f"container:{self.tre.name}", "--user", "999:999",
@@ -305,9 +305,9 @@ class Installation:
             done = subprocess.run(["docker", "start", "-a", name], text=True, capture_output=True, check=False, timeout=DEADLINE)
         finally:
             clean_up(["rm", "-fv", name])
-        safe.write(*safe.outcome(f"{script} {part}", done.returncode, done.stdout, done.stderr))
-        failed = [line for line in done.stdout.splitlines() if line.startswith("FAIL")]
-        check(f"every case of {script} for {part} passed", done.returncode == 0 and not failed and not done.stderr, done.returncode)
+        lines, good = safe.outcome(f"{script} {part}", done.returncode, done.stdout, done.stderr, mark)
+        safe.write(*lines)
+        check(f"every case of {script} for {part} passed", good and any(line.startswith("ok ") for line in lines) and not any(line.startswith("FAIL") for line in lines), done.returncode)
 
     def close(self):
         clean_up(["rm", "-fv", self.hub, self.desktop, *self.controllers.values()])

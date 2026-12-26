@@ -14,6 +14,7 @@ import time
 import uuid
 
 import psycopg2
+import safe
 
 # With the grants that later units bring, see "Operations" in docs/tre-airlock.md.
 GRANTS = {
@@ -35,7 +36,7 @@ failures = []
 
 
 def check(what, passed, found=""):
-    print("ok  " if passed else "FAIL", what, "" if passed else found, flush=True)
+    safe.write(safe.line(what, passed, found))
     failures.extend([] if passed else [what])
 
 
@@ -90,7 +91,7 @@ def error(action):
 
 def refused(what, reason, action):
     found = error(action)
-    check(f"refused: {what}", found is not None and reason in found, f"expected {reason!r}, got {found!r}")
+    check(f"refused: {what}", found is not None and reason in found, found)
 
 
 def allowed(what, action):
@@ -760,13 +761,14 @@ def nobody_changes_a_table():
 
 
 def main():
+    safe.catch_all()
     for role, functions in GRANTS.items():
         for function in functions:
             rows(f"GRANT EXECUTE ON FUNCTION airlock.{function} TO {role}")
     for test in (limits, pairs, refusals_of_finish, refusals_of_fail_and_reserve, refusals_of_the_page, refusals_of_every_function,
                  windows, waiting_across_a_deadline, age_of_a_backup, recoveries, what_the_requester_sees, nobody_changes_a_table,
                  the_manifest):  # fmt: skip
-        print(f"--  {test.__name__}", flush=True)
+        safe.write(f"--  {test.__name__}")
         test()
     return 1 if failures else 0
 

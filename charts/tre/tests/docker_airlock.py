@@ -134,6 +134,12 @@ def airlock_postgres(image):
             airlock.start()
             yield airlock
         finally:
-            # A client that hangs or was killed is among them.
-            left = docker("ps", "-aq", "--filter", f"name={name}").split()
+            left, problem = [name, f"{name}-hold"], None
+            try:
+                # A client that hangs or was killed is among them.
+                left = docker("ps", "-aq", "--filter", f"name={name}", timeout=60).split() or left
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                problem = error
             clean_up(["rm", "-fv", *left], ["volume", "rm", *volumes], ["network", "rm", name])
+            if problem:
+                raise safe.Failed("docker did not say which containers are left", problem)

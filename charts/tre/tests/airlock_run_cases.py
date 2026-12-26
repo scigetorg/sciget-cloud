@@ -159,6 +159,21 @@ def refused(what, code, action):
     check(f"refused: {what} ({code})", found is not None and found.startswith(code), found or "it was done")
 
 
+# A login that did not reach the server, or got no answer, begins in another way.
+BY_THE_SERVER = re.compile(r'connection to server at "[^"]+" \([0-9a-f.:]+\), port 5432 failed: FATAL:  ')
+
+
+def not_let_in(what, why, action):
+    """The server refused this login, and for this reason."""
+    try:
+        action().close()
+        said = "it was let in"
+    except psycopg2.OperationalError as refusal:
+        said = str(refusal)
+    begins = BY_THE_SERVER.match(said)
+    check(f"refused: {what}", bool(begins) and said[begins.end():].startswith(why), said)
+
+
 class Run:
     """One execution with its roles. With `recorded`, an export in the records says that it is running."""
 
@@ -290,9 +305,9 @@ def roles():
             "claim": f"SELECT airlock.start_run('{run.pod}', 1, 'psql', 'x')", "get a value back": "INSERT INTO airlock.output (name, content) VALUES ('x', 'x') RETURNING name",
         }.items():  # fmt: skip
             refused(f"the writer may not {what}", "42501", lambda: rows(sql, connection=writer))
-        refused("a second connection of the writer", "None", run.write)
+        not_let_in("a second connection of the writer", f'too many connections for role "{run.writer}"', run.write)
         others = [run.read() for _ in range(4)]
-        refused("a sixth connection of the reader", "None", run.read)
+        not_let_in("a sixth connection of the reader", f'too many connections for role "{run.reader}"', run.read)
         for connection in others:
             connection.close()
         for sizes, code in ((0, "23514"), (262145, "23514")):
@@ -554,7 +569,8 @@ def bounds():
           and sum("connection authorized: user=tre_w_" in line for line in lines) == 1, lines)  # fmt: skip
     found = evidence.judge(addresses=["192.0.2.1"])
     check("a login of the run from another address fails it", found.startswith("refused: "), found)
-    check("records of the run's roles only", all(re.search(f" role=tre_[rw]_{evidence.run.execution} ", line) for line in lines if line.startswith("time=")), lines)
+    records = [line for line in lines if line.startswith("time=")]
+    check("records of the run's roles only", len(records) > 2 and all(re.search(f" role=tre_[rw]_{evidence.run.execution} ", line) for line in records), lines)
     drop(evidence.run)
 
     before = Run()
@@ -629,7 +645,9 @@ def refuse_login(user, password="wrong", database="tre"):
     """A login that fails, with names of any form, over TLS or not."""
     try:
         psycopg2.connect(host=HOST, dbname=database, user=user, password=password, connect_timeout=WAIT).close()
-    except psycopg2.OperationalError:
+    except psycopg2.OperationalError as error:
+        if not BY_THE_SERVER.match(str(error)):
+            raise safe.Failed("the login did not reach the server", error) from None
         return
     raise safe.Failed("the login was not refused")
 
@@ -819,6 +837,15 @@ def crash():
     evidence.ended()
     os.kill(one("SELECT pg_backend_pid()", connection=AIRLOCK), signal.SIGKILL)
 
+    def is_gone():
+        try:
+            rows("SELECT 1")
+        except psycopg2.Error:
+            return True
+
+    # A new connection before that is ended with a message that libpq itself writes to stderr.
+    check("the crash ends every other connection", later(is_gone))
+
     def back():
         with contextlib.suppress(psycopg2.Error):
             return superuser("/var/run/postgresql", "tre"), controller().connect("tre", "airlock-test")
@@ -985,9 +1012,10 @@ def late_logins():
     """A disabled role with a connection, as after a login that appears late."""
     run = Run(recorded=True)
     late = run.read()
+    there = connection_of(run)
     rows(f"ALTER ROLE {run.reader} NOLOGIN; ALTER ROLE {run.writer} NOLOGIN")
     airlock_runs.sweep(AIRLOCK, RECORDS, KUBERNETES)
-    check("the sweep ends a connection of a closed role, also while its execution is running", connection_of(run) == [], connection_of(run))
+    check("the sweep ends a connection of a closed role, also while its execution is running", len(there) == 1 and connection_of(run) == [], connection_of(run))
     late.close()
     drop(run)
 
@@ -1005,9 +1033,10 @@ def reaping():
     check("without an error", errors(before) == [], errors(before))
     rows(f"ALTER ROLE {half.reader} LOGIN")
     appears = half.read()
+    there = connection_of(half)
     rows(f"ALTER ROLE {half.reader} NOLOGIN")
     look()
-    check("it ends a connection of a closed role", connection_of(half) == [], connection_of(half))
+    check("it ends a connection of a closed role", len(there) == 1 and connection_of(half) == [], connection_of(half))
     appears.close()
 
     drop(*everyone)

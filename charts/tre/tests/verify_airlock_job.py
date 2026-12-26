@@ -568,7 +568,7 @@ class Run:
         """The row is there, and the collector is not there any more for the database, but its pod is."""
         def is_there():
             expect("the pod goes on", (self.pod() or {}).get("status", {}).get("phase") not in ("Failed", "Succeeded"), self.ended())
-            return self.left()[1:] == (1, 1) and not sql(self.k3s, f"SELECT FROM pg_stat_activity WHERE usename = '{self.writer}'")
+            return self.left()[1:] == (1, 1) and self.connections(self.writer) == 0
 
         self.until("the outputs are there", lambda: self.pod() and is_there())
         self.expect_waiting()
@@ -588,11 +588,18 @@ class Run:
 
     def waits_for_a_lock(self, role):
         self.until(f"{role[:6]} waits for the lock", lambda: sql(self.k3s, f"SELECT count(*) FROM pg_stat_activity WHERE usename = '{role}' AND wait_event_type = 'Lock'") == ["1"])
+        # What `until_collected` waits for the end of.
+        expect("a role that is connected is counted", self.connections(role) == 1)
 
     def left(self):
         """How many rows there are: of the claim, of the collection, and whether there are outputs."""
         return tuple(map(int, sql(self.k3s, f"SELECT count(*) FROM airlock.claim WHERE reader_role = '{self.reader}'; SELECT count(*) FROM airlock.collection WHERE writer_role = '{self.writer}';"
                                   f" SELECT count(DISTINCT writer_role) FROM airlock.output WHERE writer_role = '{self.writer}'")))  # fmt: skip
+
+    def connections(self, role):
+        """An answer without a line is an error here."""
+        [number] = sql(self.k3s, f"SELECT count(*) FROM pg_stat_activity WHERE usename = '{role}'")
+        return int(number)
 
     def outputs(self):
         rows = sql(self.k3s, f"SELECT name, encode(content, 'hex') FROM airlock.output WHERE writer_role = '{self.writer}'")
@@ -802,7 +809,7 @@ def surroundings(k3s):
     }, found)  # fmt: skip
     [collect] = run.pod()["spec"]["containers"]
     reads = {entry["name"]: entry["valueFrom"]["fieldRef"]["fieldPath"] for entry in collect["env"] if "valueFrom" in entry}
-    expect("the collector gets no text of the submission", not any(name in path for path in reads.values() for name in ("code", "reader", "entrypoint")), reads)
+    expect("the collector gets no text of the submission", len(reads) > 2 and not any(name in path for path in reads.values() for name in ("code", "reader", "entrypoint")), reads)
     run.delete()
 
 
@@ -838,7 +845,7 @@ def not_allowed(k3s, what):
     status = run.until_over()
     expect(f"{what}: the collector ends with status 3", status == (0, 3), status)
     expect(f"{what}: nothing arrives", run.left() == (1, 0, 0), run.left())
-    expect(f"{what}: nobody logged in as the writer", f"role={run.writer} " not in run.evidence())
+    expect(f"{what}: nobody logged in as the writer", f"role={run.reader} " in (evidence := run.evidence()) and f"role={run.writer} " not in evidence)
     expect(f"{what}: the logs are empty", run.logs() == "", run.logs())
     run.delete()
 
@@ -985,6 +992,7 @@ def nothing_was_said(k3s):
     events = k3s.kubectl("-n", "tre-run", "get", "events", "-o", "json")
     expect("there are events of the runs", '"reason": "Started"' in events)
     log = docker("logs", k3s.name)
+    expect("and a log of the node, and passwords to look for", len(log) > 10000 and len(PASSWORDS) > 1, (len(log), len(PASSWORDS)))
     for what, text in (("an event", events), ("the log of the node", log)):
         expect(f"{what} has no password and no code", not any(secret in text for secret in (*PASSWORDS, MARKER, "airlock.start_run")))
 

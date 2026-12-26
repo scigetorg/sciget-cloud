@@ -25,10 +25,15 @@ def docker(*args, timeout=DOCKER_DEADLINE, **kwargs):
     ).stdout  # fmt: skip
 
 
+# As in "Error response from daemon: No such container: x", or "get x: no such volume", or "network x not found".
+NOT_THERE = re.compile(r"no such (container|volume|image): \S+$|get \S+: no such volume$|(network|endpoint) \S+ not found$", re.I)
+
+
 def clean_up(*commands):
     """Each of these docker commands, whatever becomes of the others. One that did not work is an error after the last one.
 
-    What is not there does not have to be removed. Python keeps an earlier failure as the context of this one.
+    What is not there does not have to be removed, but only when docker says so of each thing that it did not remove, and ends
+    by itself. Python keeps an earlier failure as the context of this one.
     """
     failed = []
     for command in commands:
@@ -37,10 +42,10 @@ def clean_up(*commands):
         except subprocess.TimeoutExpired:
             failed.append(safe.Plain(f"docker {command[0]}: no end within 60 seconds"))
             continue
-        # As in "Error response from daemon: No such container: x", or "get x: no such volume", or "network x not found".
-        why = [line for line in done.stderr.splitlines() if line.strip() and not re.search(r"no such (container|volume|image)|(network|endpoint) .* not found|^exit status \d+$", line, re.I)]
-        if done.returncode and why:
-            failed.append((safe.Plain(f"docker {command[0]}: status {done.returncode}"), "\n".join(why)))
+        # Some commands write their status as well.
+        why = [line for line in done.stderr.splitlines() if line.strip() and line != f"exit status {done.returncode}"]
+        if done.returncode and not (done.returncode == 1 and why and all(NOT_THERE.search(line) for line in why)):
+            failed.append((safe.Plain(f"docker {command[0]}: status {done.returncode}"), done.stderr))
     if failed:
         raise safe.Failed("docker did not remove everything", failed)
 
