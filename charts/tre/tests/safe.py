@@ -7,7 +7,8 @@ of a field), a UUID, the name of a role, numbers and the types of errors.
 
 A script that starts another one gives it a mark (`marked`). `write` puts it before each line, and
 `passed_on` lets only those lines through. Of all else, such as what Python itself writes before
-`catch_all` ran, or a program that the script starts, on stdout or stderr, it shows the length.
+`catch_all` ran, or a program that the script starts, on stdout or stderr, it shows the length and
+nothing more, whatever it is.
 """
 
 import ast
@@ -199,4 +200,4 @@ def outcome(name, status, said, complaints, given):
     """(the lines about a script that ended, whether it ended well and wrote nothing past this file)"""
     lines, past = passed_on(said, given)
     good = status == 0 and not past and not complaints
-    return [*lines, *([] if good else [f"     {name} ended with {status}, past safe.py it wrote {shown(past)}, and on stderr {shown(complaints)}"])], good
+    return [*lines, *([] if good else [f"     {name} ended with {status}, past safe.py it wrote {len(past)} characters, and on stderr {len(complaints)}"])], good

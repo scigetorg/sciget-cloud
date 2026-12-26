@@ -408,12 +408,16 @@ is closed, and in none of them does the export go on:
   code, and the Job is deleted with it. Only if the collection had committed as well is it a run like any other;
 - **the same, and the controller stops between the close and the end of the export:** the next one finds a Job like any
   other and waits for its end or its deadline. Nothing needs to remember that there was no Job before: **a reader role that is
-  closed or gone while the export runs was closed by a controller.** So without a collection the export ends with `system`,
-  whatever the program did when it lost its database, and never with `code-failed`.
+  closed or gone before the deadline of the reservation was closed by a controller.** So without a collection the export ends with `system`,
+  whatever the program did when it lost its database, and whatever else happened after that.
 
-**If the controller stops right after the first answer, before it closes a role,** nothing has happened yet. The next
-one looks by itself: if the Job is there now, with open roles, the run goes on like any other. If not, it closes the roles as
-above.
+**If the controller stops right after the first answer, before a role is closed,** the next one looks by itself: if the Job is
+there now, with open roles, the run goes on like any other. If not, it closes the roles as above.
+
+**If it stops in the middle of the close of the reader,** the connections of the program may have been ended while the role
+still lets in: they are ended first, because an open transaction can hold the lock that `NOLOGIN` needs. Nothing shows
+the next controller that this happened. It goes on with the run as with any other, so a program that fails because it
+lost its connection ends as `code-failed`. Nothing is released by it, and the requester can submit the program again.
 
 There is one claim at most in each case, because a reader role claims once.
 
@@ -1373,34 +1377,54 @@ Then it does this, in this order, because each step makes the next one trustwort
 
 | What was seen | Reason |
 |---|---|
+| the deadline of the reservation has not passed; no row in `collection`; there was no Job at the first look, and one behind the closed roles | `system` |
+| the deadline of the reservation has not passed; no row in `collection`; the reader role was closed or gone before this pass closed it. Gone counts only with a Job, a pod or a claim | `system` |
 | the pod's `status.reason` is `DeadlineExceeded`, or its `startTime` is `airlock.run.maxSeconds` or more ago | `time-limit` |
 | the newest generation is not the reserved one | `data-changed` |
 | the deadline of the reservation has passed | `system` |
-| no row in `collection`; there was no Job at the first look, and one behind the closed roles | `system` |
-| no row in `collection`; a pod, and its reader role was closed or gone before this pass closed it | `system` |
 | no row in `collection`; a claim; `run` ended with another status than 0 | `code-failed` |
 | no row in `collection`; `collect` ended with status 3 | `files` |
 | no row in `collection`, whatever else | `system` |
 | what ran is not what was reserved, see below | `system`, and the detail names the field, never a value |
 | the evidence cannot be read, is not complete, or has something that is not supported | `evidence` |
 
+**The first two lines come first because the controller ended that run**, so no other reason is known to be true. A program
+that lost its database may wait until its pod reaches the time limit, and a load may be opened meanwhile, but neither is why
+the run has no result. **From the deadline of the reservation on they say nothing:** the reaper closes every role then, so a
+closed one is the normal case, and the other lines decide. A row in `collection` is there only when the run was over
+before its roles were closed. A reservation that has no roles and nothing else of a run never got any, so nobody closed them.
+
 The time limit is read from the pod, because the Job only says `BackoffLimitExceeded`. The clock is that of the
 records, and it is read after the evidence, so that the time for it counts. When a server does not
 answer, nothing is concluded: the run is held, and the next pass tries again. After the deadline of the
 reservation it is `system`, also when only the records are left to ask. That a Job or a pod is not there is an
-answer, but only when the API server says so of this very object, by its kind and its name, and when nothing in the answer
-says something else: its `status` is `Failure`, its `code` is 404 and its group is that of the object, as far as they
-are there. A 404 of something on the way, or of a path that the server does not know, is none.
+answer, but only when the API server says so of this very object. That is a response with status 404 whose body is
+this, and no other is one:
+
+| Field | Value | May be left out |
+|---|---|---|
+| `kind` | `Status` | no |
+| `reason` | `NotFound` | no |
+| `details.kind`, `details.name` | the resource and the name that were asked for | no: a 404 of something on the way, or of a path that the server does not know, has none |
+| `apiVersion` | `v1` | yes |
+| `status` | `Failure` | yes |
+| `code` | the number 404 | yes |
+| `details.group` | the group of the resource, which is `""` for the PodTemplate | yes |
+
+A field that is there has this value and this type, and `null` is not left out. **Everything else is no answer.** Fields that
+are not in the table are not read.
 
 **Any other answer counts only when it is what was asked for**: an object of the right version and kind, with the right name, in
 `tre-run`, and with each field that the controller reads in its form. What goes on into a database, a path or a log is checked before:
 a UID is a UUID, a name is one that Kubernetes gives, times and addresses can be read as such. An object with one field of
-another form is no answer, so its run is held and the others go on.
+another form is no answer, so its run is held and the others go on. A time limit in seconds is above 0, and a number of
+restarts is not negative. A key that is there twice in one object, at any depth, makes the whole body no answer, because nobody can say
+which one counts.
 
 - **The PodTemplate** has one init container, which is `run`, with an image that ends in a digest. Otherwise nothing new
   starts in that pass, and what runs still ends.
 - **A list** is followed to its last part, and one part that does not come is no answer for the whole list. So is a list, or any
-  answer, with more than 4 MiB in all its parts, with more than 1000 items or with more than 100 parts. `tre-run` has room for
+  answer, with more than 4 MiB in all its parts, with more than 1000 items, or whose 100th part says that there is another one. `tre-run` has room for
   20 Jobs. The pods that have ended count for no quota, so there can be more of these than of Jobs, but not 1000 of one
   execution.
 - **`"items": null`** is an empty list only where a list of names is asked for, and only in an answer that is the whole list. Two
@@ -1441,8 +1465,9 @@ another form is no answer, so its run is held and the others go on.
 | after `reserve`, or while the Job was being created | the Job is found by its name and the run goes on, or the export fails, with `system` while the data is unchanged | nothing while the export is `running`. Roles without a Job are closed with the export, and dropped later. A Job that comes after that is deleted, and cannot claim |
 | after the Job was created, before it claimed | the same: the claim does not need the controller | nothing while the export is `running` |
 | while the pod runs | the same | the same |
-| after the first answer that there is no Job, before the roles were closed | the next one looks again, and a Job that is there by then goes on | nothing while the export is `running` |
-| while finishing | everything is read again, with a new end mark. The pod is still there, or the export fails. With closed roles and without a collection it fails with `system` | the same |
+| after the first answer that there is no Job, before it began to close the roles | the next one looks again, and a Job that is there by then goes on | nothing while the export is `running` |
+| in the middle of the close of the reader | the role may still let in, although the program lost its connection. The run goes on, and a program that fails of this ends as `code-failed` | nothing while the export is `running` |
+| while finishing, with closed roles | everything is read again, with a new end mark. The pod is still there, or the export fails. Without a collection it fails with `system`, while its deadline has not passed | the same |
 | after `finish` or `fail` | the export has its end, and nothing changes it | closes the roles, deletes the Job and the rows in `output` |
 
 A test stops the controller at each request that it sends to a database or to Kubernetes, from the row in
@@ -2139,7 +2164,7 @@ than this contract, the note says so, and the contract holds.
 - The API server writes `"items": null` for an empty list of which only the metadata was asked for (seen with 1.30.14
   and 1.37.4). That is no Job, and not an error. Anywhere else a `null` is no answer.
 - An execution whose reader role is closed before its deadline, and which collected nothing, was ended by a controller.
-  Its reason is `system`, and never `code-failed`.
+  Its reason is `system`, and never `code-failed`, `time-limit` or `data-changed`. From the deadline on, a closed role says nothing.
 - The sweep deletes every Job in `tre-run` that belongs to no `running` execution, whatever its name is. It lists the
   Jobs before it reads the records, so a Job of a later reservation is not in its list.
 

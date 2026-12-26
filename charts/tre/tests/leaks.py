@@ -12,6 +12,13 @@ def without(test, text, words=FORMS, what="what was printed"):
         test.fail(f"{what} has {found} of {len(words)} words that it must not have, in {len(text)} characters")
 
 
+def has(test, text, *wanted, words=FORMS):
+    """These fixed words are in it. First that nothing else is, and never the text, which `assertIn` would print."""
+    without(test, text, words)
+    if missing := [word for word in wanted if word not in text]:
+        test.fail(f"{len(text)} characters do not have {missing}")
+
+
 def measured(done):
     """The same for a program that ended: its status, and whether it wrote to stderr."""
     return done.returncode, "nothing on stderr" if not done.stderr else f"{len(done.stderr)} characters on stderr"

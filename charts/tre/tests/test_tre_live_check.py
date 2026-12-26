@@ -863,6 +863,11 @@ class ClusterTest(unittest.TestCase):
                 status, lines = self.check(change, enabled=True)
                 self.assertEqual(status, 1)
                 self.assertTrue([got for got in lines if got.startswith(f"FAIL {line}")], [got for got in lines if got[:4] == "FAIL"])
+                # A session that has more than the contract gives it ends the checks, and that comes first in the result.
+                stops = what.startswith(("the session has the right ", "the session can: ", "a refusal that is a lost connection"))
+                self.assertEqual("The checks end here." in lines, stops)
+                self.assertEqual(sum(got.startswith("STOPPED, and nothing more was sent, because this is not so: " + line) for got in lines), int(stops))
+                self.assertEqual(any(got.startswith("Workspace (test 8)") for got in lines), not stops)
                 self.assertFalse([got for got in lines if got.startswith(f"ok   {line}")])
 
     def test_nothing_that_could_change_the_budget_is_sent_unless_the_airlock_works(self):
@@ -890,10 +895,15 @@ class ClusterTest(unittest.TestCase):
                 with self.subTest(what, drifted=bool(rights)):
                     status, lines, statements, changing = sent(*changes, *rights, **airlock)
                     self.assertEqual(changing, [])
+                    if rights:
+                        # Nothing at all is sent once a session has a right too many.
+                        self.assertEqual((status, statements, "The checks end here." in lines), (1, [], True))
+                        self.assertTrue([line for line in lines if line.startswith(f"FAIL {RIGHTS}")])
+                        continue
                     # The rest is asked all the same.
                     self.assertGreater(len(statements), 5)
-                    self.assertEqual(any(line.startswith(f"FAIL {RIGHTS}") for line in lines), bool(rights))
-                    self.assertEqual(status, int(bool(changes or rights)))
+                    self.assertFalse([line for line in lines if line.startswith(f"FAIL {RIGHTS}")])
+                    self.assertEqual(status, int(bool(changes)))
                     for skipped in (SUBMITS, "the budget of submissions is used up, and is back within two minutes",
                                     *(f"refused: the session may not {it}" for it in ("get the id back", "set id", "set session_role", "set submitted_at", "set the budget back"))):  # fmt: skip
                         self.assertIn(f"SKIP ({why}): {skipped}", lines)

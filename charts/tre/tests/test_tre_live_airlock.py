@@ -34,7 +34,7 @@ from urllib.parse import parse_qs, urlsplit
 import fake_cluster
 import live_airlock
 import live_check
-from leaks import measured, run_apart, without
+from leaks import has, measured, run_apart, without
 from tre_render import VALID_VALUES, render
 
 SECOND = "bob"
@@ -85,7 +85,7 @@ class Airlock(live_airlock.Airlock):
         self.schedulable, self.nodes = True, ("n1", "n2")
         self.store, self.made_events, self.asked_store = {}, {}, []
         # When something is written to the log store that must not be there, and which queries find it.
-        self.leaks = []
+        self.leaks, self.store_takes = [], 0
         self.answered, self.names, self.database, self.changed_address = {}, {}, "open", None  # What the probe and the database see.
         self.ends, self.asked = {}, {}  # {the program: (reason, detail)} in place of what it should be; {marker: the pod of the session}
         self.calls = []
@@ -305,8 +305,9 @@ class Airlock(live_airlock.Airlock):
         self.is_there()
         return self.time()
 
-    def seconds_after(self, moment):
-        return (datetime.datetime.fromisoformat(self.time()) - datetime.datetime.fromisoformat(moment)).total_seconds()
+    def now(self):
+        self.is_there()
+        return float(self.cluster.clock)
 
     def passes_since(self, moment):
         self.is_there()
@@ -325,7 +326,7 @@ class Airlock(live_airlock.Airlock):
     def classification(self):
         return self.expected
 
-    def is_opening(self):
+    def is_opening(self, marker):
         self.is_there()
         return False
 
@@ -341,7 +342,7 @@ class Airlock(live_airlock.Airlock):
         self.is_there()
         return self.opened.get(marker)
 
-    def close_load(self, number, names):
+    def close_load(self, number, names, marker):
         self.calls.append("close")
         if number != len(self.generations) or self.generations[-1]["closed"]:
             raise live_airlock.Refusal("the database tre gave no good answer: status 3")
@@ -479,15 +480,16 @@ class Airlock(live_airlock.Airlock):
         return name in self.made_events
 
     def log_store(self):
-        def count(query, seconds):
-            self.asked_store.append((query, seconds))
-            now = self.cluster.clock
+        def count(query, begin, end):
+            self.asked_store.append((query, begin, end))
+            # The answer to the queries before this one took this long.
+            self.cluster.clock += self.store_takes
             if query in self.store:
                 return self.store[query]
             if 'job!="kubernetes_events"' in query:
                 return 5
-            leaked = sum(now - seconds <= moment for moment, begin in self.leaks if query.startswith(begin))
-            return leaked + sum(name in query and now - seconds <= arrives <= now for name, arrives in self.made_events.items())
+            leaked = sum(begin <= moment <= end for moment, query_begins in self.leaks if query.startswith(query_begins))
+            return leaked + sum(name in query and begin <= arrives <= end for name, arrives in self.made_events.items())
 
         return count
 
@@ -635,7 +637,7 @@ def stores(start, count=1):
 
         def log_store():
             asked = before()
-            return lambda query, seconds: count if query.startswith(start) else asked(query, seconds)
+            return lambda query, *window: count if query.startswith(start) else asked(query, *window)
 
         airlock.log_store = log_store
 
@@ -792,6 +794,14 @@ OFF = {
     "a policy of the admission goes": (instead("admission_that_is_gone", lambda _: ["validatingadmissionpolicies tre-run-pods"]), "both admission policies, their bindings and the PodTemplate stay as they were"),
     "a program starts again when it is off": (instead("said", lambda said, _, what, *since: said * 2 if what == "started" else said, is_off), "nothing of it started a second time"),
 }
+# Of BROKEN, those after which nothing more may be sent: the programs, and the logins in them, would not be safe any more. live_check.Unsafe says why the others are not.
+UNSAFE = {
+    *(f"{who} answers" for who in ("the internet", "the Kubernetes API", "the hub", "a session", "another run", "Loki")), "the metadata answer", "the records answer", "a name resolves",
+    "the database sees another address of the run", "and of the first session", "and one more of the second",
+    "a wrong password is let in", "one of them failed for another reason", "a refusal with a good status",
+    "a log has a line", "an event has what was printed", "Loki has a line of tre-run", "Loki has what was printed",
+}  # fmt: skip
+STOPPED = "STOPPED, and nothing more was sent, because this is not so: "
 # Those that only say what is there to look at. test_tre_live_check.py has them.
 THERE = {"the user has a running session", "the other user has a running session too", "the airlock is on"}
 # Every check there is, and those of --turn-off. verify_airlock_controller.py expects the same.
@@ -890,6 +900,53 @@ class LiveAirlockTest(unittest.TestCase):
                     status, lines, _ = self.check(change, *options)
                     self.assertEqual(status, 1)
                     self.assertIn(name, named(lines, "FAIL "))
+                    self.assertEqual([line for line in lines if line.startswith("STOPPED")], [STOPPED + name] * (what in UNSAFE))
+
+    def test_nothing_is_sent_after_a_check_that_the_rest_relies_on(self):
+        """Not a program, and nothing that disrupts the hub. What was done is undone, and the result begins with the check."""
+        self.assertLess(UNSAFE, set(BROKEN))
+        for what in sorted(UNSAFE):
+            sent, real = [], live_check.Report.stop
+
+            def stop(report, name):
+                sent.append((len(made[0].exports), len(made[0].calls), len(made[0].generations)))  # noqa: B023
+                real(report, name)  # noqa: B023
+
+            made = []
+            with self.subTest(what), mock.patch.object(live_check.Report, "stop", stop):
+                status, lines, airlock = self.check(lambda airlock: (made.append(airlock), BROKEN[what][0](airlock)), "--turn-off")  # noqa: B023
+                self.assertEqual((status, len(sent), airlock.synced), (1, 1, []))
+                self.assertEqual((len(airlock.exports), len(airlock.generations)), (sent[0][0], 1))
+                self.assertFalse([call for call in airlock.calls if call not in ("hold", "let go", "delete pod")])
+                self.is_as_before(airlock)
+                result = lines[lines.index("The checks end here.") + 1:]
+                self.assertEqual(result[0], STOPPED + BROKEN[what][1])
+                self.assertNotIn("Left to do by hand", lines)
+
+    def test_a_stop_comes_before_what_is_to_do_by_hand(self):
+        report = live_check.Report()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(live_check.Unsafe):
+                report.check("something is closed", False, unsafe=True)
+            report.leave_behind("the load")
+            out.truncate(0), out.seek(0)
+            self.assertEqual(report.finish(), 1)
+        self.assertEqual(out.getvalue().splitlines()[:2], [STOPPED + "something is closed", BY_HAND + "the load"])
+
+    def test_a_failure_before_the_programs_keeps_them_from_beginning(self):
+        def fails(report, *_):
+            report.check("some check of the hub", False)
+
+        real, begun = live_check.run_airlock, []
+        with mock.patch.object(live_airlock, "check_airlock", lambda *_, **__: begun.append(1)):
+            report = live_check.Report()
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                fails(report)
+                real(report, mock.Mock(turn_off=False), None, {})
+                self.assertEqual((begun, report.skipped), ([], 1))
+                real(live_check.Report(), mock.Mock(turn_off=False), None, {})
+            self.assertEqual(begun, [1])
+        self.assertTrue("SKIP (a check before them failed, so nothing is submitted)" in out.getvalue())
 
     def test_nothing_begins_in_another_state(self):
         """Also not the older tests, one of which uses up the budget of submissions that everybody has together."""
@@ -916,6 +973,7 @@ class LiveAirlockTest(unittest.TestCase):
         self.assertEqual((status, airlock.exports, airlock.calls), (1, {}, []))
         self.assertIn("check_database", [name for name, *_ in self.others])
         self.assertNotIn("check_submission", [name for name, *_ in self.others])
+        self.assertIn("SKIP (a check before them failed, so nothing is submitted): the tests of --airlock that run programs", lines)
 
     def test_the_state_is_read_again_before_each_submission(self):
         """The hub begins to drain after so many of them, by the hand of somebody else."""
@@ -927,7 +985,7 @@ class LiveAirlockTest(unittest.TestCase):
                 self.assertEqual(airlock.unfinished(), {})
 
     def test_nothing_disrupts_the_hub_after_a_failed_check(self):
-        for what in ("the internet answers", "wrong passwords end a run", "a log can be read", "another image is admitted"):
+        for what in ("wrong passwords end a run", "a log can be read", "another image is admitted"):
             with self.subTest(what):
                 status, lines, airlock = self.check(BROKEN[what][0], "--turn-off")
                 self.assertEqual((status, airlock.synced, airlock.controller[0], len(airlock.generations)), (1, [], "uid-1", 1))
@@ -1062,16 +1120,52 @@ class LiveAirlockTest(unittest.TestCase):
             begin = '{namespace=~"tre-run|tre-airlock"}' if name.startswith("it has") else '{namespace=~".+"} |= "'
 
             def leaks(airlock):
-                airlock.seconds = 4 * 3600
+                # Each search takes longer than the margin around the run.
+                airlock.seconds, airlock.store_takes = 4 * 3600, live_airlock.CLOCKS / 3
                 in_each_pass(lambda airlock: airlock.leaks or airlock.leaks.extend(
-                    (run["began"] + 1, begin) for run in airlock.exports.values() if run["what"] == "NOISE" and run["execution"]))(airlock)  # noqa: B023
+                    (run["began"] - 15, begin) for run in airlock.exports.values() if run["what"] == "NOISE" and run["execution"]))(airlock)  # noqa: B023
 
             with self.subTest(name):
                 status, lines, airlock = self.check(leaks)
                 self.assertEqual((status, named(lines, "FAIL ")), (1, [name]))
-                self.assertGreater(min(seconds for query, seconds in airlock.asked_store if query.startswith(begin)), 4 * 3600)
-        # And without one, a run that is this long is well.
-        self.assertEqual(self.check(value(seconds=4 * 3600))[0], 0)
+        # And without one, a run that is this long is well. Both searches are for the same time.
+        moments = []
+
+        def long(airlock):
+            airlock.seconds, airlock.store_takes, now = 4 * 3600, 20, airlock.now
+            airlock.now = lambda: moments.append(now()) or moments[-1]
+
+        status, _, airlock = self.check(long)
+        windows = [{(begin, end) for query, begin, end in airlock.asked_store if query.startswith(start)} for start in ('{namespace=~"tre-run|tre-airlock"}', '{namespace=~".+"} |= "')]
+        [one], [other] = windows
+        self.assertEqual((status, one), (0, other))
+        self.assertGreater(one[1] - one[0], 4 * 3600 + 2 * live_airlock.CLOCKS)
+        # With a margin on both sides of what the clock said before the submission and after the last arrival.
+        self.assertEqual((one[0] + live_airlock.CLOCKS, one[1] - live_airlock.CLOCKS), (moments[0], moments[-1]))
+
+    def test_a_watch_that_ends_early_hides_no_job(self):
+        """Its stream can end empty, or after a part. The next look begins where it ended, and none is over before the changes are all there."""
+        def ends_early(airlock):
+            before, looks = airlock.jobs_changed, []
+
+            def jobs_changed(version):
+                """Nothing, then one change, and so on."""
+                looks.append(1)
+                now, _ = before(version)
+                end = min(int(now), int(version) + len(looks) % 2)
+                return str(end), dict(airlock.job_changes[int(version):end])
+
+            airlock.jobs_changed = jobs_changed
+
+        self.assertEqual(self.check(ends_early)[0], 0)
+        change, name = BROKEN["a second Job for a moment"]
+        status, lines, _ = self.check(lambda airlock: (change(airlock), ends_early(airlock)))
+        self.assertEqual((status, name in named(lines, "FAIL ")), (1, True))
+        # One that never gets there is no answer, and not a good one.
+        status, lines, airlock = self.check(lambda airlock: setattr(airlock, "jobs_changed", lambda version: (version, {})))
+        self.assertEqual(status, 1)
+        self.assertTrue(any("all changes of the Jobs are seen: not within" in line for line in lines if line.startswith("FAIL ")))
+        self.is_as_before(airlock)
 
     def test_between_two_statements_nothing_is_decided(self):
         """The fake has such a gap every 600 seconds. Here a look comes in each of them, and in one just after the limit."""
@@ -1116,10 +1210,14 @@ class LiveAirlockTest(unittest.TestCase):
 
             airlock.open_load = open_load
 
-        status, _, airlock = self.check(change)
+        status, lines, airlock = self.check(change)
         self.assertEqual(status, 1)
         self.assertFalse([call for call in airlock.calls if call in ("close", "restart")])
         self.assertFalse(airlock.generations[-1]["closed"])
+        # And the operator hears of it first.
+        result = lines[lines.index("Left to do by hand"):]
+        first = next(line for line in result[1:] if line and not line.startswith("SKIP"))
+        self.assertEqual(first, BY_HAND + "Generation 2 of the data is not sealed, so no export starts. These tests did not open it, and leave it alone")
 
     def test_nor_when_the_reply_of_the_own_request_is_lost(self):
         """That one never arrived, and the load that is there now is newer than all that the script knows. Nothing says whose it is but the audit log."""
@@ -1227,11 +1325,15 @@ class LeakTest(unittest.TestCase):
                 return before(statement, env)
 
             cluster.sql = sql
-            with mock.patch.object(live_airlock, "Airlock", lambda: made), mock.patch.object(live_airlock, "check_airlock", lambda *_, **__: None):
+            with mock.patch.object(live_airlock, "Airlock", lambda: made), mock.patch.object(live_airlock, "check_airlock") as programs, mock.patch.object(live_check, "check_storage") as later:
                 status, out = cluster.check(live_check, "--airlock", SECOND)
+        without(self, out, (*SECRETS, code, "of somebody"))
         self.assertEqual(status, 1)
         self.assertTrue(asked)
-        without(self, out, (*SECRETS, code, "of somebody"))
+        # Nothing comes after it: no insert that could change the budget, no other section and no program.
+        self.assertEqual((programs.call_count, later.call_count, made.exports, made.calls), (0, 0, {}, []))
+        lines = out.splitlines()
+        self.assertEqual(lines[lines.index("The checks end here.") + 1], STOPPED + "refused: the session may not read the submissions")
         self.assertTrue(any(line.startswith("FAIL ") and "status 0, SQLSTATE none, 2 lines of output, 1 of errors" in line for line in out.splitlines()))
 
 
@@ -1262,14 +1364,14 @@ class AskTest(unittest.TestCase):
             self.assertIsNone(self.airlock.log_store())
         there = json.dumps({"items": [{"metadata": {"name": "loki", "namespace": "monitoring"}}]})
         found = json.dumps({"status": "success", "data": {"result": [{"value": [1, "3"]}, {"value": [1, "4"]}]}})
-        now, nothing = (0, "1893456000.5\n", ""), (0, json.dumps({"status": "success", "data": {"result": []}}), "")
-        with self.answers((0, there, ""), now, (0, found, ""), now, nothing, nothing, (0, found, ""), now, nothing, (0, json.dumps({"status": "error"}), "")):
+        end, nothing = 1893456000.5, (0, json.dumps({"status": "success", "data": {"result": []}}), "")
+        with self.answers((0, there, ""), (0, found, ""), nothing, nothing, (0, found, ""), nothing, (0, json.dumps({"status": "error"}), "")):
             count = self.airlock.log_store()
-            self.assertEqual(count('{job="x"} |= "a b"', 77), 7)
+            self.assertEqual(count('{job="x"} |= "a b"', end - 77, end), 7)
             # In parts, and the oldest one has something.
-            self.assertEqual(count("{}", 7200.2), 7)
+            self.assertEqual(count("{}", end - 7200.2, end), 7)
             with self.assertRaises(live_airlock.Stopped):
-                count("{}", 7200)
+                count("{}", end - 7200, end)
         paths = [urlsplit(command[2]) for command, _ in self.asked if command[1] == "--raw"]
         self.assertEqual({path.path for path in paths}, {"/api/v1/namespaces/monitoring/services/loki:3100/proxy/loki/api/v1/query"})
         self.assertEqual([parse_qs(path.query) for path in paths][:4], [
@@ -1295,6 +1397,60 @@ class AskTest(unittest.TestCase):
         self.assertEqual({path.path for path in paths}, {"/apis/batch/v1/namespaces/tre-run/jobs"})
         self.assertEqual([parse_qs(path.query).get("resourceVersion") for path in paths], [None, ["7"], ["12"], ["12"]])
 
+    def test_which_connection_holds_the_finish(self):
+        """It says so itself. Another one can have its name, so that alone ends nothing."""
+        start = "2030-01-01 10:00:00.123456+00"
+        for says, known in ((f"7|{start}", True), ("", False), ("ERROR", False), (f"7|{start}' OR '1'='1", False)):
+            with self.subTest(known=known), tempfile.TemporaryDirectory() as folder:
+                stub = os.path.join(folder, "kubectl")
+                with open(stub, "w") as file:
+                    # As psql: a line, and then it reads until its input ends.
+                    file.write(f"#!/bin/sh\n{f'echo {chr(34)}{says}{chr(34)}' if says else ':'}\ncat > {folder}/asked\n")
+                os.chmod(stub, 0o755)
+                self.airlock.holder, self.airlock.held_by = None, None
+                with mock.patch.dict(os.environ, {"PATH": f"{folder}:{os.environ['PATH']}"}), live_airlock.CLOCK.within(2):
+                    if known:
+                        self.airlock.hold_finish("the-name")
+                    else:
+                        with self.assertRaises(live_airlock.Stopped):
+                            self.airlock.hold_finish("the-name")
+                self.asked.clear()
+                with self.answers((0, "0\n", "")):
+                    self.airlock.let_go("the-name")
+                    self.assertTrue(self.airlock.has_let_go("the-name"))
+                with open(f"{folder}/asked") as asked:
+                    self.assertLess((sql := asked.read()).index("backend_start"), sql.index("LOCK TABLE"))
+                sent = [sql for _, sql in self.asked]
+                ending = [sql for sql in sent if "pg_terminate_backend" in sql]
+                self.assertEqual(bool(ending), known)
+                for sql in sent if known else ():
+                    self.assertTrue(f"WHERE pid = 7 AND backend_start = '{start}'::timestamptz AND application_name = 'the-name' AND usename = 'postgres' AND datname = 'tre'" in sql)
+                self.assertIsNone(self.airlock.holder)
+
+    def test_the_connection_of_a_load_has_its_marker_to_its_end(self):
+        with self.answers((0, "", "")):
+            self.airlock.open_load("tre-live-check-0")
+            self.airlock.close_load(3, ["a", "b", "c"], "tre-live-check-0")
+        self.assertEqual([command[-1 - command[::-1].index("-d") + 1] for command, _ in self.asked], ["dbname=tre application_name=tre-live-check-0"] * 2)
+        with self.answers((0, "1\n", ""), (0, "0\n", "")):
+            self.assertEqual([self.airlock.is_opening("tre-live-check-0") for _ in range(2)], [True, False])
+        self.assertTrue("WHERE application_name = 'tre-live-check-0'" in self.asked[-1][1])
+
+    def test_one_module(self):
+        """live_check.py runs as a program, and live_airlock.py imports it: an exception of one has to be one of the other."""
+        program = f"""
+import runpy, sys
+sys.path.insert(0, {str(os.path.dirname(live_check.__file__))!r})
+sys.argv = ["live_check.py", "--help"]
+try:
+    runpy.run_path({live_check.__file__!r}, run_name="__main__")
+except SystemExit:
+    pass
+import live_airlock
+sys.exit(0 if "live_check" in sys.modules and live_airlock.live_check is sys.modules["live_check"] and sys.modules["live_check"].__name__ == "__main__" else 5)
+"""
+        self.assertEqual(measured(run_apart(shutil.which("python3"), "-c", program)), (0, "nothing on stderr"))
+
     def test_a_right_is_a_plain_answer(self):
         with self.answers((0, "yes\n", ""), (1, "no\n", ""), (1, "", "Unable to connect"), (0, "no\n", "")):
             self.assertEqual([self.airlock.may("get", "pods", "exec", "tre-run") for _ in range(2)], [True, False])
@@ -1319,15 +1475,12 @@ class AskTest(unittest.TestCase):
             with self.answers((status, "", "ERROR:  23505: PLAINTEXT")), self.assertRaises(live_airlock.Stopped) as caught:
                 self.airlock.open_load("tre-live-check-0")
             self.assertIs(type(caught.exception), kind)
-            without(self, str(caught.exception), SECRETS)
-            self.assertIn("SQLSTATE 23505", str(caught.exception))
+            has(self, str(caught.exception), "SQLSTATE 23505", words=SECRETS)
 
     def test_an_error_of_kubectl_shows_no_argument(self):
         with self.answers((1, "", "Error from server (NotFound): PLAINTEXT")), self.assertRaises(live_airlock.Stopped) as caught:
             live_airlock.kubectl("-n", "tre-run", "get", "pods", "PLAINTEXT-1", stdin="PLAINTEXT")
-        without(self, str(caught.exception), SECRETS)
-        self.assertIn("kubectl get pods ended with 1", str(caught.exception))
-        self.assertIn("NotFound", str(caught.exception))
+        has(self, str(caught.exception), "kubectl get pods ended with 1", "NotFound", words=SECRETS)
 
     def test_what_the_deployment_says_is_asked_within_the_time_that_is_left(self):
         given = []
@@ -1407,7 +1560,7 @@ number = len(open(folder + "/asked").readlines())
         with mock.patch.object(live_airlock, "PRELUDE", live_airlock.PRELUDE.replace("seconds=20", "seconds=0.5")):
             status, asked = self.run_program(live_airlock.WAITS, "import time\nif number == 1:\n    time.sleep(30)\nprint('t' if number == 3 else '')")
         self.assertEqual((status, len(asked), sum("started" in line for line in asked)), (0, 4, 2))
-        self.assertIn('ask("SELECT pg_sleep(600)", None)', live_airlock.NOISE)
+        self.assertTrue('ask("SELECT pg_sleep(600)", None)' in live_airlock.NOISE)
 
     def test_the_probe_has_one_outcome_for_each_target(self):
         given = zlib.compress(json.dumps({"targets": [("127.0.0.1", 1), ("127.0.0.1", 2), ("no address", 1)], "names": ["localhost"]}).encode())

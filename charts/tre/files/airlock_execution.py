@@ -147,6 +147,9 @@ def not_as_reserved(reserved, databases, job, pods, claim, collection, outputs):
 def reason_of(pod, too_long, same_data, late, cut, claim, collection, difference, refusal):
     """(reason, detail) of the first line of the contract's table that fits. `cut`: how a controller ended the run before it was over, or None."""
     pod = pod or {}
+    # First: what the run did after that says nothing about it. Past the deadline the reaper closes every role, so that a role is closed means nothing then.
+    if cut and not collection and not late:
+        return "system", cut
     if too_long or pod.get("status", {}).get("reason") == "DeadlineExceeded":
         return "time-limit", "the pod reached its time limit"
     if not same_data:
@@ -154,8 +157,6 @@ def reason_of(pod, too_long, same_data, late, cut, claim, collection, difference
     if late:
         return "system", "the deadline of the reservation has passed"
     if not collection:
-        if cut:
-            return "system", cut
         if claim and run_of(pod).get("exitCode", 0) != 0:
             return "code-failed", "the program ended with another status than 0"
         if ended(pod, "containerStatuses", "collect").get("exitCode") == NOT_ALLOWED:
@@ -281,13 +282,15 @@ class Executions:
         return "its Job has ended" if job_has_ended(job) else None
 
     def _close(self, execution, tre):
-        """Whether both roles are closed now, and whether the program could still log in until then."""
+        """Whether both roles are closed now, and whether the reader was "open" until then, "closed" or "gone"."""
         roles = [READER + execution, WRITER + execution]
         with transactions(tre.connection):
-            was_open = there_is(tre, roles[0], "rolcanlogin")
+            tre.execute("SELECT CASE WHEN rolcanlogin THEN 'open' ELSE 'closed' END FROM pg_roles WHERE rolname = %s", (roles[0],))
+            [reader] = tre.fetchone() or ["gone"]
+            tre.connection.commit()
             for role in roles:
                 close_role(tre, role, "the run is over")
-            return not any(there_is(tre, role, IS_OPEN) for role in roles), was_open
+            return not any(there_is(tre, role, IS_OPEN) for role in roles), reader
 
     def _look(self, execution, late):
         """Without an answer the run is held, but not beyond its deadline. Then what one of them said counts by itself."""
@@ -319,9 +322,10 @@ class Executions:
         """Each step makes the next one trustworthy, see the contract.
 
         `missing`: there was no Job when this began. One that is there now came too late: its roles were closed under it.
-        A reader that was closed before is what a controller leaves that stopped after this step, here or in an earlier pass.
+        A reader that was closed before is what a controller leaves that stopped after this step, here or in an earlier pass. Without
+        one it is the same, if there is anything else of a run. If not, the controller stopped before it made the roles.
         """
-        closed, was_open = self._close(execution, tre)
+        closed, reader = self._close(execution, tre)
         if not closed:
             log.error("run held, its roles are not closed: execution=%s", execution)
             return
@@ -355,7 +359,7 @@ class Executions:
         cut = None
         if missing and job:
             cut = "the Job came after there was none, and its roles were closed"
-        elif pod and not was_open:
+        elif reader == "closed" or reader == "gone" and (job or pods or claim):
             cut = "its roles had been closed before, and nothing was collected"
         reason, detail = reason_of(
             pod, too_long, data_after["generation"] == reserved["data"]["generation"], late, cut, claim, collection, difference, refusal)

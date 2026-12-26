@@ -513,6 +513,30 @@ class NoConnection(Exception):
     """Nothing answered a request for a connection, which can be the network of this machine."""
 
 
+class Unsafe(Exception):
+    """A check failed that everything after it relies on. No section catches it: `main` ends with it.
+
+    These are the checks of this kind. Each says that what these tests send from then on, which is programs and in test 6
+    the login of a live session, could be read, changed or sent on by somebody who must not:
+
+    - test 3: the session has a right in the schema `airlock` that it must not have, or something works, or cannot be
+      seen to be refused, that must be refused. Then a session may read or change the programs of others.
+    - test 4: a run reaches something else than its database, or a name resolves. Then a program can send on what it has.
+    - test 5: the audit log has another address for a run or a session than its pod. Then the evidence shows nothing.
+    - test 6: a wrong password for the role of a run is not seen to be refused. Then its login is no protection.
+    - test 7: something of a run is in the log of its container, in an event or in the log store.
+
+    The others are not, for one of these reasons:
+
+    - before the programs (`main`), each failure keeps the tests of --airlock from beginning at all, whatever it is. What
+      follows it there sends nothing that is worth a secret: undone inserts of `SELECT 1`, and a file with a random name;
+    - a control that failed (a probe, a login, a statement that should work) shows nothing about the airlock;
+    - how a run ends (4c releases nothing), and tests 14 and 16: after them nothing is submitted but in the sections that
+      disrupt the hub, and none of those begins after any check that failed;
+    - tests 15, 17 and 19: within them, each step that disrupts something looks first whether a check has failed.
+    """
+
+
 class Report:
     """Prints a line for each check as it runs, and counts."""
 
@@ -523,16 +547,18 @@ class Report:
         self.skipped = 0
         self.secrets = set()  # Never printed, whatever a program answers.
         self.left_behind = []
+        self.stops = []  # The checks after which nothing more was sent.
 
     def _print(self, line):
         for secret in self.secrets:
             line = line.replace(secret, "[password]")
         print(line, flush=True)
 
-    def check(self, what, condition, detail="", unless=""):
+    def check(self, what, condition, detail="", unless="", unsafe=False):
         """Returns whether it passed.
 
         `unless` says why a good result would prove nothing here. A bad one is a failure all the same.
+        `unsafe`: when it fails, nothing more may be sent (`Unsafe`).
         """
         if condition and unless:
             self.skip(what, unless)
@@ -542,7 +568,14 @@ class Report:
         else:
             self.failures.append(what)
             self._print(f"FAIL {what}" + (f": {detail}" if detail != "" else ""))
+            if unsafe:
+                self.stop(what)
         return bool(condition and not unless)
+
+    def stop(self, what):
+        """After this failure nothing more is sent. What was changed is undone on the way out."""
+        self.stops.append(what)
+        raise Unsafe(what)
 
     def skip(self, what, reason="not in this cluster"):
         self.skipped += 1
@@ -562,6 +595,8 @@ class Report:
         """A check that cannot run is a failure, and the ones after it still run."""
         try:
             yield
+        except Unsafe:
+            raise
         except Exception as error:  # noqa: BLE001
             self.check(what, False, f"could not check: {type(error).__name__}: {error}")
 
@@ -574,6 +609,8 @@ class Report:
     def finish(self):
         """Print the result and return the exit status."""
         total = self.passed + len(self.failures)
+        for what in self.stops:
+            self._print(f"STOPPED, and nothing more was sent, because this is not so: {what}")
         for what in self.left_behind:
             self._print(f"TO DO BY HAND: {what}")
         if self.failures or self.left_behind:
@@ -1750,7 +1787,8 @@ def check_submission(report, session, marker):
             raise CannotCheck(f"the answer is no list: {about(rights)}") from None
         report.check("the session may insert three columns of airlock.submission, and has no other right in the schema",
                      rights["status"] == 0 and held == SUBMITTER_RIGHTS,
-                     f"{about(rights)}, {len(held - SUBMITTER_RIGHTS)} rights too many and {len(SUBMITTER_RIGHTS - held)} too few; a session has the right to submit when it was started after the airlock was turned on")  # fmt: skip
+                     f"{about(rights)}, {len(held - SUBMITTER_RIGHTS)} rights too many and {len(SUBMITTER_RIGHTS - held)} too few; a session has the right to submit when it was started after the airlock was turned on",
+                     unsafe=bool(held - SUBMITTER_RIGHTS))  # fmt: skip
     columns, values = "entrypoint, purpose, code", f"'psql', '{marker}, rolled back', 'SELECT 1'"
     insert = f"INSERT INTO airlock.submission ({columns}) VALUES ({values})"
     refused = {
@@ -1773,8 +1811,11 @@ def check_submission(report, session, marker):
     may_use_the_budget = drain == ["false"]
     if may_use_the_budget:
         refused |= of_the_budget
-    for what, answer in zip(refused, session.sql(*refused.values()), strict=True):
-        report.check(f"refused: the session may not {what}", answer["status"] == 0 and sql_state(answer["error"]) == DENIED, about(answer))
+    # All of them were sent at once, so each gets its line before this stops.
+    let = [f"refused: the session may not {what}" for what, answer in zip(refused, session.sql(*refused.values()), strict=True)
+           if not report.check(f"refused: the session may not {what}", answer["status"] == 0 and sql_state(answer["error"]) == DENIED, about(answer))]  # fmt: skip
+    if let:
+        report.stop(let[0])
 
     if not may_use_the_budget:
         why = "the airlock drains, so nothing sets the budget back" if known else "whether the airlock drains is not known"
@@ -1960,9 +2001,12 @@ def still_ready(report, prepared):
 
 
 def run_airlock(report, args, airlock, sessions):
-    """They come last: one of them ends the connections of every session."""
+    """They come last: one of them ends the connections of every session. And only when all before them is as it should be."""
     import live_airlock
 
+    if report.failures:
+        report.skip("the tests of --airlock that run programs", "a check before them failed, so nothing is submitted")
+        return
     with report.section("The airlock runs programs"):
         live_airlock.check_airlock(report, airlock, sessions, args.host, args.turn_off)
 
@@ -2018,7 +2062,6 @@ def main():
         parser.exit(2, f"The TRE hub of this cluster is at {config['domain']}, not at {args.host}\n")
 
     report, marker = Report(), f"tre-live-check-{secrets.token_hex(8)}"
-    limits = config["session"]["database"]
     pod, session = find_session(pods, args.user), None
     report.check("the user has a running session", pod, f"start one: log in at https://{args.host}/ as {args.user},"
                  " wait for the desktop, and run this again")  # fmt: skip
@@ -2032,6 +2075,23 @@ def main():
         print("\nNothing was changed, and no other check ran: the state is not the one that the tests of --airlock need. The failed checks above say why.")
         return report.finish()
 
+    try:
+        run_checks(report, args, session, prepared, config, pods, marker)
+    except Unsafe:
+        print("\nThe checks end here.")
+        return report.finish()
+
+    print("\nLeft to do by hand")
+    if not args.slow:
+        report.skip("a statement past the limit is cancelled (docs/tre-hub.md, test 6)", "run with --slow")
+    for where, what in MANUAL:
+        report.leave(what, where)
+    return report.finish()
+
+
+def run_checks(report, args, session, prepared, config, pods, marker):
+    """All of them, in their order. Ends early with Unsafe, or with a signal."""
+    limits = config["session"]["database"]
     with report.section("Gate and login (test 1)"):
         check_gate(report, args.host, args.user)
     with report.section("Network policies and images"):
@@ -2065,14 +2125,9 @@ def main():
             report.finish()
             raise
 
-    print("\nLeft to do by hand")
-    if not args.slow:
-        report.skip("a statement past the limit is cancelled (docs/tre-hub.md, test 6)", "run with --slow")
-    for where, what in MANUAL:
-        report.leave(what, where)
-    return report.finish()
-
 
 if __name__ == "__main__":
+    # live_airlock.py imports this file by its name. It has to get this one, or an exception of one would be none of the other.
+    sys.modules["live_check"] = sys.modules["__main__"]
     exit_on_signals()
     sys.exit(main())

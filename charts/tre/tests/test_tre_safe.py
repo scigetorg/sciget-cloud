@@ -25,7 +25,7 @@ import live_check
 import safe
 import verify_airlock_controller
 import verify_airlock_frame
-from leaks import FORMS, MARKER, measured, run_apart, without
+from leaks import FORMS, MARKER, has, measured, run_apart, without
 
 HERE = pathlib.Path(__file__).resolve().parent
 # The scripts of docs/tre-airlock.md that see runs, and what they share.
@@ -91,11 +91,10 @@ class SafeTest(unittest.TestCase):
                 self.nothing_of_it(out)
                 self.assertEqual(len(err), 0)
         # But two of them can be compared, and what is no text of anybody is there.
-        self.assertEqual(safe.shown(MARKER), safe.shown(MARKER))
-        self.assertNotEqual(safe.shown(MARKER), safe.shown(MARKER + "x"))
-        self.assertIn(str(len(MARKER)), safe.shown(MARKER))
+        has(self, safe.shown(MARKER), str(len(MARKER)))
+        self.assertTrue(safe.shown(MARKER) == safe.shown(MARKER) != safe.shown(MARKER + "x"))
         self.assertEqual(safe.shown({"failed": "time-limit", 1: datetime.date(2030, 1, 1)}), "{'failed': 'time-limit', 1: 2030-01-01}")
-        self.assertIn("SQLSTATE 22P02", safe.shown(FOUND["after a line of the server"]))
+        has(self, safe.shown(FOUND["after a line of the server"]), "SQLSTATE 22P02")
 
     def test_an_exception_and_all_that_belongs_to_it(self):
         for what, problem in PROBLEMS.items():
@@ -104,9 +103,8 @@ class SafeTest(unittest.TestCase):
                 self.nothing_of_it(out)
                 self.assertEqual(len(err), 0)
                 self.assertTrue("test_tre_safe.py:" in out)
-        self.assertIn("exit status 3", self.said(lambda: safe.failed(PROBLEMS["a command that failed"]()))[0])
-        self.assertIn("SQLSTATE 22P02", self.said(lambda: safe.failed(PROBLEMS["one of the database"]()))[0])
-        self.assertIn("KeyError", self.said(lambda: safe.failed(PROBLEMS["a cause"]()))[0])
+        for what, word in (("a command that failed", "exit status 3"), ("one of the database", "SQLSTATE 22P02"), ("a cause", "KeyError")):
+            has(self, self.said(lambda: safe.failed(PROBLEMS[what]()))[0], word)  # noqa: B023
 
     def test_what_nobody_catches(self):
         """As a program of its own, because that is where it matters: in the main thread and in another one."""
@@ -149,6 +147,15 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
                 self.assertTrue(lines[:3] == ["ok   a check", "two", "lines"])
                 self.assertEqual((good, len(lines)), (how == "well", 3 + (how != "well")))
                 self.assertTrue(good or f"the script ended with {status}, " in lines[3])
+        # Not even what would be harmless elsewhere: nobody knows here whose text it is.
+        known, uid = "SELECT 1", "01234567-89ab-cdef-0123-456789abcdef"
+        self.assertTrue(safe.shown(uid) == repr(uid) and safe.fixed(next(text for text in safe.FIXED if len(text) > 9)))
+        for past in (next(text for text in sorted(safe.FIXED) if len(text) > 9), uid, known, "tre_r_0123", "true"):
+            for streams in ((past, ""), (f"{past}\n", ""), ("", past), ("", f"{past}\n")):
+                lines, good = safe.outcome("the script", 0, *streams, mark)
+                without(self, "\n".join(lines), (past,))
+                self.assertFalse(good)
+                self.assertRegex(lines[-1], r"^     the script ended with 0, past safe\.py it wrote \d+ characters, and on stderr \d+$")
         # A line with the mark of another start is none.
         lines, good = safe.outcome("the script", 0, f"{safe.marked()[safe.MARK]}{MARKER}\n", "", mark)
         self.assertFalse(good)
@@ -158,6 +165,8 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
         """The script that starts itself for each version passes on what came through safe.py, and nothing else of both streams."""
         with tempfile.TemporaryDirectory() as folder:
             child = pathlib.Path(folder, "child.py")
+            verify_airlock_controller.LAST.clear()
+            self.addCleanup(verify_airlock_controller.LAST.clear)
             for body, good in (("", True), (f"print({MARKER!r})", False), (f"print({MARKER!r}, file=sys.stderr)", False), (f"raise ValueError({MARKER!r})", False)):
                 child.write_text(f"import sys\nsys.path.insert(0, {str(HERE)!r})\nimport safe\nsafe.write('ok   a check')\n{body}\n")
                 found = []
@@ -166,6 +175,11 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
                     self.assertEqual((found, len(err)), ([good], 0))
                     self.nothing_of_it(out)
                     self.assertEqual(sum(line.endswith(": ok   a check") for line in out.splitlines()), 1)
+                    # What it said last is said again at the end, and is what was printed.
+                    self.assertEqual(list(verify_airlock_controller.LAST.values()), [] if good else [out.splitlines()[-15:]])
+                    with mock.patch.object(verify_airlock_controller, "every_version", lambda: good):  # noqa: B023
+                        end, _ = self.said(lambda: verify_airlock_controller.main("k3s"))
+                    self.assertEqual(end.splitlines()[-len(out.splitlines()):] == out.splitlines(), not good)
 
     def test_a_script_that_does_not_end(self):
         """It is asked to, then killed and waited for, before the timers are gone that would have done it."""
@@ -204,9 +218,9 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
                f"psycopg2.errors.InvalidTextRepresentation: {MARKER}\n"
                f"2030-01-01 10:00:00,000 ERROR pass ended, trying again: OperationalError\n2030-01-01 10:00:00,000 WARNING another controller is at work, waiting\n")  # fmt: skip
         lines = safe.log_lines(log)
+        self.nothing_of_it("\n".join(lines))
         self.assertEqual(len(lines), 5)
         self.assertEqual(lines[3:], ["pass ended, trying again: OperationalError", "another controller is at work, waiting"])
-        self.nothing_of_it("\n".join(lines))
         self.assertTrue(lines[1].startswith("no answer whether this run is over: execution="))
 
     def test_the_live_tests(self):
@@ -278,27 +292,100 @@ class ProbeTest(unittest.TestCase):
             went("wget", "probe 1 3\nwget: bad address\n")
 
 
+class FirstApplyTest(unittest.TestCase):
+    """The first apply to a new cluster is sent again when there was no connection, and for no other reason."""
+
+    INVALID = 'error: error validating "STDIN": error validating data: '
+    # As kubectl 1.30.14 and 1.37.4 said it, when the port refused and when it dropped the packets.
+    NO_CONNECTION = (
+        INVALID + 'failed to download openapi: Get "https://127.0.0.1:6443/openapi/v2?timeout=32s": dial tcp 127.0.0.1:6443: connect: connection refused; if you choose to ignore these errors\n',
+        INVALID + 'failed to download openapi: Get "https://127.0.0.1:6443/openapi/v2?timeout=32s": dial tcp 127.0.0.1:6443: i/o timeout; if you choose to ignore these errors\n',
+        "Unable to connect to the server: net/http: TLS handshake timeout\n", "E1226 memcache.go:265\nThe connection to the server 127.0.0.1:6443 was refused - did you specify the right host or port?\n",
+    )  # fmt: skip
+    OTHERS = (
+        (1, 'error: resource mapping not found for name: "x" namespace: "" from "STDIN": no matches for kind "Nothing" in version "v1"\n'), (1, 'The ConfigMap "X_" is invalid: metadata.name\n'),
+        (1, 'Error from server (InternalError): failed calling webhook "x": Post "https://x.default.svc:443/": dial tcp 10.0.0.1:443: connect: connection refused\n'),
+        (1, 'Error from server (InternalError): failed calling webhook "x": Post "https://x.default.svc:443/": net/http: TLS handshake timeout\n'),
+        (1, "Error from server (Forbidden): the text says Unable to connect to the server: x\n"), (1, ""), (124, "no answer within 60 seconds"), (137, ""),
+    )  # fmt: skip
+
+    def went(self, *answers, **options):
+        """(whether it applied, how often it was sent, what was printed). The API server always answers before it."""
+        k3s, sent, left = verify_airlock_frame.Cluster("x"), [], list(answers)
+
+        def run(*args, stdin=None, deadline=None):
+            if args[1] == "get":
+                return 0, "ok"
+            sent.append(stdin)
+            return left.pop(0)
+
+        out = io.StringIO()
+        with mock.patch.object(k3s, "run", run), mock.patch.object(verify_airlock_frame.time, "sleep"), contextlib.redirect_stdout(out):
+            try:
+                k3s.first_apply("objects", **options)
+                good = True
+            except safe.Failed:
+                good = False
+        self.assertEqual(set(sent), {"objects"})
+        return good, len(sent), out.getvalue()
+
+    def test_no_connection(self):
+        for said in self.NO_CONNECTION:
+            with self.subTest(said):
+                good, sent, out = self.went((1, said), (1, said), (0, ""))
+                self.assertEqual((good, sent, len(out.splitlines())), (True, 3, 2))
+                self.assertEqual(self.went(*[(1, said)] * 9)[:2], (False, 5))
+                # Nor after the time for it, however many are left.
+                self.assertEqual(self.went(*[(1, said)] * 9, seconds=0)[:2], (False, 1))
+
+    def test_every_other_error(self):
+        self.assertEqual(self.went((0, "")), (True, 1, ""))
+        for answer in self.OTHERS:
+            with self.subTest(answer):
+                self.assertEqual(self.went(answer, (0, "")), (False, 1, ""))
+                self.assertEqual(self.went((1, self.NO_CONNECTION[0]), answer, (0, ""))[:2], (False, 2))
+
+    def test_no_other_command_is_sent_again(self):
+        k3s, sent = verify_airlock_frame.Cluster("x"), []
+        with mock.patch.object(k3s, "run", lambda *args, **_: sent.append(args) or (1, self.NO_CONNECTION[0])):
+            for command in (lambda: k3s.apply([]), lambda: k3s.kubectl("get", "pods")):
+                sent.clear()
+                self.assertRaises(safe.Failed, command)
+                self.assertEqual(len(sent), 1)
+
+
 class CleanUpTest(unittest.TestCase):
     def test_only_what_is_not_there_need_not_be_removed(self):
-        def went(status, said):
+        def went(status, said, command=("rm", "-fv", "x", "y")):
             with mock.patch.object(docker_postgres.subprocess, "run", lambda command, **_: subprocess.CompletedProcess(command, status, "", said)):
                 try:
-                    docker_postgres.clean_up(["rm", "x"])
+                    docker_postgres.clean_up(list(command))
                 except safe.Failed as problem:
                     without(self, str(problem))
                     return False
             return True
 
-        for said in ("Error response from daemon: No such container: x", "Error response from daemon: get x: no such volume", "Error response from daemon: network x not found\nexit status 1",
-                     "Error: No such image: x\nError: No such image: y"):  # fmt: skip
-            self.assertTrue(went(1, said))
+        container, volume, network, image = ("rm", "-fv", "x", "y"), ("volume", "rm", "x", "y"), ("network", "rm", "x"), ("rmi", "-f", "x:1")
+        none = {container: "Error response from daemon: No such container: x", volume: "Error response from daemon: get x: no such volume",
+                network: "Error response from daemon: network x not found\nexit status 1", image: "Error response from daemon: No such image: x:1",
+                ("network", "disconnect", "-f", "w", "z"): "Error response from daemon: endpoint z not found"}  # fmt: skip
+        for number, (command, said) in enumerate(none.items()):
+            self.assertTrue(went(1, said, command))
             for status in (-9, -15, 125, 137):
-                with self.subTest(said, status=status):
-                    self.assertFalse(went(status, said))
+                with self.subTest(number, status=status):
+                    self.assertFalse(went(status, said, command))
+            # The same words about something else, and about the same name of another kind.
+            for other, answer in none.items():
+                with self.subTest(number, answer=list(none).index(other)):
+                    self.assertEqual(went(1, answer, command), other == command)
+            with self.subTest(number, another=True):
+                self.assertFalse(went(1, said.replace(" x", " another").replace(" z", " another"), command))
+        self.assertTrue(went(1, none[container] + "\nError response from daemon: No such container: y"))
+        self.assertFalse(went(1, none[container] + "\nError response from daemon: No such container: another"))
         # Silent, or with something else beside it.
-        for status, said in ((1, ""), (1, "\n"), (1, "exit status 1"), (-9, ""), (137, "exit status 137"), (1, f"Error: No such image: x\nError: {MARKER}"),
-                             (1, f"No such container: x is {MARKER}"), (1, "Cannot connect to the Docker daemon")):  # fmt: skip
-            with self.subTest(said, status=status):
+        for number, (status, said) in enumerate(((1, ""), (1, "\n"), (1, "exit status 1"), (-9, ""), (137, "exit status 137"), (1, f"No such container: x\nError: {MARKER}"),
+                                                 (1, f"No such container: x is {MARKER}"), (1, "Cannot connect to the Docker daemon"))):  # fmt: skip
+            with self.subTest(number, status=status):
                 self.assertFalse(went(status, said))
 
     def test_what_is_known_is_removed_when_docker_does_not_list(self):
@@ -333,9 +420,7 @@ class CleanUpTest(unittest.TestCase):
             with self.assertRaises(safe.Failed) as caught:
                 docker_postgres.clean_up(["volume", "rm", "x"], ["network", "rm", "x"], ["rm", "x"])
         self.assertEqual(asked, ["rm", "rmi", "volume", "network", "rm"])
-        self.assertIn("docker volume: status 1", str(caught.exception))
-        self.assertIn("docker network: no end within 60 seconds", str(caught.exception))
-        without(self, str(caught.exception))
+        has(self, str(caught.exception), "docker volume: status 1", "docker network: no end within 60 seconds")
 
 
 if __name__ == "__main__":

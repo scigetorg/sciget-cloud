@@ -641,13 +641,24 @@ def bounds():
     rows(f"DROP ROLE {stranger}")
 
 
-def refuse_login(user, password="wrong", database="tre"):
-    """A login that fails, with names of any form, over TLS or not."""
+def wrong_password(user):
+    return f'password authentication failed for user "{user}"'
+
+
+def no_rule(user, database, encryption="SSL"):
+    """What the last line of pg_hba.conf says. The server cuts each name after 63 bytes."""
+    return f'pg_hba.conf rejects connection for host "{ADDRESS}", user "{user[:63]}", database "{database[:63]}", {encryption} encryption'
+
+
+def refuse_login(user, why, database="tre", sslmode="require"):
+    """A login that the server refuses for this reason, with names of any form. Never `prefer`, which tries twice and has two answers."""
     try:
-        psycopg2.connect(host=HOST, dbname=database, user=user, password=password, connect_timeout=WAIT).close()
+        psycopg2.connect(host=HOST, dbname=database, user=user, password="wrong", sslmode=sslmode, connect_timeout=WAIT).close()
     except psycopg2.OperationalError as error:
-        if not BY_THE_SERVER.match(str(error)):
-            raise safe.Failed("the login did not reach the server", error) from None
+        said = str(error)
+        begins = BY_THE_SERVER.match(said)
+        if not begins or said[begins.end():].removesuffix("\n") != why:
+            raise safe.Failed("the login was refused for another reason, or did not reach the server", said) from None
         return
     raise safe.Failed("the login was not refused")
 
@@ -666,7 +677,9 @@ def strangers():
             (" db= client= LOG:  all server processes terminated; reinitializing", "\n"), (" db= client= LOG:  database system is ready to accept connections\n", "x"),
             (f"tre_airlock db= client= LOG:  statement: SELECT 'airlock end {execution}", "x"),
         ):  # fmt: skip
-            refuse_login(user, database=database)
+            # Only the role that there is gets as far as its password.
+            refuse_login(user, wrong_password(user) if (user, database) == (evidence.run.reader, "tre") else no_rule(user, database), database)
+            refuse_login(user, no_rule(user, database, "no"), database, sslmode="disable")
     with contextlib.closing(evidence.run.read()) as reader:
         rows("SELECT 'mine'", connection=reader)
     evidence.run.collect()
@@ -679,15 +692,21 @@ def strangers():
     stranger = f"tre_s_{'2' * 24}_{'2' * 8}"
     rows(f"DROP ROLE IF EXISTS {stranger}; CREATE ROLE {stranger} LOGIN PASSWORD '{'x' * 32}' IN ROLE tre_reader")
     evidence = Evidence()
-    threads = [threading.Thread(target=lambda: [refuse_login(stranger) for _ in range(125)], daemon=True) for _ in range(8)]
+    threads = [threading.Thread(target=lambda: [refuse_login(stranger, wrong_password(stranger)) for _ in range(125)], daemon=True) for _ in range(8)]
     for thread in threads:
         thread.start()
     with contextlib.closing(evidence.run.read()) as reader:
         rows("SELECT 'mine'", connection=reader)
     for thread in threads:
         thread.join(4 * WAIT)
-    log = "".join(path.read_text(errors="replace") for path in AUDIT.glob("audit-*.log"))
-    count = log.count(f"role={stranger} db=tre client={ADDRESS} FATAL:  password authentication failed")
+
+    def logged():
+        log = "".join(path.read_text(errors="replace") for path in AUDIT.glob("audit-*.log"))
+        return log.count(f"role={stranger} db=tre client={ADDRESS} FATAL:  password authentication failed")
+
+    # Another process of the server writes the file, so the last lines can come after the answers to these logins.
+    later(lambda: logged() >= 1000)
+    count = logged()
     evidence.run.collect()
     found = evidence.judge()
     check(f"nor do a thousand refused logins from its own address ({count})", count >= 1000 and isinstance(found, list) and len(found) == 1, found)

@@ -1178,6 +1178,13 @@ Each check prints one of these. The exit status is not 0 when one failed:
 
 A failure stops no other check, except in these cases:
 
+- **The script finds that something is open that must be closed**, so that a next step could show or send what it must
+  not: a session can read or write submissions or has another right too many there, a run reaches a network or
+  resolves names, a login is let in that must be refused, a log or an event has something of a run, or the log store
+  has something of the airlock. The same holds if the audit log has another address for a run than its pod. It then sends
+  nothing more, disrupts nothing, undoes what it did, and ends. **The first line of the result is `STOPPED`** and names
+  the check. Close what is open before you run it again. The comment at `Unsafe` in `live_check.py` lists these checks, and says why the others are none.
+- Another check failed before the programs of `--airlock`: nothing is submitted, and these tests are `SKIP`.
 - The user has no session: every check that needs one is `SKIP`.
 - A command that a check needs does not work: the rest of its section may not run.
   The line `FAIL all checks of this section ran` then says so.
@@ -1210,12 +1217,13 @@ What the script does in the cluster:
   their code, which has the password of the session and that of a run in one of them each. Both logins are over by
   the end of that session and of that run. It opens a load and closes it with the names that the data
   had, so the generation goes up by one, also when a check in between fails. It closes only the load that it can prove to be its
-  own, by the number and the transaction that the audit log has beside its marker. When it cannot, because its connection was
+  own, by the number and the transaction that the audit log has beside its marker. It ends a connection only by the process ID and the
+  start time that this connection itself gave. When it cannot prove which load is its own, because its connection was
   lost and somebody else opened one, it closes and restarts nothing, and tells you what to look at. It uncordons the node that it drained,
   from which it evicts only the pod of its own run. Twice it holds the controller in the finish of a run, with a lock on
   `airlock.claim` that the server ends by itself after two minutes. It makes one event in `monitoring`, to see that events
   arrive in the log store, and deletes it. At its end, after a failure and after Ctrl-C or `SIGTERM` it undoes all of this and ends
-  its runs, and reads whether that worked. **What it could not undo is the first line of the result, `TO DO BY HAND`,**
+  its runs, and reads whether that worked. **What it could not undo comes first in the result, as `TO DO BY HAND`,** after `STOPPED` if there is one,
   with what you have to do. If it is killed, look for the same: an open load, a cordoned node and runs that wait.
 - It writes a file in the workspace and removes it. With `--slow` it also starts a
   process in the session, with a file in `/tmp`. It ends the statement, the process

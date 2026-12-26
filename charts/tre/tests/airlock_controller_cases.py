@@ -1106,6 +1106,91 @@ def a_job_that_arrives_after_it_was_not_found():
             check(f"{what}: once was asked for it", len(cluster.posted) == 1 and not cluster.all_jobs)
 
 
+def a_run_whose_roles_a_controller_closed():
+    """It drained, and was gone after it had closed them. The next one does not drain, and finds what the run did after that."""
+    too_late, changed = "the deadline of the reservation has passed", "the newest generation of the data is not the reserved one"
+    limit = "the pod reached its time limit"
+
+    def drop(execution):
+        for role in (f"tre_r_{execution}", f"tre_w_{execution}"):
+            rows(f'DROP OWNED BY "{role}"')
+            rows(f'DROP ROLE "{role}"')
+
+    def runs(what, then, reason, detail, claims=1, collections=0, before=lambda pod: pod.starts(), pod_comes=True, also=()):
+        """`before`: what the run did until its roles were closed. `then`: what there was after that. `also`: "load", "deadline" or "no roles"."""
+        export, cluster = submit(), Cluster()
+        with contextlib.ExitStack() as stack:
+            with at_work(cluster) as (first, _):
+                passes(first)
+                pod = cluster.launch() if pod_comes else None
+                if pod:
+                    before(pod)
+            execution = execution_of(export)
+            with at_work(cluster, drain=True) as (second, _):
+                gone = False
+                with mock.patch.object(second.executions, "_look", side_effect=Killed):
+                    try:
+                        second.run_once()
+                    except Killed:
+                        gone = True
+            check(f"{what}: the controller is gone, the export runs on, and its roles are closed", gone and state(export)[0] == "running" and left(execution)[0] == [], left(execution))
+            if "load" in also:
+                stack.enter_context(load())
+            if "no roles" in also:
+                drop(execution)
+            then(pod, cluster)
+            if "deadline" in also:
+                deadline_passes(export)
+            with at_work(cluster) as (third, _):
+                passes(third)
+                ends_with(what, export, reason, detail)
+                passes(third)
+                cleaned_up(what, cluster, export, claims, collections)
+                check(f"{what}: once was asked for it", len(cluster.posted) == 1)
+
+    def fails(pod, _):
+        pod.ends("run", 1)
+
+    def at_its_limit(pod, _):
+        fails(pod, _)
+        # Both, as in a real one: what Kubernetes says, and the clock.
+        pod.found["status"] |= {"reason": "DeadlineExceeded", "startTime": stamp(now() - datetime.timedelta(seconds=pod.found["spec"]["activeDeadlineSeconds"] + 5))}
+
+    def pod_is_gone(pod, cluster):
+        cluster.all_pods.clear()
+        cluster.job_ends(f"run-{pod.execution}")
+
+    def nothing(*_):
+        pass
+
+    by_a_controller = "system", CUT
+    runs("roles closed by a drain that did not end, and a program that fails", fails, *by_a_controller)
+    runs("the same, and the pod reaches its limit", at_its_limit, *by_a_controller)
+    runs("the same, and a load is opened", fails, *by_a_controller, also=("load",))
+    runs("the same, with both", at_its_limit, *by_a_controller, also=("load",))
+    runs("the same, before the claim", lambda pod, _: pod.ends("run", 2), *by_a_controller, claims=0, before=nothing)
+    runs("the same, and the pod is gone", pod_is_gone, *by_a_controller)
+    runs("the same, and the Job is gone before it had a pod", lambda _, cluster: cluster.all_jobs.clear(), *by_a_controller, claims=0, pod_comes=False, also=("load",))
+    runs("the same, and the roles are gone as well", at_its_limit, *by_a_controller, also=("load", "no roles"))
+    runs("the same, but it was collected before", nothing, "system", NO_CHECK, collections=1, before=lambda pod: pod.whole())
+    runs("the same, collected before, and a load is opened", nothing, "data-changed", changed, collections=1, before=lambda pod: pod.whole(), also=("load",))
+    # From the deadline on the reaper closes every role, so the table goes on as if nobody had closed them.
+    runs("closed roles past the deadline, and the pod reached its limit", at_its_limit, "time-limit", limit, also=("deadline", "load"))
+    runs("closed roles past the deadline, and a load was opened", fails, "data-changed", changed, also=("deadline", "load"))
+    runs("closed roles past the deadline", fails, "system", too_late, also=("deadline",))
+    runs("roles that are gone past the deadline", at_its_limit, "time-limit", limit, also=("deadline", "no roles"))
+
+    # A reservation that never got roles was not closed by anybody.
+    what = "a reservation without roles, and a load"
+    export, cluster = submit(), Cluster()
+    with at_work(cluster) as (first, _), mock.patch.object(airlock_execution, "open_run", side_effect=Killed), contextlib.suppress(Killed):
+        first.run_once()
+    check(f"{what}: it never had any", state(export)[0] == "running" and roles_ever(execution_of(export)) == 0)
+    with load(), at_work(cluster) as (second, _):
+        passes(second)
+        ends_with(what, export, "data-changed", changed)
+
+
 def the_collector():
     """Around its COMMIT, and with a status that the API shows late or in time."""
     export = submit()
@@ -1463,7 +1548,7 @@ def nothing_is_told():
 PARTS = {
     "ends": (a_good_run, the_time_for_evidence, reasons, what_ran),
     "outages": (without_an_answer, turns, waiting, the_sweep_of_jobs, draining),
-    "handoffs": (a_lost_lock, a_run_that_begins_during_a_sweep, a_late_request, a_job_that_arrives_after_it_was_not_found, the_collector, after_a_crash),
+    "handoffs": (a_lost_lock, a_run_that_begins_during_a_sweep, a_late_request, a_job_that_arrives_after_it_was_not_found, a_run_whose_roles_a_controller_closed, the_collector, after_a_crash),
     "killed": (killed,), "unanswered": (unanswered,), "lost": (lost,), "lock": (lock,),
 }  # fmt: skip
 

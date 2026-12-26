@@ -328,6 +328,39 @@ def stopped_in_the_middle(there):
     there.controller(scripts, template)
 
 
+def which_connection_ends(there):
+    """The one that holds the finish, by what it said of itself, and no other one with its name. Anybody can read a name, and take it."""
+    name = f"tre-live-check-{secrets.token_hex(8)}"
+
+    def named():
+        return int(live_airlock.one_of("tre", f"SELECT count(*) FROM pg_stat_activity WHERE application_name = '{name}'"))
+
+    def another():
+        return subprocess.Popen(["kubectl", *live_airlock.psql_in("tre", "-d", f"dbname=tre application_name={name}", "-c", "SELECT pg_sleep(60)")],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # fmt: skip
+
+    with another() as other:
+        try:
+            there.until("another connection has the name", lambda: named() == 1)
+            there.airlock.hold_finish(name)
+            there.until("the finish is held", lambda: there.airlock.is_holding(name))
+            expect("two connections have the name, and one is not gone", named() == 2 and not there.airlock.has_let_go(name), named())
+            there.airlock.let_go(name)
+            expect("only that of the live tests has ended", named() == 1 and other.poll() is None and there.airlock.has_let_go(name), named())
+
+            # Behind a lock of somebody else the end of its input ends nothing.
+            holder = live_airlock.Airlock()
+            holder.hold_finish(f"{name}-2")
+            there.until("somebody else has the lock", lambda: holder.is_holding(f"{name}-2"))
+            there.airlock.hold_finish(name)
+            expect("one that waits does not hold it", not there.airlock.is_holding(name))
+            there.airlock.let_go(name)
+            expect("and is ended as well", there.airlock.has_let_go(name) and named() == 1 and holder.is_holding(f"{name}-2"), named())
+            holder.let_go(f"{name}-2")
+        finally:
+            live_airlock.lines_of("tre", f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name LIKE '{name}%'")
+
+
 def the_live_tests(there, session_image):
     """As live_check.py runs them. An operator syncs when it says so."""
     others = {m["kind"]: None for m in there.manifests}
@@ -361,7 +394,9 @@ def the_live_tests(there, session_image):
         # In the order of live_check.py: the first one says whether anything may begin.
         expect("the state is one in which the live tests may begin", live_airlock.check_state(report, there.airlock, sessions, turn_off=True), safe.Plain(report.failures))
         live_airlock.still_ready(report, there.airlock, sessions)
-        live_airlock.check_airlock(report, there.airlock, sessions, HOST, turn_off=True)
+        # What stops them is among the failures.
+        with contextlib.suppress(live_check.Unsafe):
+            live_airlock.check_airlock(report, there.airlock, sessions, HOST, turn_off=True)
         for each in running:
             each.result()
     there.secrets |= report.secrets
@@ -370,7 +405,7 @@ def the_live_tests(there, session_image):
     expect("the live tests fail for what is not here, and for nothing else", set(report.failures) == NOT_HERE and len(report.failures) == len(NOT_HERE), safe.Plain(report.failures))
     passed = [line[5:] for line in lines if line.startswith("ok   ")]
     expect("each other check passed, once", sorted(passed) == sorted((CHECKS | CHECKS_OFF) - NOT_HERE - AFTER_LOKI), safe.Plain(sorted({*passed} ^ ((CHECKS | CHECKS_OFF) - NOT_HERE - AFTER_LOKI))))
-    expect("none was skipped, and nothing was left behind", not report.skipped and not report.left_behind, (report.skipped, safe.Plain(report.left_behind)))
+    expect("none was skipped, nothing stopped them, and nothing was left behind", not report.skipped and not report.stops and not report.left_behind, (report.skipped, safe.Plain(report.left_behind)))
     expect("both syncs were asked for", not syncs)
     return report.passed
 
@@ -427,7 +462,7 @@ def in_k3s(number, archive, name):
         there = There(k3s, manifests)
         done("the airlock is on")
         try:
-            for part in (the_role, the_quota, a_restart_of_the_database, stopped_in_the_middle):
+            for part in (the_role, the_quota, a_restart_of_the_database, stopped_in_the_middle, which_connection_ends):
                 part(there)
                 done(part.__name__)
             passed = the_live_tests(there, session_image)
@@ -444,11 +479,15 @@ def in_k3s(number, archive, name):
 # --------------------------------------------------------------------- main()
 
 
+# What each version that failed said last. It is said again at the end, because the other version goes on for minutes after it.
+LAST = {}
+
+
 def one_version(number, archive, name):
     """Returns whether all is well. Each line says which version it is of, because two of them write at the same time."""
     [version] = re.findall(r"v([\d.]+)-", VERSIONS[number][0])
     command = [sys.executable, "-u", __file__, "--version", str(number), archive, name]
-    past, mark = [], safe.marked()
+    past, mark, shown = [], safe.marked(), []
     with tempfile.TemporaryFile("w+") as complaints, subprocess.Popen(command, text=True, stdout=subprocess.PIPE, stderr=complaints, env=os.environ | mark) as process:
         # Its own clean-up runs after SIGTERM, which comes as an exception there.
         ends = [threading.Timer(LONGEST, process.terminate), threading.Timer(LONGEST + ENDING, process.kill)]
@@ -457,7 +496,8 @@ def one_version(number, archive, name):
         try:
             for said in process.stdout:
                 lines, other = safe.passed_on(said, mark)
-                safe.write(*(f"{version}: {line}" for line in lines))
+                shown.extend(f"{version}: {line}" for line in lines)
+                safe.write(*shown[len(shown) - len(lines):])
                 past.append(other)
             status = process.wait()
         except BaseException:
@@ -473,7 +513,10 @@ def one_version(number, archive, name):
                 end.cancel()
         complaints.seek(0)
         lines, good = safe.outcome("the script", status, "\n".join(filter(None, past)), complaints.read(), mark)
-    safe.write(*(f"{version}: {line}" for line in lines))
+    lines = [f"{version}: {line}" for line in lines]
+    safe.write(*lines)
+    if not good:
+        LAST[version] = [*shown, *lines][-15:]
     return good
 
 
@@ -496,7 +539,7 @@ def main(*names):
         list(pool.map(databases.run, [part_of(name) for name in names if name != "k3s"]))
         in_order = versions.result() if versions else True
     if databases.failures or not in_order:
-        safe.write("FAIL", *(f"  {name}" for name in [*databases.failures, *["k3s"] * (not in_order)]))
+        safe.write("FAIL", *(f"  {name}" for name in [*databases.failures, *["k3s"] * (not in_order)]), *(line for said in LAST.values() for line in said))
         return 1
     safe.write(f"OK: the controller starts and ends runs as the contract says, in {', '.join(names)}.")
     return 0

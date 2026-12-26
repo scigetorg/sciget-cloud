@@ -42,6 +42,12 @@ NAMESPACES = ("tre-airlock", "tre-run")
 CILIUM = "operator.replicas=1,ipam.mode=kubernetes,envoy.enabled=false,hubble.enabled=false"
 
 
+# How kubectl on the node says that it had no connection to the API server, in its own words or in those of its HTTP client.
+# Every other error is one of the request or of the server, which can have the same words about another address.
+NOT_CONNECTED = re.compile(r"^(Unable to connect to the server: |The connection to the server \S+ was refused)"
+                           r'|"https://127\.0\.0\.1:6443/[^"\s]*": (dial tcp 127\.0\.0\.1:6443: |net/http: TLS handshake timeout|read tcp \S+: read: connection reset by peer)', re.M)  # fmt: skip
+
+
 def within(seconds):
     return time.monotonic() + seconds
 
@@ -97,6 +103,23 @@ class Cluster:
         """As Argo CD does with ServerSideApply=true."""
         self.kubectl("apply", "--server-side", "--force-conflicts", "-f", "-", stdin=yaml.safe_dump_all(manifests))
 
+    def first_apply(self, manifests, tries=5, seconds=240):
+        """Wait until the API server answers, and apply. On a busy machine it can answer once and not a moment later.
+
+        So this one apply is sent again when kubectl had no connection, and for no other reason. The same objects twice are the
+        same as once. No other command of these scripts is sent again.
+        """
+        deadline = within(seconds)
+        for number in range(1, tries + 1):
+            self.until("the API server answers", lambda end: self.run("kubectl", "get", "--raw", "/readyz", deadline=end)[0] == 0, seconds=max(1, round(deadline - time.monotonic())))
+            status, output = self.run("kubectl", "apply", "--server-side", "-f", "-", stdin=manifests)
+            if not status:
+                return
+            if number == tries or time.monotonic() >= deadline or not NOT_CONNECTED.search(output):
+                raise safe.Failed(f"the first kubectl apply ended with {status}", output)
+            safe.write(f"     the first apply had no connection to the API server, and is sent again: {number} of {tries} were sent")
+            time.sleep(2)
+
     def until(self, what, condition, seconds=240):
         """`condition` gets the deadline, for the commands that it runs. One that fails is tried again."""
         deadline, failure = within(seconds), None
@@ -139,8 +162,7 @@ def cluster(image, cilium):
         status, output = k3s.run("sh", "-ec", "mount --make-rshared /; mount -t bpf bpf /sys/fs/bpf; mount --make-rshared /sys/fs/bpf")
         if status:
             raise safe.Failed(f"the mounts for Cilium ended with {status}", output)
-        k3s.until("the API server answers", lambda deadline: k3s.run("kubectl", "get", "--raw", "/readyz", deadline=deadline)[0] == 0)
-        k3s.kubectl("apply", "--server-side", "-f", "-", stdin=manifests)
+        k3s.first_apply(manifests)
         k3s.until("Cilium knows its policies",
                   lambda deadline: k3s.run("kubectl", "get", "crd", "ciliumnetworkpolicies.cilium.io", deadline=deadline)[0] == 0)  # fmt: skip
         k3s.kubectl("-n", "kube-system", "rollout", "status", "ds/cilium", "deploy/coredns", "--timeout=240s", deadline=within(250))

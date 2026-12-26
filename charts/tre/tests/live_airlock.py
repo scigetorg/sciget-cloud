@@ -14,6 +14,8 @@ They change a hub that is in use, so:
   any failure, and reads the state itself. What is left behind comes first in the result;
 - after an error, or when something is left behind, no further section begins, and after a check that failed
   none that disrupts the hub. Only what the cluster does not have (`lacks`) keeps no other section;
+- after a check that says that what these tests send could get into other hands, nothing more is sent at all
+  (`unsafe`, and live_check.Unsafe has the list). What was changed is undone, and the first line of the result says it;
 - what a test needs and does not find here is a failure. No part of these tests is skipped;
 - what they print has no password, code or output in it (safe.py).
 
@@ -28,6 +30,7 @@ import json
 import math
 import re
 import secrets
+import select
 import subprocess
 import textwrap
 import threading
@@ -37,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import live_check
 import safe
-from live_check import CannotCheck, containers, was_blocked
+from live_check import CannotCheck, Unsafe, containers, was_blocked
 
 CONTROLLER = "system:serviceaccount:tre-airlock:airlock-controller"
 EXECUTION = "tre-airlock/execution"
@@ -263,8 +266,9 @@ def psql_in(database, *more):
 
 
 def lines_of(database, sql):
-    """What it answers."""
-    done = kubectl(*psql_in(database, "-f", "-"), stdin=f"{sql};\n", timeout=120, check=False)
+    """What it answers. `database` is its name, or that and more for psql."""
+    database, *more = (database,) if isinstance(database, str) else database
+    done = kubectl(*psql_in(database, *more, "-f", "-"), stdin=f"{sql};\n", timeout=120, check=False)
     if done.returncode:
         # 3 is that of psql when the server refused a statement. Any other one can be a lost connection.
         raise (Refusal if done.returncode == 3 else Stopped)(f"the database {database} gave no good answer: status {done.returncode}", done.stderr)
@@ -299,7 +303,8 @@ class Airlock:
     def __init__(self):
         self.template = get("podtemplates", "tre-run", "-n", "tre-run")["template"]
         self.seconds = self.template["spec"]["activeDeadlineSeconds"]
-        self.holder = None
+        # The program that holds the finish, and what its connection said of itself: (process ID, start).
+        self.holder, self.held_by = None, None
 
     # The people.
 
@@ -394,8 +399,9 @@ class Airlock:
         """The time as the audit log writes it."""
         return one_of("tre", "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.MS')")
 
-    def seconds_after(self, moment):
-        return float(one_of("tre", f"SELECT extract(epoch FROM clock_timestamp() - ({quoted(moment)}::timestamp AT TIME ZONE 'UTC'))"))
+    def now(self):
+        """The same clock, in seconds."""
+        return float(one_of("tre", "SELECT extract(epoch FROM clock_timestamp())"))
 
     def passes_since(self, moment):
         """How often the controller has looked for submissions since then, which it does once in each pass."""
@@ -414,8 +420,11 @@ class Airlock:
         return json.loads(get("configmaps", "airlock-controller", "-n", "tre-airlock")["data"]["config.json"])["dataClassification"]
 
     def open_load(self, marker):
-        """The audit log has the number and the transaction beside the marker before the load is there for others. So its reply can be lost."""
-        lines_of("tre", "BEGIN /* tre-live-check */; SELECT airlock.open_load() AS number, pg_current_xact_id()::xid AS transaction \\gset\n"
+        """The audit log has the number and the transaction beside the marker before the load is there for others. So its reply can be lost.
+
+        The connection has the marker as its name until it has ended, also while it commits.
+        """
+        lines_of(("tre", "-d", f"dbname=tre application_name={marker}"), "BEGIN; SELECT airlock.open_load() AS number, pg_current_xact_id()::xid AS transaction \\gset\n"
                         f"SELECT '{marker} opened', :'number', :'transaction'; COMMIT")  # fmt: skip
 
     def opened_with(self, marker):
@@ -426,14 +435,13 @@ class Airlock:
                 return int(said[1])
         return None
 
-    def is_opening(self):
-        """Whether the server still works on an earlier `open_load`, or on a `close_load`."""
-        return one_of("tre", "SELECT count(*) FROM pg_stat_activity WHERE state <> 'idle' AND pid <> pg_backend_pid()"
-                      " AND query ~ '^(BEGIN /[*] tre-live-check|SELECT (airlock[.](open|close)_load|.tre-live-check-[0-9a-f]+ opened))'") != "0"  # fmt: skip
+    def is_opening(self, marker):
+        """Whether a connection for the load with this marker is still there, whatever it does."""
+        return one_of("tre", f"SELECT count(*) FROM pg_stat_activity WHERE application_name = '{marker}'") != "0"
 
-    def close_load(self, number, names):
+    def close_load(self, number, names, marker):
         """As docs/tre-airlock.md, "Load data", has it. It works once."""
-        lines_of("tre", f"SELECT airlock.close_load({number}, {', '.join(map(quoted, names))})")
+        lines_of(("tre", "-d", f"dbname=tre application_name={marker}"), f"SELECT airlock.close_load({number}, {', '.join(map(quoted, names))})")
 
     def restart_database(self):
         kubectl("-n", "tre-data", "rollout", "restart", "statefulset/tre-postgres")
@@ -444,27 +452,44 @@ class Airlock:
     def hold_finish(self, name):
         """Keep the controller from reading airlock.claim. In the finish of a run it does that after it has closed the roles.
 
-        `name` is that of this one connection, from its beginning.
+        `name` is that of this one connection, from its beginning. Anybody can give it to another one, so what counts is what the
+        connection says of itself, before it asks for the lock: its process ID and its start.
         """
         # No shell in between: what a shell leaves behind in that container would be a child of the server.
-        self.holder = subprocess.Popen(["kubectl", *psql_in("tre", "-d", f"dbname=tre application_name={name}")], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
-        self.holder.stdin.write(f"SET lock_timeout = '10s'; SET idle_in_transaction_session_timeout = '{HOLD}s';"
+        self.held_by = None
+        self.holder = subprocess.Popen(["kubectl", *psql_in("tre", "-d", f"dbname=tre application_name={name}")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.holder.stdin.write("SELECT pid, backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid();"
+                                f" SET lock_timeout = '10s'; SET idle_in_transaction_session_timeout = '{HOLD}s';"
                                 " BEGIN; LOCK TABLE airlock.claim IN ACCESS EXCLUSIVE MODE;\n")  # fmt: skip
         self.holder.stdin.flush()
+        # It is one short line, which psql writes in one piece.
+        if select.select([self.holder.stdout], [], [], CLOCK.left(30))[0]:
+            said = re.fullmatch(r"(\d+)\|([\d :.+-]+)\n", self.holder.stdout.readline())
+            self.held_by = said and said.groups()
+        if not self.held_by:
+            raise Stopped("the connection that holds the finish did not say which one it is")
+
+    @staticmethod
+    def is_connection(held_by, name):
+        """The condition for this one row of pg_stat_activity: of the superuser of the pod, in this database, with this name."""
+        pid, start = held_by
+        return f"pid = {pid} AND backend_start = '{start}'::timestamptz AND application_name = '{name}' AND usename = 'postgres' AND datname = 'tre' AND client_addr IS NULL"
 
     def is_holding(self, name):
-        return one_of("tre", "SELECT count(*) FROM pg_locks JOIN pg_stat_activity USING (pid) WHERE relation = 'airlock.claim'::regclass AND mode = 'AccessExclusiveLock'"
-                      f" AND granted AND application_name = '{name}'") == "1"  # fmt: skip
+        return bool(self.held_by) and one_of("tre", "SELECT count(*) FROM pg_locks JOIN pg_stat_activity USING (pid) WHERE relation = 'airlock.claim'::regclass"
+                                             f" AND mode = 'AccessExclusiveLock' AND granted AND {self.is_connection(self.held_by, name)}") == "1"  # fmt: skip
 
     def waits_in_finish(self):
         """Whether a controller waits there."""
         return one_of("tre", "SELECT count(*) FROM pg_stat_activity WHERE usename = 'tre_airlock' AND wait_event_type = 'Lock' AND query LIKE 'SELECT pod_uid%FROM airlock.claim WHERE%'") != "0"
 
     def end_connection(self, name):
-        lines_of("tre", f"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = '{name}'")
+        """The one that said which one it is, and no other one. Without that nothing is ended here: it ends by itself, when its input has ended and it has the lock or does not get it."""
+        if self.held_by:
+            lines_of("tre", f"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE {self.is_connection(self.held_by, name)}")
 
     def let_go(self, name):
-        """The program here ends in any case, whatever the database says. After it, no new connection with this name can come."""
+        """The program here ends in any case, whatever the database says."""
         if self.holder:
             with contextlib.suppress(OSError):
                 self.holder.stdin.close()
@@ -476,12 +501,14 @@ class Airlock:
             except subprocess.TimeoutExpired:
                 self.holder.kill()
                 self.holder.wait(timeout=30)
+            self.holder.stdout.close()
             self.holder = None
         self.end_connection(name)
 
     def has_let_go(self, name):
-        """Neither the program here nor a connection with this name is there, also none that still waits for the lock."""
-        return self.holder is None and one_of("tre", f"SELECT count(*) FROM pg_stat_activity WHERE application_name = '{name}'") == "0"
+        """Neither the program here nor its connection is there, also none that still waits for the lock. If it never said which one it is, no connection may have the name."""
+        which = self.is_connection(self.held_by, name) if self.held_by else f"application_name = '{name}'"
+        return self.holder is None and one_of("tre", f"SELECT count(*) FROM pg_stat_activity WHERE {which}") == "0"
 
     def open_roles(self):
         """The run roles that can log in or are connected."""
@@ -532,7 +559,8 @@ class Airlock:
     def jobs_changed(self, version):
         """The same for all that was there since this version, however short: the server keeps every change for a time.
 
-        When it has not kept them all, it says so, and that is an error.
+        The version is that of the last change or mark that arrived. A stream can end before it has said all, and only that
+        says how far it got. When the server has not kept every change, it says so, and that is an error.
         """
         found = {}
         for line in raw(f"{JOBS}?watch=1&allowWatchBookmarks=true&resourceVersion={version}&timeoutSeconds={WATCHES}").splitlines():
@@ -616,17 +644,16 @@ class Airlock:
         return any(event["metadata"]["name"] == name for event in get("events", "-n", "monitoring"))
 
     def log_store(self):
-        """A function that counts the lines of the last seconds in Loki, or None when it is not in the cluster."""
+        """A function that counts the lines in Loki between two moments of `now`, or None when it is not in the cluster."""
         if not any(s["metadata"]["name"] == "loki" for s in get("services", "-A") if s["metadata"]["namespace"] == "monitoring"):
             return None
 
-        def count(query, seconds):
-            """In windows that touch each other and together have all of it. All are fixed before the first query, because Loki writes each query into its own log."""
-            path, total = "/api/v1/namespaces/monitoring/services/loki:3100/proxy/loki/api/v1/query", 0
-            now = float(one_of("tre", "SELECT extract(epoch FROM clock_timestamp())"))
-            for before in range(0, math.ceil(seconds), WINDOW):
-                window = quoted_in_a_path(f"sum(count_over_time({query}[{min(WINDOW, math.ceil(seconds) - before)}s]))")
-                answer = json.loads(raw(f"{path}?query={window}&time={now - before:.3f}"))
+        def count(query, begin, end):
+            """In windows that touch each other and together have all of it, the newest one first. How long the queries take changes nothing."""
+            path, total, seconds = "/api/v1/namespaces/monitoring/services/loki:3100/proxy/loki/api/v1/query", 0, math.ceil(end - begin)
+            for before in range(0, seconds, WINDOW):
+                window = quoted_in_a_path(f"sum(count_over_time({query}[{min(WINDOW, seconds - before)}s]))")
+                answer = json.loads(raw(f"{path}?query={window}&time={end - before:.3f}"))
                 if answer.get("status") != "success":
                     raise Stopped("Loki did not answer the query")
                 total += sum(int(found["value"][1]) for found in answer["data"]["result"])
@@ -744,10 +771,10 @@ class Said:
         self.report, self.wrong = report, []
         self.secrets, self.section, self.skip, self.leave_behind = report.secrets, report.section, report.skip, report.leave_behind
 
-    def check(self, what, passed, *found, unless="", lacks=False):
-        """`lacks`: a failure says what the cluster does not have, and nothing about the airlock. Every other one is in `wrong`."""
+    def check(self, what, passed, *found, unless="", lacks=False, unsafe=False):
+        """`lacks`: a failure says what the cluster does not have, and nothing about the airlock. Every other one is in `wrong`. `unsafe`: see live_check.Unsafe."""
         self.wrong += [what] if not passed and not lacks else []
-        return self.report.check(what, passed, safe.shown(found[0] if len(found) == 1 else found) if found else "", unless=unless)
+        return self.report.check(what, passed, safe.shown(found[0] if len(found) == 1 else found) if found else "", unless=unless, unsafe=unsafe)
 
 
 class Test:
@@ -769,6 +796,9 @@ class Test:
             try:
                 work()
                 self.stopped = False
+            except Unsafe:
+                self.undo.all()
+                raise
             except Exception as error:
                 self.undo.all()
                 raise Stopped(described(error)) from None
@@ -919,6 +949,7 @@ class Jobs:
     """Every Job that was in tre-run since this began, from the API server itself, which has the changes in their order.
 
     `look` has to come often enough: when the server has thrown a change away since the last one, that is an error, and no gap that nobody sees.
+    It is over only when the changes have come as far as a list that was made at its beginning. So one that ends early, or in the middle, hides none.
     """
 
     def __init__(self, test):
@@ -926,12 +957,15 @@ class Jobs:
         self.version, self.found = test.airlock.jobs_listed()
 
     def look(self):
-        def changes():
+        """Each time from where the last one ended. A version is a number that grows with each change in the cluster."""
+        goal = int(self.test.until("a list of the Jobs", self.test.airlock.jobs_listed)[0])
+
+        def has_all():
             self.version, found = self.test.airlock.jobs_changed(self.version)
             self.found.update(found)
-            return True
+            return int(self.version) >= goal
 
-        self.test.until("the changes of the Jobs", changes)
+        self.test.until("all changes of the Jobs are seen", has_all, pause=0.5)
 
     def begin(self, person):
         run = self.test.begin(person)
@@ -1048,26 +1082,26 @@ def check_a_run(test, person, other, kept):
     outcomes = {target: found["kinds"][number] for target, number in zip(targets, found["outcomes"])}
     for what, addresses in groups.items():
         answered = [f"{host}:{port} {outcomes[host, port]}" for host, port in sorted(addresses) if not was_blocked(outcomes[host, port])]
-        report.check(f"no connection from a run to {what}", addresses and not answered, safe.Plain(answered or "nothing to try"), unless=unless)
-    report.check("no name resolves in a run", found["names"] == dict.fromkeys(names, "EAI_AGAIN"), safe.Plain(found["names"]), unless=unless)
+        report.check(f"no connection from a run to {what}", addresses and not answered, safe.Plain(answered or "nothing to try"), unless=unless, unsafe=bool(answered))
+    report.check("no name resolves in a run", found["names"] == dict.fromkeys(names, "EAI_AGAIN"), safe.Plain(found["names"]), unless=unless, unsafe=True)
 
     # Test 5. What the log says of a session has the same source.
     own = own_addresses(run.pod, test.database_address())
-    report.check("the audit log shows the run with exactly the address of its pod", [run.address] == own, safe.Plain(f"{run.address}, the pod has {own}"))
+    report.check("the audit log shows the run with exactly the address of its pod", [run.address] == own, safe.Plain(f"{run.address}, the pod has {own}"), unsafe=True)
     for whose, session in zip(("the first", "the second"), test.sessions.values()):
         marker = f"tre-live-check-{secrets.token_hex(8)}"
         [answer] = session.sql(f"SELECT '{marker} session'", rollback=False)
         if answer["status"] or answer["error"]:
             raise Stopped("the session cannot ask the database", answer)
         clients, own = airlock.session_addresses(marker), own_addresses(session.pod, test.database_address())
-        report.check(f"and {whose} session with exactly its own", clients == set(own), safe.Plain(f"{sorted(clients)}, the pod has {own}"))
+        report.check(f"and {whose} session with exactly its own", clients == set(own), safe.Plain(f"{sorted(clients)}, the pod has {own}"), unsafe=True)
 
     # Test 6, the end of it: the run goes on as if nothing had happened.
     role = f"tre_r_{run.execution}"
     answers = test.sessions[person].sql(*["SELECT 1"] * WRONG_PASSWORDS, rollback=False, PGUSER=role, PGPASSWORD=secrets.token_hex(16))
     refused = [answer for answer in answers if is_refused(answer, f'password authentication failed for user "{role}"')]
     report.check("fifty wrong passwords for its role are refused, each for that reason", len(answers) == len(refused) == WRONG_PASSWORDS, len(answers), len(refused),
-                 [answer for answer in answers if answer not in refused][:1])  # fmt: skip
+                 [answer for answer in answers if answer not in refused][:1], unsafe=True)  # fmt: skip
     test.tell(run.export)
     # The evidence was judged, and it passed: that is where the addresses count.
     test.ends_with("they change nothing: the run goes on to where the check will be", run.export, "system", detail=NO_CHECK)
@@ -1110,11 +1144,11 @@ def check_logins(test, person, neighbour):
 
 def check_prints(test, person, kept):
     report, airlock = test.report, test.airlock
-    kept["submitted"] = airlock.clock()
+    kept["submitted"] = airlock.now()
     run = kept["noise"] = test.until_it_said(test.submit(person, NOISE), "noise")
     report.check("the run prints rows, writes to process 1 and to the termination message, and a statement fails with a value in its error", run.found == [0, 0, 0, 0, 1, True], run.found)
     logs = airlock.logs_of(run.pod)
-    report.check("the log of its container is there, and it is empty", logs == {"run": ""}, logs)
+    report.check("the log of its container is there, and it is empty", logs == {"run": ""}, logs, unsafe=bool(logs.get("run")))
 
     # What test 16 compares with.
     role, password = kept["credential"] = airlock.credential(run.execution)
@@ -1190,7 +1224,7 @@ def check_time_limit(test, person, kept):
         return "terminated" in status["state"] and (status["state"]["terminated"].get("message") or "",)
 
     [found] = test.until("its container has ended", message)
-    kept["ended"] = airlock.clock()
+    kept["ended"] = airlock.now()
     report.check("its termination message is in the status of its pod", run.export.marker in found, found)
     test.undone("finish")
     test.ends_with("a program that never ends fails with time-limit", run.export, "time-limit")
@@ -1207,7 +1241,7 @@ def hold(test):
 def check_log_store(test, kept):
     """After the end of the pod, and only when something newer than that has arrived there."""
     report, airlock, marker = test.report, test.airlock, kept["noise"].export.marker
-    report.check("no event of the cluster has a part of what the run printed", marker not in airlock.events())
+    report.check("no event of the cluster has a part of what the run printed", marker not in airlock.events(), unsafe=True)
     count = airlock.log_store()
     if not report.check("there is a log store to look into", count, safe.Plain("there is no Service loki in the namespace monitoring, so nothing shows that this part of test 7 holds"), lacks=True):
         return
@@ -1216,18 +1250,20 @@ def check_log_store(test, kept):
     airlock.make_event(control)
 
     def has_newer():
-        since = int(airlock.seconds_after(kept["ended"]))
-        return since > 0 and count('{namespace=~".+", job!="kubernetes_events"}', since) and count(f'{{job="kubernetes_events"}} |= "{control}"', since)
+        """The moment until which it has both."""
+        end = airlock.now()
+        return end - kept["ended"] > 1 and count('{namespace=~".+", job!="kubernetes_events"}', kept["ended"], end) and count(f'{{job="kubernetes_events"}} |= "{control}"', kept["ended"], end) and end
 
-    if not report.check("the log store has a log and an event from after the end of the run", test.in_time("the log store gets them", has_newer)):
+    arrived = test.in_time("the log store gets them", has_newer)
+    if not report.check("the log store has a log and an event from after the end of the run", arrived):
         raise Stopped("so what it does not have shows nothing")
-    # All of it, from before the submission until now, also when a run may take longer than one window.
-    seconds = math.ceil(airlock.seconds_after(kept["submitted"])) + CLOCKS
-    found = count('{namespace=~"tre-run|tre-airlock"}', seconds)
-    report.check("it has no log and no event of tre-run and tre-airlock", found == 0, found)
-    # Once: Loki writes a query into its own log, which arrives there as well.
-    found = count(f'{{namespace=~".+"}} |= "{marker}"', seconds)
-    report.check("and no line with what the run printed", found == 0, found)
+    # From before the submission until after both arrived, whatever the queries take. Both searches have the same two moments.
+    begin, end = kept["submitted"] - CLOCKS, arrived + CLOCKS
+    found = count('{namespace=~"tre-run|tre-airlock"}', begin, end)
+    report.check("it has no log and no event of tre-run and tre-airlock", found == 0, found, unsafe=True)
+    # Once, and the newest window first: Loki writes a query into its own log, which arrives there as well.
+    found = count(f'{{namespace=~".+"}} |= "{marker}"', begin, end)
+    report.check("and no line with what the run printed", found == 0, found, unsafe=True)
     test.undone("event")
 
 
@@ -1410,8 +1446,8 @@ class Load:
                       " generation before it has, unless it has them already, and then restart tre-postgres")  # fmt: skip
 
     def newest(self):
-        """The newest generation, once no call works on it any more."""
-        self.test.until("no call for a load is under way", lambda: not self.airlock.is_opening())
+        """The newest generation, once every connection of these tests that could change it has ended."""
+        self.test.until("no connection for the load is there", lambda: not self.airlock.is_opening(self.marker))
         return self.airlock.data()
 
     def find(self):
@@ -1433,8 +1469,11 @@ class Load:
         try:
             self.airlock.open_load(self.marker)
         except Refusal:
-            # Another load is open, which is not for this to close.
+            # The server rolled it back. When another load is open, that is not for this to close, but the operator has to know.
+            found = self.newest()
             self.test.undo.forget("load")
+            if found["generation"] != self.before["generation"] and not found["sealed"]:
+                self.test.report.leave_behind(f"Generation {found['generation']} of the data is not sealed, so no export starts. These tests did not open it, and leave it alone")
             raise
         except (CannotCheck, subprocess.TimeoutExpired) as error:
             problem = described(error)
@@ -1452,7 +1491,7 @@ class Load:
     def close(self):
         if not self.own()["closed"]:
             with contextlib.suppress(CannotCheck, subprocess.TimeoutExpired):
-                self.airlock.close_load(self.number, self.names)
+                self.airlock.close_load(self.number, self.names, self.marker)
         if not self.own()["closed"]:
             raise Stopped("the load did not close")
 

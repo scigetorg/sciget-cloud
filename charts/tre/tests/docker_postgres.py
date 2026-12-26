@@ -1,7 +1,6 @@
 """The TRE database in Docker, started the way templates/postgres.yaml starts it."""
 import contextlib
 import pathlib
-import re
 import shutil
 import subprocess
 import tempfile
@@ -25,8 +24,18 @@ def docker(*args, timeout=DOCKER_DEADLINE, **kwargs):
     ).stdout  # fmt: skip
 
 
-# As in "Error response from daemon: No such container: x", or "get x: no such volume", or "network x not found".
-NOT_THERE = re.compile(r"no such (container|volume|image): \S+$|get \S+: no such volume$|(network|endpoint) \S+ not found$", re.I)
+# What docker says when one of the things that a command removes is not there, by the first word of the command. `{}` is its name.
+NOT_THERE = {"rm": "No such container: {}", "volume": "get {}: no such volume", "network": "network {} not found", "rmi": "No such image: {}"}
+
+
+def is_not_there(command, line):
+    """Whether this line says it of one that this command names."""
+    form, names = NOT_THERE[command[0]], [word for word in command[1:] if not word.startswith("-")]
+    said = [form.format(name) for name in names]
+    if command[:2] == ["network", "disconnect"]:
+        # The network, and then the container that is to leave it.
+        said = [form.format(names[1]), f"endpoint {names[2]} not found"]
+    return any(line == what or line.endswith(f": {what}") for what in said)
 
 
 def clean_up(*commands):
@@ -44,7 +53,7 @@ def clean_up(*commands):
             continue
         # Some commands write their status as well.
         why = [line for line in done.stderr.splitlines() if line.strip() and line != f"exit status {done.returncode}"]
-        if done.returncode and not (done.returncode == 1 and why and all(NOT_THERE.search(line) for line in why)):
+        if done.returncode and not (done.returncode == 1 and why and all(is_not_there(command, line) for line in why)):
             failed.append((safe.Plain(f"docker {command[0]}: status {done.returncode}"), done.stderr))
     if failed:
         raise safe.Failed("docker did not remove everything", failed)

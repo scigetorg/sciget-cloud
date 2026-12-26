@@ -54,6 +54,15 @@ def is_number(found):
     return type(found) is int and -(2**31) <= found < 2**31
 
 
+def is_a_count(found):
+    return is_number(found) and found >= 0
+
+
+def is_a_duration(found):
+    """In seconds. The API takes none that is not positive."""
+    return is_number(found) and found > 0
+
+
 def is_time(found):
     try:
         return bool(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?Z", found, re.ASCII)) and bool(datetime.datetime.fromisoformat(found[:19]))
@@ -74,22 +83,23 @@ def is_address(found):
 
 
 # The form of what is read. {name: form}, with "?" before the name of a field that can be left out, [form
-# of each item], a type, a pattern of the whole text, or a function that says whether it is one.
+# of each item], a type, a pattern of the whole text, a function that says whether it is one, or this very
+# text or number. What is there as null is not left out.
 A_UID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 A_KUBERNETES_NAME = re.compile(r"(?=.{1,253}\Z)[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*")
 BY_DIGEST = re.compile(r"[!-~]+@sha256:[0-9a-f]{64}")
 OBJECT = {"name": A_KUBERNETES_NAME, "namespace": A_KUBERNETES_NAME, "uid": A_UID}
-STATUS_OF_A_CONTAINER = {"name": str, "restartCount": is_number, "?state": {
+STATUS_OF_A_CONTAINER = {"name": str, "restartCount": is_a_count, "?state": {
     "?waiting": dict, "?running": dict, "?terminated": {"exitCode": is_number, "?startedAt": is_time_or_null, "?finishedAt": is_time_or_null}}}  # fmt: skip
 OF_A_RUN = {"?labels": dict, "?annotations": dict}
 JOB = {
     "metadata": OBJECT, "spec": {"template": {"metadata": OF_A_RUN, "spec": dict}}, "?status": {"?conditions": [{"type": str, "status": str}]},
 }  # fmt: skip
 POD = {
-    "metadata": OBJECT | OF_A_RUN | {"?ownerReferences": [{"kind": str, "name": str, "uid": str}], "?deletionTimestamp": is_time}, "spec": {"?activeDeadlineSeconds": is_number},
+    "metadata": OBJECT | OF_A_RUN | {"?ownerReferences": [{"kind": str, "name": str, "uid": str}], "?deletionTimestamp": is_time}, "spec": {"?activeDeadlineSeconds": is_a_duration},
     "?status": {"?reason": str, "?startTime": is_time, "?podIPs": [{"ip": is_address}], "?initContainerStatuses": [STATUS_OF_A_CONTAINER], "?containerStatuses": [STATUS_OF_A_CONTAINER]},
 }  # fmt: skip
-POD_TEMPLATE = {"metadata": OBJECT, "template": {"metadata": {"labels": dict}, "spec": {"activeDeadlineSeconds": is_number, "initContainers": [{"name": re.compile("run"), "image": BY_DIGEST}]}}}
+POD_TEMPLATE = {"metadata": OBJECT, "template": {"metadata": {"labels": dict}, "spec": {"activeDeadlineSeconds": is_a_duration, "initContainers": [{"name": re.compile("run"), "image": BY_DIGEST}]}}}
 A_NAME = {"metadata": {"name": A_KUBERNETES_NAME, "namespace": A_KUBERNETES_NAME}}
 # The apiVersion of what is asked for, and the group in which a 404 has to look for it.
 VERSIONS = {"Job": "batch/v1", "PodTemplate": "v1", "PodList": "v1", "PartialObjectMetadataList": "meta.k8s.io/v1"}
@@ -113,11 +123,33 @@ def fits(found, form):
         return isinstance(found, list) and all(fits(item, form[0]) for item in found)
     if isinstance(form, re.Pattern):
         return isinstance(found, str) and bool(form.fullmatch(found))
+    if isinstance(form, (str, int)):
+        # True is equal to 1, and 404.0 to 404.
+        return type(found) is type(form) and found == form
     return isinstance(found, form) if isinstance(form, type) else form(found)
 
 
 def is_a(found, kind, form):
     return fits(found, {"kind": str, "apiVersion": str} | form) and (found["kind"], found["apiVersion"]) == (kind, VERSIONS[kind])
+
+
+def not_there(resource, name):
+    """The one form of a 404 that says that this very object is not there. A server that sends a Status names the object in it."""
+    return {"kind": "Status", "?apiVersion": "v1", "?status": "Failure", "reason": "NotFound", "?code": 404,
+            "details": {"kind": resource, "name": name, "?group": GROUPS[resource]}}  # fmt: skip
+
+
+def deleted(resource, name):
+    """What comes in place of an object that was deleted at once."""
+    return {"kind": "Status", "?apiVersion": "v1", "status": "Success", "?code": 200, "details": {"kind": resource, "name": name, "?group": GROUPS[resource]}}
+
+
+def without_a_key_twice(pairs):
+    """Of two equal keys, nobody can say which one counts."""
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise ValueError("a key twice")
+    return found
 
 
 def in_a_path(text):
@@ -132,8 +164,8 @@ class Kubernetes:
     def __init__(self, host, port, account=ACCOUNT):
         self.host, self.port, self.account = host, int(port), account
 
-    def _ask(self, method, path, body=None, accept="application/json", room=MOST_BYTES):
-        """The answer, and how many bytes it leaves of this room."""
+    def _ask(self, method, path, body=None, accept="application/json", room=MOST_BYTES, absent=None):
+        """The answer, and how many bytes it leaves of this room. NotThere only for a 404 of the form `absent`."""
         try:
             connection = http.client.HTTPSConnection(
                 self.host, self.port, timeout=SECONDS, context=ssl.create_default_context(cafile=str(self.account / "ca.crt")))
@@ -145,34 +177,26 @@ class Kubernetes:
                 status, text = answer.status, answer.read(room + 1)
                 if len(text) > room:
                     raise NoAnswer("an answer that is too long")
-                found = json.loads(text)
+                found = json.loads(text, object_pairs_hook=without_a_key_twice)
             finally:
                 connection.close()
         except (OSError, http.client.HTTPException, ValueError, RecursionError) as error:
             raise NoAnswer(type(error).__name__) from None
         if 200 <= status < 300:
             return found, room - len(text)
+        if status == 404 and absent and fits(found, absent):
+            raise NotThere
         reason = found.get("reason") if isinstance(found, dict) and found.get("kind") == "Status" else None
-        # Nothing in it may say something else than that this one thing is not there.
-        if (status == 404 and reason == "NotFound" and found.get("status", "Failure") == "Failure" and found.get("code", 404) == 404
-                and isinstance(found.get("details"), dict)):  # fmt: skip
-            details = found["details"]
-            raise NotThere(details.get("kind"), details.get("name"), details.get("group"))
         raise NoAnswer(f"{status} {reason if isinstance(reason, str) and reason in REASONS else 'another reason'}")
 
     def _object(self, method, path, kind, name, form, *body):
         """This object. NotThere only if the server says so of this very one: it says the same of a path that it does not know."""
         resource = path.rpartition("/")[2]
-        try:
-            found, _ = self._ask(method, path if method == "POST" else f"{path}/{in_a_path(name)}", *body)
-        except NotThere as said:
-            if method != "POST" and said.args in ((resource, name, GROUPS[resource]), (resource, name, None)):
-                raise
-            raise NoAnswer("404 of something else") from None
-        # What was deleted at once is not in the answer.
-        if method == "DELETE" and fits(found, {"kind": str, "status": str, "details": {"name": str, "kind": str, "?group": str}}) and (
-                found["kind"], found["status"], found["details"]["name"], found["details"]["kind"], found["details"].get("group", GROUPS[resource])) == (
-                    "Status", "Success", name, resource, GROUPS[resource]):  # fmt: skip
+        if method == "POST":
+            found, _ = self._ask(method, path, *body)
+        else:
+            found, _ = self._ask(method, f"{path}/{in_a_path(name)}", *body, absent=not_there(resource, name))
+        if method == "DELETE" and fits(found, deleted(resource, name)):
             return None
         if is_a(found, kind, form) and (found["metadata"]["name"], found["metadata"]["namespace"]) == (name, NAMESPACE):
             return found
@@ -183,10 +207,7 @@ class Kubernetes:
         items, following, seen, room = [], "", set(), MOST_BYTES
         while True:
             options = "&".join(filter(None, (query, following and f"continue={in_a_path(following)}")))
-            try:
-                found, room = self._ask("GET", f"{path}?{options}" if options else path, accept=accept, room=room)
-            except NotThere:
-                raise NoAnswer("404 of something else") from None
+            found, room = self._ask("GET", f"{path}?{options}" if options else path, accept=accept, room=room)
             # The server writes this where a list of names only is empty. In a part of a list it is none.
             if accept == NAMES_ONLY and not seen and fits(found, {"items": type(None), "metadata": dict}) and not found["metadata"].get("continue"):
                 found["items"] = []
@@ -199,7 +220,8 @@ class Kubernetes:
             following = found["metadata"].get("continue", "")
             if not following:
                 return items
-            if following in seen or len(seen) == MOST_PARTS:
+            # There is a next part, after this one and those before it.
+            if following in seen or len(seen) + 1 == MOST_PARTS:
                 raise NoAnswer("a list without an end")
             seen.add(following)
 
@@ -209,7 +231,7 @@ class Kubernetes:
             found = self._object("GET", TEMPLATES, "PodTemplate", TEMPLATE, POD_TEMPLATE)["template"]
         except NotThere:
             raise NoAnswer("there is no PodTemplate") from None
-        if len(found["spec"]["initContainers"]) != 1 or found["spec"]["activeDeadlineSeconds"] < 1:
+        if len(found["spec"]["initContainers"]) != 1:
             raise NoAnswer("not a PodTemplate as it was asked for")
         return found
 

@@ -163,12 +163,29 @@ class ReasonTest(unittest.TestCase):
             return execution.reason_of(**given)[0]
 
         self.assertEqual(execution.reason_of(**given), ("system", "this version of the airlock has no check of outputs"))
-        found = [reason(refusal="x"), reason(difference="x"), reason(collection=None), reason(pod=refused), reason(pod=both), reason(cut="its roles had been closed before"), reason(cut="the Job came after there was none"),
-                 reason(late=True), reason(same_data=False), reason(too_long=True)]
+        found = [reason(refusal="x"), reason(difference="x"), reason(collection=None), reason(pod=refused), reason(pod=both),
+                 reason(late=True), reason(same_data=False), reason(too_long=True), reason(late=False, cut="the Job came after there was none"), reason(cut="its roles had been closed before")]
         self.assertEqual(found[::-1], documented)
-        self.assertEqual(found, ["evidence", "system", "system", "files", "code-failed", "system", "system", "system", "data-changed", "time-limit"])
-        given.update(too_long=False, pod=change(failed, "status", "reason", to="DeadlineExceeded"))
+        self.assertEqual(found, ["evidence", "system", "system", "files", "code-failed", "system", "data-changed", "time-limit", "system", "system"])
+        given.update(too_long=False, cut=None, pod=change(failed, "status", "reason", to="DeadlineExceeded"))
         self.assertEqual(reason(), "time-limit")
+
+    def test_a_run_that_a_controller_ended(self):
+        """Before the deadline of its reservation that comes before all that the run did after it. From the deadline on every role is closed, and it says nothing."""
+        [good] = world()["pods"]
+        failed = change(good, "status", "initContainerStatuses", 0, "state", "terminated", "exitCode", to=1)
+        cut, claim = "its roles had been closed before, and nothing was collected", {"pod_uid": POD}
+        for pod in (None, good, failed, change(failed, "status", "reason", to="DeadlineExceeded")):
+            for too_long in (False, True):
+                for same_data in (False, True):
+                    of_the_table = "time-limit" if too_long or pod and "reason" in pod["status"] else "data-changed" if not same_data else "system"
+                    with self.subTest(too_long=too_long, same_data=same_data, pod=pod and list(pod["status"])):
+                        self.assertEqual(execution.reason_of(pod, too_long, same_data, False, cut, claim, None, None, None), ("system", cut))
+                        # With the deadline passed, or a collection, it is as if nobody had closed anything.
+                        for late, collection in ((True, None), (True, claim), (False, claim)):
+                            found = execution.reason_of(pod, too_long, same_data, late, cut, claim, collection, None, None)
+                            self.assertEqual(found, execution.reason_of(pod, too_long, same_data, late, None, claim, collection, None, None))
+                            self.assertEqual(found[0], of_the_table)
 
     def test_what_is_no_failure_of_the_code(self):
         """Without a claim the code did not start. With one that is not there yet, or a pod that is gone, nobody knows its status."""
@@ -400,7 +417,8 @@ class KubernetesTest(unittest.TestCase):
                      *(change(pod, "status", "podIPs", 0, "ip", to=ip) for ip in ("", "10.0.0", "10.0.0.7/32", "fe80::1%eth0", 7)),
                      *(change(pod, *status, "state", "terminated", where, to=when) for where in ("startedAt", "finishedAt") for when in BAD_TIMES),
                      *(pod | {"status": {"startTime": when}} for when in (*BAD_TIMES, None)), change(pod, "metadata", "deletionTimestamp", to="x"),
-                     change(pod, *status, "state", "terminated", "exitCode", to=2**31), pod | {"spec": {"activeDeadlineSeconds": 10**400}}))]  # fmt: skip
+                     change(pod, *status, "state", "terminated", "exitCode", to=2**31), change(pod, *status, "restartCount", to=-1),
+                     *(pod | {"spec": {"activeDeadlineSeconds": seconds}} for seconds in (0, -1, 2**31, 10**400, 600.0, True, "600", None))))]  # fmt: skip
         of_names = [*nothing, {"kind": "PartialObjectMetadataList", "metadata": {}}, names() | {"items": {}}, names() | {"kind": "JobList"}, change(names(name), "items", 0, "metadata", "name"),
                     *(change(names(name), "items", 0, "metadata", "name", to=bad) for bad in ("", "a\nrun started: execution=x", "\ud800", "A", "a/b", "..", "a" * 254, "a\n")), names() | {"apiVersion": "v1"},
                     change(names(name), "items", 0, "metadata", "namespace", to="tre")]  # fmt: skip
@@ -483,6 +501,17 @@ class KubernetesTest(unittest.TestCase):
         self.server.answers = [(200, json.dumps(a_list("PodList") | {"metadata": {"continue": "1"}}).encode()), (200, json.dumps(a_list("PodList")).encode())]
         self.assertEqual(self.asked.pods(EXECUTION), [])
         self.assertEqual([seen[1].partition("?")[2] for seen in self.server.seen], [f"labelSelector=tre-airlock%2Fexecution%3D{EXECUTION}" + more for more in ("", "&continue=1")])
+        # As many parts as there may be, and one more. The last one has no token.
+        self.assertEqual(kubernetes.MOST_PARTS, 100)
+        for number, whole in ((99, True), (100, True), (101, False)):
+            self.server.seen.clear()
+            self.server.answers = [(200, json.dumps(part("a", str(place) if place < number else None)).encode()) for place in range(1, number + 1)]
+            if whole:
+                self.assertEqual(len(self.asked.jobs()), number)
+            else:
+                with self.assertRaisesRegex(kubernetes.NoAnswer, "^a list without an end$"):
+                    self.asked.jobs()
+            self.assertEqual(len(self.server.seen), min(number, 100))
         expired = json.dumps({"kind": "Status", "reason": "Expired", "message": "SECRET"}).encode()
         for answers, error in (
             ([(200, json.dumps(part("a", "1")).encode()), (410, expired)], "410 Expired"),
@@ -537,6 +566,75 @@ class KubernetesTest(unittest.TestCase):
                 with self.subTest(answer=answer, call=call_name), self.assertRaises(kubernetes.NoAnswer) as raised:
                     call()
                 self.assertNotIn("SECRET", str(raised.exception))
+
+    def test_the_table_of_a_404(self):
+        """Each field left out, right, wrong, null and of another type, alone and with every other field left out that can be."""
+        for call, name, resource, group in ((lambda: self.asked.job(EXECUTION), f"run-{EXECUTION}", "jobs", "batch"), (lambda: self.asked.delete_job(f"run-{EXECUTION}"), f"run-{EXECUTION}", "jobs", "batch"),
+                                            (self.asked.template, "tre-run", "podtemplates", "")):  # fmt: skip
+            # {the field: (its one good value, whether it can be left out)}
+            fields = {("kind",): ("Status", False), ("reason",): ("NotFound", False), ("apiVersion",): ("v1", True), ("status",): ("Failure", True), ("code",): (404, True),
+                      ("details", "kind"): (resource, False), ("details", "name"): (name, False), ("details", "group"): (group, True)}  # fmt: skip
+            others = {str: ("", "another", "Success", "batch", "apps"), int: (0, 200, 400, 405, 410, -404)}
+            whole = {"kind": "Status", "reason": "NotFound", "apiVersion": "v1", "status": "Failure", "code": 404, "details": {"kind": resource, "name": name, "group": group}, "metadata": {}, "message": "SECRET"}
+            least = {"kind": "Status", "reason": "NotFound", "details": {"kind": resource, "name": name}}
+
+            def says_so(answer, call=call, resource=resource):
+                self.answers(404, answer)
+                try:
+                    found = call()
+                except kubernetes.NoAnswer as problem:
+                    return resource == "podtemplates" and str(problem) == "there is no PodTemplate"
+                self.assertIsNone(found)
+                return True
+
+            self.assertTrue(says_so(whole) and says_so(least))
+            for (*outer, last), (right, optional) in fields.items():
+                for base in (whole, least):
+                    def with_(value, base=base, outer=outer, last=last):
+                        answer = copy.deepcopy(base)
+                        (answer["details"] if outer else answer)[last] = value
+                        return answer
+
+                    with self.subTest(field=(*outer, last), of=resource, least=base is least):
+                        self.assertTrue(says_so(with_(right)))
+                        left_out = with_(right)
+                        del (left_out["details"] if outer else left_out)[last]
+                        self.assertEqual(says_so(left_out), optional)
+                        wrong = [value for value in others[type(right)] if value != right] + [str(right) + " "]
+                        for value in (*wrong, None, True, False, [right], {last: right}, 404.0 if right == 404 else 7, "404" if right == 404 else 404):
+                            self.assertFalse(says_so(with_(value)), type(value))
+            for details in (None, [], "x", 1, {}, [least["details"]]):
+                self.assertFalse(says_so(whole | {"details": details}))
+
+    def test_what_was_deleted_at_once(self):
+        """The same for the answer to a deletion, which comes with 200."""
+        name = f"run-{EXECUTION}"
+        gone = {"kind": "Status", "apiVersion": "v1", "status": "Success", "details": {"name": name, "group": "batch", "kind": "jobs", "uid": JOB}}
+        self.answers(200, gone)
+        self.assertIsNone(self.asked.delete_job(name))
+        for wrong in (gone | {"status": "Failure"}, gone | {"status": None}, change(gone, "status"), gone | {"code": 404}, gone | {"code": None}, gone | {"apiVersion": "v2"}, change(gone, "details", "group", to="apps"),
+                      gone | {"details": gone["details"] | {"group": None}}, change(gone, "details", "name"), change(gone, "details", "kind", to="pods"), change(gone, "details")):  # fmt: skip
+            self.answers(200, wrong)
+            with self.assertRaises(kubernetes.NoAnswer):
+                self.asked.delete_job(name)
+
+    def test_a_key_twice(self):
+        """Nobody can say which one counts, at any depth and in any answer, also when both have the same value."""
+        name = f"run-{EXECUTION}"
+        absent = json.dumps({"kind": "Status", "status": "Failure", "reason": "NotFound", "code": 404, "details": {"name": name, "kind": "jobs", "group": "batch"}})
+        job, listed, pods = json.dumps(a_job()), json.dumps(names("a")), json.dumps(a_list("PodList"))
+        template = json.dumps(as_the_server("PodTemplate", "tre-run", template={"metadata": {"labels": {"app": "tre-run"}}, "spec": A_SPEC}))
+        for status, answer, call in ((404, absent, lambda: self.asked.job(EXECUTION)), (404, absent, lambda: self.asked.delete_job(name)), (200, job, lambda: self.asked.job(EXECUTION)), (200, listed, self.asked.jobs),
+                                     (200, pods, lambda: self.asked.pods(EXECUTION)), (200, template, self.asked.template), (201, job, self.calls()["create"]), (200, job, lambda: self.asked.delete_job(name))):  # fmt: skip
+            self.server.answer = status, answer.encode()
+            call()
+            for place, key in ((match.start(), match[1]) for match in re.finditer(r'"([^"]+)": ', answer)):
+                for value in ('"Success"', "null", None):
+                    # Before the one that is there, which is the one that counts in Python. None: the same value.
+                    value = value or json.dumps(json.JSONDecoder().raw_decode(answer, place + len(key) + 4)[0])
+                    self.server.answer = status, f'{answer[:place]}"{key}": {value}, {answer[place:]}'.encode()
+                    with self.subTest(status=status, key=key, place=place), self.assertRaisesRegex(kubernetes.NoAnswer, "^ValueError$"):
+                        call()
 
     def test_every_other_status_is_no_answer_and_nothing_is_sent_twice(self):
         for status, reason, said in (
