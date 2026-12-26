@@ -16,13 +16,13 @@ import time
 
 from tre_db import (
     DROP_AFTER_SECONDS, OVERDUE, READER_ROLE, RUN_ROLES, Overdue,
-    create_statements, disable_role, drop_role, scram_verifier, session_settings,
+    create_statements, disable_role, drop_role, end_by, scram_verifier, session_settings,
 )  # fmt: skip
 
 REAP_SECONDS = 30
-# How long the reaper waits for the lock on one role, so that one that somebody else holds does
-# not use up the time of the others. The next look tries it again.
-REAPER_LOCK_SECONDS = 3
+# How long the reaper takes at most to close or drop one role, whatever it waits for, so that one
+# that somebody else holds does not use up the time of the others. The next look tries it again.
+REAPER_ROLE_SECONDS = 3
 CONTROLLER_ROLE = "tre_airlock"
 READER, WRITER = "tre_r_", "tre_w_"
 # What a role of each kind is a member of, and the table whose rows go with it.
@@ -110,13 +110,13 @@ def there_is(cursor, role, condition="true"):
     return found
 
 
-def close_role(cursor, role, reason, lock_seconds=None):
+def close_role(cursor, role, reason, seconds=None):
     def is_open():
         return there_is(cursor, role, IS_OPEN)
 
     with apart(cursor, "run role not closed: role=%s reason=%s", role, reason, to_do=is_open):
         if is_open():
-            disable_role(cursor, role, lock_seconds)
+            disable_role(cursor, role, seconds)
             log.info("run role closed: role=%s reason=%s", role, reason)
 
 
@@ -130,12 +130,13 @@ def drop_roles(cursor):
     cursor.connection.commit()
     for role in spent:
         with apart(cursor, "run role not dropped: role=%s", role, to_do=lambda: there_is(cursor, role)):  # noqa: B023
-            cursor.execute("SELECT set_config('lock_timeout', %s, true)", (f"{REAPER_LOCK_SECONDS}s",))
+            deadline = time.monotonic() + REAPER_ROLE_SECONDS
+            end_by(cursor, deadline)
             if role.startswith(READER):
                 cursor.execute("DELETE FROM airlock.claim WHERE reader_role = %s", (role,))
             else:
                 cursor.execute("DELETE FROM airlock.collection WHERE writer_role = %s", (role,))
-            drop_role(cursor, role, GROUPS[role[:len(READER)]], CONTROLLER_ROLE)
+            drop_role(cursor, role, GROUPS[role[:len(READER)]], CONTROLLER_ROLE, deadline)
             cursor.connection.commit()
             log.info("run role dropped: role=%s", role)
 
@@ -187,32 +188,45 @@ class Reaper:
         self._tre = None
 
     def look(self):
-        try:
-            if not self._tre:
-                self._tre = self._connect()
-                self._tre.autocommit = False
-            with self._tre.cursor() as cursor:
-                # In this order, see Overdue.end_cursors. The queue of NOTIFY is one for the
-                # whole server, and the hub looks at it.
-                for check in (self._overdue.end_cursors, self._overdue.cancel):
-                    with apart(cursor, "a check of the reaper failed"):
-                        for role, pid, what in check(cursor):
-                            log.warning("run %s %s: role=%s pid=%s", OVERDUE[what], self._statement_timeout, role, pid)
-                with apart(cursor, "run roles not closed"):
-                    for role, reason in open_roles(cursor):
-                        if reason:
-                            close_role(cursor, role, reason, REAPER_LOCK_SECONDS)
-                with apart(cursor, "run roles not dropped"):
-                    drop_roles(cursor)
-        except Exception as error:
-            log.error("look of the reaper ended, trying again: %s", type(error).__name__)
-            if self._tre:
-                self._tre.close()
-            self._tre = None
+        """What is due now. If the connection turns out to be dead, all of it once more on a new one."""
+        for last in (False, True):
+            try:
+                self._look()
+                return
+            except Exception as error:
+                # Without a connection, the database is down.
+                again = self._tre is not None and not last
+                if self._tre:
+                    self._tre.close()
+                self._tre = None
+                if not again:
+                    log.error("look of the reaper ended, trying again: %s", type(error).__name__)
+                    return
+                log.warning("the reaper lost its connection, looking again: %s", type(error).__name__)
+
+    def _look(self):
+        if not self._tre:
+            self._tre = self._connect()
+            self._tre.autocommit = False
+        with self._tre.cursor() as cursor:
+            # In this order, see Overdue.end_cursors. The queue of NOTIFY is one for the
+            # whole server, and the hub looks at it.
+            for check in (self._overdue.end_cursors, self._overdue.cancel):
+                with apart(cursor, "a check of the reaper failed"):
+                    for role, pid, what in check(cursor):
+                        log.warning("run %s %s: role=%s pid=%s", OVERDUE[what], self._statement_timeout, role, pid)
+            with apart(cursor, "run roles not closed"):
+                for role, reason in open_roles(cursor):
+                    if reason:
+                        close_role(cursor, role, reason, REAPER_ROLE_SECONDS)
+            with apart(cursor, "run roles not dropped"):
+                drop_roles(cursor)
 
     def run_forever(self):
         while True:
             begun = time.monotonic()
             self.look()
             # From the start of the look. After a longer one, the next comes at once.
-            time.sleep(max(1, REAP_SECONDS - (time.monotonic() - begun)))
+            left = REAP_SECONDS - (time.monotonic() - begun)
+            if left > 0:
+                time.sleep(left)

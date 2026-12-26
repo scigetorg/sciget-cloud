@@ -375,7 +375,15 @@ succeed without an answer. So the airlock does not rely on either:
 the first one of a new controller, looks for `run-<execution>`. If it is there, the run goes on, however the
 answer to the request was lost: only the controller creates Jobs. If it is not there, the export ends with
 `system`. A request that arrives even later finds its roles closed, so its claim fails, and the sweep deletes
-it. Nothing starts a second time, and the researcher submits again. **A claim stays as long as its role
+it. Nothing starts a second time, and the researcher submits again.
+
+**A controller that lost the [lock](#the-controller) creates nothing from its reservation.** After `reserve` has
+committed, it proves the lock before it creates the two roles, and once more before it asks for the Job. If that
+fails, the pass ends. Nobody creates roles or a Job for that reservation later, neither this controller nor
+another: the next holder finds no Job and ends the export with `system`. By then it has ended the connection over
+which the former one could still make the roles. Unit 4c brings this, with the first reservation.
+
+**A claim stays as long as its role
 exists**: a second launcher may have been let in just before the role was closed, and is refused by it.
 
 ### Database roles
@@ -418,9 +426,10 @@ connection to the TRE database, looks every 30 seconds, also while the main loop
 **The reaper asks nothing but the TRE database.** So every controller does these three things, with or without
 the [lock](#the-controller), and whether the records are up, slow or down, with the limit of its own
 configuration. They only end what is over already, so two controllers that do them at the same time have one
-outcome. The 30 seconds count from the start of a look, and after a longer one the next begins at once. For a
-role that somebody else holds, the reaper waits a few seconds, goes on to the next one, and tries again at the
-next look. A run that ended before its deadline is closed by the [sweep](#the-controller), because only the
+outcome. The 30 seconds count from the start of a look, and after a longer one the next begins at once. If its
+connection turns out to be dead, the reaper looks again on a new one, once and at once. One role has 3 seconds in
+all to be closed or dropped, whatever that waits for. Then the reaper goes on to the next one, and tries again at
+the next look. A run that ended before its deadline is closed by the [sweep](#the-controller), because only the
 records can tell.
 
 While the controller is down, three limits still hold: the kubelet ends the pod at its deadline, the role
@@ -590,9 +599,9 @@ restart none of them exists. Loads are rare and announced, so this is the whole 
 - An empty table gets an open generation, so the first load has to be closed too. Only the transaction in which
   the bootstrap itself creates the test fixture, while no load is open and the schemas `cdm` and `vocab` have no
   table or view but its own `cdm.tre_metadata`, writes a generation that is sealed at once, as
-  `generated-fixture`. That table is its own only when the bootstrap's role owns it, with the columns and no other keys
-  than the bootstrap writes. Data that was there before, also an older fixture or one table beside the new one, has
-  to be closed by an operator.
+  `generated-fixture`. That table is its own only when the bootstrap's role owns it, with the columns that the
+  bootstrap makes, no keys but those that it writes, and no child, rule or trigger. Data that was there before,
+  also an older fixture or one table beside the new one, has to be closed by an operator.
 - **A seal is not checked again later.** A volume that got its seal from a version before this rule, or that went
   back to the version of unit 3, in which `tre_owner` can always log in, and forward again, keeps that seal. If the
   data may have changed in between, an operator opens and closes a new load before exports go on.
@@ -726,7 +735,8 @@ A message of the simple query protocol, with one statement:
 - **No Unicode escapes.** `U&`, in either case, with a quote directly behind it fails anywhere in the text of
   the statement, also inside a literal or a comment. Such a name does not show what it names, neither to a
   reader nor to the [flags](#flags).
-- **A plan that is plain.** No key twice in one object, a type for each node, and whole numbers as counts.
+- **A plan that is plain.** No key twice in one object, a type for each node, and whole
+  numbers as the counts of rows and loops, in every node and not only in the top one.
 - **Nothing changes data.** The claim is the only write of the reader role, and a function does it.
   The role has no right to insert, update or delete anywhere, so an attempt is an error. A
   `ModifyTable` in a plan fails too, also inside a `WITH`.
@@ -1270,11 +1280,21 @@ controller does, with the lock or without it, is to enforce deadlines and the st
 4. **Finish** at most one run. So a long reading of the log delays the others by its
    timeout and no more.
 
-**After a handoff, the sweep of the former holder may finish the batch that it read**, beside the controller that
-has the lock now. This is allowed, because no check in one database can bind a write in the other. Two rules
-make it harmless: an execution that has ended never runs again, and the name of a role is never used twice. The
-batch has only what was there before the records were read, so nothing of a run that the next holder starts is
-in it. The same closes and deletes by two controllers have one outcome.
+**The lock lives exactly as long as the connection that got it.** So a round trip on that connection proves the
+lock, and a pass ends where one fails. The sweep reads the records over it. In the intake, the controller proves
+the lock before it drops a submission, deletes one that was taken in, or resets the budget. For one that is taken
+in, the call of `take_in` is the proof.
+
+**The next holder begins by ending what the former one has in the TRE database.** Before its first step there, it
+ends the connection of the other main loop, which has another `application_name` than that of a reaper, and waits
+until it is gone. Otherwise its pass ends. A main loop connects only in a pass, and reads the records before it
+writes. So a former holder writes nothing there once the next one has begun, and what it still does between its
+last proof and that moment is harmless: it is as if the lock had changed hands that moment later.
+
+**Until then, the sweep of the former holder may finish the batch that it read.** Two rules make that harmless: an
+execution that has ended never runs again, and the name of a role is never used twice. The batch has only what was
+there before the records were read, so nothing of a run that starts later is in it. The same closes and deletes by
+two controllers have one outcome, which holds for the reapers too: nobody ends the one of a former holder.
 
 **A run is over** when its row in `collection` is there and the writer role has no connection any
 more, when its Job has ended or is gone, or when its deadline has passed. That `run` ended with status
@@ -1586,7 +1606,8 @@ the previous unit left, with the airlock on, and uses the grants of the chart. A
   the fixture and with data from before, a claim before the seal, and beside an open in both orders. **A second
   launcher** whose login waits while the role is closed, its rows are swept and the role is dropped.
   **Two controllers** that close and drop the same roles at once; one without the lock, or without the records,
-  which keeps the deadlines and sweeps nothing; a handoff in the middle of a sweep; a role that somebody holds.
+  which keeps the deadlines and sweeps nothing; a handoff in the middle of a sweep, before the intake and just
+  after a proof of the lock; a role that somebody holds; a reaper whose connection ends between two looks.
   **Evidence**, against the real log: every supported and refused statement, a rotation, a first file that is
   gone, a cut line, a crash and a restart of the server, 100 MB of foreign traffic, 1000 refused logins by
   another session, and no copy of a statement in the log after ten readings.
@@ -1606,8 +1627,10 @@ the previous unit left, with the airlock on, and uses the grants of the chart. A
 - `verify_airlock_controller.py`: one export from submission to bundle; every line of the tables of
   [reasons and crashes](#the-controller), and each outage there; a load that opens while the Job waits; a
   collector that has ended while the API still says that it runs; a lost answer to the create, with and without
-  a Job, and to `finish`; a pause before and after the collector's `COMMIT`; the code of another export with its
-  own right hash; a PodTemplate that changes between reservation and create.
+  a Job, and to `finish`; **a lock that is lost after `reserve`, before the roles and before the Job**: the next
+  holder ends the export with `system`, and no role or Job comes later; a pause before and after the collector's
+  `COMMIT`; the code of another export with its own right hash; a PodTemplate that changes between reservation
+  and create.
 - `verify_airlock_page.py`, in Chromium and Firefox: hub, page and database. The login on another host and back,
   a callback that is used twice, a logout, a reviewer who is removed while a view is open; view, decision,
   download and each refusal; a bundle that is opened after the chart got another image; a lost reply to a
@@ -1714,7 +1737,7 @@ existing volumes when their pods restart, before any client connects.
 | 3. Submission | `drain`; `submission`, `reset_budget`, the change of the broker; the controller with intake only; its password for the TRE database, its network rows, its grants on `take_in` and `fail` | `verify_airlock_tre_db.py`: `submission`, the budget, the broker, intake and their grants; `verify_postgres.py`; live test 3 | exports wait as `submitted` |
 | 4a. Run: database | run roles, `claim`, `collection`, `output`, generations of the data, `run_log`, the parser, the reaper, the sweep of rows and roles | `verify_airlock_tre_db.py`: the rest, with rows made by the test for the sweep | no Job exists yet |
 | 4b. Run: template | `run.*`; PodTemplate, both admission policies, network policy `run`, launcher, collector. The quota stays at zero | unit tests; `verify_airlock_job.py`, with its own quota, a database of fixtures and a Role that the test makes | nothing can start |
-| 4c. Run: execution | the controller's Role, the quota with its totals, the grant on `reserve`, starting, finishing and the sweep of Jobs | `verify_airlock_controller.py`: real failures, crashes, outages, and `system` in place of a check. `verify_airlock_job.py` with the shipped Role. Live tests 4 to 7, 14 to 17, 19, what they say about the page excepted | programs run. A run that fails has its real reason. One that would go on to the check ends with `system` |
+| 4c. Run: execution | the controller's Role, the quota with its totals, the grant on `reserve`, starting, finishing and the sweep of Jobs | `verify_airlock_controller.py`: real failures, crashes, outages, a lock that is lost after `reserve`, and `system` in place of a check. `verify_airlock_job.py` with the shipped Role. Live tests 4 to 7, 14 to 17, 19, what they say about the page excepted | programs run. A run that fails has its real reason. One that would go on to the check ends with `system` |
 | 5. Check and bundle | check and its cases, the grant on `finish` | unit tests; `verify_airlock_controller.py`: a bundle on record, and a lost reply to `finish`; live test 8 | exports wait `in review` |
 | 6. Review | `domain`, `reviewers`; the hub's service and its token, the page, flags, lists and views, grants on `own_exports`, `open_view` and `reject` | `verify_airlock_page.py`: login, visibility, views, a rejection and its lost reply, and that approval and download are refused; `verify_hub.py`; live tests 2, 4, 7, 9 to 11, 13, 20, with the second reviewer | exports can be rejected, and nothing can be approved |
 | 7. Release | approval and download, with the grants on `approve` and `deliver` | `verify_airlock_page.py`: approval, download and their lost replies, the cutoff with an approved export; live tests 1, 12, 18, and 19 again with an approved export | the airlock works |

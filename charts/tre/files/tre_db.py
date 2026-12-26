@@ -23,6 +23,9 @@ SESSION_ROLE_PREFIX = "tre_s_"
 RUN_ROLES = "^tre_[rw]_"
 SESSION_AND_RUN_ROLES = "^tre_[srw]_"
 TERMINATE_SECONDS = 5
+# What Postgres says when somebody else changed the role while this waited for it. It has no code
+# of its own for that, only the one of every internal error.
+CHANGED_MEANWHILE = "tuple concurrently updated"
 # How long to try for the lock on a role that someone else holds.
 LOCK_SECONDS = 20
 # A login that passed the check of the role appears in pg_stat_activity within this.
@@ -173,37 +176,46 @@ def create_statements(role, verifier, valid_until, connections, groups, settings
     ]
 
 
-def disable_role(cursor, role, lock_seconds=None):
+def end_by(cursor, deadline):
+    """In this transaction, the next statement ends by then, whatever it waits for."""
+    left = max(1, int((deadline - time.monotonic()) * 1000))
+    cursor.execute("SELECT set_config('statement_timeout', %s, true)", (f"{left}ms",))
+
+
+def disable_role(cursor, role, seconds=None):
     """Refuse new logins, end the connections, and fail if one is left.
 
-    `lock_seconds` is how long to try for the lock on the role, LOCK_SECONDS without it.
+    `seconds` is for all of it. Only the last look for late logins, SETTLE_SECONDS, can come
+    after them. Without it, there are LOCK_SECONDS for the lock and TERMINATE_SECONDS after that.
 
     A login that takes longer than SETTLE_SECONDS to appear, as with
     post_auth_delay, which every client may set, is left to the reaper:
     the role stays disabled, so it is ended there as "still connected".
     """
     terminate = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s"
-    lock_deadline = time.monotonic() + (LOCK_SECONDS if lock_seconds is None else lock_seconds)
+    deadline = time.monotonic() + (LOCK_SECONDS if seconds is None else seconds)
     while True:
         # A session that changed its own password and did not commit holds
         # the lock on its role. Ending it frees the lock, so do that first
         # and wait for the lock a short time only.
         cursor.execute(terminate, (role,))
         cursor.connection.commit()
+        cursor.execute("SET LOCAL lock_timeout = '500ms'")
+        end_by(cursor, deadline)
         try:
-            cursor.execute("SET LOCAL lock_timeout = '500ms'")
             cursor.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(role)))
-        except (psycopg2.errors.LockNotAvailable, psycopg2.errors.InternalError_):
-            # The second one is "tuple concurrently updated": the lock came, after somebody
-            # else had changed the role.
+        except (psycopg2.errors.LockNotAvailable, psycopg2.errors.QueryCanceled, psycopg2.errors.InternalError_) as error:
+            if isinstance(error, psycopg2.errors.InternalError_) and error.diag.message_primary != CHANGED_MEANWHILE:
+                raise
             cursor.connection.rollback()
-            if time.monotonic() > lock_deadline:
+            if time.monotonic() > deadline:
                 raise RuntimeError(f"{role} is locked by another transaction") from None
             continue
         # Commit first: a login racing the terminate must already be refused.
         cursor.connection.commit()
         break
     refused = time.monotonic()
+    patience = TERMINATE_SECONDS if seconds is None else min(TERMINATE_SECONDS, deadline - refused)
     while True:
         # A login that was let in just before the commit can appear after it.
         # So end the connections on every round, and take a count of none as
@@ -220,26 +232,29 @@ def disable_role(cursor, role, lock_seconds=None):
         waited = time.monotonic() - refused
         if not connections and waited >= SETTLE_SECONDS:
             return
-        if connections and waited > TERMINATE_SECONDS:
+        if connections and waited > max(patience, SETTLE_SECONDS):
             raise RuntimeError(f"{role} still has {connections} open connections")
         time.sleep(0.2 if connections else min(0.2, SETTLE_SECONDS - waited))
 
 
-def drop_role(cursor, role, groups, holder):
+def drop_role(cursor, role, groups, holder, deadline=None):
     """Drop a role that `holder`, who asks for it, has made a member of `groups`.
+
+    With a `deadline`, no statement goes on after it.
 
     A role may give itself default privileges, and Postgres drops no role that
     has any. Removing them takes the privileges of the role, so the role first
     loses those of its groups.
     """
     name = sql.Identifier(role)
-    for group in groups:
-        cursor.execute(sql.SQL("REVOKE {} FROM {}").format(sql.Identifier(group), name))
     for statement in (
+        *(sql.SQL("REVOKE {} FROM {}").format(sql.Identifier(group), name) for group in groups),
         sql.SQL("GRANT {} TO {} WITH INHERIT TRUE, SET FALSE").format(name, sql.Identifier(holder)),
         sql.SQL("DROP OWNED BY {}").format(name),
         sql.SQL("DROP ROLE {}").format(name),
     ):
+        if deadline is not None:
+            end_by(cursor, deadline)
         cursor.execute(statement)
 
 

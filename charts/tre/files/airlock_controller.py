@@ -33,6 +33,10 @@ LINE_LENGTH = 200
 TAB_LENGTH = 8
 # Of the airlock's database. 1 is that of the limits, in records.sql.
 CONTROLLER_LOCK = 2
+# How the TRE database tells the connection of a main loop from that of a reaper.
+MAIN_LOOP, REAPER = "airlock-controller", "airlock-reaper"
+# How long to wait until the connection of a former holder of the lock is gone.
+FORMER_SECONDS = 5
 # Both ends give up a connection whose other end is gone. So the lock of a controller
 # that was lost with its node is free again within about a minute.
 KEEPALIVE = {"keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 3}
@@ -86,12 +90,12 @@ class Controller:
         # The submissions that stay for an operator, each logged once.
         self.refused = set()
 
-    def connect(self, name):
+    def connect(self, name, application=MAIN_LOOP):
         """A new connection to "tre" or "records"."""
         user, password = LOGINS[name]
         connection = connect(
             **self.settings[name], user=user, password=self.passwords[password],
-            application_name="airlock-controller", settings=SERVER_KEEPALIVE, **KEEPALIVE,
+            application_name=application, settings=SERVER_KEEPALIVE, **KEEPALIVE,
         )
         connection.autocommit = True
         return connection
@@ -114,13 +118,38 @@ class Controller:
             self.records = records
         with self.records.cursor() as records:
             self.fail_removed(records)
-            self.tre = self.tre or self.connect("tre")
+            # New after each time that this one got the lock, because `close` ends both.
+            if not self.tre:
+                self.tre = self.connect("tre")
+                self.end_former_holder()
             sweep(self.tre, self.records)
             if self.drain:
                 return True
             with self.tre.cursor() as tre:
                 self.take_in(records, tre)
         return True
+
+    def end_former_holder(self):
+        """End what another main loop has in the TRE database, and wait until it is gone.
+
+        One that lost the lock can be anywhere in a pass. It cannot write after this, because it
+        gets a new connection only in a pass that has the lock: whatever it did, it did before
+        the first step of this one.
+        """
+        others = ("FROM pg_stat_activity WHERE usename = current_user AND application_name = %s"
+                  " AND pid <> pg_backend_pid()")  # fmt: skip
+        with self.tre.cursor() as tre:
+            tre.execute(f"SELECT pid, pg_terminate_backend(pid, %s) {others}", (FORMER_SECONDS * 1000, MAIN_LOOP))
+            for pid, _ in tre.fetchall():
+                log.warning("connection of a former controller ended: pid=%s", pid)
+            tre.execute(f"SELECT count(*) {others}", (MAIN_LOOP,))
+            if tre.fetchone()[0]:
+                raise RuntimeError("the connection of a former controller is still there")
+
+    @staticmethod
+    def prove_lock(records):
+        """An error if the lock is gone: it lives exactly as long as this connection."""
+        records.execute("SELECT 1")
 
     def fail_removed(self, records):
         """End what waits of a person who is not in the list any more."""
@@ -141,6 +170,8 @@ class Controller:
         for submission, role, submitted_at, entrypoint, purpose, code in tre.fetchall():
             person = requester(role, self.allowed_users)
             if person is None:
+                # The next controller can have another list of users.
+                self.prove_lock(records)
                 log.warning("submission dropped, not from a session of an allowed user: submission=%s role=%s", submission, role)
             else:
                 why = fault(code, purpose)
@@ -164,6 +195,7 @@ class Controller:
             # Only now. After a crash before this, the same row gives the same export.
             tre.execute("DELETE FROM airlock.submission WHERE id = %s", (submission,))
         if all_gone:
+            self.prove_lock(records)
             tre.execute("SELECT airlock.reset_budget()")
 
     def run_forever(self):
@@ -188,7 +220,7 @@ def main():
     controller = Controller(json.loads(loaded), read_passwords(os.environ), os.environ["AIRLOCK_DRAIN"] == "true")
     log.info("controller starts: drain=%s", controller.drain)
     # The deadlines hold without the lock and without the records.
-    reaper = Reaper(lambda: controller.connect("tre"), controller.settings["statementTimeout"])
+    reaper = Reaper(lambda: controller.connect("tre", REAPER), controller.settings["statementTimeout"])
     threads = [threading.Thread(target=loop, daemon=True) for loop in (controller.run_forever, reaper.run_forever)]
     for thread in threads:
         thread.start()

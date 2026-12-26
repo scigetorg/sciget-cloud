@@ -1263,7 +1263,12 @@ def loads(there):
     check("and leaves a load open beside it", there.psql(has_fixture) == "t" and state() == ("1|||t", True), state())
     refused("a claim on that", "P0001", claim(1))
     for what, other in (("with another owner", "ALTER TABLE cdm.tre_metadata OWNER TO tre_owner"), ("with a row more", "INSERT INTO cdm.tre_metadata VALUES ('source', 'x')"),
-                        ("with a column more", "ALTER TABLE cdm.tre_metadata ADD source text"), ("with a column of another type", "ALTER TABLE cdm.tre_metadata ALTER value TYPE varchar")):  # fmt: skip
+                        ("with a column more", "ALTER TABLE cdm.tre_metadata ADD source text"), ("with a column of another type", "ALTER TABLE cdm.tre_metadata ALTER value TYPE varchar"),
+                        # Each with the two keys of the bootstrap at the most.
+                        ("with a child elsewhere", "CREATE TABLE public.child () INHERITS (cdm.tre_metadata); INSERT INTO public.child VALUES ('test_fixture', 'x')"),
+                        ("with a rule", "CREATE RULE keep AS ON DELETE TO cdm.tre_metadata DO INSTEAD NOTHING"),
+                        ("with a trigger", "CREATE OR REPLACE FUNCTION public.keep() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN OLD; END';"
+                         " INSERT INTO cdm.tre_metadata VALUES ('test_fixture', 'x'); CREATE TRIGGER keep BEFORE UPDATE ON cdm.tre_metadata FOR EACH ROW EXECUTE FUNCTION public.keep()")):  # fmt: skip
         there.psql(f"{own_table}; {other}")
         there.turn(there.on)
         check(f"a fixture beside a tre_metadata {what} leaves a load open", there.psql(has_fixture) == "t" and state() == ("1|||t", True), state())

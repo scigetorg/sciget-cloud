@@ -25,6 +25,8 @@ COLLECTION = re.compile(r"INSERT INTO airlock\.collection \(pod_uid, files\) VAL
 # The plan of the collection, as the server writes it for a role without settings of its own.
 COST = r"\(cost=\d+\.\d\d\.\.\d+\.\d\d rows=\d+ width=\d+\)"
 COLLECTED = re.compile(rf"Query Text: (.*)\nInsert on collection  {COST}\n  ->  Result  {COST}", re.ASCII)
+# Of each node, and of each parallel worker in it.
+COUNTS = {"Actual Rows", "Actual Loops", "Plan Rows"}
 OUTPUTS = "COPY airlock.output (name, content) FROM STDIN"
 
 SPACE = " \t\n\r\f\v"
@@ -176,22 +178,19 @@ def is_copy_of_a_query(statement):
 
 
 def read_json(plan):
-    """A plan as the server wrote it. Of two equal keys, nobody can say which one counts."""
-    def once(pairs):
+    """A plan as the server wrote it, with a check of each object in it."""
+    def read_object(pairs):
         found = dict(pairs)
+        # Of two equal keys, nobody can say which one counts.
         if len(found) != len(pairs):
             raise Refused("a plan has a key twice")
+        for name in COUNTS & found.keys():
+            # Not isinstance: true is an int as well.
+            if type(found[name]) is not int or found[name] < 0:
+                raise Refused("a plan has a count that is no number")
         return found
 
-    return json.loads(plan, object_pairs_hook=once)
-
-
-def count(node, name):
-    found = node[name]
-    # Not isinstance: true is an int as well.
-    if type(found) is not int or found < 0:
-        raise Refused("a plan has a count that is no number")
-    return found
+    return json.loads(plan, object_pairs_hook=read_object)
 
 
 def nodes(plan):
@@ -226,7 +225,7 @@ def read_plan(text, plan):
             functions[node.get("Table Function Name")] = None
     returns = top.get("Output")
     return Statement(
-        text=text, rows=count(top, "Actual Rows") * count(top, "Actual Loops"), returns=None if returns is None else tuple(returns),
+        text=text, rows=top["Actual Rows"] * top["Actual Loops"], returns=None if returns is None else tuple(returns),
         tables=tuple(tables), functions=tuple(functions))
 
 
@@ -287,7 +286,7 @@ def is_plan_of(claim, explained):
     pod, generation, entrypoint, code = claim.groups()
     top = explained.get("Plan", {})
     return (explained.get("Query Text") == claim[0] and top.get("Node Type") == "Result" and "Plans" not in top
-            and count(top, "Actual Rows") == count(top, "Actual Loops") == 1
+            and top.get("Actual Rows") == top.get("Actual Loops") == 1
             and top.get("Output") == [f"airlock.start_run('{pod}'::uuid, {generation}, '{entrypoint}'::text, '{code}'::text)"])
 
 

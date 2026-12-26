@@ -87,13 +87,18 @@ def load():
         return result
 
     class InternalError_(Exception):
-        pass
+        """With the text of the server where psycopg2 has it."""
+        diag = property(lambda self: types.SimpleNamespace(message_primary=str(self)))
 
     class LockNotAvailable(Exception):
         pass
 
+    class QueryCanceled(Exception):
+        pass
+
     psycopg2 = module(
-        "psycopg2", sql=module("psycopg2.sql"), errors=module("psycopg2.errors", LockNotAvailable=LockNotAvailable, InternalError_=InternalError_)
+        "psycopg2", sql=module("psycopg2.sql"),
+        errors=module("psycopg2.errors", LockNotAvailable=LockNotAvailable, QueryCanceled=QueryCanceled, InternalError_=InternalError_),
     )
     stubs = {
         "psycopg2": psycopg2,
@@ -648,6 +653,74 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
                 cursor.execute.side_effect = execute_with(1)
                 with self.assertRaisesRegex(RuntimeError, "r is locked by another transaction"):
                     tre_db.disable_role(cursor, "r")
+
+    def altering(self, *outcomes):
+        """A cursor whose ALTER ROLE has these outcomes, one after the other, on a role without connections."""
+        outcomes, cursor = list(outcomes), mock.Mock(altered=0)
+        cursor.fetchone.return_value = (0,)
+
+        def execute(statement, *arguments):
+            if not isinstance(statement, str):
+                cursor.altered += 1
+                if outcome := outcomes.pop(0):
+                    raise outcome
+
+        cursor.execute.side_effect = execute
+        for place, name, value in ((tre_db, "sql", mock.Mock(SQL=mock.Mock(), Identifier=mock.Mock())), (tre_db.time, "sleep", mock.Mock()), (tre_db, "SETTLE_SECONDS", 0)):
+            patch = mock.patch.object(place, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        return cursor
+
+    def test_only_a_role_that_somebody_changed_meanwhile_is_tried_again(self):
+        """Both have the code XX000, which is that of every internal error."""
+        errors = tre_db.psycopg2.errors
+        cursor = self.altering(errors.InternalError_("tuple concurrently updated"), errors.LockNotAvailable(), None)
+        tre_db.disable_role(cursor, "r")
+        self.assertEqual(cursor.altered, 3)
+        for text in ("cache lookup failed for role 1", "tuple concurrently deleted", "x: tuple concurrently updated", ""):
+            for seconds in (None, 3):
+                cursor = self.altering(errors.InternalError_(text), None)
+                with self.assertRaisesRegex(errors.InternalError_, f"^{text}$"):
+                    tre_db.disable_role(cursor, "r", seconds)
+                self.assertEqual(cursor.altered, 1)
+
+    async def test_an_internal_error_at_the_end_of_a_session_is_reported(self):
+        """On both ways of the hub: the user stops the session, and the reaper finds it."""
+        broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
+        role = tre_db.role_prefix("alice") + "_0123abcd"
+        error = tre_db.psycopg2.errors.InternalError_
+        cursor = self.altering(error("cache lookup failed for role 1"), None)
+        with mock.patch.object(broker, "_run", lambda work: work(cursor)), mock.patch.object(broker, "_live_roles", lambda *_: [role]):
+            with self.assertRaisesRegex(error, "cache lookup failed"):
+                await broker.close_session("alice")
+        self.assertEqual(cursor.altered, 1)
+        cursor = self.altering(error("cache lookup failed for role 1"), None)
+        cursor.fetchall.side_effect = [[(role, True, True)], []]
+        with mock.patch.object(broker, "_run", lambda work: work(cursor)), mock.patch.object(broker, "cancel_overdue", mock.AsyncMock(return_value=[])), \
+                self.assertLogs("JupyterHub.tre", "ERROR") as logged:  # fmt: skip
+            self.assertEqual(await broker.reap(mock.AsyncMock(return_value=set())), {})
+        self.assertEqual(cursor.altered, 1)
+        self.assertIn("cache lookup failed for role 1", logged.output[0])
+
+    def test_the_time_for_a_role_is_one_for_all_attempts(self):
+        """Each statement gets what the ones before it left."""
+        clock = [100.0]
+        cursor = self.altering(None)
+        given = []
+
+        def execute(statement, *arguments):
+            if "statement_timeout" in str(statement):
+                given.append(arguments[0][0])
+            if not isinstance(statement, str):
+                cursor.altered += 1
+                clock[0] += 0.8
+                raise tre_db.psycopg2.errors.LockNotAvailable
+
+        cursor.execute.side_effect = execute
+        with mock.patch.object(tre_db.time, "monotonic", lambda: clock[0]), self.assertRaisesRegex(RuntimeError, "r is locked"):
+            tre_db.disable_role(cursor, "r", 3)
+        self.assertEqual(given, ["3000ms", "2200ms", "1400ms", "600ms"])
 
     def test_a_role_without_connections_is_done_only_after_late_logins_would_show(self):
         """A login that was let in just before NOLOGIN may appear a moment after it."""

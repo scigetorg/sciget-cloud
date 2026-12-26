@@ -100,6 +100,12 @@ class ParserTest(unittest.TestCase):
                 log = Log()
                 log.records[2]["message"] = claimed(**{name: value})[1]
                 self.assert_refused(number, log)
+        # Also where the reviewer sees nothing of it: in a node below, in one below that, and in a parallel worker.
+        for name in ("Actual Rows", "Actual Loops", "Plan Rows"):
+            for value in (True, 0.5, "1", None, -1):
+                node = TOP | {name: value}
+                for top in ({"Plans": [TOP, node]}, {"Plans": [TOP | {"Plans": [node]}]}, {"Workers": [{"Worker Number": 0, name: value}]}):
+                    self.assert_refused(number, Log(*query("SELECT 1", **top)))
         self.assertEqual(Log(*query("SELECT 1", **{"Actual Rows": 3, "Actual Loops": 2})).judge()[0].rows, 6)
         for kind in ("", None, 1, True, ["Result"]):
             for top in ({"Node Type": kind}, {"Plans": [TOP | {"Node Type": kind}]}):
