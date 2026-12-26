@@ -37,6 +37,8 @@ CONTROLLER_LOCK = 2
 MAIN_LOOP, REAPER = "airlock-controller", "airlock-reaper"
 # How long to wait until the connection of a former holder of the lock is gone.
 FORMER_SECONDS = 5
+# For each statement of a reaper that has no shorter limit, such as a look at pg_stat_activity.
+REAPER_SETTINGS = " -c statement_timeout=5000"
 # Both ends give up a connection whose other end is gone. So the lock of a controller
 # that was lost with its node is free again within about a minute.
 KEEPALIVE = {"keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 3}
@@ -95,7 +97,7 @@ class Controller:
         user, password = LOGINS[name]
         connection = connect(
             **self.settings[name], user=user, password=self.passwords[password],
-            application_name=application, settings=SERVER_KEEPALIVE, **KEEPALIVE,
+            application_name=application, settings=SERVER_KEEPALIVE + (REAPER_SETTINGS if application == REAPER else ""), **KEEPALIVE,
         )
         connection.autocommit = True
         return connection
@@ -121,7 +123,7 @@ class Controller:
             # New after each time that this one got the lock, because `close` ends both.
             if not self.tre:
                 self.tre = self.connect("tre")
-                self.end_former_holder()
+                self.end_former_holder(records)
             sweep(self.tre, self.records)
             if self.drain:
                 return True
@@ -129,19 +131,27 @@ class Controller:
                 self.take_in(records, tre)
         return True
 
-    def end_former_holder(self):
+    def end_former_holder(self, records):
         """End what another main loop has in the TRE database, and wait until it is gone.
 
         One that lost the lock can be anywhere in a pass. It cannot write after this, because it
         gets a new connection only in a pass that has the lock: whatever it did, it did before
         the first step of this one.
+
+        This one can have lost the lock too. So it proves the lock after it has listed the others:
+        whoever is in the list is not the holder, and one that comes later is not ended.
         """
         others = ("FROM pg_stat_activity WHERE usename = current_user AND application_name = %s"
                   " AND pid <> pg_backend_pid()")  # fmt: skip
         with self.tre.cursor() as tre:
-            tre.execute(f"SELECT pid, pg_terminate_backend(pid, %s) {others}", (FORMER_SECONDS * 1000, MAIN_LOOP))
-            for pid, _ in tre.fetchall():
-                log.warning("connection of a former controller ended: pid=%s", pid)
+            tre.execute(f"SELECT pid, backend_start {others}", (MAIN_LOOP,))
+            former = tre.fetchall()
+            self.prove_lock(records)
+            for pid, started in former:
+                tre.execute("SELECT pg_terminate_backend(pid, %s) FROM pg_stat_activity WHERE pid = %s AND backend_start = %s",
+                            (FORMER_SECONDS * 1000, pid, started))  # fmt: skip
+                for [ended] in tre.fetchall():
+                    log.warning("connection of a former controller %s: pid=%s", "ended" if ended else "is still there", pid)
             tre.execute(f"SELECT count(*) {others}", (MAIN_LOOP,))
             if tre.fetchone()[0]:
                 raise RuntimeError("the connection of a former controller is still there")

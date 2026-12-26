@@ -9,6 +9,7 @@ import datetime
 import hashlib
 import hmac
 import logging
+import math
 import os
 import re
 import secrets
@@ -178,15 +179,16 @@ def create_statements(role, verifier, valid_until, connections, groups, settings
 
 def end_by(cursor, deadline):
     """In this transaction, the next statement ends by then, whatever it waits for."""
-    left = max(1, int((deadline - time.monotonic()) * 1000))
+    left = max(1, math.ceil((deadline - time.monotonic()) * 1000))
     cursor.execute("SELECT set_config('statement_timeout', %s, true)", (f"{left}ms",))
 
 
 def disable_role(cursor, role, seconds=None):
     """Refuse new logins, end the connections, and fail if one is left.
 
-    `seconds` is for all of it. Only the last look for late logins, SETTLE_SECONDS, can come
-    after them. Without it, there are LOCK_SECONDS for the lock and TERMINATE_SECONDS after that.
+    `seconds` is how long this waits for the lock, over all attempts, and then for the end of the
+    connections. The looks at them, of which the last is SETTLE_SECONDS after the role was closed, can
+    come on top. Without it, there are LOCK_SECONDS for the lock and TERMINATE_SECONDS after that.
 
     A login that takes longer than SETTLE_SECONDS to appear, as with
     post_auth_delay, which every client may set, is left to the reaper:
@@ -205,10 +207,14 @@ def disable_role(cursor, role, seconds=None):
         try:
             cursor.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(role)))
         except (psycopg2.errors.LockNotAvailable, psycopg2.errors.QueryCanceled, psycopg2.errors.InternalError_) as error:
+            over = time.monotonic() >= deadline
             if isinstance(error, psycopg2.errors.InternalError_) and error.diag.message_primary != CHANGED_MEANWHILE:
                 raise
+            # Not by the deadline, so somebody else cancelled it.
+            if isinstance(error, psycopg2.errors.QueryCanceled) and not over:
+                raise
             cursor.connection.rollback()
-            if time.monotonic() > deadline:
+            if over:
                 raise RuntimeError(f"{role} is locked by another transaction") from None
             continue
         # Commit first: a login racing the terminate must already be refused.

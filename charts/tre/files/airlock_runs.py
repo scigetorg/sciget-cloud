@@ -20,7 +20,7 @@ from tre_db import (
 )  # fmt: skip
 
 REAP_SECONDS = 30
-# How long the reaper takes at most to close or drop one role, whatever it waits for, so that one
+# How long the reaper waits at most for the locks on one role, in all, to close it or to drop it. So one
 # that somebody else holds does not use up the time of the others. The next look tries it again.
 REAPER_ROLE_SECONDS = 3
 CONTROLLER_ROLE = "tre_airlock"

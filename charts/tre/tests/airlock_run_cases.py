@@ -951,6 +951,10 @@ def connection_of(run):
     return rows("SELECT state, wait_event FROM pg_stat_activity WHERE usename = %s", run.reader)
 
 
+def loses_its_lock(who):
+    rows("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE pid = %s", who.records.get_backend_pid(), connection=RECORDS)
+
+
 def connected(pid):
     return one("SELECT count(*) FROM pg_stat_activity WHERE pid = %s", pid) == 1
 
@@ -1005,7 +1009,10 @@ def a_reaper_that_lost_its_connection():
             reaper.run_forever()
         check("the next look, on a new connection, closes it", len(slept) == 2 and on.left()[:2] == ("closed", "open") and connection_of(on) == [], (slept, on.left()))
     said = SAID.lines[before:]
-    check("and says so", said[0] == "WARNING the reaper lost its connection, looking again: InterfaceError" and errors(before) == [], said)
+    text, _, name = said[0].rpartition(" ")
+    lost = getattr(psycopg2, name, None) or getattr(psycopg2.errors, name)
+    check("and says so", text == "WARNING the reaper lost its connection, looking again:" and issubclass(lost, (psycopg2.InterfaceError, psycopg2.OperationalError))
+          and errors(before) == [], said)  # fmt: skip
 
     # The database is down: one attempt to connect, and no more in this look.
     rows("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE pid = %s", reaper._tre.get_backend_pid())
@@ -1151,6 +1158,25 @@ def one_role_that_waits():
             check("the next look has it too", first.left()[:2] == (done, done), first.left())
             reaper._tre.close()
             drop(first, second)
+
+        # A lock that goes just before the 3 seconds are over. The half second for late logins comes on top.
+        first, second = sorted((Run(deadline=-MINUTE), Run(deadline=-MINUTE)), key=lambda run: run.execution)
+        rows(f"ALTER ROLE {first.reader} CONNECTION LIMIT 1", connection=holder)
+        real, closings, before = tre_db.disable_role, [], len(SAID.lines)
+
+        def disable(cursor, role, *others):
+            if role == first.reader:
+                threading.Timer(2.8, holder.rollback).start()
+            begun = time.monotonic()
+            real(cursor, role, *others)
+            closings.append((role, time.monotonic() - begun))
+
+        with mock.patch.object(airlock_runs, "disable_role", disable):
+            look()
+        check("a role whose lock goes after 2.8 s is closed in that look, and so are the ones after it",
+              (first.left()[:2], second.left()[:2]) == (("closed", "closed"),) * 2 and errors(before) == [], (first.left(), second.left(), errors(before)))  # fmt: skip
+        check(f"the half second for late logins came on top: {closings[0][1]:.1f} s", closings[0][0] == first.reader and 2.8 + tre_db.SETTLE_SECONDS <= closings[0][1] < 4.5, closings)
+        drop(first, second)
 
         # One lock after the other, each for less than the time of a role: first the claim, then the role itself.
         run, other, before = spent_run(), superuser("/var/run/postgresql", "tre"), len(SAID.lines)
@@ -1410,9 +1436,6 @@ def a_handoff_before_intake():
     users = SETTINGS["allowedUsers"] + ["zoe"]
     real_running, real_proof = airlock_runs.running_executions, airlock_controller.Controller.prove_lock
 
-    def loses_its_lock(who):
-        rows("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE pid = %s", who.records.get_backend_pid(), connection=RECORDS)
-
     def there_is_left():
         """Submissions, and whether the budget, which is due, was set back."""
         return one("SELECT count(*) FROM airlock.submission"), one("SELECT last_value FROM airlock.budget_reset_at")
@@ -1445,12 +1468,14 @@ def a_handoff_before_intake():
         rows("TRUNCATE airlock.submission")
 
         # The lock goes just after it was proved, and the next controller begins its work.
-        first, second, proofs = controller(), controller(drain=True, allowedUsers=users), []
+        first, second, calls, proofs = controller(), controller(drain=True, allowedUsers=users), [], []
         arrives()
 
         def proof(records):
             real_proof(records)
-            if not proofs:  # noqa: B023
+            calls.append(1)  # noqa: B023
+            # The first one was before the sweep, when it looked for a former holder.
+            if len(calls) == 2:  # noqa: B023
                 loses_its_lock(first)  # noqa: B023
                 proofs.append(second.run_once())  # noqa: B023
 
@@ -1468,6 +1493,61 @@ def a_handoff_before_intake():
         second.close()
 
 
+def a_former_holder_that_connects_late():
+    """It loses the lock before it has a connection to the TRE database. It must not end the one of the next holder."""
+    first, second, began, before = controller(), controller(), [], len(SAID.lines)
+    real_connect = first.connect
+
+    def connect(name, *others):
+        if name == "tre":
+            loses_its_lock(first)
+            began.extend((second.run_once(), second.tre.get_backend_pid()))
+        return real_connect(name, *others)
+
+    first.connect = connect
+    ended = error(first.run_once)
+    check("a former holder that connects only after the next one began ends there", began[:1] == [True] and ended is not None, (began, ended))
+    check("and ends no connection", connected(began[1]) and not any("former controller" in line for line in SAID.lines[before:]), SAID.lines[before:])
+    first.close()
+    check("the next holder goes on with the one that it had", second.run_once() and second.tre.get_backend_pid() == began[1])
+    second.close()
+
+    # The next one connects just after the proof of the former one, and has not looked for others yet.
+    first, second, late, before = controller(), controller(), [], len(SAID.lines)
+    real_proof = airlock_controller.Controller.prove_lock
+
+    def proof(records):
+        real_proof(records)
+        loses_its_lock(first)
+        late.append(second.connect("tre"))
+
+    first.prove_lock = proof
+    with mock.patch.object(airlock_controller, "sweep") as swept:
+        try:
+            first.run_once()
+            ended = "it went on"
+        except RuntimeError as problem:
+            ended = str(problem)
+    check("one that connects after the proof is not ended, and the pass ends", len(late) == 1 and connected(late[0].get_backend_pid()) and not swept.called
+          and ended == "the connection of a former controller is still there" and not any("former controller" in line for line in SAID.lines[before:]), (ended, SAID.lines[before:]))  # fmt: skip
+    first.close()
+    late[0].close()
+
+
+def a_read_that_hangs():
+    """A read of the reaper ends after 5 seconds, and the rest of the look is done."""
+    spent, before = spent_run(), len(SAID.lines)
+
+    def hangs(cursor):
+        cursor.execute("SELECT pg_sleep(20)")
+
+    with mock.patch.object(airlock_runs, "open_roles", hangs):
+        took = look()
+    check(f"a read of the reaper that hangs ends: the look took {took:.1f} s", 5 <= took < 10 and errors(before) == ["ERROR run roles not closed, trying again: QueryCanceled"], (took, errors(before)))
+    check("and the look goes on", spent.left()[:2] == ("gone", "gone"), spent.left())
+    drop(spent)
+
+
 def the_former_connection():
     """The next holder ends the main loop's connection of the former one, and nothing else."""
     first, second = controller(), controller()
@@ -1475,7 +1555,9 @@ def the_former_connection():
     reaper = new_reaper(lambda: first.connect("tre", airlock_controller.REAPER))
     reaper.look()
     main, reaping = first.tre.get_backend_pid(), reaper._tre.get_backend_pid()
-    rows("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE pid = %s", first.records.get_backend_pid(), connection=RECORDS)
+    loses_its_lock(first)
+    said = lambda: [line for line in SAID.lines[before:] if "former controller" in line]  # noqa: E731
+    before = len(SAID.lines)
     # A server process that does not end, as in a write to a disk that hangs.
     os.kill(main, signal.SIGSTOP)
     try:
@@ -1486,6 +1568,7 @@ def the_former_connection():
             except RuntimeError as problem:
                 ended = str(problem)
         check("as long as it is there, the next one does not begin", ended == "the connection of a former controller is still there" and not swept.called, ended)
+        check("the log says that it is still there", said() == [f"WARNING connection of a former controller is still there: pid={main}"], said())
     finally:
         os.kill(main, signal.SIGCONT)
     second.close()
@@ -1493,6 +1576,10 @@ def the_former_connection():
     check("and the reaper of the former one keeps its connection", connected(reaping) and connected(second.tre.get_backend_pid()))
     pid = second.tre.get_backend_pid()
     check("a further pass ends nothing", second.run_once() and connected(pid))
+    loses_its_lock(second)
+    third, before = controller(), len(SAID.lines)
+    check("the log says which connection has ended", third.run_once() and said() == [f"WARNING connection of a former controller ended: pid={pid}"] and not connected(pid), said())
+    third.close()
     second.close()
     first.close()
     reaper._tre.close()
@@ -1577,7 +1664,7 @@ def the_real_one():
 PARTS = {
     "roles": (roles, claims, second_launcher, sweeping, a_run_that_starts_meanwhile, one_that_is_stuck, late_logins, reaping, a_reaper_that_lost_its_connection, the_cadence, dropping,
               two_reapers, one_role_that_waits, while_the_records_block, overdue, one_controller, a_handoff_during_a_sweep,
-              a_handoff_before_intake, the_former_connection, failures_say_no_more),
+              a_handoff_before_intake, a_former_holder_that_connects_late, the_former_connection, a_read_that_hangs, failures_say_no_more),
     "evidence": (supported, not_supported, fast_path, bounds, strangers, no_copy, files, single_files, crash),
     "controller": (the_real_one,),
 }  # fmt: skip

@@ -371,17 +371,23 @@ succeed without an answer. So the airlock does not rely on either:
 6. **Collect.** The collector writes the outputs and a row that names its pod, in one
    transaction that also works once.
 
-**The records say what should exist, and the name of the Job says where to look.** From then on each pass, also
-the first one of a new controller, looks for `run-<execution>`. If it is there, the run goes on, however the
-answer to the request was lost: only the controller creates Jobs. If it is not there, the export ends with
-`system`. A request that arrives even later finds its roles closed, so its claim fails, and the sweep deletes
-it. Nothing starts a second time, and the researcher submits again.
+**The records say what should exist, and the name of the Job says where to look.** From then on each pass, also the
+first one of a new controller, looks for `run-<execution>`. If it is there, the run goes on, however the answer to the
+request was lost: only the controller creates Jobs. If it is not there, the export ends, with `system` while the data
+is unchanged. A request that arrives even later finds its roles closed, so its claim fails, and the sweep deletes it.
+Nothing starts a second time, and the researcher submits again.
 
 **A controller that lost the [lock](#the-controller) creates nothing from its reservation.** After `reserve` has
-committed, it proves the lock before it creates the two roles, and once more before it asks for the Job. If that
-fails, the pass ends. Nobody creates roles or a Job for that reservation later, neither this controller nor
-another: the next holder finds no Job and ends the export with `system`. By then it has ended the connection over
-which the former one could still make the roles. Unit 4c brings this, with the first reservation.
+committed, it proves the lock before it creates the two roles, and once more before it asks for the Job. **If a
+proof fails**, the pass ends, and nobody creates roles or a Job for that reservation later, neither this
+controller nor another. The next holder finds no Job, closes what roles there are and ends the export: with
+`system`, or with `data-changed` if a load was opened after the reservation. By then it has ended the connection
+over which the former one could still make the roles.
+
+**The lock can also go after the last proof, before the request for the Job arrives.** No proof prevents that, and
+the end of a connection to the TRE database does not stop a request to Kubernetes. So the Job may still be created
+after the next holder found none. It has closed the roles, so no claim succeeds, and the sweep deletes the Job.
+Unit 4c brings all this, with the first reservation.
 
 **A claim stays as long as its role
 exists**: a second launcher may have been let in just before the role was closed, and is refused by it.
@@ -427,9 +433,16 @@ connection to the TRE database, looks every 30 seconds, also while the main loop
 the [lock](#the-controller), and whether the records are up, slow or down, with the limit of its own
 configuration. They only end what is over already, so two controllers that do them at the same time have one
 outcome. The 30 seconds count from the start of a look, and after a longer one the next begins at once. If its
-connection turns out to be dead, the reaper looks again on a new one, once and at once. One role has 3 seconds in
-all to be closed or dropped, whatever that waits for. Then the reaper goes on to the next one, and tries again at
-the next look. A run that ended before its deadline is closed by the [sweep](#the-controller), because only the
+connection turns out to be dead, the reaper looks again on a new one, once and at once.
+
+**The reaper waits at most 3 seconds in all for the locks on one role.** Then it goes on to the next one, and tries
+again at the next look. Two things come on top: after a role was closed, the check for half a second that no late
+login appears, and the ordinary reads of `pg_roles` and `pg_stat_activity`, which end after 5 seconds each. If
+connections are left after the close, the reaper waits for their end for what is left of the 3 seconds, or for that
+half second if it is longer. A role that is open and more than an hour past its deadline can be closed and dropped
+in one look, with up to 3 seconds of waiting for each.
+
+A run that ended before its deadline is closed by the [sweep](#the-controller), because only the
 records can tell.
 
 While the controller is down, three limits still hold: the kubelet ends the pod at its deadline, the role
@@ -1286,8 +1299,10 @@ the lock before it drops a submission, deletes one that was taken in, or resets 
 in, the call of `take_in` is the proof.
 
 **The next holder begins by ending what the former one has in the TRE database.** Before its first step there, it
-ends the connection of the other main loop, which has another `application_name` than that of a reaper, and waits
-until it is gone. Otherwise its pass ends. A main loop connects only in a pass, and reads the records before it
+lists the connections of other main loops, which have another `application_name` than that of a reaper. Then it
+proves the lock, so nobody in the list is the holder. Only then it ends those in the list, by process ID and start
+time, and waits until they are gone. If another main loop is there after that, its pass ends. So a former holder
+that comes late ends nothing of the next one. A main loop connects only in a pass, and reads the records before it
 writes. So a former holder writes nothing there once the next one has begun, and what it still does between its
 last proof and that moment is harmless: it is as if the lock had changed hands that moment later.
 
@@ -1341,7 +1356,7 @@ reservation it is `system`. That a Job or a pod is not there is an answer.
 | It stopped | Afterwards |
 |---|---|
 | after `take_in`, before the row was deleted | the same submission returns the same export, and the row is deleted |
-| after `reserve`, or while the Job was being created | the Job is found by its name and the run goes on, or the export fails with `system` |
+| after `reserve`, or while the Job was being created | the Job is found by its name and the run goes on, or the export fails, with `system` while the data is unchanged |
 | while the pod runs | the same |
 | while finishing | everything is read again, with a new end mark. The pod is still there, or the export fails |
 | after `finish` or `fail` | the sweep cleans up |
@@ -1606,8 +1621,10 @@ the previous unit left, with the airlock on, and uses the grants of the chart. A
   the fixture and with data from before, a claim before the seal, and beside an open in both orders. **A second
   launcher** whose login waits while the role is closed, its rows are swept and the role is dropped.
   **Two controllers** that close and drop the same roles at once; one without the lock, or without the records,
-  which keeps the deadlines and sweeps nothing; a handoff in the middle of a sweep, before the intake and just
-  after a proof of the lock; a role that somebody holds; a reaper whose connection ends between two looks.
+  which keeps the deadlines and sweeps nothing; a handoff before the former holder has a connection to the TRE
+  database, in the middle of a sweep, before the intake and just after a proof of the lock; a role that somebody
+  holds, also until just before the 3 seconds are over; a reaper whose connection ends between two looks, and one
+  whose read hangs.
   **Evidence**, against the real log: every supported and refused statement, a rotation, a first file that is
   gone, a cut line, a crash and a restart of the server, 100 MB of foreign traffic, 1000 refused logins by
   another session, and no copy of a statement in the log after ten readings.
@@ -1627,8 +1644,10 @@ the previous unit left, with the airlock on, and uses the grants of the chart. A
 - `verify_airlock_controller.py`: one export from submission to bundle; every line of the tables of
   [reasons and crashes](#the-controller), and each outage there; a load that opens while the Job waits; a
   collector that has ended while the API still says that it runs; a lost answer to the create, with and without
-  a Job, and to `finish`; **a lock that is lost after `reserve`, before the roles and before the Job**: the next
-  holder ends the export with `system`, and no role or Job comes later; a pause before and after the collector's
+  a Job, and to `finish`; **a proof of the lock that fails after `reserve`**, before the roles and before the Job:
+  the next holder ends the export with `system`, or with `data-changed` after a load was opened, and no role or Job
+  comes later; **a request for the Job that is delayed after the last proof**, until the next holder has ended the
+  export: the Job may come, no claim succeeds, and the sweep deletes it; a pause before and after the collector's
   `COMMIT`; the code of another export with its own right hash; a PodTemplate that changes between reservation
   and create.
 - `verify_airlock_page.py`, in Chromium and Firefox: hub, page and database. The login on another host and back,
@@ -1737,7 +1756,7 @@ existing volumes when their pods restart, before any client connects.
 | 3. Submission | `drain`; `submission`, `reset_budget`, the change of the broker; the controller with intake only; its password for the TRE database, its network rows, its grants on `take_in` and `fail` | `verify_airlock_tre_db.py`: `submission`, the budget, the broker, intake and their grants; `verify_postgres.py`; live test 3 | exports wait as `submitted` |
 | 4a. Run: database | run roles, `claim`, `collection`, `output`, generations of the data, `run_log`, the parser, the reaper, the sweep of rows and roles | `verify_airlock_tre_db.py`: the rest, with rows made by the test for the sweep | no Job exists yet |
 | 4b. Run: template | `run.*`; PodTemplate, both admission policies, network policy `run`, launcher, collector. The quota stays at zero | unit tests; `verify_airlock_job.py`, with its own quota, a database of fixtures and a Role that the test makes | nothing can start |
-| 4c. Run: execution | the controller's Role, the quota with its totals, the grant on `reserve`, starting, finishing and the sweep of Jobs | `verify_airlock_controller.py`: real failures, crashes, outages, a lock that is lost after `reserve`, and `system` in place of a check. `verify_airlock_job.py` with the shipped Role. Live tests 4 to 7, 14 to 17, 19, what they say about the page excepted | programs run. A run that fails has its real reason. One that would go on to the check ends with `system` |
+| 4c. Run: execution | the controller's Role, the quota with its totals, the grant on `reserve`, starting, finishing and the sweep of Jobs | `verify_airlock_controller.py`: real failures, crashes, outages, a proof of the lock that fails after `reserve`, a request for the Job that is delayed after the last proof, and `system` in place of a check. `verify_airlock_job.py` with the shipped Role. Live tests 4 to 7, 14 to 17, 19, what they say about the page excepted | programs run. A run that fails has its real reason. One that would go on to the check ends with `system` |
 | 5. Check and bundle | check and its cases, the grant on `finish` | unit tests; `verify_airlock_controller.py`: a bundle on record, and a lost reply to `finish`; live test 8 | exports wait `in review` |
 | 6. Review | `domain`, `reviewers`; the hub's service and its token, the page, flags, lists and views, grants on `own_exports`, `open_view` and `reject` | `verify_airlock_page.py`: login, visibility, views, a rejection and its lost reply, and that approval and download are refused; `verify_hub.py`; live tests 2, 4, 7, 9 to 11, 13, 20, with the second reviewer | exports can be rejected, and nothing can be approved |
 | 7. Release | approval and download, with the grants on `approve` and `deliver` | `verify_airlock_page.py`: approval, download and their lost replies, the cutoff with an approved export; live tests 1, 12, 18, and 19 again with an approved export | the airlock works |

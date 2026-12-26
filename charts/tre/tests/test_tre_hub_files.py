@@ -685,26 +685,28 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
                     tre_db.disable_role(cursor, "r", seconds)
                 self.assertEqual(cursor.altered, 1)
 
-    async def test_an_internal_error_at_the_end_of_a_session_is_reported(self):
+    async def test_an_error_that_is_not_the_lock_is_reported_at_the_end_of_a_session(self):
         """On both ways of the hub: the user stops the session, and the reaper finds it."""
+        errors = tre_db.psycopg2.errors
         broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
         role = tre_db.role_prefix("alice") + "_0123abcd"
-        error = tre_db.psycopg2.errors.InternalError_
-        cursor = self.altering(error("cache lookup failed for role 1"), None)
-        with mock.patch.object(broker, "_run", lambda work: work(cursor)), mock.patch.object(broker, "_live_roles", lambda *_: [role]):
-            with self.assertRaisesRegex(error, "cache lookup failed"):
-                await broker.close_session("alice")
-        self.assertEqual(cursor.altered, 1)
-        cursor = self.altering(error("cache lookup failed for role 1"), None)
-        cursor.fetchall.side_effect = [[(role, True, True)], []]
-        with mock.patch.object(broker, "_run", lambda work: work(cursor)), mock.patch.object(broker, "cancel_overdue", mock.AsyncMock(return_value=[])), \
-                self.assertLogs("JupyterHub.tre", "ERROR") as logged:  # fmt: skip
-            self.assertEqual(await broker.reap(mock.AsyncMock(return_value=set())), {})
-        self.assertEqual(cursor.altered, 1)
-        self.assertIn("cache lookup failed for role 1", logged.output[0])
+        for error, text in ((errors.InternalError_, "cache lookup failed for role 1"), (errors.QueryCanceled, "canceling statement due to user request")):
+            with self.subTest(text):
+                cursor = self.altering(error(text), None)
+                with mock.patch.object(broker, "_run", lambda work: work(cursor)), mock.patch.object(broker, "_live_roles", lambda *_: [role]):  # noqa: B023
+                    with self.assertRaisesRegex(error, text):
+                        await broker.close_session("alice")
+                self.assertEqual(cursor.altered, 1)
+                cursor = self.altering(error(text), None)
+                cursor.fetchall.side_effect = [[(role, True, True)], []]
+                with mock.patch.object(broker, "_run", lambda work: work(cursor)), mock.patch.object(broker, "cancel_overdue", mock.AsyncMock(return_value=[])), \
+                        self.assertLogs("JupyterHub.tre", "ERROR") as logged:  # fmt: skip  # noqa: B023
+                    self.assertEqual(await broker.reap(mock.AsyncMock(return_value=set())), {})
+                self.assertEqual(cursor.altered, 1)
+                self.assertIn(text, logged.output[0])
 
     def test_the_time_for_a_role_is_one_for_all_attempts(self):
-        """Each statement gets what the ones before it left."""
+        """Each statement gets what the ones before it left. The last one ends by that, and the role counts as locked."""
         clock = [100.0]
         cursor = self.altering(None)
         given = []
@@ -714,13 +716,13 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
                 given.append(arguments[0][0])
             if not isinstance(statement, str):
                 cursor.altered += 1
-                clock[0] += 0.8
-                raise tre_db.psycopg2.errors.LockNotAvailable
+                clock[0] += 0.75
+                raise tre_db.psycopg2.errors.QueryCanceled if clock[0] >= 103 else tre_db.psycopg2.errors.LockNotAvailable
 
         cursor.execute.side_effect = execute
         with mock.patch.object(tre_db.time, "monotonic", lambda: clock[0]), self.assertRaisesRegex(RuntimeError, "r is locked"):
             tre_db.disable_role(cursor, "r", 3)
-        self.assertEqual(given, ["3000ms", "2200ms", "1400ms", "600ms"])
+        self.assertEqual(given, ["3000ms", "2250ms", "1500ms", "750ms"])
 
     def test_a_role_without_connections_is_done_only_after_late_logins_would_show(self):
         """A login that was let in just before NOLOGIN may appear a moment after it."""
