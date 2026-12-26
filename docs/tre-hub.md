@@ -140,7 +140,7 @@ policies are disabled so nothing widens these rules.
 | hub proxy | `hub-proxy` | `tre` | gate, TCP 8000; hub, TCP 8001 (the proxy's API with the route table) | hub, TCP 8081; session, TCP 80 |
 | hub | `hub` | `tre` | hub proxy and gate, TCP 8081 | Kubernetes API, TCP 443 and 6443; hub proxy, TCP 8001 (its API); session, TCP 80 (readiness check); Postgres, TCP 5432; identity provider, TCP 8081 (the existing hub; for another provider the port of its URLs); DNS, UDP and TCP 53 (cluster names and the names of an external identity provider) |
 | certificate solver of cert-manager, while it runs | `acme-http01-solver` | `tre` | Traefik, TCP 8089 | nothing |
-| Postgres | `postgres` | `tre-data` | session, hub and load job (with the airlock on, also the airlock controller of `tre-airlock`), TCP 5432 | nothing |
+| Postgres | `postgres` | `tre-data` | session, hub and load job (with the airlock on, also the airlock controller of `tre-airlock` and every pod of `tre-run`), TCP 5432 | nothing |
 | load job | `load-job` | `tre-data` | nothing | Postgres, TCP 5432 |
 | every pod, also one without a row | `default-deny` | `tre` and `tre-data` | nothing | nothing |
 
@@ -1123,6 +1123,7 @@ python3 -m unittest discover -s charts/tre/tests -p 'test_*.py'
 python3 charts/tre/tests/verify_postgres.py  # Docker: roles and audit log
 python3 charts/tre/tests/verify_hub.py       # Docker: login, scopes, sessions
 python3 charts/tre/tests/verify_airlock_frame.py  # Docker: the airlock's namespaces and its database in k3s
+python3 charts/tre/tests/verify_airlock_job.py  # Docker: a run of the airlock in k3s, its admission and its programs
 python3 charts/tre/tests/verify_airlock_records.py  # Docker: the airlock's records, backup and restore
 python3 charts/tre/tests/verify_airlock_tre_db.py  # Docker: submissions, loads, runs and the airlock's controller
 ```

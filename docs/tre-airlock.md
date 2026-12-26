@@ -73,7 +73,8 @@ No image is built for the airlock, and the session image does not change. Every
 image is named by digest.
 
 - The controller, the page and the `collect` container run the stock hub image that the gate uses
-  (`jupyterhub.hub.image`). Their scripts come from ConfigMaps, as for the gate.
+  (`jupyterhub.hub.image`). The scripts of the controller and the page come from ConfigMaps, as for the gate. That
+  of `collect` is in the PodTemplate, see [The pod](#the-pod).
 - The airlock Postgres, its bootstrap and its backup use `postgres.image`.
 - The `run` container uses `image`, the session image.
 
@@ -109,14 +110,32 @@ their parameter and compare with `==`. Both have a binding with
 
 | Policy | Applies to | Admits only |
 |---|---|---|
-| `tre-run-jobs` | create and update of `jobs` in `tre-run` | a Job whose `spec.template.spec` equals the spec of the PodTemplate; `backoffLimit` 0, `completions` and `parallelism` 1, `activeDeadlineSeconds` as rendered; no `ttlSecondsAfterFinished`, `podFailurePolicy`, `successPolicy` or `managedBy`, and `manualSelector` not true |
-| `tre-run-pods` | create and update of `pods`, `pods/ephemeralcontainers` and `pods/resize` in `tre-run` | a pod whose `spec` equals the spec of the PodTemplate |
+| `tre-run-jobs` | create and update of `jobs` in `tre-run` | a Job named `run-<execution>` after the label of its pod, whose `spec.template.spec` equals the spec of the PodTemplate; `backoffLimit` 0, `completions` and `parallelism` 1, `activeDeadlineSeconds` as rendered; no `ttlSecondsAfterFinished`, `podFailurePolicy`, `successPolicy` or `managedBy`, and `manualSelector` not true; no finalizer on the Job or in its pod template |
+| `tre-run-pods` | create and update of `pods`, `pods/ephemeralcontainers` and `pods/resize` in `tre-run` | a pod whose `spec` equals the spec of the PodTemplate, with no finalizer but `batch.kubernetes.io/job-tracking`, which the Job controller adds |
 | both | the metadata of the pod | the annotations listed under [The pod](#the-pod) and no other; the labels `app`, `tre-airlock/execution` and those of the Job controller, and no other |
 
 - On an update, the spec has to equal the old one instead: the Job controller has to remove its
-  finalizer, and the scheduler has set `nodeName` by then.
+  finalizer, and the scheduler has set `nodeName` by then. A finalizer can only be removed. One that nobody removes
+  would keep the object, with the code and two passwords, and the controller has no right to change it.
+- **Fixed by value:** the spec of the pod, the fields of the Job above, the label `app`, the form of the label
+  `tre-airlock/execution`, which is 32 lower-case hexadecimal digits, the name of the Job, and the finalizers.
+  **Fixed by name only:** the annotations of the pod, each of which has to be there, and the labels of the Job
+  controller, which may be missing. Their values are not checked. Nor are the labels, annotations and owners of the
+  Job itself, and the name and the owner of a pod.
+- **So a pod that equals the template, with all labels and annotations, passes the policies without a Job.** Then
+  RBAC and the quota decide, as for each request. It gets no more than a run gets.
+- **`CronJob`, `Deployment` and other objects that make Jobs or pods are not matched by the policies.** The Jobs and
+  pods that they make have to meet the same rules as any other, whoever owns them. One that matches passes, and is
+  then subject to RBAC and the quota.
+- **An assumption that the operator has to keep:** in `tre-run` nobody is granted `create` on Jobs, on pods or on an
+  object that makes them, beyond what this page lists. The chart grants nothing more, and cluster administrators and
+  the controllers of Kubernetes itself have it anyway.
+- **Outside the two policies** are the subresources `status` and `binding`, and every DELETE. They belong to the
+  parts of Kubernetes itself, and the controller has only the DELETE of a Job. The API server and the garbage
+  collector set and remove the finalizers `foregroundDeletion` and `orphan` of a Job that is deleted, and the
+  policies do not get in their way (tested with 1.30 and 1.37).
 - The comparison is an allowlist of the whole pod, so a field that nobody thought of makes the objects differ.
-  What changes between runs is in annotations.
+  What changes between runs is the code and the credentials, in annotations, and the execution, in a label.
 - The PodTemplate writes out what admission would add: the service account `tre-run`, which has no
   right and no token, the two default tolerations, `priority: 0` and `preemptionPolicy`. A field that it
   leaves out makes every run fail, not pass.
@@ -246,7 +265,7 @@ Every number that this contract sets is here, in the SQL below, or in the
 | Runs at the same time | 1 for a user, 4 in all |
 | Time of a pod | `airlock.run.maxSeconds` from its `startTime`. It covers the start, the code, the collection and the reading of the evidence |
 | Deadline of an execution, its Job and its roles | 900 seconds more, from the reservation, for a pod that never starts |
-| CPU, memory, local disk of `run` | `airlock.run.resources`; all three limits are required |
+| CPU, memory, local disk of `run` | `airlock.run.resources`; all three limits are required. CPU as whole cores or whole millicores (`2`, `500m`), memory and `ephemeral-storage` as a whole number of `Mi` or `Gi` (`512Mi`, `4Gi`), each with at most 6 digits, and no other form |
 | Outputs | 1 to 10 files, 256 KiB together |
 | Evidence | 4 GiB of log to read, 4 MiB of records for one run, 120 seconds for one reading, 30 seconds of trying until it is complete |
 | Statements | `session.database.statementTimeout`, held as for a session |
@@ -521,9 +540,10 @@ of it holds:
 1. It counts the entries, and stops counting beyond the limit. There is at least one.
 2. Every name matches `[a-z0-9][a-z0-9_-]{0,63}[.](csv|json)`.
 3. It opens each one relative to the directory with `O_NOFOLLOW` and `O_NONBLOCK`, and the open file is a
-   regular file. So a link, a pipe, a directory and a file without read permission are refused, and none can
-   make it wait.
-4. No file is empty, and all together are within the limit. It never reads more than one byte beyond that.
+   regular file with one name. So a link of either kind, a pipe, a directory and a file without read permission are
+   refused, and none can make it wait.
+4. No file is empty, and all together are within the limit. It never reads more than one byte beyond that, also not
+   into a buffer.
 
 If a rule does not hold, it ends with status 3 and has written nothing. Otherwise it sends one transaction:
 `INSERT INTO airlock.collection (pod_uid, files)`, one `COPY airlock.output (name, content) FROM STDIN` with all
@@ -1550,7 +1570,10 @@ airlock:
       limits: { cpu: "4", memory: 16Gi, ephemeral-storage: 10Gi }
 ```
 
-`charts/apps` passes exactly these on, and never a secret.
+`charts/apps` passes exactly these on, and never a secret. It refuses a value under `run` that has another form than
+[Limits](#limits) says before anything of it is in the Application, and a `null` in place of `run`, `maxSeconds`,
+`resources`, `limits` or a limit. A request that is `null` has the value of the limit. One that is not named keeps
+its default, and `ephemeral-storage`, which has none, has the value of the limit.
 
 | Key in the SOPS file | Secret and key | Unit |
 |---|---|---|
@@ -1578,7 +1601,8 @@ With `airlock.enabled`, `charts/tre` refuses to render when:
   `domain`: without the first label of each, the two are not equal, or the first labels are;
 - `drain` or `enabled` is not a boolean;
 - `run.maxSeconds` is not a whole number from 60 to 14400; one of the three limits of
-  `run.resources` is missing, is no quantity, or is zero;
+  `run.resources` is missing; a quantity has another form than [Limits](#limits) says, or is zero; a request is
+  above its limit, also the default request above a limit that was lowered alone;
 - `dataSize` is below 20Gi, or `backupSize` below four times `dataSize`;
 - a secret in the SOPS file is missing or weak;
 - Kubernetes is older than 1.30, the first version with ValidatingAdmissionPolicy in its stable API. An offline
@@ -1853,6 +1877,30 @@ longer rendered keeps its last state, so the quota would still admit pods. Whoev
 stays, and its times go on. When the airlock is on again, see [Turn on](#turn-on), one that waited for a run
 gets it, one in review can be decided, and an approval whose window is open is good again. What stays may be
 deleted by hand once `tre-run` is empty, and the records only when nobody needs them.
+
+Two things about deleting by hand:
+
+- **While a pod or a Job is left in `tre-run`, neither the PodTemplate nor the namespace may go.** Without the
+  template the policies refuse every update, and to remove a finalizer is one. `tre-run-pods` then keeps a pod that
+  has the finalizer of the Job controller. `tre-run-jobs` keeps a Job that is being deleted and has the finalizer
+  `foregroundDeletion` or `orphan`. So the namespace stays as well. What has no finalizer goes, because the policies
+  do not look at a DELETE. **To write the template again helps**, but not once `tre-run` is being deleted: then
+  nothing can be created in it. What helps there is to delete the binding that is in the way, `tre-run-pods` for a
+  pod and `tre-run-jobs` for a Job.
+- **When both policies or both bindings were deleted, restart every API server before the quota is raised again.**
+  This is what 1.30.14 and 1.37.4 did, and no promise of Kubernetes: the API server went on comparing with the
+  PodTemplate from before the deletion. Two minutes later it still refused each run of a changed template, and
+  admitted the old form. While the spec of the template and its label `app` are the same, nothing shows. After a
+  restart of the API server both versions followed the template again. When the template had been deleted as well,
+  1.30.14 found none until the restart, and refused every run. When only one of the two bindings was deleted, both
+  versions went on following the template. Tried on clusters with one API server, and with no other policy that has a
+  PodTemplate as its parameter. Not tried: other versions and a longer wait.
+
+**In both cases the quota stays at zero until the template, both policies and both bindings are back and work
+again.** They do when a dry run, `kubectl create --dry-run=server`, of the Job of a run is refused by the quota only,
+and one with another spec by `tre-run-jobs`. A dry run of a Job makes no pod, so the same pair is needed for a pod,
+by someone who may create pods there: the pod of a run is refused by the quota only, and one with another spec by
+`tre-run-pods`. The comparison is kept by each API server, so every one of them is asked.
 
 ### Load data
 

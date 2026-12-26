@@ -65,7 +65,7 @@ class SubmissionRenderTest(unittest.TestCase):
             ("CiliumNetworkPolicy", "postgres"), ("ConfigMap", "tre-postgres-scripts"), ("ConfigMap", "tre-postgres-config"), ("StatefulSet", "tre-postgres"), ("Secret", "tre-data-secrets"))})  # fmt: skip
 
     def test_the_policies_are_the_rows_of_the_contract(self):
-        """Without the Kubernetes API, which comes with the controller's token, and the pods of `tre-run`, which there are none of."""
+        """Without the Kubernetes API, which comes with the controller's token."""
         rows = [[cell.strip() for cell in line.strip("|").split("|")]
                 for line in CONTRACT[CONTRACT.index("## Network"):CONTRACT.index("## Identity")].splitlines() if line.startswith("| ")]  # fmt: skip
         [(policy, namespace, receives, connects)] = [row[1:] for row in rows if row[0] == "airlock controller"]
@@ -84,7 +84,7 @@ class SubmissionRenderTest(unittest.TestCase):
         postgres = ("CiliumNetworkPolicy", "tre-data", "postgres")
         (labels, before, _), (same, after, egress) = read_policy(self.off[postgres]), read_policy(self.on[postgres])
         self.assertEqual((labels, before < after, egress), (same, True, set()))
-        self.assertEqual(after - before, expect(({NAMESPACE: "tre-airlock"} | CONTROLLER, "5432/TCP")))
+        self.assertEqual(after - before, expect(({NAMESPACE: "tre-airlock"} | CONTROLLER, "5432/TCP"), ({NAMESPACE: "tre-run"}, "5432/TCP")))
         self.assertIn((*peer(IN_TRE | SESSION), "5432/TCP"), before)
         self.assertIn((*peer(LOAD_JOB), "5432/TCP"), before)
 

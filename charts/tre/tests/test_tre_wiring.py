@@ -1,5 +1,6 @@
 """How the platform charts connect the TRE: apps, jupyter, argo and monitoring."""
 import copy
+import itertools
 import json
 import pathlib
 import re
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 import yaml
 from tre_render import AIRLOCK_SECRETS, SECRETS, Quoted, render
@@ -311,6 +313,67 @@ class AppsTest(unittest.TestCase):
             self.assertEqual(yaml.safe_load(chart_source(app)["helm"]["values"])["airlock"], {"enabled": True, "drain": drain})
         for value in ("true", 1, {}):
             self.refused({"airlock": {"enabled": True, "drain": value}}, "tre.airlock.drain must be true or false")
+
+    def forwarded(self, run):
+        """What the Application says of the airlock, and the deadline and the resources of a run that charts/tre makes of that."""
+        app = application(helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"airlock": {"enabled": True, "run": run}}}), "tre")
+        values = yaml.safe_load(chart_source(app)["helm"]["values"])
+        [pod] = [m["template"]["spec"] for m in render(values | {"secrets": SECRETS | AIRLOCK_SECRETS}) if m["kind"] == "PodTemplate"]
+        return values["airlock"], pod["activeDeadlineSeconds"], pod["initContainers"][0]["resources"]
+
+    def test_the_limits_of_a_run_are_forwarded(self):
+        run = {"maxSeconds": 600, "resources": {"requests": {"cpu": 1}, "limits": {"cpu": "2", "memory": "4Gi", "ephemeral-storage": "3Gi"}}}
+        self.assertEqual(self.forwarded(run), ({"enabled": True, "run": run}, 600, {
+            "requests": {"cpu": 1, "memory": "4Gi", "ephemeral-storage": "3Gi"}, "limits": {"cpu": "2", "memory": "4Gi", "ephemeral-storage": "3Gi"}}))  # fmt: skip
+        for run, message in (
+            ("x", "tre.airlock.run must be a map"), ({"resources": []}, "tre.airlock.run.resources must be a map"),
+            ({"resources": {"limits": 1}}, "tre.airlock.run.resources.limits must be a map"), ({"resources": {"requests": False}}, "tre.airlock.run.resources.requests must be a map"),
+            ({"secrets": "x"}, "tre.airlock.run has keys that charts/tre does not know: secrets"),
+            ({"resources": {"claims": []}}, "tre.airlock.run.resources has keys that charts/tre does not know: claims"),
+            ({"resources": {"requests": {"x": 1}}}, "tre.airlock.run.resources.requests has keys that charts/tre does not know: x"),
+            ({"resources": {"limits": {"example.org/x": 1}}}, "tre.airlock.run.resources.limits has keys that charts/tre does not know: example.org/x"),
+        ):  # fmt: skip
+            self.refused({"airlock": {"enabled": True, "run": run}}, message)
+
+    def test_a_limit_of_a_run_that_is_no_number_or_quantity_stays_out(self):
+        """charts/tre refuses it as well, but then the Application has it, with what somebody put there by mistake."""
+        wrong = ({"password": "PLAINTEXT"}, {"a": {"b": ["PLAINTEXT"]}}, ["PLAINTEXT"], [{"password": "PLAINTEXT"}], {}, [], "PLAINTEXT", "", True, False, 0, -1)
+        quantities = {"cpu": ("1Gi", "0.0", "1e3", "1\n", " 1", "PLAINTEXT 1", 0.5, "1.0", "1.0000000000000001", 1000000, "1000000m"),
+                      "memory": (4, "4", "4gi", "500m", "0Gi", "4Gi\n", "4G", "1Ti", "16777216.000000001G", "1000000Mi"), "ephemeral-storage": (4, "4Ki", "+4Gi", "1.5Gi", "1e9", 1073741824)}
+        cases = [({"maxSeconds": value}, "maxSeconds must be a whole number from 60 to 14400") for value in (*wrong, "600", 59, 14401, 600.5, 1e9)]
+        cases += [({"resources": {part: {name: value}}}, f"resources.{part}.{name} must be {'whole cores or millicores, such as 2 or 500m' if name == 'cpu' else 'a whole number of Mi or Gi, such as 512Mi or 4Gi'}, with at most 6 digits")
+                  for part in ("requests", "limits") for name, more in quantities.items() for value in (*wrong, *more)]  # fmt: skip
+
+        def check(case):
+            (run, message), (tre, airlock) = case
+            result = helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"enabled": tre, "airlock": {"enabled": airlock, "run": run}}}, check=False)
+            return case, result.returncode != 0 and f"tre.airlock.run.{message}" in result.stderr and "PLAINTEXT" not in result.stdout + result.stderr
+
+        # The switches do not matter. Each is off with some of the values.
+        switches = itertools.cycle([(True, True), (True, False), (False, True)])
+        with ThreadPoolExecutor() as pool:
+            self.assertEqual([case for case, refused in pool.map(check, zip(cases, switches)) if not refused], [])
+        # The largest, and both units.
+        run = {"maxSeconds": 14400, "resources": {"requests": {"cpu": "999999m", "memory": "999999Mi"}, "limits": {"cpu": 999999, "memory": "999999Gi", "ephemeral-storage": "1Mi"}}}
+        self.assertEqual(self.forwarded(run)[:2], ({"enabled": True, "run": run}, 14400))
+
+    def test_a_null_in_a_run(self):
+        """With one Helm drops the default of charts/tre, which then has nothing to go by. Only a request has the limit in its place."""
+        for run, path in (
+            (None, "run"), ({"maxSeconds": None}, "run.maxSeconds"), ({"resources": None}, "run.resources"), ({"resources": {"limits": None}}, "run.resources.limits"),
+            *(({"resources": {"limits": {name: None}}}, f"run.resources.limits.{name}") for name in ("cpu", "memory", "ephemeral-storage")),
+        ):  # fmt: skip
+            for switches in ({"airlock": {"enabled": True, "run": run}}, {"airlock": {"enabled": False, "run": run}}, {"enabled": False, "airlock": {"run": run}}):
+                self.refused(switches, f"tre.airlock.{path} must not be null. Leave it out for the default of charts/tre")
+        limits = {"cpu": "4", "memory": "16Gi", "ephemeral-storage": "10Gi"}
+        for run, requests in (
+            ({}, limits | {"cpu": "1", "memory": "4Gi"}), ({"resources": {}}, limits | {"cpu": "1", "memory": "4Gi"}),
+            ({"resources": {"requests": None}}, limits), ({"resources": {"requests": {"memory": None}}}, limits | {"cpu": "1"}), ({"resources": {"requests": {"cpu": None}}}, limits | {"memory": "4Gi"}),
+            # charts/tre has no default for this one, so Helm keeps the null and the guard meets it.
+            ({"resources": {"requests": {"ephemeral-storage": None}}}, limits | {"cpu": "1", "memory": "4Gi"}),
+        ):  # fmt: skip
+            with self.subTest(run=run):
+                self.assertEqual(self.forwarded(run), ({"enabled": True, "run": run}, 3600, {"requests": requests, "limits": limits}))
 
     def test_the_airlock_takes_no_other_name(self):
         for tre in (True, False):

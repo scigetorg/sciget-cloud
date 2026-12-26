@@ -83,8 +83,8 @@ postgres:
   testFixture: false
 
 # The export airlock. So far a session can submit a program, and a controller takes it into
-# the records, a database of its own in tre-airlock with a backup. There it waits: nothing
-# runs it, and tre-run refuses pods.
+# the records, a database of its own in tre-airlock with a backup. There it waits: the chart
+# says what a run is, but nothing starts one, and tre-run refuses pods.
 airlock:
   enabled: false
   # true: nothing is taken in. docs/tre-airlock.md, "Turn on" and "Turn off".
@@ -93,6 +93,15 @@ airlock:
   dataSize: 20Gi
   # At least four times dataSize: two dumps, and room for the next one.
   backupSize: 80Gi
+  run:
+    # From the start of a run's pod, 60 to 14400. Its Job has 900 seconds more.
+    maxSeconds: 3600
+    # Of the container with the submitted program. All three limits are required, and no request
+    # may be above its limit: whoever lowers a limit below a request sets both. CPU in whole
+    # cores or millicores (2, 500m), the others in whole Mi or Gi (512Mi, 4Gi).
+    resources:
+      requests: { cpu: "1", memory: 4Gi }
+      limits: { cpu: "4", memory: 16Gi, ephemeral-storage: 10Gi }
 
 ingress:
   className: traefik

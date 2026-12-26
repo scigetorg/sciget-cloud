@@ -813,8 +813,9 @@ BROKEN_AIRLOCK = {
         "read when the budget was set back": "budget_reset", "create a table in the schema": "CREATE TABLE airlock", "become tre_submitter": "SET ROLE tre_submitter"}.items()},
     "undone inserts do not count": (lambda c: setattr(c, "spend", lambda attempts: True), NEXT_FAILS),
     "nothing sets the budget back": (lambda c: setattr(c, "reset_after", 1000), BACK),
-    "the database does not admit the controller": (
-        lambda c: c.policy("postgres", "tre-data")["spec"]["ingress"][0]["fromEndpoints"].pop(), POLICIES_OF.format("tre-data", 3)),
+    **{f"the database does not admit {who}": (
+        lambda c, place=place: c.policy("postgres", "tre-data")["spec"]["ingress"][0]["fromEndpoints"].pop(place), POLICIES_OF.format("tre-data", 3))
+        for who, place in {"the controller": -2, "the runs": -1}.items()},
     "the records are open to the session": (open_port("10.0.0.31", 5432), "no connection to any other service or pod"),
 }  # fmt: skip
 

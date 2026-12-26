@@ -53,6 +53,12 @@ and GB, which are powers of two as well. */}}
 {{- mul $number (get (dict "M" 1 "G" 1024 "T" 1048576) $unit) -}}
 {{- end -}}
 
+{{/* A quantity of a run as a whole number: millicores, or Mi. The guard has checked its form. */}}
+{{- define "tre.quantity" -}}
+{{- $number := regexFind "^[0-9]+" . | int64 -}}
+{{- mul $number (get (dict "" 1000 "m" 1 "Mi" 1 "Gi" 1024) (regexFind "[a-zA-Z]*$" .)) -}}
+{{- end -}}
+
 {{/* An egress rule to the DNS server, for names of the cluster only. */}}
 {{- define "tre.clusterDns" }}
 - toEndpoints:
@@ -73,4 +79,25 @@ and GB, which are powers of two as well. */}}
 {{/* A constant of docs/tre-airlock.md, for each pod of tre-airlock. */}}
 {{- define "tre.airlockResources" -}}
 {{- dict "requests" (dict "cpu" "100m" "memory" "256Mi") "limits" (dict "cpu" "1" "memory" "1Gi") | toJson -}}
+{{- end -}}
+
+{{/* The variables of a container of a run. The values of . are names of annotations: Kubernetes
+replaces $(NAME) in a value that is written here, but not in one from fieldRef. */}}
+{{- define "tre.runEnv" -}}
+- { name: PGPORT, value: "5432" }
+- { name: PGDATABASE, value: tre }
+- { name: PGSSLMODE, value: require }
+- { name: PGCHANNELBINDING, value: require }
+{{- range $name, $annotation := set . "PGHOST" "database" }}
+- name: {{ $name }}
+  valueFrom:
+    fieldRef:
+      apiVersion: v1
+      fieldPath: metadata.annotations['tre-airlock/{{ $annotation }}']
+{{- end }}
+- name: TRE_POD_UID
+  valueFrom:
+    fieldRef:
+      apiVersion: v1
+      fieldPath: metadata.uid
 {{- end -}}

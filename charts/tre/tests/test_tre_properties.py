@@ -168,7 +168,10 @@ SETTINGS = {
             "database": {"connectionLimit": 5, "statementTimeout": "30min", "tempFileLimit": "512MB"},
         },
         "postgres": {"image": "x@sha256:2", "dataSize": "50Gi", "tempSize": "25Gi", "auditSize": "50Gi", "resources": QUANTITIES, "testFixture": True},
-        "airlock": {"enabled": True, "drain": True, "dataSize": "20Gi", "backupSize": "80Gi"},
+        "airlock": {
+            "enabled": True, "drain": True, "dataSize": "20Gi", "backupSize": "80Gi",
+            "run": {"maxSeconds": 3600, "resources": {"requests": {"cpu": "1"}, "limits": {"cpu": "1", "memory": "1Gi", "ephemeral-storage": "1Gi"}}},
+        },
     },
 }  # fmt: skip
 
@@ -374,7 +377,9 @@ class ForwardingTest(unittest.TestCase):
                     with self.subTest(chart=chart, path=path, key=key, text=text):
                         self.assertIsNone(failure)
                         if chart == "checked":
-                            refused = text in REFUSED_TEXTS or "<no value>" in text or key and text == "<<"
+                            refused = text in REFUSED_TEXTS or "<no value>" in text or key and (text == "<<" or path[:2] == ("tre", "airlock"))
+                            # The values under it are numbers and quantities.
+                            refused = refused or path[:3] == ("tre", "airlock", "run")
                             self.assertEqual(bool(message), refused or path[-1] == "clusterPath" and "$" in text, message)
 
     def test_helm_secrets_does_not_take_the_values_for_an_encrypted_file(self):
@@ -519,14 +524,14 @@ class ChartTest(unittest.TestCase):
         },
         "postgres": {"image": IMAGE, "dataSize": "60Gi", "tempSize": "40Gi", "auditSize": "70Gi", "resources": RESOURCES, "testFixture": False},
         "ingress": {"className": "edge", "controllerNamespace": "edge"}, "tls": {"acmeServer": "https://acme.example.org/directory"},
-        "airlock": {"enabled": False, "drain": False, "dataSize": "30Gi", "backupSize": "120Gi"},
+        "airlock": {"enabled": False, "drain": False, "dataSize": "30Gi", "backupSize": "120Gi", "run": {"maxSeconds": 900, "resources": RESOURCES}},
         "jupyterhub": {
             "hub": {"resources": OF_THE_HUB, "nodeSelector": LABELS}, "proxy": {"chp": {"resources": OF_THE_HUB, "nodeSelector": LABELS}},
             "cull": {"timeout": 3600, "every": 200, "maxAge": 7200},
         },
     }  # fmt: skip
     # In a guard only, and with the airlock off.
-    NOT_RENDERED = {"cni", "existingHubHost", "airlock.drain", "airlock.dataSize", "airlock.backupSize"}
+    NOT_RENDERED = {"cni", "existingHubHost", "airlock.drain", "airlock.dataSize", "airlock.backupSize", "airlock.run.maxSeconds", "airlock.run.resources"}
 
     @staticmethod
     def rendered(objects):
@@ -572,7 +577,7 @@ class ChartTest(unittest.TestCase):
         secrets, data = one("Secret", "tre-secrets")["stringData"], one("Secret", "tre-data-secrets")["stringData"]
         session = fields(hub["session"], "nodeSelector", "workspaceSize", "gateway", "desktop", "database")
         limits = fields(session["database"], "connectionLimit", "statementTimeout", "tempFileLimit")
-        airlock, images, taken_in = {}, [], []
+        airlock, images, taken_in, runs = {}, [], [], []
         if any(m["metadata"]["name"] == "tre-airlock" for m in objects):
             passwords = one("Secret", "tre-airlock-secrets")["stringData"]
             pods["airlock-postgres"] = one("StatefulSet", "airlock-postgres")["spec"]["template"]["spec"]
@@ -582,7 +587,12 @@ class ChartTest(unittest.TestCase):
             taken_in = [json.loads(one("ConfigMap", "airlock-controller")["data"]["config.json"])["allowedUsers"]]
             images = [container["image"] for name in ("airlock-postgres", "airlock-backup")
                       for container in (*pods[name].get("initContainers", []), *pods[name]["containers"])]  # fmt: skip
+            runs = [one("PodTemplate", "tre-run")["template"]["spec"]]
+            [run] = runs[0]["initContainers"]
+            [seconds] = re.findall(r"activeDeadlineSeconds == (\d+)", json.dumps(one("ValidatingAdmissionPolicy", "tre-run-jobs")))
             airlock = {
+                "airlock.run.maxSeconds": [runs[0]["activeDeadlineSeconds"], int(seconds) - 900],
+                "airlock.run.resources": [run["resources"]],
                 "airlock.dataSize": [sizes["airlock-postgres-data"]], "airlock.backupSize": [sizes["airlock-backup"]],
                 "airlock.drain": [{"true": True, "false": False}[controller["AIRLOCK_DRAIN"]]],
                 "secrets.postgresAirlockPassword": [passwords["postgres-airlock-password"], data["postgres-airlock-password"]],
@@ -595,13 +605,13 @@ class ChartTest(unittest.TestCase):
                 host(gate["TRE_GATE_ORIGIN"]), host(gate["JUPYTERHUB_OAUTH_CALLBACK_URL"], suffix="/services/tre-gate/oauth_callback"),
                 host(one("Middleware", "root-to-hub")["spec"]["redirectRegex"]["replacement"], suffix="/hub/"),
             ],
-            "email": [issuer["email"]], "allowedUsers": [hub["allowedUsers"], *taken_in], "image": [hub["image"]],
+            "email": [issuer["email"]], "allowedUsers": [hub["allowedUsers"], *taken_in], "image": [hub["image"], *(pod["initContainers"][0]["image"] for pod in runs)],
             "storageClassName": [hub["storageClassName"], *(claim["storageClassName"] for claim in claims.values())],
             "hubStorageSize": [sizes["hub-db-dir"]], "dataClassification": [database["TRE_DATA_CLASSIFICATION"]],
             "nodeSelector": [pods[name].get("nodeSelector", {}) for name in ("tre-gate", "tre-postgres", "airlock-postgres", "airlock-backup", "airlock-controller") if name in pods],
             **{f"identityProvider.{name}": [value] for name, value in login.items()},
             "identityProvider.podLabels": provider,
-            "session.nodeSelector": [session["nodeSelector"]], "session.workspaceSize": [session["workspaceSize"]],
+            "session.nodeSelector": [session["nodeSelector"], *(pod.get("nodeSelector", {}) for pod in runs)], "session.workspaceSize": [session["workspaceSize"]],
             **{f"session.{name}.resources": [session[name]["resources"]] for name in ("gateway", "desktop")},
             **{f"session.database.{name}": [value] for name, value in limits.items()},
             "postgres.image": [bootstrap["image"], server["image"], *images], "postgres.resources": [bootstrap["resources"], server["resources"]],
@@ -668,6 +678,10 @@ class ChartTest(unittest.TestCase):
             wanted = settings
             for key in path.split("."):
                 wanted = {} if wanted.get(key) is None else wanted[key]
+            if path == "airlock.run.resources":
+                # The template has a request for each limit, as the API gives one to a pod.
+                requests = {name: value for name, value in (wanted.get("requests") or {}).items() if value is not None}
+                wanted = {"limits": wanted["limits"], "requests": wanted["limits"] | requests}
             # With a provider outside the cluster no rule has its labels.
             missing = not found and not (path == "identityProvider.podLabels" and provider[0] == {(host, port) for host, port in provider[0] if host in provider[1]})
             if missing or not all(same(value, wanted) for value in found):

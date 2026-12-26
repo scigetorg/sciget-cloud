@@ -839,7 +839,7 @@ def expected_policies(controller, providers, identity, airlock=None):
         "tre-data": {
             "default-deny": deny,
             "postgres": policy(DATABASE, ingress=[admits("fromEndpoints", [
-                {NAMESPACE: "tre"} | SESSION_LABELS, {NAMESPACE: "tre"} | HUB, LOAD_JOB, *([AIRLOCK] if airlock else [])], ["5432"])]),
+                {NAMESPACE: "tre"} | SESSION_LABELS, {NAMESPACE: "tre"} | HUB, LOAD_JOB, *([AIRLOCK, {NAMESPACE: "tre-run"}] if airlock else [])], ["5432"])]),
             "load-job": policy(LOAD_JOB, egress=[admits("toEndpoints", [DATABASE], ["5432"])]),
         },
     }  # fmt: skip

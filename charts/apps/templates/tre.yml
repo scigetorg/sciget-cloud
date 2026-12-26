@@ -113,12 +113,52 @@ sources: {{ include "TreJson" (list $config $chart) }}
   "tre.allowedUsers" "slice" "tre.nodeSelector" "map" "tre.session" "map" "tre.ingress" "map" "tre.tls" "map"
   "tre.cull" "map" "tre.postgres" "map" "tre.postgres.testFixture" "bool"
   "tre.airlock" "map" "tre.airlock.enabled" "bool" "tre.airlock.drain" "bool" "tre.airlock.dataSize" "string" "tre.airlock.backupSize" "string"
+  "tre.airlock.run" "map" "tre.airlock.run.resources" "map" "tre.airlock.run.resources.requests" "map" "tre.airlock.run.resources.limits" "map"
   "tre.identityProvider" "map" "tre.identityProvider.authorizeUrl" "string"
   "tre.hub" "map" "tre.hub.nodeSelector" "map" "tre.hub.storage" "string"
   "tre.proxy" "map" "tre.proxy.nodeSelector" "map")) -}}
 {{- /* charts/tre refuses these as well, but only after the Application has them, a secret included. */ -}}
-{{- with omit (default dict .airlock) "enabled" "drain" "dataSize" "backupSize" -}}
-{{- fail (printf "tre: tre.airlock has keys that charts/tre does not know: %s" (keys . | sortAlpha | join ", ")) -}}
+{{- $airlock := default dict .airlock -}}
+{{- $run := default dict $airlock.run -}}
+{{- $resources := default dict $run.resources -}}
+{{- range $path, $rest := dict
+  "airlock" (omit $airlock "enabled" "drain" "dataSize" "backupSize" "run")
+  "airlock.run" (omit $run "maxSeconds" "resources")
+  "airlock.run.resources" (omit $resources "requests" "limits")
+  "airlock.run.resources.requests" (omit (default dict $resources.requests) "cpu" "memory" "ephemeral-storage")
+  "airlock.run.resources.limits" (omit (default dict $resources.limits) "cpu" "memory" "ephemeral-storage") -}}
+{{- if $rest -}}
+{{- fail (printf "tre: tre.%s has keys that charts/tre does not know: %s" $path (keys $rest | sortAlpha | join ", ")) -}}
+{{- end -}}
+{{- end -}}
+{{- /* Helm would take a null here for "no default", and charts/tre needs these. Without a request it takes the limit. */ -}}
+{{- range $path, $map := dict
+  "airlock" (pick $airlock "run")
+  "airlock.run" $run
+  "airlock.run.resources" (pick $resources "limits")
+  "airlock.run.resources.limits" (default dict $resources.limits) -}}
+{{- range $name, $value := $map -}}
+{{- if kindIs "invalid" $value -}}
+{{- fail (printf "tre: tre.%s.%s must not be null. Leave it out for the default of charts/tre" $path $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- /* No message has the value: what is no number and no quantity may be a secret. */ -}}
+{{- $seconds := $run.maxSeconds -}}
+{{- if not (kindIs "invalid" $seconds) -}}
+{{- if not (and (has (kindOf $seconds) (list "float64" "int" "int64")) (regexMatch "^[1-9][0-9]{1,4}$" (toString $seconds)) (ge (int $seconds) 60) (le (int $seconds) 14400)) -}}
+{{- fail "tre: tre.airlock.run.maxSeconds must be a whole number from 60 to 14400, without quotes" -}}
+{{- end -}}
+{{- end -}}
+{{- range $part := list "requests" "limits" -}}
+{{- range $name, $value := index $resources $part -}}
+{{- if not (kindIs "invalid" $value) -}}
+{{- /* As in charts/tre. A map or a list does not match: as a text it begins with "map[" or "[". */ -}}
+{{- if not (regexMatch (ternary "^[1-9][0-9]{0,5}m?$" "^[1-9][0-9]{0,5}[MG]i$" (eq $name "cpu")) (toString $value)) -}}
+{{- fail (printf "tre: tre.airlock.run.resources.%s.%s must be %s, with at most 6 digits" $part $name (ternary "whole cores or millicores, such as 2 or 500m" "a whole number of Mi or Gi, such as 512Mi or 4Gi" (eq $name "cpu"))) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- if .enabled }}
 {{- if hasKey . "secrets" -}}

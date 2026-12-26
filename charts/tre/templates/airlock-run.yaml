@@ -1,0 +1,236 @@
+{{- /* What a run of the export airlock is, docs/tre-airlock.md, "The pod" and "Kubernetes
+permissions". Nothing starts one yet: nobody may create a Job, and the quota of tre-run is
+zero. The policy that opens a path goes when the airlock is turned off. The template and the
+admission policies stay, as the quota does. */ -}}
+{{- if .Values.airlock.enabled }}
+{{- $run := .Values.airlock.run }}
+{{- $hub := .Values.jupyterhub.hub.image }}
+{{- /* The API gives a pod a request for each limit, but not a template. */}}
+{{- $requests := default dict $run.resources.requests }}
+{{- $resources := dict "requests" dict "limits" dict }}
+{{- range $name := list "cpu" "memory" "ephemeral-storage" }}
+{{- $limit := index $run.resources.limits $name }}
+{{- $request := index $requests $name }}
+{{- $_ := set $resources.limits $name $limit }}
+{{- $_ := set $resources.requests $name (ternary $limit $request (kindIs "invalid" $request)) }}
+{{- end }}
+{{- $small := dict "cpu" "100m" "memory" "128Mi" "ephemeral-storage" "64Mi" }}
+{{- $annotations := list "code" "database" "entrypoint" "generation" "reader" "reader-password" "writer" "writer-password" }}
+{{- $names := list }}
+{{- range $name := $annotations }}
+{{- $names = append $names (printf "tre-airlock/%s" $name) }}
+{{- end }}
+{{- $ofTheJobController := list "controller-uid" "job-name" "batch.kubernetes.io/controller-uid" "batch.kubernetes.io/job-name" }}
+# The database, and no DNS. For every pod of the namespace, whatever its labels are.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: run
+  namespace: tre-run
+  annotations: { argocd.argoproj.io/sync-wave: "-2" }
+spec:
+  endpointSelector: {}
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: tre-data
+            app: tre-postgres
+      toPorts:
+        - ports: [{ port: "5432", protocol: TCP }]
+---
+# No role is bound to it, and no pod gets its token.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tre-run
+  namespace: tre-run
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations: { argocd.argoproj.io/sync-wave: "-2" }
+automountServiceAccountToken: false
+---
+# The whole pod of a run. It has every field that admission would add, because the policies
+# below compare it with the pod. What differs between runs is in the annotations and the label of the execution.
+apiVersion: v1
+kind: PodTemplate
+metadata:
+  name: tre-run
+  namespace: tre-run
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    argocd.argoproj.io/sync-wave: "-2"
+template:
+  metadata:
+    labels: { app: tre-run }
+  spec:
+    restartPolicy: Never
+    activeDeadlineSeconds: {{ int $run.maxSeconds }}
+    terminationGracePeriodSeconds: 5
+    serviceAccountName: tre-run
+    automountServiceAccountToken: false
+    enableServiceLinks: false
+    priority: 0
+    preemptionPolicy: PreemptLowerPriority
+    tolerations:
+      - { key: node.kubernetes.io/not-ready, operator: Exists, effect: NoExecute, tolerationSeconds: 300 }
+      - { key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 300 }
+    dnsPolicy: None
+    # The API asks for one. Nothing listens there.
+    dnsConfig: { nameservers: ["127.0.0.1"] }
+    {{- with .Values.session.nodeSelector }}
+    nodeSelector: {{ include "tre.json" . }}
+    {{- end }}
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 1000
+      runAsGroup: 100
+      seccompProfile:
+        type: RuntimeDefault
+    initContainers:
+      # The only place where submitted code runs.
+      - name: run
+        image: {{ .Values.image | quote }}
+        imagePullPolicy: IfNotPresent
+        command: [/bin/sh, -c, {{ .Files.Get "files/airlock_launcher.sh" | include "tre.json" }}]
+        env:
+          {{- include "tre.runEnv" (dict "PGUSER" "reader" "PGPASSWORD" "reader-password" "TRE_CODE" "code" "TRE_ENTRYPOINT" "entrypoint" "TRE_GENERATION" "generation") | nindent 10 }}
+          - { name: TRE_OUT, value: /out }
+        resources: {{ include "tre.json" $resources }}
+        securityContext: &locked
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: [ALL]
+        volumeMounts:
+          - { name: out, mountPath: /out }
+          - { name: tmp, mountPath: /tmp }
+          - { name: home, mountPath: /home/jovyan }
+    containers:
+      # Starts when every process of the code is gone.
+      - name: collect
+        image: {{ printf "%s:%s" $hub.name $hub.tag | quote }}
+        imagePullPolicy: IfNotPresent
+        command: [python3, -I, -c, {{ .Files.Get "files/airlock_collector.py" | include "tre.json" }}]
+        env:
+          {{- include "tre.runEnv" (dict "PGUSER" "writer" "PGPASSWORD" "writer-password") | nindent 10 }}
+        resources: {{ dict "requests" $small "limits" $small | include "tre.json" }}
+        securityContext: *locked
+        volumeMounts:
+          - { name: out, mountPath: /out, readOnly: true }
+    volumes:
+      - name: out
+        emptyDir: { medium: Memory, sizeLimit: 16Mi }
+      # These two count towards the local disk of `run`.
+      - name: tmp
+        emptyDir: {}
+      - name: home
+        emptyDir: {}
+{{- range $kind := list "jobs" "pods" }}
+{{- $pod := ternary "object.spec.template" "object" (eq $kind "jobs") }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tre-run-{{ $kind }}
+  labels:
+    {{- include "tre.labels" $ | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  failurePolicy: Fail
+  paramKind: { apiVersion: v1, kind: PodTemplate }
+  matchConstraints:
+    namespaceSelector:
+      matchLabels: { kubernetes.io/metadata.name: tre-run }
+    resourceRules:
+      {{- if eq $kind "jobs" }}
+      - apiGroups: [batch]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [jobs]
+      {{- else }}
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers, pods/resize]
+      {{- end }}
+  # The messages have no value of the object: it carries the code and two passwords.
+  validations:
+    # dyn, because the check of the types would find two names for the same type.
+    - expression: request.operation != 'CREATE' || dyn({{ $pod }}.spec) == params.template.spec
+      message: the spec of the pod is not that of the PodTemplate tre-run
+    - expression: >-
+        request.operation != 'CREATE' || (has({{ $pod }}.metadata.annotations)
+        && {{ $pod }}.metadata.annotations.size() == {{ len $names }}
+        && {{ $pod }}.metadata.annotations.all(name, name in {{ toJson $names }}))
+      message: the pod has other annotations than those of a run
+    - expression: >-
+        request.operation != 'CREATE' || (has({{ $pod }}.metadata.labels)
+        && {{ $pod }}.metadata.labels.all(name, name in {{ concat (list "app" "tre-airlock/execution") $ofTheJobController | toJson }})
+        && 'app' in {{ $pod }}.metadata.labels && {{ $pod }}.metadata.labels['app'] == params.template.metadata.labels['app']
+        && 'tre-airlock/execution' in {{ $pod }}.metadata.labels
+        && {{ $pod }}.metadata.labels['tre-airlock/execution'].matches('^[0-9a-f]{32}$'))
+      message: the pod has other labels than those of a run
+    # One that nobody removes would keep the object, with the code and two passwords, for good.
+    {{- if eq $kind "jobs" }}
+    - expression: >-
+        request.operation != 'CREATE' || (object.metadata.?finalizers.orValue([]).size() == 0
+        && object.spec.template.metadata.?finalizers.orValue([]).size() == 0)
+      message: the Job or its pod has a finalizer
+    - expression: >-
+        request.operation != 'CREATE'
+        || object.metadata.name == 'run-' + object.spec.template.metadata.?labels[?'tre-airlock/execution'].orValue('')
+      message: the Job does not have the name of its execution
+    # By their names, so that a field of a later version of Kubernetes is refused as well.
+    - expression: >-
+        request.operation != 'CREATE' || dyn(object.spec).all(name, name in ["activeDeadlineSeconds", "backoffLimit",
+        "completionMode", "completions", "manualSelector", "parallelism", "podReplacementPolicy", "selector", "suspend", "template"])
+      message: the Job has a field that no run has
+    - expression: >-
+        request.operation != 'CREATE' || (has(object.spec.backoffLimit) && object.spec.backoffLimit == 0
+        && has(object.spec.completions) && object.spec.completions == 1
+        && has(object.spec.parallelism) && object.spec.parallelism == 1
+        && has(object.spec.activeDeadlineSeconds) && object.spec.activeDeadlineSeconds == {{ add (int $run.maxSeconds) 900 }}
+        && !(has(object.spec.manualSelector) && object.spec.manualSelector)
+        && !(has(object.spec.suspend) && object.spec.suspend)
+        && (!has(object.spec.completionMode) || object.spec.completionMode == 'NonIndexed')
+        && (!has(object.spec.podReplacementPolicy) || object.spec.podReplacementPolicy == 'TerminatingOrFailed'))
+      message: the Job does not run one pod once, within the deadline
+    {{- else }}
+    - expression: >-
+        request.operation != 'CREATE'
+        || object.metadata.?finalizers.orValue([]).all(name, name == 'batch.kubernetes.io/job-tracking')
+      message: the pod has another finalizer than that of the Job controller
+    {{- end }}
+    # The Job controller removes its finalizer, and the scheduler has set nodeName by then.
+    - expression: request.operation != 'UPDATE' || object.spec == oldObject.spec
+      message: the spec cannot be changed
+    - expression: >-
+        request.operation != 'UPDATE' || object.metadata.?finalizers.orValue([]).all(name,
+        name in oldObject.metadata.?finalizers.orValue([]))
+      message: a finalizer can only be removed
+    {{- if eq $kind "pods" }}
+    - expression: >-
+        request.operation != 'UPDATE' || (object.metadata.?labels == oldObject.metadata.?labels
+        && object.metadata.?annotations == oldObject.metadata.?annotations)
+      message: the labels and annotations cannot be changed
+    {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tre-run-{{ $kind }}
+  labels:
+    {{- include "tre.labels" $ | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  policyName: tre-run-{{ $kind }}
+  paramRef: { name: tre-run, namespace: tre-run, parameterNotFoundAction: Deny }
+  validationActions: [Deny]
+{{- end }}
+{{- end }}
