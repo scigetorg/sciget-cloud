@@ -135,7 +135,7 @@ their parameter and compare with `==`. Both have a binding with
   collector set and remove the finalizers `foregroundDeletion` and `orphan` of a Job that is deleted, and the
   policies do not get in their way (tested with 1.30 and 1.37).
 - The comparison is an allowlist of the whole pod, so a field that nobody thought of makes the objects differ.
-  What changes between runs is in annotations.
+  What changes between runs is the code and the credentials, in annotations, and the execution, in a label.
 - The PodTemplate writes out what admission would add: the service account `tre-run`, which has no
   right and no token, the two default tolerations, `priority: 0` and `preemptionPolicy`. A field that it
   leaves out makes every run fail, not pass.
@@ -1898,7 +1898,9 @@ Two things about deleting by hand:
 
 **In both cases the quota stays at zero until the template, both policies and both bindings are back and work
 again.** They do when a dry run, `kubectl create --dry-run=server`, of the Job of a run is refused by the quota only,
-and one with another spec by `tre-run-jobs`.
+and one with another spec by `tre-run-jobs`. A dry run of a Job makes no pod, so the same pair is needed for a pod,
+by someone who may create pods there: the pod of a run is refused by the quota only, and one with another spec by
+`tre-run-pods`. The comparison is kept by each API server, so every one of them is asked.
 
 ### Load data
 

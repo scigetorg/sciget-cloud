@@ -50,7 +50,7 @@ metadata:
 automountServiceAccountToken: false
 ---
 # The whole pod of a run. It has every field that admission would add, because the policies
-# below compare it with the pod. What differs between runs is in the annotations.
+# below compare it with the pod. What differs between runs is in the annotations and the label of the execution.
 apiVersion: v1
 kind: PodTemplate
 metadata:
