@@ -5,7 +5,7 @@ The idle culler stops a notebook server after a period with no activity. A jupyt
 The activity keepalive is a Jupyter Server extension that is on by default. Every `pollSeconds`, it looks for:
 
 - jupyter-scheduler jobs with status `IN_PROGRESS` in `scheduler.sqlite` in the Jupyter data directory.
-- scigent.ai runs with status `preparing`, `starting`, `running`, or `waiting`, on threads that are not deleted, in `userdata/statev2.sqlite` under `$NEURODESKTOP_T3_CODE_HOME` (default `~/.t3`).
+- scigent.ai runs with status `preparing`, `starting`, `running`, or `waiting`, on threads that are not deleted, in `userdata/statev2.sqlite` under `$T3CODE_HOME` or `$NEURODESKTOP_T3_CODE_HOME` (default `~/.t3`).
 
 While it finds one, it reports server activity to the hub. It opens both databases read-only. If it cannot read a database, it treats that source as idle and normal culling applies.
 
@@ -27,7 +27,7 @@ The setting applies to every notebook image, except images that start Jupyter Se
 
 ## The cap
 
-A job or run counts for at most `maxHours` after its start or request time. Work that started before the current server did is ignored, so rows left in a running state by a stopped or killed pod do not keep the next one up.
+A job or run counts for at most `maxHours` after its start or request time. Work that started before the current server did is ignored (within a 300-second clock-skew margin; an abandoned run started within 5 minutes before a rapid restart can still count until the cap), so rows left in a running state by a stopped or killed pod normally do not keep the next one up.
 
 The cap applies to each job or run, not to the server. New jobs or runs that start before the earlier ones expire, such as frequent recurring schedules, can keep a server up for longer than `maxHours`.
 

@@ -86,6 +86,21 @@ class ProbeTest(unittest.TestCase):
         self.add_run(age=timedelta(days=-2))
         self.assertEqual(self.busy(), ())
 
+    def test_t3code_home_env_var_and_tilde_expansion(self):
+        self.add_run()
+        env = {
+            "JUPYTER_DATA_DIR": str(self.root / "data"),
+            "T3CODE_HOME": str(self.root / "t3"),
+            "NEURODESKTOP_T3_CODE_HOME": str(self.root / "missing"),
+        }
+        self.assertEqual(sciget_keepalive.busy_sources(NOW, DAY, env), ("scigent",))
+        tilde_env = {
+            "JUPYTER_DATA_DIR": str(self.root / "data"),
+            "T3CODE_HOME": "~/t3",
+            "HOME": str(self.root),
+        }
+        self.assertEqual(sciget_keepalive.busy_sources(NOW, DAY, tilde_env), ("scigent",))
+
     def test_queued_run_is_idle(self):
         self.add_run(status="queued")
         self.assertEqual(self.busy(), ())

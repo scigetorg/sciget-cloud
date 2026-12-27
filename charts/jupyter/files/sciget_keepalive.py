@@ -55,9 +55,19 @@ def _started_within(text, now, max_age_seconds):
     return -CLOCK_SKEW_SECONDS <= age <= max_age_seconds
 
 
+def _expand_home(raw_path, env):
+    if raw_path == "~" or raw_path.startswith("~/"):
+        user_home = env.get("HOME") or os.path.expanduser("~")
+        return user_home if raw_path == "~" else os.path.join(user_home, raw_path[2:])
+    return os.path.expanduser(raw_path)
+
+
 def scigent_busy(now, max_age_seconds, env):
-    home = env.get("NEURODESKTOP_T3_CODE_HOME") or os.path.join(
-        env.get("HOME") or os.path.expanduser("~"), ".t3"
+    raw_home = env.get("T3CODE_HOME") or env.get("NEURODESKTOP_T3_CODE_HOME")
+    home = (
+        _expand_home(raw_home, env)
+        if raw_home
+        else os.path.join(env.get("HOME") or os.path.expanduser("~"), ".t3")
     )
     rows = _query(
         Path(home, "userdata", "statev2.sqlite"),
