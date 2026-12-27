@@ -1164,7 +1164,9 @@ kubectl -n tre-data delete pod tre-postgres-0
 It worked when the log of the new pod has `research sessions can log in`, with the new
 base, and a session that you start in the hub can run `SELECT 1` in the database.
 
-**What a restart takes into the base.** Rows in use only. A session can keep almost none:
+**What a restart takes into the base.** The rows in use, and the small remnants that the
+cleanup of every start may leave, all together less than 12 MiB. Of its rows in use, a session
+can keep almost none:
 
 | Statement of a session | Rows in use that it leaves | After the next cleanup |
 |---|---|---|
