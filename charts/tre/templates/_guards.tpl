@@ -165,7 +165,11 @@ quotes around a text that it would read as one of these itself, so this finds th
 {{- if not $v.allowedUsers -}}
 {{- fail "charts/tre: allowedUsers must list at least one user" -}}
 {{- end -}}
+{{- /* No message has a value that is no text: it may be a secret in the wrong place. */ -}}
 {{- range $user := $v.allowedUsers -}}
+{{- if not (kindIs "string" $user) -}}
+{{- fail "charts/tre: allowedUsers must list names, each of them a text that is not empty" -}}
+{{- end -}}
 {{- if not (regexMatch "^[a-z0-9_][a-z0-9._@+-]{0,254}$" $user) -}}
 {{- fail (printf "charts/tre: allowedUsers entry %q must be a user name in lower case, as the hub stores it, made of a-z 0-9 . _ @ + -" $user) -}}
 {{- end -}}
@@ -372,10 +376,10 @@ files/postgres/postgresql.conf. */}}
 {{- if or (lt $seconds 60) (gt $seconds 14400) -}}
 {{- fail "charts/tre: airlock.run.maxSeconds must be between 60 and 14400" -}}
 {{- end -}}
-{{- /* Also with the airlock off. No message has the value: it may be a secret in the wrong place. */ -}}
+{{- /* Also with the airlock off, and without the value, as for allowedUsers. */ -}}
 {{- range $user := $v.airlock.reviewers -}}
-{{- if not (kindIs "string" $user) -}}
-{{- fail "charts/tre: airlock.reviewers must list names, each of them a text" -}}
+{{- if or (not (kindIs "string" $user)) (not $user) -}}
+{{- fail "charts/tre: airlock.reviewers must list names, each of them a text that is not empty" -}}
 {{- end -}}
 {{- end -}}
 {{- if $v.airlock.enabled -}}

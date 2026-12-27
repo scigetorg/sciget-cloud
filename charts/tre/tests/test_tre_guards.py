@@ -1,5 +1,6 @@
 """charts/tre must refuse to render anything that weakens docs/tre-hub.md."""
 import copy
+import itertools
 import json
 import re
 import tarfile
@@ -656,8 +657,8 @@ class GuardTest(unittest.TestCase):
                                 self.assertIn(message, result.stderr)
 
     def test_the_reviewers(self):
-        empty, unknown, no_name = "airlock.reviewers must list at least one user", "is not in allowedUsers", "airlock.reviewers must list names, each of them a text"
-        cases = [(["bob"], None), (["alice@example.org", "bob"], None), ([], empty), (["carol"], unknown), (["bob", "carol"], unknown), (["Bob"], unknown), (["bob "], unknown), ([""], unknown),
+        empty, unknown, no_name = "airlock.reviewers must list at least one user", "is not in allowedUsers", "airlock.reviewers must list names, each of them a text that is not empty"
+        cases = [(["bob"], None), (["alice@example.org", "bob"], None), ([], empty), (["carol"], unknown), (["bob", "carol"], unknown), (["Bob"], unknown), (["bob "], unknown), ([""], no_name), (["bob", ""], no_name),
                  (["bob", "bob"], "airlock.reviewers has an entry twice"), (["bob", "alice@example.org", "bob"], "airlock.reviewers has an entry twice"),
                  *(([value], no_name) for value in (7, 0, True, False, None, ["bob"], [], {}, {"password": "PLAINTEXT"}, [{"password": "PLAINTEXT"}])), (["bob", {"password": "PLAINTEXT"}], no_name)]  # fmt: skip
         for reviewers, message in cases:
@@ -671,6 +672,15 @@ class GuardTest(unittest.TestCase):
                         self.assertIn(message, result.stderr)
             if message:
                 self.assertNotEqual(helm_template(VALID_VALUES | {"airlock": AIRLOCK | {"reviewers": reviewers}}).returncode, 0)
+        # The list to which each reviewer has to belong, also without a schema and while the airlock is off.
+        for value in ("", 7, 0, True, False, None, ["PLAINTEXT"], [], {}, {"password": "PLAINTEXT"}):
+            for enabled, schema in itertools.product((True, False), ((), (NO_SCHEMA,))):
+                with self.subTest(value=value, enabled=enabled, schema=schema):
+                    result = helm_template(VALID_VALUES | {"allowedUsers": ["bob", value], "airlock": AIRLOCK | {"enabled": enabled, "reviewers": ["bob"]}}, *schema)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("PLAINTEXT", result.stdout + result.stderr)
+                    if schema:
+                        self.assertIn("must be a user name" if value == "" else "allowedUsers must list names, each of them a text that is not empty", result.stderr)
         for name, value, kind in (("reviewers", "bob", "slice"), ("reviewers", DELETE, "slice"), ("domain", 1, "string"), ("domain", DELETE, "string")):
             for enabled in (True, False):
                 result = helm_template(changed(f"airlock.{name}", value, changed("airlock.enabled", enabled, WITH_AIRLOCK)), NO_SCHEMA)
