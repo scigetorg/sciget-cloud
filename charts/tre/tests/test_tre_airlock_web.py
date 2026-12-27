@@ -1112,7 +1112,11 @@ class StoreTest(unittest.TestCase):
         connection = mock.MagicMock(closed=0)
         connection.cursor.return_value.__enter__.return_value = cursor
         with mock.patch.object(store, "connect", return_value=connection):
-            return store.Store({}, "x").deliver(OF_ALICE, "alice", 1)
+            try:
+                return store.Store({}, "x").deliver(OF_ALICE, "alice", 1)
+            finally:
+                # The row comes with its commit. Before a later one, the delivery would not be on record yet.
+                self.assertEqual(connection.mock_calls[0], mock.call.set_session(autocommit=True))
 
     def test_the_end_of_a_delivery(self):
         self.assertEqual(self.asked(row=("id", "a.csv", memoryview(CONTENT))), ("a.csv", CONTENT))
