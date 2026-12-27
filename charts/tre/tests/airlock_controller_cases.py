@@ -48,6 +48,8 @@ IN_REVIEW = "in review", None, None
 # What a run writes here unless a case says something else: the check has nothing against it, and it has the marker of all outputs.
 GOOD = {"counts.csv": f"label,n\n{base.OUTPUT},20\n".encode()}
 CHECKER = pathlib.Path("/files/airlock_check.py")
+# In the name of each file and column that the check sees below, and in no line of the log.
+NAMED = "zanzibar"
 NO_POD = "nothing was collected, and the pod is not there"
 CUT = "its roles had been closed before, and nothing was collected"
 STEPS = {"template", "jobs", "job", "pods", "create_job", "delete_job"}
@@ -413,6 +415,19 @@ def checked(export):
     return outputs, bytes(checker), findings
 
 
+@contextlib.contextmanager
+def seen_by_the_check():
+    """[{name: bytes}] of each call of the check, as they were at that moment. It is the real one that answers."""
+    real, seen = airlock_check.check, []
+
+    def noted(files):
+        seen.append({name: bytes(content) for name, content in files.items()})
+        return real(files)
+
+    with mock.patch.object(airlock_check, "check", noted):
+        yield seen
+
+
 def cleaned_up(what, cluster, export, claims=1, collections=1):
     execution = execution_of(export)
     found = left(execution), [name for name in cluster.all_jobs if name.endswith(execution)]
@@ -452,11 +467,14 @@ def a_good_run():
         pod.starts().sends(CODE, "SELECT count(*) FROM cdm.person")
         passes(controller)
         check("nor while the program runs", state(export)[0] == "running" and len(left(execution)[0]) == 2, state(export))
-        # The order of the bytes is not that of a dictionary, which has `ab` before `a_c`. And one file has a character of more than one byte.
-        files = {"ab.csv": "gender,age_mean,n\n\"männlich\",41.5,20\nx,,0\n".encode(), "a_c.json": b'[{"year": 2020, "n": 1200}, {"year": null, "n": 11}]'}
+        # The order of the bytes is not that of a dictionary, which has `ab` before `a_c`. And one file has what a reader of tables would not
+        # give back: a character of more than one byte, quotes that no cell needs, both ends of a line and none at the end.
+        files = {f"{NAMED}-ab.csv": "gender,age_mean,n\r\n\"männlich\",41.5,20\nx,,0".encode(), f"{NAMED}-a_c.json": b'[{"year": 2020, "n": 1200}, {"year": null, "n": 11}]'}
         pod.writes(files)
-        passes(controller)
+        with seen_by_the_check() as seen:
+            passes(controller)
         waits_for_review("a good run", export)
+        check("the check saw every byte of both files, once", seen == [files], len(seen))
         cleaned_up("a good run", cluster, export)
         found = result(export)
         check("the records keep the Job, the pod, its address, its status, its times and the data",
@@ -486,22 +504,30 @@ def a_bundle(export, files):
 
 def what_the_check_finds():
     """Each reason of the check: the first one in the order of the contract ends the export, and all findings and the files are on record."""
-    small, column, value, broken = ({"reason": reason, "column": name} for reason, name in (("small-count", "n"), ("columns", "person_id"), ("values", "year"), ("form", "")))
-    good, bad = b"n\n11\n", b"n\n\xe2\x80\x8b20\n"
-    for reason, files, found in (
-        ("small-count", {"a.csv": b"n\n3\n"}, [("a.csv", small)]), ("columns", {"a.csv": b"person_id,n\n1,20\n"}, [("a.csv", column)]),
-        ("values", {"a.csv": b"year,n\n2020-03-04,20\n"}, [("a.csv", value)]), ("form", {"a.csv": bad}, [("a.csv", broken)]),
+    # The names of a count, of a period and of no kind.
+    n, year, person = (f"{NAMED}_{name}" for name in ("n", "year", "person_id"))
+    small, column, value, broken = ({"reason": reason, "column": name} for reason, name in (("small-count", n), ("columns", person), ("values", year), ("form", "")))
+    a, b, c, b_json = (f"{NAMED}-{name}" for name in ("a.csv", "b.csv", "c.csv", "b.json"))
+    good, bad = f"{n}\n11\n", f"{n}\n\u200b20\n"
+    for reason, texts, found in (
+        ("small-count", {a: f"{n}\n3\n"}, [(a, small)]), ("columns", {a: f"{person},{n}\n1,20\n"}, [(a, column)]),
+        ("values", {a: f"{year},{n}\n2020-03-04,20\n"}, [(a, value)]), ("form", {a: bad}, [(a, broken)]),
+        # Without its space it would pass.
+        ("values", {a: f"{year}\r\n 2020"}, [(a, value)]),
         # The files that pass are on record as well, and the finding that decides is not the first one.
-        ("values", {"a.csv": b"n\n3\n", "b.csv": good, "c.csv": b"year,n\n2020-03-04,5\n"}, [("a.csv", small), ("c.csv", small), ("c.csv", value)]),
-        ("columns", {"a.csv": b"year\n2020-03-04\n", "b.csv": b"n,person_id\n3,1\n"}, [("a.csv", value), ("b.csv", column), ("b.csv", small)]),
-        ("form", {"a.csv": b"n,person_id\n3,1\n", "b.json": b"[" * 200000}, [("a.csv", column), ("a.csv", small), ("b.json", broken)]),
+        ("values", {a: f"{n}\n3\n", b: good, c: f"{year},{n}\n2020-03-04,5\n"}, [(a, small), (c, small), (c, value)]),
+        ("columns", {a: f"{year}\n2020-03-04\n", b: f"{n},{person}\n3,1\n"}, [(a, value), (b, column), (b, small)]),
+        ("form", {a: f"{n},{person}\n3,1\n", b_json: "[" * 200000}, [(a, column), (a, small), (b_json, broken)]),
     ):  # fmt: skip
+        files = {name: text.encode() for name, text in texts.items()}
         what, export = f"a run whose files are refused with {reason}, with {', '.join(files)}", submit()
         with at_work() as (controller, cluster):
             passes(controller)
             cluster.launch().whole(files)
-            passes(controller)
+            with seen_by_the_check() as seen:
+                passes(controller)
             ends_with(what, export, reason, "see airlock.check_result.findings")
+            check(f"{what}: the check saw every byte of them, once", seen == [files], len(seen))
             outputs, checker, findings = checked(export)
             check(f"{what}: all of them are on record", sorted((each["file"], each["reason"], each.get("column", "")) for each in findings)
                   == sorted((file, each["reason"], each["column"]) for file, each in found), findings)  # fmt: skip
@@ -1675,8 +1701,8 @@ def the_sweep_of_jobs():
 
 def nothing_is_told():
     text = "\n".join(SAID.lines)
-    found = [word for word in ("MARKER", "SELECT", "it is down", "Counts by year", "Traceback") if word in text]
-    check(f"no code, purpose, SQL or text of an error is in the {len(SAID.lines)} lines that these cases logged", not found and len(SAID.lines) > 5, len(found))
+    found = [word for word in ("MARKER", "SELECT", "it is down", "Counts by year", "Traceback", NAMED, "2020-03-04", "findings") if word in text]
+    check(f"no code, purpose, SQL, finding, name of a file or column, or text of an error is in the {len(SAID.lines)} lines that these cases logged", not found and len(SAID.lines) > 5, len(found))
     # Also of the runs that had roles and never a Job.
     forbidden = PASSWORDS | LOGINS
     check(f"and none of {len(forbidden)} passwords", len(PASSWORDS) > 1 and len(LOGINS) == 3 and not any(password in text for password in forbidden))

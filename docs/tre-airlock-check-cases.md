@@ -134,3 +134,6 @@ second with a blank line, `form`; and a table of 50 columns, which passes, and o
 | label-months-2.csv | `category,n\nMay 2020,40\nmaybe 3,40\n12 months,40\n1/3,40\n` | passes |
 | label-date-14.csv | `category,n\n3 may,40\n` | `values` |
 | label-date-15.csv | `category,n\nSept 3,40\n` | `values` |
+| underscores.csv | `n__\n12\n<10\n` | passes |
+| label-date-16.csv | `category,n\n\u017fept 3,40\n` | `values` |
+| label-months-3.csv | `category,n\n1 May\u017f,40\n1 May\u0130,40\n1 May\u0131,40\n` | passes |

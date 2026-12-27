@@ -53,6 +53,8 @@ NOT_HERE = {
     "there is a log store to look into",  # No Loki. The chart's Alloy is checked in test_tre_live_check.py, and the queries in test_tre_live_airlock.py.
     "one of them was on another node than the TRE database",  # One node.
 }
+# What the program of the_quota writes. Its many rows are in the order of no sort of text or numbers that somebody would do on the way.
+BY_YEAR = "SELECT year_of_birth AS year, count(*) AS n FROM cdm.person GROUP BY 1 ORDER BY 1 DESC"
 # Where a changed controller writes the passwords of the runs that it makes. No log and no volume.
 NOTED = "/dev/shm/noted"
 AFTER_LOKI = {"the log store has a log and an event from after the end of the run", "it has no log and no event of tre-run and tre-airlock", "and no line with what the run printed"}
@@ -271,7 +273,7 @@ def the_quota(there):
     states = {person: there.until(f"the run of {person} starts", lambda: (state := there.airlock.state(export)) and state["execution"] and state)
               for person, export in exports.items()}  # fmt: skip
     # In the order of their receipt, so this one is the fifth.
-    fifth = there.submit("erin", "psql", "\\copy (SELECT gender_concept_id, count(*) AS n FROM cdm.person GROUP BY 1) TO 'counts.csv' CSV HEADER\n")
+    fifth = there.submit("erin", "psql", f"\\copy ({BY_YEAR}) TO 'counts.csv' CSV HEADER\n")
     there.until("the fifth is on record", lambda: there.airlock.state(fifth))
 
     def four_run():
@@ -318,10 +320,11 @@ def its_bundle(there, export):
                                    " JOIN airlock.check_result c ON c.export_id = e.id JOIN airlock.bundle b ON b.export_id = e.id"
                                    f" WHERE position(convert_to('{export.marker}', 'UTF8') IN e.code) > 0")  # fmt: skip
     content, checker = bytes.fromhex(found["content"]), hashlib.sha256(scripts["airlock_check.py"].encode()).hexdigest()
-    counted = sorted(live_airlock.lines_of("tre", "SELECT gender_concept_id || ',' || count(*) FROM cdm.person GROUP BY gender_concept_id"))
+    counted = live_airlock.lines_of("tre", f"SELECT year || ',' || n FROM ({BY_YEAR}) found ORDER BY year DESC")
+    expect("there are rows whose order can be seen", len(counted) > 10 and counted != sorted(counted), len(counted))
     # Every byte: psql ends the last line as well.
-    header, *lines, end = content.decode().split("\n")
-    expect("the output of a run is on record as the program wrote it", counted and (found["number"], found["name"], header, sorted(lines), end) == (1, "counts.csv", "gender_concept_id,n", counted, ""), len(lines))
+    written = "".join(f"{line}\n" for line in ("year,n", *counted)).encode()
+    expect("the output of a run is on record as the program wrote it", (found["number"], found["name"], content) == (1, "counts.csv", written), (len(content), len(written)))
     expect("the check found nothing, and its program is that of the chart", (found["findings"], found["checker"]) == ([], checker), found["findings"])
     told = json.loads(found["manifest"])
     expect("the bundle names both by their hashes", (told["checker_sha256"], told["outputs"]) == (

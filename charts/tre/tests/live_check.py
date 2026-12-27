@@ -545,8 +545,9 @@ class Unsafe(Exception):
     - before the programs (`main`), each failure keeps the tests of --airlock from beginning at all, whatever it is. What
       follows it there sends nothing that is worth a secret: undone inserts of `SELECT 1`, and a file with a random name;
     - a control that failed (a probe, a login, a statement that should work) shows nothing about the airlock;
-    - how a run ends (nothing is released before unit 7), and tests 8, 14 and 16: after them nothing is submitted but in the sections that
-      disrupt the hub, and none of those begins after any check that failed;
+    - how a run ends (nothing is released before unit 7), and tests 8, 14 and 16. Such a failure does not stop what is submitted: the other
+      files of test 8 follow, and the run that prints, whose own login is used from a session. Only the sections that disrupt the hub are
+      left out, because none of them begins after any check that failed;
     - tests 15, 17 and 19: within them, each step that disrupts something looks first whether a check has failed.
     """
 

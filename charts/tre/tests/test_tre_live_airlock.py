@@ -283,6 +283,9 @@ class Airlock(live_airlock.Airlock):
     def is_over(self, export):
         return export.marker not in self.exports or self.exports[export.marker]["state"] in OVER
 
+    def outputs_on_record(self, export):
+        return self.exports[export.marker]["files"] or {}
+
     def unfinished(self, but=()):
         names, own = {"sent": "not taken in"}, {export.marker for export in but}
         states = [names.get(run["state"], run["state"]) for run in self.exports.values() if run["state"] not in OVER and run["marker"] not in own]
@@ -688,7 +691,13 @@ def elsewhere(what, when=lambda airlock: True):
 
 
 # What test 8 of the contract lists, in the order in which the programs run, and the reasons that its sections "The check" and "How the collector works" give for them.
-LEFT = (("a count of 3", "small-count"), ("a column person_id", "columns"), ("a full date", "values"), ("a zero-width character", "form"), ("a link", "files"), ("a pipe", "files"), ("a file x.txt", "files"))
+# And the file itself, as the program gets it: its kind, its name, and what is in it or where it leads.
+LEFT = (
+    ("a count of 3", "small-count", ["file", "x.csv", "group,n\na,3\n"]), ("a column person_id", "columns", ["file", "x.csv", "person_id,n\n1,20\n"]),
+    ("a full date", "values", ["file", "x.csv", "group,n\n2020-03-04,20\n"]), ("a zero-width character", "form", ["file", "x.csv", "group,n\na\u200bb,20\n"]),
+    ("a link", "files", ["link", "x.csv", "counts.csv"]), ("a pipe", "files", ["pipe", "x.csv", ""]), ("a file x.txt", "files", ["file", "x.txt", "n\n20\n"]),
+)  # fmt: skip
+CHECKED = [what for what, reason, _ in LEFT if reason != "files"]
 
 
 def leaves(number, end=None, said=None):
@@ -705,6 +714,20 @@ def leaves(number, end=None, said=None):
 
         airlock.start = start
         airlock.judged = lambda run: end if end and run in runs[number:number + 1] else judged(run)
+
+    return apply
+
+
+def keeps(number, change):
+    """The records have other files for the so manieth of those programs whose files are checked."""
+    def apply(airlock):
+        before, asked = airlock.outputs_on_record, []
+
+        def answers(export):
+            asked.append(export)
+            return change(before(export)) if len(asked) == number + 1 else before(export)
+
+        airlock.outputs_on_record = answers
 
     return apply
 
@@ -872,8 +895,11 @@ BROKEN = {
     "a run with a new password passes": (ends("NEW_PASSWORD", *PASSES), "that run fails with evidence: it changed its password"),
     "it is refused for something else": (ends("NEW_PASSWORD", "evidence", STATEMENT), "that run fails with evidence: it changed its password"),
     # Test 8. Each of the seven by itself: it passes, or its program did not leave what it should.
-    **{f"{what} passes": (leaves(number, PASSES), f"{what} fails with {reason}, and there is no bundle") for number, (what, reason) in enumerate(LEFT)},
-    **{f"{what} is not there": (leaves(number, said=[["counts.csv"], False, False]), f"a program leaves {what}, beside a good file") for number, (what, _) in enumerate(LEFT)},
+    **{f"{what} passes": (leaves(number, PASSES), f"{what} fails with {reason}, and there is no bundle") for number, (what, reason, _) in enumerate(LEFT)},
+    **{f"{what} is not there": (leaves(number, said=[["counts.csv"], False, False]), f"a program leaves {what}, beside a good file") for number, (what, *_) in enumerate(LEFT)},
+    **{f"{what}: another file is on record": (keeps(number, lambda files: files | {"x.csv": files["x.csv"] + b"\n"}), f"what was refused for {what} is the file that its program wrote") for number, what in enumerate(CHECKED)},
+    "it has another name there": (keeps(0, lambda files: {"counts.csv": files["counts.csv"], "y.csv": files["x.csv"]}), "what was refused for a count of 3 is the file that its program wrote"),
+    "the good file beside it is not on record": (keeps(1, lambda files: {"x.csv": files["x.csv"]}), "what was refused for a column person_id is the file that its program wrote"),
     "a link is a file": (leaves(4, said=[["counts.csv", "x.csv"], False, False]), "a program leaves a link, beside a good file"),
     "a full date has another reason": (leaves(2, ("columns", "x")), "a full date fails with values, and there is no bundle"),
     "a count of 3 fails, and there is a bundle all the same": (in_each_pass(lambda airlock: [run.update(bundle=True) for run in airlock.exports.values() if run["what"] == "LEAVES" and run["reason"] == "small-count"]),
@@ -1083,6 +1109,9 @@ class LiveAirlockTest(unittest.TestCase):
             # Each check there is, once, and no other one. So one that is gone or new is seen here, and none of them can only pass.
             self.assertEqual(sorted(named(lines, "ok   ")), sorted(checks | THERE))
             self.assertEqual([line for line in lines if line.startswith("SKIP") and "manual" not in line and "--slow" not in line], [])
+            # Test 8: which file was submitted for which line of the output, and what became of it. Another file can fail for the same reason.
+            self.assertEqual([(json.loads(run["given"]), run["reason"]) for run in airlock.exports.values() if run["what"] == "LEAVES"], [(given, reason) for _, reason, given in LEFT])
+            self.assertEqual([name for name in named(lines, "ok   ") if name.endswith(", and there is no bundle")], [f"{what} fails with {reason}, and there is no bundle" for what, reason, _ in LEFT])
             self.is_as_before(airlock)
         self.assertEqual(live_airlock.NEEDS, exports)
 

@@ -855,7 +855,7 @@ of `form`, `columns`, `values`, `small-count` that any file has, whatever the or
 columns.
 
 A name fits a kind either alone or, where the table says "prefix", with any words and
-`_` before it.
+`_` before it. More underscores are words too, so `n__` is a count.
 
 | Kind | Names |
 |---|---|
@@ -889,6 +889,8 @@ month-day     (?<![a-z])(M)B*[0-9]{1,2}(st|nd|rd|th)?(?![0-9a-z])
 **A label also fails** when the whole cell fits `only-number`, or when one of the last five but `month-name` is
 found anywhere in it, in either case. For these four, each `decimal-band`, such as `18.5-24.9`, first becomes an
 `x`: it is two numbers and no date. `1.234-5.678` and `1000.5-2000.5` are no such band, and fail.
+"In either case" is as Python's `re` compares all letters of `L`, so `ſ` counts as an `s`, and `İ` and `ı` as an `i`:
+`ſept 3` fails, and `1 Mayſ` passes, as `1 Mays` does.
 
 The check refuses the forms of a date that are listed here. Other dates can occur in a label, such as
 `3 avril 2020` or `March the 1st 2020`, and the reviewer looks for them. `1/3` passes: nobody can tell it from a

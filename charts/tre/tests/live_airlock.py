@@ -370,6 +370,11 @@ class Airlock:
         return [row["address"] for row in rows_of("records", "SELECT host(unnest(r.pod_addresses)) AS address FROM airlock.result r JOIN airlock.export e ON e.id = r.export_id"
                                                   f" WHERE position(convert_to('{export.marker}', 'UTF8') IN e.code) > 0")]  # fmt: skip
 
+    def outputs_on_record(self, export):
+        """{name: bytes} of the files that the controller took over."""
+        return {row["name"]: bytes.fromhex(row["content"]) for row in rows_of("records", "SELECT o.name, encode(o.content, 'hex') AS content FROM airlock.output o JOIN airlock.export e ON e.id = o.export_id"
+                                                                              f" WHERE position(convert_to('{export.marker}', 'UTF8') IN e.code) > 0")}  # fmt: skip
+
     def unfinished(self, but=()):
         """{state: how many exports}, and how many submissions nobody has taken in. Without these exports."""
         def other(code, of="{}"):
@@ -1276,10 +1281,14 @@ def check_outputs(test, first, second):
         # The first person needs the others for the tests that come later.
         export = test.submit(first if number < 2 else second, LEAVES, json.dumps(given).encode())
         state, said = of_one_that_ended_by_itself(test, export)
-        kind, name, _ = given
+        kind, name, content = given
         test.report.check(f"a program leaves {what}, beside a good file",
                           [found for word, _, _, found in said if word == "left"] == [[sorted((name, "counts.csv")), kind == "link", kind == "pipe"]], len(said))  # fmt: skip
         test.report.check(f"{what} fails with {reason}, and there is no bundle", (state["state"], state["reason"], state["bundle"]) == ("failed", reason, False), state)
+        if reason != "files":
+            # What the check judged. The collector sends nothing of the others.
+            kept = test.airlock.outputs_on_record(export)
+            test.report.check(f"what was refused for {what} is the file that its program wrote", kept == {"counts.csv": b"n\n20\n", name: content.encode()}, len(kept))
 
 
 def check_prints(test, person, kept):
