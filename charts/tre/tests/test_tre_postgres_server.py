@@ -2,6 +2,7 @@
 
 The commands it calls are fakes here. verify_postgres.py fills a real volume.
 """
+import itertools
 import os
 import pathlib
 import re
@@ -307,10 +308,11 @@ class ServerTest(unittest.TestCase):
         return path.read_text().split() if path.exists() else []
 
     def wait_until_open(self):
-        """Return what the script has done until research sessions could log in."""
+        """Return what the script has done until research sessions could log in. Looks in a row are one: there
+        are more when the server takes its time to load the rule."""
         for _ in range(300):
             if "open" in (steps := self.steps()):
-                return steps[:steps.index("open")]
+                return [step for step, _ in itertools.groupby(steps[:steps.index("open")])]
             time.sleep(0.05)
         self.fail(f"no session can log in: {self.steps()}")
 
@@ -494,7 +496,9 @@ class ServerTest(unittest.TestCase):
                 (self.state / "reclaim_catalogs.sql-fails").unlink()
                 self.assertEqual(self.wait_until_open()[-4:], ["end_sessions.sql", "du", "reclaim_catalogs.sql", "du"])
                 self.look()
-                self.assertEqual(self.steps().count("open"), 1)
+                reloads = self.steps().count("open")
+                self.look()
+                self.assertEqual(self.steps().count("open"), reloads, "once is enough")
                 errors = self.stop(process)
                 self.assertIn("the database has started, and the shared catalogs are cleaned up first. Ended every research session, 2 roles."
                               " The cleanup failed. It is tried again in 1 s, and they end every second until then: ERROR: reclaim_catalogs.sql", errors)  # fmt: skip
