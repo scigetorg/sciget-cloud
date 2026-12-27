@@ -968,10 +968,12 @@ that fits decides.
 | `running` | there is an execution | a bundle or a failure |
 | `submitted` | nothing else | an execution or a failure |
 
-- **The window** of an approval is open while there is no rejection, no recovery came after the
+- **The window** of an approval is open from the time of the approval on, while there is no rejection, no recovery came after the
   export, and the time for downloads is not over. A download needs the window and
-  [more](#operations). A rejection needs only the window, so **a withdrawal never waits for a
+  [more](#operations). A rejection needs only that the window has not ended, so **a withdrawal never waits for a
   backup or anything else.**
+- **Each window has two ends, and both are checked.** When the clock of the database went back behind the bundle, no approval is
+  taken, and behind the approval, no file is delivered or listed. A rejection is taken all the same.
 - For an export from before a recovery, time stands still at the recovery. So an approval that was
   open then is `void` for good, and does not turn into `expired` later.
 - The two times are computed from the time of the approval and of the bundle. No download extends
@@ -1189,8 +1191,8 @@ owned by the superuser, and `PUBLIC` has no right on them.
 | `finish` | controller | `running` | result, findings of the check, outputs; then the bundle if there is no finding, or else the failure | see below |
 | `fail` | controller | `submitted`, `running` | the failure, and what is known of the result | see below |
 | `open_view` | page | every state with a bundle | a view: bundle, reviewer, hash of the page | the requester |
-| `approve` | page | `in review` | an approval | a view of somebody else, or another hash of the page |
-| `reject` | page | `in review`, or while the window is open | a rejection with its word and the reviewer's own text | the same |
+| `approve` | page | `in review`, from the time of the bundle on | an approval | a view of somebody else, or another hash of the page |
+| `reject` | page | `in review`, or until the window ends | a rejection with its word and the reviewer's own text | the same |
 | `deliver` | page | while the window is open | a delivery, and returns the bytes | anybody but the requester; an export that does not [exist](#what-the-requester-sees) for them yet; a file that is not in the bundle; no backup of the newest generation that began in the 6 hours before now |
 | `note_backup` | backup | | hash, generation and start of a verified dump | a generation that is not the newest; a start in the future |
 | `recover` | superuser only | | the next generation | see [After a restore](#after-a-restore) |
@@ -1787,7 +1789,7 @@ the previous unit left, with the airlock on, and uses the grants of the chart. A
   another session, and no copy of a statement in the log after ten readings.
 - `verify_airlock_records.py`: every state; every refusal in [Operations](#operations); **each pair of
   `reserve`, `finish`, `fail`, `approve`, `reject`, `deliver` and `recover` with two connections, in both orders
-  of commit**, and a `fail` for a waiting export behind a `reserve`; both sides of the end of a window;
+  of commit**, and a `fail` for a waiting export behind a `reserve`; both sides of the start and of the end of a window;
   [every route](#what-the-requester-sees) of the requester just before, at and after a cutoff, also for a review
   that ends by itself; no role can write a table. **Backup and recovery:** two backups started together; a dump
   that was cut in half gets no name and no note; a volume without room keeps the last two; a restored dump gives
@@ -1907,6 +1909,10 @@ quota, network peer or test exists before the unit that first uses it.** Suites 
 unit runs what the units before it brought, and adds what its row names. `airlock.enabled` can stay off in any
 unit. With it on, moving from one unit to the next is a sync: the bootstraps bring new tables and grants to the
 existing volumes when their pods restart, before any client connects.
+
+**The sync to unit 7 restarts two pods: the airlock Postgres and the page.** Choose a time without reviews. Until both are back, the
+page answers 503 or not at all. **Its restart ends every login on the page**: everybody logs in again, and a reviewer opens a new view of what
+they were reading. The hub, the controller, the TRE database and the sessions go on.
 
 | Unit | Brings | Verified by | After it |
 |---|---|---|---|

@@ -112,8 +112,8 @@ def make_exports(airlock):
         exports["failed"] = export(airlock, "alice", "files", hours=26 + number)
         exports["of bob"] = export(airlock, "bob", hours=26 + number)
         exports["heavy"] = export(airlock, "alice", hours=60, given=HEAVY)
-        # Of the next hour, so that no full hour passes during the test.
-        exports["new"] = export(airlock, "alice", hours=-1)
+        # The cases say when it was received.
+        exports["new"] = export(airlock, "alice", hours=50)
     export(airlock, "alice", "running", hours=2)
     return found
 

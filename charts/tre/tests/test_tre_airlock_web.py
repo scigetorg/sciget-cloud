@@ -122,7 +122,7 @@ class Records:
 
     def approved(self, state="approved"):
         """The export of alice, with its window open."""
-        self.standings[OF_ALICE] = dataclasses.replace(self.standings[OF_ALICE], state=state, window_open=True, review_until=None, window_until=WINDOW)
+        self.standings[OF_ALICE] = dataclasses.replace(self.standings[OF_ALICE], state=state, may_withdraw=True, review_until=None, window_until=WINDOW)
         self.own["alice"] = [store.Own(OF_ALICE, "2026-03-02", state, None, WINDOW, (store.File(1, "a.csv", len(CONTENT)), store.File(2, "b.json", 2)))]
 
     def may_fail(self, name):
@@ -156,7 +156,7 @@ class Records:
 
     def decide(self, view, person, word, reason):
         self.standings[view.export] = dataclasses.replace(
-            self.standings[view.export], state="rejected" if word else "approved", review_until=None, window_open=not word, window_until=None if word else WINDOW,
+            self.standings[view.export], state="rejected" if word else "approved", review_until=None, may_withdraw=not word, window_until=None if word else WINDOW,
             decisions=(store.Decision(view.id, person, "reject" if word else "approve", word, reason, "2026-03-02T13:00:00+00:00"),))  # fmt: skip
 
     def approve(self, view, person, reason):
@@ -842,7 +842,7 @@ class ViewTest(PageTest):
             ("approved", True, VIEW, [f"/reviews/{OF_ALICE}"]), ("approved", True, VIEW_OF_CAROL, [f"/views/{VIEW}/reject"]), ("released", True, VIEW, [f"/reviews/{OF_ALICE}"]),
             ("released", False, VIEW_OF_CAROL, []), ("rejected", False, VIEW, []), ("withdrawn", False, VIEW_OF_CAROL, []), ("expired", False, VIEW_OF_CAROL, []), ("void", False, VIEW_OF_CAROL, []),
         ):  # fmt: skip
-            self.records.standings[OF_ALICE] = dataclasses.replace(standing, state=state, window_open=window, window_until="2026-03-09T12:00:00+00:00", decisions=(dataclasses.replace(approved, view=view),))
+            self.records.standings[OF_ALICE] = dataclasses.replace(standing, state=state, may_withdraw=window, window_until="2026-03-09T12:00:00+00:00", decisions=(dataclasses.replace(approved, view=view),))
             self.assertEqual(list(Document(self.ask("GET", f"/views/{VIEW}").body.decode()).forms()), forms, (state, view == VIEW))
 
     def test_the_form_says_what_the_requester_sees(self):

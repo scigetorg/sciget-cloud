@@ -64,7 +64,7 @@ class Standing:
     requester: str
     received: str
     state: str
-    window_open: bool
+    may_withdraw: bool
     review_until: str | None
     window_until: str | None
     decisions: tuple
@@ -106,7 +106,7 @@ class Unknown(Exception):
 
 
 STANDINGS = """
-SELECT s.id::text, s.requester, (s.received_at AT TIME ZONE 'UTC')::date::text, s.state, s.window_open,
+SELECT s.id::text, s.requester, (s.received_at AT TIME ZONE 'UTC')::date::text, s.state, s.may_withdraw,
   to_jsonb(s.review_until) #>> '{}', to_jsonb(s.window_until) #>> '{}',
   ARRAY(SELECT jsonb_build_object('view', d.view_id, 'reviewer', d.reviewer, 'verdict', d.verdict, 'word', d.code,
                                   'reason', d.reason, 'at', d.at)

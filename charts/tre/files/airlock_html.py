@@ -19,7 +19,7 @@ STATES = {
     "in progress": "It has not run yet, it runs, or it ended within this hour.",
     "in review": "It passed the check and waits for a reviewer.",
     "approved": "A reviewer approved it.",
-    "released": "A file of it was downloaded.",
+    "released": "A download of a file was authorised. Whether it arrived is not on record.",
     "rejected": "A reviewer rejected it.",
     "withdrawn": "It was approved, and then rejected.",
     "failed": "It ended before a review.",
@@ -238,7 +238,7 @@ def own_export(export, token):
 
 def end_of(standing):
     """The end of the review or of the window, also when that is why the export is where it is."""
-    if standing.window_open:
+    if standing.may_withdraw:
         return f"window until {moment(standing.window_until)}"
     if standing.state == "in review":
         return f"review until {moment(standing.review_until)}"
@@ -280,7 +280,7 @@ def standing_of(standing, earlier, token):
 
 def decision_form(view, standing, token):
     """Part 8 of a bundle: what the state allows, and once for each view."""
-    if standing.state != "in review" and not standing.window_open:
+    if standing.state != "in review" and not standing.may_withdraw:
         body = "<p>Nothing can be decided about this export any more.</p>"
     elif any(done.view == view for done in standing.decisions):
         body = ("<p>This view carries a decision. Another one needs a new view.</p>"

@@ -111,7 +111,10 @@ SELECT e.id, e.requester, e.at AS received_at,
   f.at AS failed_at, b.at AS in_review_at,
   CASE WHEN a.at IS NULL THEN b.at + interval '720 hours' END AS review_until,
   a.at + interval '336 hours' AS window_until,
-  COALESCE(r.at IS NULL AND later.at IS NULL AND t.now < a.at + interval '336 hours', false) AS window_open,
+  -- Downloads need both ends of the window, also when the clock of the database goes back. A withdrawal
+  -- never waits for a clock.
+  COALESCE(r.at IS NULL AND later.at IS NULL AND a.at <= t.now AND t.now < a.at + interval '336 hours', false) AS window_open,
+  COALESCE(r.at IS NULL AND later.at IS NULL AND t.now < a.at + interval '336 hours', false) AS may_withdraw,
   d.first_delivery, clock.checked_at
 FROM airlock.export e
 CROSS JOIN LATERAL (SELECT clock_timestamp() AS checked_at OFFSET 0) clock
@@ -383,8 +386,11 @@ BEGIN
   SELECT * INTO v FROM airlock.bundle_view w WHERE w.id = view AND w.reviewer = person AND w.page_sha256 = $3;
   IF NOT FOUND THEN RAISE EXCEPTION 'airlock: not what this reviewer was shown'; END IF;
   s := airlock.enter_export(v.export_id);
-  IF NOT (s.state = 'in review' OR verdict = 'reject' AND s.window_open) THEN
+  IF NOT (s.state = 'in review' OR verdict = 'reject' AND s.may_withdraw) THEN
     RAISE EXCEPTION 'airlock: this export is %', s.state;
+  END IF;
+  IF verdict = 'approve' AND s.checked_at < s.in_review_at THEN
+    RAISE EXCEPTION 'airlock: the clock is before the bundle';
   END IF;
   IF v.manifest_sha256 <> airlock.bundle_sha256(v.export_id) THEN
     RAISE EXCEPTION 'airlock: the view is of another bundle';
@@ -412,7 +418,8 @@ BEGIN
   IF person IS DISTINCT FROM s.requester OR cutoff < s.shown_from THEN
     RAISE EXCEPTION 'airlock: no such export';
   END IF;
-  IF NOT s.window_open THEN RAISE EXCEPTION 'airlock: this export is %', s.state; END IF;
+  IF NOT s.may_withdraw THEN RAISE EXCEPTION 'airlock: this export is %', s.state; END IF;
+  IF NOT s.window_open THEN RAISE EXCEPTION 'airlock: the clock is before the approval'; END IF;
   SELECT o.name, o.content INTO name, content FROM airlock.output o WHERE o.export_id = target AND o.number = file;
   IF NOT FOUND THEN RAISE EXCEPTION 'airlock: no such file'; END IF;
   PERFORM airlock.bundle_sha256(target);

@@ -507,6 +507,46 @@ def windows():
                       (refusal is None) if open_ else (f"is {ended}" in str(refusal) and export.state == ended), refusal)  # fmt: skip
 
 
+def before_a_window():
+    """The clock of the database goes back behind what a decision or a download rests on."""
+    begins = NOON + 2 * HOUR
+
+    def at(moment, state="in review", *operations):
+        """An export that came to this state at noon, with one operation at the start of the window, and then this clock."""
+        set_clock(NOON)
+        make_room()
+        export = Export(state)
+        set_clock(begins)
+        for operation in operations:
+            export.act(operation)
+        note()
+        set_clock(moment)
+        note()
+        return export
+
+    for moment, open_ in ((begins - TICK, False), (begins, True)):
+        when = "one microsecond before" if not open_ else "at"
+        # The view is of the same moment, so only the bundle is later.
+        export = at(moment, "running", "finish")
+        function, values = export.arguments("approve")
+        refusal = error(lambda: call(function, *values))
+        check(f"approve, {when} the time of the bundle", (refusal is None) if open_ else "P0001 airlock: the clock is before the bundle" in str(refusal), refusal)
+        check("a refused approval leaves nothing, and an accepted one has the time that was compared", rows("SELECT at FROM airlock.decision WHERE export_id = %s", export.id) == [(moment,)] * open_)
+        allowed(f"reject, {when} the time of the bundle", lambda: at(moment, "running", "finish").act("reject"))  # noqa: B023
+
+        for before in ((), ("deliver",)):
+            state = "released" if before else "approved"
+            export = at(moment, "in review", "approve", *before)
+            files_, window = one("SELECT count(*) FROM airlock.delivery WHERE export_id = %s", export.id), rows(
+                "SELECT window_until, window_open FROM airlock.own_exports(%s) WHERE id = %s", export.person, export.id)  # fmt: skip
+            check(f"{state}: its requester sees the window and its end only from the approval on, {when} it", window == [(begins + DOWNLOAD if open_ else None, open_)], window)
+            refusal = error(lambda: call("deliver", export.id, export.person, 1))  # noqa: B023
+            check(f"deliver, {state}, {when} the time of the approval", (refusal is None) if open_ else "P0001 airlock: the clock is before the approval" in str(refusal), refusal)
+            check("and it is on record only if it was allowed", one("SELECT count(*) FROM airlock.delivery WHERE export_id = %s", export.id) == files_ + open_)
+            allowed(f"a withdrawal, {state}, {when} the time of the approval", lambda: export.act("reject"))  # noqa: B023
+            refused("a download after it", "is withdrawn", lambda: call("deliver", export.id, export.person, 1))  # noqa: B023
+
+
 def waiting_across_a_deadline():
     """The clock is read behind the lock, and what it says goes into the row."""
     for state, operation, start, deadline, reason in (
@@ -763,7 +803,7 @@ def nobody_changes_a_table():
 def main():
     safe.catch_all()
     for test in (limits, pairs, refusals_of_finish, refusals_of_fail_and_reserve, refusals_of_the_page, refusals_of_every_function,
-                 windows, waiting_across_a_deadline, age_of_a_backup, recoveries, what_the_requester_sees, nobody_changes_a_table,
+                 windows, before_a_window, waiting_across_a_deadline, age_of_a_backup, recoveries, what_the_requester_sees, nobody_changes_a_table,
                  the_manifest):  # fmt: skip
         safe.write(f"--  {test.__name__}")
         test()

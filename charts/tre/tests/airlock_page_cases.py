@@ -257,7 +257,7 @@ def planted(browser, exports):
 # --- what is seen
 
 
-def lists(alice, bob, exports):
+def requesters_list(alice, exports):
     alice.visit("/exports")
     shown, others = linked(alice, "/exports/"), ids("s.requester <> 'alice'")
     hour = "s.requester = 'alice' AND s.received_at < date_trunc('hour', now())"
@@ -270,6 +270,11 @@ def lists(alice, bob, exports):
     for what in ("new", "of bob"):
         status, _ = alice.visit(f"/exports/{exports[what]}")
         check(f"404 for the export that is {what}", status == 404, status)
+
+
+def lists(alice, bob, exports):
+    with in_its_hour(exports["new"]):
+        requesters_list(alice, exports)
 
     bob.visit("/exports")
     shown = linked(bob, "/reviews/")
@@ -568,6 +573,22 @@ def has_a_backup(ago):
         sql(f"SELECT airlock.note_backup(sha256(gen_random_uuid()::text::bytea), (SELECT max(id) FROM airlock.generation), now() - interval '{ago}')")
 
 
+def was_received(export, moment):
+    by_hand(f"UPDATE airlock.export SET at = {moment} WHERE id = '{export}'; UPDATE airlock.bundle SET manifest = airlock.manifest(export_id) WHERE export_id = '{export}'")
+
+
+@contextlib.contextmanager
+def in_its_hour(export):
+    """It was received at the start of this hour, which goes on until the end of the block."""
+    [[left]] = sql("SELECT extract(epoch FROM date_trunc('hour', clock_timestamp(), 'UTC') + interval '1 hour' - clock_timestamp())::int")
+    if left < 120:
+        time.sleep(left + 1)
+    was_received(export, "date_trunc('hour', clock_timestamp(), 'UTC')")
+    yield
+    check("it was received at the start of this hour, and not later than now", sql(
+        "SELECT received_at = date_trunc('hour', clock_timestamp(), 'UTC') AND received_at <= clock_timestamp() FROM airlock.export_state WHERE id = %s", export) == [[True]])
+
+
 def deliveries(export):
     return [number for [number] in sql("SELECT number FROM airlock.delivery WHERE export_id = %s ORDER BY at", export)]
 
@@ -606,9 +627,9 @@ def download(alice, bob, carol, exports, given):
     check("and neither who approved it nor why", "bob" not in text and "too small" not in alice.page.content())
     check("a reviewer who can approve it has no page of it, and no file", bob.visit(f"/exports/{export}")[0] == 404)
 
-    # An export of this hour, approved at once.
+    # An export that is approved before its hour is over.
     sql("SELECT airlock.approve(airlock.open_view(%s, 'carol', sha256('page')), 'carol', sha256('page'), 'The counts are large')", exports["new"])
-    check("an export of this hour is approved", sql("SELECT state, window_open FROM airlock.export_state WHERE id = %s", exports["new"]) == [["approved", True]])
+    check("another export is approved", sql("SELECT state, window_open FROM airlock.export_state WHERE id = %s", exports["new"]) == [["approved", True]])
     bob.visit("/exports")
     tokens = {bob: bob.token(), alice: alice.token()}
     before = sql(RECORDED)
@@ -626,14 +647,16 @@ def download(alice, bob, carol, exports, given):
         check(f"404 for the page of an export of this hour, {when}", alice.visit(f"/exports/{exports['new']}")[0] == 404 and exports["new"] not in alice.visit("/exports")[1])
         check(f"nothing of it is on record, {when}", sql(RECORDED) == before)
 
-    nothing_there("without a backup")
+    with in_its_hour(exports["new"]):
+        nothing_there("without a backup")
     for ago in (None, "6 hours 1 second"):
         has_a_backup(ago)
         alice.visit(f"/exports/{export}")
         status = alice.press("form[action$='/files/1'] button")
         check(f"a file of their own has to wait: the last backup is {ago or 'none'}", status == 503 and "has to wait for a new backup" in alice.text() and sql(RECORDED) == before, status)
     has_a_backup("5 hours 50 minutes")
-    nothing_there("with a backup")
+    with in_its_hour(exports["new"]):
+        nothing_there("with a backup")
     answer = asked(alice.cookies()[COOKIE]["value"], "GET", f"/exports/{export}/files/1")
     check("a GET delivers nothing", answer[0] == 404 and sql(RECORDED) == before, answer[0])
 
@@ -646,7 +669,9 @@ def download(alice, bob, carol, exports, given):
     wanted = {"Content-Type": "application/octet-stream", "Content-Disposition": f'attachment; filename="{outputs[1][0]}"', "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"}
     check("a file is an attachment of no type that a browser would show", status == 200 and wanted.items() <= dict(headers).items() and "default-src 'none'" in dict(headers)["Content-Security-Policy"], status)
     check("a second download of it has the same bytes, and a record of its own", body == outputs[1][1].encode() and deliveries(export) == [1, 2, 3, 2], len(body))
-    check("the page says that it is released, and still has the files", "released" in alice.visit(f"/exports/{export}")[1] and len(alice.forms()) == len(outputs))
+    text = alice.visit(f"/exports/{export}")[1]
+    check("the page says that it is released, and still has the files", "released" in text and len(alice.forms()) == len(outputs))
+    check("it says that a download was authorised, and not that a file arrived", "A download of a file was authorised. Whether it arrived is not on record." in text)
 
     # With the login of bob, who is the requester, and the right token.
     world("page", "attack", f'<title>attack</title><form method="post" action="{PAGE}/exports/{own}/files/1"><input name="token" value="{tokens[bob]}"><button>go</button></form>')
@@ -661,6 +686,37 @@ def download(alice, bob, carol, exports, given):
     status = bob.press("form[action$='/files/1'] button")
     by_hand(f"UPDATE airlock.output SET content = substr(content, 1, length(content) - 1) WHERE export_id = '{own}'")
     check("bytes that are not those of the bundle do not go out", status == 409 and "An operator has to look at them." in bob.text() and deliveries(own) == [1], status)
+
+
+def both_ends(alice, export, content):
+    """One approved export on both sides of the full hour after its receipt, and of the end of its window. There is a backup all the time."""
+    has_a_backup("1 hour")
+    path = f"/exports/{export}"
+    check("it is that of the test before, which nobody has downloaded", sql("SELECT state FROM airlock.export_state WHERE id = %s", export) == [["approved"]] and deliveries(export) == [])
+    was_received(export, "date_trunc('hour', clock_timestamp(), 'UTC') - interval '1 microsecond'")
+    status, text = alice.visit(path)
+    check("received one microsecond before this hour, it is there, with its file", status == 200 and "a.csv" in text and export in alice.visit("/exports")[1], status)
+
+    def approved(ago):
+        by_hand(f"UPDATE airlock.decision SET at = clock_timestamp() - interval '{ago}' WHERE export_id = '{export}'")
+
+    for state, before in (("expired", []), ("released", [1])):
+        approved("335 hours 50 minutes")
+        status, text = alice.visit(path)
+        check(f"ten minutes before the end of its window its files are there: {state} after it", status == 200 and "Downloads end" in text and len(alice.forms()) == 1, status)
+        token = alice.token()
+        approved("336 hours")
+        # From the page that still shows the file.
+        status = alice.press("form[action$='/files/1'] button")
+        check(f"after the end the form that is still open is 404: {state}", status == 404 and deliveries(export) == before, status)
+        status = asked(alice.cookies()[COOKIE]["value"], "POST", f"{path}/files/1", token=token)[0]
+        check(f"and so is the request by itself: {state}", status == 404 and deliveries(export) == before, status)
+        status, text = alice.visit(path)
+        check(f"the page of the export has the state, and no name, size or time: {state}", status == 200 and state in text and not alice.forms()
+              and not any(part in text for part in ("a.csv", "Downloads end")), status)  # fmt: skip
+        approved("335 hours 50 minutes")
+        alice.visit(path)
+        check(f"a download before the end has the file: {state}", alice.download() == ("a.csv", content.encode()) and deliveries(export) == [*before, 1])
 
 
 def lost_downloads(alice, carol, export, content):
@@ -931,6 +987,7 @@ def main():
             rejection(alice, bob, exports[name]["rejected"])
             approval(alice, bob, carol, exports[name]["approved"], exports[name]["of bob"])
             download(alice, bob, carol, exports[name], given)
+            both_ends(alice, exports[name]["new"], given["short output"])
             lost_downloads(alice, carol, exports[name]["lost"], given["short output"])
             withdrawal(alice, bob, exports[name]["approved"], [output for output, _ in given["open"]["outputs"]])
             decided_by_another(bob, carol, exports[name]["second"])
