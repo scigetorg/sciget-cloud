@@ -548,6 +548,8 @@ def lost_replies(alice, bob, carol, exports):
     check("without the records nothing is shown", status == 503 and "Your exports" not in text, status)
     world("unlock")
     world("refuse", False)
+    # Nobody waits for this decision any more, and the records may still be at work on it.
+    wait_for("the decision is on record", lambda: sql(DECISIONS, export))
     bob.click("main a")
     check("and the way back to the view shows what became of it", bob.path()[1] == f"/views/{view}" and len(sql(DECISIONS, export)) == 1
           and "rejected" in bob.text())  # fmt: skip
