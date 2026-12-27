@@ -916,7 +916,7 @@ list of statements, from the stored files, code and evidence.
 | the files | small numbers | a count is `0` or `<10`. The reviewer looks for totals and percentages that give a suppressed cell away, and for a group whose zero says something about everybody in it |
 | | no count | a table has a statistic and no count: a mean could be of three people |
 | | all different | a table of more than 20 rows has a column in which no value repeats, other than a period |
-| the code | long constant | a quoted text above 100 characters, or a line with more than 60 digits |
+| the code | long constant | a quoted text above 100 characters, or what may be one, or a line with more than 60 digits |
 | | value in the code | a cell of 4 characters or more, other than a period, also stands in the code |
 | | shell | a `psql` program has `\!`, a backtick, the word `program`, or a `\|` after `\o`, `\g` or `\w` |
 | the evidence | no query | no statement read a table of `cdm` or `vocab` |
@@ -931,10 +931,13 @@ Some of these need more words. Where a rule can go either way, it raises the fla
   the code" counts the 4 characters in the cell as it is, and then compares without regard to case: `ſ` is an `s`,
   `ß` is `ss`, and `İ` and `ı` are an `i`. "No query" and "other source" take the names of the plan: `"CDM".person`,
   in quotes and upper case, is no table of `cdm`, and raises both.
-- **"Long constant"** looks at literals, quoted names and texts in dollar quotes, at the arguments of the commands
-  of `psql`, and at the query of a `\copy`. It counts what stands between the quotes as it is written, so a quote
-  that is doubled or escaped counts as 2. If the page cannot read the code to its end, what it found until there
-  counts, and the flag is raised in any case.
+- **"Long constant"**, for Python, looks at each string as Python reads it. For `psql` it does not depend on what `psql` or
+  the server makes of a line, because each command reads its line in its own way. A quoted text is all of these:
+  what stands between two equal quotes (`'`, `"` or a backtick) on one line, wherever they are, also in a command or
+  a comment; what stands between two equal dollar tags, on any lines; and what a quote begins and another line ends,
+  read with the commands of `psql` and also as SQL alone. So the SQL between two literals on one line counts too if
+  it is that long. The length is that of the text as it is written, so a quote that is doubled or escaped counts as 2.
+  If the page cannot read the code to its end, what it found until there counts, and the flag is raised in any case.
 - **"Shell"** takes a `|` anywhere later on the line of the `\o`, `\g` or `\w`.
 
 **What no check can do** is find data that is hidden in low digits, in the order of rows, in the choice of
@@ -1711,7 +1714,8 @@ its default, and `ephemeral-storage`, which has none, has the value of the limit
 ## Guards
 
 `charts/tre` always refuses an entry of `allowedUsers` or `reviewers` that is no text or is empty, and
-`charts/apps` does so before anything of it is in the Application. No message has the value.
+`charts/apps` does so before anything of it is in the Application. A message has the name of the list and the
+number of the entry, counted from 1, and nothing of the entry itself.
 
 With `airlock.enabled`, `charts/tre` refuses to render when:
 

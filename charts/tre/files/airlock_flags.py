@@ -4,13 +4,15 @@
 Words are compared without regard to case.
 """
 
+import contextlib
 import io
+import itertools
 import re
 import tokenize
 from dataclasses import dataclass
 
 from airlock_check import kind_of, read_table
-from airlock_evidence import Refused, pieces
+from airlock_evidence import DOLLAR, Refused, pieces
 
 LONG_TEXT = 100
 MANY_DIGITS = 60
@@ -34,8 +36,8 @@ MEANINGS = {
                      " and for a group whose zero says something about everybody in it.",
     "no count": "A table has a statistic and no count. A mean could be of three people.",
     "all different": f"A table of more than {FEW_ROWS} rows has a column in which no value repeats.",
-    "long constant": f"The code has a quoted text above {LONG_TEXT} characters, or a line with more than {MANY_DIGITS} digits,"
-                     " or the page cannot read it to its end.",
+    "long constant": f"The code has a quoted text above {LONG_TEXT} characters, or what may be one, or a line with more than"
+                     f" {MANY_DIGITS} digits, or the page cannot read it to its end.",
     "value in the code": f"A cell of {SHORT_CELL} characters or more also stands in the code.",
     "shell": "The psql program can start another program, or has a word or a sign that does.",
     "no query": "No statement read a table of cdm or vocab.",
@@ -90,20 +92,41 @@ def python_texts(code):
             yield quoted[edge:-edge]
 
 
-def psql_texts(code):
-    """The quoted texts of a program of psql: those of its SQL, and the arguments of its commands.
+def between_quotes(line, quotes):
+    """From each quote to the next one that ends a text. Of a row of them, two are one sign of the text, so only an odd number ends it."""
+    end = None
+    for row in reversed([found for found in quotes.finditer(line) if found[0][0] != "\\"]):
+        yield row[0][2:]
+        if end is not None:
+            yield line[row.start() + 1:end]
+        if len(row[0]) % 2:
+            end = row.end() - 1
 
-    The command "copy" has both: psql looks for quotes in it, and the server reads the query.
+
+def psql_texts(code):
+    """Every text of a program of psql that may be a quoted one. This is the only place that says which these are.
+
+    Each command of psql reads its line in its own way, so what psql or the server makes of a quote does not count here:
+    1. what stands between two equal quotes on one line, wherever they are: in SQL, a command, a comment or another text;
+    2. what stands between two equal dollar tags, on any lines;
+    3. what a quote begins and another line ends, for a reader who knows the commands of psql, and for one who takes all of it for SQL.
+    So it finds some texts that are none, such as the SQL between two literals on one line.
     """
-    for left, inside in pieces(code, escapes=False, commands=COMMAND):
-        if inside is None:
-            continue
-        if left == "\\":
-            yield from (argument[0][1:-1] for argument in re.finditer(ARGUMENT, inside))
-            if re.match(r"copy\s", inside):
-                yield from (text for _, text in pieces(inside, escapes=False) if text is not None)
-        else:
-            yield inside
+    for line, quote, protected in itertools.product(re.split(r"[\n\r]", code), "'\"`", ("", r"\\.|")):
+        yield from between_quotes(line, re.compile(f"{protected}{quote}+"))
+    following = {}
+    for place in reversed([found.start() for found in re.finditer(r"\$", code)]):
+        if tag := DOLLAR.match(code, place):
+            begin = tag.end()
+            # The next one that does not begin inside this one.
+            if places := [other for other in following.get(tag[0], ()) if other >= begin]:
+                yield code[begin:min(places)]
+            following[tag[0]] = (place, *following.get(tag[0], ())[:1])
+    for escapes, commands in ((True, None), (False, None), (True, COMMAND)):
+        with contextlib.suppress(Refused):
+            yield from (text for left, text in pieces(code, escapes, commands) if text is not None and left != "\\")
+    # The last one is what psql does. If it does not come to the end, nobody knows what is there.
+    yield from (text for left, text in pieces(code, escapes=False, commands=COMMAND) if text is not None and left != "\\")
 
 
 def caseless(text):

@@ -1,5 +1,6 @@
 """What a reviewer sees of a bundle, without a server: the text, the flags and the reviewed part, unit 6 of docs/tre-airlock.md."""
 import dataclasses
+import itertools
 import random
 import re
 import unittest
@@ -123,7 +124,7 @@ class FlagsTest(unittest.TestCase):
         self.one("all different", True, files=table("label", [*different, "XA"]))
 
     def test_long_constant(self):
-        self.assertRegex(section("### Flags", "**What no check can do**"), "a quoted text above 100 characters, or a line with more than 60 digits")
+        self.assertRegex(section("### Flags", "**What no check can do**"), "a quoted text above 100 characters, or what may be one, or a line with more than 60 digits")
         for entrypoint, code, length in (
             ("psql", "SELECT '{}';", 0), ("psql", 'SELECT "{}";', 0), ("psql", "SELECT $x${}$x$;", 0), ("psql", "SELECT E'\\'{}';", 2), ("psql", "SELECT 'a''{}';", 3),
             ("psql", "-- it's\nSELECT '{}';", 0), ("psql", "/* ' */ SELECT '{}'", 0), ("psql", "SELECT 'a\n{}';", 2), ("psql", "\\echo it's\nSELECT '{}'", 0),
@@ -144,16 +145,44 @@ class FlagsTest(unittest.TestCase):
         half = "x" * 55
         self.assertEqual(self.raised(entrypoint="psql", code=f"SELECT '{half}''{half}';\n\\copy (SELECT 20 AS n) TO /out/a.csv CSV HEADER\n\\q\n/*")["long constant"],
                          ("a text of 112 characters", "a part that the page cannot read"))
-        for code in ("\\echo -- " + "x" * 150, f"-- \\echo '{'x' * 150}'", f"\\echo 'a' {'x' * 150} 'b'", f"\\echo it's\n{'x, ' * 50}\n\\echo it's"):
-            self.one("long constant", False, entrypoint="psql", code=code)
-        # Between two constants there is no constant.
-        self.one("long constant", False, code=f"a(f'b', {'c, ' * 50} f'd')")
+        # What stands between two quotes on one line may be one, whatever psql does with that line. Without quotes it is none.
+        for code, raised in (("\\echo -- " + "x" * 150, False), (f"-- \\echo '{'x' * 150}'", True), (f"\\echo 'a' {'x' * 150} 'b'", True), (f"\\echo it's\n{'x, ' * 50}\n\\echo it's", True),
+                             (f"a('b', {'c, ' * 50} 'd')", True), (f"a('b',\n{'c, ' * 50}\n'd')", False), (f"$$a$$ {'c, ' * 50} $x$b$x$", False)):  # fmt: skip
+            self.one("long constant", raised, entrypoint="psql", code=code)
+        # Python says itself what is a string.
+        for code in (f"a(f'b', {'c, ' * 50} f'd')", f"a('b', {'c, ' * 50} 'd')"):
+            self.one("long constant", False, code=code)
         for entrypoint in ("psql", "python3"):
-            self.one("long constant", False, entrypoint=entrypoint, code=f"a('b', {'c, ' * 50} 'd')")
             self.one("long constant", False, entrypoint=entrypoint, code="# " + "x" * 150 if entrypoint == "python3" else "-- " + "x" * 150)
             self.one("long constant", False, entrypoint=entrypoint, code="1 " * 60)
             self.one("long constant", False, entrypoint=entrypoint, code=("1 " * 40 + "\n") * 2)
         self.assertEqual(self.raised(code="\n" + "1 " * 61)["long constant"], ("line 2",))
+
+    def test_a_long_constant_beside_each_command_of_psql(self):
+        """`psql --help=commands` of version 16, and a command that no version has. A flag that is missed is the error here."""
+        commands = """
+            bind copyright crosstabview errverbose g gdesc gexec gset gx q restrict unrestrict watch ? h help e edit ef ev p print r reset s w write copy echo i include ir
+            include_relative o out qecho warn if elif else endif d d+ dS dA dAc dAf dAo dAp db dc dconfig dC dd dD ddp dE des det deu dew df dfn dF dFd dFp dFt dg di dl dL dm dn
+            do dO dp dPt drds drg dRp dRs ds dt dT du dv dx dX dy l list sf sf+ sv z lo_export lo_import lo_list lo_unlink a C f H html pset t T x c connect conninfo encoding
+            password cd getenv setenv timing ! prompt set unset nosuchcommand
+        """.split()
+        lines = (
+            "\\{0} {1}", "\\{0} ok {1} ok", "\\{0} it's {1}", '\\{0} "ok {1}', "\\{0} `ok {1}", "\\{0} $$ {1}", "\\{0} -- {1}", "\\{0} /* {1}", "SELECT 1 \\{0} {1}", "SELECT 1 \\; SELECT 2 \\{0} {1}",
+            "\\{0} ok \\copy (SELECT 20 AS n WHERE length({1}) > 0) TO '/out/a.csv' CSV HEADER", "\\copy (SELECT 1) TO x \\{0} {1}", "\\{0} ok \\\\ SELECT {1};", "\\{0} it's \\\\ SELECT {1};",
+            "\\if false\n\\{0} {1}\n\\endif", "SELECT $x$\n\\{0} {1}\n$x$;", "\\{0} ok\nSELECT {1};", "\\{0} it's\nSELECT {1};",
+        )  # fmt: skip
+        for command, line, quotes in itertools.product(commands, lines, ("'{}'", "$${}$$", "$tag${}$tag$")):
+            for size in (100, 101):
+                code = line.format(command, quotes.format("x" * size))
+                if "\nSELECT" in line:
+                    # Over two lines as well.
+                    code = code.replace("xx", "x\n", 1)
+                found = [place for place in self.raised(entrypoint="psql", code=code).get("long constant", ()) if place.startswith("a text")]
+                if size == 101:
+                    self.assertTrue(found, code)
+                elif "it's" not in line and "$" not in line:
+                    # Not in vain: the length decides. Beside another quote of its kind, a text that is longer may begin there.
+                    self.assertEqual(found, [], code)
 
     def test_value_in_the_code(self):
         files = {"a.csv": "label,year,n\nAbcd,2019,1234\nabc,2020,20\n"}
