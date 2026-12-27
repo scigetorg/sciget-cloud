@@ -15,6 +15,7 @@ NO_NAMES = {
     "a map in a map": {"PLAINTEXT": {"PLAINTEXT": "line\nbreak"}}, "a map with a key that merges": {"<<": {"PLAINTEXT": 1}}, "a key with a line break": {"PLAINTEXT\n": 1}, "a map": {"password": "PLAINTEXT"},
     "a list": ["PLAINTEXT"], "a list with a line break": ["PLAINTEXT\n"], "a map in a list": [{"PLAINTEXT": "line\nbreak"}], "no text": "", "a line break": "PLAINTEXT\n", "a text that Helm removes": "PLAINTEXT<no value>",
     "a number": 7071, "a number that Helm rounds": 7071 * 10**14, "a fraction": 7.071, "yes": True, "no": False, "null": None, "an empty map": {}, "an empty list": [],
+    "a space": " ", "a space in it": "PLAINTEXT 7071", "a space at its end": "PLAINTEXT ", "a letter outside ASCII": "PLAINTEXT\u00e9", "a space that does not break": "PLAINTEXT\u00a07071", "a full-width letter": "\uff21",
 }  # fmt: skip
 
 

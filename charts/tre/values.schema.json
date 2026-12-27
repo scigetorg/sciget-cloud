@@ -77,12 +77,8 @@
       "pattern": "^([!-~]+@[!-~]+)?$"
     },
     "allowedUsers": {
-      "description": "Checked by templates/_guards.tpl, because Helm prints a value that does not match a pattern.",
-      "type": "array",
-      "items": {
-        "type": "string"
-      },
-      "uniqueItems": true
+      "description": "The entries are checked by templates/_guards.tpl, because Helm prints one that does not match a pattern, and counts them from 0.",
+      "type": "array"
     },
     "image": {
       "type": "string",
@@ -283,12 +279,8 @@
           "pattern": "^[!-~]*$"
         },
         "reviewers": {
-          "description": "Checked by templates/_guards.tpl, because Helm prints a value that does not match a pattern.",
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "uniqueItems": true
+          "description": "The entries are checked by templates/_guards.tpl, because Helm prints one that does not match a pattern, and counts them from 0.",
+          "type": "array"
         },
         "dataSize": {
           "type": "string",

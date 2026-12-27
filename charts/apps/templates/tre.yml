@@ -145,6 +145,9 @@ No message has the entry, only its number. */ -}}
 {{- fail (printf "tre: %s must be a name, a text that is not empty" $entry) -}}
 {{- end -}}
 {{- include "TreCheckText" (dict "path" $entry "value" $user) -}}
+{{- if not (regexMatch "^[!-~]+$" $user) -}}
+{{- fail (printf "tre: %s must be a name of printable ASCII characters, without a space" $entry) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- /* Helm would take a null here for "no default", and charts/tre needs these. Without a request it takes the limit. */ -}}

@@ -276,7 +276,7 @@ class GuardTest(unittest.TestCase):
         self.assertRegex(result.stderr, r"charts/tre|include \"tre\.endpoint\"")
 
     def test_every_string_is_one_line(self):
-        """Secrets and the names of people have no pattern: Helm prints a value that does not match. _guards.tpl checks them."""
+        """Secrets have no pattern: Helm prints a value that does not match. _guards.tpl checks them, and the names of people."""
         defaults = yaml.safe_load((CHART / "values.yaml").read_text()) | VALID_VALUES
         cases = []
         for place, node in strings(SCHEMA):
@@ -291,7 +291,7 @@ class GuardTest(unittest.TestCase):
                 text = {text: "x"} if place.endswith("{key}") else {"x": text}
             base = SOPS_VALUES if name.startswith("secrets.") else VALID_VALUES
             cases.append((place, changed(name, text, base)))
-            if not name.startswith("secrets.") and place not in ("allowedUsers[]", "airlock.reviewers[]"):
+            if not name.startswith("secrets."):
                 with self.subTest(schema=place):
                     # One pattern from end to end: an alternative outside brackets would undo an anchor.
                     self.assertRegex(node.get("pattern", ""), r"^\^.*\$$")
@@ -317,7 +317,8 @@ class GuardTest(unittest.TestCase):
         """Or a guard refuses every key that the schema does not name. Upstream's schema is not ours to rely on."""
         guarded = {"global": "global.* must not be set", "sops": "not decrypted"} | dict.fromkeys(
             ("jupyterhub", "jupyterhub.hub", "jupyterhub.proxy", "jupyterhub.proxy.chp", "jupyterhub.cull"), "a locked jupyterhub.* value")
-        self.assertEqual(set(unconstrained(SCHEMA)), set(guarded))
+        # The guards look at each entry of the two lists of names, see test_a_refusal_has_nothing_of_an_entry.
+        self.assertEqual(set(unconstrained(SCHEMA)), {*guarded, "allowedUsers", "airlock.reviewers"})
         for path, message in guarded.items():
             with self.subTest(path=path):
                 result = helm_template(changed(f"{path}.unknown", {}), NO_SCHEMA)
@@ -658,15 +659,16 @@ class GuardTest(unittest.TestCase):
 
     def test_the_reviewers(self):
         empty, unknown, no_name = "airlock.reviewers must list at least one user", "is not in allowedUsers", "must be a name, a text that is not empty"
-        cases = [(["bob"], None), (["alice@example.org", "bob"], None), ([], empty), (["carol"], unknown), (["bob", "carol"], unknown), (["Bob"], unknown), (["bob "], unknown), ([""], no_name), (["bob", ""], no_name),
-                 (["bob", "bob"], "airlock.reviewers has an entry twice"), (["bob", "alice@example.org", "bob"], "airlock.reviewers has an entry twice"),
+        ascii_only = "must be a name of printable ASCII characters, without a space"
+        cases = [(["bob"], None), (["alice@example.org", "bob"], None), ([], empty), (["carol"], unknown), (["bob", "carol"], unknown), (["Bob"], unknown), (["bob "], ascii_only), ([" "], ascii_only), (["bob", "a b"], ascii_only), (["b\u00f6b"], ascii_only), (["bob\u00a0"], ascii_only), ([""], no_name), (["bob", ""], no_name),
+                 (["bob", "bob"], "airlock.reviewers entry 2 is there a second time"), (["bob", "alice@example.org", "bob"], "airlock.reviewers entry 3 is there a second time"),
                  *(([value], no_name) for value in (7, 0, True, False, None, ["bob"], [], {}, {"password": "PLAINTEXT"}, [{"password": "PLAINTEXT"}])), (["bob", {"password": "PLAINTEXT"}], no_name)]  # fmt: skip
         for reviewers, message in cases:
             for enabled in (True, False):
                 with self.subTest(reviewers=reviewers, enabled=enabled):
                     result = helm_template(VALID_VALUES | {"airlock": AIRLOCK | {"enabled": enabled, "reviewers": reviewers}}, NO_SCHEMA)
                     # What is no name stays out at any time.
-                    self.assertEqual(result.returncode == 0, message is None or not enabled and message != no_name, result.stderr)
+                    self.assertEqual(result.returncode == 0, message is None or not enabled and message in (empty, unknown), result.stderr)
                     self.assertNotIn("PLAINTEXT", result.stderr)
                     if result.returncode:
                         self.assertIn(message, result.stderr)
@@ -693,8 +695,8 @@ class GuardTest(unittest.TestCase):
                         continue
                     self.assertNotEqual(status, 0)
                     self.assertEqual(told_of(output), [])
-                    if schema:
-                        self.assertRegex(output, rf"charts/tre: (airlock\.)?{name} entry 2 (must be a name, a text that is not empty|is not in allowedUsers|has )")
+                    # Counted from 1. Also with the schema it is the guard that says so: Helm counts from 0.
+                    self.assertRegex(output, rf"charts/tre: (airlock\.)?{name} entry 2 (must be a name|is not in allowedUsers|has )")
         # Nor has one of a name in another form, or of a list that is none.
         for changes in ({"allowedUsers": ["bob", "Mallory"]}, {"allowedUsers": {"Mallory": "line\nbreak"}}, {"allowedUsers": "Mallory\n"}, {"airlock": AIRLOCK | {"reviewers": {"Mallory": "line\nbreak"}}}, {"airlock": AIRLOCK | {"reviewers": "Mallory\n"}}):
             for schema in ((), (NO_SCHEMA,)):

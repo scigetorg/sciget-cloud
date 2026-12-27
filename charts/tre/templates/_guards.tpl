@@ -154,6 +154,12 @@ place, or a map with one as its key, so a message has only its number. */ -}}
 {{- fail (printf "charts/tre: %s must be a name, a text that is not empty" $entry) -}}
 {{- end -}}
 {{- include "tre.checkText" (dict "path" $entry "value" $user) -}}
+{{- if not (regexMatch "^[!-~]+$" $user) -}}
+{{- fail (printf "charts/tre: %s must be a name of printable ASCII characters, without a space" $entry) -}}
+{{- end -}}
+{{- if has $user (slice $users 0 $index) -}}
+{{- fail (printf "charts/tre: %s is there a second time" $entry) -}}
+{{- end -}}
 {{- if and (eq $path "allowedUsers") (not (regexMatch "^[a-z0-9_][a-z0-9._@+-]{0,254}$" $user)) -}}
 {{- fail (printf "charts/tre: %s must be a user name in lower case, as the hub stores it, made of a-z 0-9 . _ @ + -" $entry) -}}
 {{- end -}}
@@ -185,9 +191,6 @@ place, or a map with one as its key, so a message has only its number. */ -}}
 {{- end -}}
 {{- if not $v.allowedUsers -}}
 {{- fail "charts/tre: allowedUsers must list at least one user" -}}
-{{- end -}}
-{{- if ne (len $v.allowedUsers) (len (uniq $v.allowedUsers)) -}}
-{{- fail "charts/tre: allowedUsers has an entry twice" -}}
 {{- end -}}
 
 {{/* values.schema.json says the same, but Helm can be told to skip it. */}}
@@ -423,9 +426,6 @@ files/postgres/postgresql.conf. */}}
 {{- if not (has $user $v.allowedUsers) -}}
 {{- fail (printf "charts/tre: airlock.reviewers entry %d is not in allowedUsers" (add1 $index)) -}}
 {{- end -}}
-{{- end -}}
-{{- if ne (len $v.airlock.reviewers) (len (uniq $v.airlock.reviewers)) -}}
-{{- fail "charts/tre: airlock.reviewers has an entry twice" -}}
 {{- end -}}
 {{- $records := include "tre.mib" $v.airlock.dataSize | int -}}
 {{- if lt $records 20480 -}}

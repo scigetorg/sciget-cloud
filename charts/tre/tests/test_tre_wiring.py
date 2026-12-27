@@ -141,7 +141,8 @@ class AppsTest(unittest.TestCase):
         provider = dict.fromkeys(("authorizeUrl", "tokenUrl", "userdataUrl", "usernameClaim", "loginService"), text)
         same = {
             **dict.fromkeys(("domain", "image", "storageClassName", "dataClassification"), text),
-            "allowedUsers": [text], "nodeSelector": {text: text}, "session": session, "postgres": postgres,
+            # A name has no space and nothing outside ASCII.
+            "allowedUsers": [re.sub("[^!-~]", "", text) or "x"], "nodeSelector": {text: text}, "session": session, "postgres": postgres,
             "identityProvider": provider | {"podLabels": {text: text}, "scope": [text]},
             "ingress": {"className": text, "controllerNamespace": text}, "tls": {"acmeServer": text},
         }  # fmt: skip
@@ -375,7 +376,7 @@ class AppsTest(unittest.TestCase):
             for (name, (what, _), switches), result in zip(cases, pool.map(refused, cases), strict=True):
                 with self.subTest(name=name, what=what, switches=switches):
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertRegex(result.stderr, rf"tre: tre\.{name} entry 2 (must be a name, a text that is not empty|has )")
+                    self.assertRegex(result.stderr, rf"tre: tre\.{name} entry 2 (must be a name|has )")
                     self.assertEqual(told_of(result.stdout + result.stderr), [])
 
     def test_a_null_in_a_run(self):
