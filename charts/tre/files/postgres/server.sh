@@ -32,6 +32,8 @@ catalog_pause=60
 sql_limit=10
 # In seconds. How often a login shows that research sessions can log in. Each leaves a line in the audit log.
 door_pause=60
+# In seconds. How long to try to shut them out before the server stops instead. The last look can take 4 more.
+door_limit=5
 # The rules for logins that Postgres reads: a checked copy, so that a change of the ConfigMap has no effect
 # before the pod restarts. They include the door, which has the rule for research sessions. Without that
 # file, Postgres refuses them all.
@@ -157,39 +159,62 @@ remove_stale_locks() {
   [ -z "$seen" ] || rm -f "$cluster/postmaster.pid" "$run/.s.PGSQL.5432.lock"
 }
 
-# Sets REPLY to what the rules that Postgres has loaded do with a research session: open, shut, or nothing when
-# that cannot be told. Postgres keeps its earlier rules when it cannot read the new ones, and does not tell, so
+# Sets `seen` to what the rules that Postgres has loaded do with a research session: open, shut, or nothing when
+# that cannot be told. It is "down" while Postgres lets nobody in, because it starts, recovers or stops. Postgres keeps its earlier rules when it cannot read the new ones, and does not tell, so
 # only a login shows it. One of the role tre_reader falls under the same rule. It has no password, and gets as
 # far as being asked for it.
 look_at_door() {
-  REPLY=$(LC_ALL=C PGCONNECT_TIMEOUT=2 timeout --kill-after=1 3 psql --no-psqlrc --no-password --command='' \
+  seen=$(LC_ALL=C PGCONNECT_TIMEOUT=2 timeout --kill-after=1 3 psql --no-psqlrc --no-password --command='' \
     "host=localhost port=5432 dbname=tre user=tre_reader sslmode=require" 2>&1) || true
-  case "$REPLY" in
-    *"no password supplied"*) REPLY=open ;;
-    *"pg_hba.conf rejects connection"*) REPLY=shut ;;
-    *) REPLY="" ;;
+  case "$seen" in
+    *"no password supplied"*) seen=open ;;
+    *"pg_hba.conf rejects connection"*) seen=shut ;;
+    *"the database system is "*) seen=down ;;
+    *) seen="" ;;
   esac
 }
 
-# Makes the door open or shut, and succeeds when a login shows it. Sets `moved` when it was not so before.
-move_door() {
+# Shuts the door, and succeeds when a login shows it. Tries for door_limit, because each second with an open door
+# lets sessions in. The ones that are there must not write for longer meanwhile. Sets `moved` when it was not
+# so before.
+shut_door() {
+  local removed until
+  moved=""
+  now_cs
+  until=$((REPLY + door_limit * 100))
+  while true; do
+    # While the file is there, any reload can open the door, whatever a login shows now.
+    removed=yes
+    rm -f "$door" 2>/dev/null || removed=""
+    look_at_door
+    [ -z "$removed" ] || [ "$seen" != shut ] || return 0
+    [ "$seen" != down ] || return 1
+    end_late_logins
+    now_cs
+    [ "$REPLY" -lt "$until" ] || return 1
+    moved=yes
+    if ! kill -HUP "$server" 2>/dev/null; then
+      seen=down
+      return 1
+    fi
+    sleep 0.2 2>/dev/null || return 1
+  done
+}
+
+# Opens the door, and succeeds when a login shows it. Sets `moved` when it was not so before.
+open_door() {
   local try
   moved=""
-  if [ "$1" = shut ]; then
-    rm -f "$door" || return 1
-  elif ! cmp -s "$rule" "$door"; then
-    cp "$rule" "$door.new" 2>/dev/null && mv "$door.new" "$door" || return 1
-  fi
+  cmp -s "$rule" "$door" || { cp "$rule" "$door.new" 2>/dev/null && mv "$door.new" "$door"; } || return 1
   look_at_door
   for try in 1 2 3; do
-    [ "$REPLY" != "$1" ] || return 0
-    # The sessions must not write for longer because Postgres has no connection left for this one.
-    [ "$try" = 1 ] || [ -n "$REPLY" ] || return 1
+    [ "$seen" != open ] || return 0
+    [ "$try" = 1 ] || [ -n "$seen" ] || return 1
     moved=yes
     kill -HUP "$server" 2>/dev/null && sleep 0.2 2>/dev/null || return 1
     look_at_door
   done
-  [ "$REPLY" = "$1" ]
+  [ "$seen" = open ]
 }
 
 # Sets `rest` to the next pause after a failure: 1, 2, 4 and so on, in seconds.
@@ -200,7 +225,7 @@ longer() { rest=$((rest * 2 < catalog_pause ? rest * 2 : catalog_pause)); }
 keep_door_open() {
   now_cs
   [ "$REPLY" -ge "$again" ] || return 0
-  if ! move_door open; then
+  if ! open_door; then
     [ "$rest" -lt 4 ] || say "no login shows that research sessions can log in: Postgres did not load the rule for them, or did not answer. Trying again in $rest s"
     now_cs
     again=$((REPLY + rest * 100))
@@ -250,12 +275,14 @@ clean_up() {
   # Not while it starts, recovers or stops, when it has no sessions.
   is_ready || return 0
   opened=""
-  if ! move_door shut; then
-    # Not a reason to let the sessions go on.
-    failed="no login shows that new research sessions are refused" gone=""
-  elif [ -n "$moved" ]; then
-    gone=""
+  if ! shut_door; then
+    [ "$seen" != down ] || return 0
+    # No pause here: Postgres would let sessions in during it. The main loop stops the server when this ends, and
+    # the next start has the door shut before Postgres runs.
+    say "$why, but no login shows that new research sessions are refused. So the server must stop"
+    exit 1
   fi
+  [ -z "$moved" ] || gone=""
   # The statements of the first try are in the audit log. The same ones again would fill it.
   [ "$rest" -eq 1 ] || options="-c log_statement=none -c auto_explain.log_min_duration=-1"
   local -x PGOPTIONS=$options
@@ -264,8 +291,8 @@ clean_up() {
   # door stays shut: a role that the hub makes later cannot have logged in.
   if [ -z "$gone" ]; then
     if ! answer=$(run_sql end_sessions.sql "$sql_limit"); then
-      failed="${failed:+$failed, and }the research sessions could not all be ended: ${answer//$'\n'/ }"
-    elif [ -z "$failed" ]; then
+      failed="the research sessions could not all be ended: ${answer//$'\n'/ }"
+    else
       gone=$answer
     fi
   fi
@@ -303,7 +330,7 @@ watch_catalogs() {
   # A cleanup is due at the start. The restart has ended every transaction, so what is left then is the base for
   # as long as this runs.
   local size base="" due=due why="the database has started, and the shared catalogs are cleaned up first"
-  local opened="" moved="" gone="" unread=0 rest=1 again=0 watch=$BASHPID
+  local opened="" seen="" moved="" gone="" unread=0 rest=1 again=0 watch=$BASHPID
   # Not for a command in a subshell, whose failure is dealt with here.
   trap '[ "$BASHPID" != "$watch" ] || say "the watch over the shared catalogs failed in line $LINENO"' ERR
   # Postgres and the main loop have it.

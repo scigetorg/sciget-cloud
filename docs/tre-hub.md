@@ -1001,14 +1001,21 @@ above. Then it:
 to 60. Each try has one line in the pod log. **Research sessions stay closed until the
 cleanup succeeds:** one that the hub starts meanwhile cannot connect, and can when the
 cleanup has succeeded. Step 1 is not repeated, unless it failed or the sessions were not shut
-out all the time. If no login shows that new sessions are refused, the container ends the
-sessions at each try and does not begin the cleanup.
+out all the time.
+
+**If the sessions cannot be shut out, the server stops.** Each try of a cleanup first shows
+that Postgres refuses them. If a login does not show that, or the file with their rule cannot
+be removed, the container ends the sessions that are there and tries again for 5 seconds.
+With the last answer that can take about 10. Then it logs `no login shows that new research
+sessions are refused. So the server must stop`, and stops, because there would be nothing to
+keep them out. Kubernetes starts it again, with the sessions shut out before Postgres runs. A
+server that is only starting, recovering or stopping lets nobody in, and is waited for.
 
 **If the watch over the catalogs itself ends,** for whatever reason, the container stops
 the server, logs `stopping: the watch over the shared catalogs ended`, and Kubernetes
 starts both again. The server gets 110 seconds to stop, about as when the pod is deleted.
-What an operator must repair does not end the watch, so it causes no loop of restarts: the
-sessions stay closed, and the database stays up. If only the size cannot be read while the
+Apart from sessions that cannot be shut out, what an operator must repair does not end the
+watch, so it causes no loop of restarts: the sessions stay closed, and the database stays up. If only the size cannot be read while the
 sessions are open, the container logs that, and the limit does not hold meanwhile.
 
 `VACUUM` reports no error when it must keep the old versions because a transaction is
@@ -1062,6 +1069,7 @@ itself in the meantime. Their roles stay enabled, so programs can connect again.
 | `their size cannot be read` | The script worked. Look at the data volume |
 | `the list of the shared catalogs is not whole` | Restart the pod. If that does not help, look at the ConfigMap `tre-postgres-scripts` |
 | `canceling statement due to statement timeout` | One table or index took longer than 8 seconds and one for each MiB. The next try goes on from there. If it comes again, look at the load of the database and at the disk |
+| `So the server must stop` | The volume of the pod for `/var/run/postgresql` cannot be written, Postgres did not load its rules, or it gave no answer. The container starts again by itself. If the line comes again, delete the pod, and look at the node and at the load of the database |
 | No reason at all | The cleanup got no answer for ten minutes and more. Look at the load of the database |
 
 If the log repeats `no login shows that research sessions can log in`, the cleanup has

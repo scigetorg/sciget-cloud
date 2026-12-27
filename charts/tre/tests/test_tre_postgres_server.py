@@ -23,6 +23,8 @@ FAKES = {
     "du": '#!/usr/bin/env bash\n[ -e "$STATE/du-hangs" ] && exec sleep 15 2>/dev/null\necho >> "$STATE/looks"\nfor file in "${@:2}"; do [ -e "$file" ] || exit 1; done\ncat "$STATE/catalogs" 2>/dev/null && [ ! -e "$STATE/du-fails" ]; status=$?\necho du >> "$STATE/steps"\nexit $status\n',
     # Something can happen while the watch over the catalogs sleeps. The main loop does so for longer.
     "sleep": '#!/usr/bin/env bash\n[ "$1" != 0.1 ] || [ ! -e "$STATE/while-asleep" ] || mv "$STATE/while-asleep" "$STATE/catalogs"\nexec /usr/bin/sleep "$@"\n',
+    # As on a volume that has become read-only.
+    "rm": '#!/usr/bin/env bash\n[[ "$*" != *pg_hba_sessions.conf ]] || [ ! -e "$STATE/rm-fails" ] || exit 1\nexec /usr/bin/rm "$@"\n',
     # Names the file that it was to run, and fails with that one for as long as the test wants.
     # The cleanup leaves 1 MiB, unless the test says what it does. "steps" has what is done, and "ran" what has begun.
     # A login of tre_reader is asked for the password when the server has loaded the rule for sessions.
@@ -30,6 +32,8 @@ FAKES = {
 if [[ "$*" == *user=tre_reader* ]]; then
   echo >> "$STATE/logins"
   if [ -e "$STATE/no-answer" ]; then echo "timeout expired" >&2
+  elif [ -e "$STATE/hangs" ]; then exec /usr/bin/sleep 15 2>/dev/null
+  elif [ -e "$STATE/recovers" ]; then echo "FATAL:  the database system is in recovery mode" >&2
   elif [ -e "$STATE/open" ]; then echo "fe_sendauth: no password supplied" >&2
   else echo "FATAL:  pg_hba.conf rejects connection" >&2; fi
   exit 2
@@ -618,20 +622,58 @@ class ServerTest(unittest.TestCase):
         errors = self.stop(process)
         self.assertEqual(errors.count("research sessions can log in. The base of the shared catalogs is 1 MiB"), 3)
 
-    def test_no_cleanup_before_the_door_is_shown_shut(self):
-        """But the sessions end, whatever Postgres does with the rule."""
-        for fault in ("reload-fails", "no-answer"):
+    def test_a_door_that_cannot_be_shut_stops_the_server(self):
+        """Without a pause, in which Postgres would let sessions in. Nor is a cleanup begun."""
+        for fault in ("rm-fails", "reload-fails", "no-answer", "hangs"):
+            for when in ("the first try", "a later one"):
+                with self.subTest(fault=fault, when=when):
+                    (self.state / "signals").unlink(missing_ok=True)
+                    process = self.start_open()
+                    other = subprocess.Popen(["sleep", "60"])
+                    self.addCleanup(other.wait)
+                    self.addCleanup(other.kill)
+                    if when == "a later one":
+                        (self.state / "reclaim_catalogs.sql-fails").touch()
+                        self.set_size(65)
+                        self.wait_for_cleanups(1)
+                        self.ran()
+                        # Something loads the rule again in the pause.
+                        shutil.copy(self.scripts / "pg_hba_sessions.conf", self.state / "run")
+                        os.kill(int((self.state / "server_pid").read_text()), signal.SIGHUP)
+                        self.wait_for_steps("open", 1)
+                    (self.state / fault).touch()
+                    (self.state / f"proc/{other.pid}").mkdir()
+                    (self.state / f"proc/{other.pid}/cmdline").write_text("postgres: tre_s_a1 tre ::1(5) idle")
+                    self.set_size(65)
+                    began = time.monotonic()
+                    status, errors = self.finish(process, timeout=20)
+                    took = time.monotonic() - began
+                    self.assertEqual((status, self.signals()), (1, ["started", "SIGINT"]))
+                    # The pause before a later try has at most 1 s here, and the limit is for what comes after it.
+                    self.assertLess(took, 11)
+                    self.assertGreater(took, constant("door_limit") - 1, "it is tried more than once")
+                    self.assertEqual(self.ran(), [])
+                    self.assertIsNotNone(other.poll(), "the sessions end meanwhile")
+                    self.assertIn("the shared catalogs grew from 1 to 65 MiB (limit 64 more), but no login shows that new research sessions"
+                                  " are refused. So the server must stop, see docs/tre-hub.md", errors)  # fmt: skip
+                    self.assertIn("stopping: the watch over the shared catalogs ended with status 1", errors)
+                    for name in (fault, "reclaim_catalogs.sql-fails"):
+                        (self.state / name).unlink(missing_ok=True)
+
+    def test_a_door_that_is_shut_late_does_not_stop_the_server(self):
+        """Nor does a server that recovers, however long: it lets nobody in."""
+        for fault, seconds in (("rm-fails", 2), ("reload-fails", 2), ("no-answer", 2), ("recovers", constant("door_limit") + 3)):
             with self.subTest(fault=fault):
                 (self.state / "signals").unlink(missing_ok=True)
                 process = self.start_open()
                 (self.state / fault).touch()
                 self.set_size(65)
-                self.wait_until_ran(*["end_sessions.sql"] * 3)
-                self.assertEqual(set(self.ran()), {"end_sessions.sql"})
+                time.sleep(seconds)
+                self.assertEqual(self.ran(), [])
                 (self.state / fault).unlink()
                 self.wait_until_ran("end_sessions.sql", "reclaim_catalogs.sql")
                 self.wait_until_open()
-                self.assertIn("but no login shows that new research sessions are refused. Trying again in 2 s", self.stop(process))
+                self.stop(process)
 
     def test_late_logins_end_every_second_while_a_cleanup_waits(self):
         """Postgres can have let them in before the door was shut. There is no other way to see them so early."""
