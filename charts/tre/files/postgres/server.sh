@@ -395,12 +395,21 @@ stop_server() {
 # Two containers with the same volume can run at the same time when a pod is deleted by force. They are on one
 # node then, and this lock holds between them. Postgres inherits it, so it ends with the last of its processes.
 exec {lock}>>"$lock_file"
-if ! flock --nonblock "$lock"; then
+locked=0
+flock --nonblock "$lock" || locked=$?
+# Another container has it. With any other status, flock could not lock at all, and it has written why.
+if [ "$locked" -eq 1 ]; then
   say "another container still has the data volume, waiting for its end"
-  if ! flock --timeout 130 "$lock"; then
+  locked=0
+  flock --timeout 130 "$lock" || locked=$?
+  if [ "$locked" -eq 1 ]; then
     say "not started: another container still has the data volume"
     exit 1
   fi
+fi
+if [ "$locked" -ne 0 ]; then
+  say "not started: the data volume cannot be locked, flock ended with status $locked. Its file system must support locks"
+  exit 1
 fi
 measure
 if [ "${used:-100}" -ge "$limit" ]; then

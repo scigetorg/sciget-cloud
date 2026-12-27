@@ -23,6 +23,8 @@ FAKES = {
     "du": '#!/usr/bin/env bash\n[ -e "$STATE/du-hangs" ] && exec sleep 15 2>/dev/null\necho >> "$STATE/looks"\nfor file in "${@:2}"; do [ -e "$file" ] || exit 1; done\ncat "$STATE/catalogs" 2>/dev/null && [ ! -e "$STATE/du-fails" ]; status=$?\necho du >> "$STATE/steps"\nexit $status\n',
     # Something can happen while the watch over the catalogs sleeps. The main loop does so for longer.
     "sleep": '#!/usr/bin/env bash\n[ "$1" != 0.1 ] || [ ! -e "$STATE/while-asleep" ] || mv "$STATE/while-asleep" "$STATE/catalogs"\nexec /usr/bin/sleep "$@"\n',
+    # As on a file system without locks.
+    "flock": '#!/usr/bin/env bash\n[ ! -e "$STATE/no-locks" ] || { echo "flock: 10: No locks available" >&2; exit 71; }\nexec /usr/bin/flock "$@"\n',
     # As on a volume that has become read-only.
     "rm": '#!/usr/bin/env bash\n[[ "$*" != *pg_hba_sessions.conf ]] || [ ! -e "$STATE/rm-fails" ] || exit 1\nexec /usr/bin/rm "$@"\n',
     # Names the file that it was to run, and fails with that one for as long as the test wants.
@@ -856,6 +858,21 @@ class ServerTest(unittest.TestCase):
             status, errors = self.finish(self.run_script())
             self.assertEqual((status, self.signals()), (1, []))
             self.assertIn("not started: another container still has the data volume", errors)
+
+    def test_a_volume_without_locks_is_not_taken_for_one_in_use(self):
+        (self.state / "no-locks").touch()
+        status, errors = self.finish(self.run_script())
+        self.assertEqual((status, self.signals()), (1, []))
+        bootstrap = self.state / "bootstrap.sh"
+        bootstrap.write_text((SCRIPT.parent / "bootstrap.sh").read_text().replace("data=/var/lib/postgresql/data/", f"data={self.state}/"))
+        secrets = {f"TRE_{name}_PASSWORD": "x" * 32 for name in ("SUPERUSER", "OWNER", "BROKER")}
+        result = subprocess.run(["bash", bootstrap], capture_output=True, text=True, timeout=10, env={
+            "PATH": f"{self.state}:/usr/bin:/bin", "STATE": str(self.state), "TRE_DATA_CLASSIFICATION": "x", "TRE_TEST_FIXTURE": "false", **secrets})  # fmt: skip
+        self.assertEqual((result.returncode, (self.state / "pgdata").exists()), (1, False))
+        for text in (errors, result.stderr):
+            self.assertIn("No locks available", text)
+            self.assertIn("the data volume cannot be locked, flock ended with status 71. Its file system must support locks", text)
+            self.assertNotIn("another container", text)
 
     def test_no_start_with_other_rules_for_logins(self):
         """The one of an earlier chart has the rule for sessions itself, so no file would keep them out."""

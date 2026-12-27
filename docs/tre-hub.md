@@ -941,6 +941,21 @@ pod by force, or runs another one with the claim. For this case the server and t
 hold a lock on the file `pgdata.lock` on the volume. The second one waits for up to 130
 seconds, logs `another container still has the data volume`, and does not start before the
 first has ended.
+
+**That lock has two limits:**
+
+- **It protects from this version of the chart on.** The database of an earlier version does
+  not take it, so nothing stops a second server beside such a pod, and two servers on one
+  volume destroy the data. At the first rollout of this version, and at a rollback to an
+  earlier one, let the old pod end normally, and never delete it by force. If it stays in
+  `Terminating`, make sure first that its containers have ended on the node.
+- **The file system must enforce `flock` between the pods of a node.** The volume is a claim
+  on the StorageClass in `storageClassName`, which the operator chooses. ext4 and XFS on a
+  block device of its own, as [Storage](#storage) asks for, enforce it. With another file
+  system, above all one on the network, look that up first: some accept a lock and ignore
+  it, which the container cannot see. If the file system refuses locks, the container logs
+  `the data volume cannot be locked` with the error, and Postgres does not start.
+
 A lock file that a killed server left does not stop the next start: the container removes it
 if no process of Postgres runs there. If the log still has `lock file ... already exists`,
 delete the pod.
