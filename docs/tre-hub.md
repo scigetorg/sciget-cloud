@@ -976,7 +976,7 @@ above. Then it:
 1. ends the connections of all session roles and disables these roles, whoever made the
    catalogs grow. The owner, the hub and a running load are not touched. If a connection
    or a role that can log in is left, or anything else fails, it logs the error and tries
-   again after a second, until it has succeeded.
+   again after the pauses described below, until it has succeeded.
 2. resets the settings of the disabled roles, except their limit for temporary files,
    and gives the space back with `VACUUM`. Then it rewrites with `VACUUM FULL` each
    table that still has more than 256 KiB together with its TOAST table, and with
@@ -1057,7 +1057,7 @@ The hub's log has the user of each role (`TRE session opened`). Remove that user
 `tre.allowedUsers`. Otherwise the next session can do the same again.
 
 If the line says `The cleanup failed`, it also says why. The container tries again by
-itself, within about a minute. To see the error at once, run the cleanup by hand with the
+itself, at the latest after a minute. To see the error at once, run the cleanup by hand with the
 command below. **That ends every research session,** also when the cleanup has succeeded by
 itself in the meantime. Their roles stay enabled, so programs can connect again.
 
@@ -1211,12 +1211,23 @@ These cases take more:
 | The login of every minute, while sessions may log in | 150 bytes each time, about 0.2 MB in a day |
 | The probes of start, liveness and readiness | About 0.5 to 0.8 KB each time, about 6 MB in a day |
 | A start, or the first try of a cleanup | About 40 KB, and 0.6 KB for each session role that is disabled or reset |
-| Each further try, while a cleanup fails | 1.7 KB, at most once a minute. Measured in one hour: 62 tries and 107 KB. By calculation 77 MB (74 MiB) in 30 days |
+| Each further try, while a cleanup fails | 1.7 KB, after pauses of 1, 2, 4 and so on up to 60 seconds. Measured in one hour: 62 tries and 107 KB. By calculation 77 MB (74 MiB) in 30 days |
 
 Postgres writes a line for every connection before it knows anything about it, so there is no
-way to try a login without one. The further tries turn the log of their own statements off,
-which are the same as those of the first try. Their connections and errors stay in the log.
-The attempts of clients to log in come on top, as always.
+way to try a login without one. The attempts of clients to log in come on top, as always.
+
+**What the audit log has of a cleanup.** Its statements are in two files, `end_sessions.sql`
+for step 1 and `reclaim_catalogs.sql` for step 2. The log gets the statements of each file in
+full the first time that the file runs in a cleanup, also when that is a later try because
+step 1 failed before. When a file runs again in the same cleanup, its statements are left
+out, also those that the earlier run did not reach because of an error. Its connection, and an
+error of Postgres, are in the log every time.
+
+What the container itself decides is not in the audit log, only in the pod log: that the size
+could not be read, that too much was left above the base, that the sessions could not be shut
+out, and when the next try comes. The command under **What the operator does** above shows
+these lines. After a restart of the container, add `--previous` to see those from before it.
+They are gone when the pod is deleted.
 
 ### Load data
 

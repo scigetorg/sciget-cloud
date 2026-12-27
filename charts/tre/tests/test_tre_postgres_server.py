@@ -41,6 +41,8 @@ fi
 all="$*"; file=${all##*/}
 echo "$file" >> "$STATE/ran"
 echo "$file ${PGOPTIONS:-in full}" >> "$STATE/options"
+[ ! -e "$STATE/$file-unreached" ] || { echo "psql: error: connection to server failed" >&2; exit 2; }
+[[ "$*" != *"--command=\\warn begun --file="* ]] || echo begun >&2
 [[ "$*" == *--set=ON_ERROR_STOP=1* ]] || exit 9
 [ ! -e "$STATE/$file-fails" ] || { echo "ERROR: $file" >&2; exit 3; }
 if [ -e "$STATE/$file-does" ]; then . "$STATE/$file-does"
@@ -459,6 +461,35 @@ class ServerTest(unittest.TestCase):
             self.assertIn("the shared catalogs grew from 1 to 65 MiB (limit 64 more). Ended every research session, 2 roles."
                           f" The cleanup failed. It is tried again in {pause} s, and nobody can log in until it succeeds: ERROR: reclaim_catalogs.sql", errors)  # fmt: skip
         self.assertEqual(errors.count("Ended every research session"), 5, "the first is that of the start")
+
+    def test_the_first_run_of_each_file_is_logged_in_full(self):
+        """Also when the file before it failed first. A run without a connection has not logged anything."""
+        self.script.write_text(self.script.read_text().replace("catalog_pause=60\n", "catalog_pause=1\n"))
+        process = self.start_open()
+        (self.state / "options").unlink()
+        end, reclaim = "end_sessions.sql", "reclaim_catalogs.sql"
+        for name in (f"{end}-fails", f"{reclaim}-unreached"):
+            (self.state / name).touch()
+        self.set_size(65)
+        self.wait_until_ran(end, end)
+        (self.state / f"{end}-fails").unlink()
+        self.wait_for_cleanups(1)
+        (self.state / f"{reclaim}-fails").touch()
+        (self.state / f"{reclaim}-unreached").unlink()
+        self.wait_for_cleanups(3)
+        (self.state / f"{reclaim}-fails").unlink()
+        self.wait_until_open()
+        quiet = "-c log_statement=none -c auto_explain.log_min_duration=-1"
+        runs = [run for run, _ in itertools.groupby((self.state / "options").read_text().splitlines())]
+        self.assertEqual(runs, [f"{end} in full", f"{end} {quiet}", f"{reclaim} in full", f"{reclaim} {quiet}"])
+        self.assertEqual((self.state / "options").read_text().count(f"{reclaim} in full"), 2)
+        # The next cleanup is another one.
+        (self.state / "options").unlink()
+        self.catalogs(65)
+        self.assertEqual((self.state / "options").read_text().splitlines(), [f"{end} in full", f"{reclaim} in full"])
+        errors = self.stop(process)
+        self.assertIn("nobody can log in until it succeeds: psql: error: connection to server failed", errors)
+        self.assertIn("nobody can log in until it succeeds: ERROR: reclaim_catalogs.sql", errors)
 
     def test_a_cleanup_that_leaves_the_space_has_failed(self):
         """Its script can succeed and still leave rows that are in use."""

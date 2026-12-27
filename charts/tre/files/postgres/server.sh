@@ -87,10 +87,22 @@ pass_stderr_on() {
   done
 }
 
-# Runs a file as the superuser, for at most this many seconds, and prints its output and errors.
+# Runs a file as the superuser, for at most this many seconds, and sets `answer` to its output and errors. The
+# audit log gets its statements in full the first time that it runs in a cleanup. The same ones again would fill
+# the log, so a later run leaves only its connection and its error. psql says "begun" when it has a connection:
+# a run without one has left no statement, and does not count.
 run_sql() {
-  timeout --kill-after=1 "$2" psql --no-psqlrc --quiet --tuples-only --no-align --set=ON_ERROR_STOP=1 \
-    --host=/var/run/postgresql --username=postgres --dbname=tre --file="$scripts/$1" 2>&1
+  local status=0 options=""
+  [[ "$logged" != *"$1"* ]] || options="-c log_statement=none -c auto_explain.log_min_duration=-1"
+  answer=$(PGOPTIONS=$options timeout --kill-after=1 "$2" psql --no-psqlrc --quiet --tuples-only --no-align \
+    --set=ON_ERROR_STOP=1 --host=/var/run/postgresql --username=postgres --dbname=tre \
+    --command='\warn begun' --file="$scripts/$1" 2>&1) || status=$?
+  if [[ "$answer" == begun* ]]; then
+    [ -n "$options" ] || logged+=" $1"
+    answer=${answer#begun}
+    answer=${answer#$'\n'}
+  fi
+  return "$status"
 }
 
 # The session roles with ALTER, GRANT or REVOKE in a statement in the newest of the audit log, most often
@@ -265,7 +277,7 @@ end_late_logins() {
 # and see what is left. Only a success ends with `due` empty, and only then does the door open. A failure of any
 # step has a pause after it, and one line in the pod log. A cleanup can fail for days, while a load is open.
 clean_up() {
-  local answer failed="" options=""
+  local answer="" failed=""
   now_cs
   if [ "$REPLY" -lt "$again" ]; then
     end_late_logins
@@ -281,14 +293,11 @@ clean_up() {
     say "$why, but no login shows that new research sessions are refused. So the server must stop"
     exit 1
   fi
-  # The statements of the first try are in the audit log. The same ones again would fill it.
-  [ "$rest" -eq 1 ] || options="-c log_statement=none -c auto_explain.log_min_duration=-1"
-  local -x PGOPTIONS=$options
   # Also at a start, when none is connected: this disables the roles, and the cleanup then takes the settings
   # away that they had made. Or these would be in the base, and more with each restart. Once is enough until a
   # login shows an open door: a role that the hub makes later cannot have logged in.
   if [ -z "$gone" ]; then
-    if ! answer=$(run_sql end_sessions.sql "$sql_limit"); then
+    if ! run_sql end_sessions.sql "$sql_limit"; then
       failed="the research sessions could not all be ended: ${answer//$'\n'/ }"
     else
       gone=$answer
@@ -298,11 +307,11 @@ clean_up() {
     say "$why, but $failed. Trying again in $rest s"
   else
     measure_catalogs || size=0
-    [ "$rest" -gt 1 ] ||
+    [[ "$logged" == *reclaim_catalogs.sql* ]] ||
       echo "no research session can log in until the shared catalogs are cleaned up. They have $size MiB now" >&2
     # The script fails when it finds that it had to leave old versions. Beyond that, the size decides.
     # This limit is more than all statements may take together. It is for a server that does not answer.
-    if ! answer=$(run_sql reclaim_catalogs.sql $((600 + 4 * size))); then failed=yes
+    if ! run_sql reclaim_catalogs.sql $((600 + 4 * size)); then failed=yes
     elif ! measure_catalogs; then failed=yes answer="their size cannot be read"
     elif [ -n "$base" ] && [ $((size - base)) -ge "$catalog_left" ]; then
       failed=yes answer="$size MiB are left, with a base of $base MiB"
@@ -319,7 +328,7 @@ clean_up() {
     again=$((REPLY + rest * 100))
     longer
   else
-    base=${base:-$size} due="" gone="" again=0 rest=1
+    base=${base:-$size} due="" gone="" logged="" again=0 rest=1
   fi
 }
 
@@ -328,7 +337,7 @@ watch_catalogs() {
   # A cleanup is due at the start. The restart has ended every transaction, so what is left then is the base for
   # as long as this runs.
   local size base="" due=due why="the database has started, and the shared catalogs are cleaned up first"
-  local opened="" seen="" moved="" gone="" unread=0 rest=1 again=0 watch=$BASHPID
+  local opened="" seen="" moved="" gone="" logged="" unread=0 rest=1 again=0 watch=$BASHPID
   # Not for a command in a subshell, whose failure is dealt with here.
   trap '[ "$BASHPID" != "$watch" ] || say "the watch over the shared catalogs failed in line $LINENO"' ERR
   # Postgres and the main loop have it.
@@ -343,7 +352,7 @@ watch_catalogs() {
         unread=0
         if [ $((size - base)) -ge "$catalog_growth" ]; then
           why="the shared catalogs grew from $base to $size MiB (limit $catalog_growth more)"
-          due=due gone="" rest=1 again=0
+          due=due gone="" logged="" rest=1 again=0
         fi
       fi
     fi
