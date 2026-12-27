@@ -343,9 +343,15 @@ def rows_of(database, sql):
     return [json.loads(line) for line in lines_of(database, f"SELECT to_jsonb(found) FROM ({sql}) found")]
 
 
+def only(found):
+    """The one line or row of an answer. While a restore goes on a table can be there already and still be empty, so `until` asks again."""
+    if len(found) != 1:
+        raise Stopped(f"the database gave {len(found)} lines where there is always one")
+    return found[0]
+
+
 def one_of(database, sql):
-    [line] = lines_of(database, sql)
-    return line
+    return only(lines_of(database, sql))
 
 
 def audit_log_of(marker, since=None):
@@ -653,7 +659,7 @@ class Airlock:
 
     def standing(self, name):
         """(whether the export with this id has an approval that a rejection withdraws, its state), both of one moment."""
-        [found] = rows_of("records", f"SELECT may_withdraw, state FROM airlock.export_state WHERE id = '{name}'")
+        found = only(rows_of("records", f"SELECT may_withdraw, state FROM airlock.export_state WHERE id = '{name}'"))
         return found["may_withdraw"], found["state"]
 
     def would_deliver(self, name):

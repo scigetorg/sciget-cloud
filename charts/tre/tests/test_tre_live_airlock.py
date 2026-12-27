@@ -1922,6 +1922,14 @@ class AskTest(unittest.TestCase):
 
         return mock.patch.object(live_check.subprocess, "run", run)
 
+    def test_a_table_that_a_restore_has_not_filled_yet(self):
+        """It is asked again: an empty table there says nothing about the airlock."""
+        test = live_airlock.Test.__new__(live_airlock.Test)
+        for ask, line, wanted in ((self.airlock.generation, "2|t", (2, True)),
+                                  (lambda: self.airlock.standing("x"), '{"may_withdraw": true, "state": "approved"}', (True, "approved"))):  # fmt: skip
+            with self.subTest(wanted), self.answers((0, "", ""), (0, f"{line}\n", "")), mock.patch.object(live_airlock.time, "sleep"):
+                self.assertEqual(test.until("the records are restored", ask), wanted)
+
     def test_the_login_of_a_run(self):
         """That of the pod that has this execution, and of no other one: it goes into the program of the next run."""
         execution, other = "a" * 32, "b" * 32
