@@ -911,12 +911,12 @@ def a_lost_lock():
                     real(records, tre, proof)
 
                 first.executions.start = start
-                before = len(PASSWORDS)
+                known = len(PASSWORDS)
                 error = raised(first.run_once)
                 execution = execution_of(export)
                 check(f"{what}: the pass ends at the proof", isinstance(error, psycopg2.OperationalError) and len(proofs) == number, (type(error).__name__, len(proofs)))
                 check(f"{what}: {'no role' if number == 1 else 'both roles'} and no Job", (roles_ever(execution), cluster.posted) == ([0, 2][number - 1], []), roles_ever(execution))
-                check(f"{what}: the password of each role is noted, without a Job that has it", len(PASSWORDS) - before == [0, 2][number - 1] and not cluster.asked, len(PASSWORDS) - before)
+                check(f"{what}: the password of each role is noted, without a Job that has it", len(PASSWORDS) - known == [0, 2][number - 1] and not cluster.asked, len(PASSWORDS) - known)
                 if loads:
                     stack.enter_context(load())
                 passes(second)

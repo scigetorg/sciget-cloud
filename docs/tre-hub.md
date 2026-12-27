@@ -1208,7 +1208,8 @@ What the script does in the cluster:
   pass every check of what must be refused, before a program is sent as either. When the controller is missing or
   drains at that moment, that is a `FAIL`.
 - With `--airlock` it reads the names of all Secrets, and never their content, and asks the API server for each of
-  them, and for the log of each pod, whether the controller may read it.
+  them, and for the log of each pod, whether the controller may read it, and for each pod whether it may run a
+  command in it.
 - With the airlock on, it inserts submissions as the session and rolls each back, so
   nothing is submitted. It uses up the budget of all sessions on purpose, and waits until
   the controller has set it back: for up to two minutes nobody can submit. When the

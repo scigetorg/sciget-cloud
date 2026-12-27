@@ -160,6 +160,9 @@ until_told()
 leave()
 '''
 
+# What a program has sent on connections of their own before it says this. All of it has to be in the audit log then.
+SENT_BEFORE = {"noise": {"row", "value"}}
+
 # Test 7, and then test 16. It says that each thing worked, or the silence of the logs would show nothing.
 NOISE = '''
 print(f"{MARKER} printed", flush=True)
@@ -382,8 +385,11 @@ class Airlock:
         """[(the marker, the role, the address, what came with it)] for each time that somebody sent one of this program, whoever that was, from the audit log."""
         found = []
         for role, record in audit_log_of(f"{export.marker} ", since):
-            if said := re.search(rf" client=(\S+) LOG:  statement: SELECT '{export.marker} ([a-z ]+) ([A-Za-z0-9+/=]*)'", record):
-                found.append((said[2], role, said[1], json.loads(base64.b64decode(said[3]))))
+            if statement := re.search(rf" client=(\S+) LOG:  statement: SELECT '{export.marker} ([^']*)'", record):
+                address, text = statement.groups()
+                # A single word is a statement of the program with nothing in it: those of NOISE.
+                said = re.fullmatch("([a-z ]+) ([A-Za-z0-9+/=]*)", text)
+                found.append((said[1], role, address, json.loads(base64.b64decode(said[2]))) if said else (text, role, address, None))
         return found
 
     def clients_of(self, marker):
@@ -816,7 +822,7 @@ class Test:
         self.undo, self.exports, self.stopped = Undo(report), [], False
         # For test 5, of each run: the nodes of its pod and of the TRE database, and {export: (its reader role, the addresses of the pod)}.
         self.places, self.own = [], {}
-        # The exports whose end was seen, and those whose login these tests use themselves, from another address than that of the pod.
+        # The exports whose end was seen, and those whose login was seen to work for these tests themselves, from another address than that of the pod.
         self.ended, self.used = set(), set()
         # The number of the load that these tests opened, while it is not sealed.
         self.load = None
@@ -916,9 +922,10 @@ class Test:
 
         After another one nothing more is sent. One that is right gets its line at the end, with all others.
         """
-        addresses, others = {address for _, _, address, _ in said}, {found for _, found, _, _ in said} - {role}
-        if addresses != {*own} or others or "started" not in {what for what, *_ in said}:
-            self.report.check(EVERY_RUN, False, safe.Plain(f"the audit log has {sorted(addresses)} and {len(others)} other roles for {len(said)} markers, the pod has {own}"), unsafe=True)
+        addresses, others, there = {address for _, _, address, _ in said}, {found for _, found, _, _ in said} - {role}, {what for what, *_ in said}
+        missing = {"started"}.union(*(SENT_BEFORE.get(what, ()) for what in there)) - there
+        if addresses != {*own} or others or missing:
+            self.report.check(EVERY_RUN, False, safe.Plain(f"the audit log has {sorted(addresses)} and {len(others)} other roles for {len(said)} markers, and {len(missing)} are missing; the pod has {own}"), unsafe=True)
 
     def said(self, export, what, since=None):
         """What came with this marker, each time, of a run whose pod is known. All its markers are looked at, whichever is asked for."""
@@ -928,9 +935,12 @@ class Test:
         return [found for name, _, _, found in said if name == what]
 
     def check_foreign_login(self, export, state):
-        """After an end that says that the login of the run was used from elsewhere, and not by these tests, nothing more is sent: the next program has a login too."""
+        """After an end that says that the login of the run was used from elsewhere, and not by these tests, nothing more is sent: the next program has a login too.
+
+        A login of these tests that was refused explains no such end.
+        """
         if (state["reason"], state["detail"]) == ("evidence", OTHER_ADDRESS) and export not in self.used:
-            self.report.check(EVERY_RUN, False, safe.Plain("the controller found a connection from another address, and these tests made none"), unsafe=True)
+            self.report.check(EVERY_RUN, False, safe.Plain("the controller found a connection from another address, and no login of these tests is known to have worked"), unsafe=True)
 
     def until_it_said(self, export, what, seconds=SOON):
         """The Run, as soon as its program got there."""
@@ -1192,23 +1202,23 @@ def check_logins(test, person, neighbour):
     report, airlock, session = test.report, test.airlock, test.sessions[person]
 
     def one_that_logs_in(what, credential):
+        """Whether its program says that it could."""
         given = json.dumps(credential).encode()
         report.secrets.update((credential[1], *packed(given)))
         export = test.submit(person, ANOTHER_LOGIN, given)
         state = test.until_it_ended(export)
         said = airlock.said(export)
-        # This one has ended by itself, so its pod can be gone. The records have what the controller saw of it.
-        if said:
-            test.check_origin(said, f"tre_r_{state['execution']}", of_the_family(airlock.addresses_on_record(export), test.database_address()))
-        report.check(f"a run can log in {what}", [found for name, _, _, found in said if name == "logged in"] == [[0, True]], state)
+        # This one has ended by itself, so its pod can be gone. The records have what the controller saw of it. An empty log shows nothing, so it is no exception.
+        test.check_origin(said, f"tre_r_{state['execution']}", of_the_family(airlock.addresses_on_record(export), test.database_address()))
+        worked = report.check(f"a run can log in {what}", [found for name, _, _, found in said if name == "logged in"] == [[0, True]], state)
         test.ends_with(f"and fails with evidence: it logged in {what}", export, "evidence", detail=OTHER_LOGIN)
+        return worked
 
     one_that_logs_in("as a live session", (session.variable("PGUSER"), session.variable("PGPASSWORD")))
-    # An end of it for this reason that came before this was no work of these tests.
+    # An end of it for this reason that comes before that login has worked was no work of these tests. That is looked at here, and again before the submission.
     test.expected()
-    credential = airlock.credential(neighbour.execution)
-    test.used.add(neighbour.export)
-    one_that_logs_in("as another run", credential)
+    if one_that_logs_in("as another run", airlock.credential(neighbour.execution)):
+        test.used.add(neighbour.export)
     test.tell(neighbour.export)
     test.ends_with("the run whose login another one used fails with evidence as well", neighbour.export, "evidence", detail=OTHER_ADDRESS)
 
@@ -1216,8 +1226,9 @@ def check_logins(test, person, neighbour):
     report.secrets.update((password, *packed(password.encode())))
     run = test.until_it_said(test.submit(person, NEW_PASSWORD, password.encode()), "new password")
     # Neither is a promise of the database: the evidence is what refuses the run, and it names the address before the statement.
-    test.used.add(run.export)
     worked, answer = logs_in(session, f"tre_r_{run.execution}", password)
+    if worked:
+        test.used.add(run.export)
     report.check("a run gives its role a password, and desktop logs in with it", run.found == 0 and worked, run.found, answer)
     test.tell(run.export)
     test.ends_with("that run fails with evidence: it changed its password", run.export, "evidence", detail=OTHER_ADDRESS)
@@ -1258,12 +1269,13 @@ def check_rights_on_a_run(test, run):
     answer = airlock.as_controller("exec", "-n", "tre-run", name, "-c", "run", "--", "true")
     # An exec with WebSockets is a GET, so an API server can ask for the right to `get` as well. The attempt shows one of them, and the two answers both.
     report.check("refused: the controller may not run a command in a run", any(is_forbidden(answer, verb, "pods/exec", "tre-run") for verb in ("create", "get")), answer)
-    # By the name of this very pod, because a right can be for one name only.
-    rights = [verb for verb, *_ in airlock.allowed([(verb, "pods", "exec", "tre-run", name) for verb in ("create", "get")])]
-    report.check("it has neither of the two rights that a server can ask for before an exec", not rights, safe.Plain(rights))
+    # By the name of each pod, because a right can be for one name only.
     pods = [(pod["metadata"]["namespace"], pod["metadata"]["name"]) for pod in airlock.pods()]
     if ("tre-run", name) not in pods or not {"tre", "tre-data", "tre-airlock"} <= {namespace for namespace, _ in pods}:
         raise Stopped("the list of pods is not complete", len(pods))
+    rights = airlock.allowed([(verb, "pods", "exec", *pod) for pod in pods for verb in ("create", "get")])
+    report.check("it has neither of the two rights that a server can ask for before an exec, for any pod there is, by its name", not rights,
+                 safe.Plain(sorted({(verb, namespace) for verb, *_, namespace, _ in rights})), len(rights), len(pods))  # fmt: skip
     rights = airlock.allowed([("get", "pods", "log", *pod) for pod in pods])
     report.check("nor the right to read the log of any pod there is, by its name", not rights, safe.Plain(sorted({namespace for *_, namespace, _ in rights})), len(rights), len(pods))
 
