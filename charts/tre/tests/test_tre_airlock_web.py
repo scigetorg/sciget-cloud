@@ -252,13 +252,13 @@ class LiveTestsTest(PageTest):
         super().setUp()
         self.people = live_page.People(urlsplit(ORIGIN).netloc, urlsplit(HUB).netloc, dict.fromkeys(live_page.ROLES, "c"), "alice", "bob")
         self.people.names["reviewer2"] = "carol"
-        self.people.outputs = {OF_ALICE: {"counts-1.csv": b"group,n\nsome,21\n"}}
+        self.people.outputs = {OF_ALICE: {"counts-1.csv": b"group,n\nsome,21\n"}, "another": {"counts-2.csv": b"group,n\nother,34\n"}, "failed": {"x-3.csv": b"group,n\na,3\n"}}
         self.people.tokens = {role: self.token(name) for role, name in self.people.names.items()}
 
     def told(self, role, method, path, person, **given):
         reply = self.ask(method, path, person, **given)
         answer = live_page.answer_of(reply.code, [*reply.headers.get_all()], reply.body)
-        return answer, not self.people.is_own_view(role, method, path, answer.status) and self.people.has_too_much(role, answer)
+        return answer, self.people.has_too_much(role, answer, self.people.own_view(role, method, path, answer.status))
 
     def test_no_answer_of_the_page_has_too_much_for_them(self):
         """Whatever they ask for, with their login and after it, before and after a decision."""
@@ -267,7 +267,8 @@ class LiveTestsTest(PageTest):
                                       for end in ("", "/reject", "/approve", "/files/1")))  # fmt: skip
         for is_decided in (False, True):
             self.open_view("bob"), self.open_view("carol")
-            self.people.of_role = {VIEW: "reviewer", VIEW_OF_CAROL: "reviewer2"}
+            code = BUNDLE.code.decode()
+            self.people.views = {VIEW: ("reviewer", OF_ALICE, code), VIEW_OF_CAROL: ("reviewer2", OF_ALICE, code)}
             if is_decided:
                 self.assertEqual(self.reject(reason=f"{self.people.sign} {REASON}").code, 303)
                 self.records.fails["reject"] = store.Refused()
@@ -279,7 +280,7 @@ class LiveTestsTest(PageTest):
                         answer, told = self.told(role, method, path, person, **given)
                         self.assertFalse(told)
                         seen.add(answer.status)
-                        own += self.people.is_own_view(role, method, path, answer.status)
+                        own += self.people.own_view(role, method, path, answer.status) is not None
         self.assertLessEqual({200, 302, 303, 400, 403, 404, 409}, seen)
         # The view, and the refused decision, of each of the two reviewers, twice.
         self.assertEqual(own, 8)

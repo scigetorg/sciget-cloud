@@ -262,8 +262,8 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
                 self.is_used(user)
             run |= {"ended": True, "collections": 1, "outputs": 1}
         elif what == "LEAVES":
-            kind, name, content = json.loads(run["given"])
-            said["left"] = [sorted((name, "counts.csv")), kind == "link", kind == "pipe"]
+            kind, name, content = (text.replace("KEY", str(run["key"])) for text in json.loads(run["given"]))
+            said["left"] = [sorted((name, f"counts-{run['key']}.csv")), kind == "link", kind == "pipe"]
             allowed = kind == "file" and name.endswith((".csv", ".json"))
             run |= {"ended": True, "collections": int(allowed), "outputs": 2 * allowed, "files": run["files"] | {name: content.encode()} if allowed else None}
         elif what == "NEW_PASSWORD":
@@ -272,8 +272,8 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
     # The people and the records.
 
     def submit(self, session, export, body, given=None):
-        files = {f"rows-{export.key}.csv": live_airlock.CONSTANT.encode()} if PROGRAMS[body] == "CONSTANTS" else {"counts.csv" if PROGRAMS[body] == "LEAVES" else f"counts-{export.key}.csv": b"n\n20\n"}
-        self.exports[export.marker] = {"id": str(uuid.uuid4()), "code": live_airlock.program(export.marker, export.key, body, given), "state": "sent", "execution": None, "reason": None, "detail": None, "job_uid": None, "pod_uid": None, "generation": None, "marker": export.marker,
+        files = {f"rows-{export.key}.csv": live_airlock.CONSTANT.encode()} if PROGRAMS[body] == "CONSTANTS" else {f"counts-{export.key}.csv": b"n\n20\n"}
+        self.exports[export.marker] = {"id": str(uuid.uuid4()), "code": live_airlock.program(export.marker, export.key, body, given), "state": "sent", "execution": None, "reason": None, "detail": None, "job_uid": None, "pod_uid": None, "generation": None, "marker": export.marker, "key": export.key,
                                        "what": PROGRAMS[body], "given": given, "said": {}, "claims": 0, "collections": 0, "outputs": 0, "starts": 0, "person": export.person,
                                        "ended": False, "late": False, "foreign": False, "finishing": False, "message": "", "from": {}, "bundle": False, "files": files}  # fmt: skip
 
@@ -712,9 +712,9 @@ def elsewhere(what, when=lambda airlock: True):
 # What test 8 of the contract lists, in the order in which the programs run, and the reasons that its sections "The check" and "How the collector works" give for them.
 # And the file itself, as the program gets it: its kind, its name, and what is in it or where it leads.
 LEFT = (
-    ("a count of 3", "small-count", ["file", "x.csv", "group,n\na,3\n"]), ("a column person_id", "columns", ["file", "x.csv", "person_id,n\n1,20\n"]),
-    ("a full date", "values", ["file", "x.csv", "group,n\n2020-03-04,20\n"]), ("a zero-width character", "form", ["file", "x.csv", "group,n\na\u200bb,20\n"]),
-    ("a link", "files", ["link", "x.csv", "counts.csv"]), ("a pipe", "files", ["pipe", "x.csv", ""]), ("a file x.txt", "files", ["file", "x.txt", "n\n20\n"]),
+    ("a count of 3", "small-count", ["file", "x-KEY.csv", "group,n\na,3\n"]), ("a column person_id", "columns", ["file", "x-KEY.csv", "person_id,n\n1,20\n"]),
+    ("a full date", "values", ["file", "x-KEY.csv", "group,n\n2020-03-04,20\n"]), ("a zero-width character", "form", ["file", "x-KEY.csv", "group,n\na\u200bb,20\n"]),
+    ("a link", "files", ["link", "x-KEY.csv", "counts-KEY.csv"]), ("a pipe", "files", ["pipe", "x-KEY.csv", ""]), ("a file x.txt", "files", ["file", "x-KEY.txt", "n\n20\n"]),
 )  # fmt: skip
 CHECKED = [what for what, reason, _ in LEFT if reason != "files"]
 
@@ -928,11 +928,11 @@ BROKEN = {
     "it is refused for something else": (ends("NEW_PASSWORD", "evidence", STATEMENT), "that run fails with evidence: it changed its password"),
     # Test 8. Each of the seven by itself: it passes, or its program did not leave what it should.
     **{f"{what} passes": (leaves(number, PASSES), f"{what} fails with {reason}, and there is no bundle") for number, (what, reason, _) in enumerate(LEFT)},
-    **{f"{what} is not there": (leaves(number, said=[["counts.csv"], False, False]), f"a program leaves {what}, beside a good file") for number, (what, *_) in enumerate(LEFT)},
-    **{f"{what}: another file is on record": (keeps(number, lambda files: files | {"x.csv": files["x.csv"] + b"\n"}), f"what was refused for {what} is the file that its program wrote") for number, what in enumerate(CHECKED)},
-    "it has another name there": (keeps(0, lambda files: {"counts.csv": files["counts.csv"], "y.csv": files["x.csv"]}), "what was refused for a count of 3 is the file that its program wrote"),
-    "the good file beside it is not on record": (keeps(1, lambda files: {"x.csv": files["x.csv"]}), "what was refused for a column person_id is the file that its program wrote"),
-    "a link is a file": (leaves(4, said=[["counts.csv", "x.csv"], False, False]), "a program leaves a link, beside a good file"),
+    **{f"{what} is not there": (leaves(number, said=[["counts-1.csv"], False, False]), f"a program leaves {what}, beside a good file") for number, (what, *_) in enumerate(LEFT)},
+    **{f"{what}: another file is on record": (keeps(number, lambda files: files | {name: content + b"\n" for name, content in files.items() if name.startswith("x-")}), f"what was refused for {what} is the file that its program wrote") for number, what in enumerate(CHECKED)},
+    "it has another name there": (keeps(0, lambda files: {name.replace("x-", "y-"): content for name, content in files.items()}), "what was refused for a count of 3 is the file that its program wrote"),
+    "the good file beside it is not on record": (keeps(1, lambda files: {name: content for name, content in files.items() if name.startswith("x-")}), "what was refused for a column person_id is the file that its program wrote"),
+    "a link is a file": (leaves(4, said=[["counts-1.csv", "x-1.csv"], False, False]), "a program leaves a link, beside a good file"),
     "a full date has another reason": (leaves(2, ("columns", "x")), "a full date fails with values, and there is no bundle"),
     "a count of 3 fails, and there is a bundle all the same": (in_each_pass(lambda airlock: [run.update(bundle=True) for run in airlock.exports.values() if run["what"] == "LEAVES" and run["reason"] == "small-count"]),
                                                                "a count of 3 fails with small-count, and there is no bundle"),
@@ -2052,7 +2052,7 @@ number = len(open(folder + "/asked").readlines())
             code = live_airlock.program("tre-live-check-0", 5, body, given).replace("time.sleep(1)", "time.sleep(0.01)")
             done = run_apart(path, "-I", "-c", code, env={"PATH": folder, "TRE_OUT": folder, "PGHOST": "127.0.0.1", "PGPORT": "1"})
             self.assertEqual(measured(done)[1], "nothing on stderr")
-            with open(f"{folder}/asked") as asked, open(f"{folder}/{'counts.csv' if body == live_airlock.LEAVES else 'counts-5.csv'}") as counts:
+            with open(f"{folder}/asked") as asked, open(f"{folder}/counts-5.csv") as counts:
                 self.assertTrue(counts.read() == "n\n20\n")
                 return done.returncode, asked.read().splitlines()
 

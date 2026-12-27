@@ -1250,6 +1250,8 @@ A failure stops no other check, except in these cases:
   answer 200 counts, not an address that looks like it and not an attempt that was refused. The line says which views are there. A login or a
   name of a file in what the log does have is a `FAIL` all the same. A log that cannot be read is a `FAIL`. Without `--page` nobody reads an
   export, and it is `NOT SHOWN`.
+- The log of the page is lost, for example with a pod that was replaced: a log that cannot be read is a `FAIL`, one that lacks a request with
+  a login makes "no login is in that log" `NOT SHOWN`, and one that also lacks the last request, which has no login, is a `FAIL` of its form.
 - Nothing proves that the certificate which the page serves was asked for after its namespace had the label `restricted`: live test 20 is
   `NOT SHOWN`. The script compares the certificate with the requests of cert-manager, and the time of its request with the one
   that the API server has for the label. That time can be too late, for example after another change of the labels, and never too early. Both

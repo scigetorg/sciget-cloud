@@ -206,6 +206,53 @@ def only_during_a_change(change):
     return apply
 
 
+def once_after_the_logout(before=lambda airlock: None, more=lambda airlock: ""):
+    """The first list that the second reviewer asks for while their login ends has a row that is not theirs, or another text, and the next ones are right."""
+    def apply(airlock):
+        sync, own, change, asked = airlock.sync, airlock.page.own, airlock.page.change, []
+
+        def ends_soon(text):
+            if text.startswith("Now log "):
+                asked.append(None)
+                before(airlock)
+            else:
+                sync(text)
+
+        def rows(person):
+            if person != SECOND_REVIEWER or len(asked) != 1:
+                return own(person)
+            asked.append(None)
+            airlock.page.log_out(person)
+            return own(person) if more(airlock) else [row(airlock, next(iter(airlock.page.runs().values())))]
+
+        def answers(answer, name, method, path):
+            answer = change(answer, name, method, path)
+            is_it = len(asked) == 2 and name == SECOND_REVIEWER
+            asked.extend([None] if is_it else [])
+            return answer._replace(text=answer.text + more(airlock)) if is_it else answer
+
+        airlock.sync, airlock.page.own, airlock.page.change = ends_soon, rows, answers
+
+    return apply
+
+
+def file_of_a_failed_run(airlock):
+    return next(name for run in airlock.exports.values() if run["what"] == "LEAVES" and run["files"] for name in run["files"])
+
+
+def the_records_fail_once(airlock):
+    """At the next question, which comes after the next answer of the page."""
+    real, failed = airlock.ids, []
+
+    def ids(exports):
+        if not failed:
+            failed.append(None)
+            raise live_airlock.Stopped("the records")
+        return real(exports)
+
+    airlock.ids = ids
+
+
 def in_the_list_of_a_reviewer(text):
     return on_page(lambda page: page.replace("<h2>For review</h2>", f"<h2>For review</h2>{text}"), "/exports", REVIEWER)
 
@@ -406,6 +453,9 @@ BROKEN = LOGINS | {
         ("the refusal of an export of this hour", f"/exports/{ID}", ".*", 404), ("the list", "/exports", REVIEWER, 200))
        for how, text in (("", "group,n\na,3\n"), (" as JSON", json.dumps("group,n\na,3\n")), (" as base64", base64.b64encode(b"group,n\na,3\n").decode()))},
     # Test 11.
+    **{f"{where} has an output of a run that failed{how}": (tells(more, method, path, who, status), TOLD) for where, method, path, who, status in (
+        ("a view", "GET", f"/views/{ID}", REVIEWER, 200), ("a decision that comes too late, with the view,", "POST", f"/views/{ID}/reject", SECOND_REVIEWER, 409))
+       for how, more in ((", in its text", {"text": "group,n\na,3\n"}), (", in a header", {"headers": "\nX-Y: " + json.dumps("group,n\na,3\n")}))},
     "a review by a person who is no reviewer: the refusal has the name of a file": (tells({"text": "x.csv"}, "POST", f"/reviews/{ID}", USER), TOLD),
     "the view of a reviewer, for the requester: the refusal has a value of an output": (tells({"text": live_airlock.GROUPS[0]}, "GET", f"/views/{ID}", USER), TOLD),
     "a review by the reviewer who is the requester: the refusal has a hash": (tells({"text": "0a" * 32}, "POST", f"/reviews/{ID}", REVIEWER), TOLD),
@@ -438,6 +488,9 @@ BROKEN = LOGINS | {
     "a decision is taken after the logout": (logs_nobody_out, "a decision after the login was revoked is refused, and it is not on record"),
     "an export stays in review": (instead("state", lambda state, *_: state | {"state": "in review"} if state and state["state"] == "rejected" and state["reason"] is None else state,
                                           lambda airlock: len(airlock.page.decisions) == 3), "every export of these tests is decided"),
+    # Lists that these tests need for something else.
+    "an export is in the list of somebody else, only while their login ends": (once_after_the_logout(), LOOKS),
+    "the name of a file is in an answer after which the records fail once": (once_after_the_logout(the_records_fail_once, file_of_a_failed_run), TOLD),
     # Test 13.
     **{f"{what}: {whose}": (shows("statements", change), STATEMENTS + whose) for whose in ("the program with constants", "the probe") for what, change in {
         "the page has one statement less": lambda found: found[:-1], "it has another order": lambda found: found[::-1], "a line break is a space": lambda found: [text.replace("\n", " ") for text in found]}.items()},
@@ -445,7 +498,7 @@ BROKEN = LOGINS | {
 # Test 7, with the requests that read exports.
 BROKEN |= {
     **{f"a URL has the name of a file: {whose}": (names_in_the_ingress(what, writes), INGRESS) for whose, what, writes in (
-        ("the program with constants", "CONSTANTS", ".*"), ("the probe", "PROBES", ".*"), ("and the log lacks the refusals", "CONSTANTS", "[23]..|None"), ("and the log lacks the views", "PROBES", "404"))},
+        ("the program with constants", "CONSTANTS", ".*"), ("the probe", "PROBES", ".*"), ("a run that failed", "LEAVES", ".*"), ("and the log lacks the refusals", "CONSTANTS", "[23]..|None"), ("and the log lacks the views", "PROBES", "404"))},
     "a line with the name of a file is gone when the log is read again": (first_read("ingress_log", lambda airlock: f"/x/{next(name for run in airlock.exports.values() if run['what'] == 'CONSTANTS' for name in run['files'])}", "/views/"), INGRESS),
     "a line of the page with a query is gone when the log is read again": (first_read("page_log", lambda _: "2030-01-01 10:00:00,000 INFO request answered: GET /x?y=z", "/live-check-"), whole.PAGE_LOG),
     # Of several pods, one is not read.
@@ -703,6 +756,82 @@ class LivePageTest(whole.Base):
         # A requester has no such section.
         self.assertNotEqual(people.has_too_much("requester", live_page.Answer(200, None, section(good).replace(name("status 1"), ""))), [])
 
+    def test_a_view_has_nothing_of_another_export(self):
+        """Beside everything that its own export has. In each answer that shows it."""
+        view, small = str(uuid.uuid4()), b"n\n20\n"
+        people = people_of(USER)
+        people.outputs = {"own": {"rows-7.csv": live_airlock.CONSTANT.encode()}, "another": {"rows-8.csv": b"label,n\nsome,21\n", "counts-8.csv": small}, "failed": {"x-9.csv": b"group,n\na,3\n", "counts-9.csv": small}}
+        people.views = {view: ("reviewer", "own", f"write({small.decode()!r})\nwrite({live_airlock.CONSTANT!r})")}
+        page = f"rows-7.csv {live_airlock.CONSTANT} {'0a' * 32} 10:41 12 bytes n 20 {people.sign}"
+        for path, method, status in ((f"/views/{view}", "GET", 200), (f"/views/{view}/reject", "POST", 400), (f"/views/{view}/reject", "POST", 409)):
+            shown = people.own_view("reviewer", method, path, status)
+            self.assertEqual((shown, people.has_too_much("reviewer", live_page.Answer(status, None, page), shown)), (view, []))
+            for what, more in (("the name of a file", "x-9.csv"), ("the name of a file", "counts-9.csv"), ("the name of a file", "rows-8.csv"), ("a value of an output", "group,n\na,3"), ("a value of an output", "label n some 21"),
+                               ("a value of an output", b"group,n\na,3\n".hex()), ("a value of an output", json.dumps("group,n\na,3\n"))):  # fmt: skip
+                for answer in (live_page.Answer(status, None, f"{page}\n{more}"), live_page.Answer(status, None, page, f"X-Y: {more}")):
+                    with self.subTest(status=status, more=more, header=answer.headers):
+                        self.assertEqual(people.has_too_much("reviewer", answer, shown), [what])
+        # The same for the view of an export whose program and outputs have nothing of them.
+        people.views[view] = ("reviewer", "failed", "")
+        self.assertEqual(people.has_too_much("reviewer", live_page.Answer(200, None, live_airlock.GROUPS[1]), view), ["a value of an output"])
+
+    def test_a_list_that_is_asked_for_the_token_of_a_form(self):
+        """It has an export of this hour, and every other list is right."""
+        real, asks = live_page.People.token, []
+
+        def token(*given):
+            asks.append(None)
+            try:
+                return real(*given)
+            finally:
+                asks.pop()
+
+        def change(airlock):
+            good = airlock.page.own
+            shows_at_once(lambda state: True)(airlock)
+            bad = airlock.page.own
+            airlock.page.own = lambda person: (bad if asks else good)(person)
+
+        with mock.patch.object(live_page.People, "token", token):
+            status, lines, _ = self.check(change)
+        self.assertEqual((status, name_of_stop(lines)), (1, LOOKS))
+
+    def test_every_list_is_compared_with_the_records(self):
+        """Whatever it was asked for. Only the three that say who is logged in come before there are any exports of these tests."""
+        compared, real = [], live_page.People.compare
+        with mock.patch.object(live_page.People, "compare", lambda people, *given: compared.append(given) or real(people, *given)):
+            status, _, airlock = self.check()
+        lists = [request for request in airlock.cluster.requests if request == (fake_page.DOMAIN, "GET", "/exports", 200)]
+        self.assertEqual((status, len(compared)), (0, len(lists) - 3))
+
+    def test_an_answer_is_searched_also_when_the_records_fail_after_it(self):
+        """At once for what is known. For the rest with the next answer: none is dropped."""
+        people = people_of(USER)
+        told = []
+        people.report = SimpleNamespace(secrets=set(), check=lambda what, passed, *_, **__: told.append(what))
+        people.test, people.airlock = SimpleNamespace(exports=[1]), mock.Mock()
+        people.outputs = {"known": {"x-1.csv": b"group,n\na,3\n"}}
+        people.airlock.ids.side_effect = live_airlock.Stopped("the records")
+        for text, found in (("group a: n, a, 3 and group, n, a, 3", [TOLD]), ("some, 21", [])):
+            told.clear()
+            people.unsearched.clear()
+            with self.assertRaises(live_airlock.Stopped):
+                people.received("requester", "GET", "/exports", live_page.Answer(302, "/", text))
+            self.assertEqual(told, found)
+        # The one before it could not be looked for in full.
+        for failing in ("ids", "files_of"):
+            people.airlock = mock.Mock(**{"ids.return_value": {"known", "new"}, "files_of.return_value": {"new": {"x-2.csv": b"some,21\n"}}})
+            people.outputs.pop("new", None)
+            people.unsearched.clear()
+            told.clear()
+            getattr(people.airlock, failing).side_effect = live_airlock.Stopped("the records")
+            with self.assertRaises(live_airlock.Stopped):
+                people.received("requester", "GET", "/exports", live_page.Answer(200, None, "some, 21"))
+            self.assertEqual(told, [])
+            getattr(people.airlock, failing).side_effect = None
+            people.received("requester", "GET", "/exports", live_page.Answer(302, "/", ""))
+            self.assertEqual((told, people.unsearched), ([TOLD], []))
+
     def test_only_the_view_of_the_one_who_opened_it_has_everything(self):
         """In the three answers in which the page shows it. Every other answer is searched, also for the same person."""
         view, other = str(uuid.uuid4()), str(uuid.uuid4())
@@ -710,10 +839,10 @@ class LivePageTest(whole.Base):
         paths = [f"{path}{end}" for path in (f"/views/{view}", f"/views/{other}", f"/exports/{view}", f"/reviews/{view}") for end in ("", "/reject", "/approve", "/files/1")]
         for role, method, path, status in itertools.product(live_page.ROLES, ("GET", "POST"), paths, (200, 303, 400, 403, 404, 409, 500)):
             people = people_of(USER)
-            people.of_role = {view: "reviewer", other: "reviewer2"}
+            people.views = {view: ("reviewer", "an export", ""), other: ("reviewer2", "an export", "")}
             with self.subTest(role=role, method=method, path=path, status=status):
                 is_own = (method, path, status) in shown if role == "reviewer" else role == "reviewer2" and (method, path.replace(other, view), status) in shown and other in path
-                self.assertEqual(people.is_own_view(role, method, path, status), is_own)
+                self.assertEqual(people.own_view(role, method, path, status), (view if role == "reviewer" else other) if is_own else None)
 
     def test_the_next_hour_is_another_one(self):
         """Also when it is seen at a later second of it than the last one was seen at."""

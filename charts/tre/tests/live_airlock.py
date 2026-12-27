@@ -159,8 +159,8 @@ with open(os.environ["TRE_OUT"] + f"/rows-{{KEY}}.csv", "w") as file:
 
 # Test 8. A good file is there as well, so what is wrong is the other one alone. It says what is there, by the file system.
 LEAVES = '''
-kind, name, content = json.loads(base64.b64decode(GIVEN))
-leave("counts.csv")
+kind, name, content = (text.replace("KEY", str(KEY)) for text in json.loads(base64.b64decode(GIVEN)))
+leave()
 path = os.path.join(os.environ["TRE_OUT"], name)
 if kind == "link":
     os.symlink(content, path)
@@ -172,15 +172,16 @@ else:
 found = os.lstat(path).st_mode
 say("left", [sorted(os.listdir(os.environ["TRE_OUT"])), stat.S_ISLNK(found), stat.S_ISFIFO(found)])
 '''
+# KEY in a name is the number of the export, so nobody else has a file of this name.
 # (what a program leaves, the reason for which the export must fail, and the file itself: its kind, its name, what is in it or where it leads)
 NOT_ALLOWED = (
-    ("a count of 3", "small-count", ("file", "x.csv", "group,n\na,3\n")),
-    ("a column person_id", "columns", ("file", "x.csv", "person_id,n\n1,20\n")),
-    ("a full date", "values", ("file", "x.csv", "group,n\n2020-03-04,20\n")),
-    ("a zero-width character", "form", ("file", "x.csv", "group,n\na\u200bb,20\n")),
-    ("a link", "files", ("link", "x.csv", "counts.csv")),
-    ("a pipe", "files", ("pipe", "x.csv", "")),
-    ("a file x.txt", "files", ("file", "x.txt", "n\n20\n")),
+    ("a count of 3", "small-count", ("file", "x-KEY.csv", "group,n\na,3\n")),
+    ("a column person_id", "columns", ("file", "x-KEY.csv", "person_id,n\n1,20\n")),
+    ("a full date", "values", ("file", "x-KEY.csv", "group,n\n2020-03-04,20\n")),
+    ("a zero-width character", "form", ("file", "x-KEY.csv", "group,n\na\u200bb,20\n")),
+    ("a link", "files", ("link", "x-KEY.csv", "counts-KEY.csv")),
+    ("a pipe", "files", ("pipe", "x-KEY.csv", "")),
+    ("a file x.txt", "files", ("file", "x-KEY.txt", "n\n20\n")),
 )
 
 ANOTHER_LOGIN = '''
@@ -1460,14 +1461,15 @@ def check_outputs(test, first, second):
         # The first person needs the others for the tests that come later.
         export = test.submit(first if number < 2 else second, LEAVES, json.dumps(given).encode())
         state, said = of_one_that_ended_by_itself(test, export)
-        kind, name, content = given
+        kind, name, content = (text.replace("KEY", str(export.key)) for text in given)
+        good = f"counts-{export.key}.csv"
         test.report.check(f"a program leaves {what}, beside a good file",
-                          [found for word, _, _, found in said if word == "left"] == [[sorted((name, "counts.csv")), kind == "link", kind == "pipe"]], len(said))  # fmt: skip
+                          [found for word, _, _, found in said if word == "left"] == [[sorted((name, good)), kind == "link", kind == "pipe"]], len(said))  # fmt: skip
         test.report.check(f"{what} fails with {reason}, and there is no bundle", (state["state"], state["reason"], state["bundle"]) == ("failed", reason, False), state)
         if reason != "files":
             # What the check judged. The collector sends nothing of the others.
             kept = test.airlock.outputs_on_record(export)
-            test.report.check(f"what was refused for {what} is the file that its program wrote", kept == {"counts.csv": b"n\n20\n", name: content.encode()}, len(kept))
+            test.report.check(f"what was refused for {what} is the file that its program wrote", kept == {good: b"n\n20\n", name: content.encode()}, len(kept))
 
 
 def check_prints(test, person, kept):
@@ -1972,9 +1974,8 @@ def check_page_logs(test, people=None):
     report.check("the log of the page has method, path and status of a request, and no line of another form", sign in page.requests() and not other, len(other), other[:3])
     report.check("and no query, no name of a file and nothing of a program", page.written and not page.named, len(page.named))
 
-    # Each of these has the number of its export in it, so nobody else has a file of this name. The Ingress has the requests of others, too.
-    names = [name for name in files if any(name in (f"rows-{export.key}.csv", f"counts-{export.key}.csv") for export in test.exports)]
-    ingress = PodLogs(report, "the Ingress", airlock.ingress_pods, lambda pod: airlock.ingress_log(pod, time.monotonic() - began + CLOCKS), names)
+    # The Ingress has the requests of others, too. Each of these names has the number of its export in it.
+    ingress = PodLogs(report, "the Ingress", airlock.ingress_pods, lambda pod: airlock.ingress_log(pod, time.monotonic() - began + CLOCKS), files)
     test.in_time("the Ingress has written them down", is_up_to_date(ingress), SOON / 3)
     found = ingress.requests()
     # Only the answer with the bundle counts. The id of a view is in other requests too.
@@ -1983,7 +1984,7 @@ def check_page_logs(test, people=None):
     what = "the log of the Ingress has the requests with which exports were read, and no name of a file of them"
     if ingress.named:
         # Whatever else is missing in it.
-        report.check(what, False, len(ingress.named), len(names))
+        report.check(what, False, len(ingress.named), len(files))
     elif ingress.unread or not ingress.written:
         report.check(what, False, safe.Plain("; ".join(ingress.unread.values())))
     elif opened and not missing:

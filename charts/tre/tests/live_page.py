@@ -166,7 +166,8 @@ class People:
         self.sign = secrets.token_hex(8)
         self.reason = f"a live test {self.sign}:  two spaces, <b>markup</b> &amp;\na second line, and \u27e6U+0041\u27e7"
         self.airlock, self.report, self.test, self.kept, self.situations, self.looks = None, None, None, None, set(), 0
-        self.opened, self.of_role = {}, {}  # {the id of each view that these tests opened: its export}, and {it: who opened it}
+        self.opened, self.views = {}, {}  # {the id of each view that these tests opened: its export}, and {it: (who opened it, the id of the export, its code)}
+        self.unsearched = []  # Answers that came before the outputs of that moment were known: [(role, answer, the view that it is)]
         self.outputs = {}  # {the id of an export of these tests, also of one that failed: {name: bytes}}, as soon as it has any on record.
         self.tokens = {}  # {role: the form token of this login}
         self.began, self.sent, self.ended = None, collections.Counter(), False  # The requests with a login: when the first one began, and how many there were.
@@ -198,17 +199,26 @@ class People:
         for token in tokens_in(answer.text):
             self.report.secrets.add(token)
             self.tokens.setdefault(role, token)
+        # First for what is known. The records can fail after that, and then this answer waits for the next one.
+        self.unsearched.append((role, answer, self.own_view(role, method, path, answer.status)))
+        self.search()
         # What could be in it is on record by now.
-        if self.test:
-            self.outputs |= self.airlock.files_of(names) if (names := self.airlock.ids(self.test.exports) - self.outputs.keys()) else {}
-        if not self.is_own_view(role, method, path, answer.status) and (told := self.has_too_much(role, answer)):
-            self.report.check(TOLD, False, [safe.Plain(each) for each in told], unsafe=True)
+        if self.test and (names := self.airlock.ids(self.test.exports) - self.outputs.keys()) and (found := self.airlock.files_of(names)):
+            self.outputs |= found
+            self.search()
+        self.unsearched.clear()
 
-    def is_own_view(self, role, method, path, status):
-        """The one page that has all of this is a view, for the person who opened it. The page shows it for a GET, and again when it takes no decision
+    def search(self):
+        for role, answer, view in self.unsearched:
+            if told := self.has_too_much(role, answer, view):
+                self.report.check(TOLD, False, [safe.Plain(each) for each in told], unsafe=True)
+
+    def own_view(self, role, method, path, status):
+        """The id of the view that this answer shows to the person who opened it, or None. The page shows it for a GET, and again when it takes no decision
         because of its fields (400) or because of where the export stands (409)."""
         view = re.fullmatch(r"/views/([0-9a-f-]{36})(/reject)?", path)
-        return bool(view) and self.of_role.get(view[1]) == role and (method, status) in ((("POST", 400), ("POST", 409)) if view[2] else (("GET", 200),))
+        is_it = view and self.views.get(view[1], [None])[0] == role and (method, status) in ((("POST", 400), ("POST", 409)) if view[2] else (("GET", 200),))
+        return view[1] if is_it else None
 
     def end(self):
         """(when the first request with a login began, {(method, path, status): how many of these there were}, the views that were opened). None comes after this."""
@@ -244,12 +254,10 @@ class People:
     def look(self):
         for role in ("requester", "reviewer"):
             for _ in range(5):
-                before = self.airlock.facts(self.names[role])
-                ours = self.airlock.ids(self.test.exports) & {fact["id"] for fact in before}
-                answers = {path: self[role].get(path) for path in ("/exports", *(f"/exports/{name}" for name in sorted(ours)))}
-                after = self.airlock.facts(self.names[role])
-                if wrong := self.compare(role, before, after, answers):
-                    self.report.check(LOOKS, False, [safe.Plain(each) for each in wrong], unsafe=True)
+                ours = self.airlock.ids([export for export in self.test.exports if export.person == self.names[role]])
+                answers, before, after = self.looked_at(role, *(f"/exports/{name}" for name in sorted(ours)))
+                if answers["/exports"].status != 200:
+                    raise Stopped(f"the page did not answer the {role} with their list", answers["/exports"].status)
                 # An hour can end meanwhile, and then it is not known in which situation they saw it. Whether it was right is known all the same.
                 if after == before:
                     self.situations |= {situation(fact) for fact in before if fact["id"] in ours}
@@ -258,14 +266,25 @@ class People:
                 raise Stopped("the records changed at each look at the page")
         self.looks += 1
 
+    def looked_at(self, role, *paths):
+        """({path: answer} for the list of this person and these paths, what the records had before and after them). Every list is asked for here, whatever it is needed for."""
+        before = self.airlock.facts(self.names[role])
+        answers = {path: self[role].get(path) for path in ("/exports", *paths)}
+        after = self.airlock.facts(self.names[role])
+        # Without a login there is no list.
+        if answers["/exports"].status == 200 and (wrong := self.compare(role, before, after, answers)):
+            self.report.check(LOOKS, False, [safe.Plain(each) for each in wrong], unsafe=True)
+        return answers, before, after
+
+    def list_of(self, role):
+        return self.looked_at(role)[0]["/exports"]
+
     def compare(self, role, before, after, answers):
         """What is wrong with these answers, both by the records before them and by those after them: what neither allows was wrong at any moment between."""
         # None: at that moment it does not exist for them.
         rows = [{fact["id"]: seen(fact) for fact in facts} for facts in (before, after)]
         may_be = {name: {each.get(name) for each in rows} for name in rows[0].keys() | rows[1].keys()}
         listed, wrong = answers["/exports"], []
-        if listed.status != 200:
-            raise Stopped(f"the page did not answer the {role} with their list", listed.status)
         page = Document(listed.text)
         shown = [(export, day, state, word.partition(":")[0] or None) for export, day, state, word in page.tables.get("Your exports", [])[1:]]
         if [name for name, *found in shown if tuple(found) not in may_be.get(name, ())]:
@@ -289,17 +308,25 @@ class People:
                     wrong.append("the page of one export")
         return wrong
 
-    def has_too_much(self, role, answer):
+    def has_too_much(self, role, answer, view=None):
         """What this answer has that no requester may get, wherever it is in it: also in an attribute, a comment, a header, or the text of a refusal.
 
+        `view`: the one that it shows to the person who opened it. That has all of this of its own export, and nothing of the outputs of another one.
+        An output that is also in its own code or outputs is no sign of another one: every program here can write the same small file.
         What is on record is looked for in all that arrived. Only for what has nothing but the form of such a thing, a few fields are left out:
         those that `without_the_login` and `without_the_fields` know by their place and their whole text.
         """
         whole, found = "\n".join((answer.headers, answer.location or "", answer.text)), set()
-        files = [each for export in self.outputs.values() for each in export.items()]
+        _, own, code = self.views[view] if view else (None, None, "")
+        may_have = forms_of("\n".join((code, *(content.decode(errors="replace") for content in self.outputs.get(own, {}).values()))))
+        files = [(name, content) for export, each in self.outputs.items() if export != own for name, content in each.items()]
+        contents = [content for _, content in files if not any(content_in(content, each) for each in may_have)]
+        groups = [group for group in live_airlock.GROUPS if not any(group in each for each in may_have)]
         for form in forms_of(whole):
-            found |= {"the name of a file" for name, _ in files if name in form} | {"a value of an output" for _, content in files if content_in(content, form)}
-            found |= {"a value of an output" for group in live_airlock.GROUPS if group in form} | ({"the reason of a reviewer"} if self.sign in form else set())
+            found |= {"the name of a file" for name, _ in files if name in form} | {"a value of an output" for content in contents if content_in(content, form)}
+            found |= {"a value of an output" for group in groups if group in form} | ({"the reason of a reviewer"} if self.sign in form and not view else set())
+        if view:
+            return sorted(found)
         for form in forms_of(self.without_the_fields(role, self.without_the_login(answer, whole))):
             found |= {what for what, pattern in FORMS if re.search(pattern, form)}
         return sorted(found)
@@ -338,7 +365,7 @@ class People:
 
     def token(self, role):
         """The form token of this login, from the list of exports to review."""
-        found = tokens_in(self[role].get("/exports").text)
+        found = tokens_in(self.list_of(role).text)
         if not found:
             raise Stopped(f"the {role} has nothing to review")
         return found[0]
@@ -358,7 +385,7 @@ class People:
         new = [each for each in airlock.views_of(name) if each not in before]
         if not found or (found[1], self.names[role]) not in new:
             self.report.check(VIEWS, False, len(new), unsafe=True)
-        self.opened[found[1]], self.of_role[found[1]] = export, role
+        self.opened[found[1]], self.views[found[1]] = export, (role, name, airlock.ran(export)[0])
         return found[1], self.page(role, f"/views/{found[1]}")
 
     def reviewer_of(self, person):
@@ -449,8 +476,8 @@ class People:
         view, _ = self.open("reviewer2", left[0])
         token = self.token("reviewer2")
         live_airlock.ask_operator(LOGOUT.format(name=self.names["reviewer2"], url=f"https://{self.hub}/hub/logout"))
-        self.test.until("the page does not know the login of the second reviewer any more", lambda: second.get("/exports").status == 302, SYNC, 5)
-        way = urlsplit(second.get("/exports").location)
+        self.test.until("the page does not know the login of the second reviewer any more", lambda: self.list_of("reviewer2").status == 302, SYNC, 5)
+        way = urlsplit(self.list_of("reviewer2").location or "")
         report.check("after the logout the page sends its cookie to the login of the hub", (way.scheme, way.hostname, way.path) == ("https", self.hub, "/hub/api/oauth2/authorize"))
         answer = second.post(f"/views/{view}/reject", token=token, word="dates", reason=self.reason)
         report.check("a decision after the login was revoked is refused, and it is not on record", answer.status == 403 and airlock.decisions_of(airlock.id_of(left[0])) == [], answer.status)
