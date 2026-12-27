@@ -319,8 +319,9 @@ def its_bundle(there, export):
                                    f" WHERE position(convert_to('{export.marker}', 'UTF8') IN e.code) > 0")  # fmt: skip
     content, checker = bytes.fromhex(found["content"]), hashlib.sha256(scripts["airlock_check.py"].encode()).hexdigest()
     counted = sorted(live_airlock.lines_of("tre", "SELECT gender_concept_id || ',' || count(*) FROM cdm.person GROUP BY gender_concept_id"))
-    header, *lines = content.decode().splitlines()
-    expect("the output of a run is on record as the program wrote it", counted and (found["number"], found["name"], header, sorted(lines)) == (1, "counts.csv", "gender_concept_id,n", counted), len(lines))
+    # Every byte: psql ends the last line as well.
+    header, *lines, end = content.decode().split("\n")
+    expect("the output of a run is on record as the program wrote it", counted and (found["number"], found["name"], header, sorted(lines), end) == (1, "counts.csv", "gender_concept_id,n", counted, ""), len(lines))
     expect("the check found nothing, and its program is that of the chart", (found["findings"], found["checker"]) == ([], checker), found["findings"])
     told = json.loads(found["manifest"])
     expect("the bundle names both by their hashes", (told["checker_sha256"], told["outputs"]) == (
