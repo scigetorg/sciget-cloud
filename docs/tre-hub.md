@@ -138,7 +138,7 @@ policies are disabled so nothing widens these rules.
 | session | `session` | `tre` | hub proxy and hub, TCP 80 | Postgres, TCP 5432 (nothing else, and no DNS) |
 | gate | `gate` | `tre` | Traefik, TCP 8080 | hub proxy, TCP 8000; hub, TCP 8081 (its API); DNS, UDP and TCP 53 (cluster names) |
 | hub proxy | `hub-proxy` | `tre` | gate, TCP 8000; hub, TCP 8001 (the proxy's API with the route table) | hub, TCP 8081; session, TCP 80 |
-| hub | `hub` | `tre` | hub proxy and gate, TCP 8081 | Kubernetes API, TCP 443 and 6443; hub proxy, TCP 8001 (its API); session, TCP 80 (readiness check); Postgres, TCP 5432; identity provider, TCP 8081 (the existing hub; for another provider the port of its URLs); DNS, UDP and TCP 53 (cluster names and the names of an external identity provider) |
+| hub | `hub` | `tre` | hub proxy and gate (with the airlock on, also its page in `tre-airlock`), TCP 8081 | Kubernetes API, TCP 443 and 6443; hub proxy, TCP 8001 (its API); session, TCP 80 (readiness check); Postgres, TCP 5432; identity provider, TCP 8081 (the existing hub; for another provider the port of its URLs); DNS, UDP and TCP 53 (cluster names and the names of an external identity provider) |
 | certificate solver of cert-manager, while it runs | `acme-http01-solver` | `tre` | Traefik, TCP 8089 | nothing |
 | Postgres | `postgres` | `tre-data` | session, hub and load job (with the airlock on, also the airlock controller of `tre-airlock` and every pod of `tre-run`), TCP 5432 | nothing |
 | load job | `load-job` | `tre-data` | nothing | Postgres, TCP 5432 |
@@ -157,6 +157,9 @@ at spawn and passes it as an IP.
   `allowedUsers` list, and the chart refuses to render with an empty list. At
   startup the hub stops the session and deletes the account of anyone no
   longer listed.
+- With the airlock on, its page is a second OAuth service of this hub, `tre-airlock`, and every user
+  gets one more scope, `access:services!service=tre-airlock`. The token that the page gets carries the
+  user's name and groups and can do nothing else. See [the airlock](tre-airlock.md#identity).
 - Named servers, admin access to user servers, user options, and user-chosen
   images or profiles are off. There is exactly one image, pinned by digest.
 
@@ -525,8 +528,9 @@ Set exactly one of these:
 | `postgresOwnerPassword` | | `postgres-owner-password` |
 | `postgresSuperuserPassword` | | `postgres-superuser-password` |
 
-With `tre.airlock.enabled: true` there are more, in `tre-airlock/tre-airlock-secrets`. One of them,
-`postgresAirlockPassword`, is also in `tre-data-secrets`, as `postgres-airlock-password`. See
+With `tre.airlock.enabled: true` there are more, in `tre-airlock/tre-airlock-secrets`. Two of them are also in a
+Secret of the hub: `postgresAirlockPassword` in `tre-data-secrets`, as `postgres-airlock-password`, and
+`airlockApiToken` in `tre-secrets`, as `airlock-api-token`. See
 [the airlock](tre-airlock.md#values-and-secrets).
 
 Generate each value with `openssl rand -hex 32`. The cookie secret must have
@@ -548,6 +552,7 @@ modes. With `tre.useSecretsFile`, the gate and the database restart too. With
 kubectl -n tre rollout restart deployment/tre-gate          # gate-api-token
 kubectl -n tre-data rollout restart statefulset/tre-postgres # a postgres-* key
 kubectl -n tre-airlock rollout restart deployment/airlock-controller # postgres-airlock-password, with the airlock on
+kubectl -n tre-airlock rollout restart deployment/airlock-web # airlock-api-token or airlock-web-password, with the airlock on
 ```
 
 ### Database encryption
@@ -1127,6 +1132,7 @@ python3 charts/tre/tests/verify_airlock_job.py  # Docker: a run of the airlock i
 python3 charts/tre/tests/verify_airlock_controller.py  # Docker: the airlock's controller at work, its crashes, and the live tests in k3s
 python3 charts/tre/tests/verify_airlock_records.py  # Docker: the airlock's records, backup and restore
 python3 charts/tre/tests/verify_airlock_tre_db.py  # Docker: submissions, loads, runs and the airlock's controller
+python3 charts/tre/tests/verify_airlock_page.py  # Docker: the airlock's page, its login and its records, in Chromium and Firefox
 ```
 
 These run without a cluster. After the change is deployed, check the deployment.
@@ -1154,14 +1160,22 @@ session image, and of anything that changes the cluster's network:
 
 4. With the airlock on, announce a break and add `--airlock <another user>`, whose session runs as well.
    The script first reads whether everything is as these tests need it. **If not, it changes nothing, runs no other check
-   either, and says what is wrong.** It then submits programs as both, which are the live tests 4 to 8 and 14 to 17 of
+   either, and says what is wrong.** It then submits programs as both, which are the live tests 2, 4 to 8 and 14 to 17 of
    [the airlock](tre-airlock.md#live-tests). **It deletes pods of the airlock, drains the node of one run
    and restarts the TRE database**, which ends the connections of all sessions. The data must be synthetic. It needs
    all 10 exports that the first user has in 24 hours and 8 of those of the second, a sealed load, and about
    `airlock.run.maxSeconds` and 20 minutes. Nobody else may submit meanwhile. Three of its checks need something
    of the cluster: Loki in `monitoring`, a run on the node of one of the two sessions, and a run on another node than the
    TRE database. The scheduler decides the last two. **Without them the script fails**, and says which one was not there.
-5. On an installation of its own only, whose state is synthetic and disposable, add `--turn-off` too, for live test
+5. To test the page of the airlock too, add `--page <folder>` to `--airlock`, for the live tests 9 to 11 and 13. The
+   first user must not be in `airlock.reviewers`. The second one must be, and so must a third person, who needs no session.
+   The script logs nobody in: open the page in three browser profiles, log in as each of the three, and copy the value of the
+   cookie `__Host-service-tre-airlock` from the browser's developer tools into the files `requester`, `reviewer`
+   and `reviewer2` of a new folder that only you can read (`umask 077`). **Each file is a login. Delete the folder afterwards.**
+   The script reads exports and rejects them on the page, only its own, and uses no more exports than without `--page`.
+   Because the requester sees nothing before a full hour is over, it waits for certain parts of an hour, up to two hours
+   in all. Near its end **it asks you to log the third person out** of the hub in their browser, and waits up to an hour for it.
+6. On an installation of its own only, whose state is synthetic and disposable, add `--turn-off` too, for live test
    19. The second user then needs 9 exports. **You make both changes of the values and both syncs** of
    [Turn off](tre-airlock.md#turn-off), each when the script asks for it. The script changes no value. It starts a run,
    waits up to an hour for each sync, and checks after the first one that the airlock is drained as `DRAINED` says, with
@@ -1188,6 +1202,9 @@ A failure stops no other check, except in these cases:
   the check. Close what is open before you run it again. The comment at `Unsafe` in `live_check.py` lists these checks, and says why the others are none.
 - Another check failed before the programs of `--airlock`: nothing is submitted, and these tests are `SKIP`.
 - The user has no session: every check that needs one is `SKIP`.
+- `--page` is missing: what needs people who are logged in on the page is `SKIP`. What a stranger sees there, its certificate and
+  its paths for approval and download, is checked on every run while the airlock has a page.
+- The Ingress writes no line for a request of these tests, as Traefik does without an access log: that part of live test 7 is `SKIP`.
 - A command that a check needs does not work: the rest of its section may not run.
   The line `FAIL all checks of this section ran` then says so.
 - A control fails, for example the probe in the session does not reach the TRE
@@ -1233,6 +1250,10 @@ What the script does in the cluster:
   arrive in the log store, and deletes it. At its end, after a failure and after Ctrl-C or `SIGTERM` it undoes all of this and ends
   its runs, and reads whether that worked. **What it could not undo comes first in the result, as `TO DO BY HAND`,** after `STOPPED` if there is one,
   with what you have to do. If it is killed, look for the same: an open load, a cordoned node and runs that wait.
+- With `--page` it opens views as both reviewers, tries decisions that must be refused, and rejects every export that these tests left
+  `in review`, with a word for each. The views and the rejections stay in the records. It prints no cookie,
+  no token of a form, no code and no output.
+- With `--airlock` it reads the logs of the airlock's pods and of the Ingress controller, and searches them for what may not be there.
 - It writes a file in the workspace and removes it. With `--slow` it also starts a
   process in the session, with a file in `/tmp`. It ends the statement, the process
   and the file, also after Ctrl-C or `SIGTERM`, and then looks in the database pod
