@@ -1054,7 +1054,7 @@ succeeded or failed, and for each try that failed before the cleanup began. It a
 whether research sessions can log in.
 
 ```bash
-kubectl -n tre-data logs tre-postgres-0 -c postgres | grep "shared catalogs"
+kubectl -n tre-data logs tre-postgres-0 -c postgres | grep -E "shared catalogs|research sessions can log in"
 ```
 
 The line of a cleanup that is not that of a start names up to five roles with `ALTER`, `GRANT` or `REVOKE` in their
