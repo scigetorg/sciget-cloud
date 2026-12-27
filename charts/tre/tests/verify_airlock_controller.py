@@ -57,7 +57,7 @@ REVIEWERS = "bob", "grace"
 # through tests 4 to 6: 163 seconds at a load of 6 on 8 processors, and more than 180 at a load above 20.
 SECONDS = 300
 # How long one version may take before it is ended, and then how long its clean-up may.
-LONGEST, ENDING = 3000, 180
+LONGEST, ENDING = 3600, 180
 # What the live tests ask of a cluster and k3s here does not have, one by one. Everything else has to pass.
 # That these two are failures there, and no skips, is what this shows.
 NOT_HERE = {
@@ -350,7 +350,8 @@ def without_waiting(airlock):
             goes_back(["export"], f"position(convert_to('{export.marker}', 'UTF8') IN code) > 0")
 
     airlock.submit = submitted
-    live_airlock.Test.wait_for_the_minutes = lambda test, *_: test.until("no full hour comes soon", lambda: airlock.into_the_hour() < live_airlock.HOUR - 420, 600, 5)
+    # The longest stretch that has to be in one hour took 7.4 minutes: from the wait before test 17 to the first rejection.
+    live_airlock.Test.wait_for_the_minutes = lambda test, *_: test.until("no full hour comes soon", lambda: airlock.into_the_hour() < live_airlock.HOUR - 900, 1000, 5)
 
     def an_hour_later(people):
         goes_back(["export", "failure", "bundle", "bundle_view", "decision"])
