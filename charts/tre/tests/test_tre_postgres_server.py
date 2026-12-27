@@ -24,8 +24,8 @@ case "{name} ${{*: -1}}" in *.new) step=file;; mv*/tre-catalog-base) step=rename
 if [ "${{step:=none}}" = "$(cat "$STATE/stop-at" 2>/dev/null)" ]; then touch "$STATE/stopped"; exec /usr/bin/sleep 6 2>/dev/null; fi
 exec /usr/bin/{name} "$@"
 """ for name in ("sync", "mv")},
-    # Something can happen while the script sleeps.
-    "sleep": '#!/usr/bin/env bash\n[ ! -e "$STATE/while-asleep" ] || mv "$STATE/while-asleep" "$STATE/catalogs"\nexec /usr/bin/sleep "$@"\n',
+    # Something can happen while the watch over the catalogs sleeps. The main loop does so for longer.
+    "sleep": '#!/usr/bin/env bash\n[ "$1" != 0.1 ] || [ ! -e "$STATE/while-asleep" ] || mv "$STATE/while-asleep" "$STATE/catalogs"\nexec /usr/bin/sleep "$@"\n',
     "pg_isready": '#!/usr/bin/env bash\n[ ! -e "$STATE/starting" ] && grep -qx started "$STATE/signals"\n',
     # Names the file that it was to run, and fails with that one for as long as the test wants.
     # The cleanup leaves 1 MiB, unless the test says what it does. "steps" has what is done, and "ran" what has begun.
@@ -744,8 +744,10 @@ class ServerTest(unittest.TestCase):
         self.catalogs(100)
         (self.state / "du-fails").touch()
         self.catalogs(20)
+        # First, or a look in between would find 20, and no fault.
+        self.set_size(100)
         (self.state / "du-fails").unlink()
-        self.catalogs(100)
+        self.look()
         self.assertEqual(self.ran(), [])
         self.stop(process)
 
