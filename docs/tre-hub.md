@@ -914,7 +914,7 @@ the container until sessions could log in, the recovery of Postgres included:
 |---|---|---|
 | 1 MiB | 3 s | 17 s |
 | About 110 MiB, a session that passed the limit | 5 s | 9 s |
-| More than 300 MiB, old versions of settings | 19 s | 35 s |
+| More than 300 MiB, old versions of settings | 19 s | 35 to 48 s |
 | 1 GiB, the same | 82 s | Not measured |
 
 The cleanup itself took 1 to 71 s, and 2 to 19 s on the slowed container. Each of these
