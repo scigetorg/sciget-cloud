@@ -189,6 +189,25 @@ class FlagsTest(unittest.TestCase):
                     # Not in vain: the length decides. Beside another quote of its kind, a text that is longer may begin there.
                     self.assertEqual(found, [], code)
 
+    def test_a_long_text_between_two_quotes_of_a_line(self):
+        """Each quote and the next equal one, whatever each of them begins or ends."""
+        for quote, (before, after) in itertools.product("'\"`", (
+            ("SELECT {0}a{0}", "{0}{0};"), ("SELECT {0}{0}", "{0}{0};"), ("SELECT {0}a{0}", "{0}b{0};"), ("SELECT {0}{0}", "{0}b{0};"), ("SELECT {0}a{0}{0}b{0}", "{0}{0}{0}{0};"), ("-- it{0}s", "{0}{0}"), ("-- {0}{0}", "{0}{0} {0}"),
+            ("SELECT {0}a{0} -- {0}", "{0}{0}"), ("/* {0}{0}", "{0}{0} */ SELECT 1;"), ("\\echo {0}{0}", "{0}{0}"), ("SELECT {0}a{0}, \\{0}", "{0}{0};"), ("SELECT {0}a{0}", "\\{0}{0};"), ("\\{0}{0}", "{0}"), ("{0}", "{0}{0}"), ("{0}{0}", "{0}"),
+        )):  # fmt: skip
+            others = "".join(sorted({"'", '"', "`"} - {quote}))
+            for begin, end, sign in ((", /*", "*/ ", "x"), (" ", " ", "x"), ("", "", "x"), (" -- ", "", others), (f"{others[0]}, ", f" {others[1]}", "x")):
+                for size in (100, 101):
+                    fill = (sign * size)[: size - len(begin) - len(end) - after.startswith("\\")]
+                    code = before.format(quote) + begin + fill + end + after.format(quote)
+                    with self.subTest(code=code):
+                        # Not in vain: the length decides. A doubled quote is a sign of the text, so beside one it can be longer.
+                        found = [place for place in self.raised(entrypoint="psql", code=code).get("long constant", ()) if place.startswith("a text")]
+                        if size == 101:
+                            self.assertTrue(found)
+                        elif before == "SELECT {0}a{0}" and not after.startswith("\\"):
+                            self.assertEqual(found, [])
+
     def test_value_in_the_code(self):
         files = {"a.csv": "label,year,n\nAbcd,2019,1234\nabc,2020,20\n"}
         for code, raised in (("x = 'abcd'", True), ("x = 'ABCDE'", True), ("1234", True), ("abc 2019 20 label", False), ("", False)):

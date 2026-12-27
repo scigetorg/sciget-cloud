@@ -936,7 +936,7 @@ Some of these need more words. Where a rule can go either way, it raises the fla
 - **"Long constant"**, for Python, looks at each string as Python reads it. For `psql` it does not depend on what `psql` or
   the server makes of a line, because each command reads its line in its own way. A quoted text is all of these:
   what stands between two equal quotes (`'`, `"` or a backtick) on one line, wherever they are, also in a command or
-  a comment; what stands between two equal dollar tags, on any lines; and what a quote begins and another line ends,
+  a comment, from each quote to the next one, and to the one that ends a text with doubled or escaped quotes; what stands between two equal dollar tags, on any lines; and what a quote begins and another line ends,
   read with the commands of `psql` and also as SQL alone. So the SQL between two literals on one line counts too if
   it is that long. The length is that of the text as it is written, so a quote that is doubled or escaped counts as 2.
   If the page cannot read the code to its end, what it found until there counts, and the flag is raised in any case.
@@ -1715,13 +1715,14 @@ its default, and `ephemeral-storage`, which has none, has the value of the limit
 
 ## Guards
 
-`charts/tre` always refuses an entry of `allowedUsers` or `reviewers` that is no text or is empty, and
-`charts/apps` does so before anything of it is in the Application. A message has the name of the list and the
-number of the entry, counted from 1, and nothing of the entry itself.
+`charts/tre` always refuses an entry of `allowedUsers` or `reviewers` that is no text, is empty, or has anything but
+printable ASCII characters without a space, and `charts/apps` does so before anything of it is in the Application.
+`charts/tre` also refuses a name that is twice in one list. A message has the name of the list and the number of the
+entry, counted from 1, and nothing of the entry itself.
 
 With `airlock.enabled`, `charts/tre` refuses to render when:
 
-- `reviewers` is empty, or has a name twice or one that is not in `allowedUsers`;
+- `reviewers` is empty, or has a name that is not in `allowedUsers`;
 - `dataClassification` is not `synthetic-and-open-only`;
 - `domain` is missing or no lower-case host name, or equals `existingHubHost`; or it is no sibling of the hub's
   `domain`: without the first label of each, the two are not equal, or the first labels are;

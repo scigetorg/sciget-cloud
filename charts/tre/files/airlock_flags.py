@@ -108,13 +108,16 @@ def psql_texts(code):
     """Every text of a program of psql that may be a quoted one. This is the only place that says which these are.
 
     Each command of psql reads its line in its own way, so what psql or the server makes of a quote does not count here:
-    1. what stands between two equal quotes on one line, wherever they are: in SQL, a command, a comment or another text;
+    1. what stands between two equal quotes on one line, wherever they are: in SQL, a command, a comment or another text. That is from each
+       quote to the next one, and also to the one that ends the text when quotes in it are doubled or escaped;
     2. what stands between two equal dollar tags, on any lines;
     3. what a quote begins and another line ends, for a reader who knows the commands of psql, and for one who takes all of it for SQL.
     So it finds some texts that are none, such as the SQL between two literals on one line.
     """
-    for line, quote, protected in itertools.product(re.split(r"[\n\r]", code), "'\"`", ("", r"\\.|")):
-        yield from between_quotes(line, re.compile(f"{protected}{quote}+"))
+    for line, quote in itertools.product(re.split(r"[\n\r]", code), "'\"`"):
+        yield from line.split(quote)[1:-1]
+        for protected in ("", r"\\.|"):
+            yield from between_quotes(line, re.compile(f"{protected}{quote}+"))
     following = {}
     for place in reversed([found.start() for found in re.finditer(r"\$", code)]):
         if tag := DOLLAR.match(code, place):
