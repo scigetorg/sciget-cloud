@@ -428,7 +428,7 @@ class Cluster:
             answer = answer or self.web.get(("https", method, None))
         if answer is None and host != HOST and not plain:
             route = path.removeprefix(host)
-            has_it = re.fullmatch("/exports|/(?:exports|views)/[0-9a-f-]{36}", route) if method == "GET" else re.fullmatch("/reviews/[0-9a-f-]{36}|/views/[0-9a-f-]{36}/reject", route)
+            has_it = re.fullmatch("/exports|/(?:exports|views)/[0-9a-f-]{36}", route) if method == "GET" else re.fullmatch("/reviews/[0-9a-f-]{36}|/views/[0-9a-f-]{36}/(?:reject|approve)|/exports/[0-9a-f-]{36}/files/(?:[1-9]|10)", route)
             answer = (404, None) if not has_it else (302, f"https://{HOST}/hub/api/oauth2/authorize?a=b") if method == "GET" else (403, None)
         if answer is None:
             answer = ConnectionRefusedError() if plain else {

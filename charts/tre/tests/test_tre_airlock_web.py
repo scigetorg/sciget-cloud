@@ -297,19 +297,37 @@ class LiveTestsTest(PageTest):
             self.people.views = {VIEW: ("reviewer", OF_ALICE, code), VIEW_OF_CAROL: ("reviewer2", OF_ALICE, code)}
             if is_decided:
                 self.assertEqual(self.reject(reason=f"{self.people.sign} {REASON}").code, 303)
-                self.records.fails["reject"] = store.Refused()
+                self.records.fails |= dict.fromkeys(("approve", "reject"), store.Refused())
             for role, name in self.people.names.items():
                 for method, path, person in ((method, path, person) for method in ("GET", "POST") for path in paths for person in (name, "unknown")):
                     # A reason of spaces decides nothing, and nobody may decide twice.
-                    given = {"form": {"word": "dates", "reason": REASON if is_decided else " " * 20} if path.endswith("reject") else {}} if method == "POST" else {}
+                    decision = {"reason": REASON if is_decided else " " * 20} | ({"word": "dates"} if path.endswith("reject") else {})
+                    given = {"form": decision if path.endswith(("reject", "approve")) else {}} if method == "POST" else {}
                     with self.subTest(role=role, method=method, path=path, has_login=person == name, is_decided=is_decided):
                         answer, told = self.told(role, method, path, person, **given)
                         self.assertFalse(told)
                         seen.add(answer.status)
                         own += self.people.own_view(role, method, path, answer.status) is not None
         self.assertLessEqual({200, 302, 303, 400, 403, 404, 409}, seen)
-        # The view, and the refused decision, of each of the two reviewers, twice.
-        self.assertEqual(own, 8)
+        # The view, and both refused decisions, of each of the two reviewers, twice.
+        self.assertEqual(own, 12)
+
+    def test_an_approved_file_and_its_page_are_no_finding_and_everything_else_of_it_is(self):
+        self.records.approved()
+        self.people.outputs = {OF_ALICE: {"a.csv": CONTENT, "b.json": b"{}"}}
+        release = live_page.Release("requester", {1: ("a.csv", CONTENT), 2: ("b.json", b"{}")}, "2026-03-09 12:00:00.123456 UTC", 0)
+        for path, method in ((f"/exports/{OF_ALICE}", "GET"), (f"/exports/{OF_ALICE}/files/1", "POST"), (f"/exports/{OF_ALICE}/files/2", "POST")):
+            with self.subTest(path):
+                reply = self.ask(method, path, "alice")
+                answer = live_page.answer_of(reply.code, [*reply.headers.get_all()], reply.body)
+
+                def told(releases, role="requester"):
+                    self.people.releases = releases
+                    return self.people.has_too_much(role, answer, None, self.people.own_release(role, method, path, answer.status))  # noqa: B023
+
+                self.assertEqual((reply.code, told({OF_ALICE: release})), (200, []))
+                for releases, role in (({}, "requester"), ({OF_ALICE: release}, "reviewer"), ({OF_BOB: release}, "requester"), ({OF_ALICE: release._replace(files={3: ("c.csv", b"x")})}, "requester")):
+                    self.assertTrue(told(releases, role))
 
     def test_the_way_to_the_login_has_nothing_else(self):
         """Only the state and its cookie are left out, only where the page sends somebody to the login of the hub, and never before the search for what is on record."""

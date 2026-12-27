@@ -1,7 +1,7 @@
-"""The page of the airlock in the live tests: 9 to 11 and 13 of docs/tre-airlock.md, as three people who are logged in.
+"""The page of the airlock in the live tests: 1 and 9 to 13 of docs/tre-airlock.md, as three people who are logged in.
 
-live_airlock.py runs these between its own tests, on exports that those leave `in review`: no program is
-submitted for them alone. Nobody logs in here. An operator does that in a browser, as each of the three,
+live_airlock.py runs these between its own tests, on exports that those leave `in review`. Only test 1 submits
+a program of its own, and that export is the only one whose file is downloaded. Nobody logs in here. An operator does that in a browser, as each of the three,
 and puts the values of the cookies into a folder (`cookies_in`). A cookie is in no argument and no output.
 
 What a requester must see is worked out here from the records, by the rule of the contract, and not by the
@@ -10,6 +10,10 @@ function that the page asks. Every look at the page (`People.look`) is compared 
 Every request with a login goes through `Visitor.request`. Before it `People.may_send` looks at the hosts, and
 after it `People.received` searches the answer as it arrived. What either finds ends the tests at once, so no
 later request can take it back.
+
+From the approval on, a file does leave. `People.releases` has what these tests approved, for whom, and from when until when. An answer
+is a download of theirs only by the path, the person and the bytes of one of those (`own_release`). Of such an answer, and of the page
+of that export, exactly the released parts are taken out, and what is left is searched as any other.
 """
 import base64
 import collections
@@ -21,6 +25,7 @@ import http.client
 import re
 import secrets
 import time
+import uuid
 from urllib.parse import unquote, urlencode, urlsplit
 
 import live_airlock
@@ -41,7 +46,11 @@ SITUATIONS = {
     "a failure of this hour shows as in progress": "in progress, failed",
     "from the next full hour on it shows with its word": "failed",
     "and so does what a reviewer rejected": "rejected",
+    "one of this hour that was approved does not exist either": "hidden, approved",
+    "from the next full hour on it shows as approved": "approved",
 }
+# After the download, and after the approval was withdrawn.
+RELEASED = {"a downloaded export shows as released": "released", "one whose approval was withdrawn shows as withdrawn": "withdrawn"}
 LOOKS = "at each look, both people got of their exports what the contract says of that moment"
 TOLD = "no answer of the page had a hash, name, size, time, output or reason that this person may not get"
 HOST = "the page has the host that the configuration of the hub names"
@@ -49,14 +58,29 @@ VIEWS = "each view that the page opened was on record as a new one, for the expo
 LOGOUT = """Now log {name} out: open {url} in the browser in which they are logged in. The script waits for up to an hour until the page
      does not know that login any more. It cannot do this itself, because it has only the cookie of the page."""
 
-# `headers`: the lines of all of them but the time of the answer.
-Answer = collections.namedtuple("Answer", "status location text headers", defaults=[""])
+# docs/tre-airlock.md, "The page": what no browser renders, sniffs or keeps.
+OF_A_FILE = {
+    "content-type": "application/octet-stream",
+    "x-content-type-options": "nosniff",
+    "cache-control": "no-store",
+    "content-security-policy": "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+}
+DISPOSITION = "Content-Disposition: "
+
+# `headers`: the lines of all of them but the time of the answer. `body`: the bytes as they arrived.
+Answer = collections.namedtuple("Answer", "status location text headers body", defaults=["", b""])
+# What these tests approved. `files`: {number: (name, content)}. `until`: when the downloads end, as the page writes it. `begins`: when its requester can see it, in time.monotonic.
+Release = collections.namedtuple("Release", "role files until begins")
+
+
+def disposition_of(name):
+    return f'{DISPOSITION}attachment; filename="{name}"'
 
 
 def answer_of(status, headers, body):
     """`headers`: the pairs that came."""
     return Answer(status, next((value for name, value in headers if name.lower() == "location"), None), body.decode(errors="replace"),
-                  "\n".join(f"{name}: {value}" for name, value in headers if name.lower() != "date"))  # fmt: skip
+                  "\n".join(f"{name}: {value}" for name, value in headers if name.lower() != "date"), body)  # fmt: skip
 
 
 
@@ -153,7 +177,7 @@ def situation(fact):
     found, state = seen(fact), fact["state"]
     if found and found[1] != "in progress":
         return found[1]
-    return ("in progress" if found else "hidden") + (f", {state}" if found or state == "rejected" else "")
+    return ("in progress" if found else "hidden") + (f", {state}" if found or state in ("approved", "rejected") else "")
 
 
 class People:
@@ -167,9 +191,11 @@ class People:
         self.reason = f"a live test {self.sign}:  two spaces, <b>markup</b> &amp;\na second line, and \u27e6U+0041\u27e7"
         self.airlock, self.report, self.test, self.kept, self.situations, self.looks = None, None, None, None, set(), 0
         self.opened, self.views = {}, {}  # {the id of each view that these tests opened: its export}, and {it: (who opened it, the id of the export, its code)}
-        self.unsearched = []  # Answers that came before the outputs of that moment were known: [(role, answer, the view that it is)]
+        self.unsearched = []  # Answers that came before the outputs of that moment were known: [(role, answer, the view that it is, the release that it is of)]
         self.outputs = {}  # {the id of an export of these tests, also of one that failed: {name: bytes}}, as soon as it has any on record.
         self.uncompared, self.looking = [], None  # Looks at the page that were not compared with the records yet: [(role, the records before it, {path: answer})], and the answers of the one that goes on.
+        self.releases = {}  # {the id of an export that these tests approved and did not withdraw: its Release}
+        self.approved, self.digests = [], {}  # The exports for whose approval these tests asked, and {the id of one: the hashes of its files, as the reviewer saw them}.
         self.tokens = {}  # {role: the form token of this login}
         self.began, self.sent, self.ended = None, collections.Counter(), False  # The requests with a login: when the first one began, and how many there were.
 
@@ -203,7 +229,7 @@ class People:
             self.report.secrets.add(token)
             self.tokens.setdefault(role, token)
         # First for what is known. The records can fail after that, and then this answer waits for the next one.
-        self.unsearched.append((role, answer, self.own_view(role, method, path, answer.status)))
+        self.unsearched.append((role, answer, self.own_view(role, method, path, answer.status), self.own_release(role, method, path, answer.status)))
         self.search()
         # What could be in it is on record by now.
         if self.test and (names := self.airlock.ids(self.test.exports) - self.outputs.keys()) and (found := self.airlock.files_of(names)):
@@ -212,16 +238,37 @@ class People:
         self.unsearched.clear()
 
     def search(self):
-        for role, answer, view in self.unsearched:
-            if told := self.has_too_much(role, answer, view):
+        for role, answer, view, release in self.unsearched:
+            if told := self.has_too_much(role, answer, view, release):
                 self.report.check(TOLD, False, [safe.Plain(each) for each in told], unsafe=True)
 
     def own_view(self, role, method, path, status):
         """The id of the view that this answer shows to the person who opened it, or None. The page shows it for a GET, and again when it takes no decision
         because of its fields (400) or because of where the export stands (409)."""
-        view = re.fullmatch(r"/views/([0-9a-f-]{36})(/reject)?", path)
+        view = re.fullmatch(r"/views/([0-9a-f-]{36})(/reject|/approve)?", path)
         is_it = view and self.views.get(view[1], [None])[0] == role and (method, status) in ((("POST", 400), ("POST", 409)) if view[2] else (("GET", 200),))
         return view[1] if is_it else None
+
+    def own_release(self, role, method, path, status):
+        """(the Release, None) when this answer is the page of an export that these tests approved, for its requester. (the Release, the number) when it is that file of it.
+
+        None before the hour in which the export arrived is over, and after its approval was withdrawn: whatever comes then is searched as any other answer.
+        """
+        asked = re.fullmatch(r"(GET /exports/([0-9a-f-]{36})|POST /exports/([0-9a-f-]{36})/files/([1-9][0-9]*))", f"{method} {path}")
+        release = asked and self.releases.get(asked[2] or asked[3])
+        if not release or status != 200 or release.role != role or time.monotonic() < release.begins:
+            return None
+        number = int(asked[4]) if asked[4] else None
+        return (release, number) if number is None or number in release.files else None
+
+    def read_windows(self):
+        """When each release begins and ends, by the records."""
+        for name, release in [*self.releases.items()]:
+            now, window = time.monotonic(), self.airlock.window_of(name)
+            if window:
+                self.releases[name] = release._replace(until=window.until, begins=now + window.hidden_for)
+            else:
+                del self.releases[name]
 
     def end(self):
         """(when the first request with a login began, {(method, path, status): how many of these there were}, the views that were opened). None comes after this."""
@@ -327,15 +374,19 @@ class People:
                     wrong.append("the page of one export")
         return wrong
 
-    def has_too_much(self, role, answer, view=None):
+    def has_too_much(self, role, answer, view=None, release=None):
         """What this answer has that no requester may get, wherever it is in it: also in an attribute, a comment, a header, or the text of a refusal.
 
         `view`: the one that it shows to the person who opened it. That has all of this of its own export, and nothing of the outputs of another one.
+        `release`: as `own_release` has it. Without its own released parts the answer is searched as any other.
         An output that is also in its own code or outputs is no sign of another one: every program here can write the same small file.
         What is on record is looked for in all that arrived. Only for what has nothing but the form of such a thing, a few fields are left out:
         those that `without_the_login` and `without_the_fields` know by their place and their whole text.
         """
-        whole, found = "\n".join((answer.headers, answer.location or "", answer.text)), set()
+        answer, found = self.without_the_release(role, answer, release), set()
+        if DISPOSITION.lower() in answer.headers.lower() or "application/octet-stream" in answer.headers.lower():
+            found.add("a file that these tests did not release to this person, or not as it is on record")
+        whole = "\n".join((answer.headers, answer.location or "", answer.text))
         _, own, code = self.views[view] if view else (None, None, "")
         may_have = forms_of("\n".join((code, *(content.decode(errors="replace") for content in self.outputs.get(own, {}).values()))))
         files = [(name, content) for export, each in self.outputs.items() if export != own for name, content in each.items()]
@@ -349,6 +400,28 @@ class People:
         for form in forms_of(self.without_the_fields(role, self.without_the_login(answer, whole))):
             found |= {what for what, pattern in FORMS if re.search(pattern, form)}
         return sorted(found)
+
+    def without_the_release(self, role, answer, release):
+        """The answer without what this person may have of their own release. Everything else stays in it, also a second copy of these parts in another place."""
+        if not release:
+            return answer
+        (_, files, until, _), number = release
+        if number is not None:
+            name, content = files[number]
+            lines = answer.headers.splitlines()
+            type_of_it = f"Content-Type: {OF_A_FILE['content-type']}"
+            if answer.body != content or [lines.count(line) for line in (disposition_of(name), type_of_it)] != [1, 1]:
+                return answer
+            return answer._replace(text="", body=b"", headers="\n".join(line for line in lines if line not in (disposition_of(name), type_of_it)))
+
+        def rest(section):
+            text = section.replace(f"<p>Downloads end {until}.</p>", "<p></p>", 1)
+            text = text.replace(f' value="{self.tokens[role]}"', "") if role in self.tokens else text
+            for name, _ in files.values():
+                text = text.replace(f"<td><code>{html.escape(name)}</code></td>", "<td></td>", 1)
+            return text
+
+        return answer._replace(text=re.sub("<section><h2>Files</h2>.*?</section>", lambda section: rest(section[0]), answer.text, count=1, flags=re.S))
 
     def without_the_login(self, answer, text):
         """Who is not logged in is sent to the hub. Without the random state of that login, and without its cookie, which has a signature and an end."""
@@ -373,13 +446,16 @@ class People:
 
     # The sections.
 
-    def sections(self, test, kept):
-        self.test, self.kept = test, kept
+    def sections(self, test, kept, keeps_one=False):
+        """(title, what it does, whether no check may have failed before it). `keeps_one`: one more export is approved, and it stays so for the tests that come after these."""
+        self.test, self.kept, self.keeps_one = test, kept, keeps_one
         return [
             ("A reviewer reads a bundle (tests 9 and 13 of docs/tre-airlock.md)", self.check_views),
             ("Who may read and decide (test 11 of docs/tre-airlock.md)", self.check_refusals),
+            ("From psql to an approval (test 1 of docs/tre-airlock.md)", self.check_approval, True),
             ("A login that was revoked (test 11 of docs/tre-airlock.md)", self.check_logout),
             ("The next full hour (test 10 of docs/tre-airlock.md)", self.check_the_hour),
+            ("The download, and an approval that is withdrawn (tests 1 and 12 of docs/tre-airlock.md)", self.check_release, True),
         ]
 
     def token(self, role):
@@ -436,12 +512,13 @@ class People:
         export, own = airlock.id_of(self.kept["probe"]), airlock.id_of(self.kept["constants"])
         view, _ = self.open("reviewer", self.kept["probe"])
         second, _ = self.open("reviewer2", self.kept["probe"])
+        of_own, _ = self.open("reviewer2", self.kept["constants"])
         token, token2 = self.token("reviewer"), self.token("reviewer2")
         requester, reviewer, sibling = self["requester"], self["reviewer"], f"https://{self.hub}"
-        decision = {"word": "small-cells", "reason": self.reason}
+        decision, approval = {"word": "small-cells", "reason": self.reason}, {"reason": self.reason}
 
         def on_record():
-            return [found(name) for found in (airlock.views_of, airlock.decisions_of) for name in (export, own)]
+            return [found(name) for found in (airlock.views_of, airlock.decisions_of, airlock.deliveries_of) for name in (export, own)]
 
         def refused(what, status, answer):
             # That whoever asked is told nothing is looked at in each answer (TOLD).
@@ -460,9 +537,16 @@ class People:
         refused("a decision without the form token", 403, reviewer.post(f"/views/{view}/reject", **decision))
         refused("a decision with the form token of another login", 403, reviewer.post(f"/views/{view}/reject", token=token2, **decision))
         refused("a review that a page on another host of the domain asks for", 403, reviewer.post(f"/reviews/{export}", origin=sibling, token=token))
-        # Neither exists before unit 7.
-        refused("an approval", 404, reviewer.post(f"/views/{view}/approve", token=token, reason=self.reason))
-        refused("a download", 404, requester.post(f"/exports/{export}/files/1", token=token))
+        refused("an approval by the requester", 404, requester.post(f"/views/{view}/approve", token=token, **approval))
+        refused("an approval of their own export, with the view of the second reviewer", 404, reviewer.post(f"/views/{of_own}/approve", token=token, **approval))
+        refused("an approval with the view of the second reviewer", 404, reviewer.post(f"/views/{second}/approve", token=token, **approval))
+        refused("an approval without the page's Origin", 403, reviewer.post(f"/views/{view}/approve", origin=None, token=token, **approval))
+        refused("an approval from another host of the domain", 403, reviewer.post(f"/views/{view}/approve", origin=sibling, token=token, **approval))
+        refused("an approval without the form token", 403, reviewer.post(f"/views/{view}/approve", **approval))
+        refused("an approval with the form token of another login", 403, reviewer.post(f"/views/{view}/approve", token=token2, **approval))
+        # The requester has no token of their own yet: only a page with a form gives them one.
+        refused("a download before any approval, with the form token of another login", 403, requester.post(f"/exports/{export}/files/1", token=token))
+        refused("a download by the reviewer, of an export in review", 404, reviewer.post(f"/exports/{export}/files/1", token=token))
 
         answer = reviewer.post(f"/views/{view}/reject", token=token, **decision)
         wanted = [(view, self.names["reviewer"], "reject", decision["word"], self.reason)]
@@ -470,6 +554,124 @@ class People:
         report.check("and the reviewer reads the reason on that view as it was given", self.page("reviewer", f"/views/{view}").reasons() == [self.reason])
         answer = self["reviewer2"].post(f"/views/{second}/reject", token=token2, **decision)
         report.check("and one by the second reviewer comes too late", answer.status == 409 and airlock.decisions_of(export) == wanted, answer.status)
+        answer = self["reviewer2"].post(f"/views/{second}/approve", token=token2, **approval)
+        report.check("and so does their approval, from a view that was opened before the rejection", answer.status == 409 and airlock.decisions_of(export) == wanted, answer.status)
+
+    # Tests 1 and 12.
+
+    def approve(self, whose, export):
+        """The approval by the reviewer of this export, with the hashes that this reviewer saw. From here on its requester may get these files, and nobody else."""
+        report, airlock, name, role = self.test.report, self.test.airlock, self.airlock.id_of(export), self.reviewer_of(export.person)
+        view, page = self.open(role, export)
+        files, on_record = page.files(), airlock.outputs_on_record(export)
+        if not report.check(f"the reviewer sees each file whole, with the hash of what is on record: {whose}",
+                            files and [(file, content, digest) for _, file, content, digest in files] == [(file, content, sha256(content)) for file, content in sorted(on_record.items())], len(files), len(on_record)):  # fmt: skip
+            raise Stopped("so nothing is approved")
+        token = self.token(role)
+        self.approved.append(export)
+        self.test.undo.add("approval", self.withdraw_all, lambda: not any(map(airlock.window_of, airlock.ids(self.approved))), "An export of these tests is still approved, and its requester can"
+                           " download its files for 14 days. A reviewer withdraws that on the page: open a new view of it, and reject it")  # fmt: skip
+        answer = self[role].post(f"/views/{view}/approve", token=token, reason=self.reason)
+        decisions, window = airlock.decisions_of(name), airlock.window_of(name)
+        if not report.check(f"the approval is on record once, with the view, the reviewer and the reason: {whose}",
+                            (answer.status, answer.location) == (303, f"/views/{view}") and decisions == [(view, self.names[role], "approve", None, self.reason)] and window, answer.status, len(decisions)):  # fmt: skip
+            raise Stopped("the approval is not what was asked for")
+        self.digests[name] = {number: digest for number, _, _, digest in files}
+        person = next(each for each in ROLES if self.names[each] == export.person)
+        self.releases[name] = Release(person, {number: (file, content) for number, file, content, _ in files}, window.until, float("inf"))
+        self.read_windows()
+
+    def withdraw(self, export):
+        """By a rejection, in a new view."""
+        role, name = self.reviewer_of(export.person), self.airlock.id_of(export)
+        view, _ = self.open(role, export)
+        answer = self[role].post(f"/views/{view}/reject", token=self.token(role), word="ask-the-reviewer", reason=self.reason)
+        if answer.status != 303 or self.airlock.window_of(name):
+            raise Stopped(f"the {role} could not withdraw an approval of these tests", answer.status)
+        self.releases.pop(name, None)
+
+    def withdraw_all(self):
+        """The way back, when these tests end early. After a finding, or after the last look at the logs, no login is sent any more."""
+        if self.ended or self.test.report.stops:
+            raise Stopped("no login may be sent any more")
+        for export in self.approved:
+            if self.airlock.window_of(self.airlock.id_of(export)):
+                self.withdraw(export)
+
+    def check_approval(self):
+        """What leaves here is what `psql` in a session asked for. The download is in `check_release`, because until the next full hour the export does not exist for its requester."""
+        test = self.test
+        export = self.kept["counts"] = test.submit(self.names["requester"], live_airlock.COUNTS)
+        state = test.goes_into_review("a program of psql that counts by year goes into review", export)
+        if state["state"] != "in review":
+            raise Stopped("so nothing is approved")
+        self.approve("the counts by year", export)
+        if self.keeps_one:
+            # Nobody downloads this one: a test of the airlock's records needs an approval that nobody used.
+            self.approve("the program with constants", self.kept["constants"])
+            self.kept["approved"] = self.kept["constants"]
+
+    def check_release(self):
+        """Test 1, and test 12 on the same export."""
+        test, report, airlock, export = self.test, self.test.report, self.test.airlock, self.kept["counts"]
+        name, other, requester, reviewer, sibling = airlock.id_of(export), airlock.id_of(self.kept["constants"]), self["requester"], self["reviewer"], f"https://{self.hub}"
+        if not report.check("a backup of the records is on record that began in the last 6 hours", airlock.backups_since(), safe.Plain("without one no file is delivered. See docs/tre-airlock.md, Operating"), lacks=True):
+            raise Stopped("so there is no download to look at")
+        self.read_windows()
+        release, path = self.releases[name], f"/exports/{name}"
+        [(number, (file, content))] = release.files.items()
+        page = Document(self.looked_at("requester", path)[0][path].text)
+        report.check("the page of the export has each file with its number, name and size, and the end of the downloads",
+                     page.tables.get("Files", [])[1:] == [[str(number), file, str(len(content)), "Download"]] and f"Downloads end {release.until}." in page.sections.get("Files", ""))  # fmt: skip
+        token, token2 = self.tokens["requester"], self.token("reviewer")
+
+        def refused(what, status, answer):
+            found = airlock.deliveries_of(name), airlock.deliveries_of(other)
+            report.check(f"refused, and no delivery is on record: {what}", answer.status == status and found == before, answer.status, *map(len, found))
+
+        before = airlock.deliveries_of(name), airlock.deliveries_of(other)
+        refused("the page of an approved export, for the reviewer who approved it", 404, reviewer.get(path))
+        refused("its download, for that reviewer", 404, reviewer.post(f"{path}/files/{number}", token=token2))
+        refused("a download without the page's Origin", 403, requester.post(f"{path}/files/{number}", origin=None, token=token))
+        refused("a download that a page on another host of the domain asks for", 403, requester.post(f"{path}/files/{number}", origin=sibling, token=token))
+        refused("a download without the form token", 403, requester.post(f"{path}/files/{number}"))
+        refused("a download with the form token of another login", 403, requester.post(f"{path}/files/{number}", token=token2))
+        refused("a download by a link", 404, requester.get(f"{path}/files/{number}"))
+        refused("a file that the export does not have", 404, requester.post(f"{path}/files/{number + 1}", token=token))
+        refused("a file of somebody else", 404, requester.post(f"/exports/{other}/files/1", token=token))
+        refused("a file of an export that does not exist", 404, requester.post(f"/exports/{uuid.uuid4()}/files/1", token=token))
+
+        answer = requester.post(f"{path}/files/{number}", token=token)
+        report.check("the file that arrives has the hash that the reviewer saw", answer.status == 200 and sha256(answer.body) == self.digests[name][number], answer.status, len(answer.body))
+        given = dict((key.lower(), value) for key, _, value in (line.partition(": ") for line in answer.headers.splitlines()))
+        report.check("it comes with the name on record, and no browser shows, guesses or keeps it", disposition_of(file) in answer.headers.splitlines() and given.items() >= OF_A_FILE.items())
+        found = airlock.deliveries_of(name)
+        report.check("its delivery is on record, once, and the export is released", found == [number] and airlock.state(export)["state"] == "released", len(found))
+        self.look()
+
+        # A withdrawal needs no backup, and is not kept from working by one that is missing.
+        test.disrupts()
+        if airlock.suspends_backup():
+            raise Stopped("the backup is suspended already, and not by these tests")
+        test.undo.add("backup", lambda: airlock.suspend_backup(False), lambda: not airlock.suspends_backup(),
+                      "The backup of the records is suspended. Set spec.suspend: false in the CronJob airlock-backup in tre-airlock: without a backup every download stops after 6 hours")  # fmt: skip
+        airlock.suspend_backup(True)
+        self.withdraw(export)
+        answer, found = requester.post(f"{path}/files/{number}", token=token), airlock.deliveries_of(name)
+        report.check("after a rejection of the approved export the next download fails, while the backup is suspended", answer.status == 404 and found == [number] and airlock.suspends_backup(), answer.status, len(found))
+        test.undone("backup")
+        page = Document(self.looked_at("requester", path)[0][path].text)
+        report.check("its page has no file any more", "Files" not in page.sections and not page.forms())
+        self.look()
+        if not self.keeps_one:
+            test.undone("approval")
+        self.saw(RELEASED)
+        report.check(LOOKS, True)
+        report.check(TOLD, True)
+
+    def saw(self, situations):
+        for what, wanted in situations.items():
+            self.test.report.check(f"and they saw that {what}", wanted in self.situations, safe.Plain("nothing of these tests was in that state at a look"), lacks=True)
 
     def in_review(self, person):
         """The exports of these tests that this person has in review."""
@@ -511,11 +713,7 @@ class People:
 
     def check_the_hour(self):
         """From the next full hour on, nothing of these tests is hidden."""
-        report = self.test.report
         self.look()
         self.wait_for_the_next_hour()
         self.look()
-        report.check(LOOKS, True)
-        report.check(TOLD, True)
-        for what, wanted in SITUATIONS.items():
-            report.check(f"and they saw that {what}", wanted in self.situations, safe.Plain("nothing of these tests was in that state at a look"), lacks=True)
+        self.saw(SITUATIONS)

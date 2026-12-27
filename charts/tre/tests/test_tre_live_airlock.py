@@ -54,10 +54,12 @@ MANIFESTS = render(VALID_VALUES | {"airlock": AIRLOCK})
 [BINDING] = [m for m in MANIFESTS if m["kind"] == "RoleBinding" and m["metadata"]["namespace"] == "tre-run"]
 [QUOTA] = [m["spec"]["hard"] for m in MANIFESTS if m["kind"] == "ResourceQuota" and m["metadata"]["namespace"] == "tre-run"]
 LIMIT, PASS = 1800, 10
+BY_YEAR = b"year,n\n1950,120\n1951,131\n"
 STATEMENT = "a statement is not supported"
+RESTORES = {live_airlock.RESTORE: "restored", live_airlock.RECOVER: "recovered", live_airlock.RESUME: "resumed"}
 NAMESPACES = ("tre", "tre-data", "tre-airlock", "tre-run", "default", "kube-system", "another")
 EPOCH = datetime.datetime(2030, 1, 1)
-PROGRAMS = {getattr(live_airlock, name): name for name in ("LISTENS", "PROBES", "WAITS", "CONSTANTS", "ANOTHER_LOGIN", "NEW_PASSWORD", "NOISE", "LEAVES")}
+PROGRAMS = {getattr(live_airlock, name): name for name in ("LISTENS", "PROBES", "WAITS", "CONSTANTS", "ANOTHER_LOGIN", "NEW_PASSWORD", "NOISE", "LEAVES", "COUNTS")}
 # The end of a run whose outputs pass, in place of a reason and its detail. And the states in which nothing more happens by itself.
 PASSES, OVER = (None, None), ("in review", "failed")
 
@@ -172,6 +174,8 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
                 run["pod"]["status"]["initContainerStatuses"][0]["state"] = {"terminated": {"exitCode": 137, "message": run["message"]}}
         if self.down and now >= self.restarted + 20:
             self.is_up()
+        if self.page_pods() and not self.is_suspended and now >= self.backups[-1][0] + fake_page.HOUR:
+            self.make_backup()
         while self.next_pass <= now:
             self.next_pass += PASS
             if self.has_controller() and now >= self.controller_from and not self.down:
@@ -180,11 +184,11 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
     def a_pass(self):
         self.passed.append(self.time())
         for run in self.exports.values():
-            if self.synced and run["state"] == "running":
+            if self.drains() and run["state"] == "running":
                 self.finish(run, "system", "the airlock drains")
-            if not self.synced and run["state"] == "sent":
+            if not self.drains() and run["state"] == "sent":
                 run |= {"state": "submitted", "received": self.cluster.clock}
-            elif run["state"] == "submitted" and not self.synced and self.generations[-1]["sealed"]:
+            elif run["state"] == "submitted" and not self.drains() and self.generations[-1]["sealed"]:
                 self.start(run)
             elif run["state"] == "running" and run["ended"]:
                 self.finish(run, *self.judged(run))
@@ -266,13 +270,15 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
             said["left"] = [sorted((name, f"counts-{run['key']}.csv")), kind == "link", kind == "pipe"]
             allowed = kind == "file" and name.endswith((".csv", ".json"))
             run |= {"ended": True, "collections": int(allowed), "outputs": 2 * allowed, "files": run["files"] | {name: content.encode()} if allowed else None}
+        elif what == "COUNTS":
+            run |= {"ended": True, "collections": 1, "outputs": 1}
         elif what == "NEW_PASSWORD":
             said["new password"], self.roles[role][0] = 0, run["given"].decode()
 
     # The people and the records.
 
     def submit(self, session, export, body, given=None):
-        files = {f"rows-{export.key}.csv": live_airlock.CONSTANT.encode()} if PROGRAMS[body] == "CONSTANTS" else {f"counts-{export.key}.csv": b"n\n20\n"}
+        files = {"CONSTANTS": {f"rows-{export.key}.csv": live_airlock.CONSTANT.encode()}, "COUNTS": {f"by-year-{export.key}.csv": BY_YEAR}}.get(PROGRAMS[body], {f"counts-{export.key}.csv": b"n\n20\n"})
         self.exports[export.marker] = {"id": str(uuid.uuid4()), "code": live_airlock.program(export.marker, export.key, body, given), "state": "sent", "execution": None, "reason": None, "detail": None, "job_uid": None, "pod_uid": None, "generation": None, "marker": export.marker, "key": export.key,
                                        "what": PROGRAMS[body], "given": given, "said": {}, "claims": 0, "collections": 0, "outputs": 0, "starts": 0, "person": export.person,
                                        "ended": False, "late": False, "foreign": False, "finishing": False, "message": "", "from": {}, "bundle": False, "files": files}  # fmt: skip
@@ -559,9 +565,30 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
         if text.startswith("Now log"):
             self.page.log_out(text.split()[2])
             return
+        if text in RESTORES:
+            self.restore(text)
+            return
+        if text == live_airlock.FOURTH_SYNC:
+            self.make_backup()
         self.synced.append(self.cluster.clock)
         if len(self.synced) == 2:
             self.restart_database()
+
+    def restore(self, text):
+        """The three parts of it that the operator is asked for."""
+        self.restores.append(RESTORES[text])
+        if text == live_airlock.RESTORE:
+            self.make_backup()
+            self.is_restored = True
+        elif text == live_airlock.RECOVER:
+            self.is_restored, self.records_generation = False, self.records_generation + 1
+            self.void |= {name for name, run in self.page.runs().items() if self.window_until(run)}
+        else:
+            self.make_backup()
+
+    def drains(self):
+        """From the first sync until the fourth."""
+        return 0 < len(self.synced) < 4
 
     def since_sync(self, number):
         return self.cluster.clock - self.synced[number - 1] if len(self.synced) >= number else -1
@@ -569,16 +596,20 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
     def quota(self):
         room = tuple(str(QUOTA[name]) for name in ("pods", "count/jobs.batch"))
         zero = ("0", "0")
+        if self.since_sync(4) >= 4:
+            return room, room
         return zero if self.since_sync(1) >= 0 else room, zero if self.since_sync(1) >= 4 else room
 
     def policies(self, namespace="tre-run"):
-        return {"default-deny"} | ({"run"} if self.since_sync(2) < 6 else set())
+        return {"default-deny"} | ({"run"} if self.since_sync(2) < 6 or self.since_sync(3) >= 0 else set())
 
     def has_controller(self):
-        return self.since_sync(2) < 3
+        return self.since_sync(2) < 3 or self.since_sync(3) >= 3
 
     def drain_setting(self):
-        return "true" if self.since_sync(1) >= 4 else "false" if self.since_sync(1) < 0 else None
+        if not self.has_controller() or self.restores and self.restores[-1] != "resumed":
+            return None
+        return "false" if self.since_sync(1) < 0 or self.since_sync(4) >= 4 else "true" if self.since_sync(1) >= 4 and self.since_sync(4) < 0 else None
 
     def admission_that_is_gone(self):
         return []
@@ -815,6 +846,26 @@ def is_drained(airlock):
 
 def is_off(airlock):
     return len(airlock.synced) == 2
+
+
+def backup_is_late(airlock):
+    """The page comes with the last sync, although the new backup succeeds only a little later."""
+    real = airlock.make_backup
+
+    def make_backup():
+        real()
+        if len(airlock.synced) == 3:
+            begun, generation = airlock.backups.pop()
+            airlock.late = begun + 60, generation
+
+    def go_on():
+        before()
+        if airlock.late and airlock.cluster.clock >= airlock.late[0]:
+            airlock.backups.append(airlock.late)
+            airlock.late = None
+
+    before, airlock.late = airlock.go_on, None
+    airlock.make_backup, airlock.go_on = make_backup, go_on
 
 
 NO_EXEC = "it has neither of the two rights that a server can ask for before an exec, for any pod there is, by its name"
@@ -1054,6 +1105,8 @@ OFF = {
     "the quota goes": (instead("quota", lambda found: (("4", "20"), found[1]), is_off), "default-deny and the quota of zero stay"),
     "a policy of the admission goes": (instead("admission_that_is_gone", lambda _: ["validatingadmissionpolicies tre-run-pods"]), "both admission policies, their bindings and the PodTemplate stay as they were"),
     "a program starts again when it is off": (instead("said", lambda said, *_: said + [each for each in said if each[0] == "started"], is_off), "nothing of it started a second time"),
+    "the page is there again before a backup": (instead("page_pods", lambda _: ["airlock-web-2"], lambda airlock: len(airlock.synced) == 3), "turned on again, the page stays away before a new backup was made"),
+    "the page comes with the last sync, and the backup later": (backup_is_late, "and it comes only after one"),
 }
 # Of BROKEN, those after which nothing more may be sent: the programs, and the logins in them, would not be safe any more. live_check.Unsafe says why the others are not.
 UNSAFE = {
@@ -1069,7 +1122,9 @@ UNSAFE_OFF = {"only the last run has another address"}
 STOPPED = "STOPPED, and nothing more was sent, because this is not so: "
 INGRESS = "the log of the Ingress has the requests with which exports were read, and no name of a file of them (test 7 of docs/tre-airlock.md)"
 WITHOUT_PAGE = [f"NOT SHOWN (run with --page: nobody read one, and a line for a path that the page does not have): {INGRESS}",
-                "NOT SHOWN (run with --airlock and --page): what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 9 to 11 and 13)"]
+                "NOT SHOWN (run with --airlock and --page): what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 1 and 9 to 13)"]
+# With --turn-off, what needs an approval.
+NO_APPROVAL = f"NOT SHOWN (run with --page): {live_airlock.AGAIN} (test 19 of docs/tre-airlock.md)"
 # Those that only say what is there to look at. test_tre_live_check.py has them.
 THERE = {"the user has a running session", "the hub has a page of the airlock when the controller of the airlock is there, and only then", "the other user has a running session too", "the airlock is on"}
 # Every check there is, and those of --turn-off. verify_airlock_controller.py expects the same.
@@ -1168,7 +1223,7 @@ class LiveAirlockTest(Base):
         self.assertTrue(airlock.generations[-1]["sealed"])
 
     def test_an_airlock_that_keeps_the_contract(self):
-        for options, exports, checks in ((), (10, 8), CHECKS), (("--turn-off",), (10, 9), CHECKS | CHECKS_OFF):
+        for options, exports, checks in ((), (9, 9), CHECKS), (("--turn-off",), (9, 10), CHECKS | CHECKS_OFF):
             status, lines, airlock = self.check(lambda _: None, *options)
             self.assertEqual([line for line in lines if line.startswith(("FAIL", BY_HAND))], [])
             people = [run["person"] for run in airlock.exports.values()]
@@ -1177,12 +1232,13 @@ class LiveAirlockTest(Base):
             self.assertEqual(sorted(named(lines, "ok   ")), sorted(checks | THERE))
             self.assertEqual([line for line in lines if line.startswith("SKIP") and "manual" not in line and "--slow" not in line], [])
             # Without the three people, what the contract asks of them does not pass.
-            self.assertEqual((status, [line for line in lines if line.startswith("NOT SHOWN")]), (1, WITHOUT_PAGE))
+            self.assertEqual((status, sorted(line for line in lines if line.startswith("NOT SHOWN"))), (1, sorted([*WITHOUT_PAGE, *([NO_APPROVAL] if options else [])])))
             # Test 8: which file was submitted for which line of the output, and what became of it. Another file can fail for the same reason.
             self.assertEqual([(json.loads(run["given"]), run["reason"]) for run in airlock.exports.values() if run["what"] == "LEAVES"], [(given, reason) for _, reason, given in LEFT])
             self.assertEqual([name for name in named(lines, "ok   ") if name.endswith(", and there is no bundle")], [f"{what} fails with {reason}, and there is no bundle" for what, reason, _ in LEFT])
             self.is_as_before(airlock)
-        self.assertEqual(live_airlock.NEEDS, exports)
+        # The first person needs one more with --page, which test_tre_live_page.py has.
+        self.assertEqual(live_airlock.NEEDS, (exports[0] + 1, exports[1]))
 
     def test_the_numbers_are_those_of_the_contract(self):
         """What the tests expect of an installation is written down in the contract, and here once more. None of it comes from the chart or from the cluster."""
@@ -1623,7 +1679,7 @@ class LiveAirlockTest(Base):
             self.assertEqual(len(self.check(OFF[what][0], "--turn-off")[2].synced), 0)
 
     def test_an_operator_who_does_not_sync(self):
-        for syncs, text in ((0, live_airlock.IN_FIRST), (1, live_airlock.IN_SECOND)):
+        for syncs, text in ((0, live_airlock.IN_FIRST), (1, live_airlock.IN_SECOND), (2, live_airlock.IN_THIRD), (3, live_airlock.IN_THIRD)):
             def change(airlock):
                 airlock.sync = lambda _: Airlock.sync(airlock, _) if len(airlock.synced) < syncs else None  # noqa: B023
 
@@ -2082,8 +2138,15 @@ number = len(open(folder + "/asked").readlines())
             live_airlock.program("x", 1, live_airlock.PROBES, secrets.token_bytes(30000))
         code = live_airlock.program("x", 1, live_airlock.PROBES, secrets.token_bytes(9000))
         compile(code, "x", "exec")
-        for body in PROGRAMS:
+        for body in PROGRAMS.keys() - {live_airlock.COUNTS}:
             compile(live_airlock.program("x", 1, body, b"x"), "x", "exec")
+
+    def test_the_program_for_psql(self):
+        """Its marker is a comment, and nothing of it is another language. A count below the threshold of the contract is in no line of what it writes."""
+        first, second, *more = live_airlock.program("a-marker", 7, live_airlock.COUNTS).splitlines()
+        self.assertEqual((first, more, live_airlock.entrypoint_of(live_airlock.COUNTS)), ("-- a-marker", [], "psql"))
+        self.assertRegex(second, r"^\\copy \(SELECT .* HAVING count\(\*\) >= 10 ORDER BY 1\) TO 'by-year-7\.csv' CSV HEADER$")
+        self.assertEqual({live_airlock.entrypoint_of(body) for body in PROGRAMS.keys() - {live_airlock.COUNTS}}, {"python3"})
 
 
 if __name__ == "__main__":

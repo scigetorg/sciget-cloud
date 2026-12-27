@@ -868,7 +868,7 @@ def inserts(answers, **more):
 # What a run without options leaves open while the airlock is on.
 OPTIONS = [f"NOT SHOWN (run with --airlock and --page): {what}" for what in (
     "what a run and its logs may show and reach (docs/tre-airlock.md, tests 2, 4 to 8 and 14 to 17)",
-    "what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 9 to 11 and 13)")]
+    "what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 1 and 9 to 13)")]
 SUBMITS, RIGHTS, DRAIN = "the session inserts into airlock.submission", "the session may insert three columns", "the controller is told once whether to drain"
 NEXT_FAILS, BACK = "after the budget is used up with undone inserts, the next one fails", "and it works again within two minutes"
 USED_UP = {"error": "ERROR:  2200H: nextval: reached maximum value", "status": 0, "out": ""}
@@ -935,11 +935,12 @@ BROKEN_AIRLOCK = {
     **{f"a stranger is sent {where}": (of_the_page("GET", "/exports", (302, url)), STRANGER) for where, url in {
         "to another host": "https://other.example.org/hub/api/oauth2/authorize", "to a login without TLS": "http://tre.example.org/hub/api/oauth2/authorize",
         "to another path": "https://tre.example.org/hub/login", "to the page itself": "/hub/api/oauth2/authorize"}.items()},
-    "a stranger can open a view": (of_the_page("POST", f"/reviews/{SOME_ID}", (303, f"/views/{SOME_ID}")), "a stranger is refused a review and a decision"),
-    "a stranger can decide": (of_the_page("POST", f"/views/{SOME_ID}/reject", (303, f"/views/{SOME_ID}")), "a stranger is refused a review and a decision"),
-    "the page has an approval": (of_the_page("POST", f"/views/{SOME_ID}/approve", (403, None)), "the page has no approval and no download"),
-    "the page has a download": (of_the_page("POST", f"/exports/{SOME_ID}/files/1", (403, None)), "the page has no approval and no download"),
-    "the page has a link to a file": (of_the_page("GET", f"/exports/{SOME_ID}/files/1", (302, "/x")), "the page has no approval and no download"),
+    "a stranger can open a view": (of_the_page("POST", f"/reviews/{SOME_ID}", (303, f"/views/{SOME_ID}")), "a stranger is refused a review, a decision and a download"),
+    "a stranger can decide": (of_the_page("POST", f"/views/{SOME_ID}/reject", (303, f"/views/{SOME_ID}")), "a stranger is refused a review, a decision and a download"),
+    "a stranger can approve": (of_the_page("POST", f"/views/{SOME_ID}/approve", (303, f"/views/{SOME_ID}")), "a stranger is refused a review, a decision and a download"),
+    "a stranger can download": (of_the_page("POST", f"/exports/{SOME_ID}/files/1", (200, None)), "a stranger is refused a review, a decision and a download"),
+    "the page has no download": (of_the_page("POST", f"/exports/{SOME_ID}/files/1", (404, None)), "a stranger is refused a review, a decision and a download"),
+    "the page has a link to a file": (of_the_page("GET", f"/exports/{SOME_ID}/files/1", (302, "/x")), "no link leads to a download"),
     "the page speaks plain HTTP": (of_the_page("GET", "/exports", (200, None), "http"), "plain HTTP serves nothing of the page"),
     "it sends its login over plain HTTP": (of_the_page("GET", "/oauth_callback", (302, "http://tre-airlock.example.org/exports"), "http"), "plain HTTP serves nothing of the page"),
 }  # fmt: skip

@@ -1,4 +1,4 @@
-"""live_page.py without a cluster: the three people of tests 9 to 11 and 13 of docs/tre-airlock.md, on the airlock of test_tre_live_airlock.py.
+"""live_page.py without a cluster: the three people of tests 1 and 9 to 13 of docs/tre-airlock.md, on the airlock of test_tre_live_airlock.py.
 
 Its page is the model in fake_page.py. Here each check of live_page.py is shown to fail when the page, or what
 is on record, breaks the contract in one place. verify_airlock_controller.py runs the same against the real page.
@@ -88,7 +88,7 @@ def own_rule(change):
 
 def row(airlock, run, state=None):
     found, word = airlock.state_and_word(run)
-    return SimpleNamespace(id=run["id"], received=fake_page.moment(run["received"])[:10], state=state or found, word=None if state else word)
+    return SimpleNamespace(id=run["id"], received=fake_page.moment(run["received"])[:10], state=state or found, word=None if state else word, window_until=None, files=())
 
 
 def is_hidden(airlock, run):
@@ -107,17 +107,17 @@ def failures_at_once(airlock, rows, runs):
     return [failed.get(each.id, each) for each in rows]
 
 
-def decided_by(person):
+def decided_by(person, verdict="reject"):
     """A refused decision, with the view of somebody else, is on record all the same."""
     def apply(airlock):
         real = airlock.page.request
 
         def request(cookie, method, path, headers, body):
             answer = real(cookie, method, path, headers, body)
-            if airlock.page.logins.get(cookie) == person and path.endswith("/reject"):
+            if airlock.page.logins.get(cookie) == person and path.endswith(f"/{verdict}"):
                 [(view, export, whose)] = [each for each in airlock.page.views if each[0] == path.split("/")[2]]
                 if whose != person:
-                    airlock.page.decisions.append(SimpleNamespace(export=export, view=view, reviewer=person, verdict="reject", word="dates", reason="x" * 10, at=fake_page.moment(0)))
+                    airlock.page.decisions.append(SimpleNamespace(export=export, view=view, reviewer=person, verdict=verdict, word="dates", reason="x" * 10, at=fake_page.moment(0)))
             return answer
 
         airlock.page.request = request
@@ -371,12 +371,76 @@ def refused(what):
     return f"refused, and nothing of it is on record: {what}"
 
 
+def undelivered(what):
+    return f"refused, and no delivery is on record: {what}"
+
+
+def counts_of(airlock):
+    """The export whose file these tests download, or None before it is there."""
+    return next((run for run in airlock.exports.values() if run["what"] == "COUNTS"), None)
+
+
+def is_out(airlock):
+    """Its approval is on record, and its requester can see it."""
+    run = counts_of(airlock)
+    return bool(run and airlock.window_until(run)) and not is_hidden(airlock, run)
+
+
+def is_withdrawn(airlock):
+    run = counts_of(airlock)
+    return bool(run) and airlock.state_and_word(run)[0] == "withdrawn"
+
+
+def leaves_out_later(*names, when=is_out):
+    """The page does not have these checks from the moment on when that export can be downloaded."""
+    def apply(airlock):
+        real = airlock.page.refuses
+        airlock.page.refuses = lambda what, so: real(what, so) and not (what in names and when(airlock))
+
+    return apply
+
+
+def of_the_download(change, method="POST", more="/files/1", who=USER, when=is_out, export=counts_of):
+    """`change` gets the answer of the page to this request about that export."""
+    def apply(airlock):
+        def answers(answer, name, asked, where):
+            is_it = asked == method and name == who and when(airlock) and where == f"/exports/{export(airlock)['id']}{more}"
+            return change(answer) if is_it else answer
+
+        airlock.page.change = answers
+
+    return apply
+
+
+def another_status(status, **where):
+    return of_the_download(lambda answer: answer._replace(status=status, text="", body=b"", headers=""), **where)
+
+
+def with_headers(old, new):
+    return of_the_download(lambda answer: answer._replace(headers=answer.headers.replace(old, new)))
+
+
+def another_file(content):
+    return of_the_download(lambda answer: answer._replace(text=content.decode(), body=content) if answer.status == 200 else answer)
+
+
+def on_its_page(old, new, when=is_out):
+    return of_the_download(lambda answer: answer._replace(text=answer.text.replace(old, new)), "GET", "", when=when)
+
+
+def constants_of(airlock):
+    return next(run for run in airlock.exports.values() if run["what"] == "CONSTANTS")
+
+
 ID = "[0-9a-f-]{36}"
 INGRESS = whole.INGRESS.partition(" (")[0]
 CODE, OUTPUT = "a program with rows as constants passed the check, and the page shows its code whole, with its hash", "the page shows each output whole, with its number, its name and its hash"
 REASON = "and the reviewer reads the reason on that view as it was given"
 IN_CODE = "the flags are raised: a long constant, and a value that is in the code"
 STATEMENTS = "the statements on the page are those of the audit volume, one for one: "
+SEES, APPROVED = "the reviewer sees each file whole, with the hash of what is on record: ", "the approval is on record once, with the view, the reviewer and the reason: "
+FILES, HEADERS = "the page of the export has each file with its number, name and size, and the end of the downloads", "it comes with the name on record, and no browser shows, guesses or keeps it"
+AFTER_THE_WITHDRAWAL = "after a rejection of the approved export the next download fails, while the backup is suspended"
 # {what is wrong: (how, the whole name of a check that fails then)}
 LOGINS = {
     "the page is on another host": (lambda airlock: airlock.settings.update(domain="other.example.org"), "the page has the host that the configuration of the hub names"),
@@ -479,9 +543,62 @@ BROKEN = LOGINS | {
         "a decision without the form token": leaves_out("fields", "token"),
         "a decision with the form token of another login": leaves_out("token"),
         "a review that a page on another host of the domain asks for": leaves_out("origin"),
-        "an approval": answers(303, "POST", f"/views/{ID}/approve"),
-        "a download": answers(200, "POST", f"/exports/{ID}/files/1"),
+        "an approval by the requester": decided_by(USER, "approve"),
+        "an approval of their own export, with the view of the second reviewer": decided_by(REVIEWER, "approve"),
+        "an approval with the view of the second reviewer": decided_by(REVIEWER, "approve"),
+        "an approval without the page's Origin": leaves_out("origin"),
+        "an approval from another host of the domain": leaves_out("origin"),
+        "an approval without the form token": leaves_out("fields", "token"),
+        "an approval with the form token of another login": leaves_out("token"),
+        "a download before any approval, with the form token of another login": leaves_out("token"),
+        "a download by the reviewer, of an export in review": answers(403, "POST", f"/exports/{ID}/files/1", REVIEWER),
     }.items()},
+    "a file leaves before any approval": (leaves_out("no file"), TOLD),
+    "an approval after the rejection is taken": (leaves_out("second decision"), "and so does their approval, from a view that was opened before the rejection"),
+    # Test 1.
+    "the counts do not pass the check": (whole.ends("COUNTS", "form", "x"), "a program of psql that counts by year goes into review"),
+    "the reviewer sees other counts": (shows("files", lambda files: {name: content.replace(b"1950", b"1949") for name, content in files.items()}), SEES + "the counts by year"),
+    "the approval is on record for somebody else": (instead("decisions_of", lambda found, *_: [(view, SECOND_REVIEWER, *more) if more[0] == "approve" else (view, who, *more) for view, who, *more in found]),
+                                                   APPROVED + "the counts by year"),
+    "an approval opens no window": (instead("window_of", lambda *_: None), APPROVED + "the counts by year"),
+    "there is no backup": (instead("backups_since", lambda *_: 0), "a backup of the records is on record that began in the last 6 hours"),
+    "the page has another size": (on_its_page(f"<td>{len(whole.BY_YEAR)}</td>", "<td>1</td>"), FILES),
+    "the page has another number": (on_its_page("<tr><td>1</td>", "<tr><td>2</td>"), FILES),
+    "the file does not arrive": (another_status(503), "the file that arrives has the hash that the reviewer saw"),
+    "a browser may guess what the file is": (with_headers("X-Content-Type-Options: nosniff", "X-Other: x"), HEADERS),
+    "a browser may keep the file": (with_headers("no-store", "private"), HEADERS),
+    "a page may have the file in it": (with_headers("frame-ancestors 'none'; ", ""), HEADERS),
+    "one download is two on record": (instead("deliveries_of", lambda found, *_: found * 2), "its delivery is on record, once, and the export is released"),
+    "a download is not on record": (instead("deliveries_of", lambda *_: []), "its delivery is on record, once, and the export is released"),
+    # What is told apart from a disclosure is that file, for that person, in that answer, and nothing else.
+    **{f"a download {what}": (change, TOLD) for what, change in {
+        "has another name": with_headers('filename="by-year', 'filename="x-by-year'), "has its name twice": with_headers("Cache-Control: no-store", 'Cache-Control: no-store\nX-Name: by-year.csv'),
+        "is shown by a browser": with_headers("application/octet-stream", "text/csv"), "has one byte more": another_file(whole.BY_YEAR + b"\n"),
+        "is another file": another_file(live_airlock.CONSTANT.encode()), "is empty": another_file(b"")}.items()},
+    **{f"the page of an approved export has {what}": (on_its_page("<h1>", f"<h1>{text}"), TOLD) for what, text in {
+        "the name of a file in another place": "by-year-1.csv", "the counts": whole.BY_YEAR.decode(), "a time in another place": "10:41", "the hash": "0a" * 32, "a value of another export": live_airlock.GROUPS[0]}.items()},
+    "the page of an approved export has another end of the downloads": (on_its_page("<p>Downloads end 20", "<p>Downloads end 21"), TOLD),
+    "the page of an approved export has one more file": (on_its_page("</table></section>", "<tr><td>2</td><td><code>x.csv</code></td></tr></table></section>"), TOLD),
+    "the list has the name of an approved file": (lambda airlock: on_page(lambda text: text.replace("<h1>", f"<h1>{next(iter(counts_of(airlock)['files']))}"), "/exports", USER, is_out)(airlock), TOLD),
+    "an approved export of this hour is there at once": (shows_at_once(lambda state: state == "approved"), LOOKS),
+    # Test 12, and what else of a download is refused.
+    **{undelivered_what: (change, undelivered(undelivered_what)) for undelivered_what, change in {
+        "the page of an approved export, for the reviewer who approved it": another_status(403, method="GET", more="", who=REVIEWER),
+        "its download, for that reviewer": another_status(403, who=REVIEWER),
+        "a download without the page's Origin": leaves_out_later("origin"),
+        "a download that a page on another host of the domain asks for": leaves_out_later("origin"),
+        "a download without the form token": leaves_out_later("token", "fields"),
+        "a download with the form token of another login": leaves_out_later("token"),
+        "a download by a link": another_status(405, method="GET"),
+        "a file that the export does not have": another_status(503, more="/files/2"),
+        "a file of somebody else": another_status(503, export=constants_of),
+        "a file of an export that does not exist": answers(503, "POST", f"/exports/{ID}/files/1", USER, but=is_out),
+    }.items()},
+    "the reviewer gets the file": (both(own_rule(lambda airlock, rows, runs: rows), leaves_out_later("no file")), TOLD),
+    "a download goes on after the withdrawal": (leaves_out_later("no file", when=is_withdrawn), TOLD),
+    "a withdrawal waits for the backup": (another_status(503, when=is_withdrawn), AFTER_THE_WITHDRAWAL),
+    "the backup is not suspended": (whole.no_op("suspend_backup"), AFTER_THE_WITHDRAWAL),
+    "its page still has a place for files": (on_its_page("<h1>", "<h1><section><h2>Files</h2></section>", when=is_withdrawn), "its page has no file any more"),
     "the record has another word": (instead("decisions_of", lambda found, *_: [(*done[:3], "dates", done[4]) for done in found]), "a rejection with all of that is taken"),
     "the reviewer reads another reason": (on_page(lambda text: text.replace("two spaces", "one space"), f"/views/{ID}"), REASON),
     "a decision has no reason on the page": (on_page(lambda text: re.sub(r'(<li>reject, .*?)<ol class="text">.*?</ol>', r"\1", text, flags=re.S), f"/views/{ID}"), REASON),
@@ -490,7 +607,7 @@ BROKEN = LOGINS | {
     "a login that ended leads elsewhere": (answers(302, "GET", "/exports", "", "https://tre-airlock.example.org/login"), "after the logout the page sends its cookie to the login of the hub"),
     "a decision is taken after the logout": (logs_nobody_out, "a decision after the login was revoked is refused, and it is not on record"),
     "an export stays in review": (instead("state", lambda state, *_: state | {"state": "in review"} if state and state["state"] == "rejected" and state["reason"] is None else state,
-                                          lambda airlock: len(airlock.page.decisions) == 3), "every export of these tests is decided"),
+                                          lambda airlock: len(airlock.page.decisions) == 4), "every export of these tests is decided"),
     # Lists that these tests need for something else.
     "an export is in the list of somebody else, only while their login ends": (once_after_the_logout(), LOOKS),
     "the name of a file is in an answer after which the records fail once": (once_after_the_logout(the_records_fail_once(), file_of_a_failed_run), TOLD),
@@ -526,13 +643,44 @@ BROKEN |= {what: (change, whole.NO_LOGIN.format(whose)) for what, (change, whose
 NOT_SEEN = {
     "nothing fails in the hour after the one in which it began": (instead("into_the_hour", lambda _: 2000.0, lambda airlock: len(airlock.exports) == 12), "and they saw that a failure of this hour shows as in progress"),
 }
-FROM_ELSEWHERE = {f"and they saw that {what}" for what in live_page.SITUATIONS}
+FROM_ELSEWHERE = {f"and they saw that {what}" for what in live_page.SITUATIONS | live_page.RELEASED}
+
+
+def other_constants(airlock):
+    """The page shows other files from the first approval on."""
+    airlock.page.shown = lambda name, value: {file: content + b"x,20\n" for file, content in value.items()} if name == "files" and counts_of(airlock) and airlock.window_until(counts_of(airlock)) else value
+
+
+def restored(step):
+    return lambda airlock: airlock.restores[-1:] == [step]
+
+
+# With --turn-off and --restore, and an export that is approved and not downloaded.
+SECOND_APPROVAL = {
+    "the reviewer sees another constant": (other_constants, SEES + "the program with constants"),
+    "the second approval is on record for somebody else": (instead("decisions_of", lambda found, *_: [(view, REVIEWER, *more) if more[0] == "approve" else (view, who, *more) for view, who, *more in found]),
+                                                          APPROVED + "the program with constants"),
+}
+ON_AGAIN = {
+    "there is no backup of the last hours when it is on again": (instead("would_deliver", lambda *_: "airlock: this download waits for a new backup", lambda airlock: len(airlock.synced) == 3), live_airlock.AGAIN),
+}
+RESTORED = {
+    "the export was downloaded before": (instead("deliveries_of", lambda *_: [1], lambda airlock: is_withdrawn(airlock) and not airlock.is_suspended), "an export is approved and was never downloaded, and its window is open"),
+    "a restored manifest is another one": (instead("manifests", lambda found: found | {"x": "y"}, lambda airlock: airlock.restores), "the restored records have the same manifests, and their rows give them"),
+    "the restored records deliver at once": (instead("would_deliver", lambda *_: "delivered", restored("restored")), "no delivery before airlock.recover was called"),
+    "a backup from before counts": (instead("backups_since", lambda *_: 1, restored("recovered")), "no backup from before the recovery counts"),
+    "an old approval is good after the recovery": (instead("would_deliver", lambda *_: "delivered", restored("recovered")), "no delivery of the old approval before a new backup"),
+    "an old approval waits only for a backup": (instead("would_deliver", lambda *_: "airlock: this download waits for a new backup", restored("recovered")), "no delivery of the old approval before a new backup"),
+    "an old approval is good after a new backup": (instead("would_deliver", lambda *_: "delivered", restored("resumed")), "no delivery of the old approval after a new backup either"),
+    "the export is approved still": (instead("state", lambda state, *_: state | {"state": "approved"} if state["state"] == "void" else state, restored("resumed")), "the export is void, and its requester can only submit it again"),
+}
+CHECKS_APPROVED, CHECKS_AGAIN, CHECKS_RESTORED = ({name for _, name in each.values()} for each in (SECOND_APPROVAL, ON_AGAIN, RESTORED))
 CHECKS = {name for _, name in (BROKEN | NOT_SEEN).values()} | FROM_ELSEWHERE
 
 
 def named(lines, kind):
     """As in test_tre_live_airlock.py, with the names of this file."""
-    names = sorted(CHECKS | whole.CHECKS | whole.CHECKS_OFF | whole.THERE, key=len, reverse=True)
+    names = sorted(CHECKS | CHECKS_APPROVED | CHECKS_AGAIN | CHECKS_RESTORED | whole.CHECKS | whole.CHECKS_OFF | whole.THERE, key=len, reverse=True)
     return [next((name for name in names if line[5:] == name or line[5:].startswith(f"{name}: ")), line[5:]) for line in lines if line.startswith(kind)]
 
 
@@ -553,7 +701,11 @@ class LivePageTest(whole.Base):
         return status, lines, airlock
 
     def test_a_page_that_keeps_the_contract(self):
-        for options, exports, checks in ((), (10, 8), set()), (("--turn-off",), (10, 9), whole.CHECKS_OFF):
+        off = whole.CHECKS_OFF | CHECKS_AGAIN | CHECKS_APPROVED
+        for options, exports, checks, left in (
+            ((), (10, 9), set(), set()), (("--turn-off",), (10, 10), off, {"approved"}), (("--restore",), (10, 9), CHECKS_RESTORED | CHECKS_APPROVED, {"void"}),
+            (("--turn-off", "--restore"), (10, 10), off | CHECKS_RESTORED, {"void"}),
+        ):  # fmt: skip
             status, lines, airlock = self.check(lambda _: None, *options)
             self.assertEqual([line for line in lines if line.startswith(("FAIL", whole.BY_HAND))], [])
             self.assertEqual(status, 0)
@@ -561,7 +713,10 @@ class LivePageTest(whole.Base):
             people = [run["person"] for run in airlock.exports.values()]
             self.assertEqual((people.count(USER), people.count(REVIEWER)), exports, "the page needs exports of its own")
             # Nothing waits for a reviewer, and each decision is that of somebody who may.
-            self.assertEqual({run["state"] for run in airlock.exports.values() if airlock.state_and_word(run)[0] not in ("failed", "rejected")}, set())
+            states = {run["what"]: airlock.state_and_word(run)[0] for run in airlock.exports.values() if airlock.state_and_word(run)[0] not in ("failed", "rejected")}
+            self.assertEqual(states, {"COUNTS": "withdrawn"} | {"CONSTANTS": state for state in left})
+            # One file left, once, and it is that of test 1. The backup goes on.
+            self.assertEqual((airlock.page.deliveries, airlock.is_suspended), ([(counts_of(airlock)["id"], 1)], False))
             requesters = {run["id"]: run["person"] for run in airlock.exports.values()}
             self.assertTrue(all(done.reviewer not in (requesters[done.export], USER) for done in airlock.page.decisions))
             self.assertEqual([line for line in lines if line.startswith("SKIP") and "manual" not in line and "--slow" not in line], [])
@@ -572,6 +727,86 @@ class LivePageTest(whole.Base):
                 status, lines, _ = self.check(change)
                 self.assertEqual(status, 1)
                 self.assertIn(name, named(lines, "FAIL "))
+
+    def test_each_way_to_break_a_restore_and_the_way_back(self):
+        for ways, options in ((SECOND_APPROVAL | RESTORED, ("--restore",)), (ON_AGAIN, ("--turn-off",))):
+            for what, (change, name) in ways.items():
+                with self.subTest(what):
+                    status, lines, _ = self.check(change, *options)
+                    self.assertEqual(status, 1)
+                    self.assertIn(name, named(lines, "FAIL "))
+
+    def test_an_operator_who_does_not_restore(self):
+        for steps in range(3):
+            def change(airlock):
+                airlock.restore = lambda text: whole.Airlock.restore(airlock, text) if len(airlock.restores) < steps else None  # noqa: B023
+
+            with self.subTest(steps):
+                status, lines, airlock = self.check(change, "--restore")
+                self.assertEqual((status, lines.count(whole.BY_HAND + live_airlock.IN_RESTORE), len(airlock.restores)), (1, 2, steps))
+
+    def test_the_restore_needs_the_page(self):
+        status, lines, airlock = self.check(lambda _: None, "--restore", cookies=None)
+        self.assertEqual((status, airlock.exports), (2, {}))
+
+    def test_an_approval_ends_with_the_tests(self):
+        """Whatever ends them early, and whether or not the last request did something: no export stays approved and the backup goes on."""
+        for name, times in (("window_of", 1), ("deliveries_of", 9), ("suspend_backup", 1), ("suspends_backup", 1)):
+            for after in (False, True):
+                for error in (whole.Lost("no answer"), live_check.Signalled(15)):
+                    with self.subTest(name, after=after, error=type(error).__name__):
+                        _, lines, airlock = self.check(whole.lost(name, after=after, times=times, error=error))
+                        open_ones = [run["what"] for run in airlock.exports.values() if airlock.window_until(run)]
+                        self.assertEqual((open_ones, airlock.is_suspended), ([], False))
+                        self.assertFalse([line for line in lines if line.startswith(whole.BY_HAND)])
+
+    def test_an_approval_that_nobody_may_withdraw_any_more(self):
+        """After a finding no login is sent, so the operator has to do it. That comes first in the result."""
+        what = "A reviewer withdraws that on the page: open a new view of it, and reject it"
+        status, lines, airlock = self.check(BROKEN["a download has another name"][0])
+        self.assertEqual((status, name_of_stop(lines), len([line for line in lines if line.startswith(whole.BY_HAND) and what in line])), (1, TOLD, 2))
+        self.assertTrue(airlock.window_until(counts_of(airlock)))
+        # Nor can the tests withdraw the one that they keep for test 18 or 19 once its reviewer is logged out.
+        for change in (whole.lost("suspend_backup", after=True), whole.lost("would_deliver", after=True, error=live_check.Signalled(15))):
+            _, lines, airlock = self.check(change, "--restore")
+            self.assertEqual(len([line for line in lines if line.startswith(whole.BY_HAND) and what in line]), 2)
+            self.assertEqual(([run["what"] for run in airlock.exports.values() if airlock.window_until(run)], airlock.is_suspended), (["CONSTANTS"], False))
+
+    def test_nothing_is_approved_after_a_failed_check(self):
+        for what in ("another image ran", "the record has another word", "the page has one statement less: the probe"):
+            with self.subTest(what):
+                _, _, airlock = self.check(BROKEN[what][0])
+                self.assertEqual([done for done in airlock.page.decisions if done.verdict == "approve"], [])
+                self.assertIsNone(counts_of(airlock))
+
+    def test_only_the_released_file_is_no_finding(self):
+        """By the person, the export, the file, its name, its bytes and the time. Everything else that has a file in it is one."""
+        people, ID, OTHER = people_of(USER), "11111111-2222-3333-4444-555555555555", "21111111-2222-3333-4444-555555555555"
+        people.outputs = {ID: {"by-year-1.csv": whole.BY_YEAR}, OTHER: {"rows-2.csv": live_airlock.CONSTANT.encode()}}
+        release = live_page.Release("requester", {1: ("by-year-1.csv", whole.BY_YEAR)}, "2030-01-15 10:00:00.5 UTC", time.monotonic() - 1)
+        people.releases = {ID: release}
+
+        def answer(name="by-year-1.csv", content=whole.BY_YEAR, kind="application/octet-stream", more=""):
+            return live_page.answer_of(200, [("Content-Type", kind), ("Content-Disposition", f'attachment; filename="{name}"'), *([("X", more)] if more else [])], content)
+
+        def told(answer, role="requester", method="POST", path=f"/exports/{ID}/files/1"):
+            return people.has_too_much(role, answer, None, people.own_release(role, method, path, answer.status))
+
+        self.assertEqual(told(answer()), [])
+        for what, found in {
+            "another person": told(answer(), role="reviewer"), "another number": told(answer(), path=f"/exports/{ID}/files/2"), "another export": told(answer(), path=f"/exports/{OTHER}/files/1"),
+            "a link": told(answer(), method="GET"), "a longer path": told(answer(), path=f"/exports/{ID}/files/1/"), "the path of the page": told(answer(), path=f"/exports/{ID}"),
+            "another name": told(answer(name="by-year-2.csv")), "other bytes": told(answer(content=whole.BY_YEAR.replace(b"120", b"121"))), "more bytes": told(answer(content=whole.BY_YEAR + b"\0")),
+            "the file of another export": told(answer(name="rows-2.csv", content=live_airlock.CONSTANT.encode())), "another type": told(answer(kind="text/html")),
+            "the name in one more header": told(answer(more="by-year-1.csv")), "another output in one more header": told(answer(more=live_airlock.GROUPS[1])),
+            "a refusal with it": told(answer()._replace(status=404)),
+        }.items():  # fmt: skip
+            with self.subTest(what):
+                self.assertTrue(found)
+        for what, change in {"before the hour": {ID: release._replace(begins=time.monotonic() + 60)}, "after the withdrawal": {}}.items():
+            with self.subTest(what):
+                people.releases = change
+                self.assertTrue(told(answer()))
 
     def test_nothing_begins_without_the_three_people(self):
         for what, (change, name) in LOGINS.items():
@@ -694,7 +929,7 @@ class LivePageTest(whole.Base):
         nothing = (404, "<p>There is none. An export is listed from the next full hour on.</p>", "")
 
         def shown(state, word=None):
-            return 200, row_of(day, state, word), fake_page.html.own_export(SimpleNamespace(id=ID, received=day, state=state, word=word))
+            return 200, row_of(day, state, word), fake_page.html.own_export(SimpleNamespace(id=ID, received=day, state=state, word=word, window_until=None, files=()), "a-token")
 
         of_this_hour, a_run = fact("running", ten + 5), fact("running", ten - 5)
         failed, failed_before = fact("failed", ten - 5, ten + 9, "code"), fact("failed", ten - 5, ten - 1, "code")
@@ -838,9 +1073,9 @@ class LivePageTest(whole.Base):
             self.assertEqual((told, people.unsearched), ([TOLD], []))
 
     def test_only_the_view_of_the_one_who_opened_it_has_everything(self):
-        """In the three answers in which the page shows it. Every other answer is searched, also for the same person."""
+        """In the five answers in which the page shows it. Every other answer is searched, also for the same person."""
         view, other = str(uuid.uuid4()), str(uuid.uuid4())
-        shown = {("GET", f"/views/{view}", 200), ("POST", f"/views/{view}/reject", 400), ("POST", f"/views/{view}/reject", 409)}
+        shown = {("GET", f"/views/{view}", 200), ("POST", f"/views/{view}/reject", 400), ("POST", f"/views/{view}/reject", 409), ("POST", f"/views/{view}/approve", 400), ("POST", f"/views/{view}/approve", 409)}
         paths = [f"{path}{end}" for path in (f"/views/{view}", f"/views/{other}", f"/exports/{view}", f"/reviews/{view}") for end in ("", "/reject", "/approve", "/files/1")]
         for role, method, path, status in itertools.product(live_page.ROLES, ("GET", "POST"), paths, (200, 303, 400, 403, 404, 409, 500)):
             people = people_of(USER)
@@ -901,9 +1136,9 @@ class LivePageTest(whole.Base):
             ("all of them", lambda _: None, None, 0, False), ("as JSON", writes_json(), None, 0, False),
             # The views are there. A refusal, or one request of the first minute, had a login as well.
             ("no refusal", writes_only("[23].."), None, 0, True), ("not the first request", without_the_first_request, None, 0, True), ("only the views", writes_only("200", "/views/"), None, 0, True),
-            ("refusals", writes_only("404"), "a line", 8, True), ("nothing", writes_only("x"), "no line", 8, True), ("redirects", writes_only("302|404"), "a line", 8, True),
-            ("no GET of a view", in_the_log("ingress_log", lambda found: [line for line in found if no_views not in line]), "a line", 8, True),
-            ("one view refused", without_the_last_view, "a line", 1, True), ("JSON without the status", writes_json(lambda entry: entry | {"DownstreamStatus": 0}), "no line", 8, True),
+            ("refusals", writes_only("404"), "a line", 11, True), ("nothing", writes_only("x"), "no line", 11, True), ("redirects", writes_only("302|404"), "a line", 11, True),
+            ("no GET of a view", in_the_log("ingress_log", lambda found: [line for line in found if no_views not in line]), "a line", 11, True),
+            ("one view refused", without_the_last_view, "a line", 1, True), ("JSON without the status", writes_json(lambda entry: entry | {"DownstreamStatus": 0}), "no line", 11, True),
         ):  # fmt: skip
             with self.subTest(what):
                 status, lines, airlock = self.check(change)
@@ -913,7 +1148,7 @@ class LivePageTest(whole.Base):
                 if has is None:
                     continue
                 [found] = [line for line in lines if line.startswith("NOT SHOWN") and line.endswith(whole.INGRESS)]
-                self.assertTrue(f"for {lacks} of the 8 views" in found and f"and {has} for a path that the page does not have" in found, found)
+                self.assertTrue(f"for {lacks} of the 11 views" in found and f"and {has} for a path that the page does not have" in found, found)
                 # It says which ones.
                 missing = found.partition(" opened: ")[2].partition(". It has ")[0].split(", ")
                 self.assertTrue(len(missing) == lacks and set(missing) <= {view for view, *_ in airlock.page.views}, found)

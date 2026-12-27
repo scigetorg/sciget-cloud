@@ -9,10 +9,11 @@ Two halves, at the same time:
 - **The shipped controller in k3s with Cilium**, on the oldest and the newest supported version: the
   chart's Role, quota, policies and databases, runs that are real pods, the page, and the live tests of
   live_airlock.py and live_page.py with stand-ins for the hub, the Ingress and two sessions, until the
-  airlock is turned off. No test waits for a full hour: the times on record go back by one.
+  airlock was turned off and on again, and its records are restored from a backup of the shipped CronJob.
+  No test waits for a full hour: the times on record go back by one.
 
 Names of parts as arguments run those only: ends, outages, handoffs, killed, unanswered, lost, lock, k3s.
-Needs Docker and Helm. Contract: docs/tre-airlock.md, units 4c, 5 and 6.
+Needs Docker and Helm. Contract: docs/tre-airlock.md, units 4c, 5, 6 and 7.
 """
 import base64
 import contextlib
@@ -42,12 +43,13 @@ from test_tre_hub_files import tre_db
 from test_tre_live_airlock import CHECKS as CHECKS_ON
 from test_tre_live_airlock import CHECKS_OFF
 from test_tre_live_page import CHECKS as CHECKS_PAGE
+from test_tre_live_page import CHECKS_AGAIN, CHECKS_APPROVED, CHECKS_RESTORED
 from tre_render import AIRLOCK, VALID_VALUES, render
 from verify_airlock_frame import VERSIONS, cluster, logins_of, made_by_others, pod, start, turn_off
 from verify_airlock_job import RESOURCES, expect, import_image, stand_in
 
 HOST, PAGE_HOST = VALID_VALUES["domain"], AIRLOCK["domain"]
-CHECKS = CHECKS_ON | CHECKS_PAGE
+CHECKS = CHECKS_ON | CHECKS_PAGE | CHECKS_OFF | CHECKS_AGAIN | CHECKS_APPROVED | CHECKS_RESTORED
 # The first two have a session, and the live tests need all exports that the first one has. Five others, because four may run at the same time.
 PEOPLE = ("alice@example.org", "bob", "carol", "dave", "erin", "frank", "grace")
 REVIEWERS = "bob", "grace"
@@ -55,7 +57,7 @@ REVIEWERS = "bob", "grace"
 # through tests 4 to 6: 163 seconds at a load of 6 on 8 processors, and more than 180 at a load above 20.
 SECONDS = 300
 # How long one version may take before it is ended, and then how long its clean-up may.
-LONGEST, ENDING = 2400, 180
+LONGEST, ENDING = 3000, 180
 # What the live tests ask of a cluster and k3s here does not have, one by one. Everything else has to pass.
 # That these two are failures there, and no skips, is what this shows.
 NOT_HERE = {
@@ -95,7 +97,7 @@ def part_of(name):
 
 
 def rendered(session_image, **airlock):
-    """What the chart has for the databases and the airlock, the policies of the sessions, and the configuration of the hub. Without cert-manager, the hub and the backup."""
+    """What the chart has for the databases and the airlock, the policies of the sessions, and the configuration of the hub. Without cert-manager and the hub."""
     values = VALID_VALUES | {
         "image": session_image, "allowedUsers": list(PEOPLE), "session": {"nodeSelector": {"kubernetes.io/os": "linux"}},
         "airlock": AIRLOCK | {"reviewers": list(REVIEWERS), "run": {"maxSeconds": SECONDS, "resources": RESOURCES}} | airlock,
@@ -106,7 +108,7 @@ def rendered(session_image, **airlock):
         return int(m["metadata"].get("annotations", {}).get("argocd.argoproj.io/sync-wave", 0))
 
     def is_here(m):
-        if m["kind"] in ("Issuer", "Certificate", "CronJob"):
+        if m["kind"] in ("Issuer", "Certificate"):
             return False
         return m["metadata"].get("namespace") in ("tre-data", "tre-run", "tre-airlock") or m["kind"] in ("Namespace", "CiliumNetworkPolicy") or (
             m["kind"].startswith("Validating") or (m["kind"], m["metadata"]["name"]) == ("ConfigMap", "tre-hub"))  # fmt: skip
@@ -239,6 +241,88 @@ class Page:
         self.k3s.kubectl("-n", "tre", "exec", "hub", "--", "touch", f"/tmp/out-{name}")
 
 
+def makes_a_backup(k3s):
+    """docs/tre-airlock.md, "Turn on", step 5."""
+    job = f"airlock-backup-{time.time_ns()}"
+    k3s.kubectl("-n", "tre-airlock", "create", "job", "--from=cronjob/airlock-backup", job)
+    k3s.kubectl("-n", "tre-airlock", "wait", "--for=condition=complete", "--timeout=300s", f"job/{job}", deadline=time.monotonic() + 310)
+
+
+class Restore:
+    """docs/tre-airlock.md, "Restore", as an operator does it, in the three parts in which live test 18 asks for it."""
+
+    AIRLOCK = "-n", "tre-airlock"
+    SERVERS = "deployment/airlock-controller", "deployment/airlock-web"
+
+    def __init__(self, k3s, manifests):
+        self.k3s = k3s
+        [self.image] = {m["spec"]["template"]["spec"]["containers"][0]["image"] for m in manifests if (m["kind"], m["metadata"]["name"]) == ("StatefulSet", "airlock-postgres")}
+
+    def ask(self, *args, seconds=60, **more):
+        return self.k3s.kubectl(*self.AIRLOCK, *args, deadline=time.monotonic() + seconds, **more)
+
+    def psql(self, sql):
+        return self.ask("exec", "airlock-postgres-0", "-c", "postgres", "--", "psql", "-U", "postgres", "-d", "airlock", "-v", "ON_ERROR_STOP=1", "-XAtqc", sql).strip()
+
+    def is_gone(self, label):
+        self.k3s.until(f"no pod {label} is there", lambda deadline: not self.ask("get", "pods", "-l", f"app={label}", "-o", "name").strip(), seconds=150)
+
+    def is_up(self):
+        self.ask("rollout", "status", "statefulset/airlock-postgres", "--timeout=180s", seconds=190)
+
+    def newest_dump(self):
+        """Steps 1 to 5, after a new backup."""
+        makes_a_backup(self.k3s)
+        self.ask("scale", "--replicas=0", *self.SERVERS)
+        self.ask("patch", "cronjob", "airlock-backup", "-p", '{"spec": {"suspend": true}}')
+        self.is_gone("airlock-controller")
+        self.is_gone("airlock-web")
+
+        def no_backup_runs(_):
+            jobs = json.loads(self.ask("get", "jobs", "-l", "app=airlock-backup", "-o", "json"))["items"]
+            ended = [job for job in jobs if any(each["type"] in ("Complete", "Failed") and each["status"] == "True" for each in job["status"].get("conditions", ()))]
+            return jobs and len(ended) == len(jobs) and not self.ask("get", "pods", "-l", "app=airlock-backup", "--field-selector=status.phase!=Succeeded,status.phase!=Failed", "-o", "name").strip()
+
+        self.k3s.until("every Job of the backup has ended", no_backup_runs, seconds=150)
+        self.ask("scale", "--replicas=0", "statefulset/airlock-postgres")
+        self.is_gone("airlock-postgres")
+        volumes = {"data": "airlock-postgres-data", "backup": "airlock-backup"}
+        locked = {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]}}
+        self.k3s.apply([{"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "operator", "namespace": "tre-airlock"}, "spec": {
+            "automountServiceAccountToken": False, "restartPolicy": "Never", "terminationGracePeriodSeconds": 0,
+            "securityContext": {"runAsNonRoot": True, "runAsUser": 999, "runAsGroup": 999, "fsGroup": 999, "fsGroupChangePolicy": "OnRootMismatch", "seccompProfile": {"type": "RuntimeDefault"}},
+            "containers": [{"name": "operator", "image": self.image, "command": ["sleep", "infinity"], "securityContext": locked,
+                            "volumeMounts": [{"name": name, "mountPath": f"/{name}", "readOnly": name == "backup"} for name in volumes]}],
+            "volumes": [{"name": name, "persistentVolumeClaim": {"claimName": claim}} for name, claim in volumes.items()],
+        }}])  # fmt: skip
+        self.ask("wait", "--for=condition=Ready", "pod/operator", "--timeout=120s", seconds=130)
+        self.ask("exec", "operator", "--", "mv", "/data/pgdata", "/data/pgdata.before")
+        self.ask("scale", "--replicas=1", "statefulset/airlock-postgres")
+        self.is_up()
+        *_, dump = sorted(name for name in self.ask("exec", "operator", "--", "ls", "/backup").split() if name.endswith(".dump"))
+        digest = self.ask("exec", "operator", "--", "sha256sum", f"/backup/{dump}").split()[0]
+        expect("the dump has the hash in its name", dump.endswith(f"-{digest}.dump"))
+        self.psql("DROP SCHEMA airlock CASCADE")
+        status, said = self.k3s.run("sh", "-c", f"set -o pipefail; kubectl -n tre-airlock exec operator -- cat /backup/{dump} | kubectl -n tre-airlock exec -i airlock-postgres-0 -c postgres --"
+                                    " pg_restore -U postgres -d airlock --exit-on-error", deadline=time.monotonic() + 120)  # fmt: skip
+        expect("the dump is restored", status == 0, said)
+        self.ask("delete", "pod", "operator", "airlock-postgres-0", "--wait=true", seconds=150)
+        self.is_up()
+
+    def recover(self):
+        """Step 6."""
+        newest = self.psql("SELECT max(id) FROM airlock.generation")
+        self.psql(f"SELECT airlock.recover({newest}, 'a live test of the restore')")
+
+    def resume(self):
+        """Steps 7 and 8."""
+        self.ask("patch", "cronjob", "airlock-backup", "-p", '{"spec": {"suspend": false}}')
+        makes_a_backup(self.k3s)
+        self.ask("scale", "--replicas=1", *self.SERVERS)
+        for server in self.SERVERS:
+            self.ask("rollout", "status", server, "--timeout=180s", seconds=190)
+
+
 def goes_back(tables, condition="true"):
     """These rows are an hour older on record. Nobody but the superuser of its pod can do that, and only like this."""
     live_airlock.lines_of("records", "SET session_replication_role = replica; "
@@ -259,7 +343,14 @@ def without_waiting(airlock):
 
     airlock.submit = submitted
     live_airlock.Test.wait_for_the_minutes = lambda test, *_: test.until("no full hour comes soon", lambda: airlock.into_the_hour() < live_airlock.HOUR - 420, 600, 5)
-    live_page.People.wait_for_the_next_hour = lambda _: goes_back(["export", "failure", "bundle", "bundle_view", "decision"])
+
+    def an_hour_later(people):
+        goes_back(["export", "failure", "bundle", "bundle_view", "decision"])
+        # A manifest has the time of the receipt in it.
+        live_airlock.lines_of("records", "SET session_replication_role = replica; UPDATE airlock.bundle SET manifest = airlock.manifest(export_id)")
+        people.read_windows()
+
+    live_page.People.wait_for_the_next_hour = an_hour_later
 
 
 class Runs:
@@ -326,7 +417,12 @@ class There:
         self.airlock.controller_is_back()
 
     def keep_log(self):
-        self.log += self.k3s.kubectl("-n", "tre-airlock", "logs", "deployment/airlock-controller", "--tail=-1")
+        """While there is a controller. There is none while the airlock is off and during a restore."""
+        if self.airlock.controllers():
+            self.log += self.k3s.kubectl("-n", "tre-airlock", "logs", "deployment/airlock-controller", "--tail=-1")
+
+    def keep_page_log(self):
+        self.page_log += "\n".join(self.airlock.page_log(pod) for pod in self.airlock.page_pods())
 
     def submit(self, person, entrypoint, code):
         """As the row of a session, which this person does not need to have here."""
@@ -585,21 +681,23 @@ def the_live_tests(there, session_image):
     """As live_check.py runs them. An operator syncs when it says so."""
     others = {m["kind"]: None for m in there.manifests}
     expect("there is something to turn off", {"Role", "Deployment", "PodTemplate"} <= others.keys())
-    draining, off = rendered(session_image, drain=True), rendered(session_image, enabled=False)
+    draining, off, restore = rendered(session_image, drain=True), rendered(session_image, enabled=False), Restore(there.k3s, there.manifests)
     kept = {(m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]) for m in off}
     syncs, running = [
         lambda: start(there.k3s, draining),
         lambda: turn_off(there.k3s, [m for m in draining if (m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]) not in kept], off),
+        lambda: start(there.k3s, draining),
+        lambda: (makes_a_backup(there.k3s), start(there.k3s, there.manifests)),
+        restore.newest_dump, restore.recover, restore.resume,
     ], []  # fmt: skip
 
     def sync(text):
         if text.startswith("Now log"):
             page.log_out(REVIEWERS[1])
             return
-        if not running:
-            there.page_log = "\n".join(there.airlock.page_log(pod) for pod in there.airlock.page_pods())
         for before in running:
             before.result()
+        there.keep_page_log()
         there.keep_log()
         running.append(pool.submit(syncs.pop(0)))
 
@@ -630,7 +728,7 @@ def the_live_tests(there, session_image):
     without_waiting(there.airlock)
     with ThreadPoolExecutor(1) as pool, tempfile.TemporaryDirectory() as folder:
         # In the order of live_check.py: the first one says whether anything may begin.
-        expect("the state is one in which the live tests may begin", live_airlock.check_state(report, there.airlock, sessions, turn_off=True), safe.Plain(report.failures))
+        expect("the state is one in which the live tests may begin", live_airlock.check_state(report, there.airlock, sessions, turn_off=True, page=True), safe.Plain(report.failures))
         cookies = page.people(folder)
         report.secrets.update(cookies.values())
         people = live_page.People(PAGE_HOST, HOST, cookies, *PEOPLE[:2])
@@ -638,17 +736,19 @@ def the_live_tests(there, session_image):
         live_airlock.still_ready(report, there.airlock, sessions)
         # What stops them is among the failures.
         with contextlib.suppress(live_check.Unsafe):
-            live_airlock.check_airlock(report, there.airlock, sessions, HOST, turn_off=True, people=people)
+            live_airlock.check_airlock(report, there.airlock, sessions, HOST, turn_off=True, people=people, restore=True)
         for each in running:
             each.result()
+    there.keep_page_log()
+    there.keep_log()
     there.logins |= report.secrets
     # Each line went through safe.shown, and `what` is a fixed text.
     safe.write(*(f"     {line}" for line in lines if line))
     expect("the live tests fail for what is not here, and for nothing else", set(report.failures) == NOT_HERE and len(report.failures) == len(NOT_HERE), safe.Plain(report.failures))
     passed = [line[5:] for line in lines if line.startswith("ok   ")]
-    expect("each other check passed, once", sorted(passed) == sorted((CHECKS | CHECKS_OFF) - NOT_HERE - AFTER_LOKI), safe.Plain(sorted({*passed} ^ ((CHECKS | CHECKS_OFF) - NOT_HERE - AFTER_LOKI))))
+    expect("each other check passed, once", sorted(passed) == sorted(CHECKS - NOT_HERE - AFTER_LOKI), safe.Plain(sorted({*passed} ^ (CHECKS - NOT_HERE - AFTER_LOKI))))
     expect("none was skipped, all was shown, nothing stopped them, and nothing was left behind", not report.skipped and not report.not_shown and not report.stops and not report.left_behind, (report.skipped, safe.Plain(report.not_shown), safe.Plain(report.left_behind)))
-    expect("both syncs were asked for", not syncs)
+    expect("each step of the operator was asked for", not syncs)
     return report.passed
 
 
@@ -725,6 +825,8 @@ def in_k3s(number, archive, name):
             for part in (the_role, the_quota, a_restart_of_the_database, stopped_in_the_middle, which_connection_ends):
                 part(there)
                 done(part.__name__)
+            makes_a_backup(k3s)
+            done("a backup")
             passed = the_live_tests(there, session_image)
             done("the live tests")
             nothing_is_told(there)

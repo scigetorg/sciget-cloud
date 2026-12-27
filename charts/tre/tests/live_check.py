@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live check: a deployed TRE hub, seen from outside and from inside a session.
 
-    KUBECONFIG=... python3 charts/tre/tests/live_check.py HOST USER [--slow] [--airlock OTHER [--page FOLDER] [--turn-off]]
+    KUBECONFIG=... python3 charts/tre/tests/live_check.py HOST USER [--slow] [--airlock OTHER [--page FOLDER [--restore]] [--turn-off]]
 
 HOST is the public host of the hub. USER needs a running session: log in at
 https://HOST/ with a browser first. The script never logs in, mints a token or
@@ -32,8 +32,8 @@ The file has these parts, in this order: the contract, the programs that run in
 the cluster, reporting, kubectl and parsing, what the network sweep tries, the
 network policies, the configuration of Alloy, the session and the logs, the
 checks, and main().
-Contract: docs/tre-hub.md, "Tests", and with the airlock on tests 2 to 11, 13 to
-17, 19 and 20 of docs/tre-airlock.md, "Live tests".
+Contract: docs/tre-hub.md, "Tests", and with the airlock on all of
+docs/tre-airlock.md, "Live tests".
 """
 import argparse
 import base64
@@ -557,19 +557,21 @@ class Unsafe(Exception):
     - with --page: the hub or the page has another host in its configuration than these tests know. It is looked at before each
       request with a login, also the first one, which would otherwise go to that host.
     - with --page: the page told somebody what they must not see, in any of its answers, or an export that does not exist for them
-      yet, or not what the contract says of it. No later answer takes that back.
+      yet, or not what the contract says of it. No later answer takes that back. This includes each file that is not, byte for byte and with its
+      name, one that these tests approved, or that anybody but its requester gets, or that somebody gets before the full hour or after the withdrawal.
 
     The others are not, for one of these reasons:
 
     - before the programs (`main`), each failure keeps the tests of --airlock from beginning at all, whatever it is. What
       follows it there sends nothing that is worth a secret: undone inserts of `SELECT 1`, and a file with a random name;
     - a control that failed (a probe, a login, a statement that should work) shows nothing about the airlock;
-    - how a run ends (nothing is released before unit 7), and tests 8, 14 and 16. Such a failure does not stop what is submitted: the other
+    - how a run ends (nothing is approved after a check that failed), and tests 8, 14 and 16. Such a failure does not stop what is submitted: the other
       files of test 8 follow, and the run that prints, whose own login is used from a session. Only the sections that disrupt the hub are
       left out, because none of them begins after any check that failed;
     - what else is in tests 9 to 11, 13 and 20 and in these two logs: it says who can read or decide on what is in review. A program that had a
-      login in it never gets there, and nothing is released before unit 7;
-    - tests 15, 17 and 19: within them, each step that disrupts something looks first whether a check has failed.
+      login in it never gets there, and these tests approve only two outputs of their own, a count by year and a constant;
+    - tests 1 and 12: a refusal with another status, or one that left a delivery. What a file has in it is searched in each answer, as above;
+    - tests 15 and 17 to 19: within them, each step that disrupts something looks first whether a check has failed.
     """
 
 
@@ -1462,11 +1464,11 @@ def check_page(report, host, hub):
         if not (target and on_site(target, hub) and urlsplit(target).path == "/hub/api/oauth2/authorize"):
             shown[path] = status
     report.check("the page sends a stranger to the login of the hub, from each of its paths", not shown, shown)
-    taken = {path: status for path in (f"/reviews/{some_id}", f"/views/{some_id}/reject") if (status := outside.ask(path, "POST")[0]) != 403}
-    report.check("a stranger is refused a review and a decision", not taken, taken)
-    there = {f"{method} {path}": status for method, path in (("POST", f"/views/{some_id}/approve"), ("GET", f"/exports/{some_id}/files/1"), ("POST", f"/exports/{some_id}/files/1"))
-             if (status := outside.ask(path, method)[0]) != 404}  # fmt: skip
-    report.check("the page has no approval and no download", not there, there)
+    taken = {path: status for path in (f"/reviews/{some_id}", *(f"/views/{some_id}/{verdict}" for verdict in ("reject", "approve")), f"/exports/{some_id}/files/1")
+             if (status := outside.ask(path, "POST")[0]) != 403}  # fmt: skip
+    report.check("a stranger is refused a review, a decision and a download", not taken, taken)
+    status, _ = outside.ask(f"/exports/{some_id}/files/1")
+    report.check("no link leads to a download", status == 404, status)
     check_plain_http(report, outside, ("/", "/exports", "/oauth_callback"), "plain HTTP serves nothing of the page")
 
 
@@ -2167,7 +2169,7 @@ def before_the_airlock(report, session, args, pods, page):
         other = Session(pod)
         report.secrets.add(other.variable("PGPASSWORD"))
         airlock, sessions, people = live_airlock.Airlock(), {args.user: session, args.airlock: other}, None
-        if not live_airlock.check_state(report, airlock, sessions, args.turn_off):
+        if not live_airlock.check_state(report, airlock, sessions, args.turn_off, bool(args.page)):
             return None
         if args.page:
             cookies = live_page.cookies_in(args.page)
@@ -2201,7 +2203,7 @@ def run_airlock(report, args, looked_at, airlock, sessions, people):
         report.skip("the tests of --airlock that run programs", "a check before them failed, so nothing is submitted")
         return
     with report.section("The airlock runs programs"):
-        live_airlock.check_airlock(report, airlock, sessions, args.host, args.turn_off, people)
+        live_airlock.check_airlock(report, airlock, sessions, args.host, args.turn_off, people, args.restore)
 
 
 def attempt(step):
@@ -2245,16 +2247,20 @@ def main():
     parser.add_argument("--slow", action="store_true", help="also wait for the hub to cancel a statement past the limit (half an hour)")
     parser.add_argument("--airlock", metavar="OTHER", help="also run programs in the airlock, as USER and as this other user, whose session runs"
                         " too. This deletes pods of the airlock, drains a node of one run and RESTARTS THE TRE DATABASE. Nobody else may work then, and the"
-                        " data must be synthetic. It uses all 10 exports that USER has in 24 hours, and 8 of those of OTHER")  # fmt: skip
-    parser.add_argument("--page", metavar="FOLDER", type=pathlib.Path, help="with --airlock: also read and reject exports on the page of the airlock. FOLDER has the files"
+                        " data must be synthetic. It uses 9 of the 10 exports that USER has in 24 hours, and 9 of those of OTHER")  # fmt: skip
+    parser.add_argument("--page", metavar="FOLDER", type=pathlib.Path, help="with --airlock: also read, approve, download, withdraw and reject exports on the page of the airlock, only those of these tests. FOLDER has the files"
                         " requester, reviewer and reviewer2, each with the value of the cookie __Host-service-tre-airlock of a browser in which USER, OTHER and"
-                        " a second reviewer are logged in on the page. It waits several times, each time for a certain part of an hour or for the next one and for up to an hour, and asks you to log the second reviewer out, for which it waits up to an hour too")  # fmt: skip
-    parser.add_argument("--turn-off", action="store_true", help="with --airlock: also watch you turn the airlock off during a run. Only on an installation"
-                        " of its own whose state is synthetic and disposable. You do both syncs, when the script says so, and the airlock is off afterwards."
-                        " It uses 9 exports of OTHER in place of 8")  # fmt: skip
+                        " a second reviewer are logged in on the page. It waits several times, each time for a certain part of an hour or for the next one and for up to an hour, and asks you to log the second reviewer out, for which it waits up to an hour too. It uses all 10 exports of USER")  # fmt: skip
+    parser.add_argument("--turn-off", action="store_true", help="with --airlock: also watch you turn the airlock off during a run, and on again. Only on an installation"
+                        " of its own whose state is synthetic and disposable. You do all four syncs and a backup, when the script says so. It uses all 10 exports of OTHER, and"
+                        " with --page one of them stays approved")  # fmt: skip
+    parser.add_argument("--restore", action="store_true", help="with --page: also watch you restore the newest backup of the airlock's records. Only on an installation of its own whose"
+                        " state is synthetic and disposable: THIS VOIDS EVERY APPROVAL. You do each step, when the script says so")  # fmt: skip
     args = parser.parse_args()
     if (args.turn_off or args.page) and not args.airlock or args.airlock == args.user:
         parser.error("--airlock needs another user than USER, and --page and --turn-off need --airlock")
+    if args.restore and not args.page:
+        parser.error("--restore needs --page, because it is about an approval")
     if not shutil.which("kubectl"):
         parser.exit(2, "kubectl is not installed\n")
     try:
@@ -2319,7 +2325,7 @@ def conclude(report, args, is_on, ended="", number=0):
     if is_on and not args.airlock:
         report.leave_unseen("what a run and its logs may show and reach (docs/tre-airlock.md, tests 2, 4 to 8 and 14 to 17)", "run with --airlock and --page")
     if is_on and not args.page:
-        report.leave_unseen("what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 9 to 11 and 13)", "run with --airlock and --page")
+        report.leave_unseen("what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 1 and 9 to 13)", "run with --airlock and --page")
     for where, what in MANUAL:
         report.leave(what, where)
     return report.finish()

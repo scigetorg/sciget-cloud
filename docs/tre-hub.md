@@ -1167,25 +1167,35 @@ session image, and of anything that changes the cluster's network:
    either, and says what is wrong.** It then submits programs as both, which are the live tests 2, 4 to 8 and 14 to 17 of
    [the airlock](tre-airlock.md#live-tests). **It deletes pods of the airlock, drains the node of one run
    and restarts the TRE database**, which ends the connections of all sessions. The data must be synthetic. It needs
-   all 10 exports that the first user has in 24 hours and 8 of those of the second, a sealed load, and about
+   9 of the 10 exports that the first user has in 24 hours and 9 of those of the second, a sealed load, and about
    `airlock.run.maxSeconds` and 20 minutes. Nobody else may submit meanwhile. Three of its checks need something
    of the cluster: Loki in `monitoring`, a run on the node of one of the two sessions, and a run on another node than the
    TRE database. The scheduler decides the last two. **Without them the script fails**, and says which one was not there.
-5. To test the page of the airlock too, add `--page <folder>` to `--airlock`, for the live tests 9 to 11 and 13. The
+5. To test the page of the airlock too, add `--page <folder>` to `--airlock`, for the live tests 1 and 9 to 13. The
    first user must not be in `airlock.reviewers`. The second one must be, and so must a third person, who needs no session.
    The script logs nobody in: open the page in three browser profiles, log in as each of the three, and copy the value of the
    cookie `__Host-service-tre-airlock` from the browser's developer tools into the files `requester`, `reviewer`
    and `reviewer2` of a new folder that only you can read (`umask 077`). **Each file is a login. Delete the folder afterwards.**
-   The script reads exports and rejects them on the page, only its own, and uses no more exports than without `--page`.
+   The script reads and decides exports on the page, only its own. It submits one more, so it needs all 10 exports of the first user.
+   **This one it approves and downloads**: a count by year of birth, with no count below 10. It then withdraws the approval, and rejects
+   all others. For a moment it suspends the CronJob `airlock-backup`. A backup of the last 6 hours must be on record.
    Because the requester sees nothing before a full hour is over, it waits three times for a certain part of an hour or for
    the next one, **each time for up to an hour**. Near its end **it asks you to log the third person out** of the hub in their
    browser, and waits up to an hour more for it. No limit is for all of this together.
 6. On an installation of its own only, whose state is synthetic and disposable, add `--turn-off` too, for live test
-   19. The second user then needs 9 exports. **You make both changes of the values and both syncs** of
-   [Turn off](tre-airlock.md#turn-off), each when the script asks for it. The script changes no value. It starts a run,
+   19. The second user then needs all 10 exports. **You make each change of the values and each sync** of
+   [Turn off](tre-airlock.md#turn-off) and then of [Turn on](tre-airlock.md#turn-on), when the script asks for it. The script changes no value. It starts a run,
    waits up to an hour for each sync, and checks after the first one that the airlock is drained as `DRAINED` says, with
    the policies of the run still there. After a failure in that step it does not ask for the second one. After the
-   second it checks what is gone and what stays. The airlock is off when it ends.
+   second it checks what is gone and what stays. Then you turn the airlock on again, still draining, and the script checks that no page is
+   there, although with `--page` an approval from before is good again. **Only after that you make a new backup** and set `airlock.drain: false`.
+   The airlock is on when it ends. With `--page`, one export of the second user stays approved, which nobody downloaded. It has three lines that these
+   tests made up.
+7. On the same kind of installation, add `--restore` to `--page` for live test 18, with or without `--turn-off`. **It voids every approval.** It is the
+   last test. You make a backup and do each step of [Restore](tre-airlock.md#restore), in three parts, when the script asks for it. Between them
+   the script reads in the records that the manifests are the same, and that nothing of the approval from before can be delivered: not before
+   `airlock.recover`, not after it, and not after a new backup. It asks the database, in a transaction that it takes back, because the page
+   is away or has forgotten the logins.
 
 Each check prints one of these:
 
@@ -1222,6 +1232,7 @@ no such thing or does not show it, or because you did not ask for it:
 - the budget of submissions was used up before the script came to it. It waits until the budget is back, and then the same checks run;
 - the airlock is off, so nobody can submit;
 - `--slow` is missing;
+- live tests 18 and 19 were not asked for, with `--restore` and `--turn-off`. No line says so;
 - what `SKIP (manual)` lists, at the end of this section.
 
 With the airlock on, only a run with `--airlock` and `--page` can end with 0. Without them, what they would show is `NOT SHOWN`. The
@@ -1235,7 +1246,7 @@ A failure stops no other check, except in these cases:
   run, or the log store has something of the airlock. A cookie, a password or a form token of these tests is in the log of the page or
   of the Ingress. The hub or the page has another host in its configuration than the one that these tests know, which
   they look at before each request that has a login, also the first one. The page tells somebody what they must not see, for example the
-  requester a finding or an export of this hour, or a reviewer an output that is not in their view. A second look never takes that back. A view that the page opened is not on record for the
+  requester a finding or an export of this hour, or a reviewer an output that is not in their view, or anybody a file that is not one that these tests approved for them. A second look never takes that back. A view that the page opened is not on record for the
   export and the person that asked for it, so a decision with it could be about the export of somebody else. The same holds if the audit log has another role or another
   address for a run or a session than its own, which is looked at for each of them as soon as it is known, if a run
   ends because its login was used from elsewhere and the script did not do that, and if the login of the second
@@ -1304,8 +1315,9 @@ What the script does in the cluster:
   arrive in the log store, and deletes it. At its end, after a failure and after Ctrl-C or `SIGTERM` it undoes all of this and ends
   its runs, and reads whether that worked. **What it could not undo comes first in the result, as `TO DO BY HAND`,** after `STOPPED` if there is one,
   with what you have to do. If it is killed, look for the same: an open load, a cordoned node and runs that wait.
-- With `--page` it opens views as both reviewers, tries decisions that must be refused, and rejects every export that these tests left
-  `in review`, with a word for each. The views and the rejections stay in the records. It prints no cookie,
+- With `--page` it opens views as both reviewers, tries decisions and downloads that must be refused, and rejects every export that these tests left
+  `in review`, with a word for each. When no check has failed until then, it approves one export of its own, downloads its file once and withdraws the approval. With
+  `--turn-off` or `--restore` it approves a second one, which nobody downloads. An approval that it cannot withdraw when it ends early is `TO DO BY HAND`. The views, the decisions and the delivery stay in the records. It prints no cookie,
   no token of a form, no code and no output.
 - With `--airlock` it reads the logs of the airlock's pods and of the Ingress controller, and searches them for what may not be there.
 - It writes a file in the workspace and removes it. With `--slow` it also starts a

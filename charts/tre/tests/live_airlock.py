@@ -1,10 +1,10 @@
-"""The live tests of the airlock that run programs: 2, 4 to 8, 14 to 17 and 19 of docs/tre-airlock.md.
+"""The live tests of the airlock that run programs: 2, 4 to 8 and 14 to 19 of docs/tre-airlock.md.
 
 live_check.py runs them with --airlock, and has the means that both share. A person submits from a
 session that runs, as a researcher does, and an operator reads the result from the database of the
 records. A program ends either with its reason, or it waits `in review` with a bundle. With --page,
-live_page.py reads those bundles between these tests, as three people who are logged in on the page,
-and rejects them at the end. Without it they stay there.
+live_page.py reads those bundles between these tests, as three people who are logged in on the page. One
+is approved, downloaded and withdrawn, and the others are rejected. Without it they stay there.
 
 They change a hub that is in use, so:
 
@@ -52,8 +52,8 @@ OTHER_LOGIN = "another login came from the address of the run"
 OTHER_ADDRESS = "a connection came from another address"
 # docs/tre-airlock.md, "Limits": exports of a user in 24 hours.
 EXPORTS = 10
-# What this needs for the first and for the second person, the last one of them for --turn-off.
-NEEDS = 10, 9
+# What this needs for the first and for the second person. The last one of the first is for --page, and the last one of the second for --turn-off.
+NEEDS = 10, 10
 # (pods, Jobs) that tre-run may have, while the airlock is on and while it drains.
 ROOM, NO_ROOM = ("4", "20"), ("0", "0")
 # The time for one step of the controller or of Kubernetes, a restart of the database and a sync by an operator.
@@ -172,6 +172,10 @@ else:
 found = os.lstat(path).st_mode
 say("left", [sorted(os.listdir(os.environ["TRE_OUT"])), stat.S_ISLNK(found), stat.S_ISFIFO(found)])
 '''
+# Test 1, for psql. What it writes is a result of the data, and no group of it is small.
+COUNTS = r"""\copy (SELECT year_of_birth AS year, count(*) AS n FROM cdm.person GROUP BY 1 HAVING count(*) >= 10 ORDER BY 1) TO 'by-year-KEY.csv' CSV HEADER
+"""
+
 # KEY in a name is the number of the export, so nobody else has a file of this name.
 # (what a program leaves, the reason for which the export must fail, and the file itself: its kind, its name, what is in it or where it leads)
 NOT_ALLOWED = (
@@ -221,6 +225,10 @@ while True:
 SLEEPS = "SELECT pg_sleep(600)"
 
 
+def entrypoint_of(body):
+    return "psql" if body == COUNTS else "python3"
+
+
 def packed(given):
     """The lines that a program has of what is given to it. Those of a login are as good as the login itself, and no search for the password finds them."""
     return textwrap.wrap(base64.b64encode(given).decode(), 150)
@@ -228,6 +236,8 @@ def packed(given):
 
 def program(marker, key, body, given=None):
     """The code of a submission. What is given is packed: it can be long, and a password must not stand in the audit log as it is."""
+    if entrypoint_of(body) == "psql":
+        return f"-- {marker}\n{body.replace('KEY', str(key))}"
     lines = ""
     if given is not None:
         lines = "GIVEN = (\n" + "".join(f'    "{line}"\n' for line in packed(given)) + ")\n"
@@ -242,6 +252,10 @@ class Export(collections.namedtuple("Export", "marker key person")):
 
 
 # ------------------------------------------------------- Time, and what is said
+
+
+# `until`: when it ends, as the page writes it. `hidden_for`: the seconds until the requester can see the export, less than none when they can.
+Window = collections.namedtuple("Window", "until hidden_for")
 
 
 class Stopped(CannotCheck):
@@ -364,7 +378,7 @@ class Airlock:
     def submit(self, session, export, body, given=None):
         code = program(export.marker, export.key, body, given)
         [answer] = session.sql("INSERT INTO airlock.submission (entrypoint, purpose, code) VALUES"
-                               f" ('python3', 'A live test of the airlock', $program${code}$program$)", rollback=False)  # fmt: skip
+                               f" ('{entrypoint_of(body)}', 'A live test of the airlock', $program${code}$program$)", rollback=False)  # fmt: skip
         if answer["status"] or answer["error"]:
             raise Stopped("the submission failed", answer)
 
@@ -623,6 +637,50 @@ class Airlock:
     def this_hour(self):
         """When the hour of now began, in seconds, by the same clock."""
         return float(one_of("records", "SELECT extract(epoch FROM date_trunc('hour', clock_timestamp(), 'UTC'))"))
+
+    # What leaves.
+
+    def window_of(self, name):
+        """The Window in which the export with this id can be downloaded, or None when it is not open."""
+        found = rows_of("records", "SELECT replace(to_jsonb(window_until AT TIME ZONE 'UTC') #>> '{}', 'T', ' ') || ' UTC' AS until,"
+                        " extract(epoch FROM date_trunc('hour', received_at, 'UTC') + interval '1 hour' - clock_timestamp())::float8 AS hidden_for"
+                        f" FROM airlock.export_state WHERE window_open AND id = '{name}'")  # fmt: skip
+        return Window(**found[0]) if found else None
+
+    def deliveries_of(self, name):
+        """The number of the file of each delivery of the export with this id."""
+        return [int(number) for number in lines_of("records", f"SELECT number FROM airlock.delivery WHERE export_id = '{name}' ORDER BY at")]
+
+    def would_deliver(self, name):
+        """What the records say to the page when the requester of this export asks for its first file: "delivered", or why not. Nothing of it stays."""
+        return one_of("records", "BEGIN; CREATE TEMP TABLE said (text text) ON COMMIT DROP;"
+                      f" DO $$ BEGIN PERFORM airlock.deliver(e.id, e.requester, 1) FROM airlock.export e WHERE e.id = '{name}'; INSERT INTO said VALUES ('delivered');"
+                      " EXCEPTION WHEN raise_exception OR object_not_in_prerequisite_state THEN INSERT INTO said VALUES (SQLERRM); END $$; SELECT text FROM said; ROLLBACK")  # fmt: skip
+
+    def backups_since(self, moment=0):
+        """How many backups count for a delivery now, and began after this moment, in seconds of `records_now`. docs/tre-airlock.md, "Keep and back up"."""
+        return int(one_of("records", "SELECT count(*) FROM airlock.backup WHERE generation = (SELECT max(id) FROM airlock.generation) AND begun <= clock_timestamp()"
+                          f" AND begun > greatest(clock_timestamp() - interval '6 hours', to_timestamp({moment!r}))"))  # fmt: skip
+
+    def records_now(self):
+        """The clock of the records, in seconds."""
+        return float(one_of("records", "SELECT extract(epoch FROM clock_timestamp())"))
+
+    def suspends_backup(self):
+        return bool(get("cronjobs", "airlock-backup", "-n", "tre-airlock")["spec"].get("suspend"))
+
+    def suspend_backup(self, suspend):
+        kubectl("-n", "tre-airlock", "patch", "cronjob", "airlock-backup", "-p", json.dumps({"spec": {"suspend": suspend}}))
+
+    def manifests(self):
+        """{the id of each export with a bundle: the hash of its manifest}, if the rows of all of them give these."""
+        return {row["id"]: row["sha256"] for row in rows_of("records", "SELECT export_id AS id, encode(sha256(convert_to(manifest, 'UTF8')), 'hex') AS sha256 FROM airlock.bundle"
+                                                            " WHERE manifest = airlock.manifest(export_id)")}  # fmt: skip
+
+    def generation(self):
+        """(the newest generation of the records, whether it was made in the cluster of databases that runs now)"""
+        number, is_ours = one_of("records", "SELECT id, cluster = (SELECT system_identifier FROM pg_control_system()) FROM airlock.generation ORDER BY id DESC LIMIT 1").split("|")
+        return int(number), is_ours == "t"
 
     def files_of(self, names):
         """{the id of an export: {name: bytes} of its outputs}, for those of these ids that have any on record."""
@@ -907,7 +965,7 @@ class Undo:
     """What puts back what these tests change. An entry is there before the step that it undoes, whose answer can be lost."""
 
     # The first one lets the controller go on, which the others need.
-    ORDER = "finish", "load", "node", "runs", "event"
+    ORDER = "finish", "load", "node", "backup", "runs", "event", "approval"
 
     def __init__(self, report):
         self.report, self.entries = report, {}
@@ -957,7 +1015,7 @@ class Said:
     def __init__(self, report):
         self.report, self.wrong = report, []
         self.secrets, self.section, self.skip, self.leave_behind = report.secrets, report.section, report.skip, report.leave_behind
-        self.leave_unseen = report.leave_unseen
+        self.leave_unseen, self.stops = report.leave_unseen, report.stops
 
     def check(self, what, passed, *found, unless="", lacks=False, unsafe=False):
         """`lacks`: a failure says what the cluster does not have, and nothing about the airlock. Every other one is in `wrong`. `unsafe`: see live_check.Unsafe."""
@@ -1240,9 +1298,9 @@ def state_of(airlock, exports=(), load=None):
 # ------------------------------------------------------------------ The checks
 
 
-def check_state(report, airlock, sessions, turn_off=False):
+def check_state(report, airlock, sessions, turn_off=False, page=False):
     """Whether these tests may begin. Before anything that changes a hub, also the tests of live_check.py that use up the budget of submissions."""
-    said, needs = Said(report), dict(zip(sessions, (NEEDS[0], NEEDS[1] - (not turn_off))))
+    said, needs = Said(report), dict(zip(sessions, (NEEDS[0] - (not page), NEEDS[1] - (not turn_off))))
     left = {person: airlock.exports_left(person) for person in needs}
     said.check("both people have exports left for these tests", all(left[person] >= count for person, count in needs.items()),
                safe.Plain(f"left {[*left.values()]}, needed {[*needs.values()]}, of {EXPORTS} in 24 hours"))  # fmt: skip
@@ -1256,8 +1314,9 @@ def still_ready(report, airlock, sessions):
     Test(report, airlock, sessions, "").ready()
 
 
-def check_airlock(report, airlock, sessions, host, turn_off=False, people=None):
-    """`sessions` has the running sessions of two people: {name: live_check.Session}. `check_state` comes before this. `people`: a live_page.People, whose logins were checked."""
+def check_airlock(report, airlock, sessions, host, turn_off=False, people=None, restore=False):
+    """`sessions` has the running sessions of two people: {name: live_check.Session}. `check_state` comes before this. `people`: a live_page.People, whose logins were checked.
+    `turn_off` and `restore`: tests 19 and 18, for a disposable installation only. The second one needs `people`."""
     first, second = sessions
     test = Test(report, airlock, sessions, host)
     kept = {}  # The runs that more than one section needs.
@@ -1290,7 +1349,7 @@ def check_airlock(report, airlock, sessions, host, turn_off=False, people=None):
         *waits(0, HOUR - 2 * RESTART),
         ("A load during a run (test 17 of docs/tre-airlock.md)", lambda: check_load(test, first, second, kept), True),
         ("Where the runs were (test 5 of docs/tre-airlock.md)", lambda: check_places(test)),
-        *((title, functools.partial(with_a_bundle, title, work)) for title, work in (people.sections(test, kept) if people else ())),
+        *((title, functools.partial(with_a_bundle, title, work), *more) for title, work, *more in (people.sections(test, kept, turn_off or restore) if people else ())),
     ]  # fmt: skip
     if people:
         # What they see is looked at after each of them.
@@ -1298,7 +1357,10 @@ def check_airlock(report, airlock, sessions, host, turn_off=False, people=None):
     # The last one that has to do with the page. It takes the logins away from `people`.
     sections.append(("The logs of the page (test 7 of docs/tre-airlock.md)", lambda: check_page_logs(test, people)))
     if turn_off:
-        sections.append(("Turning the airlock off during a run (test 19 of docs/tre-airlock.md)", lambda: check_turn_off(test, second), True))
+        sections.append(("Turning the airlock off during a run (test 19 of docs/tre-airlock.md)", lambda: check_turn_off(test, second, kept.get("approved")), True))
+    if restore:
+        # The last one of all: it voids every approval.
+        sections.append(("A restore (test 18 of docs/tre-airlock.md)", lambda: check_restore(test, kept.get("approved")), True))
 
     def work():
         for section in sections:
@@ -1459,7 +1521,7 @@ def check_outputs(test, first, second):
     """One after the other, because a person has one run at a time. What the reviewer gets is a bundle, so without one nothing reaches them."""
     for number, (what, reason, given) in enumerate(NOT_ALLOWED):
         # The first person needs the others for the tests that come later.
-        export = test.submit(first if number < 2 else second, LEAVES, json.dumps(given).encode())
+        export = test.submit(first if number < 1 else second, LEAVES, json.dumps(given).encode())
         state, said = of_one_that_ended_by_itself(test, export)
         kind, name, content = (text.replace("KEY", str(export.key)) for text in given)
         good = f"counts-{export.key}.csv"
@@ -2006,9 +2068,23 @@ FIRST_SYNC = """Now set airlock.drain: true in the values of the deployment, and
      airlock is drained while the policies of the run are still there. Do not go on with the second step before the script asks for it."""
 SECOND_SYNC = """The airlock is drained. Now set airlock.enabled: false and airlock.drain: false, and sync apps and tre. The script waits for up to an hour
      until the controller and the policy `run` are gone, and then checks what stays: default-deny, the quota at zero, both admission policies, their
-     bindings and the PodTemplate. After this test the airlock is off."""
+     bindings and the PodTemplate."""
+THIRD_SYNC = """The airlock is off. Now turn it on again, up to step 4 of docs/tre-airlock.md, Turn on: set airlock.enabled: true and airlock.drain: true, and sync
+     apps and tre. Make no backup yet. The script waits for up to an hour until the controller is there, and then checks that the page stays away."""
+FOURTH_SYNC = """The page stays away. Now make a new backup, as in step 5 of docs/tre-airlock.md, Turn on, and only when it has succeeded set airlock.drain: false, and
+     sync apps and tre. The script waits for up to an hour until the page is there. After this test the airlock is on."""
+RESTORE = """Now make a new backup, as in step 5 of docs/tre-airlock.md, Turn on, and when it has succeeded do steps 1 to 5 of Restore with it. Stop before step 6: do not
+     call airlock.recover yet. The script waits for up to an hour until the records are restored, and changes nothing itself."""
+RECOVER = """The records are restored, and nothing can be written to them. When step 5 is done, do step 6 of docs/tre-airlock.md, Restore, which calls airlock.recover. Stop before
+     step 7: make no backup yet. The script waits for up to an hour."""
+RESUME = """The approvals from before are void. Now do steps 7 and 8 of docs/tre-airlock.md, Restore: a new backup, and then the controller, the page and the automatic
+     sync. The script waits for up to an hour until all of them are there."""
 IN_FIRST = ("Test 19 stopped in the FIRST step of docs/tre-airlock.md, Turn off. When airlock.drain: true was synced already, the airlock drains and takes nothing in. Go on there:"
             " wait until the command of step 1 prints DRAINED, and then do step 2, or set airlock.drain: false and sync to have it on again")  # fmt: skip
+IN_THIRD = ("Test 19 stopped while the airlock was turned on again. Go on with docs/tre-airlock.md, Turn on: the page must not start before a new backup was made,"
+            " so leave airlock.drain: true until then")  # fmt: skip
+IN_RESTORE = ("Test 18 stopped during a restore. Go on with docs/tre-airlock.md, Restore, at the step that you had reached. When airlock.recover was not called yet, nothing can be written"
+              " to the records")  # fmt: skip
 IN_SECOND = ("Test 19 stopped in the SECOND step of docs/tre-airlock.md, Turn off. The airlock was drained. Go on there: set airlock.enabled: false and airlock.drain: false, and sync"
              " apps and tre, unless that is done. Then see that tre-run is empty and has default-deny, the quota at zero and both admission policies")  # fmt: skip
 
@@ -2022,7 +2098,8 @@ def not_drained(airlock):
     ) if not holds]  # fmt: skip
 
 
-def check_turn_off(test, person):
+def check_turn_off(test, person, approved=None):
+    """`approved`: an export of these tests that is approved, with its window open."""
     report, airlock = test.report, test.airlock
     test.ready()
     job, pod = as_written(airlock.template)
@@ -2090,6 +2167,73 @@ def check_turn_off(test, person):
         started = test.until("the audit log can be read", lambda: test.said(run.export, "started", since), RESTART)
         report.check("nothing of it started a second time", len(started) == 1, len(started))
         nothing_failed()
+    with going_on_with(report, IN_THIRD):
+        check_turned_on_again(test, approved)
+        nothing_failed()
+
+
+AGAIN = "the approval of the export from before is good again, and the records alone would deliver its file"
+
+
+def check_turned_on_again(test, approved):
+    """The last part of test 19. The records take a note of a backup from before the airlock was off, so it is the page that has to stay away."""
+    report, airlock = test.report, test.airlock
+    ask_operator(THIRD_SYNC)
+    test.until("the controller is there again, and drains", lambda: airlock.drain_setting() == "true" and airlock.records_now(), SYNC)
+    if approved:
+        # Without a backup of the last hours they would not, and then this shows nothing about the page.
+        said = test.until("the records say what they would deliver", lambda: airlock.would_deliver(airlock.id_of(approved)), RESTART)
+        report.check(AGAIN, said == "delivered", safe.Plain("they would not. Test 19 needs a backup that is younger than 6 hours when the airlock is on again"), lacks=True)
+    else:
+        report.leave_unseen(f"{AGAIN} (test 19 of docs/tre-airlock.md)", "run with --page")
+    report.check("turned on again, the page stays away before a new backup was made", not airlock.page_pods())
+    since, early = airlock.records_now(), []
+    ask_operator(FOURTH_SYNC)
+
+    def page_is_back():
+        # In this order: a backup that is on record after the pods were read can be too late for them.
+        there, backups = airlock.page_pods(), airlock.backups_since(since)
+        early.extend(there if not backups else ())
+        return there and backups and airlock.drain_setting() == "false"
+
+    test.until("the page is there again", page_is_back, SYNC)
+    report.check("and it comes only after one", not early, len(early))
+    test.ready()
+    # It stays approved, on an installation whose state is disposable: the page has forgotten the logins of these tests.
+    test.undo.forget("approval")
+
+
+def check_restore(test, approved):
+    """Test 18. The operator does what docs/tre-airlock.md, "Restore", says, and this looks at the records between the steps. The page has no pod meanwhile."""
+    report, airlock = test.report, test.airlock
+    test.disrupts()
+    test.undone("runs")
+    name = airlock.id_of(approved)
+    before, (generation, is_ours), since = airlock.manifests(), airlock.generation(), airlock.records_now()
+    if not report.check("an export is approved and was never downloaded, and its window is open", airlock.window_of(name) and not airlock.deliveries_of(name) and name in before and is_ours):
+        raise Stopped("so a restore would show nothing")
+
+    def delivers_nothing(when, why):
+        # The operator can restart the records at that moment.
+        said, there = test.until("the records say what they would deliver", lambda: (airlock.would_deliver(name), airlock.deliveries_of(name)), RESTART)
+        report.check(f"no delivery {when}", why in said and not there, safe.Plain(said == "delivered"), len(there))
+
+    with going_on_with(report, IN_RESTORE):
+        ask_operator(RESTORE)
+        test.until("the records are restored", lambda: airlock.generation() == (generation, False), SYNC)
+        # The tables come one after the other.
+        same = test.in_time("every bundle is there again", lambda: airlock.manifests() == before, RESTART)
+        report.check("the restored records have the same manifests, and their rows give them", same, len(before))
+        delivers_nothing("before airlock.recover was called", "call airlock.recover first")
+        ask_operator(RECOVER)
+        test.until("the records have their next generation", lambda: airlock.generation() == (generation + 1, True), SYNC)
+        report.check("no backup from before the recovery counts", airlock.backups_since() == 0)
+        delivers_nothing("of the old approval before a new backup", "this export is void")
+        ask_operator(RESUME)
+        test.until("a new backup, the controller and the page are there", lambda: airlock.backups_since(since) and airlock.drain_setting() == "false" and airlock.page_pods(), SYNC)
+        delivers_nothing("of the old approval after a new backup either", "this export is void")
+        report.check("the export is void, and its requester can only submit it again", airlock.state(approved)["state"] == "void")
+        test.ready()
 
 
 @contextlib.contextmanager
