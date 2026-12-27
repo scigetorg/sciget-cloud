@@ -115,19 +115,20 @@ class ReportTest(unittest.TestCase):
         ways = {"unsafe": unsafe, "failed": lambda r: r.check("a", False), "by hand": lambda r: r.leave_behind("b"), "unseen": lambda r: r.leave_unseen("c", "d"), "skipped": lambda r: r.skip("e")}
         ends = {"it ran to its end": ("", 0), "ended early": ("The checks end here.", 0), "Ctrl-C": ("Stopped.", signal.SIGINT), "SIGTERM": ("Stopped.", signal.SIGTERM), "SIGHUP": ("Stopped.", signal.SIGHUP)}
         results = set()
+        # As `main` takes them: the page and the turning off need the programs, and the restore needs the page.
+        asked_for = [each for each in itertools.product((False, True), repeat=4) if (each[0] or not any(each)) and (each[1] or not each[3])]
+        self.assertEqual(len(asked_for), 7)
         for there in itertools.chain.from_iterable(itertools.combinations(ways, count) for count in range(len(ways) + 1)):
-            for (how, end), is_on, slow, airlock, page in itertools.product(ends.items(), *[(False, True)] * 4):
-                if page and not airlock:
-                    continue
+            for (how, end), is_on, slow, (airlock, page, turn_off, restore) in itertools.product(ends.items(), *[(False, True)] * 2, asked_for):
                 report = Report()
                 printed(lambda: [ways[way](report) for way in there])  # noqa: B023
-                status, out = printed(lambda: live_check.conclude(report, mock.Mock(slow=slow, airlock=airlock, page=page), is_on, *end))  # noqa: B023
-                missing = is_on and not page and not end[0]
+                status, out = printed(lambda: live_check.conclude(report, mock.Mock(slow=slow, airlock=airlock, page=page, turn_off=turn_off, restore=restore), is_on, *end))  # noqa: B023
+                missing = [line for line, asked in zip(OPTIONS, (airlock, page, restore, turn_off), strict=True) if is_on and not end[0] and not asked]
                 wanted = (("FAILED", 128 + end[1]) if end[1] else ("FAILED", 1) if {"unsafe", "failed", "by hand"} & {*there} or end[0] else ("INCOMPLETE", 1) if "unseen" in there or missing else ("OK", 0))
                 [result] = re.findall("^(FAILED|INCOMPLETE|OK): ", out, re.M)
-                with self.subTest(there=there, end=how, is_on=is_on, slow=slow, airlock=airlock, page=page):
+                with self.subTest(there=there, end=how, is_on=is_on, slow=slow, airlock=airlock, page=page, turn_off=turn_off, restore=restore):
                     self.assertEqual((result, status, "\nSTOPPED, " in out), (*wanted, "unsafe" in there))
-                    self.assertEqual(out.count("NOT SHOWN (run with --airlock and --page)"), missing * (2 - airlock))
+                    self.assertEqual([line for line in out.splitlines() if line.startswith("NOT SHOWN")], missing)
                 results.add((result, status))
         self.assertEqual(results, {("OK", 0), ("INCOMPLETE", 1), ("FAILED", 1), ("FAILED", 130), ("FAILED", 143), ("FAILED", 129)})
 
@@ -868,7 +869,10 @@ def inserts(answers, **more):
 # What a run without options leaves open while the airlock is on.
 OPTIONS = [f"NOT SHOWN (run with --airlock and --page): {what}" for what in (
     "what a run and its logs may show and reach (docs/tre-airlock.md, tests 2, 4 to 8 and 14 to 17)",
-    "what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 1 and 9 to 13)")]
+    "what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 1 and 9 to 13)")] + [
+    f"NOT SHOWN (run with {options}, {live_check.DISPOSABLE}): {what}" for options, what in (
+        ("--airlock, --page and --restore", "the newest backup restored, and no old approval good after it (docs/tre-airlock.md, test 18)"),
+        ("--airlock and --turn-off", "the airlock turned off during a run, and on again (docs/tre-airlock.md, test 19)"))]
 SUBMITS, RIGHTS, DRAIN = "the session inserts into airlock.submission", "the session may insert three columns", "the controller is told once whether to drain"
 NEXT_FAILS, BACK = "after the budget is used up with undone inserts, the next one fails", "and it works again within two minutes"
 USED_UP = {"error": "ERROR:  2200H: nextval: reached maximum value", "status": 0, "out": ""}

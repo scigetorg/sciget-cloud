@@ -12,7 +12,7 @@ They change a hub that is in use, so:
   expected one (`check_state`), and it is read again before each submission and each step that deletes,
   drains or restarts something (`Test.expected`);
 - each step that changes something says before it how it is undone (`Undo`). That runs at the end and after
-  any failure, and reads the state itself. What is left behind comes first in the result;
+  any failure, and reads the state itself. What is left behind is in the last lines of the result;
 - after an error, or when something is left behind, no further section begins, and after a check that failed
   none that disrupts the hub. Only what the cluster does not have (`lacks`) keeps no other section;
 - after a check that says that what these tests send could get into other hands, nothing more is sent at all
@@ -651,11 +651,36 @@ class Airlock:
         """The number of the file of each delivery of the export with this id."""
         return [int(number) for number in lines_of("records", f"SELECT number FROM airlock.delivery WHERE export_id = '{name}' ORDER BY at")]
 
+    def standing(self, name):
+        """(whether the export with this id has an approval that a rejection withdraws, its state), both of one moment."""
+        [found] = rows_of("records", f"SELECT may_withdraw, state FROM airlock.export_state WHERE id = '{name}'")
+        return found["may_withdraw"], found["state"]
+
     def would_deliver(self, name):
         """What the records say to the page when the requester of this export asks for its first file: "delivered", or why not. Nothing of it stays."""
         return one_of("records", "BEGIN; CREATE TEMP TABLE said (text text) ON COMMIT DROP;"
                       f" DO $$ BEGIN PERFORM airlock.deliver(e.id, e.requester, 1) FROM airlock.export e WHERE e.id = '{name}'; INSERT INTO said VALUES ('delivered');"
                       " EXCEPTION WHEN raise_exception OR object_not_in_prerequisite_state THEN INSERT INTO said VALUES (SQLERRM); END $$; SELECT text FROM said; ROLLBACK")  # fmt: skip
+
+    def would_deliver_anew(self, name, reviewer):
+        """The same for a copy of this export that was taken in an hour ago, in the newest generation, and that this reviewer approves now. Nothing of it stays."""
+        def copy(table, **others):
+            changed = ", ".join(f"'{column}', {given}" for column, given in ({"export_id": "fresh"} | others).items() if given)
+            return f"INSERT INTO airlock.{table} SELECT (jsonb_populate_record(o, jsonb_build_object({changed}))).* FROM airlock.{table} o WHERE {'id' if table == 'export' else 'export_id'} = '{name}'"
+
+        steps = (
+            copy("export", export_id=None, id="fresh", submission_id="gen_random_uuid()", generation="(SELECT max(id) FROM airlock.generation)", at="clock_timestamp() - interval '1 hour'"),
+            copy("execution", execution="replace(gen_random_uuid()::text, '-', '')"), copy("result"), copy("check_result"), copy("output"),
+            "INSERT INTO airlock.bundle (export_id, manifest) VALUES (fresh, airlock.manifest(fresh))",
+            f"seen := airlock.open_view(fresh, {quoted(reviewer)}, page)", f"PERFORM airlock.approve(seen, {quoted(reviewer)}, page, 'A live test of the airlock')",
+            "PERFORM airlock.deliver(fresh, e.requester, 1) FROM airlock.export e WHERE e.id = fresh", "INSERT INTO said VALUES ('delivered')",
+        )  # fmt: skip
+        return one_of("records", "BEGIN; CREATE TEMP TABLE said (text text) ON COMMIT DROP; DO $$ DECLARE fresh uuid := gen_random_uuid(); page bytea := sha256('a live test'); seen uuid; BEGIN "
+                      + "; ".join(steps) + "; EXCEPTION WHEN raise_exception OR object_not_in_prerequisite_state THEN INSERT INTO said VALUES (SQLERRM); END $$; SELECT text FROM said; ROLLBACK")  # fmt: skip
+
+    def backup_notes(self):
+        """The hash of each backup that the records know. A dump never has its own."""
+        return set(lines_of("records", "SELECT encode(sha256, 'hex') FROM airlock.backup"))
 
     def backups_since(self, moment=0):
         """How many backups count for a delivery now, and began after this moment, in seconds of `records_now`. docs/tre-airlock.md, "Keep and back up"."""
@@ -669,8 +694,19 @@ class Airlock:
     def suspends_backup(self):
         return bool(get("cronjobs", "airlock-backup", "-n", "tre-airlock")["spec"].get("suspend"))
 
-    def suspend_backup(self, suspend):
-        kubectl("-n", "tre-airlock", "patch", "cronjob", "airlock-backup", "-p", json.dumps({"spec": {"suspend": suspend}}))
+    def suspend_backup(self, marker):
+        """The request names the version that it changes, so the API server refuses it when another change was there first."""
+        version = get("cronjobs", "airlock-backup", "-n", "tre-airlock")["metadata"]["resourceVersion"]
+        self._patch_backup({"resourceVersion": version, "annotations": {SUSPENDED_BY: marker}}, True)
+
+    def resume_backup(self, marker):
+        """After the first change, a request of `suspend_backup` that is still on its way comes too late, whatever became of its answer. So there has to be one, also when nothing is suspended."""
+        self._patch_backup({"annotations": {SUSPENDED_BY: f"no longer {marker} {secrets.token_hex(4)}"}}, False)
+        self._patch_backup({"annotations": {SUSPENDED_BY: None}}, False)
+
+    @staticmethod
+    def _patch_backup(metadata, suspend):
+        kubectl("-n", "tre-airlock", "patch", "cronjob", "airlock-backup", "-p", json.dumps({"metadata": metadata, "spec": {"suspend": suspend}}))
 
     def manifests(self):
         """{the id of each export with a bundle: the hash of its manifest}, if the rows of all of them give these."""
@@ -962,7 +998,7 @@ EVERY_RUN = "every run was in the audit log with exactly the address of its pod"
 
 
 class Undo:
-    """What puts back what these tests change. An entry is there before the step that it undoes, whose answer can be lost."""
+    """What puts back what these tests change. An entry is there before the step that it undoes, whose answer can be lost, or come after somebody looked."""
 
     # The first one lets the controller go on, which the others need.
     ORDER = "finish", "load", "node", "backup", "runs", "event", "approval"
@@ -970,8 +1006,10 @@ class Undo:
     def __init__(self, report):
         self.report, self.entries = report, {}
 
-    def add(self, name, do, is_done, by_hand):
-        self.entries[self.ORDER.index(name)] = (do, is_done, by_hand)
+    def add(self, name, do, is_done, by_hand, at_least_once=False):
+        """`by_hand`: what the operator has to do when it is not undone, or a function that says it. `at_least_once`: the change can still be on its way
+        when it looks undone, and `do` keeps it from arriving."""
+        self.entries[self.ORDER.index(name)] = (do, is_done, by_hand, at_least_once)
 
     def forget(self, name):
         self.entries.pop(self.ORDER.index(name), None)
@@ -984,15 +1022,16 @@ class Undo:
         place = self.ORDER.index(name)
         if place not in self.entries:
             return True
-        do, is_done, by_hand = self.entries[place]
+        do, is_done, by_hand, is_due = self.entries[place]
         for pause in (2, 5, 0):
             done, problem = False, "it is not undone"
             # A state that cannot be read keeps nobody from trying.
             with contextlib.suppress(Exception):
-                done = is_done()
+                done = not is_due and is_done()
             try:
                 if not done:
                     do()
+                    is_due = False
                     done = is_done()
             except Exception as error:  # noqa: BLE001
                 problem = described(error)
@@ -1000,7 +1039,7 @@ class Undo:
                 self.entries.pop(place, None)
                 return True
             time.sleep(pause)
-        self.report.leave_behind(f"{by_hand} ({problem})")
+        self.report.leave_behind(f"{by_hand() if callable(by_hand) else by_hand} ({problem})")
         self.entries.pop(place, None)
         return False
 
@@ -1015,7 +1054,7 @@ class Said:
     def __init__(self, report):
         self.report, self.wrong = report, []
         self.secrets, self.section, self.skip, self.leave_behind = report.secrets, report.section, report.skip, report.leave_behind
-        self.leave_unseen, self.stops = report.leave_unseen, report.stops
+        self.leave_unseen, self.stops, self.remind = report.leave_unseen, report.stops, report.remind
 
     def check(self, what, passed, *found, unless="", lacks=False, unsafe=False):
         """`lacks`: a failure says what the cluster does not have, and nothing about the airlock. Every other one is in `wrong`. `unsafe`: see live_check.Unsafe."""
@@ -1361,7 +1400,7 @@ def check_airlock(report, airlock, sessions, host, turn_off=False, people=None, 
     # The last one that has to do with the page. It takes the logins away from `people`.
     sections.append(("The logs of the page (test 7 of docs/tre-airlock.md)", lambda: check_page_logs(test, people)))
     if turn_off:
-        sections.append(("Turning the airlock off during a run (test 19 of docs/tre-airlock.md)", lambda: check_turn_off(test, second, kept.get("approved")), True))
+        sections.append(("Turning the airlock off during a run (test 19 of docs/tre-airlock.md)", lambda: check_turn_off(test, second, kept.get("approved"), not restore), True))
     if restore:
         # The last one of all: it voids every approval.
         sections.append(("A restore (test 18 of docs/tre-airlock.md)", lambda: check_restore(test, kept.get("approved")), True))
@@ -2075,15 +2114,19 @@ SECOND_SYNC = """The airlock is drained. Now set airlock.enabled: false and airl
      bindings and the PodTemplate."""
 THIRD_SYNC = """The airlock is off. Now turn it on again: set airlock.enabled: true and airlock.drain: true, and sync apps and tre. Do not go on with step 4 of
      docs/tre-airlock.md, Turn on. The script waits for up to an hour until the controller is there, and then checks that the page stays away."""
-FOURTH_SYNC = """The page stays away. Turning the airlock off has opened a load. Now close it, as in step 4 of docs/tre-airlock.md, Turn on, with the names that the
-     generation before it has, and restart tre-postgres. Then make a new backup, as in step 5 of docs/tre-airlock.md, Turn on, and only when it has succeeded set airlock.drain: false, and
-     sync apps and tre. The script waits for up to an hour until the page is there. After this test the airlock is on."""
+NEW_BACKUP = """The page stays away. Turning the airlock off has opened a load. Now close it, as in step 4 of docs/tre-airlock.md, Turn on, with the names that the
+     generation before it has, and restart tre-postgres. Then make a new backup, as in step 5. Leave airlock.drain: true, and sync nothing yet. The script
+     waits for up to an hour until the backup is on record, and looks all the time whether the page is there."""
+FOURTH_SYNC = """The new backup is on record, and the page stayed away until then. Now set airlock.drain: false, and sync apps and tre. The script waits for up to an
+     hour until the page is there. After this test the airlock is on."""
 RESTORE = """Now make a new backup, as in step 5 of docs/tre-airlock.md, Turn on, and when it has succeeded do steps 1 to 5 of Restore with it. Stop before step 6: do not
      call airlock.recover yet. The script waits for up to an hour until the records are restored, and changes nothing itself."""
 RECOVER = """The records are restored, and nothing can be written to them. When step 5 is done, do step 6 of docs/tre-airlock.md, Restore, which calls airlock.recover. Stop before
      step 7: make no backup yet. The script waits for up to an hour."""
 RESUME = """The approvals from before are void. Now do steps 7 and 8 of docs/tre-airlock.md, Restore: a new backup, and then the controller, the page and the automatic
      sync. The script waits for up to an hour until all of them are there."""
+# The annotation that says who suspended the backup. A run that was killed leaves it there.
+SUSPENDED_BY = "tre-live-check/suspended-by"
 IN_FIRST = ("Test 19 stopped in the FIRST step of docs/tre-airlock.md, Turn off. When airlock.drain: true was synced already, the airlock drains and takes nothing in. Go on there:"
             " wait until the command of step 1 prints DRAINED, and then do step 2, or set airlock.drain: false and sync to have it on again")  # fmt: skip
 IN_THIRD = ("Test 19 stopped while the airlock was turned on again. Go on with docs/tre-airlock.md, Turn on: the page must not start before a new backup was made,"
@@ -2103,8 +2146,8 @@ def not_drained(airlock):
     ) if not holds]  # fmt: skip
 
 
-def check_turn_off(test, person, approved=None):
-    """`approved`: an export of these tests that is approved, with its window open."""
+def check_turn_off(test, person, approved=None, is_last=True):
+    """`approved`: an export of these tests that is approved, with its window open. `is_last`: no other test needs it, or voids it."""
     report, airlock = test.report, test.airlock
     test.ready()
     job, pod = as_written(airlock.template)
@@ -2173,39 +2216,52 @@ def check_turn_off(test, person, approved=None):
         report.check("nothing of it started a second time", len(started) == 1, len(started))
         nothing_failed()
     with going_on_with(report, IN_THIRD):
-        check_turned_on_again(test, approved)
+        check_turned_on_again(test, approved, is_last)
         nothing_failed()
 
 
 AGAIN = "the approval of the export from before is good again, and the records alone would deliver its file"
 
 
-def check_turned_on_again(test, approved):
+def check_turned_on_again(test, approved, is_last=True):
     """The last part of test 19. The records take a note of a backup from before the airlock was off, so it is the page that has to stay away."""
     report, airlock = test.report, test.airlock
+    stays_away, until_then = "turned on again, the page stays away before a new backup was made", "and until one is on record"
+
+    def look(what, condition):
+        """Whether it holds. The page is looked for first, and has no pod while the airlock drains. One that was seen counts at once, so nothing that comes later takes it back."""
+        def one():
+            if there := airlock.page_pods():
+                report.check(what, False, len(there))
+                raise Final("the page was there too early, so the next step is not asked for")
+            return condition()
+
+        return one
+
     ask_operator(THIRD_SYNC)
-    test.until("the controller is there again, and drains", lambda: airlock.drain_setting() == "true" and airlock.records_now(), SYNC)
+    test.until("the controller is there again, and drains", look(stays_away, lambda: airlock.drain_setting() == "true" and airlock.records_now()), SYNC)
     if approved:
         # Without a backup of the last hours they would not, and then this shows nothing about the page.
         said = test.until("the records say what they would deliver", lambda: airlock.would_deliver(airlock.id_of(approved)), RESTART)
         report.check(AGAIN, said == "delivered", safe.Plain("they would not. Test 19 needs a backup that is younger than 6 hours when the airlock is on again"), lacks=True)
     else:
         report.leave_unseen(f"{AGAIN} (test 19 of docs/tre-airlock.md)", "run with --page")
-    report.check("turned on again, the page stays away before a new backup was made", not airlock.page_pods())
-    since, early = airlock.records_now(), []
+    since = test.until("the page is looked for", look(stays_away, airlock.records_now), RESTART)
+    report.check(stays_away, True)
+    ask_operator(NEW_BACKUP)
+    test.until("a new backup is on record", look(until_then, lambda: airlock.backups_since(since)), SYNC)
+    report.check(until_then, True)
     ask_operator(FOURTH_SYNC)
-
-    def page_is_back():
-        # In this order: a backup that is on record after the pods were read can be too late for them.
-        there, backups = airlock.page_pods(), airlock.backups_since(since)
-        early.extend(there if not backups else ())
-        return there and backups and airlock.drain_setting() == "false"
-
-    test.until("the page is there again", page_is_back, SYNC)
-    report.check("and it comes only after one", not early, len(early))
+    test.until("the page is there again", lambda: airlock.page_pods() and airlock.drain_setting() == "false", SYNC)
     test.ready()
-    # It stays approved, on an installation whose state is disposable: the page has forgotten the logins of these tests.
-    test.undo.forget("approval")
+    if approved and is_last:
+        # On purpose, on an installation whose state is disposable: the page has forgotten the logins of these tests.
+        report.remind(f"the export {airlock.id_of(approved)} of these tests stays approved, and its requester can download its three made-up lines for 14 days."
+                      " To end that, a reviewer who is not its requester opens it on the page and rejects it")  # fmt: skip
+        test.undo.forget("approval")
+
+
+NO_OLD_BACKUP = "no backup from before the recovery counts"
 
 
 def check_restore(test, approved):
@@ -2215,13 +2271,20 @@ def check_restore(test, approved):
     test.undone("runs")
     name = airlock.id_of(approved)
     before, (generation, is_ours), since = airlock.manifests(), airlock.generation(), airlock.records_now()
+    decisions, notes = airlock.decisions_of(name), airlock.backup_notes()
     if not report.check("an export is approved and was never downloaded, and its window is open", airlock.window_of(name) and not airlock.deliveries_of(name) and name in before and is_ours):
         raise Stopped("so a restore would show nothing")
 
     def delivers_nothing(when, why):
-        # The operator can restart the records at that moment.
-        said, there = test.until("the records say what they would deliver", lambda: (airlock.would_deliver(name), airlock.deliveries_of(name)), RESTART)
+        # The operator can restart the records at any moment. What they said first counts, also when the next question gets no answer.
+        said = test.until("the records say what they would deliver", lambda: airlock.would_deliver(name), RESTART)
+        [there] = test.until("the records say what was delivered", lambda: [airlock.deliveries_of(name)], RESTART)
         report.check(f"no delivery {when}", why in said and not there, safe.Plain(said == "delivered"), len(there))
+
+    def a_new_approval(what, wanted):
+        """The old one is void for good, so it cannot show what the records say of a backup."""
+        said = test.until("the records say what they would deliver of a new approval", lambda: airlock.would_deliver_anew(name, decisions[0][1]), RESTART)
+        report.check(what, wanted in said, safe.Plain(said == "delivered"))
 
     with going_on_with(report, IN_RESTORE):
         ask_operator(RESTORE)
@@ -2229,15 +2292,26 @@ def check_restore(test, approved):
         # The tables come one after the other.
         same = test.in_time("every bundle is there again", lambda: airlock.manifests() == before, RESTART)
         report.check("the restored records have the same manifests, and their rows give them", same, len(before))
+        # A dump never has the note of itself. So one with all of these is none of the backups that there were before the script asked.
+        report.check("they are from a backup that was made now", notes <= airlock.backup_notes())
+        report.check("the approval is in them, with its window open and no delivery",
+                     airlock.decisions_of(name) == decisions and airlock.window_of(name) and not airlock.deliveries_of(name))  # fmt: skip
+        is_young = airlock.backups_since()
         delivers_nothing("before airlock.recover was called", "call airlock.recover first")
         ask_operator(RECOVER)
         test.until("the records have their next generation", lambda: airlock.generation() == (generation + 1, True), SYNC)
-        report.check("no backup from before the recovery counts", airlock.backups_since() == 0)
         delivers_nothing("of the old approval before a new backup", "this export is void")
+        if is_young:
+            report.check(NO_OLD_BACKUP, airlock.backups_since() == 0)
+        else:
+            report.leave_unseen(f"{NO_OLD_BACKUP} (test 18 of docs/tre-airlock.md)", "the restored records have none that began in the last 6 hours, so it would not count in any case")
+        a_new_approval("no delivery of a new approval before a new backup", "no recent backup")
         ask_operator(RESUME)
         test.until("a new backup, the controller and the page are there", lambda: airlock.backups_since(since) and airlock.drain_setting() == "false" and airlock.page_pods(), SYNC)
         delivers_nothing("of the old approval after a new backup either", "this export is void")
-        report.check("the export is void, and its requester can only submit it again", airlock.state(approved)["state"] == "void")
+        a_new_approval("and a new approval is good after it", "delivered")
+        if report.check("the export is void, and its requester can only submit it again", airlock.state(approved)["state"] == "void"):
+            test.undone("approval")
         test.ready()
 
 

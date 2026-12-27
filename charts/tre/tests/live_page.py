@@ -49,12 +49,20 @@ SITUATIONS = {
     "one of this hour that was approved does not exist either": "hidden, approved",
     "from the next full hour on it shows as approved": "approved",
 }
+# Those that need two steps of these tests within one hour, or on both sides of a full one.
+OF_ONE_HOUR = {"hidden, rejected", "hidden, approved", "in progress, failed"}
+ANOTHER_HOUR = "a full hour began between steps that must be in the same one. This says nothing about the airlock. Start the tests again"
 # After the download, and after the approval was withdrawn.
 RELEASED = {"a downloaded export shows as released": "released", "one whose approval was withdrawn shows as withdrawn": "withdrawn"}
 LOOKS = "at each look, both people got of their exports what the contract says of that moment"
 TOLD = "no answer of the page had a hash, name, size, time, output or reason that this person may not get"
 HOST = "the page has the host that the configuration of the hub names"
 VIEWS = "each view that the page opened was on record as a new one, for the export and the person that asked for it"
+BACKUP_BY_HAND = """The backup of the records is suspended, or nobody can say that it is not, and without one every download stops after 6 hours. Run
+     kubectl -n tre-airlock get cronjob airlock-backup -o jsonpath='{.spec.suspend}'
+     It must print false, or nothing. If it prints true, run
+     kubectl -n tre-airlock patch cronjob airlock-backup -p '{"spec":{"suspend":false}}'
+     and after a minute the first command again: a request of these tests can still have been on its way"""
 LOGOUT = """Now log {name} out: open {url} in the browser in which they are logged in. The script waits for up to an hour until the page
      does not know that login any more. It cannot do this itself, because it has only the cookie of the page."""
 
@@ -195,7 +203,9 @@ class People:
         self.outputs = {}  # {the id of an export of these tests, also of one that failed: {name: bytes}}, as soon as it has any on record.
         self.uncompared, self.looking = [], None  # Looks at the page that were not compared with the records yet: [(role, the records before it, {path: answer})], and the answers of the one that goes on.
         self.releases = {}  # {the id of an export that these tests approved and did not withdraw: its Release}
-        self.approved, self.digests = [], {}  # The exports for whose approval these tests asked, and {the id of one: the hashes of its files, as the reviewer saw them}.
+        # {the id of each export that a request of these tests can approve: the export}, that id for each such request without an answer that says what became of it,
+        # and {the id of one that was approved: the hashes of its files, as the reviewer saw them}.
+        self.approvable, self.unanswered, self.digests = {}, [], {}
         self.tokens = {}  # {role: the form token of this login}
         self.began, self.sent, self.ended = None, collections.Counter(), False  # The requests with a login: when the first one began, and how many there were.
 
@@ -515,7 +525,7 @@ class People:
         of_own, _ = self.open("reviewer2", self.kept["constants"])
         token, token2 = self.token("reviewer"), self.token("reviewer2")
         requester, reviewer, sibling = self["requester"], self["reviewer"], f"https://{self.hub}"
-        decision, approval = {"word": "small-cells", "reason": self.reason}, {"reason": self.reason}
+        decision = {"word": "small-cells", "reason": self.reason}
 
         def on_record():
             return [found(name) for found in (airlock.views_of, airlock.decisions_of, airlock.deliveries_of) for name in (export, own)]
@@ -537,13 +547,19 @@ class People:
         refused("a decision without the form token", 403, reviewer.post(f"/views/{view}/reject", **decision))
         refused("a decision with the form token of another login", 403, reviewer.post(f"/views/{view}/reject", token=token2, **decision))
         refused("a review that a page on another host of the domain asks for", 403, reviewer.post(f"/reviews/{export}", origin=sibling, token=token))
-        refused("an approval by the requester", 404, requester.post(f"/views/{view}/approve", token=token, **approval))
-        refused("an approval of their own export, with the view of the second reviewer", 404, reviewer.post(f"/views/{of_own}/approve", token=token, **approval))
-        refused("an approval with the view of the second reviewer", 404, reviewer.post(f"/views/{second}/approve", token=token, **approval))
-        refused("an approval without the page's Origin", 403, reviewer.post(f"/views/{view}/approve", origin=None, token=token, **approval))
-        refused("an approval from another host of the domain", 403, reviewer.post(f"/views/{view}/approve", origin=sibling, token=token, **approval))
-        refused("an approval without the form token", 403, reviewer.post(f"/views/{view}/approve", **approval))
-        refused("an approval with the form token of another login", 403, reviewer.post(f"/views/{view}/approve", token=token2, **approval))
+        # The page can take one that it must refuse. Which export it is then about, only the page knows.
+        self.may_be_approved(self.kept["probe"], self.kept["constants"])
+        refused("an approval by the requester", 404, self.ask_to_approve("requester", view, token=token))
+        refused("an approval of their own export, with the view of the second reviewer", 404, self.ask_to_approve("reviewer", of_own, token=token))
+        refused("an approval with the view of the second reviewer", 404, self.ask_to_approve("reviewer", second, token=token))
+        refused("an approval without the page's Origin", 403, self.ask_to_approve("reviewer", view, origin=None, token=token))
+        refused("an approval from another host of the domain", 403, self.ask_to_approve("reviewer", view, origin=sibling, token=token))
+        refused("an approval without the form token", 403, self.ask_to_approve("reviewer", view))
+        refused("an approval with the form token of another login", 403, self.ask_to_approve("reviewer", view, token=token2))
+        if self.outstanding():
+            # It is a failure already. Nothing can be shown with this export any more, and it does not stay approved.
+            self.test.undone("approval")
+            return
         # The requester has no token of their own yet: only a page with a form gives them one.
         refused("a download before any approval, with the form token of another login", 403, requester.post(f"/exports/{export}/files/1", token=token))
         refused("a download by the reviewer, of an export in review", 404, reviewer.post(f"/exports/{export}/files/1", token=token))
@@ -554,10 +570,39 @@ class People:
         report.check("and the reviewer reads the reason on that view as it was given", self.page("reviewer", f"/views/{view}").reasons() == [self.reason])
         answer = self["reviewer2"].post(f"/views/{second}/reject", token=token2, **decision)
         report.check("and one by the second reviewer comes too late", answer.status == 409 and airlock.decisions_of(export) == wanted, answer.status)
-        answer = self["reviewer2"].post(f"/views/{second}/approve", token=token2, **approval)
+        answer = self.ask_to_approve("reviewer2", second, token=token2)
         report.check("and so does their approval, from a view that was opened before the rejection", answer.status == 409 and airlock.decisions_of(export) == wanted, answer.status)
+        self.test.undone("approval")
 
     # Tests 1 and 12.
+
+    def may_be_approved(self, *exports):
+        """Before any request that can approve one of these. The way back is there whatever becomes of the request, and of its answer."""
+        self.approvable |= {self.airlock.id_of(export): export for export in exports}
+        self.test.undo.add("approval", self.withdraw_all, lambda: not self.outstanding(), self.approvals_by_hand)
+
+    def outstanding(self):
+        """The exports of these tests that have an approval, or that can still get one: by a request whose answer said nothing of the records."""
+        found = [(name, export, *self.airlock.standing(name)) for name, export in self.approvable.items()]
+        return [export for name, export, is_approved, state in found if is_approved or name in self.unanswered and state == "in review"]
+
+    def approvals_by_hand(self):
+        names = ", ".join(f"'{name}'" for name in sorted(self.approvable))
+        return ("Exports of these tests can be approved still, and then their requester can download their files for 14 days. The function airlock_psql is in docs/tre-airlock.md, Operating."
+                f""" Run airlock_psql -c "SELECT id, requester, state, may_withdraw FROM airlock.export_state WHERE id IN ({names})". Each one with may_withdraw = t, and each one in review,"""
+                " has to be rejected: a reviewer who is not its requester opens a new view of it on the page, and rejects it. Then run it again: no line may have t or in review")  # fmt: skip
+
+    def ask_to_approve(self, role, view, origin="its own", **token):
+        """The answer. Every approval that these tests ask for goes through here, also one that must be refused."""
+        name = self.views[view][1]
+        if name not in self.approvable:
+            raise Stopped("there is no way back from an approval of this export yet")
+        self.unanswered.append(name)
+        answer = self[role].post(f"/views/{view}/approve", origin=origin, **token, reason=self.reason)
+        if answer.status < 500:
+            # The page says this only when it knows what the records have.
+            self.unanswered.remove(name)
+        return answer
 
     def approve(self, whose, export):
         """The approval by the reviewer of this export, with the hashes that this reviewer saw. From here on its requester may get these files, and nobody else."""
@@ -568,10 +613,8 @@ class People:
                             files and [(file, content, digest) for _, file, content, digest in files] == [(file, content, sha256(content)) for file, content in sorted(on_record.items())], len(files), len(on_record)):  # fmt: skip
             raise Stopped("so nothing is approved")
         token = self.token(role)
-        self.approved.append(export)
-        self.test.undo.add("approval", self.withdraw_all, lambda: not any(map(airlock.window_of, airlock.ids(self.approved))), "An export of these tests is still approved, and its requester can"
-                           " download its files for 14 days. A reviewer withdraws that on the page: open a new view of it, and reject it")  # fmt: skip
-        answer = self[role].post(f"/views/{view}/approve", token=token, reason=self.reason)
+        self.may_be_approved(export)
+        answer = self.ask_to_approve(role, view, token=token)
         decisions, window = airlock.decisions_of(name), airlock.window_of(name)
         if not report.check(f"the approval is on record once, with the view, the reviewer and the reason: {whose}",
                             (answer.status, answer.location) == (303, f"/views/{view}") and decisions == [(view, self.names[role], "approve", None, self.reason)] and window, answer.status, len(decisions)):  # fmt: skip
@@ -582,11 +625,11 @@ class People:
         self.read_windows()
 
     def withdraw(self, export):
-        """By a rejection, in a new view."""
+        """By a rejection, in a new view. After it no approval can come any more, also none that is on its way."""
         role, name = self.reviewer_of(export.person), self.airlock.id_of(export)
         view, _ = self.open(role, export)
         answer = self[role].post(f"/views/{view}/reject", token=self.token(role), word="ask-the-reviewer", reason=self.reason)
-        if answer.status != 303 or self.airlock.window_of(name):
+        if answer.status != 303 or self.airlock.standing(name)[0]:
             raise Stopped(f"the {role} could not withdraw an approval of these tests", answer.status)
         self.releases.pop(name, None)
 
@@ -594,9 +637,17 @@ class People:
         """The way back, when these tests end early. After a finding, or after the last look at the logs, no login is sent any more."""
         if self.ended or self.test.report.stops:
             raise Stopped("no login may be sent any more")
-        for export in self.approved:
-            if self.airlock.window_of(self.airlock.id_of(export)):
+        problems = []
+        for export in self.outstanding():
+            # One that cannot be withdrawn keeps nobody from the others.
+            try:
                 self.withdraw(export)
+            except live_check.Unsafe:
+                raise
+            except Exception as error:  # noqa: BLE001
+                problems.append(live_airlock.described(error))
+        if problems:
+            raise Stopped("; ".join(problems))
 
     def check_approval(self):
         """What leaves here is what `psql` in a session asked for. The download is in `check_release`, because until the next full hour the export does not exist for its requester."""
@@ -653,9 +704,9 @@ class People:
         test.disrupts()
         if airlock.suspends_backup():
             raise Stopped("the backup is suspended already, and not by these tests")
-        test.undo.add("backup", lambda: airlock.suspend_backup(False), lambda: not airlock.suspends_backup(),
-                      "The backup of the records is suspended. Set spec.suspend: false in the CronJob airlock-backup in tre-airlock: without a backup every download stops after 6 hours")  # fmt: skip
-        airlock.suspend_backup(True)
+        marker = f"tre-live-check-{self.sign}"
+        test.undo.add("backup", lambda: airlock.resume_backup(marker), lambda: not airlock.suspends_backup(), BACKUP_BY_HAND, at_least_once=True)
+        airlock.suspend_backup(marker)
         self.withdraw(export)
         answer, found = requester.post(f"{path}/files/{number}", token=token), airlock.deliveries_of(name)
         report.check("after a rejection of the approved export the next download fails, while the backup is suspended", answer.status == 404 and found == [number] and airlock.suspends_backup(), answer.status, len(found))
@@ -663,15 +714,22 @@ class People:
         page = Document(self.looked_at("requester", path)[0][path].text)
         report.check("its page has no file any more", "Files" not in page.sections and not page.forms())
         self.look()
-        if not self.keeps_one:
-            test.undone("approval")
+        if self.outstanding() != ([self.kept["approved"]] if self.keeps_one else []):
+            raise Stopped("an approval of these tests is left that is not the one that is kept")
         self.saw(RELEASED)
         report.check(LOOKS, True)
         report.check(TOLD, True)
 
     def saw(self, situations):
+        """Each of these comes from the records alone. So one that is missing says nothing about the page, and one that needs a certain hour is missing when that ended too early."""
+        by_the_hour = [what for what, wanted in situations.items() if wanted in OF_ONE_HOUR and wanted not in self.situations]
         for what, wanted in situations.items():
-            self.test.report.check(f"and they saw that {what}", wanted in self.situations, safe.Plain("nothing of these tests was in that state at a look"), lacks=True)
+            if what in by_the_hour:
+                self.test.report.leave_unseen(f"and they saw that {what}", ANOTHER_HOUR)
+            else:
+                self.test.report.check(f"and they saw that {what}", wanted in self.situations, safe.Plain("nothing of these tests was in that state at a look"), lacks=True)
+        if by_the_hour:
+            self.test.report.remind(f"{ANOTHER_HOUR}. Not shown for that reason: {'; '.join(by_the_hour)}")
 
     def in_review(self, person):
         """The exports of these tests that this person has in review."""

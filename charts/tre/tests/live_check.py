@@ -565,9 +565,10 @@ class Unsafe(Exception):
     - before the programs (`main`), each failure keeps the tests of --airlock from beginning at all, whatever it is. What
       follows it there sends nothing that is worth a secret: undone inserts of `SELECT 1`, and a file with a random name;
     - a control that failed (a probe, a login, a statement that should work) shows nothing about the airlock;
-    - how a run ends (nothing is approved after a check that failed), and tests 8, 14 and 16. Such a failure does not stop what is submitted: the other
-      files of test 8 follow, and the run that prints, whose own login is used from a session. Only the sections that disrupt the hub are
-      left out, because none of them begins after any check that failed;
+    - how a run ends, and tests 8, 14 and 16. Such a failure does not stop what is submitted: the other
+      files of test 8 follow, and the run that prints, whose own login is used from a session. Only the sections that disrupt the hub or
+      approve something are left out: none of them begins after a check that failed. The exception is one that says what the cluster
+      lacks, and nothing about the airlock (`lacks` in live_airlock.Said): a log store, or a run on the node that test 5 needs;
     - what else is in tests 9 to 11, 13 and 20 and in these two logs: it says who can read or decide on what is in review. A program that had a
       login in it never gets there, and these tests approve only two outputs of their own, a count by year and a constant;
     - tests 1 and 12: a refusal with another status, or one that left a delivery. What a file has in it is searched in each answer, as above;
@@ -586,6 +587,7 @@ class Report:
         self.not_shown = []  # What the contract asks for, and this run did not show. No check failed.
         self.secrets = set()  # Never printed, whatever a program answers.
         self.left_behind = []
+        self.reminders = []  # What the operator has to know at the end, and that no check failed for.
         self.stops = []  # The checks after which nothing more was sent.
 
     def _print(self, line):
@@ -630,9 +632,13 @@ class Report:
         self._print(f"SKIP (manual): {what} (docs/tre-hub.md, {where})")
 
     def leave_behind(self, what):
-        """What a test changed or stopped in, and what an operator has to do about it now. At once, and first in the result."""
+        """What a test changed or stopped in, and what an operator has to do about it now. At once, and in the last lines of all."""
         self.left_behind.append(what)
         self._print(f"TO DO BY HAND: {what}")
+
+    def remind(self, what):
+        """It says nothing about what was tested, and changes no result. Among the last lines."""
+        self.reminders.append(what)
 
     @contextlib.contextmanager
     def trying(self, what):
@@ -655,8 +661,6 @@ class Report:
         total = self.passed + len(self.failures)
         for what in self.stops:
             self._print(f"STOPPED, and nothing more was sent, because this is not so: {what}")
-        for what in self.left_behind:
-            self._print(f"TO DO BY HAND: {what}")
         if self.failures or self.left_behind:
             self._print(f"\nFAILED: {len(self.failures)} of {total} checks")
             for what in self.failures:
@@ -668,6 +672,11 @@ class Report:
                         f" {self.skipped} others did not run, marked SKIP with the reason.")  # fmt: skip
         for what in self.not_shown:
             self._print(f"  not shown: {what}")
+        for what in self.reminders:
+            self._print(f"NOTE: {what}")
+        # Last, because a terminal shows the end.
+        for what in self.left_behind:
+            self._print(f"TO DO BY HAND: {what}")
         return 128 + number if number else 1 if self.failures or self.left_behind or self.not_shown else 0
 
 
@@ -2252,8 +2261,8 @@ def main():
                         " requester, reviewer and reviewer2, each with the value of the cookie __Host-service-tre-airlock of a browser in which USER, OTHER and"
                         " a second reviewer are logged in on the page. It waits several times, each time for a certain part of an hour or for the next one and for up to an hour, and asks you to log the second reviewer out, for which it waits up to an hour too. It uses all 10 exports of USER")  # fmt: skip
     parser.add_argument("--turn-off", action="store_true", help="with --airlock: also watch you turn the airlock off during a run, and on again. Only on an installation"
-                        " of its own whose state is synthetic and disposable. You do all four syncs and a backup, when the script says so. It uses all 10 exports of OTHER, and"
-                        " with --page one of them stays approved")  # fmt: skip
+                        " of its own whose state is synthetic and disposable. You do four syncs, a restart and a backup, when the script says so. It uses all 10 exports of OTHER, and"
+                        " with --page one of them stays approved, unless --restore voids it")  # fmt: skip
     parser.add_argument("--restore", action="store_true", help="with --page: also watch you restore the newest backup of the airlock's records. Only on an installation of its own whose"
                         " state is synthetic and disposable: THIS VOIDS EVERY APPROVAL. You do each step, when the script says so")  # fmt: skip
     args = parser.parse_args()
@@ -2309,6 +2318,9 @@ def is_the_airlock_on(report, page):
     return is_on
 
 
+DISPOSABLE = "only on an installation of its own whose state is synthetic and disposable"
+
+
 def conclude(report, args, is_on, ended="", number=0):
     """What the options left out, the result, and the exit status. Every run that began gets here, and only here, whatever ended it.
 
@@ -2326,6 +2338,10 @@ def conclude(report, args, is_on, ended="", number=0):
         report.leave_unseen("what a run and its logs may show and reach (docs/tre-airlock.md, tests 2, 4 to 8 and 14 to 17)", "run with --airlock and --page")
     if is_on and not args.page:
         report.leave_unseen("what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 1 and 9 to 13)", "run with --airlock and --page")
+    if is_on and not args.restore:
+        report.leave_unseen("the newest backup restored, and no old approval good after it (docs/tre-airlock.md, test 18)", f"run with --airlock, --page and --restore, {DISPOSABLE}")
+    if is_on and not args.turn_off:
+        report.leave_unseen("the airlock turned off during a run, and on again (docs/tre-airlock.md, test 19)", f"run with --airlock and --turn-off, {DISPOSABLE}")
     for where, what in MANUAL:
         report.leave(what, where)
     return report.finish()

@@ -130,7 +130,7 @@ class Page:
 
     def standings(self, but=None, name=None):
         return [SimpleNamespace(
-            export=run["id"], requester=run["person"], received=moment(run["received"])[:10], state=self.airlock.state_and_word(run)[0], window_open=bool(self.airlock.window_until(run)),
+            export=run["id"], requester=run["person"], received=moment(run["received"])[:10], state=self.airlock.state_and_word(run)[0], may_withdraw=bool(self.airlock.window_until(run)),
             window_until=self.airlock.window_until(run) and moment(self.airlock.window_until(run)), review_until=moment(run["over"] + 30 * 24 * HOUR), decisions=[done for done in self.decisions if done.export == run["id"]],
         ) for run in self.runs().values() if run["bundle"] and run["person"] != but and name in (None, run["id"])]  # fmt: skip
 
@@ -177,6 +177,7 @@ class Records:
         self.hub_domain, self.page = DOMAIN, Page(self)
         # {the id of an export: when it was approved}, those that a recovery made void, (when it began, its generation) of each backup, and what a restore changes.
         self.approved_at, self.void, self.backups, self.is_suspended = {}, set(), [(-600, 1)], False
+        self.backup_version = 1  # Of the CronJob.
         self.records_generation, self.is_restored, self.restores = 1, False, []
         self.differs, self.changing, self.facts_asked, self.is_changing = False, 0, 0, False
 
@@ -202,6 +203,10 @@ class Records:
         until, begins = self.window_until(self.run_of(name)), (self.run_of(name)["received"] // HOUR + 1) * HOUR
         return Window(moment(until).replace("T", " ").replace("+00:00", " UTC"), begins - self.cluster.clock) if until else None
 
+    def standing(self, name):
+        run = self.run_of(name)
+        return bool(self.window_until(run)), self.state_and_word(run)[0]
+
     def deliveries_of(self, name):
         return [number for export, number in self.page.deliveries if export == name]
 
@@ -210,7 +215,14 @@ class Records:
             return "airlock: these are restored records, call airlock.recover first"
         if not self.window_until(self.run_of(name)):
             return f"airlock: this export is {self.state_and_word(self.run_of(name))[0]}"
-        return "delivered" if self.backups_since() else "airlock: no backup of the last 6 hours"
+        return "delivered" if self.backups_since() else "airlock: no recent backup"
+
+    def would_deliver_anew(self, name, reviewer):
+        assert reviewer in self.settings["reviewers"] and reviewer != self.run_of(name)["person"]
+        return self.would_deliver(name) if self.is_restored else "delivered" if self.backups_since() else "airlock: no recent backup"
+
+    def backup_notes(self):
+        return {f"{begun} {generation}" for begun, generation in self.backups}
 
     def backups_since(self, moment=0):
         """The clock of the records began 0 long before the tests."""
@@ -228,9 +240,13 @@ class Records:
     def suspends_backup(self):
         return self.is_suspended
 
-    def suspend_backup(self, suspend):
-        self.calls.append("suspend" if suspend else "resume")
-        self.is_suspended = suspend
+    def suspend_backup(self, marker):
+        self.calls.append("suspend")
+        self.is_suspended, self.backup_version = True, self.backup_version + 1
+
+    def resume_backup(self, marker):
+        self.calls.append("resume")
+        self.is_suspended, self.backup_version = False, self.backup_version + 1
 
     def manifests(self):
         return {name: f"manifest of {name}" for name, run in self.page.runs().items() if run["bundle"]}

@@ -686,6 +686,30 @@ def which_connection_ends(there):
         expect("and is ended as well", there.airlock.has_let_go(name) and named() == 1 and holder.is_holding(f"{name}-2"), named())
 
 
+def a_late_suspension(there):
+    """What puts the backup back relies on this: the API server refuses a change of an older version, whichever of the two changes of `resume_backup` it comes after."""
+    resume, found = there.airlock._patch_backup, []
+    there.airlock.suspend_backup("x")
+    expect("the backup is suspended", there.airlock.suspends_backup())
+    there.airlock.resume_backup("x")
+    old = live_check.get("cronjobs", "airlock-backup", "-n", "tre-airlock")["metadata"]["resourceVersion"]
+
+    def late(metadata, suspend):
+        resume(metadata, suspend)
+        try:
+            resume({"resourceVersion": old, "annotations": {live_airlock.SUSPENDED_BY: "y"}}, True)
+            found.append("taken")
+        except live_check.CannotCheck as error:
+            found.append("refused" if "Conflict" in str(error) or "the object has been modified" in str(error) else "failed")
+
+    there.airlock._patch_backup = late
+    there.airlock.resume_backup("y")
+    del there.airlock._patch_backup
+    job = live_check.get("cronjobs", "airlock-backup", "-n", "tre-airlock")
+    expect("a request to suspend it that comes too late is refused, and nothing of it is left", found == ["refused"] * 2 and not there.airlock.suspends_backup()
+           and live_airlock.SUSPENDED_BY not in job["metadata"].get("annotations", {}), found)  # fmt: skip
+
+
 def the_live_tests(there, session_image):
     """As live_check.py runs them. An operator syncs when it says so."""
     others = {m["kind"]: None for m in there.manifests}
@@ -696,7 +720,8 @@ def the_live_tests(there, session_image):
         lambda: start(there.k3s, draining),
         lambda: turn_off(there.k3s, [m for m in draining if (m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]) not in kept], off),
         lambda: start(there.k3s, draining),
-        lambda: (closes_the_load(there.k3s), makes_a_backup(there.k3s), start(there.k3s, there.manifests)),
+        lambda: (closes_the_load(there.k3s), makes_a_backup(there.k3s)),
+        lambda: start(there.k3s, there.manifests),
         restore.newest_dump, restore.recover, restore.resume,
     ], []  # fmt: skip
 
@@ -753,10 +778,12 @@ def the_live_tests(there, session_image):
     there.logins |= report.secrets
     # Each line went through safe.shown, and `what` is a fixed text.
     safe.write(*(f"     {line}" for line in lines if line))
+    # First, because the lines below would read like a defect.
+    expect(live_page.ANOTHER_HOUR, not any(live_page.ANOTHER_HOUR in reminder for reminder in report.reminders), safe.Plain(report.not_shown))
     expect("the live tests fail for what is not here, and for nothing else", set(report.failures) == NOT_HERE and len(report.failures) == len(NOT_HERE), safe.Plain(report.failures))
     passed = [line[5:] for line in lines if line.startswith("ok   ")]
     expect("each other check passed, once", sorted(passed) == sorted(CHECKS - NOT_HERE - AFTER_LOKI), safe.Plain(sorted({*passed} ^ (CHECKS - NOT_HERE - AFTER_LOKI))))
-    expect("none was skipped, all was shown, nothing stopped them, and nothing was left behind", not report.skipped and not report.not_shown and not report.stops and not report.left_behind, (report.skipped, safe.Plain(report.not_shown), safe.Plain(report.left_behind)))
+    expect("none was skipped, all was shown, nothing stopped them, and nothing was left behind", not report.skipped and not report.not_shown and not report.stops and not report.left_behind and not report.reminders, (report.skipped, safe.Plain(report.not_shown), safe.Plain(report.left_behind)))
     expect("each step of the operator was asked for", not syncs)
     return report.passed
 
@@ -831,7 +858,7 @@ def in_k3s(number, archive, name):
         there = There(k3s, manifests, logins_of(others) | passwords)
         done("the airlock is on")
         try:
-            for part in (the_role, the_quota, a_restart_of_the_database, stopped_in_the_middle, which_connection_ends):
+            for part in (the_role, the_quota, a_restart_of_the_database, stopped_in_the_middle, which_connection_ends, a_late_suspension):
                 part(there)
                 done(part.__name__)
             makes_a_backup(k3s)

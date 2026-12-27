@@ -1189,13 +1189,19 @@ session image, and of anything that changes the cluster's network:
    the policies of the run still there. After a failure in that step it does not ask for the second one. After the
    second it checks what is gone and what stays. Then you turn the airlock on again, still draining, and the script checks that no page is
    there, although with `--page` an approval from before is good again. **Only after that you close the load** that is open since the
-   airlock was off, **make a new backup** and set `airlock.drain: false`. The airlock is on when it ends. With `--page`, one export of the
-   second user stays approved, which nobody downloaded. It has three lines that these tests made up.
+   airlock was off, and **make a new backup**. When it is on record, and no page was there until then, the script asks for `airlock.drain: false`.
+   The airlock is on when it ends. With `--page` and without `--restore`, one export of the
+   second user stays approved, which nobody downloaded. It has three lines that these tests made up, and the last line of the output names it.
 7. On the same kind of installation, add `--restore` to `--page` for live test 18, with or without `--turn-off`. **It voids every approval.** It is the
    last test. You make a backup and do each step of [Restore](tre-airlock.md#restore), in three parts, when the script asks for it. Between them
-   the script reads in the records that the manifests are the same, and that nothing of the approval from before can be delivered: not before
-   `airlock.recover`, not after it, and not after a new backup. It asks the database, in a transaction that it takes back, because the page
-   is away or has forgotten the logins.
+   the script reads in the records that they are from the backup that you just made, that the manifests are the same and the approval is there, and that
+   nothing of this approval can be delivered: not before
+   `airlock.recover`, not after it, and not after a new backup. A new approval has to wait for that backup, and is good after it. For all of this it asks
+   the database, in transactions that it takes back, because the page is away or has forgotten the logins.
+
+**With the airlock on, exit status 0 needs `--airlock`, `--page`, `--turn-off` and `--restore`.** The last two are only for an installation of its own
+whose state is synthetic and disposable, before anybody else has access. So on any other installation the best result is `INCOMPLETE`, with live tests 18
+and 19 as `NOT SHOWN` and nothing else.
 
 Each check prints one of these:
 
@@ -1206,7 +1212,8 @@ Each check prints one of these:
 - `SKIP`, with the reason: this cluster has no such thing, or `--slow` is missing, or a control failed, which is a `FAIL` of its
   own. Read these lines. Some name a check to do by hand.
 
-The last lines are the result, with each check that failed or was not shown. The first row that fits counts:
+The last lines are the result, with each check that failed or was not shown. After them come a `NOTE` for you, and last of all what is `TO DO BY HAND`.
+The first row that fits counts:
 
 | What the run had | Result | Exit status |
 |---|---|---|
@@ -1232,10 +1239,9 @@ no such thing or does not show it, or because you did not ask for it:
 - the budget of submissions was used up before the script came to it. It waits until the budget is back, and then the same checks run;
 - the airlock is off, so nobody can submit;
 - `--slow` is missing;
-- live tests 18 and 19 were not asked for, with `--restore` and `--turn-off`. No line says so;
 - what `SKIP (manual)` lists, at the end of this section.
 
-With the airlock on, only a run with `--airlock` and `--page` can end with 0. Without them, what they would show is `NOT SHOWN`. The
+With the airlock on, only a run with `--airlock`, `--page`, `--turn-off` and `--restore` can end with 0. Without one of them, what it would show is `NOT SHOWN`. The
 airlock counts as on when its controller is in the cluster or the hub has a page for it. One without the other is a `FAIL`.
 
 A failure stops no other check, except in these cases:
@@ -1256,6 +1262,9 @@ A failure stops no other check, except in these cases:
 - The user has no session: every check that needs one is `SKIP`.
 - `--page` is missing: what needs people who are logged in on the page is `NOT SHOWN`. What a stranger sees there, its certificate and
   its paths for approval and download, is checked on every run while the airlock has a page.
+- `--turn-off` or `--restore` is missing: live test 19 or 18 is `NOT SHOWN`.
+- A full hour began between steps of live test 10 that have to be in the same one: what they would show is `NOT SHOWN`, and a `NOTE` at the end says so. It
+  says nothing about the airlock. Start the script again.
 - The log of the Ingress lacks one of the views that these tests opened, as that of Traefik does without an access log or with a
   filter: that part of live test 7 is `NOT SHOWN`, and so is the part that no login is in that log. Only a `GET` of exactly this view with the
   answer 200 counts, not an address that looks like it and not an attempt that was refused. The line says which views are there. A login or a
@@ -1313,11 +1322,13 @@ What the script does in the cluster:
   from which it evicts only the pod of its own run. Twice it holds the controller in the finish of a run, with a lock on
   `airlock.claim` that the server ends by itself after two minutes. It makes one event in `monitoring`, to see that events
   arrive in the log store, and deletes it. At its end, after a failure and after Ctrl-C or `SIGTERM` it undoes all of this and ends
-  its runs, and reads whether that worked. **What it could not undo comes first in the result, as `TO DO BY HAND`,** after `STOPPED` if there is one,
-  with what you have to do. If it is killed, look for the same: an open load, a cordoned node and runs that wait.
+  its runs, and reads whether that worked. **What it could not undo, or could not confirm, is in the last lines of all, as `TO DO BY HAND`,**
+  with what you have to do. If it is killed, look for the same: an open load, a cordoned node, runs that wait, and with `--page` [the backup and the approvals](#after-a-run-that-was-killed).
 - With `--page` it opens views as both reviewers, tries decisions and downloads that must be refused, and rejects every export that these tests left
-  `in review`, with a word for each. When no check has failed until then, it approves one export of its own, downloads its file once and withdraws the approval. With
-  `--turn-off` or `--restore` it approves a second one, which nobody downloads. An approval that it cannot withdraw when it ends early is `TO DO BY HAND`. The views, the decisions and the delivery stay in the records. It prints no cookie,
+  `in review`, with a word for each. It then approves one export of its own, downloads its file once and withdraws the approval. With
+  `--turn-off` or `--restore` it approves a second one, which nobody downloads. **After any check that failed it approves nothing**, except when that check failed for want of
+  something in the cluster: a log store, or a run on the node that it needed. If the page takes an approval that it must refuse, that is a `FAIL`, and the
+  script withdraws it. An approval that it cannot withdraw when it ends early is `TO DO BY HAND`. The views, the decisions and the delivery stay in the records. It prints no cookie,
   no token of a form, no code and no output.
 - With `--airlock` it reads the logs of the airlock's pods and of the Ingress controller, and searches them for what may not be there.
 - It writes a file in the workspace and removes it. With `--slow` it also starts a
@@ -1329,6 +1340,37 @@ What the script does in the cluster:
   its statement four minutes at the latest after the limit, and removes its file
   five minutes later. The file in the workspace then stays, as
   `.tre-live-check-<random>`.
+
+#### After a run that was killed
+
+With `--page`, a run that was killed can leave the backup suspended, and an export of its own approved. The last lines of a run that could still
+write have the same steps, with the ids. If it was killed in live test 18, [Restore](tre-airlock.md#restore) comes first: go on there at the step that you
+had reached. After `airlock.recover` no approval from before counts, and its step 7 resumes the backup. The function `airlock_psql` is in [Operating](tre-airlock.md#operating).
+
+1. See whether the backup is suspended, and by whom:
+
+   ```bash
+   kubectl -n tre-airlock get cronjob airlock-backup -o jsonpath="{.spec.suspend} {.metadata.annotations['tre-live-check/suspended-by']}"
+   ```
+
+   `false`, or nothing, is right. With `true` and a name that begins with `tre-live-check-`, the script suspended it. **Without that name somebody else did**, so ask them first.
+   To resume it:
+
+   ```bash
+   kubectl -n tre-airlock patch cronjob airlock-backup -p '{"metadata":{"annotations":{"tre-live-check/suspended-by":null}},"spec":{"suspend":false}}'
+   ```
+
+   Look again after a minute: a request of the script can still have been on its way.
+
+2. List the exports of the script that are approved, or that can still be:
+
+   ```bash
+   airlock_psql -c "SELECT s.id, s.requester, s.state, s.may_withdraw FROM airlock.export_state s JOIN airlock.export e USING (id)
+     WHERE (s.may_withdraw OR s.state = 'in review') AND position('tre-live-check-'::bytea IN e.code) > 0"
+   ```
+
+   **Each of them has to be rejected**: a reviewer who is not its requester opens it on the page and rejects it. Those in review as well: a rejection also keeps out an
+   approval that is still on its way. Then list them again, until there is no row.
 
 The sweep of the network tries TCP on each port that a Service with a ready
 endpoint, a ready pod or a node declares. A program that listens on a port that

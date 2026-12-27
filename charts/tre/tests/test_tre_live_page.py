@@ -639,16 +639,89 @@ IN_A_LOG = {
     **{f"the Ingress wrote the cookie down beside the {which} request with a login": (beside_the_nth_request(nth), "the Ingress") for nth, which in ((0, "first"), (1, "second"), (2, "third"), (100, "101st"), (-2, "last"))},
 }
 BROKEN |= {what: (change, whole.NO_LOGIN.format(whose)) for what, (change, whose) in IN_A_LOG.items()}
-# What the tests do not see when the runs end at other times. The airlock does nothing wrong then.
-NOT_SEEN = {
-    "nothing fails in the hour after the one in which it began": (instead("into_the_hour", lambda _: 2000.0, lambda airlock: len(airlock.exports) == 12), "and they saw that a failure of this hour shows as in progress"),
-}
 FROM_ELSEWHERE = {f"and they saw that {what}" for what in live_page.SITUATIONS | live_page.RELEASED}
+
+
+def a_full_hour_begins(state):
+    """When the first export of these tests comes to this state. So nobody can look at it in the hour in which it arrived."""
+    def apply(airlock):
+        decide, done = airlock.page.on_views, []
+
+        def on_views(who, name, fields):
+            found = decide(who, name, fields)
+            run = airlock.page.runs()[next(export for view, export, _ in airlock.page.views if view == name)]
+            if fields is not None and not done and airlock.state_and_word(run)[0] == state and run["what"] in ("COUNTS", "PROBES"):
+                done.append(1)
+                airlock.cluster.clock = (airlock.cluster.clock // fake_page.HOUR + 1) * fake_page.HOUR
+            return found
+
+        airlock.page.on_views = on_views
+
+    return apply
+
+
+# What the tests do not see when a full hour begins at another time. The airlock does nothing wrong then.
+NOT_SEEN = {
+    "nothing fails in the hour after the one in which it began": (instead("into_the_hour", lambda _: 2000.0, lambda airlock: len(airlock.exports) == 12), "a failure of this hour shows as in progress"),
+    "the hour ends with the approval": (a_full_hour_begins("approved"), "one of this hour that was approved does not exist either"),
+    "the hour ends with the first rejection": (a_full_hour_begins("rejected"), "nor one of this hour that was decided"),
+}
 
 
 def other_constants(airlock):
     """The page shows other files from the first approval on."""
     airlock.page.shown = lambda name, value: {file: content + b"x,20\n" for file, content in value.items()} if name == "files" and counts_of(airlock) and airlock.window_until(counts_of(airlock)) else value
+
+
+def approval_is_late(nth):
+    """The nth request for an approval gets no answer, and the records take it only after somebody looked whether it is there."""
+    def apply(airlock):
+        real, standing, asked, waiting = airlock.page.request, airlock.standing, [], []
+
+        def request(cookie, method, path, headers, body):
+            if path.endswith("/approve"):
+                asked.append(path)
+                if len(asked) == nth:
+                    waiting.append((airlock.page.logins[cookie], method, path, headers, body))
+                    raise live_airlock.Stopped("the page cannot be asked")
+            return real(cookie, method, path, headers, body)
+
+        def looks(name):
+            found = standing(name)
+            if waiting:
+                # It waited for the lock on the export, and is judged by what it finds behind that.
+                airlock.arrived = airlock.page.answer(*waiting.pop())[0]
+            return found
+
+        airlock.arrived, airlock.page.request, airlock.standing = None, request, looks
+
+    return apply
+
+
+def suspension_is_late(airlock):
+    """The request that suspends the backup gets no answer, and it is taken after somebody looked, if nobody changed the CronJob meanwhile."""
+    suspend, looks, waiting = airlock.suspend_backup, airlock.suspends_backup, []
+
+    def suspend_backup(marker):
+        waiting.append((marker, airlock.backup_version))
+        raise live_airlock.Stopped("no answer")
+
+    def suspends_backup():
+        found = looks()
+        if waiting:
+            marker, version = waiting.pop()
+            airlock.arrived = version == airlock.backup_version
+            if airlock.arrived:
+                suspend(marker)
+        return found
+
+    airlock.arrived, airlock.suspend_backup, airlock.suspends_backup = None, suspend_backup, suspends_backup
+
+
+def but_for_the_options(status, lines):
+    """The exit status, or 0 when nothing failed and all that is not shown is what the script was not asked for."""
+    open_ones = [line for line in lines if line.startswith(("FAIL", whole.BY_HAND, "STOPPED", "NOT SHOWN"))]
+    return 0 if status == 1 and open_ones and set(open_ones) <= {*whole.NOT_ASKED.values()} else status
 
 
 def restored(step):
@@ -666,6 +739,14 @@ ON_AGAIN = {
 }
 RESTORED = {
     "the export was downloaded before": (instead("deliveries_of", lambda *_: [1], lambda airlock: is_withdrawn(airlock) and not airlock.is_suspended), "an export is approved and was never downloaded, and its window is open"),
+    "it is restored from an older backup": (instead("backup_notes", lambda found: found | {"another"}, lambda airlock: not airlock.restores), "they are from a backup that was made now"),
+    "the approval is not in the restored records": (instead("decisions_of", lambda *_: [], restored("restored")), "the approval is in them, with its window open and no delivery"),
+    "its window is not open in the restored records": (instead("window_of", lambda *_: None, restored("restored")), "the approval is in them, with its window open and no delivery"),
+    "it has a delivery in the restored records": (instead("deliveries_of", lambda *_: [1], restored("restored")), "the approval is in them, with its window open and no delivery"),
+    "the restored records deliver once, and then nobody can read the deliveries": (lambda airlock: (instead("would_deliver", lambda *_: (whole.lost("deliveries_of", after=False)(airlock), "delivered")[1], restored("restored"))(airlock)),
+                                                                                    "no delivery before airlock.recover was called"),
+    "a new approval does not wait for a backup": (instead("would_deliver_anew", lambda *_: "delivered", restored("recovered")), "no delivery of a new approval before a new backup"),
+    "a new approval does not get a file after it either": (instead("would_deliver_anew", lambda *_: "airlock: no recent backup", restored("resumed")), "and a new approval is good after it"),
     "a restored manifest is another one": (instead("manifests", lambda found: found | {"x": "y"}, lambda airlock: airlock.restores), "the restored records have the same manifests, and their rows give them"),
     "the restored records deliver at once": (instead("would_deliver", lambda *_: "delivered", restored("restored")), "no delivery before airlock.recover was called"),
     "a backup from before counts": (instead("backups_since", lambda *_: 1, restored("recovered")), "no backup from before the recovery counts"),
@@ -675,7 +756,7 @@ RESTORED = {
     "the export is approved still": (instead("state", lambda state, *_: state | {"state": "approved"} if state["state"] == "void" else state, restored("resumed")), "the export is void, and its requester can only submit it again"),
 }
 CHECKS_APPROVED, CHECKS_AGAIN, CHECKS_RESTORED = ({name for _, name in each.values()} for each in (SECOND_APPROVAL, ON_AGAIN, RESTORED))
-CHECKS = {name for _, name in (BROKEN | NOT_SEEN).values()} | FROM_ELSEWHERE
+CHECKS = {name for _, name in BROKEN.values()} | FROM_ELSEWHERE
 
 
 def named(lines, kind):
@@ -702,13 +783,18 @@ class LivePageTest(whole.Base):
 
     def test_a_page_that_keeps_the_contract(self):
         off = whole.CHECKS_OFF | CHECKS_AGAIN | CHECKS_APPROVED
+        # What is not asked for is not shown, and only with everything the result is good. docs/tre-hub.md, "Check a deployment".
         for options, exports, checks, left in (
             ((), (10, 9), set(), set()), (("--turn-off",), (10, 10), off, {"approved"}), (("--restore",), (10, 9), CHECKS_RESTORED | CHECKS_APPROVED, {"void"}),
             (("--turn-off", "--restore"), (10, 10), off | CHECKS_RESTORED, {"void"}),
         ):  # fmt: skip
             status, lines, airlock = self.check(lambda _: None, *options)
             self.assertEqual([line for line in lines if line.startswith(("FAIL", whole.BY_HAND))], [])
-            self.assertEqual(status, 0)
+            unseen = [line for option, line in whole.NOT_ASKED.items() if option not in options]
+            self.assertEqual((status, [line for line in lines if line.startswith("NOT SHOWN")]), (int(bool(unseen)), unseen))
+            self.assertIn("OK: all " if not unseen else "INCOMPLETE: ", "\n".join(lines))
+            # An approval stays only when nothing comes after test 19, and then the last line says so.
+            self.assertEqual([line for line in lines if "stays approved, and its requester can download" in line], lines[-1:] if left == {"approved"} else [])
             self.assertEqual(sorted(named(lines, "ok   ")), sorted(CHECKS | whole.CHECKS | whole.THERE | checks))
             people = [run["person"] for run in airlock.exports.values()]
             self.assertEqual((people.count(USER), people.count(REVIEWER)), exports, "the page needs exports of its own")
@@ -722,11 +808,20 @@ class LivePageTest(whole.Base):
             self.assertEqual([line for line in lines if line.startswith("SKIP") and "manual" not in line and "--slow" not in line], [])
 
     def test_each_way_to_break_it_is_a_failure(self):
-        for what, (change, name) in (BROKEN | NOT_SEEN).items():
+        for what, (change, name) in BROKEN.items():
             with self.subTest(what):
                 status, lines, _ = self.check(change)
                 self.assertEqual(status, 1)
                 self.assertIn(name, named(lines, "FAIL "))
+
+    def test_a_full_hour_at_another_time_is_no_failure(self):
+        """The result says what happened and what to do, and names nothing that the airlock did."""
+        for what, (change, name) in NOT_SEEN.items():
+            with self.subTest(what):
+                status, lines, _ = self.check(change)
+                self.assertEqual((status, [line for line in lines if line.startswith(("FAIL", whole.BY_HAND, "STOPPED"))]), (1, []))
+                self.assertIn(f"NOT SHOWN ({live_page.ANOTHER_HOUR}): and they saw that {name}", lines)
+                self.assertTrue(lines[-1].startswith(f"NOTE: {live_page.ANOTHER_HOUR}. Not shown for that reason: ") and name in lines[-1], lines[-1])
 
     def test_each_way_to_break_a_restore_and_the_way_back(self):
         for ways, options in ((SECOND_APPROVAL | RESTORED, ("--restore",)), (ON_AGAIN, ("--turn-off",))):
@@ -760,9 +855,87 @@ class LivePageTest(whole.Base):
                         self.assertEqual((open_ones, airlock.is_suspended), ([], False))
                         self.assertFalse([line for line in lines if line.startswith(whole.BY_HAND)])
 
+    def test_an_approval_that_the_page_must_refuse_is_withdrawn(self):
+        """Of the probe and of the program with constants, whatever the page accepts. It is a failure, and nothing stays approved."""
+        for who in (USER, REVIEWER):
+            for export in ("PROBES", "CONSTANTS"):
+                def change(airlock):
+                    real, taken = airlock.page.request, []
+
+                    def request(cookie, method, path, headers, body):
+                        answer = real(cookie, method, path, headers, body)
+                        if path.endswith("/approve") and airlock.page.logins.get(cookie) == who and not taken:  # noqa: B023
+                            taken.append(1)
+                            [run] = [run for run in airlock.exports.values() if run["what"] == export]  # noqa: B023
+                            airlock.page.decisions.append(SimpleNamespace(export=run["id"], view="x", reviewer=who, verdict="approve", word=None, reason="x" * 10, at=fake_page.moment(0)))  # noqa: B023
+                        return answer
+
+                    airlock.page.request = request
+
+                with self.subTest(who, export=export):
+                    status, lines, airlock = self.check(change, "--restore")
+                    [run] = [run for run in airlock.exports.values() if run["what"] == export]
+                    self.assertEqual((status, airlock.state_and_word(run)[0]), (1, "withdrawn"))
+                    self.assertTrue([line for line in lines if line.startswith("FAIL refused, and nothing of it is on record: an approval ")])
+                    self.assertFalse([line for line in lines if line.startswith(whole.BY_HAND)])
+
+    def test_an_approval_that_comes_after_the_first_look(self):
+        """Its answer was lost, and the records did not have it yet when the tests looked. Either it is withdrawn, or it comes too late."""
+        # The first eight are those that must be refused.
+        for nth in range(1, 11):
+            with self.subTest(nth):
+                status, lines, airlock = self.check(approval_is_late(nth), "--restore")
+                self.assertEqual((status, [run["what"] for run in airlock.exports.values() if airlock.window_until(run)]), (1, []))
+                self.assertIsNotNone(airlock.arrived)
+                self.assertFalse([line for line in lines if line.startswith(whole.BY_HAND)])
+
+    def test_a_suspension_that_comes_after_the_first_look(self):
+        """The backup goes on: what puts it back changes the CronJob once in any case, and the late request is refused for that."""
+        status, lines, airlock = self.check(suspension_is_late)
+        self.assertEqual((status, airlock.is_suspended, airlock.arrived), (1, False, False))
+        self.assertFalse([line for line in lines if line.startswith(whole.BY_HAND)])
+
+    def test_what_nobody_can_confirm_is_said_in_the_last_lines(self):
+        """The commands are there, and the exports by their ids."""
+        def change(airlock):
+            suspend = airlock.suspend_backup
+            airlock.suspend_backup = lambda marker: (suspend(marker), whole.lost("resume_backup", after=False, times=99)(airlock), whole.lost("standing", after=False, times=99)(airlock))
+
+        status, lines, airlock = self.check(change)
+        last = "\n".join(lines)[-3000:]
+        self.assertEqual(status, 1)
+        self.assertGreater(last.index("kubectl -n tre-airlock get cronjob airlock-backup"), last.index("FAILED: "))
+        self.assertIn("""patch cronjob airlock-backup -p '{"spec":{"suspend":false}}'""", last)
+        self.assertGreater(last.index("Exports of these tests can be approved still"), last.index("FAILED: "))
+        self.assertIn(counts_of(airlock)["id"], last)
+
+    def test_both_tests_of_a_disposable_installation(self):
+        """The approval that test 18 needs is not forgotten after test 19, until the recovery has made it void."""
+        for steps in range(3):
+            def change(airlock):
+                airlock.restore = lambda text: whole.Airlock.restore(airlock, text) if len(airlock.restores) < steps else None  # noqa: B023
+
+            with self.subTest(steps):
+                status, lines, airlock = self.check(change, "--turn-off", "--restore")
+                approved = [run["id"] for run in airlock.exports.values() if airlock.window_until(run)]
+                by_hand = [line for line in lines if line.startswith(whole.BY_HAND) and "can be approved still" in line]
+                self.assertEqual((status, len(approved), len(by_hand)), (1, int(steps < 2), 2 * (steps < 2)))
+                self.assertTrue(all(name in line for name in approved for line in by_hand))
+
+    def test_a_cluster_that_lacks_something_keeps_no_approval_from_being_made(self):
+        """As docs/tre-hub.md says it: no log store is a failure, and says nothing about the airlock."""
+        status, lines, airlock = self.check(whole.BROKEN["there is no Loki"][0])
+        self.assertEqual((status, [line.partition(": ")[0] for line in lines if line.startswith("FAIL ")]), (1, ["FAIL there is a log store to look into"]))
+        self.assertEqual(airlock.page.deliveries, [(counts_of(airlock)["id"], 1)])
+
+    def test_no_recent_note_in_the_restored_records(self):
+        """Then nothing shows that an old one does not count."""
+        _, lines, _ = self.check(instead("backups_since", lambda *_: 0, restored("restored")), "--restore")
+        self.assertEqual([line.rpartition("): ")[2] for line in lines if line.startswith("NOT SHOWN")], [f"{live_airlock.NO_OLD_BACKUP} (test 18 of docs/tre-airlock.md)", whole.NOT_ASKED["--turn-off"].rpartition("): ")[2]])
+
     def test_an_approval_that_nobody_may_withdraw_any_more(self):
-        """After a finding no login is sent, so the operator has to do it. That comes first in the result."""
-        what = "A reviewer withdraws that on the page: open a new view of it, and reject it"
+        """After a finding no login is sent, so the operator has to do it. That is in the last lines of the result."""
+        what = "Exports of these tests can be approved still"
         status, lines, airlock = self.check(BROKEN["a download has another name"][0])
         self.assertEqual((status, name_of_stop(lines), len([line for line in lines if line.startswith(whole.BY_HAND) and what in line])), (1, TOLD, 2))
         self.assertTrue(airlock.window_until(counts_of(airlock)))
@@ -888,7 +1061,7 @@ class LivePageTest(whole.Base):
         for options in ((), ("--turn-off",)):
             last.clear()
             status, lines, airlock = self.check(change, *options)
-            self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (0, []))
+            self.assertEqual((but_for_the_options(status, lines), [line for line in lines if line.startswith("FAIL")]), (0, []))
             # Nor between the first and the last read.
             self.assertEqual({*last}, {len(airlock.cluster.requests)})
         people = people_of(USER)
@@ -910,7 +1083,7 @@ class LivePageTest(whole.Base):
                 self.assertEqual((status, name_of_stop(lines)), (1, name))
         # Without either it is looked at again.
         status, lines, _ = self.check(once(lambda answer: answer, lambda airlock: airlock.changes_once()))
-        self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (0, []))
+        self.assertEqual(but_for_the_options(status, lines), 0)
         status, lines, _ = self.check(lambda airlock: airlock.changes_in_each_look(5))
         self.assertEqual((status, name_of_stop(lines)), (1, None))
         self.assertTrue([line for line in lines if line.startswith("FAIL") and "the records changed at each look at the page" in line])
@@ -1040,9 +1213,9 @@ class LivePageTest(whole.Base):
         """Whatever it was asked for. Only the three that say who is logged in come before there are any exports of these tests."""
         compared, real = [], live_page.People.compare
         with mock.patch.object(live_page.People, "compare", lambda people, *given: compared.append(given) or real(people, *given)):
-            status, _, airlock = self.check()
+            status, lines, airlock = self.check()
         lists = [request for request in airlock.cluster.requests if request == (fake_page.DOMAIN, "GET", "/exports", 200)]
-        self.assertEqual((status, len(compared)), (0, len(lists) - 3))
+        self.assertEqual((but_for_the_options(status, lines), len(compared)), (0, len(lists) - 3))
 
     def test_an_answer_is_searched_also_when_the_records_fail_after_it(self):
         """At once for what is known. For the rest with the next answer: none is dropped."""
@@ -1143,7 +1316,7 @@ class LivePageTest(whole.Base):
             with self.subTest(what):
                 status, lines, airlock = self.check(change)
                 self.assertEqual([line for line in lines if line.startswith("FAIL")], [])
-                self.assertEqual((status, f"ok   {INGRESS}" in lines, f"ok   {login}" in lines), (int(no_requests), has is None, not no_requests))
+                self.assertEqual((but_for_the_options(status, lines), f"ok   {INGRESS}" in lines, f"ok   {login}" in lines), (int(no_requests), has is None, not no_requests))
                 self.assertEqual(len([line for line in lines if line.startswith("NOT SHOWN") and login in line]), no_requests)
                 if has is None:
                     continue
@@ -1167,7 +1340,7 @@ class LivePageTest(whole.Base):
 
         with mock.patch.object(live_page.People, "check_logins", check_logins), mock.patch.object(live_airlock, "CLOCKS", 1):
             status, lines, _ = self.check(lambda _: None)
-        self.assertEqual((status, [line for line in lines if line.startswith(("FAIL", "NOT SHOWN"))]), (0, []))
+        self.assertEqual(but_for_the_options(status, lines), 0)
 
     def test_a_login_in_a_log_that_is_gone_when_it_is_read_again(self):
         """Each time that a log is read counts. No request with a login comes after it."""

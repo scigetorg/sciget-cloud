@@ -22,6 +22,7 @@ import datetime
 import functools
 import hashlib
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -569,11 +570,12 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
         if text in RESTORES:
             self.restore(text)
             return
-        if text == live_airlock.FOURTH_SYNC:
+        if text == live_airlock.NEW_BACKUP:
             if self.closes_the_load:
                 self.close_load(len(self.generations), [self.generations[-2][name] for name in ("dataset", "dataset_version", "vocabulary_version")], None)
                 self.restart_database()
             self.make_backup()
+            return
         self.synced.append(self.cluster.clock)
         if len(self.synced) == 2:
             # As airlock_off.sql does it at that start.
@@ -584,7 +586,9 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
         """The three parts of it that the operator is asked for."""
         self.restores.append(RESTORES[text])
         if text == live_airlock.RESTORE:
+            # A dump does not have its own note.
             self.make_backup()
+            self.backups.pop()
             self.is_restored = True
         elif text == live_airlock.RECOVER:
             self.is_restored, self.records_generation = False, self.records_generation + 1
@@ -854,8 +858,31 @@ def is_off(airlock):
     return len(airlock.synced) == 2
 
 
+def page_is_early(then=None, step=2, when=lambda airlock: True):
+    """The page has a pod while the airlock drains, at one look only: at the first one after so many syncs for which `when` holds. `then` happens right after that look."""
+    def apply(airlock):
+        before, seen = airlock.page_pods, []
+
+        def page_pods():
+            if seen or len(airlock.synced) != step + 1 or not when(airlock):
+                return before()
+            seen.append(1)
+            if then:
+                then(airlock)
+            return ["airlock-web-2"]
+
+        airlock.page_pods = page_pods
+
+    return apply
+
+
+def asked_for_a_backup(airlock):
+    """The load that turning off had opened is closed then."""
+    return len(airlock.synced) == 3 and airlock.generations[-1]["closed"]
+
+
 def backup_is_late(airlock):
-    """The page comes with the last sync, although the new backup succeeds only a little later."""
+    """The new backup succeeds only a little later than the operator says."""
     real = airlock.make_backup
 
     def make_backup():
@@ -1111,8 +1138,13 @@ OFF = {
     "the quota goes": (instead("quota", lambda found: (("4", "20"), found[1]), is_off), "default-deny and the quota of zero stay"),
     "a policy of the admission goes": (instead("admission_that_is_gone", lambda _: ["validatingadmissionpolicies tre-run-pods"]), "both admission policies, their bindings and the PodTemplate stay as they were"),
     "a program starts again when it is off": (instead("said", lambda said, *_: said + [each for each in said if each[0] == "started"], is_off), "nothing of it started a second time"),
-    "the page is there again before a backup": (instead("page_pods", lambda _: ["airlock-web-2"], lambda airlock: len(airlock.synced) == 3), "turned on again, the page stays away before a new backup was made"),
-    "the page comes with the last sync, and the backup later": (backup_is_late, "and it comes only after one"),
+    "the page is there again before a backup": (page_is_early(), "turned on again, the page stays away before a new backup was made"),
+    "it is there once, and then nobody can read the records": (page_is_early(then=lambda airlock: lost("records_now", after=False)(airlock)), "turned on again, the page stays away before a new backup was made"),
+    "it is there before the new backup is on record": (lambda airlock: (backup_is_late(airlock), page_is_early(when=asked_for_a_backup)(airlock)), "and until one is on record"),
+    "it is there once, and then the backup succeeds": (lambda airlock: (backup_is_late(airlock), page_is_early(
+        when=asked_for_a_backup, then=lambda airlock: (airlock.backups.append(airlock.late), setattr(airlock, "late", None)))(airlock)), "and until one is on record"),
+    "it is there once, and then nobody can read the backups": (lambda airlock: (backup_is_late(airlock), page_is_early(
+        when=asked_for_a_backup, then=lambda airlock: lost("backups_since", after=False)(airlock))(airlock)), "and until one is on record"),
 }
 # Of BROKEN, those after which nothing more may be sent: the programs, and the logins in them, would not be safe any more. live_check.Unsafe says why the others are not.
 UNSAFE = {
@@ -1129,6 +1161,12 @@ STOPPED = "STOPPED, and nothing more was sent, because this is not so: "
 INGRESS = "the log of the Ingress has the requests with which exports were read, and no name of a file of them (test 7 of docs/tre-airlock.md)"
 WITHOUT_PAGE = [f"NOT SHOWN (run with --page: nobody read one, and a line for a path that the page does not have): {INGRESS}",
                 "NOT SHOWN (run with --airlock and --page): what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 1 and 9 to 13)"]
+# {the option without which it is not shown: the line that says so}
+NOT_ASKED = {
+    "--restore": f"NOT SHOWN (run with --airlock, --page and --restore, {live_check.DISPOSABLE}): the newest backup restored, and no old approval good after it (docs/tre-airlock.md, test 18)",
+    "--turn-off": f"NOT SHOWN (run with --airlock and --turn-off, {live_check.DISPOSABLE}): the airlock turned off during a run, and on again (docs/tre-airlock.md, test 19)",
+}  # fmt: skip
+WITHOUT_OPTIONS = [*WITHOUT_PAGE, *NOT_ASKED.values()]
 # With --turn-off, what needs an approval.
 NO_APPROVAL = f"NOT SHOWN (run with --page): {live_airlock.AGAIN} (test 19 of docs/tre-airlock.md)"
 # Those that only say what is there to look at. test_tre_live_check.py has them.
@@ -1218,7 +1256,7 @@ class Base(unittest.TestCase):
 def but_for_the_people(status, lines):
     """The exit status, or 0 when nothing failed and all that is not shown is what only --page can show."""
     open_ones = [line for line in lines if line.startswith(("FAIL", BY_HAND, STOPPED, "NOT SHOWN"))]
-    return 0 if (status, open_ones) == (1, WITHOUT_PAGE) else status
+    return 0 if (status, open_ones) == (1, WITHOUT_OPTIONS) else status
 
 
 class LiveAirlockTest(Base):
@@ -1238,7 +1276,7 @@ class LiveAirlockTest(Base):
             self.assertEqual(sorted(named(lines, "ok   ")), sorted(checks | THERE))
             self.assertEqual([line for line in lines if line.startswith("SKIP") and "manual" not in line and "--slow" not in line], [])
             # Without the three people, what the contract asks of them does not pass.
-            self.assertEqual((status, sorted(line for line in lines if line.startswith("NOT SHOWN"))), (1, sorted([*WITHOUT_PAGE, *([NO_APPROVAL] if options else [])])))
+            self.assertEqual((status, sorted(line for line in lines if line.startswith("NOT SHOWN"))), (1, sorted([*WITHOUT_PAGE, NOT_ASKED["--restore"], NO_APPROVAL if options else NOT_ASKED["--turn-off"]])))
             # Test 8: which file was submitted for which line of the output, and what became of it. Another file can fail for the same reason.
             self.assertEqual([(json.loads(run["given"]), run["reason"]) for run in airlock.exports.values() if run["what"] == "LEAVES"], [(given, reason) for _, reason, given in LEFT])
             self.assertEqual([name for name in named(lines, "ok   ") if name.endswith(", and there is no bundle")], [f"{what} fails with {reason}, and there is no bundle" for what, reason, _ in LEFT])
@@ -1335,15 +1373,18 @@ class LiveAirlockTest(Base):
                 self.assertEqual(result[0], STOPPED + name)
                 self.assertNotIn("Left to do by hand", lines)
 
-    def test_a_stop_comes_before_what_is_to_do_by_hand(self):
+    def test_a_stop_comes_first_and_what_is_to_do_by_hand_last(self):
         report = live_check.Report()
         with contextlib.redirect_stdout(io.StringIO()) as out:
             with self.assertRaises(live_check.Unsafe):
                 report.check("something is closed", False, unsafe=True)
             report.leave_behind("the load")
+            report.remind("a hint")
+            report.leave_unseen("something else", "why")
             out.truncate(0), out.seek(0)
             self.assertEqual(report.finish(), 1)
-        self.assertEqual(out.getvalue().splitlines()[:2], [STOPPED + "something is closed", BY_HAND + "the load"])
+        lines = out.getvalue().splitlines()
+        self.assertEqual((lines[0], lines[-3:]), (STOPPED + "something is closed", ["  not shown: something else", "NOTE: a hint", BY_HAND + "the load"]))
 
     def test_a_failure_before_the_programs_keeps_them_from_beginning(self):
         def fails(report, *_):
@@ -1452,7 +1493,7 @@ class LiveAirlockTest(Base):
                         if section < 9:
                             self.assertFalse([call for call in airlock.calls if call.startswith(("drain", "open"))])
 
-    def test_what_cannot_be_undone_comes_first_in_the_result(self):
+    def test_what_cannot_be_undone_is_in_the_last_lines_of_all(self):
         for name, begin in {"let_go": "A connection to the TRE database with the application_name tre-live-check-", "uncordon": "The node n1 is still cordoned: kubectl uncordon n1",
                             "delete_event": "The event tre-live-check-", "restart_database": "A load is not sealed, so no export starts."}.items():  # fmt: skip
             # With an error, and with a command that says that it worked.
@@ -1460,11 +1501,10 @@ class LiveAirlockTest(Base):
                 with self.subTest(name):
                     status, lines, _ = self.check(change)
                     self.assertEqual(status, 1)
-                    result = lines[lines.index("Left to do by hand"):]
-                    first = next(line for line in result[1:] if line and not line.startswith(("SKIP", "NOT SHOWN")))
-                    self.assertTrue(first.startswith(BY_HAND + begin))
+                    last = [*itertools.takewhile(lambda line: line.startswith(BY_HAND), reversed(lines))]
+                    self.assertTrue(last and last[-1].startswith(BY_HAND + begin))
                     # And at once as well.
-                    self.assertEqual(lines.count(first), 2)
+                    self.assertEqual({lines.count(line) for line in last}, {2})
                     self.assertTrue([line for line in lines if line.startswith("SKIP (the tests stopped before it)")])
 
     def test_something_left_behind_is_a_failure_by_itself(self):
@@ -1630,10 +1670,8 @@ class LiveAirlockTest(Base):
         self.assertEqual(status, 1)
         self.assertFalse([call for call in airlock.calls if call in ("close", "restart")])
         self.assertFalse(airlock.generations[-1]["closed"])
-        # And the operator hears of it first.
-        result = lines[lines.index("Left to do by hand"):]
-        first = next(line for line in result[1:] if line and not line.startswith(("SKIP", "NOT SHOWN")))
-        self.assertEqual(first, BY_HAND + "Generation 2 of the data is not sealed, so no export starts. These tests did not open it, and leave it alone")
+        # And it is the last that the operator reads.
+        self.assertEqual(lines[-1], BY_HAND + "Generation 2 of the data is not sealed, so no export starts. These tests did not open it, and leave it alone")
 
     def test_nor_when_the_reply_of_the_own_request_is_lost(self):
         """That one never arrived, and the load that is there now is newer than all that the script knows. Nothing says whose it is but the audit log."""
@@ -1651,9 +1689,7 @@ class LiveAirlockTest(Base):
         self.assertEqual(status, 1)
         self.assertFalse([call for call in airlock.calls if call in ("close", "restart")])
         self.assertEqual((airlock.generations[-1]["closed"], len(airlock.generations)), (False, 2))
-        result = lines[lines.index("Left to do by hand"):]
-        first = next(line for line in result[1:] if line and not line.startswith(("SKIP", "NOT SHOWN")))
-        self.assertTrue(first.startswith(BY_HAND + "A load is not sealed, so no export starts. If somebody else is loading data, leave it to them."))
+        self.assertTrue(lines[-1].startswith(BY_HAND + "A load is not sealed, so no export starts. If somebody else is loading data, leave it to them."))
 
     def test_a_load_that_somebody_opens_after_the_own_one(self):
         """The own one is sealed at the restart, and before the script looks again there is another. That is not closed and not restarted."""
@@ -1768,7 +1804,7 @@ class SubmitterTest(unittest.TestCase):
     def test_two_sessions_that_may_submit_and_nothing_else(self):
         status, lines, cluster, programs, _ = self.check()
         # The programs do not begin here, and with them nothing is looked for in the log of the Ingress.
-        self.assertEqual((status, [line for line in lines if line.startswith(("FAIL", "NOT SHOWN"))], programs), (1, WITHOUT_PAGE[1:], 1))
+        self.assertEqual((status, [line for line in lines if line.startswith(("FAIL", "NOT SHOWN"))], programs), (1, WITHOUT_OPTIONS[1:], 1))
         for who in ("the session", "the other session"):
             self.assertEqual(sum(line.startswith(f"ok   refused: {who} may not ") for line in lines), 13)
             self.assertEqual(lines.count(f"ok   {who} may insert three columns of airlock.submission, and has no other right in the schema"), 1)
@@ -1899,6 +1935,47 @@ class AskTest(unittest.TestCase):
             with self.subTest(role), self.answers(pods(role)), self.assertRaises(live_airlock.Stopped) as caught:
                 self.airlock.credential(execution)
             without(self, str(caught.exception), ("PLAINTEXT",))
+
+    def test_a_late_suspension_of_the_backup_is_refused(self):
+        """As the API server does it: a change that names another version than the one that is there is a conflict. Whenever the late one comes, the backup goes on after `resume_backup`."""
+        def conflict(late):
+            job, waiting, answers = {"metadata": {"resourceVersion": "1", "annotations": {}}, "spec": {}}, [], []
+
+            def patch(change):
+                if change["metadata"].get("resourceVersion") not in (None, job["metadata"]["resourceVersion"]):
+                    return answers.append("conflict") or (1, "", "Error from server (Conflict)")
+                before = copy.deepcopy(job)
+                for name, value in change["metadata"].get("annotations", {}).items():
+                    job["metadata"]["annotations"].update({name: value}) if value is not None else job["metadata"]["annotations"].pop(name, None)
+                job["spec"].update(change["spec"])
+                # A change that changes nothing makes no new version.
+                job["metadata"]["resourceVersion"] = str(int(job["metadata"]["resourceVersion"]) + (job != before))
+                return answers.append("done") or (0, "", "")
+
+            def run(command, **_):
+                if command[1] == "get":
+                    status, out, error = 0, json.dumps(job), ""
+                elif late is not None and not answers and not waiting:
+                    waiting.append(json.loads(command[-1]))
+                    status, out, error = 1, "", "no answer"
+                else:
+                    status, out, error = patch(json.loads(command[-1]))
+                    if waiting and len(answers) == late:
+                        patch(waiting.pop())
+                return subprocess.CompletedProcess(command, status, out, error)
+
+            with mock.patch.object(live_check.subprocess, "run", run):
+                if late is None:
+                    self.airlock.suspend_backup("x")
+                    self.assertEqual((job["spec"], job["metadata"]["annotations"], self.airlock.suspends_backup()), ({"suspend": True}, {live_airlock.SUSPENDED_BY: "x"}, True))
+                else:
+                    with self.assertRaises(live_check.CannotCheck):
+                        self.airlock.suspend_backup("x")
+                self.airlock.resume_backup("x")
+                self.assertEqual((self.airlock.suspends_backup(), job["metadata"]["annotations"]), (False, {}))
+            return answers
+
+        self.assertEqual([conflict(late) for late in (None, 1, 2)], [["done"] * 3, ["done", "conflict", "done"], ["done", "done", "conflict"]])
 
     def test_the_addresses_on_record(self):
         export = live_airlock.Export("tre-live-check-x", 1, "alice")
