@@ -726,6 +726,29 @@ class ServerTest(unittest.TestCase):
         self.assertEqual([other.poll() is not None for other in others], list(titles.values()))
         self.stop(process)
 
+    def test_a_number_that_another_process_took_gets_no_signal(self):
+        """Each time, the first reading finds a session, and the next one something else."""
+        process = self.start_open()
+        (self.state / "reclaim_catalogs.sql-fails").touch()
+        self.set_size(65)
+        self.wait_for_cleanups(1)
+        other = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        directory = self.state / f"proc/{other.pid}"
+        directory.mkdir()
+        name = directory / "cmdline"
+        # Whoever opens a pipe waits for the other side, so each reading gets the next one of these.
+        os.mkfifo(name)
+        for title in ("postgres: tre_s_a1 tre ::1(5) startup", "postgres: tre_owner tre ::1(5) startup") * 3:
+            with open(name, "w") as pipe:
+                pipe.write(title + "\0")
+            time.sleep(0.05)
+        self.assertIsNone(other.poll())
+        with open(name, "w"):
+            shutil.rmtree(directory)
+        self.stop(process)
+
     def test_the_door_is_looked_at_once_a_minute(self):
         """Each look is a line in the audit log."""
         self.script.write_text(self.script.read_text().replace("door_pause=1\n", f"door_pause={constant('door_pause')}\n"))

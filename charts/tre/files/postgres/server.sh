@@ -259,17 +259,25 @@ is_ready() {
   [[ "${lines[7]:-}" == ready* ]]
 }
 
+# Whether the process of this file is a research session. Its name has the role.
+is_session() {
+  local title=""
+  { IFS= read -r -d '' title < "$1" || [ -n "$title" ]; } 2>/dev/null || return 1
+  [[ "$title" == "postgres: tre_s_"* && "$title" != *" authentication"* ]]
+}
+
 # Ends the logins that Postgres let in before the door was shut and that appear only now, which can take minutes.
 # Their processes have the name of the role before pg_stat_activity does. One that is still at "authentication" can
 # be refused yet. This is for every second, so it asks no database and leaves nothing in the audit log.
+# The name is read again just before the signal. What remains: the session can end between the two, and its number
+# go to a new process at that moment. That one then gets the signal. If it is a connection to Postgres, it ends.
 end_late_logins() {
-  local file title
+  local file pid
   for file in "$proc"/[0-9]*/cmdline; do
-    title=""
-    { IFS= read -r -d '' title < "$file" || [ -n "$title" ]; } 2>/dev/null || continue
-    [[ "$title" == "postgres: tre_s_"* && "$title" != *" authentication"* ]] || continue
-    file=${file%/cmdline}
-    kill -TERM "${file##*/}" 2>/dev/null || true
+    is_session "$file" || continue
+    pid=${file%/cmdline}
+    pid=${pid##*/}
+    ! is_session "$file" || kill -TERM "$pid" 2>/dev/null || true
   done
 }
 
