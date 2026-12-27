@@ -8,7 +8,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 import yaml
-from tre_render import AIRLOCK, AIRLOCK_SECRETS, CHART, SECRETS, VALID_VALUES, helm_template, render
+from tre_render import AIRLOCK, AIRLOCK_SECRETS, CHART, NO_NAMES, SECRETS, VALID_VALUES, helm_template, render, told_of
 
 DIGEST = "sha256:" + "b" * 64
 DELETE = object()
@@ -276,7 +276,7 @@ class GuardTest(unittest.TestCase):
         self.assertRegex(result.stderr, r"charts/tre|include \"tre\.endpoint\"")
 
     def test_every_string_is_one_line(self):
-        """Secrets have no pattern: Helm prints a value that does not match. _guards.tpl checks them."""
+        """Secrets and the names of people have no pattern: Helm prints a value that does not match. _guards.tpl checks them."""
         defaults = yaml.safe_load((CHART / "values.yaml").read_text()) | VALID_VALUES
         cases = []
         for place, node in strings(SCHEMA):
@@ -291,7 +291,7 @@ class GuardTest(unittest.TestCase):
                 text = {text: "x"} if place.endswith("{key}") else {"x": text}
             base = SOPS_VALUES if name.startswith("secrets.") else VALID_VALUES
             cases.append((place, changed(name, text, base)))
-            if not name.startswith("secrets."):
+            if not name.startswith("secrets.") and place not in ("allowedUsers[]", "airlock.reviewers[]"):
                 with self.subTest(schema=place):
                     # One pattern from end to end: an alternative outside brackets would undo an anchor.
                     self.assertRegex(node.get("pattern", ""), r"^\^.*\$$")
@@ -657,7 +657,7 @@ class GuardTest(unittest.TestCase):
                                 self.assertIn(message, result.stderr)
 
     def test_the_reviewers(self):
-        empty, unknown, no_name = "airlock.reviewers must list at least one user", "is not in allowedUsers", "airlock.reviewers must list names, each of them a text that is not empty"
+        empty, unknown, no_name = "airlock.reviewers must list at least one user", "is not in allowedUsers", "must be a name, a text that is not empty"
         cases = [(["bob"], None), (["alice@example.org", "bob"], None), ([], empty), (["carol"], unknown), (["bob", "carol"], unknown), (["Bob"], unknown), (["bob "], unknown), ([""], no_name), (["bob", ""], no_name),
                  (["bob", "bob"], "airlock.reviewers has an entry twice"), (["bob", "alice@example.org", "bob"], "airlock.reviewers has an entry twice"),
                  *(([value], no_name) for value in (7, 0, True, False, None, ["bob"], [], {}, {"password": "PLAINTEXT"}, [{"password": "PLAINTEXT"}])), (["bob", {"password": "PLAINTEXT"}], no_name)]  # fmt: skip
@@ -672,19 +672,38 @@ class GuardTest(unittest.TestCase):
                         self.assertIn(message, result.stderr)
             if message:
                 self.assertNotEqual(helm_template(VALID_VALUES | {"airlock": AIRLOCK | {"reviewers": reviewers}}).returncode, 0)
-        # The list to which each reviewer has to belong, also without a schema and while the airlock is off.
-        for value in ("", 7, 0, True, False, None, ["PLAINTEXT"], [], {}, {"password": "PLAINTEXT"}):
-            for enabled, schema in itertools.product((True, False), ((), (NO_SCHEMA,))):
-                with self.subTest(value=value, enabled=enabled, schema=schema):
-                    result = helm_template(VALID_VALUES | {"allowedUsers": ["bob", value], "airlock": AIRLOCK | {"enabled": enabled, "reviewers": ["bob"]}}, *schema)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertNotIn("PLAINTEXT", result.stdout + result.stderr)
-                    if schema:
-                        self.assertIn("must be a user name" if value == "" else "allowedUsers must list names, each of them a text that is not empty", result.stderr)
         for name, value, kind in (("reviewers", "bob", "slice"), ("reviewers", DELETE, "slice"), ("domain", 1, "string"), ("domain", DELETE, "string")):
             for enabled in (True, False):
                 result = helm_template(changed(f"airlock.{name}", value, changed("airlock.enabled", enabled, WITH_AIRLOCK)), NO_SCHEMA)
                 self.assertIn(f"airlock.{name} must be set, as a {kind}", result.stderr)
+
+    def test_a_refusal_has_nothing_of_an_entry(self):
+        """Of both lists, with the schema and without it, and also while the airlock is off."""
+        def refused(name, entry, enabled, schema):
+            lists = {"allowedUsers": ["bob"], "reviewers": ["bob"], name: ["bob", entry]}
+            result = helm_template(VALID_VALUES | {"allowedUsers": lists["allowedUsers"], "airlock": AIRLOCK | {"enabled": enabled, "reviewers": lists["reviewers"]}}, *schema)
+            return result.returncode, result.stdout + result.stderr
+
+        cases = list(itertools.product(("allowedUsers", "reviewers"), (NO_NAMES | {"a name of nobody": "7071"}).items(), (True, False), ((), (NO_SCHEMA,))))
+        with ThreadPoolExecutor(4) as pool:
+            for (name, (what, entry), enabled, schema), (status, output) in zip(cases, pool.map(lambda case: refused(case[0], case[1][1], *case[2:]), cases), strict=True):
+                with self.subTest(name=name, what=what, enabled=enabled, schema=schema):
+                    if entry == "7071" and (name == "allowedUsers" or not enabled):
+                        self.assertEqual(status, 0)
+                        continue
+                    self.assertNotEqual(status, 0)
+                    self.assertEqual(told_of(output), [])
+                    if schema:
+                        self.assertRegex(output, rf"charts/tre: (airlock\.)?{name} entry 2 (must be a name, a text that is not empty|is not in allowedUsers|has )")
+        # Nor has one of a name in another form, or of a list that is none.
+        for changes in ({"allowedUsers": ["bob", "Mallory"]}, {"allowedUsers": {"Mallory": "line\nbreak"}}, {"allowedUsers": "Mallory\n"}, {"airlock": AIRLOCK | {"reviewers": {"Mallory": "line\nbreak"}}}, {"airlock": AIRLOCK | {"reviewers": "Mallory\n"}}):
+            for schema in ((), (NO_SCHEMA,)):
+                with self.subTest(changes=changes, schema=schema):
+                    result = helm_template(VALID_VALUES | changes, *schema)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("Mallory", result.stdout + result.stderr)
+                    if schema:
+                        self.assertRegex(result.stderr, "allowedUsers entry 2 must be a user name|(allowedUsers|airlock.reviewers) must be set, as a slice")
 
     def test_the_airlock_needs_kubernetes_1_30(self):
         for version, accepted in (("1.29.15", False), ("1.29.15+k3s1", False), ("1.30.0", True), ("1.30.14-gke.100", True), ("1.37.4+k3s1", True)):

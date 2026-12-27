@@ -9,6 +9,20 @@ import yaml
 
 CHART = pathlib.Path(__file__).resolve().parents[1]
 
+# Entries of a list of names that are none. Each may be a secret in the wrong place: a refusal has nothing of them. {what: entry}
+NO_NAMES = {
+    "a map with a line break": {"PLAINTEXT": "line\nbreak"}, "a map with a text that Helm removes": {"PLAINTEXT": "<no value>"}, "a map with a number that Helm rounds": {"PLAINTEXT": 10**17},
+    "a map in a map": {"PLAINTEXT": {"PLAINTEXT": "line\nbreak"}}, "a map with a key that merges": {"<<": {"PLAINTEXT": 1}}, "a key with a line break": {"PLAINTEXT\n": 1}, "a map": {"password": "PLAINTEXT"},
+    "a list": ["PLAINTEXT"], "a list with a line break": ["PLAINTEXT\n"], "a map in a list": [{"PLAINTEXT": "line\nbreak"}], "no text": "", "a line break": "PLAINTEXT\n", "a text that Helm removes": "PLAINTEXT<no value>",
+    "a number": 7071, "a number that Helm rounds": 7071 * 10**14, "a fraction": 7.071, "yes": True, "no": False, "null": None, "an empty map": {}, "an empty list": [],
+}  # fmt: skip
+
+
+def told_of(output):
+    """What a refusal has of an entry of NO_NAMES."""
+    return [text for text in ("PLAINTEXT", "password", "7071", "7.071", '""', "<<", "map[", "line") if text in output.replace("line break", "")]
+
+
 VALID_VALUES = {
     "cni": "cilium",
     "domain": "tre.example.org",

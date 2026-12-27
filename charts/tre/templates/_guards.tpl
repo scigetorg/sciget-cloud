@@ -138,6 +138,27 @@ quotes around a text that it would read as one of these itself, so this finds th
 {{- include "tre.sopsGuard" . -}}
 {{- $v := .Values -}}
 {{- $jh := $v.jupyterhub -}}
+{{- /* The names come first, because the check of the text says at which key it stopped. An entry may be a secret in the wrong
+place, or a map with one as its key, so a message has only its number. */ -}}
+{{- $people := dict "allowedUsers" $v.allowedUsers -}}
+{{- if kindIs "map" $v.airlock -}}
+{{- $_ := set $people "airlock.reviewers" (index $v.airlock "reviewers") -}}
+{{- end -}}
+{{- range $path, $users := $people -}}
+{{- if not (has (kindOf $users) (list "slice" "invalid")) -}}
+{{- fail (printf "charts/tre: %s must be set, as a slice" $path) -}}
+{{- end -}}
+{{- range $index, $user := $users -}}
+{{- $entry := printf "%s entry %d" $path (add1 $index) -}}
+{{- if or (not (kindIs "string" $user)) (not $user) -}}
+{{- fail (printf "charts/tre: %s must be a name, a text that is not empty" $entry) -}}
+{{- end -}}
+{{- include "tre.checkText" (dict "path" $entry "value" $user) -}}
+{{- if and (eq $path "allowedUsers") (not (regexMatch "^[a-z0-9_][a-z0-9._@+-]{0,254}$" $user)) -}}
+{{- fail (printf "charts/tre: %s must be a user name in lower case, as the hub stores it, made of a-z 0-9 . _ @ + -" $entry) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{/* The digest below locks the rest of jupyterhub. */}}
 {{- range $path, $value := dict "values" (omit $v "jupyterhub") "jupyterhub.cull" $jh.cull
   "jupyterhub.hub" (pick $jh.hub "resources" "nodeSelector") "jupyterhub.proxy.chp" (pick $jh.proxy.chp "resources" "nodeSelector") -}}
@@ -165,16 +186,6 @@ quotes around a text that it would read as one of these itself, so this finds th
 {{- if not $v.allowedUsers -}}
 {{- fail "charts/tre: allowedUsers must list at least one user" -}}
 {{- end -}}
-{{- /* No message has a value that is no text: it may be a secret in the wrong place. */ -}}
-{{- range $user := $v.allowedUsers -}}
-{{- if not (kindIs "string" $user) -}}
-{{- fail "charts/tre: allowedUsers must list names, each of them a text that is not empty" -}}
-{{- end -}}
-{{- if not (regexMatch "^[a-z0-9_][a-z0-9._@+-]{0,254}$" $user) -}}
-{{- fail (printf "charts/tre: allowedUsers entry %q must be a user name in lower case, as the hub stores it, made of a-z 0-9 . _ @ + -" $user) -}}
-{{- end -}}
-{{- end -}}
-
 {{- if ne (len $v.allowedUsers) (len (uniq $v.allowedUsers)) -}}
 {{- fail "charts/tre: allowedUsers has an entry twice" -}}
 {{- end -}}
@@ -408,9 +419,9 @@ files/postgres/postgresql.conf. */}}
 {{- if not $v.airlock.reviewers -}}
 {{- fail "charts/tre: airlock.reviewers must list at least one user" -}}
 {{- end -}}
-{{- range $user := $v.airlock.reviewers -}}
+{{- range $index, $user := $v.airlock.reviewers -}}
 {{- if not (has $user $v.allowedUsers) -}}
-{{- fail (printf "charts/tre: airlock.reviewers entry %q is not in allowedUsers" $user) -}}
+{{- fail (printf "charts/tre: airlock.reviewers entry %d is not in allowedUsers" (add1 $index)) -}}
 {{- end -}}
 {{- end -}}
 {{- if ne (len $v.airlock.reviewers) (len (uniq $v.airlock.reviewers)) -}}

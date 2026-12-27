@@ -12,7 +12,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 import yaml
-from tre_render import AIRLOCK_SECRETS, SECRETS, Quoted, render
+from tre_render import AIRLOCK_SECRETS, NO_NAMES, SECRETS, Quoted, render, told_of
 
 # The least that the airlock needs, and the host that charts/apps adds.
 REVIEWERS = {"enabled": True, "reviewers": ["researcher@example.org"]}
@@ -363,17 +363,20 @@ class AppsTest(unittest.TestCase):
 
     def test_an_entry_that_is_no_name_stays_out(self):
         """charts/tre refuses it as well, but then the Application has it, with what somebody put there by mistake."""
-        wrong = ({"airlockApiToken": "PLAINTEXT"}, {"a": {"b": ["PLAINTEXT"]}}, ["PLAINTEXT"], [{"password": "PLAINTEXT"}], {}, [], 7, 0, 1.5, True, False, None, "")
-        for name, value in itertools.product(("allowedUsers", "airlock.reviewers"), wrong):
-            for users in (["bob", value],):
-                for switches in ({"airlock": {"enabled": True}}, {"airlock": {"enabled": False}}, {"enabled": False, "airlock": {}}, {"enabled": False, "airlock": {"enabled": True}}):
-                    lists = {"allowedUsers": ["bob"], "airlock.reviewers": ["bob"], name: users}
-                    values = self.tre["tre"] | switches | {"allowedUsers": lists["allowedUsers"], "airlock": switches["airlock"] | {"reviewers": lists["airlock.reviewers"]}}
-                    with self.subTest(name=name, value=value, switches=switches):
-                        result = helm("apps", *CLUSTER, values={"tre": values}, check=False)
-                        self.assertNotEqual(result.returncode, 0)
-                        self.assertIn(f"tre.{name} must list names, each of them a text that is not empty", result.stderr)
-                        self.assertNotIn("PLAINTEXT", result.stdout + result.stderr)
+        def refused(case):
+            name, (_, value), switches = case
+            lists = {"allowedUsers": ["bob"], "airlock.reviewers": ["bob"], name: ["bob", value]}
+            values = self.tre["tre"] | switches | {"allowedUsers": lists["allowedUsers"], "airlock": switches["airlock"] | {"reviewers": lists["airlock.reviewers"]}}
+            return helm("apps", *CLUSTER, values={"tre": values}, check=False)
+
+        cases = list(itertools.product(("allowedUsers", "airlock.reviewers"), NO_NAMES.items(), (
+            {"airlock": {"enabled": True}}, {"airlock": {"enabled": False}}, {"enabled": False, "airlock": {}}, {"enabled": False, "airlock": {"enabled": True}})))  # fmt: skip
+        with ThreadPoolExecutor(4) as pool:
+            for (name, (what, _), switches), result in zip(cases, pool.map(refused, cases), strict=True):
+                with self.subTest(name=name, what=what, switches=switches):
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertRegex(result.stderr, rf"tre: tre\.{name} entry 2 (must be a name, a text that is not empty|has )")
+                    self.assertEqual(told_of(result.stdout + result.stderr), [])
 
     def test_a_null_in_a_run(self):
         """With one Helm drops the default of charts/tre, which then has nothing to go by. Only a request has the limit in its place."""

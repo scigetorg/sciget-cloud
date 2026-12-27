@@ -77,10 +77,10 @@
       "pattern": "^([!-~]+@[!-~]+)?$"
     },
     "allowedUsers": {
+      "description": "Checked by templates/_guards.tpl, because Helm prints a value that does not match a pattern.",
       "type": "array",
       "items": {
-        "type": "string",
-        "pattern": "^[!-~]*$"
+        "type": "string"
       },
       "uniqueItems": true
     },
@@ -283,10 +283,10 @@
           "pattern": "^[!-~]*$"
         },
         "reviewers": {
+          "description": "Checked by templates/_guards.tpl, because Helm prints a value that does not match a pattern.",
           "type": "array",
           "items": {
-            "type": "string",
-            "pattern": "^[!-~]*$"
+            "type": "string"
           },
           "uniqueItems": true
         },
