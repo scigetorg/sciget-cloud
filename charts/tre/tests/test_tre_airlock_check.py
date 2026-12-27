@@ -295,8 +295,9 @@ class ContractTest(unittest.TestCase):
 
     def test_the_names_of_the_months(self):
         """Each of them on both sides of a day, in each case and with each ending. With one more letter it is another word."""
-        months = ("jan january feb february mar march apr april may jun june jul july aug august sep sept september oct october nov november dec december").split()
-        self.assertEqual(len(months), 24)
+        months = ("jan january feb february mar march apr april may jun june jul july aug august sep sept sepember september oct october nov november dec december").split()
+        # Both optional parts of `sept?(ember)?` stand alone, so `sepember` is one of them.
+        self.assertEqual(len(months), 25)
         for month in months:
             for name in (month, month.title(), month.upper()):
                 for day in ("3", "28", "1st", "2ND", "3rd", "4Th"):
