@@ -116,10 +116,15 @@ class FlagsTest(unittest.TestCase):
         self.one("all different", False, files=table("label", [*different, "xa"]))
         self.one("all different", False, files=table("year", range(1990, 2011)))
         self.one("all different", True, files=table("concept_id", range(1990, 2011)))
+        self.one("all different", False, files=table("label", [*different[:20], "xa"]))
+        # Empty cells are no repeat. They count as rows, and a column of nothing else has no value.
+        people = [f"x{chr(97 + number // 26)}{chr(97 + number % 26)}" for number in range(30)]
+        self.one("all different", True, files=table("label", [*people, "", ""]))
+        self.one("all different", True, files=table("label", ["", *different[:19], ""]))
+        self.one("all different", True, files=table("label", ["xa", *[""] * 20]))
+        self.one("all different", False, files=table("label", ["xa", *[""] * 19]))
+        self.one("all different", False, files=table("label", [*different[:20], "xa", ""]))
         self.one("all different", False, files=table("label", [""] * 21))
-        # An empty cell is a value as any other. The contract has no exception for it.
-        self.one("all different", True, files=table("label", [*different, ""]))
-        self.one("all different", False, files=table("label", [*different, "", ""]))
         # Two that differ in case are two values.
         self.one("all different", True, files=table("label", [*different, "XA"]))
 

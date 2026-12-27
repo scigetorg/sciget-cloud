@@ -927,10 +927,12 @@ list of statements, from the stored files, code and evidence.
 Some of these need more words. Where a rule can go either way, it raises the flag:
 
 - **Case.** Words, names of functions and settings are found in either case. "All different" compares the cells as
-  they are, an empty one included: `Alpha` and `ALPHA` are two values, and two empty cells are a repeat. "Value in
-  the code" counts the 4 characters in the cell as it is, and then compares without regard to case: `ſ` is an `s`,
-  `ß` is `ss`, and `İ` and `ı` are an `i`. "No query" and "other source" take the names of the plan: `"CDM".person`,
-  in quotes and upper case, is no table of `cdm`, and raises both.
+  they are: `Alpha` and `ALPHA` are two values. "Value in the code" counts the 4 characters in the
+  cell as it is, and then compares without regard to case: `ſ` is an `s`, `ß` is `ss`, and `İ` and `ı` are an `i`.
+  "No query" and "other source" take the names of the plan: `"CDM".person`, in quotes and upper case, is no table
+  of `cdm`, and raises both.
+- **Empty cells.** "All different" leaves them out, so 30 different names and two blanks raise it, and so does one name in
+  21 rows. Their rows count towards the 20. A column with nothing but empty cells does not raise it.
 - **"Long constant"**, for Python, looks at each string as Python reads it. For `psql` it does not depend on what `psql` or
   the server makes of a line, because each command reads its line in its own way. A quoted text is all of these:
   what stands between two equal quotes (`'`, `"` or a backtick) on one line, wherever they are, also in a command or

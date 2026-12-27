@@ -35,7 +35,7 @@ MEANINGS = {
     "small numbers": "A count is 0 or <10. Look for totals and percentages that give a suppressed cell away,"
                      " and for a group whose zero says something about everybody in it.",
     "no count": "A table has a statistic and no count. A mean could be of three people.",
-    "all different": f"A table of more than {FEW_ROWS} rows has a column in which no value repeats.",
+    "all different": f"A table of more than {FEW_ROWS} rows has a column in which no value repeats. Empty cells do not count.",
     "long constant": f"The code has a quoted text above {LONG_TEXT} characters, or what may be one, or a line with more than"
                      f" {MANY_DIGITS} digits, or the page cannot read it to its end.",
     "value in the code": f"A cell of {SHORT_CELL} characters or more also stands in the code.",
@@ -67,7 +67,8 @@ def of_files(tables):
         for name, kind, cells in columns:
             if kind == "count" and SMALL_COUNTS & set(cells):
                 yield "small numbers", f"{file}, column {name}"
-            if len(rows) > FEW_ROWS and kind != "period" and len(set(cells)) == len(cells):
+            values = [cell for cell in cells if cell]
+            if len(rows) > FEW_ROWS and kind != "period" and values and len(set(values)) == len(values):
                 yield "all different", f"{file}, column {name}"
         if "statistic" in kinds and "count" not in kinds:
             yield "no count", file
