@@ -1,7 +1,8 @@
--- Give back the space that ended sessions took in the shared catalogs that they can
--- write to. server.sh runs this after end_sessions.sql. It is safe at any other time too.
--- It fails when old versions stay.
-\set catalogs `cut -d' ' -f1 /opt/tre-postgres/session_catalogs | paste -sd,`
+-- Give back the space that ended sessions took in the shared catalogs. server.sh runs
+-- this after end_sessions.sql. It is safe at any other time too. It fails when Postgres
+-- counts old versions in a table that is still large. A success does not say that none
+-- are left: the count is an estimate. server.sh looks at the size.
+\set catalogs `sed -n 's/^\([0-9]*\) .*/\1/p' /opt/tre-postgres/shared_catalogs | paste -sd,`
 SET client_min_messages = error;
 SET statement_timeout = '8s';
 -- Longer than deadlock_timeout, after which an autovacuum makes way. No longer,
@@ -29,9 +30,10 @@ SELECT format('VACUUM %s', string_agg(oid::regclass::text, ', ')) FROM pg_class 
 -- because a rewrite would copy them.
 SELECT format(CASE WHEN dead > 0 THEN 'DO $$ BEGIN RAISE EXCEPTION ''%s has %s old versions that an open transaction may still see''; END $$'
   ELSE 'VACUUM FULL %s' END, name, dead)
-FROM (SELECT main.oid::regclass AS name, pg_stat_get_dead_tuples(main.oid) + pg_stat_get_dead_tuples(toast.oid) AS dead
-  FROM pg_class AS main JOIN pg_class AS toast ON toast.oid = main.reltoastrelid
-  WHERE main.oid IN (:catalogs) AND pg_relation_size(main.oid) + pg_relation_size(toast.oid) > 1048576) AS large \gexec
+FROM (SELECT main.oid::regclass AS name, pg_stat_get_dead_tuples(main.oid) + coalesce(pg_stat_get_dead_tuples(toast.oid), 0) AS dead
+  FROM pg_class AS main LEFT JOIN pg_class AS toast ON toast.oid = main.reltoastrelid
+  WHERE main.oid IN (:catalogs) AND main.relkind = 'r'
+    AND pg_relation_size(main.oid) + coalesce(pg_relation_size(toast.oid), 0) > 262144) AS large \gexec
 -- Nor does VACUUM make an index smaller.
 SELECT format('REINDEX INDEX %s', oid::regclass) FROM pg_class
-WHERE oid IN (:catalogs) AND relkind = 'i' AND pg_relation_size(oid) > 1048576 \gexec
+WHERE oid IN (:catalogs) AND relkind = 'i' AND pg_relation_size(oid) > 262144 \gexec

@@ -25,8 +25,8 @@ if [ ! -d "$data" ]; then
   initdb --pgdata="$data.init" --username=postgres --encoding=UTF8 \
     --locale=C.UTF-8 --data-checksums --auth-local=peer --auth-host=scram-sha-256 \
     --pwfile=<(printf '%s\n' "$TRE_SUPERUSER_PASSWORD")
-  # For server.sh. A new cluster has less than 1 MiB there. Without this file, it ends all sessions first.
-  echo 1 > "${data%/*}/tre-catalog-base"
+  # For server.sh. A new cluster has less than 1 MiB there. Without this file, it does a cleanup first.
+  echo 'tre-catalogs-1 base=1 cleanup=done' > "${data%/*}/tre-catalog-base"
   mv "$data.init" "$data"
 fi
 # The server container mounts a directory of the volume for temporary files here.

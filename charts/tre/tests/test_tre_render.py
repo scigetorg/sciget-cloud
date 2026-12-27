@@ -668,9 +668,14 @@ class RenderTest(unittest.TestCase):
             ["local", "all", "postgres", "peer"],
             ["hostssl", "tre", "tre_owner", "all", "scram-sha-256"],
             ["hostssl", "tre", "tre_broker", "all", "scram-sha-256"],
-            ["hostssl", "tre", "+tre_reader", "all", "scram-sha-256"],
+            ["include_if_exists", "/var/run/postgresql/pg_hba_sessions.conf"],
             ["host", "all", "all", "all", "reject"],
         ])  # fmt: skip
+        # The rule for sessions is with the scripts. server.sh puts it there, on a volume of the pod.
+        scripts = self.one("ConfigMap", "tre-postgres-scripts")["data"]
+        self.assertEqual([line.split() for line in scripts["pg_hba_sessions.conf"].splitlines() if not line.startswith("#")],
+                         [["hostssl", "tre", "+tre_reader", "all", "scram-sha-256"]])  # fmt: skip
+        self.assertIn("\nlet_in=/var/run/postgresql/pg_hba_sessions.conf\n", scripts["server.sh"])
 
     def test_the_database_stays_in_its_service_until_it_stops(self):
         """The broker comes through the Service too, so no fill level may end readiness."""

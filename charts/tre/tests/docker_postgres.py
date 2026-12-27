@@ -24,9 +24,14 @@ def make_readable(root):
         path.chmod(0o755 if path.is_dir() else 0o644)
 
 
-def wait_until_ready(name):
+def wait_until_ready(name, sessions=True):
+    """The server answers, and also lets research sessions in, which server.sh does a little later."""
     docker("exec", name, "bash", "-c", "for i in $(seq 60); do"
            " pg_isready -q -h /var/run/postgresql && exit; sleep 0.5; done; exit 1")  # fmt: skip
+    if sessions:
+        # The moment is for the server, which reads its rules again.
+        docker("exec", name, "bash", "-c", "for i in $(seq 60); do"
+               " [ -e /var/run/postgresql/pg_hba_sessions.conf ] && sleep 0.5 && exit; sleep 0.5; done; exit 1")  # fmt: skip
 
 
 @dataclass
