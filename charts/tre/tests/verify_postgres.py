@@ -823,8 +823,10 @@ def write(mib, end):
     return len(alive) == len(writers)
 
 def ends_everything():
-    check("it ended", ended(spy) and later(lambda: disabled(grower), 3))
-    check("so did the session that changed nothing", ended(quiet) and disabled(bystander))
+    # The server ends the connections and disables the roles one after another. When one fails, the
+    # rest waits for its next try, which begins a second later and takes at most five.
+    check("it ended", later(lambda: ended(spy), 10) and later(lambda: disabled(grower), 10))
+    check("so did the session that changed nothing", later(lambda: ended(quiet), 10) and later(lambda: disabled(bystander), 10))
     check("the connections of the owner and of the hub continue", not ended(owner) and not ended(as_broker))
 
 if how == "rolled-back":
@@ -859,7 +861,14 @@ elif how == "pinned":
     while write(16, "COMMIT"):
         pass
     ends_everything()
-    time.sleep(3)
+    # The cleanup first takes the settings away. It then fails, because the space is not back, and only
+    # after that do the sessions end again. They stay closed until a cleanup succeeds.
+    reset = f"SELECT rolconfig = '{{temp_file_limit=6MB}}' FROM pg_roles WHERE rolname = '{grower.role}'"
+    check("the cleanup begins", later(lambda: one(as_broker, reset), 30))
+    late = asyncio.run(hub.open_session("late"))
+    check("a session that starts meanwhile is ended", later(lambda: disabled(late), 10))
+    check("the owner's transaction is left alone", one(owner, "SELECT 1") == 1)
+elif how == "modest":
     modest = asyncio.run(hub.open_session("modest"))
     session = connect(modest.role, modest.password)
     execute(session, "ALTER ROLE CURRENT_USER SET work_mem = '8MB'")
@@ -867,7 +876,6 @@ elif how == "pinned":
     time.sleep(6)
     check("a session that changes its role a little afterwards is left alone", not ended(session) and not disabled(modest))
     one(session, "SELECT 'QUIET-TO-HERE'")
-    check("and so is the owner's transaction", one(owner, "SELECT 1") == 1)
 '''
 QUEUE = r'''
 password_file = pathlib.Path("/dev/shm/broker"); password_file.write_text("PLAINTEXT-broker-0123456789-0123456789")
@@ -890,8 +898,8 @@ asyncio.run(SessionBroker(HOST, 5432, "tre", password_file, {"statementTimeout":
 '''
 
 
-def wait_for(condition):
-    for _ in range(100):
+def wait_for(condition, tries=100):
+    for _ in range(tries):
         if condition():
             return True
         time.sleep(0.1)
@@ -900,6 +908,8 @@ def wait_for(condition):
 
 # In MiB. The threshold of 64, and what the fastest writers add in the two seconds until they are stopped.
 CATALOG_BOUND = 300
+# In tenths of a second. A cleanup that failed is tried again after at most 60 s, and a try takes at most ten.
+NEXT_CLEANUP = 700
 
 
 def grow_the_catalogs(server, hub_image):
@@ -910,37 +920,49 @@ def grow_the_catalogs(server, hub_image):
     def size():
         return int(docker("exec", server.name, "du", "-sm", f"{DATA}/global").split()[0])
 
+    def cleanups(failed=False):
+        """The lines of the pod log about cleanups that succeeded, or about those that failed."""
+        return [line for line in docker("logs", server.name).splitlines()
+                if "Ended every research session" in line and ("The cleanup failed" in line) is failed]  # fmt: skip
+
     def attack(how, connections):
-        """Whether it went as it should, and in MiB how far the catalogs grew and what is left of that."""
-        before = size()
+        """Whether it went as it should, how far the catalogs grew in MiB, what is left of that when the
+        server says that a cleanup succeeded, and whether the base went up at any time."""
+        before, done = size(), len(cleanups())
         watch = subprocess.Popen(
             ["docker", "exec", server.name, "bash", "-c", "touch /tmp/watch; while [ -e /tmp/watch ]; do"
-             f" du -sk {DATA}/global 2>/dev/null | cut -f1; sleep 0.05; done"],
+             f" echo $(du -sk {DATA}/global 2>/dev/null | cut -f1) $(cat {DATA}/../tre-catalog-base); sleep 0.05; done"],
             stdout=subprocess.PIPE, text=True,
         )  # fmt: skip
         try:
-            result = docker("run", "--rm", "-i", "--network", server.network, "-v", f"{server.files}:/files:ro",
-                            hub_image, "python3", "-B", "-", how, connections, input=CLIENT + GROW)  # fmt: skip
-            if how != "pinned":
-                wait_for(lambda: size() <= before + 2)
-            left = size() - before
+            result = client(how, connections)
+            wait_for(lambda: len(cleanups()) > done, NEXT_CLEANUP)
+            left = size() - before if len(cleanups()) > done else None
         finally:
             docker("exec", server.name, "rm", "-f", "/tmp/watch")
-        print(result, end="")
-        sizes = [int(line) for line in watch.communicate(timeout=10)[0].split()]
+        sizes, bases = zip(*(map(int, line.split()) for line in watch.communicate(timeout=10)[0].splitlines()))
         passed = result.count("ok  ") >= 3 and "FAIL" not in result
-        return passed, max(sizes) // 1024 - before, left
+        return passed, max(sizes) // 1024 - before, left, max(bases) > bases[0]
 
-    said = "Ended every research session"
+    def client(how, connections):
+        result = docker("run", "--rm", "-i", "--network", server.network, "-v", f"{server.files}:/files:ro",
+                        hub_image, "python3", "-B", "-", how, connections, input=CLIENT + GROW)  # fmt: skip
+        print(result, end="")
+        return result
+
+    # The server writes it when it first looks at the size.
+    base = ["docker", "exec", server.name, "test", "-s", f"{DATA}/../tre-catalog-base"]
+    yield "the server has a base", wait_for(lambda: subprocess.run(base, check=False).returncode == 0)
     for how, connections in (("rolled-back", 1), ("rolled-back", 4), ("locked", 4)):
-        passed, peak, left = attack(how, connections)
+        passed, peak, left, raised = attack(how, connections)
         what = f"growth of the shared catalogs, {how}, {connections} at a time"
         yield f"{what}: every session is ended", passed
-        yield f"{what}: at most {peak} MiB, {left} are left", 60 <= peak <= CATALOG_BOUND and left <= 2
+        yield f"{what}: at most {peak} MiB, {left} are left", 60 <= peak <= CATALOG_BOUND and left is not None and left <= 2
+        yield f"{what}: the base did not go up", not raised
     log = docker("logs", server.name)
     print("\n".join(line for line in log.splitlines() if "shared catalogs" in line))
     yield "the pod log says so, once each time, with a hint", (
-        log.count(said) == 3 and len(re.findall(r"only a hint: tre_s_\w+", log)) == 3)  # fmt: skip
+        len(cleanups()) == 3 and all(re.search(r"only a hint: tre_s_\w+", line) for line in cleanups()))  # fmt: skip
     yield "and that a role could not be disabled", "could not all be ended, trying again" in log
     # The three limits that the scripts above give to their sessions. A role without a row has NULL.
     yield "each disabled role keeps its limit for temporary files, no other setting and no long password", psql(
@@ -948,15 +970,29 @@ def grow_the_catalogs(server, hub_image):
         " AND starts_with(rolname, 'tre_s_') AND (length(rolpassword) > 1000 OR (setdatabase = 0 AND setconfig IN ("
         "'{temp_file_limit=1GB}', '{temp_file_limit=6MB}', '{temp_file_limit=16MB}')) IS NOT TRUE)") == "0"  # fmt: skip
 
-    passed, peak, left = attack("pinned", 4)
-    yield f"growth that the owner's transaction keeps ends the sessions once: at most {peak} MiB, {left} are left", (
-        passed and 60 <= peak <= CATALOG_BOUND and left >= 10 and docker("logs", server.name).count(said) == 4)  # fmt: skip
+    failed = len(cleanups(failed=True))
+    passed, peak, left, raised = attack("pinned", 4)
+    yield f"growth that the owner's transaction keeps: every session is ended, also later ones, at most {peak} MiB", (
+        passed and 60 <= peak <= CATALOG_BOUND)  # fmt: skip
+    pinned = cleanups(failed=True)[failed:]
+    yield "the cleanup fails meanwhile, and says who has the transaction", (
+        pinned != [] and re.search(r": \d+ MiB are left\. Old versions may be kept for pid \d+ \(tre_owner\)", pinned[0]) is not None)  # fmt: skip
+    yield f"it is tried again and succeeds when that transaction has ended: {left} MiB are left", left is not None and left <= 2
+    yield "the base did not go up", not raised
+    yield "research sessions are open again", client("modest", 1).count("ok  ") == 1
     # The names of the files have the time, so this is their order.
     audit = docker("exec", server.name, "bash", "-c", "cat /var/log/tre-audit/audit-*.log | sed -n '/QUIET-FROM-HERE/,/QUIET-TO-HERE/p'")
     quiet = between(audit, "QUIET-FROM-HERE", "QUIET-TO-HERE")
     yield "and the server does not look again while nothing grows", quiet is not None and "role=postgres" not in quiet
+
+    # Small changes grow the table itself, and leave the row in use on its last page.
+    table = "SELECT pg_relation_size('pg_db_role_setting')"
+    psql("CREATE ROLE small; DO $$ BEGIN FOR n IN 1..3000 LOOP"
+         " EXECUTE format('ALTER ROLE small SET search_path = %L', repeat(chr(97 + n % 26), 1500)); END LOOP; END $$")  # fmt: skip
+    grown = int(psql(table))
     run_script(server, "reclaim_catalogs.sql").check_returncode()
-    yield f"the script gives the space back after that transaction: {size()} MiB", size() <= 5
+    yield f"the script makes a table of {grown} bytes smaller, to {psql(table)}", grown > 4 << 20 and int(psql(table)) < 1 << 20
+    psql("DROP ROLE small")
 
     # One index over 1 MiB, and one of the same table far below.
     for statement in ("format('CREATE ROLE large_%s_%s', repeat('x', 50), n) FROM generate_series(1, 9000) AS n",

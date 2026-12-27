@@ -20,12 +20,14 @@ FAKES = {
     "sleep": '#!/usr/bin/env bash\n[ ! -e "$STATE/while-asleep" ] || mv "$STATE/while-asleep" "$STATE/catalogs"\nexec /usr/bin/sleep "$@"\n',
     "pg_isready": '#!/usr/bin/env bash\n[ ! -e "$STATE/starting" ]\n',
     # Names the file that it was to run, and fails with that one for as long as the test wants.
+    # The cleanup leaves 1 MiB, unless the test says what it does.
     "psql": """#!/usr/bin/env bash
 all="$*"; file=${all##*/}
 echo "$file" >> "$STATE/ran"
 [[ "$*" == *--set=ON_ERROR_STOP=1* ]] || exit 9
 [ ! -e "$STATE/$file-fails" ] || { echo "ERROR: $file" >&2; exit 3; }
-[ ! -e "$STATE/$file-does" ] || . "$STATE/$file-does"
+if [ -e "$STATE/$file-does" ]; then . "$STATE/$file-does"
+elif [ "$file" = reclaim_catalogs.sql ]; then echo 1 > "$STATE/given-back"; mv "$STATE/given-back" "$STATE/catalogs"; fi
 [ "$file" != end_sessions.sql ] || echo 2
 """,
     "df": """#!/usr/bin/env bash
@@ -247,9 +249,9 @@ class ServerTest(unittest.TestCase):
         self.catalogs(10)
         self.catalogs(74)
         self.assertEqual(self.ran(), ["end_sessions.sql", "reclaim_catalogs.sql"], "it has grown from its smallest size")
-        self.catalogs(100)
-        self.assertEqual(self.ran(), [], "what is left after the cleanup is the new base")
-        self.catalogs(138)
+        self.catalogs(64)
+        self.assertEqual(self.ran(), [], "the cleanup left 1 MiB, which is the new base")
+        self.catalogs(65)
         self.assertEqual(self.ran(), ["end_sessions.sql", "reclaim_catalogs.sql"])
         errors = self.stop(process)
         self.assertIn("the shared catalogs grew from 10 to 74 MiB (limit 64 more). Ended every research session, 2 roles."
@@ -310,6 +312,38 @@ class ServerTest(unittest.TestCase):
                           f" The cleanup failed. It is tried again in {pause} s, and they end every second until then: ERROR: reclaim_catalogs.sql.", errors)  # fmt: skip
         self.assertEqual(errors.count("Ended every research session"), 4)
 
+    def test_a_cleanup_that_leaves_the_space_has_failed(self):
+        """VACUUM succeeds also when it has to keep the old versions for an open transaction."""
+        process = self.start()
+        self.catalogs(1)
+        does = self.state / "reclaim_catalogs.sql-does"
+        does.write_text('echo "kept for pid 7"\n')
+        self.set_size(65)
+        self.wait_for_cleanups(2)
+        # Not all of it is not enough either.
+        self.set_size(9)
+        self.wait_for_cleanups(3)
+        self.assertEqual((self.state / "tre-catalog-base").read_text(), "1\n", "the base stays")
+        does.unlink()
+        self.wait_for_cleanups(4)
+        self.look()
+        self.assertEqual(self.ran().count("reclaim_catalogs.sql"), 4, "the one that gave the space back is the last")
+        errors = self.stop(process)
+        self.assertIn("The cleanup failed. It is tried again in 1 s, and they end every second until then: 65 MiB are left. kept for pid 7.", errors)
+        self.assertIn("It is tried again in 4 s, and they end every second until then: 9 MiB are left. kept for pid 7.", errors)
+        self.assertEqual(errors.count("The cleanup failed"), 3)
+
+    def test_the_base_does_not_go_up_with_what_cleanups_leave(self):
+        process = self.start()
+        self.catalogs(1)
+        # Each leaves 7 MiB more than there was at first, which is not enough to have failed.
+        (self.state / "reclaim_catalogs.sql-does").write_text('echo 8 > "$STATE/given-back"; mv "$STATE/given-back" "$STATE/catalogs"\n')
+        for _ in range(2):
+            self.catalogs(65)
+            self.assertEqual(self.ran(), ["end_sessions.sql", "reclaim_catalogs.sql"])
+            self.assertEqual((self.state / "tre-catalog-base").read_text(), "1\n")
+        self.assertNotIn("The cleanup failed", self.stop(process))
+
     def test_growth_just_after_the_cleanup_counts(self):
         process = self.start()
         self.catalogs(1)
@@ -321,28 +355,26 @@ class ServerTest(unittest.TestCase):
         self.catalogs(65)
         self.look()
         self.assertEqual(self.ran(), ["end_sessions.sql", "reclaim_catalogs.sql"] * 2)
-        self.assertIn("the shared catalogs grew from 2 to 72 MiB", self.stop(process))
+        self.assertIn("the shared catalogs grew from 1 to 72 MiB", self.stop(process))
 
     def test_without_a_size_after_the_cleanup_it_is_due_again(self):
         process = self.start()
         self.catalogs(1)
         # The size cannot be read after the first cleanup, and can after the next.
         (self.state / "reclaim_catalogs.sql-does").write_text(
-            'if [ -e "$STATE/failed" ]; then rm -f "$STATE/du-fails"; else touch "$STATE/du-fails" "$STATE/failed"; fi\n')
+            'if [ -e "$STATE/failed" ]; then rm -f "$STATE/du-fails"; else touch "$STATE/du-fails" "$STATE/failed"; fi\n'
+            'echo 1 > "$STATE/given-back"; mv "$STATE/given-back" "$STATE/catalogs"\n')
         self.set_size(65)
-        for _ in range(160):
-            if (self.state / "tre-catalog-base").read_text() == "65\n":
-                break
-            time.sleep(0.05)
-        self.assertEqual((self.state / "tre-catalog-base").read_text(), "65\n", "a cleanup with a size is the last one")
+        self.wait_for_cleanups(2)
         self.look()
+        self.assertEqual(self.ran().count("reclaim_catalogs.sql"), 2, "a cleanup with a size is the last one")
         self.assertIn("The cleanup failed. It is tried again in 1 s, and they end every second until then: their size cannot be read.", self.stop(process))
 
     def test_a_restart_keeps_the_base(self):
         process = self.start()
         self.catalogs(1)
         self.stop(process)
-        for saved, ran in ((None, ["end_sessions.sql", "reclaim_catalogs.sql"]), ("nonsense\n", []), ("500\n", [])):
+        for saved, ran, base in ((None, ["end_sessions.sql", "reclaim_catalogs.sql"], "1\n"), ("nonsense\n", [], "65\n"), ("500\n", [], "65\n")):
             with self.subTest(saved=saved):
                 if saved:
                     (self.state / "tre-catalog-base").write_text(saved)
@@ -352,7 +384,7 @@ class ServerTest(unittest.TestCase):
                 self.look()
                 self.assertEqual(self.ran(), ran)
                 self.stop(process)
-                self.assertEqual((self.state / "tre-catalog-base").read_text(), "65\n")
+                self.assertEqual((self.state / "tre-catalog-base").read_text(), base)
 
     def test_a_base_that_could_not_be_saved_is_saved_later(self):
         process = self.start()

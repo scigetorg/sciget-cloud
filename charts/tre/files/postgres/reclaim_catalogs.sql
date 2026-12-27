@@ -17,6 +17,16 @@ LEFT JOIN pg_database AS base ON base.oid = setdatabase
 WHERE starts_with(rolname, 'tre_s_') AND NOT rolcanlogin
   AND EXISTS (SELECT FROM unnest(setconfig) AS setting WHERE NOT starts_with(setting, 'temp_file_limit=')) \gexec
 VACUUM pg_db_role_setting, pg_authid;
+-- VACUUM keeps each old version that an open transaction may still see, also of another
+-- database. It is no error, so print who has the oldest. server.sh looks at the size.
+SELECT format('Old versions may be kept for pid %s (%s), at work since %s', pid, coalesce(usename, backend_type), xact_start::timestamptz(0))
+FROM pg_stat_activity WHERE backend_xmin IS NOT NULL AND pid <> pg_backend_pid() ORDER BY age(backend_xmin) DESC LIMIT 3;
+-- Nor does it shorten a table with a row in use on its last page, which is where a small
+-- change leaves it. Not while old versions are kept, because this would copy them.
+SELECT format('VACUUM FULL %s', main.oid::regclass) FROM pg_class AS main JOIN pg_class AS toast ON toast.oid = main.reltoastrelid
+WHERE main.oid IN ('pg_db_role_setting'::regclass, 'pg_authid'::regclass)
+  AND pg_relation_size(main.oid) + pg_relation_size(toast.oid) > 1048576
+  AND pg_stat_get_dead_tuples(main.oid) + pg_stat_get_dead_tuples(toast.oid) = 0 \gexec
 -- VACUUM does not make an index smaller.
 SELECT format('REINDEX INDEX %s', indexrelid::regclass) FROM pg_class JOIN pg_index ON indrelid IN (pg_class.oid, reltoastrelid)
 WHERE pg_class.oid IN ('pg_db_role_setting'::regclass, 'pg_authid'::regclass)

@@ -877,7 +877,7 @@ transaction from before it has ended. A change that is rolled back takes the sam
 
 **So the database ends every research session when the catalogs have grown by 64 MiB.**
 The database container measures `global/` every second, against a base: the smallest size
-since the last cleanup. It keeps the base in the file `tre-catalog-base` on the data
+so far. The base never goes up. It keeps the base in the file `tre-catalog-base` on the data
 volume, so a restart does not forget growth. Without that file, the size at the start is
 the base. Only the base is kept, not that a cleanup is due. After a restart, a cleanup is
 due again only if the size is still 64 MiB above the base. One that failed half-way, with
@@ -889,17 +889,26 @@ back. A session in normal use adds less than 1 KiB. When the limit is passed, th
    or a role that can log in is left, or anything else fails, it logs the error and tries
    again after a second, until it has succeeded.
 2. resets the settings of the disabled roles, except their limit for temporary files,
-   and gives the space back with `VACUUM` and with `REINDEX` of each index over 1 MiB.
-   A login can wait meanwhile: for up to two seconds while a `REINDEX` waits for its
-   lock, and then until that index is rebuilt. Both together take at most eight seconds
-   for each index. Measured under constant logins, the slowest took 0.16 seconds.
-3. measures again at once. That size is the new base.
+   and gives the space back with `VACUUM`, with `VACUUM FULL` of a table that is still
+   over 1 MiB, and with `REINDEX` of each index over 1 MiB. `VACUUM` alone cannot shorten
+   a table with a row in use on its last page, which is where small changes leave it.
+   A login can wait meanwhile: for up to two seconds while a `VACUUM FULL` or a `REINDEX`
+   waits for its lock, and then until that table or index is rebuilt. Both together take at
+   most eight seconds for each. Measured under constant logins, the slowest `REINDEX` took
+   0.16 seconds. A `VACUUM FULL` took 0.04 seconds, measured without logins.
+3. measures again at once. The cleanup has succeeded only if less than 8 MiB above the
+   base are left. What is left still counts as growth.
 
 **If step 2 or 3 fails,** the base stays. The container tries these two steps again after
 1 second, then after 2, 4 and so on, up to 60, and does step 1 every second in between.
 **So research sessions stay closed until the cleanup succeeds:** one that is started
-meanwhile ends within about a second, with a line in the pod log. A `VACUUM` that runs but cannot give the space back, because an older transaction
-is open, is no failure.
+meanwhile ends within about a second, with a line in the pod log.
+
+`VACUUM` reports no error when it must keep the old versions because a transaction is
+open that may still see them. That is why the size decides. A very short transaction is
+enough, if it began while an older one that writes was open. Seen in a test: an
+`ANALYZE` of autovacuum that took 0.4 seconds kept 81 MiB. The next try then succeeds. A
+long transaction, such as a load of the owner, keeps the sessions closed until it ends.
 
 This does not need the hub. It ends the sessions of researchers who did nothing, because
 Postgres cannot tell who did it: a change that was rolled back leaves no trace in the
@@ -932,8 +941,11 @@ kubectl -n tre-data exec tre-postgres-0 -c postgres -- sh -c \
 The hub's log has the user of each role (`TRE session opened`). Remove that user from
 `tre.allowedUsers`. Otherwise the next session can do the same again.
 
-If the line says `The cleanup failed`, it also has the error of Postgres, with two
-exceptions. With `their size cannot be read`, the cleanup worked and step 3 failed: look at
+If the line says `The cleanup failed`, it also has the error of Postgres, with three
+exceptions. With `MiB are left`, the space did not come back. The line then names up to
+three connections with the oldest open transactions, by process, role or kind, and time.
+Wait for that transaction, or end it with `SELECT pg_terminate_backend(<pid>)` as
+`postgres`: a load is then rolled back. With `their size cannot be read`, step 3 failed: look at
 the data volume. With no reason at all, the cleanup took longer than ten seconds. Remove
 the cause. With `canceling statement due to lock timeout`, something holds a lock on the
 catalogs: look for an old transaction of `tre_owner` in `pg_stat_activity`. With a full
@@ -961,9 +973,9 @@ first ends the connections.
 These cases take more:
 
 - **While a transaction of the owner is open,** such as a load, committed changes from
-  after its start cannot be given back. The next base then includes them. Every new
-  session that does it again adds as much once more, until the load ends. Afterwards
-  give the space back, which is safe at any time:
+  after its start cannot be given back. The cleanup then fails until the load ends, see
+  below. It succeeds by itself within about a minute afterwards. To do it at once, which
+  is safe at any time:
 
   ```bash
   kubectl -n tre-data exec tre-postgres-0 -c postgres -- psql -X -v ON_ERROR_STOP=1 \
@@ -971,8 +983,8 @@ These cases take more:
   ```
 
 - **A session that starts during the cleanup** is not ended by it, because the sessions
-  end first. What it writes until the cleanup is done is in the new base, and does not
-  count as growth. The same holds for a login that Postgres let in just before, which can
+  end first. What it writes until the cleanup is done counts as growth, and from 8 MiB on
+  the cleanup has failed. The same holds for a login that Postgres let in just before, which can
   appear up to 36 minutes later on a disabled role. Cleanups took up to 1.7 seconds here.
   The container waits for ten, and then the try has failed. At 110 MiB/s, ten seconds make
   about 1.1 GiB. This stops only the client. The server has its own limit, eight seconds

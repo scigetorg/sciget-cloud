@@ -14,9 +14,12 @@ audit=/var/log/tre-audit
 limit=90
 # One failed check may be a storage glitch, which must not end every session.
 max_unread=3
-# In MiB, since the last cleanup. A session in normal use adds less than 1 KiB.
+# In MiB above the base. A session in normal use adds less than 1 KiB.
 catalog_growth=64
-# The size after the last cleanup, for the next start of this script. Not in the
+# In MiB above the base. A cleanup that leaves as much has not given the space back:
+# it may leave up to 1 MiB in each of the two tables and of their five indexes.
+catalog_left=8
+# The smallest size so far, for the next start of this script. Not in the
 # directory of the cluster, which belongs to Postgres.
 catalog_base=/var/lib/postgresql/data/tre-catalog-base
 
@@ -137,11 +140,16 @@ watch_catalogs() {
       continue
     fi
     ended="the shared catalogs grew from $base to $grown MiB (limit $catalog_growth more). Ended every research session, $answer roles."
-    # The new base is what is left at once after the cleanup. Without it, all this is due again.
-    if answer=$(run_sql 10 reclaim_catalogs.sql) && { answer="their size cannot be read"; measure_catalogs; }; then
-      set_base
-      due=""
+    # VACUUM succeeds also when it had to keep the old versions for an open transaction. Only the size
+    # shows that. The base never goes up, or it would do so with each cleanup that leaves something.
+    if ! answer=$(run_sql 10 reclaim_catalogs.sql); then :
+    elif ! measure_catalogs; then answer="their size cannot be read"
+    elif [ $((size - base)) -ge "$catalog_left" ]; then answer="$size MiB are left. ${answer:-No open transaction was seen}"
     else
+      due=""
+      [ "$size" -ge "$base" ] || set_base
+    fi
+    if [ -n "$due" ]; then
       ended+=" The cleanup failed. It is tried again in $pause s, and they end every second until then: ${answer//$'\n'/ }."
     fi
     say "$ended These ran ALTER, which is only a hint:$(who_ran_alter)" &
