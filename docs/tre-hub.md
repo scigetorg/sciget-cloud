@@ -1236,7 +1236,7 @@ way to try a login without one. The attempts of clients to log in come on top, a
 **What the audit log has of a cleanup.** Its statements are in two files, `end_sessions.sql`
 for step 1 and `reclaim_catalogs.sql` for step 2. The log gets the statements of each file in
 full the first time that the file runs in a cleanup, also when that is a later try because
-step 1 failed before. When a file runs again in the same cleanup, its statements are left
+step 1 failed before, or because there was no connection or the file could not be opened. When a file runs again in the same cleanup, its statements are left
 out, also those that the earlier run did not reach because of an error. Its connection, and an
 error of Postgres, are in the log every time.
 

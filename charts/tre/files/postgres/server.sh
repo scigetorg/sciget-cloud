@@ -89,14 +89,14 @@ pass_stderr_on() {
 
 # Runs a file as the superuser, for at most this many seconds, and sets `answer` to its output and errors. The
 # audit log gets its statements in full the first time that it runs in a cleanup. The same ones again would fill
-# the log, so a later run leaves only its connection and its error. psql says "begun" when it has a connection:
-# a run without one has left no statement, and does not count.
+# the log, so a later run leaves only its connection and its error. The first command of each file says "begun".
+# Without it, psql had no connection or could not open the file: no statement has run, and the run does not count.
 run_sql() {
   local status=0 options=""
   [[ "$logged" != *"$1"* ]] || options="-c log_statement=none -c auto_explain.log_min_duration=-1"
   answer=$(PGOPTIONS=$options timeout --kill-after=1 "$2" psql --no-psqlrc --quiet --tuples-only --no-align \
     --set=ON_ERROR_STOP=1 --host=/var/run/postgresql --username=postgres --dbname=tre \
-    --command='\warn begun' --file="$scripts/$1" 2>&1) || status=$?
+    --file="$scripts/$1" 2>&1) || status=$?
   if [[ "$answer" == begun* ]]; then
     [ -n "$options" ] || logged+=" $1"
     answer=${answer#begun}

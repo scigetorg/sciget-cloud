@@ -3,6 +3,8 @@
 -- pg_hba_sessions.conf must match here: with one more kind, extend each tre_s_ in this file, in
 -- reclaim_catalogs.sql and in who_changed() of server.sh. Which session did it is not certain: a change
 -- that is rolled back leaves no trace. No other role is touched.
+-- For run_sql() of server.sh: the file could be opened. Before every statement.
+\warn begun
 SET client_min_messages = error;
 SET statement_timeout = '5s';
 SET lock_timeout = '500ms';

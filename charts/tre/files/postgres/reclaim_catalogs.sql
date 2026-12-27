@@ -2,6 +2,8 @@
 -- this after end_sessions.sql. At any other time it ends every research session too. It fails when Postgres
 -- counts old versions in a table that is still large. A success does not say that none
 -- are left: the count is an estimate. server.sh looks at the size.
+-- For run_sql() of server.sh: the file could be opened. Before every statement.
+\warn begun
 \set catalogs `awk -f /opt/tre-postgres/list_catalogs.awk /opt/tre-postgres/shared_catalogs`
 \if :SHELL_ERROR
 DO $$ BEGIN RAISE EXCEPTION 'the list of the shared catalogs is not whole'; END $$;

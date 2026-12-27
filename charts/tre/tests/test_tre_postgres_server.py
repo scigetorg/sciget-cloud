@@ -43,10 +43,14 @@ fi
 all="$*"; file=${all##*/}
 echo "$file" >> "$STATE/ran"
 echo "$file ${PGOPTIONS:-in full}" >> "$STATE/options"
-[ ! -e "$STATE/$file-unreached" ] || { echo "psql: error: connection to server failed" >&2; exit 2; }
-[[ "$*" != *"--command=\\warn begun --file="* ]] || echo begun >&2
+# Each failure is in "failures" when nothing that the test does can change it any more.
+fail() { echo "$2" >&2; echo "$file" >> "$STATE/failures"; exit "$1"; }
+[ ! -e "$STATE/$file-unreached" ] || fail 2 "psql: error: connection to server failed"
 [[ "$*" == *--set=ON_ERROR_STOP=1* ]] || exit 9
-[ ! -e "$STATE/$file-fails" ] || { echo "ERROR: $file" >&2; exit 3; }
+[ -r "${all##*--file=}" ] || fail 1 "psql: error: ${all##*--file=}: No such file or directory"
+# As psql, which runs the commands in their order.
+[ "$(grep -v '^--' "${all##*--file=}" | head -n 1)" != '\\warn begun' ] || echo begun >&2
+[ ! -e "$STATE/$file-fails" ] || fail 3 "ERROR: $file"
 if [ -e "$STATE/$file-does" ]; then . "$STATE/$file-does"
 elif [ "$file" = reclaim_catalogs.sql ]; then echo 1 > "$STATE/given-back"; mv "$STATE/given-back" "$STATE/catalogs"; fi
 echo "$file" >> "$STATE/steps"
@@ -222,7 +226,7 @@ class ServerTest(unittest.TestCase):
 
     def start_open(self, base=1):
         """Start with this size after the cleanup, and wait until research sessions can log in. What was done until then is forgotten."""
-        for name in ("signals", "steps", "ran"):
+        for name in ("signals", "steps", "ran", "failures"):
             (self.state / name).unlink(missing_ok=True)
         does = self.state / "reclaim_catalogs.sql-does"
         does.write_text(f'echo {base} > "$STATE/given-back"; mv "$STATE/given-back" "$STATE/catalogs"\n')
@@ -332,6 +336,16 @@ class ServerTest(unittest.TestCase):
                 return
             time.sleep(0.05)
         self.fail(f"it did not clean up {count} times, but ran {self.ran()}")
+
+    def wait_for_failures(self, file, count):
+        """Return when this file has failed so often. Then the test can take the reason away for the next run,
+        which it cannot when the file has only begun."""
+        path = self.state / "failures"
+        for _ in range(400):
+            if path.exists() and path.read_text().split().count(file) >= count:
+                return
+            time.sleep(0.05)
+        self.fail(f"{file} did not fail {count} times")
 
     def wait_for_steps(self, wanted, count):
         """Return when this has been done so often, like "reclaim_catalogs.sql du", a cleanup and the look after it."""
@@ -467,7 +481,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(errors.count("Ended every research session"), 5, "the first is that of the start")
 
     def test_the_first_run_of_each_file_is_logged_in_full(self):
-        """Also when the file before it failed first. A run without a connection has not logged anything."""
+        """Also when the file before it failed first. A run without a connection, or without the file, has not logged anything."""
         self.script.write_text(self.script.read_text().replace("catalog_pause=60\n", "catalog_pause=1\n"))
         process = self.start_open()
         (self.state / "options").unlink()
@@ -475,24 +489,31 @@ class ServerTest(unittest.TestCase):
         for name in (f"{end}-fails", f"{reclaim}-unreached"):
             (self.state / name).touch()
         self.set_size(65)
-        self.wait_until_ran(end, end)
-        (self.state / f"{end}-fails").unlink()
-        self.wait_for_cleanups(1)
+        self.wait_for_failures(end, 2)
+        # As when the ConfigMap is replaced at this moment.
+        (self.scripts / reclaim).rename(self.state / "away")
         (self.state / f"{reclaim}-fails").touch()
+        (self.state / f"{end}-fails").unlink()
+        self.wait_for_failures(reclaim, 1)
         (self.state / f"{reclaim}-unreached").unlink()
-        self.wait_for_cleanups(3)
+        failed = (self.state / "failures").read_text().split().count(reclaim)
+        self.wait_for_failures(reclaim, failed + 2)
+        (self.state / "away").rename(self.scripts / reclaim)
+        failed = (self.state / "failures").read_text().split().count(reclaim)
+        self.wait_for_failures(reclaim, failed + 3)
         (self.state / f"{reclaim}-fails").unlink()
         self.wait_until_open()
         quiet = "-c log_statement=none -c auto_explain.log_min_duration=-1"
         runs = [run for run, _ in itertools.groupby((self.state / "options").read_text().splitlines())]
         self.assertEqual(runs, [f"{end} in full", f"{end} {quiet}", f"{reclaim} in full", f"{reclaim} {quiet}"])
-        self.assertEqual((self.state / "options").read_text().count(f"{reclaim} in full"), 2)
+        self.assertGreaterEqual((self.state / "options").read_text().count(f"{reclaim} in full"), 3, "without a connection, without the file, and with both")
         # The next cleanup is another one.
         (self.state / "options").unlink()
         self.catalogs(65)
         self.assertEqual((self.state / "options").read_text().splitlines(), [f"{end} in full", f"{reclaim} in full"])
         errors = self.stop(process)
         self.assertIn("nobody can log in until it succeeds: psql: error: connection to server failed", errors)
+        self.assertIn(f"nobody can log in until it succeeds: psql: error: {self.scripts / reclaim}: No such file or directory", errors)
         self.assertIn("nobody can log in until it succeeds: ERROR: reclaim_catalogs.sql", errors)
 
     def test_a_cleanup_that_leaves_the_space_has_failed(self):
