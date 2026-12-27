@@ -1000,8 +1000,9 @@ above. Then it:
 **If a step fails,** the container tries again after 1 second, then after 2, 4 and so on, up
 to 60. Each try has one line in the pod log. **Research sessions stay closed until the
 cleanup succeeds:** one that the hub starts meanwhile cannot connect, and can when the
-cleanup has succeeded. Step 1 is not repeated, unless it failed or the sessions were not shut
-out all the time.
+cleanup has succeeded. Step 1 is not repeated, unless it failed or a login showed that the
+sessions were not shut out. A role that the hub makes while step 1 itself still fails can be
+disabled by its next try, and the user then stops the session and starts it again.
 
 **If the sessions cannot be shut out, the server stops.** Each try of a cleanup first shows
 that Postgres refuses them. If a login does not show that, or the file with their rule cannot

@@ -175,11 +175,10 @@ look_at_door() {
 }
 
 # Shuts the door, and succeeds when a login shows it. Tries for door_limit, because each second with an open door
-# lets sessions in. The ones that are there must not write for longer meanwhile. Sets `moved` when it was not
-# so before.
+# lets sessions in. The ones that are there must not write for longer meanwhile. Empties `gone` when a login shows
+# that the door was open. No answer shows nothing, and is no reason to disable a role that the hub has just made.
 shut_door() {
   local removed until
-  moved=""
   now_cs
   until=$((REPLY + door_limit * 100))
   while true; do
@@ -189,10 +188,10 @@ shut_door() {
     look_at_door
     [ -z "$removed" ] || [ "$seen" != shut ] || return 0
     [ "$seen" != down ] || return 1
+    [ "$seen" != open ] || gone=""
     end_late_logins
     now_cs
     [ "$REPLY" -lt "$until" ] || return 1
-    moved=yes
     if ! kill -HUP "$server" 2>/dev/null; then
       seen=down
       return 1
@@ -282,13 +281,12 @@ clean_up() {
     say "$why, but no login shows that new research sessions are refused. So the server must stop"
     exit 1
   fi
-  [ -z "$moved" ] || gone=""
   # The statements of the first try are in the audit log. The same ones again would fill it.
   [ "$rest" -eq 1 ] || options="-c log_statement=none -c auto_explain.log_min_duration=-1"
   local -x PGOPTIONS=$options
   # Also at a start, when none is connected: this disables the roles, and the cleanup then takes the settings
-  # away that they had made. Or these would be in the base, and more with each restart. Once is enough while the
-  # door stays shut: a role that the hub makes later cannot have logged in.
+  # away that they had made. Or these would be in the base, and more with each restart. Once is enough until a
+  # login shows an open door: a role that the hub makes later cannot have logged in.
   if [ -z "$gone" ]; then
     if ! answer=$(run_sql end_sessions.sql "$sql_limit"); then
       failed="the research sessions could not all be ended: ${answer//$'\n'/ }"

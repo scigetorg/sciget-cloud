@@ -31,7 +31,7 @@ FAKES = {
     "psql": """#!/usr/bin/env bash
 if [[ "$*" == *user=tre_reader* ]]; then
   echo >> "$STATE/logins"
-  if [ -e "$STATE/no-answer" ]; then echo "timeout expired" >&2
+  if /usr/bin/rm "$STATE/one-timeout" 2>/dev/null || [ -e "$STATE/no-answer" ]; then echo "timeout expired" >&2
   elif [ -e "$STATE/hangs" ]; then exec /usr/bin/sleep 15 2>/dev/null
   elif [ -e "$STATE/recovers" ]; then echo "FATAL:  the database system is in recovery mode" >&2
   elif [ -e "$STATE/open" ]; then echo "fe_sendauth: no password supplied" >&2
@@ -720,10 +720,32 @@ class ServerTest(unittest.TestCase):
         (self.state / "reclaim_catalogs.sql-fails").touch()
         process = self.start()
         self.wait_for_cleanups(1)
+        self.ran()
         shutil.copy(self.scripts / "pg_hba_sessions.conf", self.state / "run")
         os.kill(int((self.state / "server_pid").read_text()), signal.SIGHUP)
         self.wait_for_steps("open", 1)
         self.wait_for_steps("shut", 1)
+        # Again, because somebody can have logged in.
+        self.wait_until_ran("end_sessions.sql", "reclaim_catalogs.sql")
+        self.stop(process)
+
+    def test_a_look_without_an_answer_disables_no_role(self):
+        """Not the one that the hub made after the sessions had ended. It can log in after the cleanup."""
+        process = self.start_open()
+        (self.state / "reclaim_catalogs.sql-fails").touch()
+        self.set_size(65)
+        self.wait_for_cleanups(1)
+        (self.state / "one-timeout").touch()
+        self.wait_for_cleanups(2)
+        self.assertFalse((self.state / "one-timeout").exists())
+        # Some in a row, and shorter than the limit.
+        (self.state / "no-answer").touch()
+        time.sleep(constant("door_limit") - 1)
+        (self.state / "no-answer").unlink()
+        self.wait_for_cleanups(3)
+        (self.state / "reclaim_catalogs.sql-fails").unlink()
+        self.wait_until_open()
+        self.assertEqual(self.ran(), ["end_sessions.sql"] + ["reclaim_catalogs.sql"] * 4)
         self.stop(process)
 
     def test_a_change_of_the_configmap_has_no_effect_before_a_restart(self):
