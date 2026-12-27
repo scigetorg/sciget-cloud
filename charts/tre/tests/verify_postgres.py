@@ -616,9 +616,6 @@ def is_address(text):
 
 def fill_the_audit_volume(server):
     """An open connection must end, and the server must stay down until there is room."""
-    def used():
-        return docker("exec", server.name, "df", "--output=pcent", "/var/log/tre-audit").split()[-1]
-
     def running():
         return docker("inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}", server.name).strip()
 
@@ -627,9 +624,11 @@ def fill_the_audit_volume(server):
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
     )  # fmt: skip
     time.sleep(1)
-    docker("exec", server.name, "bash", "-c",
-           "fallocate -l $(($(df --output=avail -B1 /var/log/tre-audit | tail -n 1) - (4 << 20))) /var/log/tre-audit/fill")
-    print("     audit volume at", used())
+    # In one command, because the server can stop the container just after it.
+    used = docker("exec", server.name, "bash", "-c",
+                  "fallocate -l $(($(df --output=avail -B1 /var/log/tre-audit | tail -n 1) - (4 << 20))) /var/log/tre-audit/fill"
+                  "; df --output=pcent /var/log/tre-audit").split()[-1]  # fmt: skip
+    print("     audit volume at", used)
     start = time.monotonic()
     while running() != "false 1" and time.monotonic() - start < 20:
         time.sleep(0.2)
