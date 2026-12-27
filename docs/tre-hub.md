@@ -1024,7 +1024,8 @@ that Postgres refuses them. If a login does not show that, or the file with thei
 be removed, the container ends the sessions that are there and tries again for 5 seconds.
 With the last answer that can take about 10. Then it logs `no login shows that new research
 sessions are refused. So the server must stop`, and stops, because there would be nothing to
-keep them out. Kubernetes starts it again, with the sessions shut out before Postgres runs. A
+keep them out. A load of the owner that runs then ends with the server, and must be started
+again. Kubernetes starts the server again, with the sessions shut out before Postgres runs. A
 server that is only starting, recovering or stopping lets nobody in, and is waited for.
 
 **If the watch over the catalogs itself ends,** for whatever reason, the container stops
