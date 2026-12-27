@@ -74,9 +74,10 @@ def postgres(image, passwords):
             docker("network", "create", run)
             for volume in (data, tls):
                 docker("volume", "create", volume)
-            # Small and separate, so that a test can fill it.
+            # Small and separate, so that a test can fill it. The attacks on the catalogs write whole
+            # statements there, faster on a faster host, and server.sh stops the server at 90%.
             docker("volume", "create", "--opt", "type=tmpfs", "--opt", "device=tmpfs",
-                   "--opt", "o=size=128m,uid=999,gid=999", audit)  # fmt: skip
+                   "--opt", "o=size=256m,uid=999,gid=999", audit)  # fmt: skip
             # Owned as fsGroup leaves a volume.
             docker("volume", "create", "--opt", "type=tmpfs", "--opt", "device=tmpfs",
                    "--opt", "o=size=64m,gid=999,mode=2775", temp)  # fmt: skip
@@ -105,6 +106,10 @@ def postgres(image, passwords):
                    "tre-postgres.tre-data.svc.cluster.local", *start)  # fmt: skip
             wait_until_ready(run)
             yield Server(run, run, files, log, data, temp, bootstrap, start)
+        except subprocess.CalledProcessError:
+            # Or nobody could see why, because the container goes away.
+            print(subprocess.run(["docker", "logs", "--tail", "20", run], text=True, check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout)
+            raise
         finally:
             for command in (["rm", "-f", run, f"{run}-hold"], ["volume", "rm", data, audit, temp, tls], ["network", "rm", run]):
                 subprocess.run(["docker", *command], capture_output=True, check=False)

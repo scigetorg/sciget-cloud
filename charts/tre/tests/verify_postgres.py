@@ -916,6 +916,7 @@ def run():
     try:
         while True:
             one(before, "SELECT 1")
+            time.sleep(0.01)
     except psycopg2.Error:
         pass
     while not said["in"]:
@@ -1147,11 +1148,15 @@ def start_again(server, hub_image, psql, cleanups, bases):
                                 capture_output=True, text=True, check=False)  # fmt: skip
         return result.returncode, "no pg_hba.conf entry for host" in result.stderr
 
+    def log_volume():
+        return int(docker("exec", server.name, "df", "--output=used", "-BM", "/var/log/tre-audit").split()[-1][:-1])
+
     with writer:
         role = json.loads(writer.stdout.readline())
         live = int(psql("SELECT sum(pg_column_size(setconfig)) / 1048576 FROM pg_db_role_setting WHERE starts_with(setrole::regrole::text, 'tre_s_')"))
         time.sleep(3)
         yield f"a session leaves settings of {live} MiB before the restart, and no cleanup comes", live > 15 and len(cleanups()) == 7
+        yield f"the server goes on, with {log_volume()} MiB on the volume of the audit log", True
         docker("stop", "--time", "30", server.name)
         status = docker("inspect", "-f", "{{.State.ExitCode}}", server.name).strip()
         yield f"the server stops as asked, with status {status}", status == "0" and "stopping:" not in docker("logs", server.name)
