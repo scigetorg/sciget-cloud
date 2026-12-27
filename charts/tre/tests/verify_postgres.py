@@ -1291,6 +1291,20 @@ def start_again(server, hub_image, psql, cleanups, bases):
     text = "".join("ox"[not one] for one in alive).lstrip("x")
     yield f"the probe of liveness does not fail three times in a row during that start: {text}", "o" in text and "xxx" not in text
 
+    # Postgres keeps its open rules when it cannot load new ones, so nothing would keep the sessions out.
+    docker("exec", server.name, "bash", "-c", "echo broken >> /var/run/postgresql/pg_hba.conf")
+    opened = len(bases())
+    grow = f"DO $$ BEGIN PERFORM {value}; FOR n IN 1..30 LOOP ALTER ROLE kept_1 SET search_path FROM CURRENT; END LOOP; END $$"
+    subprocess.run(["docker", "exec", server.name, "psql", "-qU", "postgres", "-d", "tre", "-c", grow], capture_output=True, check=False)
+    began = time.monotonic()
+    status = docker("wait", server.name, timeout=60).strip()
+    log = docker("logs", "--tail", "200", server.name)
+    yield f"a server that cannot shut the sessions out stops, {time.monotonic() - began:.0f} s after the growth, with status {status}", (
+        status == "1" and "no login shows that new research sessions are refused. So the server must stop" in log)  # fmt: skip
+    docker("start", server.name)
+    wait_until_ready(server.name)
+    yield "and starts again with the same base", next_base(opened) == kept
+
     # As when the pod has the scripts of this chart, and still the rules of the one before.
     rules.write_text(earlier)
     docker("stop", server.name)
