@@ -17,10 +17,14 @@ With --page it is also logged in on the page of the airlock, as the three people
 see live_page.py.
 
 A check prints `ok` only when it saw what it claims. When it cannot see it, it
-prints FAIL, or SKIP with the reason. When a control fails, such as the probe that
-has to reach the database, the checks that rest on it print no `ok`. A check that
-cannot run ends its section with a FAIL, and the next section runs.
-Exit status: 0 all passed, 1 a check failed, 2 the script could not start.
+prints FAIL; or NOT SHOWN, when another run could show what the contract asks for;
+or SKIP, when this cluster has no such thing, --slow is missing, or a control has
+failed, such as the probe that has to reach the database. A check that cannot run
+ends its section with a FAIL, and the next section runs.
+The result begins with STOPPED when nothing more could be sent safely. It is
+FAILED with a FAIL or with something left TO DO BY HAND, else INCOMPLETE with a
+NOT SHOWN, and else OK, also with a SKIP. Each NOT SHOWN is listed below it.
+Exit status: 0 for OK alone, 1 for FAILED and INCOMPLETE, 2 the script could not start, 128 and its number after a signal.
 
 The file has these parts, in this order: the contract, the programs that run in
 the cluster, reporting, kubectl and parsing, what the network sweep tries, the
@@ -547,8 +551,10 @@ class Unsafe(Exception):
     - test 7: something of a run is in the log of its container, in an event or in the log store, or the log of the page or of
       the Ingress has a login or a form token. Then each request after that would write down one more.
     - with --page: a view that the page opened is not on record for the export and the person that asked for it. Then a
-      decision with it could be about the export of somebody else. (That the page is on the host which the hub names comes
-      before the first request with a login.)
+      decision with it could be about the export of somebody else.
+    - with --page: the hub or the page has another host in its configuration than these tests know. It is looked at before each
+      request with a login, which would otherwise go to that host.
+    - with --page: the page told somebody what they must not see, in any of its answers. No later answer takes that back.
 
     The others are not, for one of these reasons:
 
@@ -610,7 +616,7 @@ class Report:
         self._print(f"SKIP ({reason}): {what}")
 
     def leave_unseen(self, what, why):
-        """The contract asks for this, and nothing here shows it. It is no failure of what is tested, and it does not pass."""
+        """The contract asks for this, and this run does not show it, though another one could. It is no failure of what is tested, and it does not pass."""
         self.not_shown.append(what)
         self._print(f"NOT SHOWN ({why}): {what}")
 
@@ -1428,13 +1434,14 @@ def check_issued_while_restricted(report, outside):
     served = outside.certificate()
     asked = [timestamp(request["metadata"]["creationTimestamp"]) for request in get("certificaterequests.cert-manager.io", "-n", "tre-airlock")
              if (chain := (request.get("status") or {}).get("certificate")) and first_certificate(base64.b64decode(chain).decode()) == served]  # fmt: skip
-    since, made = label_since(namespace, ENFORCE), timestamp(namespace["metadata"]["creationTimestamp"])
+    since = label_since(namespace, ENFORCE)
     again = "Renew the certificate airlock-web-tls with cmctl, and run this again"
     if not asked:
         report.leave_unseen(what, f"cert-manager has no request with that certificate. {again}")
     elif since is None:
         report.leave_unseen(what, "the API server does not say since when the namespace has the label")
-    elif since < min(asked) or since == made:
+    elif since < min(asked):
+        # The times are whole seconds, so two that are equal do not say which came first.
         report.check(what, True)
     else:
         report.leave_unseen(what, f"it was asked for at {min(asked):%Y-%m-%d %H:%M:%S} UTC, and the label is known to be there only since {since:%Y-%m-%d %H:%M:%S}. {again}")
@@ -1594,7 +1601,7 @@ def check_log_pipeline(report, pods):
     report.check(f"{what} ({running} running)", not untied, untied)
     what = "each running Alloy started after the last change of its configuration"
     if old:
-        report.skip(what, f"not known for {', '.join(old)}; restart them, as in docs/tre-hub.md, Enable the hub, step 2")
+        report.leave_unseen(what, f"not known for {', '.join(old)}; restart them, as in docs/tre-hub.md, Enable the hub, step 2")
     else:
         report.check(what, True, unless=unless)
 
@@ -1981,7 +1988,7 @@ def check_submission(report, session, marker, user=None, other=None):
     if not may_use_the_budget:
         why = "the airlock drains, so nothing sets the budget back" if known else "whether the airlock drains is not known"
         for whose, what in itertools.product(submitters, of_the_budget):
-            report.skip(f"refused: {whose} may not {what}", why)
+            report.leave_unseen(f"refused: {whose} may not {what}", why)
         report.skip("the session inserts into airlock.submission", why)
         report.skip("the budget of submissions is used up, and is back within two minutes", why)
         return False
@@ -2257,12 +2264,11 @@ def main():
             report.secrets |= {session.env["PGPASSWORD"]} if session.env.get("PGPASSWORD") else set()
 
     page = (config.get("airlock") or {}).get("domain")
-    prepared = before_the_airlock(report, session, args, pods, page) if args.airlock else None
-    if args.airlock and not prepared:
-        print("\nNothing was changed, and no other check ran: the state is not the one that the tests of --airlock need. The failed checks above say why.")
-        return report.finish()
-
     try:
+        prepared = before_the_airlock(report, session, args, pods, page) if args.airlock else None
+        if args.airlock and not prepared:
+            print("\nNothing was changed, and no other check ran: the state is not the one that the tests of --airlock need. The failed checks above say why.")
+            return report.finish()
         run_checks(report, args, session, prepared, config, pods, marker, page)
     except Unsafe:
         print("\nThe checks end here.")
@@ -2271,8 +2277,10 @@ def main():
     print("\nLeft to do by hand")
     if not args.slow:
         report.skip("a statement past the limit is cancelled (docs/tre-hub.md, test 6)", "run with --slow")
+    if page and not args.airlock:
+        report.leave_unseen("what a run and its logs may show and reach (docs/tre-airlock.md, tests 2, 4 to 8 and 14 to 17)", "run with --airlock and --page")
     if page and not args.page:
-        report.skip("what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 9 to 11 and 13)", "run with --airlock and --page")
+        report.leave_unseen("what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 9 to 11 and 13)", "run with --airlock and --page")
     for where, what in MANUAL:
         report.leave(what, where)
     return report.finish()

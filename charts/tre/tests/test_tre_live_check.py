@@ -2,6 +2,7 @@
 import contextlib
 import functools
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -92,6 +93,17 @@ class ReportTest(unittest.TestCase):
         status, out = printed(report.finish)
         self.assertEqual(status, 1)
         self.assertTrue("FAILED: 1 of 2 checks" in out and "  not shown: the certificate\n" in out and "INCOMPLETE" not in out)
+
+    def test_the_result_of_each_mix(self):
+        """As docs/tre-hub.md, "Check a deployment", has it: the first line that fits, and the exit status."""
+        failed, by_hand, unseen, skipped = (lambda r: r.check("a", False)), (lambda r: r.leave_behind("b")), (lambda r: r.leave_unseen("c", "d")), (lambda r: r.skip("e"))
+        for kinds in itertools.product((False, True), repeat=4):
+            report = Report()
+            printed(lambda: [add(report) for add, there in zip((failed, by_hand, unseen, skipped), kinds) if there])
+            status, out = printed(report.finish)
+            wanted = ("FAILED", 1) if kinds[0] or kinds[1] else ("INCOMPLETE", 1) if kinds[2] else ("OK", 0)
+            [result] = re.findall("^(FAILED|INCOMPLETE|OK): ", out, re.M)
+            self.assertEqual((result, status, "  not shown: c\n" in out), (*wanted, kinds[2]), kinds)
 
     def test_a_good_result_without_its_control_is_skipped_and_a_bad_one_still_fails(self):
         report = Report()
@@ -813,6 +825,10 @@ def inserts(answers, **more):
     return change
 
 
+# What a run without options leaves open while the airlock is on.
+OPTIONS = [f"NOT SHOWN (run with --airlock and --page): {what}" for what in (
+    "what a run and its logs may show and reach (docs/tre-airlock.md, tests 2, 4 to 8 and 14 to 17)",
+    "what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 9 to 11 and 13)")]
 SUBMITS, RIGHTS, DRAIN = "the session inserts into airlock.submission", "the session may insert three columns", "the controller is told once whether to drain"
 NEXT_FAILS, BACK = "after the budget is used up with undone inserts, the next one fails", "and it works again within two minutes"
 USED_UP = {"error": "ERROR:  2200H: nextval: reached maximum value", "status": 0, "out": ""}
@@ -920,7 +936,8 @@ class ClusterTest(unittest.TestCase):
         """Test 3 of docs/tre-airlock.md, and what the airlock adds to the checks of the hub."""
         status, lines = self.check(enabled=True)
         self.assertEqual([line for line in lines if line.startswith("FAIL")], [])
-        self.assertEqual(status, 0)
+        # What only --airlock and --page can show is not shown, and nothing else.
+        self.assertEqual((status, [line for line in lines if line.startswith("NOT SHOWN")]), (1, OPTIONS))
         for line in ("ok   the role can write to no schema and to no table but airlock.submission", "ok   the session inserts into airlock.submission",
                      "ok   after the budget is used up with undone inserts, the next one fails", "ok   and it works again within two minutes (61 s)",
                      f"ok   {DRAIN}", f"ok   {RIGHTS} of airlock.submission, and has no other right in the schema"):  # fmt: skip
@@ -956,6 +973,7 @@ class ClusterTest(unittest.TestCase):
             ("the request is gone", lambda c: c.objects["certificaterequests"].pop(0), "cert-manager has no request with that certificate"),
             ("it was asked for before the label", label_came_later, "it was asked for at "),
             ("in the same second", lambda c: namespace(c)["managedFields"][0].update(time=fake_cluster.when(fake_cluster.CREATED - 7000)), "it was asked for at "),
+            ("in the second in which the namespace was made", lambda c: c.objects["certificaterequests"][0]["metadata"].update(creationTimestamp=namespace(c)["creationTimestamp"]), "it was asked for at "),
             ("nobody says who set the label", lambda c: namespace(c).pop("managedFields"), "the API server does not say since when"),
             ("another label only", lambda c: namespace(c)["managedFields"].pop(0), "the API server does not say since when"),
         ):  # fmt: skip
@@ -964,9 +982,9 @@ class ClusterTest(unittest.TestCase):
                 self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (1, []))
                 self.assertEqual([line.startswith(f"NOT SHOWN ({reason}") for line in lines if line.endswith(ISSUED) and "NOT SHOWN" in line], [True], lines)
                 self.assertNotIn(f"ok   {ISSUED}", lines)
-        for change in (lambda c: None, two_writers, lambda c: c.objects["certificaterequests"][0]["metadata"].update(creationTimestamp=fake_cluster.when(fake_cluster.CREATED - 7200))):
-            status, lines = self.check(change, enabled=True)
-            self.assertEqual((status, lines.count(f"ok   {ISSUED}")), (0, 1))
+        for change in (lambda c: None, two_writers):
+            _, lines = self.check(change, enabled=True)
+            self.assertEqual((lines.count(f"ok   {ISSUED}"), [line for line in lines if line.startswith("NOT SHOWN")]), (1, OPTIONS))
 
     def test_nothing_that_could_change_the_budget_is_sent_unless_the_airlock_works(self):
         """Also with rights that the session should not have: a rollback undoes neither an attempt nor a reset."""
@@ -1001,15 +1019,16 @@ class ClusterTest(unittest.TestCase):
                     # The rest is asked all the same.
                     self.assertGreater(len(statements), 5)
                     self.assertFalse([line for line in lines if line.startswith(f"FAIL {RIGHTS}")])
-                    self.assertEqual(status, int(bool(changes)))
-                    for skipped in (SUBMITS, "the budget of submissions is used up, and is back within two minutes",
-                                    *(f"refused: the session may not {it}" for it in ("get the id back", "set id", "set session_role", "set submitted_at", "set the budget back"))):  # fmt: skip
-                        self.assertIn(f"SKIP ({why}): {skipped}", lines)
+                    self.assertEqual((status, bool([line for line in lines if line.startswith("FAIL")])), (1, bool(changes)))
+                    # That something works can be left out, and that something is refused cannot.
+                    for word, skipped in (("SKIP", SUBMITS), ("SKIP", "the budget of submissions is used up, and is back within two minutes"),
+                                          *(("NOT SHOWN", f"refused: the session may not {it}") for it in ("get the id back", "set id", "set session_role", "set submitted_at", "set the budget back"))):  # fmt: skip
+                        self.assertIn(f"{word} ({why}): {skipped}", lines)
                         self.assertFalse([line for line in lines if line.startswith(f"ok   {skipped}")])
 
     def test_a_budget_that_was_used_up_before_proves_nothing_until_an_insert_works(self):
-        status, lines = self.check(inserts({}, **SPENT), enabled=True)
-        self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (0, []))
+        _, lines = self.check(inserts({}, **SPENT), enabled=True)
+        self.assertEqual([line for line in lines if line.startswith(("FAIL", "NOT SHOWN"))], OPTIONS)
         first = next(i for i, line in enumerate(lines) if line.startswith("SKIP (inconclusive: the budget was used up before this check"))
         self.assertLess(first, lines.index(f"ok   {SUBMITS}"))
         # And where it does not come back, no insert is called a good one.
@@ -1018,8 +1037,8 @@ class ClusterTest(unittest.TestCase):
 
     def test_the_budget_may_come_back_while_it_is_used_up(self):
         """Between the batch and the insert after it, so the insert works, and the script tries again."""
-        status, lines = self.check(inserts({3: {"status": 0, "out": "", "error": ""}}), enabled=True)
-        self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (0, []))
+        _, lines = self.check(inserts({3: {"status": 0, "out": "", "error": ""}}), enabled=True)
+        self.assertEqual([line for line in lines if line.startswith(("FAIL", "NOT SHOWN"))], OPTIONS)
 
     def test_a_submission_that_is_kept_is_a_failure(self):
         sql = live_check.Session.sql
@@ -1061,12 +1080,16 @@ class ClusterTest(unittest.TestCase):
             new["status"] = {"phase": "Pending"}
             cluster.objects["pods"].append(new)
 
+        def old_alloy(cluster):
+            status_of(cluster.alloy, "alloy")["state"]["running"].update(startedAt="2020-01-01T00:00:00Z")
+
+        # A restart shows it, so it is no matter of this cluster.
+        status, lines = self.check(old_alloy)
+        self.assertEqual((status, [line.partition(";")[0] for line in lines if line.startswith(("FAIL", "NOT SHOWN"))]), (1, ["NOT SHOWN (not known for monitoring/monitoring-alloy-1/alloy"]))
         for change, reason, what in (
             (no_policy_status(), "Cilium publishes no status", "Cilium accepts all of these policies"),
             (lambda c: c.web.update({("http", "GET", "/"): live_check.NoConnection("port 80 does not answer")}),
              "port 80 does not answer from here", "plain HTTP serves nothing"),
-            (lambda c: status_of(c.alloy, "alloy")["state"]["running"].update(startedAt="2020-01-01T00:00:00Z"),
-             "not known for monitoring/monitoring-alloy-1/alloy", "each running Alloy started after"),
             (lambda c: c.objects["pods"].remove(c.alloy), "no running container has an image named alloy", TIED),
             (another_session, "not read: they are of other researchers", "the password is in no log of the 1 other sessions"),
             (restarted, "removed by the kubelet", "the password is in no log of tre/proxy-1/chp before its restart"),

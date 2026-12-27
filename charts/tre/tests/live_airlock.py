@@ -17,8 +17,8 @@ They change a hub that is in use, so:
   none that disrupts the hub. Only what the cluster does not have (`lacks`) keeps no other section;
 - after a check that says that what these tests send could get into other hands, nothing more is sent at all
   (`unsafe`, and live_check.Unsafe has the list). What was changed is undone, and the first line of the result says it;
-- what a test needs and does not find here is a failure. No part of these tests is skipped, but for the log of
-  an Ingress that writes none;
+- what a test needs and does not find here is a failure. Only what the log of the Ingress lacks is NOT SHOWN, and
+  what comes after a failure is skipped;
 - what they print has no password, code or output in it (safe.py).
 
 `Airlock` is all that this file does with the cluster. The checks come after it, in the order in
@@ -582,6 +582,11 @@ class Airlock:
         """{domain, allowedUsers, reviewers, records}, as the page has them."""
         return json.loads(get("configmaps", "airlock-web", "-n", "tre-airlock")["data"]["config.json"])
 
+    def hosts(self):
+        """The hosts of the page in the configuration of the hub and in that of the page, as they are now. It is one when the two agree."""
+        hub = json.loads(get("configmaps", "tre-hub", "-n", "tre")["data"]["config.json"])
+        return {(hub.get("airlock") or {}).get("domain"), self.page_settings()["domain"]}
+
     def page_pods(self):
         return [pod["metadata"]["name"] for pod in get("pods", "-n", "tre-airlock", "-l", "app=airlock-web")]
 
@@ -607,6 +612,17 @@ class Airlock:
     def into_the_hour(self):
         """How many seconds of this hour are over, by the clock of the records."""
         return float(one_of("records", "SELECT extract(epoch FROM clock_timestamp() - date_trunc('hour', clock_timestamp(), 'UTC'))"))
+
+    def this_hour(self):
+        """When the hour of now began, in seconds, by the same clock."""
+        return float(one_of("records", "SELECT extract(epoch FROM date_trunc('hour', clock_timestamp(), 'UTC'))"))
+
+    def files_of(self, names):
+        """{the id of an export: {name: bytes} of its outputs}, for those of these ids that have any on record."""
+        found = {}
+        for row in rows_of("records", "SELECT export_id, name, encode(content, 'hex') AS content FROM airlock.output WHERE export_id IN (" + ", ".join(quoted(name) for name in sorted(names)) + ")"):
+            found.setdefault(row["export_id"], {})[row["name"]] = bytes.fromhex(row["content"])
+        return found
 
     def ids(self, exports):
         """{the id of each of these exports that is on record}"""
@@ -1839,23 +1855,51 @@ PAGE_LINES = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} (?:INFO|WARNING|E
                         r"|(?:request failed|no answer of the database|the hub did not say who this is): [A-Z]+ [!->@-~]+ error=\w+|[\w.]+ \w+:\d+ \w+(?: error)?)", re.ASCII)  # fmt: skip
 
 
+def requests_in(log):
+    """{(method, path without its query, status)} of the requests in an access log of Traefik, in its common form or as JSON."""
+    found = set()
+    for line in log.splitlines():
+        if line.lstrip().startswith("{"):
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            method, path, status = (entry.get(name) for name in ("RequestMethod", "RequestPath", "DownstreamStatus"))
+        elif request := re.search(r'"([A-Z]+) (\S+) HTTP/[0-9.]+" (\d{3})\b', line):
+            method, path, status = request.groups()
+        else:
+            continue
+        found.add((method, str(path).partition("?")[0], str(status)))
+    return found
+
+
 def check_page_logs(test, kept, people=None):
     """What the page and the Ingress write down of requests. One of these tests own is the sign that the log of the page has them.
 
     For the Ingress the signs are the requests with which `people` read exports: it could write down some answers and not others.
+    A log is read again until it has the signs. What an earlier part of it had counts, also when it is gone from the next one.
     """
     report, airlock = test.report, test.airlock
+    no_login = "no cookie, no form token and no password of these tests is in the log of {}"
 
-    def has_no_login(whose, text):
-        """Before anything else of this log, and before any other request with a login."""
-        report.check(f"no cookie, no form token and no password of these tests is in the log of {whose}", not any(secret in text for secret in report.secrets), unsafe=True)
+    def look_for_a_login(whose, text):
+        """Before anything else of this text, and before any other request with a login. That it finds none shows nothing yet: the text may lack the requests."""
+        if any(secret in text for secret in report.secrets):
+            report.check(no_login.format(whose), False, unsafe=True)
 
     path, query = f"/live-check-{secrets.token_hex(8)}", f"tre-live-check-{secrets.token_hex(8)}"
     status, _ = live_check.Outside(airlock.page_settings()["domain"]).ask(f"{path}?q={query}")
     report.check("the page answers a request for a path that it does not have", status == 404, status)
-    test.until("the page has written down that request", lambda: any(path in line for line in airlock.page_log()))
-    lines = airlock.page_log()
-    has_no_login("the page", "\n".join(lines))
+    lines = {}  # In their order, each once.
+
+    def of_the_page():
+        new = airlock.page_log()
+        look_for_a_login("the page", "\n".join(new))
+        lines.update(dict.fromkeys(new))
+        return any(path in line for line in new)
+
+    test.until("the page has written down that request", of_the_page)
+    report.check(no_login.format("the page"), True)
     other = [line for line in lines if not PAGE_LINES.fullmatch(line)]
     report.check("the log of the page has method, path and status of a request, and no line of another form", not other, len(other), other[:3])
     opened = people.opened if people else {}
@@ -1864,27 +1908,50 @@ def check_page_logs(test, kept, people=None):
     texts = [query, *files, *(export.marker for export in test.exports)]
     report.check("and no query, no name of a file and nothing of a program", not any(text in line for line in lines for text in texts))
 
-    log = ""
+    reads, named, written = 0, set(), set()
 
     def of_the_ingress():
-        nonlocal log
+        nonlocal reads
         log = airlock.ingress_log(time.monotonic() - test.began + CLOCKS)
-        return all(sign in log for sign in (path, *opened))
+        reads += 1
+        look_for_a_login("the Ingress", log)
+        named.update(name for name in files if name in log)
+        written.update(requests_in(log))
+        return has(path, "404") and all(map(was_read, opened))
 
-    test.in_time("the Ingress has written them down", of_the_ingress, SOON / 3)
-    has_no_login("the Ingress", log)
+    def has(path, status):
+        return ("GET", path, status) in written
+
+    def was_read(view):
+        """Only the answer with the bundle counts. Its id is in other requests too."""
+        return has(f"/views/{view}", "200")
+
+    problem = ""
+    try:
+        test.until("the Ingress has written them down", of_the_ingress, SOON / 3)
+    except Late as error:
+        problem = str(error)
     what = "the log of the Ingress has the requests with which exports were read, and no name of a file of them"
-    named, missing = [name for name in files if name in log], [view for view in opened if view not in log]
+    whole = what, no_login.format("the Ingress")
+    there, missing = ([view for view in opened if bool(was_read(view)) is is_there] for is_there in (True, False))
+    has_all = opened and not missing
     if named:
         # Whatever else is missing in it.
         report.check(what, False, len(named), len(files))
-    elif not people:
-        report.skip(f"{what} (test 7 of docs/tre-airlock.md)", "run with --page: nobody read one")
-    elif missing or not opened:
-        report.leave_unseen(f"{what} (test 7 of docs/tre-airlock.md)", f"no name is in it, but it lacks {len(missing)} of the {len(opened)} views that these tests opened, and has"
-                            f" {'a' if path in log else 'no'} line for a path that the page does not have. So it does not have every request, and a name may have been in one of the others")  # fmt: skip
-    else:
+    elif has_all:
         report.check(what, True)
+    elif reads:
+        report.leave_unseen(f"{what} (test 7 of docs/tre-airlock.md)", (
+            f"no name is in it, but it does not have GET with status 200 for {len(missing)} of the {len(opened)} views that these tests opened: {', '.join(missing)}. It has {', '.join(there) or 'none'}"
+            if opened else "run with --page: nobody read one") + f", and {'a' if has(path, '404') else 'no'} line for a path that the page does not have")  # fmt: skip
+    if not reads:
+        # Nothing was looked at.
+        for each in whole[bool(named):]:
+            report.check(each, False, safe.Plain(problem))
+    elif has_all or not opened and has(path, "404"):
+        report.check(whole[1], True)
+    else:
+        report.leave_unseen(f"{whole[1]} (test 7 of docs/tre-airlock.md)", "none is in what it has, but it lacks requests of these tests, as above")
 
 
 def ask_operator(text):

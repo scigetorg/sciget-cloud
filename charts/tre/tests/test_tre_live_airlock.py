@@ -1063,6 +1063,8 @@ UNSAFE = {
 UNSAFE_OFF = {"only the last run has another address"}
 STOPPED = "STOPPED, and nothing more was sent, because this is not so: "
 INGRESS = "the log of the Ingress has the requests with which exports were read, and no name of a file of them (test 7 of docs/tre-airlock.md)"
+WITHOUT_PAGE = [f"NOT SHOWN (run with --page: nobody read one, and a line for a path that the page does not have): {INGRESS}",
+                "NOT SHOWN (run with --airlock and --page): what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 9 to 11 and 13)"]
 # Those that only say what is there to look at. test_tre_live_check.py has them.
 THERE = {"the user has a running session", "the other user has a running session too", "the airlock is on"}
 # Every check there is, and those of --turn-off. verify_airlock_controller.py expects the same.
@@ -1140,11 +1142,17 @@ class Base(unittest.TestCase):
                                                      "check_submission", "check_password", "check_storage")}  # fmt: skip
             with mock.patch.multiple(live_check, **others), mock.patch.object(live_airlock, "Airlock", lambda: made), \
                     mock.patch.object(live_airlock, "ask_operator", made.sync), \
-                    mock.patch.object(live_page.Visitor, "request", lambda visitor, method, path, headers=None, body=None: made.page.request(visitor.cookie, method, path, headers or {}, body)), \
+                    mock.patch.object(live_page.Visitor, "send", lambda visitor, method, path, headers, body: made.page.request(visitor.cookie, method, path, headers or {}, body)), \
                     mock.patch.object(live_check, "main", ends_with_a_status(live_check.main)):  # fmt: skip
                 status, out = cluster.check(live_check, "--airlock", second_person, *options)
         without(self, out, SECRETS)
         return status, out.splitlines(), made
+
+
+def but_for_the_people(status, lines):
+    """The exit status, or 0 when nothing failed and all that is not shown is what only --page can show."""
+    open_ones = [line for line in lines if line.startswith(("FAIL", BY_HAND, STOPPED, "NOT SHOWN"))]
+    return 0 if (status, open_ones) == (1, WITHOUT_PAGE) else status
 
 
 class LiveAirlockTest(Base):
@@ -1158,13 +1166,13 @@ class LiveAirlockTest(Base):
         for options, exports, checks in ((), (10, 8), CHECKS), (("--turn-off",), (10, 9), CHECKS | CHECKS_OFF):
             status, lines, airlock = self.check(lambda _: None, *options)
             self.assertEqual([line for line in lines if line.startswith(("FAIL", BY_HAND))], [])
-            self.assertEqual(status, 0)
             people = [run["person"] for run in airlock.exports.values()]
             self.assertEqual((people.count(fake_cluster.USER), people.count(SECOND)), exports)
             # Each check there is, once, and no other one. So one that is gone or new is seen here, and none of them can only pass.
             self.assertEqual(sorted(named(lines, "ok   ")), sorted(checks | THERE))
-            self.assertEqual([line for line in lines if line.startswith("SKIP") and "manual" not in line and "--slow" not in line],
-                             [f"SKIP (run with --page: nobody read one): {INGRESS}", "SKIP (run with --airlock and --page): what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 9 to 11 and 13)"])
+            self.assertEqual([line for line in lines if line.startswith("SKIP") and "manual" not in line and "--slow" not in line], [])
+            # Without the three people, what the contract asks of them does not pass.
+            self.assertEqual((status, [line for line in lines if line.startswith("NOT SHOWN")]), (1, WITHOUT_PAGE))
             # Test 8: which file was submitted for which line of the output, and what became of it. Another file can fail for the same reason.
             self.assertEqual([(json.loads(run["given"]), run["reason"]) for run in airlock.exports.values() if run["what"] == "LEAVES"], [(given, reason) for _, reason, given in LEFT])
             self.assertEqual([name for name in named(lines, "ok   ") if name.endswith(", and there is no bundle")], [f"{what} fails with {reason}, and there is no bundle" for what, reason, _ in LEFT])
@@ -1358,7 +1366,7 @@ class LiveAirlockTest(Base):
                     self.is_as_before(airlock)
                     self.assertFalse([line for line in lines if line.startswith(BY_HAND)])
                     # What did not begin at all is a failure, and the rest is nothing that the airlock did wrong.
-                    self.assertEqual(status, int((name, after) in (("open_load", False), ("hold_finish", False), ("hold_finish", True), ("close_load", False))))
+                    self.assertEqual(but_for_the_people(status, lines), int((name, after) in (("open_load", False), ("hold_finish", False), ("hold_finish", True), ("close_load", False))))
                     self.assertLessEqual(len(airlock.generations), 2)
 
     def test_after_each_failure_everything_is_undone_and_nothing_begins(self):
@@ -1386,7 +1394,7 @@ class LiveAirlockTest(Base):
                     status, lines, _ = self.check(change)
                     self.assertEqual(status, 1)
                     result = lines[lines.index("Left to do by hand"):]
-                    first = next(line for line in result[1:] if line and not line.startswith("SKIP"))
+                    first = next(line for line in result[1:] if line and not line.startswith(("SKIP", "NOT SHOWN")))
                     self.assertTrue(first.startswith(BY_HAND + begin))
                     # And at once as well.
                     self.assertEqual(lines.count(first), 2)
@@ -1476,10 +1484,10 @@ class LiveAirlockTest(Base):
             airlock.seconds, airlock.store_takes, now = 4 * 3600, 20, airlock.now
             airlock.now = lambda: moments.append(now()) or moments[-1]
 
-        status, _, airlock = self.check(long)
+        status, lines, airlock = self.check(long)
         windows = [{(begin, end) for query, begin, end in airlock.asked_store if query.startswith(start)} for start in ('{namespace=~"tre-run|tre-airlock"}', '{namespace=~".+"} |= "')]
         [one], [other] = windows
-        self.assertEqual((status, one), (0, other))
+        self.assertEqual((but_for_the_people(status, lines), one), (0, other))
         self.assertGreater(one[1] - one[0], 4 * 3600 + 120)
         # With a margin on both sides of what the clock said before the submission and after the last arrival.
         self.assertEqual((one[0] + 60, one[1] - 60), (moments[0], moments[-1]))
@@ -1498,7 +1506,7 @@ class LiveAirlockTest(Base):
 
             airlock.jobs_changed = jobs_changed
 
-        self.assertEqual(self.check(ends_early)[0], 0)
+        self.assertEqual(but_for_the_people(*self.check(ends_early)[:2]), 0)
         change, name = BROKEN["a second Job for a moment"]
         status, lines, _ = self.check(lambda airlock: (change(airlock), ends_early(airlock)))
         self.assertEqual((status, name in named(lines, "FAIL ")), (1, True))
@@ -1510,8 +1518,8 @@ class LiveAirlockTest(Base):
 
     def test_between_two_statements_nothing_is_decided(self):
         """The fake has such a gap every 600 seconds. Here a look comes in each of them, and in one just after the limit."""
-        for seconds, status in ((1800, 0), (1799, 0), (1801, 0), (2400, 0)):
-            self.assertEqual(self.check(value(seconds=seconds, lingers=8))[0], status, seconds)
+        for seconds in (1800, 1799, 1801, 2400):
+            self.assertEqual(but_for_the_people(*self.check(value(seconds=seconds, lingers=8))[:2]), 0, seconds)
         # But a program that stops long before is none that shows the limit.
         status, lines, _ = self.check(value(lingers=-100))
         self.assertEqual(status, 1)
@@ -1537,7 +1545,7 @@ class LiveAirlockTest(Base):
 
             airlock.pods_of = pods_of
 
-        self.assertEqual(self.check(change)[0], 0)
+        self.assertEqual(but_for_the_people(*self.check(change)[:2]), 0)
 
     def test_a_load_of_somebody_else_is_left_alone(self):
         """It was opened after the state was read."""
@@ -1557,7 +1565,7 @@ class LiveAirlockTest(Base):
         self.assertFalse(airlock.generations[-1]["closed"])
         # And the operator hears of it first.
         result = lines[lines.index("Left to do by hand"):]
-        first = next(line for line in result[1:] if line and not line.startswith("SKIP"))
+        first = next(line for line in result[1:] if line and not line.startswith(("SKIP", "NOT SHOWN")))
         self.assertEqual(first, BY_HAND + "Generation 2 of the data is not sealed, so no export starts. These tests did not open it, and leave it alone")
 
     def test_nor_when_the_reply_of_the_own_request_is_lost(self):
@@ -1577,7 +1585,7 @@ class LiveAirlockTest(Base):
         self.assertFalse([call for call in airlock.calls if call in ("close", "restart")])
         self.assertEqual((airlock.generations[-1]["closed"], len(airlock.generations)), (False, 2))
         result = lines[lines.index("Left to do by hand"):]
-        first = next(line for line in result[1:] if line and not line.startswith("SKIP"))
+        first = next(line for line in result[1:] if line and not line.startswith(("SKIP", "NOT SHOWN")))
         self.assertTrue(first.startswith(BY_HAND + "A load is not sealed, so no export starts. If somebody else is loading data, leave it to them."))
 
     def test_a_load_that_somebody_opens_after_the_own_one(self):
@@ -1677,8 +1685,8 @@ class SubmitterTest(unittest.TestCase):
 
     def test_two_sessions_that_may_submit_and_nothing_else(self):
         status, lines, cluster, programs, _ = self.check()
-        self.assertEqual(sum(line.startswith("FAIL") for line in lines), 0)
-        self.assertEqual((status, programs), (0, 1))
+        # The programs do not begin here, and with them nothing is looked for in the log of the Ingress.
+        self.assertEqual((status, [line for line in lines if line.startswith(("FAIL", "NOT SHOWN"))], programs), (1, WITHOUT_PAGE[1:], 1))
         for who in ("the session", "the other session"):
             self.assertEqual(sum(line.startswith(f"ok   refused: {who} may not ") for line in lines), 13)
             self.assertEqual(lines.count(f"ok   {who} may insert three columns of airlock.submission, and has no other right in the schema"), 1)
@@ -1816,6 +1824,17 @@ class AskTest(unittest.TestCase):
             self.assertEqual(self.airlock.addresses_on_record(export), ["10.1.1.7", "fd00::7"])
         self.assertEqual(live_airlock.of_the_family(["10.1.1.7", "fd00::7"], "10.0.0.5"), ["10.1.1.7"])
         self.assertEqual(live_airlock.of_the_family(["10.1.1.7", "fd00::7"], "fd00::5"), ["fd00::7"])
+
+    def test_the_host_of_the_page_in_both_configurations(self):
+        """Read from the cluster each time. Without the airlock the hub has none."""
+        def config(domain):
+            return 0, json.dumps({"data": {"config.json": json.dumps(domain)}}), ""
+
+        for hub, page, found in (({"airlock": {"domain": "a"}}, "a", {"a"}), ({"airlock": {"domain": "b"}}, "a", {"a", "b"}), ({}, "a", {None, "a"}), ({"airlock": None}, "a", {None, "a"})):
+            self.asked.clear()
+            with self.answers(config(hub), config({"domain": page})):
+                self.assertEqual(self.airlock.hosts(), found)
+            self.assertEqual([command[1:5] for command, _ in self.asked], [["configmaps", "tre-hub", "-n", "tre"], ["configmaps", "airlock-web", "-n", "tre-airlock"]])
 
     def test_the_log_store(self):
         with self.answers((0, json.dumps({"items": []}), "")):

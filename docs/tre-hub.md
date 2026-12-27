@@ -361,7 +361,7 @@ check it after the deployment: step 8 of [Enable the hub](#enable-the-hub).
 ## Guards
 
 `charts/tre` fails to render when: `cni` is not `cilium`; `allowedUsers` is
-empty; an image is not pinned by `@sha256:`; the hostname equals the existing
+empty or has an entry that is no user name; an image is not pinned by `@sha256:`; the hostname equals the existing
 hub's host; a required value or secret is missing or has a wrong type; a value
 or a key has a line break, another control character, a code point that is no
 character, the text `<no value>` or, as a key, `<<`, which YAML or Helm would
@@ -1187,16 +1187,38 @@ session image, and of anything that changes the cluster's network:
    the policies of the run still there. After a failure in that step it does not ask for the second one. After the
    second it checks what is gone and what stays. The airlock is off when it ends.
 
-Each check prints one of these. The exit status is not 0 when one failed or was not shown:
+Each check prints one of these:
 
 - `ok`: the script saw what the line claims.
 - `FAIL`: it saw something else, or a command that it needs did not work.
 - `NOT SHOWN`, with the reason: the contract asks for it, and what the script found neither shows it nor breaks it. It does not
-  count as passed, and the result is `INCOMPLETE`. There are two of these. They are the certificate of the page
-  and the requests in the log of the Ingress, both below.
-- `SKIP`, with the reason: this cluster or this run cannot show it. Read these
-  lines. Some name a check to do by hand, for example when Cilium publishes no
-  status for its policies.
+  count as passed.
+- `SKIP`, with the reason: this cluster has no such thing, or `--slow` is missing, or a control failed, which is a `FAIL` of its
+  own. Read these lines. Some name a check to do by hand.
+
+The last lines are the result, with each check that failed or was not shown. The first row that fits counts:
+
+| What the run had | Result | Exit status |
+|---|---|---|
+| it could not start: a wrong argument, or no `kubectl` | none | 2 |
+| something open that must be closed, as below | `STOPPED`, then `FAILED` | 1 |
+| at least one `FAIL`, or something of these tests that you must undo (`TO DO BY HAND`) | `FAILED` | 1 |
+| at least one `NOT SHOWN` | `INCOMPLETE` | 1 |
+| only `ok` and `SKIP` | `OK` | 0 |
+| you stopped it, with Ctrl-C or SIGTERM | what it had until then | 130 or 143 |
+
+**So exit status 0 does not say that nothing was skipped.** These can be skipped in a run that ends with 0, because this cluster has
+no such thing or does not show it, or because you did not ask for it:
+
+- the session has no IPv6 address, so nothing is tried over IPv6;
+- port 80 of the public host does not answer at all from where the script runs, so nobody can say what it serves elsewhere;
+- no Alloy runs, so no configuration of it is checked;
+- Cilium publishes no status for its policies. **Then look at them by hand**, as the line says;
+- a container has no earlier log, and the logs of the sessions of other researchers are not read;
+- `--slow` is missing, or the airlock is off;
+- what `SKIP (manual)` lists, at the end of this section.
+
+With the airlock on, only a run with `--airlock` and `--page` can end with 0. Without them, what they would show is `NOT SHOWN`.
 
 A failure stops no other check, except in these cases:
 
@@ -1204,22 +1226,27 @@ A failure stops no other check, except in these cases:
   not: a session can read or write submissions, has another right too many there or can become another role, a run
   reaches a network or resolves names, a login is let in that must be refused, a log or an event has something of a
   run, or the log store has something of the airlock. A cookie, a password or a form token of these tests is in the log of the page or
-  of the Ingress. A view that the page opened is not on record for the export and the person that asked for it, so a decision with
-  it could be about the export of somebody else. The same holds if the audit log has another role or another
+  of the Ingress. The hub or the page has another host in its configuration than the one that these tests know, which
+  they look at before each request that has a login. The page tells somebody what they must not see, for example the requester a finding or
+  a reviewer an output that is not in their view. A second look never takes that back. A view that the page opened is not on record for the
+  export and the person that asked for it, so a decision with it could be about the export of somebody else. The same holds if the audit log has another role or another
   address for a run or a session than its own, which is looked at for each of them as soon as it is known, if a run
   ends because its login was used from elsewhere and the script did not do that, and if the login of the second
   session is not one of that user. It then sends nothing more, disrupts nothing, undoes what it did, and ends. **The first line of the result is `STOPPED`** and names
   the check. Close what is open before you run it again. The comment at `Unsafe` in `live_check.py` lists these checks, and says why the others are none.
 - Another check failed before the programs of `--airlock`: nothing is submitted, and these tests are `SKIP`.
 - The user has no session: every check that needs one is `SKIP`.
-- `--page` is missing: what needs people who are logged in on the page is `SKIP`. What a stranger sees there, its certificate and
+- `--page` is missing: what needs people who are logged in on the page is `NOT SHOWN`. What a stranger sees there, its certificate and
   its paths for approval and download, is checked on every run while the airlock has a page.
 - The log of the Ingress lacks one of the views that these tests opened, as that of Traefik does without an access log or with a
-  filter: that part of live test 7 is `NOT SHOWN`, also when other requests are in it. The line says which ones are there. A name of a file in what
-  it does have is a `FAIL` all the same. Without `--page` nobody reads an export, and it is `SKIP`.
+  filter: that part of live test 7 is `NOT SHOWN`, and so is the part that no login is in that log. Only a `GET` of exactly this view with the
+  answer 200 counts, not an address that looks like it and not an attempt that was refused. The line says which views are there. A login or a
+  name of a file in what the log does have is a `FAIL` all the same. A log that cannot be read is a `FAIL`. Without `--page` nobody reads an
+  export, and it is `NOT SHOWN`.
 - Nothing proves that the certificate which the page serves was asked for after its namespace had the label `restricted`: live test 20 is
   `NOT SHOWN`. The script compares the certificate with the requests of cert-manager, and the time of its request with the one
-  that the API server has for the label. That time can be too late, for example after another change of the labels, and never too early. **To
+  that the API server has for the label. That time can be too late, for example after another change of the labels, and never too early. Both
+  are whole seconds, so two that are equal show no order and are `NOT SHOWN` too. **To
   show it, renew the certificate**, with `cmctl renew airlock-web-tls -n tre-airlock`, and run the script again. This does not show that a
   solver ran: an issuer that still remembers an earlier proof for this host asks for none.
 - A command that a check needs does not work: the rest of its section may not run.
@@ -1249,7 +1276,8 @@ What the script does in the cluster:
   the controller has set it back: for up to two minutes nobody can submit. When the
   budget was used up before, it first waits for that, up to two minutes more. While the
   airlock drains, or when the controller's setting for that is not clear, it sends no
-  insert and no reset at all, not even one that must be refused, and says so with `SKIP`.
+  insert and no reset at all, not even one that must be refused. What must be refused is then `NOT SHOWN`.
+- An Alloy that has not restarted since its configuration changed can still use the old one. That is `NOT SHOWN`, until you restart it.
 - With `--airlock` it first reads the state, and goes on only when both sessions are there, the controller runs and is told not
   to drain, the load is sealed, nothing waits or runs, `tre-run` is empty, its quota has room, and the exports are enough. It
   looks again before it uses up the budget, before each submission, and before it deletes, drains or restarts anything, and then

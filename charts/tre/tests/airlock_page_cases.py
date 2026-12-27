@@ -17,7 +17,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import safe
 from page_reader import Document, read_back
-from playwright.sync_api import Error, sync_playwright
+from playwright.sync_api import TimeoutError as Late
+from playwright.sync_api import sync_playwright
 
 HUB, PAGE, LOGIN, SIBLING = "https://tre.example.org", "https://tre-airlock.example.org", "https://hub.example.org", "https://notebooks.example.org"
 COOKIE = "__Host-service-tre-airlock"
@@ -26,7 +27,7 @@ REASON = "The <b>groups</b> are\n   too small,\tfür 2 of \u27e6U+0009\u27e7  &a
 RECORDED = "SELECT (SELECT count(*) FROM airlock.bundle_view), (SELECT count(*) FROM airlock.decision), (SELECT count(*) FROM airlock.delivery)"
 DECISIONS = "SELECT reviewer, verdict, code, reason FROM airlock.decision WHERE export_id = %s ORDER BY at"
 NOWHERE = "00000000-0000-4000-8000-000000000000"
-# The one limit of every wait here, in seconds. Under a load of 18 to 49 on 8 processors, the slowest step of a browser took 3.
+# The limit of each single wait here, in seconds: for one page, one click, one answer, or one condition. Under a load of 18 to 49 on 8 processors, the slowest step of a browser took 3.
 LIMIT = 60
 # The page's Cross-Origin-Opener-Policy moves a navigation into another process of Firefox, and the Firefox of Playwright
 # loses about 1 in 100 of these: the page is there, and Playwright waits for it for ever. So Firefox runs without this
@@ -51,12 +52,12 @@ def sql(text, *values):
     return world("sql", text, *values)
 
 
-def wait_for(what, condition):
-    for _ in range(LIMIT * 10):
-        if condition():
-            return
-        time.sleep(0.1)
-    raise safe.Failed(f"timed out: {what}")
+def wait_for(what, condition, pause=time.sleep):
+    until = time.monotonic() + LIMIT
+    while not condition():
+        if time.monotonic() > until:
+            raise safe.Failed(f"timed out: {what}")
+        pause(0.1)
 
 
 def new_context(browser, **options):
@@ -564,6 +565,9 @@ def approved(alice, bob, export, own, content):
     check("a view that carries a decision has no form for another", "This view carries a decision." in bob.text() and not any(
         path.startswith("/views/") for path in bob.forms()))  # fmt: skip
     sql("SELECT airlock.approve(airlock.open_view(%s, 'carol', sha256('page')), 'carol', sha256('page'), 'The counts are large')", own)
+    # Without both, a download would be refused for want of an approval.
+    check("the exports of both requesters are approved, each by somebody else", sql("SELECT id::text, state FROM airlock.export_state WHERE id IN (%s, %s) ORDER BY id::text", export, own)
+          == [[name, "approved"] for name in sorted((export, own))] and [row[:2] for name in (export, own) for row in sql(DECISIONS, name)] == [["bob", "approve"], ["carol", "approve"]])  # fmt: skip
     no_download(alice, bob, export, own, content)
     bob.visit(f"/views/{view}")
     bob.click("section:last-of-type form button")
@@ -598,33 +602,58 @@ def sibling(kind, bob, export):
         cookie = sent.value.all_headers().get("cookie", "")
         # Also with the right token: it is the Origin that stops it, because SameSite does not.
         check(f"a page on another host of the domain cannot {what}", status == 403 and COOKIE in cookie and sql(RECORDED) == before, (status, COOKIE in cookie))
-    world("page", "frame", f'<title>frame</title><iframe src="{PAGE}/views/{view}" width="900" height="900"></iframe>')
-    bob.visit(f"{SIBLING}/frame")
-    time.sleep(1)
-    [frame] = [frame for frame in bob.page.frames if frame != bob.page.main_frame]
-    shown = ""
-    with contextlib.suppress(Error):
-        shown = frame.locator("body").inner_text(timeout=2000)
-    check("nor show it in a frame", "Export" not in shown and "Reject" not in shown, len(shown))
+    framed(bob, view)
     world("page", "opener", f'<title>opener</title><a target="x" rel="opener" href="{PAGE}/views/{view}">go</a>')
     # A browser as it is delivered, with the login of bob.
     with contextlib.closing(kind.launch()) as browser:
         context = new_context(browser, storage_state=bob.context.storage_state())
-        window = opened_by(context)
-        check("a window that it opens is not its own", window is not None and "Decision" in window.inner_text("body") and window.evaluate("window.opener === null"))
+        window, found = opened_by(context, f"{PAGE}/views/{view}", kind.name == "firefox")
+        check("a window that it opens is not its own", window and "Decision" in window.inner_text("body") and window.evaluate("window.opener === null"), found)
 
 
-def opened_by(context):
-    """The window that the other host opens, or None. Firefox may lose it, see WITHOUT_OPENER_POLICY, so there are three tries."""
-    for _ in range(3):
+def framed(bob, view):
+    """The browser asks for the view with the login, gets it, and does not show it. Beside it is a frame that it does show."""
+    address, answers, failed, said = f"{PAGE}/views/{view}", [], [], []
+    world("page", "inner", "<title>inner</title><p>the control</p>")
+    world("page", "frame", f'<title>frame</title><iframe src="{SIBLING}/inner"></iframe><iframe src="{address}" width="900" height="900"></iframe>')
+    page = bob.context.new_page()
+    page.on("response", lambda answer: answers.append(answer) if answer.url == address else None)
+    page.on("requestfailed", lambda request: failed.append(request.url))
+    page.on("console", lambda message: said.append(message.text))
+    page.goto(f"{SIBLING}/frame")
+    refused = lambda: address in failed and any("frame-ancestors 'none'" in text.replace("\u201c", "").replace("\u201d", "") for text in said)  # noqa: E731
+    with contextlib.suppress(safe.Failed):
+        wait_for("the browser refuses to show it", refused, lambda seconds: page.wait_for_timeout(seconds * 1000))
+    control, frame = page.frames[1:]
+    asked = [(answer.status, COOKIE in answer.request.all_headers().get("cookie", "")) for answer in answers]
+    shown = frame.locator("body").inner_text()
+    check("nor show it in a frame: it got the view, and the browser refuses to show it", asked == [(200, True)] and refused() and control.locator("body").inner_text() == "the control"
+          and "Export" not in shown and "Reject" not in shown, (asked, refused(), len(shown)))  # fmt: skip
+    page.close()
+
+
+def opened_by(context, address, may_be_lost):
+    """(the window that the other host opens, or None if it does not show this address; what was seen).
+
+    Firefox may lose it, see WITHOUT_OPENER_POLICY. Then the answer was there, and the window has no address at all. Only that is tried again,
+    twice. A window that is closed or crashed, that leads elsewhere, or that gets another answer, is none of this.
+    """
+    answers, crashed = [], []
+    context.on("response", lambda answer: answers.append(answer.status) if answer.url == address else None)
+    for attempt in range(1, 4 if may_be_lost else 2):
         page = context.new_page()
         page.goto(f"{SIBLING}/opener")
         with context.expect_page() as opened:
             page.click("a")
-        with contextlib.suppress(Error):
-            opened.value.wait_for_url(f"{PAGE}/**", timeout=LIMIT * 1000 / 3)
-            return opened.value
-    return None
+        window = opened.value
+        window.on("crash", lambda _: crashed.append(True))
+        with contextlib.suppress(Late):
+            window.wait_for_url(lambda url: url != "about:blank", timeout=LIMIT * 1000 / 3)
+        is_there = not window.is_closed() and not crashed
+        found = (attempt, is_there and window.url == address, answers, is_there and window.url == "about:blank")
+        if answers != [200] * attempt or not is_there or window.url != "about:blank":
+            break
+    return (window if found[1] and answers == [200] * attempt else None), found
 
 
 # --- what changes while a view is open

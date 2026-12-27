@@ -150,8 +150,8 @@ class Records:
     def begin(self):
         """Beside __init__ of the airlock."""
         self.settings = {"domain": DOMAIN, "reviewers": [REVIEWER, SECOND_REVIEWER], "allowedUsers": [USER, REVIEWER, SECOND_REVIEWER]}
-        self.page = Page(self)
-        self.ingress_writes = True
+        self.hub_domain, self.page = DOMAIN, Page(self)
+        self.ingress_writes, self.differs = True, False
 
     def state_and_word(self, run):
         done = [each for each in self.page.decisions if each.export == run["id"]]
@@ -159,6 +159,9 @@ class Records:
 
     def page_settings(self):
         return self.settings
+
+    def hosts(self):
+        return {self.hub_domain, self.settings["domain"]}
 
     def page_pods(self):
         return ["airlock-web-1"] if self.since_sync(1) < 6 else []
@@ -170,8 +173,13 @@ class Records:
     def ingress_log(self, seconds):
         return "".join(f'10.0.0.1 - - "{method} {path} HTTP/2.0" {status}\n' for _, method, path, status in self.cluster.requests) if self.ingress_writes else "a line\n"
 
+    def changes_once(self):
+        """The next look at the facts finds another state than the one after it."""
+        self.differs = True
+
     def facts(self, person):
-        begin = EPOCH.timestamp()
+        begin = EPOCH.timestamp() + (0.5 if self.differs else 0)
+        self.differs = False
         return [{"id": run["id"], "state": state, "word": word, "received": begin + run["received"], "failed": begin + run["over"] if state == "failed" else None,
                  "reviewed": begin + run["over"] if run["bundle"] else None, "review_until": begin + run["over"] + 720 * HOUR if run["bundle"] else None,
                  "hour": begin + self.cluster.clock // HOUR * HOUR}
@@ -179,6 +187,12 @@ class Records:
 
     def into_the_hour(self):
         return float(self.cluster.clock % HOUR)
+
+    def this_hour(self):
+        return float(self.cluster.clock // HOUR * HOUR)
+
+    def files_of(self, names):
+        return {run["id"]: dict(run["files"]) for run in self.page.runs().values() if run["id"] in names and run["bundle"]}
 
     def ids(self, exports):
         return {run["id"] for export in exports if (run := self.exports.get(export.marker)) and run["state"] != "sent"}

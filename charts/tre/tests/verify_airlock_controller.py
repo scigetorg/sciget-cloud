@@ -51,8 +51,9 @@ CHECKS = CHECKS_ON | CHECKS_PAGE
 # The first two have a session, and the live tests need all exports that the first one has. Five others, because four may run at the same time.
 PEOPLE = ("alice@example.org", "bob", "carol", "dave", "erin", "frank", "grace")
 REVIEWERS = "bob", "grace"
-# Long enough for the longest of the other runs on a slow machine, and the time that test 16 takes.
-SECONDS = 180
+# Long enough for the longest of the other runs on a slow machine, and the time that test 16 takes. The longest one waits
+# through tests 4 to 6: 163 seconds at a load of 6 on 8 processors, and more than 180 at a load above 20.
+SECONDS = 300
 # How long one version may take before it is ended, and then how long its clean-up may.
 LONGEST, ENDING = 2400, 180
 # What the live tests ask of a cluster and k3s here does not have, one by one. Everything else has to pass.
@@ -94,7 +95,7 @@ def part_of(name):
 
 
 def rendered(session_image, **airlock):
-    """What the chart has for the databases and the airlock, and the policies of the sessions. Without cert-manager, the hub and the backup."""
+    """What the chart has for the databases and the airlock, the policies of the sessions, and the configuration of the hub. Without cert-manager, the hub and the backup."""
     values = VALID_VALUES | {
         "image": session_image, "allowedUsers": list(PEOPLE), "session": {"nodeSelector": {"kubernetes.io/os": "linux"}},
         "airlock": AIRLOCK | {"reviewers": list(REVIEWERS), "run": {"maxSeconds": SECONDS, "resources": RESOURCES}} | airlock,
@@ -108,7 +109,7 @@ def rendered(session_image, **airlock):
         if m["kind"] in ("Issuer", "Certificate", "CronJob"):
             return False
         return m["metadata"].get("namespace") in ("tre-data", "tre-run", "tre-airlock") or m["kind"] in ("Namespace", "CiliumNetworkPolicy") or (
-            m["kind"].startswith("Validating"))  # fmt: skip
+            m["kind"].startswith("Validating") or (m["kind"], m["metadata"]["name"]) == ("ConfigMap", "tre-hub"))  # fmt: skip
 
     manifests = [m for m in sorted(render(values), key=wave) if is_here(m)]
     for m in manifests:
@@ -182,7 +183,9 @@ class Ingress(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
         self.wfile.write(content)
-        print(self.command, self.path, status, flush=True)
+        # As the access log of Traefik in its common form.
+        print(f'{self.client_address[0]} - - [{self.log_date_time_string()}] "{self.command} {self.path} HTTP/1.1" {status} {len(content)} "{self.headers.get("Referer", "-")}"'
+              f' "-" 1 "airlock-web@kubernetes" "http://airlock-web:8080" 1ms', flush=True)
     do_GET = do_POST = forward
     def log_message(self, *_):
         pass
