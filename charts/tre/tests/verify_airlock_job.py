@@ -572,6 +572,8 @@ class Run:
             return self.left()[1:] == (1, 1) and self.connections(self.writer) == 0
 
         self.until("the outputs are there", lambda: self.pod() and is_there())
+        # The kubelet can report the start of the collector after the database has its rows. One that has ended is no late report, and fails below.
+        self.until("the kubelet reports that the collector has started", lambda: self.has_started("collect"), seconds=60)
         self.expect_waiting()
         return self
 
