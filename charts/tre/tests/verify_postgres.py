@@ -1038,7 +1038,8 @@ def grow_the_catalogs(server, hub_image):
         return result
 
     listed = [line for line in (CHART / "files/postgres/shared_catalogs").read_text().splitlines() if not line.startswith("#")]
-    yield f"the database has started with a base of {bases()} MiB", bases() == [1]
+    # The line comes a moment after the first login that works.
+    yield f"the database has started with a base of {bases()} MiB", wait_for(lambda: bases() == [1])
     yield f"the list has every shared catalog of the server: {len(listed)} relations", psql(
         "SELECT oid || ' ' || relname FROM pg_class WHERE relisshared ORDER BY oid").splitlines() == listed  # fmt: skip
     # Of many roles, so that the row of the database is large, and the writers need seconds and not minutes.

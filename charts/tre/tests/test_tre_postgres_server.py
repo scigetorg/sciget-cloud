@@ -187,7 +187,8 @@ class ServerTest(unittest.TestCase):
         does = self.state / "reclaim_catalogs.sql-does"
         does.write_text(f'echo {base} > "$STATE/given-back"; mv "$STATE/given-back" "$STATE/catalogs"\n')
         process = self.start()
-        self.assertEqual(self.wait_until_open(), ["end_sessions.sql", "reclaim_catalogs.sql", "du"])
+        # The last ones: a look that an earlier run had begun can still end meanwhile.
+        self.assertEqual(self.wait_until_open()[-3:], ["end_sessions.sql", "reclaim_catalogs.sql", "du"])
         does.unlink()
         self.look()
         self.assertEqual(self.ran(), ["end_sessions.sql", "reclaim_catalogs.sql"])
