@@ -2275,15 +2275,18 @@ def check_restore(test, approved):
     if not report.check("an export is approved and was never downloaded, and its window is open", airlock.window_of(name) and not airlock.deliveries_of(name) and name in before and is_ours):
         raise Stopped("so a restore would show nothing")
 
+    def first(what, *given):
+        """What the records say. The operator can restart them at any moment, so it is asked until there is an answer. That one counts, also when the next question gets none."""
+        [said] = test.until("the records give an answer", lambda: [what(*given)], RESTART)
+        return said
+
     def delivers_nothing(when, why):
-        # The operator can restart the records at any moment. What they said first counts, also when the next question gets no answer.
-        said = test.until("the records say what they would deliver", lambda: airlock.would_deliver(name), RESTART)
-        [there] = test.until("the records say what was delivered", lambda: [airlock.deliveries_of(name)], RESTART)
+        said, there = first(airlock.would_deliver, name), first(airlock.deliveries_of, name)
         report.check(f"no delivery {when}", why in said and not there, safe.Plain(said == "delivered"), len(there))
 
     def a_new_approval(what, wanted):
         """The old one is void for good, so it cannot show what the records say of a backup."""
-        said = test.until("the records say what they would deliver of a new approval", lambda: airlock.would_deliver_anew(name, decisions[0][1]), RESTART)
+        said = first(airlock.would_deliver_anew, name, decisions[0][1])
         report.check(what, wanted in said, safe.Plain(said == "delivered"))
 
     with going_on_with(report, IN_RESTORE):
@@ -2293,16 +2296,16 @@ def check_restore(test, approved):
         same = test.in_time("every bundle is there again", lambda: airlock.manifests() == before, RESTART)
         report.check("the restored records have the same manifests, and their rows give them", same, len(before))
         # A dump never has the note of itself. So one with all of these is none of the backups that there were before the script asked.
-        report.check("they are from a backup that was made now", notes <= airlock.backup_notes())
-        report.check("the approval is in them, with its window open and no delivery",
-                     airlock.decisions_of(name) == decisions and airlock.window_of(name) and not airlock.deliveries_of(name))  # fmt: skip
-        is_young = airlock.backups_since()
+        report.check("they are from a backup that was made now", test.in_time("the notes are there again", lambda: notes <= airlock.backup_notes(), RESTART))
+        approved_still = test.in_time("the approval is there again", lambda: airlock.decisions_of(name) == decisions and airlock.window_of(name), RESTART)
+        report.check("the approval is in them, with its window open and no delivery", approved_still and not first(airlock.deliveries_of, name))
+        is_young = first(airlock.backups_since)
         delivers_nothing("before airlock.recover was called", "call airlock.recover first")
         ask_operator(RECOVER)
         test.until("the records have their next generation", lambda: airlock.generation() == (generation + 1, True), SYNC)
         delivers_nothing("of the old approval before a new backup", "this export is void")
         if is_young:
-            report.check(NO_OLD_BACKUP, airlock.backups_since() == 0)
+            report.check(NO_OLD_BACKUP, first(airlock.backups_since) == 0)
         else:
             report.leave_unseen(f"{NO_OLD_BACKUP} (test 18 of docs/tre-airlock.md)", "the restored records have none that began in the last 6 hours, so it would not count in any case")
         a_new_approval("no delivery of a new approval before a new backup", "no recent backup")
@@ -2310,7 +2313,7 @@ def check_restore(test, approved):
         test.until("a new backup, the controller and the page are there", lambda: airlock.backups_since(since) and airlock.drain_setting() == "false" and airlock.page_pods(), SYNC)
         delivers_nothing("of the old approval after a new backup either", "this export is void")
         a_new_approval("and a new approval is good after it", "delivered")
-        if report.check("the export is void, and its requester can only submit it again", airlock.state(approved)["state"] == "void"):
+        if report.check("the export is void, and its requester can only submit it again", first(airlock.state, approved)["state"] == "void"):
             test.undone("approval")
         test.ready()
 

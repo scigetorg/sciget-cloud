@@ -928,6 +928,25 @@ class LivePageTest(whole.Base):
         self.assertEqual((status, [line.partition(": ")[0] for line in lines if line.startswith("FAIL ")]), (1, ["FAIL there is a log store to look into"]))
         self.assertEqual(airlock.page.deliveries, [(counts_of(airlock)["id"], 1)])
 
+    def test_records_that_restart_while_they_are_read(self):
+        """As they do in step 5 of a restore. Each question that comes after it is asked again until there is an answer."""
+        asked = ("backup_notes", "decisions_of", "window_of", "deliveries_of", "backups_since", "would_deliver", "would_deliver_anew", "state", "standing")
+        for step in ("restored", "recovered", "resumed"):
+            for name in asked:
+                def change(airlock):
+                    restore = airlock.restore
+
+                    def restarts(text):
+                        restore(text)
+                        if airlock.restores[-1] == step:  # noqa: B023
+                            whole.lost(name, after=False, times=2)(airlock)  # noqa: B023
+
+                    airlock.restore = restarts
+
+                with self.subTest(step, name=name):
+                    status, lines, _ = self.check(change, "--restore")
+                    self.assertEqual(but_for_the_options(status, lines), 0)
+
     def test_no_recent_note_in_the_restored_records(self):
         """Then nothing shows that an old one does not count."""
         _, lines, _ = self.check(instead("backups_since", lambda *_: 0, restored("restored")), "--restore")
