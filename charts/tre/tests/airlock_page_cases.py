@@ -128,15 +128,30 @@ class Person:
         self.click(f"form[action='/reviews/{export}'] button")
         return self.path()[1].removeprefix("/views/")
 
-    def decide(self, word="dates", reason=REASON, meanwhile=None):
-        """Fills the form in and sends it. `meanwhile` is what happens before the answer comes."""
-        self.page.select_option("select[name=word]", word)
-        self.page.fill("textarea[name=reason]", reason)
+    def decide(self, word="dates", reason=REASON, meanwhile=None, verdict="reject"):
+        """Fills the form in and sends it. `meanwhile` is what happens before the answer comes. An approval has no word."""
+        form = f"form[action$='/{verdict}']"
+        if verdict == "reject":
+            self.page.select_option(f"{form} select[name=word]", word)
+        self.page.fill(f"{form} textarea[name=reason]", reason)
+        return self.press(f"{form} button", meanwhile)
+
+    def approve(self, reason=REASON, meanwhile=None):
+        return self.decide(None, reason, meanwhile, "approve")
+
+    def press(self, button, meanwhile=None):
+        """The status of the page that comes."""
         with self.page.expect_navigation() as moved:
-            self.page.click("form[action$='/reject'] button", no_wait_after=True)
+            self.page.click(button, no_wait_after=True)
             if meanwhile:
                 meanwhile()
         return moved.value.status
+
+    def download(self, number=1):
+        """(name, bytes) of the file that the browser saves after a click, on the page of an export. The page stays where it is."""
+        with self.page.expect_download() as saved:
+            self.page.click(f"form[action$='/files/{number}'] button", no_wait_after=True)
+        return saved.value.suggested_filename, pathlib.Path(saved.value.path()).read_bytes()
 
     def forms(self):
         return Document(self.page.content()).forms()
@@ -334,12 +349,16 @@ def earlier(bob, export):
     check("a view lists the earlier exports of its requester, and no later one", before and newer and listed == before, (len(listed), len(before), len(newer)))
 
 
+def by_hand(command):
+    """What no role can do, and no function of the records."""
+    if done := sql(f"SET session_replication_role = replica; {command}; SET session_replication_role = origin"):
+        raise safe.Failed(f"the test could not change the records: {done}")
+
+
 def tampered(bob, export, own):
     """The rows of the records are changed by hand. A bundle whose rows do not give its manifest is not shown, and nobody can decide on it."""
     def change(table, key, values, export=export):
-        done = sql(f"SET session_replication_role = replica; UPDATE airlock.{table} SET {values} WHERE {key} = '{export}'; SET session_replication_role = origin")
-        if done:
-            raise safe.Failed(f"the test could not change {table}: {done}")
+        by_hand(f"UPDATE airlock.{table} SET {values} WHERE {key} = '{export}'")
 
     view = bob.open(export)
     before, path = sql(RECORDED), f"/views/{view}"
@@ -360,8 +379,9 @@ def tampered(bob, export, own):
         check("and is shown when that is undone", bob.visit(path)[0] == 200)
     token = bob.token()
     change("export", "id", "purpose = purpose || 'x'")
-    statuses = [bob.send(where, fields) for where, fields in ((f"/reviews/{export}", {"token": token}), (f"{path}/reject", {"token": token, "word": "dates", "reason": REASON}))]
-    check("nor can anybody open a new view of it, or decide in the one that is open", statuses == [500, 500] and sql(RECORDED) == before, statuses)
+    statuses = [bob.send(where, fields) for where, fields in ((f"/reviews/{export}", {"token": token}), (f"{path}/reject", {"token": token, "word": "dates", "reason": REASON}),
+                                                                 (f"{path}/approve", {"token": token, "reason": REASON}))]  # fmt: skip
+    check("nor can anybody open a new view of it, or decide in the one that is open", statuses == [500, 500, 500] and sql(RECORDED) == before, statuses)
     change("export", "id", "purpose = left(purpose, -1)")
     # For its requester there is no bundle at all, so the page has not looked at it.
     change("export", "id", "purpose = purpose || 'x'", own)
@@ -372,31 +392,18 @@ def tampered(bob, export, own):
     # The rows and the manifest fit each other again, but they are not what this view was opened on. The page shows nothing of this value.
     change("result", "export_id", "job_uid = gen_random_uuid()")
     change("bundle", "export_id", "manifest = airlock.manifest(export_id)")
-    statuses = [bob.visit(path)[0], bob.send(f"{path}/reject", {"token": token, "word": "dates", "reason": REASON})]
-    check("a view is bound to the manifest on which it was opened", statuses == [500, 500] and sql(RECORDED) == before, statuses)
+    statuses = [bob.visit(path)[0], bob.send(f"{path}/reject", {"token": token, "word": "dates", "reason": REASON}), bob.send(f"{path}/approve", {"token": token, "reason": REASON})]
+    check("a view is bound to the manifest on which it was opened", statuses == [500, 500, 500] and sql(RECORDED) == before, statuses)
     bob.visit("/exports")
 
 
-def refused_by_the_page(bob, export):
-    """No approval and no download before unit 7."""
+def both_forms(bob, export):
     view, before = bob.open(export), sql(RECORDED)
-    forms = bob.forms()
-    check("a view has one decision, the rejection", [path for path in forms if path.startswith(f"/views/{view}")] == [f"/views/{view}/reject"]
-          and forms[f"/views/{view}/reject"] == ["token", "word", "reason"], len(forms))  # fmt: skip
-    check("and says that there is no approval", "This version of the airlock has no approval." in bob.text())
-    fields = {"token": bob.token(), "reason": REASON}
-    status = bob.send(f"/views/{view}/approve", fields)
-    check("an approval is refused", status == 404 and sql(RECORDED) == before, status)
-    cookie = bob.cookies()[COOKIE]["value"]
-    check("with the same answer as a path that nobody has", asked(cookie, "POST", f"/views/{view}/approve", **fields) == asked(cookie, "POST", f"/views/{view}/other", **fields)
-          and sql(RECORDED) == before)  # fmt: skip
-    for role, call in (("approve", "airlock.approve(%s, 'bob', '', 'A reason in words')"), ("deliver", "airlock.deliver(%s, 'alice', 1)")):
-        found = world("sql", f"SELECT {call}", view, role="airlock_web")
-        check(f"the records refuse the role of the page: {role}", found == "42501", found)
-
-    bob.visit(f"/views/{view}")
-    status = bob.decide(reason=" \n" * 6)
-    check("a reason of spaces decides nothing, and the page says so", status == 400 and "Nothing was decided." in bob.text() and sql(RECORDED) == before, status)
+    forms = {path: fields for path, fields in bob.forms().items() if path.startswith(f"/views/{view}")}
+    check("a view has two decisions, and only a rejection has a word", forms == {f"/views/{view}/approve": ["token", "reason"], f"/views/{view}/reject": ["token", "word", "reason"]}, len(forms))
+    for verdict in ("approve", "reject"):
+        status = bob.decide(reason=" \n" * 6, verdict=verdict)
+        check(f"a reason of spaces decides nothing, and the page says so: {verdict}", status == 400 and "Nothing was decided." in bob.text() and sql(RECORDED) == before, status)
 
 
 def asked(cookie, method, path, **fields):
@@ -406,30 +413,6 @@ def asked(cookie, method, path, **fields):
         connection.request(method, path, urlencode(fields) or None, {"Origin": PAGE, "Cookie": f"{COOKIE}={cookie}", "Content-Type": "application/x-www-form-urlencoded"})
         answer = connection.getresponse()
         return answer.status, sorted((name, value) for name, value in answer.getheaders() if name != "Date"), answer.read()
-
-
-def no_download(alice, bob, export, own, content):
-    """Of an approved export, for its requester. One of them is a reviewer, who has a form token."""
-    status, text = alice.visit(f"/exports/{export}")
-    check("an approved export shows its state, and no file", status == 200 and "approved" in text and not alice.forms()
-          and "a.csv" not in alice.page.content(), status)  # fmt: skip
-    before = sql(RECORDED)
-    check("the output of the test is on record", sql("SELECT count(*) FROM airlock.output WHERE export_id IN (%s, %s) AND content = %s::bytea", export, own, content) == [[2]])
-    bob.visit("/exports")
-    token = bob.token()
-    for person, target, fields in ((alice, export, {"token": "x"}), (bob, own, {"token": token})):
-        cookie = person.cookies()[COOKIE]["value"]
-        control = asked(cookie, "POST", f"/exports/{target}/other/1", **fields)
-        check("a path that nobody has is 404", control[0] == 404 and not any(name == "Location" for name, _ in control[1]), control[0])
-        for path in (f"/exports/{target}/files/1", f"/exports/{target}/files/1/", f"/exports/{target}/files/99"):
-            for method in ("POST", "GET"):
-                answer = asked(cookie, method, path, **(fields if method == "POST" else {}))
-                check(f"a download by {method} is refused, with the same answer as that path", answer == control and content.encode() not in answer[2]
-                      and sql(RECORDED) == before, answer[0])  # fmt: skip
-        person.visit(f"/exports/{target}")
-        status = person.send(f"/exports/{target}/files/1", fields)
-        check("and the browser gets no file from it", status == 404 and content.split()[1] not in person.page.content() and sql(RECORDED) == before, status)
-        person.visit("/exports")
 
 
 def rejection(alice, bob, export):
@@ -457,46 +440,63 @@ def lost_replies(alice, bob, carol, exports):
             then()
         return meanwhile
 
-    # The decision is still at work when the connection is gone.
-    export = exports["at work"]
-    view = bob.open(export)
-    world("lock", export)
-
-    def goes_on():
-        world("cut")
-        wait_for("the page waits for the same lock", waits(2))
-        check("the decision is not on record yet", sql(DECISIONS, export) == [])
-        world("unlock")
-
-    status = bob.decide(meanwhile=blocked(goes_on))
-    check("a lost reply, while the decision is still at work: the page waits for it", status == 200 and bob.path()[1] == f"/views/{view}"
-          and "rejected" in bob.text() and len(sql(DECISIONS, export)) == 1, status)  # fmt: skip
-
-    # It is on record, and only the answer is lost.
-    export = exports["on record"]
-    view = bob.open(export)
-    world("lock", export)
-
-    def loses_the_answer():
-        world("hold")
-        world("unlock")
-        wait_for("the decision is on record", lambda: sql(DECISIONS, export))
-        world("cut")
-
-    status = bob.decide(meanwhile=blocked(loses_the_answer))
-    check("a lost reply to a decision that is on record: the page finds it", status == 200 and bob.path()[1] == f"/views/{view}"
-          and "rejected" in bob.text() and len(sql(DECISIONS, export)) == 1, status)  # fmt: skip
-
-    # It was never taken.
-    export = exports["not taken"]
-    view = bob.open(export)
     ends = "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = 'airlock_web' AND wait_event_type = 'Lock'"
+    for verdict, state in (("reject", "rejected"), ("approve", "approved")):
+        # The decision is still at work when the connection is gone.
+        export = exports[f"{verdict} at work"]
+        view = bob.open(export)
+        world("lock", export)
+
+        def goes_on():
+            world("cut")
+            wait_for("the page waits for the same lock", waits(2))
+            check("the decision is not on record yet", sql(DECISIONS, export) == [])  # noqa: B023
+            world("unlock")
+
+        status = bob.decide(meanwhile=blocked(goes_on), verdict=verdict)
+        check(f"a lost reply, while the decision is still at work: the page waits for it: {verdict}", status == 200 and bob.path()[1] == f"/views/{view}"
+              and state in bob.text() and [row[1] for row in sql(DECISIONS, export)] == [verdict], status)  # fmt: skip
+
+        # It is on record, and only the answer is lost.
+        export = exports[f"{verdict} on record"]
+        view = bob.open(export)
+        world("lock", export)
+
+        def loses_the_answer():
+            world("hold")
+            world("unlock")
+            wait_for("the decision is on record", lambda: sql(DECISIONS, export))  # noqa: B023
+            world("cut")
+
+        status = bob.decide(meanwhile=blocked(loses_the_answer), verdict=verdict)
+        check(f"a lost reply to a decision that is on record: the page finds it: {verdict}", status == 200 and bob.path()[1] == f"/views/{view}"
+              and state in bob.text() and [row[1] for row in sql(DECISIONS, export)] == [verdict], status)  # fmt: skip
+
+        # It was never taken.
+        export = exports[f"{verdict} not taken"]
+        view = bob.open(export)
+        world("lock", export)
+        status = bob.decide(meanwhile=blocked(lambda: (sql(ends), wait_for("the page waits for the same lock", waits()), world("unlock"))), verdict=verdict)
+        check(f"a decision that the database did not take: the page says so: {verdict}", status == 409 and "did not take this decision" in bob.text()
+              and "in review" in bob.text() and sql(DECISIONS, export) == [], status)  # fmt: skip
+        status = bob.decide(verdict=verdict)
+        check(f"and the form that it shows works: {verdict}", status == 200 and [row[1] for row in sql(DECISIONS, export)] == [verdict], status)
+
+    # Meanwhile the same view was rejected in another tab. That is a decision with this view, and not the one that was asked for.
+    export = exports["other verdict"]
+    view = bob.open(export)
     world("lock", export)
-    status = bob.decide(meanwhile=blocked(lambda: (sql(ends), wait_for("the page waits for the same lock", waits()), world("unlock"))))
-    check("a decision that the database did not take: the page says so", status == 409 and "did not take this decision" in bob.text()
-          and "in review" in bob.text() and sql(DECISIONS, export) == [], status)  # fmt: skip
-    status = bob.decide()
-    check("and the form that it shows works", status == 200 and len(sql(DECISIONS, export)) == 1, status)
+
+    def was_rejected():
+        sql(ends)
+        wait_for("the page waits for the same lock", waits())
+        world("behind_the_lock", "SELECT airlock.reject(id, 'bob', page_sha256, 'dates', %s) FROM airlock.bundle_view WHERE id = %s", REASON, view)
+        world("unlock")
+
+    status = bob.approve(meanwhile=blocked(was_rejected))
+    check("a lost reply to an approval, and the same view was rejected meanwhile: it is not taken for the approval", status == 409
+          and "did not take this decision" in bob.text() and sql(DECISIONS, export) == [["bob", "reject", "dates", REASON]], status)  # fmt: skip
+    bob.visit("/exports")
 
     # Meanwhile the other reviewer decided the same.
     export = exports["the same"]
@@ -552,31 +552,181 @@ def decided_by_another(bob, carol, export):
     bob.open(export)
     carol.open(export)
     carol.decide("identifiers")
-    status = bob.decide()
-    check("a decision that comes second is refused, and the page shows the first", status == 409 and "The records refused this decision." in bob.text()
-          and "reject, carol" in bob.text() and sql(DECISIONS, export) == [["carol", "reject", "identifiers", REASON]], status)  # fmt: skip
+    view, token = bob.path()[1], bob.token()
+    for status in (bob.approve(), bob.send(f"{view}/reject", {"token": token, "word": "dates", "reason": REASON})):
+        check("a decision that comes second is refused, and the page shows the first", status == 409 and "The records refused this decision." in bob.text()
+              and "reject, carol" in bob.text() and sql(DECISIONS, export) == [["carol", "reject", "identifiers", REASON]], status)  # fmt: skip
 
 
-def approved(alice, bob, export, own, content):
-    """The approval is made as unit 7 will make it. A view that carries it leads to a new one, which can reject."""
+# --- approval and download
+
+
+def has_a_backup(ago):
+    """The only backup on record is one that began so long ago, or none."""
+    by_hand("DELETE FROM airlock.backup")
+    if ago:
+        sql(f"SELECT airlock.note_backup(sha256(gen_random_uuid()::text::bytea), (SELECT max(id) FROM airlock.generation), now() - interval '{ago}')")
+
+
+def deliveries(export):
+    return [number for [number] in sql("SELECT number FROM airlock.delivery WHERE export_id = %s ORDER BY at", export)]
+
+
+def approval(alice, bob, carol, export, own):
+    """`own` is an export of bob, who is a reviewer."""
     view = bob.open(export)
-    sql("SELECT airlock.approve(id, 'bob', page_sha256, 'The counts are large') FROM airlock.bundle_view WHERE id = %s", view)
-    bob.visit(f"/views/{view}")
-    check("a view that carries a decision has no form for another", "This view carries a decision." in bob.text() and not any(
-        path.startswith("/views/") for path in bob.forms()))  # fmt: skip
-    sql("SELECT airlock.approve(airlock.open_view(%s, 'carol', sha256('page')), 'carol', sha256('page'), 'The counts are large')", own)
-    # Without both, a download would be refused for want of an approval.
-    check("the exports of both requesters are approved, each by somebody else", sql("SELECT id::text, state FROM airlock.export_state WHERE id IN (%s, %s) ORDER BY id::text", export, own)
-          == [[name, "approved"] for name in sorted((export, own))] and [row[:2] for name in (export, own) for row in sql(DECISIONS, name)] == [["bob", "approve"], ["carol", "approve"]])  # fmt: skip
-    no_download(alice, bob, export, own, content)
+    status = bob.approve(f"  {REASON}\n")
+    check("an approval leads back to the view, and is on record as it was written", status == 200 and bob.path() == (PAGE, f"/views/{view}")
+          and sql(DECISIONS, export) == [["bob", "approve", None, REASON]], status)  # fmt: skip
+    check("the view shows it, and has no form for another decision", "This view carries a decision." in bob.text() and not any(path.startswith("/views/") for path in bob.forms()))
+    before, token = sql(RECORDED), bob.token()
+    status = bob.send(f"/views/{view}/reject", {"token": token, "word": "dates", "reason": REASON})
+    check("nor does it take one from a form that is still open in another tab", status == 409 and "The records refused this decision." in bob.text() and sql(RECORDED) == before, status)
+
+    of_carol = carol.open(own)
+    before = sql(RECORDED)
+    bob.visit("/exports")
+    for what, path in (("open a view of", f"/reviews/{own}"), ("approve, in the view of somebody else,", f"/views/{of_carol}/approve"), ("reject, in the view of somebody else,", f"/views/{of_carol}/reject")):
+        fields = {"token": token} | ({"reason": REASON} if "approve" in path else {"word": "dates", "reason": REASON} if "reject" in path else {})
+        status = bob.send(path, fields)
+        check(f"nobody can {what} their own export", status == 404 and sql(RECORDED) == before, status)
+    status = carol.approve()
+    check("somebody else can", status == 200 and sql(DECISIONS, own) == [["carol", "approve", None, REASON]], status)
+
+
+def download(alice, bob, carol, exports, given):
+    export, own, outputs = exports["approved"], exports["of bob"], given["open"]["outputs"]
+    has_a_backup(None)
+    status, text = alice.visit(f"/exports/{export}")
+    rows = [row.inner_text().split()[:3] for row in alice.page.locator("tbody tr").all()]
+    check("the requester of an approved export sees its files, and when downloads end", status == 200 and "approved" in text and rows == [
+        [str(number), name, str(len(content.encode()))] for number, (name, content) in enumerate(outputs, 1)], status)  # fmt: skip
+    [[ends]] = sql("SELECT to_char(at + interval '336 hours', 'YYYY-MM-DD HH24:MI:SS') FROM airlock.decision WHERE export_id = %s", export)
+    check("fourteen days after the approval", f"Downloads end {ends}" in text)
+    check("and neither who approved it nor why", "bob" not in text and "too small" not in alice.page.content())
+    check("a reviewer who can approve it has no page of it, and no file", bob.visit(f"/exports/{export}")[0] == 404)
+
+    # An export of this hour, approved at once.
+    sql("SELECT airlock.approve(airlock.open_view(%s, 'carol', sha256('page')), 'carol', sha256('page'), 'The counts are large')", exports["new"])
+    check("an export of this hour is approved", sql("SELECT state, window_open FROM airlock.export_state WHERE id = %s", exports["new"]) == [["approved", True]])
+    bob.visit("/exports")
+    tokens = {bob: bob.token(), alice: alice.token()}
+    before = sql(RECORDED)
+
+    def nothing_there(when):
+        """One answer for all that is not there for this person, whatever else is the case."""
+        for person, path, what in (
+            (alice, f"/exports/{NOWHERE}/files/1", "of an export that does not exist"), (alice, f"/exports/{own}/files/1", "of somebody else"), (bob, f"/exports/{export}/files/1", "that they approved"),
+            (alice, f"/exports/{exports['new']}/files/1", "of an export of this hour, also when it is approved"), (alice, f"/exports/{exports['open']}/files/1", "of an export in review"),
+            (alice, f"/exports/{export}/files/{len(outputs) + 1}", "that the export does not have"), (alice, f"/exports/{export}/files/11", "with a number that none can have"),
+        ):  # fmt: skip
+            cookie = person.cookies()[COOKIE]["value"]
+            control, answer = (asked(cookie, "POST", each, token=tokens[person]) for each in (f"/exports/{export}/other/1", path))
+            check(f"404 for a file {what}, as for a path that nobody has, {when}", answer == control and control[0] == 404, answer[0])
+        check(f"404 for the page of an export of this hour, {when}", alice.visit(f"/exports/{exports['new']}")[0] == 404 and exports["new"] not in alice.visit("/exports")[1])
+        check(f"nothing of it is on record, {when}", sql(RECORDED) == before)
+
+    nothing_there("without a backup")
+    for ago in (None, "6 hours 1 second"):
+        has_a_backup(ago)
+        alice.visit(f"/exports/{export}")
+        status = alice.press("form[action$='/files/1'] button")
+        check(f"a file of their own has to wait: the last backup is {ago or 'none'}", status == 503 and "has to wait for a new backup" in alice.text() and sql(RECORDED) == before, status)
+    has_a_backup("5 hours 50 minutes")
+    nothing_there("with a backup")
+    answer = asked(alice.cookies()[COOKIE]["value"], "GET", f"/exports/{export}/files/1")
+    check("a GET delivers nothing", answer[0] == 404 and sql(RECORDED) == before, answer[0])
+
+    alice.visit(f"/exports/{export}")
+    for number, (name, content) in enumerate(outputs, 1):
+        saved = alice.download(number)
+        check(f"the browser saves file {number} with its name and all its bytes", saved == (name, content.encode()), (saved[0] == name, len(saved[1])))
+    check("each download is on record", deliveries(export) == list(range(1, len(outputs) + 1)))
+    status, headers, body = asked(alice.cookies()[COOKIE]["value"], "POST", f"/exports/{export}/files/2", token=tokens[alice])
+    wanted = {"Content-Type": "application/octet-stream", "Content-Disposition": f'attachment; filename="{outputs[1][0]}"', "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"}
+    check("a file is an attachment of no type that a browser would show", status == 200 and wanted.items() <= dict(headers).items() and "default-src 'none'" in dict(headers)["Content-Security-Policy"], status)
+    check("a second download of it has the same bytes, and a record of its own", body == outputs[1][1].encode() and deliveries(export) == [1, 2, 3, 2], len(body))
+    check("the page says that it is released, and still has the files", "released" in alice.visit(f"/exports/{export}")[1] and len(alice.forms()) == len(outputs))
+
+    # With the login of bob, who is the requester, and the right token.
+    world("page", "attack", f'<title>attack</title><form method="post" action="{PAGE}/exports/{own}/files/1"><input name="token" value="{tokens[bob]}"><button>go</button></form>')
+    bob.visit(f"{SIBLING}/attack")
+    with bob.page.expect_request(lambda request: request.method == "POST") as sent:
+        status = bob.click("button")
+    check("a page on another host of the domain cannot cause a delivery", status == 403 and COOKIE in sent.value.all_headers().get("cookie", "") and deliveries(own) == [], status)
+    bob.visit(f"/exports/{own}")
+    check("the requester can, who is a reviewer as well", bob.download() == ("a.csv", given["short output"].encode()) and deliveries(own) == [1])
+
+    by_hand(f"UPDATE airlock.output SET content = content || '\\x20' WHERE export_id = '{own}'")
+    status = bob.press("form[action$='/files/1'] button")
+    by_hand(f"UPDATE airlock.output SET content = substr(content, 1, length(content) - 1) WHERE export_id = '{own}'")
+    check("bytes that are not those of the bundle do not go out", status == 409 and "An operator has to look at them." in bob.text() and deliveries(own) == [1], status)
+
+
+def lost_downloads(alice, carol, export, content):
+    """After an uncertain delivery no byte is sent, and another request makes another delivery."""
+    has_a_backup("1 hour")
+    of_carol, button = carol.open(export), "form[action$='/files/1'] button"
+    sql("SELECT airlock.approve(airlock.open_view(%s, 'bob', sha256('page')), 'bob', sha256('page'), 'The counts are large')", export)
+
+    def lost(what, then, on_record):
+        alice.visit(f"/exports/{export}")
+        saved, listen = [], lambda found: saved.append(found)  # noqa: PLW0108 -- Playwright takes no method of a list.
+        alice.page.on("download", listen)
+        world("lock", export)
+        status = alice.press(button, lambda: (wait_for("the delivery waits for the lock", waits()), then()))
+        alice.page.remove_listener("download", listen)
+        wait_for("the records are done with it", waits(0))
+        check(f"a lost reply to a download, {what}: nothing is sent, and the page says so", status == 503 and "so no file was sent" in alice.text() and not saved
+              and content.split()[1] not in alice.page.content(), status)  # fmt: skip
+        with contextlib.suppress(safe.Failed):
+            wait_for("the record of it", lambda: deliveries(export) == on_record)
+        check(f"and it was asked for once, {what}", deliveries(export) == on_record, len(deliveries(export)))
+
+    def loses_the_answer():
+        world("hold")
+        world("unlock")
+        wait_for("the delivery is on record", lambda: deliveries(export))
+        world("cut")
+
+    lost("which the database did not take", lambda: (sql("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = 'airlock_web' AND wait_event_type = 'Lock'"), world("unlock")), [])
+    lost("which is on record", loses_the_answer, [1])
+    # The server notices only behind the lock that nobody waits for its answer.
+    lost("which is still at work", lambda: (world("cut"), world("unlock")), [1, 1])
+    alice.click("main a")
+    check("the way back leads to the export, and the file can be had there", alice.path()[1] == f"/exports/{export}" and alice.download()[1] == content.encode() and deliveries(export) == [1, 1, 1])
+
+    # Meanwhile it is withdrawn. The browser still shows the files.
+    world("lock", export)
+    withdraw = "SELECT airlock.reject(id, 'carol', page_sha256, 'identifiers', %s) FROM airlock.bundle_view WHERE id = %s"
+    status = alice.press(button, lambda: (wait_for("the delivery waits for the lock", waits()), world("behind_the_lock", withdraw, REASON, of_carol), world("unlock")))
+    check("a download that waits while the export is withdrawn is 404", status == 404 and deliveries(export) == [1, 1, 1], status)
+
+
+def withdrawal(alice, bob, export, names):
+    """By the reviewer who approved, which needs a new view. It does not wait for a backup."""
+    alice.visit(f"/exports/{export}")
+    token = alice.token()
+    view = next(iter(sql("SELECT view_id FROM airlock.decision WHERE export_id = %s", export)))[0]
     bob.visit(f"/views/{view}")
     bob.click("section:last-of-type form button")
     new = bob.path()[1].removeprefix("/views/")
-    check("but a button that opens a new one", new != view and bob.path()[1].startswith("/views/"))
+    check("a view that carries a decision has a button that opens a new one, which can only reject", new != view and [
+        path for path in bob.forms() if path.startswith("/views/")] == [f"/views/{new}/reject"])  # fmt: skip
+    before = deliveries(export)
+    status = bob.send(f"/views/{new}/approve", {"token": bob.token(), "reason": REASON})
+    check("an approved export is not approved again", status == 409 and [row[1] for row in sql(DECISIONS, export)] == ["approve"], status)
+    has_a_backup(None)
     status = bob.decide("identifiers")
-    check("an approved export can be rejected in it", status == 200 and "withdrawn" in bob.text() and [
-        row[1] for row in sql(DECISIONS, export)] == ["approve", "reject"], status)  # fmt: skip
-    check("and the requester sees it", "withdrawn" in alice.visit(f"/exports/{export}")[1])
+    check("an approved export can be rejected in it, without a backup", status == 200 and "withdrawn" in bob.text() and [row[1] for row in sql(DECISIONS, export)] == ["approve", "reject"], status)
+    for backup in (None, "1 hour"):
+        has_a_backup(backup)
+        # First from the page that still shows the files.
+        status = alice.send(f"/exports/{export}/files/1", {"token": token}) if backup else alice.press("form[action$='/files/1'] button")
+        check(f"after that a download is 404, {'with' if backup else 'without'} a backup", status == 404 and deliveries(export) == before, status)
+    status, text = alice.visit(f"/exports/{export}")
+    check("and its requester sees that and the word, and no name, size or time", status == 200 and "withdrawn" in text and "identifiers" in text and not alice.forms()
+          and not any(name in text for name in (*names, "Downloads end")), status)  # fmt: skip
 
 
 # --- another host of the domain
@@ -593,7 +743,8 @@ def sibling(kind, bob, export):
 
     for what, page in (
         ("open a view", form(f"/reviews/{export}", token=token)),
-        ("decide", form(f"/views/{view}/reject", token=token, word="dates", reason="A reason in words")),
+        ("reject", form(f"/views/{view}/reject", token=token, word="dates", reason="A reason in words")),
+        ("approve", form(f"/views/{view}/approve", token=token, reason="A reason in words")),
     ):  # fmt: skip
         world("page", "attack", page)
         bob.visit(f"{SIBLING}/attack")
@@ -749,6 +900,7 @@ def backups(people):
     last = lambda: re.search("Last backup: .*", bob.visit("/exports")[1])[0]  # noqa: E731
     generation = "(SELECT max(id) FROM airlock.generation)"
     bob.log_in()
+    has_a_backup(None)
     check("the review list says that there is no backup", last() == "Last backup: there is none.")
     for ago in ("5 hours 7 minutes 30 seconds", "3 hours 4 minutes 30 seconds"):
         noted = sql(f"SELECT airlock.note_backup(sha256('{ago}'), {generation}, now() - interval '{ago}')")
@@ -774,10 +926,13 @@ def main():
             bundle(browser, alice, bob, carol, exports[name], given)
             earlier(bob, exports[name]["open"])
             tampered(bob, exports[name]["tampered"], exports[name]["of bob"])
-            refused_by_the_page(bob, exports[name]["open"])
+            both_forms(bob, exports[name]["open"])
             sibling(kind, bob, exports[name]["open"])
             rejection(alice, bob, exports[name]["rejected"])
-            approved(alice, bob, exports[name]["approved"], exports[name]["of bob"], given["short output"])
+            approval(alice, bob, carol, exports[name]["approved"], exports[name]["of bob"])
+            download(alice, bob, carol, exports[name], given)
+            lost_downloads(alice, carol, exports[name]["lost"], given["short output"])
+            withdrawal(alice, bob, exports[name]["approved"], [output for output, _ in given["open"]["outputs"]])
             decided_by_another(bob, carol, exports[name]["second"])
             lost_replies(alice, bob, carol, exports[name])
             people.append((name, bob, carol))

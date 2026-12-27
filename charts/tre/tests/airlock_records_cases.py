@@ -16,7 +16,7 @@ import uuid
 import psycopg2
 import safe
 
-# With the grants that later units bring, see "Operations" in docs/tre-airlock.md.
+# What records.sql gives, see "Operations" in docs/tre-airlock.md.
 GRANTS = {
     "airlock_controller": ("take_in", "reserve", "finish", "fail"),
     "airlock_web": ("own_exports", "open_view", "approve", "reject", "deliver"),
@@ -757,14 +757,11 @@ def nobody_changes_a_table():
                     f"DELETE FROM airlock.{table}", f"TRUNCATE airlock.{table}", f"SELECT * FROM airlock.{table} FOR UPDATE",
                 )]  # fmt: skip
                 written += [(role, table, outcomes)] if any("42501" not in str(outcome) for outcome in outcomes) else []
-    check("no role writes or locks a table, also with the grants of every unit", not written, written)
+    check("no role writes or locks a table, with the grants of every unit", not written, written)
 
 
 def main():
     safe.catch_all()
-    for role, functions in GRANTS.items():
-        for function in functions:
-            rows(f"GRANT EXECUTE ON FUNCTION airlock.{function} TO {role}")
     for test in (limits, pairs, refusals_of_finish, refusals_of_fail_and_reserve, refusals_of_the_page, refusals_of_every_function,
                  windows, waiting_across_a_deadline, age_of_a_backup, recoveries, what_the_requester_sees, nobody_changes_a_table,
                  the_manifest):  # fmt: skip

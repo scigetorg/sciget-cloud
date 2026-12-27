@@ -1,4 +1,4 @@
-"""The page of the airlock against a fake hub and fake records, unit 6 of docs/tre-airlock.md, "Identity" and "The page".
+"""The page of the airlock against a fake hub and fake records, units 6 and 7 of docs/tre-airlock.md, "Identity" and "The page".
 
 verify_airlock_page.py has the real hub, the real database and two browsers.
 """
@@ -14,6 +14,7 @@ import pathlib
 import re
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -44,7 +45,8 @@ class Error(Exception):
 
 
 psycopg2 = types.SimpleNamespace(
-    Error=Error, OperationalError=type("OperationalError", (Error,), {}), errors=types.SimpleNamespace(RaiseException=type("RaiseException", (Error,), {"pgcode": "P0001"})))
+    Error=Error, OperationalError=type("OperationalError", (Error,), {}), errors=types.SimpleNamespace(
+        RaiseException=type("RaiseException", (Error,), {"pgcode": "P0001"}), UniqueViolation=type("UniqueViolation", (Error,), {"pgcode": "23505"})))
 store = load("airlock_store", psycopg2=psycopg2, airlock_check=check, airlock_evidence=evidence, airlock_flags=flags, airlock_html=pages)
 page = load("airlock_web", airlock_html=pages, airlock_store=store, tre_gate=tre_gate)
 
@@ -64,6 +66,9 @@ USERS = {name: user(name, SCOPE) for name in ("alice", "bob", "carol", "dave")} 
 OF_ALICE, OF_BOB, UNKNOWN = (f"{digit * 8}-0000-4000-8000-{digit * 12}" for digit in "123")
 VIEW, VIEW_OF_CAROL = (f"{digit * 8}-0000-4000-8000-{digit * 12}" for digit in "45")
 REASON = "The groups are too small."
+WINDOW = "2026-03-09T12:00:00.123456+00:00"
+# Each byte once, and what a browser or a terminal would do something with.
+CONTENT = bytes(range(256)) + b"<script>alert(1)</script>\r\n"
 HEADERS = {
     "Content-Security-Policy": "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
     "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Cross-Origin-Opener-Policy": "same-origin",
@@ -115,6 +120,11 @@ class Records:
         self.own = {"alice": [store.Own(OF_ALICE, "2026-03-02", "in review", None)], "bob": [store.Own(OF_BOB, "2026-03-02", "in review", None)]}
         self.views = {}
 
+    def approved(self, state="approved"):
+        """The export of alice, with its window open."""
+        self.standings[OF_ALICE] = dataclasses.replace(self.standings[OF_ALICE], state=state, window_open=True, review_until=None, window_until=WINDOW)
+        self.own["alice"] = [store.Own(OF_ALICE, "2026-03-02", state, None, WINDOW, (store.File(1, "a.csv", len(CONTENT)), store.File(2, "b.json", 2)))]
+
     def may_fail(self, name):
         if error := self.fails.get(name):
             raise error
@@ -146,16 +156,26 @@ class Records:
 
     def decide(self, view, person, word, reason):
         self.standings[view.export] = dataclasses.replace(
-            self.standings[view.export], state="rejected", review_until=None,
-            decisions=(store.Decision(view.id, person, "reject", word, reason, "2026-03-02T13:00:00+00:00"),))  # fmt: skip
+            self.standings[view.export], state="rejected" if word else "approved", review_until=None, window_open=not word, window_until=None if word else WINDOW,
+            decisions=(store.Decision(view.id, person, "reject" if word else "approve", word, reason, "2026-03-02T13:00:00+00:00"),))  # fmt: skip
+
+    def approve(self, view, person, reason):
+        self.calls.append(("approve", view.id, view.page_sha256, person, reason))
+        self.may_fail("approve")
+        self.decide(view, person, None, reason)
 
     def reject(self, view, person, word, reason):
         self.calls.append(("reject", view.id, view.page_sha256, person, word, reason))
         self.may_fail("reject")
         self.decide(view, person, word, reason)
 
-    def is_decided(self, view, person):
-        self.calls.append(("is_decided", view.id, person))
+    def deliver(self, export, person, number):
+        self.calls.append(("deliver", export, person, number))
+        self.may_fail("deliver")
+        return {1: ("a.csv", CONTENT), 2: ("b.json", b"{}")}[number]
+
+    def is_decided(self, view, person, verdict):
+        self.calls.append(("is_decided", view.id, person, verdict))
         self.may_fail("is_decided")
         return self.finds
 
@@ -234,6 +254,12 @@ class PageTest(testing.AsyncHTTPTestCase):
     def reject(self, path=f"/views/{VIEW}/reject", person="bob", word="small-cells", reason=REASON, **headers):
         return self.ask("POST", path, person, {"word": word, "reason": reason}, **headers)
 
+    def approve(self, person="bob", reason=REASON):
+        return self.ask("POST", f"/views/{VIEW}/approve", person, {"reason": reason})
+
+    def download(self, number=1, person="alice", export=OF_ALICE):
+        return self.ask("POST", f"/exports/{export}/files/{number}", person)
+
 
 def variables():
     """The plain variables of the Deployment."""
@@ -310,16 +336,21 @@ class PathTest(PageTest):
             ("GET", f"/exports/{OF_ALICE}"): (200, None, ("alice",)), ("GET", f"/exports/{OF_BOB}"): (200, None, ("bob",)),
             ("POST", f"/reviews/{OF_ALICE}"): (303, "/views/", ("bob", "carol")), ("POST", f"/reviews/{OF_BOB}"): (303, "/views/", ("carol",)),
             ("GET", f"/views/{VIEW}"): (200, None, ("bob",)), ("POST", f"/views/{VIEW}/reject"): (303, f"/views/{VIEW}", ("bob",)),
+            ("POST", f"/views/{VIEW}/approve"): (303, f"/views/{VIEW}", ("bob",)), ("POST", f"/exports/{OF_ALICE}/files/1"): (200, None, ("alice",)),
+            ("POST", f"/exports/{OF_ALICE}/files/3"): (None, None, ()),
             **{(method, path.replace(OF_ALICE, UNKNOWN).replace(VIEW, UNKNOWN)): (None, None, ()) for method, path in (
-                ("GET", f"/exports/{OF_ALICE}"), ("POST", f"/reviews/{OF_ALICE}"), ("GET", f"/views/{VIEW}"), ("POST", f"/views/{VIEW}/reject"))},
+                ("GET", f"/exports/{OF_ALICE}"), ("POST", f"/reviews/{OF_ALICE}"), ("GET", f"/views/{VIEW}"), ("POST", f"/views/{VIEW}/reject"),
+                ("POST", f"/views/{VIEW}/approve"), ("POST", f"/exports/{OF_ALICE}/files/1"))},
         }  # fmt: skip
         for (method, path), (status, leads, allowed) in paths.items():
             for person in EVERYONE:
                 with self.subTest(method=method, path=path, person=person):
                     self.records.__init__()
                     self.open_view()
+                    if "/files/" in path:
+                        self.records.approved()
                     self.hub.asked = 0
-                    fields = {"word": "dates", "reason": REASON} if path.endswith("/reject") else {}
+                    fields = {"word": "dates", "reason": REASON} if path.endswith("/reject") else {"reason": REASON} if path.endswith("/approve") else {}
                     reply = self.ask(method, path, person, fields)
                     location = reply.headers.get("Location", "")
                     if person in (None, "unknown"):
@@ -336,42 +367,20 @@ class PathTest(PageTest):
                     if method == "GET" or person not in allowed:
                         self.assertEqual(self.records.calls, [], "it wrote a record")
 
-    def test_these_are_the_paths_of_the_contract_without_those_of_unit_7(self):
+    def test_these_are_the_paths_of_the_contract(self):
         rows = [[cell.strip() for cell in line.strip("|").split("|")] for line in section("## The page", "Everything else is 404").splitlines() if line.startswith("| `")]
         documented = {tuple(asked.strip("`").split(" ", 1)) for row in rows for asked in row[0].split(", ")}
         documented = {found if len(found) == 2 else ("GET", *found) for found in documented}
-        later = {("POST", "/exports/<id>/files/<number>"), ("POST", "/views/<view>/approve")}
-        self.assertLess(later, documented)
         served = {("GET" if getattr(handler, "fields", None) is None else "POST", route.replace(f"({page.UUID})", "<view>" if route.startswith("/views") else "<id>")) for route, handler in page.ROUTES}
-        served = {(method, route.replace("\\.", ".")) for method, route in served}
-        self.assertEqual(served, documented - later)
-
-    def test_approval_and_download_are_refused(self):
-        """Unit 6 has neither: no path, no form, and nothing of it reaches the records."""
-        self.open_view()
-        window = dataclasses.replace(self.records.standings[OF_ALICE], state="approved", window_open=True, window_until="2026-03-09T12:00:00+00:00")
-        for standing in (self.records.standings[OF_ALICE], window):
-            self.records.standings[OF_ALICE] = standing
-            self.records.own["alice"] = [store.Own(OF_ALICE, "2026-03-02", standing.state, None)]
-            for path, fields in (
-                (f"/views/{VIEW}/approve", {"reason": REASON}), (f"/views/{VIEW}/approve", {"word": "dates", "reason": REASON}),
-                *((f"/exports/{OF_ALICE}/files/{number}", {}) for number in (1, 2, 3)), (f"/exports/{OF_ALICE}/files/a.csv", {}),
-            ):  # fmt: skip
-                for person in ("alice", "bob", "carol"):
-                    for method in ("GET", "POST"):
-                        reply = self.ask(method, path, person, fields)
-                        self.assertEqual((reply.code, reply.headers.get("Location")), (404, None), (method, path, person))
-            for person, path in (("alice", "/exports"), ("alice", f"/exports/{OF_ALICE}"), ("bob", "/exports"), ("bob", f"/views/{VIEW}")):
-                body = self.ask("GET", path, person).body.decode()
-                self.assertFalse([action for action in Document(body).forms() if re.search("approve|files|deliver", action)])
-        self.assertEqual(self.records.calls, [])
-        self.assertIn("This version of the airlock has no approval.", self.ask("GET", f"/views/{VIEW}").body.decode())
-        self.assertFalse({"approve", "deliver"} & set(dir(store.Store)))
+        served = {(method, route.replace("\\.", ".").replace("([1-9]|10)", "<number>")) for method, route in served}
+        self.assertEqual(served, documented)
 
     def test_every_other_method_and_path_is_404(self):
         """For everybody, also without a login: nobody is sent to the hub from there."""
-        paths = ("/", "/exports", f"/exports/{OF_ALICE}", f"/reviews/{OF_ALICE}", f"/views/{VIEW}", f"/views/{VIEW}/reject", "/healthz", "/style.css", "/oauth_callback")
-        right = {("GET", path) for path in paths if not path.startswith("/reviews") and not path.endswith("reject")} | {("POST", paths[3]), ("POST", paths[5])}
+        paths = ("/", "/exports", f"/exports/{OF_ALICE}", f"/reviews/{OF_ALICE}", f"/views/{VIEW}", f"/views/{VIEW}/reject", "/healthz", "/style.css", "/oauth_callback",
+                 f"/views/{VIEW}/approve", f"/exports/{OF_ALICE}/files/1", f"/exports/{OF_ALICE}/files/10")  # fmt: skip
+        posts = {path for path in paths if re.search("^/reviews|reject$|approve$|/files/", path)}
+        right = {("POST" if path in posts else "GET", path) for path in paths}
         for path in paths:
             for method in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT", "PROPFIND", "get", "X"):
                 if (method, path) not in right:
@@ -379,7 +388,8 @@ class PathTest(PageTest):
                         reply = self.ask(method, path, person)
                         self.assertEqual((reply.code, reply.headers.get("Location")), (404, None), (method, path, person))
         for path in ("/x", "//exports", "/exports/", f"/exports/{OF_ALICE}/", f"/exports/{OF_ALICE[:-1]}", f"/exports/{OF_ALICE.replace('1', 'A')}", f"/views/{VIEW}%2freject", "/views",
-                     f"/views/{VIEW}/", "/reviews", "/hub/", "/user/alice/", "/style.css/", "/airlock_web.py", "/%2e%2e/exports", "/exports%00", "/oauth_callback/"):  # fmt: skip
+                     f"/views/{VIEW}/", "/reviews", "/hub/", "/user/alice/", "/style.css/", "/airlock_web.py", "/%2e%2e/exports", "/exports%00", "/oauth_callback/",
+                     f"/exports/{OF_ALICE}/files", f"/exports/{OF_ALICE}/files/", *(f"/exports/{OF_ALICE}/files/{number}" for number in ("0", "01", "11", "1/", "+1", "-1", "1.0", "100", "9" * 40, "%31", "a.csv", "1/a.csv", "\u0661".encode().decode("latin-1")))):  # fmt: skip
             for method in ("GET", "POST"):
                 for person in (None, "bob"):
                     reply = self.ask(method, path, person)
@@ -702,8 +712,8 @@ class PostTest(PageTest):
 
     def test_the_browser_counts_nothing(self):
         """It would count the text before it is trimmed, and a sign outside the first 65536 as two."""
-        [field] = [attrs for tag, attrs in Document(self.ask("GET", f"/views/{VIEW}").body.decode()).elements if tag == "textarea"]
-        self.assertEqual((field["name"], [name for name in field if "length" in name or name == "pattern"]), ("reason", []))
+        fields = [attrs for tag, attrs in Document(self.ask("GET", f"/views/{VIEW}").body.decode()).elements if tag == "textarea"]
+        self.assertEqual([(field["name"], [name for name in field if "length" in name or name == "pattern"]) for field in fields], [("reason", [])] * 2)
         self.assertRegex(re.sub(r"\s+", " ", CONTRACT), r"length\(reason\) BETWEEN 10 AND 2000")
 
     def test_the_words(self):
@@ -865,7 +875,7 @@ class ViewTest(PageTest):
             reply = self.reject()
             self.assertEqual((reply.code, reply.headers.get("Location")), (status, f"/views/{VIEW}" if finds else None))
             self.assertEqual([call[0] for call in self.records.calls], ["reject", "is_decided"])
-            self.assertEqual(self.records.calls[-1], ("is_decided", VIEW, "bob"))
+            self.assertEqual(self.records.calls[-1], ("is_decided", VIEW, "bob", "reject"))
             if state:
                 self.assertIn(state, reply.body.decode())
         self.records.fails["is_decided"] = lost
@@ -890,6 +900,218 @@ class ViewTest(PageTest):
         self.assertEqual(reply.code, 503)
         leaks.without(self, self.log.getvalue() + reply.body.decode())
         self.assertIn("error=OperationalError", self.log.getvalue())
+
+
+class ReleaseTest(PageTest):
+    """Approval and download, unit 7."""
+
+    def test_an_approval_has_a_reason_and_no_word(self):
+        self.open_view()
+        self.assertEqual(Document(self.ask("GET", f"/views/{VIEW}").body.decode()).forms()[f"/views/{VIEW}/approve"], ["token", "reason"])
+        for reason in ("", "x" * 9, " " * 20, "x" * 2001, "x" * 20 + "\0"):
+            reply = self.approve(reason=reason)
+            self.assertEqual((reply.code, "Nothing was decided. Give a reason of 10 to 2000 characters." in reply.body.decode()), (400, True))
+        self.assertEqual(self.ask("POST", f"/views/{VIEW}/approve", form={"word": "dates", "reason": REASON}).code, 400)
+        self.assertEqual(self.ask("POST", f"/views/{VIEW}/reject", form={"reason": REASON}).code, 400)
+        self.assertEqual(self.records.calls, [])
+        page_sha256 = self.records.views[VIEW][0].page_sha256
+        reply = self.approve(reason=f" {REASON}\r\nSo be it.\n")
+        self.assertEqual((reply.code, reply.headers["Location"]), (303, f"/views/{VIEW}"))
+        self.assertEqual(self.records.calls, [("approve", VIEW, page_sha256, "bob", f"{REASON}\nSo be it.")])
+
+    def test_nobody_approves_their_own_export_or_with_the_view_of_somebody_else(self):
+        self.assertEqual(self.ask("POST", f"/reviews/{OF_BOB}").code, 404)
+        self.open_view("carol", OF_BOB)
+        for person, view in (("bob", VIEW_OF_CAROL), ("alice", VIEW_OF_CAROL), ("dave", VIEW_OF_CAROL), ("bob", UNKNOWN)):
+            self.assertEqual(self.ask("POST", f"/views/{view}/approve", person, {"reason": REASON}).code, 404, (person, view))
+        self.assertEqual(self.records.calls, [])
+
+    def test_a_view_of_another_version_of_the_page_approves_nothing(self):
+        self.open_view()
+        found, person = self.records.views[VIEW]
+        self.records.views[VIEW] = dataclasses.replace(found, page_sha256=b"x" * 32), person
+        reply = self.approve()
+        self.assertEqual((reply.code, list(Document(reply.body.decode()).forms())), (409, [f"/reviews/{OF_ALICE}"]))
+        self.records.fails["shown"] = store.Tampered()
+        self.assertEqual(self.approve().code, 500)
+        self.assertEqual(self.records.calls, [])
+
+    def test_the_forms_by_state(self):
+        self.open_view()
+        def forms():
+            return list(Document(self.ask("GET", f"/views/{VIEW}").body.decode()).forms())
+
+        self.assertEqual(forms(), [f"/views/{VIEW}/approve", f"/views/{VIEW}/reject"])
+        for state in ("approved", "released"):
+            self.records.approved(state)
+            self.assertEqual(forms(), [f"/views/{VIEW}/reject"])
+
+    def test_a_requester_sees_the_files_while_the_window_is_open(self):
+        def shown(person="alice"):
+            reply = self.ask("GET", f"/exports/{OF_ALICE}", person)
+            return reply.code, reply.body.decode()
+
+        for state in ("approved", "released"):
+            self.records.approved(state)
+            code, body = shown()
+            self.assertEqual((code, list(Document(body).forms().items())), (200, [(f"/exports/{OF_ALICE}/files/{number}", ["token"]) for number in (1, 2)]))
+            for text in ("a.csv", "b.json", f"<td>{len(CONTENT)}</td>", "Downloads end 2026-03-09 12:00:00.123456 UTC."):
+                self.assertIn(text, body)
+            self.assertNotRegex(body.replace(OF_ALICE, "").replace(self.token("alice"), ""), "[0-9a-f]{16}|bob|carol|SHA")
+            # Neither the list nor somebody else has any of it.
+            self.assertNotRegex(self.ask("GET", "/exports", "alice").body.decode(), r"a\.csv|b\.json|Downloads|12:00")
+            for person in ("bob", "carol", "dave"):
+                self.assertEqual(shown(person)[0], 404)
+        self.records.own["alice"] = [store.Own(OF_ALICE, "2026-03-02", "withdrawn", "dates")]
+        self.assertNotRegex(shown()[1], r"a\.csv|b\.json|Downloads|12:00|/files/")
+
+    def test_a_file_goes_out_as_it_is_on_record(self):
+        self.records.approved()
+        for number, name, content in ((1, "a.csv", CONTENT), (2, "b.json", b"{}")):
+            reply = self.download(number)
+            self.assertEqual((reply.code, reply.body), (200, content))
+            self.assertEqual({key: reply.headers.get_list(key) for key in ("Content-Type", "Content-Disposition", "Content-Length", *HEADERS)}, {
+                "Content-Type": ["application/octet-stream"], "Content-Disposition": [f'attachment; filename="{name}"'], "Content-Length": [str(len(content))],
+                **{key: [value] for key, value in HEADERS.items()}})  # fmt: skip
+        self.assertEqual(self.records.calls, [("deliver", OF_ALICE, "alice", number) for number in (1, 2)])
+        self.assertIn(f"request answered: POST /exports/{OF_ALICE}/files/1 status=200", self.log.getvalue())
+        self.assertNotRegex(self.log.getvalue(), r"a\.csv|b\.json|alice|script")
+
+    def test_nothing_is_sent_before_the_delivery_is_on_record(self):
+        """While the records are at work a client has not one byte, not even of the head."""
+        self.records.approved()
+        begun, goes_on, deliver = threading.Event(), threading.Event(), self.records.deliver
+
+        def slow(*values):
+            begun.set()
+            goes_on.wait(30)
+            return deliver(*values)
+
+        body = urlencode({"token": self.token("alice")})
+
+        async def ask():
+            reader, writer = await asyncio.open_connection("127.0.0.1", self.get_http_port())
+            writer.write((f"POST /exports/{OF_ALICE}/files/1 HTTP/1.1\r\nHost: h\r\nOrigin: {ORIGIN}\r\nCookie: {self.cookie('alice')}\r\nConnection: close\r\n"
+                          f"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {len(body)}\r\n\r\n{body}").encode())  # fmt: skip
+            try:
+                self.assertTrue(await asyncio.to_thread(begun.wait, 30))
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(reader.read(1), 1)
+            finally:
+                goes_on.set()
+            return await asyncio.wait_for(reader.read(), 30)
+
+        with mock.patch.object(self.records, "deliver", slow):
+            self.assertTrue(self.io_loop.run_sync(ask, timeout=90).endswith(CONTENT))
+
+    def test_what_is_not_theirs_is_404_also_without_a_backup(self):
+        """Only the requester of a file with an open window hears that it has to wait."""
+        self.records.approved()
+        self.records.fails["deliver"] = store.Waits()
+        for number, person, export in ((3, "alice", OF_ALICE), (1, "alice", OF_BOB), (1, "alice", UNKNOWN), (1, "bob", OF_ALICE), (1, "carol", OF_ALICE), (1, "dave", OF_ALICE), (1, "bob", OF_BOB)):
+            reply = self.download(number, person, export)
+            self.assertEqual((reply.code, "wait" in reply.body.decode()), (404, False), (number, person))
+        self.assertEqual(self.records.calls, [], "the records were not even asked")
+        reply = self.download()
+        self.assertEqual((reply.code, "has to wait for a new backup" in reply.body.decode(), reply.headers.get("Content-Disposition")), (503, True, None))
+        self.assertNotIn("a.csv", reply.body.decode())
+
+    def test_what_the_records_refuse_to_deliver(self):
+        self.records.approved()
+        self.records.fails["deliver"] = store.Refused()
+        reply = self.download()
+        self.assertEqual((reply.code, "An operator has to look at them." in reply.body.decode()), (409, True))
+
+        # Withdrawn between the look and the call.
+        def withdrawn(*values):
+            self.records.own["alice"] = [store.Own(OF_ALICE, "2026-03-02", "withdrawn", "dates")]
+            raise store.Refused
+
+        with mock.patch.object(self.records, "deliver", withdrawn):
+            self.assertEqual(self.download().code, 404)
+        self.assertEqual(self.download().code, 404)
+
+    def test_one_cutoff_for_a_download(self):
+        """What does not exist when the request begins is 404, also when it would exist a moment later."""
+        own = self.records.own["alice"]
+        self.records.approved()
+        later, self.records.own["alice"] = self.records.own["alice"], []
+        looks = []
+
+        def look(person):
+            looks.append(person)
+            return [] if len(looks) == 1 else later
+
+        with mock.patch.object(self.records, "own_exports", look):
+            self.assertEqual(self.download().code, 404)
+        self.assertEqual((looks, self.records.calls), (["alice"], []))
+        self.assertTrue(own)
+
+    def test_a_lost_reply_to_a_download_sends_nothing(self):
+        """And the page does not ask again by itself: each call makes a delivery."""
+        self.records.approved()
+        lost = store.Unknown()
+        lost.__cause__ = psycopg2.OperationalError(leaks.MARKER)
+        self.records.fails["deliver"] = lost
+        reply = self.download()
+        self.assertEqual((reply.code, "so no file was sent" in reply.body.decode(), reply.headers.get("Content-Disposition")), (503, True, None))
+        self.assertEqual(self.records.calls, [("deliver", OF_ALICE, "alice", 1)])
+        self.assertNotIn(CONTENT[-10:], reply.body)
+        leaks.without(self, self.log.getvalue() + reply.body.decode())
+
+    def test_a_lost_reply_to_an_approval(self):
+        """It is looked for with its verdict: the same view can have been rejected in another window."""
+        lost = store.Unknown()
+        lost.__cause__ = Error(leaks.MARKER)
+        for finds, status in ((True, 303), (False, 409)):
+            self.records.__init__()
+            self.open_view()
+            self.records.fails["approve"], self.records.finds = lost, finds
+            self.assertEqual(self.approve().code, status)
+            self.assertEqual([call[0] for call in self.records.calls], ["approve", "is_decided"])
+            self.assertEqual(self.records.calls[-1], ("is_decided", VIEW, "bob", "approve"))
+        self.records.fails["is_decided"] = lost
+        self.assertEqual(self.approve().code, 503)
+
+    def test_a_form_of_a_download_is_judged_like_any_other(self):
+        self.records.approved()
+        path = f"/exports/{OF_ALICE}/files/1"
+        for status, reply in (
+            (403, self.ask("POST", path, "alice", Origin=HUB)), (403, self.ask("POST", path, None)), (403, self.ask("POST", path, "alice", {"token": self.token("bob")})),
+            (400, self.ask("POST", path, "alice", {"x": "x"})), (400, self.ask("POST", f"{path}?x=1", "alice")), (404, self.ask("GET", path, "alice")), (404, self.ask("HEAD", path, "alice")),
+        ):  # fmt: skip
+            self.assertEqual((reply.code, "Content-Disposition" in reply.headers, reply.headers.get("Location")), (status, False, None))
+        self.assertEqual(self.records.calls, [])
+
+
+class StoreTest(unittest.TestCase):
+    """How the store tells the answers of the database apart. verify_airlock_page.py has the database itself."""
+
+    def asked(self, error=None, row=None):
+        cursor = mock.MagicMock()
+        cursor.fetchone.return_value = row
+        cursor.execute.side_effect = error
+        connection = mock.MagicMock(closed=0)
+        connection.cursor.return_value.__enter__.return_value = cursor
+        with mock.patch.object(store, "connect", return_value=connection):
+            return store.Store({}, "x").deliver(OF_ALICE, "alice", 1)
+
+    def test_the_end_of_a_delivery(self):
+        self.assertEqual(self.asked(row=("id", "a.csv", memoryview(CONTENT))), ("a.csv", CONTENT))
+        waits = psycopg2.OperationalError()
+        waits.pgcode = "55000"
+        gone = psycopg2.OperationalError()
+        gone.pgcode = "57P01"
+        for error, raised in ((waits, store.Waits), (gone, store.Unknown), (psycopg2.OperationalError(), store.Unknown), (Error(), store.Unknown),
+                              (psycopg2.errors.RaiseException(), store.Refused), (psycopg2.errors.UniqueViolation(), store.Refused)):  # fmt: skip
+            with self.assertRaises(raised):
+                self.asked(error)
+
+    def test_only_a_name_of_the_records_goes_into_a_header(self):
+        for name in ('a".csv', "a.csv\r\nX: x", "a.csv\n", "../a.csv", "A.csv", "a.html", "\u00fc.csv", "", "a" * 65 + ".csv"):
+            with self.assertRaises(store.Tampered):
+                self.asked(row=("id", name, b"x"))
+        self.assertIn(f"CHECK (name ~ '^{store.FILE_NAME.pattern}$')", CONTRACT)
 
 
 class LogTest(PageTest):

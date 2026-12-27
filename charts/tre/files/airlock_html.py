@@ -220,11 +220,20 @@ def own_exports(exports):
          for each in exports))  # fmt: skip
 
 
-def own_export(export):
+def own_files(export, token):
+    """The files of an export whose window is open."""
+    return (f"<section><h2>Files</h2><p>Downloads end {moment(export.window_until)}.</p>"
+            + table(("File", "Name", "Bytes", ""), (
+                (each.number, f"<code>{escape(each.name)}</code>", each.size, form(f"/exports/{export.id}/files/{each.number}", token, "Download"))
+                for each in export.files)) + "</section>")  # fmt: skip
+
+
+def own_export(export, token):
     why = f"<dt>Why</dt><dd>{word}</dd>" if (word := word_of(export.state, export.word)) else ""
     return (f"<dl><dt>Export</dt><dd><code>{escape(export.id)}</code></dd><dt>Received (UTC)</dt><dd>{export.received}</dd>"
             f"<dt>State</dt><dd><strong>{export.state}</strong>: {STATES[export.state]}</dd>{why}</dl>"
-            "<p>A run, its failure and its step into review show from the next full hour on.</p>")
+            "<p>A run, its failure and its step into review show from the next full hour on.</p>"
+            f"{own_files(export, token) if export.files else ''}")
 
 
 def end_of(standing):
@@ -277,12 +286,18 @@ def decision_form(view, standing, token):
         body = ("<p>This view carries a decision. Another one needs a new view.</p>"
                 + form(f"/reviews/{standing.export}", token, "Open a new view"))
     else:
-        words = "".join(f'<option value="{word}">{word}: {meaning}</option>' for word, meaning in REJECTIONS.items())
         # No length in the markup: a browser counts other units, and before the reason is trimmed.
-        fields = (
+        reason = (f'<p><label>Reason, {REASON_LENGTH[0]} to {REASON_LENGTH[-1]} characters<br>'
+                  '<textarea name="reason" rows="5" cols="80" required></textarea></label></p>')  # fmt: skip
+        words = "".join(f'<option value="{word}">{word}: {meaning}</option>' for word, meaning in REJECTIONS.items())
+        rejection = (
             f'<p><label>Word <select name="word" required><option value="">Choose one</option>{words}</select></label></p>'
-            f'<p><label>Reason, {REASON_LENGTH[0]} to {REASON_LENGTH[-1]} characters<br><textarea name="reason" rows="5" cols="80" required></textarea></label></p>'
-            "<p>The requester sees only the word, and not the reason.</p>")  # fmt: skip
-        body = (form(f"/views/{view}/reject", token, "Reject", fields)
-                + "<p>This version of the airlock has no approval.</p>")
+            f"{reason}<p>The requester sees only the word, and not the reason.</p>")  # fmt: skip
+        if standing.state == "in review":
+            body = ("<h3>Approve</h3><p>The requester can then download every file above, for 14 days.</p>"
+                    + form(f"/views/{view}/approve", token, "Approve", f"{reason}<p>The requester sees that it was approved, and not the reason.</p>")
+                    + "<h3>Reject</h3>")  # fmt: skip
+        else:
+            body = "<h3>Reject</h3><p>It is approved. A rejection withdraws that, and stops every download that has not begun.</p>"
+        body += form(f"/views/{view}/reject", token, "Reject", rejection)
     return f"<section><h2>Decision</h2>{body}</section>"

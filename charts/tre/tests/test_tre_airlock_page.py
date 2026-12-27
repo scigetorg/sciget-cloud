@@ -1,4 +1,4 @@
-"""What charts/tre renders for the page of the airlock and its login, unit 6 of docs/tre-airlock.md.
+"""What charts/tre renders for the page of the airlock and its login, units 6 and 7 of docs/tre-airlock.md.
 
 The server is in test_tre_airlock_web.py, and what a bundle looks like in test_tre_airlock_bundle.py.
 """
@@ -184,11 +184,11 @@ class AirlockPageTest(unittest.TestCase):
             if namespace == "tre-airlock" and name in ("airlock-web", "airlock-web-tls", "acme-http01-solver", "letsencrypt"):
                 self.assertNotIn("argocd.argoproj.io/sync-options", manifest["metadata"].get("annotations", {}), kind)
 
-    def test_the_role_of_the_page_may_call_three_functions(self):
-        """And none of unit 7: neither `approve` nor `deliver`. verify_airlock_records.py asks the database itself."""
+    def test_the_role_of_the_page_may_call_five_functions(self):
+        """verify_airlock_records.py asks the database itself."""
         granted = " ".join((CHART / "files/airlock/records.sql").read_text().split())
         found = re.findall(r"GRANT EXECUTE ON FUNCTION ([^;]+?) TO ([^;]*\bairlock_web\b[^;]*);", granted)
-        self.assertEqual(found, [("airlock.own_exports, airlock.open_view, airlock.reject", "airlock_web")])
+        self.assertEqual(found, [("airlock.own_exports, airlock.open_view, airlock.approve, airlock.reject, airlock.deliver", "airlock_web")])
 
     def test_the_hub_gets_the_login_of_the_page(self):
         data, before = self.of("ConfigMap", "tre-hub", "tre")["data"], self.off["ConfigMap", "tre", "tre-hub"]["data"]

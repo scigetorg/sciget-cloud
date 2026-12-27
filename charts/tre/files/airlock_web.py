@@ -1,11 +1,11 @@
-"""The page of the airlock: a requester sees their exports, and a reviewer reads a bundle and rejects it.
+"""The page of the airlock: a requester sees their exports and downloads what was approved, and a reviewer reads a bundle and decides.
 
     browser -> Ingress -> page -> hub (who is this?) and the airlock's database
 
 One process, in the stock hub image. Contract: docs/tre-airlock.md, "Identity" and "The page". The
 login is that of the hub, with the classes of tre_gate.py. Every request asks the hub about the token
-again. The page writes through the functions of records.sql only, and no GET writes. This version can
-neither approve nor hand out a file: it has no such path, and its role no right to do it.
+again. The page writes through the functions of records.sql only, and no GET writes. A file is sent when
+its delivery is on record, and never before.
 
 What the table of the contract does not have is 404, whatever it is: also another method, and a body
 that is too large. The log has method, path and status. A line of a library is reduced to its place, because its text
@@ -29,7 +29,7 @@ from urllib.parse import parse_qsl
 
 import airlock_html as html
 import tre_gate
-from airlock_store import Refused, Store, Unknown
+from airlock_store import Refused, Store, Unknown, Waits
 from tornado import web
 from tornado.httpserver import HTTPServer
 from tornado.httputil import url_concat
@@ -265,9 +265,50 @@ class Export(LoggedIn):
     async def get(self, export):
         for own in await self.work(self.site.store.own_exports, self.person):
             if own.id == export:
-                self.answer("Export", html.own_export(own))
+                self.answer("Export", html.own_export(own, self.form_token))
                 return
         raise web.HTTPError(404)
+
+
+class Download(LoggedIn):
+    fields = frozenset()
+
+    async def post(self, export, number):
+        try:
+            found = await self.work(self.deliver, export, int(number))
+        except Waits:
+            self.answer("Not yet", "<p>This download has to wait for a new backup of the records. Nothing was sent. Try it again later.</p>", 503)
+            return
+        except Refused:
+            self.answer("No download", "<p>The records did not give out this file. An operator has to look at them.</p>", 409)
+            return
+        except web.HTTPError:
+            # The delivery may be on record. Nobody can tell which one it was, so another request makes another one.
+            self.answer("No answer", "<p>The database did not answer, so no file was sent."
+                        f' <a href="/exports/{export}">Go back</a> and download it again.</p>', 503)  # fmt: skip
+            return
+        if found is None:
+            raise web.HTTPError(404)
+        name, content = found
+        self.set_header("Content-Type", "application/octet-stream")
+        self.set_header("Content-Disposition", f'attachment; filename="{name}"')
+        self.finish(content)
+
+    def deliver(self, export, number):
+        """(name, bytes) with the delivery on record, or None if there is no such file for this person."""
+        # First, so that the request has the cutoff of its beginning, also when the records wait for a lock.
+        if not self.is_there(export, number):
+            return None
+        try:
+            return self.site.store.deliver(export, self.person, number)
+        except Refused:
+            # Withdrawn meanwhile, or its window ended.
+            if not self.is_there(export, number):
+                return None
+            raise
+
+    def is_there(self, export, number):
+        return any(own.id == export and any(each.number == number for each in own.files) for own in self.site.store.own_exports(self.person))
 
 
 class Review(LoggedIn):
@@ -334,20 +375,22 @@ class ShowView(OfView):
             await self.show(found)
 
 
-class Reject(OfView):
-    fields = frozenset({"word", "reason"})
+class Decide(OfView):
+    """A decision, once for each view."""
+
+    verdict = None
 
     async def post(self, view):
         if not (found := await self.load(view)):
             return
         # A browser sends each line break as two characters.
-        word, reason = self.form["word"], self.form["reason"].replace("\r\n", "\n").strip()
-        if word not in html.REJECTIONS or len(reason) not in html.REASON_LENGTH or "\0" in reason:
-            await self.show(found, "Nothing was decided. Choose a word, and give a reason of"
+        reason = self.form["reason"].replace("\r\n", "\n").strip()
+        if "word" in self.fields and self.form["word"] not in html.REJECTIONS or len(reason) not in html.REASON_LENGTH or "\0" in reason:
+            await self.show(found, f"Nothing was decided. {'Choose a word, and give' if 'word' in self.fields else 'Give'} a reason of"
                             f" {html.REASON_LENGTH[0]} to {html.REASON_LENGTH[-1]} characters.", 400)  # fmt: skip
             return
         try:
-            notice = await self.work(self.reject, found.view, word, reason)
+            notice = await self.work(self.decide, found.view, reason)
         except web.HTTPError:
             self.answer("No answer", "<p>The database did not answer. Whether your decision is on record shows when you"
                         f' <a href="/views/{view}">load the view again</a>.</p>', 503)  # fmt: skip
@@ -357,17 +400,36 @@ class Reject(OfView):
         elif found := await self.load(view):
             await self.show(found, notice, 409)
 
-    def reject(self, view, word, reason):
+    def decide(self, view, reason):
         """None once the decision is on record, or why it is not."""
         try:
-            self.site.store.reject(view, self.person, word, reason)
+            self.record(view, reason)
         except Refused:
             return "The records refused this decision. Below is where the export stands now."
         except Unknown:
             log.warning("no reply to a decision, looking for it: %s", self._request_summary())
-            if not self.site.store.is_decided(view, self.person):
+            if not self.site.store.is_decided(view, self.person, self.verdict):
                 return "The database did not take this decision. Below is where the export stands now."
         return None
+
+    def record(self, view, reason):
+        raise NotImplementedError
+
+
+class Approve(Decide):
+    fields = frozenset({"reason"})
+    verdict = "approve"
+
+    def record(self, view, reason):
+        self.site.store.approve(view, self.person, reason)
+
+
+class Reject(Decide):
+    fields = frozenset({"word", "reason"})
+    verdict = "reject"
+
+    def record(self, view, reason):
+        self.site.store.reject(view, self.person, self.form["word"], reason)
 
 
 # Regular expressions, each for a whole path.
@@ -378,8 +440,10 @@ ROUTES = (
     ("/", Start),
     ("/exports", Exports),
     (f"/exports/({UUID})", Export),
+    (f"/exports/({UUID})/files/([1-9]|10)", Download),
     (f"/reviews/({UUID})", Review),
     (f"/views/({UUID})", ShowView),
+    (f"/views/({UUID})/approve", Approve),
     (f"/views/({UUID})/reject", Reject),
 )
 

@@ -1,4 +1,4 @@
-"""What the page of the airlock reads from the records, and the two calls with which it writes.
+"""What the page of the airlock reads from the records, and the calls with which it writes.
 
 Contract: docs/tre-airlock.md, "Records". Its role may read every table, and nothing here gives a
 requester more than `airlock.own_exports` does. A bundle leaves here only if its rows still give its
@@ -8,6 +8,7 @@ manifest.
 import contextlib
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 
 import psycopg2
@@ -17,6 +18,19 @@ from airlock_html import Bundle
 from tre_db import connect
 
 SETTINGS = "-c timezone=UTC -c client_encoding=UTF8"
+# Of `deliver`: only a refusal for want of a backup has it.
+NO_BACKUP = "55000"
+# As the records have it. It goes into a header, so nothing else may.
+FILE_NAME = re.compile("[a-z0-9][a-z0-9_-]{0,63}[.](csv|json)")
+
+
+@dataclass(frozen=True)
+class File:
+    """What a requester may see of a file while its window is open."""
+
+    number: int
+    name: str
+    size: int
 
 
 @dataclass(frozen=True)
@@ -27,6 +41,9 @@ class Own:
     received: str
     state: str
     word: str | None
+    # Without an open window there is no end of it, and no file.
+    window_until: str | None = None
+    files: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -80,6 +97,10 @@ class Refused(Exception):
     """A function of the records refused, and nothing was written."""
 
 
+class Waits(Exception):
+    """There is no recent backup, so no file goes out yet. Everything else about the download is in order."""
+
+
 class Unknown(Exception):
     """The database gave no answer. Whether a call wrote, nobody knows here."""
 
@@ -130,9 +151,17 @@ WHERE b.export_id = %s AND own.requester <> %s
 """
 
 
+# The files are those of the manifest, which is what was approved.
+OWN_EXPORTS = """
+SELECT own.id::text, own.received::text, own.state, own.word, to_jsonb(own.window_until) #>> '{}',
+  CASE WHEN own.window_open THEN (SELECT b.manifest::jsonb -> 'outputs' FROM airlock.bundle b WHERE b.export_id = own.id) END
+FROM airlock.own_exports(%s) own
+"""
+
+
 def read_own_exports(cursor, person):
-    cursor.execute("SELECT id::text, received::text, state, word FROM airlock.own_exports(%s)", (person,))
-    return [Own(*row) for row in cursor.fetchall()]
+    cursor.execute(OWN_EXPORTS, (person,))
+    return [Own(*row, tuple(File(each["number"], each["name"], each["size"]) for each in files or ())) for *row, files in cursor.fetchall()]
 
 
 def read_standings(cursor, condition, *values):
@@ -180,6 +209,9 @@ class Store:
             with connection.cursor() as cursor:
                 yield cursor
         except psycopg2.Error as error:
+            # For psycopg2 this one is an OperationalError too, but the database did answer.
+            if error.pgcode == NO_BACKUP:
+                raise Waits from error
             if isinstance(error, psycopg2.OperationalError) or connection.closed or not error.pgcode:
                 raise Unknown from error
             raise
@@ -229,31 +261,44 @@ class Store:
             return Shown(found, bundle, standing, earlier)
 
     def call(self, function, *values):
-        """One call of a function that writes. When this returns, it is committed."""
+        """The row that one call of a function that writes returns. When this returns, it is committed."""
         try:
             with self.connection(autocommit=True) as cursor:
-                cursor.execute(f"SELECT airlock.{function}({', '.join(['%s'] * len(values))})", values)
-                return cursor.fetchone()[0]
-        except psycopg2.errors.RaiseException as error:
+                cursor.execute(f"SELECT * FROM airlock.{function}({', '.join(['%s'] * len(values))})", values)
+                return cursor.fetchone()
+        # The second one is a key that is there already: a view that carries a decision takes no other.
+        except (psycopg2.errors.RaiseException, psycopg2.errors.UniqueViolation) as error:
             raise Refused from error
 
     def open_view(self, export, person, page_sha256):
-        return self.call("open_view", export, person, page_sha256)
+        [view] = self.call("open_view", export, person, page_sha256)
+        return view
+
+    def approve(self, view, person, reason):
+        self.call("approve", view.id, person, view.page_sha256, reason)
 
     def reject(self, view, person, word, reason):
         self.call("reject", view.id, person, view.page_sha256, word, reason)
 
-    def is_decided(self, view, person):
-        """Whether `view` carries a decision, also when the call for it is still at work.
+    def deliver(self, export, person, number):
+        """(the name of the file, all its bytes), once their delivery is on record. Every call makes a new one."""
+        _, name, content = self.call("deliver", export, person, number)
+        if not FILE_NAME.fullmatch(name):
+            raise Tampered
+        return name, bytes(content)
+
+    def is_decided(self, view, person, verdict):
+        """Whether `view` carries this decision, also when the call for it is still at work.
 
         That call has the lock on the export. This role cannot lock a row by itself, so it opens a view,
         which waits for the same lock, and takes it back. The look is a new statement behind the lock. It
-        asks for this view, because another reviewer may have decided the same.
+        asks for this view, because another reviewer may have decided the same, and for the verdict, because
+        this one may have decided otherwise in another window.
         """
         try:
             with self.connection(isolation_level="READ COMMITTED") as cursor:
                 cursor.execute("SELECT airlock.open_view(%s, %s, %s)", (view.export, person, view.page_sha256))
-                cursor.execute("SELECT EXISTS (SELECT FROM airlock.decision WHERE view_id = %s)", (view.id,))
+                cursor.execute("SELECT EXISTS (SELECT FROM airlock.decision WHERE view_id = %s AND verdict = %s)", (view.id, verdict))
                 [decided] = cursor.fetchone()
                 cursor.connection.rollback()
                 return decided

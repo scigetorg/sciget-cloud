@@ -4,7 +4,7 @@
 Runs the pinned images in Docker with what the chart renders. Two browsers log in on the TRE hub, through a
 second JupyterHub that stands in for the existing one, and come back to the page on its own host. The cases
 are in airlock_page_cases.py, and what is around the servers in airlock_page_world.py. Needs Docker,
-`helm dep build charts/tre` and a way to pypi.org. Contract: docs/tre-airlock.md, unit 6.
+`helm dep build charts/tre` and a way to pypi.org. Contract: docs/tre-airlock.md, units 6 and 7.
 """
 import base64
 import json
@@ -60,7 +60,8 @@ RICH = {
     "image": "example.org/session@sha256:" + "a" * 64,
 }  # fmt: skip
 SHORT = RICH | {"purpose": "Counts by sex for the report", "code": "SELECT 1;\n", "statements": ["SELECT 1"], "outputs": [["a.csv", "sex,n\nShort,2137\n"]]}
-IN_REVIEW = ("open", "rejected", "approved", "second", "at work", "on record", "not taken", "the same", "away", "version", "removed", "tampered", "twice")
+IN_REVIEW = ("open", "rejected", "approved", "lost", "second", "the same", "away", "version", "removed", "tampered", "twice", "other verdict",
+             *(f"{verdict} {what}" for verdict in ("reject", "approve") for what in ("at work", "on record", "not taken")))  # fmt: skip
 # As large as a statement can be that the check of the evidence lets pass. On a page, a tab is a marker of 38 characters.
 HEAVY = SHORT | {"settings": ["SET timezone = '" + "\t" * 3_000_000 + "'"]}
 
@@ -107,7 +108,7 @@ def make_exports(airlock):
     for number, browser in enumerate(BROWSERS):
         exports = found[browser] = {}
         for place, what in enumerate(IN_REVIEW):
-            exports[what] = export(airlock, "alice", hours=30 + place, given=RICH if what == "open" else SHORT)
+            exports[what] = export(airlock, "alice", hours=30 + place, given=RICH if what in ("open", "approved") else SHORT)
         exports["failed"] = export(airlock, "alice", "files", hours=26 + number)
         exports["of bob"] = export(airlock, "bob", hours=26 + number)
         exports["heavy"] = export(airlock, "alice", hours=60, given=HEAVY)
@@ -155,12 +156,12 @@ def look_at_the_log(log):
     lines = log.splitlines()
     form = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} (?:INFO|WARNING|ERROR) (?:the page listens|the configuration changed, starting again"
                       r"|request answered: [A-Z]+ /[ -~]* status=\d{3}|no answer of the database: [A-Z]+ /[ -~]* error=\w+|request failed: [A-Z]+ /[ -~]* error=Tampered"
-                      r"|no reply to a decision, looking for it: POST /views/[0-9a-f-]{36}/reject|[\w.]+ \w+:\d+ [\w ]+)")  # fmt: skip
+                      r"|no reply to a decision, looking for it: POST /views/[0-9a-f-]{36}/(?:approve|reject)|[\w.]+ \w+:\d+ [\w ]+)")  # fmt: skip
     other = [line for line in lines if not form.fullmatch(line)]
     check("each line of the page's log has a form that is known", lines and not other, [safe.Raw(line) for line in other[:5]])
     parts = ("?", "code=", "state=", "too small", "planted", "sha256:", API_TOKEN, "a.csv", *(line for line in CODE.splitlines() if line.strip()))
     check("the log has no query, no form, no secret and nothing of a bundle", not any(part in log for part in parts), [part in log for part in parts])
-    check("it has the paths, the requests of the callback among them", "GET /oauth_callback status=302" in log and "/reject status=303" in log)
+    check("it has the paths, the requests of the callback among them", all(part in log for part in ("GET /oauth_callback status=302", "/reject status=303", "/approve status=303", "/files/1 status=200")))
 
 
 def main(browsers):
@@ -256,7 +257,7 @@ def main(browsers):
             clean_up(["rm", "-fv", *containers], ["volume", "rm", volume, site], ["network", "rm", name])
     safe.write(*(f"FAIL {failure}" for failure in failures))
     if not failures:
-        safe.write(f"OK: the login, the views, the decisions and the refusals of the page behave as specified in {' and '.join(browsers)}.")
+        safe.write(f"OK: the login, the views, the decisions, the downloads and the refusals of the page behave as specified in {' and '.join(browsers)}.")
     return 1 if failures else 0
 
 
