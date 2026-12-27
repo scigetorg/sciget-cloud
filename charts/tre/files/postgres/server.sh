@@ -7,7 +7,7 @@
 # It also watches the shared catalogs, on the data volume, which a session can
 # grow by changing its own role, or with a GRANT that is refused or grants nothing.
 # Postgres has no privilege that forbids it. When they have grown, every research
-# session ends. After a start, none can log in until a cleanup has shown their true size.
+# session ends, and none can log in until a cleanup has given the space back. A start begins the same way.
 set -Eeuo pipefail
 # A crashing backend must not write a core file to the data volume.
 ulimit -c 0
@@ -16,7 +16,11 @@ limit=90
 # One failed check may be a storage glitch, which must not end every session.
 max_unread=3
 scripts=/opt/tre-postgres
+config=/etc/tre-postgres
 cluster=/var/lib/postgresql/data/pgdata
+lock_file=/var/lib/postgresql/data/pgdata.lock
+# Of this pod. Only this script and Postgres write here.
+run=/var/run/postgresql
 # In MiB above the base. A session in normal use adds less than 1 KiB.
 catalog_growth=64
 # In MiB above the base. A cleanup that leaves as much has not given the space back: it may leave up to
@@ -26,9 +30,13 @@ catalog_left=12
 # sessions may take. The cleanup has a limit for each of its statements, see reclaim_catalogs.sql.
 catalog_pause=60
 sql_limit=10
-hba=/etc/tre-postgres/pg_hba.conf
-# It includes this file, which has the rule for research sessions. Without it, Postgres refuses them all.
-door=/var/run/postgresql/pg_hba_sessions.conf
+# The rules for logins that Postgres reads: a checked copy, so that a change of the ConfigMap has no effect
+# before the pod restarts. They include the door, which has the rule for research sessions. Without that
+# file, Postgres refuses them all.
+hba=$run/pg_hba.conf
+rule=$run/sessions.rule
+door=$run/pg_hba_sessions.conf
+proc=/proc
 # In seconds, for a stop that is not urgent. A pod gets 120 until it is killed, see templates/postgres.yaml.
 patience=110
 
@@ -49,7 +57,7 @@ measure() {
   local fd df_pid rc=0 out="" nl=$'\n'
   local re="^[^${nl}]*${nl}[[:blank:]]*([0-9]+)%[[:blank:]]*${nl}?$"
   used=""
-  exec {fd}< <(exec df --output=pcent "$audit" 2>/dev/null)
+  exec {fd}< <(exec df --output=pcent "$audit" 2>/dev/null {lock}>&-)
   df_pid=$!
   IFS= read -r -u "$fd" -t 3 -d '' out || rc=$?
   exec {fd}<&-
@@ -123,8 +131,8 @@ measure_catalogs() {
   [[ "$size" =~ ^[0-9]+$ ]]
 }
 
-# Whether pg_hba.conf leaves the rule for research sessions to the door. During an upgrade it can be the one
-# of an earlier chart, which has the rule itself, because it is in another ConfigMap than this script.
+# Whether the copy of pg_hba.conf leaves the rule for research sessions to the door. During an upgrade it can be
+# the one of an earlier chart, which has the rule itself, because it is in another ConfigMap than this script.
 has_door() {
   awk -v door="$door" '
     /^[[:blank:]]*(#|$)/ { next }
@@ -133,86 +141,148 @@ has_door() {
     END { exit !(found && !other) }' "$hba"
 }
 
-# Lets research sessions log in, once after each start. Postgres keeps its earlier rules when it cannot read
-# the new ones, and does not tell, so only a login shows it. One of the role tre_reader falls under the same
-# rule. It has no password, and gets as far as being asked for it. Fails until then.
-open_door() {
-  local answer
-  ln -sf "$scripts/pg_hba_sessions.conf" "$door" 2>/dev/null && kill -HUP "$server" 2>/dev/null && sleep 0.2 || return 1
-  answer=$(PGCONNECT_TIMEOUT=2 timeout --kill-after=1 3 psql --no-psqlrc --no-password --command='' \
+# Postgres does not start when a killed server left a lock file with the number of a process that exists. In a
+# container that is often another one, because probes take numbers too. This is the test of Postgres itself, done
+# right for a number that was used again: no process here is a Postgres. When one is, or none can be seen, the
+# files stay, and Postgres decides. Neither shows a Postgres in another pod. That is what lock_file is for.
+remove_stale_locks() {
+  local comm name seen=""
+  for comm in "$proc"/[0-9]*/comm; do
+    { read -r name < "$comm"; } 2>/dev/null || continue
+    [ "$name" != postgres ] || return 0
+    seen=yes
+  done
+  [ -z "$seen" ] || rm -f "$cluster/postmaster.pid" "$run/.s.PGSQL.5432.lock"
+}
+
+# Sets REPLY to what the rules that Postgres has loaded do with a research session: open, shut, or nothing when
+# that cannot be told. Postgres keeps its earlier rules when it cannot read the new ones, and does not tell, so
+# only a login shows it. One of the role tre_reader falls under the same rule. It has no password, and gets as
+# far as being asked for it.
+look_at_door() {
+  REPLY=$(LC_ALL=C PGCONNECT_TIMEOUT=2 timeout --kill-after=1 3 psql --no-psqlrc --no-password --command='' \
     "host=localhost port=5432 dbname=tre user=tre_reader sslmode=require" 2>&1) || true
-  [[ "$answer" == *"no password supplied"* ]]
+  case "$REPLY" in
+    *"no password supplied"*) REPLY=open ;;
+    *"pg_hba.conf rejects connection"*) REPLY=shut ;;
+    *) REPLY="" ;;
+  esac
+}
+
+# Makes the door open or shut, and succeeds when a login shows it. Sets `moved` when it was not so before.
+move_door() {
+  local try
+  moved=""
+  if [ "$1" = shut ]; then
+    rm -f "$door" || return 1
+  elif ! cmp -s "$rule" "$door"; then
+    cp "$rule" "$door.new" 2>/dev/null && mv "$door.new" "$door" || return 1
+  fi
+  look_at_door
+  for try in 1 2 3; do
+    [ "$REPLY" != "$1" ] || return 0
+    # The sessions must not write for longer because Postgres has no connection left for this one.
+    [ "$try" = 1 ] || [ -n "$REPLY" ] || return 1
+    moved=yes
+    kill -HUP "$server" 2>/dev/null && sleep 0.2 2>/dev/null || return 1
+    look_at_door
+  done
+  [ "$REPLY" = "$1" ]
+}
+
+# While no cleanup is due, research sessions must be able to log in. Opens the door, and shows every second that
+# it still is: any later reload could have lost the rule.
+keep_door_open() {
+  if ! move_door open; then
+    shown=$((shown + 1))
+    [ $((shown % 60)) -ne 3 ] || say "no login shows that research sessions can log in: Postgres did not load the rule for them, or did not answer. Trying again every second"
+    return 0
+  fi
+  if [ -z "$opened" ]; then
+    echo "research sessions can log in. The base of the shared catalogs is $base MiB" >&2
+  elif [ -n "$moved" ]; then
+    say "a login did not show that research sessions can log in. The rule for them is loaded again, and they can"
+  fi
+  opened=yes shown=0
+}
+
+# One try to clean up, at a start and when the catalogs have grown: shut the door, end the sessions, clean up,
+# and see what is left. Only a success ends with `due` empty, and only then does the door open.
+clean_up() {
+  local answer ended shut=yes
+  opened=""
+  # Not a reason to let the sessions go on.
+  move_door shut || shut=""
+  # Also at a start, when none is connected: this disables the roles, and the cleanup then takes the settings
+  # away that they had made. Or these would be in the base, and more with each restart.
+  if ! answer=$(run_sql end_sessions.sql "$sql_limit"); then
+    say "$why, and the research sessions could not all be ended, trying again: ${answer//$'\n'/ }"
+    return 0
+  fi
+  if [ -z "$shut" ]; then
+    say "$why. Ended every research session, but no login shows that new ones are refused, trying again before the cleanup"
+    return 0
+  fi
+  # While the cleanup fails, only the cleanup waits. A login from before the door was shut can still appear.
+  now_cs
+  if [ "$REPLY" -lt "$again" ]; then
+    [ "$answer" = 0 ] || say "the cleanup of the shared catalogs waits. Disabled the roles of research sessions that began meanwhile, $answer or more"
+    return 0
+  fi
+  ended="$why. Ended every research session, $answer roles."
+  # The script fails when it finds that it had to leave old versions. Beyond that, the size decides.
+  # This limit is more than all statements may take together. It is for a server that does not answer.
+  measure_catalogs || size=0
+  [ "$pause" -gt 1 ] ||
+    echo "no research session can log in until the shared catalogs are cleaned up. They have $size MiB now" >&2
+  if ! answer=$(run_sql reclaim_catalogs.sql $((600 + 4 * size))); then :
+  elif ! measure_catalogs; then answer="their size cannot be read"
+  elif [ -n "$base" ] && [ $((size - base)) -ge "$catalog_left" ]; then
+    answer="$size MiB are left, with a base of $base MiB"
+  else
+    due=""
+  fi
+  if [ -n "$due" ]; then
+    ended+=" The cleanup failed. It is tried again in $pause s, and nobody can log in until it succeeds: ${answer//$'\n'/ }."
+    now_cs
+    again=$((REPLY + pause * 100))
+    pause=$((pause * 2 < catalog_pause ? pause * 2 : catalog_pause))
+  fi
+  if [ -z "$base" ]; then
+    say "$ended"
+  else
+    say "$ended These ran ALTER, GRANT or REVOKE, which is only a hint:$(who_changed)" &
+  fi
+  [ -n "$due" ] || base=${base:-$size}
 }
 
 # Apart from the checks of the audit volume, so that it cannot delay them.
 watch_catalogs() {
-  # A cleanup is due at the start. The restart has ended every transaction, so what is left then is in use,
-  # and is the base for as long as this runs.
+  # A cleanup is due at the start. The restart has ended every transaction, so what is left then is the base for
+  # as long as this runs.
   local size base="" due=due why="the database has started, and the shared catalogs are cleaned up first"
-  local opened="" refused=0 unread=0 pause=1 again=0 answer ended watch=$BASHPID
+  local opened="" moved="" shown=0 unread=0 pause=1 again=0 watch=$BASHPID
   # Not for a command in a subshell, whose failure is dealt with here.
   trap '[ "$BASHPID" != "$watch" ] || say "the watch over the shared catalogs failed in line $LINENO"' ERR
+  # Postgres and the main loop have it.
+  exec {lock}>&-
   while sleep 1 2>/dev/null && kill -0 "$server" 2>/dev/null; do
     # Once due, it is done, whatever the size is as the first sessions end.
     if [ -z "$due" ]; then
-      if [ -z "$opened" ]; then
-        if open_door; then
-          opened=yes
-          echo "research sessions can log in. The base of the shared catalogs is $base MiB" >&2
-        else
-          refused=$((refused + 1))
-          [ $((refused % 60)) -ne 3 ] || say "research sessions cannot log in: Postgres did not load the rule for them after the cleanup of the shared catalogs, trying again"
-        fi
-      fi
-      # Also while the door is not known to be open.
       if ! measure_catalogs; then
         unread=$((unread + 1))
         [ $((unread % 60)) -ne 3 ] || say "the size of the shared catalogs cannot be read"
-        continue
+      else
+        unread=0
+        if [ $((size - base)) -ge "$catalog_growth" ]; then
+          why="the shared catalogs grew from $base to $size MiB (limit $catalog_growth more)"
+          due=due pause=1 again=0
+        fi
       fi
-      unread=0
-      [ $((size - base)) -ge "$catalog_growth" ] || continue
-      why="the shared catalogs grew from $base to $size MiB (limit $catalog_growth more)"
-      due=due pause=1 again=0
     fi
     # Not while it starts, recovers or stops, when it has no sessions.
-    pg_isready --quiet --host=/var/run/postgresql || continue
-    # Also at a start, when none is connected: this disables the roles, and the cleanup then takes the settings
-    # away that they had made. Or these would be in the base, and more with each restart.
-    if ! answer=$(run_sql end_sessions.sql "$sql_limit"); then
-      say "$why, and the research sessions could not all be ended, trying again: ${answer//$'\n'/ }"
-      continue
-    fi
-    # While the cleanup fails, the sessions end every second, and only the cleanup waits.
-    now_cs
-    if [ "$REPLY" -lt "$again" ]; then
-      [ "$answer" = 0 ] || say "the cleanup of the shared catalogs waits. Ended the research sessions that began meanwhile, $answer roles or more"
-      continue
-    fi
-    ended="$why. Ended every research session, $answer roles."
-    # The script fails when it finds that it had to leave old versions. Beyond that, the size decides.
-    # This limit is more than all statements may take together. It is for a server that does not answer.
-    measure_catalogs || size=0
-    [ -n "$opened" ] || [ "$pause" -gt 1 ] ||
-      echo "no research session can log in until the shared catalogs are cleaned up. They have $size MiB now" >&2
-    if ! answer=$(run_sql reclaim_catalogs.sql $((600 + 4 * size))); then :
-    elif ! measure_catalogs; then answer="their size cannot be read"
-    elif [ -n "$base" ] && [ $((size - base)) -ge "$catalog_left" ]; then
-      answer="$size MiB are left, with a base of $base MiB"
-    else
-      base=${base:-$size} due=""
-    fi
-    if [ -n "$due" ]; then
-      ended+=" The cleanup failed. It is tried again in $pause s, and they end every second until then: ${answer//$'\n'/ }."
-      now_cs
-      again=$((REPLY + pause * 100))
-      pause=$((pause * 2 < catalog_pause ? pause * 2 : catalog_pause))
-    fi
-    if [ -z "$opened" ]; then
-      say "$ended"
-    else
-      say "$ended These ran ALTER, GRANT or REVOKE, which is only a hint:$(who_changed)" &
-    fi
+    if [ -n "$due" ] && pg_isready --quiet --host=/var/run/postgresql; then clean_up; fi
+    [ -n "$due" ] || keep_door_open
   done
 }
 
@@ -239,6 +309,16 @@ stop_server() {
   exit 1
 }
 
+# Two containers with the same volume can run at the same time when a pod is deleted by force. They are on one
+# node then, and this lock holds between them. Postgres inherits it, so it ends with the last of its processes.
+exec {lock}>>"$lock_file"
+if ! flock --nonblock "$lock"; then
+  say "another container still has the data volume, waiting for its end"
+  if ! flock --timeout 130 "$lock"; then
+    say "not started: another container still has the data volume"
+    exit 1
+  fi
+fi
 measure
 if [ "${used:-100}" -ge "$limit" ]; then
   say "not started: the audit volume is ${used:-?}% full (limit $limit%)"
@@ -246,16 +326,14 @@ if [ "${used:-100}" -ge "$limit" ]; then
 fi
 write_failed=""
 trap 'write_failed=yes' USR1
-if ! has_door; then
+# From an earlier start of the container in the same pod. Before the server can be reached.
+rm -f "$door"
+if ! cp "$config/postgresql.conf" "$config/pg_hba.conf" "$run/" || ! cp "$scripts/pg_hba_sessions.conf" "$rule" || ! has_door; then
   say "not started: pg_hba.conf is not the one for this script, which must include $door and have no rule for research sessions itself. During an upgrade, it comes within minutes"
   exit 1
 fi
-# From an earlier start of the container in the same pod. Before the server can be reached.
-rm -f "$door"
-# From a server that was killed. Its number can be that of another process here, as probes take numbers too,
-# and Postgres would then not start. No server runs in this container yet, and it could see none elsewhere.
-rm -f "$cluster/postmaster.pid"
-postgres -c config_file=/etc/tre-postgres/postgresql.conf 2> >(pass_stderr_on) &
+remove_stale_locks
+postgres -c config_file="$run/postgresql.conf" -c hba_file="$hba" 2> >(pass_stderr_on) &
 server=$!
 watch_catalogs &
 catalogs=$!

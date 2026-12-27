@@ -773,12 +773,15 @@ hub = SessionBroker(HOST, 5432, "tre", password_file, limits, 600)
 how, connections = sys.argv[1], int(sys.argv[2])
 def check(what, condition):
     print("ok  " if condition else "FAIL", what, flush=True)
-def disabled(session):
+def answer(session):
+    """What Postgres says to a login, or nothing when it succeeds."""
     try:
         connect(session.role, session.password)
     except psycopg2.OperationalError as error:
-        return "not permitted to log in" in str(error)
-    return False
+        return str(error)
+def disabled(session):
+    """Or nobody can log in, while the cleanup is at work."""
+    return any(text in (answer(session) or "") for text in ("not permitted to log in", "pg_hba.conf rejects connection"))
 def ended(connection):
     try:
         return one(connection, "SELECT 1") != 1
@@ -834,7 +837,7 @@ def write(mib, end):
 def ends_everything():
     # The server ends the connections and disables the roles one after another. When one fails, the
     # rest waits for its next try, which begins a second later and takes at most five.
-    check("it ended", later(lambda: ended(spy), 10) and later(lambda: disabled(grower), 10))
+    check("it ended, with every connection that wrote", later(lambda: ended(spy), 10) and later(lambda: all(ended(writer) for writer in writers), 10) and later(lambda: disabled(grower), 10))
     check("so did the session that changed nothing", later(lambda: ended(quiet), 10) and later(lambda: disabled(bystander), 10))
     check("the connections of the owner and of the hub continue", not ended(owner) and not ended(as_broker))
 
@@ -876,8 +879,15 @@ elif how == "pinned":
     # after that do the sessions end again. They stay closed until a cleanup succeeds.
     reset = f"SELECT rolconfig = '{{temp_file_limit=6MB}}' FROM pg_roles WHERE rolname = '{grower.role}'"
     check("the cleanup begins", later(lambda: one(as_broker, reset), 30))
-    late = asyncio.run(hub.open_session("late"))
-    check("a session that starts meanwhile is ended", later(lambda: disabled(late), 10))
+    # All were disabled before that. Now the hub makes new ones, which are not.
+    answers, until = [], time.monotonic() + 8
+    while time.monotonic() < until:
+        try:
+            answers.append(answer(asyncio.run(hub.open_session("late"))))
+        except (psycopg2.Error, RuntimeError):
+            pass
+    check(f"none of {len(answers)} sessions that the hub starts meanwhile can log in", len(answers) > 9 and all(
+        "pg_hba.conf rejects connection" in (text or "") for text in answers))
     check("the owner's transactions are left alone", one(owner, "SELECT 1") == 1 and one(reader, "SELECT 1") == 1)
 elif how in ("refused", "warned"):
     # Postgres writes a row for each name before it looks at the permission. And it writes the row of
@@ -972,12 +982,9 @@ def constant(name):
     return int(re.search(rf"(?m)^{name}=(\d+)$", (CHART / "files/postgres/server.sh").read_text())[1])
 
 
-# In seconds, from server.sh. How long the line of a cleanup that succeeds can take when it was only the
-# space that was missing: the longest pause, and the pass that has just begun when it is over; a second
-# pass; then the cleanup, a look at the size, a save and the search for the hint. A pass sleeps for 1 s,
-# asks whether the server answers, for 3 s, and ends the sessions. timeout adds 1 s to each script.
-SCRIPT_LIMIT = constant("sql_limit") + 1
-CLEANUP_LIMIT = constant("catalog_pause") + 2 * (1 + 3 + SCRIPT_LIMIT) + SCRIPT_LIMIT + 2 * 5 + 2 * 5 + 10
+# In seconds. How long research sessions can stay closed when it was only the space that was missing: the longest
+# pause between two tries, then the script that ends the sessions, and 30 for the cleanup of what is left by then.
+CLEANUP_LIMIT = constant("catalog_pause") + constant("sql_limit") + 30
 
 
 def grow_the_catalogs(server, hub_image):
@@ -994,12 +1001,12 @@ def grow_the_catalogs(server, hub_image):
                 if "Ended every research session" in line and ("The cleanup failed" in line) is failed]  # fmt: skip
 
     def cleaned_again(done):
-        """Whether more cleanups than these succeed in time."""
+        """Whether more cleanups than these succeed in time, and let the sessions in again."""
         until = time.monotonic() + CLEANUP_LIMIT
         while (left := until - time.monotonic()) > 0:
             try:
                 if len(cleanups(timeout=left)) > done:
-                    return True
+                    return wait_for(lambda: len(bases()) == len(cleanups()))
             except subprocess.TimeoutExpired:
                 break
             time.sleep(0.1)
@@ -1062,7 +1069,7 @@ def grow_the_catalogs(server, hub_image):
     # The three limits that the scripts above give to their sessions. A role without a row has NULL.
     yield "each disabled role keeps its limit for temporary files, no other setting and no long password", psql(
         "SELECT count(*) FROM pg_authid LEFT JOIN pg_db_role_setting ON setrole = pg_authid.oid WHERE NOT rolcanlogin"
-        " AND starts_with(rolname, 'tre_s_') AND (length(rolpassword) > 1000 OR (setdatabase = 0 AND setconfig IN ("
+        " AND starts_with(rolname, 'tre_s_') AND (length(rolpassword) >= 1000 OR (setdatabase = 0 AND setconfig IN ("
         "'{temp_file_limit=1GB}', '{temp_file_limit=6MB}', '{temp_file_limit=16MB}')) IS NOT TRUE)") == "0"  # fmt: skip
 
     failed = len(cleanups(failed=True))
@@ -1114,8 +1121,54 @@ def grow_the_catalogs(server, hub_image):
     yield "the cleanup itself ends a session that appears during it", there and done == 0 and "terminating connection due to administrator command" in error
     psql("DROP ROLE tre_s_late")
 
+    # A reload that does not find the rule for sessions, as an operator could cause. Nobody restores it here.
+    # Again when the server has put the file back before the reload, and nothing was lost.
+    def lose():
+        docker("exec", server.name, "bash", "-c", "rm -f /var/run/postgresql/pg_hba_sessions.conf; psql -qU postgres -c 'SELECT pg_reload_conf()'")
+        return wait_for(lambda: "The rule for them is loaded again, and they can" in docker("logs", server.name), 5)
+
+    again = any(lose() for _ in range(4))
+    yield "when a reload loses the rule for sessions, the server loads it again and says so", again
+    yield "and they can log in", client("modest", 1).count("ok  ") == 1
+
+    yield from share_the_volume(server)
+    yield from lock_the_roles(server, psql)
     yield from start_again(server, hub_image, psql, cleanups, bases)
     yield "and research sessions are open again", client("modest", 1).count("ok  ") == 1
+
+
+def share_the_volume(server):
+    """As when a pod is deleted by force, and the next one starts before the first has ended."""
+    others = {f"{server.name}-other": server.start, f"{server.name}-bootstrap": [arg for arg in server.bootstrap if arg != "--rm"]}
+    try:
+        for name, arguments in others.items():
+            docker("run", "-d", "--name", name, *arguments)
+        waits = wait_for(lambda: "another container still has the data volume, waiting" in docker("logs", f"{server.name}-other"))
+        time.sleep(2)
+        states = [docker("inspect", "-f", "{{.State.Running}}", name).strip() for name in others]
+        yield f"neither the server nor the bootstrap of another pod touches the volume of one that runs: {states}", (
+            waits and states == ["true", "true"] and docker("logs", f"{server.name}-bootstrap") == "")  # fmt: skip
+    finally:
+        subprocess.run(["docker", "rm", "-f", *others], capture_output=True, check=False)
+
+
+def probe(server, name):
+    """Whether the probe of the template with this name succeeds, in its time."""
+    template = (CHART / "templates/postgres.yaml").read_text()
+    [found] = re.findall(rf"{name}:\n +exec:(?: \*(\w+)| ?&?\w*\n +command: (.*))\n", template)
+    command = yaml.safe_load(found[1] or re.search(rf"&{found[0]}\n +command: (.*)\n", template)[1])
+    return subprocess.run(["docker", "exec", server.name, "timeout", "5", *command], capture_output=True, check=False).returncode == 0
+
+
+def lock_the_roles(server, psql):
+    """As VACUUM FULL does, for up to 8 s and one more for each MiB."""
+    lock = subprocess.Popen(["docker", "exec", server.name, "psql", "-qU", "postgres", "-d", "tre", "-c",
+                             "BEGIN; LOCK pg_authid IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(12)"], stdout=subprocess.DEVNULL)  # fmt: skip
+    time.sleep(1)
+    found = {name: probe(server, name) for name in ("startupProbe", "livenessProbe", "readinessProbe")}
+    held = lock.poll() is None
+    lock.wait(timeout=30)
+    yield f"while a cleanup has locked the roles, only the probe of readiness fails: {found}", held and list(found.values()) == [True, True, False]
 
 
 def start_again(server, hub_image, psql, cleanups, bases):
@@ -1167,15 +1220,22 @@ def start_again(server, hub_image, psql, cleanups, bases):
         docker("start", server.name)
         wait_until_ready(server.name, sessions=False)
         waits = wait_for(lambda: len(cleanups(failed=True)) >= failed + 3, 30)
+        # The rules of an earlier chart arrive, and Postgres loads its rules again. It has its own copy.
+        earlier = right[rules].replace("include_if_exists /var/run/postgresql/pg_hba_sessions.conf", right[rule].splitlines()[-1])
+        rules.write_text(earlier)
+        psql("SELECT pg_reload_conf()")
+        time.sleep(2)
+        rules.write_text(right[rules])
         early, local = ask(), on_the_socket(role)
         yield f"without the whole list no cleanup succeeds, and no session can log in, old or new: {early}", (
             waits and "the list of the shared catalogs is not whole" in cleanups(failed=True)[-1] and len(bases()) == opened and not early["in"] and early["old"] and early["new"])  # fmt: skip
         whole.write_text(right[whole])
-        said = wait_for(lambda: "Postgres did not load the rule for them" in docker("logs", server.name), CLEANUP_LIMIT)
+        said = wait_for(lambda: "no login shows that research sessions can log in" in docker("logs", server.name), CLEANUP_LIMIT)
         later = ask()
         yield f"nor with a rule that Postgres did not load, and the pod log says so: {later}", (
             said and len(bases()) == opened and not later["in"] and later["old"] > early["old"])  # fmt: skip
         rule.write_text(right[rule])
+        docker("restart", "--time", "30", server.name)
         late = ask("wait")
         yield f"with it, a new session can: {late}", late["in"] > 0
         yield "and none on the local socket, before and after", local == on_the_socket(role) == (2, True)
@@ -1212,7 +1272,11 @@ def start_again(server, hub_image, psql, cleanups, bases):
     docker("update", "--cpus", "0.15", server.name)
     began = time.monotonic()
     docker("start", server.name)
-    base = bases()[-1] if wait_for(lambda: len(bases()) == opened + 1, 300) else None
+    alive = []
+    while len(bases()) == opened and time.monotonic() < began + 300:
+        alive.append(probe(server, "livenessProbe"))
+        time.sleep(3)
+    base = bases()[-1] if len(bases()) == opened + 1 else None
     took = time.monotonic() - began
     # All of them again. With 0 it would change nothing.
     docker("update", "--cpus", docker("info", "-f", "{{.NCPU}}").strip(), server.name)
@@ -1220,8 +1284,12 @@ def start_again(server, hub_image, psql, cleanups, bases):
     yield f"a start with {found[-1]} MiB and little processor time cleans up at the first try: {base} MiB after {took:.0f} s", (
         large and int(found[-1]) > 290 and base == kept and len(cleanups(failed=True)) == failed)  # fmt: skip
 
+    # Three in a row would restart the container.
+    text = "".join("ox"[not one] for one in alive).lstrip("x")
+    yield f"the probe of liveness does not fail three times in a row during that start: {text}", "o" in text and "xxx" not in text
+
     # As when the pod has the scripts of this chart, and still the rules of the one before.
-    rules.write_text(right[rules].replace("include_if_exists /var/run/postgresql/pg_hba_sessions.conf", right[rule].splitlines()[-1]))
+    rules.write_text(earlier)
     docker("stop", server.name)
     docker("start", server.name)
     status = docker("wait", server.name, timeout=30).strip()

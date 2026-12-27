@@ -1,5 +1,5 @@
 -- Give back the space that ended sessions took in the shared catalogs. server.sh runs
--- this after end_sessions.sql. It is safe at any other time too. It fails when Postgres
+-- this after end_sessions.sql. At any other time it ends every research session too. It fails when Postgres
 -- counts old versions in a table that is still large. A success does not say that none
 -- are left: the count is an estimate. server.sh looks at the size.
 \set catalogs `awk -f /opt/tre-postgres/list_catalogs.awk /opt/tre-postgres/shared_catalogs`
@@ -31,6 +31,7 @@ ORDER BY greatest(age(backend_xmin), age(backend_xid)) DESC, xact_start LIMIT 3;
 -- before, and the next one goes on from there. Each may take 8 s and one more for each MiB, or a large
 -- table on a slow disk would never be done. That is long enough for a login that Postgres had let in
 -- before the sessions ended and that appears only now, so they end once more before each statement.
+-- The roles must be those of end_sessions.sql: with one more kind, extend both.
 \set end 'DO $$ BEGIN PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE starts_with(usename, ''tre_s_''); END $$'
 SELECT format('SET statement_timeout = ''%s s''', 8 + size / 1048576), :'end', format('VACUUM %s', name)
 FROM (SELECT oid::regclass AS name, pg_total_relation_size(oid) AS size FROM pg_class

@@ -2,6 +2,7 @@
 
 The commands it calls are fakes here. verify_postgres.py fills a real volume.
 """
+import fcntl
 import itertools
 import os
 import pathlib
@@ -28,7 +29,9 @@ FAKES = {
     # A login of tre_reader is asked for the password when the server has loaded the rule for sessions.
     "psql": """#!/usr/bin/env bash
 if [[ "$*" == *user=tre_reader* ]]; then
-  [ -e "$STATE/open" ] && echo "fe_sendauth: no password supplied" >&2 || echo "FATAL:  pg_hba.conf rejects connection" >&2
+  if [ -e "$STATE/no-answer" ]; then echo "timeout expired" >&2
+  elif [ -e "$STATE/open" ]; then echo "fe_sendauth: no password supplied" >&2
+  else echo "FATAL:  pg_hba.conf rejects connection" >&2; fi
   exit 2
 fi
 all="$*"; file=${all##*/}
@@ -64,6 +67,8 @@ echo x >> "$STATE/df_calls"
     "postgres": """#!/usr/bin/env python3
 import os, pathlib, resource, signal, sys, time
 state = pathlib.Path(os.environ["STATE"])
+(state / "server_pid").write_text(str(os.getpid()))
+(state / "arguments").write_text(" ".join(sys.argv[1:]))
 def report(word):
     with open(state / "signals", "a") as file:
         file.write(word + "\\n")
@@ -77,17 +82,23 @@ def stop(number, frame):
 for number in (signal.SIGINT, signal.SIGTERM):
     signal.signal(number, stop)
 (state / "open").unlink(missing_ok=True)
-if (state / "postmaster.pid").exists():
+if (state / "postmaster.pid").exists() or (state / "run/.s.PGSQL.5432.lock").exists():
     sys.exit("FATAL:  lock file already exists")
-door = state / "pg_hba_sessions.conf"
-def reload(number, frame):
+settings = dict(arg.split("=", 1) for arg in sys.argv[2::2])
+rules, door = pathlib.Path(settings["hba_file"]), state / "run/pg_hba_sessions.conf"
+def load(number=None, frame=None):
     # As Postgres, which keeps its earlier rules when it cannot read a file, and skips a missing one.
-    if not (state / "reload-fails").exists() and door.exists() and "+tre_reader" in door.read_text():
-        (state / "open").touch()
+    if (state / "reload-fails").exists():
+        return
+    text = rules.read_text()
+    has = "+tre_reader" in text or f"include_if_exists {door}" in text and door.exists() and "+tre_reader" in door.read_text()
+    if has != (state / "open").exists():
+        (state / "open").touch() if has else (state / "open").unlink()
         with open(state / "steps", "a") as file:
-            file.write("open\\n")
-signal.signal(signal.SIGHUP, reload)
-if door.is_symlink() or door.exists():
+            file.write("open\\n" if has else "shut\\n")
+signal.signal(signal.SIGHUP, load)
+load()
+if (state / "open").exists():
     report("open-at-start")
 (state / "core_limit").write_text(f"{resource.getrlimit(resource.RLIMIT_CORE)}\\n")
 report("started")
@@ -129,13 +140,21 @@ class ServerTest(unittest.TestCase):
         # The same script, with directories that exist here and more looks at the catalogs.
         self.script = self.state / "server.sh"
         self.script.write_text(SCRIPT.read_text().replace("audit=/var/log/tre-audit\n", f"audit={self.audit}\n")
-                               .replace("door=/var/run/postgresql/", f"door={self.state}/")
-                               .replace("hba=/etc/tre-postgres/", f"hba={self.state}/")
+                               .replace("run=/var/run/postgresql\n", f"run={self.state}/run\n")
+                               .replace("config=/etc/tre-postgres\n", f"config={self.state}/config\n")
+                               .replace("lock_file=/var/lib/postgresql/data/", f"lock_file={self.state}/")
+                               .replace("proc=/proc\n", f"proc={self.state}/proc\n")
                                .replace("cluster=/var/lib/postgresql/data/pgdata\n", f"cluster={self.state}\n")
                                .replace("scripts=/opt/tre-postgres\n", f"scripts={self.scripts}\n")
                                .replace("while sleep 1 ", "while sleep 0.1 "))
-        self.hba = (SCRIPT.parent / "pg_hba.conf").read_text().replace("/var/run/postgresql/", f"{self.state}/")
-        (self.state / "pg_hba.conf").write_text(self.hba)
+        for name in ("run", "config", "proc/1", "proc/70"):
+            (self.state / name).mkdir(parents=True)
+        (self.state / "proc/1/comm").write_text("bash\n")
+        (self.state / "proc/70/comm").write_text("pg_isready\n")
+        self.hba = (SCRIPT.parent / "pg_hba.conf").read_text().replace("/var/run/postgresql/", f"{self.state}/run/")
+        self.rules = self.state / "config/pg_hba.conf"
+        self.rules.write_text(self.hba)
+        shutil.copy(SCRIPT.parent / "postgresql.conf", self.state / "config")
         for name, body in FAKES.items():
             command = self.state / name
             command.write_text(body)
@@ -421,7 +440,7 @@ class ServerTest(unittest.TestCase):
         errors = self.stop(process)
         for pause in (1, 2, 4):
             self.assertIn("the shared catalogs grew from 1 to 65 MiB (limit 64 more). Ended every research session, 2 roles."
-                          f" The cleanup failed. It is tried again in {pause} s, and they end every second until then: ERROR: reclaim_catalogs.sql", errors)  # fmt: skip
+                          f" The cleanup failed. It is tried again in {pause} s, and nobody can log in until it succeeds: ERROR: reclaim_catalogs.sql", errors)  # fmt: skip
         self.assertEqual(errors.count("Ended every research session"), 5, "the first is that of the start")
 
     def test_a_cleanup_that_leaves_the_space_has_failed(self):
@@ -440,7 +459,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.ran().count("reclaim_catalogs.sql"), 4, "the one that gave the space back is the last")
         errors = self.stop(process)
         for pause, left in ((1, 65), (2, 65), (4, 13)):
-            self.assertIn(f"The cleanup failed. It is tried again in {pause} s, and they end every second until then: {left} MiB are left, with a base of 1 MiB", errors)
+            self.assertIn(f"The cleanup failed. It is tried again in {pause} s, and nobody can log in until it succeeds: {left} MiB are left, with a base of 1 MiB", errors)
         self.assertEqual(errors.count("The cleanup failed"), 3)
 
     def test_the_base_does_not_go_up_with_what_cleanups_leave(self):
@@ -476,7 +495,7 @@ class ServerTest(unittest.TestCase):
         self.wait_for_cleanups(2)
         self.look()
         self.assertEqual(self.ran().count("reclaim_catalogs.sql"), 2, "a cleanup with a size is the last one")
-        self.assertIn("The cleanup failed. It is tried again in 1 s, and they end every second until then: their size cannot be read", self.stop(process))
+        self.assertIn("The cleanup failed. It is tried again in 1 s, and nobody can log in until it succeeds: their size cannot be read", self.stop(process))
 
     def test_each_start_cleans_up_before_a_session_can_log_in(self):
         """What is left then is in use, and is the base."""
@@ -486,8 +505,7 @@ class ServerTest(unittest.TestCase):
                     (self.state / name).unlink(missing_ok=True)
                 self.set_size(size)
                 # From an earlier start in the same pod.
-                (self.state / "pg_hba_sessions.conf").unlink(missing_ok=True)
-                (self.state / "pg_hba_sessions.conf").symlink_to(self.scripts / "pg_hba_sessions.conf")
+                shutil.copy(self.scripts / "pg_hba_sessions.conf", self.state / "run")
                 (self.state / "reclaim_catalogs.sql-fails").touch()
                 process = self.start()
                 self.wait_for_cleanups(2)
@@ -501,7 +519,7 @@ class ServerTest(unittest.TestCase):
                 self.assertEqual(self.steps().count("open"), reloads, "once is enough")
                 errors = self.stop(process)
                 self.assertIn("the database has started, and the shared catalogs are cleaned up first. Ended every research session, 2 roles."
-                              " The cleanup failed. It is tried again in 1 s, and they end every second until then: ERROR: reclaim_catalogs.sql", errors)  # fmt: skip
+                              " The cleanup failed. It is tried again in 1 s, and nobody can log in until it succeeds: ERROR: reclaim_catalogs.sql", errors)  # fmt: skip
                 self.assertIn("research sessions can log in. The base of the shared catalogs is 40 MiB\n", errors)
                 self.assertEqual(errors.count(f"no research session can log in until the shared catalogs are cleaned up. They have {size} MiB now\n"), 1)
 
@@ -531,7 +549,8 @@ class ServerTest(unittest.TestCase):
                 (self.state / "begun").unlink()
                 self.set_size(30)
                 # Postgres does not start when this is the number of a process, which it can be in a container.
-                (self.state / "postmaster.pid").write_text(f"{os.getpid()}\n")
+                (self.state / "postmaster.pid").write_text("70\n")
+                (self.state / "run/.s.PGSQL.5432.lock").write_text("70\n")
                 self.stop(self.start_open(2))
 
     def test_a_start_waits_for_a_size(self):
@@ -539,36 +558,146 @@ class ServerTest(unittest.TestCase):
         process = self.start()
         self.wait_for_cleanups(2)
         self.assertNotIn("open", self.steps())
-        self.assertFalse((self.state / "pg_hba_sessions.conf").exists())
+        self.assertFalse((self.state / "run/pg_hba_sessions.conf").exists())
         (self.state / "du-fails").unlink()
         self.wait_until_open()
-        self.assertIn("until then: their size cannot be read", self.stop(process))
+        self.assertIn("until it succeeds: their size cannot be read", self.stop(process))
 
     def test_a_rule_that_the_server_does_not_load_is_not_believed(self):
         """It is tried again, and logged, and the limit holds meanwhile."""
-        for fault in ("reload-fails", "no file"):
+        (self.state / "reload-fails").touch()
+        process = self.start()
+        self.wait_for_cleanups(1)
+        self.look(8)
+        self.assertEqual((self.ran(), "open" in self.steps()), (["end_sessions.sql", "reclaim_catalogs.sql"], False))
+        self.catalogs(65)
+        self.assertEqual(self.ran(), ["end_sessions.sql", "reclaim_catalogs.sql"])
+        (self.state / "reload-fails").unlink()
+        self.wait_until_open()
+        self.look()
+        errors = self.stop(process)
+        self.assertEqual(errors.count("no login shows that research sessions can log in: Postgres did not load the rule for them"), 1)
+        self.assertEqual(errors.count("research sessions can log in. The base"), 1)
+
+    def take_steps(self):
+        path = self.state / "steps"
+        steps = self.steps()
+        path.unlink(missing_ok=True)
+        return [step for step, _ in itertools.groupby(steps)]
+
+    def test_nobody_can_log_in_while_a_cleanup_is_due(self):
+        """Not only at a start: the hub can make a role just after all were disabled."""
+        process = self.start_open()
+        self.catalogs(65)
+        steps = self.take_steps()
+        self.assertEqual([step for step in steps if step != "du"], ["shut", "end_sessions.sql", "reclaim_catalogs.sql", "open"])
+        (self.state / "reclaim_catalogs.sql-fails").touch()
+        self.set_size(65)
+        self.wait_for_cleanups(4)
+        steps = self.steps()
+        self.assertEqual((steps.count("shut"), steps.count("open")), (1, 0))
+        self.assertLess(steps.index("shut"), steps.index("end_sessions.sql"))
+        (self.state / "reclaim_catalogs.sql-fails").unlink()
+        self.assertEqual(self.wait_until_open()[-2:], ["reclaim_catalogs.sql", "du"])
+        self.look()
+        errors = self.stop(process)
+        self.assertEqual(errors.count("research sessions can log in. The base of the shared catalogs is 1 MiB"), 3)
+
+    def test_no_cleanup_before_the_door_is_shown_shut(self):
+        """But the sessions end, whatever Postgres does with the rule."""
+        for fault in ("reload-fails", "no-answer"):
             with self.subTest(fault=fault):
                 (self.state / "signals").unlink(missing_ok=True)
-                rule = self.scripts / "pg_hba_sessions.conf"
-                rule.rename(self.state / "away") if fault == "no file" else (self.state / fault).touch()
-                self.ran()
-                process = self.start()
-                self.wait_for_cleanups(1)
-                self.look(8)
-                self.assertEqual((self.ran(), "open" in self.steps()), (["end_sessions.sql", "reclaim_catalogs.sql"], False))
-                self.catalogs(65)
-                self.assertEqual(self.ran(), ["end_sessions.sql", "reclaim_catalogs.sql"])
-                (self.state / "away").rename(rule) if fault == "no file" else (self.state / fault).unlink()
+                process = self.start_open()
+                (self.state / fault).touch()
+                self.set_size(65)
+                self.wait_until_ran(*["end_sessions.sql"] * 3)
+                self.assertEqual(set(self.ran()), {"end_sessions.sql"})
+                (self.state / fault).unlink()
+                self.wait_until_ran("end_sessions.sql", "reclaim_catalogs.sql")
                 self.wait_until_open()
-                self.look()
-                errors = self.stop(process)
-                self.assertEqual(errors.count("research sessions cannot log in: Postgres did not load the rule for them"), 1)
-                self.assertEqual(errors.count("research sessions can log in."), 1)
-                (self.state / "steps").unlink()
+                self.assertIn("Ended every research session, but no login shows that new ones are refused, trying again", self.stop(process))
+
+    def test_a_door_that_a_reload_shut_opens_again(self):
+        process = self.start_open()
+        # Also when the ConfigMap no longer has the rule. This start has its own copy.
+        (self.scripts / "pg_hba_sessions.conf").unlink()
+        (self.state / "run/pg_hba_sessions.conf").unlink()
+        os.kill(int((self.state / "server_pid").read_text()), signal.SIGHUP)
+        self.wait_for_steps("shut", 1)
+        self.wait_until_open()
+        self.look()
+        self.assertEqual(self.ran(), [], "that is no reason for a cleanup")
+        self.assertEqual(self.stop(process).count("The rule for them is loaded again, and they can"), 1)
+
+    def test_a_door_that_a_reload_opened_is_shut_again(self):
+        (self.state / "reclaim_catalogs.sql-fails").touch()
+        process = self.start()
+        self.wait_for_cleanups(1)
+        shutil.copy(self.scripts / "pg_hba_sessions.conf", self.state / "run")
+        os.kill(int((self.state / "server_pid").read_text()), signal.SIGHUP)
+        self.wait_for_steps("open", 1)
+        self.wait_for_steps("shut", 1)
+        self.stop(process)
+
+    def test_a_change_of_the_configmap_has_no_effect_before_a_restart(self):
+        """Such as a rollback to a chart with the rule for sessions in pg_hba.conf, while a cleanup is due."""
+        (self.state / "reclaim_catalogs.sql-fails").touch()
+        process = self.start()
+        self.rules.write_text("hostssl  tre  +tre_reader  all  scram-sha-256\n")
+        (self.state / "config/postgresql.conf").write_text("")
+        os.kill(int((self.state / "server_pid").read_text()), signal.SIGHUP)
+        self.wait_for_cleanups(2)
+        self.assertNotIn("open", self.steps())
+        arguments = (self.state / "arguments").read_text().split()
+        self.assertEqual(arguments, ["-c", f"config_file={self.state}/run/postgresql.conf", "-c", f"hba_file={self.state}/run/pg_hba.conf"])
+        self.assertEqual((self.state / "run/postgresql.conf").read_text(), (SCRIPT.parent / "postgresql.conf").read_text())
+        self.stop(process)
+
+    def test_the_lock_files_of_a_server_that_runs_are_kept(self):
+        """Postgres then refuses to start. The number in the file does not matter, only that there is one."""
+        files = [self.state / "postmaster.pid", self.state / "run/.s.PGSQL.5432.lock"]
+        (self.state / "proc/80").mkdir()
+        for name, text in (("a server", "postgres\n"), ("a process that has ended", None), ("nothing can be seen", None)):
+            with self.subTest(name):
+                (self.state / "signals").unlink(missing_ok=True)
+                [file.write_text("80\n") for file in files]
+                if text:
+                    (self.state / "proc/80/comm").write_text(text)
+                else:
+                    (self.state / "proc/80/comm").unlink(missing_ok=True)
+                if name == "nothing can be seen":
+                    shutil.rmtree(self.state / "proc")
+                if name == "a process that has ended":
+                    self.stop(self.start())
+                    continue
+                status, errors = self.finish(self.run_script())
+                self.assertEqual((status, self.signals(), [file.exists() for file in files]), (1, [], [True, True]))
+                self.assertIn("lock file already exists", errors)
+
+    def test_two_containers_do_not_use_the_volume_at_once(self):
+        (self.state / "postmaster.pid").write_text("70\n")
+        with open(self.state / "pgdata.lock", "a") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            process = self.run_script()
+            time.sleep(1.5)
+            self.assertEqual((process.poll(), self.signals()), (None, []))
+            self.assertTrue((self.state / "postmaster.pid").exists())
+            fcntl.flock(other, fcntl.LOCK_UN)
+            self.wait_until_open()
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertIn("another container still has the data volume, waiting for its end", self.stop(process))
+            fcntl.flock(other, fcntl.LOCK_EX)
+            self.script.write_text(self.script.read_text().replace("--timeout 130", "--timeout 1"))
+            (self.state / "signals").unlink()
+            status, errors = self.finish(self.run_script())
+            self.assertEqual((status, self.signals()), (1, []))
+            self.assertIn("not started: another container still has the data volume", errors)
 
     def test_no_start_with_other_rules_for_logins(self):
         """The one of an earlier chart has the rule for sessions itself, so no file would keep them out."""
-        include = f"include_if_exists {self.state}/pg_hba_sessions.conf\n"
+        include = f"include_if_exists {self.state}/run/pg_hba_sessions.conf\n"
         earlier = "hostssl  tre  +tre_reader  all  scram-sha-256\n"
         self.assertIn(include, self.hba)
         for name, text in {
@@ -580,15 +709,17 @@ class ServerTest(unittest.TestCase):
             "a pattern": self.hba.replace(include, include + "host tre /^tre all md5\n"), "missing": None,
         }.items():  # fmt: skip
             with self.subTest(name):
-                (self.state / "pg_hba.conf").unlink(missing_ok=True)
+                self.rules.unlink(missing_ok=True)
                 if text is not None:
-                    (self.state / "pg_hba.conf").write_text(text)
+                    self.rules.write_text(text)
                 status, errors = self.finish(self.run_script())
                 self.assertEqual((status, self.signals()), (1, []))
                 self.assertIn("not started: pg_hba.conf is not the one for this script", errors)
         # Rules for logins of the chart that are no sessions.
-        (self.state / "pg_hba.conf").write_text(self.hba.replace(include, "hostssl tre +tre_other all scram-sha-256\n" + include))
+        self.rules.write_text(self.hba.replace(include, "hostssl tre +tre_other all scram-sha-256\n" + include))
         self.stop(self.start())
+        (self.scripts / "pg_hba_sessions.conf").unlink()
+        self.assertEqual(self.finish(self.run_script())[0], 1, "nor without the rule itself")
 
     def test_a_list_that_is_not_whole_gives_no_size(self):
         """And no cleanup: list_catalogs.awk reads it for both."""
