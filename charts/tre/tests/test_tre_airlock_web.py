@@ -29,6 +29,7 @@ except ModuleNotFoundError as error:
     raise unittest.SkipTest(f"needs jupyterhub==5.5.5 ({error})") from error
 
 import leaks
+import live_page
 import tre_render
 
 sys.path.insert(0, str(tre_render.CHART / "files"))
@@ -242,6 +243,61 @@ def variables():
 
 EVERYONE = (None, "unknown", *USERS)
 IDS = {OF_ALICE: "<id>", VIEW: "<view>"}
+
+
+class LiveTestsTest(PageTest):
+    """live_page.py ends the live tests at an answer that has too much. Here it gets the answers of the page itself, and not those of a fake."""
+
+    def setUp(self):
+        super().setUp()
+        self.people = live_page.People(urlsplit(ORIGIN).netloc, urlsplit(HUB).netloc, dict.fromkeys(live_page.ROLES, "c"), "alice", "bob")
+        self.people.names["reviewer2"] = "carol"
+        self.people.outputs = {OF_ALICE: {"counts-1.csv": b"group,n\nsome,21\n"}}
+        self.people.tokens = {role: self.token(name) for role, name in self.people.names.items()}
+
+    def told(self, role, method, path, person, **given):
+        reply = self.ask(method, path, person, **given)
+        answer = live_page.answer_of(reply.code, [*reply.headers.get_all()], reply.body)
+        return answer, not self.people.is_own_view(role, method, path, answer.status) and self.people.has_too_much(role, answer)
+
+    def test_no_answer_of_the_page_has_too_much_for_them(self):
+        """Whatever they ask for, with their login and after it, before and after a decision."""
+        seen, own = set(), 0
+        paths = ("/", "/exports", *(f"{path}{end}" for path in (f"/exports/{OF_ALICE}", f"/exports/{OF_BOB}", f"/reviews/{OF_ALICE}", f"/reviews/{OF_BOB}", f"/views/{VIEW}", f"/views/{VIEW_OF_CAROL}", f"/exports/{UNKNOWN}")
+                                      for end in ("", "/reject", "/approve", "/files/1")))  # fmt: skip
+        for is_decided in (False, True):
+            self.open_view("bob"), self.open_view("carol")
+            self.people.of_role = {VIEW: "reviewer", VIEW_OF_CAROL: "reviewer2"}
+            if is_decided:
+                self.assertEqual(self.reject(reason=f"{self.people.sign} {REASON}").code, 303)
+                self.records.fails["reject"] = store.Refused()
+            for role, name in self.people.names.items():
+                for method, path, person in ((method, path, person) for method in ("GET", "POST") for path in paths for person in (name, "unknown")):
+                    # A reason of spaces decides nothing, and nobody may decide twice.
+                    given = {"form": {"word": "dates", "reason": REASON if is_decided else " " * 20} if path.endswith("reject") else {}} if method == "POST" else {}
+                    with self.subTest(role=role, method=method, path=path, has_login=person == name, is_decided=is_decided):
+                        answer, told = self.told(role, method, path, person, **given)
+                        self.assertFalse(told)
+                        seen.add(answer.status)
+                        own += self.people.is_own_view(role, method, path, answer.status)
+        self.assertLessEqual({200, 302, 303, 400, 403, 404, 409}, seen)
+        # The view, and the refused decision, of each of the two reviewers, twice.
+        self.assertEqual(own, 8)
+
+    def test_the_way_to_the_login_has_nothing_else(self):
+        """Only the state and its cookie are left out, only where the page sends somebody to the login of the hub, and never before the search for what is on record."""
+        reply = self.ask("GET", "/exports", None)
+        answer = live_page.answer_of(reply.code, [*reply.headers.get_all()], reply.body)
+        self.assertEqual(self.people.has_too_much("requester", answer), [])
+        cookie = next(line for line in answer.headers.split("\n") if line.startswith("Set-Cookie: "))
+        for what, changed in {
+            "another cookie": answer._replace(headers=answer.headers + "\n" + cookie.replace("-oauth-state", "-x", 1)), "a time beside it": answer._replace(headers=answer.headers + "\nX-At: 10:41"),
+            "a hash in the address": answer._replace(location=answer.location + "&x=" + "0a" * 32), "an output in the address": answer._replace(location=answer.location + "&x=group%2Cn%0Asome%2C21"),
+            "another address": answer._replace(location="https://evil.example.org/"), "another status": answer._replace(status=303),
+            "an output in the cookie": answer._replace(headers=answer.headers.replace('state="', 'state="' + self.people.outputs[OF_ALICE]["counts-1.csv"].hex(), 1)),
+        }.items():  # fmt: skip
+            with self.subTest(what):
+                self.assertNotEqual(self.people.has_too_much("requester", changed), [])
 
 
 class PathTest(PageTest):

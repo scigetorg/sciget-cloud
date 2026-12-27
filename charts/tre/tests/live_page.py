@@ -53,6 +53,14 @@ LOGOUT = """Now log {name} out: open {url} in the browser in which they are logg
 Answer = collections.namedtuple("Answer", "status location text headers", defaults=[""])
 
 
+def answer_of(status, headers, body):
+    """`headers`: the pairs that came."""
+    return Answer(status, next((value for name, value in headers if name.lower() == "location"), None), body.decode(errors="replace"),
+                  "\n".join(f"{name}: {value}" for name, value in headers if name.lower() != "date"))  # fmt: skip
+
+
+
+
 def forms_of(text):
     """The text as it arrived, and as a browser, a person or a program would take it: without markup, and with each sign that is written as a number, a name or an escape."""
     def sign(found):
@@ -89,8 +97,7 @@ class Visitor(live_check.Outside):
         try:
             connection.request(method, path, body=body, headers={"Cookie": f"{COOKIE}={self.cookie}"} | (headers or {}))
             reply = connection.getresponse()
-            headers = "\n".join(f"{name}: {value}" for name, value in reply.getheaders() if name.lower() != "date")
-            return Answer(reply.status, reply.headers["Location"], reply.read().decode(errors="replace"), headers)
+            return answer_of(reply.status, reply.getheaders(), reply.read())
         except (OSError, http.client.HTTPException) as error:
             raise Stopped("the page cannot be asked", type(error)) from None
         finally:
@@ -286,16 +293,23 @@ class People:
         """What this answer has that no requester may get, wherever it is in it: also in an attribute, a comment, a header, or the text of a refusal.
 
         What is on record is looked for in all that arrived. Only for what has nothing but the form of such a thing, a few fields are left out:
-        those that `without_the_fields` knows by their place and their whole text.
+        those that `without_the_login` and `without_the_fields` know by their place and their whole text.
         """
         whole, found = "\n".join((answer.headers, answer.location or "", answer.text)), set()
         files = [each for export in self.outputs.values() for each in export.items()]
         for form in forms_of(whole):
             found |= {"the name of a file" for name, _ in files if name in form} | {"a value of an output" for _, content in files if content_in(content, form)}
             found |= {"a value of an output" for group in live_airlock.GROUPS if group in form} | ({"the reason of a reviewer"} if self.sign in form else set())
-        for form in forms_of(self.without_the_fields(role, whole)):
+        for form in forms_of(self.without_the_fields(role, self.without_the_login(answer, whole))):
             found |= {what for what, pattern in FORMS if re.search(pattern, form)}
         return sorted(found)
+
+    def without_the_login(self, answer, text):
+        """Who is not logged in is sent to the hub. Without the random state of that login, and without its cookie, which has a signature and an end."""
+        if answer.status != 302 or not (answer.location or "").startswith(f"https://{self.hub}/hub/api/oauth2/authorize?"):
+            return text
+        state = rf'Set-Cookie: {COOKIE}-oauth-state(-[A-Za-z]{{8}})?="[\w|:=+/-]{{1,400}}"; expires=\w{{3}}, \d\d \w{{3}} \d{{4}} \d\d:\d\d:\d\d GMT;'
+        return re.sub(r"([?&]state=)[\w-]{22}(?![\w-])", r"\1", re.sub(state, "Set-Cookie:", text))
 
     def without_the_fields(self, role, text):
         """Without the name of this person in the header. And in the list of what a reviewer can open without the token of its forms, the names of the people, and the times of decisions and ends."""
