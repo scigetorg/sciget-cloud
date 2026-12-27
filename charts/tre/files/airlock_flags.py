@@ -93,31 +93,30 @@ def python_texts(code):
             yield quoted[edge:-edge]
 
 
-def between_quotes(line, quotes):
-    """From each quote to the next one that ends a text. Of a row of them, two are one sign of the text, so only an odd number ends it."""
-    end = None
-    for row in reversed([found for found in quotes.finditer(line) if found[0][0] != "\\"]):
-        yield row[0][2:]
-        if end is not None:
-            yield line[row.start() + 1:end]
-        if len(row[0]) % 2:
-            end = row.end() - 1
+def between_quotes(line, quote):
+    """The longest text from each quote of a line. Every one can open a text, whatever stands before it. From it on each later one gives a text,
+    up to the first that is plain: not preceded by a backslash, and not doubled, which is beside another one.
+
+    The first plain one after a quote is also the next one after every quote between them. So only the first quote and the plain ones have to be looked at.
+    Where no plain one follows, the last quote of the line gives the longest.
+    """
+    places = [found.start() for found in re.finditer(quote, line)]
+    plain = [place for place in places if line[max(place - 1, 0):place] not in ("\\", quote) and line[place + 1:place + 2] != quote]
+    for begin, end in itertools.pairwise(sorted({*places[:1], *plain, *places[-1:]})):
+        yield line[begin + 1:end]
 
 
 def psql_texts(code):
     """Every text of a program of psql that may be a quoted one. This is the only place that says which these are.
 
     Each command of psql reads its line in its own way, so what psql or the server makes of a quote does not count here:
-    1. what stands between two equal quotes on one line, wherever they are: in SQL, a command, a comment or another text. That is from each
-       quote to the next one, and also to the one that ends the text when quotes in it are doubled or escaped;
+    1. what stands between two equal quotes on one line, wherever they are: in SQL, a command, a comment or another text. See between_quotes;
     2. what stands between two equal dollar tags, on any lines;
     3. what a quote begins and another line ends, for a reader who knows the commands of psql, and for one who takes all of it for SQL.
     So it finds some texts that are none, such as the SQL between two literals on one line.
     """
     for line, quote in itertools.product(re.split(r"[\n\r]", code), "'\"`"):
-        yield from line.split(quote)[1:-1]
-        for protected in ("", r"\\.|"):
-            yield from between_quotes(line, re.compile(f"{protected}{quote}+"))
+        yield from between_quotes(line, quote)
     following = {}
     for place in reversed([found.start() for found in re.finditer(r"\$", code)]):
         if tag := DOLLAR.match(code, place):

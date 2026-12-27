@@ -1,4 +1,5 @@
 """What a reviewer sees of a bundle, without a server: the text, the flags and the reviewed part, unit 6 of docs/tre-airlock.md."""
+import collections
 import dataclasses
 import itertools
 import random
@@ -189,24 +190,51 @@ class FlagsTest(unittest.TestCase):
                     # Not in vain: the length decides. Beside another quote of its kind, a text that is longer may begin there.
                     self.assertEqual(found, [], code)
 
+    def long_texts(self, code):
+        return [place for place in self.raised(entrypoint="psql", code=code).get("long constant", ()) if place.startswith("a text")]
+
     def test_a_long_text_between_two_quotes_of_a_line(self):
-        """Each quote and the next equal one, whatever each of them begins or ends."""
-        for quote, (before, after) in itertools.product("'\"`", (
-            ("SELECT {0}a{0}", "{0}{0};"), ("SELECT {0}{0}", "{0}{0};"), ("SELECT {0}a{0}", "{0}b{0};"), ("SELECT {0}{0}", "{0}b{0};"), ("SELECT {0}a{0}{0}b{0}", "{0}{0}{0}{0};"), ("-- it{0}s", "{0}{0}"), ("-- {0}{0}", "{0}{0} {0}"),
-            ("SELECT {0}a{0} -- {0}", "{0}{0}"), ("/* {0}{0}", "{0}{0} */ SELECT 1;"), ("\\echo {0}{0}", "{0}{0}"), ("SELECT {0}a{0}, \\{0}", "{0}{0};"), ("SELECT {0}a{0}", "\\{0}{0};"), ("\\{0}{0}", "{0}"), ("{0}", "{0}{0}"), ("{0}{0}", "{0}"),
-        )):  # fmt: skip
-            others = "".join(sorted({"'", '"', "`"} - {quote}))
-            for begin, end, sign in ((", /*", "*/ ", "x"), (" ", " ", "x"), ("", "", "x"), (" -- ", "", others), (f"{others[0]}, ", f" {others[1]}", "x")):
+        """Q is each of the three quotes, F the text, and the number what else is in the longest text that the contract counts."""
+        for form, more in (
+            ("SELECT QFQ;", 0), ("SELECT QaQFQbQ;", 0), ("itQs QFQ", 0), ("SELECT QaQ -- QF Q", 1), ("/* QFQ */", 0), ("\\echo QFQ", 0),
+            # One that is empty, before it or after it, and what stands between the two.
+            ("SELECT QaQFQQ;", 1), ("SELECT QQFQbQ;", 1), ("SELECT QQFQQ;", 2), ("SELECT QaQ, /*F*/ QQ;", 8), ("SELECT QaQ, /*F*/ QbQ;", 7), ("-- QQFQQ Q", 4), ("\\echo QQFQQ", 2),
+            # A backslash before the first one, an escaped one in it, a doubled one in it, and all of these.
+            ("\\QFQ", 0), ("-- \\QF\\QyQ", 3), ("SELECT EQF\\QyQ", 3), ("SELECT QFQQyQ", 3), ("\\QFQQyQ", 3), ("\\QF\\QQQyQ", 5), ("\\\\QF\\\\QyQ", 4), ("\\QF\\Qy\\Q", 4), ("QF\\\\Q", 2),
+            ("QFQQQ", 2), ("QQQFQ", 2), ("\\QxQ, QF\\QQ", 2), ("QF\\QQ, \\QxQ", 8), ("Qx\\QFQ", 3),
+            # Other quotes are signs as any other.
+            ("QAFBQ", 2), ("AQFQB", 0), ("QAAFQ B", 2), ("Q\\AF\\BQ", 4),
+        ):  # fmt: skip
+            for quote, *others in ("'\"`", "\"`'", "`'\""):
                 for size in (100, 101):
-                    fill = (sign * size)[: size - len(begin) - len(end) - after.startswith("\\")]
-                    code = before.format(quote) + begin + fill + end + after.format(quote)
-                    with self.subTest(code=code):
-                        # Not in vain: the length decides. A doubled quote is a sign of the text, so beside one it can be longer.
-                        found = [place for place in self.raised(entrypoint="psql", code=code).get("long constant", ()) if place.startswith("a text")]
-                        if size == 101:
-                            self.assertTrue(found)
-                        elif before == "SELECT {0}a{0}" and not after.startswith("\\"):
-                            self.assertEqual(found, [])
+                    code = form.replace("Q", quote).replace("A", others[0]).replace("B", others[1]).replace("F", "x" * (size - more))
+                    with self.subTest(form=form, quote=quote, size=size):
+                        self.assertEqual(self.long_texts(code), [f"a text of {size} characters"] if size == 101 else [])
+
+    def test_the_rule_for_one_line_against_a_slow_one(self):
+        """Lines at random. The slow one does what the contract says, word by word."""
+        def longest(line, quote):
+            found = [0]
+            for begin in range(len(line)):
+                if line[begin] != quote:
+                    continue
+                for end in range(begin + 1, len(line)):
+                    if line[end] == quote:
+                        found.append(end - begin - 1)
+                        is_escaped = line[end - 1] == "\\"
+                        is_doubled = line[end - 1] == quote or line[end + 1:].startswith(quote)
+                        if not is_escaped and not is_doubled:
+                            break
+            return max(found)
+
+        chance, seen = random.Random(5), collections.Counter()
+        for _ in range(4000):
+            line = "".join(chance.choice(("'", "'", "'", '"', "`", "\\", "\\", "''", "\\'", " ", "x" * chance.randint(1, 60), "x" * chance.randint(40, 60), "x" * chance.randint(96, 102))) for _ in range(chance.randint(2, 9)))
+            wanted = max(longest(line, quote) for quote in "'\"`")
+            self.assertEqual(self.long_texts(line), [f"a text of {wanted} characters"] if wanted > 100 else [], line)
+            seen[min(max(wanted, 99), 102)] += 1
+        # Near the limit as well, on both sides.
+        self.assertTrue(all(seen[length] > 20 for length in (99, 100, 101, 102)), seen)
 
     def test_value_in_the_code(self):
         files = {"a.csv": "label,year,n\nAbcd,2019,1234\nabc,2020,20\n"}

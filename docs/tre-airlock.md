@@ -936,9 +936,12 @@ Some of these need more words. Where a rule can go either way, it raises the fla
 - **"Long constant"**, for Python, looks at each string as Python reads it. For `psql` it does not depend on what `psql` or
   the server makes of a line, because each command reads its line in its own way. A quoted text is all of these:
   what stands between two equal quotes (`'`, `"` or a backtick) on one line, wherever they are, also in a command or
-  a comment, from each quote to the next one, and to the one that ends a text with doubled or escaped quotes; what stands between two equal dollar tags, on any lines; and what a quote begins and another line ends,
-  read with the commands of `psql` and also as SQL alone. So the SQL between two literals on one line counts too if
-  it is that long. The length is that of the text as it is written, so a quote that is doubled or escaped counts as 2.
+  a comment; what stands between two equal dollar tags, on any lines; and what a quote begins and another line ends,
+  read with the commands of `psql` and also as SQL alone. On one line, every quote can open a text, whatever stands
+  before it. From it, each later equal quote on the line gives a text, up to and with the first one that is plain: not
+  preceded by a backslash, and not doubled, that is, not directly beside another equal one. So an escaped or doubled
+  quote both ends a possible text and lets the search go on. The flag is raised if any of these texts has more than
+  100 characters. So the SQL between two literals on one line counts too if it is that long. The length is that of the text as it is written, so a quote that is doubled or escaped counts as 2.
   If the page cannot read the code to its end, what it found until there counts, and the flag is raised in any case.
 - **"Shell"** takes a `|` anywhere later on the line of the `\o`, `\g` or `\w`.
 
@@ -1839,7 +1842,7 @@ database, and what a test says about the page waits for that unit. The parts tha
    statement whose error has a value. The log store has nothing from `tre-run` or
    `tre-airlock`, neither logs nor events. The Ingress log has no name of a file.
 8. Outputs with a count of 3, a column `person_id`, a full date, a zero-width character, a
-   link, a pipe and a file `x.txt` each fail with the listed reason. None reaches the reviewer.
+   link, a pipe and a file `x-<number>.txt` each fail with the listed reason. None reaches the reviewer.
 9. A program with rows as constants passes the check, the page shows the code whole, and the
    flags "long constant" and "value in the code" are raised.
 10. The researcher sees no hash, output, name, size, exit status or time before the approval,
