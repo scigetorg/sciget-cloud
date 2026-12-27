@@ -597,7 +597,7 @@ def the_live_tests(there, session_image):
             page.log_out(REVIEWERS[1])
             return
         if not running:
-            there.page_log = "\n".join(there.airlock.page_log())
+            there.page_log = "\n".join(there.airlock.page_log(pod) for pod in there.airlock.page_pods())
         for before in running:
             before.result()
         there.keep_log()

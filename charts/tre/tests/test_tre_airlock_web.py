@@ -425,8 +425,7 @@ class LoginTest(PageTest):
             self.assertEqual(parts, {"secure", "httponly", "samesite=lax", "path=/"})
             for cookie in self.kept(cookies):
                 [whole] = [each for each in cookies if each.startswith(cookie)]
-                self.assertIn("secure", whole.lower())
-                self.assertNotIn("domain", whole.lower())
+                self.assertEqual(("secure" in whole.lower(), "domain" in whole.lower()), (True, False), "(secure, domain) of the cookie")
             self.assertEqual(self.ask("GET", "/exports", Cookie=self.kept([login])[0]).code, 200)
         # The page redeems the code with the URL that the hub has for it.
         self.assertEqual({(each["redirect_uri"], each["client_id"]) for each in self.hub.codes}, {(f"{ORIGIN}/oauth_callback", "service-tre-airlock")})
@@ -554,8 +553,8 @@ class PostTest(PageTest):
         for token in ("", good[:-1], good.upper(), self.token("carol"), hmac.new(os.urandom(32), b"bob", hashlib.sha256).hexdigest(), "bob", "é" * 32):
             self.assert_refused(403, self.ask("POST", f"/views/{VIEW}/reject", form={"token": token, "word": "dates", "reason": REASON}), len(token))
         shown = self.ask("GET", f"/views/{VIEW}").body.decode()
-        self.assertIn(f'name="token" value="{good}"', shown)
-        self.assertRegex(good, "^[0-9a-f]{64}$")
+        self.assertTrue(f'name="token" value="{good}"' in shown, "the form has the token of this login")
+        self.assertTrue(re.fullmatch("[0-9a-f]{64}", good), "the token has the form of a hash")
 
     def test_a_requester_gets_404_whatever_the_token(self):
         """No page shows them a form of a reviewer, so they have no token to send."""

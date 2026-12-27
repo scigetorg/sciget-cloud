@@ -603,12 +603,10 @@ def sibling(kind, bob, export):
         # Also with the right token: it is the Origin that stops it, because SameSite does not.
         check(f"a page on another host of the domain cannot {what}", status == 403 and COOKIE in cookie and sql(RECORDED) == before, (status, COOKIE in cookie))
     framed(bob, view)
-    world("page", "opener", f'<title>opener</title><a target="x" rel="opener" href="{PAGE}/views/{view}">go</a>')
+    world("page", "opener", f'<title>opener</title><button onclick="opened = window.open(\'{PAGE}/views/{view}\')">go</button>')
     # A browser as it is delivered, with the login of bob.
     with contextlib.closing(kind.launch()) as browser:
-        context = new_context(browser, storage_state=bob.context.storage_state())
-        window, found = opened_by(context, f"{PAGE}/views/{view}", kind.name == "firefox")
-        check("a window that it opens is not its own", window and "Decision" in window.inner_text("body") and window.evaluate("window.opener === null"), found)
+        check("a window that it opens is not its own", *opened_by(browser, bob.context.storage_state(), f"{PAGE}/views/{view}"))
 
 
 def framed(bob, view):
@@ -632,28 +630,36 @@ def framed(bob, view):
     page.close()
 
 
-def opened_by(context, address, may_be_lost):
-    """(the window that the other host opens, or None if it does not show this address; what was seen).
+def opened_by(browser, state, address):
+    """(whether the other host opens this address in a window that it then has no hold on, what was seen). The request is sent once, whatever comes of it.
 
-    Firefox may lose it, see WITHOUT_OPENER_POLICY. Then the answer was there, and the window has no address at all. Only that is tried again,
-    twice. A window that is closed or crashed, that leads elsewhere, or that gets another answer, is none of this.
+    Firefox may lose the window for Playwright, see WITHOUT_OPENER_POLICY. The page that opened it does not depend on that:
+    for it a window without a common opener is closed, as soon as the browser takes the answer. So this is asked in both browsers,
+    and what the window shows is asked if Playwright has it.
     """
-    answers, crashed = [], []
-    context.on("response", lambda answer: answers.append(answer.status) if answer.url == address else None)
-    for attempt in range(1, 4 if may_be_lost else 2):
-        page = context.new_page()
-        page.goto(f"{SIBLING}/opener")
-        with context.expect_page() as opened:
-            page.click("a")
-        window = opened.value
-        window.on("crash", lambda _: crashed.append(True))
-        with contextlib.suppress(Late):
-            window.wait_for_url(lambda url: url != "about:blank", timeout=LIMIT * 1000 / 3)
-        is_there = not window.is_closed() and not crashed
-        found = (attempt, is_there and window.url == address, answers, is_there and window.url == "about:blank")
-        if answers != [200] * attempt or not is_there or window.url != "about:blank":
-            break
-    return (window if found[1] and answers == [200] * attempt else None), found
+    context, answers, ended, failed = new_context(browser, storage_state=state), [], [], []
+    context.on("response", lambda answer: answers.append(answer) if answer.url == address else None)
+    context.on("requestfinished", lambda request: ended.append(True) if request.url == address else None)
+    context.on("requestfailed", lambda request: failed.append(True) if request.url == address else None)
+    page = context.new_page()
+    page.goto(f"{SIBLING}/opener")
+    with context.expect_page() as opened:
+        page.click("button")
+    window, crashed = opened.value, []
+    window.on("crash", lambda _: crashed.append(True))
+    with contextlib.suppress(safe.Failed):
+        wait_for("the answer ends", lambda: ended or failed, lambda seconds: page.wait_for_timeout(seconds * 1000))
+    let_go = "the window was not let go"
+    with contextlib.suppress(Late):
+        page.wait_for_function("opened.closed", timeout=LIMIT * 1000 / 3)
+        let_go = ""
+    with contextlib.suppress(Late):
+        window.wait_for_url(lambda url: url != "about:blank", timeout=LIMIT * 1000 / 3 if not let_go else 1000)
+    is_there = not window.is_closed() and not crashed
+    is_lost = is_there and window.url == "about:blank" and browser.browser_type.name == "firefox"
+    shows = is_there and window.url == address and "Decision" in window.inner_text("body") and window.evaluate("window.opener === null")
+    asked = [(answer.status, COOKIE in answer.request.all_headers().get("cookie", "")) for answer in answers]
+    return asked == [(200, True)] and ended == [True] and not failed and not let_go and (shows or is_lost), (asked, len(ended), len(failed), let_go, is_there, is_lost, shows)
 
 
 # --- what changes while a view is open

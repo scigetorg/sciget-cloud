@@ -132,6 +132,18 @@ def behind(port, pods):
     return number
 
 
+class Requests(list):
+    """With the moment of each, which an access log has too."""
+
+    def __init__(self):
+        super().__init__()
+        self.moments = []
+
+    def append(self, request):
+        super().append(request)
+        self.moments.append(time.monotonic())
+
+
 class Cluster:
     def __init__(self, folder, **airlock):
         self.folder = pathlib.Path(folder)
@@ -197,7 +209,7 @@ class Cluster:
         self.inside = {}
         self.routes = {}  # {(address, method, path under the base): status}
         self.web = {}  # {(scheme, method, path): (status, Location) or an exception}, for a browser with no cookie.
-        self.requests = []  # (host, method, path, status) of each that had an answer.
+        self.requests = Requests()  # (host, method, path, status) of each that had an answer.
         self.answers = {}  # {what a statement contains: its answer}
         self.answers_of = {}  # The same for one session, by the name of its pod.
         self.asking = None  # The pod of the session that asks now.

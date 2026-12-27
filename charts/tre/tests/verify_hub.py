@@ -639,7 +639,9 @@ def main():
                 "tornado.httpclient.HTTPClientError: HTTP 403: Forbidden",
             )
             unexpected = [line for line in endings if not line.startswith(expected)]
-            checks[f"no unexpected traceback in the hub log {unexpected or ''}"] = not unexpected
+            # Only the types: the text of an exception may have a login in it.
+            kinds = sorted({re.match(r"[\w.]*", line)[0] or "?" for line in unexpected})
+            checks[f"no unexpected traceback in the hub log {kinds or ''}"] = not unexpected
             for what, passed in checks.items():
                 print("ok  " if passed else "FAIL", what)
                 if not passed:

@@ -6,14 +6,21 @@ and puts the values of the cookies into a folder (`cookies_in`). A cookie is in 
 
 What a requester must see is worked out here from the records, by the rule of the contract, and not by the
 function that the page asks. Every look at the page (`People.look`) is compared with that.
+
+Every request with a login goes through `Visitor.request`. Before it `People.may_send` looks at the hosts, and
+after it `People.received` searches the answer as it arrived. What either finds ends the tests at once, so no
+later request can take it back.
 """
+import base64
 import collections
 import datetime
+import functools
 import hashlib
 import html
 import http.client
 import re
 import secrets
+import time
 from urllib.parse import unquote, urlencode, urlsplit
 
 import live_airlock
@@ -25,11 +32,8 @@ from page_reader import Document, read_back
 COOKIE = "__Host-service-tre-airlock"
 ROLES = ("requester", "reviewer", "reviewer2")
 FORM = "application/x-www-form-urlencoded"
-# What the requester must not get: (what it is, how to find it in an answer as it arrives, with its markup and its headers).
-NOT_FOR_A_REQUESTER = (
-    ("a hash", "[0-9a-f]{40}"), ("a time of day", r"\d\d:\d\d"), ("the name of a file", r"\.(?:csv|json|txt)"), ("a size", r"\d ?(?:byte|[kM]i?B)"), ("an exit status", r"exit|status \d"),
-    ("a value of an output", "|".join(live_airlock.GROUPS)),
-)  # fmt: skip
+# What a requester must not get, by its form alone: (what it is, how to find it in an answer, with its markup and its headers).
+FORMS = (("a hash", "[0-9a-f]{40}"), ("a time of day", r"\d\d:\d\d"), ("the name of a file", r"\.(?:csv|json|txt)"), ("a size", r"\d ?(?:byte|[kM]i?B)"), ("an exit status", r"exit|status \d"))
 # docs/tre-airlock.md, "What the requester sees". Test 10 needs a look at each of these.
 SITUATIONS = {
     "an export of this hour does not exist": "hidden",
@@ -38,7 +42,8 @@ SITUATIONS = {
     "from the next full hour on it shows with its word": "failed",
     "and so does what a reviewer rejected": "rejected",
 }
-LOOKS = "at each look, both people got of their exports what the contract says of that moment, and no hash, name, size, time, output or reason"
+LOOKS = "at each look, both people got of their exports what the contract says of that moment"
+TOLD = "no answer of the page had a hash, name, size, time, output or reason that this person may not get"
 HOST = "the page has the host that the configuration of the hub names"
 VIEWS = "each view that the page opened was on record as a new one, for the export and the person that asked for it"
 LOGOUT = """Now log {name} out: open {url} in the browser in which they are logged in. The script waits for up to an hour until the page
@@ -49,26 +54,35 @@ Answer = collections.namedtuple("Answer", "status location text headers", defaul
 
 
 def forms_of(text):
-    """The text as it arrived, and as a browser, a person or a program would take it: without markup, and with each sign that is written as a number or a name."""
-    return {text, html.unescape(text), unquote(text), *(html.unescape(re.sub("<[^>]*>", by, text)) for by in ("", " "))}
+    """The text as it arrived, and as a browser, a person or a program would take it: without markup, and with each sign that is written as a number, a name or an escape."""
+    def sign(found):
+        return {"n": "\n", "r": "\r", "t": "\t"}.get(found[1]) or chr(int(found[1][1:], 16))
+
+    plain = {text, html.unescape(text), unquote(text), *(html.unescape(re.sub("<[^>]*>", by, text)) for by in ("", " "))}
+    # Of a text in JSON or in a program, which may be in another one itself.
+    return plain | {re.sub(r"\\+([nrt]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})", sign, each) for each in plain}
 
 
 def content_in(content, text):
-    """Whether a text has this output, whatever stands between its words: a line break, a comma, or the marker of one."""
+    """Whether a text has this output, whatever stands between its words: a line break, a comma, or the marker of one. Or as base64 or in hex."""
     words = re.findall(r"\w+", content.decode(errors="replace"))
-    return len(words) > 1 and re.search(rf"(?<!\w){r'\W+'.join(map(re.escape, words))}(?!\w)", text) is not None
+    found = len(words) > 1 and re.search(rf"(?<!\w){r'\W+'.join(map(re.escape, words))}(?!\w)", text)
+    return bool(found) or bool(content) and any(each.rstrip("=") in text for each in (base64.b64encode(content).decode(), content.hex()))
 
 
 class Visitor(live_check.Outside):
-    """A browser that is logged in on the page. Follows no redirect. `look` is done before each request, and raises when the cookie may not be sent."""
+    """A browser that is logged in on the page. Follows no redirect. `may_send` is done before each request, and raises when the cookie may not be sent.
+    `received` gets (method, path, answer) of each, before anybody else does."""
 
-    def __init__(self, host, cookie, look):
+    def __init__(self, host, cookie, may_send, received):
         super().__init__(host)
-        self.cookie, self.origin, self.look = cookie, f"https://{host}", look
+        self.cookie, self.origin, self.may_send, self.received = cookie, f"https://{host}", may_send, received
 
     def request(self, method, path, headers=None, body=None):
-        self.look()
-        return self.send(method, path, headers, body)
+        self.may_send()
+        answer = self.send(method, path, headers, body)
+        self.received(method, path, answer)
+        return answer
 
     def send(self, method, path, headers, body):
         connection = self.connection()
@@ -76,7 +90,7 @@ class Visitor(live_check.Outside):
             connection.request(method, path, body=body, headers={"Cookie": f"{COOKIE}={self.cookie}"} | (headers or {}))
             reply = connection.getresponse()
             headers = "\n".join(f"{name}: {value}" for name, value in reply.getheaders() if name.lower() != "date")
-            return Answer(reply.status, reply.headers["Location"], reply.read().decode(), headers)
+            return Answer(reply.status, reply.headers["Location"], reply.read().decode(errors="replace"), headers)
         except (OSError, http.client.HTTPException) as error:
             raise Stopped("the page cannot be asked", type(error)) from None
         finally:
@@ -123,16 +137,9 @@ def seen(fact):
     return day, state, fact["word"]
 
 
-def expected(facts):
-    """The rows of the list: the newest day first, and within a day by the id."""
-    rows = sorted((fact["id"], *found) for fact in facts if (found := seen(fact)))
-    return sorted(rows, key=lambda row: row[1], reverse=True)
-
-
-def without_the_facts(section):
-    """The list of what a reviewer can open, without the token of its forms and the times of decisions and ends. Whatever else is in it, no requester may get."""
-    text = re.sub(r'(<input(?=[^>]* name="token")[^>]* value=")[^"]*', r"\1", section[0])
-    return re.sub(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)? UTC", "", text)
+def tokens_in(text):
+    """The form tokens of a page."""
+    return re.findall(r'<input(?=[^>]* name="token")[^>]* value="([^"]*)', text)
 
 
 def situation(fact):
@@ -147,13 +154,15 @@ class People:
 
     def __init__(self, host, hub, cookies, requester, reviewer):
         self.host, self.hub, self.names = host, hub, {"requester": requester, "reviewer": reviewer}
-        self.visitors = {role: Visitor(host, cookie, self.look_at_the_host) for role, cookie in cookies.items()}
+        self.visitors = {role: Visitor(host, cookie, self.may_send, functools.partial(self.received, role)) for role, cookie in cookies.items()}
         # The sign is what an answer to a requester is searched for. The rest is there to be read back from the page of the reviewer.
         self.sign = secrets.token_hex(8)
         self.reason = f"a live test {self.sign}:  two spaces, <b>markup</b> &amp;\na second line, and \u27e6U+0041\u27e7"
         self.airlock, self.report, self.test, self.kept, self.situations, self.looks = None, None, None, None, set(), 0
-        self.opened = {}  # {the id of each view that these tests opened: its export}
-        self.outputs = {}  # {the id of an export of these tests: {name: bytes}}, as soon as it has any on record.
+        self.opened, self.of_role = {}, {}  # {the id of each view that these tests opened: its export}, and {it: who opened it}
+        self.outputs = {}  # {the id of an export of these tests, also of one that failed: {name: bytes}}, as soon as it has any on record.
+        self.tokens = {}  # {role: the form token of this login}
+        self.began, self.sent, self.ended = None, collections.Counter(), False  # The requests with a login: when the first one began, and how many there were.
 
     def __getitem__(self, role):
         return self.visitors[role]
@@ -165,22 +174,45 @@ class People:
             raise Stopped(f"the page did not answer the {role} with what they asked for", answer.status)
         return Document(answer.text)
 
-    def look_at_the_host(self):
+    def may_send(self):
         """A cookie goes to no host on which the hub and the page do not agree: that of only one of them can belong to something else by now.
 
         Before each request, because an operator can change either while these tests run.
         """
-        if self.airlock.hosts() != {self.host}:
+        if self.ended:
+            raise Stopped("the logs of the page were read for the last time, so no login may be sent any more")
+        if not self.host or self.airlock.hosts() != {self.host}:
             self.report.check(HOST, False, unsafe=True)
+        self.began = self.began or time.monotonic()
+
+    def received(self, role, method, path, answer):
+        """What each answer goes through, as it arrived. What this finds ends the tests, whatever a later answer or the records say."""
+        self.sent[method, path, str(answer.status)] += 1
+        for token in tokens_in(answer.text):
+            self.report.secrets.add(token)
+            self.tokens.setdefault(role, token)
+        # What could be in it is on record by now.
+        if self.test:
+            self.outputs |= self.airlock.files_of(names) if (names := self.airlock.ids(self.test.exports) - self.outputs.keys()) else {}
+        # The one page that has all of this is a view, for the person who opened it.
+        is_view = answer.status == 200 and method == "GET" and self.of_role.get(path.removeprefix("/views/")) == role
+        if not is_view and (told := self.has_too_much(role, answer)):
+            self.report.check(TOLD, False, [safe.Plain(each) for each in told], unsafe=True)
+
+    def end(self):
+        """(when the first request with a login began, {(method, path, status): how many of these there were}, the views that were opened). None comes after this."""
+        self.ended = True
+        return self.began and (self.began, self.sent, self.opened)
 
     def check_logins(self, report, airlock):
         """Whether these are the people that the tests need. Changes nothing."""
         said, settings = live_airlock.Said(report), airlock.page_settings()
         self.airlock, self.report = airlock, said
-        if not said.check(HOST, self.host and airlock.hosts() == {self.host}):
-            return False
         for role in ROLES:
             answer = self[role].get("/exports")
+            if role == ROLES[0]:
+                # It was looked at before that one.
+                said.check(HOST, True)
             if not said.check(f"the {role} is logged in on the page", answer.status == 200, safe.Plain(f"{answer.status}: log in with a browser, and put the value of the cookie into the folder")):
                 continue
             header = Document(answer.text).header
@@ -201,75 +233,79 @@ class People:
     def look(self):
         for role in ("requester", "reviewer"):
             for _ in range(5):
-                facts, answers = self.airlock.facts(self.names[role]), []
-                wrong, situations = self.compare(role, facts, answers)
+                before = self.airlock.facts(self.names[role])
+                ours = self.airlock.ids(self.test.exports) & {fact["id"] for fact in before}
+                answers = {path: self[role].get(path) for path in ("/exports", *(f"/exports/{name}" for name in sorted(ours)))}
                 after = self.airlock.facts(self.names[role])
-                # Again, with what came on record meanwhile, and before a next try takes the place of these answers.
-                self.keep_outputs(after)
-                self.nothing_told(role, *answers)
-                # An hour can end meanwhile, and then what they had to see is not known.
-                if after == facts:
+                if wrong := self.compare(role, before, after, answers):
+                    self.report.check(LOOKS, False, [safe.Plain(each) for each in wrong], unsafe=True)
+                # An hour can end meanwhile, and then it is not known in which situation they saw it. Whether it was right is known all the same.
+                if after == before:
+                    self.situations |= {situation(fact) for fact in before if fact["id"] in ours}
                     break
             else:
                 raise Stopped("the records changed at each look at the page")
-            if wrong:
-                self.report.check(LOOKS, False, [safe.Plain(each) for each in wrong], unsafe=True)
-            self.situations |= situations
         self.looks += 1
 
-    def compare(self, role, facts, answers):
-        """(what is wrong with what this person sees, the situations that they saw). Each answer goes to `answers`."""
-        ours, name = self.airlock.ids(self.test.exports), self.names[role]
-        self.keep_outputs(facts)
-
-        def ask(path):
-            answers.append(self[role].get(path))
-            self.nothing_told(role, answers[-1])
-            return answers[-1]
-
-        listed = ask("/exports")
+    def compare(self, role, before, after, answers):
+        """What is wrong with these answers, both by the records before them and by those after them: what neither allows was wrong at any moment between."""
+        # None: at that moment it does not exist for them.
+        rows = [{fact["id"]: seen(fact) for fact in facts} for facts in (before, after)]
+        may_be = {name: {each.get(name) for each in rows} for name in rows[0].keys() | rows[1].keys()}
+        listed, wrong = answers["/exports"], []
         if listed.status != 200:
             raise Stopped(f"the page did not answer the {role} with their list", listed.status)
-        page, wrong, situations = Document(listed.text), [], set()
-        rows = [(export, day, state, word.partition(":")[0] or None) for export, day, state, word in page.tables.get("Your exports", [])[1:]]
+        page = Document(listed.text)
+        shown = [(export, day, state, word.partition(":")[0] or None) for export, day, state, word in page.tables.get("Your exports", [])[1:]]
+        if [name for name, *found in shown if tuple(found) not in may_be.get(name, ())]:
+            wrong.append("a row of the list that is not to be there, or not like that")
+        if [name for name, found in may_be.items() if None not in found and name not in [row[0] for row in shown]]:
+            wrong.append("no row for an export that is to be in the list")
+        # The newest day first, and within a day by the id.
+        if shown != sorted(sorted({row[0]: row for row in shown}.values()), key=lambda row: row[1], reverse=True):
+            wrong.append("the order of the list")
         # Without a row the page has to say so. A page with nothing on it says nothing of the exports.
-        is_a_list = bool(rows) != ("There is none." in page.sections.get("Your exports", ""))
-        if page.header.partition("Logged in as ")[2] != name or not is_a_list or rows != expected(facts):
+        if page.header.partition("Logged in as ")[2] != self.names[role] or bool(shown) == ("There is none." in page.sections.get("Your exports", "")):
             wrong.append("the list")
-        for fact in facts:
-            if fact["id"] in ours:
-                answer, found = ask(f"/exports/{fact['id']}"), seen(fact)
-                if answer.status != (200 if found else 404):
-                    wrong.append(f"{answer.status} for an export that {'they may' if found else 'does not exist for them'}")
-                elif found:
-                    text = Document(answer.text).text
-                    wrong += ["the page of one export"] if any(part and part not in text for part in found) else []
-                situations.add(situation(fact))
-        return wrong, situations
+        for path, answer in answers.items():
+            if path != "/exports":
+                found = may_be[path.rpartition("/")[2]]
+                if answer.status != 200:
+                    wrong += [f"{answer.status} for an export that they may see"] if answer.status != 404 or None not in found else []
+                elif found == {None}:
+                    wrong.append("200 for an export that does not exist for them")
+                elif not any(each and all(part in Document(answer.text).text for part in each if part) for each in found):
+                    wrong.append("the page of one export")
+        return wrong
 
-    def keep_outputs(self, facts):
-        """What the exports of these tests have on record by now. None of it may reach a requester."""
-        if missing := {fact["id"] for fact in facts if fact["reviewed"] is not None} & self.airlock.ids(self.test.exports) - self.outputs.keys():
-            self.outputs |= self.airlock.files_of(missing)
+    def has_too_much(self, role, answer):
+        """What this answer has that no requester may get, wherever it is in it: also in an attribute, a comment, a header, or the text of a refusal.
 
-    def nothing_told(self, role, *answers):
-        """A look that is repeated, or whatever comes next, takes nothing of this back."""
-        if told := self.has_too_much(role, *answers):
-            self.report.check(LOOKS, False, [safe.Plain(each) for each in told], unsafe=True)
-
-    def has_too_much(self, role, *answers):
-        """What these answers have that no requester may get, wherever it is in them: also in an attribute, a comment, a header, or the text of a refusal."""
-        found = set()
+        What is on record is looked for in all that arrived. Only for what has nothing but the form of such a thing, a few fields are left out:
+        those that `without_the_fields` knows by their place and their whole text.
+        """
+        whole, found = "\n".join((answer.headers, answer.location or "", answer.text)), set()
         files = [each for export in self.outputs.values() for each in export.items()]
-        for answer in answers:
-            # Their own name can have anything in it.
-            text = f"{answer.headers}\n{answer.location}\n{answer.text}".replace(self.names[role], "")
-            if role == "reviewer":
-                text = re.sub("<section><h2>For review</h2>.*?</section>", without_the_facts, text, flags=re.S)
-            for form in forms_of(text):
-                found |= {what for what, pattern in (*NOT_FOR_A_REQUESTER, ("the reason of a reviewer", self.sign)) if re.search(pattern, form)}
-                found |= {"the name of a file" for name, _ in files if name in form} | {"a value of an output" for _, content in files if content_in(content, form)}
+        for form in forms_of(whole):
+            found |= {"the name of a file" for name, _ in files if name in form} | {"a value of an output" for _, content in files if content_in(content, form)}
+            found |= {"a value of an output" for group in live_airlock.GROUPS if group in form} | ({"the reason of a reviewer"} if self.sign in form else set())
+        for form in forms_of(self.without_the_fields(role, whole)):
+            found |= {what for what, pattern in FORMS if re.search(pattern, form)}
         return sorted(found)
+
+    def without_the_fields(self, role, text):
+        """Without the name of this person in the header. And in the list of what a reviewer can open without the token of its forms, the names of the people, and the times of decisions and ends."""
+        text = text.replace(f"<p>Logged in as {html.escape(self.names.get(role, ''))}</p>", "", 1)
+        if role == "requester":
+            return text
+
+        def facts(section):
+            for name in self.names.values():
+                section = section.replace(f"<td>{html.escape(name)}</td>", "<td></td>").replace(f", {html.escape(name)}, ", ", , ")
+            section = section.replace(f' value="{self.tokens[role]}"', "") if role in self.tokens else section
+            return re.sub(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)? UTC", "", section)
+
+        return re.sub("<section><h2>For review</h2>.*?</section>", lambda section: facts(section[0]), text, flags=re.S)
 
     # The sections.
 
@@ -284,10 +320,9 @@ class People:
 
     def token(self, role):
         """The form token of this login, from the list of exports to review."""
-        found = [attrs["value"] for tag, attrs in self.page(role, "/exports").elements if tag == "input" and attrs.get("name") == "token"]
+        found = tokens_in(self[role].get("/exports").text)
         if not found:
             raise Stopped(f"the {role} has nothing to review")
-        self.test.report.secrets.add(found[0])
         return found[0]
 
     def open(self, role, export):
@@ -305,7 +340,7 @@ class People:
         new = [each for each in airlock.views_of(name) if each not in before]
         if not found or (found[1], self.names[role]) not in new:
             self.report.check(VIEWS, False, len(new), unsafe=True)
-        self.opened[found[1]] = export
+        self.opened[found[1]], self.of_role[found[1]] = export, role
         return found[1], self.page(role, f"/views/{found[1]}")
 
     def reviewer_of(self, person):
@@ -345,11 +380,10 @@ class People:
             return [found(name) for found in (airlock.views_of, airlock.decisions_of) for name in (export, own)]
 
         def refused(what, status, answer):
-            # Whoever asked is told nothing, as somebody who may not know that it exists.
-            stays, told = on_record() == before, self.has_too_much("requester", answer)
-            report.check(f"refused, and nothing of it is on record: {what}", answer.status == status and stays and not told, answer.status, stays, [safe.Plain(each) for each in told], unsafe=bool(told))
+            # That whoever asked is told nothing is looked at in each answer (TOLD).
+            stays = on_record() == before
+            report.check(f"refused, and nothing of it is on record: {what}", answer.status == status and stays, answer.status, stays)
 
-        self.outputs |= airlock.files_of({export, own})
         before = on_record()
         refused("a review by a person who is no reviewer", 404, requester.post(f"/reviews/{own}", token=token))
         refused("the view of a reviewer, for the requester", 404, requester.get(f"/views/{view}"))
@@ -418,5 +452,6 @@ class People:
         self.wait_for_the_next_hour()
         self.look()
         report.check(LOOKS, True)
+        report.check(TOLD, True)
         for what, wanted in SITUATIONS.items():
             report.check(f"and they saw that {what}", wanted in self.situations, safe.Plain("nothing of these tests was in that state at a look"), lacks=True)

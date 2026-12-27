@@ -6,6 +6,7 @@ test_tre_airlock_web.py have the real ones. `Records` is a part of the airlock i
 """
 import datetime
 import re
+import time
 import uuid
 from types import SimpleNamespace
 from urllib.parse import parse_qsl
@@ -151,7 +152,7 @@ class Records:
         """Beside __init__ of the airlock."""
         self.settings = {"domain": DOMAIN, "reviewers": [REVIEWER, SECOND_REVIEWER], "allowedUsers": [USER, REVIEWER, SECOND_REVIEWER]}
         self.hub_domain, self.page = DOMAIN, Page(self)
-        self.ingress_writes, self.differs = True, False
+        self.differs, self.changing, self.facts_asked, self.is_changing = False, 0, 0, False
 
     def state_and_word(self, run):
         done = [each for each in self.page.decisions if each.export == run["id"]]
@@ -166,19 +167,32 @@ class Records:
     def page_pods(self):
         return ["airlock-web-1"] if self.since_sync(1) < 6 else []
 
-    def page_log(self):
+    def page_log(self, pod):
         begin = "2030-01-01 10:00:00,000 INFO "
-        return [f"{begin}the page listens", *(f"{begin}request answered: {method} {path.partition('?')[0]} status={status}" for host, method, path, status in self.cluster.requests if host == DOMAIN)]
+        return "".join(f"{line}\n" for line in (
+            f"{begin}the page listens", *(f"{begin}request answered: {method} {path.partition('?')[0]} status={status}" for host, method, path, status in self.cluster.requests if host == DOMAIN)))  # fmt: skip
 
-    def ingress_log(self, seconds):
-        return "".join(f'10.0.0.1 - - "{method} {path} HTTP/2.0" {status}\n' for _, method, path, status in self.cluster.requests) if self.ingress_writes else "a line\n"
+    def ingress_pods(self):
+        return [("traefik", "traefik-1"), ("traefik", "traefik-2")]
+
+    def ingress_log(self, pod, seconds):
+        """Each of the two has every other request. Of those from before that time it has none."""
+        begin = time.monotonic() - seconds
+        mine = [line for line, at in zip(self.cluster.requests, self.cluster.requests.moments, strict=True) if at >= begin][self.ingress_pods().index(pod)::2]
+        return "".join(f'10.0.0.1 - - "{method} {path} HTTP/2.0" {status}\n' for _, method, path, status in mine) or "a line\n"
 
     def changes_once(self):
-        """The next look at the facts finds another state than the one after it."""
+        """The next look at the facts finds other times than the one after it."""
         self.differs = True
 
+    def changes_in_each_look(self, tries=1):
+        """While the first tries of it are made. Four questions about the facts of one person are two tries."""
+        self.changing = tries
+
     def facts(self, person):
-        begin = EPOCH.timestamp() + (0.5 if self.differs else 0)
+        nth, self.facts_asked = self.facts_asked % (2 * self.changing + 2) if self.changing else 1, self.facts_asked + 1
+        self.is_changing = self.differs or not nth % 2 and nth < 2 * self.changing
+        begin = EPOCH.timestamp() + (0.5 if self.is_changing else 0)
         self.differs = False
         return [{"id": run["id"], "state": state, "word": word, "received": begin + run["received"], "failed": begin + run["over"] if state == "failed" else None,
                  "reviewed": begin + run["over"] if run["bundle"] else None, "review_until": begin + run["over"] + 720 * HOUR if run["bundle"] else None,
@@ -192,7 +206,8 @@ class Records:
         return float(self.cluster.clock // HOUR * HOUR)
 
     def files_of(self, names):
-        return {run["id"]: dict(run["files"]) for run in self.page.runs().values() if run["id"] in names and run["bundle"]}
+        """Also of those that failed after the check had judged them."""
+        return {run["id"]: dict(run["files"]) for run in self.page.runs().values() if run["id"] in names and run["files"]}
 
     def ids(self, exports):
         return {run["id"] for export in exports if (run := self.exports.get(export.marker)) and run["state"] != "sent"}

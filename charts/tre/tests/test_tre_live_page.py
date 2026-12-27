@@ -3,11 +3,14 @@
 Its page is the model in fake_page.py. Here each check of live_page.py is shown to fail when the page, or what
 is on record, breaks the contract in one place. verify_airlock_controller.py runs the same against the real page.
 """
+import base64
 import dataclasses
 import datetime
+import itertools
 import json
 import re
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -21,9 +24,9 @@ import live_page
 import test_tre_live_airlock as whole
 from fake_cluster import USER
 from fake_page import COOKIES, HOUR, REVIEWER, SECOND_REVIEWER
-from test_tre_live_airlock import ends, in_each_pass, instead
+from test_tre_live_airlock import ends, in_each_pass, in_the_log, instead
 
-LOOKS, VIEWS = live_page.LOOKS, live_page.VIEWS
+LOOKS, TOLD, VIEWS = live_page.LOOKS, live_page.TOLD, live_page.VIEWS
 
 
 def leaves_out(*names):
@@ -189,6 +192,20 @@ def once(change, more=lambda airlock: None):
     return apply
 
 
+def only_during_a_change(change):
+    """The page is wrong only between two looks at records that differ. In each look the next try finds nothing wrong."""
+    def apply(airlock):
+        page = airlock.page
+        good = page.own, page.change
+        change(airlock)
+        bad = page.own, page.change
+        airlock.changes_in_each_look()
+        page.own = lambda *args: (bad if airlock.is_changing else good)[0](*args)
+        page.change = lambda *args: (bad if airlock.is_changing else good)[1](*args)
+
+    return apply
+
+
 def in_the_list_of_a_reviewer(text):
     return on_page(lambda page: page.replace("<h2>For review</h2>", f"<h2>For review</h2>{text}"), "/exports", REVIEWER)
 
@@ -231,18 +248,17 @@ def writes_json(change=lambda entry: entry):
 
 
 def first_read(name, more, lacks):
-    """Only the first time that this log is read has `more` in it, and lacks what these tests wait for."""
+    """Only the first time that this log is read has `more` in it, in one pod, and lacks what these tests wait for."""
     def apply(airlock):
         real, reads = getattr(airlock, name), []
 
-        def log(*args):
-            reads.append(1)
-            found = real(*args)
-            if len(reads) > 1:
+        def log(pod, *more_of_it):
+            found = real(pod, *more_of_it)
+            if pod in reads:
                 return found
+            reads.append(pod)
             airlock.asked_until_then = len(airlock.cluster.requests)
-            kept = [line for line in (found if name == "page_log" else found.splitlines()) if lacks not in line] + [more(airlock)]
-            return kept if name == "page_log" else "\n".join(kept)
+            return "".join(f"{line}\n" for line in [line for line in found.splitlines() if lacks not in line] + [more(airlock)] * (len(reads) == 1))
 
         setattr(airlock, name, log)
 
@@ -253,6 +269,15 @@ def cannot_be_read(*_):
     raise live_airlock.Stopped("the pods of the ingress controller are not known")
 
 
+def of_pod(nth, change):
+    """What the nth pod of the Ingress says, counted from 0. `change` gets its text."""
+    return lambda airlock: instead("ingress_log", lambda log, pod, _: change(log) if pod == airlock.ingress_pods()[nth] else log)(airlock)
+
+
+def both(*changes):
+    return lambda airlock: [change(airlock) for change in changes] and None
+
+
 def names_in_the_ingress(what, statuses):
     def apply(airlock):
         writes_only(statuses)(airlock)
@@ -261,16 +286,33 @@ def names_in_the_ingress(what, statuses):
     return apply
 
 
+A_COOKIE = f"2030-01-01 10:00:00,000 INFO {live_page.COOKIE}={COOKIES['reviewer'].strip(chr(34))}\n"
+
+
 def logs_a_cookie(name):
     def apply(airlock):
         real = getattr(airlock, name)
 
         def log(*args):
             airlock.asked_until_then = len(airlock.cluster.requests)
-            found, more = real(*args), f"2030-01-01 10:00:00,000 INFO {live_page.COOKIE}={COOKIES['reviewer'].strip(chr(34))}"
-            return [*found, more] if name == "page_log" else f"{found}{more}\n"
+            return real(*args) + A_COOKIE
 
         setattr(airlock, name, log)
+
+    return apply
+
+
+def beside_the_nth_request(nth):
+    """The Ingress writes the cookie down once, at the moment of this request with a login. Its log says so for as far back as it is asked."""
+    def apply(airlock):
+        real, requests = airlock.ingress_log, airlock.cluster.requests
+
+        def log(pod, seconds):
+            of_the_page = [at for (host, *_), at in zip(requests, requests.moments, strict=True) if host == fake_page.DOMAIN]
+            is_in_it = of_the_page[nth] >= time.monotonic() - seconds
+            return real(pod, seconds) + A_COOKIE * is_in_it
+
+        airlock.ingress_log = log
 
     return apply
 
@@ -326,48 +368,58 @@ BROKEN = LOGINS | {
     "the list has another order": (own_rule(lambda airlock, rows, runs: rows[::-1]), LOOKS),
     "the page of an export of this hour is there": (answers(200, "GET", f"/exports/{ID}", USER, but=lambda airlock: airlock.cluster.clock < HOUR), LOOKS),
     "the page of an export has another word": (on_page(lambda text: text.replace("small-count", "x"), f"/exports/{ID}"), LOOKS),
-    "the page of an export has a hash": (on_page(lambda text: text.replace("<h1>", f"<h1>{'0a' * 32}"), f"/exports/{ID}"), LOOKS),
-    "it has a time of day": (on_page(lambda text: text.replace("<h1>", "<h1>10:41"), f"/exports/{ID}"), LOOKS),
-    "it has the name of a file": (on_page(lambda text: text.replace("<h1>", "<h1>x.csv"), f"/exports/{ID}"), LOOKS),
-    "it has a size": (on_page(lambda text: text.replace("<h1>", "<h1>12 bytes"), f"/exports/{ID}"), LOOKS),
-    "it has an exit status": (on_page(lambda text: text.replace("<h1>", "<h1>status 1"), f"/exports/{ID}"), LOOKS),
-    "it has a value of an output": (on_page(lambda text: text.replace("<h1>", f"<h1>{live_airlock.GROUPS[1]}"), f"/exports/{ID}"), LOOKS),
-    "it has the reason of a reviewer": (lambda airlock: on_page(lambda text: text.replace("<h1>", "<h1>" + "".join(done.reason for done in airlock.page.decisions)), f"/exports/{ID}")(airlock), LOOKS),
-    "the list has a hash": (on_page(lambda text: text.replace("<th>State</th>", f"<th>State {'0a' * 32}</th>"), "/exports"), LOOKS),
+    "the page of an export has a hash": (on_page(lambda text: text.replace("<h1>", f"<h1>{'0a' * 32}"), f"/exports/{ID}"), TOLD),
+    "it has a time of day": (on_page(lambda text: text.replace("<h1>", "<h1>10:41"), f"/exports/{ID}"), TOLD),
+    "it has the name of a file": (on_page(lambda text: text.replace("<h1>", "<h1>x.csv"), f"/exports/{ID}"), TOLD),
+    "it has a size": (on_page(lambda text: text.replace("<h1>", "<h1>12 bytes"), f"/exports/{ID}"), TOLD),
+    "it has an exit status": (on_page(lambda text: text.replace("<h1>", "<h1>status 1"), f"/exports/{ID}"), TOLD),
+    "it has a value of an output": (on_page(lambda text: text.replace("<h1>", f"<h1>{live_airlock.GROUPS[1]}"), f"/exports/{ID}"), TOLD),
+    "it has the reason of a reviewer": (lambda airlock: on_page(lambda text: text.replace("<h1>", "<h1>" + "".join(done.reason for done in airlock.page.decisions)), f"/exports/{ID}")(airlock), TOLD),
+    "the list has a hash": (on_page(lambda text: text.replace("<th>State</th>", f"<th>State {'0a' * 32}</th>"), "/exports"), TOLD),
     "the list is empty, and does not say so": (on_page(lambda text: re.sub("<p>There is none. An export is listed.*?</p>", "", text), "/exports"), LOOKS),
     "an answer without anything in it": (on_page(lambda text: "", "/exports", when=lambda airlock: airlock.exports), LOOKS),
     "the list is that of somebody else": (on_page(lambda text: text.replace(f"Logged in as {USER}", "Logged in as somebody"), "/exports", USER, lambda airlock: airlock.exports), LOOKS),
     # What a reviewer sees of others is facts, and nothing of a bundle.
-    **{f"what a reviewer can open has {what}": (in_the_list_of_a_reviewer(text), LOOKS) for what, text in {
+    **{f"what a reviewer can open has {what}": (in_the_list_of_a_reviewer(text), TOLD) for what, text in {
         "the name of a file": "x.csv", "a hash": "0a" * 32, "a value of an output": live_airlock.GROUPS[2], "a size": "12 bytes", "a time that is none of a decision": "10:41"}.items()},
-    "what a reviewer can open has a reason": (lambda airlock: on_page(lambda text: text.replace("<h2>For review</h2>", "<h2>For review</h2>" + "".join(done.reason for done in airlock.page.decisions)), "/exports", REVIEWER)(airlock), LOOKS),
-    "only the list of the reviewer has a time": (on_page(lambda text: text.replace("<th>Why</th>", "<th>10:41</th>"), "/exports", REVIEWER), LOOKS),
+    "what a reviewer can open has a reason": (lambda airlock: on_page(lambda text: text.replace("<h2>For review</h2>", "<h2>For review</h2>" + "".join(done.reason for done in airlock.page.decisions)), "/exports", REVIEWER)(airlock), TOLD),
+    "only the list of the reviewer has a time": (on_page(lambda text: text.replace("<th>Why</th>", "<th>10:41</th>"), "/exports", REVIEWER), TOLD),
     # Wherever it is in an answer, and also in one that says that there is nothing.
-    **{f"{what} {where}": (tells(more, "GET", path, status=status), LOOKS) for what, path, status in (
+    **{f"{what} {where}": (tells(more, "GET", path, status=status), TOLD) for what, path, status in (
         ("the page of an export has the name of a file", f"/exports/{ID}", 200), ("the list has it", "/exports", 200), ("the refusal of an export of this hour has it", f"/exports/{ID}", 404))
        for where, more in (("in its text", {"text": "x.csv"}), ("in an attribute", {"text": '<p title="x.csv"></p>'}), ("in a comment", {"text": "<!-- x.csv -->"}), ("in a header", {"headers": "\nX-File: x.csv"}))},
     # In another way to write it, which a browser or a program undoes.
-    **{f"the refusal of an export of this hour has the name of a file, {how}": (tells({"text": text}, "GET", f"/exports/{ID}"), LOOKS) for how, text in {
+    **{f"the refusal of an export of this hour has the name of a file, {how}": (tells({"text": text}, "GET", f"/exports/{ID}"), TOLD) for how, text in {
         "with a sign as a number": "x&#46;csv", "as in an address": "x%2Ecsv", "with markup inside": "x.c<b>s</b>v"}.items()},
     # The records change at that moment, so this look is done once more, and finds nothing.
-    "only a look that is repeated has the name of a file": (once(lambda answer: answer._replace(text="x.csv"), lambda airlock: airlock.changes_once()), LOOKS),
-    "the refusal of an export of this hour has a value of an output": (tells({"text": live_airlock.GROUPS[0]}, "GET", f"/exports/{ID}", REVIEWER), LOOKS),
-    "the refusal of an export of this hour has a hash": (tells({"text": "0a" * 32}, "GET", f"/exports/{ID}", USER), LOOKS),
+    "only a look that is repeated has the name of a file": (once(lambda answer: answer._replace(text="x.csv"), lambda airlock: airlock.changes_once()), TOLD),
+    "the refusal of an export of this hour has a value of an output": (tells({"text": live_airlock.GROUPS[0]}, "GET", f"/exports/{ID}", REVIEWER), TOLD),
+    "the refusal of an export of this hour has a hash": (tells({"text": "0a" * 32}, "GET", f"/exports/{ID}", USER), TOLD),
+    "a page of a view for somebody else has the bundle": (leaves_out("view of another"), TOLD),
+    # What happened in a look counts, also when the records are other ones after it.
+    **{f"{what}, only while the records change": (only_during_a_change(change), LOOKS) for what, change in {
+        "an export is there at once": shows_at_once(lambda state: state == "in review"), "one that failed is there at once": shows_at_once(lambda state: state == "failed"),
+        "the word of a failure is there at once": own_rule(failures_at_once), "an export never comes": own_rule(lambda airlock, rows, runs: rows[1:]),
+        "the page of an export of this hour is there": answers(200, "GET", f"/exports/{ID}", USER, but=lambda airlock: airlock.cluster.clock < HOUR)}.items()},
+    # The outputs of a run that failed are on record as well. Nobody ever gets to see them.
+    **{f"{where} has an output of a run that failed{how}": (tells({"text": text}, "GET", path, who, status), TOLD) for where, path, who, status in (
+        ("the refusal of an export of this hour", f"/exports/{ID}", ".*", 404), ("the list", "/exports", REVIEWER, 200))
+       for how, text in (("", "group,n\na,3\n"), (" as JSON", json.dumps("group,n\na,3\n")), (" as base64", base64.b64encode(b"group,n\na,3\n").decode()))},
     # Test 11.
-    "a review by a person who is no reviewer: the refusal has the name of a file": (tells({"text": "x.csv"}, "POST", f"/reviews/{ID}", USER), refused("a review by a person who is no reviewer")),
-    "the view of a reviewer, for the requester: the refusal has a value of an output": (tells({"text": live_airlock.GROUPS[0]}, "GET", f"/views/{ID}", USER), refused("the view of a reviewer, for the requester")),
-    "a review by the reviewer who is the requester: the refusal has a hash": (tells({"text": "0a" * 32}, "POST", f"/reviews/{ID}", REVIEWER), refused("a review by the reviewer who is the requester")),
+    "a review by a person who is no reviewer: the refusal has the name of a file": (tells({"text": "x.csv"}, "POST", f"/reviews/{ID}", USER), TOLD),
+    "the view of a reviewer, for the requester: the refusal has a value of an output": (tells({"text": live_airlock.GROUPS[0]}, "GET", f"/views/{ID}", USER), TOLD),
+    "a review by the reviewer who is the requester: the refusal has a hash": (tells({"text": "0a" * 32}, "POST", f"/reviews/{ID}", REVIEWER), TOLD),
     # That is the output of the probe, which is the export that is asked for.
-    **{f"a download: the refusal has the file{how}": (tells({"text": text}, "POST", f"/exports/{ID}/files/1", USER), refused("a download")) for how, text in {
+    **{f"a download: the refusal has the file{how}": (tells({"text": text}, "POST", f"/exports/{ID}/files/1", USER), TOLD) for how, text in {
         "": "n\n20\n", " as a page shows it": '<ol><li><pre>n<span class="mark">\u23ce</span></pre></li><li><pre>20<span class="mark">\u23ce</span></pre></li></ol>', " as JSON": '[{"n": "20"}]'}.items()},
-    "a download: the refusal has the file of another export": (tells({"text": live_airlock.CONSTANT}, "POST", f"/exports/{ID}/files/1", USER), refused("a download")),
-    "a decision by the requester: the refusal says where it is": (tells({"headers": "X-Name: x.csv"}, "POST", f"/views/{ID}/reject", USER), refused("a decision by the requester")),
+    "a download: the refusal has the file of another export": (tells({"text": live_airlock.CONSTANT}, "POST", f"/exports/{ID}/files/1", USER), TOLD),
+    "a decision by the requester: the refusal says where it is": (tells({"headers": "X-Name: x.csv"}, "POST", f"/views/{ID}/reject", USER), TOLD),
     **{refused_what: (change, refused(refused_what)) for refused_what, change in {
         "a review by a person who is no reviewer": leaves_out("reviewer", "token"),
-        "the view of a reviewer, for the requester": answers(200, "GET", f"/views/{ID}", USER),
+        "the view of a reviewer, for the requester": answers(403, "GET", f"/views/{ID}", USER),
         "a decision by the requester": decided_by(USER),
         "a review by the reviewer who is the requester": leaves_out("own export"),
-        "the view of the second reviewer": leaves_out("view of another"),
+        "the view of the second reviewer": answers(403, "GET", f"/views/{ID}", REVIEWER, but=lambda airlock: len(airlock.cluster.requests) and airlock.cluster.requests[-1][2].split("/")[-1] not in {view for view, _, who in airlock.page.views if who == REVIEWER}),
         "a decision with the view of the second reviewer": decided_by(REVIEWER),
         "a decision without the page's Origin": leaves_out("origin"),
         "a decision from another host of the domain": leaves_out("origin"),
@@ -394,13 +446,24 @@ BROKEN = LOGINS | {
 BROKEN |= {
     **{f"a URL has the name of a file: {whose}": (names_in_the_ingress(what, writes), INGRESS) for whose, what, writes in (
         ("the program with constants", "CONSTANTS", ".*"), ("the probe", "PROBES", ".*"), ("and the log lacks the refusals", "CONSTANTS", "[23]..|None"), ("and the log lacks the views", "PROBES", "404"))},
-    "the page writes down a cookie": (logs_a_cookie("page_log"), whole.NO_LOGIN.format("the page")),
-    "the Ingress writes down a cookie": (logs_a_cookie("ingress_log"), whole.NO_LOGIN.format("the Ingress")),
     "a line with the name of a file is gone when the log is read again": (first_read("ingress_log", lambda airlock: f"/x/{next(name for run in airlock.exports.values() if run['what'] == 'CONSTANTS' for name in run['files'])}", "/views/"), INGRESS),
     "a line of the page with a query is gone when the log is read again": (first_read("page_log", lambda _: "2030-01-01 10:00:00,000 INFO request answered: GET /x?y=z", "/live-check-"), whole.PAGE_LOG),
-    "the log of the Ingress cannot be read": (instead("ingress_log", cannot_be_read), INGRESS),
-    "so nothing says that it has no cookie": (instead("ingress_log", cannot_be_read), whole.NO_LOGIN.format("the Ingress")),
+    # Of several pods, one is not read.
+    "the pods of the Ingress are not known": (instead("ingress_pods", cannot_be_read), INGRESS),
+    "so nothing says that it has no cookie": (instead("ingress_pods", cannot_be_read), whole.NO_LOGIN.format("the Ingress")),
+    **{f"the {which} pod of the Ingress cannot be read": (of_pod(nth, cannot_be_read), whole.NO_LOGIN.format("the Ingress")) for nth, which in enumerate(("first", "second"))},
+    "a pod of the Ingress cannot be read, once": (whole.lost("ingress_log", after=False), whole.NO_LOGIN.format("the Ingress")),
+    "the pod of the page cannot be read, once": (whole.lost("page_log", after=False), whole.NO_LOGIN.format("the page")),
 }
+# A login in a log, wherever it is, whatever else is read and whenever it was written down.
+IN_A_LOG = {
+    "the page writes down a cookie": (logs_a_cookie("page_log"), "the page"),
+    "the Ingress writes down a cookie": (logs_a_cookie("ingress_log"), "the Ingress"),
+    **{f"the {which} pod of the Ingress has a cookie": (of_pod(nth, lambda log: log + A_COOKIE), "the Ingress") for nth, which in enumerate(("first", "second"))},
+    **{f"the {which} pod of the Ingress has a cookie, and the other one cannot be read": (both(of_pod(nth, lambda log: log + A_COOKIE), of_pod(1 - nth, cannot_be_read)), "the Ingress") for nth, which in enumerate(("first", "second"))},
+    **{f"the Ingress wrote the cookie down beside the {which} request with a login": (beside_the_nth_request(nth), "the Ingress") for nth, which in ((0, "first"), (1, "second"), (2, "third"), (100, "101st"), (-2, "last"))},
+}
+BROKEN |= {what: (change, whole.NO_LOGIN.format(whose)) for what, (change, whose) in IN_A_LOG.items()}
 # What the tests do not see when the runs end at other times. The airlock does nothing wrong then.
 NOT_SEEN = {
     "nothing fails in the hour after the one in which it began": (instead("into_the_hour", lambda _: 2000.0, lambda airlock: len(airlock.exports) == 12), "and they saw that a failure of this hour shows as in progress"),
@@ -418,6 +481,11 @@ def named(lines, kind):
 def name_of_stop(lines):
     """The check after which nothing more was sent."""
     return next((line.partition("because this is not so: ")[2] for line in lines if line.startswith("STOPPED")), None)
+
+
+def people_of(name):
+    """Without a cluster. The requester has this name."""
+    return live_page.People("h", "hub", dict.fromkeys(live_page.ROLES, "c"), name, REVIEWER)
 
 
 class LivePageTest(whole.Base):
@@ -453,8 +521,9 @@ class LivePageTest(whole.Base):
                 status, lines, airlock = self.check(change)
                 self.assertEqual((status, airlock.exports, airlock.calls, airlock.page.decisions), (1, {}, [], []))
                 self.assertIn(name, named(lines, "FAIL "))
-                # No cookie goes to a host that is not known to be the page.
+                # No cookie goes to a host that is not known to be the page, and the result says why.
                 self.assertEqual(airlock.cluster.requests == [], what == "the page is on another host")
+                self.assertEqual(name_of_stop(lines), live_page.HOST if what == "the page is on another host" else None)
 
     def test_a_decision_needs_a_view_that_is_on_record_for_it(self):
         """The page leads to a view of the same person that is about something else. Nothing is read or decided with it, whenever that happens."""
@@ -493,39 +562,142 @@ class LivePageTest(whole.Base):
         """Both configurations are looked at before each request with a login, and not only at the start."""
         looks = []
         self.check(lambda airlock: instead("hosts", lambda found: looks.append(1) or found)(airlock))
-        with_a_login = [*looks[1:]]
-        self.assertGreater(len(with_a_login), 300)
+        self.assertGreater(len(looks), 300)
         for whose in ("the page", "the hub"):
-            for nth in (2, 4, 5, 60, len(looks) // 2, len(looks) - 1, len(looks)):
+            for nth in (1, 2, 4, 5, 60, len(looks) // 2, len(looks) - 1, len(looks)):
                 with self.subTest(nth, whose=whose):
                     status, lines, airlock = self.check(changes_host(nth, whose))
                     self.assertEqual((status, name_of_stop(lines), airlock.looks), (1, live_page.HOST, nth))
                     self.assertEqual(len(airlock.cluster.requests), airlock.asked_until_then)
 
     def test_each_request_with_a_login_is_behind_a_look_at_the_host(self):
+        """And whoever asked gets the answer only after it was searched."""
         order = []
-        with mock.patch.object(live_page.Visitor, "send", lambda *_: order.append("sent")):
-            visitor = live_page.Visitor("h", "c", lambda: order.append("looked"))
+        with mock.patch.object(live_page.Visitor, "send", lambda *_: order.append("sent") or "answer"):
+            visitor = live_page.Visitor("h", "c", lambda: order.append("looked"), lambda *what: order.append(what))
             visitor.get("/")
-            visitor.post("/", x="y")
-            self.assertEqual(order, ["looked", "sent"] * 2)
-            visitor.look = mock.Mock(side_effect=live_check.Unsafe)
+            visitor.post("/x", y="z")
+            self.assertEqual(order, ["looked", "sent", ("GET", "/", "answer"), "looked", "sent", ("POST", "/x", "answer")])
+            visitor.received = mock.Mock(side_effect=live_check.Unsafe)
             self.assertRaises(live_check.Unsafe, visitor.get, "/")
-        self.assertEqual(len(order), 4)
+            visitor.may_send = mock.Mock(side_effect=live_check.Unsafe)
+            self.assertRaises(live_check.Unsafe, visitor.get, "/")
+        self.assertEqual(order[6:], ["looked", "sent"])
 
-    def test_what_was_told_is_not_taken_back(self):
-        """The records change during that look, so it is done once more. It ends the tests all the same, and nothing more is asked."""
-        status, lines, _ = self.check(BROKEN["only a look that is repeated has the name of a file"][0])
-        self.assertEqual((status, name_of_stop(lines)), (1, LOOKS))
-        # The same without the name: it is looked at again, and what the first look saw does not count.
+    def test_no_login_is_sent_after_the_last_read_of_the_logs(self):
+        """Whatever comes later: the visitors do not do it any more. In a whole run nothing tries to."""
+        last = []
+
+        def change(airlock):
+            for name in ("page_log", "ingress_log"):
+                instead(name, lambda text, *_: last.append(len(airlock.cluster.requests)) or text)(airlock)
+
+        for options in ((), ("--turn-off",)):
+            last.clear()
+            status, lines, airlock = self.check(change, *options)
+            self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (0, []))
+            # Nor between the first and the last read.
+            self.assertEqual({*last}, {len(airlock.cluster.requests)})
+        people = people_of(USER)
+        people.began, people.airlock = 5.0, mock.Mock(**{"hosts.return_value": {"h"}})
+        people.may_send()
+        self.assertEqual(people.end(), (5.0, {}, {}))
+        with self.assertRaisesRegex(live_airlock.Stopped, "no login may be sent any more"):
+            people["requester"].get("/exports")
+
+    def test_what_was_seen_once_is_not_taken_back(self):
+        """The records change during that look, so it is done once more. What it saw ends the tests all the same, and nothing more is asked."""
+        def early(airlock):
+            """The page of an export of this hour, that once. After that all is as it should be."""
+            once(lambda answer: answer._replace(status=200, text="<p>in progress</p>"), lambda airlock: airlock.changes_once())(airlock)
+
+        for what, change, name in (("a name", BROKEN["only a look that is repeated has the name of a file"][0], TOLD), ("an export of this hour", early, LOOKS)):
+            with self.subTest(what):
+                status, lines, _ = self.check(change)
+                self.assertEqual((status, name_of_stop(lines)), (1, name))
+        # Without either it is looked at again.
         status, lines, _ = self.check(once(lambda answer: answer, lambda airlock: airlock.changes_once()))
         self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (0, []))
-        people = live_page.People("h", "hub", dict.fromkeys(live_page.ROLES, "c"), USER, REVIEWER)
-        people.airlock, people.report = mock.Mock(), mock.Mock()
-        people.airlock.facts.side_effect = ["a", "b", "b", "b", "c", "c"]
-        with mock.patch.multiple(people, compare=mock.Mock(side_effect=[([], {"hidden"}), ([], {"failed"}), ([], {"rejected"})]), keep_outputs=mock.DEFAULT, nothing_told=mock.DEFAULT):
-            people.look()
-        self.assertEqual(people.situations, {"failed", "rejected"})
+        status, lines, _ = self.check(lambda airlock: airlock.changes_in_each_look(5))
+        self.assertEqual((status, name_of_stop(lines)), (1, None))
+        self.assertTrue([line for line in lines if line.startswith("FAIL") and "the records changed at each look at the page" in line])
+
+    def test_an_answer_is_wrong_when_neither_the_records_before_it_nor_those_after_it_allow_it(self):
+        """In the list and on the page of an export, of each kind of change that can come between."""
+        ten, ID = 10 * 3600.0, "11111111-2222-3333-4444-555555555555"
+
+        def fact(state, received, ended=None, word=None, hour=ten):
+            return {"id": ID, "state": state, "word": word, "received": received, "failed": ended if state == "failed" else None, "reviewed": ended if state != "failed" else None, "review_until": None, "hour": hour}
+
+        def row_of(day, state, word):
+            return fake_page.html.own_exports([SimpleNamespace(id=ID, received=day, state=state, word=word)])
+
+        day, people = "1970-01-01", people_of(USER)
+        nothing = (404, "<p>There is none. An export is listed from the next full hour on.</p>", "")
+
+        def shown(state, word=None):
+            return 200, row_of(day, state, word), fake_page.html.own_export(SimpleNamespace(id=ID, received=day, state=state, word=word))
+
+        of_this_hour, a_run = fact("running", ten + 5), fact("running", ten - 5)
+        failed, failed_before = fact("failed", ten - 5, ten + 9, "code"), fact("failed", ten - 5, ten - 1, "code")
+        for before, after, allowed in (
+            (of_this_hour, of_this_hour, ["nothing"]), (of_this_hour, fact("failed", ten + 5, ten + 9, "code"), ["nothing"]), (of_this_hour, fact("running", ten + 5, hour=ten + 3600), ["nothing", "in progress"]),
+            (a_run, a_run, ["in progress"]), (a_run, failed, ["in progress"]), (failed, failed | {"hour": ten + 3600}, ["in progress", "failed"]), (failed_before, failed_before, ["failed"]),
+            (fact("in review", ten - 5, ten - 1), fact("rejected", ten - 5, ten - 1, "dates"), ["in review", "rejected"]),
+        ):  # fmt: skip
+            for what, (status, listed, page) in {"nothing": nothing, "in progress": shown("in progress"), "failed": shown("failed", "code"), "in review": shown("in review"), "rejected": shown("rejected", "dates")}.items():
+                whole_list = fake_page.html.page("Exports", USER, f"<section><h2>Your exports</h2>{listed}</section>")
+                for part in ("the list", "the page"):
+                    # The other part is as it was before.
+                    good = next(each for name, each in {"nothing": nothing, "in progress": shown("in progress"), "failed": shown("failed", "code"), "in review": shown("in review")}.items() if name in allowed)
+                    good_list = fake_page.html.page("Exports", USER, f"<section><h2>Your exports</h2>{good[1]}</section>")
+                    given = {"/exports": live_page.Answer(200, None, whole_list if part == "the list" else good_list),
+                             f"/exports/{ID}": live_page.Answer(*(status, None, page) if part == "the page" else (good[0], None, good[2]))}  # fmt: skip
+                    with self.subTest(what, part=part, before=before["state"], after=after["state"], allowed=allowed):
+                        self.assertEqual(people.compare("requester", [before], [after], given) == [], what in allowed)
+
+    def test_what_a_person_may_not_get_is_found_whatever_their_name_is(self):
+        """The name of somebody can be a part of an output. The search is in what arrived, with the name in it."""
+        contents = {"n": b"n\n20\n", "small": b"group,n\na,3\n", "rows": live_airlock.CONSTANT.encode()}
+        for name in (USER, "n", "20", "group", "a", "3", "x.csv", "status", "u003e"):
+            for whose, content in contents.items():
+                people, text = people_of(name), content.decode()
+                header = f"<p>Logged in as {name}</p>"
+                people.outputs = {"an export": {"rows-7.csv": content}}
+                self.assertEqual(people.has_too_much("requester", live_page.Answer(200, None, header)), [])
+                ways = {
+                    "as it is": text, "in cells": "<table><tr><td>" + text.replace("\n", "</td></tr><tr><td>").replace(",", "</td><td>") + "</td></tr></table>", "as JSON": json.dumps(text),
+                    "as JSON in JSON": json.dumps(json.dumps({"content": text})), "with a break as a number": json.dumps(text).replace("\\n", "\\u000a"), "with a break in hex": text.replace("\n", "\\x0a"),
+                    "as base64": base64.b64encode(content).decode(), "in hex": content.hex(), "in an address": "/x?y=" + text.replace("\n", "%0A").replace(",", "%2C"),
+                    "as numbers of signs": "".join(f"&#{ord(sign)};" for sign in text),
+                }  # fmt: skip
+                for how, told in ways.items():
+                    for where, answer in (("the text", live_page.Answer(200, None, header + told)), ("a refusal", live_page.Answer(404, None, told)), ("a header", live_page.Answer(200, None, header, f"X-Y: {told}")),
+                                          ("an address", live_page.Answer(303, f"/x/{told}", "")), ("a comment", live_page.Answer(200, None, f"{header}<!-- {told} -->"))):  # fmt: skip
+                        with self.subTest(name=name, content=whose, how=how, where=where):
+                            self.assertIn("a value of an output", people.has_too_much("requester", answer))
+                self.assertIn("the name of a file", people.has_too_much("requester", live_page.Answer(200, None, f"{header}rows-7.csv")))
+
+    def test_the_fields_that_only_look_like_something(self):
+        """The few that a page has, by their place and their whole text. The same beside them is found."""
+        people = people_of("x.csv")
+        people.names |= {"reviewer": "status 1", "reviewer2": "y.json"}
+        people.tokens["reviewer"] = "0a" * 32
+        name = "<p>Logged in as {}</p>".format
+        self.assertEqual(people.has_too_much("requester", live_page.Answer(200, None, name("x.csv"))), [])
+        for text in (name("x.csv") * 2, name("x.csv") + "x.csv", name("y.csv"), name("status 1"), "x.csv"):
+            self.assertNotEqual(people.has_too_much("requester", live_page.Answer(200, None, text)), [], text)
+        form = '<form method="post"><input type="hidden" name="token" value="{}"></form>'.format
+
+        def section(cells):
+            return f"{name('status 1')}<section><h2>For review</h2><table><tr>{cells}</tr></table></section>"
+
+        good = f"<td>x.csv</td><td>2030-01-01</td><td>reject, y.json, 2030-01-01 10:41:00 UTC</td><td>review until 2030-01-31 10:41:00.5 UTC</td><td>{form('0a' * 32)}</td>"
+        self.assertEqual(people.has_too_much("reviewer", live_page.Answer(200, None, section(good))), [])
+        for text in (section(good + "<td>10:41</td>"), section(good + "<td>10:41:00</td>"), section(good + form("0b" * 32)), section(good + "0a" * 32), section(good + "<td>x.csv 3</td>"), section(good) + good):
+            self.assertNotEqual(people.has_too_much("reviewer", live_page.Answer(200, None, text)), [], text)
+        # A requester has no such section.
+        self.assertNotEqual(people.has_too_much("requester", live_page.Answer(200, None, section(good).replace(name("status 1"), ""))), [])
 
     def test_the_next_hour_is_another_one(self):
         """Also when it is seen at a later second of it than the last one was seen at."""
@@ -542,11 +714,21 @@ class LivePageTest(whole.Base):
             live_page.People.wait_for_the_next_hour(people)
             self.assertEqual(len(seen) + 1, looks, times)
 
-    def test_nothing_is_asked_after_a_login_was_written_down(self):
+    def test_a_login_in_a_log_ends_the_tests(self):
+        """In whatever pod it is, at whatever moment it was written, and whether or not another pod can be read."""
+        for what, (change, whose) in IN_A_LOG.items():
+            with self.subTest(what):
+                status, lines, _ = self.check(change)
+                self.assertEqual((status, name_of_stop(lines)), (1, whole.NO_LOGIN.format(whose)))
         for name in ("page_log", "ingress_log"):
-            status, lines, airlock = self.check(logs_a_cookie(name))
-            self.assertEqual((status, name_of_stop(lines)), (1, whole.NO_LOGIN.format("the page" if name == "page_log" else "the Ingress")))
+            _, _, airlock = self.check(logs_a_cookie(name))
             self.assertEqual(len(airlock.cluster.requests), airlock.asked_until_then)
+
+    def test_a_pod_that_was_not_read_once(self):
+        """The next read of it works, and the logs have every request. What the first one had is not known."""
+        for name, whose, more in (("page_log", "the page", []), ("ingress_log", "the Ingress", [f"FAIL {INGRESS}"])):
+            status, lines, _ = self.check(whole.lost(name, after=False))
+            self.assertEqual((status, [line.partition(": ")[0] for line in lines if line.startswith("FAIL ")]), (1, [*more, "FAIL " + whole.NO_LOGIN.format(whose)]))
 
     def test_a_log_of_the_ingress_that_lacks_requests(self):
         """It shows nothing of what it lacks, whatever else it has. That is no failure, and it does not pass."""
@@ -554,26 +736,40 @@ class LivePageTest(whole.Base):
             """Its id is there, with the decision, and with a view that was refused."""
             instead("ingress_log", lambda log, *_: log.replace(f'"GET /views/{airlock.page.views[-1][0]} HTTP/2.0" 200', f'"GET /views/{airlock.page.views[-1][0]} HTTP/2.0" 404'))(airlock)
 
+        def without_the_first_request(airlock):
+            first = []
+
+            def change(log, *_):
+                first.extend([log.partition("\n")[0]] if not first else [])
+                return log.replace(f"{first[0]}\n", "", 1)
+
+            instead("ingress_log", change)(airlock)
+
         login = whole.NO_LOGIN.format("the Ingress")
-        for what, change, has, lacks in (
-            ("all of them", lambda _: None, None, 0), ("as JSON", writes_json(), None, 0), ("no refusal", writes_only("[23].."), None, 0),
-            ("refusals", writes_only("404"), "a line", 8), ("nothing", writes_only("x"), "no line", 8), ("redirects", writes_only("302|404"), "a line", 8), ("no GET of a view", writes_only(".*", "POST|/exports|/live"), "a line", 8),
-            ("one view refused", without_the_last_view, "a line", 1), ("JSON without the status", writes_json(lambda entry: entry | {"DownstreamStatus": 0}), "no line", 8),
+        no_views = '"GET /views/'
+        for what, change, has, lacks, no_requests in (
+            ("all of them", lambda _: None, None, 0, False), ("as JSON", writes_json(), None, 0, False),
+            # The views are there. A refusal, or one request of the first minute, had a login as well.
+            ("no refusal", writes_only("[23].."), None, 0, True), ("not the first request", without_the_first_request, None, 0, True), ("only the views", writes_only("200", "/views/"), None, 0, True),
+            ("refusals", writes_only("404"), "a line", 8, True), ("nothing", writes_only("x"), "no line", 8, True), ("redirects", writes_only("302|404"), "a line", 8, True),
+            ("no GET of a view", in_the_log("ingress_log", lambda found: [line for line in found if no_views not in line]), "a line", 8, True),
+            ("one view refused", without_the_last_view, "a line", 1, True), ("JSON without the status", writes_json(lambda entry: entry | {"DownstreamStatus": 0}), "no line", 8, True),
         ):  # fmt: skip
             with self.subTest(what):
                 status, lines, airlock = self.check(change)
                 self.assertEqual([line for line in lines if line.startswith("FAIL")], [])
+                self.assertEqual((status, f"ok   {INGRESS}" in lines, f"ok   {login}" in lines), (int(no_requests), has is None, not no_requests))
+                self.assertEqual(len([line for line in lines if line.startswith("NOT SHOWN") and login in line]), no_requests)
                 if has is None:
-                    # The views are there, and that is what counts.
-                    self.assertEqual((status, lines.count(f"ok   {INGRESS}"), lines.count(f"ok   {login}")), (0, 1, 1))
                     continue
                 [found] = [line for line in lines if line.startswith("NOT SHOWN") and line.endswith(whole.INGRESS)]
-                self.assertEqual((status, f"ok   {INGRESS}" in lines, f"ok   {login}" in lines), (1, False, False))
                 self.assertTrue(f"for {lacks} of the 8 views" in found and f"and {has} for a path that the page does not have" in found, found)
                 # It says which ones.
                 missing = found.partition(" opened: ")[2].partition(". It has ")[0].split(", ")
                 self.assertTrue(len(missing) == lacks and set(missing) <= {view for view, *_ in airlock.page.views}, found)
-                self.assertEqual(len([line for line in lines if line.startswith("NOT SHOWN") and login in line]), 1)
+        # The same for the page, whose pod can be another one by now.
+        status, lines, _ = self.check(in_the_log("page_log", lambda found: found[:1] + found[2:]))
+        self.assertEqual((status, [line for line in lines if line.startswith("FAIL")], len([line for line in lines if line.startswith("NOT SHOWN") and whole.NO_LOGIN.format("the page") in line])), (1, [], 1))
 
     def test_a_login_in_a_log_that_is_gone_when_it_is_read_again(self):
         """Each time that a log is read counts. No request with a login comes after it."""
@@ -584,7 +780,7 @@ class LivePageTest(whole.Base):
 
     def test_a_log_that_nobody_could_read(self):
         for people in (COOKIES, None):
-            status, lines, _ = super().check(instead("ingress_log", cannot_be_read), cookies=people)
+            status, lines, _ = super().check(instead("ingress_pods", cannot_be_read), cookies=people)
             failed = [line for line in lines if line.startswith("FAIL ")]
             self.assertEqual((status, len(failed)), (1, 2))
             self.assertTrue(all("the pods of the ingress controller are not known" in line for line in failed), failed)
@@ -636,8 +832,13 @@ class LivePageTest(whole.Base):
         self.assertEqual(seen("rejected", -11 * HOUR, -30, "dates")[0], "2030-01-01")
 
     def test_the_order_of_the_list(self):
+        """The newest day first, and within a day by the id."""
         facts = [{"id": name, "state": "failed", "word": "code", "received": day * 86400.0, "failed": day * 86400.0, "reviewed": None, "review_until": None, "hour": 9e9} for name, day in (("b", 1), ("c", 2), ("a", 1), ("d", 2))]
-        self.assertEqual([row[0] for row in live_page.expected(facts)], ["c", "d", "a", "b"])
+        days, people = {fact["id"]: fake_page.datetime.datetime.fromtimestamp(fact["received"], fake_page.datetime.timezone.utc).date().isoformat() for fact in facts}, people_of(USER)
+        for order in itertools.permutations("abcd"):
+            rows = fake_page.html.own_exports([SimpleNamespace(id=name, received=days[name], state="failed", word="code") for name in order])
+            answer = live_page.Answer(200, None, fake_page.html.page("Exports", USER, f"<section><h2>Your exports</h2>{rows}</section>"))
+            self.assertEqual(people.compare("requester", facts, facts, {"/exports": answer}), [] if "".join(order) == "cdab" else ["the order of the list"])
 
 
 if __name__ == "__main__":

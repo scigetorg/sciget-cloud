@@ -615,6 +615,11 @@ def instead(name, change, when=lambda airlock: True):
     return apply
 
 
+def in_the_log(name, change, when=lambda airlock: True):
+    """`change` gets the lines of the log of one pod, and says which it has in their place."""
+    return instead(name, lambda text, *_: "".join(f"{line}\n" for line in change(text.splitlines())), when)
+
+
 def logins(airlock):
     """How many programs with the login of somebody else there have been."""
     return sum(run["what"] == "ANOTHER_LOGIN" for run in airlock.exports.values())
@@ -1015,14 +1020,14 @@ BROKEN = {
     "no run is beside a session": (value(nodes=("n3", "n2")), "one of them was on the node of a session"),
     # Test 7, what is written down of a request.
     "the page serves what it does not have": (lambda airlock: airlock.cluster.web.update({("https", "GET", None): (200, None)}), "the page answers a request for a path that it does not have"),
-    "the page writes down something else": (instead("page_log", lambda lines: [*lines, "2030-01-01 10:00:00,000 INFO cookie=x"]), PAGE_LOG),
-    "the page writes down a query": (instead("page_log", lambda lines: [line.replace(" status=", "?q=x status=") for line in lines]), PAGE_LOG),
-    "the page writes down a header with a path": (instead("page_log", lambda lines: [f"{lines[-1]} Cookie: x", *lines]), PAGE_LOG),
-    "the page writes down the name of a file": (lambda airlock: instead("page_log", lambda lines: [
+    "the page writes down something else": (in_the_log("page_log", lambda lines: [*lines, "2030-01-01 10:00:00,000 INFO cookie=x"]), PAGE_LOG),
+    "the page writes down a query": (in_the_log("page_log", lambda lines: [line.replace(" status=", "?q=x status=") for line in lines]), PAGE_LOG),
+    "the page writes down a header with a path": (in_the_log("page_log", lambda lines: [f"{lines[-1]} Cookie: x", *lines]), PAGE_LOG),
+    "the page writes down the name of a file": (lambda airlock: in_the_log("page_log", lambda lines: [
         *lines, f"2030-01-01 10:00:00,000 INFO request answered: GET /{next(name for run in airlock.exports.values() if run['what'] == 'CONSTANTS' for name in run['files'])} status=404"])(airlock), NO_QUERY),
-    "the page writes down the marker of a program": (lambda airlock: instead("page_log", lambda lines: [
+    "the page writes down the marker of a program": (lambda airlock: in_the_log("page_log", lambda lines: [
         *lines, f"2030-01-01 10:00:00,000 INFO request answered: GET /{next(iter(airlock.exports))} status=404"])(airlock), NO_QUERY),
-    "the page writes down a password": (instead("page_log", lambda lines: [*lines, f"2030-01-01 10:00:00,000 INFO password={fake_cluster.PASSWORD}"]), NO_LOGIN.format("the page")),
+    "the page writes down a password": (in_the_log("page_log", lambda lines: [*lines, f"2030-01-01 10:00:00,000 INFO password={fake_cluster.PASSWORD}"]), NO_LOGIN.format("the page")),
     "the Ingress writes down a password": (instead("ingress_log", lambda log, *_: f"{log} {fake_cluster.PASSWORD}"), NO_LOGIN.format("the Ingress")),
     "every run is beside the database": (value(nodes=("n1", "n1")), "one of them was on another node than the TRE database"),
 }
@@ -1066,7 +1071,7 @@ INGRESS = "the log of the Ingress has the requests with which exports were read,
 WITHOUT_PAGE = [f"NOT SHOWN (run with --page: nobody read one, and a line for a path that the page does not have): {INGRESS}",
                 "NOT SHOWN (run with --airlock and --page): what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 9 to 11 and 13)"]
 # Those that only say what is there to look at. test_tre_live_check.py has them.
-THERE = {"the user has a running session", "the other user has a running session too", "the airlock is on"}
+THERE = {"the user has a running session", "the hub has a page of the airlock when the controller of the airlock is there, and only then", "the other user has a running session too", "the airlock is on"}
 # Every check there is, and those of --turn-off. verify_airlock_controller.py expects the same.
 CHECKS, CHECKS_OFF = ({name for _, name in each.values()} for each in (BROKEN, OFF))
 
@@ -1371,7 +1376,7 @@ class LiveAirlockTest(Base):
 
     def test_after_each_failure_everything_is_undone_and_nothing_begins(self):
         titles = {"submit": 0, "delete_controller": 9, "controller_is_back": 9, "delete_pod": 9, "drain_node": 9, "rows_left": 9, "can_log_in": 10, "credential": 2, "logs_of": 4, "events": 7, "namespaces": 8}
-        for error in (Lost("no answer"), ValueError("until_told"), subprocess.TimeoutExpired("until_told", 1), SystemExit(143)):
+        for error in (Lost("no answer"), ValueError("until_told"), subprocess.TimeoutExpired("until_told", 1), live_check.Signalled(15)):
             for name, section in titles.items():
                 for after in (False, True):
                     with self.subTest(name, after=after, error=type(error).__name__):
@@ -1445,7 +1450,7 @@ class LiveAirlockTest(Base):
         for name in ("let_go", "uncordon", "restart_database", "delete_event"):
             for after in (False, True):
                 with self.subTest(name, after=after):
-                    status, lines, airlock = self.check(lost(name, after=after, error=SystemExit(143)))
+                    status, lines, airlock = self.check(lost(name, after=after, error=live_check.Signalled(15)))
                     self.assertEqual(status, 143)
                     self.is_as_before(airlock)
                     self.assertFalse([line for line in lines if line.startswith(BY_HAND)])
@@ -1629,10 +1634,10 @@ class LiveAirlockTest(Base):
         status, lines, _ = self.check(lambda airlock: instead("ingress_log", lambda *_: next(name for run in airlock.exports.values() if run["what"] == "CONSTANTS" for name in run["files"]))(airlock))
         self.assertEqual((status, [line[:4] for line in lines if INGRESS.partition(" (")[0] in line and "FAIL" in line]), (1, ["FAIL"]))
 
-    def test_the_logs_of_the_page_need_the_last_program(self):
-        """After a check that failed nothing is submitted that disrupts the hub, and so not that one either."""
+    def test_the_logs_of_the_page_are_read_also_after_a_failure(self):
+        """Then nothing is submitted that disrupts the hub, and so not the last program either. The logs have what was sent until then."""
         _, lines, _ = self.check(BROKEN["a log can be read"][0])
-        self.assertIn("SKIP (a check before it failed, so the program that it reads was not submitted): The logs of the page (test 7 of docs/tre-airlock.md)", lines)
+        self.assertIn("ok   " + NO_LOGIN.format("the Ingress"), lines)
 
     def test_draining_is_all_of_what_the_contract_says(self):
         """While one of the conditions of DRAINED does not hold, the second step is not asked for."""

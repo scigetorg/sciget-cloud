@@ -24,7 +24,9 @@ ends its section with a FAIL, and the next section runs.
 The result begins with STOPPED when nothing more could be sent safely. It is
 FAILED with a FAIL or with something left TO DO BY HAND, else INCOMPLETE with a
 NOT SHOWN, and else OK, also with a SKIP. Each NOT SHOWN is listed below it.
-Exit status: 0 for OK alone, 1 for FAILED and INCOMPLETE, 2 the script could not start, 128 and its number after a signal.
+Exit status: 2 when the script could not start, 128 and its number after a signal,
+whatever was found until then, and else 0 for OK alone and 1 for FAILED and
+INCOMPLETE. `conclude` is the only place that decides it.
 
 The file has these parts, in this order: the contract, the programs that run in
 the cluster, reporting, kubectl and parsing, what the network sweep tries, the
@@ -553,8 +555,9 @@ class Unsafe(Exception):
     - with --page: a view that the page opened is not on record for the export and the person that asked for it. Then a
       decision with it could be about the export of somebody else.
     - with --page: the hub or the page has another host in its configuration than these tests know. It is looked at before each
-      request with a login, which would otherwise go to that host.
-    - with --page: the page told somebody what they must not see, in any of its answers. No later answer takes that back.
+      request with a login, also the first one, which would otherwise go to that host.
+    - with --page: the page told somebody what they must not see, in any of its answers, or an export that does not exist for them
+      yet, or not what the contract says of it. No later answer takes that back.
 
     The others are not, for one of these reasons:
 
@@ -645,8 +648,8 @@ class Report:
         with self.trying(f"all checks of this section ran ({title})"):
             yield
 
-    def finish(self):
-        """Print the result and return the exit status."""
+    def finish(self, number=0):
+        """Print the result and return the exit status. `number`: of the signal that ended the checks. It goes before everything else, as it does for a shell."""
         total = self.passed + len(self.failures)
         for what in self.stops:
             self._print(f"STOPPED, and nothing more was sent, because this is not so: {what}")
@@ -663,7 +666,7 @@ class Report:
                         f" {self.skipped} others did not run, marked SKIP with the reason.")  # fmt: skip
         for what in self.not_shown:
             self._print(f"  not shown: {what}")
-        return 1 if self.failures or self.left_behind or self.not_shown else 0
+        return 128 + number if number else 1 if self.failures or self.left_behind or self.not_shown else 0
 
 
 # --------------------------------------------------------- kubectl and parsing
@@ -2215,12 +2218,20 @@ def attempt(step):
 # ----------------------------------------------------------------------- main()
 
 
+class Signalled(SystemExit):
+    """One of SIGNALS came. `main` says what was found until then."""
+
+    def __init__(self, number):
+        super().__init__(128 + number)
+        self.number = number
+
+
 def exit_on_signals():
     """End as after an error, with what the script started cleaned up. A second signal does not disturb that."""
     def stop(number, _):
         for each in SIGNALS:
             signal.signal(each, signal.SIG_IGN)
-        sys.exit(128 + number)
+        raise Signalled(number)
 
     for each in SIGNALS:
         if signal.getsignal(each) != signal.SIG_IGN:  # As nohup leaves SIGHUP.
@@ -2264,22 +2275,50 @@ def main():
             report.secrets |= {session.env["PGPASSWORD"]} if session.env.get("PGPASSWORD") else set()
 
     page = (config.get("airlock") or {}).get("domain")
+    is_on, ended, number = True, "", 0
     try:
+        is_on = is_the_airlock_on(report, page)
         prepared = before_the_airlock(report, session, args, pods, page) if args.airlock else None
         if args.airlock and not prepared:
-            print("\nNothing was changed, and no other check ran: the state is not the one that the tests of --airlock need. The failed checks above say why.")
-            return report.finish()
-        run_checks(report, args, session, prepared, config, pods, marker, page)
+            ended = "Nothing was changed, and no other check ran: the state is not the one that the tests of --airlock need. The failed checks above say why."
+        else:
+            run_checks(report, args, session, prepared, config, pods, marker, page)
     except Unsafe:
-        print("\nThe checks end here.")
-        return report.finish()
+        ended = "The checks end here."
+    except Signalled as end:
+        ended, number = "The checks end here: they were stopped.", end.number
+    return conclude(report, args, is_on, ended, number)
 
-    print("\nLeft to do by hand")
+
+def is_the_airlock_on(report, page):
+    """Whether there is an airlock to check. Its controller runs only while it is on, and only then the hub has the host of its page.
+
+    When they disagree something is wrong, and what the airlock needs is asked for all the same.
+    """
+    what, is_on = "the hub has a page of the airlock when the controller of the airlock is there, and only then", True
+    with report.trying(what):
+        controller = airlock_controller()
+        is_on = bool(controller or page)
+        report.check(what, bool(controller) == bool(page), "there is no page in the configuration of the hub" if controller else "there is no controller")
+    return is_on
+
+
+def conclude(report, args, is_on, ended="", number=0):
+    """What the options left out, the result, and the exit status. Every run that began gets here, and only here, whatever ended it.
+
+    `ended`: why the checks did not come to their end, or nothing. `number`: of the signal that ended them. docs/tre-hub.md, "Check a deployment", has the same table.
+    """
+    print(f"\n{ended or 'Left to do by hand'}")
+    if ended:
+        # A signal is no failed check by itself, and neither is an end for which nobody gave a reason.
+        if number or not report.failures:
+            report.check("the checks ran to their end", False)
+        return report.finish(number)
     if not args.slow:
         report.skip("a statement past the limit is cancelled (docs/tre-hub.md, test 6)", "run with --slow")
-    if page and not args.airlock:
+    if is_on and not args.airlock:
         report.leave_unseen("what a run and its logs may show and reach (docs/tre-airlock.md, tests 2, 4 to 8 and 14 to 17)", "run with --airlock and --page")
-    if page and not args.page:
+    if is_on and not args.page:
         report.leave_unseen("what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 9 to 11 and 13)", "run with --airlock and --page")
     for where, what in MANUAL:
         report.leave(what, where)
@@ -2322,13 +2361,7 @@ def run_checks(report, args, session, prepared, config, pods, marker, page):
             report.skip(title, "no session")
 
     if prepared:
-        try:
-            run_airlock(report, args, looked_at == [True], *prepared)
-        except SystemExit:
-            # A signal. What was undone before this gets here says itself what is left.
-            report.check("the tests of the airlock ran to their end", False, "they were stopped")
-            report.finish()
-            raise
+        run_airlock(report, args, looked_at == [True], *prepared)
 
 
 if __name__ == "__main__":

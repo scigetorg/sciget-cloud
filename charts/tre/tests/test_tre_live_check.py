@@ -1,4 +1,5 @@
 """live_check.py without a cluster: its parts, and the whole script on the stand-in of fake_cluster.py."""
+import ast
 import contextlib
 import functools
 import io
@@ -104,6 +105,45 @@ class ReportTest(unittest.TestCase):
             wanted = ("FAILED", 1) if kinds[0] or kinds[1] else ("INCOMPLETE", 1) if kinds[2] else ("OK", 0)
             [result] = re.findall("^(FAILED|INCOMPLETE|OK): ", out, re.M)
             self.assertEqual((result, status, "  not shown: c\n" in out), (*wanted, kinds[2]), kinds)
+
+    def test_the_result_of_each_mix_with_each_option_and_each_end(self):
+        """`conclude` alone decides. The rows of the table of docs/tre-hub.md, from above, the first one that fits."""
+        def unsafe(report):
+            with contextlib.suppress(live_check.Unsafe):
+                report.check("open", False, unsafe=True)
+
+        ways = {"unsafe": unsafe, "failed": lambda r: r.check("a", False), "by hand": lambda r: r.leave_behind("b"), "unseen": lambda r: r.leave_unseen("c", "d"), "skipped": lambda r: r.skip("e")}
+        ends = {"it ran to its end": ("", 0), "ended early": ("The checks end here.", 0), "Ctrl-C": ("Stopped.", signal.SIGINT), "SIGTERM": ("Stopped.", signal.SIGTERM), "SIGHUP": ("Stopped.", signal.SIGHUP)}
+        results = set()
+        for there in itertools.chain.from_iterable(itertools.combinations(ways, count) for count in range(len(ways) + 1)):
+            for (how, end), is_on, slow, airlock, page in itertools.product(ends.items(), *[(False, True)] * 4):
+                if page and not airlock:
+                    continue
+                report = Report()
+                printed(lambda: [ways[way](report) for way in there])  # noqa: B023
+                status, out = printed(lambda: live_check.conclude(report, mock.Mock(slow=slow, airlock=airlock, page=page), is_on, *end))  # noqa: B023
+                missing = is_on and not page and not end[0]
+                wanted = (("FAILED", 128 + end[1]) if end[1] else ("FAILED", 1) if {"unsafe", "failed", "by hand"} & {*there} or end[0] else ("INCOMPLETE", 1) if "unseen" in there or missing else ("OK", 0))
+                [result] = re.findall("^(FAILED|INCOMPLETE|OK): ", out, re.M)
+                with self.subTest(there=there, end=how, is_on=is_on, slow=slow, airlock=airlock, page=page):
+                    self.assertEqual((result, status, "\nSTOPPED, " in out), (*wanted, "unsafe" in there))
+                    self.assertEqual(out.count("NOT SHOWN (run with --airlock and --page)"), missing * (2 - airlock))
+                results.add((result, status))
+        self.assertEqual(results, {("OK", 0), ("INCOMPLETE", 1), ("FAILED", 1), ("FAILED", 130), ("FAILED", 143), ("FAILED", 129)})
+
+    def test_nothing_goes_around_the_one_that_decides(self):
+        """`finish` is called once, by `conclude`, and that once, by the only return of `main`."""
+        tree = ast.parse(pathlib.Path(live_check.__file__).read_text())
+        functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+
+        def calls(name):
+            return [where for where, node in functions.items() for call in ast.walk(node) if isinstance(call, ast.Call) and getattr(call.func, "attr", getattr(call.func, "id", "")) == name]
+
+        self.assertEqual((set(calls("finish")), calls("conclude"), calls("exit")), ({"conclude"}, ["main"], ["main"] * 3))
+        returns = [node for node in ast.walk(functions["main"]) if isinstance(node, ast.Return)]
+        self.assertEqual([ast.unparse(node) for node in returns], ["return conclude(report, args, is_on, ended, number)"])
+        for other in ("live_airlock.py", "live_page.py"):
+            self.assertNotRegex((pathlib.Path(live_check.__file__).parent / other).read_text(), r"\.finish\(|sys\.exit|SystemExit")
 
     def test_a_good_result_without_its_control_is_skipped_and_a_bad_one_still_fails(self):
         report = Report()
@@ -1026,6 +1066,45 @@ class ClusterTest(unittest.TestCase):
                         self.assertIn(f"{word} ({why}): {skipped}", lines)
                         self.assertFalse([line for line in lines if line.startswith(f"ok   {skipped}")])
 
+    def test_a_hub_and_a_cluster_that_do_not_agree_on_the_airlock(self):
+        """No end with 0, and what the airlock needs is asked for, with any options."""
+        def without_a_page(cluster):
+            settings = cluster.find("configmaps", "tre", "tre-hub")["data"]
+            settings["config.json"] = json.dumps({key: value for key, value in json.loads(settings["config.json"]).items() if key != "airlock"})
+
+        def with_a_page_that_is_empty(cluster):
+            settings = cluster.find("configmaps", "tre", "tre-hub")["data"]
+            settings["config.json"] = json.dumps(json.loads(settings["config.json"]) | {"airlock": {}})
+
+        def without_a_controller(cluster):
+            cluster.objects["deployments"] = [each for each in cluster.objects["deployments"] if each["metadata"]["name"] != "airlock-controller"]
+
+        agree = "the hub has a page of the airlock when the controller of the airlock is there, and only then"
+        for what, change, why in (("no page", without_a_page, "there is no page in the configuration of the hub"), ("a page without a host", with_a_page_that_is_empty, "there is no page in the configuration of the hub"),
+                                  ("no controller", without_a_controller, "there is no controller")):  # fmt: skip
+            for options in ((), ("--airlock", "bob")):
+                with self.subTest(what, options=options):
+                    status, lines = self.check(change, *options, enabled=True)
+                    self.assertEqual((status, lines.count(f"FAIL {agree}: {why}")), (1, 1))
+                    self.assertEqual([line for line in lines if line.startswith("NOT SHOWN (run")], [] if "--airlock" in options else OPTIONS)
+        for enabled in (True, False):
+            self.assertIn(f"ok   {agree}", self.check(enabled=enabled)[1])
+
+    def test_a_signal_goes_before_all_that_was_found(self):
+        """The result is there all the same, with what was found until then."""
+        def stopped(number):
+            def section(report, *_):
+                report.check("something before it", False)
+                raise live_check.Signalled(number)
+
+            return section
+
+        for number, status in ((signal.SIGINT, 130), (signal.SIGTERM, 143), (signal.SIGHUP, 129)):
+            with mock.patch.object(live_check, "check_deployment", stopped(number)):
+                found, lines = self.check()
+            self.assertEqual((found, lines.count("  something before it"), lines.count("  the checks ran to their end")), (status, 1, 1))
+            self.assertIn("The checks end here: they were stopped.", lines)
+
     def test_a_budget_that_was_used_up_before_proves_nothing_until_an_insert_works(self):
         _, lines = self.check(inserts({}, **SPENT), enabled=True)
         self.assertEqual([line for line in lines if line.startswith(("FAIL", "NOT SHOWN"))], OPTIONS)
@@ -1101,6 +1180,60 @@ class ClusterTest(unittest.TestCase):
                 self.assertEqual(status, 0)
                 self.assertTrue([got for got in lines if got.startswith(f"SKIP ({reason}") and what in got], lines)
                 self.assertFalse([got for got in lines if got.startswith(f"ok   {what}")])
+
+    def test_what_can_be_skipped_in_a_run_that_ends_with_0(self):
+        """docs/tre-hub.md has a list of it. {a word of its item: (how, options, {the reasons that the script prints})}"""
+        def nothing(cluster):
+            pass
+
+        def pending(cluster):
+            new = fake_cluster.pod("tre", "hub-2", cluster.hub["metadata"]["labels"], "hub", ip="10.1.0.98")
+            cluster.objects["pods"].append(new | {"status": {"phase": "Pending"}})
+
+        def restarted(cluster):
+            status_of(cluster.proxy, "chp")["restartCount"] = 1
+
+        def without(namespace, *names):
+            """Neither the Services nor the pods of these."""
+            def apply(cluster):
+                for name in names:
+                    no_service(namespace, name)(cluster)
+                cluster.objects["pods"] = [pod for pod in cluster.objects["pods"] if (pod["metadata"]["namespace"], re.sub("-[01]$", "", pod["metadata"]["name"])) not in [(namespace, name.partition("-")[0]) for name in names]]
+
+            return apply
+
+        cases = {
+            "no IPv6 address": (nothing, {}, "the session has no IPv6 address): no connection to the internet over IPv6"),
+            "no other hub": (without("jupyter", "hub"), {}, "not in this cluster): no connection to the other hub"),
+            "no proxy of it": (without("jupyter", "proxy-public", "proxy-api"), {}, "not in this cluster): no connection to the proxy of the other hub"),
+            "no log store": (without("monitoring", "loki"), {}, "not in this cluster): no connection to the log store"),
+            "port 80 of a public host": (lambda c: c.web.update({("http", "GET", "/"): live_check.NoConnection("port 80 does not answer")}), {}, "port 80 does not answer from here"),
+            "no Alloy runs": (lambda c: c.objects["pods"].remove(c.alloy), {}, "no running container has an image named alloy): each running Alloy has its configuration"),
+            "Cilium publishes no status": (no_policy_status(), {}, "Cilium publishes no status for them here"),
+            "has not started": (pending, {}, "not started): the password is in no log of tre/hub-2/hub"), "no earlier log": (restarted, {}, "removed by the kubelet): the password is in no log of"),
+            "budget of submissions was used up": (inserts({}, **SPENT), {"enabled": True}, "inconclusive: the budget was used up before this check, which now waits for it): the first insert works"),
+            "the airlock is off": (nothing, {}, "the airlock is off): the session can submit to the airlock, and nothing else there"),
+            "`--slow` is missing": (nothing, {}, "run with --slow): a statement past the limit is cancelled"),
+        }  # fmt: skip
+        page = " ".join((ROOT / "docs/tre-hub.md").read_text().split("can be skipped in a run that ends with 0,")[1].split("With the airlock on, only")[0].split())
+        for word, (change, airlock, reason) in cases.items():
+            with self.subTest(word):
+                self.assertIn(word, page)
+                status, lines = self.check(change, **airlock)
+                # With the airlock on, only what the options would show keeps it from ending with 0.
+                kept = OPTIONS if airlock else []
+                bad = [line for line in lines if line.startswith(("FAIL ", "NOT SHOWN"))]
+                if word == "no other hub":
+                    # Here it is the identity provider as well, which another cluster can have elsewhere.
+                    bad = [line for line in bad if not line.startswith("FAIL the hub reaches only the identity provider in jupyter, at the pods of its Service hub: ")]
+                    status = 0
+                self.assertEqual((status, bad), (int(bool(kept)), kept))
+                self.assertTrue([line for line in lines if line.startswith(f"SKIP ({reason}")], [line for line in lines if line.startswith("SKIP")])
+        # The configuration of Alloy is needed also when none runs.
+        status, lines = self.check(lambda c: (c.objects["pods"].remove(c.alloy), c.objects["configmaps"].remove(c.config_map())))
+        self.assertEqual((status, [line for line in lines if line.startswith("FAIL ")]), (1, ["FAIL a ConfigMap has the configuration of Alloy: none does"]))
+        # Whoever adds one says there whether a run with it can end with 0. The others stand beside a FAIL or a NOT SHOWN.
+        self.assertEqual(len(re.findall(r"\breport\.skip\(", pathlib.Path(live_check.__file__).read_text())), 13)
 
     def test_without_its_control_a_check_prints_no_ok(self):
         for broken, rests, still_fails in (
@@ -1312,6 +1445,8 @@ class StatementLimitTest(unittest.TestCase):
             self.assertIn(f"ok   {self.PROCESS_GONE}", out)
             self.assertIn(f"ok   {SERVER_FREE}", out)
             self.assertEqual(process.returncode, 128 + signal.SIGTERM)
+            self.assertIn("\nThe checks end here: they were stopped.\n", out)
+            self.assertRegex(out, r"\nFAILED: \d+ of \d+ checks\n(?:  .*\n)*  the checks ran to their end\n")
 
 
 class WorkerTest(unittest.TestCase):

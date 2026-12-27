@@ -1200,25 +1200,32 @@ The last lines are the result, with each check that failed or was not shown. The
 
 | What the run had | Result | Exit status |
 |---|---|---|
-| it could not start: a wrong argument, or no `kubectl` | none | 2 |
+| it could not start: a wrong argument, no `kubectl`, or no hub with this host in the cluster | none | 2 |
+| a signal ended it: Ctrl-C, SIGTERM or SIGHUP, **whatever it had found until then** | `FAILED`, with all that it had until then | 130, 143 or 129 |
 | something open that must be closed, as below | `STOPPED`, then `FAILED` | 1 |
 | at least one `FAIL`, or something of these tests that you must undo (`TO DO BY HAND`) | `FAILED` | 1 |
 | at least one `NOT SHOWN` | `INCOMPLETE` | 1 |
 | only `ok` and `SKIP` | `OK` | 0 |
-| you stopped it, with Ctrl-C or SIGTERM | what it had until then | 130 or 143 |
 
-**So exit status 0 does not say that nothing was skipped.** These can be skipped in a run that ends with 0, because this cluster has
+So after a signal read the result, and not only the exit status: a `STOPPED` or a `FAIL` from before it is there.
+
+**Exit status 0 does not say that nothing was skipped.** These can be skipped in a run that ends with 0, because this cluster has
 no such thing or does not show it, or because you did not ask for it:
 
 - the session has no IPv6 address, so nothing is tried over IPv6;
-- port 80 of the public host does not answer at all from where the script runs, so nobody can say what it serves elsewhere;
-- no Alloy runs, so no configuration of it is checked;
+- the cluster has no other hub, no proxy of it or no log store, so no connection to that one is tried;
+- port 80 of a public host does not answer at all from where the script runs, so nobody can say what it serves elsewhere;
+- no Alloy runs, so nobody can say that a running one has the right configuration. The configuration itself is checked all the same, and a
+  cluster in which no ConfigMap has one is a `FAIL`;
 - Cilium publishes no status for its policies. **Then look at them by hand**, as the line says;
-- a container has no earlier log, and the logs of the sessions of other researchers are not read;
-- `--slow` is missing, or the airlock is off;
+- a container has not started or has no earlier log any more, and the logs of the sessions of other researchers are not read;
+- the budget of submissions was used up before the script came to it. It waits until the budget is back, and then the same checks run;
+- the airlock is off, so nobody can submit;
+- `--slow` is missing;
 - what `SKIP (manual)` lists, at the end of this section.
 
-With the airlock on, only a run with `--airlock` and `--page` can end with 0. Without them, what they would show is `NOT SHOWN`.
+With the airlock on, only a run with `--airlock` and `--page` can end with 0. Without them, what they would show is `NOT SHOWN`. The
+airlock counts as on when its controller is in the cluster or the hub has a page for it. One without the other is a `FAIL`.
 
 A failure stops no other check, except in these cases:
 
@@ -1227,8 +1234,8 @@ A failure stops no other check, except in these cases:
   reaches a network or resolves names, a login is let in that must be refused, a log or an event has something of a
   run, or the log store has something of the airlock. A cookie, a password or a form token of these tests is in the log of the page or
   of the Ingress. The hub or the page has another host in its configuration than the one that these tests know, which
-  they look at before each request that has a login. The page tells somebody what they must not see, for example the requester a finding or
-  a reviewer an output that is not in their view. A second look never takes that back. A view that the page opened is not on record for the
+  they look at before each request that has a login, also the first one. The page tells somebody what they must not see, for example the
+  requester a finding or an export of this hour, or a reviewer an output that is not in their view. A second look never takes that back. A view that the page opened is not on record for the
   export and the person that asked for it, so a decision with it could be about the export of somebody else. The same holds if the audit log has another role or another
   address for a run or a session than its own, which is looked at for each of them as soon as it is known, if a run
   ends because its login was used from elsewhere and the script did not do that, and if the login of the second
