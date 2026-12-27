@@ -350,8 +350,8 @@ def airlock():
     def as_page(method, path, token=token):
         return requests.request(method, PROXY + path, headers={"Authorization": f"token {token}"})
     who = as_page("GET", "/hub/api/user").json()
-    check("the page learns the user's name and groups, and that they may open it", (who["kind"], who["name"], sorted(who["scopes"])) == ("user", "alice", [
-        "access:services!service=tre-airlock", "read:users:groups!user=alice", "read:users:name!user=alice"]), who["scopes"])
+    check("the page learns the user's name and groups, and that they may open it", (who["kind"], who["name"], who.get("groups"), sorted(who["scopes"])) == ("user", "alice", ["a-team"], [
+        "access:services!service=tre-airlock", "read:users:groups!user=alice", "read:users:name!user=alice"]), (who.get("groups"), who["scopes"]))
     for what, method, path in (
         ("list their tokens", "GET", "/hub/api/users/alice/tokens"),
         ("mint a token", "POST", "/hub/api/users/alice/tokens"),
@@ -590,6 +590,12 @@ def main():
                    "else: raise SystemExit('the gate did not start')")  # fmt: skip
             print(docker("exec", fakes, "python3", "-B", "/work/driver.py", "gate"), end="")
 
+            # The hub here makes no groups, and what the page learns of them must not be nothing.
+            docker("exec", hub, "python3", "-c",
+                   "import sqlite3\n"
+                   "with sqlite3.connect('/srv/jupyterhub/jupyterhub.sqlite', timeout=30) as db:\n"
+                   "  db.execute(\"INSERT INTO groups (name, properties) VALUES ('a-team', '{}')\")\n"
+                   "  db.execute(\"INSERT INTO user_group_map SELECT u.id, g.id FROM users u, groups g WHERE u.name = 'alice'\")")  # fmt: skip
             write_config(after, work, SECRETS | AIRLOCK_TOKEN)
             wait_for_restart(hub, 0)
             print("ok   the hub restarts itself when the ConfigMap changes")

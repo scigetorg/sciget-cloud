@@ -372,6 +372,12 @@ files/postgres/postgresql.conf. */}}
 {{- if or (lt $seconds 60) (gt $seconds 14400) -}}
 {{- fail "charts/tre: airlock.run.maxSeconds must be between 60 and 14400" -}}
 {{- end -}}
+{{- /* Also with the airlock off. No message has the value: it may be a secret in the wrong place. */ -}}
+{{- range $user := $v.airlock.reviewers -}}
+{{- if not (kindIs "string" $user) -}}
+{{- fail "charts/tre: airlock.reviewers must list names, each of them a text" -}}
+{{- end -}}
+{{- end -}}
 {{- if $v.airlock.enabled -}}
 {{- if ne $v.dataClassification "synthetic-and-open-only" -}}
 {{- fail "charts/tre: airlock.enabled requires dataClassification=synthetic-and-open-only" -}}
@@ -380,25 +386,27 @@ files/postgres/postgresql.conf. */}}
 {{- fail (printf "charts/tre: airlock.enabled requires Kubernetes 1.30 or later (got %s)" .Capabilities.KubeVersion.Version) -}}
 {{- end -}}
 {{- $domain := $v.airlock.domain -}}
-{{- if not (regexMatch "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$" $domain) -}}
+{{- range $part := splitList "." $domain -}}
+{{- if or (not (regexMatch $label $part)) (gt (len $domain) 253) -}}
 {{- fail (printf "charts/tre: airlock.domain must be set, as a lower-case host name (got %q)" $domain) -}}
+{{- end -}}
 {{- end -}}
 {{- if eq $domain $v.existingHubHost -}}
 {{- fail (printf "charts/tre: airlock.domain must differ from the existing hub's host (both are %q)" $domain) -}}
 {{- end -}}
 {{- /* Browsers count both as one site, and the first label tells them apart. */ -}}
-{{- $label := splitList "." $domain | first -}}
-{{- $rest := trimPrefix $label $domain -}}
+{{- $first := splitList "." $domain | first -}}
+{{- $rest := trimPrefix $first $domain -}}
 {{- $hubLabel := splitList "." $v.domain | first -}}
-{{- if or (not $label) (eq $label $hubLabel) (ne $rest (trimPrefix $hubLabel $v.domain)) (not (hasPrefix "." $rest)) -}}
+{{- if or (eq $first $hubLabel) (ne $rest (trimPrefix $hubLabel $v.domain)) (not (hasPrefix "." $rest)) -}}
 {{- fail (printf "charts/tre: airlock.domain must be a sibling of domain: the same but for the first label, which must be another one (got %q beside %q)" $domain $v.domain) -}}
 {{- end -}}
 {{- if not $v.airlock.reviewers -}}
 {{- fail "charts/tre: airlock.reviewers must list at least one user" -}}
 {{- end -}}
 {{- range $user := $v.airlock.reviewers -}}
-{{- if not (and (kindIs "string" $user) (has $user $v.allowedUsers)) -}}
-{{- fail (printf "charts/tre: airlock.reviewers entry %q is not in allowedUsers" (toString $user)) -}}
+{{- if not (has $user $v.allowedUsers) -}}
+{{- fail (printf "charts/tre: airlock.reviewers entry %q is not in allowedUsers" $user) -}}
 {{- end -}}
 {{- end -}}
 {{- if ne (len $v.airlock.reviewers) (len (uniq $v.airlock.reviewers)) -}}

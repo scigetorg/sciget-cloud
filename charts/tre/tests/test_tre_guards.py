@@ -626,6 +626,7 @@ class GuardTest(unittest.TestCase):
         """A sibling of the hub's: the same but for the first label. With the schema and without it, and only while the airlock is on."""
         lab = VALID_VALUES | {"domain": "tre.lab.example", "existingHubHost": "hub.lab.example"}
         form, sibling = "airlock.domain must be set, as a lower-case host name", "airlock.domain must be a sibling of domain"
+        long = ".".join(["l" * 47] * 4)
         cases = [
             (lab, "tre-airlock.lab.example", None), (lab, "review.lab.example", None), (lab, "x.lab.example", None),
             # The two of the contract, and others that share only a part.
@@ -635,6 +636,11 @@ class GuardTest(unittest.TestCase):
             *((lab, value, form) for value in ("", "Review.lab.example", "review.lab.example.", ".lab.example", "review.lab.example:443", "https://review.lab.example", "-review.lab.example",
                                                "review_x.lab.example", "*.lab.example", "review.lab.example/x", "r\u00e9view.lab.example")),
             (lab | {"domain": "a.b"}, "c.b", None), (lab | {"domain": "a.b"}, "c.d", sibling),
+            # Each label by the rule of the DNS: 1 to 63 signs, and no hyphen at either end.
+            (lab, "a--b.lab.example", None), (lab, "0.lab.example", None), (lab, f"{'x' * 63}.lab.example", None),
+            *((lab, value, form) for value in ("review-.lab.example", "-.lab.example", f"{'x' * 64}.lab.example", "review..lab.example", "review.-lab.example", "review.lab-.example", f"review.{'x' * 64}.example")),
+            # And 253 for the whole name.
+            (lab | {"domain": f"t.{long}"}, f"{'x' * 61}.{long}", None), (lab | {"domain": f"t.{long}"}, f"{'x' * 62}.{long}", form),
         ]  # fmt: skip
         with ThreadPoolExecutor(6) as pool:
             for enabled in (True, False):
@@ -650,14 +656,17 @@ class GuardTest(unittest.TestCase):
                                 self.assertIn(message, result.stderr)
 
     def test_the_reviewers(self):
-        empty, unknown = "airlock.reviewers must list at least one user", "is not in allowedUsers"
+        empty, unknown, no_name = "airlock.reviewers must list at least one user", "is not in allowedUsers", "airlock.reviewers must list names, each of them a text"
         cases = [(["bob"], None), (["alice@example.org", "bob"], None), ([], empty), (["carol"], unknown), (["bob", "carol"], unknown), (["Bob"], unknown), (["bob "], unknown), ([""], unknown),
-                 (["bob", "bob"], "airlock.reviewers has an entry twice"), (["bob", "alice@example.org", "bob"], "airlock.reviewers has an entry twice"), ([7], unknown), ([["bob"]], unknown)]  # fmt: skip
+                 (["bob", "bob"], "airlock.reviewers has an entry twice"), (["bob", "alice@example.org", "bob"], "airlock.reviewers has an entry twice"),
+                 *(([value], no_name) for value in (7, 0, True, False, None, ["bob"], [], {}, {"password": "PLAINTEXT"}, [{"password": "PLAINTEXT"}])), (["bob", {"password": "PLAINTEXT"}], no_name)]  # fmt: skip
         for reviewers, message in cases:
             for enabled in (True, False):
                 with self.subTest(reviewers=reviewers, enabled=enabled):
                     result = helm_template(VALID_VALUES | {"airlock": AIRLOCK | {"enabled": enabled, "reviewers": reviewers}}, NO_SCHEMA)
-                    self.assertEqual(result.returncode == 0, message is None or not enabled, result.stderr)
+                    # What is no name stays out at any time.
+                    self.assertEqual(result.returncode == 0, message is None or not enabled and message != no_name, result.stderr)
+                    self.assertNotIn("PLAINTEXT", result.stderr)
                     if result.returncode:
                         self.assertIn(message, result.stderr)
             if message:

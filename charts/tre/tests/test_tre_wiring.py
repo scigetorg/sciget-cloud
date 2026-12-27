@@ -361,6 +361,19 @@ class AppsTest(unittest.TestCase):
         run = {"maxSeconds": 14400, "resources": {"requests": {"cpu": "999999m", "memory": "999999Mi"}, "limits": {"cpu": 999999, "memory": "999999Gi", "ephemeral-storage": "1Mi"}}}
         self.assertEqual(self.forwarded(run)[:2], (REVIEWERS | HOST | {"run": run}, 14400))
 
+    def test_a_reviewer_that_is_no_name_stays_out(self):
+        """charts/tre refuses it as well, but then the Application has it, with what somebody put there by mistake."""
+        wrong = ({"airlockApiToken": "PLAINTEXT"}, {"a": {"b": ["PLAINTEXT"]}}, ["PLAINTEXT"], [{"password": "PLAINTEXT"}], {}, [], 7, 0, 1.5, True, False, None)
+        for value in wrong:
+            for reviewers in ([value], ["bob", value]):
+                for switches in ({"airlock": {"enabled": True}}, {"airlock": {"enabled": False}}, {"enabled": False, "airlock": {}}, {"enabled": False, "airlock": {"enabled": True}}):
+                    values = self.tre["tre"] | switches | {"airlock": switches["airlock"] | {"reviewers": reviewers}}
+                    with self.subTest(value=value, switches=switches):
+                        result = helm("apps", *CLUSTER, values={"tre": values}, check=False)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("tre.airlock.reviewers must list names, each of them a text", result.stderr)
+                        self.assertNotIn("PLAINTEXT", result.stdout + result.stderr)
+
     def test_a_null_in_a_run(self):
         """With one Helm drops the default of charts/tre, which then has nothing to go by. Only a request has the limit in its place."""
         for run, path in (

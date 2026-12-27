@@ -5,6 +5,7 @@ code with the real ones.
 """
 import asyncio
 import base64
+import collections
 import contextlib
 import datetime
 import hashlib
@@ -1132,6 +1133,27 @@ class ConfigureTest(unittest.TestCase):
         for bad in ("", "x" * 31, "x" * 40 + "\n"):
             with self.assertRaisesRegex(RuntimeError, "airlock-api-token"):
                 self.with_the_airlock(self.SECRETS | {"airlock-api-token": bad})
+
+    def test_the_hub_uses_the_token_and_the_host_that_it_checked(self):
+        """The kubelet may replace the files at any moment. What the hub did not check it must not use, and it reads neither of them again."""
+        reads, read_text = collections.Counter(), pathlib.Path.read_text
+
+        def read_and_count(path, **options):
+            reads[path.name] += 1
+            return read_text(path, **options)
+
+        class Changed(tre_hub_base.SessionBroker):
+            """The hub makes this one after its checks."""
+
+            def __init__(self, password_file, **options):
+                super().__init__(password_file=password_file, **options)
+                (password_file.parent / "airlock-api-token").write_text("too-short")
+                (password_file.parent.parent / "hub/config.json").write_text(json.dumps(SETTINGS | {"airlock": {"domain": "other.example.org"}}))
+
+        with mock.patch.object(tre_hub_base, "SessionBroker", Changed), mock.patch.object(pathlib.Path, "read_text", read_and_count):
+            page = self.with_the_airlock().JupyterHub.services[-1]
+        self.assertEqual((page["api_token"], page["oauth_redirect_uri"]), ("page" * 8, f"https://{AIRLOCK['domain']}/oauth_callback"))
+        self.assertEqual((reads["airlock-api-token"], reads["config.json"]), (1, 1))
 
     def test_a_proxy_with_an_old_token_is_replaced(self):
         self.assertIs(self.configure().JupyterHub.proxy_class, tre_hub.TREProxy)

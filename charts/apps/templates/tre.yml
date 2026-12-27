@@ -136,6 +136,12 @@ sources: {{ include "TreJson" (list $config $chart) }}
 {{- fail (printf "tre: tre.%s has keys that charts/tre does not know: %s" $path (keys $rest | sortAlpha | join ", ")) -}}
 {{- end -}}
 {{- end -}}
+{{- /* The text checks of TreConf accept a map in a list, and so would the Application, a password in it included. */ -}}
+{{- range $user := $airlock.reviewers -}}
+{{- if not (kindIs "string" $user) -}}
+{{- fail "tre: tre.airlock.reviewers must list names, each of them a text" -}}
+{{- end -}}
+{{- end -}}
 {{- /* Helm would take a null here for "no default", and charts/tre needs these. Without a request it takes the limit. */ -}}
 {{- range $path, $map := dict
   "airlock" (pick $airlock "run")
