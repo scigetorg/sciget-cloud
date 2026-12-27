@@ -194,10 +194,14 @@ class People:
         # What could be in it is on record by now.
         if self.test:
             self.outputs |= self.airlock.files_of(names) if (names := self.airlock.ids(self.test.exports) - self.outputs.keys()) else {}
-        # The one page that has all of this is a view, for the person who opened it.
-        is_view = answer.status == 200 and method == "GET" and self.of_role.get(path.removeprefix("/views/")) == role
-        if not is_view and (told := self.has_too_much(role, answer)):
+        if not self.is_own_view(role, method, path, answer.status) and (told := self.has_too_much(role, answer)):
             self.report.check(TOLD, False, [safe.Plain(each) for each in told], unsafe=True)
+
+    def is_own_view(self, role, method, path, status):
+        """The one page that has all of this is a view, for the person who opened it. The page shows it for a GET, and again when it takes no decision
+        because of its fields (400) or because of where the export stands (409)."""
+        view = re.fullmatch(r"/views/([0-9a-f-]{36})(/reject)?", path)
+        return bool(view) and self.of_role.get(view[1]) == role and (method, status) in ((("POST", 400), ("POST", 409)) if view[2] else (("GET", 200),))
 
     def end(self):
         """(when the first request with a login began, {(method, path, status): how many of these there were}, the views that were opened). None comes after this."""

@@ -140,7 +140,8 @@ class Page:
         if fields is None:
             return self.views_page(who, name, run)
         if self.refuses("second decision", self.airlock.state_and_word(run)[0] != "in review"):
-            return 409, None, ""
+            # Below the notice is the whole view, as on the page itself.
+            return 409, None, self.views_page(who, name, run)[2]
         self.decisions.append(SimpleNamespace(export=run["id"], view=name, reviewer=who, verdict="reject", word=fields.get("word"), reason=fields.get("reason"), at=moment(self.airlock.cluster.clock)))
         return 303, f"/views/{name}", ""
 

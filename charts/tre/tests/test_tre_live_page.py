@@ -703,6 +703,18 @@ class LivePageTest(whole.Base):
         # A requester has no such section.
         self.assertNotEqual(people.has_too_much("requester", live_page.Answer(200, None, section(good).replace(name("status 1"), ""))), [])
 
+    def test_only_the_view_of_the_one_who_opened_it_has_everything(self):
+        """In the three answers in which the page shows it. Every other answer is searched, also for the same person."""
+        view, other = str(uuid.uuid4()), str(uuid.uuid4())
+        shown = {("GET", f"/views/{view}", 200), ("POST", f"/views/{view}/reject", 400), ("POST", f"/views/{view}/reject", 409)}
+        paths = [f"{path}{end}" for path in (f"/views/{view}", f"/views/{other}", f"/exports/{view}", f"/reviews/{view}") for end in ("", "/reject", "/approve", "/files/1")]
+        for role, method, path, status in itertools.product(live_page.ROLES, ("GET", "POST"), paths, (200, 303, 400, 403, 404, 409, 500)):
+            people = people_of(USER)
+            people.of_role = {view: "reviewer", other: "reviewer2"}
+            with self.subTest(role=role, method=method, path=path, status=status):
+                is_own = (method, path, status) in shown if role == "reviewer" else role == "reviewer2" and (method, path.replace(other, view), status) in shown and other in path
+                self.assertEqual(people.is_own_view(role, method, path, status), is_own)
+
     def test_the_next_hour_is_another_one(self):
         """Also when it is seen at a later second of it than the last one was seen at."""
         for times, looks in (((5, 3595, 3606), 3), ((3599, 3600), 2), ((5, 3700), 2), ((5, 20, 3599, 7300), 4)):
