@@ -69,6 +69,8 @@ WINDOW, CLOCKS = 3600, 60
 # How long the state may take to be the expected one again. A connection to the cluster can be lost.
 SETTLES = 60
 JOBS = "/apis/batch/v1/namespaces/tre-run/jobs"
+# A right of the controller by the name of one object: (verb, resource, its part, namespace, name).
+NEEDED = "get", "podtemplates", "", "tre-run", "tre-run"
 # How long one look at their changes takes. Two seconds before its end the server says up to where they were all.
 WATCHES = 3
 
@@ -175,12 +177,16 @@ while True:
 SLEEPS = "SELECT pg_sleep(600)"
 
 
+def packed(given):
+    """The lines that a program has of what is given to it. Those of a login are as good as the login itself, and no search for the password finds them."""
+    return textwrap.wrap(base64.b64encode(given).decode(), 150)
+
+
 def program(marker, key, body, given=None):
     """The code of a submission. What is given is packed: it can be long, and a password must not stand in the audit log as it is."""
     lines = ""
     if given is not None:
-        packed = base64.b64encode(given).decode()
-        lines = "GIVEN = (\n" + "".join(f'    "{line}"\n' for line in textwrap.wrap(packed, 150)) + ")\n"
+        lines = "GIVEN = (\n" + "".join(f'    "{line}"\n' for line in packed(given)) + ")\n"
     code = "import errno\n" + PRELUDE % (marker, key, TOLD) + lines + body.lstrip()
     if len(code) > 32768 or max(map(len, code.split("\n"))) > 200:
         raise Stopped("the program is too long for a submission")
@@ -372,13 +378,12 @@ class Airlock:
         writers = ", ".join(f"'tre_w_{execution}'" for execution in executions)
         return int(one_of("tre", f"SELECT count(*) FROM airlock.output WHERE writer_role IN ({writers})")) if executions else 0
 
-    def said(self, export, what, since=None):
-        """[(address, what a program said)] for each time, from the audit log. The address is that of its connection."""
+    def said(self, export, since=None):
+        """[(the marker, the role, the address, what came with it)] for each time that somebody sent one of this program, whoever that was, from the audit log."""
         found = []
-        for role, record in audit_log_of(f"{export.marker} {what} ", since):
-            said = re.search(rf" client=(\S+) LOG:  statement: SELECT '{export.marker} {what} ([A-Za-z0-9+/=]*)'", record)
-            if said and role.startswith("tre_r_"):
-                found.append((said[1], json.loads(base64.b64decode(said[2]))))
+        for role, record in audit_log_of(f"{export.marker} ", since):
+            if said := re.search(rf" client=(\S+) LOG:  statement: SELECT '{export.marker} ([a-z ]+) ([A-Za-z0-9+/=]*)'", record):
+                found.append((said[2], role, said[1], json.loads(base64.b64decode(said[3]))))
         return found
 
     def clients_of(self, marker):
@@ -611,13 +616,31 @@ class Airlock:
         done = kubectl("--as", CONTROLLER, *args, check=False)
         return done.returncode, done.stdout + done.stderr
 
-    def may(self, verb, resource, part, namespace):
-        """Whether the service account has this right on a part of an object, by what the API server itself answers."""
-        done = kubectl("--as", CONTROLLER, "auth", "can-i", verb, resource, f"--subresource={part}", "-n", namespace, check=False)
-        answer = done.returncode, done.stdout.split()[-1:]
-        if answer not in ((0, ["yes"]), (1, ["no"])):
-            raise Stopped("the API server does not say whether the controller may do this", done.returncode, done.stderr)
-        return answer[0] == 0
+    def secret_names(self):
+        """[(namespace, name)] of every Secret there is. The server makes this table itself, so no content of one gets here."""
+        return [tuple(line.split()[:2]) for line in kubectl("get", "secrets", "-A", "--no-headers").stdout.splitlines()]
+
+    def allowed(self, questions):
+        """Which of these the service account may do, by what the API server itself answers: [(verb, resource, its part or "", namespace, name)].
+
+        A right can hold for one name only, and then the question for another one, or without a name, gets a no. Nothing is stored.
+        A right that it needs is asked for as well: without that one, a no to all others would show nothing.
+        """
+        questions = [*questions, NEEDED]
+        asked = [{"namespace": namespace, "verb": verb, "resource": resource, "name": name} | ({"subresource": part} if part else {}) for verb, resource, part, namespace, name in questions]
+        reviews = [{"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "spec": {"resourceAttributes": each}} for each in asked]
+        said, found = kubectl("--as", CONTROLLER, "create", "-f", "-", "-o", "json", stdin=json.dumps({"apiVersion": "v1", "kind": "List", "items": reviews}), timeout=300).stdout.strip(), []
+        # One answer after the other, in the order of the questions.
+        while said:
+            answer, end = json.JSONDecoder().raw_decode(said)
+            found += answer["items"] if "items" in answer else [answer]
+            said = said[end:].strip()
+        if [each["spec"]["resourceAttributes"] for each in found] != asked or any(type(each["status"].get("allowed")) is not bool for each in found):
+            raise Stopped("the API server does not say what the controller may do", len(found), len(asked))
+        allowed = [question for question, each in zip(questions, found) if each["status"]["allowed"]]
+        if allowed[-1:] != [NEEDED]:
+            raise Stopped("the controller may not even do what it needs to, so its other rights are not known")
+        return allowed[:-1]
 
     def creates(self, manifest, *who):
         """(whether the API server would create it, what it says). Nothing is stored."""
@@ -791,8 +814,10 @@ class Test:
     def __init__(self, report, airlock, sessions, host):
         self.report, self.airlock, self.sessions, self.host = Said(report), airlock, sessions, host
         self.undo, self.exports, self.stopped = Undo(report), [], False
-        # For test 5, of each run: the nodes of its pod and of the TRE database, and {export: the addresses of the pod}.
+        # For test 5, of each run: the nodes of its pod and of the TRE database, and {export: (its reader role, the addresses of the pod)}.
         self.places, self.own = [], {}
+        # The exports whose end was seen, and those whose login these tests use themselves, from another address than that of the pod.
+        self.ended, self.used = set(), set()
         # The number of the load that these tests opened, while it is not sealed.
         self.load = None
 
@@ -864,6 +889,10 @@ class Test:
     def expected(self):
         """Before each submission: nothing has changed but what these tests did themselves."""
         self.until("the airlock is as these tests left it", lambda: self._is(self.exports, self.load), SETTLES)
+        for export in self.exports:
+            state = None if export in self.ended else self.airlock.state(export)
+            if state and state["state"] not in UNFINISHED:
+                self.check_foreign_login(export, state)
 
     def disrupts(self):
         """Before each step that deletes, drains or restarts something, or asks the operator to."""
@@ -882,36 +911,46 @@ class Test:
         self.airlock.submit(self.sessions[person], export, body, given)
         return export
 
-    def same_address(self, own, addresses):
-        """Test 5, as soon as both are known: after another address nothing more is sent. One that is right gets its line at the end, with all others."""
-        if {*addresses} != {*own}:
-            self.report.check(EVERY_RUN, False, safe.Plain(f"the audit log has {sorted({*addresses})}, the pod has {own}"), unsafe=True)
+    def check_origin(self, said, role, own):
+        """Test 5, as soon as all of it is known: each marker of a program came from the role of its execution and the address of its pod, the first one included.
+
+        After another one nothing more is sent. One that is right gets its line at the end, with all others.
+        """
+        addresses, others = {address for _, _, address, _ in said}, {found for _, found, _, _ in said} - {role}
+        if addresses != {*own} or others or "started" not in {what for what, *_ in said}:
+            self.report.check(EVERY_RUN, False, safe.Plain(f"the audit log has {sorted(addresses)} and {len(others)} other roles for {len(said)} markers, the pod has {own}"), unsafe=True)
 
     def said(self, export, what, since=None):
-        """airlock.said of a run whose pod is known, with the address of each time looked at."""
-        said = self.airlock.said(export, what, since)
+        """What came with this marker, each time, of a run whose pod is known. All its markers are looked at, whichever is asked for."""
+        said = self.airlock.said(export, since)
         if said:
-            self.same_address(self.own[export], [address for address, _ in said])
-        return said
+            self.check_origin(said, *self.own[export])
+        return [found for name, _, _, found in said if name == what]
+
+    def check_foreign_login(self, export, state):
+        """After an end that says that the login of the run was used from elsewhere, and not by these tests, nothing more is sent: the next program has a login too."""
+        if (state["reason"], state["detail"]) == ("evidence", OTHER_ADDRESS) and export not in self.used:
+            self.report.check(EVERY_RUN, False, safe.Plain("the controller found a connection from another address, and these tests made none"), unsafe=True)
 
     def until_it_said(self, export, what, seconds=SOON):
         """The Run, as soon as its program got there."""
         def look():
             state = self.airlock.state(export)
             if state and state["state"] not in UNFINISHED:
+                self.check_foreign_login(export, state)
                 raise Final("the export ended before its program got there", what, state)
-            said = state and state["execution"] and self.airlock.said(export, what)
-            if not said:
+            said = state and state["execution"] and self.airlock.said(export)
+            if not said or what not in (named := {name: found for name, _, _, found in said}):
                 return None
             [pod] = self.airlock.pods_of(state["execution"]) or [None]
             # The kubelet can be later than the program with the address.
-            return pod and pod["status"].get("podIPs") and (Run(export, state["execution"], said[0][1], pod), [address for address, _ in said])
+            return pod and pod["status"].get("podIPs") and (Run(export, state["execution"], named[what], pod), said)
 
-        run, addresses = self.until("a program gets to where it says something", look, seconds)
+        run, said = self.until("a program gets to where it says something", look, seconds)
         given = run.pod["metadata"]["annotations"]
         self.report.secrets.update(given[f"tre-airlock/{whose}-password"] for whose in ("reader", "writer"))
-        self.own[export] = own_addresses(run.pod, self.database_address())
-        self.same_address(self.own[export], addresses)
+        self.own[export] = f"tre_r_{run.execution}", own_addresses(run.pod, self.database_address())
+        self.check_origin(said, *self.own[export])
         self.places.append(self.airlock.where(run.pod))
         return run
 
@@ -934,7 +973,10 @@ class Test:
             state = self.airlock.state(export)
             return state if state and state["state"] not in UNFINISHED else None
 
-        return self.until("the export ends", look, seconds)
+        state = self.until("the export ends", look, seconds)
+        self.check_foreign_login(export, state)
+        self.ended.add(export)
+        return state
 
     def ends_with(self, what, export, *reasons, detail=None, seconds=SOON):
         state = self.until_it_ended(export, seconds)
@@ -1150,25 +1192,31 @@ def check_logins(test, person, neighbour):
     report, airlock, session = test.report, test.airlock, test.sessions[person]
 
     def one_that_logs_in(what, credential):
-        report.secrets.add(credential[1])
-        export = test.submit(person, ANOTHER_LOGIN, json.dumps(credential).encode())
+        given = json.dumps(credential).encode()
+        report.secrets.update((credential[1], *packed(given)))
+        export = test.submit(person, ANOTHER_LOGIN, given)
         state = test.until_it_ended(export)
-        said = airlock.said(export, "logged in")
-        report.check(f"a run can log in {what}", [found for _, found in said] == [[0, True]], state)
+        said = airlock.said(export)
         # This one has ended by itself, so its pod can be gone. The records have what the controller saw of it.
         if said:
-            test.same_address(of_the_family(airlock.addresses_on_record(export), test.database_address()), [address for address, _ in said])
+            test.check_origin(said, f"tre_r_{state['execution']}", of_the_family(airlock.addresses_on_record(export), test.database_address()))
+        report.check(f"a run can log in {what}", [found for name, _, _, found in said if name == "logged in"] == [[0, True]], state)
         test.ends_with(f"and fails with evidence: it logged in {what}", export, "evidence", detail=OTHER_LOGIN)
 
     one_that_logs_in("as a live session", (session.variable("PGUSER"), session.variable("PGPASSWORD")))
-    one_that_logs_in("as another run", airlock.credential(neighbour.execution))
+    # An end of it for this reason that came before this was no work of these tests.
+    test.expected()
+    credential = airlock.credential(neighbour.execution)
+    test.used.add(neighbour.export)
+    one_that_logs_in("as another run", credential)
     test.tell(neighbour.export)
     test.ends_with("the run whose login another one used fails with evidence as well", neighbour.export, "evidence", detail=OTHER_ADDRESS)
 
     password = secrets.token_hex(16)
-    report.secrets.add(password)
+    report.secrets.update((password, *packed(password.encode())))
     run = test.until_it_said(test.submit(person, NEW_PASSWORD, password.encode()), "new password")
     # Neither is a promise of the database: the evidence is what refuses the run, and it names the address before the statement.
+    test.used.add(run.export)
     worked, answer = logs_in(session, f"tre_r_{run.execution}", password)
     report.check("a run gives its role a password, and desktop logs in with it", run.found == 0 and worked, run.found, answer)
     test.tell(run.export)
@@ -1210,8 +1258,14 @@ def check_rights_on_a_run(test, run):
     answer = airlock.as_controller("exec", "-n", "tre-run", name, "-c", "run", "--", "true")
     # An exec with WebSockets is a GET, so an API server can ask for the right to `get` as well. The attempt shows one of them, and the two answers both.
     report.check("refused: the controller may not run a command in a run", any(is_forbidden(answer, verb, "pods/exec", "tre-run") for verb in ("create", "get")), answer)
-    rights = [verb for verb in ("create", "get") if airlock.may(verb, "pods", "exec", "tre-run")]
+    # By the name of this very pod, because a right can be for one name only.
+    rights = [verb for verb, *_ in airlock.allowed([(verb, "pods", "exec", "tre-run", name) for verb in ("create", "get")])]
     report.check("it has neither of the two rights that a server can ask for before an exec", not rights, safe.Plain(rights))
+    pods = [(pod["metadata"]["namespace"], pod["metadata"]["name"]) for pod in airlock.pods()]
+    if ("tre-run", name) not in pods or not {"tre", "tre-data", "tre-airlock"} <= {namespace for namespace, _ in pods}:
+        raise Stopped("the list of pods is not complete", len(pods))
+    rights = airlock.allowed([("get", "pods", "log", *pod) for pod in pods])
+    report.check("nor the right to read the log of any pod there is, by its name", not rights, safe.Plain(sorted({namespace for *_, namespace, _ in rights})), len(rights), len(pods))
 
 
 def check_time_limit(test, person, kept):
@@ -1342,14 +1396,21 @@ def check_rights(test):
 
     for what, verb, resource, ask in (
         ("create a Job in any other namespace", "create", "jobs.batch", creates_in),
-        # The name does not matter: a right is asked for before the object is.
-        ("get a Secret in any namespace", "get", "secrets", lambda namespace: airlock.as_controller("get", "secret", "tre-airlock-secrets", "-n", namespace)),
+        # With a name that no Secret has: a right is asked for before the object is, and a right that is there gets no content here. The names that there are come below.
+        ("get a Secret in any namespace", "get", "secrets", lambda namespace: airlock.as_controller("get", "secret", "tre-live-check", "-n", namespace)),
         ("list the Secrets of any namespace", "list", "secrets", lambda namespace: airlock.as_controller("get", "secrets", "-n", namespace)),
     ):
         asked = [namespace for namespace in namespaces if (verb, namespace) != ("create", "tre-run")]
         with ThreadPoolExecutor(8) as pool:
             let = [safe.Plain(namespace) for namespace, answer in zip(asked, pool.map(ask, asked)) if not is_forbidden(answer, verb, resource, namespace)]
         report.check(f"refused: the controller may not {what}", not let, let)
+
+    there = airlock.secret_names()
+    if not {"tre-data", "tre-airlock"} <= {namespace for namespace, _ in there}:
+        raise Stopped("the list of Secrets is not complete", len(there))
+    # A list or a watch can ask for one name as well, and has the content of the Secret.
+    rights = airlock.allowed([(verb, "secrets", "", *secret) for secret in there for verb in ("get", "list", "watch")])
+    report.check("nor get, list or watch any Secret there is, by its name", not rights, safe.Plain(sorted({(verb, namespace) for verb, *_, namespace, _ in rights})), len(rights), len(there))
 
 
 def replace_controller(test, what, at_once=False):

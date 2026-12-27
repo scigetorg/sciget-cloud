@@ -758,8 +758,8 @@ is written, the controller reads again until the limit.
 
 A login that is still starting is in the log as authorised and has no end, so rule 2 catches it.
 
-Rule 1 can fail a run by accident, when its pod got the address of a session or of another run whose login ended
-after the mark. The researcher submits again.
+Rule 1 can fail a run by accident, when its pod got the address of a session or of another run whose login was
+authorised after this run's begin mark. The researcher submits again.
 
 **What this does not show.** The marks and the line numbers show a gap in the file with a mark and inside a
 connection. A whole connection that is missing, or a whole file between two others, leaves no gap. Nor does a
@@ -1797,13 +1797,13 @@ database, and what a test says about the page waits for that unit. The parts tha
 2. From `desktop`: the page, the controller, the airlock Postgres and a running run pod are
    unreachable, by address and by name.
 3. From `desktop`: the session's role inserts into `airlock.submission` and can do nothing else in the
-   schema. After the budget is used up with undone inserts the next one fails, and works again within
-   two minutes.
+   schema, also not by becoming another role. After the budget is used up with undone inserts the next one
+   fails, and works again within two minutes.
 4. From a run: no connection to the internet, cloud metadata, the Kubernetes API, the hub, the airlock
    Postgres, the page, a session or another run, and no name resolves. The same probe reaches the TRE
    database.
-5. **The addresses.** The audit log shows the run with exactly the address in the pod's
-   `status.podIPs`, and a session with its own, also when both pods are on one node and when
+5. **The addresses.** The audit log shows the run with the reader role of its execution and exactly the address in
+   the pod's `status.podIPs`, and a session with its own, also when both pods are on one node and when
    the database is on another. If this fails, the evidence has no foundation and unit 4c does
    not go on.
 6. Three programs fail with `evidence`: one logs in with the credential of a live session, which the
@@ -1829,7 +1829,8 @@ database, and what a test says about the page waits for that unit. The parts tha
     statement, compared by an operator.
 14. With the controller's service account: a Job in `tre-run` whose template has another
     image, command, mount or label is refused, and so are a Job in any other namespace,
-    reading a Secret or a log, and `exec`.
+    reading a Secret or a log, and `exec`. A right can be for one name only, so it is asked for by the name of each
+    Secret and each pod there is.
 15. The controller is deleted during a run, and once more during the finish: there is one claim and one
     Job. The run pod is deleted by an operator, and the node of another is drained: both exports fail,
     and neither program starts a second time.

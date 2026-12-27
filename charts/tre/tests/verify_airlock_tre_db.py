@@ -89,7 +89,7 @@ class Installation:
         self.off = tre.settings.read_text()
         self.on = self.off + f"TRE_AIRLOCK=true\nTRE_AIRLOCK_PASSWORD={self.password}\n"
         self.hub, self.desktop = f"{tre.name}-hub", f"{tre.name}-desktop"
-        self.controllers, self.controller_logs = {}, ""
+        self.controllers, self.controller_logs, self.given_to_sessions = {}, "", set()
         self.files = pathlib.Path(scratch) / "controller"
 
     def start_clients(self):
@@ -203,7 +203,9 @@ class Installation:
         return json.loads(done.stdout.splitlines()[-1])
 
     def session(self, user):
-        return Session(*self.broker(f"result = await broker.open_session({user!r})\nprint(json.dumps([result.role, result.password]))"))
+        made = Session(*self.broker(f"result = await broker.open_session({user!r})\nprint(json.dumps([result.role, result.password]))"))
+        self.given_to_sessions.add(made.password)
+        return made
 
     def last_reset(self):
         """In seconds since 1970. 0: never."""
@@ -282,9 +284,15 @@ class Installation:
     # A run
 
     def logins(self):
-        """Every password of both databases, which the bootstraps were given."""
+        """Every password of both databases, which the bootstraps were given, and of the sessions here."""
         given = dict(line.split("=", 1) for line in self.on.splitlines())
-        return {value for name, value in given.items() if name.endswith("_PASSWORD")} | {self.password, *self.airlock.passwords.values()}
+        return {value for name, value in given.items() if name.endswith("_PASSWORD")} | {self.password, *self.airlock.passwords.values()} | self.given_to_sessions
+
+    def tells_no_password(self):
+        """In all that the controllers of this part logged. The first two are the ones that each of them had itself."""
+        logins, had = self.logins(), {self.airlock.passwords["airlock_controller"], self.password}
+        known = sum(password in self.controller_logs for password in logins)
+        check(f"none of {len(logins)} passwords is in the log of a controller", not known and len(had) == 2 and had <= logins and len(logins) > len(self.given_to_sessions) + 5, known)
 
     def seal(self):
         """Close the load that is open, as an operator does."""
@@ -850,15 +858,14 @@ def the_live_check(there, sessions):
     shim.parent.mkdir()
     shim.write_text(f'#!/bin/sh\nexec docker exec -i -e PGHOST -e PGDATABASE -e PGUSER -e PGPASSWORD -e PGSSLMODE -e PGCHANNELBINDING {there.desktop} psql "$@"\n')
     shim.chmod(0o755)
-    env = {"PGHOST": "tre-postgres.tre-data.svc.cluster.local", "PGDATABASE": "tre", "PGUSER": session.role, "PGPASSWORD": session.password,
-           "PGSSLMODE": "require", "PGCHANNELBINDING": "require", "PATH": f"{shim.parent}:{os.environ['PATH']}"}  # fmt: skip
 
     class InDocker(live_check.Session):
-        def __init__(self):
-            pass
+        def __init__(self, session):
+            self.env = {"PGHOST": "tre-postgres.tre-data.svc.cluster.local", "PGPORT": "5432", "PGDATABASE": "tre", "PGUSER": session.role, "PGPASSWORD": session.password,
+                        "PGSSLMODE": "require", "PGCHANNELBINDING": "require", "PATH": f"{shim.parent}:{os.environ['PATH']}"}  # fmt: skip
 
         def run(self, program, given, timeout=120):
-            done = safe.raw(subprocess.run([sys.executable, "-I", "-c", program], input=json.dumps(given), env=os.environ | env, text=True, capture_output=True, check=True))
+            done = safe.raw(subprocess.run([sys.executable, "-I", "-c", program], input=json.dumps(given), env=os.environ | self.env, text=True, capture_output=True, check=True))
             return json.loads(done.stdout)
 
     def sleep(seconds):
@@ -872,10 +879,33 @@ def the_live_check(there, sessions):
     report._print = lines.append  # Not by way of sys.stdout, which the parts that run beside this one share.
     deployments = [m for m in MANIFESTS if m["kind"] == "Deployment"]
     with mock.patch.object(live_check, "get", lambda *_: deployments), mock.patch.object(live_check, "time", mock.Mock(sleep=sleep, monotonic=time.monotonic)):
-        live_check.check_submission(report, InDocker(), "tre-live-check-0123")
+        live_check.check_submission(report, InDocker(session), "tre-live-check-0123")
     check("live test 3 passes, after it waited for the budget", not report.failures and report.passed > 15 and len([line for line in lines if line.startswith("SKIP (inconclusive")]) == 1, lines)
     there.pass_ended()
     check("and has submitted nothing", (there.waiting(), there.exports()) == (0, exports))
+
+    # What the second session could become, and only that one. None of it is a right that it holds, so the first question has nothing of it.
+    other, wrong = sessions["bob"], "the other session is in its two groups and in no other role, and can become none"
+    reads = "SET ROLE tre_airlock; SELECT count(*) >= 0 FROM airlock.submission"
+    for what, options, to, works in (("a role with every submission", "INHERIT FALSE, SET TRUE", other.role, True), ("one through another role", "INHERIT FALSE, SET TRUE", "between", True),
+                                     ("one that it can only give itself", "INHERIT FALSE, SET FALSE, ADMIN TRUE", other.role, False),
+                                     # tre_airlock may give roles of its own to others, and the question for ADMIN alone finds that. This one has nothing.
+                                     ("a role that has nothing", None, "between", False)):  # fmt: skip
+        there.psql(f"CREATE ROLE between NOLOGIN; GRANT between TO {other.role} WITH INHERIT FALSE, SET TRUE" if to == "between" else "SELECT 1")
+        there.psql(f"GRANT tre_airlock TO {to} WITH {options}" if options else "SELECT 1")
+        report, lines, stopped, budget = live_check.Report(), [], False, there.left()
+        report._print = lines.append
+        try:
+            with mock.patch.object(live_check, "get", lambda *_: deployments):
+                live_check.check_submission(report, InDocker(session), "tre-live-check-0123", "bob", InDocker(other))
+        except live_check.Unsafe:
+            stopped = True
+        status, _ = there.as_session(other, reads)
+        there.psql(f"REVOKE tre_airlock FROM {to}")
+        there.psql("DROP ROLE IF EXISTS between")
+        check(f"{what} stops live test 3 when only the second session can reach it", stopped and report.failures == report.stops == [wrong] and (status == 0) == works, (safe.Plain(report.failures), status))
+        check("after the first session was found right, and before any insert", sum(line.startswith("ok   ") for line in lines) == 6 and there.left() == budget, (len(lines), budget))
+    check("and nothing of that is left", there.psql("SELECT count(*) FROM pg_auth_members WHERE roleid = 'tre_airlock'::regrole") == "0" and there.as_session(other, reads)[0] != 0)
 
 
 def unusual_rows(there, sessions):
@@ -1411,11 +1441,8 @@ def with_a_controller(there, *checks):
         step(there, sessions)
     there.stop_controller()
     log = there.controller_logs
-    logins = there.logins() | {session.password for session in sessions.values()}
     found = [name for name, text in {"code": "CODE-MARKER", "purpose": "PURPOSE-MARKER", "SQL": "SELECT", "text of an error": "connection to server"}.items() if text in log]
     check("no code, purpose, SQL or text of an error is in the controller's log", not found and log.count("taken in") > 5, found)
-    known = sum(password in log for password in logins)
-    check(f"and none of {len(logins)} passwords", not known and there.password in logins and len(logins) > len(sessions) + 5, known)
 
 
 def run(part):
@@ -1433,6 +1460,10 @@ def run(part):
             try:
                 there.start_clients()
                 part(there)
+                # Whichever part had one: all of them collect the log when they remove it.
+                if there.controller_logs or part in WITH_A_CONTROLLER:
+                    check("the log of its controllers is there", there.controller_logs and not there.controllers, len(there.controllers))
+                    there.tells_no_password()
             except Exception:
                 for name in there.controllers:
                     safe.write(f"the end of the log of {name}:", *(f"  {line}" for line in safe.log_lines(there.log(name))))
@@ -1507,6 +1538,7 @@ def the_evidence(there):
     there.cases("evidence")
 
 
+WITH_A_CONTROLLER = intake_and_budget, crashes_and_removals, runs
 PARTS = rights_and_budget, off_and_on, intake_and_budget, crashes_and_removals, loads, runs, controllers, the_evidence
 
 

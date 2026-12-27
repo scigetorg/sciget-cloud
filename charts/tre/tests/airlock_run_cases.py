@@ -60,6 +60,23 @@ class Said(logging.Handler):
         self.lines.append(self.format(record))
 
 
+# What no line of a log may have: the logins that this process has, and both passwords of each run whose roles it made, from the moment at
+# which it made them. So also those of a run whose Job was never asked for or was refused, and of roles that were not even committed.
+LOGINS = {value for name, value in os.environ.items() if name.endswith("_PASSWORD")}
+PASSWORDS = set()
+
+
+def noted(verifier):
+    """Every role of a run is made with the verifier of its password, and nothing else here asks for one."""
+    def made(password, *args, **options):
+        PASSWORDS.add(password)
+        return verifier(password, *args, **options)
+
+    return made
+
+
+airlock_runs.scram_verifier = noted(airlock_runs.scram_verifier)
+
 SAID = Said()
 airlock_runs.log.addHandler(SAID)
 airlock_runs.log.setLevel(logging.INFO)
@@ -1694,6 +1711,14 @@ def failures_say_no_more():
     check(f"no output, SQL or text of an error is in the {len(SAID.lines)} lines that these cases logged", not found and len(SAID.lines) > 5, found)
 
 
+def no_password_is_told():
+    """After all others, in what the code of the controller logged in this process."""
+    text = "\n".join(SAID.lines)
+    known = sum(password in text for password in PASSWORDS | LOGINS)
+    check(f"none of {len(PASSWORDS)} passwords of runs and {len(LOGINS)} logins is in the {len(SAID.lines)} lines that these cases logged",
+          not known and len(PASSWORDS) > 5 and len(LOGINS) == 3 and len(SAID.lines) > 5, (known, len(PASSWORDS), len(LOGINS), len(SAID.lines)))  # fmt: skip
+
+
 def the_real_one():
     """Against the controller of the chart, which runs beside this."""
     on, over = Run(recorded=True), Run(recorded=True)
@@ -1735,9 +1760,9 @@ def the_real_one():
 
 PARTS = {
     "roles": (roles, claims, second_launcher, sweeping, a_run_that_starts_meanwhile, one_that_is_stuck, late_logins, reaping, a_reaper_that_lost_its_connection, the_cadence, dropping,
-              two_reapers, one_role_that_waits),
+              two_reapers, one_role_that_waits, no_password_is_told),
     "controllers": (while_the_records_block, overdue, one_controller, a_handoff_during_a_sweep, a_handoff_before_intake, a_former_holder_that_connects_late,
-                    the_former_connection, a_read_that_hangs, failures_say_no_more),
+                    the_former_connection, a_read_that_hangs, failures_say_no_more, no_password_is_told),
     "evidence": (supported, not_supported, fast_path, bounds, strangers, no_copy, files, single_files, crash),
     "controller": (the_real_one,),
 }  # fmt: skip

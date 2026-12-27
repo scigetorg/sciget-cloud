@@ -164,8 +164,8 @@ class Kubernetes:
     def __init__(self, host, port, account=ACCOUNT):
         self.host, self.port, self.account = host, int(port), account
 
-    def _ask(self, method, path, body=None, accept="application/json", room=MOST_BYTES, absent=None):
-        """The answer, and how many bytes it leaves of this room. NotThere only for a 404 of the form `absent`."""
+    def _ask(self, method, path, body=None, accept="application/json", room=MOST_BYTES, absent=None, good=range(200, 300)):
+        """The answer, and how many bytes it leaves of this room. NotThere only for a 404 of the form `absent`, and `good` has each status of an answer that counts."""
         try:
             connection = http.client.HTTPSConnection(
                 self.host, self.port, timeout=SECONDS, context=ssl.create_default_context(cafile=str(self.account / "ca.crt")))
@@ -182,7 +182,7 @@ class Kubernetes:
                 connection.close()
         except (OSError, http.client.HTTPException, ValueError, RecursionError) as error:
             raise NoAnswer(type(error).__name__) from None
-        if 200 <= status < 300:
+        if status in good:
             return found, room - len(text)
         if status == 404 and absent and fits(found, absent):
             raise NotThere
@@ -207,7 +207,7 @@ class Kubernetes:
         items, following, seen, room = [], "", set(), MOST_BYTES
         while True:
             options = "&".join(filter(None, (query, following and f"continue={in_a_path(following)}")))
-            found, room = self._ask("GET", f"{path}?{options}" if options else path, accept=accept, room=room)
+            found, room = self._ask("GET", f"{path}?{options}" if options else path, accept=accept, room=room, good=(200,))
             # The server writes this where a list of names only is empty. In a part of a list it is none.
             if accept == NAMES_ONLY and not seen and fits(found, {"items": type(None), "metadata": dict}) and not found["metadata"].get("continue"):
                 found["items"] = []

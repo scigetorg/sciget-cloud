@@ -1179,11 +1179,12 @@ Each check prints one of these. The exit status is not 0 when one failed:
 A failure stops no other check, except in these cases:
 
 - **The script finds that something is open that must be closed**, so that a next step could show or send what it must
-  not: a session can read or write submissions or has another right too many there, a run reaches a network or
-  resolves names, a login is let in that must be refused, a log or an event has something of a run, or the log store
-  has something of the airlock. The same holds if the audit log has another address for a run or a session than its pod,
-  which is looked at for each of them as soon as it is known, and if the login of the second session is not one of that user. It then sends
-  nothing more, disrupts nothing, undoes what it did, and ends. **The first line of the result is `STOPPED`** and names
+  not: a session can read or write submissions, has another right too many there or can become another role, a run
+  reaches a network or resolves names, a login is let in that must be refused, a log or an event has something of a
+  run, or the log store has something of the airlock. The same holds if the audit log has another role or another
+  address for a run or a session than its own, which is looked at for each of them as soon as it is known, if a run
+  ends because its login was used from elsewhere and the script did not do that, and if the login of the second
+  session is not one of that user. It then sends nothing more, disrupts nothing, undoes what it did, and ends. **The first line of the result is `STOPPED`** and names
   the check. Close what is open before you run it again. The comment at `Unsafe` in `live_check.py` lists these checks, and says why the others are none.
 - Another check failed before the programs of `--airlock`: nothing is submitted, and these tests are `SKIP`.
 - The user has no session: every check that needs one is `SKIP`.
@@ -1203,7 +1204,11 @@ What the script does in the cluster:
   The password of the session goes there through standard input, and is in no
   argument and no output of the script. With `--slow`, that shell also lists the
   server processes of the session's role.
-- With `--airlock`, both sessions have to show that they can submit and nothing else, before a program is sent as either.
+- With `--airlock`, both sessions must have exactly the rights to submit, be able to become no other role, and
+  pass every check of what must be refused, before a program is sent as either. When the controller is missing or
+  drains at that moment, that is a `FAIL`.
+- With `--airlock` it reads the names of all Secrets, and never their content, and asks the API server for each of
+  them, and for the log of each pod, whether the controller may read it.
 - With the airlock on, it inserts submissions as the session and rolls each back, so
   nothing is submitted. It uses up the budget of all sessions on purpose, and waits until
   the controller has set it back: for up to two minutes nobody can submit. When the

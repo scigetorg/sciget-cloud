@@ -25,7 +25,7 @@ import uuid
 from unittest import mock
 
 import airlock_run_cases as base
-from airlock_run_cases import RECORDS, SAID, check, login, now, one, rows
+from airlock_run_cases import LOGINS, PASSWORDS, RECORDS, SAID, check, login, now, one, rows
 
 # airlock_run_cases.py has made the modules of the chart importable.
 import airlock_controller  # isort: skip
@@ -49,9 +49,6 @@ CUT = "its roles had been closed before, and nothing was collected"
 STEPS = {"template", "jobs", "job", "pods", "create_job", "delete_job"}
 
 people = iter(PEOPLE)
-# Every password that a Job had, and those of the logins that the controller and the hub have themselves.
-passwords = set()
-LOGINS = {value for name, value in os.environ.items() if name.endswith("_PASSWORD")}
 
 
 class Killed(BaseException):
@@ -188,8 +185,9 @@ class Cluster:
 
     def create_job(self, job):
         self.asked += 1
-        annotations = job["spec"]["template"]["metadata"]["annotations"]
-        passwords.update(annotations[f"tre-airlock/{name}-password"] for name in ("reader", "writer"))
+        given = {job["spec"]["template"]["metadata"]["annotations"][f"tre-airlock/{name}-password"] for name in ("reader", "writer")}
+        if len(given) != 2 or not given <= PASSWORDS:
+            raise Broken("the passwords of a Job are not those that were noted when its roles were made")
         self._ask("create_job", lambda: self.arrives(job))
 
     def delete_job(self, name):
@@ -913,10 +911,12 @@ def a_lost_lock():
                     real(records, tre, proof)
 
                 first.executions.start = start
+                before = len(PASSWORDS)
                 error = raised(first.run_once)
                 execution = execution_of(export)
                 check(f"{what}: the pass ends at the proof", isinstance(error, psycopg2.OperationalError) and len(proofs) == number, (type(error).__name__, len(proofs)))
                 check(f"{what}: {'no role' if number == 1 else 'both roles'} and no Job", (roles_ever(execution), cluster.posted) == ([0, 2][number - 1], []), roles_ever(execution))
+                check(f"{what}: the password of each role is noted, without a Job that has it", len(PASSWORDS) - before == [0, 2][number - 1] and not cluster.asked, len(PASSWORDS) - before)
                 if loads:
                     stack.enter_context(load())
                 passes(second)
@@ -986,7 +986,6 @@ def on_its_way(what, control=True):
             check(f"{what}: it is on its way", asked.wait(30))
             check(f"{what}: another controller waits for the lock", not second.run_once() and len(left(execution_of(export))[0]) == 2)
             given = {name.removeprefix("tre-airlock/"): value for name, value in jobs[0]["spec"]["template"]["metadata"]["annotations"].items()}
-            passwords.update((given["reader-password"], given["writer-password"]))
             if control:
                 # Before the roles are closed this login works, so what refuses it later is the close. The evidence of a run counts it.
                 login(given["reader"], given["reader-password"]).close()
@@ -1538,8 +1537,9 @@ def nothing_is_told():
     text = "\n".join(SAID.lines)
     found = [word for word in ("MARKER", "SELECT", "it is down", "Counts by year", "Traceback") if word in text]
     check(f"no code, purpose, SQL or text of an error is in the {len(SAID.lines)} lines that these cases logged", not found and len(SAID.lines) > 5, len(found))
-    forbidden = passwords | LOGINS
-    check(f"and none of {len(forbidden)} passwords", passwords and len(LOGINS) == 3 and not any(password in text for password in forbidden))
+    # Also of the runs that had roles and never a Job.
+    forbidden = PASSWORDS | LOGINS
+    check(f"and none of {len(forbidden)} passwords", len(PASSWORDS) > 1 and len(LOGINS) == 3 and not any(password in text for password in forbidden))
     ends = [line for line in SAID.lines if "run ended" in line]
     check(f"each of {len(ends)} lines about the end of a run has the reason and nothing of the detail",
           ends and all(re.fullmatch(r"INFO run ended: export=[0-9a-f-]{36} execution=[0-9a-f]{32} state=failed reason=[a-z-]+", line) for line in ends), ends[:1])  # fmt: skip

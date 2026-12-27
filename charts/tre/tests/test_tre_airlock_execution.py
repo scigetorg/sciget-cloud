@@ -460,6 +460,23 @@ class KubernetesTest(unittest.TestCase):
             with self.assertRaisesRegex(kubernetes.NoAnswer, "^not a PartialObjectMetadataList as it was asked for$"):
                 self.asked.jobs()
 
+    def test_a_list_with_another_status_than_200(self):
+        """An empty one says that something is not there, and 206 that it is not all of it. Each part by itself has to have 200, and what else succeeds keeps its status."""
+        self.assertIn("is said by a list**: a response with status 200 that is the whole list", CONTRACT)
+        jobs, pods = (self.asked.jobs, names()), (lambda: self.asked.pods(EXECUTION), a_list("PodList"))
+        for number, (call, empty) in enumerate((jobs, pods)):
+            first = (200, json.dumps(empty | {"metadata": {"continue": "1"}}).encode())
+            for status in (201, 202, 203, 206, 226, 299):
+                last = (status, json.dumps(empty).encode())
+                for answers in ([last], [first, last], [(status, first[1]), (200, last[1])]):
+                    with self.subTest(list=number, status=status, parts=len(answers)), self.assertRaisesRegex(kubernetes.NoAnswer, f"^{status} another reason$"):
+                        self.server.answers = answers
+                        call()
+        self.server.answers = []
+        for status, call in ((201, "create"), (202, "create"), (200, "delete"), (202, "delete")):
+            self.answers(status, a_job())
+            self.calls()[call]()
+
     def test_the_limits_are_those_of_the_contract(self):
         for text, value in ((r"with more than (\d+) MiB in all its parts", BYTES // 2**20), (r"with more than (\d+) items", ITEMS), (r"whose (\d+)th part says", PARTS),
                             (r"on a connection of its own, with (\d+) seconds for the connection", SECONDS)):  # fmt: skip

@@ -502,6 +502,15 @@ SELECT json_agg(thing || ' ' || p) FROM held
 # docs/tre-airlock.md, "The table". The identity column is not among them.
 SUBMITTER_RIGHTS = {"schema USAGE", *(f"submission.{column} INSERT" for column in ("entrypoint", "purpose", "code"))}
 
+# Every other role that this login is in or can become, directly or through others. A right that it has only after SET ROLE
+# is in no answer of the query above, and with ADMIN it could give itself the way there. So all three are asked for.
+ROLES_IN_REACH = """
+SELECT json_agg(rolname || ' ' || p) FROM pg_roles, unnest(ARRAY['MEMBER', 'SET', 'MEMBER WITH ADMIN OPTION']) p
+WHERE rolname <> current_user AND pg_has_role(oid, p)
+""".strip()
+# docs/tre-hub.md, "Data access and audit": the two groups of a session, and SET ROLE to neither.
+SUBMITTER_ROLES = {"tre_reader MEMBER", "tre_submitter MEMBER"}
+
 
 # ------------------------------------------------------------------- Reporting
 
@@ -521,11 +530,13 @@ class Unsafe(Exception):
     the login of a live session, could be read, changed or sent on by somebody who must not:
 
     - test 3: a session that submits, which are both with --airlock, has a right in the schema `airlock` that it must not
-      have, or something works, or cannot be seen to be refused, that must be refused. Then it may read or change the
+      have, or is in another role than its two groups or can become one, or something works, or cannot be seen to be
+      refused, that must be refused. Then it may read or change the
       programs of others. Or the login of the second one is not that of its user, on the same database. Then none of this
       says anything about what is sent as that user.
     - test 4: a run reaches something else than its database, or a name resolves. Then a program can send on what it has.
-    - test 5: the audit log has another address for a run or a session than its pod. Then the evidence shows nothing.
+    - test 5: the audit log has another role or another address for a run or a session than its own, or the controller found one
+      for a run whose login these tests did not use. Then the evidence shows nothing, and somebody else may have a login.
     - test 6: a wrong password for the role of a run is not seen to be refused. Then its login is no protection.
     - test 7: something of a run is in the log of its container, in an event or in the log store.
 
@@ -1778,16 +1789,20 @@ def until_the_budget_is_back(session, insert, began):
 
 
 def check_rights_to_submit(report, session, whose):
-    what = f"{whose} may insert three columns of airlock.submission, and has no other right in the schema"
-    [rights] = session.sql(AIRLOCK_RIGHTS)
-    with report.trying(what):
-        try:
-            held = set(json.loads(rights["out"] or "null") or ())
-        except ValueError:
-            raise CannotCheck(f"the answer is no list: {about(rights)}") from None
-        report.check(what, rights["status"] == 0 and held == SUBMITTER_RIGHTS,
-                     f"{about(rights)}, {len(held - SUBMITTER_RIGHTS)} rights too many and {len(SUBMITTER_RIGHTS - held)} too few; a session has the right to submit when it was started after the airlock was turned on",
-                     unsafe=bool(held - SUBMITTER_RIGHTS))  # fmt: skip
+    """What it holds now, and then what it could get by becoming another role."""
+    for what, question, expected in (
+        (f"{whose} may insert three columns of airlock.submission, and has no other right in the schema", AIRLOCK_RIGHTS, SUBMITTER_RIGHTS),
+        (f"{whose} is in its two groups and in no other role, and can become none", ROLES_IN_REACH, SUBMITTER_ROLES),
+    ):
+        [answer] = session.sql(question)
+        with report.trying(what):
+            try:
+                held = set(json.loads(answer["out"] or "null") or ())
+            except (ValueError, TypeError):
+                raise CannotCheck(f"the answer is no list: {about(answer)}") from None
+            report.check(what, answer["status"] == 0 and held == expected,
+                         f"{about(answer)}, {len(held - expected)} too many and {len(expected - held)} too few; a session has the right to submit when it was started after the airlock was turned on",
+                         unsafe=bool(held - expected))  # fmt: skip
 
 
 def check_refusals(report, session, whose, refused):
@@ -1802,13 +1817,21 @@ def check_submission(report, session, marker, user=None, other=None):
     """Test 3 of docs/tre-airlock.md. Every insert is rolled back, so nothing is submitted, but each counts for the budget.
 
     `other` is the second session that is to submit programs, that of `user`. What it may do is looked at in the same way before anything is
-    submitted as either of them. The budget is one for all of them.
+    submitted as either of them. The budget is one for all of them. Then nothing here may be skipped: a controller that is gone or drains at
+    this moment is a failure, also when it is back a little later.
+
+    Returns whether each session was asked for all its rights and for everything that must be refused. Only what comes after the last of
+    these says so. Whether the answers were right is in the report.
     """
     controller = airlock_controller()
+    drain = [entry.get("value") for entry in (controller or {}).get("env") or [] if entry["name"] == "AIRLOCK_DRAIN"]
+    if other:
+        report.check("the airlock is on and does not drain when both sessions are looked at", controller and drain == ["false"],
+                     "the controller is told something else" if controller else "there is no controller")  # fmt: skip
     if not controller:
-        report.skip("the session can submit to the airlock, and nothing else there", "the airlock is off")
-        return
-    drain = [entry.get("value") for entry in controller.get("env") or [] if entry["name"] == "AIRLOCK_DRAIN"]
+        if not other:
+            report.skip("the session can submit to the airlock, and nothing else there", "the airlock is off")
+        return False
     known = report.check("the controller is told once whether to drain", drain in (["true"], ["false"]), f"{len(drain)} times, or to do something else")
 
     submitters = {"the session": session}
@@ -1851,7 +1874,13 @@ def check_submission(report, session, marker, user=None, other=None):
             report.skip(f"refused: {whose} may not {what}", why)
         report.skip("the session inserts into airlock.submission", why)
         report.skip("the budget of submissions is used up, and is back within two minutes", why)
-        return
+        return False
+    use_up_the_budget(report, session, insert, f"INSERT INTO airlock.submission ({columns}) SELECT {values} FROM generate_series(1, {BUDGET})")
+    return True
+
+
+def use_up_the_budget(report, session, insert, use_up):
+    """What a session may do, as one of them: the budget is that of all sessions together."""
     outcome, answer = try_to_submit(session, insert)
     works = outcome == INSERTED
     if outcome == SPENT:
@@ -1861,7 +1890,6 @@ def check_submission(report, session, marker, user=None, other=None):
         said = about(answer)
     if not report.check("the session inserts into airlock.submission", works, said):
         return
-    use_up = f"INSERT INTO airlock.submission ({columns}) SELECT {values} FROM generate_series(1, {BUDGET})"
     for _ in range(3):  # It can be set back between the two.
         undone, batch = try_to_submit(session, use_up)
         began = time.monotonic()
@@ -2028,10 +2056,15 @@ def still_ready(report, prepared):
         live_airlock.still_ready(report, *prepared)
 
 
-def run_airlock(report, args, airlock, sessions):
-    """They come last: one of them ends the connections of every session. And only when all before them is as it should be."""
+def run_airlock(report, args, looked_at, airlock, sessions):
+    """They come last: one of them ends the connections of every session. And only when all before them is as it should be.
+
+    `looked_at`: whether `check_submission` came to its end with both sessions. That something was not asked is no failure by itself.
+    """
     import live_airlock
 
+    if not looked_at:
+        report.check("what both sessions may do was looked at before a program is submitted", False)
     if report.failures:
         report.skip("the tests of --airlock that run programs", "a check before them failed, so nothing is submitted")
         return
@@ -2119,7 +2152,12 @@ def main():
 
 def run_checks(report, args, session, prepared, config, pods, marker):
     """All of them, in their order. Ends early with Unsafe, or with a signal."""
-    limits = config["session"]["database"]
+    limits, looked_at = config["session"]["database"], []
+
+    def test_3():
+        still_ready(report, prepared)
+        looked_at.append(check_submission(report, session, marker, args.airlock, prepared[1][args.airlock] if prepared else None))
+
     with report.section("Gate and login (test 1)"):
         check_gate(report, args.host, args.user)
     with report.section("Network policies and images"):
@@ -2130,8 +2168,7 @@ def run_checks(report, args, session, prepared, config, pods, marker):
         "Network from inside the session (tests 2 and 3)": lambda: check_network(report, session, args.host, pods),
         "Credentials, stream and routes (tests 3, 4 and 5)": lambda: check_inside(report, session, marker),
         "Database (test 6)": lambda: check_database(report, session, args.user, limits, marker),
-        "Submission to the airlock (test 3 of docs/tre-airlock.md)": lambda: (still_ready(report, prepared), check_submission(
-            report, session, marker, args.airlock, prepared[1][args.airlock] if prepared else None)),
+        "Submission to the airlock (test 3 of docs/tre-airlock.md)": test_3,
         "The password in the logs (test 6)": lambda: check_password(report, session, args.user),
         "Workspace (test 8)": lambda: check_storage(report, session, args.user, config["storageClassName"], marker),
         "Statement limit (test 6)": lambda: check_time_limit(report, session, limits, marker),
@@ -2147,7 +2184,7 @@ def run_checks(report, args, session, prepared, config, pods, marker):
 
     if prepared:
         try:
-            run_airlock(report, args, *prepared)
+            run_airlock(report, args, looked_at == [True], *prepared)
         except SystemExit:
             # A signal. What was undone before this gets here says itself what is left.
             report.check("the tests of the airlock ran to their end", False, "they were stopped")

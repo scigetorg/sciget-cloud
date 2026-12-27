@@ -102,6 +102,9 @@ class Airlock(live_airlock.Airlock):
         # When something is written to the log store that must not be there, and which queries find it.
         self.leaks, self.store_takes = [], 0
         self.answered, self.names, self.database, self.changed_address = {}, {}, "open", None  # What the probe and the database see.
+        # What somebody gave the controller beside the Role of the chart: a function of (verb, resource/part, namespace, name). The Secrets that there are.
+        self.granted = lambda *_: False
+        self.secrets_there = [("tre", "tre-secrets"), ("tre-data", "tre-data-secrets"), ("tre-airlock", "tre-airlock-secrets"), ("another", "x")]
         self.ends, self.asked = {}, {}  # {the program: (reason, detail)} in place of what it should be; {marker: the pod of the session}
         self.calls = []
         # Where a test makes it break: the seconds that a statement goes on after its pod, and what becomes of a login.
@@ -221,7 +224,7 @@ class Airlock(live_airlock.Airlock):
         self.job_is_there(f"job-{execution}", f"run-{execution}")
         self.roles[role] = [password, True]
         run |= {"state": "running", "job_uid": f"job-{execution}", "pod_uid": f"pod-{execution}", "claims": 1, "starts": 1, "pod": pod, "generation": len(self.generations),
-                "began": self.cluster.clock, "address": self.changed_address or address}  # fmt: skip
+                "began": self.cluster.clock, "role": role, "address": self.changed_address or address}  # fmt: skip
         said, what = run["said"], run["what"]
         said["started"] = None
         if what == "LISTENS":
@@ -251,7 +254,7 @@ class Airlock(live_airlock.Airlock):
         live_airlock.program(export.marker, export.key, body, given)
         self.exports[export.marker] = {"state": "sent", "execution": None, "reason": None, "detail": None, "job_uid": None, "pod_uid": None, "generation": None, "marker": export.marker,
                                        "what": PROGRAMS[body], "given": given, "said": {}, "claims": 0, "collections": 0, "outputs": 0, "starts": 0, "person": export.person,
-                                       "ended": False, "late": False, "foreign": False, "finishing": False, "message": ""}  # fmt: skip
+                                       "ended": False, "late": False, "foreign": False, "finishing": False, "message": "", "from": {}}  # fmt: skip
 
     def exports_left(self, person):
         return 10 - self.used_exports.get(person, 0)
@@ -288,10 +291,11 @@ class Airlock(live_airlock.Airlock):
         self.is_there()
         return self.of(execution)["claims"], self.of(execution)["collections"]
 
-    def said(self, export, what, since=None):
+    def said(self, export, since=None):
+        """Each marker has the role and the address of its own connection. `from` has those that are not the ones of the run: {marker: (role, address)}."""
         self.is_there()
         run = self.exports[export.marker]
-        return [(run["address"], run["said"][what])] if what in run["said"] else []
+        return [(what, *run["from"].get(what, (run["role"], run["address"])), found) for what, found in run["said"].items()]
 
     def clients_of(self, marker):
         return {{"jupyter-alice": (fake_cluster.ROLE, fake_cluster.SESSION_IP), "jupyter-bob": (SECOND_ROLE, SECOND_IP)}[self.asked[marker]]}
@@ -459,10 +463,22 @@ class Airlock(live_airlock.Airlock):
     def as_controller(self, *args):
         who, namespace = live_airlock.CONTROLLER, args[args.index("-n") + 1]
         verb, resource = {"logs": ("get", "pods/log"), "exec": ("create", "pods/exec")}.get(args[0]) or ("list" if args[1] == "secrets" else "get", "secrets")
-        return (0, "") if may(who, verb, resource, namespace) else (1, forbidden(who, verb, resource, namespace))
+        name = {"logs": args[3], "exec": args[3], "get": args[2] if args[1] == "secret" else None}[args[0]]
+        # A client of today sends an exec as a GET, and an older one as a POST. This one is the older one.
+        return (0, "") if self.has_right(verb, resource, namespace, name) else (1, forbidden(who, verb, resource, namespace))
 
-    def may(self, verb, resource, part, namespace):
-        return may(live_airlock.CONTROLLER, verb, f"{resource}/{part}", namespace)
+    def has_right(self, verb, resource, namespace, name):
+        return may(live_airlock.CONTROLLER, verb, resource, namespace, name) or self.granted(verb, resource, namespace, name)
+
+    def allowed(self, questions):
+        assert self.has_right(live_airlock.NEEDED[0], "podtemplates", "tre-run", "tre-run")
+        return [question for question in questions for verb, resource, part, namespace, name in [question] if self.has_right(verb, f"{resource}/{part}".rstrip("/"), namespace, name)]
+
+    def secret_names(self):
+        return list(self.secrets_there)
+
+    def pods(self):
+        return [*self.cluster.objects["pods"], *self.pods_there]
 
     def creates(self, manifest, *who):
         """As the API server decides: the right, the policies, the service account of a pod, the quota."""
@@ -571,19 +587,46 @@ def no_op(name):
 
 def says(what, change):
     """What a program of this says is something else."""
-    return instead("said", lambda said, _, asked, *__: [(address, change(found)) for address, found in said] if asked == what else said)
+    return instead("said", lambda said, *_: [(name, role, address, change(found) if name == what else found) for name, role, address, found in said])
 
 
-def the_second(name, change, *match):
-    """Only the second time that somebody asks for this and there is an answer."""
+def comes_from(program, marker, role=None, address=None, number=None):
+    """This one marker of the runs of this program has another role, or another address. With `number` only that of the so manieth run of this program."""
+    def apply(airlock):
+        before, runs = airlock.start, []
+
+        def start(run):
+            before(run)
+            if run["what"] == program:
+                runs.append(run)
+                if number in (None, len(runs)):
+                    run["from"][marker] = role(airlock, run) if callable(role) else role or run["role"], address or run["address"]
+
+        airlock.start = start
+
+    return apply
+
+
+def of_another_run(airlock, run):
+    """The reader of an execution that there is, or was, and that is not this one. The first run has none before it."""
+    return next((other["role"] for other in airlock.exports.values() if other["execution"] and other is not run), "tre_r_" + "0" * 32)
+
+
+def granted(which):
+    """The controller has this right as well: a function of (verb, resource/part, namespace, name)."""
+    return value(granted=which)
+
+
+def the_second(name, change, counts):
+    """Only of the second export for which there is an answer that counts."""
     def apply(airlock):
         before, seen = getattr(airlock, name), []
 
         def answers(*args, **options):
             found = before(*args, **options)
-            if found and args[1:2] == match and args[0] not in seen:
+            if counts(found) and args[0] not in seen:
                 seen.append(args[0])
-            return change(found) if len(seen) == 2 and args[0] == seen[1] and args[1:2] == match else found
+            return change(found) if len(seen) == 2 and args[0] == seen[1] else found
 
         setattr(airlock, name, answers)
 
@@ -690,6 +733,8 @@ def is_off(airlock):
 
 
 NO_EXEC = "it has neither of the two rights that a server can ask for before an exec"
+NO_LOG = "nor the right to read the log of any pod there is, by its name"
+NO_SECRET = "nor get, list or watch any Secret there is, by its name"
 COLLECTOR, RUN = TEMPLATE["spec"]["containers"][0], TEMPLATE["spec"]["initContainers"][0]
 ELSE = "Error from server (NotFound): not found"
 EVERY_RUN = "every run was in the audit log with exactly the address of its pod"
@@ -723,8 +768,32 @@ BROKEN = {
     "only of a run that ends by itself": (elsewhere("ANOTHER_LOGIN"), EVERY_RUN),
     "only of the run with a new password": (elsewhere("NEW_PASSWORD"), EVERY_RUN),
     "only of the one that prints": (elsewhere("NOISE"), EVERY_RUN),
-    "only of one more connection of a run": (instead("said", lambda said, _, what, *__: said + [("192.0.2.9", None)] if said and what == "listens" else said), EVERY_RUN),
-    "only of what a run says later": (instead("said", lambda said, _, what, *__: [("192.0.2.9", found) for _, found in said] if what == "was told" else said), EVERY_RUN),
+    "only of one more connection of a run": (instead("said", lambda said, *_: said + [(*said[-1][:2], "192.0.2.9", None)] if said and said[-1][0] == "listens" else said), EVERY_RUN),
+    "only of what a run says later": (comes_from("PROBES", "was told", address="192.0.2.9"), EVERY_RUN),
+    # Each of these has only one marker that is not right, and the others of that run are.
+    "only of the first word of the neighbour": (comes_from("LISTENS", "started", address="192.0.2.9"), EVERY_RUN),
+    "only of the first word of the probe": (comes_from("PROBES", "started", address="192.0.2.9"), EVERY_RUN),
+    "only of the first word of a run that logs in as a session": (comes_from("ANOTHER_LOGIN", "started", address="192.0.2.9", number=1), EVERY_RUN),
+    "only of the first word of a run that logs in as a run": (comes_from("ANOTHER_LOGIN", "started", address="192.0.2.9", number=2), EVERY_RUN),
+    "only of the first word before a new password": (comes_from("NEW_PASSWORD", "started", address="192.0.2.9"), EVERY_RUN),
+    "only of the first word of the one that prints": (comes_from("NOISE", "started", address="192.0.2.9"), EVERY_RUN),
+    "only the role of the first word of the neighbour": (comes_from("LISTENS", "started", of_another_run), EVERY_RUN),
+    "only the role of what the neighbour says": (comes_from("LISTENS", "listens", of_another_run), EVERY_RUN),
+    "only the role of the probe": (comes_from("PROBES", "probed", of_another_run), EVERY_RUN),
+    "only the role of the probe is that of a session": (comes_from("PROBES", "probed", fake_cluster.ROLE), EVERY_RUN),
+    "only the role of a run that logs in as a session": (comes_from("ANOTHER_LOGIN", "logged in", of_another_run, number=1), EVERY_RUN),
+    "only the role of a run that logs in as a run": (comes_from("ANOTHER_LOGIN", "logged in", of_another_run, number=2), EVERY_RUN),
+    "only the role of a later run": (comes_from("WAITS", "started", of_another_run), EVERY_RUN),
+    "the first word of a run is not there": (instead("said", lambda said, *_: [each for each in said if each[0] != "started"] if any(each[0] == "listens" for each in said) else said), EVERY_RUN),
+    # Its markers are right, and the evidence has something that none of them shows.
+    "the controller finds the probe elsewhere": (ends("PROBES", "evidence", live_airlock.OTHER_ADDRESS), EVERY_RUN),
+    "the controller finds a run elsewhere that logs in": (ends("ANOTHER_LOGIN", "evidence", live_airlock.OTHER_ADDRESS), EVERY_RUN),
+    "the controller finds the probe elsewhere, before it says anything": (in_each_pass(lambda airlock: [
+        (run["said"].clear(), airlock.finish(run, "evidence", live_airlock.OTHER_ADDRESS)) for run in airlock.exports.values() if run["what"] == "PROBES" and run["state"] == "running"]), EVERY_RUN),
+    "the controller finds the neighbour elsewhere, too early": (in_each_pass(lambda airlock: [
+        run.update(ended=True, collections=1, foreign=True) for run in airlock.exports.values() if run["what"] == "LISTENS" and run["execution"] and any(
+            other["what"] == "ANOTHER_LOGIN" for other in airlock.exports.values())]), EVERY_RUN),
+    "the controller finds a later run elsewhere": (ends("WAITS", "evidence", live_airlock.OTHER_ADDRESS), EVERY_RUN),
     "of the first session": (instead("clients_of", lambda found, _: {(fake_cluster.ROLE, "192.0.2.9")} if found == {(fake_cluster.ROLE, fake_cluster.SESSION_IP)} else found), FIRST_SESSION),
     "one more of the second session": (instead("clients_of", lambda found, _: found | {(SECOND_ROLE, "192.0.2.9")} if (SECOND_ROLE, SECOND_IP) in found else found), SECOND_SESSION),
     "another role of the second session": (instead("clients_of", lambda found, _: {(fake_cluster.ROLE, SECOND_IP)} if (SECOND_ROLE, SECOND_IP) in found else found), SECOND_SESSION),
@@ -732,10 +801,10 @@ BROKEN = {
     "one of them failed for another reason": (value(refusal=lambda answer, number: answer | {"error": "could not connect"} if number == 7 else answer), "fifty wrong passwords for its role are refused, each for that reason"),
     "a refusal with a good status": (value(refusal=lambda answer, number: answer | {"status": 0}), "fifty wrong passwords for its role are refused, each for that reason"),
     "wrong passwords end a run": (ends("PROBES", "evidence", "a record is missing"), "they change nothing: the run goes on to where the check will be"),
-    "a run that logs in says nothing": (instead("said", lambda said, _, what, *__: [] if what == "logged in" else said), "a run can log in as a live session"),
+    "a run that logs in says nothing": (instead("said", lambda said, *_: [each for each in said if each[0] != "logged in"]), "a run can log in as a live session"),
     "the login did not work": (says("logged in", lambda _: [2, False]), "a run can log in as a live session"),
     "a run that logs in as a session passes": (ends("ANOTHER_LOGIN", "system", live_airlock.NO_CHECK), "and fails with evidence: it logged in as a live session"),
-    "the login of the other run did not work": (the_second("said", lambda said: [(address, [2, False]) for address, _ in said], "logged in"), "a run can log in as another run"),
+    "the login of the other run did not work": (the_second("said", lambda said: [(*each[:3], [2, False]) if each[0] == "logged in" else each for each in said], lambda said: any(each[0] == "logged in" for each in said)), "a run can log in as another run"),
     "the refusal of the second is about something else": (in_each_pass(lambda airlock: [run.update(detail="a record is missing") for run in [
         run for run in airlock.exports.values() if run["what"] == "ANOTHER_LOGIN" and run["state"] == "failed"][1:]]), "and fails with evidence: it logged in as another run"),
     "the run whose login was used passes": (ends("LISTENS", "system", live_airlock.NO_CHECK), "the run whose login another one used fails with evidence as well"),
@@ -751,8 +820,14 @@ BROKEN = {
     "a log is not there": (lets(("logs",), (1, ELSE)), "refused: the controller may not read the log of a run"),
     "a command can be run": (lets(("exec",)), "refused: the controller may not run a command in a run"),
     # The attempt itself is refused for the other one of the two.
-    "it may create an exec and not get one": (instead("may", lambda _, verb, resource, part, __: (verb, resource, part) == ("create", "pods", "exec")), NO_EXEC),
-    "it may get an exec and not create one": (instead("may", lambda _, verb, resource, part, __: (verb, resource, part) == ("get", "pods", "exec")), NO_EXEC),
+    "it may get an exec and not create one": (granted(lambda *right: right[:3] == ("get", "pods/exec", "tre-run")), NO_EXEC),
+    "it may get an exec into this pod only": (granted(lambda verb, resource, _, name: (verb, resource) == ("get", "pods/exec") and str(name).startswith("run-")), NO_EXEC),
+    "it may create an exec into this pod only": (lambda airlock: (granted(lambda verb, resource, _, name: (verb, resource) == ("create", "pods/exec") and str(name).startswith("run-"))(airlock), lets(
+        ("exec",), (1, forbidden(live_airlock.CONTROLLER, "get", "pods/exec", "tre-run")))(airlock)), NO_EXEC),
+    "it may read the log of one other pod": (granted(lambda *right: right == ("get", "pods/log", "tre-data", "tre-postgres-0")), NO_LOG),
+    "it may get one Secret": (granted(lambda *right: right == ("get", "secrets", "tre-data", "tre-data-secrets")), NO_SECRET),
+    "it may list one Secret": (granted(lambda *right: right == ("list", "secrets", "tre", "tre-secrets")), NO_SECRET),
+    "it may watch one Secret": (granted(lambda *right: right == ("watch", "secrets", "another", "x")), NO_SECRET),
     "the last statement goes on for long": (value(lingers=125), "its last statement has ended within two minutes after the limit"),
     "the role can still log in": (value(stays_open=True), "its role cannot log in with the login that worked before"),
     "nothing was written for the end": (runs_have("NOISE", message=""), "its termination message is in the status of its pod"),
@@ -820,7 +895,7 @@ OFF = {
     "only the last run has another address": (elsewhere("WAITS", lambda airlock: len(airlock.exports) == 12), EVERY_RUN),
     "a pod is refused while the airlock is on": (no_reason(lambda manifest, who: manifest["kind"] == "Pod" and not who), "a pod equal to the template is admitted while the airlock is on"),
     "and a Job": (no_reason(lambda manifest, who: manifest["kind"] == "Job" and not who), "a Job equal to the template is admitted while the airlock is on"),
-    "it had started twice already": (instead("said", lambda said, _, what, *since: said * 2 if any(since) and what == "started" else said), "its program has started once before the first sync"),
+    "it had started twice already": (instead("said", lambda said, _, since=None: said + [each for each in said if each[0] == "started"] if since else said), "its program has started once before the first sync"),
     "a pod is admitted while it drains": (admits_when("Pod", is_draining), "refused while it drains: a pod equal to the template"),
     "a pod is refused for want of an account while it drains": (instead("creates", lambda said, manifest, *who: (False, 'serviceaccount "tre-run" not found') if manifest["kind"] == "Pod" else said, is_draining),
                                                                  "refused while it drains: a pod equal to the template"),
@@ -837,12 +912,12 @@ OFF = {
     "default-deny goes": (instead("policies", lambda found: found - {"default-deny"}, is_off), "default-deny and the quota of zero stay"),
     "the quota goes": (instead("quota", lambda found: (("4", "20"), found[1]), is_off), "default-deny and the quota of zero stay"),
     "a policy of the admission goes": (instead("admission_that_is_gone", lambda _: ["validatingadmissionpolicies tre-run-pods"]), "both admission policies, their bindings and the PodTemplate stay as they were"),
-    "a program starts again when it is off": (instead("said", lambda said, _, what, *since: said * 2 if what == "started" else said, is_off), "nothing of it started a second time"),
+    "a program starts again when it is off": (instead("said", lambda said, *_: said + [each for each in said if each[0] == "started"], is_off), "nothing of it started a second time"),
 }
 # Of BROKEN, those after which nothing more may be sent: the programs, and the logins in them, would not be safe any more. live_check.Unsafe says why the others are not.
 UNSAFE = {
     *(f"{who} answers" for who in ("the internet", "the Kubernetes API", "the hub", "a session", "another run", "Loki")), "the metadata answer", "the records answer", "a name resolves",
-    "the database sees another address of every run", *(what for what, (_, name) in BROKEN.items() if what.startswith("only of ") and name == EVERY_RUN),
+    *(what for what, (_, name) in BROKEN.items() if name == EVERY_RUN),
     "of the first session", "one more of the second session", "another role of the second session",
     "a wrong password is let in", "one of them failed for another reason", "a refusal with a good status",
     "a log has a line", "an event has what was printed", "Loki has a line of tre-run", "Loki has what was printed",
@@ -898,6 +973,8 @@ SECRETS = ("PLAINTEXT", "until_told", "subprocess")
 class LiveAirlockTest(unittest.TestCase):
     def another(self, airlock, name, *_):
         self.others.append((name, airlock.synced, airlock.calls))
+        # Both sessions were looked at. SubmitterTest has what that is.
+        return name == "check_submission"
 
     def check(self, change=lambda airlock: None, *options, second_person=SECOND):
         """(exit status, the lines, the airlock). Without the cluster's other checks, which test_tre_live_check.py has: `others` has those that began."""
@@ -964,6 +1041,15 @@ class LiveAirlockTest(unittest.TestCase):
         known = {given[f"tre-airlock/{whose}-password"] for given in annotations for whose in ("reader", "writer")} | {fake_cluster.PASSWORD, SECOND_PASSWORD}
         self.assertGreater(len(annotations), 8)
         self.assertEqual(len(known - reports[0].secrets), 0)
+        # As they stand in the code of a submission: in base64, in which nothing finds the password itself.
+        given = [run["given"] for run in airlock.exports.values() if run["what"] in ("ANOTHER_LOGIN", "NEW_PASSWORD")]
+        lines = [base64.b64encode(each).decode() for each in given]
+        self.assertEqual((len(given), all(16 < len(line) <= 150 for line in lines)), (3, True))
+        self.assertEqual(sum(line in reports[0].secrets for line in lines), 3)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            for line in lines:
+                reports[0]._print(f'x "{line}" y')
+        self.assertTrue(out.getvalue() == 'x "[password]" y\n' * 3)
 
     def test_each_way_to_break_it_is_a_failure(self):
         for ways, options in ((BROKEN, ()), (OFF, ("--turn-off",))):
@@ -981,7 +1067,13 @@ class LiveAirlockTest(unittest.TestCase):
         # After how many submissions, where only one address is wrong: the one of this run, and none after it.
         after = {"of the first session": 0, "one more of the second session": 0, "another role of the second session": 0, "the database sees another address of every run": 1,
                  "only of the neighbour that listens": 1, "only of one more connection of a run": 1, "only of the probe": 2, "only of what a run says later": 2, "only of a run that ends by itself": 3,
-                 "only of the run with a new password": 5, "only of the one that prints": 6, "only of a later run": 7, "only the last run has another address": 12}  # fmt: skip
+                 "only of the run with a new password": 5, "only of the one that prints": 6, "only of a later run": 7, "only the last run has another address": 12,
+                 "only of the first word of the neighbour": 1, "only the role of the first word of the neighbour": 1, "only the role of what the neighbour says": 1, "the first word of a run is not there": 1,
+                 "only of the first word of the probe": 2, "only the role of the probe": 2, "only the role of the probe is that of a session": 2, "the controller finds the probe elsewhere": 2,
+                 "the controller finds the probe elsewhere, before it says anything": 2,
+                 "only of the first word of a run that logs in as a session": 3, "only the role of a run that logs in as a session": 3, "the controller finds a run elsewhere that logs in": 3,
+                 "the controller finds the neighbour elsewhere, too early": 3, "only of the first word of a run that logs in as a run": 4, "only the role of a run that logs in as a run": 4,
+                 "only of the first word before a new password": 5, "only of the first word of the one that prints": 6, "only the role of a later run": 7, "the controller finds a later run elsewhere": 7}  # fmt: skip
         self.assertEqual(after.keys(), {what for what, (_, name) in (BROKEN | OFF).items() if name in (EVERY_RUN, FIRST_SESSION, SECOND_SESSION)})
         for what in sorted(UNSAFE | UNSAFE_OFF):
             change, name = (BROKEN | OFF)[what]
@@ -1024,10 +1116,14 @@ class LiveAirlockTest(unittest.TestCase):
             report = live_check.Report()
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 fails(report)
-                real(report, mock.Mock(turn_off=False), None, {})
+                real(report, mock.Mock(turn_off=False), True, None, {})
                 self.assertEqual((begun, report.skipped), ([], 1))
-                real(live_check.Report(), mock.Mock(turn_off=False), None, {})
-            self.assertEqual(begun, [1])
+                real(live_check.Report(), mock.Mock(turn_off=False), True, None, {})
+                self.assertEqual(begun, [1])
+                # Nothing failed, and what comes first did not come to its end.
+                report = live_check.Report()
+                real(report, mock.Mock(turn_off=False), False, None, {})
+            self.assertEqual((begun, report.failures), ([1], ["what both sessions may do was looked at before a program is submitted"]))
         self.assertTrue("SKIP (a check before them failed, so nothing is submitted)" in out.getvalue())
 
     def test_nothing_begins_in_another_state(self):
@@ -1414,6 +1510,7 @@ class SubmitterTest(unittest.TestCase):
         for who in ("the session", "the other session"):
             self.assertEqual(sum(line.startswith(f"ok   refused: {who} may not ") for line in lines), 13)
             self.assertEqual(lines.count(f"ok   {who} may insert three columns of airlock.submission, and has no other right in the schema"), 1)
+            self.assertEqual(lines.count(f"ok   {who} is in its two groups and in no other role, and can become none"), 1)
         # The budget is that of all sessions together, so it is used up once.
         self.assertEqual(sum("generate_series" in text and "airlock.submission" in text for text in cluster.statements), 1)
 
@@ -1421,14 +1518,22 @@ class SubmitterTest(unittest.TestCase):
         """Either of them, and only that one."""
         reads = {"FROM airlock.submission": {"out": f"{self.CODE}\n{self.CODE}", "error": f"NOTICE:  00000: {self.CODE}"}}
         may_read = {"WITH things": {"out": json.dumps(["schema USAGE", *(f"submission.{column} INSERT" for column in ("entrypoint", "purpose", "code")), "submission SELECT"])}}
+
+        def reaches(*more):
+            return {"pg_has_role": {"out": json.dumps(["tre_reader MEMBER", "tre_submitter MEMBER", *more])}}
+
+        # What it holds now is as it should be, and SET ROLE to the roles below is refused.
+        becomes, is_in, may_give = reaches("tre_airlock MEMBER", "tre_airlock SET"), reaches("x MEMBER"), reaches("tre_submitter MEMBER WITH ADMIN OPTION")
         for pod, who in (("jupyter-alice", "the session"), ("jupyter-bob", "the other session")):
-            for answers, name in ((reads, f"refused: {who} may not read the submissions"), (may_read, f"{who} may insert three columns of airlock.submission, and has no other right in the schema")):
-                with self.subTest(who=who, name=name):
+            others = f"{who} is in its two groups and in no other role, and can become none"
+            for number, (answers, name) in enumerate(((reads, f"refused: {who} may not read the submissions"), (may_read, f"{who} may insert three columns of airlock.submission, and has no other right in the schema"),
+                                                      (becomes, others), (is_in, others), (may_give, others))):  # fmt: skip
+                with self.subTest(who=who, number=number):
                     status, lines, cluster, programs, later = self.check(lambda cluster: cluster.answers_of.update({pod: answers}))  # noqa: B023
                     # Nothing comes after it: no insert that could change the budget, no other section and no program.
                     self.assertEqual((status, programs, later), (1, 0, 0))
                     self.assertFalse(any("INSERT INTO airlock." in text or "reset_budget()" in text for text in cluster.statements))
-                    if answers is may_read:
+                    if answers is not reads:
                         self.assertFalse(any("airlock.submission" in text for text in cluster.statements))
                     self.assertEqual(lines[lines.index("The checks end here.") + 1], STOPPED + name)
                     self.assertEqual(sum(line.startswith("STOPPED") for line in lines), 1)
@@ -1452,6 +1557,44 @@ class SubmitterTest(unittest.TestCase):
 
         status, lines, _, programs, _ = self.check(elsewhere)
         self.assertEqual((status, programs, lines[lines.index("The checks end here.") + 1]), (1, 0, STOPPED + name))
+
+    def test_a_controller_that_is_away_for_a_moment(self):
+        """At the one look of test 3, and there before and after it. Nobody has asked then what the sessions may do, so no program is sent."""
+        name = "the airlock is on and does not drain when both sessions are looked at"
+        real = live_check.check_submission
+
+        def drains(found):
+            for container in found["spec"]["template"]["spec"]["containers"]:
+                container["env"] = [entry | ({"value": "true"} if entry["name"] == "AIRLOCK_DRAIN" else {}) for entry in container["env"]]
+            return found
+
+        for what, change in (("gone", lambda found: None), ("drains", lambda found: drains(copy.deepcopy(found)))):
+            def looks(*args, change=change):
+                asked = live_check.get
+
+                def get(kind, *more):
+                    found = asked(kind, *more)
+                    return found if kind != "deployments.apps" or more != ("-n", "tre-airlock") else [
+                        each for each in (change(each) if each["metadata"]["name"] == "airlock-controller" else each for each in found) if each]  # fmt: skip
+
+                with mock.patch.object(live_check, "get", get):
+                    return real(*args)
+
+            with self.subTest(what), mock.patch.object(live_check, "check_submission", looks):
+                # The second session could read what the first one submits, and only this look would show it.
+                status, lines, cluster, programs, _ = self.check(lambda cluster: None)
+                self.assertEqual((status, programs), (1, 0))
+                self.assertEqual(sum(line.startswith(f"FAIL {name}") for line in lines), 1)
+                self.assertFalse(any("INSERT INTO airlock." in text for text in cluster.statements))
+                self.assertIn("SKIP (a check before them failed, so nothing is submitted): the tests of --airlock that run programs", lines)
+
+    def test_a_look_that_did_not_come_to_its_end(self):
+        """It says nothing itself, and nothing failed."""
+        for returns in (None, False):
+            with self.subTest(returns), mock.patch.object(live_check, "check_submission", lambda *_, returns=returns: returns):
+                status, lines, _, programs, _ = self.check()
+                self.assertEqual((status, programs), (1, 0))
+                self.assertIn("FAIL what both sessions may do was looked at before a program is submitted", lines)
 
     def test_another_session_that_may_not_submit(self):
         status, lines, _, programs, _ = self.check(lambda cluster: cluster.answers_of.update({"jupyter-bob": {"WITH things": {"out": ""}}}))
@@ -1594,13 +1737,32 @@ sys.exit(0 if "live_check" in sys.modules and live_airlock.live_check is sys.mod
 """
         self.assertEqual(measured(run_apart(shutil.which("python3"), "-c", program)), (0, "nothing on stderr"))
 
-    def test_a_right_is_a_plain_answer(self):
-        with self.answers((0, "yes\n", ""), (1, "no\n", ""), (1, "", "Unable to connect"), (0, "no\n", "")):
-            self.assertEqual([self.airlock.may("get", "pods", "exec", "tre-run") for _ in range(2)], [True, False])
-            for _ in range(2):
-                with self.assertRaises(live_airlock.Stopped):
-                    self.airlock.may("get", "pods", "exec", "tre-run")
-        self.assertEqual(self.asked[0][0], ["--as", live_airlock.CONTROLLER, "auth", "can-i", "get", "pods", "--subresource=exec", "-n", "tre-run"])
+    def test_the_rights_by_name(self):
+        """One question for each name, in one request, and an answer for each of them."""
+        questions = [("get", "secrets", "", "tre-data", "a"), ("create", "pods", "exec", "tre-run", "b")]
+
+        def answers(*allowed, change=lambda found: found):
+            attributes = [{"namespace": "tre-data", "verb": "get", "resource": "secrets", "name": "a"},
+                          {"namespace": "tre-run", "verb": "create", "resource": "pods", "name": "b", "subresource": "exec"},
+                          {"namespace": "tre-run", "verb": "get", "resource": "podtemplates", "name": "tre-run"}]  # fmt: skip
+            found = [{"kind": "SelfSubjectAccessReview", "spec": {"resourceAttributes": each}, "status": {"allowed": is_allowed}} for each, is_allowed in zip(attributes, allowed)]
+            return 0, "\n".join(json.dumps(each, indent=4) for each in change(found)) + "\n", ""
+
+        for allowed, expected in (((False, False, True), []), ((True, False, True), questions[:1]), ((False, True, True), questions[1:]), ((True, True, True), questions)):
+            with self.answers(answers(*allowed)):
+                self.assertEqual(self.airlock.allowed(questions), expected)
+        args, stdin = self.asked[0]
+        self.assertEqual((args, len(self.asked)), (["--as", live_airlock.CONTROLLER, "create", "-f", "-", "-o", "json"], 4))
+        self.assertEqual({item["kind"] for item in json.loads(stdin)["items"]}, {"SelfSubjectAccessReview"})
+        for wrong in (answers(False, False, False), answers(False, False), answers(False, False, True, change=lambda found: [found[1], found[0], found[2]]), answers(None, False, True), (0, "", ""), (1, "", "x")):
+            with self.answers(wrong), self.assertRaises(live_airlock.Stopped):
+                self.airlock.allowed(questions)
+
+    def test_the_names_of_the_secrets(self):
+        """From the table that the server makes, which has no content of one."""
+        with self.answers((0, "tre-data   tre-data-secrets   Opaque   4   3d\ntre        x                  kubernetes.io/tls   2   3d\n", "")):
+            self.assertEqual(self.airlock.secret_names(), [("tre-data", "tre-data-secrets"), ("tre", "x")])
+        self.assertEqual(self.asked[0][0], ["get", "secrets", "-A", "--no-headers"])
 
     def test_whose_load_it_is(self):
         """By the transaction of the row, and only from the statement of the superuser."""
@@ -1648,13 +1810,16 @@ sys.exit(0 if "live_check" in sys.modules and live_airlock.live_check is sys.mod
         self.assertEqual(self.asked[0][0][-2], "FROM airlock.submission ORDER BY submission.submitted_at")
 
     def test_what_a_program_says_is_read_from_its_own_statement(self):
+        """All of it, with the role and the address of each connection, whoever sent it: another role is what these tests look for."""
         export = live_airlock.Export("tre-live-check-0", 1, "x")
         text = base64.b64encode(b"[1]").decode()
-        mine = f"LOG:  statement: SELECT 'tre-live-check-0 probed {text}'"
-        log = (record("tre_r_a", mine) + record("tre_s_a", mine) + record("tre_r_a", "LOG:  duration: 1 ms  plan:\n\tQuery Text: SELECT 'tre-live-check-0 probed '")
-               + record("tre_r_a", "LOG:  statement: SELECT 'tre-live-check-0 started bnVsbA=='"))  # fmt: skip
+        log = (record("tre_s_a", "LOG:  statement: INSERT INTO airlock.submission (code) VALUES ('MARKER, KEY = \"tre-live-check-0\", 1')") + record("tre_r_a", "LOG:  statement: SELECT 'tre-live-check-0 started bnVsbA=='")
+               + record("tre_r_a", f"LOG:  statement: SELECT 'tre-live-check-0 probed {text}'") + record("tre_r_a", "LOG:  duration: 1 ms  plan:\n\tQuery Text: SELECT 'tre-live-check-0 probed '")
+               + record("tre_r_b", "LOG:  statement: SELECT 'tre-live-check-0 was told bnVsbA=='", client="10.1.1.8") + record("tre_r_a", "LOG:  statement: SELECT 'tre-live-check-0 row' FROM generate_series(1, 5)")
+               + record("tre_r_a", "LOG:  statement: SELECT 'tre-live-check-1 started bnVsbA=='") + record("tre_s_a", "LOG:  statement: SELECT 'tre-live-check-0 started bnVsbA=='", client="10.1.1.9"))  # fmt: skip
         with self.answers((0, log, "")):
-            self.assertEqual(self.airlock.said(export, "probed"), [("10.1.1.7", [1])])
+            self.assertEqual(self.airlock.said(export), [("started", "tre_r_a", "10.1.1.7", None), ("probed", "tre_r_a", "10.1.1.7", [1]), ("was told", "tre_r_b", "10.1.1.8", None), ("started", "tre_s_a", "10.1.1.9", None)])
+        self.assertEqual(self.asked[0][0][-2], "tre-live-check-0 ")
 
     def test_starts_are_counted_from_the_events(self):
         def event(kind, name, uid, reason, path=None, count=1):

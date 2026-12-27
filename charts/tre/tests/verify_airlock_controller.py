@@ -52,6 +52,8 @@ NOT_HERE = {
     "there is a log store to look into",  # No Loki. The chart's Alloy is checked in test_tre_live_check.py, and the queries in test_tre_live_airlock.py.
     "one of them was on another node than the TRE database",  # One node.
 }
+# Where a changed controller writes the passwords of the runs that it makes. No log and no volume.
+NOTED = "/dev/shm/noted"
 AFTER_LOKI = {"the log store has a log and an event from after the end of the run", "it has no log and no event of tre-run and tre-airlock", "and no line with what the run printed"}
 # Of airlock_controller_cases.py, which only the image of the hub can import.
 IN_MEMORY = ("ends", "outages", "handoffs", "killed", "unanswered", "lost", "lock")
@@ -328,6 +330,12 @@ def stopped_in_the_middle(there):
     """With a controller that waits before its request for a Job and before the end of an export, so that something can come between."""
     [scripts] = [m for m in there.manifests if m["kind"] == "ConfigMap" and "airlock_controller.py" in m["data"]]
     slow = scripts["data"]["airlock_execution.py"]
+    # And one that notes both passwords of a run when it has made its roles, in its own memory: a run without a Job has them nowhere else.
+    makes = "            reader_password, writer_password = open_run(tre, execution, deadline, self.limits)\n"
+    expect("the script makes the roles once", slow.count(makes) == 1)
+    slow = slow.replace(makes, f"""{makes}            with open("{NOTED}", "a") as file:
+                file.write(f"{{execution}} {{reader_password}} {{writer_password}}\\n")
+""")
     for line in ("        try:\n            self.kubernetes.create_job(job)\n", "        self._fail(export, execution, reason, detail, seen(job, pod, data_after, evidence), records)\n"):
         expect("the script has this once", slow.count(line) == 1, line)
         slow = slow.replace(line, f"        log.info('waits')\n        time.sleep(7)\n{line}")
@@ -372,6 +380,10 @@ def stopped_in_the_middle(there):
     expect("it had no claim, and there is no Job", there.airlock.rows_left(state["execution"]) == (0, 0) and not there.airlock.in_tre_run())
     there.keep_log()
     refused = f"the request for the Job got no good answer: execution={state['execution']} answer=422 Invalid"
+    # No Job ever had these, so nobody who follows the Jobs knows them.
+    noted = dict((line[0], set(line[1:])) for line in map(str.split, there.k3s.kubectl("-n", "tre-airlock", "exec", "deployment/airlock-controller", "--", "cat", NOTED).splitlines()))
+    expect("and its passwords are known without a Job", state["execution"] not in there.runs.found and len(noted.get(state["execution"], ())) == 2, len(noted))
+    there.runs.found[state["execution"]] = noted[state["execution"]]
     expect("the API server refused the request", any(line.endswith(refused) for line in there.log.splitlines()), [safe.log_lines(line) for line in there.log.splitlines() if "answer=" in line])
     expect("and after it the old form is refused, and the new one is admitted", (admits(SECONDS), admits(SECONDS + 1)) == ("refused", True))
     there.controller(scripts, template)
@@ -447,10 +459,11 @@ def the_live_tests(there, session_image):
     live_airlock.ask_operator = sync
     # What live_check.py does before them as the two sessions, on the real database. The budget is used up and comes back.
     before, first = a_report()
+    looked_at = False
     with contextlib.suppress(live_check.Unsafe), first.trying("test 3 with both sessions"):
-        live_check.check_submission(first, sessions[PEOPLE[0]], f"tre-live-check-{secrets.token_hex(8)}", PEOPLE[1], sessions[PEOPLE[1]])
+        looked_at = live_check.check_submission(first, sessions[PEOPLE[0]], f"tre-live-check-{secrets.token_hex(8)}", PEOPLE[1], sessions[PEOPLE[1]])
     refused = {whose: sum(line.startswith(f"ok   refused: {whose} may not ") for line in before) for whose in ("the session", "the other session")}
-    expect("both sessions may submit and nothing else", not first.failures and not first.skipped and set(refused.values()) == {13}, (safe.Plain(first.failures), first.skipped, refused))
+    expect("both sessions may submit and nothing else", looked_at is True and not first.failures and not first.skipped and set(refused.values()) == {13}, (safe.Plain(first.failures), first.skipped, refused))
     with ThreadPoolExecutor(1) as pool:
         # In the order of live_check.py: the first one says whether anything may begin.
         expect("the state is one in which the live tests may begin", live_airlock.check_state(report, there.airlock, sessions, turn_off=True), safe.Plain(report.failures))
@@ -479,8 +492,8 @@ def nothing_is_in(what, text, passwords):
 
 
 def to_look_for(log, runs, logins):
-    """All that must be nowhere: both passwords of each run, `runs`, and `logins`. It is an error when one of a run that the controller started is not known."""
-    started = set(re.findall(r" INFO run started: execution=([0-9a-f]{32})$", log, re.M))
+    """All that must be nowhere: both passwords of each run, `runs`, and `logins`. It is an error when one of a run that the controller reserved is not known, whether or not it got a Job."""
+    started = set(re.findall(r" INFO run reserved: export=[0-9a-f-]{36} execution=([0-9a-f]{32})$", log, re.M))
     expect("the log of the controller has its runs", len(started) > 10, len(started))
     whole = [execution for execution, given in runs.items() if len(given) == 2 and all(isinstance(password, str) and len(password) >= 32 for password in given)]
     expect("both passwords of every run are known", started <= runs.keys() and len(whole) == len(runs), (len(started - runs.keys()), len(runs) - len(whole)))

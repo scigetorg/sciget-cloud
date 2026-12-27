@@ -335,7 +335,8 @@ class RunsTest(unittest.TestCase):
         return f"PLAINTEXT-{whose}-{execution}"
 
     def log(self, *executions):
-        return "".join(f"2030-01-01 10:00:00,000 INFO run started: execution={execution}\n" for execution in executions)
+        """As the controller has it before it makes the roles: whether the run got a Job then is not in here."""
+        return "".join(f"2030-01-01 10:00:00,000 INFO run reserved: export={'0' * 8}-0000-4000-8000-{'0' * 12} execution={execution}\n" for execution in executions)
 
     def known(self, **changes):
         """The passwords of each run."""

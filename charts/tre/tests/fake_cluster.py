@@ -366,6 +366,7 @@ class Cluster:
             "SELECT current_user": f"{ROLE}|1000", "SHOW temp": "256MB", "SHOW statement": "30min",
             "SELECT rolconnlimit": f"5|{ISSUED + 43200}|{NOW}",
             "WITH schemas": json.dumps({"tables": 9, "database": False, "schemas": [], "write": ["airlock.submission"] if self.budget is not None else []}),
+            "SELECT json_agg(rolname": json.dumps(["tre_reader MEMBER", "tre_submitter MEMBER"]),
             "WITH things": json.dumps(["schema USAGE", *(f"submission.{column} INSERT" for column in ("entrypoint", "purpose", "code"))]),
         }  # fmt: skip
         out = next((out for start, out in known.items() if statement.startswith(start)), None)
