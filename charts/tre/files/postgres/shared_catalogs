@@ -2,7 +2,8 @@
 # and reclaim_catalogs.sql cleans them. None is left out, because what a session can write to is hard
 # to tell: a GRANT that grants nothing and one that is refused write too. If one must not be cleaned,
 # write the reason here. It is then still measured, unless only the owner, the hub or the superuser can
-# write to it. verify_postgres.py compares the list with the server.
+# write to it. verify_postgres.py compares the list with the server. list_catalogs.awk reads it, and
+# needs the last line.
 1213 pg_tablespace
 1214 pg_shdepend
 1232 pg_shdepend_depender_index
@@ -53,3 +54,4 @@
 6247 pg_parameter_acl_oid_index
 6302 pg_auth_members_grantor_index
 6303 pg_auth_members_oid_index
+# These are 50 relations.

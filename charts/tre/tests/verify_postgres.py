@@ -25,7 +25,6 @@ PASSWORDS = {
     "TRE_BROKER_PASSWORD": "PLAINTEXT-broker-0123456789-0123456789",
 }
 DATA = "/var/lib/postgresql/data/pgdata"
-BASE = "/var/lib/postgresql/data/tre-catalog-base"
 LIMITS = {"connectionLimit": 3, "statementTimeout": "5min", "tempFileLimit": "1GB"}
 
 # Runs in the hub's image, before each of the two scripts below.
@@ -796,7 +795,7 @@ def until_ended(write, *arguments):
     while alive := write(*arguments):
         if time.monotonic() > until:
             break
-    check("the server ends the writers", not alive)
+    check("the server ends every writer", not alive)
 
 grower, bystander, other = (asyncio.run(hub.open_session(name)) for name in ("grower", "bystander", "other"))
 changed = connect(other.role, other.password)
@@ -816,19 +815,21 @@ for writer in writers:
     # The value is made on the server, so the audit log sees a short statement.
     one(writer, "SELECT length(set_config('search_path', (SELECT string_agg(md5(n::text), '') FROM generate_series(1, 120000) AS n), false))")
 
-def write(mib, end):
-    """Rewrite each row at the same time, with this much for all of them. False when the server ended it."""
-    alive = []
-    def run(writer, place):
+def each_writes(statement):
+    """Every writer sends its statement, all at the same time. False when the server has ended them all. One that
+    only had an error counts as there: the caller goes on, and fails when they do not end."""
+    def run(writer, number, place):
         try:
-            execute(writer, "BEGIN;" + f"ALTER ROLE CURRENT_USER {place} SET search_path FROM CURRENT;"
-                    * max(1, mib // 4 // len(places)) + end)
-            alive.append(writer)
+            execute(writer, statement(number, place))
         except psycopg2.Error:
             pass
-    threads = [threading.Thread(target=run, args=pair) for pair in zip(writers, places)]
+    threads = [threading.Thread(target=run, args=(writer, *place)) for writer, place in zip(writers, enumerate(places))]
     [thread.start() for thread in threads]; [thread.join() for thread in threads]
-    return len(alive) == len(writers)
+    return any(not writer.closed for writer in writers)
+def write(mib, end):
+    """Rewrite each row at the same time, with this much for all of them."""
+    return each_writes(lambda _, place: "ROLLBACK; BEGIN;" + f"ALTER ROLE CURRENT_USER {place} SET search_path FROM CURRENT;"
+                       * max(1, mib // 4 // len(places)) + end)
 
 def ends_everything():
     # The server ends the connections and disables the roles one after another. When one fails, the
@@ -879,25 +880,10 @@ elif how == "pinned":
     check("a session that starts meanwhile is ended", later(lambda: disabled(late), 10))
     check("the owner's transactions are left alone", one(owner, "SELECT 1") == 1 and one(reader, "SELECT 1") == 1)
 elif how in ("refused", "warned"):
-    def repeat():
-        """Each writer once, at the same time. False when the server ended them all."""
-        alive = []
-        def run(writer, number):
-            # Postgres writes a row for each name before it looks at the permission. And it writes the row of
-            # the database again when it grants nothing, which is only a warning.
-            statement = "BEGIN;" + "GRANT CONNECT ON DATABASE tre TO PUBLIC;" * 500 + "COMMIT" if how == "warned" else (
-                "GRANT SET ON PARAMETER " + ",".join(f"a{number}.b{n}" for n in range(20000)) + " TO PUBLIC")
-            try:
-                execute(writer, statement)
-            except psycopg2.errors.InsufficientPrivilege:
-                pass
-            except psycopg2.Error:
-                return
-            alive.append(number)
-        threads = [threading.Thread(target=run, args=pair) for pair in zip(writers, range(len(writers)))]
-        [thread.start() for thread in threads]; [thread.join() for thread in threads]
-        return bool(alive)
-    until_ended(repeat)
+    # Postgres writes a row for each name before it looks at the permission. And it writes the row of
+    # the database again when it grants nothing, which is only a warning.
+    until_ended(each_writes, (lambda *_: "BEGIN;" + "GRANT CONNECT ON DATABASE tre TO PUBLIC;" * 500 + "COMMIT") if how == "warned" else (
+        lambda number, _: "GRANT SET ON PARAMETER " + ",".join(f"a{number}.b{n}" for n in range(20000)) + " TO PUBLIC"))
     ends_everything()
 elif how == "modest":
     modest = asyncio.run(hub.open_session("modest"))
@@ -908,22 +894,24 @@ elif how == "modest":
     check("a session that changes its role a little afterwards is left alone", not ended(session) and not disabled(modest))
     one(session, "SELECT 'QUIET-TO-HERE'")
 '''
-# From when the server stops, logs in without a pause, with a role from before and with new ones, and then writes.
-# At each line on stdin it says how often it could, and how often the server refused each kind. The second
-# time, it first waits until it could.
+# Leaves what a session can: settings in each row that a role has. From when the server stops, it logs in without
+# a pause, with that role and with new ones. At each line on stdin it says how often it could, and how often the
+# server refused each kind. After "wait", it first waits until it could.
 EARLY = r'''
 password_file = pathlib.Path("/dev/shm/broker"); password_file.write_text("PLAINTEXT-broker-0123456789-0123456789")
 hub = SessionBroker(HOST, 5432, "tre", password_file, {"connectionLimit": 5, "statementTimeout": "5min", "tempFileLimit": "6MB"}, 600)
 said = {"in": 0, "old": 0, "new": 0}
 earlier = asyncio.run(hub.open_session("earlier")); before = connect(earlier.role, earlier.password)
+one(before, "SELECT length(set_config('search_path', (SELECT string_agg(md5(n::text), '') FROM generate_series(1, 120000) AS n), false))")
+for place in ("", "IN DATABASE tre", "IN DATABASE postgres", "IN DATABASE template0", "IN DATABASE template1"):
+    execute(before, f"ALTER ROLE CURRENT_USER {place} SET search_path FROM CURRENT")
 def attempt(kind, session):
     try:
-        connection = connect(session.role, session.password)
+        connect(session.role, session.password)
     except psycopg2.OperationalError as error:
         said[kind] += "pg_hba.conf rejects connection" in str(error)
         return
     said["in"] += 1
-    execute(connection, "ALTER ROLE CURRENT_USER SET work_mem = '8MB'")
 def run():
     try:
         while True:
@@ -938,12 +926,12 @@ def run():
         except (psycopg2.Error, RuntimeError):
             pass
 threading.Thread(target=run, daemon=True).start()
-print(json.dumps("ready"), flush=True)
-sys.stdin.readline(); print(json.dumps(said), flush=True)
-sys.stdin.readline(); until = time.monotonic() + 60
-while not said["in"] and time.monotonic() < until:
-    time.sleep(0.1)
-print(json.dumps(said), flush=True)
+print(json.dumps(earlier.role), flush=True)
+for line in sys.stdin:
+    until = time.monotonic() + 60
+    while "wait" in line and not said["in"] and time.monotonic() < until:
+        time.sleep(0.1)
+    print(json.dumps(said), flush=True)
 '''
 QUEUE = r'''
 password_file = pathlib.Path("/dev/shm/broker"); password_file.write_text("PLAINTEXT-broker-0123456789-0123456789")
@@ -966,12 +954,13 @@ asyncio.run(SessionBroker(HOST, 5432, "tre", password_file, {"statementTimeout":
 '''
 
 
-def wait_for(condition):
-    for _ in range(100):
-        if condition():
-            return True
+def wait_for(condition, seconds=10):
+    until = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > until:
+            return False
         time.sleep(0.1)
-    return False
+    return True
 
 
 # In MiB. The threshold of 64, and what the fastest writers add in the two seconds until they are stopped.
@@ -1017,11 +1006,11 @@ def grow_the_catalogs(server, hub_image):
 
     def attack(how, connections):
         """Whether it went as it should, how far the catalogs grew in MiB, what is left of that when the
-        server says that a cleanup succeeded, whether the base went up at any time, and what the client says."""
+        server says that a cleanup succeeded, and what the client says."""
         before, done = size(), len(cleanups())
         watch = subprocess.Popen(
             ["docker", "exec", server.name, "bash", "-c", "touch /tmp/watch; while [ -e /tmp/watch ]; do"
-             f" echo $(du -sk {DATA}/global 2>/dev/null | cut -f1) $(sed -n 's/^tre-catalogs-1 base=\\([0-9]*\\) .*/\\1/p' {BASE}); sleep 0.05; done"],
+             f" du -sk {DATA}/global 2>/dev/null; sleep 0.05; done"],
             stdout=subprocess.PIPE, text=True,
         )  # fmt: skip
         try:
@@ -1029,12 +1018,13 @@ def grow_the_catalogs(server, hub_image):
             left = size() - before if cleaned_again(done) else None
         finally:
             docker("exec", server.name, "rm", "-f", "/tmp/watch")
-        sizes, bases = zip(*(map(int, line.split()) for line in watch.communicate(timeout=10)[0].splitlines()))
+        sizes = [int(line.split()[0]) for line in watch.communicate(timeout=10)[0].splitlines()]
         passed = result.count("ok  ") >= 3 and "FAIL" not in result
-        return passed, max(sizes) // 1024 - before, left, max(bases) > bases[0], result
+        return passed, max(sizes) // 1024 - before, left, result
 
-    def read_base():
-        return int(re.fullmatch(r"tre-catalogs-1 base=(\d+) cleanup=done\n", docker("exec", server.name, "cat", BASE))[1])
+    def bases():
+        """The base of each start, from the pod log."""
+        return [int(base) for base in re.findall(r"research sessions can log in\. The base of the shared catalogs is (\d+) MiB", docker("logs", server.name))]
 
     def reclaim_until(condition):
         """Again when it did not help, as server.sh does: an autovacuum can keep the old versions for a moment."""
@@ -1048,6 +1038,7 @@ def grow_the_catalogs(server, hub_image):
         return result
 
     listed = [line for line in (CHART / "files/postgres/shared_catalogs").read_text().splitlines() if not line.startswith("#")]
+    yield f"the database has started with a base of {bases()} MiB", bases() == [1]
     yield f"the list has every shared catalog of the server: {len(listed)} relations", psql(
         "SELECT oid || ' ' || relname FROM pg_class WHERE relisshared ORDER BY oid").splitlines() == listed  # fmt: skip
     # Of many roles, so that the row of the database is large, and the writers need seconds and not minutes.
@@ -1055,15 +1046,14 @@ def grow_the_catalogs(server, hub_image):
          " EXECUTE format('GRANT CONNECT ON DATABASE tre TO granted_%s', n); END LOOP; END $$")  # fmt: skip
     attacks = (("rolled-back", 1), ("rolled-back", 4), ("locked", 4), ("refused", 4), ("warned", 4))
     for how, connections in attacks:
-        passed, peak, left, raised, _ = attack(how, connections)
+        passed, peak, left, _ = attack(how, connections)
         what = f"growth of the shared catalogs, {how}, {connections} at a time"
         yield f"{what}: every session is ended", passed
         yield f"{what}: at most {peak} MiB, {left} are left", 60 <= peak <= CATALOG_BOUND and left is not None and left <= 2
-        yield f"{what}: the base did not go up", not raised
     log = docker("logs", server.name)
     print("\n".join(line for line in log.splitlines() if "shared catalogs" in line))
     yield "the pod log says so, once each time, with a hint", (
-        len(cleanups()) == len(attacks) and all(re.search(r"only a hint: tre_s_\w+", line) for line in cleanups()))  # fmt: skip
+        [bool(re.search(r"only a hint: tre_s_\w+", line)) for line in cleanups()] == [False] + [True] * len(attacks))  # fmt: skip
     psql("DO $$ BEGIN FOR n IN 1..1000 LOOP EXECUTE format('REVOKE ALL ON DATABASE tre FROM granted_%s', n);"
          " EXECUTE format('DROP ROLE granted_%s', n); END LOOP; END $$")  # fmt: skip
     yield "and that a role could not be disabled", "could not all be ended, trying again" in log
@@ -1074,7 +1064,7 @@ def grow_the_catalogs(server, hub_image):
         "'{temp_file_limit=1GB}', '{temp_file_limit=6MB}', '{temp_file_limit=16MB}')) IS NOT TRUE)") == "0"  # fmt: skip
 
     failed = len(cleanups(failed=True))
-    passed, peak, left, raised, result = attack("pinned", 4)
+    passed, peak, left, result = attack("pinned", 4)
     yield f"growth that the owner's transactions keep: every session is ended, also later ones, at most {peak} MiB", (
         passed and 60 <= peak <= CATALOG_BOUND)  # fmt: skip
     held = [f"pid {pid} (tre_owner)" for pid in re.search(r"HOLD (\d+) (\d+)", result).groups()]
@@ -1082,7 +1072,8 @@ def grow_the_catalogs(server, hub_image):
         "old versions that an open transaction may still see" in line and all(pid in line for pid in held)
         for line in cleanups(failed=True)[failed:])  # fmt: skip
     yield f"it is tried again and succeeds when they have ended: {left} MiB are left", left is not None and left <= 2
-    yield "the base did not go up", not raised
+    grown = re.findall(r"the shared catalogs grew from (\d+) to", docker("logs", server.name))
+    yield f"the base has been the same all the time: {set(grown)}", len(grown) > len(attacks) and set(grown) == {"1"}
     yield "research sessions are open again", client("modest", 1).count("ok  ") == 1
     # The names of the files have the time, so this is their order.
     audit = docker("exec", server.name, "bash", "-c", "cat /var/log/tre-audit/audit-*.log | sed -n '/QUIET-FROM-HERE/,/QUIET-TO-HERE/p'")
@@ -1111,47 +1102,105 @@ def grow_the_catalogs(server, hub_image):
     yield f"it makes an index of {large} bytes smaller, to {now}, and leaves a small one", (
         large > 1 << 18 >= now and psql(files).split("|")[0] != names and psql(files).split("|")[1] == numbers)  # fmt: skip
 
-    # Rows in use, more than a cleanup may leave. The operator accepts them, as docs/tre-hub.md says.
+    yield from start_again(server, hub_image, psql, cleanups, bases)
+    yield "and research sessions are open again", client("modest", 1).count("ok  ") == 1
+
+
+def start_again(server, hub_image, psql, cleanups, bases):
+    """Each start cleans up before a session can log in, and what is left then is the base."""
+    files = server.files / "postgres"
+    rules, rule, whole, script = (files / name for name in ("pg_hba.conf", "pg_hba_sessions.conf", "shared_catalogs", "reclaim_catalogs.sql"))
+    right = {path: path.read_text() for path in (rules, rule, whole, script)}
+    # Rows in use that somebody wants: five values of 3.7 MiB.
     value = "set_config('search_path', (SELECT string_agg(md5(n::text), '') FROM generate_series(1, 120000) AS n), false)"
     psql(f"DO $$ BEGIN PERFORM {value}; FOR n IN 1..5 LOOP EXECUTE format('CREATE ROLE kept_%s', n);"
          " EXECUTE format('ALTER ROLE kept_%s SET search_path FROM CURRENT', n); END LOOP; END $$")  # fmt: skip
-    done, failed, before = len(cleanups()), len(cleanups(failed=True)), read_base()
-    # The new state cannot be saved at first, so the start takes as long as this test wants.
-    docker("exec", server.name, "bash", "-c", f"rm {BASE}; mkdir {BASE}.new")
     writer = subprocess.Popen(
         ["docker", "run", "--rm", "-i", "--network", server.network, "-v", f"{server.files}:/files:ro",
          hub_image, "timeout", "--kill-after=5", "240", "python3", "-B", "-c", CLIENT + EARLY],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     )  # fmt: skip
 
-    def ask():
-        writer.stdin.write("\n")
+    def next_base(count):
+        """Of the start after so many. The line comes a moment after the first login that works."""
+        return bases()[-1] if wait_for(lambda: len(bases()) == count + 1) else None
+
+    def ask(line=""):
+        writer.stdin.write(f"{line}\n")
         writer.stdin.flush()
         return json.loads(writer.stdout.readline())
 
+    def on_the_socket(role):
+        """What Postgres says there. No role but the superuser has a rule for it, whether sessions can log in or not."""
+        result = subprocess.run(["docker", "exec", server.name, "psql", "-Xwqc", "SELECT 1", f"host=/var/run/postgresql dbname=tre user={role}"],
+                                capture_output=True, text=True, check=False)  # fmt: skip
+        return result.returncode, "no pg_hba.conf entry for host" in result.stderr
+
     with writer:
-        yield "a session writes before the restart", json.loads(writer.stdout.readline()) == "ready"
+        role = json.loads(writer.stdout.readline())
+        live = int(psql("SELECT sum(pg_column_size(setconfig)) / 1048576 FROM pg_db_role_setting WHERE starts_with(setrole::regrole::text, 'tre_s_')"))
+        time.sleep(3)
+        yield f"a session leaves settings of {live} MiB before the restart, and no cleanup comes", live > 15 and len(cleanups()) == 7
         docker("stop", "--time", "30", server.name)
         status = docker("inspect", "-f", "{{.State.ExitCode}}", server.name).strip()
-        log = docker("logs", server.name)
-        yield f"the server stops as asked, with status {status}", status == "0" and "stopping:" not in log
+        yield f"the server stops as asked, with status {status}", status == "0" and "stopping:" not in docker("logs", server.name)
+        # First the list of the catalogs is not whole, and then the rule for the sessions cannot be read.
+        whole.write_text(right[whole][:-1000])
+        rule.write_text("hostssl tre\n")
+        failed, opened = len(cleanups(failed=True)), len(bases())
         docker("start", server.name)
         wait_until_ready(server.name, sessions=False)
-        waits = wait_for(lambda: len(cleanups(failed=True)) >= failed + 3)
-        early = ask()
-        yield f"until a start has a new base, no session can log in, old or new: {early}", (
-            waits and not early["in"] and early["old"] and early["new"])  # fmt: skip
-        docker("exec", server.name, "rmdir", f"{BASE}.new")
-        yield "without a saved state, a start cleans up first", cleaned_again(done) and (
-            "there is no valid saved state of the shared catalogs. Ended every research session" in cleanups()[-1])  # fmt: skip
-        late = ask()
-        yield f"and then a new session can: {late}", late["in"] > 0
+        waits = wait_for(lambda: len(cleanups(failed=True)) >= failed + 3, 30)
+        early, local = ask(), on_the_socket(role)
+        yield f"without the whole list no cleanup succeeds, and no session can log in, old or new: {early}", (
+            waits and "the list of the shared catalogs is not whole" in cleanups(failed=True)[-1] and len(bases()) == opened and not early["in"] and early["old"] and early["new"])  # fmt: skip
+        whole.write_text(right[whole])
+        said = wait_for(lambda: "Postgres did not load the rule for them" in docker("logs", server.name), CLEANUP_LIMIT)
+        later = ask()
+        yield f"nor with a rule that Postgres did not load, and the pod log says so: {later}", (
+            said and len(bases()) == opened and not later["in"] and later["old"] > early["old"])  # fmt: skip
+        rule.write_text(right[rule])
+        late = ask("wait")
+        yield f"with it, a new session can: {late}", late["in"] > 0
+        yield "and none on the local socket, before and after", local == on_the_socket(role) == (2, True)
         writer.stdin.close()
-    # Five values of 3.7 MiB, and nothing of what the writer wrote.
-    yield f"what is in use is the new base: {read_base()} MiB, before {before}", (
-        before == 1 and constant("catalog_left") < read_base() < 25)  # fmt: skip
-    yield "and research sessions are open again", client("modest", 1).count("ok  ") == 1
+    wait_until_ready(server.name)
+    kept = next_base(opened)
+    yield f"the base has what is in use, and nothing that the session left: {kept} MiB", kept and 18 < kept < 23
+
+    # Killed in the middle of a cleanup, with old versions and with a transaction that did not end.
+    grow = f"PERFORM {value}; FOR n IN 1..6 LOOP ALTER ROLE kept_1 SET search_path FROM CURRENT; END LOOP;"
+    psql(f"DO $$ BEGIN {grow} END $$")
+    script.write_text(right[script].replace("-- VACUUM does not shorten", "SELECT pg_sleep(8);\n-- VACUUM does not shorten"))
+    docker("kill", server.name)
+    docker("start", server.name)
+    in_it = "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(8)%' AND pid <> pg_backend_pid()"
+    wait_until_ready(server.name, sessions=False)
+    killed = wait_for(lambda: psql(in_it) == "1", 30)
+    docker("kill", server.name)
+    script.write_text(right[script])
+    opened = len(bases())
+    docker("start", server.name)
+    wait_until_ready(server.name)
+    base = next_base(opened)
+    yield f"after a kill during a cleanup, the next start does a whole one: {base} MiB", killed and base == kept
+
+    # As when the pod has the scripts of this chart, and still the rules of the one before.
+    rules.write_text(right[rules].replace("include_if_exists /var/run/postgresql/pg_hba_sessions.conf", right[rule].splitlines()[-1]))
+    docker("stop", server.name)
+    docker("start", server.name)
+    status = docker("wait", server.name, timeout=30).strip()
+    yield f"with the login rules of an earlier chart, the server does not start: status {status}", (
+        status == "1" and "not started: pg_hba.conf is not the one for this script" in docker("logs", "--tail", "3", server.name))  # fmt: skip
+    rules.write_text(right[rules])
+    docker("start", server.name)
+    wait_until_ready(server.name)
+    next_base(opened + 1)
     psql("; ".join(f"DROP ROLE kept_{n}" for n in range(1, 6)))
+    docker("restart", server.name)
+    wait_until_ready(server.name)
+    base = next_base(opened + 2)
+    yield f"when that is dropped, the next start has a small base again: {base} MiB", base and base <= 2
 
 
 def run_script(server, name):

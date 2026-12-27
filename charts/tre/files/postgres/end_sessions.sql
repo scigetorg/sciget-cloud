@@ -1,5 +1,5 @@
 -- End every research session, and print how many roles could log in. server.sh runs this
--- when the shared catalogs have grown. Which session did it is not certain: a change
+-- after each start and when the shared catalogs have grown. Which session did it is not certain: a change
 -- that is rolled back leaves no trace. No other role is touched.
 SET client_min_messages = error;
 SET statement_timeout = '5s';

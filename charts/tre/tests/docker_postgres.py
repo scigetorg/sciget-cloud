@@ -29,9 +29,9 @@ def wait_until_ready(name, sessions=True):
     docker("exec", name, "bash", "-c", "for i in $(seq 60); do"
            " pg_isready -q -h /var/run/postgresql && exit; sleep 0.5; done; exit 1")  # fmt: skip
     if sessions:
-        # The moment is for the server, which reads its rules again.
-        docker("exec", name, "bash", "-c", "for i in $(seq 60); do"
-               " [ -e /var/run/postgresql/pg_hba_sessions.conf ] && sleep 0.5 && exit; sleep 0.5; done; exit 1")  # fmt: skip
+        # As server.sh looks at it: the login is asked for a password when the rule for sessions is in force.
+        docker("exec", name, "bash", "-c", "for i in $(seq 60); do psql -Xwc '' 'host=localhost dbname=tre user=tre_reader sslmode=require' 2>&1"
+               " | grep -q 'no password supplied' && exit; sleep 0.5; done; exit 1")  # fmt: skip
 
 
 @dataclass

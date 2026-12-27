@@ -2,7 +2,10 @@
 -- this after end_sessions.sql. It is safe at any other time too. It fails when Postgres
 -- counts old versions in a table that is still large. A success does not say that none
 -- are left: the count is an estimate. server.sh looks at the size.
-\set catalogs `sed -n 's/^\([0-9]*\) .*/\1/p' /opt/tre-postgres/shared_catalogs | paste -sd,`
+\set catalogs `awk -f /opt/tre-postgres/list_catalogs.awk /opt/tre-postgres/shared_catalogs`
+\if :SHELL_ERROR
+DO $$ BEGIN RAISE EXCEPTION 'the list of the shared catalogs is not whole'; END $$;
+\endif
 SET client_min_messages = error;
 SET statement_timeout = '8s';
 -- Longer than deadlock_timeout, after which an autovacuum makes way. No longer,

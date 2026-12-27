@@ -675,7 +675,8 @@ class RenderTest(unittest.TestCase):
         scripts = self.one("ConfigMap", "tre-postgres-scripts")["data"]
         self.assertEqual([line.split() for line in scripts["pg_hba_sessions.conf"].splitlines() if not line.startswith("#")],
                          [["hostssl", "tre", "+tre_reader", "all", "scram-sha-256"]])  # fmt: skip
-        self.assertIn("\nlet_in=/var/run/postgresql/pg_hba_sessions.conf\n", scripts["server.sh"])
+        self.assertIn("\ndoor=/var/run/postgresql/pg_hba_sessions.conf\n", scripts["server.sh"])
+        self.assertIn("\nhba=/etc/tre-postgres/pg_hba.conf\n", scripts["server.sh"])
 
     def test_the_database_stays_in_its_service_until_it_stops(self):
         """The broker comes through the Service too, so no fill level may end readiness."""
