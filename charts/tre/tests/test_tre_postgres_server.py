@@ -23,12 +23,12 @@ FAKES = {
     "du": '#!/usr/bin/env bash\n[ -e "$STATE/du-hangs" ] && exec sleep 15 2>/dev/null\necho >> "$STATE/looks"\nfor file in "${@:2}"; do [ -e "$file" ] || exit 1; done\ncat "$STATE/catalogs" 2>/dev/null && [ ! -e "$STATE/du-fails" ]; status=$?\necho du >> "$STATE/steps"\nexit $status\n',
     # Something can happen while the watch over the catalogs sleeps. The main loop does so for longer.
     "sleep": '#!/usr/bin/env bash\n[ "$1" != 0.1 ] || [ ! -e "$STATE/while-asleep" ] || mv "$STATE/while-asleep" "$STATE/catalogs"\nexec /usr/bin/sleep "$@"\n',
-    "pg_isready": '#!/usr/bin/env bash\n[ ! -e "$STATE/starting" ] && grep -qx started "$STATE/signals"\n',
     # Names the file that it was to run, and fails with that one for as long as the test wants.
     # The cleanup leaves 1 MiB, unless the test says what it does. "steps" has what is done, and "ran" what has begun.
     # A login of tre_reader is asked for the password when the server has loaded the rule for sessions.
     "psql": """#!/usr/bin/env bash
 if [[ "$*" == *user=tre_reader* ]]; then
+  echo >> "$STATE/logins"
   if [ -e "$STATE/no-answer" ]; then echo "timeout expired" >&2
   elif [ -e "$STATE/open" ]; then echo "fe_sendauth: no password supplied" >&2
   else echo "FATAL:  pg_hba.conf rejects connection" >&2; fi
@@ -36,6 +36,7 @@ if [[ "$*" == *user=tre_reader* ]]; then
 fi
 all="$*"; file=${all##*/}
 echo "$file" >> "$STATE/ran"
+echo "$file ${PGOPTIONS:-in full}" >> "$STATE/options"
 [[ "$*" == *--set=ON_ERROR_STOP=1* ]] || exit 9
 [ ! -e "$STATE/$file-fails" ] || { echo "ERROR: $file" >&2; exit 3; }
 if [ -e "$STATE/$file-does" ]; then . "$STATE/$file-does"
@@ -78,6 +79,7 @@ def stop(number, frame):
         time.sleep(7)
         report("checkpoint")
     if not (state / "stubborn").exists():
+        (state / "postmaster.pid").unlink(missing_ok=True)
         sys.exit(0)
 for number in (signal.SIGINT, signal.SIGTERM):
     signal.signal(number, stop)
@@ -101,8 +103,15 @@ load()
 if (state / "open").exists():
     report("open-at-start")
 (state / "core_limit").write_text(f"{resource.getrlimit(resource.RLIMIT_CORE)}\\n")
+lines = [os.getpid(), state, 0, 5432, state / "run", "*", 0]
+def write_status(word):
+    (state / "status").write_text("\\n".join(map(str, [*lines, word])) + "\\n")
+    (state / "status").rename(state / "postmaster.pid")
+write_status("starting")
 report("started")
 for _ in range(400):
+    if not (state / "starting").exists() and "starting" in (state / "postmaster.pid").read_text():
+        write_status("ready   ")
     if (state / "crash").exists():
         sys.exit(7)
     if (state / "stderr").exists():
@@ -146,6 +155,7 @@ class ServerTest(unittest.TestCase):
                                .replace("proc=/proc\n", f"proc={self.state}/proc\n")
                                .replace("cluster=/var/lib/postgresql/data/pgdata\n", f"cluster={self.state}\n")
                                .replace("scripts=/opt/tre-postgres\n", f"scripts={self.scripts}\n")
+                               .replace("door_pause=60\n", "door_pause=1\n")
                                .replace("while sleep 1 ", "while sleep 0.1 "))
         for name in ("run", "config", "proc/1", "proc/70"):
             (self.state / name).mkdir(parents=True)
@@ -354,7 +364,7 @@ class ServerTest(unittest.TestCase):
     def wait_until_ran(self, *files):
         """Return when the last of these has run, after the others, or fail. For a script that is due, and does not look."""
         path = self.state / "ran"
-        for _ in range(160):
+        for _ in range(300):
             if path.exists() and path.read_text().split()[-len(files):] == list(files):
                 return
             time.sleep(0.05)
@@ -402,12 +412,14 @@ class ServerTest(unittest.TestCase):
         self.set_size(40)
         self.wait_until_ran(*["end_sessions.sql"] * 3)
         (self.state / "catalogs").unlink()
-        self.wait_until_ran(*["end_sessions.sql"] * 6)
+        self.wait_until_ran(*["end_sessions.sql"] * 4)
         self.assertEqual(set(self.ran()), {"end_sessions.sql"}, "and nothing is reset")
         (self.state / "end_sessions.sql-fails").unlink()
         self.wait_until_ran("end_sessions.sql", "reclaim_catalogs.sql")
-        self.assertIn("the shared catalogs grew from 1 to 65 MiB (limit 64 more), and the research sessions could not all be ended,"
-                      " trying again: ERROR: end_sessions.sql, see", self.stop(process))  # fmt: skip
+        errors = self.stop(process)
+        for pause in (1, 2, 4):
+            self.assertEqual(errors.count("the shared catalogs grew from 1 to 65 MiB (limit 64 more), but the research sessions could not all be"
+                                          f" ended: ERROR: end_sessions.sql. Trying again in {pause} s, see"), 1)  # fmt: skip
 
     def test_a_cleanup_that_fails_is_due_until_it_succeeds(self):
         process = self.start_open()
@@ -434,9 +446,10 @@ class ServerTest(unittest.TestCase):
             time.sleep(0.05)
         self.look()
         files = self.ran()
-        self.assertEqual(files.count("reclaim_catalogs.sql"), 4, "a success is the last one")
-        self.assertEqual(files[-2:], ["end_sessions.sql", "reclaim_catalogs.sql"])
-        self.assertGreater(files.count("end_sessions.sql"), 6, "the sessions end every second while the cleanup waits")
+        self.assertEqual(files, ["end_sessions.sql"] + ["reclaim_catalogs.sql"] * 4, "a success is the last one, and nobody could log in meanwhile")
+        options = (self.state / "options").read_text().splitlines()[-5:]
+        self.assertEqual(options, ["end_sessions.sql in full", "reclaim_catalogs.sql in full"]
+                         + ["reclaim_catalogs.sql -c log_statement=none -c auto_explain.log_min_duration=-1"] * 3)  # fmt: skip
         errors = self.stop(process)
         for pause in (1, 2, 4):
             self.assertIn("the shared catalogs grew from 1 to 65 MiB (limit 64 more). Ended every research session, 2 roles."
@@ -512,7 +525,7 @@ class ServerTest(unittest.TestCase):
                 self.assertEqual(("open" in self.steps(), self.signals()), (False, ["started"]))
                 (self.state / "reclaim_catalogs.sql-does").write_text('echo 40 > "$STATE/given-back"; mv "$STATE/given-back" "$STATE/catalogs"\n')
                 (self.state / "reclaim_catalogs.sql-fails").unlink()
-                self.assertEqual(self.wait_until_open()[-4:], ["end_sessions.sql", "du", "reclaim_catalogs.sql", "du"])
+                self.assertEqual(self.wait_until_open()[-3:], ["du", "reclaim_catalogs.sql", "du"])
                 self.look()
                 reloads = self.steps().count("open")
                 self.look()
@@ -568,7 +581,8 @@ class ServerTest(unittest.TestCase):
         (self.state / "reload-fails").touch()
         process = self.start()
         self.wait_for_cleanups(1)
-        self.look(8)
+        # The third failure in a row is the first one that is logged, after pauses of 1 and 2 s.
+        time.sleep(6)
         self.assertEqual((self.ran(), "open" in self.steps()), (["end_sessions.sql", "reclaim_catalogs.sql"], False))
         self.catalogs(65)
         self.assertEqual(self.ran(), ["end_sessions.sql", "reclaim_catalogs.sql"])
@@ -576,7 +590,8 @@ class ServerTest(unittest.TestCase):
         self.wait_until_open()
         self.look()
         errors = self.stop(process)
-        self.assertEqual(errors.count("no login shows that research sessions can log in: Postgres did not load the rule for them"), 1)
+        self.assertEqual(errors.count("no login shows that research sessions can log in: Postgres did not load the rule for them, or did not"
+                                      " answer. Trying again in 4 s"), 1)  # fmt: skip
         self.assertEqual(errors.count("research sessions can log in. The base"), 1)
 
     def take_steps(self):
@@ -616,7 +631,36 @@ class ServerTest(unittest.TestCase):
                 (self.state / fault).unlink()
                 self.wait_until_ran("end_sessions.sql", "reclaim_catalogs.sql")
                 self.wait_until_open()
-                self.assertIn("Ended every research session, but no login shows that new ones are refused, trying again", self.stop(process))
+                self.assertIn("but no login shows that new research sessions are refused. Trying again in 2 s", self.stop(process))
+
+    def test_late_logins_end_every_second_while_a_cleanup_waits(self):
+        """Postgres can have let them in before the door was shut. There is no other way to see them so early."""
+        process = self.start_open()
+        titles = {"postgres: tre_s_a1 tre ::1(5) startup   ": True, "postgres: tre_s_a1 tre ::1(5) authentication ": False,
+                  "postgres: tre_owner tre ::1(5) idle": False, "psql tre_s_a1": False}  # fmt: skip
+        others = [subprocess.Popen(["sleep", "60"]) for _ in titles]
+        for other, title in zip(others, titles):
+            self.addCleanup(other.wait)
+            self.addCleanup(other.kill)
+            (self.state / f"proc/{other.pid}").mkdir()
+            (self.state / f"proc/{other.pid}/cmdline").write_text(title)
+        self.look()
+        self.assertEqual([other.poll() for other in others], [None] * 4, "not while no cleanup is due")
+        (self.state / "reclaim_catalogs.sql-fails").touch()
+        self.set_size(65)
+        self.wait_for_cleanups(2)
+        time.sleep(1)
+        self.assertEqual([other.poll() is not None for other in others], list(titles.values()))
+        self.stop(process)
+
+    def test_the_door_is_looked_at_once_a_minute(self):
+        """Each look is a line in the audit log."""
+        self.script.write_text(self.script.read_text().replace("door_pause=1\n", f"door_pause={constant('door_pause')}\n"))
+        process = self.start_open()
+        before = len((self.state / "logins").read_text())
+        self.look(12)
+        self.assertEqual(len((self.state / "logins").read_text()), before)
+        self.stop(process)
 
     def test_a_door_that_a_reload_shut_opens_again(self):
         process = self.start_open()
@@ -781,10 +825,9 @@ class ServerTest(unittest.TestCase):
                 for file in ("signals", "steps", "ran"):
                     (self.state / file).unlink(missing_ok=True)
                 process = self.start()
-                # When the sessions end again, the second cleanup has failed.
-                self.wait_for_steps("reclaim_catalogs.sql end_sessions.sql", 2)
-                (self.state / "away").rename(self.state / name)
+                # When the third has begun, the second has failed.
                 self.wait_for_cleanups(3)
+                (self.state / "away").rename(self.state / name)
                 self.wait_until_open()
                 errors = self.stop(process)
                 self.assertIn("their size cannot be read", errors)

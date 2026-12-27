@@ -30,6 +30,8 @@ catalog_left=12
 # sessions may take. The cleanup has a limit for each of its statements, see reclaim_catalogs.sql.
 catalog_pause=60
 sql_limit=10
+# In seconds. How often a login shows that research sessions can log in. Each leaves a line in the audit log.
+door_pause=60
 # The rules for logins that Postgres reads: a checked copy, so that a change of the ConfigMap has no effect
 # before the pod restarts. They include the door, which has the rule for research sessions. Without that
 # file, Postgres refuses them all.
@@ -190,12 +192,19 @@ move_door() {
   [ "$REPLY" = "$1" ]
 }
 
-# While no cleanup is due, research sessions must be able to log in. Opens the door, and shows every second that
-# it still is: any later reload could have lost the rule.
+# Sets `rest` to the next pause after a failure: 1, 2, 4 and so on, in seconds.
+longer() { rest=$((rest * 2 < catalog_pause ? rest * 2 : catalog_pause)); }
+
+# While no cleanup is due, research sessions must be able to log in. Opens the door, and looks again from time to
+# time: any later reload could have lost the rule, which only keeps them out.
 keep_door_open() {
+  now_cs
+  [ "$REPLY" -ge "$again" ] || return 0
   if ! move_door open; then
-    shown=$((shown + 1))
-    [ $((shown % 60)) -ne 3 ] || say "no login shows that research sessions can log in: Postgres did not load the rule for them, or did not answer. Trying again every second"
+    [ "$rest" -lt 4 ] || say "no login shows that research sessions can log in: Postgres did not load the rule for them, or did not answer. Trying again in $rest s"
+    now_cs
+    again=$((REPLY + rest * 100))
+    longer
     return 0
   fi
   if [ -z "$opened" ]; then
@@ -203,57 +212,90 @@ keep_door_open() {
   elif [ -n "$moved" ]; then
     say "a login did not show that research sessions can log in. The rule for them is loaded again, and they can"
   fi
-  opened=yes shown=0
+  now_cs
+  opened=yes rest=1 again=$((REPLY + door_pause * 100))
+}
+
+# Whether Postgres accepts connections, by what it writes into its file. A connection would be in the audit log.
+is_ready() {
+  local lines=()
+  { mapfile -t lines < "$cluster/postmaster.pid"; } 2>/dev/null
+  [[ "${lines[7]:-}" == ready* ]]
+}
+
+# Ends the logins that Postgres let in before the door was shut and that appear only now, which can take minutes.
+# Their processes have the name of the role before pg_stat_activity does. One that is still at "authentication" can
+# be refused yet. This is for every second, so it asks no database and leaves nothing in the audit log.
+end_late_logins() {
+  local file title
+  for file in "$proc"/[0-9]*/cmdline; do
+    title=""
+    { IFS= read -r -d '' title < "$file" || [ -n "$title" ]; } 2>/dev/null || continue
+    [[ "$title" == "postgres: tre_s_"* && "$title" != *" authentication"* ]] || continue
+    file=${file%/cmdline}
+    kill -TERM "${file##*/}" 2>/dev/null || true
+  done
 }
 
 # One try to clean up, at a start and when the catalogs have grown: shut the door, end the sessions, clean up,
-# and see what is left. Only a success ends with `due` empty, and only then does the door open.
+# and see what is left. Only a success ends with `due` empty, and only then does the door open. A failure of any
+# step has a pause after it, and one line in the pod log. A cleanup can fail for days, while a load is open.
 clean_up() {
-  local answer ended shut=yes
-  opened=""
-  # Not a reason to let the sessions go on.
-  move_door shut || shut=""
-  # Also at a start, when none is connected: this disables the roles, and the cleanup then takes the settings
-  # away that they had made. Or these would be in the base, and more with each restart.
-  if ! answer=$(run_sql end_sessions.sql "$sql_limit"); then
-    say "$why, and the research sessions could not all be ended, trying again: ${answer//$'\n'/ }"
-    return 0
-  fi
-  if [ -z "$shut" ]; then
-    say "$why. Ended every research session, but no login shows that new ones are refused, trying again before the cleanup"
-    return 0
-  fi
-  # While the cleanup fails, only the cleanup waits. A login from before the door was shut can still appear.
+  local answer failed="" options=""
   now_cs
   if [ "$REPLY" -lt "$again" ]; then
-    [ "$answer" = 0 ] || say "the cleanup of the shared catalogs waits. Disabled the roles of research sessions that began meanwhile, $answer or more"
+    end_late_logins
     return 0
   fi
-  ended="$why. Ended every research session, $answer roles."
-  # The script fails when it finds that it had to leave old versions. Beyond that, the size decides.
-  # This limit is more than all statements may take together. It is for a server that does not answer.
-  measure_catalogs || size=0
-  [ "$pause" -gt 1 ] ||
-    echo "no research session can log in until the shared catalogs are cleaned up. They have $size MiB now" >&2
-  if ! answer=$(run_sql reclaim_catalogs.sql $((600 + 4 * size))); then :
-  elif ! measure_catalogs; then answer="their size cannot be read"
-  elif [ -n "$base" ] && [ $((size - base)) -ge "$catalog_left" ]; then
-    answer="$size MiB are left, with a base of $base MiB"
-  else
-    due=""
+  # Not while it starts, recovers or stops, when it has no sessions.
+  is_ready || return 0
+  opened=""
+  if ! move_door shut; then
+    # Not a reason to let the sessions go on.
+    failed="no login shows that new research sessions are refused" gone=""
+  elif [ -n "$moved" ]; then
+    gone=""
   fi
-  if [ -n "$due" ]; then
-    ended+=" The cleanup failed. It is tried again in $pause s, and nobody can log in until it succeeds: ${answer//$'\n'/ }."
+  # The statements of the first try are in the audit log. The same ones again would fill it.
+  [ "$rest" -eq 1 ] || options="-c log_statement=none -c auto_explain.log_min_duration=-1"
+  local -x PGOPTIONS=$options
+  # Also at a start, when none is connected: this disables the roles, and the cleanup then takes the settings
+  # away that they had made. Or these would be in the base, and more with each restart. Once is enough while the
+  # door stays shut: a role that the hub makes later cannot have logged in.
+  if [ -z "$gone" ]; then
+    if ! answer=$(run_sql end_sessions.sql "$sql_limit"); then
+      failed="${failed:+$failed, and }the research sessions could not all be ended: ${answer//$'\n'/ }"
+    elif [ -z "$failed" ]; then
+      gone=$answer
+    fi
+  fi
+  if [ -n "$failed" ]; then
+    say "$why, but $failed. Trying again in $rest s"
+  else
+    measure_catalogs || size=0
+    [ "$rest" -gt 1 ] ||
+      echo "no research session can log in until the shared catalogs are cleaned up. They have $size MiB now" >&2
+    # The script fails when it finds that it had to leave old versions. Beyond that, the size decides.
+    # This limit is more than all statements may take together. It is for a server that does not answer.
+    if ! answer=$(run_sql reclaim_catalogs.sql $((600 + 4 * size))); then failed=yes
+    elif ! measure_catalogs; then failed=yes answer="their size cannot be read"
+    elif [ -n "$base" ] && [ $((size - base)) -ge "$catalog_left" ]; then
+      failed=yes answer="$size MiB are left, with a base of $base MiB"
+    fi
+    answer="$why. Ended every research session, $gone roles.${failed:+ The cleanup failed. It is tried again in $rest s, and nobody can log in until it succeeds: ${answer//$'\n'/ }.}"
+    if [ -z "$base" ]; then
+      say "$answer"
+    else
+      say "$answer These ran ALTER, GRANT or REVOKE, which is only a hint:$(who_changed)" &
+    fi
+  fi
+  if [ -n "$failed" ]; then
     now_cs
-    again=$((REPLY + pause * 100))
-    pause=$((pause * 2 < catalog_pause ? pause * 2 : catalog_pause))
-  fi
-  if [ -z "$base" ]; then
-    say "$ended"
+    again=$((REPLY + rest * 100))
+    longer
   else
-    say "$ended These ran ALTER, GRANT or REVOKE, which is only a hint:$(who_changed)" &
+    base=${base:-$size} due="" gone="" again=0 rest=1
   fi
-  [ -n "$due" ] || base=${base:-$size}
 }
 
 # Apart from the checks of the audit volume, so that it cannot delay them.
@@ -261,7 +303,7 @@ watch_catalogs() {
   # A cleanup is due at the start. The restart has ended every transaction, so what is left then is the base for
   # as long as this runs.
   local size base="" due=due why="the database has started, and the shared catalogs are cleaned up first"
-  local opened="" moved="" shown=0 unread=0 pause=1 again=0 watch=$BASHPID
+  local opened="" moved="" gone="" unread=0 rest=1 again=0 watch=$BASHPID
   # Not for a command in a subshell, whose failure is dealt with here.
   trap '[ "$BASHPID" != "$watch" ] || say "the watch over the shared catalogs failed in line $LINENO"' ERR
   # Postgres and the main loop have it.
@@ -276,12 +318,11 @@ watch_catalogs() {
         unread=0
         if [ $((size - base)) -ge "$catalog_growth" ]; then
           why="the shared catalogs grew from $base to $size MiB (limit $catalog_growth more)"
-          due=due pause=1 again=0
+          due=due gone="" rest=1 again=0
         fi
       fi
     fi
-    # Not while it starts, recovers or stops, when it has no sessions.
-    if [ -n "$due" ] && pg_isready --quiet --host=/var/run/postgresql; then clean_up; fi
+    [ -z "$due" ] || clean_up
     [ -n "$due" ] || keep_door_open
   done
 }

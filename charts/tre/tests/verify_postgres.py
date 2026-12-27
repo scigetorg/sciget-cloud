@@ -835,10 +835,10 @@ def write(mib, end):
                        * max(1, mib // 4 // len(places)) + end)
 
 def ends_everything():
-    # The server ends the connections and disables the roles one after another. When one fails, the
-    # rest waits for its next try, which begins a second later and takes at most five.
-    check("it ended, with every connection that wrote", later(lambda: ended(spy), 10) and later(lambda: all(ended(writer) for writer in writers), 10) and later(lambda: disabled(grower), 10))
-    check("so did the session that changed nothing", later(lambda: ended(quiet), 10) and later(lambda: disabled(bystander), 10))
+    # The server ends the connections and disables the roles one after another. When one fails, the rest waits
+    # for its next try, which begins after 1, 2, 4 and so on seconds and takes at most five.
+    check("it ended, with every connection that wrote", later(lambda: ended(spy), 30) and later(lambda: all(ended(writer) for writer in writers), 30) and later(lambda: disabled(grower), 30))
+    check("so did the session that changed nothing", later(lambda: ended(quiet), 30) and later(lambda: disabled(bystander), 30))
     check("the connections of the owner and of the hub continue", not ended(owner) and not ended(as_broker))
 
 if how == "rolled-back":
@@ -864,7 +864,7 @@ elif how == "locked":
     kept = later(lambda: one(owner, state) is False, 5) is False
     check("a role that could not be disabled keeps its limit for temporary files", kept and one(owner, state) is True)
     execute(as_broker, "ROLLBACK")
-    check("the next try disables it", later(lambda: one(owner, state) is None, 5))
+    check("the next try disables it", later(lambda: one(owner, state) is None, 30))
     ends_everything()
 elif how == "pinned":
     # Two transactions from before, as during a load, so nothing can be given back. The first rests between two
@@ -883,12 +883,15 @@ elif how == "pinned":
     answers, until = [], time.monotonic() + 8
     while time.monotonic() < until:
         try:
-            answers.append(answer(asyncio.run(hub.open_session("late"))))
+            late = asyncio.run(hub.open_session("late"))
+            answers.append(answer(late))
         except (psycopg2.Error, RuntimeError):
             pass
     check(f"none of {len(answers)} sessions that the hub starts meanwhile can log in", len(answers) > 9 and all(
         "pg_hba.conf rejects connection" in (text or "") for text in answers))
     check("the owner's transactions are left alone", one(owner, "SELECT 1") == 1 and one(reader, "SELECT 1") == 1)
+    execute(owner, "ROLLBACK"); execute(reader, "ROLLBACK")
+    check("the last of them can when the cleanup has succeeded", later(lambda: answer(late) is None, 75))
 elif how in ("refused", "warned"):
     # Postgres writes a row for each name before it looks at the permission. And it writes the row of
     # the database again when it grants nothing, which is only a warning.
@@ -1065,7 +1068,7 @@ def grow_the_catalogs(server, hub_image):
         [bool(re.search(r"only a hint: tre_s_\w+", line)) for line in cleanups()] == [False] + [True] * len(attacks))  # fmt: skip
     psql("DO $$ BEGIN FOR n IN 1..1000 LOOP EXECUTE format('REVOKE ALL ON DATABASE tre FROM granted_%s', n);"
          " EXECUTE format('DROP ROLE granted_%s', n); END LOOP; END $$")  # fmt: skip
-    yield "and that a role could not be disabled", "could not all be ended, trying again" in log
+    yield "and that a role could not be disabled", "the research sessions could not all be ended: " in log
     # The three limits that the scripts above give to their sessions. A role without a row has NULL.
     yield "each disabled role keeps its limit for temporary files, no other setting and no long password", psql(
         "SELECT count(*) FROM pg_authid LEFT JOIN pg_db_role_setting ON setrole = pg_authid.oid WHERE NOT rolcanlogin"
@@ -1121,13 +1124,14 @@ def grow_the_catalogs(server, hub_image):
     yield "the cleanup itself ends a session that appears during it", there and done == 0 and "terminating connection due to administrator command" in error
     psql("DROP ROLE tre_s_late")
 
-    # A reload that does not find the rule for sessions, as an operator could cause. Nobody restores it here.
+    # A reload that does not find the rule for sessions, as an operator could cause. Nobody restores it here. The
+    # server looks once a minute.
     # Again when the server has put the file back before the reload, and nothing was lost.
     def lose():
         docker("exec", server.name, "bash", "-c", "rm -f /var/run/postgresql/pg_hba_sessions.conf; psql -qU postgres -c 'SELECT pg_reload_conf()'")
-        return wait_for(lambda: "The rule for them is loaded again, and they can" in docker("logs", server.name), 5)
+        return wait_for(lambda: "The rule for them is loaded again, and they can" in docker("logs", server.name), 70)
 
-    again = any(lose() for _ in range(4))
+    again = lose() or lose()
     yield "when a reload loses the rule for sessions, the server loads it again and says so", again
     yield "and they can log in", client("modest", 1).count("ok  ") == 1
 
