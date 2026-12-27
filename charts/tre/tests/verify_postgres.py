@@ -1103,6 +1103,16 @@ def grow_the_catalogs(server, hub_image):
     yield f"it makes an index of {large} bytes smaller, to {now}, and leaves a small one", (
         large > 1 << 18 >= now and psql(files).split("|")[0] != names and psql(files).split("|")[1] == numbers)  # fmt: skip
 
+    # A login that Postgres let in before all sessions ended can appear when the cleanup is at work.
+    psql("CREATE ROLE tre_s_late LOGIN PASSWORD 'late' IN ROLE tre_reader")
+    late = subprocess.Popen(["docker", "exec", "-e", "PGPASSWORD=late", server.name, "psql", "-Xqc", "SELECT pg_sleep(60)",
+                             "host=localhost dbname=tre user=tre_s_late sslmode=require"], stderr=subprocess.PIPE, text=True)  # fmt: skip
+    there = wait_for(lambda: psql("SELECT count(*) FROM pg_stat_activity WHERE usename = 'tre_s_late'") == "1")
+    done = run_script(server, "reclaim_catalogs.sql").returncode
+    _, error = late.communicate(timeout=90)
+    yield "the cleanup itself ends a session that appears during it", there and done == 0 and "terminating connection due to administrator command" in error
+    psql("DROP ROLE tre_s_late")
+
     yield from start_again(server, hub_image, psql, cleanups, bases)
     yield "and research sessions are open again", client("modest", 1).count("ok  ") == 1
 
