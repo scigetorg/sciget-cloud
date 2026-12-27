@@ -1062,16 +1062,20 @@ class Test:
 
     def until(self, what, look, seconds=SOON, pause=2):
         """What `look` finds, as soon as it is something. What it finds after the deadline does not count."""
+        problem = ""
         with CLOCK.within(seconds):
             while True:
-                found, problem = None, ""
+                found = None
                 try:
                     found = look()
+                    problem = ""
                 except Final:
                     raise
                 except (CannotCheck, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
                     # A connection to the cluster can be lost, and the database restarts in one of the tests.
-                    problem = f", at last {described(error)}"
+                    # That the last look had no time to end says nothing about what it looks at.
+                    if not (problem and isinstance(error, Late)):
+                        problem = f", at last {described(error)}"
                 try:
                     left = CLOCK.left(pause)
                 except Late:
@@ -2069,9 +2073,10 @@ FIRST_SYNC = """Now set airlock.drain: true in the values of the deployment, and
 SECOND_SYNC = """The airlock is drained. Now set airlock.enabled: false and airlock.drain: false, and sync apps and tre. The script waits for up to an hour
      until the controller and the policy `run` are gone, and then checks what stays: default-deny, the quota at zero, both admission policies, their
      bindings and the PodTemplate."""
-THIRD_SYNC = """The airlock is off. Now turn it on again, up to step 4 of docs/tre-airlock.md, Turn on: set airlock.enabled: true and airlock.drain: true, and sync
-     apps and tre. Make no backup yet. The script waits for up to an hour until the controller is there, and then checks that the page stays away."""
-FOURTH_SYNC = """The page stays away. Now make a new backup, as in step 5 of docs/tre-airlock.md, Turn on, and only when it has succeeded set airlock.drain: false, and
+THIRD_SYNC = """The airlock is off. Now turn it on again: set airlock.enabled: true and airlock.drain: true, and sync apps and tre. Do not go on with step 4 of
+     docs/tre-airlock.md, Turn on. The script waits for up to an hour until the controller is there, and then checks that the page stays away."""
+FOURTH_SYNC = """The page stays away. Turning the airlock off has opened a load. Now close it, as in step 4 of docs/tre-airlock.md, Turn on, with the names that the
+     generation before it has, and restart tre-postgres. Then make a new backup, as in step 5 of docs/tre-airlock.md, Turn on, and only when it has succeeded set airlock.drain: false, and
      sync apps and tre. The script waits for up to an hour until the page is there. After this test the airlock is on."""
 RESTORE = """Now make a new backup, as in step 5 of docs/tre-airlock.md, Turn on, and when it has succeeded do steps 1 to 5 of Restore with it. Stop before step 6: do not
      call airlock.recover yet. The script waits for up to an hour until the records are restored, and changes nothing itself."""

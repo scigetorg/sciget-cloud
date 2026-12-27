@@ -45,7 +45,7 @@ from test_tre_live_airlock import CHECKS_OFF
 from test_tre_live_page import CHECKS as CHECKS_PAGE
 from test_tre_live_page import CHECKS_AGAIN, CHECKS_APPROVED, CHECKS_RESTORED
 from tre_render import AIRLOCK, VALID_VALUES, render
-from verify_airlock_frame import VERSIONS, cluster, logins_of, made_by_others, pod, start, turn_off
+from verify_airlock_frame import VERSIONS, cluster, logins_of, made_by_others, pod, psql, start, turn_off
 from verify_airlock_job import RESOURCES, expect, import_image, stand_in
 
 HOST, PAGE_HOST = VALID_VALUES["domain"], AIRLOCK["domain"]
@@ -239,6 +239,14 @@ class Page:
 
     def log_out(self, name):
         self.k3s.kubectl("-n", "tre", "exec", "hub", "--", "touch", f"/tmp/out-{name}")
+
+
+def closes_the_load(k3s):
+    """docs/tre-airlock.md, "Turn on", step 4, with the names of the generation before it."""
+    psql(k3s, "tre", "SELECT airlock.close_load(opened.generation, last.dataset, last.dataset_version, last.vocabulary_version)"
+         " FROM airlock.dataset opened, (SELECT * FROM airlock.dataset WHERE sealed_at IS NOT NULL ORDER BY generation DESC LIMIT 1) last WHERE opened.sealed_at IS NULL")  # fmt: skip
+    for command in ("restart",), ("status", "--timeout=300s"):
+        k3s.kubectl("-n", "tre-data", "rollout", *command, "statefulset/tre-postgres", deadline=time.monotonic() + 310)
 
 
 def makes_a_backup(k3s):
@@ -687,7 +695,7 @@ def the_live_tests(there, session_image):
         lambda: start(there.k3s, draining),
         lambda: turn_off(there.k3s, [m for m in draining if (m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]) not in kept], off),
         lambda: start(there.k3s, draining),
-        lambda: (makes_a_backup(there.k3s), start(there.k3s, there.manifests)),
+        lambda: (closes_the_load(there.k3s), makes_a_backup(there.k3s), start(there.k3s, there.manifests)),
         restore.newest_dump, restore.recover, restore.resume,
     ], []  # fmt: skip
 

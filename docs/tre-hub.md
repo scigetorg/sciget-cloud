@@ -1188,9 +1188,9 @@ session image, and of anything that changes the cluster's network:
    waits up to an hour for each sync, and checks after the first one that the airlock is drained as `DRAINED` says, with
    the policies of the run still there. After a failure in that step it does not ask for the second one. After the
    second it checks what is gone and what stays. Then you turn the airlock on again, still draining, and the script checks that no page is
-   there, although with `--page` an approval from before is good again. **Only after that you make a new backup** and set `airlock.drain: false`.
-   The airlock is on when it ends. With `--page`, one export of the second user stays approved, which nobody downloaded. It has three lines that these
-   tests made up.
+   there, although with `--page` an approval from before is good again. **Only after that you close the load** that is open since the
+   airlock was off, **make a new backup** and set `airlock.drain: false`. The airlock is on when it ends. With `--page`, one export of the
+   second user stays approved, which nobody downloaded. It has three lines that these tests made up.
 7. On the same kind of installation, add `--restore` to `--page` for live test 18, with or without `--turn-off`. **It voids every approval.** It is the
    last test. You make a backup and do each step of [Restore](tre-airlock.md#restore), in three parts, when the script asks for it. Between them
    the script reads in the records that the manifests are the same, and that nothing of the approval from before can be delivered: not before

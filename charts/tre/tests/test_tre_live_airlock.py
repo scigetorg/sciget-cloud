@@ -105,6 +105,7 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
         self.opened, self.holders, self.waiting = {}, set(), []  # {marker: the number of its load}; the connections that hold the lock, and those that wait for it
         self.pods_there, self.controller, self.controller_from, self.next_pass, self.passed = [], ("uid-1", "airlock-controller-1"), 0, 0, []
         self.synced = []  # When the operator synced: drained at the first, off at the second.
+        self.closes_the_load = True  # That operator, of the one that is open since the airlock was off.
         self.roles = {}  # {role: [password, may log in]}
         self.schedulable, self.nodes = True, ("n1", "n2")
         self.store, self.made_events, self.asked_store = {}, {}, []
@@ -569,9 +570,14 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
             self.restore(text)
             return
         if text == live_airlock.FOURTH_SYNC:
+            if self.closes_the_load:
+                self.close_load(len(self.generations), [self.generations[-2][name] for name in ("dataset", "dataset_version", "vocabulary_version")], None)
+                self.restart_database()
             self.make_backup()
         self.synced.append(self.cluster.clock)
         if len(self.synced) == 2:
+            # As airlock_off.sql does it at that start.
+            self.open_load()
             self.restart_database()
 
     def restore(self, text):
@@ -1686,6 +1692,12 @@ class LiveAirlockTest(Base):
             status, lines, airlock = self.check(change, "--turn-off")
             self.assertEqual((status, lines.count(BY_HAND + text), airlock.unfinished()), (1, 2, {}))
 
+    def test_an_operator_who_leaves_the_load_open(self):
+        """Then no export starts, and the failure says why."""
+        status, lines, _ = self.check(value(closes_the_load=False), "--turn-off")
+        self.assertEqual((status, lines.count(BY_HAND + live_airlock.IN_THIRD)), (1, 2))
+        self.assertTrue([line for line in lines if line.startswith("FAIL") and "it is not so that the data is sealed" in line])
+
     def test_a_name_in_the_log_of_the_ingress_when_nobody_read_anything(self):
         status, lines, _ = self.check(lambda airlock: instead("ingress_log", lambda *_: next(name for run in airlock.exports.values() if run["what"] == "CONSTANTS" for name in run["files"]))(airlock))
         self.assertEqual((status, [line[:4] for line in lines if INGRESS.partition(" (")[0] in line and "FAIL" in line]), (1, ["FAIL"]))
@@ -1720,6 +1732,15 @@ class LiveAirlockTest(Base):
             with self.assertRaises(live_airlock.Late):
                 test.until("x", lambda: left.append(live_airlock.CLOCK.left(300)) or look(4, None), 10)
             self.assertEqual(left, [10, 4])
+
+            # When the time ends in the middle of a look, the one before it says what was wrong.
+            def looks():
+                clock[0] += 7
+                live_airlock.CLOCK.left(300)
+                raise live_airlock.Stopped("it is not so")
+
+            with self.assertRaisesRegex(live_airlock.Late, "^x: not within 10 seconds, at last it is not so$"):
+                test.until("x", looks, 10)
             self.assertEqual(live_airlock.CLOCK.deadlines, [])
 
 
