@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live check: a deployed TRE hub, seen from outside and from inside a session.
 
-    KUBECONFIG=... python3 charts/tre/tests/live_check.py HOST USER [--slow] [--airlock OTHER [--turn-off]]
+    KUBECONFIG=... python3 charts/tre/tests/live_check.py HOST USER [--slow] [--airlock OTHER [--page FOLDER] [--turn-off]]
 
 HOST is the public host of the hub. USER needs a running session: log in at
 https://HOST/ with a browser first. The script never logs in, mints a token or
@@ -13,6 +13,8 @@ the database pod `tre-postgres-0` to search the audit log and, with --slow, to
 list the server's processes. What it creates (a file in the workspace, and with
 --slow a process and a file in /tmp) it removes, also after Ctrl-C or SIGTERM.
 With --airlock it does much more: see live_airlock.py, and docs/tre-hub.md, "Check a deployment".
+With --page it is also logged in on the page of the airlock, as the three people whose cookies are in FOLDER:
+see live_page.py.
 
 A check prints `ok` only when it saw what it claims. When it cannot see it, it
 prints FAIL, or SKIP with the reason. When a control fails, such as the probe that
@@ -24,8 +26,8 @@ The file has these parts, in this order: the contract, the programs that run in
 the cluster, reporting, kubectl and parsing, what the network sweep tries, the
 network policies, the configuration of Alloy, the session and the logs, the
 checks, and main().
-Contract: docs/tre-hub.md, "Tests", and with the airlock on tests 3 to 8, 14 to
-17 and 19 of docs/tre-airlock.md, "Live tests".
+Contract: docs/tre-hub.md, "Tests", and with the airlock on tests 2 to 11, 13 to
+17, 19 and 20 of docs/tre-airlock.md, "Live tests".
 """
 import argparse
 import collections
@@ -36,6 +38,7 @@ import http.client
 import ipaddress
 import itertools
 import json
+import pathlib
 import posixpath
 import re
 import secrets
@@ -86,6 +89,7 @@ DATABASE = {"app": "tre-postgres"}
 DATABASE_PORT = 5432
 LOAD_JOB = {"app": "tre-load-job"}
 AIRLOCK = {NAMESPACE: "tre-airlock", "app": "airlock-controller"}
+PAGE = {NAMESPACE: "tre-airlock", "app": "airlock-web"}
 SOLVER = {"acme.cert-manager.io/http01-solver": "true"}
 
 # Ports that only a privileged process can bind, on both families.
@@ -534,7 +538,8 @@ class Unsafe(Exception):
       refused, that must be refused. Then it may read or change the
       programs of others. Or the login of the second one is not that of its user, on the same database. Then none of this
       says anything about what is sent as that user.
-    - test 4: a run reaches something else than its database, or a name resolves. Then a program can send on what it has.
+    - tests 2 and 4: a session or a run reaches something else than its database, or a name resolves in a run. Then a program can send
+      on what it has.
     - test 5: the audit log has another role or another address for a run or a session than its own, or the controller found one
       for a run whose login these tests did not use. Then the evidence shows nothing, and somebody else may have a login.
     - test 6: a wrong password for the role of a run is not seen to be refused. Then its login is no protection.
@@ -548,6 +553,8 @@ class Unsafe(Exception):
     - how a run ends (nothing is released before unit 7), and tests 8, 14 and 16. Such a failure does not stop what is submitted: the other
       files of test 8 follow, and the run that prints, whose own login is used from a session. Only the sections that disrupt the hub are
       left out, because none of them begins after any check that failed;
+    - tests 9 to 11, 13 and 20, and the log of the page: they say who can read or decide on what is in review. A program that had a
+      login in it never gets there, and nothing is released before unit 7;
     - tests 15, 17 and 19: within them, each step that disrupts something looks first whether a check has failed.
     """
 
@@ -894,7 +901,7 @@ def expected_policies(controller, providers, identity, airlock=None):
             "hub-proxy": policy(PROXY, ingress=[admits("fromEndpoints", [GATE], ["8000"]),
                                                 admits("fromEndpoints", [HUB], ["8001"])],
                                 egress=[admits("toEndpoints", [HUB], ["8081"]), admits("toEndpoints", [SESSION_LABELS], ["80"])]),
-            "hub": policy(HUB, ingress=[admits("fromEndpoints", [PROXY, GATE], ["8081"])],
+            "hub": policy(HUB, ingress=[admits("fromEndpoints", [PROXY, GATE, *([PAGE] if airlock else [])], ["8081"])],
                           egress=[admits("toEntities", ["kube-apiserver"], ["443", "6443"]),
                                   admits("toEndpoints", [PROXY], ["8001"]), admits("toEndpoints", [SESSION_LABELS], ["80"]),
                                   admits("toEndpoints", [database], ["5432"]), *login, dns(*dict.fromkeys(outside))]),
@@ -1271,9 +1278,12 @@ class Outside:
         self.host = host
         self.context = ssl.create_default_context()
 
+    def connection(self, plain=False):
+        return http.client.HTTPConnection(self.host, timeout=20) if plain else http.client.HTTPSConnection(self.host, timeout=20, context=self.context)
+
     def certificate_days(self):
         """Days until the certificate ends. Raises when it is not valid for the host."""
-        connection = http.client.HTTPSConnection(self.host, timeout=20, context=self.context)
+        connection = self.connection()
         try:
             connection.connect()
             return int(ssl.cert_time_to_seconds(connection.sock.getpeercert()["notAfter"]) - time.time()) // 86400
@@ -1285,8 +1295,7 @@ class Outside:
 
     def ask(self, path, method="GET", headers=None, plain=False):
         """(status, Location)"""
-        connection = (http.client.HTTPConnection(self.host, timeout=20) if plain
-                      else http.client.HTTPSConnection(self.host, timeout=20, context=self.context))  # fmt: skip
+        connection = self.connection(plain)
         try:
             try:
                 connection.connect()
@@ -1299,9 +1308,17 @@ class Outside:
             connection.close()
 
 
-def check_plain_http(report, outside, paths):
+def check_certificate(report, outside, of=""):
+    try:
+        days = outside.certificate_days()
+        report.check(f"the certificate{of} is valid, for {days} more days", True)
+    except ssl.SSLCertVerificationError as error:
+        report.check(f"the certificate{of} is valid", False, error.verify_message)
+
+
+def check_plain_http(report, outside, paths, what="plain HTTP serves nothing, neither the login nor the session"):
     """Each path over HTTP: not found, a redirect to HTTPS on this host, or a closed port."""
-    what, served, silent = "plain HTTP serves nothing, neither the login nor the session", {}, ""
+    served, silent = {}, ""
     with report.trying(what):
         for path in paths:
             try:
@@ -1319,11 +1336,7 @@ def check_plain_http(report, outside, paths):
 
 def check_gate(report, host, user):
     outside = Outside(host)
-    try:
-        days = outside.certificate_days()
-        report.check(f"the certificate is valid, for {days} more days", True)
-    except ssl.SSLCertVerificationError as error:
-        report.check("the certificate is valid", False, error.verify_message)
+    check_certificate(report, outside)
 
     site = f"https://{host}"
     url, way = f"{site}/", []
@@ -1356,6 +1369,29 @@ def check_gate(report, host, user):
         if not (status in (403, 404, 405) or to_login(status, location, site + session + path)):
             served[f"{method} {path}"] = f"{status} {location or ''}".strip()
     report.check(f"a stranger is refused all {len(ROUTES)} file, print and control routes of the stream", not served, served)
+
+
+def check_page(report, host, hub):
+    """The page of the airlock as a stranger sees it, and test 20 of docs/tre-airlock.md."""
+    outside, some_id = Outside(host), "00000000-0000-4000-8000-000000000000"
+    check_certificate(report, outside, " of the page")
+    issued = [c for c in (get("certificates.cert-manager.io", "airlock-web-tls", "-n", "tre-airlock").get("status") or {}).get("conditions") or [] if c["type"] == "Ready"]
+    enforced = (get("namespaces", "tre-airlock")["metadata"].get("labels") or {}).get("pod-security.kubernetes.io/enforce")
+    report.check("cert-manager issued it while the namespace of the page enforces `restricted`", [c["status"] for c in issued] == ["True"] and enforced == "restricted",
+                 f"Ready: {[c['status'] for c in issued]}, enforced: {enforced}")  # fmt: skip
+    shown = {}
+    for path in ("/exports", f"/exports/{some_id}", f"/views/{some_id}"):
+        status, location = outside.ask(path)
+        target = redirect(status, location, f"https://{host}{path}")
+        if not (target and on_site(target, hub) and urlsplit(target).path == "/hub/api/oauth2/authorize"):
+            shown[path] = status
+    report.check("the page sends a stranger to the login of the hub, from each of its paths", not shown, shown)
+    taken = {path: status for path in (f"/reviews/{some_id}", f"/views/{some_id}/reject") if (status := outside.ask(path, "POST")[0]) != 403}
+    report.check("a stranger is refused a review and a decision", not taken, taken)
+    there = {f"{method} {path}": status for method, path in (("POST", f"/views/{some_id}/approve"), ("GET", f"/exports/{some_id}/files/1"), ("POST", f"/exports/{some_id}/files/1"))
+             if (status := outside.ask(path, method)[0]) != 404}  # fmt: skip
+    report.check("the page has no approval and no download", not there, there)
+    check_plain_http(report, outside, ("/", "/exports", "/oauth_callback"), "plain HTTP serves nothing of the page")
 
 
 def check_identity_labels(report, pods, providers, labels):
@@ -2031,9 +2067,13 @@ def check_time_limit(report, session, limits, marker):
                  f"no line in 10 minutes like {line!r}")  # fmt: skip
 
 
-def before_the_airlock(report, session, args, pods):
-    """(the airlock, the sessions of both people) for the tests of docs/tre-airlock.md that run programs, or None when they may not begin. Nothing is changed before this."""
+def before_the_airlock(report, session, args, pods, page):
+    """(the airlock, the sessions of both people, the people on the page or None) for the tests of docs/tre-airlock.md that run programs, or None when they may not begin.
+
+    `page` is its host. Nothing is changed before this.
+    """
     import live_airlock  # It needs what is above, which is __main__ here.
+    import live_page
 
     with report.section("The state before anything is changed"):
         pod = find_session(pods, args.airlock)
@@ -2043,9 +2083,16 @@ def before_the_airlock(report, session, args, pods):
             return None
         other = Session(pod)
         report.secrets.add(other.variable("PGPASSWORD"))
-        found = live_airlock.Airlock(), {args.user: session, args.airlock: other}
-        if live_airlock.check_state(report, *found, args.turn_off):
-            return found
+        airlock, sessions, people = live_airlock.Airlock(), {args.user: session, args.airlock: other}, None
+        if not live_airlock.check_state(report, airlock, sessions, args.turn_off):
+            return None
+        if args.page:
+            cookies = live_page.cookies_in(args.page)
+            report.secrets.update(cookies.values())
+            people = live_page.People(page, args.host, cookies, args.user, args.airlock)
+            if not people.check_logins(report, airlock):
+                return None
+        return airlock, sessions, people
     return None
 
 
@@ -2054,10 +2101,11 @@ def still_ready(report, prepared):
     if prepared:
         import live_airlock
 
-        live_airlock.still_ready(report, *prepared)
+        airlock, sessions, _ = prepared
+        live_airlock.still_ready(report, airlock, sessions)
 
 
-def run_airlock(report, args, looked_at, airlock, sessions):
+def run_airlock(report, args, looked_at, airlock, sessions, people):
     """They come last: one of them ends the connections of every session. And only when all before them is as it should be.
 
     `looked_at`: whether `check_submission` came to its end with both sessions. That something was not asked is no failure by itself.
@@ -2070,7 +2118,7 @@ def run_airlock(report, args, looked_at, airlock, sessions):
         report.skip("the tests of --airlock that run programs", "a check before them failed, so nothing is submitted")
         return
     with report.section("The airlock runs programs"):
-        live_airlock.check_airlock(report, airlock, sessions, args.host, args.turn_off)
+        live_airlock.check_airlock(report, airlock, sessions, args.host, args.turn_off, people)
 
 
 def attempt(step):
@@ -2107,12 +2155,15 @@ def main():
     parser.add_argument("--airlock", metavar="OTHER", help="also run programs in the airlock, as USER and as this other user, whose session runs"
                         " too. This deletes pods of the airlock, drains a node of one run and RESTARTS THE TRE DATABASE. Nobody else may work then, and the"
                         " data must be synthetic. It uses all 10 exports that USER has in 24 hours, and 8 of those of OTHER")  # fmt: skip
+    parser.add_argument("--page", metavar="FOLDER", type=pathlib.Path, help="with --airlock: also read and reject exports on the page of the airlock. FOLDER has the files"
+                        " requester, reviewer and reviewer2, each with the value of the cookie __Host-service-tre-airlock of a browser in which USER, OTHER and"
+                        " a second reviewer are logged in on the page. It waits for certain parts of an hour, up to two hours in all, and asks you to log the second reviewer out")  # fmt: skip
     parser.add_argument("--turn-off", action="store_true", help="with --airlock: also watch you turn the airlock off during a run. Only on an installation"
                         " of its own whose state is synthetic and disposable. You do both syncs, when the script says so, and the airlock is off afterwards."
                         " It uses 9 exports of OTHER in place of 8")  # fmt: skip
     args = parser.parse_args()
-    if args.turn_off and not args.airlock or args.airlock == args.user:
-        parser.error("--airlock needs another user than USER, and --turn-off needs --airlock")
+    if (args.turn_off or args.page) and not args.airlock or args.airlock == args.user:
+        parser.error("--airlock needs another user than USER, and --page and --turn-off need --airlock")
     if not shutil.which("kubectl"):
         parser.exit(2, "kubectl is not installed\n")
     try:
@@ -2132,13 +2183,14 @@ def main():
             session = Session(pod)
             report.secrets |= {session.env["PGPASSWORD"]} if session.env.get("PGPASSWORD") else set()
 
-    prepared = before_the_airlock(report, session, args, pods) if args.airlock else None
+    page = (config.get("airlock") or {}).get("domain")
+    prepared = before_the_airlock(report, session, args, pods, page) if args.airlock else None
     if args.airlock and not prepared:
         print("\nNothing was changed, and no other check ran: the state is not the one that the tests of --airlock need. The failed checks above say why.")
         return report.finish()
 
     try:
-        run_checks(report, args, session, prepared, config, pods, marker)
+        run_checks(report, args, session, prepared, config, pods, marker, page)
     except Unsafe:
         print("\nThe checks end here.")
         return report.finish()
@@ -2146,12 +2198,14 @@ def main():
     print("\nLeft to do by hand")
     if not args.slow:
         report.skip("a statement past the limit is cancelled (docs/tre-hub.md, test 6)", "run with --slow")
+    if page and not args.page:
+        report.skip("what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 9 to 11 and 13)", "run with --airlock and --page")
     for where, what in MANUAL:
         report.leave(what, where)
     return report.finish()
 
 
-def run_checks(report, args, session, prepared, config, pods, marker):
+def run_checks(report, args, session, prepared, config, pods, marker, page):
     """All of them, in their order. Ends early with Unsafe, or with a signal."""
     limits, looked_at = config["session"]["database"], []
 
@@ -2161,6 +2215,9 @@ def run_checks(report, args, session, prepared, config, pods, marker):
 
     with report.section("Gate and login (test 1)"):
         check_gate(report, args.host, args.user)
+    if page:
+        with report.section("The page of the airlock (test 20 of docs/tre-airlock.md)"):
+            check_page(report, page, args.host)
     with report.section("Network policies and images"):
         check_deployment(report, pods, config)
     with report.section("Log pipeline"):

@@ -22,7 +22,7 @@ import live_check
 from leaks import without
 from live_check import POLICIES, CannotCheck, Report
 from test_tre_wiring import ROOT, helm
-from tre_render import VALID_VALUES, render
+from tre_render import AIRLOCK, VALID_VALUES, render
 
 DIGEST = "@sha256:" + "a" * 64
 
@@ -800,6 +800,18 @@ KILLED, NO_CONNECTION = {"status": -9, "out": "", "error": ""}, {"status": 2, "o
 OTHER_ERROR = {"status": 0, "out": "", "error": "ERROR:  57014: canceling statement due to statement timeout"}
 SPENT = {"budget": 0, "used_up": 0}
 
+SOME_ID = "00000000-0000-4000-8000-000000000000"
+ISSUED, STRANGER = "cert-manager issued it while the namespace of the page enforces `restricted`", "the page sends a stranger to the login of the hub, from each of its paths"
+
+
+def of_the_page(method, path, answer, scheme="https"):
+    return lambda cluster: cluster.web.update({(scheme, method, f"{AIRLOCK['domain']}{path}"): answer})
+
+
+def certificate_is(status):
+    return lambda cluster: cluster.find("certificates", "tre-airlock", "airlock-web-tls")["status"]["conditions"][0].update(status=status)
+
+
 BROKEN_AIRLOCK = {
     "the session cannot submit": (lambda c: c.answers.update({SUBMIT: {"error": "ERROR:  42501: x"}}), SUBMITS),
     "the first insert is killed": (inserts({1: KILLED}), SUBMITS), "it has no connection": (inserts({1: NO_CONNECTION}), SUBMITS),
@@ -832,7 +844,26 @@ BROKEN_AIRLOCK = {
     **{f"the database does not admit {who}": (
         lambda c, place=place: c.policy("postgres", "tre-data")["spec"]["ingress"][0]["fromEndpoints"].pop(place), POLICIES_OF.format("tre-data", 3))
         for who, place in {"the controller": -2, "the runs": -1}.items()},
+    "the hub does not admit the page": (lambda c: c.policy("hub", "tre")["spec"]["ingress"][0]["fromEndpoints"].pop(), POLICIES_OF.format("tre", 6)),
+    "the page is open to the session": (open_port("10.0.0.32", 8080), "no connection to any other service or pod"),
+    "the pod of the page is open to the session": (open_port("10.1.0.32", 8080), "no connection to any other service or pod"),
     "the records are open to the session": (open_port("10.0.0.31", 5432), "no connection to any other service or pod"),
+    # The page as a stranger sees it, and test 20.
+    "the certificate of the page was not issued": (certificate_is("False"), ISSUED),
+    "nobody knows whether it was": (lambda c: c.find("certificates", "tre-airlock", "airlock-web-tls").pop("status"), ISSUED),
+    "the namespace of the page enforces less": (lambda c: c.find("namespaces", "tre", "tre-airlock")["metadata"]["labels"].update({"pod-security.kubernetes.io/enforce": "baseline"}), ISSUED),
+    "the namespace of the page enforces nothing": (lambda c: c.find("namespaces", "tre", "tre-airlock")["metadata"]["labels"].pop("pod-security.kubernetes.io/enforce"), ISSUED),
+    **{f"a stranger sees {path}": (of_the_page("GET", path, (200, None)), STRANGER) for path in ("/exports", f"/exports/{SOME_ID}", f"/views/{SOME_ID}")},
+    **{f"a stranger is sent {where}": (of_the_page("GET", "/exports", (302, url)), STRANGER) for where, url in {
+        "to another host": "https://other.example.org/hub/api/oauth2/authorize", "to a login without TLS": "http://tre.example.org/hub/api/oauth2/authorize",
+        "to another path": "https://tre.example.org/hub/login", "to the page itself": "/hub/api/oauth2/authorize"}.items()},
+    "a stranger can open a view": (of_the_page("POST", f"/reviews/{SOME_ID}", (303, f"/views/{SOME_ID}")), "a stranger is refused a review and a decision"),
+    "a stranger can decide": (of_the_page("POST", f"/views/{SOME_ID}/reject", (303, f"/views/{SOME_ID}")), "a stranger is refused a review and a decision"),
+    "the page has an approval": (of_the_page("POST", f"/views/{SOME_ID}/approve", (403, None)), "the page has no approval and no download"),
+    "the page has a download": (of_the_page("POST", f"/exports/{SOME_ID}/files/1", (403, None)), "the page has no approval and no download"),
+    "the page has a link to a file": (of_the_page("GET", f"/exports/{SOME_ID}/files/1", (302, "/x")), "the page has no approval and no download"),
+    "the page speaks plain HTTP": (of_the_page("GET", "/exports", (200, None), "http"), "plain HTTP serves nothing of the page"),
+    "it sends its login over plain HTTP": (of_the_page("GET", "/oauth_callback", (302, "http://tre-airlock.example.org/exports"), "http"), "plain HTTP serves nothing of the page"),
 }  # fmt: skip
 
 
@@ -1307,7 +1338,7 @@ class ContractTest(unittest.TestCase):
         inside = {"podLabels": {"app": "keycloak"}, "tokenUrl": "http://keycloak.login.svc.cluster.local/token",
                   "userdataUrl": "http://keycloak.login.svc.cluster.local/user"}  # fmt: skip
         for provider, airlock in (({}, False), (outside, False), (inside, False), ({}, True)):
-            manifests = render(VALID_VALUES | {"airlock": {"enabled": airlock}, "identityProvider": VALID_VALUES["identityProvider"] | provider,
+            manifests = render(VALID_VALUES | {"airlock": AIRLOCK | {"enabled": airlock}, "identityProvider": VALID_VALUES["identityProvider"] | provider,
                                                "ingress": {"controllerNamespace": "edge"}})  # fmt: skip
             [hub] = [m for m in manifests if m["kind"] == "ConfigMap" and m["metadata"]["name"] == "tre-hub"]
             live = {namespace: {} for namespace in POLICIES}

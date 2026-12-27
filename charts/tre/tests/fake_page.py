@@ -1,0 +1,197 @@
+"""The page of the airlock for tests of the live tests, with the records that belong to it. In memory.
+
+It answers as the contract says, and what it shows is made by the chart's own airlock_html.py. The login, the
+order of the refusals and the rule of the full hour are written once more here: verify_airlock_page.py and
+test_tre_airlock_web.py have the real ones. `Records` is a part of the airlock in test_tre_live_airlock.py.
+"""
+import datetime
+import re
+import uuid
+from types import SimpleNamespace
+from urllib.parse import parse_qsl
+
+from fake_cluster import HOST, USER
+from live_page import Answer
+from test_tre_airlock_submission import check, evidence, load
+
+flags = load("airlock_flags", airlock_check=check, airlock_evidence=evidence)
+html = load("airlock_html")
+
+DOMAIN = "tre-airlock.example.org"
+REVIEWER, SECOND_REVIEWER = "bob", "carol"
+# The value of the cookie of each, by the name of its file.
+COOKIES = {role: f'"PLAINTEXT-cookie|of-{role}|0123456789012345678901234567890"' for role in ("requester", "reviewer", "reviewer2")}
+IMAGE = "example.org/hub@sha256:" + "b" * 64
+EPOCH = datetime.datetime(2030, 1, 1, tzinfo=datetime.timezone.utc)
+HOUR = 3600
+
+
+def moment(clock):
+    return (EPOCH + datetime.timedelta(seconds=clock)).isoformat()
+
+
+class Page:
+    def __init__(self, airlock):
+        self.airlock, self.logins = airlock, {cookie.strip(chr(34)): name for cookie, name in zip(COOKIES.values(), (USER, REVIEWER, SECOND_REVIEWER))}
+        self.views, self.decisions = [], []  # Of (id, export, reviewer) and of the records of decisions.
+        # What a test takes away: the names of the checks that it leaves out, and what it does with an answer.
+        self.leaves_out, self.change = set(), lambda answer, who, method, path: answer
+        self.shown = lambda name, value: value  # For a part of a bundle.
+
+    def runs(self):
+        """Those on record."""
+        return {run["id"]: run for run in self.airlock.exports.values() if run["state"] != "sent"}
+
+    def log_out(self, name):
+        self.logins = {cookie: who for cookie, who in self.logins.items() if who != name}
+
+    def request(self, cookie, method, path, headers, body):
+        """What stands for a request of a browser."""
+        self.airlock.cluster.requests.append((DOMAIN, method, path, None))
+        who = self.logins.get(cookie)
+        answer = self.answer(who, method, path, headers, body)
+        found = self.change(Answer(*answer), who, method, path)
+        self.airlock.cluster.requests[-1] = (DOMAIN, method, path, found.status)
+        return found
+
+    def refuses(self, what, so):
+        return so and what not in self.leaves_out
+
+    def answer(self, who, method, path, headers, body):
+        routes = {"GET": "/exports|/exports/ID|/views/ID", "POST": "/reviews/ID|/views/ID/reject"}
+        if not re.fullmatch(routes[method].replace("ID", "[0-9a-f-]{36}"), path):
+            return 404, None, ""
+        _, kind, name, *more = [*path.split("/"), ""]
+        fields = dict(parse_qsl(body or ""))
+        if method == "POST":
+            if self.refuses("origin", headers.get("Origin") != f"https://{DOMAIN}"):
+                return 403, None, ""
+            if self.refuses("fields", fields.keys() != {"token"} | ({"word", "reason"} if kind == "views" else set())):
+                return 400, None, ""
+        if who is None:
+            return (302, f"https://{HOST}/hub/api/oauth2/authorize?client_id=x", "") if method == "GET" else (403, None, "")
+        is_reviewer = who in self.airlock.settings["reviewers"]
+        if self.refuses("reviewer", kind != "exports" and not is_reviewer):
+            return 404, None, ""
+        if self.refuses("token", method == "POST" and fields.get("token") != self.token(who)):
+            return 403, None, ""
+        return getattr(self, f"on_{kind}")(who, name, fields if method == "POST" else None)
+
+    @staticmethod
+    def token(who):
+        return f"PLAINTEXT-token-of-{who}"
+
+    def page(self, who, title, body):
+        return 200, None, html.page(title, who, body)
+
+    # The exports of the person.
+
+    def own(self, person):
+        """The rule of the contract, by the hours since the beginning."""
+        hour, found = int(self.airlock.cluster.clock // HOUR), []
+        for run in self.runs().values():
+            if run["person"] == person and run["received"] // HOUR < hour:
+                state, word = self.airlock.state_and_word(run)
+                if state in ("submitted", "running") or state in ("failed", "in review") and run["over"] // HOUR >= hour:
+                    state, word = "in progress", None
+                found.append(SimpleNamespace(id=run["id"], received=moment(run["received"])[:10], state=state, word=word))
+        return sorted(found, key=lambda each: each.id)
+
+    def on_exports(self, who, name, _):
+        if name:
+            found = [each for each in self.own(who) if each.id == name]
+            return self.page(who, "Export", html.own_export(found[0])) if found else (404, None, "")
+        body = f"<section><h2>Your exports</h2>{html.own_exports(self.own(who))}</section>"
+        if who in self.airlock.settings["reviewers"]:
+            body += f"<section><h2>For review</h2>{html.last_backup(None)}{html.review_list(self.standings(but=who), self.token(who))}</section>"
+        return self.page(who, "Exports", body)
+
+    def standings(self, but=None, name=None):
+        return [SimpleNamespace(
+            export=run["id"], requester=run["person"], received=moment(run["received"])[:10], state=self.airlock.state_and_word(run)[0], window_open=False, window_until=None,
+            review_until=moment(run["over"] + 30 * 24 * HOUR), decisions=[done for done in self.decisions if done.export == run["id"]],
+        ) for run in self.runs().values() if run["bundle"] and run["person"] != but and name in (None, run["id"])]  # fmt: skip
+
+    # Of a reviewer.
+
+    def on_reviews(self, who, name, _):
+        run = self.runs().get(name)
+        if not run or not run["bundle"] or self.refuses("own export", run["person"] == who):
+            return 404, None, ""
+        self.views.append((str(uuid.uuid4()), name, who))
+        return 303, f"/views/{self.views[-1][0]}", ""
+
+    def bundle(self, run):
+        part, code = self.shown, run["code"]
+        files, statements = part("files", run["files"]), [evidence.Statement(text, 1) for text in part("statements", self.airlock.statements_of(run["execution"]))]
+        return html.Bundle(run["id"], run["person"], "python3", {"Received": moment(run["received"])}, "A live test of the airlock", {"dataset": "a"}, part("image", IMAGE), part("code", code).encode(),
+                           part("flags", flags.flags(run["files"], "python3", code, statements)), statements, [(number, *each) for number, each in enumerate(files.items(), 1)])  # fmt: skip
+
+    def views_page(self, who, view, run):
+        [standing] = self.standings(name=run["id"])
+        return self.page(who, "Review", html.standing_of(standing, [], self.token(who)) + html.reviewed(self.bundle(run)) + html.decision_form(view, standing, self.token(who)))
+
+    def on_views(self, who, name, fields):
+        found = [(export, whose) for view, export, whose in self.views if view == name]
+        if not found or self.refuses("view of another", found[0][1] != who):
+            return 404, None, ""
+        run = self.runs()[found[0][0]]
+        if fields is None:
+            return self.views_page(who, name, run)
+        if self.refuses("second decision", self.airlock.state_and_word(run)[0] != "in review"):
+            return 409, None, ""
+        self.decisions.append(SimpleNamespace(export=run["id"], view=name, reviewer=who, verdict="reject", word=fields.get("word"), reason=fields.get("reason"), at=moment(self.airlock.cluster.clock)))
+        return 303, f"/views/{name}", ""
+
+
+class Records:
+    """What live_airlock.Airlock asks about the page, and about what it wrote."""
+
+    def begin(self):
+        """Beside __init__ of the airlock."""
+        self.settings = {"domain": DOMAIN, "reviewers": [REVIEWER, SECOND_REVIEWER], "allowedUsers": [USER, REVIEWER, SECOND_REVIEWER]}
+        self.page = Page(self)
+        self.ingress_writes = True
+
+    def state_and_word(self, run):
+        done = [each for each in self.page.decisions if each.export == run["id"]]
+        return ("rejected", done[0].word) if done else (run["state"], run["reason"])
+
+    def page_settings(self):
+        return self.settings
+
+    def page_pods(self):
+        return ["airlock-web-1"] if self.since_sync(1) < 6 else []
+
+    def page_log(self):
+        begin = "2030-01-01 10:00:00,000 INFO "
+        return [f"{begin}the page listens", *(f"{begin}request answered: {method} {path.partition('?')[0]} status={status}" for host, method, path, status in self.cluster.requests if host == DOMAIN)]
+
+    def ingress_log(self, seconds):
+        return "".join(f'10.0.0.1 - - "{method} {path} HTTP/2.0" {status}\n' for _, method, path, status in self.cluster.requests) if self.ingress_writes else "a line\n"
+
+    def facts(self, person):
+        begin = EPOCH.timestamp()
+        return [{"id": run["id"], "state": state, "word": word, "received": begin + run["received"], "failed": begin + run["over"] if state == "failed" else None,
+                 "reviewed": begin + run["over"] if run["bundle"] else None, "review_until": begin + run["over"] + 720 * HOUR if run["bundle"] else None,
+                 "hour": begin + self.cluster.clock // HOUR * HOUR}
+                for run in self.page.runs().values() if run["person"] == person for state, word in [self.state_and_word(run)]]  # fmt: skip
+
+    def into_the_hour(self):
+        return float(self.cluster.clock % HOUR)
+
+    def ids(self, exports):
+        return {run["id"] for export in exports if (run := self.exports.get(export.marker)) and run["state"] != "sent"}
+
+    def ran(self, export):
+        return self.exports[export.marker]["code"], IMAGE
+
+    def views_of(self, name):
+        return [(view, who) for view, export, who in self.page.views if export == name]
+
+    def decisions_of(self, name):
+        return [(done.view, done.reviewer, done.verdict, done.word, done.reason) for done in self.page.decisions if done.export == name]
+
+    def statements_of(self, execution):
+        run = self.of(execution)
+        return [f"SELECT '{run['marker']} {what}\n  x'" for what in run["said"]]

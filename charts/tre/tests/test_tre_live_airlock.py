@@ -31,21 +31,24 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import uuid
 import zlib
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 import fake_cluster
+import fake_page
 import live_airlock
 import live_check
+import live_page
 from leaks import has, measured, run_apart, without
 from test_tre_airlock_submission import check
-from tre_render import VALID_VALUES, render
+from tre_render import AIRLOCK, VALID_VALUES, render
 
 SECOND = "bob"
 SECOND_IP = "10.1.0.40"
 SECOND_ROLE, SECOND_PASSWORD = f"tre_s_{hashlib.sha256(SECOND.encode()).hexdigest()[:24]}_4e5f6a7b", "PLAINTEXT-second-0123456789-0123456789"
-MANIFESTS = render(VALID_VALUES | {"airlock": {"enabled": True}})
+MANIFESTS = render(VALID_VALUES | {"airlock": AIRLOCK})
 [TEMPLATE] = [m["template"] for m in MANIFESTS if m["kind"] == "PodTemplate"]
 [ROLE] = [m for m in MANIFESTS if m["kind"] == "Role" and m["metadata"]["namespace"] == "tre-run"]
 [BINDING] = [m for m in MANIFESTS if m["kind"] == "RoleBinding" and m["metadata"]["namespace"] == "tre-run"]
@@ -54,7 +57,7 @@ LIMIT, PASS = 1800, 10
 STATEMENT = "a statement is not supported"
 NAMESPACES = ("tre", "tre-data", "tre-airlock", "tre-run", "default", "kube-system", "another")
 EPOCH = datetime.datetime(2030, 1, 1)
-PROGRAMS = {getattr(live_airlock, name): name for name in ("LISTENS", "PROBES", "WAITS", "ANOTHER_LOGIN", "NEW_PASSWORD", "NOISE", "LEAVES")}
+PROGRAMS = {getattr(live_airlock, name): name for name in ("LISTENS", "PROBES", "WAITS", "CONSTANTS", "ANOTHER_LOGIN", "NEW_PASSWORD", "NOISE", "LEAVES")}
 # The end of a run whose outputs pass, in place of a reason and its detail. And the states in which nothing more happens by itself.
 PASSES, OVER = (None, None), ("in review", "failed")
 
@@ -87,7 +90,7 @@ class Lost(live_check.CannotCheck):
     """What comes in place of an answer."""
 
 
-class Airlock(live_airlock.Airlock):
+class Airlock(fake_page.Records, live_airlock.Airlock):
     """In memory. Time passes when the script sleeps, and with it the passes of the controller, the programs and what is being deleted."""
 
     def __init__(self, cluster):
@@ -114,6 +117,7 @@ class Airlock(live_airlock.Airlock):
         # Where a test makes it break: the seconds that a statement goes on after its pod, and what becomes of a login.
         self.refuses_run = lambda user: False  # Whether the database refuses the login as this role to a program.
         self.lingers, self.lets_in, self.stays_open, self.refusal, self.wrong = 5, True, False, lambda answer, number: answer, 0
+        self.begin()
         before, run = cluster.sql, cluster.kubectl
 
         def kubectl(args, stdin=None):
@@ -179,7 +183,7 @@ class Airlock(live_airlock.Airlock):
             if self.synced and run["state"] == "running":
                 self.finish(run, "system", "the airlock drains")
             if not self.synced and run["state"] == "sent":
-                run["state"] = "submitted"
+                run |= {"state": "submitted", "received": self.cluster.clock}
             elif run["state"] == "submitted" and not self.synced and self.generations[-1]["sealed"]:
                 self.start(run)
             elif run["state"] == "running" and run["ended"]:
@@ -210,7 +214,7 @@ class Airlock(live_airlock.Airlock):
         run["finishing"] = True
         if not self.held:
             reason, detail = self.ends.get(run["what"], (reason, detail))
-            run |= {"state": "failed" if reason else "in review", "reason": reason, "detail": detail, "bundle": not reason, "finishing": False}
+            run |= {"state": "failed" if reason else "in review", "reason": reason, "detail": detail, "bundle": not reason, "finishing": False, "over": self.cluster.clock}
             run["pod"].setdefault("gone", self.cluster.clock + 3)
             self.job_is_gone(run["job_uid"])
             run["outputs"] = 0
@@ -268,17 +272,18 @@ class Airlock(live_airlock.Airlock):
     # The people and the records.
 
     def submit(self, session, export, body, given=None):
-        live_airlock.program(export.marker, export.key, body, given)
-        self.exports[export.marker] = {"state": "sent", "execution": None, "reason": None, "detail": None, "job_uid": None, "pod_uid": None, "generation": None, "marker": export.marker,
+        files = {f"rows-{export.key}.csv": live_airlock.CONSTANT.encode()} if PROGRAMS[body] == "CONSTANTS" else {"counts.csv": b"n\n20\n"}
+        self.exports[export.marker] = {"id": str(uuid.uuid4()), "code": live_airlock.program(export.marker, export.key, body, given), "state": "sent", "execution": None, "reason": None, "detail": None, "job_uid": None, "pod_uid": None, "generation": None, "marker": export.marker,
                                        "what": PROGRAMS[body], "given": given, "said": {}, "claims": 0, "collections": 0, "outputs": 0, "starts": 0, "person": export.person,
-                                       "ended": False, "late": False, "foreign": False, "finishing": False, "message": "", "from": {}, "bundle": False, "files": {"counts.csv": b"n\n20\n"}}  # fmt: skip
+                                       "ended": False, "late": False, "foreign": False, "finishing": False, "message": "", "from": {}, "bundle": False, "files": files}  # fmt: skip
 
     def exports_left(self, person):
         return 10 - self.used_exports.get(person, 0)
 
     def state(self, export):
         run = self.exports.get(export.marker)
-        return None if not run or run["state"] == "sent" else {name: run[name] for name in ("state", "execution", "generation", "reason", "detail", "job_uid", "pod_uid", "bundle")}
+        return None if not run or run["state"] == "sent" else {name: run[name] for name in ("execution", "generation", "reason", "detail", "job_uid", "pod_uid", "bundle")} | {
+            "state": self.state_and_word(run)[0]}
 
     def is_over(self, export):
         return export.marker not in self.exports or self.exports[export.marker]["state"] in OVER
@@ -549,7 +554,11 @@ class Airlock(live_airlock.Airlock):
 
     # Turning off. Each part of a sync comes a little after the one before it.
 
-    def sync(self, _):
+    def sync(self, text):
+        """What the operator is asked for."""
+        if text.startswith("Now log"):
+            self.page.log_out(text.split()[2])
+            return
         self.synced.append(self.cluster.clock)
         if len(self.synced) == 2:
             self.restart_database()
@@ -581,6 +590,11 @@ class Airlock(live_airlock.Airlock):
 def value(**found):
     """These attributes are so from the beginning."""
     return lambda airlock: [setattr(airlock, name, each) for name, each in found.items()]
+
+
+def in_desktop(**found):
+    """What the probe in a session finds, see fake_cluster.Cluster."""
+    return lambda airlock: [setattr(airlock.cluster, name, each) for name, each in found.items()]
 
 
 def ends(what, *how):
@@ -805,6 +819,7 @@ COLLECTOR, RUN = TEMPLATE["spec"]["containers"][0], TEMPLATE["spec"]["initContai
 ELSE = "Error from server (NotFound): not found"
 EVERY_RUN = "every run was in the audit log with exactly the address of its pod"
 FIRST_SESSION, SECOND_SESSION = (f"the audit log shows the {which} session with exactly its role and the address of its pod" for which in ("first", "second"))
+PAGE_LOG, NO_QUERY = "the log of the page has method, path and status of a request, and no line of another form", "and no query, no name of a file and nothing of a program"
 # {what is wrong: (how, the whole name of a check that fails then)}
 BROKEN = {
     "too few exports left": (value(used_exports={SECOND: 3}), "both people have exports left for these tests"),
@@ -817,6 +832,14 @@ BROKEN = {
     "a pod is left": (instead("in_tre_run", lambda _: ["Pod other"]), "no Job, no pod and no open role of a run is there"),
     "a role is left": (instead("open_roles", lambda _: ["tre_r_" + "0" * 32]), "no Job, no pod and no open role of a run is there"),
     "the quota is not there yet": (instead("quota", lambda found: (found[0], ("0", "0"))), "the quota of tre-run has room for runs"),
+    # Test 2. A session can try each of them only while a run listens.
+    "desktop does not reach its database": (in_desktop(network={"database": "timeout"}), "the probe in the session reaches the TRE database while a run listens"),
+    "the page answers desktop": (in_desktop(open={("10.0.0.32", 8080): "open"}), "no connection from desktop to the page"),
+    "the pod of the page answers desktop": (in_desktop(open={("10.1.0.32", 8080): "open"}), "no connection from desktop to the page"),
+    "the controller answers desktop": (in_desktop(open={("10.1.0.30", 8080): "ECONNREFUSED"}), "no connection from desktop to the controller"),
+    "the records answer desktop": (in_desktop(open={("10.0.0.31", 5432): "open"}), "no connection from desktop to the airlock Postgres"),
+    "a run answers desktop": (in_desktop(open={("10.1.1.1", 8080): "open"}), "no connection from desktop to a run that listens"),
+    "a name resolves in desktop": (in_desktop(network={"names": {fake_page.DOMAIN: "resolved: 192.0.2.1"}}), "nor by a name: none of these resolves in desktop"),
     "the run does not reach its database": (value(database="timeout"), "the probe in the run reaches the TRE database"),
     "an outcome is missing": (says("probed", lambda found: found | {"outcomes": found["outcomes"][1:]}), "the probe has one outcome for each address"),
     "the internet answers": (value(answered={("1.1.1.1", 443): "open"}), "no connection from a run to the internet"),
@@ -824,6 +847,8 @@ BROKEN = {
     "the Kubernetes API answers": (value(answered={("10.0.0.1", 443): "open"}), "no connection from a run to the Kubernetes API"),
     "the hub answers": (value(answered={("10.1.0.2", 8081): "open"}), "no connection from a run to the hub"),
     "the records answer": (value(answered={("10.1.0.31", 5432): "open"}), "no connection from a run to the airlock Postgres"),
+    "the page answers": (value(answered={("10.1.0.32", 8080): "open"}), "no connection from a run to the page"),
+    "the Service of the page answers": (value(answered={("10.0.0.32", 8080): "ECONNREFUSED"}), "no connection from a run to the page"),
     "a session answers": (value(answered={(SECOND_IP, 80): "open"}), "no connection from a run to a session"),
     "another run answers": (value(answered={("10.1.1.1", 8080): "open"}), "no connection from a run to another run"),
     "Loki answers": (value(answered={("10.1.0.8", 3100): "an outcome that nobody knows"}), "no connection from a run to any other service or pod of the cluster"),
@@ -982,10 +1007,21 @@ BROKEN = {
     "the restart seals other names": (instead("data", lambda found: found | {"dataset": "other"} if found["generation"] == 2 and found["sealed"] else found), "the load is sealed after the restart, with the names that it was closed with"),
     "tre_owner comes back": (lambda airlock: setattr(airlock, "is_up", lambda: (Airlock.is_up(airlock), setattr(airlock, "owner", True))), "tre_owner cannot log in after the restart"),
     "what waited has the old generation": (instead("state", lambda found, _: found and found | {"generation": found["generation"] and 1}), "what waited has the new generation reserved"),
-    "what waited does not run on the new data": (lambda airlock: setattr(airlock, "is_up", lambda: (Airlock.is_up(airlock), airlock.ends.update(WAITS=("data-changed", "x")))),
+    "what waited does not run on the new data": (lambda airlock: setattr(airlock, "is_up", lambda: (Airlock.is_up(airlock), airlock.ends.update(CONSTANTS=("data-changed", "x")))),
                                                  "and runs on it to its bundle"),
     "only of a later run": (elsewhere("WAITS"), EVERY_RUN),
     "no run is beside a session": (value(nodes=("n3", "n2")), "one of them was on the node of a session"),
+    # Test 7, what is written down of a request.
+    "the page serves what it does not have": (lambda airlock: airlock.cluster.web.update({("https", "GET", None): (200, None)}), "the page answers a request for a path that it does not have"),
+    "the page writes down something else": (instead("page_log", lambda lines: [*lines, "2030-01-01 10:00:00,000 INFO cookie=x"]), PAGE_LOG),
+    "the page writes down a query": (instead("page_log", lambda lines: [line.replace(" status=", "?q=x status=") for line in lines]), PAGE_LOG),
+    "the page writes down a header with a path": (instead("page_log", lambda lines: [f"{lines[-1]} Cookie: x", *lines]), PAGE_LOG),
+    "the page writes down the name of a file": (lambda airlock: instead("page_log", lambda lines: [
+        *lines, f"2030-01-01 10:00:00,000 INFO request answered: GET /{next(name for run in airlock.exports.values() if run['what'] == 'CONSTANTS' for name in run['files'])} status=404"])(airlock), NO_QUERY),
+    "the page writes down the marker of a program": (lambda airlock: instead("page_log", lambda lines: [
+        *lines, f"2030-01-01 10:00:00,000 INFO request answered: GET /{next(iter(airlock.exports))} status=404"])(airlock), NO_QUERY),
+    "a URL has the name of a file": (lambda airlock: instead("ingress_log", lambda log, *_: log + next(
+        f'"GET /exports/x/files/{name}"' for run in airlock.exports.values() if run["what"] == "CONSTANTS" for name in run["files"]))(airlock), "the log of the Ingress has requests, and no name of a file"),
     "every run is beside the database": (value(nodes=("n1", "n1")), "one of them was on another node than the TRE database"),
 }
 OFF = {
@@ -1014,7 +1050,9 @@ OFF = {
 }
 # Of BROKEN, those after which nothing more may be sent: the programs, and the logins in them, would not be safe any more. live_check.Unsafe says why the others are not.
 UNSAFE = {
-    *(f"{who} answers" for who in ("the internet", "the Kubernetes API", "the hub", "a session", "another run", "Loki")), "the metadata answer", "the records answer", "a name resolves",
+    *(f"{who} answers" for who in ("the internet", "the Kubernetes API", "the hub", "the page", "the Service of the page", "a session", "another run", "Loki")),
+    *(f"{who} desktop" for who in ("the page answers", "the pod of the page answers", "the controller answers", "the records answer", "a run answers")),
+    "the metadata answer", "the records answer", "a name resolves",
     *(what for what, (_, name) in BROKEN.items() if name == EVERY_RUN),
     "of the first session", "one more of the second session", "another role of the second session",
     "a wrong password is let in", "one of them failed for another reason", "a refusal with a good status",
@@ -1068,31 +1106,45 @@ BY_HAND = "TO DO BY HAND: "
 SECRETS = ("PLAINTEXT", "until_told", "subprocess")
 
 
-class LiveAirlockTest(unittest.TestCase):
+class Base(unittest.TestCase):
+    """The whole script with this airlock."""
+
     def another(self, airlock, name, *_):
         self.others.append((name, airlock.synced, airlock.calls))
         # Both sessions were looked at. SubmitterTest has what that is.
         return name == "check_submission"
 
-    def check(self, change=lambda airlock: None, *options, second_person=SECOND):
-        """(exit status, the lines, the airlock). Without the cluster's other checks, which test_tre_live_check.py has: `others` has those that began."""
+    def check(self, change=lambda airlock: None, *options, second_person=SECOND, cookies=None):
+        """(exit status, the lines, the airlock). Without the cluster's other checks, which test_tre_live_check.py has: `others` has those that began.
+
+        `cookies` are for --page: {name of a file: its text}.
+        """
         self.others = []
         with tempfile.TemporaryDirectory() as folder:
+            if cookies is not None:
+                people = pathlib.Path(folder, "people")
+                people.mkdir()
+                for name, text in cookies.items():
+                    (people / name).write_text(text)
+                options = "--page", str(people), *options
             cluster = fake_cluster.Cluster(folder, enabled=True)
             cluster.add(second_session(cluster))
             for pod in cluster.objects["pods"]:
                 pod["spec"].setdefault("nodeName", "n1")
             made = Airlock(cluster)
             change(made)
-            others = {name: mock.Mock(side_effect=functools.partial(self.another, made, name)) for name in ("check_gate", "check_deployment", "check_log_pipeline", "check_network", "check_inside", "check_database",
+            others = {name: mock.Mock(side_effect=functools.partial(self.another, made, name)) for name in ("check_gate", "check_page", "check_deployment", "check_log_pipeline", "check_network", "check_inside", "check_database",
                                                      "check_submission", "check_password", "check_storage")}  # fmt: skip
             with mock.patch.multiple(live_check, **others), mock.patch.object(live_airlock, "Airlock", lambda: made), \
                     mock.patch.object(live_airlock, "ask_operator", made.sync), \
+                    mock.patch.object(live_page.Visitor, "request", lambda visitor, method, path, headers=None, body=None: made.page.request(visitor.cookie, method, path, headers or {}, body)), \
                     mock.patch.object(live_check, "main", ends_with_a_status(live_check.main)):  # fmt: skip
                 status, out = cluster.check(live_check, "--airlock", second_person, *options)
         without(self, out, SECRETS)
         return status, out.splitlines(), made
 
+
+class LiveAirlockTest(Base):
     def is_as_before(self, airlock):
         """Nothing of what a test changes is left, but the number of the data."""
         self.assertEqual((airlock.unfinished(), airlock.in_tre_run(), airlock.open_roles(), airlock.held, airlock.schedulable, airlock.owner, airlock.down), ({}, [], [], False, True, False, False))
@@ -1108,7 +1160,8 @@ class LiveAirlockTest(unittest.TestCase):
             self.assertEqual((people.count(fake_cluster.USER), people.count(SECOND)), exports)
             # Each check there is, once, and no other one. So one that is gone or new is seen here, and none of them can only pass.
             self.assertEqual(sorted(named(lines, "ok   ")), sorted(checks | THERE))
-            self.assertEqual([line for line in lines if line.startswith("SKIP") and "manual" not in line and "--slow" not in line], [])
+            self.assertEqual([line for line in lines if line.startswith("SKIP") and "manual" not in line and "--slow" not in line],
+                             ["SKIP (run with --airlock and --page): what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 9 to 11 and 13)"])
             # Test 8: which file was submitted for which line of the output, and what became of it. Another file can fail for the same reason.
             self.assertEqual([(json.loads(run["given"]), run["reason"]) for run in airlock.exports.values() if run["what"] == "LEAVES"], [(given, reason) for _, reason, given in LEFT])
             self.assertEqual([name for name in named(lines, "ok   ") if name.endswith(", and there is no bundle")], [f"{what} fails with {reason}, and there is no bundle" for what, reason, _ in LEFT])
@@ -1223,19 +1276,19 @@ class LiveAirlockTest(unittest.TestCase):
             report = live_check.Report()
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 fails(report)
-                real(report, mock.Mock(turn_off=False), True, None, {})
+                real(report, mock.Mock(turn_off=False), True, None, {}, None)
                 self.assertEqual((begun, report.skipped), ([], 1))
-                real(live_check.Report(), mock.Mock(turn_off=False), True, None, {})
+                real(live_check.Report(), mock.Mock(turn_off=False), True, None, {}, None)
                 self.assertEqual(begun, [1])
                 # Nothing failed, and what comes first did not come to its end.
                 report = live_check.Report()
-                real(report, mock.Mock(turn_off=False), False, None, {})
+                real(report, mock.Mock(turn_off=False), False, None, {}, None)
             self.assertEqual((begun, report.failures), ([1], ["what both sessions may do was looked at before a program is submitted"]))
         self.assertTrue("SKIP (a check before them failed, so nothing is submitted)" in out.getvalue())
 
     def test_nothing_begins_in_another_state(self):
         """Also not the older tests, one of which uses up the budget of submissions that everybody has together."""
-        first = list(BROKEN)[:list(BROKEN).index("the run does not reach its database")]
+        first = list(BROKEN)[:list(BROKEN).index("desktop does not reach its database")]
         self.assertEqual(len(first), 10)
         ways = {what: ({"change": BROKEN[what][0]}, BROKEN[what][1]) for what in first} | {
             "the other user has no session": ({"second_person": "carol"}, "the other user has a running session too"),
@@ -1561,9 +1614,20 @@ class LiveAirlockTest(unittest.TestCase):
             status, lines, airlock = self.check(change, "--turn-off")
             self.assertEqual((status, lines.count(BY_HAND + text), airlock.unfinished()), (1, 2, {}))
 
+    def test_an_ingress_that_writes_no_requests(self):
+        """Its log shows nothing then, and that is said."""
+        status, lines, _ = self.check(value(ingress_writes=False))
+        self.assertEqual((status, [line for line in lines if "the log of the Ingress has" in line]), (0, [
+            "SKIP (it has no line for a request of these tests, so it shows nothing): the log of the Ingress has no name of a file (test 7 of docs/tre-airlock.md)"]))
+
+    def test_the_logs_of_the_page_need_the_last_program(self):
+        """After a check that failed nothing is submitted that disrupts the hub, and so not that one either."""
+        _, lines, _ = self.check(BROKEN["a log can be read"][0])
+        self.assertIn("SKIP (a check before it failed, so the program that it reads was not submitted): The logs of the page (test 7 of docs/tre-airlock.md)", lines)
+
     def test_draining_is_all_of_what_the_contract_says(self):
         """While one of the conditions of DRAINED does not hold, the second step is not asked for."""
-        for name, found in (("drain_setting", None), ("quota", (("0", "0"), ("0", "20"))), ("in_tre_run", ["Job left"]), ("open_roles", ["tre_r_x"]), ("unfinished", {"running": 1})):
+        for name, found in (("drain_setting", None), ("quota", (("0", "0"), ("0", "20"))), ("in_tre_run", ["Job left"]), ("open_roles", ["tre_r_x"]), ("unfinished", {"running": 1}), ("page_pods", ["airlock-web-1"])):
             with self.subTest(name):
                 status, lines, airlock = self.check(instead(name, lambda *_: found, lambda airlock: airlock.synced), "--turn-off")  # noqa: B023
                 self.assertEqual((status, len(airlock.synced)), (1, 1))

@@ -7,16 +7,18 @@ Two halves, at the same time:
   Jobs and pods in memory (airlock_controller_cases.py). There every line of the tables of reasons and
   crashes is made to happen, and a controller is stopped at each request that it sends.
 - **The shipped controller in k3s with Cilium**, on the oldest and the newest supported version: the
-  chart's Role, quota, policies and databases, runs that are real pods, and the live tests of
-  live_airlock.py with stand-ins for the hub and for two sessions, until the airlock is turned off.
+  chart's Role, quota, policies and databases, runs that are real pods, the page, and the live tests of
+  live_airlock.py and live_page.py with stand-ins for the hub, the Ingress and two sessions, until the
+  airlock is turned off. No test waits for a full hour: the times on record go back by one.
 
 Names of parts as arguments run those only: ends, outages, handoffs, killed, unanswered, lost, lock, k3s.
-Needs Docker and Helm. Contract: docs/tre-airlock.md, units 4c and 5.
+Needs Docker and Helm. Contract: docs/tre-airlock.md, units 4c, 5 and 6.
 """
 import base64
 import contextlib
 import datetime
 import hashlib
+import http.client
 import json
 import os
 import pathlib
@@ -28,23 +30,29 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import live_airlock
 import live_check
+import live_page
 import safe
 import verify_airlock_tre_db as databases
 from docker_postgres import clean_up, docker
 from test_tre_hub_files import tre_db
-from test_tre_live_airlock import CHECKS, CHECKS_OFF
-from tre_render import VALID_VALUES, render
+from test_tre_live_airlock import CHECKS as CHECKS_ON
+from test_tre_live_airlock import CHECKS_OFF
+from test_tre_live_page import CHECKS as CHECKS_PAGE
+from tre_render import AIRLOCK, VALID_VALUES, render
 from verify_airlock_frame import VERSIONS, cluster, logins_of, made_by_others, pod, start, turn_off
 from verify_airlock_job import RESOURCES, expect, import_image, stand_in
 
-HOST = VALID_VALUES["domain"]
+HOST, PAGE_HOST = VALID_VALUES["domain"], AIRLOCK["domain"]
+CHECKS = CHECKS_ON | CHECKS_PAGE
 # The first two have a session, and the live tests need all exports that the first one has. Five others, because four may run at the same time.
 PEOPLE = ("alice@example.org", "bob", "carol", "dave", "erin", "frank", "grace")
+REVIEWERS = "bob", "grace"
 # Long enough for the longest of the other runs on a slow machine, and the time that test 16 takes.
-SECONDS = 120
+SECONDS = 180
 # How long one version may take before it is ended, and then how long its clean-up may.
 LONGEST, ENDING = 2400, 180
 # What the live tests ask of a cluster and k3s here does not have, one by one. Everything else has to pass.
@@ -89,7 +97,7 @@ def rendered(session_image, **airlock):
     """What the chart has for the databases and the airlock, and the policies of the sessions. Without cert-manager, the hub and the backup."""
     values = VALID_VALUES | {
         "image": session_image, "allowedUsers": list(PEOPLE), "session": {"nodeSelector": {"kubernetes.io/os": "linux"}},
-        "airlock": {"enabled": True, "run": {"maxSeconds": SECONDS, "resources": RESOURCES}} | airlock,
+        "airlock": AIRLOCK | {"reviewers": list(REVIEWERS), "run": {"maxSeconds": SECONDS, "resources": RESOURCES}} | airlock,
         "dataClassification": "synthetic-and-open-only", "postgres": {"testFixture": True},
     }  # fmt: skip
 
@@ -130,11 +138,125 @@ def a_session(person, image, address):
     return statements, made
 
 
-def the_hub():
-    made = pod("hub", "tre")
-    made["metadata"]["labels"] = live_check.HUB
-    made["spec"]["containers"][0]["command"] = ["httpd", "-f", "-p", "8081", "-h", "/etc"]
-    return [made, {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "hub", "namespace": "tre"}, "spec": {"selector": live_check.HUB, "ports": [{"port": 8081}]}}]
+# What the page asks the hub: whose login a code is, and who has a token. A code is `name~` and something random, and is the token as well.
+THE_HUB = """
+import http.server, json, os, urllib.parse
+class Hub(http.server.BaseHTTPRequestHandler):
+    def answer(self, status, found):
+        body = json.dumps(found).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        form = dict(urllib.parse.parse_qsl(self.rfile.read(int(self.headers["Content-Length"])).decode()))
+        good = self.path == "/hub/api/oauth2/token" and form["client_id"] == "service-tre-airlock"
+        self.answer(200 if good else 403, {"access_token": form["code"]} if good else {})
+    def do_GET(self):
+        name, _, more = self.headers.get("Authorization", "").removeprefix("token ").partition("~")
+        good = self.path == "/hub/api/user" and more and not os.path.exists(f"/tmp/out-{name}")
+        scopes = ["access:services!service=tre-airlock", "read:users:name!user=" + name]
+        self.answer(200 if good else 403, {"kind": "user", "name": name, "admin": False, "groups": [], "scopes": scopes, "session_id": None} if good else {})
+    def log_message(self, *_):
+        pass
+http.server.ThreadingHTTPServer(("", 8081), Hub).serve_forever()
+"""
+# What Traefik does for the page, without TLS. It writes down each request.
+THE_INGRESS = """
+import http.client, http.server
+class Ingress(http.server.BaseHTTPRequestHandler):
+    def forward(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        page = http.client.HTTPConnection("airlock-web.tre-airlock.svc.cluster.local", 8080, timeout=30)
+        try:
+            page.request(self.command, self.path, body=body, headers=dict(self.headers.items()))
+            reply = page.getresponse()
+            status, headers, content = reply.status, reply.getheaders(), reply.read()
+        except OSError:
+            status, headers, content = 502, [], b""
+        self.send_response_only(status)
+        for name, value in headers:
+            if name.lower() not in ("connection", "transfer-encoding", "content-length"):
+                self.send_header(name, value)
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+        print(self.command, self.path, status, flush=True)
+    do_GET = do_POST = forward
+    def log_message(self, *_):
+        pass
+http.server.ThreadingHTTPServer(("", 8000), Ingress).serve_forever()
+"""
+
+
+def a_server(name, namespace, labels, image, script, port, **service):
+    """A pod with this Python program, and its Service."""
+    made = pod(name, namespace)
+    made["metadata"]["labels"] = labels
+    made["spec"]["containers"][0] |= {"image": image, "command": [live_check.PYTHON, "-I", "-c", script], "readinessProbe": {"tcpSocket": {"port": port}}}
+    return [made, {"apiVersion": "v1", "kind": "Service", "metadata": {"name": name, "namespace": namespace}, "spec": {"selector": labels, "ports": [{"port": port}]} | service}]
+
+
+class Page:
+    """The way of a browser to the page, and the logins of the three people."""
+
+    def __init__(self, k3s):
+        self.k3s = k3s
+        address = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", k3s.name).strip()
+        port = int(k3s.kubectl("-n", "traefik", "get", "service", "traefik", "-o", "jsonpath={.spec.ports[0].nodePort}"))
+        live_check.Outside.connection = lambda outside, plain=False: http.client.HTTPConnection(address, port, timeout=30)
+
+    @staticmethod
+    def ask(path, *cookies):
+        """(status, Location, {name: value} of the cookies that it sets)"""
+        connection = live_check.Outside(PAGE_HOST).connection()
+        connection.request("GET", path, headers={"Cookie": "; ".join(cookies)} if cookies else {})
+        reply = connection.getresponse()
+        reply.read()
+        return reply.status, reply.headers["Location"], [text.partition(";")[0] for text in reply.headers.get_all("Set-Cookie") or []]
+
+    def log_in(self, name):
+        """The cookie, as an operator copies it from a browser: with its name."""
+        status, location, state = self.ask("/exports")
+        way = urlsplit(location or "")
+        expect("the page sends a browser without a login to the hub", (status, way.hostname, way.path) == (302, HOST, "/hub/api/oauth2/authorize"), status)
+        asked = urlencode({"code": f"{name}~{secrets.token_hex(16)}", "state": parse_qs(way.query)["state"][0]})
+        status, location, cookies = self.ask(f"/oauth_callback?{asked}", *state)
+        [cookie] = [each for each in cookies if each.startswith(f"{live_page.COOKIE}=")] or [None]
+        expect("the login comes back to the page", (status, urlsplit(location or "").path) == (302, "/exports") and cookie, status)
+        return cookie
+
+    def people(self, folder):
+        for role, name in zip(live_page.ROLES, (PEOPLE[0], *REVIEWERS)):
+            pathlib.Path(folder, role).write_text(f"{self.log_in(name)}\n")
+        return live_page.cookies_in(pathlib.Path(folder))
+
+    def log_out(self, name):
+        self.k3s.kubectl("-n", "tre", "exec", "hub", "--", "touch", f"/tmp/out-{name}")
+
+
+def goes_back(tables, condition="true"):
+    """These rows are an hour older on record. Nobody but the superuser of its pod can do that, and only like this."""
+    live_airlock.lines_of("records", "SET session_replication_role = replica; "
+                          + "; ".join(f"UPDATE airlock.{table} SET at = at - interval '1 hour' WHERE {condition}" for table in tables))  # fmt: skip
+
+
+def without_waiting(airlock):
+    """The live tests wait for parts of an hour. Here a real one may only not end while they look at something."""
+    submit = airlock.submit
+
+    def submitted(session, export, body, given=None):
+        submit(session, export, body, given)
+        if body == live_airlock.NOISE:
+            # So it began in the hour before the one in which it will fail.
+            while not airlock.state(export):
+                time.sleep(0.5)
+            goes_back(["export"], f"position(convert_to('{export.marker}', 'UTF8') IN code) > 0")
+
+    airlock.submit = submitted
+    live_airlock.Test.wait_for_the_minutes = lambda test, *_: test.until("no full hour comes soon", lambda: airlock.into_the_hour() < live_airlock.HOUR - 420, 600, 5)
+    live_page.People.wait_for_the_next_hour = lambda _: goes_back(["export", "failure", "bundle", "bundle_view", "decision"])
 
 
 class Runs:
@@ -188,7 +310,7 @@ class There:
     def __init__(self, k3s, manifests, logins):
         self.k3s, self.manifests, self.logins = k3s, manifests, logins
         self.airlock = live_airlock.Airlock()
-        self.log, self.runs = "", Runs(self.airlock)
+        self.log, self.page_log, self.runs = "", "", Runs(self.airlock)
         # Also of those that a live test deletes.
         delete = self.airlock.delete_controller
         self.airlock.delete_controller = lambda name, at_once=False: (self.keep_log(), delete(name, at_once))
@@ -314,7 +436,7 @@ def the_quota(there):
 
 def its_bundle(there, export):
     """What the reviewer will read is what the database says, and the bundle names the program of the chart that checked it."""
-    [scripts] = [m["data"] for m in there.manifests if m["kind"] == "ConfigMap" and "airlock_check.py" in m["data"]]
+    [scripts] = [m["data"] for m in there.manifests if m["kind"] == "ConfigMap" and m["metadata"]["name"] == "airlock-controller"]
     [found] = live_airlock.rows_of("records", "SELECT o.number, o.name, encode(o.content, 'hex') AS content, encode(c.checker_sha256, 'hex') AS checker, c.findings, b.manifest,"
                                    " encode(airlock.bundle_sha256(e.id), 'hex') AS sha256 FROM airlock.export e JOIN airlock.output o ON o.export_id = e.id"
                                    " JOIN airlock.check_result c ON c.export_id = e.id JOIN airlock.bundle b ON b.export_id = e.id"
@@ -467,7 +589,12 @@ def the_live_tests(there, session_image):
         lambda: turn_off(there.k3s, [m for m in draining if (m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]) not in kept], off),
     ], []  # fmt: skip
 
-    def sync(_):
+    def sync(text):
+        if text.startswith("Now log"):
+            page.log_out(REVIEWERS[1])
+            return
+        if not running:
+            there.page_log = "\n".join(there.airlock.page_log())
         for before in running:
             before.result()
         there.keep_log()
@@ -496,13 +623,19 @@ def the_live_tests(there, session_image):
         looked_at = live_check.check_submission(first, sessions[PEOPLE[0]], f"tre-live-check-{secrets.token_hex(8)}", PEOPLE[1], sessions[PEOPLE[1]])
     refused = {whose: sum(line.startswith(f"ok   refused: {whose} may not ") for line in before) for whose in ("the session", "the other session")}
     expect("both sessions may submit and nothing else", looked_at is True and not first.failures and not first.skipped and set(refused.values()) == {13}, (safe.Plain(first.failures), first.skipped, refused))
-    with ThreadPoolExecutor(1) as pool:
+    page = Page(there.k3s)
+    without_waiting(there.airlock)
+    with ThreadPoolExecutor(1) as pool, tempfile.TemporaryDirectory() as folder:
         # In the order of live_check.py: the first one says whether anything may begin.
         expect("the state is one in which the live tests may begin", live_airlock.check_state(report, there.airlock, sessions, turn_off=True), safe.Plain(report.failures))
+        cookies = page.people(folder)
+        report.secrets.update(cookies.values())
+        people = live_page.People(PAGE_HOST, HOST, cookies, *PEOPLE[:2])
+        expect("the three people are logged in on the page", people.check_logins(report, there.airlock), safe.Plain(report.failures))
         live_airlock.still_ready(report, there.airlock, sessions)
         # What stops them is among the failures.
         with contextlib.suppress(live_check.Unsafe):
-            live_airlock.check_airlock(report, there.airlock, sessions, HOST, turn_off=True)
+            live_airlock.check_airlock(report, there.airlock, sessions, HOST, turn_off=True, people=people)
         for each in running:
             each.result()
     there.logins |= report.secrets
@@ -535,13 +668,14 @@ def to_look_for(log, runs, logins):
 
 
 def nothing_is_told(there):
-    """Neither the controller nor Kubernetes says a password, or a part of a program."""
+    """Neither the controller nor the page nor Kubernetes says a password, or a part of a program."""
     log, events = docker("logs", there.k3s.name), there.k3s.kubectl("get", "events", "-A", "-o", "json")
     expect("there are events of the runs", '"namespace": "tre-run"' in events)
+    expect("and the page has a log", there.page_log.count("request answered: ") > 50)
     runs = there.runs.all()
     # What the live tests knew of their runs is among the others.
     passwords = to_look_for(there.log, runs, there.logins.difference(*runs.values()))
-    for what, text in (("the log of the controller", there.log), ("an event", events), ("the log of the node", log)):
+    for what, text in (("the log of the controller", there.log), ("the log of the page", there.page_log), ("an event", events), ("the log of the node", log)):
         nothing_is_in(what, text, passwords)
     # The one with which test 7 asks for a new line in the log store. Without Loki it does not get there.
     there.k3s.apply([{"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "monitoring"}}])
@@ -576,8 +710,11 @@ def in_k3s(number, archive, name):
         made = [a_session(person, session_image, address) for person in PEOPLE[:2]]
         for statements, _ in made:
             live_airlock.lines_of("tre", statements)
-        k3s.apply([*the_hub(), *(session for _, session in made)])
-        k3s.kubectl("-n", "tre", "wait", "--for=condition=Ready", "pod", "--all", "--timeout=120s", deadline=time.monotonic() + 130)
+        k3s.apply([{"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "traefik"}}])
+        k3s.apply([*a_server("hub", "tre", live_check.HUB, session_image, THE_HUB, 8081), *(session for _, session in made),
+                   *a_server("traefik", "traefik", {"app.kubernetes.io/name": "traefik"}, session_image, THE_INGRESS, 8000, type="NodePort")])  # fmt: skip
+        for namespace in ("tre", "traefik"):
+            k3s.kubectl("-n", namespace, "wait", "--for=condition=Ready", "pod", "--all", "--timeout=120s", deadline=time.monotonic() + 130)
         passwords = {item["value"] for _, session in made for container in session["spec"]["containers"] for item in container.get("env", ()) if item["name"] == "PGPASSWORD"}
         there = There(k3s, manifests, logins_of(others) | passwords)
         done("the airlock is on")

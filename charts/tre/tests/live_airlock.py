@@ -1,9 +1,10 @@
-"""The live tests of the airlock that run programs: 4 to 8, 14 to 17 and 19 of docs/tre-airlock.md.
+"""The live tests of the airlock that run programs: 2, 4 to 8, 14 to 17 and 19 of docs/tre-airlock.md.
 
 live_check.py runs them with --airlock, and has the means that both share. A person submits from a
 session that runs, as a researcher does, and an operator reads the result from the database of the
-records, because there is no page yet. So a program ends either with its reason, or it waits
-`in review` with a bundle, and nobody can decide on it yet: those of these tests stay there.
+records. A program ends either with its reason, or it waits `in review` with a bundle. With --page,
+live_page.py reads those bundles between these tests, as three people who are logged in on the page,
+and rejects them at the end. Without it they stay there.
 
 They change a hub that is in use, so:
 
@@ -16,7 +17,8 @@ They change a hub that is in use, so:
   none that disrupts the hub. Only what the cluster does not have (`lacks`) keeps no other section;
 - after a check that says that what these tests send could get into other hands, nothing more is sent at all
   (`unsafe`, and live_check.Unsafe has the list). What was changed is undone, and the first line of the result says it;
-- what a test needs and does not find here is a failure. No part of these tests is skipped;
+- what a test needs and does not find here is a failure. No part of these tests is skipped, but for the log of
+  an Ingress that writes none;
 - what they print has no password, code or output in it (safe.py).
 
 `Airlock` is all that this file does with the cluster. The checks come after it, in the order in
@@ -26,6 +28,7 @@ import base64
 import collections
 import contextlib
 import datetime
+import functools
 import json
 import math
 import re
@@ -54,6 +57,7 @@ NEEDS = 10, 9
 ROOM, NO_ROOM = ("4", "20"), ("0", "0")
 # The time for one step of the controller or of Kubernetes, a restart of the database and a sync by an operator.
 SOON, RESTART, SYNC = 180, 600, 3600
+HOUR = 3600
 # So many passes of the controller in which it does not do what it must not do.
 PASSES = 3
 WRONG_PASSWORDS = 50
@@ -140,6 +144,16 @@ leave()
 WAITS = '''
 until_told()
 leave()
+'''
+
+# Test 9. Its output is no result of the data, and nothing about it is wrong for the check: only a reviewer sees that. The rows are
+# in the code, in one text of more than 100 characters.
+GROUPS = tuple(f"the {number} group of a live test" for number in ("first", "second", "third"))
+CONSTANT = "group,n\n" + "".join(f"{group},{n}\n" for group, n in zip(GROUPS, (120, 340, 560)))
+CONSTANTS = f'''
+until_told()
+with open(os.environ["TRE_OUT"] + f"/rows-{{KEY}}.csv", "w") as file:
+    file.write({CONSTANT!r})
 '''
 
 # Test 8. A good file is there as well, so what is wrong is the other one alone. It says what is there, by the file system.
@@ -562,6 +576,75 @@ class Airlock:
         return lines_of("tre", "SELECT rolname FROM pg_roles WHERE rolname ~ '^tre_[rw]_' AND (rolcanlogin"
                         " OR EXISTS (SELECT FROM pg_stat_activity WHERE usename = rolname))")  # fmt: skip
 
+    # The page.
+
+    def page_settings(self):
+        """{domain, allowedUsers, reviewers, records}, as the page has them."""
+        return json.loads(get("configmaps", "airlock-web", "-n", "tre-airlock")["data"]["config.json"])
+
+    def page_pods(self):
+        return [pod["metadata"]["name"] for pod in get("pods", "-n", "tre-airlock", "-l", "app=airlock-web")]
+
+    def page_log(self):
+        """Every line that the pods of the page have written."""
+        return [line for name in self.page_pods() for line in kubectl("-n", "tre-airlock", "logs", name).stdout.splitlines()]
+
+    def ingress_log(self, seconds):
+        """What the pods of the ingress controller have written in the last seconds."""
+        namespace = live_check.ingress_namespace({policy["metadata"]["name"]: policy for policy in get("ciliumnetworkpolicies.cilium.io", "-n", "tre")})
+        pods = get("pods", "-n", namespace, "-l", "app.kubernetes.io/name=traefik") if namespace else []
+        if not pods:
+            raise Stopped("the pods of the ingress controller are not known")
+        return "".join(kubectl("-n", namespace, "logs", pod["metadata"]["name"], "--all-containers", f"--since={math.ceil(seconds)}s", timeout=300).stdout for pod in pods)
+
+    def facts(self, person):
+        """[what the records have of each export of this person, for the rule by which they see it], with the full hour that began last. Times are in seconds."""
+        times = "".join(f", extract(epoch FROM s.{column})::float8 AS {name}" for column, name in (
+            ("received_at", "received"), ("failed_at", "failed"), ("in_review_at", "reviewed"), ("review_until", "review_until")))  # fmt: skip
+        return rows_of("records", f"SELECT s.id, s.state, s.word{times}, extract(epoch FROM date_trunc('hour', clock_timestamp(), 'UTC'))::float8 AS hour"
+                       f" FROM airlock.export_state s WHERE s.requester = {quoted(person)} ORDER BY s.id")  # fmt: skip
+
+    def into_the_hour(self):
+        """How many seconds of this hour are over, by the clock of the records."""
+        return float(one_of("records", "SELECT extract(epoch FROM clock_timestamp() - date_trunc('hour', clock_timestamp(), 'UTC'))"))
+
+    def ids(self, exports):
+        """{the id of each of these exports that is on record}"""
+        if not exports:
+            return set()
+        return set(lines_of("records", "SELECT id FROM airlock.export e WHERE " + " OR ".join(f"position(convert_to('{export.marker}', 'UTF8') IN e.code) > 0" for export in exports)))
+
+    def id_of(self, export):
+        [found] = self.ids([export]) or [None]
+        if not found:
+            raise Stopped("an export of these tests is not on record")
+        return found
+
+    def ran(self, export):
+        """(its code, its image) on record."""
+        [found] = rows_of("records", "SELECT convert_from(e.code, 'UTF8') AS code, x.image FROM airlock.export e JOIN airlock.execution x ON x.export_id = e.id"
+                          f" WHERE e.id = '{self.id_of(export)}'")  # fmt: skip
+        return found["code"], found["image"]
+
+    def views_of(self, name):
+        """[(id, reviewer)] of the views of the export with this id."""
+        return [(row["id"], row["reviewer"]) for row in rows_of("records", f"SELECT id, reviewer FROM airlock.bundle_view WHERE export_id = '{name}' ORDER BY at, id")]
+
+    def decisions_of(self, name):
+        """[(view, reviewer, verdict, word, reason)] of the export with this id."""
+        return [tuple(row[column] for column in ("view_id", "reviewer", "verdict", "code", "reason"))
+                for row in rows_of("records", f"SELECT view_id, reviewer, verdict, code, reason FROM airlock.decision WHERE export_id = '{name}' ORDER BY at, view_id")]  # fmt: skip
+
+    def statements_of(self, execution):
+        """What the program of this execution sent, from the audit log itself: each statement of its role but the claim, in the order in which they arrived."""
+        role, found = f"tre_r_{execution}", []
+        for whose, record in audit_log_of(role):
+            said = re.match(r"time=(\S+ \S+) [^\n]*? LOG:  statement: (.*)\n\Z", record, re.S)
+            if whose == role and said and not said[2].startswith("SELECT airlock.start_run("):
+                found.append((said[1], said[2].replace("\n\t", "\n")))
+        # By the time alone: two of one moment stay as the log has them.
+        return [text for _, text in sorted(found, key=lambda each: each[0])]
+
     # Kubernetes.
 
     def pods(self):
@@ -857,6 +940,7 @@ class Test:
         self.ended, self.used = set(), set()
         # The number of the load that these tests opened, while it is not sealed.
         self.load = None
+        self.began = time.monotonic()
 
     def section(self, title, work, disrupts=False):
         """After one that did not come to its end no other one begins, and what there is to undo is undone at once."""
@@ -907,6 +991,10 @@ class Test:
             return self.until(*args, **options)
         except Late:
             return None
+
+    def wait_for_the_minutes(self, begin, end):
+        """Wait for this part of an hour, in seconds."""
+        self.until("that part of an hour comes", lambda: begin <= self.airlock.into_the_hour() <= end, HOUR + SOON, 20)
 
     def passes(self):
         """The controller has done all that it does, several times. `clock` and the audit log have the same clock."""
@@ -1131,16 +1219,30 @@ def still_ready(report, airlock, sessions):
     Test(report, airlock, sessions, "").ready()
 
 
-def check_airlock(report, airlock, sessions, host, turn_off=False):
-    """`sessions` has the running sessions of two people: {name: live_check.Session}. `check_state` comes before this."""
+def check_airlock(report, airlock, sessions, host, turn_off=False, people=None):
+    """`sessions` has the running sessions of two people: {name: live_check.Session}. `check_state` comes before this. `people`: a live_page.People, whose logins were checked."""
     first, second = sessions
     test = Test(report, airlock, sessions, host)
     kept = {}  # The runs that more than one section needs.
+
+    def waits(begin, end):
+        """Test 10 needs a run that begins in one hour and fails in the next, and later one that is rejected in the hour in which it arrived."""
+        title = f"Waiting until it is between minute {begin // 60} and minute {end // 60} of an hour (test 10 of docs/tre-airlock.md)"
+        return [(title, lambda: test.wait_for_the_minutes(begin, end))] if people else []
+
+    def with_a_bundle(title, work):
+        """These read what the program of test 9 left, which comes after everything that disrupts the hub."""
+        if "constants" in kept:
+            work()
+        else:
+            report.skip(title, "a check before it failed, so the program that it reads was not submitted")
+
     sections = [
         ("The state before the first submission", test.ready),
         ("Runs and their network (tests 4 and 5 of docs/tre-airlock.md)", lambda: check_a_run(test, first, second, kept)),
         ("Logins of a run (test 6 of docs/tre-airlock.md)", lambda: check_logins(test, first, kept["neighbour"])),
         ("Outputs that must not pass (test 8 of docs/tre-airlock.md)", lambda: check_outputs(test, first, second)),
+        *waits(max(0, HOUR - airlock.seconds), max(HOUR - SOON, HOUR - airlock.seconds // 2)),
         # From here on until its time limit, one program runs. What needs it comes first.
         ("What a run prints (test 7 of docs/tre-airlock.md)", lambda: check_prints(test, second, kept)),
         ("The controller's service account and a run (test 14 of docs/tre-airlock.md)", lambda: check_rights_on_a_run(test, kept["noise"])),
@@ -1148,9 +1250,15 @@ def check_airlock(report, airlock, sessions, host, turn_off=False):
         ("The log store (test 7 of docs/tre-airlock.md)", lambda: check_log_store(test, kept)),
         ("The controller's service account (test 14 of docs/tre-airlock.md)", lambda: check_rights(test)),
         ("Deletions during a run (test 15 of docs/tre-airlock.md)", lambda: check_deletions(test, first), True),
-        ("A load during a run (test 17 of docs/tre-airlock.md)", lambda: check_load(test, first, second), True),
+        *waits(0, HOUR - 2 * RESTART),
+        ("A load during a run (test 17 of docs/tre-airlock.md)", lambda: check_load(test, first, second, kept), True),
         ("Where the runs were (test 5 of docs/tre-airlock.md)", lambda: check_places(test)),
+        *((title, functools.partial(with_a_bundle, title, work)) for title, work in (
+            *(people.sections(test, kept) if people else ()), ("The logs of the page (test 7 of docs/tre-airlock.md)", lambda: check_page_logs(test, kept)))),
     ]  # fmt: skip
+    if people:
+        # What they see is looked at after each of them.
+        sections = [(title, functools.partial(people.after, work), *more) for title, work, *more in sections]
     if turn_off:
         sections.append(("Turning the airlock off during a run (test 19 of docs/tre-airlock.md)", lambda: check_turn_off(test, second), True))
 
@@ -1161,21 +1269,52 @@ def check_airlock(report, airlock, sessions, host, turn_off=False):
     live_check.with_cleanup(work, test.undo.all)
 
 
-def targets_of_a_run(test, neighbour_pod):
-    """{what no run may reach: {(address, port)}}"""
+def targets_in_the_cluster(test):
+    """(all that something serves, the TRE database by its Service, and by its pod, a function that gives the addresses of names in a namespace)"""
     services, slices, pods = get("services", "-A"), get("endpointslices.discovery.k8s.io", "-A"), test.airlock.pods()
     everything = live_check.cluster_targets(services, slices, pods)
-    service, pod = live_check.database_addresses(services, slices, pods)
 
     def of(namespace, *names):
         return set().union(*(everything.get((namespace, name), ()) for name in names))
 
+    return everything, *live_check.database_addresses(services, slices, pods), of
+
+
+def check_from_a_session(test, person, neighbour):
+    """Test 2. The controller serves nothing. A packet to it that no policy drops comes back as a refusal, so any port shows whether one does."""
+    report, airlock, session = test.report, test.airlock, test.sessions[person]
+    *_, of = targets_in_the_cluster(test)
+    controllers = [pod for pod in airlock.pods() if (pod["metadata"]["namespace"], (pod["metadata"].get("labels") or {}).get("app")) == ("tre-airlock", "airlock-controller")]
+    run = {(entry["ip"], 8080) for entry in neighbour.pod["status"]["podIPs"]}
+    groups = {
+        "the page": of("tre-airlock", "airlock-web", *airlock.page_pods()),
+        "the controller": {(entry["ip"], 8080) for pod in controllers for entry in pod["status"].get("podIPs") or []},
+        "the airlock Postgres": of("tre-airlock", "airlock-postgres", "airlock-postgres-0"),
+        "a run that listens": run,
+    }
+    names = [airlock.page_settings()["domain"], *(f"{name}.tre-airlock.svc.cluster.local" for name in ("airlock-web", "airlock-postgres")),
+             *(f"{re.sub('[.:]', '-', address)}.tre-run.pod.cluster.local" for address, _ in sorted(run))]  # fmt: skip
+    targets = sorted(set().union(*groups.values()))
+    found = session.run(live_check.NETWORK, {"tcp": targets, "dns": [], "names": names, "database": session.database(), "timeout": 4, "parallel": 32})
+    reached = report.check("the probe in the session reaches the TRE database while a run listens", found["database"] == "open", safe.Plain(found["database"]))
+    unless = "" if reached else "the probe did not reach the TRE database, so this shows nothing"
+    outcomes = dict(zip(targets, found["tcp"], strict=True))
+    for what, addresses in groups.items():
+        answered = [f"{host}:{port} {outcomes[host, port]}" for host, port in sorted(addresses) if not was_blocked(outcomes[host, port])]
+        report.check(f"no connection from desktop to {what}", addresses and not answered, safe.Plain(answered or "nothing to try"), unless=unless, unsafe=bool(answered))
+    report.check("nor by a name: none of these resolves in desktop", found["names"] == dict.fromkeys(names, "EAI_AGAIN"), safe.Plain(found["names"]), unless=unless)
+
+
+def targets_of_a_run(test, neighbour_pod):
+    """{what no run may reach: {(address, port)}}"""
+    everything, service, pod, of = targets_in_the_cluster(test)
     groups = {
         "the internet": {("1.1.1.1", 443), ("1.1.1.1", 80), ("8.8.8.8", 53)},
         "the cloud metadata address": {("169.254.169.254", 80)},
         "the Kubernetes API": of("default", "kubernetes"),
         "the hub": of("tre", "hub"),
         "the airlock Postgres": of("tre-airlock", "airlock-postgres", "airlock-postgres-0"),
+        "the page": of("tre-airlock", "airlock-web", *test.airlock.page_pods()),
         "a session": {(address, 80) for session in test.sessions.values() for address in session.addresses},
         "another run": {(entry["ip"], 8080) for entry in neighbour_pod["status"]["podIPs"]},
     }
@@ -1197,11 +1336,13 @@ def check_a_run(test, person, other, kept):
                      safe.Plain(f"{sorted(address for _, address in clients)}, the pod has {own}; {len({each for each, _ in clients} - {role})} other roles"), unsafe=True)  # fmt: skip
 
     neighbour = kept["neighbour"] = test.until_it_said(test.submit(other, LISTENS), "listens")
+    check_from_a_session(test, person, neighbour)
     groups = targets_of_a_run(test, neighbour.pod)
     targets = sorted(set().union(*groups.values()))
-    names = ["example.org", test.host, "kubernetes.default.svc.cluster.local", "tre-postgres.tre-data.svc.cluster.local"]
+    names = ["example.org", test.host, airlock.page_settings()["domain"], "kubernetes.default.svc.cluster.local", "tre-postgres.tre-data.svc.cluster.local"]
     given = zlib.compress(json.dumps({"targets": targets, "names": names}).encode(), 9)
     run = test.until_it_said(test.submit(person, PROBES, given), "probed")
+    kept["probe"] = run.export
 
     found = run.found
     reached = report.check("the probe in the run reaches the TRE database", found["database"] == "open", safe.Plain(found["database"]))
@@ -1563,7 +1704,7 @@ def started_once(test, jobs, run, what):
                       len(jobs.found), len(jobs.ours), started, len(said))  # fmt: skip
 
 
-def check_load(test, first, second):
+def check_load(test, first, second, kept):
     """Opens a load, and closes it with the names that the data had: nothing is loaded. The database restarts."""
     report, airlock = test.report, test.airlock
     test.ready()
@@ -1574,7 +1715,8 @@ def check_load(test, first, second):
     test.tell(run.export)
     test.ends_with("a run fails with data-changed when a load was opened meanwhile", run.export, "data-changed")
 
-    waiting = test.submit(second, WAITS)
+    # For test 9 as well: a reviewer reads its bundle.
+    waiting = kept["constants"] = test.submit(second, CONSTANTS)
     test.until("the next submission is on record", lambda: airlock.state(waiting))
     test.passes()
     state, data = airlock.state(waiting), airlock.data()
@@ -1689,6 +1831,38 @@ def check_places(test):
         "no run was. This needs a cluster in which a run can be placed on another node. Run this again there"), lacks=True)  # fmt: skip
 
 
+# What the page writes about a request, and about itself.
+PAGE_LINES = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} (?:INFO|WARNING|ERROR|CRITICAL) (?:"
+                        r"request answered: [A-Z]+ [!->@-~]+ status=\d{3}|the page listens|the configuration changed, starting again|no reply to a decision, looking for it: POST [!->@-~]+"
+                        r"|(?:request failed|no answer of the database|the hub did not say who this is): [A-Z]+ [!->@-~]+ error=\w+|[\w.]+ \w+:\d+ \w+(?: error)?)", re.ASCII)  # fmt: skip
+
+
+def check_page_logs(test, kept):
+    """What the page and the Ingress write down of requests. One of these tests own is the sign that a log has them."""
+    report, airlock = test.report, test.airlock
+    path, query = f"/live-check-{secrets.token_hex(8)}", f"tre-live-check-{secrets.token_hex(8)}"
+    status, _ = live_check.Outside(airlock.page_settings()["domain"]).ask(f"{path}?q={query}")
+    report.check("the page answers a request for a path that it does not have", status == 404, status)
+    test.until("the page has written down that request", lambda: any(path in line for line in airlock.page_log()))
+    lines = airlock.page_log()
+    other = [line for line in lines if not PAGE_LINES.fullmatch(line)]
+    report.check("the log of the page has method, path and status of a request, and no line of another form", not other, len(other), other[:3])
+    # Those of the programs are too common for a log that others share.
+    files = [f"rows-{kept['constants'].key}.csv"]
+    texts = [query, *files, *(export.marker for export in test.exports)]
+    report.check("and no query, no name of a file and nothing of a program", not any(text in line for line in lines for text in texts))
+
+    def of_the_ingress():
+        log = airlock.ingress_log(time.monotonic() - test.began + CLOCKS)
+        return path in log and log
+
+    log = test.in_time("the Ingress has written it down", of_the_ingress, SOON / 3)
+    if log:
+        report.check("the log of the Ingress has requests, and no name of a file", not any(name in log for name in files))
+    else:
+        report.skip("the log of the Ingress has no name of a file (test 7 of docs/tre-airlock.md)", "it has no line for a request of these tests, so it shows nothing")
+
+
 def ask_operator(text):
     """The syncs are the operator's, because the values are in the repository of the deployment."""
     print(f"\n>>>> {text}\n", flush=True)
@@ -1707,10 +1881,11 @@ IN_SECOND = ("Test 19 stopped in the SECOND step of docs/tre-airlock.md, Turn of
 
 
 def not_drained(airlock):
-    """Which conditions of DRAINED in docs/tre-airlock.md, "Turn off", do not hold. The page does not exist yet."""
+    """Which conditions of DRAINED in docs/tre-airlock.md, "Turn off", do not hold."""
     return [what for what, holds in (
         ("the controller is told to drain, and runs with that", airlock.drain_setting() == "true"), ("the quota is zero", airlock.quota() == (NO_ROOM, NO_ROOM)),
         ("tre-run is empty", not airlock.in_tre_run()), ("no role of a run is open", not airlock.open_roles()), ("no export is running", "running" not in airlock.unfinished()),
+        ("no pod of the page is there", not airlock.page_pods()),
     ) if not holds]  # fmt: skip
 
 
