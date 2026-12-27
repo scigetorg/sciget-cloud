@@ -351,8 +351,14 @@ class PathTest(PageTest):
                         self.assertLessEqual(HEADERS.items(), headers.items())
                         # And nothing comes behind it.
                         self.assertEqual(len(body.encode()), int(headers["Content-Length"]))
-                        self.assertEqual("A form can have 16 KiB." in body, method != "TRACE")
+                        said = "This one does not" if "chunked" in length else "A form can have 16 KiB. This one is larger"
+                        self.assertEqual([each in body for each in (said, "nothing of it was taken")], [method != "TRACE"] * 2)
+                        self.assertEqual("16 KiB" in body, method != "TRACE" and "chunked" not in length)
         self.assertEqual((self.hub.asked, self.records.calls), (0, []))
+        # Without either header there is no body, and the order is that of any other form.
+        for origin in ("", f"Origin: {ORIGIN}\r\n"):
+            answer = self.raw(f"POST /reviews/{OF_ALICE} HTTP/1.1\r\nHost: h\r\n{origin}Cookie: {cookie}\r\nConnection: close\r\n\r\n".encode())
+            self.assertEqual(answer.split(b" ", 2)[1], b"403")
         # The largest one that is read. The rest of the order holds for it.
         self.assertEqual([self.ask("POST", f"/reviews/{OF_ALICE}", person, form="x" * 65536).code for person in (None, "bob")], [403, 403])
 
@@ -439,7 +445,7 @@ class LoginTest(PageTest):
             "no cookie": self.come_back(state), "the cookie of another login": self.come_back(state, *self.kept(others)), "an unknown state": self.come_back("x", *mine),
             "no cookie, and logged in": self.come_back(state, login), "an unknown state, and logged in": self.come_back("x", login, *mine),
         }.items():  # fmt: skip
-            self.assertEqual((reply.code, reply.headers.get_list("Set-Cookie")), (403, []), why)
+            self.assertEqual((reply.code, len(reply.headers.get_list("Set-Cookie"))), (403, 0), why)
         self.assertEqual(self.hub.codes, [])
         self.assertEqual(self.come_back(state, *mine).code, 302)
         # The browser that sends it again is logged in or was logged out, and still has the old cookie.
@@ -462,7 +468,7 @@ class LoginTest(PageTest):
             for more in ([], [login]):
                 reply = self.fetch("/oauth_callback?" + urlencode([("code", "bob"), ("state", state)]), body=body, allow_nonstandard_methods=True, follow_redirects=False,
                                    headers={"Cookie": "; ".join([*self.kept(cookies), *more]), "Content-Type": "application/x-www-form-urlencoded"})  # fmt: skip
-                self.assertEqual((reply.code, reply.headers.get("Location"), reply.headers.get_list("Set-Cookie")), (403, None, []), body)
+                self.assertEqual((reply.code, "Location" in reply.headers, len(reply.headers.get_list("Set-Cookie"))), (403, False, 0), body)
             # That took nothing of the login.
             self.assertEqual(self.come_back(state, *self.kept(cookies)).code, 302)
         self.assertEqual({each["code"] for each in self.hub.codes}, {"bob"})
@@ -586,22 +592,22 @@ class PostTest(PageTest):
         """The Origin, then the login, which the hub is asked for each time, then the rights, then the form token. Whatever else is wrong with the form."""
         path, good = f"/views/{VIEW}/reject", {"word": "dates", "reason": REASON}
         malformed = ("", "token=x&token=y", "x", "%ff", "token=x&word=", "x=" + "x" * 20000, urlencode({"token": self.token("bob"), "x": "x"}), urlencode({"token": self.token("bob")} | good) + "&x=1")
-        for form in malformed:
+        for number, form in enumerate(malformed):
             for where in (path, f"{path}?x", f"/reviews/{OF_ALICE}"):
                 for person, asked, status in ((None, 0, 403), ("unknown", 1, 403), ("removed", 1, 403), ("dave", 1, 404), ("bob", 1, None)):
                     self.hub.asked = 0
                     reply = self.ask("POST", where, person, form)
-                    self.assertEqual(self.hub.asked, asked, (person, form[:20]))
+                    self.assertEqual(self.hub.asked, asked, (person, number))
                     if status:
-                        self.assert_refused(status, reply, (person, form[:20]))
+                        self.assert_refused(status, reply, (person, number))
                     self.assertNotIn("Location", reply.headers)
                 for more in ({"Content_Type": "multipart/form-data; boundary=x"}, {"Content_Encoding": "gzip"}):
                     self.assert_refused(403, self.ask("POST", where, None, form, **more), "tornado would say 400 here, before the page is asked")
                 self.hub.asked = 0
-                self.assert_refused(403, self.ask("POST", where, form=form, Origin=HUB), form[:20])
+                self.assert_refused(403, self.ask("POST", where, form=form, Origin=HUB), number)
                 self.assertEqual(self.hub.asked, 0)
                 self.hub.breaks = 500
-                self.assert_refused(503, self.ask("POST", where, form=form), form[:20])
+                self.assert_refused(503, self.ask("POST", where, form=form), number)
                 self.hub.breaks = None
         # With a token that is no good, nothing else of the form is judged either.
         for more in ({}, good, {"x": "x"}, {"reason": "x" * 20000}):

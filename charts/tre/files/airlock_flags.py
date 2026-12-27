@@ -25,8 +25,8 @@ DATA = ("cdm.", "vocab.")
 OTHER_SOURCE = re.compile("pg_|information_schema|airlock|current_setting", re.IGNORECASE)
 # What stands between quotes in a command of psql, which ends with its line at the latest.
 ARGUMENT = r"""'(?:\\.|''|[^'\\\n\r])*'|"[^"\n\r]*"|`[^`\n\r]*`"""
-# Two backslashes end a command, and SQL goes on behind them. `\;` and `\:` stand in SQL.
-COMMAND = re.compile(rf"\\\\|\\(?![;:])(?:{ARGUMENT}|(?!\\\\)[^\n\r])*")
+# Two backslashes end a command, and SQL goes on behind them. But `\copy` takes the whole line. `\;` and `\:` stand in SQL.
+COMMAND = re.compile(rf"\\copy(?=\s)[^\n\r]*|\\\\|\\(?![;:])(?:{ARGUMENT}|(?!\\\\)[^\n\r])*")
 PACKED = re.compile("string_agg|array_agg|json_agg|jsonb_agg|xmlagg|_object_agg", re.IGNORECASE)
 
 MEANINGS = {
@@ -34,7 +34,8 @@ MEANINGS = {
                      " and for a group whose zero says something about everybody in it.",
     "no count": "A table has a statistic and no count. A mean could be of three people.",
     "all different": f"A table of more than {FEW_ROWS} rows has a column in which no value repeats.",
-    "long constant": f"The code has a quoted text above {LONG_TEXT} characters, or a line with more than {MANY_DIGITS} digits.",
+    "long constant": f"The code has a quoted text above {LONG_TEXT} characters, or a line with more than {MANY_DIGITS} digits,"
+                     " or the page cannot read it to its end.",
     "value in the code": f"A cell of {SHORT_CELL} characters or more also stands in the code.",
     "shell": "The psql program can start another program, or has a word or a sign that does.",
     "no query": "No statement read a table of cdm or vocab.",
@@ -90,12 +91,17 @@ def python_texts(code):
 
 
 def psql_texts(code):
-    """The quoted texts of a program of psql: those of its SQL, and the arguments of its commands."""
+    """The quoted texts of a program of psql: those of its SQL, and the arguments of its commands.
+
+    The command "copy" has both: psql looks for quotes in it, and the server reads the query.
+    """
     for left, inside in pieces(code, escapes=False, commands=COMMAND):
         if inside is None:
             continue
         if left == "\\":
             yield from (argument[0][1:-1] for argument in re.finditer(ARGUMENT, inside))
+            if re.match(r"copy\s", inside):
+                yield from (text for _, text in pieces(inside, escapes=False) if text is not None)
         else:
             yield inside
 
@@ -105,24 +111,19 @@ def caseless(text):
     return text.translate({0x130: "i", 0x131: "i"}).casefold()
 
 
-def between_quotes(code):
-    """What stands between each quote and the next one of its kind. More than the quoted texts, and never less."""
-    for sign in "'\"":
-        yield from code.split(sign)[1:-1]
-
-
-def quoted_texts(entrypoint, code):
-    try:
-        return list(python_texts(code) if entrypoint == "python3" else psql_texts(code))
-    except (Refused, SyntaxError, tokenize.TokenError, IndexError):
-        # No program that this can read. So it takes the reading that finds more.
-        return list(between_quotes(code))
-
-
 def of_code(entrypoint, code, tables):
-    if longest := max(map(len, quoted_texts(entrypoint, code)), default=0):
-        if longest > LONG_TEXT:
-            yield "long constant", f"a text of {longest} characters"
+    longest = 0
+    try:
+        for text in python_texts(code) if entrypoint == "python3" else psql_texts(code):
+            longest = max(longest, len(text))
+        unread = False
+    except (Refused, SyntaxError, tokenize.TokenError, IndexError):
+        # No program that this can read to its end. What it found so far counts, and there may be more.
+        unread = True
+    if longest > LONG_TEXT:
+        yield "long constant", f"a text of {longest} characters"
+    if unread:
+        yield "long constant", "a part that the page cannot read"
     for number, line in enumerate(code.split("\n"), 1):
         if len(re.findall("[0-9]", line)) > MANY_DIGITS:
             yield "long constant", f"line {number}"

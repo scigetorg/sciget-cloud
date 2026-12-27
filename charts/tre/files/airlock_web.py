@@ -76,9 +76,12 @@ class PageAuth(tre_gate.GateAuth):
     cookie_host_prefix_enabled = True
 
 
-class TooLarge(web.HTTPError):
-    def __init__(self):
+class Unfit(web.HTTPError):
+    """A form of which nothing is taken. `why` is what the page says of it."""
+
+    def __init__(self, why):
         super().__init__(404)
+        self.why = why
 
 
 class Page(tre_gate.Quiet):
@@ -107,8 +110,8 @@ class Page(tre_gate.Quiet):
         super().send_error(404 if status_code == 405 else status_code, **kwargs)
 
     def write_error(self, status_code, **kwargs):
-        too_large = isinstance(kwargs.get("exc_info", (None, None))[1], TooLarge)
-        self.finish(html.page(f"{status_code} {self._reason}", None, html.TOO_LARGE if too_large else ""))
+        error = kwargs.get("exc_info", (None, None))[1]
+        self.finish(html.page(f"{status_code} {self._reason}", None, error.why if isinstance(error, Unfit) else ""))
 
 
 class NotFound(Page):
@@ -121,7 +124,8 @@ class Unread(Page):
     """Answers when the headers are there. Then tornado closes the connection, and reads no body."""
 
     def prepare(self):
-        raise TooLarge
+        # A length that is there as well does not count.
+        raise Unfit(html.NO_LENGTH if "Transfer-Encoding" in self.request.headers else html.TOO_LARGE)
 
     def data_received(self, chunk):
         """Nothing gets here."""
@@ -219,7 +223,7 @@ class LoggedIn(Page):
         if len(tokens) != 1 or not hmac.compare_digest(tokens[0].encode(), self.form_token.encode()):
             raise web.HTTPError(403)
         if len(self.request.body) > MAX_FORM:
-            raise TooLarge
+            raise Unfit(html.TOO_LARGE)
         if self.request.query or sorted(name for name, _ in pairs) != sorted({"token", *self.fields}):
             raise web.HTTPError(400)
         return dict(pairs)
@@ -415,8 +419,11 @@ def log_request(handler):
         log.info("request answered: %s status=%s", handler._request_summary(), handler.get_status())
 
 
-def is_too_large(headers):
-    """Whether a request says so itself. A browser gives the length of each form, so one without it is none of this page."""
+def is_unfit(headers):
+    """Whether a request says that its body is too large, or does not say how large it is. A browser gives the length of each form.
+
+    Without either header there is no body, and the routes judge that as any other form.
+    """
     if "Transfer-Encoding" in headers:
         return True
     length = re.match("0*([0-9]*)", headers.get("Content-Length", ""))[1]
@@ -427,7 +434,7 @@ def is_too_large(headers):
 class App(web.Application):
     def find_handler(self, request, **kwargs):
         """The last place before tornado judges the length of the body, which it answers without the headers of this page."""
-        if is_too_large(request.headers):
+        if is_unfit(request.headers):
             return self.get_handler_delegate(request, Unread)
         return super().find_handler(request, **kwargs)
 

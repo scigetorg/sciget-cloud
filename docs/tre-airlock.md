@@ -924,6 +924,19 @@ list of statements, from the stored files, code and evidence.
 | | many rows | one statement returned more than 1000 rows, or all together did |
 | | packed rows | the text has `string_agg`, `array_agg`, `json_agg`, `jsonb_agg`, `xmlagg` or an `_object_agg`, which put many rows into one |
 
+Some of these need more words. Where a rule can go either way, it raises the flag:
+
+- **Case.** Words, names of functions and settings are found in either case. "All different" compares the cells as
+  they are, an empty one included: `Alpha` and `ALPHA` are two values, and two empty cells are a repeat. "Value in
+  the code" counts the 4 characters in the cell as it is, and then compares without regard to case: `ſ` is an `s`,
+  `ß` is `ss`, and `İ` and `ı` are an `i`. "No query" and "other source" take the names of the plan: `"CDM".person`,
+  in quotes and upper case, is no table of `cdm`, and raises both.
+- **"Long constant"** looks at literals, quoted names and texts in dollar quotes, at the arguments of the commands
+  of `psql`, and at the query of a `\copy`. It counts what stands between the quotes as it is written, so a quote
+  that is doubled or escaped counts as 2. If the page cannot read the code to its end, what it found until there
+  counts, and the flag is raised in any case.
+- **"Shell"** takes a `|` anywhere later on the line of the `\o`, `\g` or `\w`.
+
 **What no check can do** is find data that is hidden in low digits, in the order of rows, in the choice of
 labels, or in constants that a researcher read in a session and wrote into the code, or notice that the
 difference between two releases reveals a person. Hiding needs code that does it, and the reviewer reads all of
@@ -1517,7 +1530,8 @@ set what it logs, and a code works once, for a short time, and only with the pag
 method, path and status, and never a query, a form or a header.
 
 **Every `POST`** has an `Origin` that is exactly the page's own, and one form in its body, of at most
-16 KiB, with each expected field once and no other. One field is the form token: an HMAC of
+16 KiB, with each expected field once and no other. A body above 64 KiB, or one that comes in chunks and so does
+not say how long it is, is 404 before any of it is read. A `POST` with neither header has an empty body. One field is the form token: an HMAC of
 the login token under a random key of the process. A restart of the page makes open forms
 invalid. The person comes from the login and the export or view from the path, never from the form.
 The login classes also set a cookie `_xsrf`. The page gives nothing for it, because another host
@@ -1695,6 +1709,9 @@ its default, and `ephemeral-storage`, which has none, has the value of the limit
   no one can mount the others. `tre-run` has no Secret.
 
 ## Guards
+
+`charts/tre` always refuses an entry of `allowedUsers` or `reviewers` that is no text or is empty, and
+`charts/apps` does so before anything of it is in the Application. No message has the value.
 
 With `airlock.enabled`, `charts/tre` refuses to render when:
 
@@ -2147,7 +2164,7 @@ than this contract, the note says so, and the contract holds.
   chosen among names of audit files, or another file in the directory makes a good reading fail.
 - The rule for `SET` is about the statement. It must match the whole name of the setting. A `SELECT` that calls
   `set_config` is a query, has a plan and passes, and changes nothing that the evidence rests on.
-- Flags must be matched without regard to case. A function in `FROM` for which the plan has no name must be
+- The words of the flags must be matched without regard to case, as [Flags](#flags) says. A function in `FROM` for which the plan has no name must be
   shown as unknown and raise "other source". The prototype sees only nodes with a name.
 - The parser must have a version. A later one must give the same list for older evidence, or keep the older
   parser for it.

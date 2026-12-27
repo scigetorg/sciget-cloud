@@ -119,7 +119,7 @@ class FlagsTest(unittest.TestCase):
         # An empty cell is a value as any other. The contract has no exception for it.
         self.one("all different", True, files=table("label", [*different, ""]))
         self.one("all different", False, files=table("label", [*different, "", ""]))
-        # The contract does not say whether two that differ in case are one. Until it does, the flag is raised.
+        # Two that differ in case are two values.
         self.one("all different", True, files=table("label", [*different, "XA"]))
 
     def test_long_constant(self):
@@ -129,12 +129,21 @@ class FlagsTest(unittest.TestCase):
             ("psql", "-- it's\nSELECT '{}';", 0), ("psql", "/* ' */ SELECT '{}'", 0), ("psql", "SELECT 'a\n{}';", 2), ("psql", "\\echo it's\nSELECT '{}'", 0),
             # The arguments of a command of psql, which has no comments, and what stands around it.
             ("psql", "\\echo -- '{}'\nSELECT 1;", 0), ("psql", "\\echo /* '{}'", 0), ("psql", "SELECT 1 \\g '{}'", 0), ("psql", "\\set x \"{}\"", 0), ("psql", "\\set x `{}`", 0), ("psql", "\\echo -- 'a\\'{}'", 3),
-            ("psql", "\\echo a \\echo -- '{}'", 0), ("psql", "\\echo it's \\\\ SELECT '\n{}'", 1), ("psql", "SELECT 1 \\; SELECT '\n{}'", 1), ("psql", "\\pset null '--'\nSELECT '{}'", 0), ("psql", "/*\n\\echo '*/ SELECT '{}'", 0),
+            ("psql", "\\echo a \\echo -- '{}'", 0), ("psql", "\\echo its \\\\ SELECT '\n{}'", 1), ("psql", "SELECT 1 \\; SELECT '\n{}'", 1), ("psql", "\\pset null '--'\nSELECT '{}'", 0), ("psql", "/*\n\\echo '*/ SELECT '{}'", 0),
             ("python3", "x = '{}'", 0), ("python3", 'x = r"{}"', 0), ("python3", '"""{}"""', 0), ("python3", "x = '\\'{}'", 2), ("python3", "x = f'{}'", 0), ("python3", "# it's\nx = b'{}'", 0),
-            ("python3", "x = f'{{len(\"a\")}}{}'", 10), ("python3", "if x:\n  y\n z = '{}'", 0), ("python3", "x = ('{}'", 0),
+            ("python3", "x = f'{{len(\"a\")}}{}'", 10), ("python3", "z = '{}'\nif x:\n  y\n z", None), ("python3", "x = ('{}'", None), ("psql", "SELECT '{}'; /*", None), ("psql", "SELECT '{}'; SELECT 'a", None),
+            # The server reads the query of a \\copy, and psql looks for quotes in it. It takes the whole line.
+            ("psql", "\\copy (SELECT 20 AS n WHERE length($${}$$) > 0) TO '/out/a.csv' CSV HEADER", 0), ("psql", "\\copy (SELECT $a$'{}$a$) TO /out/a.csv", 1), ("psql", "\\copy (SELECT '{}') TO /out/a.csv", 0),
+            ("psql", "\\copy (SELECT $$\\\\{}$$) TO /out/a.csv\nSELECT 1", 2), ("psql", "\\copy\t(SELECT 1) TO '{}'", 0), ("psql", "\\copy (SELECT 1 /* $$ */) TO /out/a.csv\nSELECT $${}$$", 0),
         ):  # fmt: skip
             for size, raised in ((100, False), (101, True)):
-                self.one("long constant", raised, entrypoint=entrypoint, code=code.format("x" * (size - length)))
+                # What nobody can read to its end may have more, so it raises the flag at any length.
+                found = self.raised(entrypoint=entrypoint, code=code.format("x" * (size - (length or 0)))).get("long constant", ())
+                self.assertEqual(found, (("a text of 101 characters",) if raised else ()) + (("a part that the page cannot read",) if length is None else ()), code)
+        # A doubled quote counts as two, and a part that cannot be read takes nothing away.
+        half = "x" * 55
+        self.assertEqual(self.raised(entrypoint="psql", code=f"SELECT '{half}''{half}';\n\\copy (SELECT 20 AS n) TO /out/a.csv CSV HEADER\n\\q\n/*")["long constant"],
+                         ("a text of 112 characters", "a part that the page cannot read"))
         for code in ("\\echo -- " + "x" * 150, f"-- \\echo '{'x' * 150}'", f"\\echo 'a' {'x' * 150} 'b'", f"\\echo it's\n{'x, ' * 50}\n\\echo it's"):
             self.one("long constant", False, entrypoint="psql", code=code)
         # Between two constants there is no constant.
@@ -168,7 +177,7 @@ class FlagsTest(unittest.TestCase):
         for tables, raised in (((), True), (("pg_catalog.pg_class",), True), (("cdmx.person",), True), (("cdm.person",), False), (("vocab.concept",), False), (("public.x", "cdm.person"), False)):
             self.one("no query", raised, statements=[Statement("BEGIN"), Statement("SELECT 1", rows=1, tables=tables)])
         self.one("no query", True, statements=[])
-        # Quoted, this is another schema for PostgreSQL. The contract does not say what it is for a flag, and until it does it is another one here too.
+        # Quoted, this is another schema.
         for name in ("no query", "other source"):
             self.one(name, True, statements=[Statement('SELECT * FROM "CDM".person', rows=1, tables=("CDM.person",))])
 

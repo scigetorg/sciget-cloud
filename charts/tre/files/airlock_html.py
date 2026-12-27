@@ -48,6 +48,7 @@ FAILURES = {
     "system": "anything on the airlock's side. Submit it again",
 }
 TOO_LARGE = "<p>A form can have 16 KiB. This one is larger, so nothing of it was taken.</p>"
+NO_LENGTH = "<p>A form has to say how long it is. This one does not, so nothing of it was taken.</p>"
 REASON_LENGTH = range(10, 2001)
 # Characters that are escaped, hashed and sent at once. One can become a marker of forty.
 PART = 8192
