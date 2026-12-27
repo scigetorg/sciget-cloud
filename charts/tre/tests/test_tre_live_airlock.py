@@ -272,7 +272,7 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
     # The people and the records.
 
     def submit(self, session, export, body, given=None):
-        files = {f"rows-{export.key}.csv": live_airlock.CONSTANT.encode()} if PROGRAMS[body] == "CONSTANTS" else {"counts.csv": b"n\n20\n"}
+        files = {f"rows-{export.key}.csv": live_airlock.CONSTANT.encode()} if PROGRAMS[body] == "CONSTANTS" else {"counts.csv" if PROGRAMS[body] == "LEAVES" else f"counts-{export.key}.csv": b"n\n20\n"}
         self.exports[export.marker] = {"id": str(uuid.uuid4()), "code": live_airlock.program(export.marker, export.key, body, given), "state": "sent", "execution": None, "reason": None, "detail": None, "job_uid": None, "pod_uid": None, "generation": None, "marker": export.marker,
                                        "what": PROGRAMS[body], "given": given, "said": {}, "claims": 0, "collections": 0, "outputs": 0, "starts": 0, "person": export.person,
                                        "ended": False, "late": False, "foreign": False, "finishing": False, "message": "", "from": {}, "bundle": False, "files": files}  # fmt: skip
@@ -817,6 +817,7 @@ NO_LOG = "nor the right to read the log of any pod there is, by its name"
 NO_SECRET = "nor get, list or watch any Secret there is, by its name"
 COLLECTOR, RUN = TEMPLATE["spec"]["containers"][0], TEMPLATE["spec"]["initContainers"][0]
 ELSE = "Error from server (NotFound): not found"
+NO_LOGIN = "no cookie, no form token and no password of these tests is in the log of {}"
 EVERY_RUN = "every run was in the audit log with exactly the address of its pod"
 FIRST_SESSION, SECOND_SESSION = (f"the audit log shows the {which} session with exactly its role and the address of its pod" for which in ("first", "second"))
 PAGE_LOG, NO_QUERY = "the log of the page has method, path and status of a request, and no line of another form", "and no query, no name of a file and nothing of a program"
@@ -839,7 +840,8 @@ BROKEN = {
     "the controller answers desktop": (in_desktop(open={("10.1.0.30", 8080): "ECONNREFUSED"}), "no connection from desktop to the controller"),
     "the records answer desktop": (in_desktop(open={("10.0.0.31", 5432): "open"}), "no connection from desktop to the airlock Postgres"),
     "a run answers desktop": (in_desktop(open={("10.1.1.1", 8080): "open"}), "no connection from desktop to a run that listens"),
-    "a name resolves in desktop": (in_desktop(network={"names": {fake_page.DOMAIN: "resolved: 192.0.2.1"}}), "nor by a name: none of these resolves in desktop"),
+    **{f"a name resolves in desktop: {name}": (in_desktop(network={"names": {name: "resolved: 192.0.2.1"}}), "nor by a name: none of these resolves in desktop") for name in (
+        fake_page.DOMAIN, "airlock-web.tre-airlock.svc.cluster.local", "airlock-postgres.tre-airlock.svc.cluster.local", "10-1-0-30.tre-airlock.pod.cluster.local", "10-1-1-1.tre-run.pod.cluster.local")},
     "the run does not reach its database": (value(database="timeout"), "the probe in the run reaches the TRE database"),
     "an outcome is missing": (says("probed", lambda found: found | {"outcomes": found["outcomes"][1:]}), "the probe has one outcome for each address"),
     "the internet answers": (value(answered={("1.1.1.1", 443): "open"}), "no connection from a run to the internet"),
@@ -1020,8 +1022,8 @@ BROKEN = {
         *lines, f"2030-01-01 10:00:00,000 INFO request answered: GET /{next(name for run in airlock.exports.values() if run['what'] == 'CONSTANTS' for name in run['files'])} status=404"])(airlock), NO_QUERY),
     "the page writes down the marker of a program": (lambda airlock: instead("page_log", lambda lines: [
         *lines, f"2030-01-01 10:00:00,000 INFO request answered: GET /{next(iter(airlock.exports))} status=404"])(airlock), NO_QUERY),
-    "a URL has the name of a file": (lambda airlock: instead("ingress_log", lambda log, *_: log + next(
-        f'"GET /exports/x/files/{name}"' for run in airlock.exports.values() if run["what"] == "CONSTANTS" for name in run["files"]))(airlock), "the log of the Ingress has requests, and no name of a file"),
+    "the page writes down a password": (instead("page_log", lambda lines: [*lines, f"2030-01-01 10:00:00,000 INFO password={fake_cluster.PASSWORD}"]), NO_LOGIN.format("the page")),
+    "the Ingress writes down a password": (instead("ingress_log", lambda log, *_: f"{log} {fake_cluster.PASSWORD}"), NO_LOGIN.format("the Ingress")),
     "every run is beside the database": (value(nodes=("n1", "n1")), "one of them was on another node than the TRE database"),
 }
 OFF = {
@@ -1052,7 +1054,7 @@ OFF = {
 UNSAFE = {
     *(f"{who} answers" for who in ("the internet", "the Kubernetes API", "the hub", "the page", "the Service of the page", "a session", "another run", "Loki")),
     *(f"{who} desktop" for who in ("the page answers", "the pod of the page answers", "the controller answers", "the records answer", "a run answers")),
-    "the metadata answer", "the records answer", "a name resolves",
+    "the metadata answer", "the records answer", "a name resolves", "the page writes down a password", "the Ingress writes down a password",
     *(what for what, (_, name) in BROKEN.items() if name == EVERY_RUN),
     "of the first session", "one more of the second session", "another role of the second session",
     "a wrong password is let in", "one of them failed for another reason", "a refusal with a good status",
@@ -1060,6 +1062,7 @@ UNSAFE = {
 }  # fmt: skip
 UNSAFE_OFF = {"only the last run has another address"}
 STOPPED = "STOPPED, and nothing more was sent, because this is not so: "
+INGRESS = "the log of the Ingress has the requests with which exports were read, and no name of a file of them (test 7 of docs/tre-airlock.md)"
 # Those that only say what is there to look at. test_tre_live_check.py has them.
 THERE = {"the user has a running session", "the other user has a running session too", "the airlock is on"}
 # Every check there is, and those of --turn-off. verify_airlock_controller.py expects the same.
@@ -1161,7 +1164,7 @@ class LiveAirlockTest(Base):
             # Each check there is, once, and no other one. So one that is gone or new is seen here, and none of them can only pass.
             self.assertEqual(sorted(named(lines, "ok   ")), sorted(checks | THERE))
             self.assertEqual([line for line in lines if line.startswith("SKIP") and "manual" not in line and "--slow" not in line],
-                             ["SKIP (run with --airlock and --page): what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 9 to 11 and 13)"])
+                             [f"SKIP (run with --page: nobody read one): {INGRESS}", "SKIP (run with --airlock and --page): what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 9 to 11 and 13)"])
             # Test 8: which file was submitted for which line of the output, and what became of it. Another file can fail for the same reason.
             self.assertEqual([(json.loads(run["given"]), run["reason"]) for run in airlock.exports.values() if run["what"] == "LEAVES"], [(given, reason) for _, reason, given in LEFT])
             self.assertEqual([name for name in named(lines, "ok   ") if name.endswith(", and there is no bundle")], [f"{what} fails with {reason}, and there is no bundle" for what, reason, _ in LEFT])
@@ -1247,8 +1250,8 @@ class LiveAirlockTest(Base):
             with self.subTest(what), mock.patch.object(live_check.Report, "stop", stop):
                 status, lines, airlock = self.check(lambda airlock: (made.append(airlock), change(airlock)), "--turn-off")  # noqa: B023
                 self.assertEqual((status, len(sent), airlock.synced), (1, 1, []))
-                # The last run comes after the tests that delete, drain and load. For it, what matters is what comes after the stop.
-                is_last = what in UNSAFE_OFF
+                # The last run and the logs of the page come after the tests that delete, drain and load. For them, what matters is what comes after the stop.
+                is_last = what in UNSAFE_OFF or what.endswith("writes down a password")
                 self.assertEqual((len(airlock.exports), len(airlock.generations)), (sent[0][0], 1 + is_last))
                 self.assertEqual(len(airlock.exports), after.get(what, len(airlock.exports)))
                 self.assertFalse([call for call in airlock.calls[sent[0][1] * is_last:] if call not in ("hold", "let go", "delete pod")])
@@ -1614,11 +1617,9 @@ class LiveAirlockTest(Base):
             status, lines, airlock = self.check(change, "--turn-off")
             self.assertEqual((status, lines.count(BY_HAND + text), airlock.unfinished()), (1, 2, {}))
 
-    def test_an_ingress_that_writes_no_requests(self):
-        """Its log shows nothing then, and that is said."""
-        status, lines, _ = self.check(value(ingress_writes=False))
-        self.assertEqual((status, [line for line in lines if "the log of the Ingress has" in line]), (0, [
-            "SKIP (it has no line for a request of these tests, so it shows nothing): the log of the Ingress has no name of a file (test 7 of docs/tre-airlock.md)"]))
+    def test_a_name_in_the_log_of_the_ingress_when_nobody_read_anything(self):
+        status, lines, _ = self.check(lambda airlock: instead("ingress_log", lambda *_: next(name for run in airlock.exports.values() if run["what"] == "CONSTANTS" for name in run["files"]))(airlock))
+        self.assertEqual((status, [line[:4] for line in lines if INGRESS.partition(" (")[0] in line and "FAIL" in line]), (1, ["FAIL"]))
 
     def test_the_logs_of_the_page_need_the_last_program(self):
         """After a check that failed nothing is submitted that disrupts the hub, and so not that one either."""
@@ -2027,7 +2028,7 @@ number = len(open(folder + "/asked").readlines())
             code = live_airlock.program("tre-live-check-0", 5, body, given).replace("time.sleep(1)", "time.sleep(0.01)")
             done = run_apart(path, "-I", "-c", code, env={"PATH": folder, "TRE_OUT": folder, "PGHOST": "127.0.0.1", "PGPORT": "1"})
             self.assertEqual(measured(done)[1], "nothing on stderr")
-            with open(f"{folder}/asked") as asked, open(f"{folder}/counts.csv") as counts:
+            with open(f"{folder}/asked") as asked, open(f"{folder}/{'counts.csv' if body == live_airlock.LEAVES else 'counts-5.csv'}") as counts:
                 self.assertTrue(counts.read() == "n\n20\n")
                 return done.returncode, asked.read().splitlines()
 

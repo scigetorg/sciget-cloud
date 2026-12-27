@@ -644,7 +644,7 @@ def the_live_tests(there, session_image):
     expect("the live tests fail for what is not here, and for nothing else", set(report.failures) == NOT_HERE and len(report.failures) == len(NOT_HERE), safe.Plain(report.failures))
     passed = [line[5:] for line in lines if line.startswith("ok   ")]
     expect("each other check passed, once", sorted(passed) == sorted((CHECKS | CHECKS_OFF) - NOT_HERE - AFTER_LOKI), safe.Plain(sorted({*passed} ^ ((CHECKS | CHECKS_OFF) - NOT_HERE - AFTER_LOKI))))
-    expect("none was skipped, nothing stopped them, and nothing was left behind", not report.skipped and not report.stops and not report.left_behind, (report.skipped, safe.Plain(report.left_behind)))
+    expect("none was skipped, all was shown, nothing stopped them, and nothing was left behind", not report.skipped and not report.not_shown and not report.stops and not report.left_behind, (report.skipped, safe.Plain(report.not_shown), safe.Plain(report.left_behind)))
     expect("both syncs were asked for", not syncs)
     return report.passed
 

@@ -9,6 +9,7 @@ function that the page asks. Every look at the page (`People.look`) is compared 
 """
 import collections
 import datetime
+import hashlib
 import http.client
 import re
 import secrets
@@ -23,9 +24,8 @@ from page_reader import Document, read_back
 COOKIE = "__Host-service-tre-airlock"
 ROLES = ("requester", "reviewer", "reviewer2")
 FORM = "application/x-www-form-urlencoded"
-# What the requester must not see: (what it is, how to find it in the text of a page).
+# What the requester must not get: (what it is, how to find it in an answer as it arrives, with its markup and its headers).
 NOT_FOR_A_REQUESTER = (
-    # In the text of a page nothing is between two cells or items.
     ("a hash", "[0-9a-f]{40}"), ("a time of day", r"\d\d:\d\d"), ("the name of a file", r"\.(?:csv|json|txt)"), ("a size", r"\d ?(?:byte|[kM]i?B)"), ("an exit status", r"exit|status \d"),
     ("a value of an output", "|".join(live_airlock.GROUPS)),
 )  # fmt: skip
@@ -37,11 +37,13 @@ SITUATIONS = {
     "from the next full hour on it shows with its word": "failed",
     "and so does what a reviewer rejected": "rejected",
 }
-LOOKS = "at each look, both people saw of their exports what the contract says of that moment, and no hash, name, size, time, output or reason"
+LOOKS = "at each look, both people got of their exports what the contract says of that moment, and no hash, name, size, time, output or reason"
+VIEWS = "each view that the page opened was on record as a new one, for the export and the person that asked for it"
 LOGOUT = """Now log {name} out: open {url} in the browser in which they are logged in. The script waits for up to an hour until the page
      does not know that login any more. It cannot do this itself, because it has only the cookie of the page."""
 
-Answer = collections.namedtuple("Answer", "status location text")
+# `headers`: the lines of all of them but the time of the answer.
+Answer = collections.namedtuple("Answer", "status location text headers", defaults=[""])
 
 
 class Visitor(live_check.Outside):
@@ -56,7 +58,8 @@ class Visitor(live_check.Outside):
         try:
             connection.request(method, path, body=body, headers={"Cookie": f"{COOKIE}={self.cookie}"} | (headers or {}))
             reply = connection.getresponse()
-            return Answer(reply.status, reply.headers["Location"], reply.read().decode())
+            headers = "\n".join(f"{name}: {value}" for name, value in reply.getheaders() if name.lower() != "date")
+            return Answer(reply.status, reply.headers["Location"], reply.read().decode(), headers)
         except (OSError, http.client.HTTPException) as error:
             raise Stopped("the page cannot be asked", type(error)) from None
         finally:
@@ -84,6 +87,10 @@ def cookies_in(folder):
             raise Stopped(f"the file for the {role} does not have the value of the cookie {COOKIE}")
         found[role] = text
     return found
+
+
+def sha256(content):
+    return hashlib.sha256(content).hexdigest()
 
 
 def seen(fact):
@@ -118,8 +125,11 @@ class People:
     def __init__(self, host, hub, cookies, requester, reviewer):
         self.host, self.hub, self.names = host, hub, {"requester": requester, "reviewer": reviewer}
         self.visitors = {role: Visitor(host, cookie) for role, cookie in cookies.items()}
-        self.reason = f"a live test {secrets.token_hex(8)}"
+        # The sign is what an answer to a requester is searched for. The rest is there to be read back from the page of the reviewer.
+        self.sign = secrets.token_hex(8)
+        self.reason = f"a live test {self.sign}:  two spaces, <b>markup</b> &amp;\na second line, and \u27e6U+0041\u27e7"
         self.test, self.kept, self.situations, self.looks, self.wrong = None, None, set(), 0, []
+        self.opened = {}  # {the id of each view that these tests opened: its export}
 
     def __getitem__(self, role):
         return self.visitors[role]
@@ -134,7 +144,9 @@ class People:
     def check_logins(self, report, airlock):
         """Whether these are the people that the tests need. Changes nothing."""
         said, settings = live_airlock.Said(report), airlock.page_settings()
-        said.check("the page has the host that the configuration of the hub names", settings["domain"] == self.host)
+        # A cookie goes to no host on which the two do not agree: that of only one of them can belong to something else by now.
+        if not said.check("the page has the host that the configuration of the hub names", self.host and settings["domain"] == self.host):
+            return False
         for role in ROLES:
             answer = self[role].get("/exports")
             if not said.check(f"the {role} is logged in on the page", answer.status == 200, safe.Plain(f"{answer.status}: log in with a browser, and put the value of the cookie into the folder")):
@@ -173,21 +185,32 @@ class People:
     def compare(self, role, facts):
         """What is wrong with what this person sees."""
         ours = self.test.airlock.ids(self.test.exports)
-        page = self.page(role, "/exports")
+        listed = self[role].get("/exports")
+        if listed.status != 200:
+            raise Stopped(f"the page did not answer the {role} with their list", listed.status)
+        page = Document(listed.text)
         rows = [(name, day, state, word.partition(":")[0] or None) for name, day, state, word in page.tables.get("Your exports", [])[1:]]
-        wrong, texts = [] if rows == expected(facts) else ["the list"], [page.sections["Your exports"]]
+        wrong, answers = [] if rows == expected(facts) else ["the list"], [listed]
         for fact in facts:
             if fact["id"] in ours:
                 answer, found = self[role].get(f"/exports/{fact['id']}"), seen(fact)
+                answers.append(answer)
                 if answer.status != (200 if found else 404):
                     wrong.append(f"{answer.status} for an export that {'they may' if found else 'does not exist for them'}")
                 elif found:
-                    texts.append(Document(answer.text).text)
-                    wrong += ["the page of one export"] if any(part and part not in texts[-1] for part in found) else []
+                    text = Document(answer.text).text
+                    wrong += ["the page of one export"] if any(part and part not in text for part in found) else []
                 if not wrong:
                     self.situations.add(situation(fact))
-        text = "\n".join(texts)
-        return wrong + [what for what, form in (*NOT_FOR_A_REQUESTER, ("the reason of a reviewer", self.reason)) if re.search(form, text)]
+        return wrong + self.has_too_much(role, *answers)
+
+    def has_too_much(self, role, *answers):
+        """What these answers have that no requester may get, wherever it is in them: also in an attribute, a comment, a header, or the text of a refusal."""
+        # Their own name can have anything in it. What a reviewer sees of others is in a section of its own, with the tokens of the forms.
+        texts = [f"{answer.headers}\n{answer.location}\n{answer.text}".replace(self.names[role], "") for answer in answers]
+        if role == "reviewer":
+            texts = [re.sub("<section><h2>For review</h2>.*?</section>", "", text, flags=re.S) for text in texts]
+        return [what for what, form in (*NOT_FOR_A_REQUESTER, ("the reason of a reviewer", self.sign)) if any(re.search(form, text) for text in texts)]
 
     # The sections.
 
@@ -208,12 +231,21 @@ class People:
         self.test.report.secrets.add(found[0])
         return found[0]
 
-    def open(self, role, name):
-        """(the id of a new view of this export, its page)"""
+    def open(self, role, export):
+        """(the id of a new view of this export of these tests, its page).
+
+        A decision is about the export of its view. So the records have to say that the view is this one before anything is done with it.
+        """
+        airlock, name = self.test.airlock, self.test.airlock.id_of(export)
+        before = airlock.views_of(name)
         answer = self[role].post(f"/reviews/{name}", token=self.token(role))
         found = re.fullmatch(r"/views/([0-9a-f-]{36})", answer.location or "")
         if answer.status != 303 or not found:
             raise Stopped(f"the {role} could not open a view", answer.status)
+        new = [each for each in airlock.views_of(name) if each not in before]
+        if (found[1], self.names[role]) not in new:
+            self.test.report.check(VIEWS, False, len(new), unsafe=True)
+        self.opened[found[1]] = export
         return found[1], self.page(role, f"/views/{found[1]}")
 
     def reviewer_of(self, person):
@@ -222,19 +254,19 @@ class People:
 
     def check_views(self):
         report, airlock, export = self.test.report, self.test.airlock, self.kept["constants"]
-        name = airlock.id_of(export)
-        view, page = self.open("reviewer2", name)
-        report.check("a view is on record for the person who opened it", airlock.views_of(name) == [(view, self.names["reviewer2"])])
+        _, page = self.open("reviewer2", export)
         code, image = airlock.ran(export)
         shown = [read_back(lines) for heading, lines in page.texts if heading.startswith("Code, for ")]
-        report.check("a program with rows as constants passed the check, and the page shows its code whole", shown == [code] and repr(live_airlock.CONSTANT) in code, len(shown))
+        report.check("a program with rows as constants passed the check, and the page shows its code whole, with its hash", shown == [code] and page.code() == sha256(code.encode()) and repr(live_airlock.CONSTANT) in code, len(shown))
         flags = page.sections["Flags"]
         report.check("the flags are raised: a long constant, and a value that is in the code", all(f"{flag}:" in flags for flag in ("long constant", "value in the code")), len(flags))
-        shown = {heading.partition(": ")[2]: read_back(lines).encode() for heading, lines in page.texts if heading.startswith("File ")}
-        report.check("the page shows each output whole", shown == airlock.outputs_on_record(export) == {f"rows-{export.key}.csv": live_airlock.CONSTANT.encode()}, len(shown))
+        name, content = f"rows-{export.key}.csv", live_airlock.CONSTANT.encode()
+        shown = page.files()
+        report.check("the page shows each output whole, with its number, its name and its hash",
+                     shown == [(1, name, content, sha256(content))] and airlock.outputs_on_record(export) == {name: content}, len(shown))  # fmt: skip
         report.check("and the image that ran", [read_back(lines) for heading, lines in page.texts if heading == "Image that ran"] == [image])
         for whose, export in (("the program with constants", self.kept["constants"]), ("the probe", self.kept["probe"])):
-            _, page = self.open(self.reviewer_of(export.person), airlock.id_of(export))
+            _, page = self.open(self.reviewer_of(export.person), export)
             shown = [read_back(lines) for heading, lines in page.texts if re.fullmatch(r"Statement \d+", heading)]
             sent = airlock.statements_of(airlock.state(export)["execution"])
             report.check(f"the statements on the page are those of the audit volume, one for one: {whose}", shown == sent and len(sent) > 1, len(shown), len(sent))
@@ -243,8 +275,8 @@ class People:
         """After each refusal the records are as they were. The last one that is asked for is taken."""
         report, airlock = self.test.report, self.test.airlock
         export, own = airlock.id_of(self.kept["probe"]), airlock.id_of(self.kept["constants"])
-        view, _ = self.open("reviewer", export)
-        second, _ = self.open("reviewer2", export)
+        view, _ = self.open("reviewer", self.kept["probe"])
+        second, _ = self.open("reviewer2", self.kept["probe"])
         token, token2 = self.token("reviewer"), self.token("reviewer2")
         requester, reviewer, sibling = self["requester"], self["reviewer"], f"https://{self.hub}"
         decision = {"word": "small-cells", "reason": self.reason}
@@ -253,8 +285,9 @@ class People:
             return [found(name) for found in (airlock.views_of, airlock.decisions_of) for name in (export, own)]
 
         def refused(what, status, answer):
-            stays = on_record() == before
-            report.check(f"refused, and nothing of it is on record: {what}", answer.status == status and stays, answer.status, stays)
+            # Whoever asked is told nothing, as somebody who may not know that it exists.
+            stays, told = on_record() == before, self.has_too_much("requester", answer)
+            report.check(f"refused, and nothing of it is on record: {what}", answer.status == status and stays and not told, answer.status, stays, [safe.Plain(each) for each in told])
 
         before = on_record()
         refused("a review by a person who is no reviewer", 404, requester.post(f"/reviews/{own}", token=token))
@@ -265,7 +298,7 @@ class People:
         refused("a decision with the view of the second reviewer", 404, reviewer.post(f"/views/{second}/reject", token=token, **decision))
         refused("a decision without the page's Origin", 403, reviewer.post(f"/views/{view}/reject", origin=None, token=token, **decision))
         refused("a decision from another host of the domain", 403, reviewer.post(f"/views/{view}/reject", origin=sibling, token=token, **decision))
-        refused("a decision without the form token", 400, reviewer.post(f"/views/{view}/reject", **decision))
+        refused("a decision without the form token", 403, reviewer.post(f"/views/{view}/reject", **decision))
         refused("a decision with the form token of another login", 403, reviewer.post(f"/views/{view}/reject", token=token2, **decision))
         refused("a review that a page on another host of the domain asks for", 403, reviewer.post(f"/reviews/{export}", origin=sibling, token=token))
         # Neither exists before unit 7.
@@ -275,18 +308,19 @@ class People:
         answer = reviewer.post(f"/views/{view}/reject", token=token, **decision)
         wanted = [(view, self.names["reviewer"], "reject", decision["word"], self.reason)]
         report.check("a rejection with all of that is taken", (answer.status, answer.location) == (303, f"/views/{view}") and airlock.decisions_of(export) == wanted, answer.status)
+        report.check("and the reviewer reads the reason on that view as it was given", self.page("reviewer", f"/views/{view}").reasons() == [self.reason])
         answer = self["reviewer2"].post(f"/views/{second}/reject", token=token2, **decision)
         report.check("and one by the second reviewer comes too late", answer.status == 409 and airlock.decisions_of(export) == wanted, answer.status)
 
     def in_review(self, person):
-        """The ids of the exports of these tests that this person has in review."""
-        return [self.test.airlock.id_of(export) for export in self.test.exports if export.person == person and (state := self.test.airlock.state(export)) and state["state"] == "in review"]
+        """The exports of these tests that this person has in review."""
+        return [export for export in self.test.exports if export.person == person and (state := self.test.airlock.state(export)) and state["state"] == "in review"]
 
     def reject_all(self, person):
         """They are of no use to anybody, and each of them would wait for a reviewer for 30 days."""
         role = self.reviewer_of(person)
-        for name in self.in_review(person):
-            view, _ = self.open(role, name)
+        for export in self.in_review(person):
+            view, _ = self.open(role, export)
             answer = self[role].post(f"/views/{view}/reject", token=self.token(role), word="ask-the-reviewer", reason=self.reason)
             if answer.status != 303:
                 raise Stopped(f"the {role} could not reject an export of these tests", answer.status)
@@ -306,10 +340,11 @@ class People:
         way = urlsplit(second.get("/exports").location)
         report.check("after the logout the page sends its cookie to the login of the hub", (way.scheme, way.hostname, way.path) == ("https", self.hub, "/hub/api/oauth2/authorize"))
         answer = second.post(f"/views/{view}/reject", token=token, word="dates", reason=self.reason)
-        report.check("a decision after the login was revoked is refused, and it is not on record", answer.status == 403 and airlock.decisions_of(left[0]) == [], answer.status)
+        report.check("a decision after the login was revoked is refused, and it is not on record", answer.status == 403 and airlock.decisions_of(airlock.id_of(left[0])) == [], answer.status)
         self.reject_all(self.names["requester"])
-        left = [name for person in (self.names["requester"], self.names["reviewer"]) for name in self.in_review(person)]
+        left = [export for person in (self.names["requester"], self.names["reviewer"]) for export in self.in_review(person)]
         report.check("every export of these tests is decided", not left, len(left))
+        report.check(VIEWS, True)
 
     def wait_for_the_next_hour(self):
         before = self.test.airlock.into_the_hour()

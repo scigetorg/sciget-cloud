@@ -552,8 +552,12 @@ modes. With `tre.useSecretsFile`, the gate and the database restart too. With
 kubectl -n tre rollout restart deployment/tre-gate          # gate-api-token
 kubectl -n tre-data rollout restart statefulset/tre-postgres # a postgres-* key
 kubectl -n tre-airlock rollout restart deployment/airlock-controller # postgres-airlock-password, with the airlock on
-kubectl -n tre-airlock rollout restart deployment/airlock-web # airlock-api-token or airlock-web-password, with the airlock on
+kubectl -n tre-airlock rollout restart deployment/airlock-web # airlock-api-token, with the airlock on
 ```
+
+The passwords of the airlock's own database are in the Secret `tre-airlock/tre-airlock-secrets`, that of the page
+under the key `web-password`. The database takes them over when it starts, so it restarts too: see "Change a
+secret" in [tre-airlock.md](tre-airlock.md).
 
 ### Database encryption
 
@@ -1173,8 +1177,9 @@ session image, and of anything that changes the cluster's network:
    cookie `__Host-service-tre-airlock` from the browser's developer tools into the files `requester`, `reviewer`
    and `reviewer2` of a new folder that only you can read (`umask 077`). **Each file is a login. Delete the folder afterwards.**
    The script reads exports and rejects them on the page, only its own, and uses no more exports than without `--page`.
-   Because the requester sees nothing before a full hour is over, it waits for certain parts of an hour, up to two hours
-   in all. Near its end **it asks you to log the third person out** of the hub in their browser, and waits up to an hour for it.
+   Because the requester sees nothing before a full hour is over, it waits three times for a certain part of an hour or for
+   the next one, **each time for up to an hour**. Near its end **it asks you to log the third person out** of the hub in their
+   browser, and waits up to an hour more for it. No limit is for all of this together.
 6. On an installation of its own only, whose state is synthetic and disposable, add `--turn-off` too, for live test
    19. The second user then needs 9 exports. **You make both changes of the values and both syncs** of
    [Turn off](tre-airlock.md#turn-off), each when the script asks for it. The script changes no value. It starts a run,
@@ -1182,10 +1187,13 @@ session image, and of anything that changes the cluster's network:
    the policies of the run still there. After a failure in that step it does not ask for the second one. After the
    second it checks what is gone and what stays. The airlock is off when it ends.
 
-Each check prints one of these. The exit status is not 0 when one failed:
+Each check prints one of these. The exit status is not 0 when one failed or was not shown:
 
 - `ok`: the script saw what the line claims.
 - `FAIL`: it saw something else, or a command that it needs did not work.
+- `NOT SHOWN`, with the reason: the contract asks for it, and what the script found neither shows it nor breaks it. It does not
+  count as passed, and the result is `INCOMPLETE`. There are two of these. They are the certificate of the page
+  and the requests in the log of the Ingress, both below.
 - `SKIP`, with the reason: this cluster or this run cannot show it. Read these
   lines. Some name a check to do by hand, for example when Cilium publishes no
   status for its policies.
@@ -1195,7 +1203,9 @@ A failure stops no other check, except in these cases:
 - **The script finds that something is open that must be closed**, so that a next step could show or send what it must
   not: a session can read or write submissions, has another right too many there or can become another role, a run
   reaches a network or resolves names, a login is let in that must be refused, a log or an event has something of a
-  run, or the log store has something of the airlock. The same holds if the audit log has another role or another
+  run, or the log store has something of the airlock. A cookie, a password or a form token of these tests is in the log of the page or
+  of the Ingress. A view that the page opened is not on record for the export and the person that asked for it, so a decision with
+  it could be about the export of somebody else. The same holds if the audit log has another role or another
   address for a run or a session than its own, which is looked at for each of them as soon as it is known, if a run
   ends because its login was used from elsewhere and the script did not do that, and if the login of the second
   session is not one of that user. It then sends nothing more, disrupts nothing, undoes what it did, and ends. **The first line of the result is `STOPPED`** and names
@@ -1204,7 +1214,14 @@ A failure stops no other check, except in these cases:
 - The user has no session: every check that needs one is `SKIP`.
 - `--page` is missing: what needs people who are logged in on the page is `SKIP`. What a stranger sees there, its certificate and
   its paths for approval and download, is checked on every run while the airlock has a page.
-- The Ingress writes no line for a request of these tests, as Traefik does without an access log: that part of live test 7 is `SKIP`.
+- The log of the Ingress lacks one of the views that these tests opened, as that of Traefik does without an access log or with a
+  filter: that part of live test 7 is `NOT SHOWN`, also when other requests are in it. The line says which ones are there. A name of a file in what
+  it does have is a `FAIL` all the same. Without `--page` nobody reads an export, and it is `SKIP`.
+- Nothing proves that the certificate which the page serves was asked for after its namespace had the label `restricted`: live test 20 is
+  `NOT SHOWN`. The script compares the certificate with the requests of cert-manager, and the time of its request with the one
+  that the API server has for the label. That time can be too late, for example after another change of the labels, and never too early. **To
+  show it, renew the certificate**, with `cmctl renew airlock-web-tls -n tre-airlock`, and run the script again. This does not show that a
+  solver ran: an issuer that still remembers an earlier proof for this host asks for none.
 - A command that a check needs does not work: the rest of its section may not run.
   The line `FAIL all checks of this section ran` then says so.
 - A control fails, for example the probe in the session does not reach the TRE

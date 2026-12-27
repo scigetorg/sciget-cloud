@@ -13,6 +13,7 @@ volume. The programs for the session are answered as a sealed session does.
 `python3 fake_cluster.py FOLDER ARGS` answers one call, for a script that is
 started as a program: FOLDER has the cluster that save() wrote.
 """
+import base64
 import contextlib
 import functools
 import hashlib
@@ -21,6 +22,7 @@ import json
 import os
 import pathlib
 import re
+import ssl
 import subprocess
 import sys
 import time
@@ -106,6 +108,12 @@ def pod(namespace, name, labels, *names, ip, port=None, **spec):
     return made
 
 
+def certificate_request(name, certificate, at):
+    """One that cert-manager answered, with this certificate and the one of the issuer."""
+    chain = "".join(map(ssl.DER_cert_to_PEM_cert, (certificate, b"the issuer")))
+    return {"metadata": {"namespace": "tre-airlock", "name": name, "creationTimestamp": when(at)}, "status": {"certificate": base64.b64encode(chain.encode()).decode()}}
+
+
 def pod_of(workload):
     """The pod of a Deployment, StatefulSet or DaemonSet. A StatefulSet numbers its pods."""
     namespace, name = workload["metadata"]["namespace"], workload["metadata"]["name"]
@@ -164,6 +172,14 @@ class Cluster:
         }  # fmt: skip
         for certificate in self.objects["certificates"]:
             certificate["status"] = {"conditions": [{"type": "Ready", "status": "True"}]}
+        # Each namespace was made with its labels, and changed by somebody who set none of them. The certificate of the page came later.
+        for namespace in self.objects["namespaces"]:
+            namespace["metadata"] |= {"creationTimestamp": when(CREATED - 7200), "managedFields": [
+                {"manager": "argocd-controller", "time": when(CREATED - 7200), "fieldsV1": {"f:metadata": {"f:labels": {f"f:{label}": {} for label in namespace["metadata"].get("labels") or {}}}}},
+                {"manager": "somebody", "time": when(CREATED - 60), "fieldsV1": {"f:metadata": {"f:annotations": {"f:a": {}}}}}]}  # fmt: skip
+        self.served = b"the certificate of the page"
+        self.objects["certificaterequests"] = [certificate_request("airlock-web-tls-1", self.served, CREATED - 7000), certificate_request("another-1", b"another", CREATED - 9000),
+                                               {"metadata": {"namespace": "tre-airlock", "name": "airlock-web-tls-2", "creationTimestamp": when(CREATED)}}]  # fmt: skip
         for service in charts["Service"]:
             if used(service, SERVICES):
                 self.expose(service)
@@ -313,8 +329,9 @@ class Cluster:
         if "nameservers" in program:
             blocked = {"tcp": [self.open.get(tuple(t), "timeout") for t in given["tcp"]],
                        "dns": [self.open.get((*t, "udp"), "timeout") for t in given["dns"]]}  # fmt: skip
-            return blocked | {"names": dict.fromkeys(given["names"], "EAI_AGAIN"), "nameservers": ["127.0.0.1"],
-                              "database": "open"} | self.network  # fmt: skip
+            # Of the names that a test gives, those that were asked for.
+            names = {name: self.network.get("names", {}).get(name, "EAI_AGAIN") for name in given["names"]}
+            return blocked | {"nameservers": ["127.0.0.1"], "database": "open"} | self.network | {"names": names}
         if "x11_write" in program:
             status = {"Uid": "1000\t1000\t1000\t1000", "NoNewPrivs": "1", "Seccomp": "2"}
             return {
@@ -422,6 +439,7 @@ class Cluster:
               mock.patch.object(live_check.socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("203.0.113.1", 443))]),
               mock.patch.object(live_check.Outside, "ask", lambda outside, *args, **more: self.ask(*args, **more, host=outside.host)),
               mock.patch.object(live_check.Outside, "certificate_days", return_value=60),
+              mock.patch.object(live_check.Outside, "certificate", lambda _: self.served),
               mock.patch.object(sys, "argv", ["live_check.py", HOST, USER, *options]),
               contextlib.redirect_stdout(io.StringIO()) as out):  # fmt: skip
             return live_check.main(), out.getvalue()

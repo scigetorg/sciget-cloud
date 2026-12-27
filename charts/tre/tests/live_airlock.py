@@ -101,8 +101,8 @@ def until_told():
             break
         time.sleep(1)
     say("was told")
-def leave():
-    with open(os.environ["TRE_OUT"] + "/counts.csv", "w") as file:
+def leave(name=f"counts-{KEY}.csv"):
+    with open(os.path.join(os.environ["TRE_OUT"], name), "w") as file:
         file.write("n\\n20\\n")
 say("started")
 '''.lstrip()
@@ -159,7 +159,7 @@ with open(os.environ["TRE_OUT"] + f"/rows-{{KEY}}.csv", "w") as file:
 # Test 8. A good file is there as well, so what is wrong is the other one alone. It says what is there, by the file system.
 LEAVES = '''
 kind, name, content = json.loads(base64.b64decode(GIVEN))
-leave()
+leave("counts.csv")
 path = os.path.join(os.environ["TRE_OUT"], name)
 if kind == "link":
     os.symlink(content, path)
@@ -921,6 +921,7 @@ class Said:
     def __init__(self, report):
         self.report, self.wrong = report, []
         self.secrets, self.section, self.skip, self.leave_behind = report.secrets, report.section, report.skip, report.leave_behind
+        self.leave_unseen = report.leave_unseen
 
     def check(self, what, passed, *found, unless="", lacks=False, unsafe=False):
         """`lacks`: a failure says what the cluster does not have, and nothing about the airlock. Every other one is in `wrong`. `unsafe`: see live_check.Unsafe."""
@@ -1254,7 +1255,7 @@ def check_airlock(report, airlock, sessions, host, turn_off=False, people=None):
         ("A load during a run (test 17 of docs/tre-airlock.md)", lambda: check_load(test, first, second, kept), True),
         ("Where the runs were (test 5 of docs/tre-airlock.md)", lambda: check_places(test)),
         *((title, functools.partial(with_a_bundle, title, work)) for title, work in (
-            *(people.sections(test, kept) if people else ()), ("The logs of the page (test 7 of docs/tre-airlock.md)", lambda: check_page_logs(test, kept)))),
+            *(people.sections(test, kept) if people else ()), ("The logs of the page (test 7 of docs/tre-airlock.md)", lambda: check_page_logs(test, kept, people)))),
     ]  # fmt: skip
     if people:
         # What they see is looked at after each of them.
@@ -1284,7 +1285,8 @@ def check_from_a_session(test, person, neighbour):
     """Test 2. The controller serves nothing. A packet to it that no policy drops comes back as a refusal, so any port shows whether one does."""
     report, airlock, session = test.report, test.airlock, test.sessions[person]
     *_, of = targets_in_the_cluster(test)
-    controllers = [pod for pod in airlock.pods() if (pod["metadata"]["namespace"], (pod["metadata"].get("labels") or {}).get("app")) == ("tre-airlock", "airlock-controller")]
+    pods = airlock.pods()
+    controllers = [pod for pod in pods if (pod["metadata"]["namespace"], (pod["metadata"].get("labels") or {}).get("app")) == ("tre-airlock", "airlock-controller")]
     run = {(entry["ip"], 8080) for entry in neighbour.pod["status"]["podIPs"]}
     groups = {
         "the page": of("tre-airlock", "airlock-web", *airlock.page_pods()),
@@ -1293,7 +1295,7 @@ def check_from_a_session(test, person, neighbour):
         "a run that listens": run,
     }
     names = [airlock.page_settings()["domain"], *(f"{name}.tre-airlock.svc.cluster.local" for name in ("airlock-web", "airlock-postgres")),
-             *(f"{re.sub('[.:]', '-', address)}.tre-run.pod.cluster.local" for address, _ in sorted(run))]  # fmt: skip
+             *live_check.names_of_the_controller(pods), *(f"{re.sub('[.:]', '-', address)}.tre-run.pod.cluster.local" for address, _ in sorted(run))]  # fmt: skip
     targets = sorted(set().union(*groups.values()))
     found = session.run(live_check.NETWORK, {"tcp": targets, "dns": [], "names": names, "database": session.database(), "timeout": 4, "parallel": 32})
     reached = report.check("the probe in the session reaches the TRE database while a run listens", found["database"] == "open", safe.Plain(found["database"]))
@@ -1837,30 +1839,52 @@ PAGE_LINES = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} (?:INFO|WARNING|E
                         r"|(?:request failed|no answer of the database|the hub did not say who this is): [A-Z]+ [!->@-~]+ error=\w+|[\w.]+ \w+:\d+ \w+(?: error)?)", re.ASCII)  # fmt: skip
 
 
-def check_page_logs(test, kept):
-    """What the page and the Ingress write down of requests. One of these tests own is the sign that a log has them."""
+def check_page_logs(test, kept, people=None):
+    """What the page and the Ingress write down of requests. One of these tests own is the sign that the log of the page has them.
+
+    For the Ingress the signs are the requests with which `people` read exports: it could write down some answers and not others.
+    """
     report, airlock = test.report, test.airlock
+
+    def has_no_login(whose, text):
+        """Before anything else of this log, and before any other request with a login."""
+        report.check(f"no cookie, no form token and no password of these tests is in the log of {whose}", not any(secret in text for secret in report.secrets), unsafe=True)
+
     path, query = f"/live-check-{secrets.token_hex(8)}", f"tre-live-check-{secrets.token_hex(8)}"
     status, _ = live_check.Outside(airlock.page_settings()["domain"]).ask(f"{path}?q={query}")
     report.check("the page answers a request for a path that it does not have", status == 404, status)
     test.until("the page has written down that request", lambda: any(path in line for line in airlock.page_log()))
     lines = airlock.page_log()
+    has_no_login("the page", "\n".join(lines))
     other = [line for line in lines if not PAGE_LINES.fullmatch(line)]
     report.check("the log of the page has method, path and status of a request, and no line of another form", not other, len(other), other[:3])
-    # Those of the programs are too common for a log that others share.
-    files = [f"rows-{kept['constants'].key}.csv"]
+    opened = people.opened if people else {}
+    # Each has the number of its export in it, so nobody else has a file of this name.
+    files = sorted({name for export in {kept["constants"], *opened.values()} for name in airlock.outputs_on_record(export)})
     texts = [query, *files, *(export.marker for export in test.exports)]
     report.check("and no query, no name of a file and nothing of a program", not any(text in line for line in lines for text in texts))
 
-    def of_the_ingress():
-        log = airlock.ingress_log(time.monotonic() - test.began + CLOCKS)
-        return path in log and log
+    log = ""
 
-    log = test.in_time("the Ingress has written it down", of_the_ingress, SOON / 3)
-    if log:
-        report.check("the log of the Ingress has requests, and no name of a file", not any(name in log for name in files))
+    def of_the_ingress():
+        nonlocal log
+        log = airlock.ingress_log(time.monotonic() - test.began + CLOCKS)
+        return all(sign in log for sign in (path, *opened))
+
+    test.in_time("the Ingress has written them down", of_the_ingress, SOON / 3)
+    has_no_login("the Ingress", log)
+    what = "the log of the Ingress has the requests with which exports were read, and no name of a file of them"
+    named, missing = [name for name in files if name in log], [view for view in opened if view not in log]
+    if named:
+        # Whatever else is missing in it.
+        report.check(what, False, len(named), len(files))
+    elif not people:
+        report.skip(f"{what} (test 7 of docs/tre-airlock.md)", "run with --page: nobody read one")
+    elif missing or not opened:
+        report.leave_unseen(f"{what} (test 7 of docs/tre-airlock.md)", f"no name is in it, but it lacks {len(missing)} of the {len(opened)} views that these tests opened, and has"
+                            f" {'a' if path in log else 'no'} line for a path that the page does not have. So it does not have every request, and a name may have been in one of the others")  # fmt: skip
     else:
-        report.skip("the log of the Ingress has no name of a file (test 7 of docs/tre-airlock.md)", "it has no line for a request of these tests, so it shows nothing")
+        report.check(what, True)
 
 
 def ask_operator(text):

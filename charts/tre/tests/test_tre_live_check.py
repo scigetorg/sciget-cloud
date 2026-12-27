@@ -74,6 +74,25 @@ class ReportTest(unittest.TestCase):
         self.assertIn("SKIP (manual): the clipboard (docs/tre-hub.md, test 5)", out)
         self.assertIn("OK: all 1 checks passed. 1 are left", out)
 
+    def test_what_was_not_shown_is_no_failure_and_does_not_pass(self):
+        report = Report()
+
+        def run():
+            report.check("one", True)
+            report.leave_unseen("the certificate", "nobody knows when")
+            return report.finish()
+
+        status, out = printed(run)
+        self.assertEqual((status, report.failures, report.passed, report.skipped), (1, [], 1, 0))
+        self.assertIn("NOT SHOWN (nobody knows when): the certificate\n", out)
+        self.assertIn("INCOMPLETE: no check failed and 1 passed, but not all that was to be shown was shown:\n  not shown: the certificate\n", out)
+        self.assertNotIn("OK: all", out)
+        # Beside a failure it is said as well.
+        report.check("two", False)
+        status, out = printed(report.finish)
+        self.assertEqual(status, 1)
+        self.assertTrue("FAILED: 1 of 2 checks" in out and "  not shown: the certificate\n" in out and "INCOMPLETE" not in out)
+
     def test_a_good_result_without_its_control_is_skipped_and_a_bad_one_still_fails(self):
         report = Report()
         _, out = printed(lambda: [report.check(what, result, unless="no control") for what, result in (("good", True), ("bad", False))])
@@ -88,7 +107,8 @@ class ReportTest(unittest.TestCase):
         # Not only of the end of a check: also what is left to do, and the result.
         def every_way():
             report.check("PLAINTEXT-session", False, "PLAINTEXT-session")
-            for say in (report.leave_behind, functools.partial(report.leave, where="PLAINTEXT-session"), functools.partial(report.skip, reason="PLAINTEXT-session")):
+            for say in (report.leave_behind, functools.partial(report.leave, where="PLAINTEXT-session"), functools.partial(report.skip, reason="PLAINTEXT-session"),
+                        functools.partial(report.leave_unseen, why="PLAINTEXT-session")):  # fmt: skip
                 say("PLAINTEXT-session")
             report.finish()
 
@@ -801,7 +821,8 @@ OTHER_ERROR = {"status": 0, "out": "", "error": "ERROR:  57014: canceling statem
 SPENT = {"budget": 0, "used_up": 0}
 
 SOME_ID = "00000000-0000-4000-8000-000000000000"
-ISSUED, STRANGER = "cert-manager issued it while the namespace of the page enforces `restricted`", "the page sends a stranger to the login of the hub, from each of its paths"
+READY, ISSUED = "the certificate of the page is ready, and its namespace enforces `restricted` now", "cert-manager issued the certificate that the page serves while its namespace enforced `restricted`"
+STRANGER = "the page sends a stranger to the login of the hub, from each of its paths"
 
 
 def of_the_page(method, path, answer, scheme="https"):
@@ -845,14 +866,15 @@ BROKEN_AIRLOCK = {
         lambda c, place=place: c.policy("postgres", "tre-data")["spec"]["ingress"][0]["fromEndpoints"].pop(place), POLICIES_OF.format("tre-data", 3))
         for who, place in {"the controller": -2, "the runs": -1}.items()},
     "the hub does not admit the page": (lambda c: c.policy("hub", "tre")["spec"]["ingress"][0]["fromEndpoints"].pop(), POLICIES_OF.format("tre", 6)),
+    "the name of the controller's pod resolves in the session": (change(lambda c: c.network, names={"10-1-0-30.tre-airlock.pod.cluster.local": "resolved: 10.1.0.30"}), "no name resolves"),
     "the page is open to the session": (open_port("10.0.0.32", 8080), "no connection to any other service or pod"),
     "the pod of the page is open to the session": (open_port("10.1.0.32", 8080), "no connection to any other service or pod"),
     "the records are open to the session": (open_port("10.0.0.31", 5432), "no connection to any other service or pod"),
     # The page as a stranger sees it, and test 20.
-    "the certificate of the page was not issued": (certificate_is("False"), ISSUED),
-    "nobody knows whether it was": (lambda c: c.find("certificates", "tre-airlock", "airlock-web-tls").pop("status"), ISSUED),
-    "the namespace of the page enforces less": (lambda c: c.find("namespaces", "tre", "tre-airlock")["metadata"]["labels"].update({"pod-security.kubernetes.io/enforce": "baseline"}), ISSUED),
-    "the namespace of the page enforces nothing": (lambda c: c.find("namespaces", "tre", "tre-airlock")["metadata"]["labels"].pop("pod-security.kubernetes.io/enforce"), ISSUED),
+    "the certificate of the page was not issued": (certificate_is("False"), READY),
+    "nobody knows whether it was": (lambda c: c.find("certificates", "tre-airlock", "airlock-web-tls").pop("status"), READY),
+    "the namespace of the page enforces less": (lambda c: c.find("namespaces", "tre", "tre-airlock")["metadata"]["labels"].update({"pod-security.kubernetes.io/enforce": "baseline"}), READY),
+    "the namespace of the page enforces nothing": (lambda c: c.find("namespaces", "tre", "tre-airlock")["metadata"]["labels"].pop("pod-security.kubernetes.io/enforce"), READY),
     **{f"a stranger sees {path}": (of_the_page("GET", path, (200, None)), STRANGER) for path in ("/exports", f"/exports/{SOME_ID}", f"/views/{SOME_ID}")},
     **{f"a stranger is sent {where}": (of_the_page("GET", "/exports", (302, url)), STRANGER) for where, url in {
         "to another host": "https://other.example.org/hub/api/oauth2/authorize", "to a login without TLS": "http://tre.example.org/hub/api/oauth2/authorize",
@@ -916,6 +938,35 @@ class ClusterTest(unittest.TestCase):
                 self.assertEqual(sum(got.startswith("STOPPED, and nothing more was sent, because this is not so: " + line) for got in lines), int(stops))
                 self.assertEqual(any(got.startswith("Workspace (test 8)") for got in lines), not stops)
                 self.assertFalse([got for got in lines if got.startswith(f"ok   {line}")])
+
+    def test_when_nothing_says_that_the_certificate_was_issued_under_the_label(self):
+        """All is as it should be now, and the solver may never have run under `restricted`. That is no failure, and it is not shown."""
+        def namespace(cluster):
+            return cluster.find("namespaces", "tre", "tre-airlock")["metadata"]
+
+        def label_came_later(cluster):
+            namespace(cluster)["managedFields"][0]["time"] = fake_cluster.when(fake_cluster.CREATED - 6000)
+
+        def two_writers(cluster):
+            """The one who set it last does not matter: the other one has set the same before."""
+            namespace(cluster)["managedFields"].append(namespace(cluster)["managedFields"][0] | {"manager": "another", "time": fake_cluster.when(fake_cluster.CREATED)})
+
+        for what, change, reason in (
+            ("another one is served", lambda c: setattr(c, "served", b"a temporary one"), "cert-manager has no request with that certificate"),
+            ("the request is gone", lambda c: c.objects["certificaterequests"].pop(0), "cert-manager has no request with that certificate"),
+            ("it was asked for before the label", label_came_later, "it was asked for at "),
+            ("in the same second", lambda c: namespace(c)["managedFields"][0].update(time=fake_cluster.when(fake_cluster.CREATED - 7000)), "it was asked for at "),
+            ("nobody says who set the label", lambda c: namespace(c).pop("managedFields"), "the API server does not say since when"),
+            ("another label only", lambda c: namespace(c)["managedFields"].pop(0), "the API server does not say since when"),
+        ):  # fmt: skip
+            with self.subTest(what):
+                status, lines = self.check(change, enabled=True)
+                self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (1, []))
+                self.assertEqual([line.startswith(f"NOT SHOWN ({reason}") for line in lines if line.endswith(ISSUED) and "NOT SHOWN" in line], [True], lines)
+                self.assertNotIn(f"ok   {ISSUED}", lines)
+        for change in (lambda c: None, two_writers, lambda c: c.objects["certificaterequests"][0]["metadata"].update(creationTimestamp=fake_cluster.when(fake_cluster.CREATED - 7200))):
+            status, lines = self.check(change, enabled=True)
+            self.assertEqual((status, lines.count(f"ok   {ISSUED}")), (0, 1))
 
     def test_nothing_that_could_change_the_budget_is_sent_unless_the_airlock_works(self):
         """Also with rights that the session should not have: a rollback undoes neither an attempt nor a reset."""

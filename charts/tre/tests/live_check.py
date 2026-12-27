@@ -30,6 +30,7 @@ Contract: docs/tre-hub.md, "Tests", and with the airlock on tests 2 to 11, 13 to
 17, 19 and 20 of docs/tre-airlock.md, "Live tests".
 """
 import argparse
+import base64
 import collections
 import contextlib
 import datetime
@@ -543,7 +544,11 @@ class Unsafe(Exception):
     - test 5: the audit log has another role or another address for a run or a session than its own, or the controller found one
       for a run whose login these tests did not use. Then the evidence shows nothing, and somebody else may have a login.
     - test 6: a wrong password for the role of a run is not seen to be refused. Then its login is no protection.
-    - test 7: something of a run is in the log of its container, in an event or in the log store.
+    - test 7: something of a run is in the log of its container, in an event or in the log store, or the log of the page or of
+      the Ingress has a login or a form token. Then each request after that would write down one more.
+    - with --page: a view that the page opened is not on record for the export and the person that asked for it. Then a
+      decision with it could be about the export of somebody else. (That the page is on the host which the hub names comes
+      before the first request with a login.)
 
     The others are not, for one of these reasons:
 
@@ -553,7 +558,7 @@ class Unsafe(Exception):
     - how a run ends (nothing is released before unit 7), and tests 8, 14 and 16. Such a failure does not stop what is submitted: the other
       files of test 8 follow, and the run that prints, whose own login is used from a session. Only the sections that disrupt the hub are
       left out, because none of them begins after any check that failed;
-    - tests 9 to 11, 13 and 20, and the log of the page: they say who can read or decide on what is in review. A program that had a
+    - what else is in tests 9 to 11, 13 and 20 and in these two logs: it says who can read or decide on what is in review. A program that had a
       login in it never gets there, and nothing is released before unit 7;
     - tests 15, 17 and 19: within them, each step that disrupts something looks first whether a check has failed.
     """
@@ -567,6 +572,7 @@ class Report:
         self.failures = []
         self.manual = 0
         self.skipped = 0
+        self.not_shown = []  # What the contract asks for, and this run did not show. No check failed.
         self.secrets = set()  # Never printed, whatever a program answers.
         self.left_behind = []
         self.stops = []  # The checks after which nothing more was sent.
@@ -602,6 +608,11 @@ class Report:
     def skip(self, what, reason="not in this cluster"):
         self.skipped += 1
         self._print(f"SKIP ({reason}): {what}")
+
+    def leave_unseen(self, what, why):
+        """The contract asks for this, and nothing here shows it. It is no failure of what is tested, and it does not pass."""
+        self.not_shown.append(what)
+        self._print(f"NOT SHOWN ({why}): {what}")
 
     def leave(self, what, where):
         self.manual += 1
@@ -639,10 +650,14 @@ class Report:
             self._print(f"\nFAILED: {len(self.failures)} of {total} checks")
             for what in self.failures:
                 self._print(f"  {what}")
+        elif self.not_shown:
+            self._print(f"\nINCOMPLETE: no check failed and {self.passed} passed, but not all that was to be shown was shown:")
         else:
             self._print(f"\nOK: all {total} checks passed. {self.manual} are left to do by hand, marked SKIP (manual)."
                         f" {self.skipped} others did not run, marked SKIP with the reason.")  # fmt: skip
-        return 1 if self.failures or self.left_behind else 0
+        for what in self.not_shown:
+            self._print(f"  not shown: {what}")
+        return 1 if self.failures or self.left_behind or self.not_shown else 0
 
 
 # --------------------------------------------------------- kubectl and parsing
@@ -1293,6 +1308,15 @@ class Outside:
         finally:
             connection.close()
 
+    def certificate(self):
+        """The certificate that the host serves, in DER."""
+        connection = self.connection()
+        try:
+            connection.connect()
+            return connection.sock.getpeercert(binary_form=True)
+        finally:
+            connection.close()
+
     def ask(self, path, method="GET", headers=None, plain=False):
         """(status, Location)"""
         connection = self.connection(plain)
@@ -1371,14 +1395,56 @@ def check_gate(report, host, user):
     report.check(f"a stranger is refused all {len(ROUTES)} file, print and control routes of the stream", not served, served)
 
 
+ENFORCE = "pod-security.kubernetes.io/enforce"
+
+
+def label_since(thing, label):
+    """Since when this object has had this label as it is now, at the latest, or None.
+
+    The API server writes down who set which field, and when that writer last changed one of its fields. A writer whose value
+    another one changed is no longer in the list for that field. So the time can be too late, and never too early.
+    """
+    times = [entry["time"] for entry in thing["metadata"].get("managedFields") or []
+             if entry.get("time") and f"f:{label}" in (((entry.get("fieldsV1") or {}).get("f:metadata") or {}).get("f:labels") or {})]  # fmt: skip
+    return min(map(timestamp, times), default=None)
+
+
+def first_certificate(chain):
+    """The first one of a chain in PEM, in DER."""
+    begin, end = "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----"
+    found = re.search(f"{begin}.*?{end}", chain, re.S)
+    return ssl.PEM_cert_to_DER_cert(found[0]) if found else None
+
+
+def check_issued_while_restricted(report, outside):
+    """Test 20 of docs/tre-airlock.md. A label of today and a certificate that is ready do not say which of them came first."""
+    what = "cert-manager issued the certificate that the page serves while its namespace enforced `restricted`"
+    namespace = get("namespaces", "tre-airlock", "--show-managed-fields")
+    status = get("certificates.cert-manager.io", "airlock-web-tls", "-n", "tre-airlock").get("status") or {}
+    ready, enforced = [c["status"] for c in status.get("conditions") or [] if c["type"] == "Ready"], (namespace["metadata"].get("labels") or {}).get(ENFORCE)
+    if not report.check("the certificate of the page is ready, and its namespace enforces `restricted` now", ready == ["True"] and enforced == "restricted",
+                        f"Ready: {ready}, enforced: {enforced}"):  # fmt: skip
+        return
+    served = outside.certificate()
+    asked = [timestamp(request["metadata"]["creationTimestamp"]) for request in get("certificaterequests.cert-manager.io", "-n", "tre-airlock")
+             if (chain := (request.get("status") or {}).get("certificate")) and first_certificate(base64.b64decode(chain).decode()) == served]  # fmt: skip
+    since, made = label_since(namespace, ENFORCE), timestamp(namespace["metadata"]["creationTimestamp"])
+    again = "Renew the certificate airlock-web-tls with cmctl, and run this again"
+    if not asked:
+        report.leave_unseen(what, f"cert-manager has no request with that certificate. {again}")
+    elif since is None:
+        report.leave_unseen(what, "the API server does not say since when the namespace has the label")
+    elif since < min(asked) or since == made:
+        report.check(what, True)
+    else:
+        report.leave_unseen(what, f"it was asked for at {min(asked):%Y-%m-%d %H:%M:%S} UTC, and the label is known to be there only since {since:%Y-%m-%d %H:%M:%S}. {again}")
+
+
 def check_page(report, host, hub):
     """The page of the airlock as a stranger sees it, and test 20 of docs/tre-airlock.md."""
     outside, some_id = Outside(host), "00000000-0000-4000-8000-000000000000"
     check_certificate(report, outside, " of the page")
-    issued = [c for c in (get("certificates.cert-manager.io", "airlock-web-tls", "-n", "tre-airlock").get("status") or {}).get("conditions") or [] if c["type"] == "Ready"]
-    enforced = (get("namespaces", "tre-airlock")["metadata"].get("labels") or {}).get("pod-security.kubernetes.io/enforce")
-    report.check("cert-manager issued it while the namespace of the page enforces `restricted`", [c["status"] for c in issued] == ["True"] and enforced == "restricted",
-                 f"Ready: {[c['status'] for c in issued]}, enforced: {enforced}")  # fmt: skip
+    check_issued_while_restricted(report, outside)
     shown = {}
     for path in ("/exports", f"/exports/{some_id}", f"/views/{some_id}"):
         status, location = outside.ask(path)
@@ -1596,6 +1662,13 @@ def cluster_dns(services):
     return found
 
 
+def names_of_the_controller(pods):
+    """The names that the DNS server of the cluster has for a pod without a Service. There is none while the airlock is off."""
+    addresses = [entry["ip"] for pod in pods if (pod["metadata"]["namespace"], (pod["metadata"].get("labels") or {}).get("app")) == ("tre-airlock", "airlock-controller")
+                 for entry in pod["status"].get("podIPs") or []]  # fmt: skip
+    return [f"{re.sub('[.:]', '-', address)}.tre-airlock.pod.cluster.local" for address in sorted(addresses)]
+
+
 def check_network(report, session, host, pods):
     services, slices = get("services", "-A"), get("endpointslices.discovery.k8s.io", "-A")
     control, service, pod = session.database(), set(), set()
@@ -1610,7 +1683,7 @@ def check_network(report, session, host, pods):
     outside = [("1.1.1.1", 53)] + [("2606:4700:4700::1111", 53)] * session.has_ipv6
 
     tcp, udp = sorted(set().union(*groups.values())), [*sorted(resolvers), *outside]
-    names = ["example.org", host, "kubernetes.default.svc.cluster.local", "tre-postgres.tre-data.svc.cluster.local"]
+    names = ["example.org", host, "kubernetes.default.svc.cluster.local", "tre-postgres.tre-data.svc.cluster.local", *names_of_the_controller(pods)]
     wait, parallel = 4, 64
     given = {"tcp": tcp, "dns": udp, "names": names, "database": control, "timeout": wait, "parallel": parallel}
     answer = session.run(NETWORK, given, timeout=180 + 2 * wait * (len(tcp) // parallel + 1))
@@ -2157,7 +2230,7 @@ def main():
                         " data must be synthetic. It uses all 10 exports that USER has in 24 hours, and 8 of those of OTHER")  # fmt: skip
     parser.add_argument("--page", metavar="FOLDER", type=pathlib.Path, help="with --airlock: also read and reject exports on the page of the airlock. FOLDER has the files"
                         " requester, reviewer and reviewer2, each with the value of the cookie __Host-service-tre-airlock of a browser in which USER, OTHER and"
-                        " a second reviewer are logged in on the page. It waits for certain parts of an hour, up to two hours in all, and asks you to log the second reviewer out")  # fmt: skip
+                        " a second reviewer are logged in on the page. It waits several times, each time for a certain part of an hour or for the next one and for up to an hour, and asks you to log the second reviewer out, for which it waits up to an hour too")  # fmt: skip
     parser.add_argument("--turn-off", action="store_true", help="with --airlock: also watch you turn the airlock off during a run. Only on an installation"
                         " of its own whose state is synthetic and disposable. You do both syncs, when the script says so, and the airlock is off afterwards."
                         " It uses 9 exports of OTHER in place of 8")  # fmt: skip

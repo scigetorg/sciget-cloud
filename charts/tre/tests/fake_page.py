@@ -66,8 +66,6 @@ class Page:
         if method == "POST":
             if self.refuses("origin", headers.get("Origin") != f"https://{DOMAIN}"):
                 return 403, None, ""
-            if self.refuses("fields", fields.keys() != {"token"} | ({"word", "reason"} if kind == "views" else set())):
-                return 400, None, ""
         if who is None:
             return (302, f"https://{HOST}/hub/api/oauth2/authorize?client_id=x", "") if method == "GET" else (403, None, "")
         is_reviewer = who in self.airlock.settings["reviewers"]
@@ -75,6 +73,8 @@ class Page:
             return 404, None, ""
         if self.refuses("token", method == "POST" and fields.get("token") != self.token(who)):
             return 403, None, ""
+        if self.refuses("fields", method == "POST" and fields.keys() != {"token"} | ({"word", "reason"} if kind == "views" else set())):
+            return 400, None, ""
         return getattr(self, f"on_{kind}")(who, name, fields if method == "POST" else None)
 
     @staticmethod
@@ -129,7 +129,7 @@ class Page:
 
     def views_page(self, who, view, run):
         [standing] = self.standings(name=run["id"])
-        return self.page(who, "Review", html.standing_of(standing, [], self.token(who)) + html.reviewed(self.bundle(run)) + html.decision_form(view, standing, self.token(who)))
+        return self.page(who, "Review", html.standing_of(standing, [], self.token(who)) + "".join(html.reviewed(self.bundle(run))) + html.decision_form(view, standing, self.token(who)))
 
     def on_views(self, who, name, fields):
         found = [(export, whose) for view, export, whose in self.views if view == name]

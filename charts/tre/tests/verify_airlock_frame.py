@@ -25,6 +25,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
+import live_check
 import safe
 import yaml
 from docker_postgres import clean_up, docker
@@ -473,6 +474,27 @@ def turn_off(k3s, manifests, others):
         raise safe.Failed("the login of the controller is still there")
 
 
+def label_is_dated(k3s):
+    """What live test 20 rests on: from when on a namespace has its label, by what the API server writes down."""
+    def since():
+        return live_check.label_since(json.loads(k3s.kubectl("get", "namespace", "dated", "-o", "json", "--show-managed-fields")), live_check.ENFORCE)
+
+    def set_by(who, *change):
+        # The times have whole seconds.
+        time.sleep(1.1)
+        k3s.kubectl("label", "namespace", "dated", "--overwrite", f"--field-manager={who}", *change)
+        return since()
+
+    label = live_check.ENFORCE
+    k3s.kubectl("create", "namespace", "dated")
+    none, first = since(), set_by("one", f"{label}=restricted")
+    same, other, weaker = set_by("two", f"{label}=restricted", "a=b"), set_by("three", "c=d"), set_by("two", f"{label}=baseline")
+    again, gone = set_by("one", f"{label}=restricted"), set_by("one", f"{label}-")
+    k3s.kubectl("delete", "namespace", "dated", "--wait=false")
+    if not (none is None and first == same == other and first < weaker < again and gone is None):
+        raise safe.Failed("the time of a label is not that of its last change", *(str(each) for each in (none, first, same, other, weaker, again, gone)))
+
+
 def verify(image, cilium):
     def place(m):
         return m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]
@@ -496,6 +518,7 @@ def verify(image, cilium):
         nothing_is_admitted(k3s, no_room)
 
         # The probes. The one in tre-run needs a quota of the test's own, which the chart's then replaces.
+        label_is_dated(k3s)
         k3s.kubectl("create", "namespace", "outside")
         k3s.kubectl("-n", "tre-run", "patch", "quota", "tre-run", "--type=merge", "-p", json.dumps({"spec": {"hard": dict.fromkeys(no_room) | {"pods": "1"}}}))
         k3s.expect_quota({"pods": "1"})
