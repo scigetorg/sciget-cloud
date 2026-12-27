@@ -265,6 +265,8 @@
       "required": [
         "enabled",
         "drain",
+        "domain",
+        "reviewers",
         "dataSize",
         "backupSize",
         "run"
@@ -275,6 +277,18 @@
         },
         "drain": {
           "type": "boolean"
+        },
+        "domain": {
+          "type": "string",
+          "pattern": "^[!-~]*$"
+        },
+        "reviewers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[!-~]*$"
+          },
+          "uniqueItems": true
         },
         "dataSize": {
           "type": "string",
@@ -441,6 +455,9 @@
           "type": "string"
         },
         "postgresAirlockPassword": {
+          "type": "string"
+        },
+        "airlockApiToken": {
           "type": "string"
         }
       }

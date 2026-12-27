@@ -14,6 +14,10 @@ from concurrent.futures import ThreadPoolExecutor
 import yaml
 from tre_render import AIRLOCK_SECRETS, SECRETS, Quoted, render
 
+# The least that the airlock needs, and the host that charts/apps adds.
+REVIEWERS = {"enabled": True, "reviewers": ["researcher@example.org"]}
+HOST = {"domain": "tre-airlock.example.org"}
+
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 EXAMPLE = ROOT / "examples/omop-vre"
 CLUSTER = [EXAMPLE / f"{name}.yaml" for name in ("config", "org", "server", "alerts")]
@@ -293,16 +297,16 @@ class AppsTest(unittest.TestCase):
     def test_the_airlock_is_forwarded(self):
         self.assertNotIn("airlock", yaml.safe_load(chart_source(application(self.on, "tre"))["helm"]["values"]))
         for enabled in (True, False):
-            app = application(helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"airlock": {"enabled": enabled}}}), "tre")
+            app = application(helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"airlock": REVIEWERS | {"enabled": enabled}}}), "tre")
             values = yaml.safe_load(chart_source(app)["helm"]["values"])
-            self.assertEqual(values["airlock"], {"enabled": enabled})
+            self.assertEqual(values["airlock"], REVIEWERS | {"enabled": enabled} | (HOST if enabled else {}))
             quotas = [m for m in render(values | {"secrets": SECRETS | AIRLOCK_SECRETS}) if m["kind"] == "ResourceQuota"]
             self.assertEqual(len(quotas), int(enabled))
 
     def test_the_sizes_of_the_airlock_are_forwarded(self):
         airlock = {"enabled": True, "dataSize": "30Gi", "backupSize": "120Gi"}
         app = application(helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"airlock": airlock}}), "tre")
-        self.assertEqual(yaml.safe_load(chart_source(app)["helm"]["values"])["airlock"], airlock)
+        self.assertEqual(yaml.safe_load(chart_source(app)["helm"]["values"])["airlock"], airlock | HOST)
         for name in ("dataSize", "backupSize"):
             for value in (30, False, {}, []):
                 self.refused({"airlock": {"enabled": True, name: value}}, f"tre.airlock.{name} must be a string")
@@ -310,20 +314,20 @@ class AppsTest(unittest.TestCase):
     def test_the_drain_of_the_airlock_is_forwarded(self):
         for drain in (True, False):
             app = application(helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"airlock": {"enabled": True, "drain": drain}}}), "tre")
-            self.assertEqual(yaml.safe_load(chart_source(app)["helm"]["values"])["airlock"], {"enabled": True, "drain": drain})
+            self.assertEqual(yaml.safe_load(chart_source(app)["helm"]["values"])["airlock"], {"enabled": True, "drain": drain} | HOST)
         for value in ("true", 1, {}):
             self.refused({"airlock": {"enabled": True, "drain": value}}, "tre.airlock.drain must be true or false")
 
     def forwarded(self, run):
         """What the Application says of the airlock, and the deadline and the resources of a run that charts/tre makes of that."""
-        app = application(helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"airlock": {"enabled": True, "run": run}}}), "tre")
+        app = application(helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"airlock": REVIEWERS | {"run": run}}}), "tre")
         values = yaml.safe_load(chart_source(app)["helm"]["values"])
         [pod] = [m["template"]["spec"] for m in render(values | {"secrets": SECRETS | AIRLOCK_SECRETS}) if m["kind"] == "PodTemplate"]
         return values["airlock"], pod["activeDeadlineSeconds"], pod["initContainers"][0]["resources"]
 
     def test_the_limits_of_a_run_are_forwarded(self):
         run = {"maxSeconds": 600, "resources": {"requests": {"cpu": 1}, "limits": {"cpu": "2", "memory": "4Gi", "ephemeral-storage": "3Gi"}}}
-        self.assertEqual(self.forwarded(run), ({"enabled": True, "run": run}, 600, {
+        self.assertEqual(self.forwarded(run), (REVIEWERS | HOST | {"run": run}, 600, {
             "requests": {"cpu": 1, "memory": "4Gi", "ephemeral-storage": "3Gi"}, "limits": {"cpu": "2", "memory": "4Gi", "ephemeral-storage": "3Gi"}}))  # fmt: skip
         for run, message in (
             ("x", "tre.airlock.run must be a map"), ({"resources": []}, "tre.airlock.run.resources must be a map"),
@@ -355,7 +359,7 @@ class AppsTest(unittest.TestCase):
             self.assertEqual([case for case, refused in pool.map(check, zip(cases, switches)) if not refused], [])
         # The largest, and both units.
         run = {"maxSeconds": 14400, "resources": {"requests": {"cpu": "999999m", "memory": "999999Mi"}, "limits": {"cpu": 999999, "memory": "999999Gi", "ephemeral-storage": "1Mi"}}}
-        self.assertEqual(self.forwarded(run)[:2], ({"enabled": True, "run": run}, 14400))
+        self.assertEqual(self.forwarded(run)[:2], (REVIEWERS | HOST | {"run": run}, 14400))
 
     def test_a_null_in_a_run(self):
         """With one Helm drops the default of charts/tre, which then has nothing to go by. Only a request has the limit in its place."""
@@ -373,12 +377,29 @@ class AppsTest(unittest.TestCase):
             ({"resources": {"requests": {"ephemeral-storage": None}}}, limits | {"cpu": "1", "memory": "4Gi"}),
         ):  # fmt: skip
             with self.subTest(run=run):
-                self.assertEqual(self.forwarded(run), ({"enabled": True, "run": run}, 3600, {"requests": requests, "limits": limits}))
+                self.assertEqual(self.forwarded(run), (REVIEWERS | HOST | {"run": run}, 3600, {"requests": requests, "limits": limits}))
+
+    def test_the_host_of_the_page_is_a_sibling_of_the_hub(self):
+        for tre, airlock, host in (
+            ({}, {}, "tre-airlock.example.org"), ({"domain": "tre.lab.example"}, {}, "tre-airlock.lab.example"), ({"domain": "tre.lab.example"}, {"domain": ""}, "tre-airlock.lab.example"),
+            ({"domain": "tre.lab.example"}, {"domain": "review.lab.example"}, "review.lab.example"),
+        ):  # fmt: skip
+            with self.subTest(tre=tre, airlock=airlock):
+                app = application(helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | tre | {"airlock": REVIEWERS | airlock}}), "tre")
+                values = yaml.safe_load(chart_source(app)["helm"]["values"])
+                self.assertEqual(values["airlock"], REVIEWERS | {"domain": host})
+                [ingress] = [m for m in render(values | {"secrets": SECRETS | AIRLOCK_SECRETS}) if m["kind"] == "Ingress" and m["metadata"]["namespace"] == "tre-airlock"]
+                self.assertEqual([rule["host"] for rule in ingress["spec"]["rules"]], [host])
+        for name, value, message in (
+            ("domain", 1, "tre.airlock.domain must be a string"), ("domain", [], "tre.airlock.domain must be a string"),
+            ("reviewers", "alice", "tre.airlock.reviewers must be a slice"), ("reviewers", {}, "tre.airlock.reviewers must be a slice"),
+        ):  # fmt: skip
+            self.refused({"airlock": {"enabled": True, name: value}}, message)
 
     def test_the_airlock_takes_no_other_name(self):
         for tre in (True, False):
             for enabled in (True, False):
-                for name in ("domain", "secrets", "airlockApiToken"):
+                for name in ("host", "agent", "secrets", "airlockApiToken"):
                     self.refused({"enabled": tre, "airlock": {"enabled": enabled, name: "x"}},
                                  f"tre.airlock has keys that charts/tre does not know: {name}")  # fmt: skip
 

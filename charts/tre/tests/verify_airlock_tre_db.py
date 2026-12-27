@@ -29,7 +29,7 @@ import live_check
 import safe
 from docker_airlock import airlock_postgres
 from docker_postgres import CHART, clean_up, docker, make_readable, postgres, wait_until_ready
-from tre_render import VALID_VALUES, render
+from tre_render import AIRLOCK, VALID_VALUES, render
 
 sys.path.insert(0, str(CHART / "files"))
 import airlock_evidence  # noqa: E402
@@ -41,7 +41,7 @@ CODE = "SELECT 'CODE-MARKER'"
 OTHER = "OTHER-MARKER"  # in a submission of somebody else, and in no answer to a session
 SUPERUSER = ("psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose", "-h", "/var/run/postgresql", "-U", "postgres")
 
-MANIFESTS, OFF = (render(VALID_VALUES | {"airlock": {"enabled": enabled}}) for enabled in (True, False))
+MANIFESTS, OFF = (render(VALID_VALUES | {"airlock": airlock}) for airlock in (AIRLOCK, {"enabled": False}))
 
 failures = []
 

@@ -122,8 +122,13 @@ def reasons_of(kind, cells):
             yield "small-count"
 
 
+def kind_of(name):
+    """The kind of a column with this name, or None."""
+    return next((kind for kind, (form, _) in KINDS.items() if form.fullmatch(name)), None)
+
+
 def check_table(names, rows):
-    kinds = [next((kind for kind, (form, _) in KINDS.items() if form.fullmatch(name)), None) for name in names]
+    kinds = [kind_of(name) for name in names]
     findings = [{"reason": "columns", "column": name} for name, kind in zip(names, kinds) if not kind]
     for name, kind, cells in zip(names, kinds, zip(*rows)):
         if kind:

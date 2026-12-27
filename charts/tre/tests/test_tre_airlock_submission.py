@@ -71,7 +71,8 @@ class SubmissionRenderTest(unittest.TestCase):
         expected = {"tre-airlock": ("CiliumNetworkPolicy", "ConfigMap", "Deployment", *RIGHTS["tre-airlock"]), "tre-run": RIGHTS["tre-run"]}
         self.assertEqual(added, {(kind, namespace, "airlock-controller") for namespace, kinds in expected.items() for kind in kinds})
         changed = {place for place in self.on if place in self.off and self.on[place] != self.off[place]}
-        self.assertEqual(changed, {(kind, "tre-data", name) for kind, name in (
+        of_the_hub = {("CiliumNetworkPolicy", "tre", "hub"), ("ConfigMap", "tre", "tre-hub"), ("Secret", "tre", "tre-secrets")}
+        self.assertEqual(changed, of_the_hub | {(kind, "tre-data", name) for kind, name in (
             ("CiliumNetworkPolicy", "postgres"), ("ConfigMap", "tre-postgres-scripts"), ("ConfigMap", "tre-postgres-config"), ("StatefulSet", "tre-postgres"), ("Secret", "tre-data-secrets"))})  # fmt: skip
 
     def test_the_policies_are_the_rows_of_the_contract(self):

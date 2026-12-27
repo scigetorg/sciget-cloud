@@ -57,9 +57,10 @@ FUNCTIONS = "SELECT md5(string_agg(pg_get_functiondef(oid), '' ORDER BY oid::reg
 
 
 def the_shipped_grants(airlock, when):
-    check(f"{when}: the backup may call note_backup, the controller take_in, reserve, finish and fail, and nobody may call anything else",
-          airlock.psql(EXECUTE).splitlines() == ["airlock_backup|note_backup", "airlock_controller|fail", "airlock_controller|finish", "airlock_controller|reserve", "airlock_controller|take_in"],
-          airlock.psql(EXECUTE))  # fmt: skip
+    check(f"{when}: the backup may call note_backup, the controller take_in, reserve, finish and fail, the page own_exports, open_view and reject,"
+          " and nobody may call anything else", airlock.psql(EXECUTE).splitlines() == [
+              "airlock_backup|note_backup", "airlock_controller|fail", "airlock_controller|finish", "airlock_controller|reserve", "airlock_controller|take_in",
+              "airlock_web|open_view", "airlock_web|own_exports", "airlock_web|reject"], airlock.psql(EXECUTE))  # fmt: skip
     check(f"{when}: no role may write a table", airlock.psql(WRITE) == "", airlock.psql(WRITE))
     check(f"{when}: each role reads every table and the view", airlock.psql(READ).splitlines()
           == [f"{role}|{RELATIONS}" for role in sorted(ROLES)], airlock.psql(READ))  # fmt: skip

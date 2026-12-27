@@ -29,7 +29,7 @@ import safe
 import yaml
 from docker_postgres import clean_up, docker
 from test_tre_hub_files import tre_db
-from tre_render import VALID_VALUES, render
+from tre_render import AIRLOCK, VALID_VALUES, render
 
 # (k3s, the Cilium that runs in it). docs/tre-hub.md asks for Cilium 1.19 or later.
 VERSIONS = (
@@ -207,7 +207,7 @@ def expect_refused(k3s, manifest, reason):
 
 def as_written():
     """The Job of a run, and its pod created directly, from what the chart renders."""
-    manifests = render(VALID_VALUES | {"airlock": {"enabled": True}})
+    manifests = render(VALID_VALUES | {"airlock": AIRLOCK})
     [template] = [m["template"] for m in manifests if m["kind"] == "PodTemplate"]
     names = ("database", "generation", "reader", "reader-password", "writer", "writer-password", "entrypoint", "code")
     inner = {"labels": template["metadata"]["labels"] | {"tre-airlock/execution": "0" * 32}, "annotations": {f"tre-airlock/{name}": "x" for name in names}}
@@ -339,7 +339,7 @@ def made_by_others(postgres_image):
     return [
         {"apiVersion": "storage.k8s.io/v1", "kind": "StorageClass", "metadata": {"name": VALID_VALUES["storageClassName"]},
          "provisioner": "rancher.io/local-path", "volumeBindingMode": "WaitForFirstConsumer"},
-        secret("tre-airlock", "tre-airlock-secrets", shared | {f"{role}-password": secrets.token_hex(32) for role in ("controller", "web", "backup")}),
+        secret("tre-airlock", "tre-airlock-secrets", shared | {name: secrets.token_hex(32) for name in ("controller-password", "web-password", "backup-password", "airlock-api-token")}),
         secret("tre-airlock", "airlock-postgres-tls", certificate),
         secret("tre-data", "tre-data-secrets", shared | {f"postgres-{role}-password": secrets.token_hex(32) for role in ("superuser", "owner", "broker")}),
         secret("tre-data", "tre-postgres-tls", certificate),
@@ -347,9 +347,9 @@ def made_by_others(postgres_image):
 
 
 def logins_of(manifests):
-    """What is secret in the Secrets among these: the passwords, and of a key the line after its first one."""
+    """What is secret in the Secrets among these: the passwords, the token, and of a key the line after its first one."""
     given = [item for m in manifests if m["kind"] == "Secret" for item in m["stringData"].items()]
-    return {value if name.endswith("-password") else value.splitlines()[1] for name, value in given if name != "tls.crt"}
+    return {value.splitlines()[1] if name == "tls.key" else value for name, value in given if name != "tls.crt"}
 
 
 def start(k3s, manifests):
@@ -482,7 +482,7 @@ def verify(image, cilium):
 
     # There is no cert-manager here.
     on, draining, off = ([m for m in sorted(render(VALID_VALUES | {"airlock": airlock}), key=wave) if m["kind"] not in ("Issuer", "Certificate")]
-                         for airlock in ({"enabled": True}, {"enabled": True, "drain": True}, {"enabled": False}))  # fmt: skip
+                         for airlock in (AIRLOCK, AIRLOCK | {"drain": True}, {"enabled": False}))  # fmt: skip
     before, room, no_room = {place(m) for m in off}, quota_of(on), quota_of(draining)
     added = [m for m in on if place(m) not in before]
     frame = [m for m in added if m["kind"] in ("Namespace", "ResourceQuota") or m["metadata"]["name"] == "default-deny"]

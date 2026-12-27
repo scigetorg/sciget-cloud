@@ -1,0 +1,147 @@
+"""The flags of a bundle: what a reviewer should look at first. A flag stops nothing.
+
+`flags` computes them from the stored files, code and evidence. Contract: docs/tre-airlock.md, "Flags".
+Words are compared without regard to case.
+"""
+
+import io
+import re
+import tokenize
+from dataclasses import dataclass
+
+from airlock_check import kind_of, read_table
+from airlock_evidence import Refused, pieces
+
+LONG_TEXT = 100
+MANY_DIGITS = 60
+MANY_ROWS = 1000
+# Above this, a table with a column in which nothing repeats is close to a list of persons.
+FEW_ROWS = 20
+SHORT_CELL = 4
+SMALL_COUNTS = {"0", "<10"}
+
+SHELL = re.compile(r"\\!|`|(?<![A-Za-z0-9_])program(?![A-Za-z0-9_])|\\[ogw][^\n]*\|", re.IGNORECASE)
+DATA = ("cdm.", "vocab.")
+OTHER_SOURCE = re.compile("pg_|information_schema|airlock|current_setting", re.IGNORECASE)
+PACKED = re.compile("string_agg|array_agg|json_agg|jsonb_agg|xmlagg|_object_agg", re.IGNORECASE)
+
+MEANINGS = {
+    "small numbers": "A count is 0 or <10. Look for totals and percentages that give a suppressed cell away,"
+                     " and for a group whose zero says something about everybody in it.",
+    "no count": "A table has a statistic and no count. A mean could be of three people.",
+    "all different": f"A table of more than {FEW_ROWS} rows has a column in which no value repeats.",
+    "long constant": f"The code has a quoted text above {LONG_TEXT} characters, or a line with more than {MANY_DIGITS} digits.",
+    "value in the code": f"A cell of {SHORT_CELL} characters or more also stands in the code.",
+    "shell": "The psql program can start another program, or has a word or a sign that does.",
+    "no query": "No statement read a table of cdm or vocab.",
+    "other source": "A statement used a table outside cdm and vocab or a function in FROM,"
+                    " or names something of the database itself or of the airlock.",
+    "many rows": f"One statement returned more than {MANY_ROWS} rows, or all together did.",
+    "packed rows": "A statement has a function that puts many rows into one.",
+}  # fmt: skip
+
+
+@dataclass(frozen=True)
+class Flag:
+    name: str
+    # Where it was raised, in words of the chart, numbers, and names that the check has let pass.
+    places: tuple
+
+    @property
+    def meaning(self):
+        return MEANINGS[self.name]
+
+
+def of_files(tables):
+    """(name of a flag, place) for each table, {file: (names, rows)}."""
+    for file, (names, rows) in tables.items():
+        kinds = [kind_of(name) for name in names]
+        columns = list(zip(names, kinds, zip(*rows)))
+        for name, kind, cells in columns:
+            if kind == "count" and SMALL_COUNTS & set(cells):
+                yield "small numbers", f"{file}, column {name}"
+            values = [cell for cell in cells if cell]
+            if len(rows) > FEW_ROWS and kind != "period" and values and len(set(values)) == len(values):
+                yield "all different", f"{file}, column {name}"
+        if "statistic" in kinds and "count" not in kinds:
+            yield "no count", file
+
+
+def python_texts(code):
+    """The quoted texts of a Python program. One that holds others, such as an f-string, is whole."""
+    lines = code.splitlines(keepends=True)
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line))
+
+    opened = []
+    for token in tokenize.generate_tokens(io.StringIO(code, newline="").readline):
+        kind = tokenize.tok_name[token.type]
+        if kind == "STRING" or kind.endswith("STRING_START"):
+            opened.append(starts[token.start[0] - 1] + token.start[1])
+        if kind == "STRING" or kind.endswith("STRING_END"):
+            whole = code[opened.pop():starts[token.end[0] - 1] + token.end[1]]
+            quoted = whole.lstrip("rRbBuUfFtT")
+            edge = 3 if quoted[:3] in ("'''", '"""') else 1
+            yield quoted[edge:-edge]
+
+
+def sql_texts(code):
+    return [inside for _, inside in pieces(code, escapes=False) if inside is not None]
+
+
+def between_quotes(code):
+    """What stands between each quote and the next one of its kind. More than the quoted texts, and never less."""
+    for sign in "'\"":
+        yield from code.split(sign)[1:-1]
+
+
+def quoted_texts(entrypoint, code):
+    try:
+        return list(python_texts(code) if entrypoint == "python3" else sql_texts(code))
+    except (Refused, SyntaxError, tokenize.TokenError, IndexError):
+        # No program that this can read. So it takes the reading that finds more.
+        return list(between_quotes(code))
+
+
+def of_code(entrypoint, code, tables):
+    if longest := max(map(len, quoted_texts(entrypoint, code)), default=0):
+        if longest > LONG_TEXT:
+            yield "long constant", f"a text of {longest} characters"
+    for number, line in enumerate(code.split("\n"), 1):
+        if len(re.findall("[0-9]", line)) > MANY_DIGITS:
+            yield "long constant", f"line {number}"
+        if entrypoint == "psql" and SHELL.search(line):
+            yield "shell", f"line {number}"
+    lower = code.lower()
+    for file, (names, rows) in tables.items():
+        for name, cells in zip(names, zip(*rows)):
+            if kind_of(name) != "period" and any(len(cell) >= SHORT_CELL and cell.lower() in lower for cell in set(cells)):
+                yield "value in the code", f"{file}, column {name}"
+
+
+def of_evidence(statements):
+    if not any(table.startswith(DATA) for statement in statements for table in statement.tables):
+        yield "no query", "the whole run"
+    for number, statement in enumerate(statements, 1):
+        place = f"statement {number}"
+        if (statement.functions or OTHER_SOURCE.search(statement.text)
+                or not all(table.startswith(DATA) for table in statement.tables)):
+            yield "other source", place
+        if statement.rows and statement.rows > MANY_ROWS:
+            yield "many rows", f"{place}, {statement.rows} rows"
+        if PACKED.search(statement.text):
+            yield "packed rows", place
+    together = sum(statement.rows or 0 for statement in statements)
+    if together > MANY_ROWS:
+        yield "many rows", f"all together, {together} rows"
+
+
+def flags(files, entrypoint, code, statements):
+    """The raised flags in the order of MEANINGS, each once. `files` is {name: bytes}, and `code` a text."""
+    tables = {name: read_table(name, content) for name, content in files.items()}
+    places = {}
+    for found in (of_files(tables), of_code(entrypoint, code, tables), of_evidence(statements)):
+        for name, place in found:
+            places.setdefault(name, []).append(place)
+    return [Flag(name, tuple(places[name])) for name in MEANINGS if name in places]

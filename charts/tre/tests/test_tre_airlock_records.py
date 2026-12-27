@@ -8,13 +8,14 @@ import unittest
 import leaks
 import yaml
 from test_tre_render import DROP_ALL, PROTECTED, peer, read_policy
-from tre_render import AIRLOCK_SECRETS, CHART, SECRETS, VALID_VALUES, render
+from tre_render import AIRLOCK, AIRLOCK_SECRETS, CHART, SECRETS, VALID_VALUES, render
 
 SOPS_VALUES = {k: v for k, v in VALID_VALUES.items() if k != "useExistingSecrets"} | {"secrets": SECRETS | AIRLOCK_SECRETS}
-ON = {"airlock": {"enabled": True, "dataSize": "30Gi", "backupSize": "120Gi"}, "nodeSelector": {"pool": "tre"}}
+ON = {"airlock": AIRLOCK | {"dataSize": "30Gi", "backupSize": "120Gi"}, "nodeSelector": {"pool": "tre"}}
 POSTGRES, BACKUP = {"app": "airlock-postgres"}, {"app": "airlock-backup"}
 # The pods of the Network table that exist so far, and of these the ones that this file is about.
-PODS = {"airlock Postgres": POSTGRES, "airlock backup": BACKUP, "airlock controller": {"app": "airlock-controller"}}
+PODS = {"airlock Postgres": POSTGRES, "airlock backup": BACKUP, "airlock controller": {"app": "airlock-controller"},
+        "airlock page": {"app": "airlock-web"}}
 OF_THE_RECORDS = ("airlock Postgres", "airlock backup")
 # Unit 4b, see test_tre_airlock_job.py.
 OF_A_RUN = [("CiliumNetworkPolicy", "tre-run", "run"), ("ServiceAccount", "tre-run", "tre-run"), ("PodTemplate", "tre-run", "tre-run"),
@@ -53,7 +54,10 @@ class AirlockRecordsTest(unittest.TestCase):
                  ("CiliumNetworkPolicy", "tre-airlock", "default-deny"), ("CiliumNetworkPolicy", "tre-run", "default-deny")]  # fmt: skip
         submission = [(kind, "tre-airlock", "airlock-controller") for kind in ("CiliumNetworkPolicy", "ConfigMap", "Deployment", "ServiceAccount")]
         rights = [(kind, "tre-run", "airlock-controller") for kind in ("Role", "RoleBinding")]
-        self.assertCountEqual(objects, records + frame + submission + rights + OF_A_RUN)
+        # Unit 6, see test_tre_airlock_page.py.
+        page = [(kind, "tre-airlock", "airlock-web") for kind in ("CiliumNetworkPolicy", "ConfigMap", "Deployment", "Service", "Ingress")]
+        page += [(kind, "tre-airlock", name) for kind, name in (("CiliumNetworkPolicy", "acme-http01-solver"), ("Issuer", "letsencrypt"), ("Certificate", "airlock-web-tls"))]
+        self.assertCountEqual(objects, records + frame + submission + rights + page + OF_A_RUN)
 
     def test_the_policies_are_the_rows_of_the_contract_for_the_pods_that_exist(self):
         text = (CHART.parents[1] / "docs/tre-airlock.md").read_text()
@@ -145,7 +149,7 @@ class AirlockRecordsTest(unittest.TestCase):
 
     def test_the_secrets(self):
         values = {"controller-password": "airlockControllerPassword", "web-password": "airlockWebPassword", "backup-password": "airlockBackupPassword",
-                  "postgres-airlock-password": "postgresAirlockPassword"}  # fmt: skip
+                  "postgres-airlock-password": "postgresAirlockPassword", "airlock-api-token": "airlockApiToken"}  # fmt: skip
         self.assertEqual(self.one("Secret", "tre-airlock-secrets")["stringData"], {key: AIRLOCK_SECRETS[name] for key, name in values.items()})
         for m in self.manifests:
             if m["kind"] != "Secret":

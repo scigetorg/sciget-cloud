@@ -10,6 +10,7 @@ import datetime
 import hashlib
 import hmac
 import importlib
+import importlib.util
 import io
 import json
 import logging
@@ -22,7 +23,7 @@ import types
 import unittest
 from unittest import mock
 
-from tre_render import VALID_VALUES, render
+from tre_render import AIRLOCK, VALID_VALUES, render
 
 FILES = pathlib.Path(__file__).resolve().parents[1] / "files"
 
@@ -119,10 +120,15 @@ def load():
         "traitlets": module("traitlets", default=lambda name: lambda method: method),
     }
     with mock.patch.dict(sys.modules, stubs), mock.patch.object(sys, "path", [str(FILES), *sys.path]):
-        return [importlib.import_module(n) for n in ("tre_db", "tre_spawner", "tre_reaper", "tre_hub")]
+        found = [importlib.import_module(n) for n in ("tre_db", "tre_spawner", "tre_reaper", "tre_hub")]
+        # With the airlock on, the hub has another copy of tre_hub.py, under this name, behind the script of the airlock.
+        spec = importlib.util.spec_from_file_location("tre_hub_base", FILES / "tre_hub.py")
+        sys.modules["tre_hub_base"] = base = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(base)
+        return [*found, base, importlib.import_module("tre_hub_airlock")]
 
 
-tre_db, tre_spawner, tre_reaper, tre_hub = load()
+tre_db, tre_spawner, tre_reaper, tre_hub, tre_hub_base, tre_hub_airlock = load()
 
 
 MANIFESTS = {(m["kind"], m["metadata"]["name"]): m for m in render(VALID_VALUES)}
@@ -935,7 +941,7 @@ class Config(dict):
 UPSTREAM = "/usr/local/etc/jupyterhub"
 
 
-def load_rendered_config(c, root):
+def load_rendered_config(c, root, script):
     """Run the hub's rendered jupyterhub_config.py, which runs configure() from its extraConfig."""
     config_map = MANIFESTS["ConfigMap", "hub"]["data"]
     secret = {k: base64.b64decode(v).decode() for k, v in MANIFESTS["Secret", "hub"]["data"].items()}
@@ -948,7 +954,7 @@ def load_rendered_config(c, root):
     exec(z2jh_source, z2jh.__dict__)
     stubs = {
         "z2jh": z2jh,
-        "tre_hub": Record(configure=lambda c, **options: tre_hub.configure(c, root=root, **options)),
+        "tre_hub": Record(configure=lambda c, **options: script.configure(c, root=root, **options)),
         "jupyterhub": types.ModuleType("jupyterhub"),
         "jupyterhub.utils": Record(url_path_join=lambda *parts: "/".join(p.strip("/") for p in parts)),
         "kubernetes_asyncio": Record(client=None),
@@ -966,18 +972,18 @@ class ConfigureTest(unittest.TestCase):
         "oauth-client-id": "service-tre", "oauth-client-secret": "oauth" * 4, "postgres-broker-password": "broker" * 6,
     }  # fmt: skip
 
-    def configure(self, settings=SETTINGS, secrets=None, before_the_loops=lambda root: None):
+    def configure(self, settings=SETTINGS, secrets=None, before_the_loops=lambda root: None, script=tre_hub, base=tre_hub):
         """The hub's complete configuration, upstream's part included."""
         c = Config()
         environment = {"HUB_SERVICE_HOST": "192.0.2.9", "HUB_SERVICE_PORT": "8081",
                        "PROXY_API_SERVICE_PORT": "8001", "POD_NAMESPACE": "tre"}
 
         async def run(root):
-            load_rendered_config(c, root)
+            load_rendered_config(c, root, script)
             before_the_loops(root)
-            for task in tre_hub._background_tasks:
+            for task in base._background_tasks:
                 task.cancel()
-            tre_hub._background_tasks.clear()
+            base._background_tasks.clear()
 
         with tempfile.TemporaryDirectory() as scratch, mock.patch.dict("os.environ", environment):
             root = pathlib.Path(scratch)
@@ -1096,6 +1102,36 @@ class ConfigureTest(unittest.TestCase):
                 self.assertNotIn(value, str(caught.exception))
         with self.assertRaisesRegex(RuntimeError, "cookie-secret, proxy-auth-token, gate-api-token"):
             self.configure(secrets={"oauth-client-id": "service-tre"})
+
+    def with_the_airlock(self, secrets=None):
+        settings = SETTINGS | {"airlock": {"domain": AIRLOCK["domain"]}}
+        secrets = self.SECRETS | {"airlock-api-token": "page" * 8} if secrets is None else secrets
+        return self.configure(settings, secrets, script=tre_hub_airlock, base=tre_hub_base)
+
+    def test_what_the_airlock_adds(self):
+        """A second service and one more scope of the researchers, and nothing else."""
+        c, before = self.with_the_airlock(), self.configure()
+        *services, page = c.JupyterHub.services
+        self.assertEqual(services, before.JupyterHub.services)
+        # Without a scope of its own, a token has name, groups and the access to this service.
+        self.assertEqual(page, {
+            "name": "tre-airlock", "api_token": "page" * 8, "oauth_client_id": "service-tre-airlock", "oauth_redirect_uri": "https://tre-airlock.example.org/oauth_callback",
+            "oauth_client_allowed_scopes": [], "oauth_no_confirm": True,
+        })  # fmt: skip
+        [culler, user], [same, researchers] = c.JupyterHub.load_roles, before.JupyterHub.load_roles
+        self.assertEqual((culler, user), (same, researchers | {"scopes": [*researchers["scopes"], "access:services!service=tre-airlock"]}))
+        c.JupyterHub.services = c.JupyterHub.load_roles = before.JupyterHub.services = before.JupyterHub.load_roles = None
+        # They come from two copies of one file.
+        for section, name in (("JupyterHub", "proxy_class"), ("JupyterHub", "authenticator_class")):
+            self.assertEqual(c[section].pop(name).__name__, before[section].pop(name).__name__)
+        self.assertEqual(c, before)
+
+    def test_the_hub_needs_the_token_of_the_page(self):
+        with self.assertRaisesRegex(RuntimeError, "Secret tre-secrets that are missing.*: airlock-api-token"):
+            self.with_the_airlock(self.SECRETS)
+        for bad in ("", "x" * 31, "x" * 40 + "\n"):
+            with self.assertRaisesRegex(RuntimeError, "airlock-api-token"):
+                self.with_the_airlock(self.SECRETS | {"airlock-api-token": bad})
 
     def test_a_proxy_with_an_old_token_is_replaced(self):
         self.assertIs(self.configure().JupyterHub.proxy_class, tre_hub.TREProxy)

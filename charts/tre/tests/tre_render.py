@@ -36,8 +36,11 @@ SECRETS = {
 # Required with the airlock on.
 AIRLOCK_SECRETS = {
     key: f"PLAINTEXT-{secrets.token_hex(20)}"
-    for key in ("airlockControllerPassword", "airlockWebPassword", "airlockBackupPassword", "postgresAirlockPassword")
+    for key in ("airlockControllerPassword", "airlockWebPassword", "airlockBackupPassword", "postgresAirlockPassword", "airlockApiToken")
 }
+
+# What the airlock needs to be on, beside VALID_VALUES.
+AIRLOCK = {"enabled": True, "domain": "tre-airlock.example.org", "reviewers": ["bob"]}
 
 
 class Quoted(yaml.SafeDumper):

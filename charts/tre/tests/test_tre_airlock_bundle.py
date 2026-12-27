@@ -1,0 +1,275 @@
+"""What a reviewer sees of a bundle, without a server: the text, the flags and the reviewed part, unit 6 of docs/tre-airlock.md."""
+import dataclasses
+import random
+import re
+import unittest
+from unittest import mock
+
+from page_reader import Document, read_back
+from test_tre_airlock_submission import CONTRACT, check, evidence, load
+from tre_render import CHART
+
+flags = load("airlock_flags", airlock_check=check, airlock_evidence=evidence)
+pages = load("airlock_html")
+Statement = evidence.Statement
+STYLE = (CHART / "files/airlock_style.css").read_text()
+
+
+def section(start, end):
+    return CONTRACT[CONTRACT.index(start):CONTRACT.index(end)]
+
+
+class TextTest(unittest.TestCase):
+    def assert_comes_back(self, text):
+        page = Document(pages.visible(text))
+        self.assertLessEqual({tag for tag, _ in page.elements}, {"ol", "li", "pre", "span"})
+        self.assertEqual(read_back(page.lines), text, ascii(text))
+        return page.lines
+
+    def test_each_text_comes_back_from_what_is_visible(self):
+        for text in (
+            "", "a", "\n", "\n\n", "a\n", "a\n\n", "\na", " ", "  a  b  ", " \n", "a \n b", "\n \n", "\t", "a\tb", "\r", "a\r\nb\r\n", "a\rb", "\0", "\x1b[31m", "\x7f", "\x85",
+            "\u202e txt", "\u2066a\u2069", "\u200b", "\ufeff", "e\u0301", "\u0301", "\u00a0", "\u2028", "\u3000", "\U0001f600", "ü", "Ä\u00d7\u00f7", "\u017f\u0180",
+            "<b>&amp;</b>", "&lt;", "<!--", "</pre></li></ol><script>alert(1)</script>", '"\'', "\u23ce", "\u27e6", "\u27e7", "\u27e6end\u27e7", "\u27e6U+0009\u27e7", "\u27e6ü U+00FC\u27e7", "a\u23ce\n",
+        ):  # fmt: skip
+            self.assert_comes_back(text)
+
+    def test_random_texts_come_back(self):
+        random.seed(6)
+        signs = [*"ab <>&\"'\n\n\t\r;", *"\u23ce\u27e6\u27e7üÿ\u0301\u202e\u200b\U0001f600", *"U+09", "&amp;", "end"]
+        for _ in range(3000):
+            self.assert_comes_back("".join(random.choices(signs, k=random.randrange(12))))
+
+    def test_every_sign_is_itself_or_a_marker(self):
+        for number in [*range(0x250), 0x2028, 0x202e, 0xd7ff, 0xe000, 0xffff, 0x10ffff]:
+            sign = chr(number)
+            [line, *more] = self.assert_comes_back(f"a{sign}b" if sign != "\n" else "a\n")
+            self.assertEqual(more, [])
+            if 0x20 <= number <= 0x7e:
+                self.assertEqual(line, f"a{sign}b\u27e6end\u27e7")
+            elif sign == "\n":
+                self.assertEqual(line, "a\u23ce")
+            elif 0xc0 <= number <= 0x17f and number not in (0xd7, 0xf7):
+                self.assertEqual(line, f"a\u27e6{sign} U+{number:04X}\u27e7b\u27e6end\u27e7")
+            else:
+                self.assertEqual(line, f"a\u27e6U+{number:04X}\u27e7b\u27e6end\u27e7")
+
+    def test_the_examples_of_the_contract(self):
+        self.assertIn("`\u27e6U+0009\u27e7` for a tab, `\u27e6U+000D\u27e7` for a carriage return", CONTRACT)
+        self.assertEqual(self.assert_comes_back("\t\rü"), ["\u27e6U+0009\u27e7\u27e6U+000D\u27e7\u27e6ü U+00FC\u27e7\u27e6end\u27e7"])
+        self.assertIn("`\u27e6ü U+00FC\u27e7`", CONTRACT)
+
+    def test_each_line_is_an_item_whose_markup_keeps_its_spaces(self):
+        text = "\n".join(["x" * 5000, "", "   ", *("y " * 3 for _ in range(500))])
+        page = Document(pages.visible(text))
+        self.assertEqual(len(page.lines), 503)
+        self.assertEqual([tag for tag, _ in page.elements if tag != "span"], ["ol", *["li", "pre"] * 503])
+        # What HTML takes away after <pre> is a line feed, and there is none.
+        self.assertNotIn("\n", pages.visible("\n\na\n"))
+
+    def test_the_style(self):
+        rules = STYLE[STYLE.index(".text pre {"):]
+        for rule in ("white-space: break-spaces;", "overflow-wrap: anywhere;", "font-variant-ligatures: none;"):
+            self.assertIn(rule, rules)
+        self.assertRegex(STYLE, r"pre \{ font-family: monospace;")
+        self.assertRegex(STYLE, r"\.mark \{ background: #\w+; \}")
+        self.assertNotRegex(STYLE, r"@import|url\(|(?<!-)content:|display: none|overflow: hidden|text-overflow|line-clamp|visibility|text-transform|max-height")
+
+
+class FlagsTest(unittest.TestCase):
+    QUERY = Statement("SELECT 1", rows=1, returns=("1",), tables=("cdm.person",))
+
+    def raised(self, files=None, code="", entrypoint="python3", statements=(QUERY,)):
+        found = flags.flags({name: text.encode() for name, text in (files or {}).items()}, entrypoint, code, statements)
+        return {flag.name: flag.places for flag in found}
+
+    def one(self, name, raised, **given):
+        self.assertEqual(name in self.raised(**given), raised, given)
+
+    def test_the_names_are_those_of_the_contract(self):
+        table = section("### Flags", "**What no check can do**")
+        names = [cells[2].strip() for cells in (re.split(r"(?<!\\)\|", line) for line in table.splitlines() if line.startswith("|"))][2:]
+        self.assertEqual(names, list(flags.MEANINGS))
+        self.assertEqual(self.raised(files={"a.csv": "sex,n\nF,20\nM,30\n"}), {})
+
+    def test_small_numbers(self):
+        for cell, raised in (("0", True), ("<10", True), ("10", False), ("100", False), ("", False)):
+            self.one("small numbers", raised, files={"a.csv": f"sex,n\nF,20\nM,{cell}\n"})
+        self.one("small numbers", False, files={"a.csv": "mean,n\n0,20\n"})
+        self.assertEqual(self.raised(files={"b.csv": "sex,n,n_x\nF,0,<10\n", "a.json": '[{"n": 0}]'})["small numbers"], ("b.csv, column n", "b.csv, column n_x", "a.json, column n"))
+
+    def test_no_count(self):
+        self.one("no count", True, files={"a.csv": "sex,mean\nF,1.5\n"})
+        self.one("no count", False, files={"a.csv": "sex,mean,n\nF,1.5,20\n"})
+        self.one("no count", False, files={"a.csv": "sex\nF\n"})
+        # Each table by itself.
+        self.assertEqual(self.raised(files={"a.csv": "n\n20\n", "b.csv": "mean\n1\n"})["no count"], ("b.csv",))
+
+    def test_all_different(self):
+        def table(name, cells):
+            return {"a.csv": f"{name},n\n" + "".join(f"{cell},20\n" for cell in cells)}
+
+        different = [f"x{chr(97 + number)}" for number in range(21)]
+        self.one("all different", True, files=table("label", different))
+        self.one("all different", False, files=table("label", different[:20]))
+        self.one("all different", False, files=table("label", [*different, "xa"]))
+        self.one("all different", False, files=table("year", range(1990, 2011)))
+        self.one("all different", True, files=table("concept_id", range(1990, 2011)))
+        self.one("all different", False, files=table("label", [""] * 21))
+        self.one("all different", True, files=table("label", [*different, "", ""]))
+
+    def test_long_constant(self):
+        self.assertRegex(section("### Flags", "**What no check can do**"), "a quoted text above 100 characters, or a line with more than 60 digits")
+        for entrypoint, code, length in (
+            ("psql", "SELECT '{}';", 0), ("psql", 'SELECT "{}";', 0), ("psql", "SELECT $x${}$x$;", 0), ("psql", "SELECT E'\\'{}';", 2), ("psql", "SELECT 'a''{}';", 3),
+            ("psql", "-- it's\nSELECT '{}';", 0), ("psql", "/* ' */ SELECT '{}'", 0), ("psql", "SELECT 'a\n{}';", 2), ("psql", "\\echo it's\nSELECT '{}'", 0),
+            ("python3", "x = '{}'", 0), ("python3", 'x = r"{}"', 0), ("python3", '"""{}"""', 0), ("python3", "x = '\\'{}'", 2), ("python3", "x = f'{}'", 0), ("python3", "# it's\nx = b'{}'", 0),
+            ("python3", "x = f'{{len(\"a\")}}{}'", 10), ("python3", "if x:\n  y\n z = '{}'", 0), ("python3", "x = ('{}'", 0),
+        ):  # fmt: skip
+            for size, raised in ((100, False), (101, True)):
+                self.one("long constant", raised, entrypoint=entrypoint, code=code.format("x" * (size - length)))
+        # Between two constants there is no constant.
+        self.one("long constant", False, code=f"a(f'b', {'c, ' * 50} f'd')")
+        for entrypoint in ("psql", "python3"):
+            self.one("long constant", False, entrypoint=entrypoint, code=f"a('b', {'c, ' * 50} 'd')")
+            self.one("long constant", False, entrypoint=entrypoint, code="# " + "x" * 150 if entrypoint == "python3" else "-- " + "x" * 150)
+            self.one("long constant", False, entrypoint=entrypoint, code="1 " * 60)
+            self.one("long constant", False, entrypoint=entrypoint, code=("1 " * 40 + "\n") * 2)
+        self.assertEqual(self.raised(code="\n" + "1 " * 61)["long constant"], ("line 2",))
+
+    def test_value_in_the_code(self):
+        files = {"a.csv": "label,year,n\nAbcd,2019,1234\nabc,2020,20\n"}
+        for code, raised in (("x = 'abcd'", True), ("x = 'ABCDE'", True), ("1234", True), ("abc 2019 20 label", False), ("", False)):
+            self.one("value in the code", raised, files=files, code=code)
+        self.assertEqual(self.raised(files=files, code="abcd 1234")["value in the code"], ("a.csv, column label", "a.csv, column n"))
+
+    def test_shell(self):
+        for code, raised in (
+            ("\\! ls", True), ("\\set x `ls`", True), ("COPY t TO PROGRAM 'x'", True), ("\\copy (SELECT 1) to program 'x'", True), ("\\o |cat", True), ("SELECT 1 \\g | cat", True),
+            ("SELECT 1 \\g (format=csv) |cat", True), ("\\w |cat", True), ("\\out |cat", True), ("SELECT programs, my_program", False), ("SELECT 'a' || 'b'", False), ("\\o out.csv", False),
+            ("\\o out.csv\nSELECT 'a' || 'b'", False), ("\\echo a | b", False),
+        ):  # fmt: skip
+            self.one("shell", raised, entrypoint="psql", code=code)
+            self.one("shell", False, entrypoint="python3", code=code)
+
+    def test_no_query(self):
+        for tables, raised in (((), True), (("pg_catalog.pg_class",), True), (("cdmx.person",), True), (("cdm.person",), False), (("vocab.concept",), False), (("public.x", "cdm.person"), False)):
+            self.one("no query", raised, statements=[Statement("BEGIN"), Statement("SELECT 1", rows=1, tables=tables)])
+        self.one("no query", True, statements=[])
+
+    def test_other_source(self):
+        def statement(text="SELECT 1", tables=("cdm.person",), functions=()):
+            return [Statement(text, rows=1, tables=tables, functions=functions)]
+
+        self.one("other source", False, statements=statement())
+        self.one("other source", True, statements=statement(tables=("cdm.person", "public.x")))
+        self.one("other source", True, statements=statement(functions=("pg_catalog.generate_series",)))
+        # A function for which the plan has no name.
+        self.one("other source", True, statements=statement(functions=(None,)))
+        for word in ("pg_", "PG_Stat", "information_schema", "Airlock", "CURRENT_setting"):
+            self.one("other source", True, statements=statement(f"SELECT {word}x"))
+        # Also of a statement without a plan.
+        self.one("other source", True, statements=[self.QUERY, Statement("SET search_path = pg_catalog")])
+
+    def test_many_rows(self):
+        def rows(*numbers):
+            return [Statement("SELECT 1", rows=number, tables=("cdm.person",)) for number in numbers]
+
+        self.one("many rows", False, statements=rows(1000, 0, None))
+        self.assertEqual(self.raised(statements=rows(1, 1001))["many rows"], ("statement 2, 1001 rows", "all together, 1002 rows"))
+        self.assertEqual(self.raised(statements=rows(500, 501))["many rows"], ("all together, 1001 rows",))
+
+    def test_packed_rows(self):
+        for name in ("string_agg", "array_agg", "json_agg", "jsonb_agg", "xmlagg", "json_object_agg", "JSONB_OBJECT_AGG", "String_Agg"):
+            self.one("packed rows", True, statements=[Statement(f"SELECT {name}(x)", rows=1)])
+        self.one("packed rows", False, statements=[Statement("SELECT count(*), max(x)", rows=1)])
+
+    def test_the_words_are_those_of_the_contract(self):
+        table = section("### Flags", "**What no check can do**")
+        for name, pattern in (("other source", flags.OTHER_SOURCE), ("packed rows", flags.PACKED)):
+            [line] = [line for line in table.splitlines() if f"| {name} |" in line]
+            words = [word for word in re.findall("`([^`]+)`", line) if word not in ("cdm", "vocab", "FROM")]
+            self.assertEqual(sorted(words), sorted(pattern.pattern.split("|")), name)
+
+    def test_the_largest_code_takes_no_time(self):
+        """Signs of which each begins something without an end."""
+        for sign in ("'", '"', "$a$", "/*", "(", "$a", "\\", "f'{", "''' "):
+            for entrypoint in ("psql", "python3"):
+                self.raised(entrypoint=entrypoint, code=(sign * 32768)[:32768])
+
+
+BUNDLE = pages.Bundle(
+    export="11111111-2222-3333-4444-555555555555", requester="alice", entrypoint="psql", times={"Submitted": "2026-03-02T12:00:00.5+00:00"}, purpose="Counts",
+    data={"generation": 7}, image="example.org/session@sha256:" + "a" * 64, code=b"SELECT 1;\n", flags=[flags.Flag("no query", ("the whole run",))],
+    statements=[Statement("SELECT 1", rows=3, returns=("1",), tables=("cdm.person",), functions=(None, "cdm.f"))], outputs=[(1, "a.csv", b"n\n20\n"), (2, "b.csv", b"n\n20\n")],
+)  # fmt: skip
+
+
+class ReviewedTest(unittest.TestCase):
+    def test_the_order_of_the_contract(self):
+        titles = re.findall("<h2>(.*?)</h2>", pages.reviewed(BUNDLE))
+        self.assertEqual(titles, ["Request", "Flags", "Code, for psql", "Statements", "Outputs", "Review agent"])
+        self.assertIn("No automated review", pages.reviewed(BUNDLE))
+        self.assertIn('7. the line "No automated review"', CONTRACT)
+
+    def test_everything_is_in_it(self):
+        page = Document(pages.reviewed(BUNDLE))
+        for text in ("alice", "2026-03-02 12:00:00.5 UTC", BUNDLE.export, "psql", "no query", "File 1", "File 2", "a.csv", "b.csv", "a function for which the plan has no name"):
+            self.assertIn(text, page.text)
+        for line in ("Counts\u27e6end\u27e7", BUNDLE.image + "\u27e6end\u27e7", "SELECT 1;\u23ce", "cdm.person\u27e6end\u27e7", "cdm.f\u27e6end\u27e7"):
+            self.assertIn(line, page.lines)
+        self.assertEqual([line for line in page.lines if line.startswith(("n", "20"))], ["n\u23ce", "20\u23ce"] * 2)
+        # Of the code and of both files.
+        self.assertEqual(len(re.findall("[0-9a-f]{64}", page.text.replace("sha256:" + "a" * 64, ""))), 3)
+
+    def test_every_field_changes_it(self):
+        """So the hash of a view covers each: also which of two files with the same bytes has which name."""
+        statement = BUNDLE.statements[0]
+        changes = {
+            "export": "0" * 36, "requester": "carol", "entrypoint": "python3", "times": {"Submitted": "2026-03-02T12:00:00.6+00:00"}, "purpose": "Counts ", "data": {"generation": 8},
+            "image": "x", "code": b"SELECT 1;", "flags": [], "statements": [], "outputs": [(1, "b.csv", b"n\n20\n"), (2, "a.csv", b"n\n20\n")],
+        }  # fmt: skip
+        self.assertEqual(set(changes), {field.name for field in dataclasses.fields(BUNDLE)})
+        cases = [dataclasses.replace(BUNDLE, **{name: value}) for name, value in changes.items()]
+        for name, value in {"text": "SELECT 1 ", "rows": 4, "returns": None, "tables": (), "functions": ()}.items():
+            cases.append(dataclasses.replace(BUNDLE, statements=[dataclasses.replace(statement, **{name: value})]))
+        cases.append(dataclasses.replace(BUNDLE, statements=[statement, statement]))
+        cases.append(dataclasses.replace(BUNDLE, outputs=[(1, "a.csv", b"n\n20"), (2, "b.csv", b"n\n20\n")]))
+        found = {pages.reviewed(each) for each in [BUNDLE, *cases]}
+        self.assertEqual(len(found), len(cases) + 1)
+
+    def test_what_the_plan_does_not_list_is_said(self):
+        def of(**changes):
+            return Document(pages.reviewed(dataclasses.replace(BUNDLE, statements=[dataclasses.replace(BUNDLE.statements[0], **changes)]))).text
+
+        self.assertIn("The plan does not list the returned expressions.", of(returns=None))
+        self.assertNotIn("The plan does not list", of())
+        self.assertIn("No query, so it has no plan and no rows.", of(rows=None))
+
+    def test_no_text_of_the_requester_is_markup(self):
+        evil = "</pre><script>x</script><a href=x>\n"
+        bundle = dataclasses.replace(BUNDLE, purpose=evil, code=evil.encode(), data={evil: evil}, image=evil, outputs=[(1, "a.csv", evil.encode())],
+                                     statements=[Statement(evil, rows=1, returns=(evil,), tables=(evil,), functions=(evil,))])  # fmt: skip
+        allowed = {"section", "h2", "h3", "h4", "p", "dl", "dt", "dd", "ul", "ol", "li", "pre", "span", "code", "strong"}
+        self.assertLessEqual({tag for tag, _ in Document(pages.reviewed(bundle)).elements}, allowed)
+
+
+class WordsTest(unittest.TestCase):
+    def test_the_words_of_the_contract(self):
+        text = section("### What the requester sees", "**What remains is a small signal**")
+        failures, rejections = text.split("| A reviewer rejects with |")
+        for part, words in ((failures, pages.FAILURES), (rejections, pages.REJECTIONS)):
+            rows = [line.split(" | ")[0] for line in part.splitlines() if line.startswith("| `")]
+            self.assertEqual([word for row in rows for word in re.findall("`([a-z-]+)`", row)], list(words))
+        for line in rejections.splitlines():
+            if row := re.fullmatch(r"\| `([a-z-]+)` \| (.*?) \|", line):
+                self.assertEqual(pages.REJECTIONS[row[1]], row[2].split(". Their page")[0])
+
+    def test_every_state_has_a_meaning(self):
+        table = section("## States", "- **The window**")
+        states = set(re.findall(r"(?m)^\| `([a-z ]+)` \|", table))
+        self.assertEqual(set(pages.STATES), states - {"submitted", "running"} | {"in progress"})
+
+
+if __name__ == "__main__":
+    unittest.main()

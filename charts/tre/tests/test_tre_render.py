@@ -6,7 +6,7 @@ import re
 import unittest
 
 import yaml
-from tre_render import CHART, SECRETS, VALID_VALUES, helm_template, render
+from tre_render import AIRLOCK, CHART, SECRETS, VALID_VALUES, helm_template, render
 
 SOPS_VALUES = {k: v for k, v in VALID_VALUES.items() if k != "useExistingSecrets"} | {"secrets": SECRETS}
 PROTECTED = "Prune=false,Delete=false"
@@ -755,23 +755,24 @@ class AirlockFrameTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.off = render(VALID_VALUES)
-        cls.on = render(VALID_VALUES | {"airlock": {"enabled": True}})
+        cls.on = render(VALID_VALUES | {"airlock": AIRLOCK})
         cls.added = [m for m in cls.on if m not in cls.off]
-        # The rest is of the later units, see test_tre_airlock_records.py, test_tre_airlock_submission.py and test_tre_airlock_job.py.
+        # The rest is of the later units, see test_tre_airlock_records.py, test_tre_airlock_submission.py, test_tre_airlock_job.py and test_tre_airlock_page.py.
         cls.frame = [m for m in cls.added if m["kind"] in ("Namespace", "ResourceQuota") or m["metadata"]["name"] == "default-deny"]
 
     def test_off_renders_nothing_of_it(self):
-        self.assertEqual(render(VALID_VALUES | {"airlock": {"enabled": False}}), self.off)
+        self.assertEqual(render(VALID_VALUES | {"airlock": AIRLOCK | {"enabled": False}}), self.off)
         self.assertNotRegex(yaml.safe_dump_all(self.off), "tre-airlock|tre-run|ResourceQuota")
 
-    def test_on_adds_these_objects_and_changes_no_other_but_those_of_the_tre_database(self):
+    def test_on_adds_these_objects_and_changes_no_other_but_those_of_the_hub_and_the_tre_database(self):
         def place(m):
             return m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]
 
         there = {place(m) for m in self.off}
         changed = {place(m) for m in self.added} & there
         self.assertEqual(changed, {("CiliumNetworkPolicy", "tre-data", "postgres"), ("ConfigMap", "tre-data", "tre-postgres-scripts"),
-                                   ("ConfigMap", "tre-data", "tre-postgres-config"), ("StatefulSet", "tre-data", "tre-postgres")})  # fmt: skip
+                                   ("ConfigMap", "tre-data", "tre-postgres-config"), ("StatefulSet", "tre-data", "tre-postgres"),
+                                   ("CiliumNetworkPolicy", "tre", "hub"), ("ConfigMap", "tre", "tre-hub")})  # fmt: skip
         self.assertEqual([m for m in self.on if m not in self.added], [m for m in self.off if place(m) not in changed])
 
         def annotations(wave):

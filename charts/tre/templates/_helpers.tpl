@@ -29,7 +29,7 @@ when this changes. */}}
 {{- define "tre.hubConfig" -}}
 {{- $v := .Values -}}
 {{- $s := $v.session -}}
-{{- dict
+{{- $config := dict
   "domain" $v.domain
   "allowedUsers" $v.allowedUsers
   "image" $v.image
@@ -41,8 +41,9 @@ when this changes. */}}
     "desktop" (pick $s.desktop "resources")
     "database" (pick $s.database "connectionLimit" "statementTimeout" "tempFileLimit"))
   "identityProvider" (pick $v.identityProvider "authorizeUrl" "tokenUrl" "userdataUrl" "usernameClaim" "scope" "loginService")
-  "postgres" (dict "host" "tre-postgres.tre-data.svc.cluster.local" "port" 5432 "database" "tre")
-  | mustToPrettyJson | replace "\u0085" "\\u0085" -}}
+  "postgres" (dict "host" "tre-postgres.tre-data.svc.cluster.local" "port" 5432 "database" "tre") -}}
+{{- if $v.airlock.enabled }}{{ $_ := set $config "airlock" (pick $v.airlock "domain") }}{{ end -}}
+{{- mustToPrettyJson $config | replace "\u0085" "\\u0085" -}}
 {{- end -}}
 
 {{/* A size as a number of MiB. The schema allows Gi and Ti, and Postgres's MB

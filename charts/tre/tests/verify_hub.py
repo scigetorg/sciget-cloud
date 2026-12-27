@@ -3,9 +3,9 @@
 
 Runs the pinned images with the configuration the chart renders, next to a fake
 Kubernetes API and a second JupyterHub that stands in for the existing hub, and
-drives them as a browser and through the gate. Needs Docker and
-`helm dep build charts/tre`.
-Contract: docs/tre-hub.md.
+drives them as a browser and through the gate. The airlock is off at first, and
+on after the hub's restart. Needs Docker and `helm dep build charts/tre`.
+Contracts: docs/tre-hub.md, and docs/tre-airlock.md, "Identity".
 """
 import base64
 import json
@@ -18,7 +18,7 @@ import tempfile
 import time
 
 from docker_postgres import CHART, docker, make_readable, postgres
-from tre_render import VALID_VALUES, render
+from tre_render import AIRLOCK, VALID_VALUES, render
 
 BROKER_PASSWORD = "PLAINTEXT-broker-0123456789-0123456789"
 SECRETS = {
@@ -29,6 +29,8 @@ SECRETS = {
     "oauth-client-secret": "PLAINTEXT-oauth-0123456789-0123456789",
     "postgres-broker-password": BROKER_PASSWORD,
 }
+# With the airlock on, the Secret has one more.
+AIRLOCK_TOKEN = {"airlock-api-token": "PLAINTEXT-airlock-0123456789-0123456789"}
 
 # Kubernetes API (6443), session pod (80), state (9000).
 FAKES = r'''
@@ -173,6 +175,7 @@ import json, re, sys, time, urllib.parse
 import requests
 
 PROXY, ORIGIN = "http://proxy-api:8000", "https://tre.example.org"
+PAGE = "https://tre-airlock.example.org"
 IDP, IDP_ORIGIN = "http://hub.jupyter.svc.cluster.local:8081", "https://hub.example.org"
 
 def check(what, condition, detail=""):
@@ -324,6 +327,44 @@ def second():
     check("a user stops their own session", reply.status_code in (202, 204), reply.text)
     wait_for("the pod is deleted", lambda: any("alice" in name for name in state()["deleted"]))
 
+def airlock():
+    """The restart turned the airlock on. Its page is a client of the hub, with a host of its own."""
+    alice = Browser()
+    # From before the restart: a login that was made without the airlock.
+    alice.cookies.update(json.load(open("/dev/shm/cookies"))["alice"])
+    def authorize(browser, **other):
+        return browser.get("/hub/api/oauth2/authorize", params={
+            "response_type": "code", "state": "s", "client_id": "service-tre-airlock", "redirect_uri": PAGE + "/oauth_callback"} | other)
+    reply = authorize(alice)
+    check("the page's login needs no second consent", reply.status_code == 302, f"{reply.status_code} {reply.text[:200]}")
+    back = urllib.parse.urlparse(reply.headers["Location"])
+    check("it leads to the page's own host", back._replace(query="").geturl() == PAGE + "/oauth_callback", back.netloc + back.path)
+    for what, address in (("the hub's host", ORIGIN + "/oauth_callback"), ("another path", PAGE + "/other")):
+        check(f"and never to {what}", authorize(alice, redirect_uri=address).status_code == 400)
+    form = {"client_id": "service-tre-airlock", "redirect_uri": PAGE + "/oauth_callback",
+            "grant_type": "authorization_code", "code": urllib.parse.parse_qs(back.query)["code"][0]}
+    def redeem(token):
+        return requests.post(PROXY + "/hub/api/oauth2/token", data=form | {"client_secret": token})
+    check("only the page's own token redeems the code", redeem("PLAINTEXT-gate-0123456789-0123456789").status_code in (400, 401, 403))
+    token = redeem("PLAINTEXT-airlock-0123456789-0123456789").json()["access_token"]
+    def as_page(method, path, token=token):
+        return requests.request(method, PROXY + path, headers={"Authorization": f"token {token}"})
+    who = as_page("GET", "/hub/api/user").json()
+    check("the page learns the user's name and groups, and that they may open it", (who["kind"], who["name"], sorted(who["scopes"])) == ("user", "alice", [
+        "access:services!service=tre-airlock", "read:users:groups!user=alice", "read:users:name!user=alice"]), who["scopes"])
+    for what, method, path in (
+        ("list their tokens", "GET", "/hub/api/users/alice/tokens"),
+        ("mint a token", "POST", "/hub/api/users/alice/tokens"),
+        ("start a session", "POST", "/hub/api/users/alice/server"),
+        ("stop a session", "DELETE", "/hub/api/users/alice/server"),
+        ("read another user", "GET", "/hub/api/users/mallory"),
+    ):
+        check(f"with the user's token the page cannot {what}", as_page(method, path).status_code in (403, 404))
+    for path in ("/hub/api/users", "/hub/api/users/alice", "/hub/api/services", "/hub/api/proxy"):
+        check(f"the page's own token cannot read {path}", as_page("GET", path, "PLAINTEXT-airlock-0123456789-0123456789").status_code in (403, 404))
+    stranger = authorize(Browser())
+    check("a stranger has to log in first", stranger.status_code == 302 and stranger.headers["Location"].startswith("/hub/login"), stranger.headers.get("Location"))
+
 def rotated():
     """The hub has a new proxy token, and the proxy still has the old one."""
     wait_for("the hub notices it and deletes the proxy pod", lambda: "proxy-old" in state()["deleted"], 60)
@@ -342,7 +383,7 @@ def recovered():
     check("the hub deleted no other proxy pod", state()["deleted"].count("proxy-old") == 1
           and "proxy-new" in state()["pods"], state()["deleted"])
 
-{"first": first, "gate": through_the_gate, "second": second, "rotated": rotated, "recovered": recovered}[sys.argv[1]]()
+{"first": first, "gate": through_the_gate, "second": second, "airlock": airlock, "rotated": rotated, "recovered": recovered}[sys.argv[1]]()
 '''
 
 
@@ -482,7 +523,7 @@ def main():
     images = render(VALID_VALUES)
     postgres_image = by_name(images, "StatefulSet", "tre-postgres")["spec"]["template"]["spec"]["containers"][0]["image"]
     values = VALID_VALUES | {"allowedUsers": ["alice", "mallory"]}
-    before, after = render(values), render(values | {"allowedUsers": ["alice"]})
+    before, after = render(values), render(values | {"allowedUsers": ["alice"], "airlock": AIRLOCK | {"reviewers": ["alice"]}})
     failures = []
     passwords = {
         "TRE_SUPERUSER_PASSWORD": "a" * 32, "TRE_OWNER_PASSWORD": "b" * 32,
@@ -549,10 +590,11 @@ def main():
                    "else: raise SystemExit('the gate did not start')")  # fmt: skip
             print(docker("exec", fakes, "python3", "-B", "/work/driver.py", "gate"), end="")
 
-            write_config(after, work)
+            write_config(after, work, SECRETS | AIRLOCK_TOKEN)
             wait_for_restart(hub, 0)
             print("ok   the hub restarts itself when the ConfigMap changes")
             docker("exec", hub, *wait)
+            print(docker("exec", fakes, "python3", "-B", "/work/driver.py", "airlock"), end="")
             print(docker("exec", fakes, "python3", "-B", "/work/driver.py", "second"), end="")
             logins = docker("exec", name, "psql", "-U", "postgres", "-d", "tre", "-Atc",
                             "SELECT count(*) FROM pg_roles WHERE rolcanlogin AND rolname LIKE 'tre_s_%'")  # fmt: skip
@@ -560,7 +602,7 @@ def main():
 
             # A new proxy token: the running proxy refuses it until its pod is replaced.
             token = "PLAINTEXT-rotated-0123456789-0123456789"
-            write_config(after, work, SECRETS | {"proxy-auth-token": token})
+            write_config(after, work, SECRETS | AIRLOCK_TOKEN | {"proxy-auth-token": token})
             print(docker("exec", fakes, "python3", "-B", "/work/driver.py", "rotated"), end="")
             proxy_log = docker("logs", proxy)
             # The Deployment controller's part: a new pod, which reads the Secret as it is now.
@@ -572,7 +614,7 @@ def main():
             checks["the hub logs the role of each user"] = "TRE session opened: user=alice role=tre_s_" in hub_log
             checks["no secret in the hub and proxy logs"] = not any(
                 secret in hub_log + proxy_log + docker("logs", proxy)
-                for secret in [*SECRETS.values(), session_password, token] if secret != "service-tre"
+                for secret in [*SECRETS.values(), *AIRLOCK_TOKEN.values(), session_password, token] if secret != "service-tre"
             )  # fmt: skip
             # Upstream logs one for each account that delete_invalid_users removes,
             # and one when the proxy refuses the hub's token.

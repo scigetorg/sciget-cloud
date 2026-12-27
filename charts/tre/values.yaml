@@ -84,11 +84,16 @@ postgres:
 
 # The export airlock. So far a session can submit a program, a controller takes it into the
 # records, a database of its own in tre-airlock with a backup, runs it once in tre-run and
-# checks what it wrote. Nothing gets out: what passes the check waits, and nobody can review it yet.
+# checks what it wrote. A reviewer reads what passes on the page of the airlock and can reject it.
+# No file gets out: nobody can approve yet.
 airlock:
   enabled: false
   # true: nothing is taken in, and every run ends. docs/tre-airlock.md, "Turn on" and "Turn off".
   drain: false
+  # Host of the page: `domain` with another first label. charts/apps fills in tre-airlock.
+  domain: ""
+  # Who may read and reject the exports of others. At least one, each also in allowedUsers.
+  reviewers: []
   # At least 20Gi. docs/tre-airlock.md, "Size the volumes".
   dataSize: 20Gi
   # At least four times dataSize: two dumps, and room for the next one.

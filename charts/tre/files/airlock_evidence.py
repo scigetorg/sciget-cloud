@@ -121,18 +121,19 @@ def bare(text):
         return without_contents(text, escapes=True)
 
 
-def without_contents(text, escapes):
-    """`escapes` says whether a backslash protects the next sign in every literal, or only after E."""
-    left, place = [], 0
+def pieces(text, escapes):
+    """(what is left of it, what was in it) of each part of a statement. The second is None but for a literal or a quoted name.
+
+    `escapes` says whether a backslash protects the next sign in every literal, or only after E.
+    """
+    before, place = None, 0
     while place < len(text):
-        sign = text[place]
+        sign, inside = text[place], None
         if name := NAME.match(text, place):
-            left.append(name[0])
-            place = name.end()
+            left, end = name[0], name.end()
         elif text.startswith("--", place):
-            end = END_OF_LINE.search(text, place)
-            place = end.start() if end else len(text)
-            left.append(" ")
+            edge = END_OF_LINE.search(text, place)
+            left, end = " ", edge.start() if edge else len(text)
         elif text.startswith("/*", place):
             depth = 0
             for edge in COMMENT_EDGE.finditer(text, place):
@@ -141,27 +142,28 @@ def without_contents(text, escapes):
                     break
             else:
                 raise Refused("a statement has a comment without an end")
-            place = edge.end()
-            left.append(" ")
+            left, end = " ", edge.end()
         elif sign in "'\"":
-            escaped = sign == "'" and (escapes or left[-1:] in (["e"], ["E"]))
+            escaped = sign == "'" and (escapes or before in ("e", "E"))
             for edge in (ESCAPED if escaped else CLOSING[sign]).finditer(text, place + 1):
                 if edge[0] == sign:
                     break
             else:
                 raise Refused("a statement has a literal without an end")
-            left.append(sign * 2)
-            place = edge.end()
+            left, inside, end = sign * 2, text[place + 1:edge.start()], edge.end()
         elif tag := DOLLAR.match(text, place):
-            end = text.find(tag[0], tag.end())
-            if end < 0:
+            close = text.find(tag[0], tag.end())
+            if close < 0:
                 raise Refused("a statement has a literal without an end")
-            left.append("''")
-            place = end + len(tag[0])
+            left, inside, end = "''", text[tag.end():close], close + len(tag[0])
         else:
-            left.append(sign)
-            place += 1
-    statement = "".join(left).strip(SPACE)
+            left, end = sign, place + 1
+        yield left, inside
+        before, place = left, end
+
+
+def without_contents(text, escapes):
+    statement = "".join(left for left, _ in pieces(text, escapes)).strip(SPACE)
     statement = statement.removesuffix(";").rstrip(SPACE)
     if ";" in statement:
         raise Refused("a message has more than one statement")

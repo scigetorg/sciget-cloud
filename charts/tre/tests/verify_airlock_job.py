@@ -33,7 +33,7 @@ import safe
 import yaml
 from docker_postgres import clean_up, docker
 from test_tre_hub_files import FILES
-from tre_render import VALID_VALUES, render
+from tre_render import AIRLOCK, VALID_VALUES, render
 from verify_airlock_frame import BUSYBOX, VERSIONS, cluster, expect_refused, logins_of, made_by_others, pod, probe, quota_of, start, within
 
 sys.path.insert(0, str(FILES))
@@ -1009,7 +1009,7 @@ def verify(image, cilium, archive, session):
     def rendered(session_image):
         # The nodeSelector is a part of the pod as well.
         values = VALID_VALUES | {
-            "image": session_image, "airlock": {"enabled": True, "drain": True, "run": {"maxSeconds": SECONDS, "resources": RESOURCES}},
+            "image": session_image, "airlock": AIRLOCK | {"drain": True, "run": {"maxSeconds": SECONDS, "resources": RESOURCES}},
             "session": {"nodeSelector": {"kubernetes.io/os": "linux"}}, "dataClassification": "synthetic-and-open-only", "postgres": {"testFixture": True},
         }  # fmt: skip
         # Without cert-manager, the hub and the records.

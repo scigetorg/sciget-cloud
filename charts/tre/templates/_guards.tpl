@@ -180,7 +180,7 @@ quotes around a text that it would read as one of these itself, so this finds th
   "identityProvider.podLabels" "map" "identityProvider.scope" "slice" "ingress" "map" "tls" "map"
   "session.nodeSelector" "map" "session.gateway.resources" "map" "session.desktop.resources" "map"
   "session.database" "map" "postgres.resources" "map" "postgres.testFixture" "bool" "useExistingSecrets" "bool"
-  "airlock" "map" "airlock.enabled" "bool" "airlock.drain" "bool" "airlock.run.resources" "map" -}}
+  "airlock" "map" "airlock.enabled" "bool" "airlock.drain" "bool" "airlock.domain" "string" "airlock.reviewers" "slice" "airlock.run.resources" "map" -}}
 {{- if not (kindIs $kind (include "tre.valueAt" (dict "values" $v "path" $path) | fromJson).value) -}}
 {{- fail (printf "charts/tre: %s must be set, as a %s" $path $kind) -}}
 {{- end -}}
@@ -348,7 +348,7 @@ files/postgres/postgresql.conf. */}}
 {{- end -}}
 
 {{/* docs/tre-airlock.md, "Guards". Its other values come with the unit that uses them. */}}
-{{- with omit $v.airlock "enabled" "drain" "dataSize" "backupSize" "run" -}}
+{{- with omit $v.airlock "enabled" "drain" "domain" "reviewers" "dataSize" "backupSize" "run" -}}
 {{- fail (printf "charts/tre: airlock has keys that this version of the chart does not know: %s" (keys . | sortAlpha | join ", ")) -}}
 {{- end -}}
 {{- with omit $v.airlock.run "maxSeconds" "resources" -}}
@@ -379,6 +379,31 @@ files/postgres/postgresql.conf. */}}
 {{- if not (semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version) -}}
 {{- fail (printf "charts/tre: airlock.enabled requires Kubernetes 1.30 or later (got %s)" .Capabilities.KubeVersion.Version) -}}
 {{- end -}}
+{{- $domain := $v.airlock.domain -}}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$" $domain) -}}
+{{- fail (printf "charts/tre: airlock.domain must be set, as a lower-case host name (got %q)" $domain) -}}
+{{- end -}}
+{{- if eq $domain $v.existingHubHost -}}
+{{- fail (printf "charts/tre: airlock.domain must differ from the existing hub's host (both are %q)" $domain) -}}
+{{- end -}}
+{{- /* Browsers count both as one site, and the first label tells them apart. */ -}}
+{{- $label := splitList "." $domain | first -}}
+{{- $rest := trimPrefix $label $domain -}}
+{{- $hubLabel := splitList "." $v.domain | first -}}
+{{- if or (not $label) (eq $label $hubLabel) (ne $rest (trimPrefix $hubLabel $v.domain)) (not (hasPrefix "." $rest)) -}}
+{{- fail (printf "charts/tre: airlock.domain must be a sibling of domain: the same but for the first label, which must be another one (got %q beside %q)" $domain $v.domain) -}}
+{{- end -}}
+{{- if not $v.airlock.reviewers -}}
+{{- fail "charts/tre: airlock.reviewers must list at least one user" -}}
+{{- end -}}
+{{- range $user := $v.airlock.reviewers -}}
+{{- if not (and (kindIs "string" $user) (has $user $v.allowedUsers)) -}}
+{{- fail (printf "charts/tre: airlock.reviewers entry %q is not in allowedUsers" (toString $user)) -}}
+{{- end -}}
+{{- end -}}
+{{- if ne (len $v.airlock.reviewers) (len (uniq $v.airlock.reviewers)) -}}
+{{- fail "charts/tre: airlock.reviewers has an entry twice" -}}
+{{- end -}}
 {{- $records := include "tre.mib" $v.airlock.dataSize | int -}}
 {{- if lt $records 20480 -}}
 {{- fail "charts/tre: airlock.dataSize must be at least 20Gi" -}}
@@ -394,7 +419,7 @@ files/postgres/postgresql.conf. */}}
 {{- if not $v.useExistingSecrets -}}
 {{- $required := list "oauthClientId" "oauthClientSecret" "proxyAuthToken" "gateApiToken" "postgresSuperuserPassword" "postgresOwnerPassword" "postgresBrokerPassword" -}}
 {{- if $v.airlock.enabled -}}
-{{- $required = concat $required (list "airlockControllerPassword" "airlockWebPassword" "airlockBackupPassword" "postgresAirlockPassword") -}}
+{{- $required = concat $required (list "airlockControllerPassword" "airlockWebPassword" "airlockBackupPassword" "postgresAirlockPassword" "airlockApiToken") -}}
 {{- end -}}
 {{- range $key := $required -}}
 {{- if not (get $v.secrets $key) -}}

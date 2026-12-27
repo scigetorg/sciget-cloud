@@ -19,6 +19,7 @@ spec:
   ingress:
     - fromEndpoints:
         - matchLabels: { app: airlock-controller }
+        - matchLabels: { app: airlock-web }
         - matchLabels: { app: airlock-backup }
       toPorts:
         - ports: [{ port: "5432", protocol: TCP }]
@@ -54,6 +55,7 @@ stringData:
   web-password: {{ include "tre.json" $s.airlockWebPassword }}
   backup-password: {{ include "tre.json" $s.airlockBackupPassword }}
   postgres-airlock-password: {{ include "tre.json" $s.postgresAirlockPassword }}
+  airlock-api-token: {{ include "tre.json" $s.airlockApiToken }}
 {{- end }}
 ---
 apiVersion: v1

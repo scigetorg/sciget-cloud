@@ -68,9 +68,14 @@ and later ",type:str]", and all of this is one line. JSON can write the comma as
 {{- if $pod }}{{ $_ := set $jupyterhub $name (ternary (dict "chp" $pod) $pod (eq $name "proxy")) }}{{ end -}}
 {{- end -}}
 {{- with $tre.cull }}{{ $_ := set $jupyterhub "cull" (pick . "timeout" "every" "maxAge") }}{{ end -}}
+{{- $domain := default (printf "tre.%s" $hubHost) $tre.domain -}}
+{{- $airlock := $tre.airlock -}}
+{{- if and (default dict $airlock).enabled (not $airlock.domain) -}}
+{{- $airlock = merge (dict "domain" (regexReplaceAll "^[^.]*" $domain "tre-airlock")) (omit $airlock "domain") -}}
+{{- end -}}
 {{- $conf := dict
   "cni" (default "standard" (.Values.network).cni)
-  "domain" (default (printf "tre.%s" $hubHost) $tre.domain)
+  "domain" $domain
   "existingHubHost" $hubHost
   "email" .Values.email
   "allowedUsers" (default list $tre.allowedUsers)
@@ -87,7 +92,7 @@ and later ",type:str]", and all of this is one line. JSON can write the comma as
   "postgres" (pick (default dict $tre.postgres) "image" "dataSize" "tempSize" "auditSize" "resources" "testFixture")
   "ingress" (pick (default dict $tre.ingress) "className" "controllerNamespace")
   "tls" (pick (default dict $tre.tls) "acmeServer")
-  "airlock" $tre.airlock
+  "airlock" $airlock
   "jupyterhub" $jupyterhub -}}
 {{- if or $value (kindIs "string" $value) }}{{ $_ := set $conf $name $value }}{{ end -}}
 {{- end -}}
@@ -112,7 +117,7 @@ sources: {{ include "TreJson" (list $config $chart) }}
   "tre.domain" "string" "tre.image" "string" "tre.storageClassName" "string" "tre.dataClassification" "string"
   "tre.allowedUsers" "slice" "tre.nodeSelector" "map" "tre.session" "map" "tre.ingress" "map" "tre.tls" "map"
   "tre.cull" "map" "tre.postgres" "map" "tre.postgres.testFixture" "bool"
-  "tre.airlock" "map" "tre.airlock.enabled" "bool" "tre.airlock.drain" "bool" "tre.airlock.dataSize" "string" "tre.airlock.backupSize" "string"
+  "tre.airlock" "map" "tre.airlock.enabled" "bool" "tre.airlock.drain" "bool" "tre.airlock.domain" "string" "tre.airlock.reviewers" "slice" "tre.airlock.dataSize" "string" "tre.airlock.backupSize" "string"
   "tre.airlock.run" "map" "tre.airlock.run.resources" "map" "tre.airlock.run.resources.requests" "map" "tre.airlock.run.resources.limits" "map"
   "tre.identityProvider" "map" "tre.identityProvider.authorizeUrl" "string"
   "tre.hub" "map" "tre.hub.nodeSelector" "map" "tre.hub.storage" "string"
@@ -122,7 +127,7 @@ sources: {{ include "TreJson" (list $config $chart) }}
 {{- $run := default dict $airlock.run -}}
 {{- $resources := default dict $run.resources -}}
 {{- range $path, $rest := dict
-  "airlock" (omit $airlock "enabled" "drain" "dataSize" "backupSize" "run")
+  "airlock" (omit $airlock "enabled" "drain" "domain" "reviewers" "dataSize" "backupSize" "run")
   "airlock.run" (omit $run "maxSeconds" "resources")
   "airlock.run.resources" (omit $resources "requests" "limits")
   "airlock.run.resources.requests" (omit (default dict $resources.requests) "cpu" "memory" "ephemeral-storage")

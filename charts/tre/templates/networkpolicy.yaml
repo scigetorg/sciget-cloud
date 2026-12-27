@@ -114,6 +114,11 @@ spec:
     - fromEndpoints:
         - matchLabels: { app: jupyterhub, component: proxy }
         - matchLabels: { app: tre-gate }
+        {{- if .Values.airlock.enabled }}
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: tre-airlock
+            app: airlock-web
+        {{- end }}
       toPorts:
         - ports: [{ port: "8081", protocol: TCP }]
   egress:

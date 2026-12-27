@@ -30,8 +30,8 @@ from leaks import FORMS, MARKER, has, measured, run_apart, without
 
 HERE = pathlib.Path(__file__).resolve().parent
 # The scripts of docs/tre-airlock.md that see runs, and what they share.
-SCRIPTS = ("airlock_controller_cases.py", "airlock_records_cases.py", "airlock_run_cases.py", "docker_airlock.py", "docker_postgres.py", "live_airlock.py", "verify_airlock_controller.py",
-           "verify_airlock_frame.py", "verify_airlock_job.py", "verify_airlock_records.py", "verify_airlock_tre_db.py")  # fmt: skip
+SCRIPTS = ("airlock_controller_cases.py", "airlock_page_cases.py", "airlock_page_world.py", "airlock_records_cases.py", "airlock_run_cases.py", "docker_airlock.py", "docker_postgres.py", "live_airlock.py", "live_page.py",
+           "verify_airlock_controller.py", "verify_airlock_frame.py", "verify_airlock_job.py", "verify_airlock_page.py", "verify_airlock_records.py", "verify_airlock_tre_db.py")  # fmt: skip
 
 
 class DatabaseError(Exception):
@@ -320,7 +320,7 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
 
     def test_the_lint_sees_each_script(self):
         """A new script of the airlock is on the list."""
-        there = {path.name for pattern in ("verify_airlock_*.py", "airlock_*_cases.py", "live_airlock.py") for path in HERE.glob(pattern)}
+        there = {path.name for pattern in ("verify_airlock_*.py", "airlock_*_cases.py", "airlock_*_world.py", "live_airlock.py", "live_page.py") for path in HERE.glob(pattern)}
         self.assertEqual(there, set(SCRIPTS) - {"docker_airlock.py", "docker_postgres.py"})
 
 
