@@ -22,7 +22,8 @@ catalog_growth=64
 # In MiB above the base. A cleanup that leaves as much has not given the space back: it may leave up to
 # 256 KiB in each of the 11 tables and of their 30 indexes, see shared_catalogs.
 catalog_left=12
-# In seconds. The longest pause between two tries of a cleanup, and how long each script may take.
+# In seconds. The longest pause between two tries of a cleanup, and how long the script that ends the
+# sessions may take. The cleanup has a limit for each of its statements, see reclaim_catalogs.sql.
 catalog_pause=60
 sql_limit=10
 hba=/etc/tre-postgres/pg_hba.conf
@@ -74,9 +75,9 @@ pass_stderr_on() {
   done
 }
 
-# Runs a file as the superuser and prints its output and errors.
+# Runs a file as the superuser, for at most this many seconds, and prints its output and errors.
 run_sql() {
-  timeout --kill-after=1 "$sql_limit" psql --no-psqlrc --quiet --tuples-only --no-align --set=ON_ERROR_STOP=1 \
+  timeout --kill-after=1 "$2" psql --no-psqlrc --quiet --tuples-only --no-align --set=ON_ERROR_STOP=1 \
     --host=/var/run/postgresql --username=postgres --dbname=tre --file="$scripts/$1" 2>&1
 }
 
@@ -178,7 +179,7 @@ watch_catalogs() {
     pg_isready --quiet --host=/var/run/postgresql || continue
     # Also at a start, when none is connected: this disables the roles, and the cleanup then takes the settings
     # away that they had made. Or these would be in the base, and more with each restart.
-    if ! answer=$(run_sql end_sessions.sql); then
+    if ! answer=$(run_sql end_sessions.sql "$sql_limit"); then
       say "$why, and the research sessions could not all be ended, trying again: ${answer//$'\n'/ }"
       continue
     fi
@@ -190,7 +191,11 @@ watch_catalogs() {
     fi
     ended="$why. Ended every research session, $answer roles."
     # The script fails when it finds that it had to leave old versions. Beyond that, the size decides.
-    if ! answer=$(run_sql reclaim_catalogs.sql); then :
+    # This limit is more than all statements may take together. It is for a server that does not answer.
+    measure_catalogs || size=0
+    [ -n "$opened" ] || [ "$pause" -gt 1 ] ||
+      echo "no research session can log in until the shared catalogs are cleaned up. They have $size MiB now" >&2
+    if ! answer=$(run_sql reclaim_catalogs.sql $((600 + 4 * size))); then :
     elif ! measure_catalogs; then answer="their size cannot be read"
     elif [ -n "$base" ] && [ $((size - base)) -ge "$catalog_left" ]; then
       answer="$size MiB are left, with a base of $base MiB"

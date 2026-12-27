@@ -905,6 +905,22 @@ the container logs `research sessions can log in`, with the base. The owner and 
 log in all the time. If `pg_hba.conf` is the one of an earlier chart, which can happen for
 a moment during an upgrade, the container does not start Postgres.
 
+**How long a start takes** depends on what the catalogs have to give back. The pod log has
+that size when the cleanup begins (`no research session can log in until the shared
+catalogs are cleaned up. They have ... MiB now`). Measured after a kill, from the start of
+the container until sessions could log in, the recovery of Postgres included:
+
+| Catalogs before the cleanup | 8 CPUs | 0.15 of a CPU |
+|---|---|---|
+| 1 MiB | 3 s | 17 s |
+| About 110 MiB, a session that passed the limit | 5 s | 9 s |
+| More than 300 MiB, old versions of settings | 19 s | 35 s |
+
+The cleanup itself took 1 to 12 s, and 2 to 19 s on the slowed container. Each of these
+starts succeeded at the first try. A slow disk was not measured. A statement may take one
+second for each MiB, so by calculation a disk that reads and writes a few MiB in a second
+is enough. The owner and the hub can log in meanwhile.
+
 **So a restart of the database ends all research sessions,** also those that did nothing,
 and disables their roles. Researchers stop their sessions and start them again.
 
@@ -923,9 +939,12 @@ At a start, and when the limit is passed, the container:
    an estimate, so a success does not mean that no old version is left.
    A rewrite needs free space for the rows in use, their indexes and the write-ahead log,
    beside the old files.
+   Each table and each index has its own statement, small ones first, with its own limit of
+   8 seconds and one more for each MiB. So no limit covers the whole cleanup, and a try that
+   fails keeps what it has done: the next one goes on with what is still large.
    A login can wait meanwhile: for up to two seconds while a `VACUUM FULL` or a `REINDEX`
-   waits for its lock, and then until that table or index is rebuilt. Both together take at
-   most eight seconds for each. Measured under constant logins, the slowest `REINDEX` took
+   waits for its lock, and then until that table or index is rebuilt, at most until the
+   limit of that statement. Measured under constant logins, the slowest `REINDEX` took
    0.16 seconds. A `VACUUM FULL` of every catalog in turn, of the usual size, made no login take
    longer than 0.14 seconds.
 3. measures at once. At a start, that is the base. Later, the cleanup has succeeded only if
@@ -993,7 +1012,8 @@ command below.
 | `No space left on device` | Enlarge `tre.postgres.dataSize` |
 | `their size cannot be read` | The script worked. Look at the data volume |
 | `the list of the shared catalogs is not whole` | Restart the pod. If that does not help, look at the ConfigMap `tre-postgres-scripts` |
-| No reason at all | The cleanup took longer than ten seconds. Look at the load of the database |
+| `canceling statement due to statement timeout` | One table or index took longer than 8 seconds and one for each MiB. The next try goes on from there. If it comes again, look at the load of the database and at the disk |
+| No reason at all | The cleanup got no answer for ten minutes and more. Look at the load of the database |
 
 If the log repeats `Postgres did not load the rule for them`, the cleanup has succeeded and
 only the rule is missing. The container tries that again every second. Ask Postgres for the
@@ -1071,9 +1091,9 @@ base, and a session that you start in the hub can run `SELECT 1` in the database
 
 | Statement of a session | Rows in use that it leaves | After the next cleanup |
 |---|---|---|
-| `ALTER ROLE CURRENT_USER SET ...` | Five rows, one for all databases and one for each. All together less than 64 MiB, or the limit is passed | Gone: step 2 resets the settings, before it measures |
-| `ALTER ROLE CURRENT_USER PASSWORD ...` | One value, with the same limit | Gone from 1,000 characters on: step 1 removes such a password |
-| `GRANT` and `REVOKE` on a database or a parameter | None. The row of the database stays as large as it is, and those of a parameter are rolled back | |
+| `ALTER ROLE CURRENT_USER SET ...`, in `pg_db_role_setting` | Five rows, one for all databases and one for each. All together less than 64 MiB, or the limit is passed | Gone: step 2 resets the settings, before it measures |
+| `ALTER ROLE CURRENT_USER PASSWORD ...`, in `pg_authid` | One value, with the same limit | Gone from 1,000 characters on: step 1 removes such a password |
+| `GRANT` and `REVOKE` on a database (`pg_database`) or a parameter (`pg_parameter_acl`) | None. The row of the database stays as large as it is, and those of a parameter are rolled back | |
 
 So about 2 KiB for each role are left, until the hub drops the role. Measured, a session
 left 18 MiB of settings before a restart, and the base after it did not have them. **The base
@@ -1115,10 +1135,12 @@ These cases take more:
 - **A session that starts during the cleanup** is not ended by it, because the sessions
   end first. What it writes until the cleanup is done counts as growth, and from 12 MiB on
   the cleanup has failed. The same holds for a login that Postgres let in just before, which can
-  appear up to 36 minutes later on a disabled role. Cleanups took up to 1.7 seconds here.
-  The container waits for ten, and then the try has failed. At 110 MiB/s, ten seconds make
-  about 1.1 GiB. This stops only the client. The server has its own limit, eight seconds
-  for each statement, so a `REINDEX` that began late can run on after the client is gone.
+  appear up to 36 minutes later on a disabled role. The cleanup therefore ends the
+  connections of all session roles again before each of its statements, so such a login can
+  write for as long as one statement takes. Whole cleanups after 64 MiB took up to 1.7
+  seconds here. At 110 MiB/s that makes about 190 MiB. On a loaded server a statement can take
+  longer, up to its limit, and the writer is slower too. Each such login has one try, and
+  there are at most as many as Postgres admits connections.
 - **While the cleanup fails,** it is tried again after 1, 2, 4 and so on up to 60 seconds,
   and the sessions end every second in between. A session that starts then has about a
   second, which is about 110 MiB at 110 MiB/s, and each second allows it again. Each of

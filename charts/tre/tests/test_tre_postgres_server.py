@@ -188,7 +188,7 @@ class ServerTest(unittest.TestCase):
         does.write_text(f'echo {base} > "$STATE/given-back"; mv "$STATE/given-back" "$STATE/catalogs"\n')
         process = self.start()
         # The last ones: a look that an earlier run had begun can still end meanwhile.
-        self.assertEqual(self.wait_until_open()[-3:], ["end_sessions.sql", "reclaim_catalogs.sql", "du"])
+        self.assertEqual(self.wait_until_open()[-4:], ["end_sessions.sql", "du", "reclaim_catalogs.sql", "du"])
         does.unlink()
         self.look()
         self.assertEqual(self.ran(), ["end_sessions.sql", "reclaim_catalogs.sql"])
@@ -267,9 +267,9 @@ class ServerTest(unittest.TestCase):
         (self.state / "next").write_text(f"{mib}\t/var/lib/postgresql/data/pgdata/global\n")
         (self.state / "next").rename(self.state / "catalogs")
 
-    def look(self, times=4):
-        """The first may have begun before now. The second can lead to a cleanup, and the third is then the
-        one just after it. When the fourth begins, all that is done."""
+    def look(self, times=5):
+        """The first may have begun before now. The second can lead to a cleanup, and the next two are then
+        the ones just before and after it. When the fifth begins, all that is done."""
         looks = self.state / "looks"
         target = (len(looks.read_text()) if looks.exists() else 0) + times
         for _ in range(200):
@@ -492,13 +492,23 @@ class ServerTest(unittest.TestCase):
                 self.assertEqual(("open" in self.steps(), self.signals()), (False, ["started"]))
                 (self.state / "reclaim_catalogs.sql-does").write_text('echo 40 > "$STATE/given-back"; mv "$STATE/given-back" "$STATE/catalogs"\n')
                 (self.state / "reclaim_catalogs.sql-fails").unlink()
-                self.assertEqual(self.wait_until_open()[-3:], ["end_sessions.sql", "reclaim_catalogs.sql", "du"])
+                self.assertEqual(self.wait_until_open()[-4:], ["end_sessions.sql", "du", "reclaim_catalogs.sql", "du"])
                 self.look()
                 self.assertEqual(self.steps().count("open"), 1)
                 errors = self.stop(process)
                 self.assertIn("the database has started, and the shared catalogs are cleaned up first. Ended every research session, 2 roles."
                               " The cleanup failed. It is tried again in 1 s, and they end every second until then: ERROR: reclaim_catalogs.sql", errors)  # fmt: skip
                 self.assertIn("research sessions can log in. The base of the shared catalogs is 40 MiB\n", errors)
+                self.assertEqual(errors.count(f"no research session can log in until the shared catalogs are cleaned up. They have {size} MiB now\n"), 1)
+
+    def test_a_long_cleanup_is_not_cut_off(self):
+        """Or a start with large catalogs would try the same again and again, and never let a session in."""
+        (self.state / "reclaim_catalogs.sql-does").write_text(f'/usr/bin/sleep {constant("sql_limit") + 2}; echo 1 > "$STATE/catalogs"\n')
+        self.set_size(300)
+        process = self.start()
+        self.wait_until_open()
+        self.look()
+        self.assertNotIn("The cleanup failed", self.stop(process))
 
     def test_a_start_after_a_kill_during_a_cleanup(self):
         """Nothing is remembered: the next start does the whole cleanup, whatever the size is."""

@@ -1186,6 +1186,25 @@ def start_again(server, hub_image, psql, cleanups, bases):
     base = next_base(opened)
     yield f"after a kill during a cleanup, the next start does a whole one: {base} MiB", killed and base == kept
 
+    # Several times the limit, from a transaction that did not end, and little processor time to clean it up.
+    grow = f"DO $$ BEGIN PERFORM {value}; FOR n IN 1..90 LOOP ALTER ROLE kept_1 SET search_path FROM CURRENT; END LOOP; PERFORM pg_sleep(60); END $$"
+    bloat = subprocess.Popen(["docker", "exec", server.name, "psql", "-qU", "postgres", "-d", "tre", "-c", grow], stderr=subprocess.DEVNULL)
+    size = lambda: int(docker("exec", server.name, "du", "-sm", "--apparent-size", f"{DATA}/global").split()[0])  # noqa: E731
+    large = wait_for(lambda: size() > 300, 60)
+    docker("kill", server.name)
+    bloat.wait()
+    opened, failed = len(bases()), len(cleanups(failed=True))
+    docker("update", "--cpus", "0.15", server.name)
+    began = time.monotonic()
+    docker("start", server.name)
+    base = bases()[-1] if wait_for(lambda: len(bases()) == opened + 1, 300) else None
+    took = time.monotonic() - began
+    # All of them again. With 0 it would change nothing.
+    docker("update", "--cpus", docker("info", "-f", "{{.NCPU}}").strip(), server.name)
+    found = re.findall(r"until the shared catalogs are cleaned up. They have (\d+) MiB now", docker("logs", server.name))
+    yield f"a start with {found[-1]} MiB and little processor time cleans up at the first try: {base} MiB after {took:.0f} s", (
+        large and int(found[-1]) > 290 and base == kept and len(cleanups(failed=True)) == failed)  # fmt: skip
+
     # As when the pod has the scripts of this chart, and still the rules of the one before.
     rules.write_text(right[rules].replace("include_if_exists /var/run/postgresql/pg_hba_sessions.conf", right[rule].splitlines()[-1]))
     docker("stop", server.name)
@@ -1197,10 +1216,19 @@ def start_again(server, hub_image, psql, cleanups, bases):
     docker("start", server.name)
     wait_until_ready(server.name)
     next_base(opened + 1)
+    # The image has neither ps nor kill, but bash has. The watch is the only child of the script that runs it too.
+    docker("exec", server.name, "bash", "-c", "for p in /proc/[0-9]*; do [[ $(tr '\\0' ' ' 2>/dev/null < $p/cmdline) == *server.sh* ]] || continue;"
+           " read -r _ _ _ parent _ < $p/stat && [ $parent = 1 ] && kill -KILL ${p#/proc/} && exit; done; exit 1")  # fmt: skip
+    status = docker("wait", server.name, timeout=60).strip()
+    yield f"when the watch over the catalogs dies, the server stops: status {status}", (
+        status == "1" and "stopping: the watch over the shared catalogs ended with status 137" in docker("logs", "--tail", "20", server.name))  # fmt: skip
+    docker("start", server.name)
+    wait_until_ready(server.name)
+    next_base(opened + 2)
     psql("; ".join(f"DROP ROLE kept_{n}" for n in range(1, 6)))
     docker("restart", server.name)
     wait_until_ready(server.name)
-    base = next_base(opened + 2)
+    base = next_base(opened + 3)
     yield f"when that is dropped, the next start has a small base again: {base} MiB", base and base <= 2
 
 
