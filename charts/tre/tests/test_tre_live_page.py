@@ -4,12 +4,12 @@ Its page is the model in fake_page.py. Here each check of live_page.py is shown 
 is on record, breaks the contract in one place. verify_airlock_controller.py runs the same against the real page.
 """
 import base64
-import dataclasses
 import datetime
 import itertools
 import json
 import re
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -24,7 +24,7 @@ import live_page
 import test_tre_live_airlock as whole
 from fake_cluster import USER
 from fake_page import COOKIES, HOUR, REVIEWER, SECOND_REVIEWER
-from test_tre_live_airlock import ends, in_each_pass, in_the_log, instead
+from test_tre_live_airlock import in_the_log, instead
 
 LOOKS, TOLD, VIEWS = live_page.LOOKS, live_page.TOLD, live_page.VIEWS
 
@@ -696,6 +696,10 @@ class LivePageTest(whole.Base):
         self.assertEqual(people.has_too_much("reviewer", live_page.Answer(200, None, section(good))), [])
         for text in (section(good + "<td>10:41</td>"), section(good + "<td>10:41:00</td>"), section(good + form("0b" * 32)), section(good + "0a" * 32), section(good + "<td>x.csv 3</td>"), section(good) + good):
             self.assertNotEqual(people.has_too_much("reviewer", live_page.Answer(200, None, text)), [], text)
+        # What is on record is looked for before those are left out: here the output has the time that the list may show.
+        people.outputs = {"an export": {"rows-7.csv": b"until,2030-01-31 10:41:00.5 UTC\n"}}
+        self.assertEqual(people.has_too_much("reviewer", live_page.Answer(200, None, section(good))), ["a value of an output"])
+        people.outputs = {}
         # A requester has no such section.
         self.assertNotEqual(people.has_too_much("requester", live_page.Answer(200, None, section(good).replace(name("status 1"), ""))), [])
 
@@ -770,6 +774,19 @@ class LivePageTest(whole.Base):
         # The same for the page, whose pod can be another one by now.
         status, lines, _ = self.check(in_the_log("page_log", lambda found: found[:1] + found[2:]))
         self.assertEqual((status, [line for line in lines if line.startswith("FAIL")], len([line for line in lines if line.startswith("NOT SHOWN") and whole.NO_LOGIN.format("the page") in line])), (1, [], 1))
+
+    def test_the_log_of_the_ingress_is_read_from_the_first_login_on(self):
+        """That is before the first export: 2 seconds here, and more than the second that is added for the clocks."""
+        real = live_page.People.check_logins
+
+        def check_logins(*given):
+            passed = real(*given)
+            threading.Event().wait(2)
+            return passed
+
+        with mock.patch.object(live_page.People, "check_logins", check_logins), mock.patch.object(live_airlock, "CLOCKS", 1):
+            status, lines, _ = self.check(lambda _: None)
+        self.assertEqual((status, [line for line in lines if line.startswith(("FAIL", "NOT SHOWN"))]), (0, []))
 
     def test_a_login_in_a_log_that_is_gone_when_it_is_read_again(self):
         """Each time that a log is read counts. No request with a login comes after it."""
