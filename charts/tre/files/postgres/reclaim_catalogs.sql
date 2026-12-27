@@ -1,5 +1,7 @@
--- Give back the space that ended sessions took in the shared catalogs. server.sh
--- runs this after end_sessions.sql. It is safe at any other time too.
+-- Give back the space that ended sessions took in the shared catalogs that they can
+-- write to. server.sh runs this after end_sessions.sql. It is safe at any other time too.
+-- It fails when old versions stay.
+\set catalogs `cut -d' ' -f1 /opt/tre-postgres/session_catalogs | paste -sd,`
 SET client_min_messages = error;
 SET statement_timeout = '8s';
 -- Longer than deadlock_timeout, after which an autovacuum makes way. No longer,
@@ -16,18 +18,20 @@ FROM pg_db_role_setting JOIN pg_roles AS role ON role.oid = setrole
 LEFT JOIN pg_database AS base ON base.oid = setdatabase
 WHERE starts_with(rolname, 'tre_s_') AND NOT rolcanlogin
   AND EXISTS (SELECT FROM unnest(setconfig) AS setting WHERE NOT starts_with(setting, 'temp_file_limit=')) \gexec
-VACUUM pg_db_role_setting, pg_authid;
 -- VACUUM keeps each old version that an open transaction may still see, also of another
--- database. It is no error, so print who has the oldest. server.sh looks at the size.
+-- database. So print who has the oldest: by its snapshot, or by what it has written.
 SELECT format('Old versions may be kept for pid %s (%s), at work since %s', pid, coalesce(usename, backend_type), xact_start::timestamptz(0))
-FROM pg_stat_activity WHERE backend_xmin IS NOT NULL AND pid <> pg_backend_pid() ORDER BY age(backend_xmin) DESC LIMIT 3;
--- Nor does it shorten a table with a row in use on its last page, which is where a small
--- change leaves it. Not while old versions are kept, because this would copy them.
-SELECT format('VACUUM FULL %s', main.oid::regclass) FROM pg_class AS main JOIN pg_class AS toast ON toast.oid = main.reltoastrelid
-WHERE main.oid IN ('pg_db_role_setting'::regclass, 'pg_authid'::regclass)
-  AND pg_relation_size(main.oid) + pg_relation_size(toast.oid) > 1048576
-  AND pg_stat_get_dead_tuples(main.oid) + pg_stat_get_dead_tuples(toast.oid) = 0 \gexec
--- VACUUM does not make an index smaller.
-SELECT format('REINDEX INDEX %s', indexrelid::regclass) FROM pg_class JOIN pg_index ON indrelid IN (pg_class.oid, reltoastrelid)
-WHERE pg_class.oid IN ('pg_db_role_setting'::regclass, 'pg_authid'::regclass)
-  AND pg_relation_size(indexrelid) > 1048576 \gexec
+FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND (backend_xmin IS NOT NULL OR backend_xid IS NOT NULL)
+ORDER BY greatest(age(backend_xmin), age(backend_xid)) DESC, xact_start LIMIT 3;
+SELECT format('VACUUM %s', string_agg(oid::regclass::text, ', ')) FROM pg_class WHERE oid IN (:catalogs) AND relkind = 'r' \gexec
+-- VACUUM does not shorten a table with a row in use on its last page, which is where a small
+-- change leaves it. It is no error either when it keeps old versions. Then this is one,
+-- because a rewrite would copy them.
+SELECT format(CASE WHEN dead > 0 THEN 'DO $$ BEGIN RAISE EXCEPTION ''%s has %s old versions that an open transaction may still see''; END $$'
+  ELSE 'VACUUM FULL %s' END, name, dead)
+FROM (SELECT main.oid::regclass AS name, pg_stat_get_dead_tuples(main.oid) + pg_stat_get_dead_tuples(toast.oid) AS dead
+  FROM pg_class AS main JOIN pg_class AS toast ON toast.oid = main.reltoastrelid
+  WHERE main.oid IN (:catalogs) AND pg_relation_size(main.oid) + pg_relation_size(toast.oid) > 1048576) AS large \gexec
+-- Nor does VACUUM make an index smaller.
+SELECT format('REINDEX INDEX %s', oid::regclass) FROM pg_class
+WHERE oid IN (:catalogs) AND relkind = 'i' AND pg_relation_size(oid) > 1048576 \gexec

@@ -817,6 +817,9 @@ needs no new value and no migration. It restarts the database once. Tell the
 researchers that a transaction that stays open for longer than `statementTimeout` now
 ends with its connection.
 
+- The first start does a cleanup of the shared catalogs, because there is no saved base
+  yet, and disables the roles of all sessions. Researchers stop their sessions and start
+  them again.
 - The volume for temporary files was mounted as a whole before, and now two of its
   directories are. The bootstrap makes them, after it has removed the temporary files
   and the queue of `NOTIFY` that a crash left. So the upgrade also works when these had
@@ -832,6 +835,7 @@ also from a full volume. Only a chart whose bootstrap makes `pg_notify` on that 
 cannot start on a full one: replace the volume first, as described above. The event trigger stays, and so does the right of the hub to
 list the temporary files. Neither has an effect on the earlier chart, nor has the file
 `tre-catalog-base` on the data volume. If this chart comes back, growth meanwhile counts, from the base that was last saved.
+A chart from before the list of catalogs reads the file too, but not that a cleanup is due.
 
 **Before a rollback to a chart without this volume**, restore values that it
 accepts, or it does not render:
@@ -866,7 +870,7 @@ A session may write no row, no temporary file and no notification there. What is
 
 | What | Bound |
 |---|---|
-| Old versions of its own role and settings in the shared catalogs (`global/`) | All sessions end when it has grown by 64 MiB, see below |
+| Old versions of its own role and settings, and rows of a refused `GRANT ... ON PARAMETER`, in three shared catalogs (`global/`) | All sessions end when they have grown by 64 MiB, see below |
 | Write-ahead log of these changes (`pg_wal/`) | No hard one. Postgres aims at `max_wal_size`, 1 GB. Measured, 45 seconds of small changes without a pause took it to 1.0 GiB |
 | The number of each transaction (`pg_subtrans/`, `pg_xact/`) | 4 bytes for each since the oldest one that is still open, and 2 bits for each until Postgres has frozen the tables. Measured, four connections made 37,000 in a second. At that rate the 31 minutes that a transaction can stay open make 69 million, which is about 279 MiB by calculation: 263 MiB in `pg_subtrans/` and 16 MiB in `pg_xact/`. The audit log grew four times as fast |
 
@@ -874,38 +878,63 @@ Postgres lets a role change its own settings and password and has no privilege,
 trigger or setting against it. Each change writes the whole row again. The old version
 stays until Postgres vacuums the table and, if the change was committed, until every
 transaction from before it has ended. A change that is rolled back takes the same space.
+A session has no right to grant a parameter, but Postgres writes a row for each name in the
+statement before it refuses. Measured, 100,000 names in one statement took 18 MiB.
 
 **So the database ends every research session when the catalogs have grown by 64 MiB.**
-The database container measures `global/` every second, against a base: the smallest size
-so far. The base never goes up. It keeps the base in the file `tre-catalog-base` on the data
-volume, so a restart does not forget growth. Without that file, the size at the start is
-the base. Only the base is kept, not that a cleanup is due. After a restart, a cleanup is
-due again only if the size is still 64 MiB above the base. One that failed half-way, with
-the `VACUUM` done and a `REINDEX` not, is then not repeated if the `VACUUM` gave enough
-back. A session in normal use adds less than 1 KiB. When the limit is passed, the container:
+The database container measures them every second: `pg_authid`, `pg_db_role_setting` and
+`pg_parameter_acl`, with their TOAST tables and indexes. The file
+`files/postgres/session_catalogs` lists them, for the measurement and for the cleanup.
+A session was seen to write to no other shared catalog.
+
+It measures against a base, the smallest size so far. It keeps the base, and whether a
+cleanup is due, in the file `tre-catalog-base` on the data volume, and replaces that file
+as a whole. So a restart forgets neither growth nor a cleanup. The base goes up only when
+an operator accepts a new one, see below. A session in normal use adds less than 1 KiB.
+
+**Without a base that it can trust, the container does a cleanup before anything else,**
+which ends all sessions. What is left then is the base. This happens when the file is
+missing or is not whole: at the first start with this chart on a volume from before it,
+and after a base that could not be saved, because the container then removes the file.
+If it can neither save nor remove it, a cleanup is due until it can. A new cluster starts
+with a base of 1 MiB.
+
+When the limit is passed, the container:
 
 1. ends the connections of all session roles and disables these roles, whoever made the
    catalogs grow. The owner, the hub and a running load are not touched. If a connection
    or a role that can log in is left, or anything else fails, it logs the error and tries
    again after a second, until it has succeeded.
 2. resets the settings of the disabled roles, except their limit for temporary files,
-   and gives the space back with `VACUUM`, with `VACUUM FULL` of a table that is still
-   over 1 MiB, and with `REINDEX` of each index over 1 MiB. `VACUUM` alone cannot shorten
-   a table with a row in use on its last page, which is where small changes leave it.
+   and gives the space back with `VACUUM`. Then it rewrites with `VACUUM FULL` each of the
+   three tables that still has more than 1 MiB together with its TOAST table, and with
+   `REINDEX` each index over 1 MiB. `VACUUM` alone cannot shorten a table with a row in use
+   on its last page, which is where small changes leave it. If such a table still has old
+   versions, by the count of Postgres, step 2 fails instead of copying them.
+   A rewrite needs free space for the rows in use, their indexes and the write-ahead log,
+   beside the old files.
    A login can wait meanwhile: for up to two seconds while a `VACUUM FULL` or a `REINDEX`
    waits for its lock, and then until that table or index is rebuilt. Both together take at
    most eight seconds for each. Measured under constant logins, the slowest `REINDEX` took
    0.16 seconds. A `VACUUM FULL` took 0.04 seconds, measured without logins.
-3. measures again at once. The cleanup has succeeded only if less than 8 MiB above the
+3. measures again at once. The cleanup has succeeded only if less than 12 MiB above the
    base are left. What is left still counts as growth.
 
 **If step 2 or 3 fails,** the base stays. The container tries these two steps again after
 1 second, then after 2, 4 and so on, up to 60, and does step 1 every second in between.
 **So research sessions stay closed until the cleanup succeeds:** one that is started
-meanwhile ends within about a second, with a line in the pod log.
+meanwhile ends within about a second, with a line in the pod log. A restart changes nothing
+about that.
+
+**If the watch over the catalogs itself ends,** for whatever reason, the container stops
+the server, logs `stopping: the watch over the shared catalogs ended`, and Kubernetes
+starts both again. What an operator must repair does not end it, so it causes no loop of
+restarts: a base that cannot be saved or a script that fails keeps the sessions closed,
+and the database stays up. If only the size cannot be read, and no cleanup is due, the
+container logs that, and the limit does not hold meanwhile.
 
 `VACUUM` reports no error when it must keep the old versions because a transaction is
-open that may still see them. That is why the size decides. A very short transaction is
+open that may still see them. That is why the container looks at what is left. A very short transaction is
 enough, if it began while an older one that writes was open. Seen in a test: an
 `ANALYZE` of autovacuum that took 0.4 seconds kept 81 MiB. The next try then succeeds. A
 long transaction, such as a load of the owner, keeps the sessions closed until it ends.
@@ -928,29 +957,81 @@ base cannot be saved.
 kubectl -n tre-data logs tre-postgres-0 -c postgres | grep "shared catalogs"
 ```
 
-The line of a cleanup names up to five roles with `ALTER` in their statements in the two
-newest files of the audit log. That is only a hint. A harmless `ALTER ROLE` is named too,
-and a session can write the statement so that it is not found. The audit log has the proof.
-Look for the sessions that repeat `ALTER ROLE` or `ALTER USER` before the time of that line:
+The line of a cleanup names up to five roles with `ALTER` or `PARAMETER` in their
+statements in the two newest files of the audit log. That is only a hint. A harmless
+`ALTER ROLE` is named too, and a session can write the statement so that it is not found.
+The audit log has the proof. Look for the sessions that repeat `ALTER ROLE`, `ALTER USER`
+or `GRANT ... ON PARAMETER` before the time of that line:
 
 ```bash
 kubectl -n tre-data exec tre-postgres-0 -c postgres -- sh -c \
-  "grep -hiE 'role=tre_s_.*alter' /var/log/tre-audit/audit-*.log | cut -c1-300 | tail -n 50"
+  "grep -hiE 'role=tre_s_.*(alter|parameter)' /var/log/tre-audit/audit-*.log | cut -c1-300 | tail -n 50"
 ```
 
 The hub's log has the user of each role (`TRE session opened`). Remove that user from
 `tre.allowedUsers`. Otherwise the next session can do the same again.
 
-If the line says `The cleanup failed`, it also has the error of Postgres, with three
-exceptions. With `MiB are left`, the space did not come back. The line then names up to
-three connections with the oldest open transactions, by process, role or kind, and time.
-Wait for that transaction, or end it with `SELECT pg_terminate_backend(<pid>)` as
-`postgres`: a load is then rolled back. With `their size cannot be read`, step 3 failed: look at
-the data volume. With no reason at all, the cleanup took longer than ten seconds. Remove
-the cause. With `canceling statement due to lock timeout`, something holds a lock on the
-catalogs: look for an old transaction of `tre_owner` in `pg_stat_activity`. With a full
-volume, enlarge `tre.postgres.dataSize`. The container tries again by itself, within
-about a minute. To see the error at once, run the cleanup by hand with the command below.
+If the line says `The cleanup failed`, it also says why. The container tries again by
+itself, within about a minute. To see the error at once, run the cleanup by hand with the
+command below.
+
+| The line has | What to do |
+|---|---|
+| `old versions that an open transaction may still see` | Find that transaction, as described next |
+| `MiB are left without old versions` | If the next lines say it too, rows in use have grown. See **Accept a new base** |
+| `canceling statement due to lock timeout` | Something holds a lock on the catalogs. Look for an old transaction of `tre_owner` in `pg_stat_activity` |
+| `No space left on device` | Enlarge `tre.postgres.dataSize` |
+| `their size cannot be read`, or `cannot be saved` | The cleanup worked. Look at the data volume |
+| No reason at all | The cleanup took longer than ten seconds. Look at the load of the database |
+
+**Find the transaction.** The line names up to three connections that had the oldest open
+transactions when the cleanup began, by process, role or kind, and time. That is a hint:
+one of them can have ended since, and not each of them keeps old versions. Compare the
+process, the role and the time with what is there now, before you do anything:
+
+```sql
+SELECT pid, usename, backend_type, state, xact_start, state_change, wait_event
+FROM pg_stat_activity WHERE backend_xmin IS NOT NULL OR backend_xid IS NOT NULL
+ORDER BY xact_start;
+```
+
+Wait for that transaction to end. If it is a load that must not go on, end it as
+`postgres` with `SELECT pg_terminate_backend(<pid>)`. What it has not committed is lost.
+
+**Accept a new base.** This is the only step that raises the base. It is right when rows
+that somebody wants have grown, such as roles or long settings that an operator made. No
+cleanup can remove these, so sessions would stay closed for good. Look at them first, as
+`postgres` in the database `tre`:
+
+```sql
+SELECT starts_with(rolname, 'tre_s_') AS of_a_session, count(*),
+  pg_size_pretty(sum(pg_column_size(rolpassword))) AS passwords FROM pg_authid GROUP BY 1;
+SELECT CASE WHEN setrole = 0 THEN 'all roles' ELSE pg_get_userbyid(setrole) END AS role,
+  pg_size_pretty(sum(pg_column_size(setconfig))) AS settings
+FROM pg_db_role_setting GROUP BY 1 ORDER BY sum(pg_column_size(setconfig)) DESC LIMIT 10;
+SELECT count(*) AS parameters FROM pg_parameter_acl;
+```
+
+It is the wrong step in these cases:
+
+- The line has `old versions that an open transaction may still see`. That space comes
+  back by itself.
+- The rows belong to roles that begin with `tre_s_`. The hub drops them when their
+  sessions end. Find out why it did not.
+- Rows are there that nobody can explain. Find out who made them. If nobody needs them,
+  remove them, and the next try succeeds.
+
+Then remove the saved base and restart the database:
+
+```bash
+kubectl -n tre-data exec tre-postgres-0 -c postgres -- \
+  rm /var/lib/postgresql/data/tre-catalog-base
+kubectl -n tre-data delete pod tre-postgres-0
+```
+
+The next start ends all sessions, does a cleanup and takes what is left as the new base.
+It does not do so while old versions are left. A restart without the first command keeps
+the old base.
 
 **How much can be added.** Measured on a test server with 8 CPUs, until the space was
 given back:
@@ -962,6 +1043,7 @@ given back:
 | Three sessions with five connections each | 97 to 105 MiB |
 | One session that rolls back and rests whenever the database looks | no more than the others |
 | One session, five connections, one savepoint for each change | 65 MiB, and `pg_subtrans/` by 3 MiB |
+| One session, four connections that repeat a refused `GRANT ... ON PARAMETER` with 20,000 names | 71 MiB |
 
 These are observations, not a guarantee. The worst case is 64 MiB plus what is written
 until the sessions have ended, which took up to two seconds. The fastest writers reached
@@ -983,7 +1065,7 @@ These cases take more:
   ```
 
 - **A session that starts during the cleanup** is not ended by it, because the sessions
-  end first. What it writes until the cleanup is done counts as growth, and from 8 MiB on
+  end first. What it writes until the cleanup is done counts as growth, and from 12 MiB on
   the cleanup has failed. The same holds for a login that Postgres let in just before, which can
   appear up to 36 minutes later on a disabled role. Cleanups took up to 1.7 seconds here.
   The container waits for ten, and then the try has failed. At 110 MiB/s, ten seconds make

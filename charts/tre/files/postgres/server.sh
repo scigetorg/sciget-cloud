@@ -5,8 +5,9 @@
 # be room for what is written until it has stopped, and also when its log
 # collector reports a failed write.
 # It also watches the shared catalogs, on the data volume, which a session can
-# grow by changing its own role. Postgres has no privilege that forbids it. When
-# they have grown, every research session ends.
+# grow by changing its own role, or with a GRANT ON PARAMETER that is refused.
+# Postgres has no privilege that forbids it. When they have grown, every research
+# session ends.
 set -Eeuo pipefail
 # A crashing backend must not write a core file to the data volume.
 ulimit -c 0
@@ -14,13 +15,18 @@ audit=/var/log/tre-audit
 limit=90
 # One failed check may be a storage glitch, which must not end every session.
 max_unread=3
+scripts=/opt/tre-postgres
+cluster=/var/lib/postgresql/data/pgdata
 # In MiB above the base. A session in normal use adds less than 1 KiB.
 catalog_growth=64
-# In MiB above the base. A cleanup that leaves as much has not given the space back:
-# it may leave up to 1 MiB in each of the two tables and of their five indexes.
-catalog_left=8
-# The smallest size so far, for the next start of this script. Not in the
-# directory of the cluster, which belongs to Postgres.
+# In MiB above the base. A cleanup that leaves as much has not given the space back: it may
+# leave up to 1 MiB in each of the three tables and of their eight indexes, see session_catalogs.
+catalog_left=12
+# In seconds. The longest pause between two tries of a cleanup, and how long each script may take.
+catalog_pause=60
+sql_limit=10
+# The smallest size so far, and whether a cleanup is due, for the next start of this script.
+# Not in the directory of the cluster, which belongs to Postgres.
 catalog_base=/var/lib/postgresql/data/tre-catalog-base
 
 # Monotonic centiseconds on Linux, wall-clock centiseconds elsewhere.
@@ -66,13 +72,13 @@ pass_stderr_on() {
   done
 }
 
-# Runs a file as the superuser and prints its output and errors, for at most $1 seconds.
+# Runs a file as the superuser and prints its output and errors.
 run_sql() {
-  timeout --kill-after=1 "$1" psql --no-psqlrc --quiet --tuples-only --no-align --set=ON_ERROR_STOP=1 \
-    --host=/var/run/postgresql --username=postgres --dbname=tre --file="/opt/tre-postgres/$2" 2>&1
+  timeout --kill-after=1 "$sql_limit" psql --no-psqlrc --quiet --tuples-only --no-align --set=ON_ERROR_STOP=1 \
+    --host=/var/run/postgresql --username=postgres --dbname=tre --file="$scripts/$1" 2>&1
 }
 
-# The session roles with ALTER in a statement in the newest of the audit log, most often
+# The session roles with ALTER or PARAMETER in a statement in the newest of the audit log, most often
 # first. The server puts a tab before every line that continues a record. A failed login
 # has a name that its sender chose, which has no room for all that is asked for here.
 who_ran_alter() {
@@ -80,40 +86,68 @@ who_ran_alter() {
   mapfile -t files < <(ls -t "$audit"/audit-*.log 2>/dev/null | head -n 2)
   names=$(timeout 10 awk '
     /^time=/ { who = / role=tre_s_[0-9a-f_]+ db=tre client=[^ ]+ LOG:  (statement|execute)/ ? substr($7, 6) : "" }
-    who && tolower($0) ~ /alter/ { count[who]++ }
+    who && tolower($0) ~ /alter|parameter/ { count[who]++ }
     END { for (who in count) print count[who], who }' "${files[@]}" /dev/null |
     sort -rn | awk 'NR <= 5 { printf " %s", $2 }') || true
   echo "${names:- nobody}"
 }
 
-# Sets `size` to the MiB of the shared catalogs, and fails without an answer within 5 s.
-# When du fails, it may have left out a file, so its total does not count.
+# Prints the MiB of the relations in session_catalogs. Their files have other names after a
+# VACUUM FULL or a REINDEX. The map of the cluster has them: a magic number, how many pairs, and
+# each pair of an OID and a name. Fails when a file is missing, so a total never lacks one.
+catalog_size() {
+  local map=() node=() files=() total oid _ i
+  shopt -s nullglob
+  read -r -d '' -a map < <(od -An -v -tu4 "$cluster/global/pg_filenode.map") || true
+  [ "${map[0]:-}" = 5842711 ] || return 1
+  for ((i = 0; i < map[1]; i++)); do node[map[2 + 2 * i]]=${map[3 + 2 * i]}; done
+  while read -r oid _; do
+    [ -n "${node[oid]:-}" ] || return 1
+    i=$cluster/global/${node[oid]}
+    files+=("$i" "$i".* "${i}"_*)
+  done < "$scripts/session_catalogs"
+  total=$(du -cm "${files[@]}") || return 1
+  total=${total##*$'\n'}
+  echo "${total%%[[:blank:]]*}"
+}
+
+# Sets `size` to these MiB, and fails without an answer within 5 s.
 measure_catalogs() {
   size=""
-  { read -r -t 5 size _ && read -r -t 5 _; } < <(exec 2>/dev/null; du -sm /var/lib/postgresql/data/pgdata/global && echo done) || size=""
+  { read -r -t 5 size && read -r -t 5 _; } < <(exec 2>/dev/null; catalog_size && echo done) || size=""
   [[ "$size" =~ ^[0-9]+$ ]]
 }
 
-# Keeps the base for the next start. `saved` is what the file has.
+# Saves `base` and `due` when they are not what the file has, which is `saved`. The file is whole
+# at any time. When it cannot be written, it goes: a start without it does a cleanup first.
+# Fails while the file is there and has something else, so that the next start would believe it.
 save_base() {
-  { echo "$base" > "$catalog_base.new" && mv "$catalog_base.new" "$catalog_base"; } 2>/dev/null && saved=$base
-}
-
-# Makes `size` the base, here and for the next start.
-set_base() {
-  base=$size
-  save_base || say "the size of the shared catalogs could not be saved, trying again"
+  if [ -z "$base" ] || [ "$saved" = "$base $due" ]; then return 0; fi
+  if { printf '%s\n' "$base" ${due:+"$due"} > "$catalog_base.new" && timeout 5 sync "$catalog_base.new" &&
+    mv -T "$catalog_base.new" "$catalog_base" && timeout 5 sync "${catalog_base%/*}"; } 2>/dev/null; then
+    saved="$base $due" unsaved=""
+    return 0
+  fi
+  [ -n "$unsaved" ] || say "the size of the shared catalogs could not be saved, trying again"
+  unsaved=yes
+  if rm -f "$catalog_base" 2>/dev/null; then saved=""; fi
+  [ -z "$saved" ]
 }
 
 # Apart from the checks of the audit volume, so that it cannot delay them.
 watch_catalogs() {
-  local size base="" saved unread=0 due="" grown pause again answer ended
-  { read -r base < "$catalog_base"; } 2>/dev/null || true
-  [[ "$base" =~ ^[1-9][0-9]*$ ]] || base=""
-  saved=$base
+  local size base="" saved="" unsaved="" unread=0 due="" why="" pause=1 again=0 answer ended watch=$BASHPID
+  # Not for a command in a subshell, whose failure is dealt with here.
+  trap '[ "$BASHPID" != "$watch" ] || say "the watch over the shared catalogs failed in line $LINENO"' ERR
+  { read -r base && read -r due; } 2>/dev/null < "$catalog_base" || true
+  if [[ "$base" =~ ^[1-9][0-9]*$ && "$due" =~ ^(due)?$ ]]; then
+    saved="$base $due"
+    [ -z "$due" ] || why="a cleanup of the shared catalogs was not finished"
+  else
+    # What has grown before now is not known. What a cleanup leaves is in use.
+    base="" due=due why="there is no saved size of the shared catalogs"
+  fi
   while sleep 1 2>/dev/null && kill -0 "$server" 2>/dev/null; do
-    # A start with an older, larger base would not see what has grown since. Also while a cleanup is due.
-    [ "$base" = "$saved" ] || save_base || true
     # Once due, it is done, whatever the size is as the first sessions end.
     if [ -z "$due" ]; then
       if ! measure_catalogs; then
@@ -122,15 +156,21 @@ watch_catalogs() {
         continue
       fi
       unread=0
-      if [ -z "$base" ] || [ "$size" -lt "$base" ]; then set_base; fi
-      [ $((size - base)) -ge "$catalog_growth" ] || continue
-      due=yes grown=$size pause=1 again=0
+      [ "$size" -ge "$base" ] || base=$size
+      if ! save_base; then
+        why="the size of the shared catalogs cannot be saved"
+      elif [ $((size - base)) -ge "$catalog_growth" ]; then
+        why="the shared catalogs grew from $base to $size MiB (limit $catalog_growth more)"
+      else
+        continue
+      fi
+      due=due pause=1 again=0
     fi
+    save_base || true
     # Not while it starts, recovers or stops, when it has no sessions.
     pg_isready --quiet --host=/var/run/postgresql || continue
-    if ! answer=$(run_sql 10 end_sessions.sql); then
-      say "the shared catalogs grew from $base to $grown MiB and the research sessions could not all be ended," \
-        "trying again: ${answer//$'\n'/ }"
+    if ! answer=$(run_sql end_sessions.sql); then
+      say "$why, and the research sessions could not all be ended, trying again: ${answer//$'\n'/ }"
       continue
     fi
     # While the cleanup fails, the sessions end every second, and only the cleanup waits.
@@ -139,24 +179,26 @@ watch_catalogs() {
       [ "$answer" = 0 ] || say "the cleanup of the shared catalogs waits. Ended the research sessions that began meanwhile, $answer roles or more"
       continue
     fi
-    ended="the shared catalogs grew from $base to $grown MiB (limit $catalog_growth more). Ended every research session, $answer roles."
-    # VACUUM succeeds also when it had to keep the old versions for an open transaction. Only the size
-    # shows that. The base never goes up, or it would do so with each cleanup that leaves something.
-    if ! answer=$(run_sql 10 reclaim_catalogs.sql); then :
+    ended="$why. Ended every research session, $answer roles."
+    # The script fails when it had to leave old versions. Beyond that, only the size shows what is
+    # left. The base never goes up, or it would do so with each cleanup that leaves something.
+    if ! answer=$(run_sql reclaim_catalogs.sql); then :
     elif ! measure_catalogs; then answer="their size cannot be read"
-    elif [ $((size - base)) -ge "$catalog_left" ]; then answer="$size MiB are left. ${answer:-No open transaction was seen}"
+    elif [ -n "$base" ] && [ $((size - base)) -ge "$catalog_left" ]; then
+      answer="$size MiB are left without old versions, so they are in use or were written meanwhile"
     else
+      if [ -z "$base" ] || [ "$size" -lt "$base" ]; then base=$size; fi
       due=""
-      [ "$size" -ge "$base" ] || set_base
+      save_base || { due=due answer="their size cannot be saved"; }
     fi
     if [ -n "$due" ]; then
       ended+=" The cleanup failed. It is tried again in $pause s, and they end every second until then: ${answer//$'\n'/ }."
     fi
-    say "$ended These ran ALTER, which is only a hint:$(who_ran_alter)" &
+    say "$ended These ran ALTER or GRANT ON PARAMETER, which is only a hint:$(who_ran_alter)" &
     [ -n "$due" ] || continue
     now_cs
     again=$((REPLY + pause * 100))
-    pause=$((pause < 30 ? pause * 2 : 60))
+    pause=$((pause * 2 < catalog_pause ? pause * 2 : catalog_pause))
   done
 }
 
@@ -199,6 +241,13 @@ trap 'kill "$catalogs" 2>/dev/null || true' EXIT
 trap 'kill -INT "$server" 2>/dev/null || true' TERM INT
 unread=0
 while kill -0 "$server" 2>/dev/null; do
+  # It ends only after the server. Without it, nothing limits what sessions write there.
+  if ! kill -0 "$catalogs" 2>/dev/null; then
+    status=0
+    wait "$catalogs" || status=$?
+    say "stopping: the watch over the shared catalogs ended with status $status"
+    stop_server
+  fi
   if [ -n "$write_failed" ]; then
     say "stopping: the audit log could not be written"
     stop_server
@@ -216,8 +265,8 @@ while kill -0 "$server" 2>/dev/null; do
   fi
   sleep 2 2>/dev/null &
   tick=$!
-  # Returns early when the server ends or a signal arrives.
-  wait -n "$server" "$tick" || true
+  # Returns early when the server or the watch ends, or a signal arrives.
+  wait -n "$server" "$catalogs" "$tick" || true
   kill "$tick" 2>/dev/null || true
   wait "$tick" 2>/dev/null || true
 done

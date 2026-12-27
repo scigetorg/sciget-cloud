@@ -25,6 +25,7 @@ PASSWORDS = {
     "TRE_BROKER_PASSWORD": "PLAINTEXT-broker-0123456789-0123456789",
 }
 DATA = "/var/lib/postgresql/data/pgdata"
+BASE = "/var/lib/postgresql/data/tre-catalog-base"
 LIMITS = {"connectionLimit": 3, "statementTimeout": "5min", "tempFileLimit": "1GB"}
 
 # Runs in the hub's image, before each of the two scripts below.
@@ -856,8 +857,12 @@ elif how == "locked":
     check("the next try disables it", later(lambda: one(owner, state) is None, 5))
     ends_everything()
 elif how == "pinned":
-    # The owner's transaction sees the state from before, as during a load, so nothing can be given back.
-    execute(owner, "BEGIN ISOLATION LEVEL REPEATABLE READ"); one(owner, "SELECT 1")
+    # Two transactions from before, as during a load, so nothing can be given back. The first rests between two
+    # statements and has no snapshot, only the number of a transaction that writes. The second has a snapshot.
+    execute(owner, "BEGIN"); one(owner, "SELECT pg_current_xact_id()::text")
+    reader = connect("tre_owner", "PLAINTEXT-owner-0123456789-0123456789")
+    execute(reader, "BEGIN ISOLATION LEVEL REPEATABLE READ"); one(reader, "SELECT 1")
+    print("HOLD", owner.info.backend_pid, reader.info.backend_pid, flush=True)
     while write(16, "COMMIT"):
         pass
     ends_everything()
@@ -867,7 +872,22 @@ elif how == "pinned":
     check("the cleanup begins", later(lambda: one(as_broker, reset), 30))
     late = asyncio.run(hub.open_session("late"))
     check("a session that starts meanwhile is ended", later(lambda: disabled(late), 10))
-    check("the owner's transaction is left alone", one(owner, "SELECT 1") == 1)
+    check("the owner's transactions are left alone", one(owner, "SELECT 1") == 1 and one(reader, "SELECT 1") == 1)
+elif how == "refused":
+    # Postgres writes a row for each name before it looks at the permission.
+    def refuse(writer, number):
+        statement = "GRANT SET ON PARAMETER " + ",".join(f"a{number}.b{n}" for n in range(20000)) + " TO PUBLIC"
+        try:
+            while True:
+                try:
+                    execute(writer, statement)
+                except psycopg2.errors.InsufficientPrivilege:
+                    pass
+        except psycopg2.Error:
+            pass
+    threads = [threading.Thread(target=refuse, args=pair) for pair in zip(writers, range(len(writers)))]
+    [thread.start() for thread in threads]; [thread.join() for thread in threads]
+    ends_everything()
 elif how == "modest":
     modest = asyncio.run(hub.open_session("modest"))
     session = connect(modest.role, modest.password)
@@ -898,8 +918,8 @@ asyncio.run(SessionBroker(HOST, 5432, "tre", password_file, {"statementTimeout":
 '''
 
 
-def wait_for(condition, tries=100):
-    for _ in range(tries):
+def wait_for(condition):
+    for _ in range(100):
         if condition():
             return True
         time.sleep(0.1)
@@ -908,8 +928,18 @@ def wait_for(condition, tries=100):
 
 # In MiB. The threshold of 64, and what the fastest writers add in the two seconds until they are stopped.
 CATALOG_BOUND = 300
-# In tenths of a second. A cleanup that failed is tried again after at most 60 s, and a try takes at most ten.
-NEXT_CLEANUP = 700
+
+
+def constant(name):
+    return int(re.search(rf"(?m)^{name}=(\d+)$", (CHART / "files/postgres/server.sh").read_text())[1])
+
+
+# In seconds, from server.sh. How long the line of a cleanup that succeeds can take when it was only the
+# space that was missing: the longest pause, and the pass that has just begun when it is over; a second
+# pass; then the cleanup, a look at the size, a save and the search for the hint. A pass sleeps for 1 s,
+# asks whether the server answers, for 3 s, and ends the sessions. timeout adds 1 s to each script.
+SCRIPT_LIMIT = constant("sql_limit") + 1
+CLEANUP_LIMIT = constant("catalog_pause") + 2 * (1 + 3 + SCRIPT_LIMIT) + SCRIPT_LIMIT + 2 * 5 + 2 * 5 + 10
 
 
 def grow_the_catalogs(server, hub_image):
@@ -920,33 +950,47 @@ def grow_the_catalogs(server, hub_image):
     def size():
         return int(docker("exec", server.name, "du", "-sm", f"{DATA}/global").split()[0])
 
-    def cleanups(failed=False):
+    def cleanups(failed=False, **limit):
         """The lines of the pod log about cleanups that succeeded, or about those that failed."""
-        return [line for line in docker("logs", server.name).splitlines()
+        return [line for line in docker("logs", server.name, **limit).splitlines()
                 if "Ended every research session" in line and ("The cleanup failed" in line) is failed]  # fmt: skip
+
+    def cleaned_again(done):
+        """Whether more cleanups than these succeed in time."""
+        until = time.monotonic() + CLEANUP_LIMIT
+        while (left := until - time.monotonic()) > 0:
+            try:
+                if len(cleanups(timeout=left)) > done:
+                    return True
+            except subprocess.TimeoutExpired:
+                break
+            time.sleep(0.1)
+        return False
 
     def attack(how, connections):
         """Whether it went as it should, how far the catalogs grew in MiB, what is left of that when the
-        server says that a cleanup succeeded, and whether the base went up at any time."""
+        server says that a cleanup succeeded, whether the base went up at any time, and what the client says."""
         before, done = size(), len(cleanups())
         watch = subprocess.Popen(
             ["docker", "exec", server.name, "bash", "-c", "touch /tmp/watch; while [ -e /tmp/watch ]; do"
-             f" echo $(du -sk {DATA}/global 2>/dev/null | cut -f1) $(cat {DATA}/../tre-catalog-base); sleep 0.05; done"],
+             f" echo $(du -sk {DATA}/global 2>/dev/null | cut -f1) $(cat {BASE}); sleep 0.05; done"],
             stdout=subprocess.PIPE, text=True,
         )  # fmt: skip
         try:
             result = client(how, connections)
-            wait_for(lambda: len(cleanups()) > done, NEXT_CLEANUP)
-            left = size() - before if len(cleanups()) > done else None
+            left = size() - before if cleaned_again(done) else None
         finally:
             docker("exec", server.name, "rm", "-f", "/tmp/watch")
         sizes, bases = zip(*(map(int, line.split()) for line in watch.communicate(timeout=10)[0].splitlines()))
         passed = result.count("ok  ") >= 3 and "FAIL" not in result
-        return passed, max(sizes) // 1024 - before, left, max(bases) > bases[0]
+        return passed, max(sizes) // 1024 - before, left, max(bases) > bases[0], result
+
+    def read_base():
+        return int(docker("exec", server.name, "cat", BASE).split()[0])
 
     def reclaim_until(condition):
         """Again when it did not help, as server.sh does: an autovacuum can keep the old versions for a moment."""
-        return wait_for(lambda: run_script(server, "reclaim_catalogs.sql").check_returncode() is None and condition())
+        return wait_for(lambda: run_script(server, "reclaim_catalogs.sql").returncode == 0 and condition())
 
     def client(how, connections):
         result = docker("run", "--rm", "-i", "--network", server.network, "-v", f"{server.files}:/files:ro",
@@ -954,11 +998,16 @@ def grow_the_catalogs(server, hub_image):
         print(result, end="")
         return result
 
-    # The server writes it when it first looks at the size.
-    base = ["docker", "exec", server.name, "test", "-s", f"{DATA}/../tre-catalog-base"]
-    yield "the server has a base", wait_for(lambda: subprocess.run(base, check=False).returncode == 0)
-    for how, connections in (("rolled-back", 1), ("rolled-back", 4), ("locked", 4)):
-        passed, peak, left, raised = attack(how, connections)
+    listed = (CHART / "files/postgres/session_catalogs").read_text().splitlines()
+    tables = "('pg_authid'::regclass, 'pg_db_role_setting'::regclass, 'pg_parameter_acl'::regclass)"
+    yield "the list has the three tables that a session can write to, with all that belongs to them", psql(
+        f"WITH main AS (SELECT oid, reltoastrelid FROM pg_class WHERE oid IN {tables}),"
+        " heap AS (SELECT oid FROM main UNION SELECT reltoastrelid FROM main)"
+        " SELECT oid || ' ' || relname FROM pg_class WHERE oid IN (SELECT oid FROM heap UNION SELECT indexrelid"
+        " FROM pg_index WHERE indrelid IN (SELECT oid FROM heap)) ORDER BY 1").splitlines() == sorted(listed)  # fmt: skip
+    attacks = (("rolled-back", 1), ("rolled-back", 4), ("locked", 4), ("refused", 4))
+    for how, connections in attacks:
+        passed, peak, left, raised, _ = attack(how, connections)
         what = f"growth of the shared catalogs, {how}, {connections} at a time"
         yield f"{what}: every session is ended", passed
         yield f"{what}: at most {peak} MiB, {left} are left", 60 <= peak <= CATALOG_BOUND and left is not None and left <= 2
@@ -966,7 +1015,7 @@ def grow_the_catalogs(server, hub_image):
     log = docker("logs", server.name)
     print("\n".join(line for line in log.splitlines() if "shared catalogs" in line))
     yield "the pod log says so, once each time, with a hint", (
-        len(cleanups()) == 3 and all(re.search(r"only a hint: tre_s_\w+", line) for line in cleanups()))  # fmt: skip
+        len(cleanups()) == len(attacks) and all(re.search(r"only a hint: tre_s_\w+", line) for line in cleanups()))  # fmt: skip
     yield "and that a role could not be disabled", "could not all be ended, trying again" in log
     # The three limits that the scripts above give to their sessions. A role without a row has NULL.
     yield "each disabled role keeps its limit for temporary files, no other setting and no long password", psql(
@@ -975,13 +1024,14 @@ def grow_the_catalogs(server, hub_image):
         "'{temp_file_limit=1GB}', '{temp_file_limit=6MB}', '{temp_file_limit=16MB}')) IS NOT TRUE)") == "0"  # fmt: skip
 
     failed = len(cleanups(failed=True))
-    passed, peak, left, raised = attack("pinned", 4)
-    yield f"growth that the owner's transaction keeps: every session is ended, also later ones, at most {peak} MiB", (
+    passed, peak, left, raised, result = attack("pinned", 4)
+    yield f"growth that the owner's transactions keep: every session is ended, also later ones, at most {peak} MiB", (
         passed and 60 <= peak <= CATALOG_BOUND)  # fmt: skip
-    pinned = cleanups(failed=True)[failed:]
-    yield "the cleanup fails meanwhile, and says who has the transaction", (
-        pinned != [] and re.search(r": \d+ MiB are left\. Old versions may be kept for pid \d+ \(tre_owner\)", pinned[0]) is not None)  # fmt: skip
-    yield f"it is tried again and succeeds when that transaction has ended: {left} MiB are left", left is not None and left <= 2
+    held = [f"pid {pid} (tre_owner)" for pid in re.search(r"HOLD (\d+) (\d+)", result).groups()]
+    yield "the cleanup fails meanwhile, and says who has the transactions", any(
+        "old versions that an open transaction may still see" in line and all(pid in line for pid in held)
+        for line in cleanups(failed=True)[failed:])  # fmt: skip
+    yield f"it is tried again and succeeds when they have ended: {left} MiB are left", left is not None and left <= 2
     yield "the base did not go up", not raised
     yield "research sessions are open again", client("modest", 1).count("ok  ") == 1
     # The names of the files have the time, so this is their order.
@@ -1010,6 +1060,25 @@ def grow_the_catalogs(server, hub_image):
     now = int(psql("SELECT pg_relation_size('pg_authid_rolname_index')"))
     yield f"it makes an index of {large} bytes smaller, to {now}, and leaves a small one", (
         large > 1 << 20 > now and psql(files).split("|")[0] != names and psql(files).split("|")[1] == numbers)  # fmt: skip
+
+    # Rows in use, more than a cleanup may leave. The operator accepts them, as docs/tre-hub.md says.
+    value = "set_config('search_path', (SELECT string_agg(md5(n::text), '') FROM generate_series(1, 120000) AS n), false)"
+    psql(f"DO $$ BEGIN PERFORM {value}; FOR n IN 1..5 LOOP EXECUTE format('CREATE ROLE kept_%s', n);"
+         " EXECUTE format('ALTER ROLE kept_%s SET search_path FROM CURRENT', n); END LOOP; END $$")  # fmt: skip
+    done, before = len(cleanups()), read_base()
+    docker("exec", server.name, "rm", BASE)
+    docker("stop", "--time", "30", server.name)
+    status = docker("inspect", "-f", "{{.State.ExitCode}}", server.name).strip()
+    log = docker("logs", server.name)
+    yield f"the server stops as asked, with status {status}", status == "0" and "stopping:" not in log
+    docker("start", server.name)
+    wait_until_ready(server.name)
+    yield "without the saved base, a start cleans up first", cleaned_again(done) and (
+        "there is no saved size of the shared catalogs. Ended every research session" in cleanups()[-1])  # fmt: skip
+    yield f"what is in use is the new base: {read_base()} MiB, before {before}", (
+        before == 1 and read_base() > constant("catalog_left"))  # fmt: skip
+    yield "and research sessions are open again", client("modest", 1).count("ok  ") == 1
+    psql("; ".join(f"DROP ROLE kept_{n}" for n in range(1, 6)))
 
 
 def run_script(server, name):
