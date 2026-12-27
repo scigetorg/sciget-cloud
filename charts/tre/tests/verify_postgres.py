@@ -944,6 +944,10 @@ def grow_the_catalogs(server, hub_image):
         passed = result.count("ok  ") >= 3 and "FAIL" not in result
         return passed, max(sizes) // 1024 - before, left, max(bases) > bases[0]
 
+    def reclaim_until(condition):
+        """Again when it did not help, as server.sh does: an autovacuum can keep the old versions for a moment."""
+        return wait_for(lambda: run_script(server, "reclaim_catalogs.sql").check_returncode() is None and condition())
+
     def client(how, connections):
         result = docker("run", "--rm", "-i", "--network", server.network, "-v", f"{server.files}:/files:ro",
                         hub_image, "python3", "-B", "-", how, connections, input=CLIENT + GROW)  # fmt: skip
@@ -990,8 +994,8 @@ def grow_the_catalogs(server, hub_image):
     psql("CREATE ROLE small; DO $$ BEGIN FOR n IN 1..3000 LOOP"
          " EXECUTE format('ALTER ROLE small SET search_path = %L', repeat(chr(97 + n % 26), 1500)); END LOOP; END $$")  # fmt: skip
     grown = int(psql(table))
-    run_script(server, "reclaim_catalogs.sql").check_returncode()
-    yield f"the script makes a table of {grown} bytes smaller, to {psql(table)}", grown > 4 << 20 and int(psql(table)) < 1 << 20
+    small = reclaim_until(lambda: int(psql(table)) < 1 << 20)
+    yield f"the script makes a table of {grown} bytes smaller, to {psql(table)}", grown > 4 << 20 and small
     psql("DROP ROLE small")
 
     # One index over 1 MiB, and one of the same table far below.
@@ -1002,7 +1006,7 @@ def grow_the_catalogs(server, hub_image):
     files = "SELECT pg_relation_filenode('pg_authid_rolname_index'), pg_relation_filenode('pg_authid_oid_index')"
     large = int(psql("SELECT pg_relation_size('pg_authid_rolname_index')"))
     names, numbers = psql(files).split("|")
-    run_script(server, "reclaim_catalogs.sql").check_returncode()
+    reclaim_until(lambda: int(psql("SELECT pg_relation_size('pg_authid_rolname_index')")) < 1 << 20)
     now = int(psql("SELECT pg_relation_size('pg_authid_rolname_index')"))
     yield f"it makes an index of {large} bytes smaller, to {now}, and leaves a small one", (
         large > 1 << 20 > now and psql(files).split("|")[0] != names and psql(files).split("|")[1] == numbers)  # fmt: skip
