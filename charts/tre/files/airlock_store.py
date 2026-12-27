@@ -93,17 +93,40 @@ SELECT s.id::text, s.requester, (s.received_at AT TIME ZONE 'UTC')::date::text, 
 FROM airlock.export_state s JOIN airlock.bundle b ON b.export_id = s.id
 """
 
-# Whole rows: what the manifest names is compared with it, and a column of a later version is not in it.
-ROWS = """
-SELECT b.manifest, jsonb_build_object(
-    'export', to_jsonb(e) - 'code' || jsonb_build_object('code_sha256', encode(sha256(e.code), 'hex')),
-    'execution', to_jsonb(x) || jsonb_build_object('template_sha256', encode(x.template_sha256, 'hex')),
-    'result', to_jsonb(r) - 'log' || jsonb_build_object('log_sha256', encode(sha256(r.log), 'hex')),
-    'checker_sha256', encode(c.checker_sha256, 'hex')),
-  e.code, r.log
-FROM airlock.bundle b JOIN airlock.export e ON e.id = b.export_id JOIN airlock.execution x USING (export_id)
-JOIN airlock.result r USING (export_id) JOIN airlock.check_result c USING (export_id)
-WHERE b.export_id = %s
+# What airlock.manifest() of records.sql computes, word for word. This role may read the rows, and
+# not call that function. Only the text shows each difference: for Python, 1, 1.0 and true are equal.
+MANIFEST = """
+  SELECT jsonb_build_object(
+    'version', 1,
+    'export', jsonb_build_object(
+      'id', e.id, 'submission_id', e.submission_id, 'generation', e.generation, 'requester', e.requester,
+      'session_role', e.session_role, 'submitted_at', e.submitted_at, 'entrypoint', e.entrypoint,
+      'purpose', e.purpose, 'code_sha256', encode(sha256(e.code), 'hex'), 'at', e.at),
+    'execution', jsonb_build_object(
+      'execution', x.execution, 'audit_file', x.audit_file, 'image', x.image, 'data', x.data,
+      'template_sha256', encode(x.template_sha256, 'hex'), 'deadline', x.deadline, 'at', x.at),
+    'result', jsonb_build_object(
+      'job_uid', r.job_uid, 'pod_uid', r.pod_uid, 'pod_addresses', to_jsonb(r.pod_addresses),
+      'exit_code', r.exit_code, 'started_at', r.started_at, 'finished_at', r.finished_at,
+      'data_after', r.data_after, 'log_sha256', encode(sha256(r.log), 'hex'), 'at', r.at),
+    'checker_sha256', encode(c.checker_sha256, 'hex'),
+    'outputs', (
+      SELECT jsonb_agg(jsonb_build_object('number', o.number, 'name', o.name, 'size', octet_length(o.content),
+                                          'sha256', encode(sha256(o.content), 'hex')) ORDER BY o.number)
+      FROM airlock.output o WHERE o.export_id = e.id)
+  )::text
+  FROM airlock.export e
+  JOIN airlock.execution x ON x.export_id = e.id
+  JOIN airlock.result r ON r.export_id = e.id
+  JOIN airlock.check_result c ON c.export_id = e.id
+  WHERE e.id = target
+"""
+
+# Nothing of an own export is read for a reviewer, so its page says no more and takes no longer than any other.
+ROWS = f"""
+SELECT b.manifest, ({MANIFEST.replace("target", "b.export_id")}), own.code, run.log
+FROM airlock.bundle b JOIN airlock.export own ON own.id = b.export_id JOIN airlock.result run USING (export_id)
+WHERE b.export_id = %s AND own.requester <> %s
 """
 
 
@@ -117,24 +140,19 @@ def read_standings(cursor, condition, *values):
     return [Standing(*row, tuple(Decision(**done) for done in decisions)) for *row, decisions in cursor.fetchall()]
 
 
-def read_bundle(cursor, export, manifest_sha256=None):
-    """The bundle of an export, or None. Its rows have to give its manifest, and that the hash of a view."""
-    cursor.execute(ROWS, (export,))
+def read_bundle(cursor, export, person, manifest_sha256=None):
+    """The bundle of an export of somebody else, or None. Its rows have to give its manifest, and that the hash of a view."""
+    cursor.execute(ROWS, (export, person))
     row = cursor.fetchone()
     if row is None:
         return None
-    text, rows, code, evidence = row
+    text, computed, code, evidence = row
+    if text != computed or manifest_sha256 not in (None, hashlib.sha256(text.encode()).digest()):
+        raise Tampered
     code, evidence = bytes(code), bytes(evidence)
     cursor.execute("SELECT number, name, content FROM airlock.output WHERE export_id = %s ORDER BY number", (export,))
     outputs = [(number, name, bytes(content)) for number, name, content in cursor.fetchall()]
-    rows |= {"version": 1, "outputs": [
-        {"number": number, "name": name, "size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
-        for number, name, content in outputs]}  # fmt: skip
     manifest = json.loads(text)
-    for part in ("export", "execution", "result"):
-        rows[part] = {name: value for name, value in rows[part].items() if name in manifest[part]}
-    if rows != manifest or manifest_sha256 not in (None, hashlib.sha256(text.encode()).digest()):
-        raise Tampered
     submitted, execution, result = manifest["export"], manifest["execution"], manifest["result"]
     statements = judge(evidence, execution["execution"], result["pod_addresses"], result["pod_uid"])
     return Bundle(
@@ -187,9 +205,10 @@ class Store:
                            " WHERE generation = (SELECT max(id) FROM airlock.generation)")
             return others, cursor.fetchone()[0]
 
-    def bundle(self, export):
+    def bundle(self, export, person):
+        """The bundle of an export, or None. For its requester there is none."""
         with self.reading() as cursor:
-            return read_bundle(cursor, export)
+            return read_bundle(cursor, export, person)
 
     def shown(self, view, person):
         """The view of this reviewer, or None."""
@@ -200,7 +219,9 @@ class Store:
             if row is None:
                 return None
             found = View(*row[:2], bytes(row[2]), bytes(row[3]))
-            bundle = read_bundle(cursor, found.export, found.manifest_sha256)
+            bundle = read_bundle(cursor, found.export, person, found.manifest_sha256)
+            if bundle is None:
+                return None
             [standing] = read_standings(cursor, "s.id = %s", found.export)
             earlier = read_standings(
                 cursor, "s.requester = %s AND (s.received_at, s.id) < (SELECT at, id FROM airlock.export WHERE id = %s)",

@@ -59,8 +59,10 @@ RICH = {
     "outputs": [["a.csv", "sex,n\nF,20\nM,30\n"], ["b.csv", "label,n\nJosé,20\n"], ["c.csv", "sex,n\nF,20\nM,30\n"]],
     "image": "example.org/session@sha256:" + "a" * 64,
 }  # fmt: skip
-SHORT = RICH | {"purpose": "Counts by sex for the report", "code": "SELECT 1;\n", "statements": ["SELECT 1"], "outputs": [["a.csv", "sex,n\nF,20\n"]]}
-IN_REVIEW = ("open", "rejected", "approved", "second", "at work", "on record", "not taken", "the same", "away", "version", "removed", "tampered")
+SHORT = RICH | {"purpose": "Counts by sex for the report", "code": "SELECT 1;\n", "statements": ["SELECT 1"], "outputs": [["a.csv", "sex,n\nShort,2137\n"]]}
+IN_REVIEW = ("open", "rejected", "approved", "second", "at work", "on record", "not taken", "the same", "away", "version", "removed", "tampered", "twice")
+# As large as a statement can be that the check of the evidence lets pass. On a page, a tab is a marker of 38 characters.
+HEAVY = SHORT | {"settings": ["SET timezone = '" + "\t" * 3_000_000 + "'"]}
 
 
 def literal(value):
@@ -73,7 +75,7 @@ def export(airlock, person, end="bundle", hours=3, given=SHORT):
     """An export through the functions of the records, as the controller calls them. Then all of its times are moved into the past."""
     encoded, run, pod = (lambda text: base64.b64encode(text.encode()).decode()), uuid.uuid4().hex, str(uuid.uuid4())
     data = {"generation": 7}
-    log = Log(*(record for text in given["statements"] for record in query(text))).text().replace(RUN, run).replace(POD, pod)
+    log = Log(*(record for text in given["statements"] for record in query(text)), *(f"statement: {text}" for text in given.get("settings", ()))).text().replace(RUN, run).replace(POD, pod)
     seen = {"job_uid": str(uuid.uuid4()), "pod_uid": pod, "pod_addresses": [HERE], "exit_code": 0, "started_at": "2026-03-02T12:00:00Z",
             "finished_at": "2026-03-02T12:01:00Z", "data_after": data, "log": encoded(log)}  # fmt: skip
     outputs = [{"name": name, "content": encoded(content)} for name, content in given["outputs"]]
@@ -108,6 +110,7 @@ def make_exports(airlock):
             exports[what] = export(airlock, "alice", hours=30 + place, given=RICH if what == "open" else SHORT)
         exports["failed"] = export(airlock, "alice", "files", hours=26 + number)
         exports["of bob"] = export(airlock, "bob", hours=26 + number)
+        exports["heavy"] = export(airlock, "alice", hours=60, given=HEAVY)
         # Of the next hour, so that no full hour passes during the test.
         exports["new"] = export(airlock, "alice", hours=-1)
     export(airlock, "alice", "running", hours=2)
@@ -120,17 +123,30 @@ def certificate(work):
                    check=True, capture_output=True))  # fmt: skip
 
 
+def memory_limit(container):
+    number, unit = re.fullmatch("([0-9]+)([MG])i", container["resources"]["limits"]["memory"]).groups()
+    return int(number) << {"M": 20, "G": 30}[unit]
+
+
+def look_at_the_memory(manifests, page):
+    """Since the last restart, which came before the large bundles."""
+    [container] = by_name(manifests, "Deployment", "airlock-web")["spec"]["template"]["spec"]["containers"]
+    peak, limit = int(docker("exec", page, "cat", "/sys/fs/cgroup/memory.peak")), memory_limit(container)
+    check(f"four large bundles at once take less than half of the page's memory: {peak >> 20} of {limit >> 20} MiB", 0 < peak < limit // 2, peak >> 20)
+
+
 def page_args(manifests):
     """The container of the page as its Deployment has it. (arguments, the variables that are secret)"""
     pod = by_name(manifests, "Deployment", "airlock-web")["spec"]["template"]["spec"]
     [container] = pod["containers"]
     security = container["securityContext"]
     assert security["readOnlyRootFilesystem"] and security["capabilities"] == {"drop": ["ALL"]}
+    memory = memory_limit(container)
     plain = [f"{item['name']}={item['value']}" for item in container["env"] if "value" in item]
     secret = [item["name"] for item in container["env"] if "value" not in item]
     return [
         "--user", f"{pod['securityContext']['runAsUser']}:{pod['securityContext']['runAsGroup']}", "--read-only", "--cap-drop", "ALL",
-        "--security-opt", "no-new-privileges", *(arg for item in (*plain, *secret) for arg in ("-e", item)),
+        "--security-opt", "no-new-privileges", "--memory", f"{memory}b", "--memory-swap", f"{memory}b", *(arg for item in (*plain, *secret) for arg in ("-e", item)),
     ], [container["image"], *container["command"]], secret  # fmt: skip
 
 
@@ -183,7 +199,7 @@ def main(browsers):
                 pulled = pool.submit(docker, "pull", "-q", IMAGE)
                 exports = make_exports(airlock)
                 pulled.result()
-            (work / "cases.json").write_text(json.dumps({"exports": exports, "open": RICH, "chart image": by_name(
+            (work / "cases.json").write_text(json.dumps({"exports": exports, "open": RICH, "short output": SHORT["outputs"][0][1], "chart image": by_name(
                 manifests, "ConfigMap", "tre-hub")["data"]["config.json"].split('"image": "')[1].split('"')[0]}))  # fmt: skip
             make_readable(work)
             # The kubelet changes them, and here the world does.
@@ -228,6 +244,7 @@ def main(browsers):
             lines, good = safe.outcome("airlock_page_cases.py", done.returncode, done.stdout, done.stderr, mark)
             safe.write(*lines)
             failures.extend([] if good else ["the cases"])
+            look_at_the_memory(manifests, page)
             look_at_the_log(docker("logs", page))
             check("no secret is in the log of the hub", not any(value in docker("logs", hub) for key, value in keys.items() if key != "oauth-client-id"))
         except BaseException:

@@ -23,6 +23,10 @@ SMALL_COUNTS = {"0", "<10"}
 SHELL = re.compile(r"\\!|`|(?<![A-Za-z0-9_])program(?![A-Za-z0-9_])|\\[ogw][^\n]*\|", re.IGNORECASE)
 DATA = ("cdm.", "vocab.")
 OTHER_SOURCE = re.compile("pg_|information_schema|airlock|current_setting", re.IGNORECASE)
+# What stands between quotes in a command of psql, which ends with its line at the latest.
+ARGUMENT = r"""'(?:\\.|''|[^'\\\n\r])*'|"[^"\n\r]*"|`[^`\n\r]*`"""
+# Two backslashes end a command, and SQL goes on behind them. `\;` and `\:` stand in SQL.
+COMMAND = re.compile(rf"\\\\|\\(?![;:])(?:{ARGUMENT}|(?!\\\\)[^\n\r])*")
 PACKED = re.compile("string_agg|array_agg|json_agg|jsonb_agg|xmlagg|_object_agg", re.IGNORECASE)
 
 MEANINGS = {
@@ -60,8 +64,7 @@ def of_files(tables):
         for name, kind, cells in columns:
             if kind == "count" and SMALL_COUNTS & set(cells):
                 yield "small numbers", f"{file}, column {name}"
-            values = [cell for cell in cells if cell]
-            if len(rows) > FEW_ROWS and kind != "period" and values and len(set(values)) == len(values):
+            if len(rows) > FEW_ROWS and kind != "period" and len(set(cells)) == len(cells):
                 yield "all different", f"{file}, column {name}"
         if "statistic" in kinds and "count" not in kinds:
             yield "no count", file
@@ -86,8 +89,20 @@ def python_texts(code):
             yield quoted[edge:-edge]
 
 
-def sql_texts(code):
-    return [inside for _, inside in pieces(code, escapes=False) if inside is not None]
+def psql_texts(code):
+    """The quoted texts of a program of psql: those of its SQL, and the arguments of its commands."""
+    for left, inside in pieces(code, escapes=False, commands=COMMAND):
+        if inside is None:
+            continue
+        if left == "\\":
+            yield from (argument[0][1:-1] for argument in re.finditer(ARGUMENT, inside))
+        else:
+            yield inside
+
+
+def caseless(text):
+    """Without regard to case, as the check compares: a long s is an s, and an i with or without its dot an i."""
+    return text.translate({0x130: "i", 0x131: "i"}).casefold()
 
 
 def between_quotes(code):
@@ -98,7 +113,7 @@ def between_quotes(code):
 
 def quoted_texts(entrypoint, code):
     try:
-        return list(python_texts(code) if entrypoint == "python3" else sql_texts(code))
+        return list(python_texts(code) if entrypoint == "python3" else psql_texts(code))
     except (Refused, SyntaxError, tokenize.TokenError, IndexError):
         # No program that this can read. So it takes the reading that finds more.
         return list(between_quotes(code))
@@ -113,10 +128,10 @@ def of_code(entrypoint, code, tables):
             yield "long constant", f"line {number}"
         if entrypoint == "psql" and SHELL.search(line):
             yield "shell", f"line {number}"
-    lower = code.lower()
+    whole = caseless(code)
     for file, (names, rows) in tables.items():
         for name, cells in zip(names, zip(*rows)):
-            if kind_of(name) != "period" and any(len(cell) >= SHORT_CELL and cell.lower() in lower for cell in set(cells)):
+            if kind_of(name) != "period" and any(len(cell) >= SHORT_CELL and caseless(cell) in whole for cell in set(cells)):
                 yield "value in the code", f"{file}, column {name}"
 
 

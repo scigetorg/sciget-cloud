@@ -7,14 +7,17 @@ login is that of the hub, with the classes of tre_gate.py. Every request asks th
 again. The page writes through the functions of records.sql only, and no GET writes. This version can
 neither approve nor hand out a file: it has no such path, and its role no right to do it.
 
-The log has method, path and status. A line of a library is reduced to its place, because its text
+What the table of the contract does not have is 404, whatever it is: also another method, and a body
+that is too large. The log has method, path and status. A line of a library is reduced to its place, because its text
 can have a query, a header or an answer of the hub.
 """
 
 import asyncio
 import concurrent.futures
+import contextlib
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import os
@@ -30,6 +33,7 @@ from airlock_store import Refused, Store, Unknown
 from tornado import web
 from tornado.httpserver import HTTPServer
 from tornado.httputil import url_concat
+from tornado.iostream import StreamClosedError
 
 HERE = pathlib.Path(__file__).resolve().parent
 CONFIG = pathlib.Path("/etc/airlock-web/config.json")
@@ -42,7 +46,7 @@ SCOPE = "access:services!service=tre-airlock"
 WATCH_SECONDS = 5
 MAX_HEADERS = 16 * 1024
 MAX_FORM = 16 * 1024
-# Above it tornado itself ends the request, without the headers of this page.
+# What is larger is answered before any of it is read.
 MAX_BODY = 4 * MAX_FORM
 FORM = re.compile("application/x-www-form-urlencoded(; *charset=utf-8)?", re.IGNORECASE)
 # Requests that render or wait for the database at the same time.
@@ -72,8 +76,18 @@ class PageAuth(tre_gate.GateAuth):
     cookie_host_prefix_enabled = True
 
 
+class TooLarge(web.HTTPError):
+    def __init__(self):
+        super().__init__(404)
+
+
 class Page(tre_gate.Quiet):
     """What every answer has, and what the log gets of it."""
+
+    def initialize(self):
+        # By its type tornado reads a body before prepare(), puts what it finds beside the arguments of the query, and answers 400 itself.
+        self.content_type = ",".join(self.request.headers.get_list("Content-Type"))
+        self.request.headers.pop("Content-Type", None)
 
     def set_default_headers(self):
         self.clear_header("Server")
@@ -88,23 +102,29 @@ class Page(tre_gate.Quiet):
         if not isinstance(error, web.HTTPError):
             log.error("request failed: %s error=%s", self._request_summary(), kind.__name__)
 
+    def send_error(self, status_code=500, **kwargs):
+        # tornado has 405 for a method that it does not know, before it asks a handler, and for one that a handler does not have.
+        super().send_error(404 if status_code == 405 else status_code, **kwargs)
+
     def write_error(self, status_code, **kwargs):
-        self.finish(html.page(f"{status_code} {self._reason}", None, ""))
-
-    def head(self):
-        raise web.HTTPError(404)
-
-    delete = patch = put = options = head
-
-    def get(self, *_):
-        raise web.HTTPError(404)
-
-    post = get
+        too_large = isinstance(kwargs.get("exc_info", (None, None))[1], TooLarge)
+        self.finish(html.page(f"{status_code} {self._reason}", None, html.TOO_LARGE if too_large else ""))
 
 
 class NotFound(Page):
     def prepare(self):
         raise web.HTTPError(404)
+
+
+@web.stream_request_body
+class Unread(Page):
+    """Answers when the headers are there. Then tornado closes the connection, and reads no body."""
+
+    def prepare(self):
+        raise TooLarge
+
+    def data_received(self, chunk):
+        """Nothing gets here."""
 
 
 class Health(Page):
@@ -124,6 +144,9 @@ class Callback(Page, tre_gate.Callback):
     hub_auth_class = PageAuth
 
     async def get(self):
+        # The class of the hub would take an argument from there too, and before one of the query.
+        if self.request.body:
+            raise web.HTTPError(403)
         states, codes = self.get_query_arguments("state", strip=False), self.get_query_arguments("code", strip=False)
         if len(states) != 1 or len(codes) != 1:
             raise web.HTTPError(403)
@@ -142,6 +165,8 @@ class LoggedIn(Page):
     reviewers_only = False
     person = is_reviewer = form = None
 
+    # The order is that of the contract: whether somebody forged the request comes first, and only then what is in the form.
+
     @property
     def site(self):
         return self.settings["site"]
@@ -158,10 +183,8 @@ class LoggedIn(Page):
         method = self.request.method
         if method != ("GET" if self.fields is None else "POST"):
             raise web.HTTPError(404)
-        if method == "POST":
-            self.form = self.read_form()
-        elif self.request.body:
-            raise web.HTTPError(400)
+        if method == "POST" and self.request.headers.get_list("Origin") != [self.site.origin]:
+            raise web.HTTPError(403)
         token = PageAuth.instance().get_token(self)
         user = await self.ask_hub(token) if token else None
         if user is None:
@@ -175,8 +198,10 @@ class LoggedIn(Page):
         self.form_token = hmac.new(self.site.form_key, token.encode(), hashlib.sha256).hexdigest()
         if self.reviewers_only and not self.is_reviewer:
             raise web.HTTPError(404)
-        if method == "POST" and not hmac.compare_digest(self.form.pop("token").encode(), self.form_token.encode()):
-            raise web.HTTPError(403)
+        if method == "POST":
+            self.form = self.read_form()
+        elif self.request.body:
+            raise web.HTTPError(400)
 
     def log_in(self):
         """To the hub, and then back to this path. It is a GET of the table, and goes without its query."""
@@ -184,18 +209,18 @@ class LoggedIn(Page):
         self.redirect(url_concat(auth.login_url, {"state": auth.set_state_cookie(self, next_url=self.request.path)}))
 
     def read_form(self):
-        """The one form in the body, with each expected field once and no other."""
-        if self.request.headers.get_list("Origin") != [self.site.origin]:
+        """The fields of the one form in the body: first its token, once, and then each expected one once and no other."""
+        pairs = []
+        if FORM.fullmatch(self.content_type):
+            # What cannot be read has no token.
+            with contextlib.suppress(ValueError):
+                pairs = parse_qsl(self.request.body.decode("ascii"), keep_blank_values=True, strict_parsing=True, errors="strict")
+        tokens = [value for name, value in pairs if name == "token"]
+        if len(tokens) != 1 or not hmac.compare_digest(tokens[0].encode(), self.form_token.encode()):
             raise web.HTTPError(403)
         if len(self.request.body) > MAX_FORM:
-            raise web.HTTPError(413)
-        if self.request.query or not FORM.fullmatch(self.request.headers.get("Content-Type", "")):
-            raise web.HTTPError(400)
-        try:
-            pairs = parse_qsl(self.request.body.decode("ascii"), keep_blank_values=True, strict_parsing=True, errors="strict")
-        except ValueError:
-            raise web.HTTPError(400) from None
-        if sorted(name for name, _ in pairs) != sorted({"token", *self.fields}):
+            raise TooLarge
+        if self.request.query or sorted(name for name, _ in pairs) != sorted({"token", *self.fields}):
             raise web.HTTPError(400)
         return dict(pairs)
 
@@ -256,25 +281,26 @@ class Review(LoggedIn):
         self.redirect(f"/views/{view}", status=303)
 
     def open(self, export):
-        bundle = self.site.store.bundle(export)
-        if bundle is None or bundle.requester == self.person:
+        bundle = self.site.store.bundle(export, self.person)
+        if bundle is None:
             return None
         return self.site.store.open_view(export, self.person, self.site.page_sha256(html.reviewed(bundle)))
 
 
 class OfView(LoggedIn):
-    """What is shown is rendered again each time, and has to have the hash with which the view was opened."""
+    """What is shown is rendered again each time, and has to have the hash with which the view was opened.
+
+    It is rendered twice, and never held as a whole: once for its hash, before anything is sent, and
+    then for the browser, which gets the next part when it has taken the last one.
+    """
 
     reviewers_only = True
 
     async def load(self, view):
-        """(what the store has of it, the reviewed part), or None if this version of the page shows something else.
-
-        Then this has answered.
-        """
-        found, reviewed = await self.work(self.render_view, view)
-        if found.view.page_sha256 == self.site.page_sha256(reviewed):
-            return found, reviewed
+        """What the store has of it, or None if this version of the page shows something else. Then this has answered."""
+        found, page_sha256 = await self.work(self.render_view, view)
+        if found.view.page_sha256 == page_sha256:
+            return found
         self.answer("Open it again", "<p>This view was opened with another version of the page.</p>"
                     + html.form(f"/reviews/{found.view.export}", self.form_token, "Open a new view"), 409)  # fmt: skip
         return None
@@ -283,43 +309,49 @@ class OfView(LoggedIn):
         found = self.site.store.shown(view, self.person)
         if found is None:
             raise web.HTTPError(404)
-        return found, html.reviewed(found.bundle)
+        return found, self.site.page_sha256(html.reviewed(found.bundle))
 
-    def show(self, loaded, notice="", status=200):
-        found, reviewed = loaded
-        self.answer("Review", (f'<p class="notice"><strong>{notice}</strong></p>' if notice else "")
-                    + html.standing_of(found.standing, found.earlier, self.form_token) + reviewed
-                    + html.decision_form(found.view.id, found.standing, self.form_token), status)  # fmt: skip
+    async def show(self, found, notice="", status=200):
+        body = itertools.chain(
+            [f'<p class="notice"><strong>{notice}</strong></p>' if notice else "", html.standing_of(found.standing, found.earlier, self.form_token)],
+            html.reviewed(found.bundle), [html.decision_form(found.view.id, found.standing, self.form_token)])  # fmt: skip
+        parts = html.gathered(html.page_parts("Review", self.person, body))
+        self.set_status(status)
+        # A browser that went away needs no answer.
+        with contextlib.suppress(StreamClosedError):
+            while part := await self.work(next, parts, None):
+                self.write(part)
+                await self.flush()
 
 
 class ShowView(OfView):
     async def get(self, view):
-        if loaded := await self.load(view):
-            self.show(loaded)
+        if found := await self.load(view):
+            await self.show(found)
 
 
 class Reject(OfView):
     fields = frozenset({"word", "reason"})
 
     async def post(self, view):
-        if not (loaded := await self.load(view)):
+        if not (found := await self.load(view)):
             return
         # A browser sends each line break as two characters.
         word, reason = self.form["word"], self.form["reason"].replace("\r\n", "\n").strip()
         if word not in html.REJECTIONS or len(reason) not in html.REASON_LENGTH or "\0" in reason:
-            self.show(loaded, "Nothing was decided. Choose a word, and give a reason of"
-                      f" {html.REASON_LENGTH[0]} to {html.REASON_LENGTH[-1]} characters.", 400)  # fmt: skip
+            await self.show(found, "Nothing was decided. Choose a word, and give a reason of"
+                            f" {html.REASON_LENGTH[0]} to {html.REASON_LENGTH[-1]} characters.", 400)  # fmt: skip
             return
         try:
-            notice = await self.work(self.reject, loaded[0].view, word, reason)
+            notice = await self.work(self.reject, found.view, word, reason)
         except web.HTTPError:
             self.answer("No answer", "<p>The database did not answer. Whether your decision is on record shows when you"
                         f' <a href="/views/{view}">load the view again</a>.</p>', 503)  # fmt: skip
             return
         if notice is None:
             self.redirect(f"/views/{view}", status=303)
-        elif loaded := await self.load(view):
-            self.show(loaded, notice, 409)
+        elif found := await self.load(view):
+            await self.show(found, notice, 409)
 
     def reject(self, view, word, reason):
         """None once the decision is on record, or why it is not."""
@@ -334,9 +366,10 @@ class Reject(OfView):
         return None
 
 
+# Regular expressions, each for a whole path.
 ROUTES = (
     (HEALTH, Health),
-    ("/style.css", Style),
+    (r"/style\.css", Style),
     ("/oauth_callback", Callback),
     ("/", Start),
     ("/exports", Exports),
@@ -370,8 +403,11 @@ class Site:
         self.form_key = os.urandom(32)
 
     def page_sha256(self, reviewed):
-        """What a view records of the page: its program, its style sheet and the reviewed part."""
-        return hashlib.sha256(self.program_sha256 + hashlib.sha256(self.style).digest() + reviewed.encode()).digest()
+        """What a view records of the page: its program, its style sheet and the reviewed part, which comes in parts."""
+        digest = hashlib.sha256(self.program_sha256 + hashlib.sha256(self.style).digest())
+        for part in html.gathered(reviewed):
+            digest.update(part.encode())
+        return digest.digest()
 
 
 def log_request(handler):
@@ -379,8 +415,25 @@ def log_request(handler):
         log.info("request answered: %s status=%s", handler._request_summary(), handler.get_status())
 
 
+def is_too_large(headers):
+    """Whether a request says so itself. A browser gives the length of each form, so one without it is none of this page."""
+    if "Transfer-Encoding" in headers:
+        return True
+    length = re.match("0*([0-9]*)", headers.get("Content-Length", ""))[1]
+    # Python reads no number of thousands of digits.
+    return len(length) > 9 or int(length or 0) > MAX_BODY
+
+
+class App(web.Application):
+    def find_handler(self, request, **kwargs):
+        """The last place before tornado judges the length of the body, which it answers without the headers of this page."""
+        if is_too_large(request.headers):
+            return self.get_handler_delegate(request, Unread)
+        return super().find_handler(request, **kwargs)
+
+
 def make_app(site):
-    return web.Application(
+    return App(
         [(route, handler) for route, handler in ROUTES],
         default_handler_class=NotFound,
         log_function=log_request,

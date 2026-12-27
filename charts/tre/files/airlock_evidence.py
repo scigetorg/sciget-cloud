@@ -121,15 +121,19 @@ def bare(text):
         return without_contents(text, escapes=True)
 
 
-def pieces(text, escapes):
+def pieces(text, escapes, commands=None):
     """(what is left of it, what was in it) of each part of a statement. The second is None but for a literal or a quoted name.
 
     `escapes` says whether a backslash protects the next sign in every literal, or only after E.
+    `commands` is for a program of psql, which no log has: what matches it here is a command of
+    psql and no SQL. It leaves a backslash, and what was in it is the rest of the command.
     """
     before, place = None, 0
     while place < len(text):
         sign, inside = text[place], None
-        if name := NAME.match(text, place):
+        if commands and (command := commands.match(text, place)):
+            left, inside, end = "\\", command[0][1:], command.end()
+        elif name := NAME.match(text, place):
             left, end = name[0], name.end()
         elif text.startswith("--", place):
             edge = END_OF_LINE.search(text, place)

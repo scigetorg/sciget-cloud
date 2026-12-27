@@ -35,7 +35,7 @@ sys.path.insert(0, str(tre_render.CHART / "files"))
 import tre_gate
 from page_reader import Document
 from test_tre_airlock_bundle import BUNDLE, check, evidence, flags, pages, section
-from test_tre_airlock_submission import WEAK, load
+from test_tre_airlock_submission import CONTRACT, WEAK, load
 
 
 class Error(Exception):
@@ -125,8 +125,9 @@ class Records:
     def for_review(self, person):
         return [each for each in self.standings.values() if each.requester != person], 3725.4
 
-    def bundle(self, export):
-        return self.bundles.get(export)
+    def bundle(self, export, person):
+        found = self.bundles.get(export)
+        return found if found and found.requester != person else None
 
     def shown(self, view, person):
         self.may_fail("shown")
@@ -159,13 +160,16 @@ class Records:
 
 
 class PageTest(testing.AsyncHTTPTestCase):
+    # In seconds, for one request. The default of tornado is 5, and a hundred megabytes take longer on a busy machine.
+    TIMEOUT = 60
+
     def get_app(self):
         self.hub = FakeHub()
         server = HTTPServer(self.hub.app)
         sock, port = testing.bind_unused_port()
         server.add_socket(sock)
         # As the Deployment sets it, but for the address of the hub.
-        environment = variables() | {"JUPYTERHUB_API_URL": f"http://127.0.0.1:{port}/hub/api", "JUPYTERHUB_API_TOKEN": "x" * 32}
+        environment = variables() | {"JUPYTERHUB_API_URL": f"http://127.0.0.1:{port}/hub/api", "JUPYTERHUB_API_TOKEN": "x" * 32, "ASYNC_TEST_TIMEOUT": str(self.TIMEOUT)}
         for auth in (HubOAuth, tre_gate.GateAuth, page.PageAuth):
             auth.clear_instance()
             self.addCleanup(auth.clear_instance)
@@ -203,7 +207,7 @@ class PageTest(testing.AsyncHTTPTestCase):
         if method == "POST":
             headers = {"Origin": ORIGIN, "Content-Type": "application/x-www-form-urlencoded"} | headers
             body = form if isinstance(form, (str, bytes)) else urlencode({"token": self.token(person)} | (form or {}))
-        return self.fetch(path, method=method, headers=headers, body=body, follow_redirects=False, allow_nonstandard_methods=True)
+        return self.fetch(path, method=method, headers=headers, body=body, follow_redirects=False, allow_nonstandard_methods=True, request_timeout=self.TIMEOUT)
 
     def token(self, person):
         return hmac.new(self.site.form_key, (person or "").encode(), hashlib.sha256).hexdigest()
@@ -213,6 +217,18 @@ class PageTest(testing.AsyncHTTPTestCase):
         self.assertEqual(reply.code, 303)
         self.records.calls.clear()
         return reply.headers["Location"]
+
+    def raw(self, request):
+        """What a client reads that sends exactly this, until the page closes the connection."""
+        async def send():
+            reader, writer = await asyncio.open_connection("127.0.0.1", self.get_http_port())
+            writer.write(request)
+            try:
+                return await asyncio.wait_for(reader.read(), 5)
+            finally:
+                writer.close()
+
+        return self.io_loop.run_sync(send)
 
     def reject(self, path=f"/views/{VIEW}/reject", person="bob", word="small-cells", reason=REASON, **headers):
         return self.ask("POST", path, person, {"word": word, "reason": reason}, **headers)
@@ -270,6 +286,7 @@ class PathTest(PageTest):
         later = {("POST", "/exports/<id>/files/<number>"), ("POST", "/views/<view>/approve")}
         self.assertLess(later, documented)
         served = {("GET" if getattr(handler, "fields", None) is None else "POST", route.replace(f"({page.UUID})", "<view>" if route.startswith("/views") else "<id>")) for route, handler in page.ROUTES}
+        served = {(method, route.replace("\\.", ".")) for method, route in served}
         self.assertEqual(served, documented - later)
 
     def test_approval_and_download_are_refused(self):
@@ -299,7 +316,7 @@ class PathTest(PageTest):
         paths = ("/", "/exports", f"/exports/{OF_ALICE}", f"/reviews/{OF_ALICE}", f"/views/{VIEW}", f"/views/{VIEW}/reject", "/healthz", "/style.css", "/oauth_callback")
         right = {("GET", path) for path in paths if not path.startswith("/reviews") and not path.endswith("reject")} | {("POST", paths[3]), ("POST", paths[5])}
         for path in paths:
-            for method in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
+            for method in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT", "PROPFIND", "get", "X"):
                 if (method, path) not in right:
                     for person in (None, "bob"):
                         reply = self.ask(method, path, person)
@@ -310,7 +327,34 @@ class PathTest(PageTest):
                 for person in (None, "bob"):
                     reply = self.ask(method, path, person)
                     self.assertEqual((reply.code, reply.headers.get("Location")), (404, None), (method, path, person))
+        # A route is a regular expression. No sign of a path stands for another one.
+        for method, path in sorted(right):
+            for place in range(1, len(path)):
+                for sign in "X/":
+                    wrong = path[:place] + sign + path[place + 1:]
+                    if wrong != path:
+                        self.assertEqual(self.ask(method, wrong, None).code, 404, wrong)
         self.assertEqual((self.hub.asked, self.records.calls), (0, []))
+
+    def test_a_body_that_is_too_large_is_404_before_it_is_read(self):
+        """tornado would answer such a request itself, without a header of the page. Nobody's login matters: 64 KiB is more than any form."""
+        cookie = self.cookie("bob")
+        for path in (f"/reviews/{OF_ALICE}", f"/views/{VIEW}/reject", "/exports", "/oauth_callback", "/healthz", "/x"):
+            for method in ("POST", "GET", "TRACE"):
+                for length in ("Content-Length: 65537", "Content-Length: 0065537", "Content-Length: 99999999999", f"Content-Length: {'9' * 5000}", "Transfer-Encoding: chunked"):
+                    with self.subTest(path=path, method=method, length=length[:30]):
+                        # Not one byte of the body is there when the answer comes.
+                        head, _, body = self.raw(f"{method} {path} HTTP/1.1\r\nHost: h\r\nOrigin: {ORIGIN}\r\nCookie: {cookie}\r\n{length}\r\n\r\n".encode()).decode().partition("\r\n\r\n")
+                        status, *headers = head.split("\r\n")
+                        self.assertEqual(status, "HTTP/1.1 404 Not Found")
+                        headers = dict(line.split(": ", 1) for line in headers)
+                        self.assertLessEqual(HEADERS.items(), headers.items())
+                        # And nothing comes behind it.
+                        self.assertEqual(len(body.encode()), int(headers["Content-Length"]))
+                        self.assertEqual("A form can have 16 KiB." in body, method != "TRACE")
+        self.assertEqual((self.hub.asked, self.records.calls), (0, []))
+        # The largest one that is read. The rest of the order holds for it.
+        self.assertEqual([self.ask("POST", f"/reviews/{OF_ALICE}", person, form="x" * 65536).code for person in (None, "bob")], [403, 403])
 
     def test_what_every_answer_has(self):
         def answers():
@@ -318,8 +362,9 @@ class PathTest(PageTest):
             yield from (self.ask(method, path, person) for method, path, person in (
                 ("GET", "/healthz", None), ("GET", "/style.css", None), ("GET", "/oauth_callback", None), ("GET", "/", "bob"), ("GET", "/exports", None), ("GET", "/exports", "bob"),
                 ("GET", "/exports", "removed"), ("GET", view, "bob"), ("GET", "/x", "bob"), ("POST", "/exports", "bob"), ("POST", f"/reviews/{OF_ALICE}", "bob"),
-                ("POST", f"/reviews/{OF_ALICE}", "dave"), ("HEAD", "/exports", "bob")))  # fmt: skip
-            yield self.ask("POST", f"/reviews/{OF_ALICE}", form="x" * 16385)
+                ("POST", f"/reviews/{OF_ALICE}", "dave"), ("HEAD", "/exports", "bob"), ("TRACE", "/exports", "bob")))  # fmt: skip
+            yield self.ask("POST", f"/reviews/{OF_ALICE}", form={"x": "x" * 16384})
+            yield self.ask("POST", f"/reviews/{OF_ALICE}", form={"x": "x"})
             self.records.fails["own_exports"] = RuntimeError(leaks.MARKER)
             yield self.ask("GET", "/exports")
 
@@ -330,7 +375,7 @@ class PathTest(PageTest):
                 self.assertEqual(reply.headers.get_list(name), [value], (reply.code, name))
             self.assertNotIn("Server", reply.headers)
             self.assertNotRegex(reply.body.decode(), r"(?i)<script|javascript:|\son\w+=|style=|http://|https://|<img|<iframe|Traceback|PLAINTEXT")
-        self.assertEqual(found, {200, 204, 302, 303, 403, 404, 413, 500})
+        self.assertEqual(found, {200, 204, 302, 303, 400, 403, 404, 500})
         policy = re.sub(r"\s+", " ", section("**No script.**", "- `Cache-Control"))
         self.assertIn(f"`Content-Security-Policy: {HEADERS['Content-Security-Policy']}`", policy)
 
@@ -408,6 +453,19 @@ class LoginTest(PageTest):
             reply = self.fetch("/oauth_callback?" + urlencode(change([("code", "bob"), ("state", state)])), headers={"Cookie": "; ".join(self.kept(cookies))}, follow_redirects=False)
             self.assertEqual(reply.code, 403)
         self.assertEqual(self.hub.codes, [])
+
+    def test_a_callback_has_its_arguments_in_the_query(self):
+        """The class of the hub also takes them from a body, and that of a body first."""
+        login = self.cookie("bob")
+        for body in ("state=gone", "code=carol", "code=bob&state=gone", "x"):
+            state, cookies = self.begin()
+            for more in ([], [login]):
+                reply = self.fetch("/oauth_callback?" + urlencode([("code", "bob"), ("state", state)]), body=body, allow_nonstandard_methods=True, follow_redirects=False,
+                                   headers={"Cookie": "; ".join([*self.kept(cookies), *more]), "Content-Type": "application/x-www-form-urlencoded"})  # fmt: skip
+                self.assertEqual((reply.code, reply.headers.get("Location"), reply.headers.get_list("Set-Cookie")), (403, None, []), body)
+            # That took nothing of the login.
+            self.assertEqual(self.come_back(state, *self.kept(cookies)).code, 302)
+        self.assertEqual({each["code"] for each in self.hub.codes}, {"bob"})
 
     def test_a_cookie_that_another_host_planted_logs_nobody_in(self):
         """A sibling can set any name but those with the prefix `__Host-`, and does not know the key."""
@@ -504,25 +562,59 @@ class PostTest(PageTest):
     def test_each_field_once_and_no_other_and_only_in_the_body(self):
         path, token = f"/views/{VIEW}/reject", ("token", self.token("bob"))
         word, reason = ("word", "dates"), ("reason", REASON)
-        for fields in ((token, word), (word, reason), (token, reason), (token, word, reason, reason), (token, word, reason, ("reason", "")), (token, token, word, reason),
-                       (token, word, reason, ("x", "")), (token, word, reason, ("person", "carol")), (token, word, ("Reason", REASON)), ()):  # fmt: skip
+        for fields in ((token, word), (token, reason), (token, word, reason, reason), (token, word, reason, ("reason", "")),
+                       (token, word, reason, ("x", "")), (token, word, reason, ("person", "carol")), (token, word, ("Reason", REASON)), (token,)):  # fmt: skip
             self.assert_refused(400, self.ask("POST", path, form=urlencode(fields)), [name for name, _ in fields])
         whole = urlencode((token, word, reason))
         # A field in the query, in addition or instead.
-        for query, body in ((urlencode([word]), whole), (urlencode([word]), urlencode((token, reason))), (whole, whole), (whole, ""), ("x", whole)):
+        for query, body in ((urlencode([word]), whole), (urlencode([word]), urlencode((token, reason))), (whole, whole), ("x", whole)):
             self.assert_refused(400, self.ask("POST", f"{path}?{query}", form=body), "query")
+        # Without the token, once and in a form that can be read, it can be a forged request like any other.
+        for fields in ((word, reason), (token, token, word, reason), (("token", "x"), token, word, reason), (("Token", token[1]), word, reason), ()):
+            self.assert_refused(403, self.ask("POST", path, form=urlencode(fields)), [name for name, _ in fields])
+        self.assert_refused(403, self.ask("POST", f"{path}?{whole}", form=""), "all in the query")
+        self.assert_refused(403, self.ask("POST", f"{path}?{urlencode([token])}", form=urlencode([word, reason])), "the token in the query")
         for body in (whole + "&", whole + "&x", whole.replace("groups", "%ff"), whole.replace("groups", "gr\u00f6ups").encode(), whole.encode("utf-16")):
-            self.assert_refused(400, self.ask("POST", path, form=body), "form")
+            self.assert_refused(403, self.ask("POST", path, form=body), "form")
         for kind in ("text/plain", "multipart/form-data; boundary=x", "application/json", "", "application/x-www-form-urlencoded; charset=utf-7"):
-            self.assert_refused(400, self.ask("POST", path, form=whole, Content_Type=kind), kind)
+            self.assert_refused(403, self.ask("POST", path, form=whole, Content_Type=kind), kind)
+        self.assert_refused(403, self.ask("POST", path, form=whole, Content_Type="application/x-www-form-urlencoded, text/plain"), "two types")
         self.assert_refused(400, self.ask("POST", f"/reviews/{OF_ALICE}", form={"word": "dates"}), "a field of another form")
         self.assertEqual(self.ask("POST", path, form=whole).code, 303)
 
+    def test_the_form_is_judged_last(self):
+        """The Origin, then the login, which the hub is asked for each time, then the rights, then the form token. Whatever else is wrong with the form."""
+        path, good = f"/views/{VIEW}/reject", {"word": "dates", "reason": REASON}
+        malformed = ("", "token=x&token=y", "x", "%ff", "token=x&word=", "x=" + "x" * 20000, urlencode({"token": self.token("bob"), "x": "x"}), urlencode({"token": self.token("bob")} | good) + "&x=1")
+        for form in malformed:
+            for where in (path, f"{path}?x", f"/reviews/{OF_ALICE}"):
+                for person, asked, status in ((None, 0, 403), ("unknown", 1, 403), ("removed", 1, 403), ("dave", 1, 404), ("bob", 1, None)):
+                    self.hub.asked = 0
+                    reply = self.ask("POST", where, person, form)
+                    self.assertEqual(self.hub.asked, asked, (person, form[:20]))
+                    if status:
+                        self.assert_refused(status, reply, (person, form[:20]))
+                    self.assertNotIn("Location", reply.headers)
+                for more in ({"Content_Type": "multipart/form-data; boundary=x"}, {"Content_Encoding": "gzip"}):
+                    self.assert_refused(403, self.ask("POST", where, None, form, **more), "tornado would say 400 here, before the page is asked")
+                self.hub.asked = 0
+                self.assert_refused(403, self.ask("POST", where, form=form, Origin=HUB), form[:20])
+                self.assertEqual(self.hub.asked, 0)
+                self.hub.breaks = 500
+                self.assert_refused(503, self.ask("POST", where, form=form), form[:20])
+                self.hub.breaks = None
+        # With a token that is no good, nothing else of the form is judged either.
+        for more in ({}, good, {"x": "x"}, {"reason": "x" * 20000}):
+            self.assert_refused(403, self.ask("POST", path, form={"token": self.token("carol")} | more), "the token of somebody else")
+
     def test_a_form_has_at_most_16_kib(self):
-        for size, status in ((16385, 413), (65536, 413), (16384, 400)):
-            self.assert_refused(status, self.ask("POST", f"/views/{VIEW}/reject", form="x" * size), size)
+        empty = len(urlencode({"token": self.token("bob"), "x": ""}))
+        for size, status in ((16385, 404), (65536, 404), (16384, 400)):
+            reply = self.ask("POST", f"/views/{VIEW}/reject", form={"x": "x" * (size - empty)})
+            self.assert_refused(status, reply, size)
+            self.assertEqual("A form can have 16 KiB." in reply.body.decode(), status == 404)
         # A reason that is short enough can be longer than this in the encoding of a form. It is refused, and never cut.
-        self.assert_refused(413, self.reject(reason="\u2028" * 2000), "three bytes for each character")
+        self.assert_refused(404, self.reject(reason="\u2028" * 2000), "three bytes for each character")
 
     def test_what_a_route_does_comes_from_the_path_and_the_login(self):
         self.assertEqual(self.reject(word="identifiers").code, 303)
@@ -533,6 +625,8 @@ class PostTest(PageTest):
             ("x" * 9, None), (" " * 20 + "x" * 9 + "\n\t ", None), ("", None), ("\r\n" * 20, None), ("x" * 2001, None), ("x" * 9 + "\0", None),
             ("x" * 10, "x" * 10), ("  " + "x" * 10 + "\r\n", "x" * 10), (" " * 50 + "x" * 2000 + " " * 50, "x" * 2000), ("a\r\nb\r\n\r\nc 1234", "a\nb\n\nc 1234"),
             ("\u00e9" * 10, "\u00e9" * 10), ("<b>" + "x" * 10, "<b>" + "x" * 10),
+            # In characters, as the records count them, and not in bytes or in the units of a browser.
+            ("\U0001f600" * 9, None), ("\U0001f600" * 10, "\U0001f600" * 10), ("\U0001f600" * 1000 + "x" * 1000, "\U0001f600" * 1000 + "x" * 1000), ("\U0001f600" + "x" * 2000, None),
         ):  # fmt: skip
             with self.subTest(length=len(reason), kept=bool(kept)):
                 self.records.__init__()
@@ -544,6 +638,12 @@ class PostTest(PageTest):
                     self.assertIn("Nothing was decided.", reply.body.decode())
                     self.assertIn(f"/views/{VIEW}/reject", Document(reply.body.decode()).forms())
 
+    def test_the_browser_counts_nothing(self):
+        """It would count the text before it is trimmed, and a sign outside the first 65536 as two."""
+        [field] = [attrs for tag, attrs in Document(self.ask("GET", f"/views/{VIEW}").body.decode()).elements if tag == "textarea"]
+        self.assertEqual((field["name"], [name for name in field if "length" in name or name == "pattern"]), ("reason", []))
+        self.assertRegex(re.sub(r"\s+", " ", CONTRACT), r"length\(reason\) BETWEEN 10 AND 2000")
+
     def test_the_words(self):
         for word in ("", "Dates", "code-failed", "approve", "dates ", "x"):
             self.assertEqual(self.reject(word=word).code, 400, word)
@@ -554,11 +654,12 @@ class ViewTest(PageTest):
     def test_the_view_has_the_hash_of_what_is_shown(self):
         """And each byte of the reviewed part, of the program and of the style sheet changes it."""
         self.open_view()
-        reviewed = pages.reviewed(self.records.bundles[OF_ALICE])
+        reviewed = "".join(pages.reviewed(self.records.bundles[OF_ALICE]))
         self.assertIn(reviewed, self.ask("GET", f"/views/{VIEW}").body.decode())
         recorded = self.records.views[VIEW][0].page_sha256
-        self.assertEqual((len(recorded), recorded), (32, self.site.page_sha256(reviewed)))
-        self.assertNotEqual(self.site.page_sha256(reviewed + " "), recorded)
+        # The parts in which it comes are not in the hash.
+        self.assertEqual((len(recorded), recorded, recorded), (32, self.site.page_sha256([reviewed]), self.site.page_sha256(pages.reviewed(self.records.bundles[OF_ALICE]))))
+        self.assertNotEqual(self.site.page_sha256([reviewed, " "]), recorded)
         with tempfile.TemporaryDirectory() as scratch:
             folder = pathlib.Path(scratch)
             for path in (tre_render.CHART / "files").iterdir():
@@ -568,7 +669,7 @@ class ViewTest(PageTest):
             def of(folder):
                 site = page.Site(SETTINGS, None, folder)
                 site.executor.shutdown()
-                return site.page_sha256(reviewed)
+                return site.page_sha256([reviewed])
 
             self.assertEqual(of(folder), recorded)
             for name in ("airlock_web.py", "airlock_html.py", "airlock_flags.py", "airlock_store.py", "airlock_style.css", "tre_gate.py"):
@@ -577,6 +678,44 @@ class ViewTest(PageTest):
                 self.assertNotEqual(of(folder), recorded, name)
                 (folder / name).write_bytes(before)
             self.assertEqual(of(folder), recorded)
+
+    def test_a_large_bundle_is_never_held_as_a_whole(self):
+        """Three megabytes of tabs, which the audit log can have in one statement, are a page of a hundred. Browsers may take it at any speed."""
+        statement = dataclasses.replace(BUNDLE.statements[0], text="SET timezone = '" + "\t" * 3_000_000 + "'", rows=None)
+        self.records.bundles[OF_ALICE] = dataclasses.replace(self.records.bundles[OF_ALICE], statements=[statement])
+        self.open_view()
+        marked = len(pages.marker("\t"))
+        read = held = 0
+        parts = iter(pages.reviewed(self.records.bundles[OF_ALICE]))
+        for part in pages.gathered(parts):
+            read, held = read + len(part), max(held, len(part))
+        self.assertGreater(read, 3_000_000 * marked)
+        self.assertLess(held, 1_000_000)
+
+        async def slow():
+            """A browser that asks for the page and takes nothing of it, and then goes away."""
+            reader, writer = await asyncio.open_connection("127.0.0.1", self.get_http_port())
+            writer.write(f"GET /views/{VIEW} HTTP/1.1\r\nHost: h\r\nCookie: {self.cookie('bob')}\r\n\r\n".encode())
+            self.assertIn(b"200 OK", await asyncio.wait_for(reader.readline(), 60))
+            await asyncio.sleep(1)
+            sent = written[0]
+            await asyncio.sleep(0.5)
+            writer.transport.abort()
+            return sent, written[0]
+
+        written, flush = [0], page.ShowView.flush
+
+        def count(handler, *values, **options):
+            written[0] += sum(map(len, handler._write_buffer))
+            return flush(handler, *values, **options)
+
+        with mock.patch.object(page.ShowView, "flush", count):
+            first, later = self.io_loop.run_sync(slow, timeout=90)
+            self.io_loop.run_sync(lambda: asyncio.sleep(0.2))
+        # What the buffers of two sockets take, and then it waits.
+        self.assertEqual(first, later)
+        self.assertLess(first, 30_000_000)
+        self.assertNotIn("error=", self.log.getvalue())
 
     def test_a_view_of_another_version_of_the_page_shows_and_takes_nothing(self):
         self.open_view()
@@ -587,6 +726,13 @@ class ViewTest(PageTest):
             self.assertEqual((reply.code, list(Document(body).forms())), (409, [f"/reviews/{OF_ALICE}"]))
             self.assertNotIn("SELECT", body)
         self.assertEqual(self.records.calls, [])
+
+    def test_the_manifest_is_computed_as_the_records_compute_it(self):
+        """The role of the page may not call the function of the records, so its text is here a second time, and nothing may differ."""
+        records = (tre_render.CHART / "files" / "airlock" / "records.sql").read_text()
+        [function] = re.findall(r"CREATE FUNCTION airlock\.manifest\(target uuid\).*?AS \$f\$\n(.*?)\$f\$;", records, re.S)
+        self.assertIn("'checker_sha256'", function)
+        self.assertEqual(store.MANIFEST.strip("\n"), function.rstrip().removesuffix(";"))
 
     def test_a_bundle_that_does_not_fit_its_manifest_is_not_shown(self):
         self.open_view()
@@ -625,6 +771,12 @@ class ViewTest(PageTest):
             self.assertNotIn(text, body)
         own = Document(body).forms()
         self.assertEqual(list(own), [f"/reviews/{OF_ALICE}"], "an own export can be opened")
+        # Why an export expired: its review ended, or the time for its files. Each is still on record.
+        for ends, shown in (({"review_until": "2026-03-04T12:00:00+00:00"}, "review ended 2026-03-04 12:00:00 UTC"), ({"review_until": None, "window_until": "2026-03-09T12:00:00+00:00"}, "window ended 2026-03-09 12:00:00 UTC")):
+            self.records.standings[OF_ALICE] = dataclasses.replace(self.records.standings[OF_ALICE], state="expired", decisions=(), **ends)
+            view = self.open_view()
+            for path in ("/exports", view):
+                self.assertIn(shown, self.ask("GET", path).body.decode(), path)
         for person in ("alice", "dave"):
             body = self.ask("GET", "/exports", person).body.decode()
             self.assertNotIn("For review", body)
@@ -698,15 +850,9 @@ class LogTest(PageTest):
         self.hub.breaks = "text"
         self.ask("GET", "/exports")
 
-        async def send(request):
-            reader, writer = await asyncio.open_connection("127.0.0.1", self.get_http_port())
-            writer.write(request)
-            await asyncio.wait_for(reader.read(), 5)
-            writer.close()
-
         for request in (f"GET /{marker} {marker}\r\n\r\n", f"{marker}\r\n\r\n", f"GET / HTTP/1.1\r\n{marker}\r\n\r\n", f"GET / HTTP/1.1\r\nHost: h\r\nX: {marker}\0\r\n\r\n",
                         f"POST /reviews/{OF_ALICE} HTTP/1.1\r\nHost: h\r\nContent-Length: 99999999\r\nX: {marker}\r\n\r\n", f"GET / HTTP/1.1\r\nHost: h\r\nX: {marker * 1000}\r\n\r\n"):  # fmt: skip
-            self.io_loop.run_sync(lambda request=request: send(request.encode()))
+            self.raw(request.encode())
         logged = self.log.getvalue()
         leaks.without(self, logged)
         self.assertNotRegex(logged, r"\?|token=|code=|state=|Mozilla|127\.0\.0\.1|bob|alice")

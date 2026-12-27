@@ -17,6 +17,10 @@ class Document(html.parser.HTMLParser):
         self.elements, self.open, self.lines, self.text = [], [], [], ""
         # [(the heading before it, its lines)] for each text from outside, in the order of the page.
         self.texts = []
+        # The same with the section of each, and the numbers of the files.
+        self.placed, self.numbers = [], []
+        # [(section, hash)] as the page says them.
+        self.hashes = []
         # {title: its text} and {title: rows of cells}. What is in no section has the title "".
         self.sections, self.tables = {"": ""}, {}
         self.header, self.heading, self.title = "", "", ""
@@ -30,6 +34,7 @@ class Document(html.parser.HTMLParser):
             self.open.append(tag)
         if tag == "ol" and dict(attrs).get("class") == "text":
             self.texts.append((self.heading, []))
+            self.placed.append((self.title, *self.texts[-1]))
         if self.open[-2:] == ["li", "pre"]:
             self.lines.append("")
             self.texts[-1][1].append("")
@@ -47,11 +52,15 @@ class Document(html.parser.HTMLParser):
         if tag == "h2":
             self.title = self.heading
             self.sections.setdefault(self.title, "")
+        if tag == "h3" and self.title == "Outputs":
+            self.numbers.append(int(re.fullmatch("File ([1-9][0-9]*)", self.heading)[1]))
         if tag == "section":
             self.title = ""
 
     def handle_data(self, data):
         self.text += data
+        if self.open[-2:] == ["p", "code"]:
+            self.hashes.append((self.title, data))
         if "pre" in self.open:
             self.lines[-1] += data
             self.texts[-1][1][-1] += data
@@ -63,6 +72,29 @@ class Document(html.parser.HTMLParser):
             self.header += data
         elif self.open and self.open[-1] != "h2":
             self.sections[self.title] += data
+
+    def code(self):
+        """The hash that the page says the code has."""
+        [digest] = [digest for title, digest in self.hashes if title.startswith("Code, for ")]
+        return digest
+
+    def files(self):
+        """[(number, name, bytes, hash)] of the outputs, in the order of the page: the bytes as they are visible, and the hash as the page says it."""
+        found, number = [], 0
+        hashes = [digest for title, digest in self.hashes if title == "Outputs"]
+        texts = iter([(heading, lines) for title, heading, lines in self.placed if title == "Outputs"])
+        for (name, of_name), (content, of_content) in zip(texts, texts, strict=True):
+            number += 1
+            assert name == "Name" and content.startswith("Content, "), "a file without its name or its content"
+            data = read_back(of_content).encode()
+            assert content == f"Content, {len(data)} bytes", "a file of another length"
+            found.append((self.numbers[number - 1], read_back(of_name), data))
+        assert len(found) == len(hashes) == len(self.numbers), "a file without its number or its hash"
+        return [(*each, digest) for each, digest in zip(found, hashes)]
+
+    def reasons(self):
+        """What each decision on the page says why."""
+        return [read_back(lines) for heading, lines in self.texts if heading == "Decisions"]
 
     def forms(self):
         """{action: its fields} with the names in the order of the page."""

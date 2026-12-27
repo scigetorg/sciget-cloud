@@ -4,13 +4,16 @@ Each person has a browser context of their own, logs in at the other hub as a pe
 airlock_page_world.py stands in for the Ingress, and does here what the page cannot do or see.
 """
 import contextlib
+import hashlib
+import http.client
 import json
 import pathlib
 import re
 import sys
 import time
 import urllib.request
-from urllib.parse import parse_qs, urlsplit
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import safe
 from page_reader import Document, read_back
@@ -18,10 +21,17 @@ from playwright.sync_api import Error, sync_playwright
 
 HUB, PAGE, LOGIN, SIBLING = "https://tre.example.org", "https://tre-airlock.example.org", "https://hub.example.org", "https://notebooks.example.org"
 COOKIE = "__Host-service-tre-airlock"
-REASON = "The groups are\ntoo small, für 2 of them."
+# With spaces, markup, and the signs of the markers. A browser changes none of it.
+REASON = "The <b>groups</b> are\n   too small,\tfür 2 of \u27e6U+0009\u27e7  &amp; \u23ce\n\nof them."
 RECORDED = "SELECT (SELECT count(*) FROM airlock.bundle_view), (SELECT count(*) FROM airlock.decision), (SELECT count(*) FROM airlock.delivery)"
 DECISIONS = "SELECT reviewer, verdict, code, reason FROM airlock.decision WHERE export_id = %s ORDER BY at"
 NOWHERE = "00000000-0000-4000-8000-000000000000"
+# The one limit of every wait here, in seconds. Under a load of 18 to 49 on 8 processors, the slowest step of a browser took 3.
+LIMIT = 60
+# The page's Cross-Origin-Opener-Policy moves a navigation into another process of Firefox, and the Firefox of Playwright
+# loses about 1 in 100 of these: the page is there, and Playwright waits for it for ever. So Firefox runs without this
+# policy, but for the one check that is about it. Chromium always has it.
+WITHOUT_OPENER_POLICY = {"firefox": {"firefox_user_prefs": {"browser.tabs.remote.useCrossOriginOpenerPolicy": False}}}
 
 failures = []
 
@@ -33,7 +43,7 @@ def check(what, passed, found=""):
 
 def world(command, *values, **options):
     request = urllib.request.Request(f"http://world:9000/{command}", json.dumps({"values": values, "options": options}).encode())
-    with urllib.request.urlopen(request, timeout=60) as answer:
+    with urllib.request.urlopen(request, timeout=LIMIT) as answer:
         return json.load(answer)["answer"]
 
 
@@ -41,12 +51,18 @@ def sql(text, *values):
     return world("sql", text, *values)
 
 
-def wait_for(what, condition, seconds=20):
-    for _ in range(seconds * 10):
+def wait_for(what, condition):
+    for _ in range(LIMIT * 10):
         if condition():
             return
         time.sleep(0.1)
     raise safe.Failed(f"timed out: {what}")
+
+
+def new_context(browser, **options):
+    context = browser.new_context(ignore_https_errors=True, **options)
+    context.set_default_timeout(LIMIT * 1000)
+    return context
 
 
 def quoted(what):
@@ -58,7 +74,7 @@ class Person:
     """One person in one browser."""
 
     def __init__(self, browser, name):
-        self.name, self.context = name, browser.new_context(ignore_https_errors=True)
+        self.name, self.context = name, new_context(browser)
         self.page = self.context.new_page()
         self.callbacks = []
         self.context.on("request", lambda request: self.callbacks.append(request.url) if request.url.startswith(f"{PAGE}/oauth_callback") else None)
@@ -181,7 +197,7 @@ def login(browser, exports):
 
     old = alice.context.storage_state()
     alice.visit(f"{HUB}/hub/logout")
-    stale = browser.new_context(ignore_https_errors=True, storage_state=old | {"cookies": [
+    stale = new_context(browser, storage_state=old | {"cookies": [
         cookie for cookie in old["cookies"] if "tre-airlock" in cookie["domain"]]})  # fmt: skip
     answer = stale.request.get(f"{PAGE}/exports", max_redirects=0)
     check("after a logout at the hub the page knows the old cookie no more",
@@ -262,7 +278,7 @@ def bundle(browser, alice, bob, carol, exports, given):
 
     check("404 for everybody else on this view", [person.visit(f"/views/{view}")[0] for person in (alice, carol)] == [404, 404])
 
-    plain = browser.new_context(ignore_https_errors=True, storage_state=bob.context.storage_state())
+    plain = new_context(browser, storage_state=bob.context.storage_state())
     bare = plain.new_page()
     missed = []
     bare.route("**/style.css", lambda route: (missed.append(1), route.abort()))
@@ -286,6 +302,14 @@ def bundle(browser, alice, bob, carol, exports, given):
             abs(width - one * count) < 0.5 for width, count in zip(widths, (2, 6, 5, 2, 2))), widths)  # fmt: skip
         check(f"{what}, the page runs nothing of the text", page.title() == "Review" and page.locator("main script, main img, main b").count() == 0)
     check("the style sheet was asked for and did not load", missed)
+    # Each file by itself: two of them have the same bytes, so that a text is somewhere on the page says nothing about the second one.
+    files = [(number, name, content.encode(), hashlib.sha256(content.encode()).hexdigest()) for number, (name, content) in enumerate(rich["outputs"], 1)]
+    for page, what in ((bob.page, "with the style sheet"), (bare, "without the style sheet")):
+        shown = Document(page.content())
+        check(f"{what}, each file has its number, its name, its bytes and their hash, in the order of the records", shown.files() == files, len(files))
+        check(f"{what}, the code has its hash", shown.code() == hashlib.sha256(rich["code"].encode()).hexdigest())
+        names = [page.locator("section", has_text="Outputs").last.locator("ol.text").nth(2 * place).inner_text() for place in range(len(files))]
+        check(f"{what}, the name of a file is visible as any other text", names == [f"{name}\u27e6end\u27e7" for _, name, *_ in files], names)
     cut = bob.page.evaluate("() => [...document.querySelectorAll('.text pre')].filter(line => line.scrollWidth > line.clientWidth + 1).length")
     wrapped = bob.page.evaluate("() => { const lines = [...document.querySelectorAll('.text pre')].map(line => line.clientHeight); return Math.max(...lines) > 1.9 * Math.min(...lines); }")
     check("with the style sheet, a long line wraps and none is cut", cut == 0 and wrapped, cut)
@@ -309,9 +333,9 @@ def earlier(bob, export):
     check("a view lists the earlier exports of its requester, and no later one", before and newer and listed == before, (len(listed), len(before), len(newer)))
 
 
-def tampered(bob, export):
+def tampered(bob, export, own):
     """The rows of the records are changed by hand. A bundle whose rows do not give its manifest is not shown, and nobody can decide on it."""
-    def change(table, key, values):
+    def change(table, key, values, export=export):
         done = sql(f"SET session_replication_role = replica; UPDATE airlock.{table} SET {values} WHERE {key} = '{export}'; SET session_replication_role = origin")
         if done:
             raise safe.Failed(f"the test could not change {table}: {done}")
@@ -323,6 +347,8 @@ def tampered(bob, export):
         ("the purpose", "export", "id", "purpose", "purpose || 'x'", "left(purpose, -1)"),
         ("an output", "output", "export_id", "content", "content || '\\x20'", "substr(content, 1, length(content) - 1)"),
         ("the log of the run", "result", "export_id", "log", "log || '\\x20'", "substr(log, 1, length(log) - 1)"),
+        # JSON has one number for both, and so has Python. The text of the manifest has two.
+        ("the data after the run, by the form of a number,", "result", "export_id", "data_after", "jsonb_set(data_after, '{generation}', '7.0')", "jsonb_set(data_after, '{generation}', '7')"),
         ("the image", "execution", "export_id", "image", "replace(image, '.org', '.net')", "replace(image, '.net', '.org')"),
     ):
         change(table, key, f"{column} = {more}")
@@ -336,6 +362,12 @@ def tampered(bob, export):
     statuses = [bob.send(where, fields) for where, fields in ((f"/reviews/{export}", {"token": token}), (f"{path}/reject", {"token": token, "word": "dates", "reason": REASON}))]
     check("nor can anybody open a new view of it, or decide in the one that is open", statuses == [500, 500] and sql(RECORDED) == before, statuses)
     change("export", "id", "purpose = left(purpose, -1)")
+    # For its requester there is no bundle at all, so the page has not looked at it.
+    change("export", "id", "purpose = purpose || 'x'", own)
+    bob.visit("/exports")
+    status = bob.send(f"/reviews/{own}", {"token": token})
+    change("export", "id", "purpose = left(purpose, -1)", own)
+    check("404 for a review of an own export, also when its rows were changed", status == 404 and sql(RECORDED) == before, status)
     # The rows and the manifest fit each other again, but they are not what this view was opened on. The page shows nothing of this value.
     change("result", "export_id", "job_uid = gen_random_uuid()")
     change("bundle", "export_id", "manifest = airlock.manifest(export_id)")
@@ -354,6 +386,9 @@ def refused_by_the_page(bob, export):
     fields = {"token": bob.token(), "reason": REASON}
     status = bob.send(f"/views/{view}/approve", fields)
     check("an approval is refused", status == 404 and sql(RECORDED) == before, status)
+    cookie = bob.cookies()[COOKIE]["value"]
+    check("with the same answer as a path that nobody has", asked(cookie, "POST", f"/views/{view}/approve", **fields) == asked(cookie, "POST", f"/views/{view}/other", **fields)
+          and sql(RECORDED) == before)  # fmt: skip
     for role, call in (("approve", "airlock.approve(%s, 'bob', '', 'A reason in words')"), ("deliver", "airlock.deliver(%s, 'alice', 1)")):
         found = world("sql", f"SELECT {call}", view, role="airlock_web")
         check(f"the records refuse the role of the page: {role}", found == "42501", found)
@@ -363,15 +398,37 @@ def refused_by_the_page(bob, export):
     check("a reason of spaces decides nothing, and the page says so", status == 400 and "Nothing was decided." in bob.text() and sql(RECORDED) == before, status)
 
 
-def no_download(alice, export):
+def asked(cookie, method, path, **fields):
+    """(status, headers without the date, body) as the page itself sends them."""
+    connection = http.client.HTTPConnection("page", 8080, timeout=LIMIT)
+    with contextlib.closing(connection):
+        connection.request(method, path, urlencode(fields) or None, {"Origin": PAGE, "Cookie": f"{COOKIE}={cookie}", "Content-Type": "application/x-www-form-urlencoded"})
+        answer = connection.getresponse()
+        return answer.status, sorted((name, value) for name, value in answer.getheaders() if name != "Date"), answer.read()
+
+
+def no_download(alice, bob, export, own, content):
+    """Of an approved export, for its requester. One of them is a reviewer, who has a form token."""
     status, text = alice.visit(f"/exports/{export}")
     check("an approved export shows its state, and no file", status == 200 and "approved" in text and not alice.forms()
           and "a.csv" not in alice.page.content(), status)  # fmt: skip
     before = sql(RECORDED)
-    for path in (f"/exports/{export}/files/1", f"/exports/{export}/files/1/"):
-        status = alice.send(path, {"token": "x"})
-        check("a download is refused", status == 404 and sql(RECORDED) == before, status)
-        alice.visit(f"/exports/{export}")
+    check("the output of the test is on record", sql("SELECT count(*) FROM airlock.output WHERE export_id IN (%s, %s) AND content = %s::bytea", export, own, content) == [[2]])
+    bob.visit("/exports")
+    token = bob.token()
+    for person, target, fields in ((alice, export, {"token": "x"}), (bob, own, {"token": token})):
+        cookie = person.cookies()[COOKIE]["value"]
+        control = asked(cookie, "POST", f"/exports/{target}/other/1", **fields)
+        check("a path that nobody has is 404", control[0] == 404 and not any(name == "Location" for name, _ in control[1]), control[0])
+        for path in (f"/exports/{target}/files/1", f"/exports/{target}/files/1/", f"/exports/{target}/files/99"):
+            for method in ("POST", "GET"):
+                answer = asked(cookie, method, path, **(fields if method == "POST" else {}))
+                check(f"a download by {method} is refused, with the same answer as that path", answer == control and content.encode() not in answer[2]
+                      and sql(RECORDED) == before, answer[0])  # fmt: skip
+        person.visit(f"/exports/{target}")
+        status = person.send(f"/exports/{target}/files/1", fields)
+        check("and the browser gets no file from it", status == 404 and content.split()[1] not in person.page.content() and sql(RECORDED) == before, status)
+        person.visit("/exports")
 
 
 def rejection(alice, bob, export):
@@ -382,6 +439,7 @@ def rejection(alice, bob, export):
     text = bob.text()
     check("the view shows it, and has no form for another", "rejected" in text and "small-cells" in text
           and not any(path.startswith("/views/") for path in bob.forms()))  # fmt: skip
+    check("and the whole reason, sign by sign", Document(bob.page.content()).reasons() == [REASON])
     status, text = alice.visit(f"/exports/{export}")
     check("the requester sees the state and the word, and not the reason", status == 200 and "rejected" in text and "small-cells" in text
           and "too small" not in alice.page.content() and "bob" not in text)  # fmt: skip
@@ -457,6 +515,23 @@ def lost_replies(alice, bob, carol, exports):
     check("the page shows whose decision it is", "reject, carol" in bob.text())
     bob.visit("/exports")
 
+    # Meanwhile the same reviewer decided the same, in the view of another tab.
+    export = exports["twice"]
+    second, view = bob.open(export), bob.open(export)
+    world("lock", export)
+    same = "SELECT airlock.reject(id, 'bob', page_sha256, 'dates', %s) FROM airlock.bundle_view WHERE id = %s"
+
+    def the_other_tab_was_first():
+        sql(ends)
+        wait_for("the page waits for the same lock", waits())
+        world("behind_the_lock", same, REASON, second)
+        world("unlock")
+
+    status = bob.decide(meanwhile=blocked(the_other_tab_was_first))
+    check("a lost reply, and the same reviewer decided the same in another view: it is not taken for this decision", second != view and status == 409
+          and "did not take this decision" in bob.text() and sql("SELECT view_id FROM airlock.decision WHERE export_id = %s", export) == [[second]], status)  # fmt: skip
+    bob.visit("/exports")
+
     # Nobody answers any more.
     export = exports["away"]
     view = bob.open(export)
@@ -481,14 +556,16 @@ def decided_by_another(bob, carol, export):
           and "reject, carol" in bob.text() and sql(DECISIONS, export) == [["carol", "reject", "identifiers", REASON]], status)  # fmt: skip
 
 
-def approved(alice, bob, export):
+def approved(alice, bob, export, own, content):
     """The approval is made as unit 7 will make it. A view that carries it leads to a new one, which can reject."""
     view = bob.open(export)
     sql("SELECT airlock.approve(id, 'bob', page_sha256, 'The counts are large') FROM airlock.bundle_view WHERE id = %s", view)
     bob.visit(f"/views/{view}")
     check("a view that carries a decision has no form for another", "This view carries a decision." in bob.text() and not any(
         path.startswith("/views/") for path in bob.forms()))  # fmt: skip
-    no_download(alice, export)
+    sql("SELECT airlock.approve(airlock.open_view(%s, 'carol', sha256('page')), 'carol', sha256('page'), 'The counts are large')", own)
+    no_download(alice, bob, export, own, content)
+    bob.visit(f"/views/{view}")
     bob.click("section:last-of-type form button")
     new = bob.path()[1].removeprefix("/views/")
     check("but a button that opens a new one", new != view and bob.path()[1].startswith("/views/"))
@@ -501,7 +578,7 @@ def approved(alice, bob, export):
 # --- another host of the domain
 
 
-def sibling(bob, export):
+def sibling(kind, bob, export):
     """A page there sends what the browser of a reviewer who is logged in gives it."""
     view = bob.open(export)
     before, token = sql(RECORDED), bob.token()
@@ -530,12 +607,24 @@ def sibling(bob, export):
         shown = frame.locator("body").inner_text(timeout=2000)
     check("nor show it in a frame", "Export" not in shown and "Reject" not in shown, len(shown))
     world("page", "opener", f'<title>opener</title><a target="x" rel="opener" href="{PAGE}/views/{view}">go</a>')
-    bob.visit(f"{SIBLING}/opener")
-    with bob.context.expect_page() as opened:
-        bob.page.click("a")
-    opened.value.wait_for_load_state()
-    check("a window that it opens is not its own", "Decision" in opened.value.inner_text("body") and opened.value.evaluate("window.opener === null"))
-    opened.value.close()
+    # A browser as it is delivered, with the login of bob.
+    with contextlib.closing(kind.launch()) as browser:
+        context = new_context(browser, storage_state=bob.context.storage_state())
+        window = opened_by(context)
+        check("a window that it opens is not its own", window is not None and "Decision" in window.inner_text("body") and window.evaluate("window.opener === null"))
+
+
+def opened_by(context):
+    """The window that the other host opens, or None. Firefox may lose it, see WITHOUT_OPENER_POLICY, so there are three tries."""
+    for _ in range(3):
+        page = context.new_page()
+        page.goto(f"{SIBLING}/opener")
+        with context.expect_page() as opened:
+            page.click("a")
+        with contextlib.suppress(Error):
+            opened.value.wait_for_url(f"{PAGE}/**", timeout=LIMIT * 1000 / 3)
+            return opened.value
+    return None
 
 
 # --- what changes while a view is open
@@ -591,6 +680,34 @@ def removed(people, exports):
     check("nothing of it is on record", sql(RECORDED) == before)
 
 
+def heavy(people, exports):
+    """The largest bundles that a run can leave: one statement of three million tabs. Four are asked for at the same time, as often as the page renders at once.
+
+    verify_airlock_page.py looks at the memory that this took.
+    """
+    name, bob, _ = people[0]
+    bob.log_in()
+    export, cookie, token = exports[name]["heavy"], bob.cookies()[COOKIE]["value"], bob.token()
+    status, headers, _ = asked(cookie, "POST", f"/reviews/{export}", token=token)
+    view = dict(headers).get("Location", "")
+    check("a view of a large bundle is opened", status == 303 and view.startswith("/views/"), status)
+
+    def read(_):
+        connection, length, digest, last = http.client.HTTPConnection("page", 8080, timeout=LIMIT), 0, hashlib.sha256(), b""
+        with contextlib.closing(connection):
+            connection.request("GET", view, headers={"Cookie": f"{COOKIE}={cookie}"})
+            answer = connection.getresponse()
+            while part := answer.read(1 << 20):
+                length, last = length + len(part), (last + part)[-2000:]
+                digest.update(part)
+        return answer.status, length, digest.hexdigest(), b"No automated review" in last or b"</html>" in last
+
+    with ThreadPoolExecutor(4) as pool:
+        found = set(pool.map(read, range(4)))
+    [(status, length, _, whole)] = found if len(found) == 1 else [(0, 0, "", False)]
+    check("four browsers get the whole of it at the same time, and each the same", status == 200 and length > 100_000_000 and whole, (len(found), status, length))
+
+
 def backups(people):
     """The last one of all, because a recovery voids what the others need."""
     _, bob, _ = people[0]
@@ -613,24 +730,26 @@ def main():
     with sync_playwright() as playwright:
         for name in sys.argv[1:]:
             safe.write(f"--  {name}")
-            browser, started = getattr(playwright, name).launch(), time.monotonic()
+            kind, started = getattr(playwright, name), time.monotonic()
+            browser = kind.launch(**WITHOUT_OPENER_POLICY.get(name, {}))
             login(browser, exports[name])
             planted(browser, exports[name])
             alice, bob, carol = (Person(browser, person).log_in() for person in ("alice", "bob", "carol"))
             lists(alice, bob, exports[name])
             bundle(browser, alice, bob, carol, exports[name], given)
             earlier(bob, exports[name]["open"])
-            tampered(bob, exports[name]["tampered"])
+            tampered(bob, exports[name]["tampered"], exports[name]["of bob"])
             refused_by_the_page(bob, exports[name]["open"])
-            sibling(bob, exports[name]["open"])
+            sibling(kind, bob, exports[name]["open"])
             rejection(alice, bob, exports[name]["rejected"])
-            approved(alice, bob, exports[name]["approved"])
+            approved(alice, bob, exports[name]["approved"], exports[name]["of bob"], given["short output"])
             decided_by_another(bob, carol, exports[name]["second"])
             lost_replies(alice, bob, carol, exports[name])
             people.append((name, bob, carol))
             safe.write(f"--  {name}: {time.monotonic() - started:.0f} seconds")
         another_version(people, exports)
         removed(people, exports)
+        heavy(people, exports)
         backups(people)
     return 1 if failures else 0
 

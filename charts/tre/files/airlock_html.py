@@ -47,7 +47,10 @@ FAILURES = {
     "data-changed": "data was loaded after the run was reserved",
     "system": "anything on the airlock's side. Submit it again",
 }
+TOO_LARGE = "<p>A form can have 16 KiB. This one is larger, so nothing of it was taken.</p>"
 REASON_LENGTH = range(10, 2001)
+# Characters that are escaped, hashed and sent at once. One can become a marker of forty.
+PART = 8192
 
 
 @dataclass(frozen=True)
@@ -74,20 +77,40 @@ def marker(sign):
     return f'<span class="mark">\u27e6{f"{sign} {number}" if LETTER.fullmatch(sign) else number}\u27e7</span>'
 
 
-def visible(text):
+def visible_parts(text):
     """A text from outside: each line an item of a list, and each sign that is no printable ASCII as a marker.
 
     The markup keeps the spaces, also without the style sheet. A last line without a line feed ends
-    with a marker, so what is visible has exactly one original.
+    with a marker, so what is visible has exactly one original. It comes in parts, because a line of
+    a few megabytes can become a hundred.
     """
-    lines = text.split("\n")
-    ends = ["\u23ce"] * (len(lines) - 1) + ["\u27e6end\u27e7"]
-    if text.endswith("\n"):
-        del lines[-1], ends[-1]
-    items = (
-        "<li><pre>" + OTHER_SIGN.sub(lambda sign: marker(sign[0]), escape(line)) + f'<span class="mark">{end}</span></pre></li>'
-        for line, end in zip(lines, ends))  # fmt: skip
-    return f'<ol class="text">{"".join(items)}</ol>'
+    yield '<ol class="text">'
+    begin = 0
+    while begin < len(text) or not begin:
+        feed = text.find("\n", begin)
+        end = len(text) if feed < 0 else feed
+        yield "<li><pre>"
+        for place in range(begin, end, PART):
+            yield OTHER_SIGN.sub(lambda sign: marker(sign[0]), escape(text[place:min(place + PART, end)]))
+        yield f'<span class="mark">{"\u27e6end\u27e7" if feed < 0 else "\u23ce"}</span></pre></li>'
+        begin = end + 1
+    yield "</ol>"
+
+
+def visible(text):
+    return "".join(visible_parts(text))
+
+
+def gathered(parts):
+    """The same text in fewer parts, each of bounded length."""
+    held, length = [], 0
+    for part in parts:
+        held.append(part)
+        length += len(part)
+        if length >= PART:
+            yield "".join(held)
+            held, length = [], 0
+    yield "".join(held)
 
 
 def sha256(content):
@@ -99,60 +122,75 @@ def moment(text):
     return escape(text.replace("T", " ").replace("+00:00", " UTC"))
 
 
-def a_list(items, otherwise):
-    items = list(items)
-    return f"<ul>{''.join(f'<li>{item}</li>' for item in items)}</ul>" if items else f"<p>{otherwise}</p>"
+def list_parts(items, otherwise):
+    """A list, of which each item comes in parts."""
+    before = "<ul><li>"
+    for item in items:
+        yield before
+        yield from item
+        before = "</li><li>"
+    yield f"<p>{otherwise}</p>" if before == "<ul><li>" else "</li></ul>"
 
 
-def of_statement(number, statement):
+def statement_parts(number, statement):
+    yield f"<h3>Statement {number}</h3>"
+    yield from visible_parts(statement.text)
     if statement.rows is None:
-        return f"<h3>Statement {number}</h3>{visible(statement.text)}<p>No query, so it has no plan and no rows.</p>"
+        yield "<p>No query, so it has no plan and no rows.</p>"
+        return
+    yield f"<h4>Rows</h4><p>{statement.rows}</p><h4>Returns</h4>"
     if statement.returns is None:
-        returns = "<p>The plan does not list the returned expressions.</p>"
+        yield "<p>The plan does not list the returned expressions.</p>"
     else:
-        returns = a_list(map(visible, statement.returns), "None.")
-    functions = ("a function for which the plan has no name" if name is None else visible(name) for name in statement.functions)
-    return (
-        f"<h3>Statement {number}</h3>{visible(statement.text)}"
-        f"<h4>Rows</h4><p>{statement.rows}</p>"
-        f"<h4>Returns</h4>{returns}"
-        f"<h4>Tables</h4>{a_list(map(visible, statement.tables), 'None.')}"
-        f"<h4>Functions in FROM</h4>{a_list(functions, 'None.')}")  # fmt: skip
+        yield from list_parts(map(visible_parts, statement.returns), "None.")
+    yield "<h4>Tables</h4>"
+    yield from list_parts(map(visible_parts, statement.tables), "None.")
+    yield "<h4>Functions in FROM</h4>"
+    yield from list_parts((("a function for which the plan has no name",) if name is None else visible_parts(name) for name in statement.functions), "None.")
 
 
 def reviewed(bundle):
-    """Parts 2 to 7 of a bundle, which the hash of a view covers."""
+    """Parts 2 to 7 of a bundle, which the hash of a view covers, as parts of a text."""
     times = "".join(f"<dt>{escape(what)}</dt><dd>{moment(when)}</dd>" for what, when in bundle.times.items())
-    flags = a_list(
-        (f"<strong>{escape(flag.name)}</strong>: {escape(flag.meaning)} Here: {escape('; '.join(flag.places))}." for flag in bundle.flags),
-        "No flag was raised.")  # fmt: skip
-    outputs = "".join(
-        f"<h3>File {number}: <code>{escape(name)}</code></h3><p>{len(content)} bytes</p>{sha256(content)}{visible(content.decode())}"
-        for number, name, content in bundle.outputs)
-    return (
-        f"<section><h2>Request</h2><dl><dt>Export</dt><dd><code>{escape(bundle.export)}</code></dd>"
-        f"<dt>Requester</dt><dd>{escape(bundle.requester)}</dd>{times}</dl>"
-        f"<h3>Purpose</h3>{visible(bundle.purpose)}"
-        f"<h3>Data</h3>{visible(json.dumps(bundle.data, ensure_ascii=False, indent=1, sort_keys=True))}"
-        f"<h3>Image that ran</h3>{visible(bundle.image)}</section>"
-        f"<section><h2>Flags</h2><p>A flag stops nothing. It says what to look at first.</p>{flags}</section>"
-        f"<section><h2>Code, for {escape(bundle.entrypoint)}</h2>{sha256(bundle.code)}{visible(bundle.code.decode())}</section>"
-        "<section><h2>Statements</h2><p>All that the program sent to the database, in the order in which it arrived."
-        " Rows are those of the top node of the plan. The log does not show whether the program read them all,"
-        " nor how many rows were read to make them.</p>"
-        + ("".join(of_statement(*each) for each in enumerate(bundle.statements, 1)) or "<p>It sent none.</p>")
-        + f"</section><section><h2>Outputs</h2>{outputs}</section>"
-        "<section><h2>Review agent</h2><p>No automated review</p></section>")  # fmt: skip
+    yield (f"<section><h2>Request</h2><dl><dt>Export</dt><dd><code>{escape(bundle.export)}</code></dd>"
+           f"<dt>Requester</dt><dd>{escape(bundle.requester)}</dd>{times}</dl><h3>Purpose</h3>")  # fmt: skip
+    yield from visible_parts(bundle.purpose)
+    yield "<h3>Data</h3>"
+    yield from visible_parts(json.dumps(bundle.data, ensure_ascii=False, indent=1, sort_keys=True))
+    yield f"<h3>Image that ran</h3>{visible(bundle.image)}</section><section><h2>Flags</h2><p>A flag stops nothing. It says what to look at first.</p>"
+    # A place has the name of a file or of a column, which the requester chose.
+    yield from list_parts(((f"<strong>{escape(flag.name)}</strong>: {escape(flag.meaning)}", *map(visible, flag.places)) for flag in bundle.flags),
+                          "No flag was raised.")  # fmt: skip
+    yield f"</section><section><h2>Code, for {escape(bundle.entrypoint)}</h2>{sha256(bundle.code)}"
+    yield from visible_parts(bundle.code.decode())
+    yield ("</section><section><h2>Statements</h2><p>All that the program sent to the database, in the order in which it arrived."
+           " Rows are those of the top node of the plan. The log does not show whether the program read them all,"
+           " nor how many rows were read to make them.</p>")  # fmt: skip
+    for number, statement in enumerate(bundle.statements, 1):
+        yield from statement_parts(number, statement)
+    if not bundle.statements:
+        yield "<p>It sent none.</p>"
+    yield "</section><section><h2>Outputs</h2>"
+    for number, name, content in bundle.outputs:
+        yield f"<h3>File {number}</h3><h4>Name</h4>{visible(name)}<h4>Content, {len(content)} bytes</h4>{sha256(content)}"
+        yield from visible_parts(content.decode())
+    yield "</section><section><h2>Review agent</h2><p>No automated review</p></section>"
+
+
+def page_parts(title, person, body):
+    """A whole document around the parts of its body. `person` is who is logged in, or None."""
+    who = f"<p>Logged in as {escape(person)}</p>" if person else ""
+    yield (
+        f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>{escape(title)}</title>'
+        '<meta name="viewport" content="width=device-width"><link rel="stylesheet" href="/style.css"></head>'
+        f'<body><header><p><a href="/exports">Exports</a></p>{who}</header><main><h1>{escape(title)}</h1>'
+    )  # fmt: skip
+    yield from body
+    yield "</main></body></html>\n"
 
 
 def page(title, person, body):
-    """A whole document. `person` is who is logged in, or None."""
-    who = f"<p>Logged in as {escape(person)}</p>" if person else ""
-    return (
-        f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>{escape(title)}</title>'
-        '<meta name="viewport" content="width=device-width"><link rel="stylesheet" href="/style.css"></head>'
-        f'<body><header><p><a href="/exports">Exports</a></p>{who}</header><main><h1>{escape(title)}</h1>{body}</main></body></html>\n'
-    )  # fmt: skip
+    return "".join(page_parts(title, person, (body,)))
 
 
 def form(action, token, button, fields=""):
@@ -189,10 +227,14 @@ def own_export(export):
 
 
 def end_of(standing):
+    """The end of the review or of the window, also when that is why the export is where it is."""
     if standing.window_open:
         return f"window until {moment(standing.window_until)}"
     if standing.state == "in review":
         return f"review until {moment(standing.review_until)}"
+    if standing.state == "expired":
+        # An export with an approval has no end of the review.
+        return f"window ended {moment(standing.window_until)}" if standing.window_until else f"review ended {moment(standing.review_until)}"
     return ""
 
 
@@ -235,10 +277,10 @@ def decision_form(view, standing, token):
                 + form(f"/reviews/{standing.export}", token, "Open a new view"))
     else:
         words = "".join(f'<option value="{word}">{word}: {meaning}</option>' for word, meaning in REJECTIONS.items())
+        # No length in the markup: a browser counts other units, and before the reason is trimmed.
         fields = (
             f'<p><label>Word <select name="word" required><option value="">Choose one</option>{words}</select></label></p>'
-            f'<p><label>Reason, {REASON_LENGTH[0]} to {REASON_LENGTH[-1]} characters<br><textarea name="reason" rows="5" cols="80" required'
-            f' minlength="{REASON_LENGTH[0]}" maxlength="{REASON_LENGTH[-1]}"></textarea></label></p>'
+            f'<p><label>Reason, {REASON_LENGTH[0]} to {REASON_LENGTH[-1]} characters<br><textarea name="reason" rows="5" cols="80" required></textarea></label></p>'
             "<p>The requester sees only the word, and not the reason.</p>")  # fmt: skip
         body = (form(f"/views/{view}/reject", token, "Reject", fields)
                 + "<p>This version of the airlock has no approval.</p>")
