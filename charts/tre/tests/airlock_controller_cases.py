@@ -25,9 +25,10 @@ import uuid
 from unittest import mock
 
 import airlock_run_cases as base
-from airlock_run_cases import LOGINS, PASSWORDS, RECORDS, SAID, check, login, now, one, rows
+from airlock_run_cases import LOGINS, PASSWORDS, RECORDS, SAID, WAIT, check, login, now, one, rows
 
 # airlock_run_cases.py has made the modules of the chart importable.
+import airlock_check  # isort: skip
 import airlock_controller  # isort: skip
 import airlock_evidence  # isort: skip
 import airlock_execution  # isort: skip
@@ -43,7 +44,10 @@ PEOPLE = [f"person-{number}" for number in range(600)]
 CLASS = "synthetic-and-open-only"
 SETTINGS = base.SETTINGS | {"allowedUsers": PEOPLE, "dataClassification": CLASS, "tre": base.SETTINGS["tre"] | {"host": "tre-for-the-controller"}}
 CODE = "SELECT 'CODE-MARKER'"
-NO_CHECK = "this version of the airlock has no check of outputs"
+IN_REVIEW = "in review", None, None
+# What a run writes here unless a case says something else: the check has nothing against it, and it has the marker of all outputs.
+GOOD = {"counts.csv": f"label,n\n{base.OUTPUT},20\n".encode()}
+CHECKER = pathlib.Path("/files/airlock_check.py")
 NO_POD = "nothing was collected, and the pod is not there"
 CUT = "its roles had been closed before, and nothing was collected"
 STEPS = {"template", "jobs", "job", "pods", "create_job", "delete_job"}
@@ -285,15 +289,15 @@ class Pod(base.Run):
                 rows(statement, connection=own)
         return self
 
-    def writes(self, files=1, **options):
+    def writes(self, outputs=GOOD):
         """`run` has ended well, and the collector sends the files."""
         self.ends("run", 0)
         self.state("collect", running={})
-        self.collect(files, **options)
+        self.collects(outputs)
         return self
 
-    def whole(self):
-        return self.starts().sends(self.annotations["code"]).writes()
+    def whole(self, outputs=GOOD):
+        return self.starts().sends(self.annotations["code"]).writes(outputs)
 
 
 # The records
@@ -397,6 +401,18 @@ def ends_with(what, export, reason, detail):
     check(f"{what}: {reason}, {detail}", found == ("failed", reason, detail), found)
 
 
+def waits_for_review(what, export):
+    found = state(export), one("SELECT count(*) FROM airlock.bundle WHERE export_id = %s", export, connection=RECORDS)
+    check(f"{what}: it waits in review, with a bundle", found == (IN_REVIEW, 1), found)
+
+
+def checked(export):
+    """What the records have of the outputs and of the check: ([(number, name, content)], the hash of the program that checked, the findings)."""
+    outputs = [(number, name, bytes(content)) for number, name, content in rows("SELECT number, name, content FROM airlock.output WHERE export_id = %s ORDER BY number", export, connection=RECORDS)]
+    [(checker, findings)] = rows("SELECT checker_sha256, findings FROM airlock.check_result WHERE export_id = %s", export, connection=RECORDS)
+    return outputs, bytes(checker), findings
+
+
 def cleaned_up(what, cluster, export, claims=1, collections=1):
     execution = execution_of(export)
     found = left(execution), [name for name in cluster.all_jobs if name.endswith(execution)]
@@ -436,9 +452,11 @@ def a_good_run():
         pod.starts().sends(CODE, "SELECT count(*) FROM cdm.person")
         passes(controller)
         check("nor while the program runs", state(export)[0] == "running" and len(left(execution)[0]) == 2, state(export))
-        pod.writes(2, name="a.csv\tx\nb.csv", content="x")
+        # The order of the bytes is not that of a dictionary, which has `ab` before `a_c`. And one file has a character of more than one byte.
+        files = {"ab.csv": "gender,age_mean,n\n\"männlich\",41.5,20\nx,,0\n".encode(), "a_c.json": b'[{"year": 2020, "n": 1200}, {"year": null, "n": 11}]'}
+        pod.writes(files)
         passes(controller)
-        ends_with("a good run ends for want of a check", export, "system", NO_CHECK)
+        waits_for_review("a good run", export)
         cleaned_up("a good run", cluster, export)
         found = result(export)
         check("the records keep the Job, the pod, its address, its status, its times and the data",
@@ -446,8 +464,111 @@ def a_good_run():
               and found["job_uid"] == pod.found["metadata"]["ownerReferences"][0]["uid"] and found["started_at"] <= found["finished_at"], found | {"log": "..."})  # fmt: skip
         judged = airlock_evidence.judge(bytes(found["log"]), execution, [base.ADDRESS], pod.pod)
         check("and the evidence, which gives the statements of the program", [statement.text for statement in judged] == [CODE, "SELECT count(*) FROM cdm.person"], judged)
+        a_bundle(export, files)
         passes(controller, 2)
-        check("what has ended stays as it is", (state(export)[2], len(cluster.posted)) == (NO_CHECK, 1))
+        check("what waits in review stays as it is", (state(export), len(cluster.posted)) == (IN_REVIEW, 1), state(export))
+        check("and the bundle as well", one("SELECT count(*) FROM airlock.bundle WHERE export_id = %s", export, connection=RECORDS) == 1)
+
+
+def a_bundle(export, files):
+    """What a reviewer will read is what the collector sent, byte for byte, and the manifest names it by its hashes."""
+    ordered = [(number, name, files[name]) for number, name in enumerate(sorted(files, key=str.encode), 1)]
+    outputs, checker, findings = checked(export)
+    check("the records keep each file as it was sent, in the order of the bytes of the names", outputs == ordered, len(outputs))
+    program = hashlib.sha256(CHECKER.read_bytes()).hexdigest()
+    check("and the hash of the program that checked them, which found nothing", (checker.hex(), findings) == (program, []), findings)
+    [(manifest, as_stored)] = rows("SELECT manifest, encode(airlock.bundle_sha256(export_id), 'hex') FROM airlock.bundle WHERE export_id = %s", export, connection=RECORDS)
+    told = json.loads(manifest)
+    check("the manifest names the export, the run, the program that checked and each file", (told["export"]["id"], told["execution"]["execution"], told["checker_sha256"], told["outputs"]) == (
+        export, execution_of(export), program, [{"number": number, "name": name, "size": len(content), "sha256": hashlib.sha256(content).hexdigest()} for number, name, content in ordered]))  # fmt: skip
+    check("and the stored bytes still give it", as_stored == hashlib.sha256(manifest.encode()).hexdigest())
+
+
+def what_the_check_finds():
+    """Each reason of the check: the first one in the order of the contract ends the export, and all findings and the files are on record."""
+    small, column, value, broken = ({"reason": reason, "column": name} for reason, name in (("small-count", "n"), ("columns", "person_id"), ("values", "year"), ("form", "")))
+    good, bad = b"n\n11\n", b"n\n\xe2\x80\x8b20\n"
+    for reason, files, found in (
+        ("small-count", {"a.csv": b"n\n3\n"}, [("a.csv", small)]), ("columns", {"a.csv": b"person_id,n\n1,20\n"}, [("a.csv", column)]),
+        ("values", {"a.csv": b"year,n\n2020-03-04,20\n"}, [("a.csv", value)]), ("form", {"a.csv": bad}, [("a.csv", broken)]),
+        # The files that pass are on record as well, and the finding that decides is not the first one.
+        ("values", {"a.csv": b"n\n3\n", "b.csv": good, "c.csv": b"year,n\n2020-03-04,5\n"}, [("a.csv", small), ("c.csv", small), ("c.csv", value)]),
+        ("columns", {"a.csv": b"year\n2020-03-04\n", "b.csv": b"n,person_id\n3,1\n"}, [("a.csv", value), ("b.csv", column), ("b.csv", small)]),
+        ("form", {"a.csv": b"n,person_id\n3,1\n", "b.json": b"[" * 200000}, [("a.csv", column), ("a.csv", small), ("b.json", broken)]),
+    ):  # fmt: skip
+        what, export = f"a run whose files are refused with {reason}, with {', '.join(files)}", submit()
+        with at_work() as (controller, cluster):
+            passes(controller)
+            cluster.launch().whole(files)
+            passes(controller)
+            ends_with(what, export, reason, "see airlock.check_result.findings")
+            outputs, checker, findings = checked(export)
+            check(f"{what}: all of them are on record", sorted((each["file"], each["reason"], each.get("column", "")) for each in findings)
+                  == sorted((file, each["reason"], each["column"]) for file, each in found), findings)  # fmt: skip
+            check(f"{what}: with the files and the hash of the program", (outputs, checker) == (
+                [(number, name, files[name]) for number, name in enumerate(sorted(files), 1)], hashlib.sha256(CHECKER.read_bytes()).digest()), len(outputs))
+            check(f"{what}: and no bundle", not rows("SELECT 1 FROM airlock.bundle WHERE export_id = %s", export, connection=RECORDS))
+            cleaned_up(what, cluster, export)
+    # The stack of a thread is smaller than that of the process.
+    said = []
+    thread = threading.Thread(target=lambda: said.append(airlock_check.check({"a.json": b"[" * 200000})))
+    thread.start()
+    thread.join(30)
+    check("200,000 brackets are no table in a thread either", [finding["reason"] for [finding] in said] == ["form"], said)
+
+
+def a_lost_reply():
+    """The export has its bundle, and the controller does not know. The next pass reads the records, and asks for no second one."""
+    for what, files, expected in (("a bundle", GOOD, IN_REVIEW), ("a refusal by the check", {"a.csv": b"n\n3\n"}, ("failed", "small-count", "see airlock.check_result.findings"))):
+        export = submit()
+        with at_work() as (controller, cluster):
+            passes(controller)
+            cluster.launch().whole(files)
+            real, calls = controller.executions._check, []
+
+            def no_reply(*args, real=real, calls=calls):
+                calls.append(1)
+                real(*args)
+                raise psycopg2.OperationalError("lost")
+
+            controller.executions._check = no_reply
+            error = raised(controller.run_once)
+            before = checked(export), rows("SELECT manifest, at FROM airlock.bundle WHERE export_id = %s", export, connection=RECORDS)
+            check(f"{what} whose reply is lost ends the pass, and is on record", isinstance(error, psycopg2.OperationalError) and state(export) == expected, (type(error).__name__, state(export)))
+            check(f"{what}: the Job and the outputs are still there", (len(cluster.all_jobs), left(execution_of(export))) == (1, ([], 1, 1, 1)), left(execution_of(export)))
+            # As run_forever does.
+            controller.close()
+            passes(controller, 2)
+            after = checked(export), rows("SELECT manifest, at FROM airlock.bundle WHERE export_id = %s", export, connection=RECORDS)
+            check(f"{what}: the next pass asks for no other end, and changes nothing", len(calls) == 1 and state(export) == expected and before == after, (len(calls), state(export)))
+            cleaned_up(what, cluster, export)
+
+
+def refused_by_the_records():
+    """A result that the function does not take ends nothing. The run is held until its deadline, and keeps no other one."""
+    export = submit()
+    with at_work() as (controller, cluster):
+        passes(controller)
+        pod = cluster.launch().whole()
+        # The only thing that is not complete, and nothing before the function looks at it.
+        pod.found["status"]["initContainerStatuses"][0]["state"]["terminated"]["startedAt"] = None
+        said = raised(controller.run_once)
+        check("a result that is not complete is refused, and the run is held", isinstance(said, psycopg2.Error) and state(export)[0] == "running", (type(said).__name__, state(export)))
+        check("nothing of it is on record", result(export) is None and not rows("SELECT 1 FROM airlock.check_result WHERE export_id = %s", export, connection=RECORDS))
+        # As run_forever does. The other one begins after the logins of the first, because all pods have one address here.
+        controller.close()
+        other = submit()
+        raised(lambda: passes(controller))
+        controller.close()
+        check("the next export starts all the same", state(other)[0] == "running", state(other))
+        cluster.launch(other).whole()
+        passes(controller)
+        waits_for_review("and comes to its end beside the one that is held", other)
+        check("which is still held", state(export)[0] == "running" and f"run-{execution_of(export)}" in cluster.all_jobs, state(export))
+        deadline_passes(export)
+        passes(controller)
+        ends_with("a run that the records did not take ends with its deadline", export, "system", "the deadline of the reservation has passed")
+        cleaned_up("a run that the records did not take", cluster, export)
 
 
 def reasons():
@@ -542,9 +663,10 @@ def the_time_for_evidence():
         """Without the last record of the collector."""
         return b"".join(line for line in evidence.splitlines(keepends=True) if b"disconnection" not in line or b"role=tre_w_" not in line)
 
-    for what, late, detail, kept in (("comes at the third reading", 2, NO_CHECK, True), ("never comes", 10**9, "a connection has no end", True)):
+    # The second one has to use up its time. The first one has more than three readings take on a slow machine.
+    for what, late, detail, trying in (("comes at the third reading", 2, None, WAIT), ("never comes", 10**9, "a connection has no end", 2)):
         asked, export = [], submit()
-        with at_work() as (controller, cluster), mock.patch.object(airlock_execution, "TRYING_SECONDS", 2):
+        with at_work() as (controller, cluster), mock.patch.object(airlock_execution, "TRYING_SECONDS", trying):
             def reads(*args):
                 asked.append(time.monotonic())
                 evidence = real(*args)
@@ -556,13 +678,16 @@ def the_time_for_evidence():
             begun = time.monotonic()
             passes(controller)
             took = time.monotonic() - begun
-            ends_with(f"the end of a connection {what}", export, "system" if detail == NO_CHECK else "evidence", detail)
+            if detail:
+                ends_with(f"the end of a connection {what}", export, "evidence", detail)
+            else:
+                waits_for_review(f"the end of a connection {what}", export)
             check(f"the end of a connection {what}: it is read again, and not for ever", (len(asked) == 3) if late == 2 else (len(asked) > 1 and took < 20), (len(asked), took))
-            check("no reading begins after the time for it", asked[-1] - asked[0] < 2, asked[-1] - asked[0])
+            check("no reading begins after the time for it", asked[-1] - asked[0] < trying, asked[-1] - asked[0])
             log = b"".join(path.read_bytes() for path in base.AUDIT.glob("audit-*.log"))
             marks = re.findall(rb"LOG:  statement: SELECT 'airlock end %s ([0-9a-f]{32})'" % execution_of(export).encode(), log)
             check("each time after a new end mark", len(marks) == len(set(marks)) == len(asked), (len(marks), len(set(marks)), len(asked)))
-            check("and the evidence that was read is on record", (result(export)["log"] is not None) == kept)
+            check("and the evidence that was read is on record", result(export)["log"] is not None)
 
 
 def what_ran():
@@ -664,7 +789,7 @@ def without_an_answer():
                 cluster.pods = real
             cluster.down = set()
             passes(controller)
-            ends_with(f"and it goes on after that ({call})", export, "system", NO_CHECK)
+            waits_for_review(f"and it goes on after that ({call})", export)
 
     # Until the deadline.
     export = submit()
@@ -765,7 +890,7 @@ def without_an_answer():
         cleaned_up("the sweep closes its roles and deletes its Job when the database is back", cluster, waits, 0, 0)
         cluster.launch(new_one).whole()
         passes(controller)
-        ends_with("and the other one goes on to its end", new_one, "system", NO_CHECK)
+        waits_for_review("and the other one goes on to its end", new_one)
 
 
 def turns():
@@ -790,12 +915,12 @@ def turns():
         ended = []
         for _ in range(4):
             passes(controller)
+            # All pods have one address here, so the logins of the others are in the evidence of each, and refuse it.
             ended.append([export for export in running if state(export)[0] == "failed"])
         check("a pass ends one run at most, and one that is held does not keep the turn", list(map(len, ended)) == [0, 1, 2, 3], list(map(len, ended)))
         check("as soon as there is room, the next ones start", [state(export)[0] for export in others] == ["submitted", "failed", "failed", "failed", "running", "running"], [state(export)[0] for export in others])
         cluster.pods = real
         passes(controller)
-        # All pods have one address here, so the logins of the others are in its evidence.
         ends_with("the one that was held ends", first, "evidence", "another login came from the address of the run")
         passes(controller)
         check("and only then the same person gets the next run", state(others[0])[0] == "running", state(others[0]))
@@ -853,7 +978,7 @@ def waiting():
             cluster.odd, cluster.spec["spec"]["initContainers"] = True, containers
             passes(controller)
             check(f"nor from a PodTemplate {what}", state(export)[0] == "submitted" and execution_of(export) is None, state(export))
-            ends_with("while a run that was there ends all the same", runs, "system", NO_CHECK)
+            waits_for_review("while a run that was there ends all the same", runs)
             cluster.odd, cluster.spec = False, copy.deepcopy(TEMPLATE)
         controller.close()
         # What is wrong with the audit log keeps new runs from starting, and those that are there end in the same pass.
@@ -869,7 +994,7 @@ def waiting():
                 lines = len(SAID.lines)
                 passes(controller)
                 check(f"nor {what}" if not what.startswith("nor") else what, state(export)[0] == "submitted" and execution_of(export) is None)
-                ends_with("while a run that was there ends", runs, "system", NO_CHECK)
+                waits_for_review("while a run that was there ends", runs)
                 check("and the log says why nothing starts", any("nothing more is started, trying again: the " in line for line in SAID.lines[lines:]), SAID.lines[lines:])
             controller.close()
         posted = len(cluster.posted)
@@ -1045,7 +1170,10 @@ def a_job_that_arrives_after_it_was_not_found():
 
                 second.executions._close = close
             passes(second)
-            ends_with(what, export, reason, detail)
+            if reason:
+                ends_with(what, export, reason, detail)
+            else:
+                waits_for_review(what, export)
             found = result(export)
             check(f"{what}: the Job that came is on record", found["job_uid"] is not None, found | {"log": "..."})
             passes(second)
@@ -1056,7 +1184,7 @@ def a_job_that_arrives_after_it_was_not_found():
          before_the_look=lambda given: cannot_log_in("a Job that comes after the close", given["reader"], given["reader-password"]))  # fmt: skip
     runs("a Job that comes before the close, and claims", lambda pod: pod.starts().sends(CODE), *came_late, 1, 0)
     runs("one whose program fails before the close", lambda pod: pod.starts().ends("run", 1), *came_late, 1, 0)
-    runs("one that is collected before the close", lambda pod: pod.whole(), "system", NO_CHECK, 1, 1)
+    runs("one that is collected before the close", lambda pod: pod.whole(), None, None, 1, 1)
 
     # The program is at work when the roles close.
     connections = []
@@ -1100,7 +1228,7 @@ def a_job_that_arrives_after_it_was_not_found():
             check(f"{what}: the run goes on", state(export)[0] == "running" and len(left(execution_of(export))[0]) == 2, state(export))
             cluster.launch().whole()
             passes(third)
-            ends_with(what, export, "system", NO_CHECK)
+            waits_for_review(what, export)
             cleaned_up(what, cluster, export)
             passes(third)
             check(f"{what}: once was asked for it", len(cluster.posted) == 1 and not cluster.all_jobs)
@@ -1143,7 +1271,10 @@ def a_run_whose_roles_a_controller_closed():
                 deadline_passes(export)
             with at_work(cluster) as (third, _):
                 passes(third)
-                ends_with(what, export, reason, detail)
+                if reason:
+                    ends_with(what, export, reason, detail)
+                else:
+                    waits_for_review(what, export)
                 passes(third)
                 cleaned_up(what, cluster, export, claims, collections)
                 check(f"{what}: once was asked for it", len(cluster.posted) == 1)
@@ -1172,7 +1303,7 @@ def a_run_whose_roles_a_controller_closed():
     runs("the same, and the pod is gone", pod_is_gone, *by_a_controller)
     runs("the same, and the Job is gone before it had a pod", lambda _, cluster: cluster.all_jobs.clear(), *by_a_controller, claims=0, pod_comes=False, also=("load",))
     runs("the same, and the roles are gone as well", at_its_limit, *by_a_controller, also=("load", "no roles"))
-    runs("the same, but it was collected before", nothing, "system", NO_CHECK, collections=1, before=lambda pod: pod.whole())
+    runs("the same, but it was collected before", nothing, None, None, collections=1, before=lambda pod: pod.whole())
     runs("the same, collected before, and a load is opened", nothing, "data-changed", changed, collections=1, before=lambda pod: pod.whole(), also=("load",))
     # From the deadline on the reaper closes every role, so the table goes on as if nobody had closed them.
     runs("closed roles past the deadline, and the pod reached its limit", at_its_limit, "time-limit", limit, also=("deadline", "load"))
@@ -1202,14 +1333,14 @@ def the_collector():
         with contextlib.closing(pod.write()) as own, own.cursor() as cursor:
             cursor.execute("BEGIN")
             cursor.execute(f"INSERT INTO airlock.collection (pod_uid, files) VALUES ('{pod.pod}', 1)")
-            cursor.copy_expert("COPY airlock.output (name, content) FROM STDIN", base._Lines(["a.csv\tx\n"]))
+            cursor.copy_expert("COPY airlock.output (name, content) FROM STDIN", base._Lines(["a.csv\tn\\n20\n"]))
             passes(controller, 2)
             check("before the COMMIT of the collector the run goes on", state(export)[0] == "running" and len(left(pod.execution)[0]) == 2)
             cursor.execute("COMMIT")
             passes(controller, 2)
             check("and after it while the connection is there", state(export)[0] == "running" and left(pod.execution)[1:] == (1, 1, 1) and len(left(pod.execution)[0]) == 2)
         passes(controller)
-        ends_with("a pause before and after the COMMIT", export, "system", NO_CHECK)
+        waits_for_review("a pause before and after the COMMIT", export)
 
     # The connection is lost before the COMMIT.
     export = submit()
@@ -1224,9 +1355,7 @@ def the_collector():
         passes(controller)
         ends_with("a collector that ended before the COMMIT", export, "system", "nothing was collected")
 
-    for what, shown, detail in (
-        ("that the API still shows as running", False, NO_CHECK), ("that the API shows", True, "what ran is not what was reserved: the state of collect"),
-    ):  # fmt: skip
+    for shown in (False, True):
         export = submit()
         with at_work() as (controller, cluster):
             passes(controller)
@@ -1234,7 +1363,10 @@ def the_collector():
             if shown:
                 pod.ends("collect", 1)
             passes(controller)
-            ends_with(f"a collector that ended after its COMMIT, {what}", export, "system", detail)
+            if shown:
+                ends_with("a collector that ended after its COMMIT, that the API shows", export, "system", "what ran is not what was reserved: the state of collect")
+            else:
+                waits_for_review("a collector that ended after its COMMIT, that the API still shows as running", export)
 
 
 def after_a_crash():
@@ -1263,8 +1395,7 @@ def after_a_crash():
         pod = cluster.launch()
         # The next one is killed with a finished run, whose reason is not on record.
         pod.whole()
-        real = second.executions._fail
-        second.executions._fail = mock.Mock(side_effect=Killed)
+        second.executions._check = mock.Mock(side_effect=Killed)
         with contextlib.suppress(Killed):
             second.run_once()
     check("a finished run whose end is not on record has its Job and its outputs", (state(export)[0], len(cluster.all_jobs), left(pod.execution)) == ("running", 1, ([], 1, 1, 1)), left(pod.execution))
@@ -1272,26 +1403,30 @@ def after_a_crash():
         third.executions._remove = mock.Mock(side_effect=Killed)
         with contextlib.suppress(Killed):
             third.run_once()
-    ends_with("the next one reads all of it again", export, "system", NO_CHECK)
-    check("killed after `fail`: the Job and the outputs are there", (len(cluster.all_jobs), left(pod.execution)) == (1, ([], 1, 1, 1)))
+    waits_for_review("the next one reads all of it again", export)
+    check("killed after `finish`: the Job and the outputs are there", (len(cluster.all_jobs), left(pod.execution)) == (1, ([], 1, 1, 1)))
     with at_work(cluster) as (fourth, _):
         passes(fourth)
     cleaned_up("and the sweep of the next one cleans up", cluster, export)
 
 
 # How a run ends whose controller was stopped once, by where that was. The test says it here, and
-# asks nothing of the run to find out. (reason, detail, claims, collections, Jobs that arrived)
-STARTED = "system", NO_CHECK, 1, 1, 1
-NEVER_STARTED = "system", NO_POD, 0, 0, 0
+# asks nothing of the run to find out. ((state, reason, detail), claims, collections, Jobs that arrived)
+STARTED = IN_REVIEW, 1, 1, 1
+NEVER_STARTED = ("failed", "system", NO_POD), 0, 0, 0
 # Its request arrives after the next holder has ended the export.
-CAME_LATE = "system", NO_POD, 0, 0, 1
+CAME_LATE = ("failed", "system", NO_POD), 0, 0, 1
+# A program that the evidence refuses, for the one step that a run which ends well does not have.
+REFUSED = "PREPARE x AS SELECT 1"
+IS_REFUSED = ("failed", "evidence", "a statement is not supported"), 1, 1, 1
+FAIL = "SELECT airlock.fail(%s, %s, %s,"
 RESERVE = "_start: SELECT airlock.reserve(%s, %s, %s,"
 CREATE = "_start: create_job"
 # What a whole run asks at least, by the functions and the words that these steps begin with or have in them.
 WANTED = (
     "SELECT pg_try_advisory_lock(%s)", "take_in: SELECT airlock.take_in(%s, %s,", "take_in: DELETE FROM airlock.submission WHERE", "SELECT airlock.reset_budget()", "start: template",
     "SELECT pg_current_logfile()", RESERVE, "SELECT 'airlock begin <id>'", "open_run", CREATE, "sweep: jobs", "_is_over: job", "_close/close_role", "_look: job", "_look: pods",
-    "_read_log: SELECT 'airlock end <id>", "SELECT airlock.run_log(%s, %s, %s,", "_outputs: SELECT count(*)", "SELECT airlock.fail(%s, %s, %s,", "_remove: delete_job",
+    "_read_log: SELECT 'airlock end <id>", "SELECT airlock.run_log(%s, %s, %s,", "_outputs: SELECT name, content", "SELECT airlock.finish(%s, %s, %s,", "_remove: delete_job",
     "_remove: DELETE FROM airlock.output WHERE", "prove_lock: SELECT 1", "end_former_holder", "sweep: COMMIT",
 )  # fmt: skip
 # And what a sweep asks at least when a run has ended whose Job and outputs are still there.
@@ -1314,7 +1449,7 @@ def expected_after(how, at, trace):
     return STARTED
 
 
-def one_stop(how, at, trace=None, only_the_sweep=False):
+def one_stop(how, at, trace=None, only_the_sweep=False, code=CODE):
     """An export from its submission to the end of the sweep, with one stop at this step of its controller, or with none. Returns the steps.
 
     `only_the_sweep`: the export has just ended, and the controller that ended it is gone. The steps are those of the next one, in its first pass.
@@ -1322,7 +1457,7 @@ def one_stop(how, at, trace=None, only_the_sweep=False):
     global steps
     person, cluster = next(people), Cluster()
     # As the session writes it. Nothing has seen it yet.
-    rows("INSERT INTO airlock.submission (session_role, entrypoint, purpose, code) VALUES (%s, 'psql', 'Counts by year for the report', %s)", f"{tre_db.role_prefix(person)}_0123abcd", CODE)
+    rows("INSERT INTO airlock.submission (session_role, entrypoint, purpose, code) VALUES (%s, 'psql', 'Counts by year for the report', %s)", f"{tre_db.role_prefix(person)}_0123abcd", code)
     controllers, passes_after = [], 0
     with mock.patch.object(airlock_controller, "connect", functools.partial(tre_db.connect, connection_factory=Connection)):
 
@@ -1341,7 +1476,7 @@ def one_stop(how, at, trace=None, only_the_sweep=False):
                 steps = mine
 
         def ended():
-            return rows("SELECT 1 FROM airlock.export_state WHERE requester = %s AND state = 'failed'", person, connection=RECORDS)
+            return rows("SELECT 1 FROM airlock.export_state WHERE requester = %s AND state IN ('in review', 'failed')", person, connection=RECORDS)
 
         if only_the_sweep:
             with contextlib.closing(new(cluster)) as first:
@@ -1385,18 +1520,19 @@ def one_stop(how, at, trace=None, only_the_sweep=False):
             for controller in controllers:
                 controller.close()
     if at:
-        reason, detail, claims, collections, arrived = STARTED if only_the_sweep else expected_after(how, at, trace)
+        end, claims, collections, arrived = IS_REFUSED if code == REFUSED else STARTED if only_the_sweep else expected_after(how, at, trace)
         found = {
             "exports": rows("SELECT s.state, s.word, f.detail FROM airlock.export_state s LEFT JOIN airlock.failure f ON f.export_id = s.id WHERE s.requester = %s", person, connection=RECORDS),
-            "reservations and results": rows("SELECT count(DISTINCT x.execution), count(DISTINCT r.export_id) FROM airlock.export e LEFT JOIN airlock.execution x ON x.export_id = e.id"
-                                             " LEFT JOIN airlock.result r ON r.export_id = e.id WHERE e.requester = %s", person, connection=RECORDS),
+            "reservations, results and bundles": rows("SELECT count(DISTINCT x.execution), count(DISTINCT r.export_id), count(DISTINCT b.export_id) FROM airlock.export e"
+                                                      " LEFT JOIN airlock.execution x ON x.export_id = e.id LEFT JOIN airlock.result r ON r.export_id = e.id"
+                                                      " LEFT JOIN airlock.bundle b ON b.export_id = e.id WHERE e.requester = %s", person, connection=RECORDS),
             "Jobs asked for, that arrived, and left": (cluster.asked <= 1, len(cluster.posted), len(cluster.all_jobs)),
             "submissions, claims, collections and outputs": rows("SELECT (SELECT count(*) FROM airlock.submission), (SELECT count(*) FROM airlock.claim), (SELECT count(*) FROM airlock.collection),"
                                                                  " (SELECT count(*) FROM airlock.output)"),
             "open roles": rows("SELECT rolname FROM pg_roles WHERE rolname ~ '^tre_[rw]_' AND (rolcanlogin OR EXISTS (SELECT FROM pg_stat_activity WHERE usename = rolname))"),
         }  # fmt: skip
         expected = {
-            "exports": [("failed", reason, detail)], "reservations and results": [(1, 1)], "Jobs asked for, that arrived, and left": (True, arrived, 0),
+            "exports": [end], "reservations, results and bundles": [(1, 1, int(end == IN_REVIEW))], "Jobs asked for, that arrived, and left": (True, arrived, 0),
             "submissions, claims, collections and outputs": [(0, claims, collections, 0)], "open roles": [],
         }  # fmt: skip
         if found != expected:
@@ -1429,6 +1565,10 @@ def every_step(how):
                     rows("SELECT setval(pg_get_serial_sequence('airlock.submission', 'budget'), 1, false)")
             missing = [step for step in trace if step not in stopped and not (step[1] > 1 and any(polls in step[0] for polls in POLLING))]
             check(f"{right}, {HOW[how]} each of {len(trace)} steps", not missing and len(base.failures) == bad, [safe.Plain(f"{what}, number {number}") for what, number in missing])
+        # A run that ends well does not have this one. What comes after it is the same.
+        bad, [step] = len(base.failures), [step for step in one_stop(how, None, code=REFUSED).taken if FAIL in step[0]]
+        stopped = one_stop(how, step, code=REFUSED).stopped
+        check(f"and one that is refused ends as it should, {HOW[how]} `fail`", stopped and len(base.failures) == bad, stopped)
 
 
 HOW = {"killed": "with its controller killed before", "unanswered": "with an error in place of", "lost": "with the reply lost of", "the lock": "with the lock lost before"}
@@ -1542,13 +1682,16 @@ def nothing_is_told():
     check(f"and none of {len(forbidden)} passwords", len(PASSWORDS) > 1 and len(LOGINS) == 3 and not any(password in text for password in forbidden))
     ends = [line for line in SAID.lines if "run ended" in line]
     check(f"each of {len(ends)} lines about the end of a run has the reason and nothing of the detail",
-          ends and all(re.fullmatch(r"INFO run ended: export=[0-9a-f-]{36} execution=[0-9a-f]{32} state=failed reason=[a-z-]+", line) for line in ends), ends[:1])  # fmt: skip
+          ends and all(re.fullmatch(r"INFO run ended: export=[0-9a-f-]{36} execution=[0-9a-f]{32} state=(in review|failed reason=[a-z-]+)", line) for line in ends), ends[:1])  # fmt: skip
+    told = [re.search(r"export=(\S+) .*state=(in review|failed)(?: reason=(\S+))?$", line) for line in ends]
+    wrong = [line[2] for line in told if line and state(line[1])[:2] != (line[2], line[3])]
+    check("and it is the end that is on record", all(told) and not wrong, wrong[:3])
     details = "\n".join(detail for [detail] in rows("SELECT detail FROM airlock.failure", connection=RECORDS))
     check("nor in the details on record", details and not any(password in details for password in forbidden) and "MARKER" not in details)
 
 
 PARTS = {
-    "ends": (a_good_run, the_time_for_evidence, reasons, what_ran),
+    "ends": (a_good_run, what_the_check_finds, a_lost_reply, refused_by_the_records, the_time_for_evidence, reasons, what_ran),
     "outages": (without_an_answer, turns, waiting, the_sweep_of_jobs, draining),
     "handoffs": (a_lost_lock, a_run_that_begins_during_a_sweep, a_late_request, a_job_that_arrives_after_it_was_not_found, a_run_whose_roles_a_controller_closed, the_collector, after_a_crash),
     "killed": (killed,), "unanswered": (unanswered,), "lost": (lost,), "lock": (lock,),

@@ -12,11 +12,13 @@ import collections
 import hashlib
 import json
 import logging
+import pathlib
 import re
 import secrets
 import socket
 import time
 
+import airlock_check
 import psycopg2
 from airlock_evidence import NotYet, Refused, judge
 from airlock_kubernetes import EXTRA_SECONDS, JOB_PREFIX, PREFIX, NoAnswer, job_manifest, spec_sha256
@@ -33,6 +35,9 @@ NO_JOB = "there is no Job"
 DATA = ("generation", "dataset", "dataset_version", "vocabulary_version", "data_classification")
 # Those of the annotations that are no secret.
 OPEN_ANNOTATIONS = ("database", "generation", "reader", "writer", "entrypoint", "code")
+
+# Of the program that decides, as it was when this process began.
+CHECKER_SHA256 = hashlib.sha256(pathlib.Path(airlock_check.__file__).read_bytes()).digest()
 
 log = logging.getLogger("airlock")
 
@@ -145,7 +150,7 @@ def not_as_reserved(reserved, databases, job, pods, claim, collection, outputs):
 
 
 def reason_of(pod, too_long, same_data, late, cut, claim, collection, difference, refusal):
-    """(reason, detail) of the first line of the contract's table that fits. `cut`: how a controller ended the run before it was over, or None."""
+    """(reason, detail) of the first line of the contract's table that fits, or None. `cut`: how a controller ended the run before it was over, or None."""
     pod = pod or {}
     # First: what the run did after that says nothing about it. Past the deadline the reaper closes every role, so that a role is closed means nothing then.
     if cut and not collection and not late:
@@ -166,7 +171,7 @@ def reason_of(pod, too_long, same_data, late, cut, claim, collection, difference
         return "system", f"what ran is not what was reserved: {difference}"
     if refusal:
         return "evidence", refusal
-    return "system", "this version of the airlock has no check of outputs"
+    return None
 
 
 class Executions:
@@ -335,7 +340,8 @@ class Executions:
         reserved = self._reserved(execution, records)
         pod = pod_of(pods, claim)
 
-        evidence = refusal = difference = outputs = None
+        evidence = refusal = difference = None
+        outputs = {}
         if collection and job and pod and len(pods) == 1:
             difference = not_as_held(pod)
             if not difference:
@@ -347,7 +353,7 @@ class Executions:
                 if difference:
                     evidence = None
         if collection and not difference:
-            difference = not_as_reserved(reserved, self._databases(late), job, pods, claim, collection, outputs)
+            difference = not_as_reserved(reserved, self._databases(late), job, pods, claim, collection, len(outputs))
 
         # Only now, so that the time which the evidence took counts as well.
         status = pod.get("status", {}) if pod else {}
@@ -361,16 +367,21 @@ class Executions:
             cut = "the Job came after there was none, and its roles were closed"
         elif reader == "closed" or reader == "gone" and (job or pods or claim):
             cut = "its roles had been closed before, and nothing was collected"
-        reason, detail = reason_of(
+        failure = reason_of(
             pod, too_long, data_after["generation"] == reserved["data"]["generation"], late, cut, claim, collection, difference, refusal)
-        detail += no_answer_about(unknown)
-        self._fail(export, execution, reason, detail, seen(job, pod, data_after, evidence), records)
+        found = seen(job, pod, data_after, evidence)
+        if failure:
+            reason, detail = failure
+            self._fail(export, execution, reason, detail + no_answer_about(unknown), found, records)
+        else:
+            self._check(export, execution, found, outputs, records)
         self._remove(execution, tre)
 
     @staticmethod
     def _outputs(execution, tre):
-        tre.execute("SELECT count(*) FROM airlock.output WHERE writer_role = %s", (WRITER + execution,))
-        return tre.fetchone()[0]
+        """{name: bytes}"""
+        tre.execute("SELECT name, content FROM airlock.output WHERE writer_role = %s", (WRITER + execution,))
+        return {name: bytes(content) for name, content in tre.fetchall()}
 
     @staticmethod
     def _rows(execution, tre):
@@ -431,6 +442,15 @@ class Executions:
     def _fail(export, execution, reason, detail, found, records):
         records.execute("SELECT airlock.fail(%s, %s, %s, %s)", (export, reason, detail, json.dumps(found)))
         log.info("run ended: export=%s execution=%s state=failed reason=%s", export, execution, reason)
+
+    @staticmethod
+    def _check(export, execution, found, outputs, records):
+        """The end of a run that nothing speaks against. The records decide what the findings mean: a bundle, or a failure and its reason."""
+        files = [{"name": name, "content": base64.b64encode(content).decode()} for name, content in outputs.items()]
+        records.execute("SELECT airlock.finish(%s, %s, %s, %s, %s)", (
+            export, json.dumps(found), json.dumps(files), CHECKER_SHA256, json.dumps(airlock_check.check(outputs))))
+        [reason] = records.fetchone()
+        log.info("run ended: export=%s execution=%s state=%s", export, execution, f"failed reason={reason}" if reason else "in review")
 
     def _remove(self, execution, tre):
         """What the run left. If this does not come to its end, the sweep does it."""

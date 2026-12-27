@@ -230,10 +230,14 @@ class Run:
 
     def collect(self, files=1, name="counts.csv", content=OUTPUT, pod=None):
         """As the collector."""
+        self.collects({name: content.encode()}, files, pod)
+
+    def collects(self, outputs, files=None, pod=None):
+        """These files. `files`: how many it says that there are, when that is another number."""
         with contextlib.closing(self.write()) as own, own.cursor() as cursor:
             cursor.execute("BEGIN")
-            cursor.execute(f"INSERT INTO airlock.collection (pod_uid, files) VALUES ('{pod or self.pod}', {files})")
-            cursor.copy_expert("COPY airlock.output (name, content) FROM STDIN", _Lines([f"{name}\t{content}\n"]))
+            cursor.execute(f"INSERT INTO airlock.collection (pod_uid, files) VALUES ('{pod or self.pod}', {files or len(outputs)})")
+            cursor.copy_expert("COPY airlock.output (name, content) FROM STDIN", _Lines([f"{name}\t\\\\x{content.hex()}\n" for name, content in outputs.items()]))
             cursor.execute("COMMIT")
 
     def ends(self):

@@ -1,4 +1,4 @@
-"""How a run ends, and what is asked of the Kubernetes API: the pure parts of unit 4c of docs/tre-airlock.md.
+"""How a run ends, and what is asked of the Kubernetes API: the pure parts of units 4c and 5 of docs/tre-airlock.md.
 
 verify_airlock_controller.py runs programs with it, on a real API server and both databases.
 """
@@ -167,7 +167,8 @@ class ReasonTest(unittest.TestCase):
             given.update(changes)
             return execution.reason_of(**given)[0]
 
-        self.assertEqual(execution.reason_of(**given), ("system", "this version of the airlock has no check of outputs"))
+        # The check decides about it.
+        self.assertIsNone(execution.reason_of(**given))
         found = [reason(refusal="x"), reason(difference="x"), reason(collection=None), reason(pod=refused), reason(pod=both),
                  reason(late=True), reason(same_data=False), reason(too_long=True), reason(late=False, cut="the Job came after there was none"), reason(cut="its roles had been closed before")]
         self.assertEqual(found[::-1], documented)
@@ -190,7 +191,8 @@ class ReasonTest(unittest.TestCase):
                         for late, collection in ((True, None), (True, claim), (False, claim)):
                             found = execution.reason_of(pod, too_long, same_data, late, cut, claim, collection, None, None)
                             self.assertEqual(found, execution.reason_of(pod, too_long, same_data, late, None, claim, collection, None, None))
-                            self.assertEqual(found[0], of_the_table)
+                            # A good collection in time goes on to the check, where the table has nothing against it.
+                            self.assertEqual(found and found[0], None if of_the_table == "system" and collection and not late else of_the_table)
 
     def test_what_is_no_failure_of_the_code(self):
         """Without a claim the code did not start. With one that is not there yet, or a pod that is gone, nobody knows its status."""
@@ -213,7 +215,7 @@ class ReasonTest(unittest.TestCase):
         failed = change(good, "status", "initContainerStatuses", 0, "state", "terminated", "exitCode", to=1)
         given = {"too_long": False, "same_data": True, "late": False, "cut": "the Job came after there was none, and its roles were closed", "claim": {"pod_uid": POD}, "difference": None, "refusal": None}
         self.assertEqual(execution.reason_of(pod=failed, collection=None, **given), ("system", "the Job came after there was none, and its roles were closed"))
-        self.assertEqual(execution.reason_of(pod=good, collection={"pod_uid": POD}, **given), ("system", "this version of the airlock has no check of outputs"))
+        self.assertIsNone(execution.reason_of(pod=good, collection={"pod_uid": POD}, **given))
 
     def test_what_nobody_answered_is_named(self):
         """Past the deadline. The Job that was seen stays, and the detail tells no answer from an answer that says no."""

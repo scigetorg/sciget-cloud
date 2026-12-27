@@ -1,8 +1,8 @@
-{{- /* The controller of the export airlock, docs/tre-airlock.md: takes submissions in, and starts
-and ends their runs. All of it goes when the airlock is turned off. */ -}}
+{{- /* The controller of the export airlock, docs/tre-airlock.md: takes submissions in, starts
+and ends their runs, and checks what they wrote. All of it goes when the airlock is turned off. */ -}}
 {{- if .Values.airlock.enabled }}
 {{- $scripts := dict }}
-{{- range $file := list "airlock_controller.py" "airlock_evidence.py" "airlock_execution.py" "airlock_kubernetes.py" "airlock_runs.py" "tre_db.py" }}
+{{- range $file := list "airlock_check.py" "airlock_controller.py" "airlock_evidence.py" "airlock_execution.py" "airlock_kubernetes.py" "airlock_runs.py" "tre_db.py" }}
 {{- $_ := set $scripts $file ($.Files.Get (printf "files/%s" $file)) }}
 {{- end }}
 {{- $hub := .Values.jupyterhub.hub.image }}

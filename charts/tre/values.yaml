@@ -83,8 +83,8 @@ postgres:
   testFixture: false
 
 # The export airlock. So far a session can submit a program, a controller takes it into the
-# records, a database of its own in tre-airlock with a backup, and runs it once in tre-run.
-# Nothing gets out: there is no check of the outputs yet, so each run ends as failed.
+# records, a database of its own in tre-airlock with a backup, runs it once in tre-run and
+# checks what it wrote. Nothing gets out: what passes the check waits, and nobody can review it yet.
 airlock:
   enabled: false
   # true: nothing is taken in, and every run ends. docs/tre-airlock.md, "Turn on" and "Turn off".

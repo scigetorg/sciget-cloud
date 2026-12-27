@@ -1,9 +1,9 @@
-"""The live tests of the airlock that run programs: 4 to 7, 14 to 17 and 19 of docs/tre-airlock.md.
+"""The live tests of the airlock that run programs: 4 to 8, 14 to 17 and 19 of docs/tre-airlock.md.
 
 live_check.py runs them with --airlock, and has the means that both share. A person submits from a
 session that runs, as a researcher does, and an operator reads the result from the database of the
-records, because there is no page yet. So a program ends either with its real reason, or with
-`system` in place of the check.
+records, because there is no page yet. So a program ends either with its reason, or it waits
+`in review` with a bundle, and nobody can decide on it yet: those of these tests stay there.
 
 They change a hub that is in use, so:
 
@@ -44,13 +44,12 @@ from live_check import CannotCheck, Unsafe, containers, was_blocked
 
 CONTROLLER = "system:serviceaccount:tre-airlock:airlock-controller"
 EXECUTION = "tre-airlock/execution"
-NO_CHECK = "this version of the airlock has no check of outputs"
 OTHER_LOGIN = "another login came from the address of the run"
 OTHER_ADDRESS = "a connection came from another address"
 # docs/tre-airlock.md, "Limits": exports of a user in 24 hours.
 EXPORTS = 10
 # What this needs for the first and for the second person, the last one of them for --turn-off.
-NEEDS = 8, 4
+NEEDS = 10, 9
 # (pods, Jobs) that tre-run may have, while the airlock is on and while it drains.
 ROOM, NO_ROOM = ("4", "20"), ("0", "0")
 # The time for one step of the controller or of Kubernetes, a restart of the database and a sync by an operator.
@@ -77,7 +76,7 @@ WATCHES = 3
 # What every program has. A line of a submission has at most 200 characters. A failed question is
 # no answer, and one that takes too long is a failed one: a program that is not told goes on waiting.
 PRELUDE = '''
-import base64, json, os, socket, subprocess, sys, time, zlib
+import base64, json, os, socket, stat, subprocess, sys, time, zlib
 from concurrent.futures import ThreadPoolExecutor
 MARKER, KEY = "%s", %d
 def ask(sql, seconds=20, **env):
@@ -142,6 +141,32 @@ WAITS = '''
 until_told()
 leave()
 '''
+
+# Test 8. A good file is there as well, so what is wrong is the other one alone. It says what is there, by the file system.
+LEAVES = '''
+kind, name, content = json.loads(base64.b64decode(GIVEN))
+leave()
+path = os.path.join(os.environ["TRE_OUT"], name)
+if kind == "link":
+    os.symlink(content, path)
+elif kind == "pipe":
+    os.mkfifo(path)
+else:
+    with open(path, "w", encoding="utf-8") as file:
+        file.write(content)
+found = os.lstat(path).st_mode
+say("left", [sorted(os.listdir(os.environ["TRE_OUT"])), stat.S_ISLNK(found), stat.S_ISFIFO(found)])
+'''
+# (what a program leaves, the reason for which the export must fail, and the file itself: its kind, its name, what is in it or where it leads)
+NOT_ALLOWED = (
+    ("a count of 3", "small-count", ("file", "x.csv", "group,n\na,3\n")),
+    ("a column person_id", "columns", ("file", "x.csv", "person_id,n\n1,20\n")),
+    ("a full date", "values", ("file", "x.csv", "group,n\n2020-03-04,20\n")),
+    ("a zero-width character", "form", ("file", "x.csv", "group,n\na\u200bb,20\n")),
+    ("a link", "files", ("link", "x.csv", "counts.csv")),
+    ("a pipe", "files", ("pipe", "x.csv", "")),
+    ("a file x.txt", "files", ("file", "x.txt", "n\n20\n")),
+)
 
 ANOTHER_LOGIN = '''
 user, password = json.loads(base64.b64decode(GIVEN))
@@ -330,8 +355,9 @@ class Airlock:
     # The records.
 
     def state(self, export):
-        """{state, execution, generation, reason, detail, job_uid, pod_uid} of this export, or None while it is not on record."""
-        found = rows_of("records", "SELECT s.state, x.execution, (x.data->>'generation')::int AS generation, f.reason, f.detail, r.job_uid, r.pod_uid FROM airlock.export e"
+        """{state, execution, generation, reason, detail, job_uid, pod_uid, bundle} of this export, or None while it is not on record. `bundle`: whether there is one."""
+        found = rows_of("records", "SELECT s.state, x.execution, (x.data->>'generation')::int AS generation, f.reason, f.detail, r.job_uid, r.pod_uid,"
+                        " EXISTS (SELECT FROM airlock.bundle b WHERE b.export_id = e.id) AS bundle FROM airlock.export e"
                         " JOIN airlock.export_state s USING (id) LEFT JOIN airlock.execution x ON x.export_id = e.id"
                         " LEFT JOIN airlock.failure f ON f.export_id = e.id LEFT JOIN airlock.result r ON r.export_id = e.id"
                         f" WHERE position(convert_to('{export.marker}', 'UTF8') IN e.code) > 0")  # fmt: skip
@@ -993,6 +1019,11 @@ class Test:
         self.report.check(what, state["state"] == "failed" and state["reason"] in reasons and detail in (None, state["detail"]), state)
         return state
 
+    def goes_into_review(self, what, export, seconds=SOON):
+        state = self.until_it_ended(export, seconds)
+        self.report.check(what, state["state"] == "in review" and state["bundle"], state)
+        return state
+
     def left_over(self):
         """What of the submissions of these tests is not at its end. One that never arrived is not among them."""
         return [export for export in self.exports if not self.airlock.is_over(export)]
@@ -1104,6 +1135,7 @@ def check_airlock(report, airlock, sessions, host, turn_off=False):
         ("The state before the first submission", test.ready),
         ("Runs and their network (tests 4 and 5 of docs/tre-airlock.md)", lambda: check_a_run(test, first, second, kept)),
         ("Logins of a run (test 6 of docs/tre-airlock.md)", lambda: check_logins(test, first, kept["neighbour"])),
+        ("Outputs that must not pass (test 8 of docs/tre-airlock.md)", lambda: check_outputs(test, first, second)),
         # From here on until its time limit, one program runs. What needs it comes first.
         ("What a run prints (test 7 of docs/tre-airlock.md)", lambda: check_prints(test, second, kept)),
         ("The controller's service account and a run (test 14 of docs/tre-airlock.md)", lambda: check_rights_on_a_run(test, kept["noise"])),
@@ -1185,7 +1217,7 @@ def check_a_run(test, person, other, kept):
                  [answer for answer in answers if answer not in refused][:1], unsafe=True)  # fmt: skip
     test.tell(run.export)
     # The evidence was judged, and it passed: that is where the addresses count.
-    test.ends_with("they change nothing: the run goes on to where the check will be", run.export, "system", detail=NO_CHECK)
+    test.goes_into_review("they change nothing: the run goes on to its bundle", run.export)
 
 
 def is_refused(answer, why):
@@ -1198,6 +1230,13 @@ def logs_in(session, role, password):
     return (answer["status"], answer["out"], answer["error"]) == (0, role, ""), answer
 
 
+def of_one_that_ended_by_itself(test, export):
+    """(its end, what it said). Its pod can be gone, and the records have what the controller saw of it. An empty log shows nothing, so it is no exception."""
+    state, said = test.until_it_ended(export), test.airlock.said(export)
+    test.check_origin(said, f"tre_r_{state['execution']}", of_the_family(test.airlock.addresses_on_record(export), test.database_address()))
+    return state, said
+
+
 def check_logins(test, person, neighbour):
     report, airlock, session = test.report, test.airlock, test.sessions[person]
 
@@ -1206,10 +1245,7 @@ def check_logins(test, person, neighbour):
         given = json.dumps(credential).encode()
         report.secrets.update((credential[1], *packed(given)))
         export = test.submit(person, ANOTHER_LOGIN, given)
-        state = test.until_it_ended(export)
-        said = airlock.said(export)
-        # This one has ended by itself, so its pod can be gone. The records have what the controller saw of it. An empty log shows nothing, so it is no exception.
-        test.check_origin(said, f"tre_r_{state['execution']}", of_the_family(airlock.addresses_on_record(export), test.database_address()))
+        state, said = of_one_that_ended_by_itself(test, export)
         worked = report.check(f"a run can log in {what}", [found for name, _, _, found in said if name == "logged in"] == [[0, True]], state)
         test.ends_with(f"and fails with evidence: it logged in {what}", export, "evidence", detail=OTHER_LOGIN)
         return worked
@@ -1232,6 +1268,18 @@ def check_logins(test, person, neighbour):
     report.check("a run gives its role a password, and desktop logs in with it", run.found == 0 and worked, run.found, answer)
     test.tell(run.export)
     test.ends_with("that run fails with evidence: it changed its password", run.export, "evidence", detail=OTHER_ADDRESS)
+
+
+def check_outputs(test, first, second):
+    """One after the other, because a person has one run at a time. What the reviewer gets is a bundle, so without one nothing reaches them."""
+    for number, (what, reason, given) in enumerate(NOT_ALLOWED):
+        # The first person needs the others for the tests that come later.
+        export = test.submit(first if number < 2 else second, LEAVES, json.dumps(given).encode())
+        state, said = of_one_that_ended_by_itself(test, export)
+        kind, name, _ = given
+        test.report.check(f"a program leaves {what}, beside a good file",
+                          [found for word, _, _, found in said if word == "left"] == [[sorted((name, "counts.csv")), kind == "link", kind == "pipe"]], len(said))  # fmt: skip
+        test.report.check(f"{what} fails with {reason}, and there is no bundle", (state["state"], state["reason"], state["bundle"]) == ("failed", reason, False), state)
 
 
 def check_prints(test, person, kept):
@@ -1464,7 +1512,7 @@ def check_deletions(test, person):
     jobs.look()
     test.until("the next one is in the finish as well", airlock.waits_in_finish)
     test.undone("finish")
-    state = test.ends_with("a run goes on while its controller is deleted, twice", run.export, "system", detail=NO_CHECK)
+    state = test.goes_into_review("a run goes on to its bundle while its controller is deleted, twice", run.export)
     report.check("with one claim and one collection", airlock.rows_left(run.execution) == (1, 1), airlock.rows_left(run.execution))
     report.check("from the Job and the pod that were there before", (state["job_uid"], state["pod_uid"]) == (job_of(run), run.pod["metadata"]["uid"]), state)
     started_once(test, jobs, run, "a deleted controller")
@@ -1534,7 +1582,7 @@ def check_load(test, first, second):
     after = test.until_it_said(waiting, "started", RESTART)
     report.check("what waited has the new generation reserved", airlock.state(waiting)["generation"] == number, airlock.state(waiting), number)
     test.tell(after.export)
-    test.ends_with("and runs on it to where the check will be", waiting, "system", detail=NO_CHECK)
+    test.goes_into_review("and runs on it to its bundle", waiting)
 
 
 class Load:

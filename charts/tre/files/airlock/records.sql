@@ -449,7 +449,7 @@ REVOKE ALL ON SCHEMA airlock FROM :everyone CASCADE;
 GRANT USAGE ON SCHEMA airlock TO airlock_controller, airlock_web, airlock_backup;
 GRANT SELECT ON ALL TABLES IN SCHEMA airlock TO airlock_controller, airlock_web, airlock_backup;
 GRANT EXECUTE ON FUNCTION airlock.note_backup TO airlock_backup;
-GRANT EXECUTE ON FUNCTION airlock.take_in, airlock.reserve, airlock.fail TO airlock_controller;
+GRANT EXECUTE ON FUNCTION airlock.take_in, airlock.reserve, airlock.finish, airlock.fail TO airlock_controller;
 
 -- REVOKE takes back only what the owner gave, and only from the roles above. So each entry of each
 -- access list has to be one that the chart gives, by the owner and without the right to pass it on.

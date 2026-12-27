@@ -24,7 +24,7 @@ The file has these parts, in this order: the contract, the programs that run in
 the cluster, reporting, kubectl and parsing, what the network sweep tries, the
 network policies, the configuration of Alloy, the session and the logs, the
 checks, and main().
-Contract: docs/tre-hub.md, "Tests", and with the airlock on tests 3 to 7, 14 to
+Contract: docs/tre-hub.md, "Tests", and with the airlock on tests 3 to 8, 14 to
 17 and 19 of docs/tre-airlock.md, "Live tests".
 """
 import argparse
@@ -545,7 +545,7 @@ class Unsafe(Exception):
     - before the programs (`main`), each failure keeps the tests of --airlock from beginning at all, whatever it is. What
       follows it there sends nothing that is worth a secret: undone inserts of `SELECT 1`, and a file with a random name;
     - a control that failed (a probe, a login, a statement that should work) shows nothing about the airlock;
-    - how a run ends (4c releases nothing), and tests 14 and 16: after them nothing is submitted but in the sections that
+    - how a run ends (nothing is released before unit 7), and tests 8, 14 and 16: after them nothing is submitted but in the sections that
       disrupt the hub, and none of those begins after any check that failed;
     - tests 15, 17 and 19: within them, each step that disrupts something looks first whether a check has failed.
     """
@@ -2105,10 +2105,10 @@ def main():
     parser.add_argument("--slow", action="store_true", help="also wait for the hub to cancel a statement past the limit (half an hour)")
     parser.add_argument("--airlock", metavar="OTHER", help="also run programs in the airlock, as USER and as this other user, whose session runs"
                         " too. This deletes pods of the airlock, drains a node of one run and RESTARTS THE TRE DATABASE. Nobody else may work then, and the"
-                        " data must be synthetic. It uses 8 of the 10 exports that USER has in 24 hours, and 3 of those of OTHER")  # fmt: skip
+                        " data must be synthetic. It uses all 10 exports that USER has in 24 hours, and 8 of those of OTHER")  # fmt: skip
     parser.add_argument("--turn-off", action="store_true", help="with --airlock: also watch you turn the airlock off during a run. Only on an installation"
                         " of its own whose state is synthetic and disposable. You do both syncs, when the script says so, and the airlock is off afterwards."
-                        " It uses 4 exports of OTHER in place of 3")  # fmt: skip
+                        " It uses 9 exports of OTHER in place of 8")  # fmt: skip
     args = parser.parse_args()
     if args.turn_off and not args.airlock or args.airlock == args.user:
         parser.error("--airlock needs another user than USER, and --turn-off needs --airlock")

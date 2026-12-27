@@ -1154,15 +1154,15 @@ session image, and of anything that changes the cluster's network:
 
 4. With the airlock on, announce a break and add `--airlock <another user>`, whose session runs as well.
    The script first reads whether everything is as these tests need it. **If not, it changes nothing, runs no other check
-   either, and says what is wrong.** It then submits programs as both, which are the live tests 4 to 7 and 14 to 17 of
+   either, and says what is wrong.** It then submits programs as both, which are the live tests 4 to 8 and 14 to 17 of
    [the airlock](tre-airlock.md#live-tests). **It deletes pods of the airlock, drains the node of one run
    and restarts the TRE database**, which ends the connections of all sessions. The data must be synthetic. It needs
-   8 exports of the first user and 3 of the second, of the 10 that each has in 24 hours, a sealed load, and about
+   all 10 exports that the first user has in 24 hours and 8 of those of the second, a sealed load, and about
    `airlock.run.maxSeconds` and 20 minutes. Nobody else may submit meanwhile. Three of its checks need something
    of the cluster: Loki in `monitoring`, a run on the node of one of the two sessions, and a run on another node than the
    TRE database. The scheduler decides the last two. **Without them the script fails**, and says which one was not there.
 5. On an installation of its own only, whose state is synthetic and disposable, add `--turn-off` too, for live test
-   19. The second user then needs 4 exports. **You make both changes of the values and both syncs** of
+   19. The second user then needs 9 exports. **You make both changes of the values and both syncs** of
    [Turn off](tre-airlock.md#turn-off), each when the script asks for it. The script changes no value. It starts a run,
    waits up to an hour for each sync, and checks after the first one that the airlock is drained as `DRAINED` says, with
    the policies of the run still there. After a failure in that step it does not ask for the second one. After the
@@ -1221,8 +1221,8 @@ What the script does in the cluster:
   looks again before it uses up the budget, before each submission, and before it deletes, drains or restarts anything, and then
   only its own runs and its own load may be there. When a section does not come to its end, no other one begins. After any check that
   failed it disrupts nothing more, except when it failed for want of something in the cluster, such as Loki.
-- With `--airlock` it submits programs that end as failed exports. They stay in the records and their backups, with
-  their code, which has the password of the session and that of a run in one of them each. Both logins are over by
+- With `--airlock` it submits programs that end as failed exports or wait `in review` with a bundle. They stay in the records and
+  their backups, with their code, which has the password of the session and that of a run in one of them each. Both logins are over by
   the end of that session and of that run. It opens a load and closes it with the names that the data
   had, so the generation goes up by one, also when a check in between fails. It closes only the load that it can prove to be its
   own, by the number and the transaction that the audit log has beside its marker. It ends a connection only by the process ID and the

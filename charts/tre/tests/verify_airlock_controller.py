@@ -11,11 +11,12 @@ Two halves, at the same time:
   live_airlock.py with stand-ins for the hub and for two sessions, until the airlock is turned off.
 
 Names of parts as arguments run those only: ends, outages, handoffs, killed, unanswered, lost, lock, k3s.
-Needs Docker and Helm. Contract: docs/tre-airlock.md, unit 4c.
+Needs Docker and Helm. Contract: docs/tre-airlock.md, units 4c and 5.
 """
 import base64
 import contextlib
 import datetime
+import hashlib
 import json
 import os
 import pathlib
@@ -40,8 +41,8 @@ from verify_airlock_frame import VERSIONS, cluster, logins_of, made_by_others, p
 from verify_airlock_job import RESOURCES, expect, import_image, stand_in
 
 HOST = VALID_VALUES["domain"]
-# The first two have a session. Five, because four may run at the same time.
-PEOPLE = ("alice@example.org", "bob", "carol", "dave", "erin")
+# The first two have a session, and the live tests need all exports that the first one has. Five others, because four may run at the same time.
+PEOPLE = ("alice@example.org", "bob", "carol", "dave", "erin", "frank", "grace")
 # Long enough for the longest of the other runs on a slow machine, and the time that test 16 takes.
 SECONDS = 120
 # How long one version may take before it is ended, and then how long its clean-up may.
@@ -225,6 +226,11 @@ class There:
         expect(what, (state["state"], state["reason"], state["detail"]) == ("failed", reason, detail), state)
         return state
 
+    def waits_for_review(self, what, export):
+        state = self.until(f"{what}: it ends", lambda: (state := self.airlock.state(export)) and state["state"] not in ("submitted", "running") and state)
+        expect(what, (state["state"], state["bundle"]) == ("in review", True), state)
+        return state
+
 
 def the_role(there):
     """What the service account may do in each namespace, compared with one that has no Role at all."""
@@ -255,8 +261,8 @@ def the_role(there):
 def the_quota(there):
     """Four runs at the same time, and what they leave is what the records say, with statuses of real containers."""
     ends = {
-        "alice@example.org": ("leave()", "system", live_airlock.NO_CHECK),
-        "bob": ("leave(); sys.exit(7)", "code-failed", "the program ended with another status than 0"),
+        "frank": ("leave()", None, None),
+        "grace": ("leave(); sys.exit(7)", "code-failed", "the program ended with another status than 0"),
         "carol": ("open('/out/x.txt', 'w').write('x')", "files", "the collector refused the files"),
         "dave": ("ask('PREPARE x AS SELECT 1'); leave()", "evidence", "a statement is not supported"),
     }
@@ -289,15 +295,37 @@ def the_quota(there):
     for person in others:
         there.airlock.tell(exports[person]._replace(key=keys[person]))
     for person, (_, reason, detail) in ends.items():
-        there.ends_with(f"the program of {person}", exports[person], reason, detail)
-    there.ends_with("the fifth, with psql", fifth, "system", live_airlock.NO_CHECK)
+        if reason:
+            there.ends_with(f"the program of {person}", exports[person], reason, detail)
+        else:
+            there.waits_for_review(f"the program of {person}", exports[person])
+    there.waits_for_review("the fifth, with psql", fifth)
+    its_bundle(there, fifth)
     [kept] = live_airlock.rows_of("records", "SELECT r.exit_code, r.started_at < r.finished_at OR r.started_at = r.finished_at AS times, octet_length(r.log) AS log,"
                                   " r.data_after = x.data AS data, cardinality(r.pod_addresses) AS addresses FROM airlock.result r JOIN airlock.execution x USING (export_id)"
                                   f" JOIN airlock.export e ON e.id = r.export_id WHERE position(convert_to('{fifth.marker}', 'UTF8') IN e.code) > 0")  # fmt: skip
     expect("the records keep what was seen of a run", kept.pop("log") > 500 and kept == {"exit_code": 0, "times": True, "data": True, "addresses": 1}, kept)
-    [failed] = live_airlock.rows_of("records", f"SELECT r.exit_code FROM airlock.result r JOIN airlock.export e ON e.id = r.export_id WHERE position(convert_to('{exports['bob'].marker}', 'UTF8') IN e.code) > 0")
+    [failed] = live_airlock.rows_of("records", f"SELECT r.exit_code FROM airlock.result r JOIN airlock.export e ON e.id = r.export_id WHERE position(convert_to('{exports['grace'].marker}', 'UTF8') IN e.code) > 0")
     expect("and the exit status of the program that failed", failed == {"exit_code": 7}, failed)
     there.until("no Job and no pod is left", lambda: not there.airlock.in_tre_run())
+
+
+def its_bundle(there, export):
+    """What the reviewer will read is what the database says, and the bundle names the program of the chart that checked it."""
+    [scripts] = [m["data"] for m in there.manifests if m["kind"] == "ConfigMap" and "airlock_check.py" in m["data"]]
+    [found] = live_airlock.rows_of("records", "SELECT o.number, o.name, encode(o.content, 'hex') AS content, encode(c.checker_sha256, 'hex') AS checker, c.findings, b.manifest,"
+                                   " encode(airlock.bundle_sha256(e.id), 'hex') AS sha256 FROM airlock.export e JOIN airlock.output o ON o.export_id = e.id"
+                                   " JOIN airlock.check_result c ON c.export_id = e.id JOIN airlock.bundle b ON b.export_id = e.id"
+                                   f" WHERE position(convert_to('{export.marker}', 'UTF8') IN e.code) > 0")  # fmt: skip
+    content, checker = bytes.fromhex(found["content"]), hashlib.sha256(scripts["airlock_check.py"].encode()).hexdigest()
+    counted = sorted(live_airlock.lines_of("tre", "SELECT gender_concept_id || ',' || count(*) FROM cdm.person GROUP BY gender_concept_id"))
+    header, *lines = content.decode().splitlines()
+    expect("the output of a run is on record as the program wrote it", counted and (found["number"], found["name"], header, sorted(lines)) == (1, "counts.csv", "gender_concept_id,n", counted), len(lines))
+    expect("the check found nothing, and its program is that of the chart", (found["findings"], found["checker"]) == ([], checker), found["findings"])
+    told = json.loads(found["manifest"])
+    expect("the bundle names both by their hashes", (told["checker_sha256"], told["outputs"]) == (
+        checker, [{"number": 1, "name": "counts.csv", "size": len(content), "sha256": hashlib.sha256(content).hexdigest()}]))  # fmt: skip
+    expect("and the stored bytes still give it", found["sha256"] == hashlib.sha256(found["manifest"].encode()).hexdigest())
 
 
 def a_restart_of_the_database(there):
@@ -336,7 +364,7 @@ def stopped_in_the_middle(there):
     slow = slow.replace(makes, f"""{makes}            with open("{NOTED}", "a") as file:
                 file.write(f"{{execution}} {{reader_password}} {{writer_password}}\\n")
 """)
-    for line in ("        try:\n            self.kubernetes.create_job(job)\n", "        self._fail(export, execution, reason, detail, seen(job, pod, data_after, evidence), records)\n"):
+    for line in ("        try:\n            self.kubernetes.create_job(job)\n", "        if failure:\n            reason, detail = failure\n"):
         expect("the script has this once", slow.count(line) == 1, line)
         slow = slow.replace(line, f"        log.info('waits')\n        time.sleep(7)\n{line}")
     there.controller(scripts | {"data": scripts["data"] | {"airlock_execution.py": slow}})
@@ -353,7 +381,7 @@ def stopped_in_the_middle(there):
     there.airlock.delete_controller(name, at_once=True)
     expect("the export has not ended", there.airlock.state(export)["state"] == "running", there.airlock.state(export))
     there.airlock.controller_is_back()
-    ended = there.ends_with("a run whose controller was gone during the finish", export, "system", live_airlock.NO_CHECK)
+    ended = there.waits_for_review("a run whose controller was gone during the finish", export)
     expect("it had one claim, one collection and one pod", there.airlock.rows_left(state["execution"]) == (1, 1) and ended["pod_uid"] == pod["metadata"]["uid"], ended)
     there.until("no Job and no pod is left", lambda: not there.airlock.in_tre_run())
 

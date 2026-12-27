@@ -1,4 +1,4 @@
-"""What charts/tre renders for the controller, and its intake: units 3 to 4c of docs/tre-airlock.md."""
+"""What charts/tre renders for the controller, and its intake: units 3 to 5 of docs/tre-airlock.md."""
 import hashlib
 import importlib.util
 import json
@@ -23,17 +23,22 @@ def load(name, **modules):
     """A script of the chart, with the other ones that it imports."""
     spec = importlib.util.spec_from_file_location(name, CHART / f"files/{name}.py")
     module = importlib.util.module_from_spec(spec)
-    with mock.patch.dict(sys.modules, tre_db=tre_db, psycopg2=tre_db.psycopg2, **modules):
+    others = {"tre_db": tre_db, "psycopg2": tre_db.psycopg2, **modules}
+    with mock.patch.dict(sys.modules, others):
         spec.loader.exec_module(module)
+        imported = {name: found for name, found in sys.modules.items() if name not in others}
+    # The patch also takes back what was imported first in here, such as http.client: a test would then patch another copy of it.
+    sys.modules.update(imported)
     return module
 
 
 evidence = load("airlock_evidence")
 kubernetes = load("airlock_kubernetes")
 runs = load("airlock_runs", airlock_kubernetes=kubernetes)
-execution = load("airlock_execution", airlock_evidence=evidence, airlock_kubernetes=kubernetes, airlock_runs=runs)
+check = load("airlock_check")
+execution = load("airlock_execution", airlock_check=check, airlock_evidence=evidence, airlock_kubernetes=kubernetes, airlock_runs=runs)
 controller = load("airlock_controller", airlock_execution=execution, airlock_kubernetes=kubernetes, airlock_runs=runs)
-SCRIPTS = ("airlock_controller.py", "airlock_evidence.py", "airlock_execution.py", "airlock_kubernetes.py", "airlock_runs.py", "tre_db.py")
+SCRIPTS = ("airlock_check.py", "airlock_controller.py", "airlock_evidence.py", "airlock_execution.py", "airlock_kubernetes.py", "airlock_runs.py", "tre_db.py")
 RIGHTS = {"tre-airlock": ("ServiceAccount",), "tre-run": ("Role", "RoleBinding")}
 
 

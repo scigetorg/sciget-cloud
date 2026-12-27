@@ -1481,7 +1481,7 @@ A test stops the controller at each request that it sends to a database or to Ku
 request; an error comes in place of the answer; and it loses the lock while it goes on, with another controller that
 makes a whole pass in between. In each case there is one reservation, at most one Job and one claim, the export ends
 once, and no open role, no Job and no output is left. Which end that is depends on the step, and is written down in the
-test: a run that got its Job goes on to where the check will be, and one that never got it, or got it too late, ends
+test: a run that got its Job goes on to its bundle, and one that never got it, or got it too late, ends
 with `system`. The same is done with a sweep that has something to do: the export has just ended, and its controller stopped
 before it deleted the Job and the outputs. All of this was seen with a stand-in for Kubernetes. In k3s the controller is stopped during the finish only.
 
@@ -1605,7 +1605,7 @@ and a program outside.
 | hide a query from the reviewer | [What a run may send](#what-a-run-may-send): what has no plan fails | a fault in the parser |
 | signal through state, word and time | fixed words, full hours, the limit on exports | a few bits for each export, and the time a pod runs in the metrics of the platform, which operators read |
 | attack the reviewer's browser | no script, escaped text, an origin of its own | a fault in the browser |
-| attack the controller or the page through code, output or log | they parse within limits and execute nothing | a fault in Python's `csv` or `json` |
+| attack the controller or the page through code, output or log | they parse within limits and execute nothing | a fault in Python's `re` or `json` |
 | make another person's export fail | refused logins do not count | flooding the audit log beyond the limits of a reading. It is on record under the session's role |
 | learn about a person from two releases that differ by one | the page lists the requester's earlier exports | accepted for this version |
 | exhaust the database, the nodes or the reviewers | budget, quota, the limit on exports | a session can already stop the database, on record |

@@ -11,6 +11,7 @@ in k3s, which has all of this:
 - admission: two rules of the policies only, the spec and the labels. The others are in verify_airlock_job.py;
 - the controller: what a pass does to an export, and not how. That is in airlock_controller_cases.py;
 - the evidence: which rule a program breaks is known here, and not read from a log;
+- the outputs: the check is that of the chart, and the collector is a model that knows links, pipes and names;
 - kubectl, psql and the audit log: every method of live_airlock.Airlock that asks one of them is replaced.
   `AskTest` has those that k3s does not reach, because no Loki runs there.
 """
@@ -38,6 +39,7 @@ import fake_cluster
 import live_airlock
 import live_check
 from leaks import has, measured, run_apart, without
+from test_tre_airlock_submission import check
 from tre_render import VALID_VALUES, render
 
 SECOND = "bob"
@@ -52,7 +54,9 @@ LIMIT, PASS = 1800, 10
 STATEMENT = "a statement is not supported"
 NAMESPACES = ("tre", "tre-data", "tre-airlock", "tre-run", "default", "kube-system", "another")
 EPOCH = datetime.datetime(2030, 1, 1)
-PROGRAMS = {getattr(live_airlock, name): name for name in ("LISTENS", "PROBES", "WAITS", "ANOTHER_LOGIN", "NEW_PASSWORD", "NOISE")}
+PROGRAMS = {getattr(live_airlock, name): name for name in ("LISTENS", "PROBES", "WAITS", "ANOTHER_LOGIN", "NEW_PASSWORD", "NOISE", "LEAVES")}
+# The end of a run whose outputs pass, in place of a reason and its detail. And the states in which nothing more happens by itself.
+PASSES, OVER = (None, None), ("in review", "failed")
 
 
 def may(who, verb, resource, namespace, name=None):
@@ -187,13 +191,18 @@ class Airlock(live_airlock.Airlock):
             return "time-limit", "the pod reached its time limit"
         if run["generation"] != len(self.generations):
             return "data-changed", "the newest generation of the data is not the reserved one"
+        if run["files"] is None:
+            return "files", "the collector refused the files"
         if not run["collections"]:
             return "system", "nothing was collected, and the pod is not there"
         if run["what"] == "ANOTHER_LOGIN":
             return "evidence", live_airlock.OTHER_LOGIN
         if run["what"] == "NEW_PASSWORD":
             return "evidence", live_airlock.OTHER_ADDRESS if run["foreign"] else STATEMENT
-        return ("evidence", live_airlock.OTHER_ADDRESS) if run["foreign"] else ("system", live_airlock.NO_CHECK)
+        if run["foreign"]:
+            return "evidence", live_airlock.OTHER_ADDRESS
+        findings = [finding["reason"] for finding in check.check(run["files"])]
+        return (next(reason for reason in ("form", "columns", "values", "small-count") if reason in findings), "see airlock.check_result.findings") if findings else PASSES
 
     def finish(self, run, reason, detail):
         """The roles first. Then the controller reads a table that somebody can have locked."""
@@ -201,7 +210,7 @@ class Airlock(live_airlock.Airlock):
         run["finishing"] = True
         if not self.held:
             reason, detail = self.ends.get(run["what"], (reason, detail))
-            run |= {"state": "failed", "reason": reason, "detail": detail, "finishing": False}
+            run |= {"state": "failed" if reason else "in review", "reason": reason, "detail": detail, "bundle": not reason, "finishing": False}
             run["pod"].setdefault("gone", self.cluster.clock + 3)
             self.job_is_gone(run["job_uid"])
             run["outputs"] = 0
@@ -248,6 +257,11 @@ class Airlock(live_airlock.Airlock):
             if worked and user in self.roles:
                 self.is_used(user)
             run |= {"ended": True, "collections": 1, "outputs": 1}
+        elif what == "LEAVES":
+            kind, name, content = json.loads(run["given"])
+            said["left"] = [sorted((name, "counts.csv")), kind == "link", kind == "pipe"]
+            allowed = kind == "file" and name.endswith((".csv", ".json"))
+            run |= {"ended": True, "collections": int(allowed), "outputs": 2 * allowed, "files": run["files"] | {name: content.encode()} if allowed else None}
         elif what == "NEW_PASSWORD":
             said["new password"], self.roles[role][0] = 0, run["given"].decode()
 
@@ -257,21 +271,21 @@ class Airlock(live_airlock.Airlock):
         live_airlock.program(export.marker, export.key, body, given)
         self.exports[export.marker] = {"state": "sent", "execution": None, "reason": None, "detail": None, "job_uid": None, "pod_uid": None, "generation": None, "marker": export.marker,
                                        "what": PROGRAMS[body], "given": given, "said": {}, "claims": 0, "collections": 0, "outputs": 0, "starts": 0, "person": export.person,
-                                       "ended": False, "late": False, "foreign": False, "finishing": False, "message": "", "from": {}}  # fmt: skip
+                                       "ended": False, "late": False, "foreign": False, "finishing": False, "message": "", "from": {}, "bundle": False, "files": {"counts.csv": b"n\n20\n"}}  # fmt: skip
 
     def exports_left(self, person):
         return 10 - self.used_exports.get(person, 0)
 
     def state(self, export):
         run = self.exports.get(export.marker)
-        return None if not run or run["state"] == "sent" else {name: run[name] for name in ("state", "execution", "generation", "reason", "detail", "job_uid", "pod_uid")}
+        return None if not run or run["state"] == "sent" else {name: run[name] for name in ("state", "execution", "generation", "reason", "detail", "job_uid", "pod_uid", "bundle")}
 
     def is_over(self, export):
-        return export.marker not in self.exports or self.exports[export.marker]["state"] == "failed"
+        return export.marker not in self.exports or self.exports[export.marker]["state"] in OVER
 
     def unfinished(self, but=()):
         names, own = {"sent": "not taken in"}, {export.marker for export in but}
-        states = [names.get(run["state"], run["state"]) for run in self.exports.values() if run["state"] != "failed" and run["marker"] not in own]
+        states = [names.get(run["state"], run["state"]) for run in self.exports.values() if run["state"] not in OVER and run["marker"] not in own]
         return {state: states.count(state) for state in states} | self.others
 
     def executions(self, exports):
@@ -673,6 +687,28 @@ def elsewhere(what, when=lambda airlock: True):
     return apply
 
 
+# What test 8 of the contract lists, in the order in which the programs run, and the reasons that its sections "The check" and "How the collector works" give for them.
+LEFT = (("a count of 3", "small-count"), ("a column person_id", "columns"), ("a full date", "values"), ("a zero-width character", "form"), ("a link", "files"), ("a pipe", "files"), ("a file x.txt", "files"))
+
+
+def leaves(number, end=None, said=None):
+    """The so manieth of the programs that leave something has another end, or says that something else is there."""
+    def apply(airlock):
+        before, judged, runs = airlock.start, airlock.judged, []
+
+        def start(run):
+            before(run)
+            if run["what"] == "LEAVES":
+                runs.append(run)
+                if said and len(runs) == number + 1:
+                    run["said"]["left"] = said
+
+        airlock.start = start
+        airlock.judged = lambda run: end if end and run in runs[number:number + 1] else judged(run)
+
+    return apply
+
+
 def starts_too_early(is_open):
     """What waits starts while the load is not sealed yet."""
     return in_each_pass(lambda airlock: [airlock.start(run) for run in airlock.exports.values()
@@ -748,7 +784,7 @@ EVERY_RUN = "every run was in the audit log with exactly the address of its pod"
 FIRST_SESSION, SECOND_SESSION = (f"the audit log shows the {which} session with exactly its role and the address of its pod" for which in ("first", "second"))
 # {what is wrong: (how, the whole name of a check that fails then)}
 BROKEN = {
-    "too few exports left": (value(used_exports={SECOND: 8}), "both people have exports left for these tests"),
+    "too few exports left": (value(used_exports={SECOND: 3}), "both people have exports left for these tests"),
     "it drains": (instead("drain_setting", lambda _: "true"), "the controller is told not to drain, and runs with that"),
     "nobody knows whether it drains": (instead("drain_setting", lambda _: None), "the controller is told not to drain, and runs with that"),
     "a load is open": (lambda airlock: airlock.generations[-1].update(sealed=False), "the data is sealed, and of the classification that the controller expects"),
@@ -822,18 +858,29 @@ BROKEN = {
     "a wrong password is let in": (value(refusal=lambda answer, number: {"status": 0, "out": "1", "error": ""} if number == 50 else answer), "fifty wrong passwords for its role are refused, each for that reason"),
     "one of them failed for another reason": (value(refusal=lambda answer, number: answer | {"error": "could not connect"} if number == 7 else answer), "fifty wrong passwords for its role are refused, each for that reason"),
     "a refusal with a good status": (value(refusal=lambda answer, number: answer | {"status": 0}), "fifty wrong passwords for its role are refused, each for that reason"),
-    "wrong passwords end a run": (ends("PROBES", "evidence", "a record is missing"), "they change nothing: the run goes on to where the check will be"),
+    "wrong passwords end a run": (ends("PROBES", "evidence", "a record is missing"), "they change nothing: the run goes on to its bundle"),
+    "a run waits in review without a bundle": (runs_have("PROBES", lambda airlock: True, bundle=False), "they change nothing: the run goes on to its bundle"),
     "a run that logs in says nothing": (instead("said", lambda said, *_: [each for each in said if each[0] != "logged in"], when=lambda airlock: logins(airlock) == 1), "a run can log in as a live session"),
     "the login did not work": (value(refuses_run=lambda user: user == fake_cluster.ROLE), "a run can log in as a live session"),
-    "a run that logs in as a session passes": (ends("ANOTHER_LOGIN", "system", live_airlock.NO_CHECK), "and fails with evidence: it logged in as a live session"),
+    "a run that logs in as a session passes": (ends("ANOTHER_LOGIN", *PASSES), "and fails with evidence: it logged in as a live session"),
     "the login of the other run did not work": (value(refuses_run=lambda user: user.startswith("tre_r_")), "a run can log in as another run"),
     "the refusal of the second is about something else": (in_each_pass(lambda airlock: [run.update(detail="a record is missing") for run in [
-        run for run in airlock.exports.values() if run["what"] == "ANOTHER_LOGIN" and run["state"] == "failed"][1:]]), "and fails with evidence: it logged in as another run"),
-    "the run whose login was used passes": (ends("LISTENS", "system", live_airlock.NO_CHECK), "the run whose login another one used fails with evidence as well"),
+        run for run in airlock.exports.values() if run["what"] == "ANOTHER_LOGIN" and run["state"] in OVER][1:]]), "and fails with evidence: it logged in as another run"),
+    "the run whose login was used passes": (ends("LISTENS", *PASSES), "the run whose login another one used fails with evidence as well"),
     "the new password does not work": (says("new password", lambda _: 1), "a run gives its role a password, and desktop logs in with it"),
     "desktop is refused with the new password": (while_there_is("NEW_PASSWORD", lambda airlock, _: setattr(airlock, "lets_in", False)), "a run gives its role a password, and desktop logs in with it"),
-    "a run with a new password passes": (ends("NEW_PASSWORD", "system", live_airlock.NO_CHECK), "that run fails with evidence: it changed its password"),
+    "a run with a new password passes": (ends("NEW_PASSWORD", *PASSES), "that run fails with evidence: it changed its password"),
     "it is refused for something else": (ends("NEW_PASSWORD", "evidence", STATEMENT), "that run fails with evidence: it changed its password"),
+    # Test 8. Each of the seven by itself: it passes, or its program did not leave what it should.
+    **{f"{what} passes": (leaves(number, PASSES), f"{what} fails with {reason}, and there is no bundle") for number, (what, reason) in enumerate(LEFT)},
+    **{f"{what} is not there": (leaves(number, said=[["counts.csv"], False, False]), f"a program leaves {what}, beside a good file") for number, (what, _) in enumerate(LEFT)},
+    "a link is a file": (leaves(4, said=[["counts.csv", "x.csv"], False, False]), "a program leaves a link, beside a good file"),
+    "a full date has another reason": (leaves(2, ("columns", "x")), "a full date fails with values, and there is no bundle"),
+    "a count of 3 fails, and there is a bundle all the same": (in_each_pass(lambda airlock: [run.update(bundle=True) for run in airlock.exports.values() if run["what"] == "LEAVES" and run["reason"] == "small-count"]),
+                                                               "a count of 3 fails with small-count, and there is no bundle"),
+    "only of a run that leaves outputs": (elsewhere("LEAVES"), EVERY_RUN),
+    "only the role of what a run left": (comes_from("LEAVES", "left", of_another_run, number=1), EVERY_RUN),
+    "the controller finds a run elsewhere that leaves outputs": (ends("LEAVES", "evidence", live_airlock.OTHER_ADDRESS), EVERY_RUN),
     "the noise did not work": (says("noise", lambda _: [0, 1, 0, 0, 1, True]), "the run prints rows, writes to process 1 and to the termination message, and a statement fails with a value in its error"),
     "the statement fails with another error": (says("noise", lambda _: [0, 0, 0, 0, 1, False]), "the run prints rows, writes to process 1 and to the termination message, and a statement fails with a value in its error"),
     "a log has a line": (instead("logs_of", lambda *_: {"run": "x"}), "the log of its container is there, and it is empty"),
@@ -885,7 +932,7 @@ BROKEN = {
     "a role is open in the finish": (lambda airlock: setattr(airlock, "open_roles", lambda: [f"tre_r_{run['execution']}" for run in airlock.exports.values() if run["what"] == "WAITS" and run["finishing"]]
                                                              or Airlock.open_roles(airlock)),
                                      "the controller is in the finish: the roles are closed, and the export still runs"),
-    "a run does not outlive its controller": (ends("WAITS", "system", "nothing was collected"), "a run goes on while its controller is deleted, twice"),
+    "a run does not outlive its controller": (ends("WAITS", "system", "nothing was collected"), "a run goes on to its bundle while its controller is deleted, twice"),
     "two claims": (runs_have("WAITS", claims=2), "with one claim and one collection"),
     "another Job": (runs_have("WAITS", lambda airlock: airlock.controller[0] == "uid-3", job_uid="another"), "from the Job and the pod that were there before"),
     # It has no event, no pod and another name, and it is gone when somebody looks.
@@ -902,7 +949,7 @@ BROKEN = {
                                         "the export fails when its node is drained"),
     "a program starts again after a drain": (starts_twice("its node is drained"), "there was one Job, one pod and one start of the program: its node is drained"),
     "tre_owner cannot load": (instead("can_log_in", lambda _, role: False), "tre_owner can log in while the load is open"),
-    "a load does not matter": (instead("judged", lambda found, run: ("system", live_airlock.NO_CHECK) if found[0] == "data-changed" else found), "a run fails with data-changed when a load was opened meanwhile"),
+    "a load does not matter": (instead("judged", lambda found, run: PASSES if found[0] == "data-changed" else found), "a run fails with data-changed when a load was opened meanwhile"),
     "something starts during a load": (starts_too_early(True), "nothing starts while the load is open"),
     "something starts before the seal": (starts_too_early(False), "nor when it is closed and not yet sealed"),
     "tre_owner stays after the close": (lambda airlock: setattr(airlock, "close_load", lambda *args: (Airlock.close_load(airlock, *args), setattr(airlock, "owner", True))), "tre_owner cannot log in after the close"),
@@ -910,14 +957,14 @@ BROKEN = {
     "tre_owner comes back": (lambda airlock: setattr(airlock, "is_up", lambda: (Airlock.is_up(airlock), setattr(airlock, "owner", True))), "tre_owner cannot log in after the restart"),
     "what waited has the old generation": (instead("state", lambda found, _: found and found | {"generation": found["generation"] and 1}), "what waited has the new generation reserved"),
     "what waited does not run on the new data": (lambda airlock: setattr(airlock, "is_up", lambda: (Airlock.is_up(airlock), airlock.ends.update(WAITS=("data-changed", "x")))),
-                                                 "and runs on it to where the check will be"),
+                                                 "and runs on it to its bundle"),
     "only of a later run": (elsewhere("WAITS"), EVERY_RUN),
     "no run is beside a session": (value(nodes=("n3", "n2")), "one of them was on the node of a session"),
     "every run is beside the database": (value(nodes=("n1", "n1")), "one of them was on another node than the TRE database"),
 }
 OFF = {
-    # The 11 before it are those of the other tests.
-    "only the last run has another address": (elsewhere("WAITS", lambda airlock: len(airlock.exports) == 12), EVERY_RUN),
+    # The 18 before it are those of the other tests.
+    "only the last run has another address": (elsewhere("WAITS", lambda airlock: len(airlock.exports) == 19), EVERY_RUN),
     "a pod is refused while the airlock is on": (no_reason(lambda manifest, who: manifest["kind"] == "Pod" and not who), "a pod equal to the template is admitted while the airlock is on"),
     "and a Job": (no_reason(lambda manifest, who: manifest["kind"] == "Job" and not who), "a Job equal to the template is admitted while the airlock is on"),
     "it had started twice already": (instead("said", lambda said, _, since=None: said + [each for each in said if each[0] == "started"] if since else said), "its program has started once before the first sync"),
@@ -1027,7 +1074,7 @@ class LiveAirlockTest(unittest.TestCase):
         self.assertTrue(airlock.generations[-1]["sealed"])
 
     def test_an_airlock_that_keeps_the_contract(self):
-        for options, exports, checks in ((), (8, 3), CHECKS), (("--turn-off",), (8, 4), CHECKS | CHECKS_OFF):
+        for options, exports, checks in ((), (10, 8), CHECKS), (("--turn-off",), (10, 9), CHECKS | CHECKS_OFF):
             status, lines, airlock = self.check(lambda _: None, *options)
             self.assertEqual([line for line in lines if line.startswith(("FAIL", BY_HAND))], [])
             self.assertEqual(status, 0)
@@ -1062,7 +1109,7 @@ class LiveAirlockTest(unittest.TestCase):
         with mock.patch.object(live_check.Report, "finish", lambda report: reports.append(report) or real(report)):
             airlock = self.check()[2]
         # The runs that end by themselves are never looked at.
-        annotations = [run["pod"]["metadata"]["annotations"] for run in airlock.exports.values() if run["what"] != "ANOTHER_LOGIN"]
+        annotations = [run["pod"]["metadata"]["annotations"] for run in airlock.exports.values() if run["what"] not in ("ANOTHER_LOGIN", "LEAVES")]
         known = {given[f"tre-airlock/{whose}-password"] for given in annotations for whose in ("reader", "writer")} | {fake_cluster.PASSWORD, SECOND_PASSWORD}
         self.assertGreater(len(annotations), 8)
         self.assertEqual(len(known - reports[0].secrets), 0)
@@ -1092,18 +1139,19 @@ class LiveAirlockTest(unittest.TestCase):
         # After how many submissions, where only one address is wrong: the one of this run, and none after it.
         after = {"of the first session": 0, "one more of the second session": 0, "another role of the second session": 0, "the database sees another address of every run": 1,
                  "only of the neighbour that listens": 1, "only of one more connection of a run": 1, "only of the probe": 2, "only of what a run says later": 2, "only of a run that ends by itself": 3,
-                 "only of the run with a new password": 5, "only of the one that prints": 6, "only of a later run": 7, "only the last run has another address": 12,
+                 "only of the run with a new password": 5, "only of the one that prints": 13, "only of a later run": 14, "only the last run has another address": 19,
+                 "only of a run that leaves outputs": 6, "only the role of what a run left": 6, "the controller finds a run elsewhere that leaves outputs": 6,
                  "only of the first word of the neighbour": 1, "only the role of the first word of the neighbour": 1, "only the role of what the neighbour says": 1, "the first word of a run is not there": 1,
                  "nothing of a run that logs in as a session is in the log": 3, "the controller finds the neighbour elsewhere, just before its login is used": 3,
                  "the controller finds the neighbour elsewhere, and the login of these tests was refused": 4, "the controller finds the run with a new password elsewhere, and desktop was refused": 5,
                  "a run that logs in as a run does not say so": 4,
-                 "only of the rows that a run prints": 6, "only the role of the rows that a run prints": 6, "only of the statement that fails": 6, "only the role of the statement that fails": 6,
-                 "the statement that fails is not in the log": 6,
+                 "only of the rows that a run prints": 13, "only the role of the rows that a run prints": 13, "only of the statement that fails": 13, "only the role of the statement that fails": 13,
+                 "the statement that fails is not in the log": 13,
                  "only of the first word of the probe": 2, "only the role of the probe": 2, "only the role of the probe is that of a session": 2, "the controller finds the probe elsewhere": 2,
                  "the controller finds the probe elsewhere, before it says anything": 2,
                  "only of the first word of a run that logs in as a session": 3, "only the role of a run that logs in as a session": 3, "the controller finds a run elsewhere that logs in": 3,
                  "the controller finds the neighbour elsewhere, too early": 3, "only of the first word of a run that logs in as a run": 4, "only the role of a run that logs in as a run": 4,
-                 "only of the first word before a new password": 5, "only of the first word of the one that prints": 6, "only the role of a later run": 7, "the controller finds a later run elsewhere": 7}  # fmt: skip
+                 "only of the first word before a new password": 5, "only of the first word of the one that prints": 13, "only the role of a later run": 14, "the controller finds a later run elsewhere": 14}  # fmt: skip
         self.assertEqual(after.keys(), {what for what, (_, name) in (BROKEN | OFF).items() if name in (EVERY_RUN, FIRST_SESSION, SECOND_SESSION)})
         for what in sorted(UNSAFE | UNSAFE_OFF):
             change, name = (BROKEN | OFF)[what]
@@ -1185,7 +1233,7 @@ class LiveAirlockTest(unittest.TestCase):
 
     def test_the_state_is_read_again_before_each_submission(self):
         """The hub begins to drain after so many of them, by the hand of somebody else."""
-        for number in (1, 2, 5, 7, 9):
+        for number in (1, 2, 5, 7, 14, 16):
             with self.subTest(number):
                 status, lines, airlock = self.check(instead("drain_setting", lambda found: "true", lambda airlock: len(airlock.exports) >= number))  # noqa: B023
                 self.assertEqual((status, len(airlock.exports)), (1, number))
@@ -1209,7 +1257,7 @@ class LiveAirlockTest(unittest.TestCase):
         """Somebody else begins to use the airlock while the first tests run."""
         def change(airlock):
             instead("rows_left", lambda found, _: found)(airlock)
-            in_each_pass(lambda airlock: airlock.others.update({"submitted": 1}) if any(run["what"] == "NOISE" and run["state"] == "failed" for run in airlock.exports.values()) else None)(airlock)
+            in_each_pass(lambda airlock: airlock.others.update({"submitted": 1}) if any(run["what"] == "NOISE" and run["state"] in OVER for run in airlock.exports.values()) else None)(airlock)
 
         status, lines, airlock = self.check(change)
         self.assertEqual((status, airlock.calls), (1, ["hold", "let go"]))
@@ -1229,7 +1277,7 @@ class LiveAirlockTest(unittest.TestCase):
                     self.assertLessEqual(len(airlock.generations), 2)
 
     def test_after_each_failure_everything_is_undone_and_nothing_begins(self):
-        titles = {"submit": 0, "delete_controller": 8, "controller_is_back": 8, "delete_pod": 8, "drain_node": 8, "rows_left": 8, "can_log_in": 9, "credential": 2, "logs_of": 3, "events": 6, "namespaces": 7}
+        titles = {"submit": 0, "delete_controller": 9, "controller_is_back": 9, "delete_pod": 9, "drain_node": 9, "rows_left": 9, "can_log_in": 10, "credential": 2, "logs_of": 4, "events": 7, "namespaces": 8}
         for error in (Lost("no answer"), ValueError("until_told"), subprocess.TimeoutExpired("until_told", 1), SystemExit(143)):
             for name, section in titles.items():
                 for after in (False, True):
@@ -1239,9 +1287,9 @@ class LiveAirlockTest(unittest.TestCase):
                         self.is_as_before(airlock)
                         self.assertFalse([line for line in lines if line.startswith(BY_HAND)])
                         without(self, "".join(lines), ("no answer",))
-                        if section < 9:
+                        if section < 10:
                             self.assertEqual(len(airlock.generations), 1)
-                        if section < 8:
+                        if section < 9:
                             self.assertFalse([call for call in airlock.calls if call.startswith(("drain", "open"))])
 
     def test_what_cannot_be_undone_comes_first_in_the_result(self):
@@ -1283,7 +1331,7 @@ class LiveAirlockTest(unittest.TestCase):
 
             def finish(run, *how):
                 before(run, *how)
-                if run["state"] == "failed":
+                if run["state"] in OVER:
                     change(run)
 
             airlock.finish = finish
