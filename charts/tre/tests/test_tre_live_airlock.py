@@ -714,7 +714,7 @@ def elsewhere(what, when=lambda airlock: True):
 LEFT = (
     ("a count of 3", "small-count", ["file", "x-KEY.csv", "group,n\na,3\n"]), ("a column person_id", "columns", ["file", "x-KEY.csv", "person_id,n\n1,20\n"]),
     ("a full date", "values", ["file", "x-KEY.csv", "group,n\n2020-03-04,20\n"]), ("a zero-width character", "form", ["file", "x-KEY.csv", "group,n\na\u200bb,20\n"]),
-    ("a link", "files", ["link", "x-KEY.csv", "counts-KEY.csv"]), ("a pipe", "files", ["pipe", "x-KEY.csv", ""]), ("a file x.txt", "files", ["file", "x-KEY.txt", "n\n20\n"]),
+    ("a link", "files", ["link", "x-KEY.csv", "counts-KEY.csv"]), ("a pipe", "files", ["pipe", "x-KEY.csv", ""]), ("a file x-<number>.txt", "files", ["file", "x-KEY.txt", "n\n20\n"]),
 )  # fmt: skip
 CHECKED = [what for what, reason, _ in LEFT if reason != "files"]
 

@@ -169,6 +169,7 @@ class People:
         self.opened, self.views = {}, {}  # {the id of each view that these tests opened: its export}, and {it: (who opened it, the id of the export, its code)}
         self.unsearched = []  # Answers that came before the outputs of that moment were known: [(role, answer, the view that it is)]
         self.outputs = {}  # {the id of an export of these tests, also of one that failed: {name: bytes}}, as soon as it has any on record.
+        self.uncompared, self.looking = [], None  # Looks at the page that were not compared with the records yet: [(role, the records before it, {path: answer})], and the answers of the one that goes on.
         self.tokens = {}  # {role: the form token of this login}
         self.began, self.sent, self.ended = None, collections.Counter(), False  # The requests with a login: when the first one began, and how many there were.
 
@@ -196,6 +197,8 @@ class People:
     def received(self, role, method, path, answer):
         """What each answer goes through, as it arrived. What this finds ends the tests, whatever a later answer or the records say."""
         self.sent[method, path, str(answer.status)] += 1
+        if self.looking is not None:
+            self.looking[path] = answer
         for token in tokens_in(answer.text):
             self.report.secrets.add(token)
             self.tokens.setdefault(role, token)
@@ -267,14 +270,30 @@ class People:
         self.looks += 1
 
     def looked_at(self, role, *paths):
-        """({path: answer} for the list of this person and these paths, what the records had before and after them). Every list is asked for here, whatever it is needed for."""
-        before = self.airlock.facts(self.names[role])
-        answers = {path: self[role].get(path) for path in ("/exports", *paths)}
-        after = self.airlock.facts(self.names[role])
-        # Without a login there is no list.
-        if answers["/exports"].status == 200 and (wrong := self.compare(role, before, after, answers)):
-            self.report.check(LOOKS, False, [safe.Plain(each) for each in wrong], unsafe=True)
-        return answers, before, after
+        """({path: answer} for the list of this person and these paths, what the records had before and after them). Every list is asked for here, whatever it is needed for.
+
+        The records can fail at any moment. An answer that came is compared all the same, before the page is asked for the next list.
+        """
+        self.compare_what_came()
+        before, self.looking = self.airlock.facts(self.names[role]), {}
+        self.uncompared.append((role, before, self.looking))
+        try:
+            answers = {path: self[role].get(path) for path in ("/exports", *paths)}
+        finally:
+            self.looking = None
+        return answers, before, self.compare_what_came()
+
+    def compare_what_came(self):
+        """What the records have now of the person of the last look."""
+        after = None
+        while self.uncompared:
+            role, before, answers = self.uncompared[0]
+            after = self.airlock.facts(self.names[role])
+            # Without a login there is no list.
+            if "/exports" in answers and answers["/exports"].status == 200 and (wrong := self.compare(role, before, after, answers)):
+                self.report.check(LOOKS, False, [safe.Plain(each) for each in wrong], unsafe=True)
+            self.uncompared.pop(0)
+        return after
 
     def list_of(self, role):
         return self.looked_at(role)[0]["/exports"]

@@ -240,17 +240,20 @@ def file_of_a_failed_run(airlock):
     return next(name for run in airlock.exports.values() if run["what"] == "LEAVES" and run["files"] for name in run["files"])
 
 
-def the_records_fail_once(airlock):
-    """At the next question, which comes after the next answer of the page."""
-    real, failed = airlock.ids, []
+def the_records_fail_once(name="ids", nth=1):
+    """At the nth question of this kind from now on. The first one for ids, and the second one for facts, come after the next answer of the page."""
+    def apply(airlock):
+        real, asked = getattr(airlock, name), []
 
-    def ids(exports):
-        if not failed:
-            failed.append(None)
-            raise live_airlock.Stopped("the records")
-        return real(exports)
+        def fails(*given):
+            asked.append(None)
+            if len(asked) == nth:
+                raise live_airlock.Stopped("the records")
+            return real(*given)
 
-    airlock.ids = ids
+        setattr(airlock, name, fails)
+
+    return apply
 
 
 def in_the_list_of_a_reviewer(text):
@@ -490,7 +493,9 @@ BROKEN = LOGINS | {
                                           lambda airlock: len(airlock.page.decisions) == 3), "every export of these tests is decided"),
     # Lists that these tests need for something else.
     "an export is in the list of somebody else, only while their login ends": (once_after_the_logout(), LOOKS),
-    "the name of a file is in an answer after which the records fail once": (once_after_the_logout(the_records_fail_once, file_of_a_failed_run), TOLD),
+    "the name of a file is in an answer after which the records fail once": (once_after_the_logout(the_records_fail_once(), file_of_a_failed_run), TOLD),
+    **{f"an export is in the list of somebody else, and the records fail once {when}": (once_after_the_logout(the_records_fail_once(*question)), LOOKS) for when, question in (
+        ("when the outputs are looked up after it", ("ids",)), ("when it is to be compared", ("facts", 2)))},
     # Test 13.
     **{f"{what}: {whose}": (shows("statements", change), STATEMENTS + whose) for whose in ("the program with constants", "the probe") for what, change in {
         "the page has one statement less": lambda found: found[:-1], "it has another order": lambda found: found[::-1], "a line break is a space": lambda found: [text.replace("\n", " ") for text in found]}.items()},

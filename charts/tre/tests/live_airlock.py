@@ -181,7 +181,7 @@ NOT_ALLOWED = (
     ("a zero-width character", "form", ("file", "x-KEY.csv", "group,n\na\u200bb,20\n")),
     ("a link", "files", ("link", "x-KEY.csv", "counts-KEY.csv")),
     ("a pipe", "files", ("pipe", "x-KEY.csv", "")),
-    ("a file x.txt", "files", ("file", "x-KEY.txt", "n\n20\n")),
+    ("a file x-<number>.txt", "files", ("file", "x-KEY.txt", "n\n20\n")),
 )
 
 ANOTHER_LOGIN = '''
