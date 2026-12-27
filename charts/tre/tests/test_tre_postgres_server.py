@@ -117,9 +117,11 @@ def write_status(word):
     (state / "status").rename(state / "postmaster.pid")
 write_status("starting")
 report("started")
+ready = False
 for _ in range(400):
-    if not (state / "starting").exists() and "starting" in (state / "postmaster.pid").read_text():
+    if not ready and not (state / "starting").exists():
         write_status("ready   ")
+        ready = True
     if (state / "crash").exists():
         sys.exit(7)
     if (state / "stderr").exists():
@@ -692,6 +694,32 @@ class ServerTest(unittest.TestCase):
                     self.assertIn("stopping: the watch over the shared catalogs ended with status 1", errors)
                     for name in (fault, "reclaim_catalogs.sql-fails"):
                         (self.state / name).unlink(missing_ok=True)
+
+    def test_the_server_stops_whatever_its_own_file_says(self):
+        """Once sessions can log in, a file that cannot be read is no sign that they cannot."""
+        file = self.state / "postmaster.pid"
+        # A read that fails gives no lines, like an empty file.
+        for name, change in (("no lines", lambda: file.write_text("")), ("not readable", lambda: file.chmod(0)), ("gone", file.unlink),
+                             ("another status", lambda: file.write_text(file.read_text().replace("ready", "starting")))):  # fmt: skip
+            for fault in ("reload-fails", None):
+                with self.subTest(name, fault=fault):
+                    (self.state / "signals").unlink(missing_ok=True)
+                    process = self.start_open()
+                    change()
+                    if fault:
+                        (self.state / fault).touch()
+                    self.set_size(65)
+                    if fault:
+                        began = time.monotonic()
+                        status, errors = self.finish(process, timeout=15)
+                        self.assertLess(time.monotonic() - began, 10)
+                        self.assertEqual((status, self.signals(), self.ran()), (1, ["started", "SIGINT"], []))
+                        self.assertIn("So the server must stop", errors)
+                        (self.state / fault).unlink()
+                    else:
+                        self.wait_until_ran("end_sessions.sql", "reclaim_catalogs.sql")
+                        self.wait_until_open()
+                        self.stop(process)
 
     def test_a_door_that_is_shut_late_does_not_stop_the_server(self):
         """Nor does a server that recovers, however long: it lets nobody in."""

@@ -252,11 +252,15 @@ keep_door_open() {
   opened=yes rest=1 again=$((REPLY + door_pause * 100))
 }
 
-# Whether Postgres accepts connections, by what it writes into its file. A connection would be in the audit log.
-is_ready() {
+# Whether Postgres has accepted connections since this start, by what it writes into its file. A connection would be
+# in the audit log. The file decides only about the start, which has the door shut before Postgres runs. Later it may
+# not be readable while Postgres lets sessions in, so then only a login shows that it does not.
+has_started() {
   local lines=()
+  [ -z "$started" ] || return 0
   { mapfile -t lines < "$cluster/postmaster.pid"; } 2>/dev/null
-  [[ "${lines[7]:-}" == ready* ]]
+  [[ "${lines[7]:-}" == ready* ]] || return 1
+  started=yes
 }
 
 # Whether the process of this file is a research session. Its name has the role.
@@ -291,10 +295,10 @@ clean_up() {
     end_late_logins
     return 0
   fi
-  # Not while it starts, recovers or stops, when it has no sessions.
-  is_ready || return 0
+  has_started || return 0
   opened=""
   if ! shut_door; then
+    # It starts, recovers or stops, and has no sessions.
     [ "$seen" != down ] || return 0
     # No pause here: Postgres would let sessions in during it. The main loop stops the server when this ends, and
     # the next start has the door shut before Postgres runs.
@@ -345,7 +349,7 @@ watch_catalogs() {
   # A cleanup is due at the start. The restart has ended every transaction, so what is left then is the base for
   # as long as this runs.
   local size base="" due=due why="the database has started, and the shared catalogs are cleaned up first"
-  local opened="" seen="" moved="" gone="" logged="" unread=0 rest=1 again=0 watch=$BASHPID
+  local started="" opened="" seen="" moved="" gone="" logged="" unread=0 rest=1 again=0 watch=$BASHPID
   # Not for a command in a subshell, whose failure is dealt with here.
   trap '[ "$BASHPID" != "$watch" ] || say "the watch over the shared catalogs failed in line $LINENO"' ERR
   # Postgres and the main loop have it.
