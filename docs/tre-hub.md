@@ -924,8 +924,9 @@ them is not in `pg_hba.conf`, which only includes the file `pg_hba_sessions.conf
 - **To let them in,** which happens only after a cleanup that succeeded, it puts the file
   there and tries a login that this rule decides. When Postgres shows that it has loaded the
   rule, the container logs `research sessions can log in`, with the base.
-- **It tries that login every second,** as long as sessions may log in. If a reload has lost
-  the rule, the container loads it again and logs that.
+- **It tries that login again every minute,** as long as sessions may log in. If a reload has
+  lost the rule, the container loads it again and logs that. Until then nobody gets in, which
+  is the safe side.
 
 The owner and the hub can log in all the time, except as described in step 2 below.
 Postgres reads copies of `postgresql.conf`, `pg_hba.conf` and that rule, which the container
@@ -996,12 +997,12 @@ above. Then it:
 3. measures at once. At a start, that is the base. Later, the cleanup has succeeded only if
    less than 12 MiB above the base are left. What is left still counts as growth.
 
-**If a step fails,** the container tries steps 2 and 3 again after 1 second, then after
-2, 4 and so on, up to 60, and does step 1 every second in between. **So research sessions
-stay closed until the cleanup succeeds:** one that is started meanwhile cannot connect. Its
-role is disabled at the next step 1, with a line in the pod log, so it must be started again
-afterwards. If no login shows that new sessions are refused, the container ends the sessions
-every second, does not begin the cleanup, and logs that.
+**If a step fails,** the container tries again after 1 second, then after 2, 4 and so on, up
+to 60. Each try has one line in the pod log. **Research sessions stay closed until the
+cleanup succeeds:** one that the hub starts meanwhile cannot connect, and can when the
+cleanup has succeeded. Step 1 is not repeated, unless it failed or the sessions were not shut
+out all the time. If no login shows that new sessions are refused, the container ends the
+sessions at each try and does not begin the cleanup.
 
 **If the watch over the catalogs itself ends,** for whatever reason, the container stops
 the server, logs `stopping: the watch over the shared catalogs ended`, and Kubernetes
@@ -1026,8 +1027,7 @@ The researcher saves the work to the workspace, then stops the session in the hu
 it again, as after [a restart](#what-a-restart-costs-a-researcher).
 
 **What the operator does:** the pod log has one line for each cleanup, whether it
-succeeded or failed, for each try of step 1 that failed, and for each time that step 1
-disabled a role while the cleanup waits. It also says when the size cannot be read, and
+succeeded or failed, and for each try that failed before the cleanup began. It also says when the size cannot be read, and
 whether research sessions can log in.
 
 ```bash
@@ -1065,8 +1065,8 @@ itself in the meantime. Their roles stay enabled, so programs can connect again.
 | No reason at all | The cleanup got no answer for ten minutes and more. Look at the load of the database |
 
 If the log repeats `no login shows that research sessions can log in`, the cleanup has
-succeeded, and what is missing is the rule or an answer. The container tries again every
-second. As `postgres`, look for the reason:
+succeeded, and what is missing is the rule or an answer. The container tries again, at least
+every minute. As `postgres`, look for the reason:
 
 ```sql
 SELECT file_name, line_number, error FROM pg_hba_file_rules WHERE error IS NOT NULL;
@@ -1187,7 +1187,8 @@ These cases take more:
 
 - **A login that Postgres let in before the sessions were shut out** can appear up to 36
   minutes later, on a disabled role. The cleanup therefore ends the connections of all
-  session roles again before each of its statements, and every second while it waits. So such
+  session roles again before each of its statements. While it waits for its next try, the
+  container ends their processes every second, by the role in the name of the process. So such
   a login can write for as long as one statement takes. Whole cleanups after 64 MiB took up to 1.7
   seconds here. At 110 MiB/s that makes about 190 MiB. What it writes counts as growth, and
   from 12 MiB on the cleanup has failed. On a loaded server a statement can take longer, up
@@ -1198,14 +1199,15 @@ These cases take more:
 
 | What | Adds |
 |---|---|
-| The login of every second, while sessions may log in | 150 bytes each time, about 13 MB in a day and 5 GB in a year |
+| The login of every minute, while sessions may log in | 150 bytes each time, about 0.2 MB in a day |
 | The probes of start, liveness and readiness | About 0.5 to 0.8 KB each time, about 6 MB in a day |
-| A start, or a cleanup | About 40 KB, and 0.6 KB for each session role that is disabled or reset |
-| While a cleanup fails | Up to 11 KB in a second, about 0.9 GB in a day |
+| A start, or the first try of a cleanup | About 40 KB, and 0.6 KB for each session role that is disabled or reset |
+| Each further try, while a cleanup fails | 1.7 KB, at most once a minute. Measured in one hour: 62 tries and 107 KB. By calculation 77 MB (74 MiB) in 30 days |
 
-So a cleanup that fails for weeks can fill the volume, and then
-[the server stops](#when-the-audit-volume-fills). On a volume that is almost 90% full, a few
-restarts can be enough.
+Postgres writes a line for every connection before it knows anything about it, so there is no
+way to try a login without one. The further tries turn the log of their own statements off,
+which are the same as those of the first try. Their connections and errors stay in the log.
+The attempts of clients to log in come on top, as always.
 
 ### Load data
 

@@ -1522,8 +1522,9 @@ def fill_the_temporary_volume(server, hub_image):
     yield "a cursor holds a file", wait_for(lambda: psql(sleeping)) and temporary_files() != []
     docker("exec", server.name, "bash", "-c", f"kill -KILL {psql(sleeping)}")
     yield "the files went with the crash of a process", wait_for(lambda: temporary_files() == [])
+    # The recovery reads the log of the whole table again, which takes long on a busy host.
     yield "and the data is there", wait_for(
-        lambda: subprocess.run(["docker", "exec", server.name, "pg_isready", "-q", "-h", "/var/run/postgresql"], check=False).returncode == 0
+        lambda: subprocess.run(["docker", "exec", server.name, "pg_isready", "-q", "-h", "/var/run/postgresql"], check=False).returncode == 0, 60
     ) and psql("SELECT count(*) FROM cdm.wide") == "300000"  # fmt: skip
 
 
