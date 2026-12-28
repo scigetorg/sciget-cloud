@@ -1489,11 +1489,21 @@ def ended_with_the_sessions(there):
     # Its own setting, which takes space in the catalogs.
     there.login("tre_r_0", password, "ALTER ROLE tre_r_0 SET work_mem = '8MB'")
     connected = "SELECT string_agg(usename, ' ' ORDER BY usename) FROM pg_stat_activity WHERE wait_event = 'PgSleep'"
+    roles = there.tre.files / "postgres/session_roles"
+    whole = roles.read_text()
+    roles.write_text("".join(whole.splitlines(keepends=True)[:-1]))
+    for name in ("end_sessions.sql", "reclaim_catalogs.sql"):
+        # Without ON_ERROR_STOP, as somebody can run it by hand.
+        done = safe.raw(subprocess.run(["docker", "exec", there.tre.name, "psql", "-XqU", "postgres", "-d", "tre", "-f", f"/opt/tre-postgres/{name}"],
+                                       capture_output=True, text=True, check=False))  # fmt: skip
+        check(f"{name} does nothing without the whole list of the session roles", "the list of the session roles is not whole" in done.stderr
+              and "3" == there.psql(f"SELECT count(*) FROM pg_roles WHERE rolname IN ('{session.role}', 'tre_r_0', 'tre_w_0') AND rolcanlogin"), done.stderr)  # fmt: skip
+    roles.write_text(whole)
     with ThreadPoolExecutor() as pool:
         sleeping = [pool.submit(there.login, role, secret, "SELECT pg_sleep(60)") for role, secret in
                     ((session.role, session.password), ("tre_r_0", password), ("tre_w_0", password), ("tre_airlock", there.password))]  # fmt: skip
         there_were = later(lambda: there.psql(connected) == f"tre_airlock tre_r_0 {session.role} tre_w_0")
-        ended = docker("exec", there.tre.name, *SUPERUSER, "-d", "tre", "-f", "/opt/tre-postgres/end_sessions.sql").strip()
+        ended = docker("exec", there.tre.name, *SUPERUSER, "-d", "tre", "-f", "/opt/tre-postgres/end_sessions.sql").split()[-1]
         left = there.psql(connected)
         there.psql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'tre_airlock'")
         check("the end of all sessions ends both roles of a run, and not the controller", (there_were, ended, left) == (True, "3", "tre_airlock"), (ended, left))
@@ -1509,6 +1519,15 @@ def ended_with_the_sessions(there):
     there.psql("DROP OWNED BY tre_r_0, tre_w_0; DROP ROLE tre_r_0, tre_w_0")
 
 
+def every_role_is_listed(there):
+    """A role that the hub or the controller makes, and that is not in session_roles, would go on through a cleanup."""
+    listed = docker("exec", there.tre.name, "awk", "-f", "/opt/tre-postgres/list_roles.awk", "/opt/tre-postgres/session_roles").strip()
+    log = docker("exec", there.tre.name, "sh", "-c", "cat /var/log/tre-audit/audit-*.log")
+    made = set(re.findall(r' role=(?:tre_airlock|tre_broker) .*?CREATE ROLE "?([^" ;]+)', log))
+    check("the cleanup of the shared catalogs knows every role that was made", len(made) > 5 and {role[:6] for role in made} == {"tre_s_", "tre_r_", "tre_w_"}
+          and all(re.match(listed, role) for role in made), (listed, sorted(made)[:20]))  # fmt: skip
+
+
 def runs(there):
     there.turn(there.on)
     there.seal()
@@ -1518,6 +1537,7 @@ def runs(there):
     there.start_controller()
     there.cases("controller")
     there.stop_controller()
+    every_role_is_listed(there)
     # What the hub's guide says to find the person behind a role of a run.
     [query] = re.findall(r'^  "(SELECT e\.requester, .*)"$', (CHART.parents[1] / "docs/tre-hub.md").read_text(), re.M)
     execution = there.airlock.psql("SELECT execution FROM airlock.execution ORDER BY at DESC LIMIT 1").strip()

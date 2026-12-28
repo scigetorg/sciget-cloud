@@ -402,7 +402,7 @@ class ServerTest(unittest.TestCase):
     def test_all_sessions_end_when_the_catalogs_have_grown(self):
         log = "time=2026-01-01 00:00:00.000 UTC pid=7 session=6a.7 line=1 role={} db=tre client=192.0.2.7 LOG:  statement: {}\n"
         (self.audit / "audit-20260101T000000.log").write_text(
-            log.format("tre_s_a1", "SELECT 1") + log.format("tre_s_b1", "SELECT\n\talter role") * 2 + log.format("tre_r_c1", "ALTER ROLE x") + log.format("tre_owner", "ALTER TABLE x")
+            log.format("tre_s_a1", "SELECT 1") + log.format("tre_s_b1", "SELECT\n\talter role") * 2 + log.format("tre_r_c1", "ALTER ROLE x") * 3 + log.format("tre_w_d1", "GRANT x TO y") + log.format("tre_owner", "ALTER TABLE x")
             # A login that failed, with a name that is meant to accuse another session.
             + log.format("tre_s_c db=tre client=a LOG:  alter", "").replace("LOG:  statement: ", "FATAL:  no such role"))
         process = self.start_open(500)
@@ -422,7 +422,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.ran(), ["end_sessions.sql", "reclaim_catalogs.sql"])
         errors = self.stop(process)
         self.assertIn("the shared catalogs grew from 500 to 564 MiB (limit 64 more). Ended every research session, 2 roles."
-                      " These ran ALTER, GRANT or REVOKE, which is only a hint: tre_s_b1 tre_r_c1, see docs/tre-hub.md\n", errors)  # fmt: skip
+                      " These ran ALTER, GRANT or REVOKE, which is only a hint: tre_r_c1 tre_s_b1 tre_w_d1, see docs/tre-hub.md\n", errors)  # fmt: skip
         self.assertEqual(errors.count("Ended every research session"), 3)
         self.assertEqual(errors.count("which is only a hint"), 2, "a start accuses nobody")
 
@@ -761,7 +761,9 @@ class ServerTest(unittest.TestCase):
         """Postgres can have let them in before the door was shut. There is no other way to see them so early."""
         process = self.start_open()
         titles = {"postgres: tre_s_a1 tre ::1(5) startup   ": True, "postgres: tre_s_a1 tre ::1(5) authentication ": False,
-                  "postgres: tre_owner tre ::1(5) idle": False, "psql tre_s_a1": False}  # fmt: skip
+                  "postgres: tre_r_a1 tre ::1(5) startup": True, "postgres: tre_w_a1 tre ::1(5) idle": True,
+                  "postgres: tre_owner tre ::1(5) idle": False, "postgres: tre_airlock tre ::1(5) idle": False,
+                  "postgres: tre_owner tre_s_a1 ::1(5) idle": False, "psql tre_s_a1": False}  # fmt: skip
         others = [subprocess.Popen(["sleep", "60"]) for _ in titles]
         for other, title in zip(others, titles):
             self.addCleanup(other.wait)
@@ -769,7 +771,7 @@ class ServerTest(unittest.TestCase):
             (self.state / f"proc/{other.pid}").mkdir()
             (self.state / f"proc/{other.pid}/cmdline").write_text(title)
         self.look()
-        self.assertEqual([other.poll() for other in others], [None] * 4, "not while no cleanup is due")
+        self.assertEqual([other.poll() for other in others], [None] * len(titles), "not while no cleanup is due")
         (self.state / "reclaim_catalogs.sql-fails").touch()
         self.set_size(65)
         self.wait_for_cleanups(2)
@@ -933,7 +935,7 @@ class ServerTest(unittest.TestCase):
             "after it": self.hba.replace(include, include + earlier), "neither": self.hba.replace(include, ""),
             "a comment": self.hba.replace(include, "# " + include), "another file": self.hba.replace(include, include.replace("sessions", "other")),
             "one more file": self.hba + "include other.conf\n", "everybody": self.hba.replace(include, include + "host all all all trust\n"),
-            "one role": self.hba.replace(include, include + "host tre tre_s_1 all md5\n"),
+            **{role: self.hba.replace(include, include + f"host tre {role} all md5\n") for role in ("tre_s_1", "tre_r_1", "tre_w_1", "+tre_run_writer")},
             "a pattern": self.hba.replace(include, include + "host tre /^tre all md5\n"), "missing": None,
         }.items():  # fmt: skip
             with self.subTest(name):
@@ -944,10 +946,23 @@ class ServerTest(unittest.TestCase):
                 self.assertEqual((status, self.signals()), (1, []))
                 self.assertIn("not started: pg_hba.conf is not the one for this script", errors)
         # Rules for logins of the chart that are no sessions.
-        self.rules.write_text(self.hba.replace(include, "hostssl tre +tre_other all scram-sha-256\n" + include))
+        others = "hostssl tre +tre_other all scram-sha-256\nhostssl tre tre_airlock all scram-sha-256\n"
+        self.rules.write_text(self.hba.replace(include, others + include))
         self.stop(self.start())
         (self.scripts / "pg_hba_sessions.conf").unlink()
         self.assertEqual(self.finish(self.run_script())[0], 1, "nor without the rule itself")
+
+    def test_no_start_without_the_whole_list_of_the_session_roles(self):
+        """Or a cleanup would leave some of them connected, or end others."""
+        path = self.scripts / "session_roles"
+        whole = path.read_text()
+        lines = whole.splitlines(keepends=True)
+        for text in ("", lines[-1], "".join(lines[:-1]), "".join(lines[:-2] + lines[-1:]), whole[:-4], whole + "tre_x_ one more\n", None):
+            with self.subTest(text):
+                path.write_text(text) if text is not None else path.unlink()
+                status, errors = self.finish(self.run_script())
+                self.assertEqual((status, self.signals()), (1, []))
+                self.assertIn("not started: the list of the session roles is not whole", errors)
 
     def test_a_list_that_is_not_whole_gives_no_size(self):
         """And no cleanup: list_catalogs.awk reads it for both."""
@@ -1149,6 +1164,35 @@ class ServerTest(unittest.TestCase):
         self.assertIn("95% full", errors)
         self.assertLessEqual(elapsed, 10.0)
         self.assertGreaterEqual(elapsed, 7.0)
+
+
+class SessionRolesTest(unittest.TestCase):
+    """files/postgres/session_roles is what a cleanup ends, disables and names. A role that is not in it goes on through one."""
+
+    def the_list(self):
+        reader = ["awk", "-f", SCRIPT.parent / "list_roles.awk", SCRIPT.parent / "session_roles"]
+        found = subprocess.run(reader, capture_output=True, text=True, check=True).stdout.strip()
+        return re.fullmatch(r"\^\(([a-z_|]+)\)", found)[1].split("|")
+
+    def named_in(self, text):
+        """The prefixes of roles in it. A name goes on after the last "_", so the end of a string there, or a value, is one."""
+        found = re.findall(r"\btre_(?:\[([a-z]+)\]|([a-z]+))_(?![a-z])", text)
+        return {f"tre_{letter}_" for several, one in found for letter in (several or [one])}
+
+    def test_the_list_has_every_kind_of_role_that_the_programs_make(self):
+        """A new one of the airlock is in a program or in its SQL before it is in any database."""
+        files = SCRIPT.parents[1]
+        programs = {path.relative_to(files): self.named_in(path.read_text())
+                    for path in sorted(files.rglob("*")) if path.suffix in (".py", ".sql", ".sh", ".conf", ".awk")}  # fmt: skip
+        self.assertEqual({name for names in programs.values() for name in names}, set(self.the_list()), programs)
+        for text in ("'tre_q_' || execution", 'f"tre_q_{execution}"', 'PROBE = "tre_q_"', "rolname ~ '^tre_[q]_'", "format('tre_q_%s', x)"):
+            self.assertEqual(self.named_in(text), {"tre_q_"}, "this test sees a new one")
+
+    def test_no_part_of_the_cleanup_has_a_list_of_its_own(self):
+        for name in ("server.sh", "end_sessions.sql", "reclaim_catalogs.sql", "list_roles.awk", "pg_hba.conf"):
+            text = (SCRIPT.parent / name).read_text()
+            self.assertEqual(self.named_in(text), set(), name)
+            self.assertIn("session_roles", text)
 
 
 class AuditCheckTest(unittest.TestCase):

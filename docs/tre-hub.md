@@ -1040,7 +1040,9 @@ At a start, and when the limit is passed, the container shuts the sessions out a
 above. Then it:
 
 1. ends the connections of all session roles and disables these roles, whoever made the
-   catalogs grow. The owner, the hub and a running load are not touched. If a connection
+   catalogs grow. The file `files/postgres/session_roles` says what their names begin with:
+   those of the sessions, and with the airlock on those of its runs, which end too. The owner,
+   the hub, the airlock's controller and a running load are not touched. If a connection
    or a role that can log in is left, or anything else fails, it logs the error and tries
    again after the pauses described below, until it has succeeded.
 2. resets the settings of the disabled roles, except their limit for temporary files and
@@ -1145,7 +1147,7 @@ itself in the meantime. Their roles stay enabled, so programs can connect again.
 | `canceling statement due to lock timeout` | Something holds a lock on the catalogs. Look for an old transaction of `tre_owner` in `pg_stat_activity` |
 | `No space left on device` | Enlarge `tre.postgres.dataSize` |
 | `their size cannot be read` | The script worked. Look at the data volume |
-| `the list of the shared catalogs is not whole` | Restart the pod. If that does not help, look at the ConfigMap `tre-postgres-scripts` |
+| `the list of the shared catalogs is not whole`, or `the list of the session roles is not whole` | Restart the pod. If that does not help, look at the ConfigMap `tre-postgres-scripts` |
 | `canceling statement due to statement timeout` | One table or index took longer than 8 seconds and one for each MiB. The next try goes on from there. If it comes again, look at the load of the database and at the disk |
 | `So the server must stop` | The volume of the pod for `/var/run/postgresql` cannot be written, Postgres did not load its rules, or it gave no answer. The container starts again by itself. If the line comes again, delete the pod, and look at the node and at the load of the database |
 | No reason at all | The cleanup got no answer for ten minutes and more. Look at the load of the database |
@@ -1163,7 +1165,8 @@ With an error in the first, or no reason in either, restart the pod. When the co
 at the limit, end some of them.
 
 If it repeats `not started: pg_hba.conf is not the one for this script`, the two ConfigMaps
-of the database are not from the same chart. Sync `tre`.
+of the database are not from the same chart. Sync `tre`. Do the same for `not started: the
+list of the session roles is not whole`.
 
 **Find the transaction.** The line names up to three connections that had the oldest open
 transactions when the cleanup began, by process, role or kind, and time. That is a hint:

@@ -111,8 +111,8 @@ run_sql() {
 who_changed() {
   local files names
   mapfile -t files < <(ls -t "$audit"/audit-*.log 2>/dev/null | head -n 2)
-  names=$(timeout 10 awk '
-    /^time=/ { who = / role=tre_[srw]_[0-9a-f_]+ db=tre client=[^ ]+ LOG:  (statement|execute)/ ? substr($7, 6) : "" }
+  names=$(timeout 10 awk -v sent=" role=${roles#^}[0-9a-f_]+ db=tre client=[^ ]+ LOG:  (statement|execute)" '
+    /^time=/ { who = $0 ~ sent ? substr($7, 6) : "" }
     who && tolower($0) ~ /alter|grant|revoke/ { count[who]++ }
     END { for (who in count) print count[who], who }' "${files[@]}" /dev/null |
     sort -rn | awk 'NR <= 5 { printf " %s", $2 }') || true
@@ -150,10 +150,10 @@ measure_catalogs() {
 # Whether the copy of pg_hba.conf leaves the rule for research sessions to the door. During an upgrade it can be
 # the one of an earlier chart, which has the rule itself, because it is in another ConfigMap than this script.
 has_door() {
-  awk -v door="$door" '
+  awk -v door="$door" -v roles="${roles#^}" '
     /^[[:blank:]]*(#|$)/ { next }
     $1 == "include_if_exists" && $2 == door { found = 1; next }
-    $1 ~ /^(include|@)/ || ($3 ~ /tre_reader|tre_s_|all|\// && $NF != "reject") { other = 1 }
+    $1 ~ /^(include|@)/ || (($3 ~ /tre_reader|tre_run_writer|all|\// || $3 ~ roles) && $NF != "reject") { other = 1 }
     END { exit !(found && !other) }' "$hba"
 }
 
@@ -263,11 +263,11 @@ has_started() {
   started=yes
 }
 
-# Whether the process of this file is a research session. Its name has the role.
+# Whether the process of this file is a research session or a run. Its name has the role.
 is_session() {
   local title=""
   { IFS= read -r -d '' title < "$1" || [ -n "$title" ]; } 2>/dev/null || return 1
-  [[ "$title" == "postgres: tre_"[srw]"_"* && "$title" != *" authentication"* ]]
+  [[ "$title" == "postgres: "* && "${title#postgres: }" =~ $roles && "$title" != *" authentication"* ]]
 }
 
 # Ends the logins that Postgres let in before the door was shut and that appear only now, which can take minutes.
@@ -418,6 +418,10 @@ fi
 measure
 if [ "${used:-100}" -ge "$limit" ]; then
   say "not started: the audit volume is ${used:-?}% full (limit $limit%)"
+  exit 1
+fi
+if ! roles=$(awk -f "$scripts/list_roles.awk" "$scripts/session_roles"); then
+  say "not started: the list of the session roles is not whole"
   exit 1
 fi
 write_failed=""

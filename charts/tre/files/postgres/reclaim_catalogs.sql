@@ -4,6 +4,11 @@
 -- are left: the count is an estimate. server.sh looks at the size.
 -- For run_sql() of server.sh: the file could be opened. Before every statement.
 \warn begun
+\set roles `awk -f /opt/tre-postgres/list_roles.awk /opt/tre-postgres/session_roles`
+\if :SHELL_ERROR
+DO $$ BEGIN RAISE EXCEPTION 'the list of the session roles is not whole'; END $$;
+\quit
+\endif
 \set catalogs `awk -f /opt/tre-postgres/list_catalogs.awk /opt/tre-postgres/shared_catalogs`
 \if :SHELL_ERROR
 DO $$ BEGIN RAISE EXCEPTION 'the list of the shared catalogs is not whole'; END $$;
@@ -23,7 +28,7 @@ SELECT format('SET ROLE %I', rolname),
   'RESET ROLE'
 FROM pg_db_role_setting JOIN pg_roles AS role ON role.oid = setrole
 LEFT JOIN pg_database AS base ON base.oid = setdatabase
-WHERE rolname ~ '^tre_[srw]_' AND NOT rolcanlogin
+WHERE rolname ~ :'roles' AND NOT rolcanlogin
   AND EXISTS (SELECT FROM unnest(setconfig) AS setting WHERE setting !~ '^(temp_file_limit=|auto_explain[.])') \gexec
 -- VACUUM keeps each old version that an open transaction may still see, also of another
 -- database. So print who has the oldest: by its snapshot, or by what it has written.
@@ -34,8 +39,7 @@ ORDER BY greatest(age(backend_xmin), age(backend_xid)) DESC, xact_start LIMIT 3;
 -- before, and the next one goes on from there. Each may take 8 s and one more for each MiB, or a large
 -- table on a slow disk would never be done. That is long enough for a login that Postgres had let in
 -- before the sessions ended and that appears only now, so they end once more before each statement.
--- The roles must be those of end_sessions.sql: with one more kind, extend both.
-\set end 'DO $$ BEGIN PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename ~ ''^tre_[srw]_''; END $$'
+\set end 'DO $$ BEGIN PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename ~ ' :'roles' '; END $$'
 SELECT format('SET statement_timeout = ''%s s''', 8 + size / 1048576), :'end', format('VACUUM %s', name)
 FROM (SELECT oid::regclass AS name, pg_total_relation_size(oid) AS size FROM pg_class
   WHERE oid IN (:catalogs) AND relkind = 'r') AS main ORDER BY size \gexec
