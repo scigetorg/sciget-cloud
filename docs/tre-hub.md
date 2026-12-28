@@ -1003,6 +1003,21 @@ can log in or start a session.
 - If its pod existed but was not ready, the hub waits for it for two minutes and then stops it,
   even if the pod has become ready meanwhile. Until then the hub refuses a new start.
 
+### When an upgrade changes the configuration of Alloy
+
+Alloy does not restart by itself. After an upgrade that changes its configuration, for example the
+rules that drop the logs of the TRE, a sidecar in its pod tells it to load the new one, normally
+within about two minutes. So the new rules do not need a restart to apply. But when Alloy cannot load
+the new file, it goes on with the old rules, and only its log says so (`failed to reload config`). The
+[live check](#check-a-deployment) does not read that log. It says `NOT SHOWN` for `each running Alloy
+started after the last change of its configuration`, and ends as `INCOMPLETE` if nothing failed, until
+you restart Alloy after the sync:
+
+```bash
+kubectl -n monitoring rollout restart daemonset/monitor-alloy &&
+kubectl -n monitoring rollout status daemonset/monitor-alloy
+```
+
 ### What a session can write to the data volume
 
 A session may write no row, no temporary file and no notification there. What is left:
