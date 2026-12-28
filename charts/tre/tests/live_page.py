@@ -645,9 +645,8 @@ class People:
             raise Stopped("; ".join(problems))
 
     def check_approval(self):
-        """What leaves here is what `psql` in a session asked for. The download is in `check_release`, because until the next full hour the export does not exist for its requester."""
-        test = self.test
-        export = self.kept["counts"] = test.submit(self.names["requester"], live_airlock.COUNTS)
+        """What leaves here is what `psql` in a session asked for, before test 17 ended that session. The download is in `check_release`, because until the next full hour the export does not exist for its requester."""
+        test, export = self.test, self.kept["counts"]
         state = test.goes_into_review("a program of psql that counts by year goes into review", export)
         if state["state"] != "in review":
             raise Stopped("so nothing is approved")

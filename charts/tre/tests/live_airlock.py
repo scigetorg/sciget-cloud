@@ -1400,7 +1400,7 @@ def check_airlock(report, airlock, sessions, host, turn_off=False, people=None, 
         ("The controller's service account (test 14 of docs/tre-airlock.md)", lambda: check_rights(test)),
         ("Deletions during a run (test 15 of docs/tre-airlock.md)", lambda: check_deletions(test, first), True),
         *waits(0, HOUR - 2 * RESTART),
-        ("A load during a run (test 17 of docs/tre-airlock.md)", lambda: check_load(test, first, second, kept), True),
+        ("A load during a run (test 17 of docs/tre-airlock.md)", lambda: check_load(test, first, second, kept, people), True),
         ("Where the runs were (test 5 of docs/tre-airlock.md)", lambda: check_places(test)),
         *((title, functools.partial(with_a_bundle, title, work), *more) for title, work, *more in (people.sections(test, kept, turn_off or restore) if people else ())),
     ]  # fmt: skip
@@ -1859,8 +1859,11 @@ def started_once(test, jobs, run, what):
                       len(jobs.found), len(jobs.ours), started, len(said))  # fmt: skip
 
 
-def check_load(test, first, second, kept):
-    """Opens a load, and closes it with the names that the data had: nothing is loaded. The database restarts."""
+def check_load(test, first, second, kept, people=None):
+    """Opens a load, and closes it with the names that the data had: nothing is loaded. The database restarts, which ends both sessions.
+
+    So what `people` read on the page is submitted here, before that.
+    """
     report, airlock = test.report, test.airlock
     test.ready()
     run, load = test.begin(first), Load(test)
@@ -1873,6 +1876,9 @@ def check_load(test, first, second, kept):
     # For test 9 as well: a reviewer reads its bundle.
     waiting = kept["constants"] = test.submit(second, CONSTANTS)
     test.until("the next submission is on record", lambda: airlock.state(waiting))
+    if people:
+        # For test 1. It waits beside the other one, and `people` see what becomes of it.
+        kept["counts"] = test.submit(first, COUNTS)
     test.passes()
     state, data = airlock.state(waiting), airlock.data()
     report.check("nothing starts while the load is open", (state["state"], state["execution"], data["closed"]) == ("submitted", None, False), state, data)
@@ -1889,6 +1895,10 @@ def check_load(test, first, second, kept):
     report.check("what waited has the new generation reserved", airlock.state(waiting)["generation"] == number, airlock.state(waiting), number)
     test.tell(after.export)
     test.goes_into_review("and runs on it to its bundle", waiting)
+    # Now that runs log in again, only the end of its role keeps a session out.
+    answers = {session.variable("PGUSER"): session.sql("SELECT 1", rollback=False)[0] for session in test.sessions.values()}
+    report.check("the restart ended both sessions, and neither can log in any more", len(answers) == len(test.sessions)
+                 and all(is_refused(answer, f'role "{role}" is not permitted to log in') for role, answer in answers.items()), [*answers.values()])  # fmt: skip
 
 
 class Load:
@@ -2152,6 +2162,27 @@ IN_SECOND = ("Test 19 stopped in the SECOND step of docs/tre-airlock.md, Turn of
              " apps and tre, unless that is done. Then see that tre-run is empty and has default-deny, the quota at zero and both admission policies")  # fmt: skip
 
 
+NEW_SESSION = """Now stop the session of {name} in the hub, and start it again. The restart of the TRE database in test 17 has ended every session. The script waits for up to an
+     hour until the new one is there, and goes on with it."""
+
+
+def start_again(test, person):
+    """A session of this person that can submit: the one before was ended with the database."""
+    before = test.sessions[person].variable("PGUSER")
+    ask_operator(NEW_SESSION.format(name=person))
+
+    def look():
+        pod = live_check.find_session(get("pods", "-n", "tre"), person)
+        session = pod and live_check.Session(pod)
+        if not session or session.variable("PGUSER") == before:
+            return None
+        test.report.secrets.add(session.variable("PGPASSWORD"))
+        [answer] = session.sql("SELECT 1", rollback=False)
+        return answer["status"] == 0 and session
+
+    test.sessions[person] = test.until("the new session is there", look, SYNC, 5)
+
+
 def not_drained(airlock):
     """Which conditions of DRAINED in docs/tre-airlock.md, "Turn off", do not hold."""
     return [what for what, holds in (
@@ -2165,6 +2196,7 @@ def check_turn_off(test, person, approved=None, is_last=True):
     """`approved`: an export of these tests that is approved, with its window open. `is_last`: no other test needs it, or voids it."""
     report, airlock = test.report, test.airlock
     test.ready()
+    start_again(test, person)
     job, pod = as_written(airlock.template)
     for what, manifest in (("pod", pod), ("Job", job)):
         admitted, said = airlock.creates(manifest)

@@ -130,6 +130,7 @@ def a_session(person, image, address):
         f"CREATE ROLE {role} NOLOGIN; GRANT {tre_db.READER_ROLE}, {tre_db.SUBMITTER_ROLE} TO {role} WITH INHERIT TRUE, SET FALSE;"
         f" ALTER ROLE {role} WITH LOGIN CONNECTION LIMIT 5 PASSWORD '{tre_db.scram_verifier(password)}' VALID UNTIL '{until.isoformat()}'")
     made = pod(f"jupyter-{person.partition('@')[0]}", "tre")
+    made["spec"]["terminationGracePeriodSeconds"] = 0
     made["metadata"] |= {"labels": live_check.SESSION_LABELS, "annotations": {live_check.USERNAME: person}}
     [web] = made["spec"]["containers"]
     env = {"PGHOST": address, "PGPORT": "5432", "PGDATABASE": "tre", "PGUSER": role, "PGPASSWORD": password, "PGSSLMODE": "require", "PGCHANNELBINDING": "require"}
@@ -139,6 +140,18 @@ def a_session(person, image, address):
                "securityContext": web["securityContext"] | {"runAsUser": 1000}},
     ]  # fmt: skip
     return statements, made
+
+
+def start_session(k3s, person, image):
+    """A new one, as when a person stops theirs in the hub and starts it again. Returns its password."""
+    address = k3s.kubectl("-n", "tre-data", "get", "service", "tre-postgres", "-o", "jsonpath={.spec.clusterIP}")
+    statements, made = a_session(person, image, address)
+    live_airlock.lines_of("tre", statements)
+    name = made["metadata"]["name"]
+    k3s.kubectl("-n", "tre", "delete", "pod", name, "--ignore-not-found", "--wait=true")
+    k3s.apply([made])
+    k3s.kubectl("-n", "tre", "wait", "--for=condition=Ready", f"pod/{name}", "--timeout=120s", deadline=time.monotonic() + 130)
+    return {item["value"] for container in made["spec"]["containers"] for item in container.get("env", ()) if item["name"] == "PGPASSWORD"}
 
 
 # What the page asks the hub: whose login a code is, and who has a token. A code is `name~` and something random, and is the token as well.
@@ -563,29 +576,37 @@ def its_bundle(there, export):
 
 
 def a_restart_of_the_database(there):
-    # The program says when it knows the start of the server, by a statement in the audit log. Before that a restart would show nothing.
+    # The program says by a statement in the audit log that it is at work. Before that a restart would show nothing.
     # The word is in the submission as well, which another role sent.
+    # When it has lost its database it leaves a good file and ends well, as one does that does not look.
     knows = f"knows-{secrets.token_hex(8)}"
     code = f"""import os, subprocess, time
-def ask(sql):
-    done = subprocess.run(["psql", "-XAtqc", sql], capture_output=True, text=True)
-    return done.stdout.strip() if done.returncode == 0 else ""
-def start():
-    return ask("SELECT pg_postmaster_start_time()")
-while not (began := start()):
+def works(sql):
+    return subprocess.run(["psql", "-XAtqc", sql], capture_output=True).returncode == 0
+while not works("SELECT '{knows}'"):
     time.sleep(1)
-ask("SELECT '{knows}'")
-while start() in ("", began):
+while works("SELECT 1"):
     time.sleep(1)
 open(os.environ["TRE_OUT"] + "/counts.csv", "w").write("n\\n20\\n")
 """
     export = there.submit("carol", "python3", code)
-    there.until("its program has read the start of the server", lambda: any(
+    there.until("its program is at work", lambda: any(
         role.startswith("tre_r_") and " LOG:  statement: SELECT " in record for role, record in live_airlock.audit_log_of(knows)))
+    execution = there.airlock.state(export)["execution"]
     there.k3s.kubectl("-n", "tre-data", "delete", "pod", "tre-postgres-0", "--wait=true")
-    there.k3s.kubectl("-n", "tre-data", "rollout", "status", "statefulset/tre-postgres", "--timeout=120s", deadline=time.monotonic() + 130)
-    state = there.until("it ends", lambda: (state := there.airlock.state(export))["state"] == "failed" and state)
-    expect("a run fails with evidence when its database was restarted", (state["reason"], state["detail"]) == ("evidence", "run_log: the server started or recovered"), state)
+    # It waits while the database is away and while it lets no run in, and does not fail for that.
+    waiting = None
+
+    def is_back():
+        nonlocal waiting
+        with contextlib.suppress(live_check.CannotCheck):
+            waiting = waiting or there.submit("dave", "psql", "\\copy (SELECT count(*) AS n FROM cdm.person) TO 'counts.csv' CSV HEADER\n")
+        return waiting
+
+    there.until("the database takes a submission", is_back)
+    there.ends_with("a run ends with system when its database was restarted", export, "system", "its roles had been closed before, and nothing was collected")
+    expect("it had started, and nothing was collected", there.airlock.rows_left(execution) == (1, 0), there.airlock.rows_left(execution))
+    there.waits_for_review("an export that arrived just after the restart", waiting)
 
 
 def stopped_in_the_middle(there):
@@ -729,6 +750,9 @@ def the_live_tests(there, session_image):
         if text.startswith("Now log"):
             page.log_out(REVIEWERS[1])
             return
+        if text == live_airlock.NEW_SESSION.format(name=PEOPLE[1]):
+            there.logins |= start_session(there.k3s, PEOPLE[1], session_image)
+            return
         for before in running:
             before.result()
         there.keep_page_log()
@@ -845,17 +869,12 @@ def in_k3s(number, archive, name):
         others = made_by_others(postgres)
         k3s.apply(others)
         start(k3s, manifests)
-        address = k3s.kubectl("-n", "tre-data", "get", "service", "tre-postgres", "-o", "jsonpath={.spec.clusterIP}")
-        made = [a_session(person, session_image, address) for person in PEOPLE[:2]]
-        for statements, _ in made:
-            live_airlock.lines_of("tre", statements)
         k3s.apply([{"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "traefik"}}])
-        k3s.apply([*a_server("hub", "tre", live_check.HUB, session_image, THE_HUB, 8081), *(session for _, session in made),
+        k3s.apply([*a_server("hub", "tre", live_check.HUB, session_image, THE_HUB, 8081),
                    *a_server("traefik", "traefik", {"app.kubernetes.io/name": "traefik"}, session_image, THE_INGRESS, 8000, type="NodePort")])  # fmt: skip
         for namespace in ("tre", "traefik"):
             k3s.kubectl("-n", namespace, "wait", "--for=condition=Ready", "pod", "--all", "--timeout=120s", deadline=time.monotonic() + 130)
-        passwords = {item["value"] for _, session in made for container in session["spec"]["containers"] for item in container.get("env", ()) if item["name"] == "PGPASSWORD"}
-        there = There(k3s, manifests, logins_of(others) | passwords)
+        there = There(k3s, manifests, logins_of(others))
         done("the airlock is on")
         try:
             for part in (the_role, the_quota, a_restart_of_the_database, stopped_in_the_middle, which_connection_ends, a_late_suspension):
@@ -863,6 +882,9 @@ def in_k3s(number, archive, name):
                 done(part.__name__)
             makes_a_backup(k3s)
             done("a backup")
+            # Only now: the restart above would have ended them.
+            for person in PEOPLE[:2]:
+                there.logins |= start_session(k3s, person, session_image)
             passed = the_live_tests(there, session_image)
             done("the live tests")
             nothing_is_told(there)

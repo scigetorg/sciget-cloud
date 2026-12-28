@@ -2255,13 +2255,13 @@ def main():
     parser.add_argument("user", help="name of a user whose session runs now")
     parser.add_argument("--slow", action="store_true", help="also wait for the hub to cancel a statement past the limit (half an hour)")
     parser.add_argument("--airlock", metavar="OTHER", help="also run programs in the airlock, as USER and as this other user, whose session runs"
-                        " too. This deletes pods of the airlock, drains a node of one run and RESTARTS THE TRE DATABASE. Nobody else may work then, and the"
+                        " too. This deletes pods of the airlock, drains a node of one run and RESTARTS THE TRE DATABASE, which ends all sessions, also theirs. Nobody else may work then, and the"
                         " data must be synthetic. It uses 9 of the 10 exports that USER has in 24 hours, and 9 of those of OTHER")  # fmt: skip
     parser.add_argument("--page", metavar="FOLDER", type=pathlib.Path, help="with --airlock: also read, approve, download, withdraw and reject exports on the page of the airlock, only those of these tests. FOLDER has the files"
                         " requester, reviewer and reviewer2, each with the value of the cookie __Host-service-tre-airlock of a browser in which USER, OTHER and"
                         " a second reviewer are logged in on the page. It waits several times, each time for a certain part of an hour or for the next one and for up to an hour, and asks you to log the second reviewer out, for which it waits up to an hour too. It uses all 10 exports of USER")  # fmt: skip
     parser.add_argument("--turn-off", action="store_true", help="with --airlock: also watch you turn the airlock off during a run, and on again. Only on an installation"
-                        " of its own whose state is synthetic and disposable. You do four syncs, a restart and a backup, when the script says so. It uses all 10 exports of OTHER, and"
+                        " of its own whose state is synthetic and disposable. You start the session of OTHER again and do four syncs, a restart and a backup, when the script says so. It uses all 10 exports of OTHER, and"
                         " with --page one of them stays approved, unless --restore voids it")  # fmt: skip
     parser.add_argument("--restore", action="store_true", help="with --page: also watch you restore the newest backup of the airlock's records. Only on an installation of its own whose"
                         " state is synthetic and disposable: THIS VOIDS EVERY APPROVAL. You do each step, when the script says so")  # fmt: skip

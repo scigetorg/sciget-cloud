@@ -993,7 +993,7 @@ class LivePageTest(whole.Base):
             with self.subTest(what):
                 _, _, airlock = self.check(BROKEN[what][0])
                 self.assertEqual([done for done in airlock.page.decisions if done.verdict == "approve"], [])
-                self.assertIsNone(counts_of(airlock))
+                self.assertEqual(airlock.state_and_word(counts_of(airlock))[0], "rejected")
 
     def test_only_the_released_file_is_no_finding(self):
         """By the person, the export, the file, its name, its bytes and the time. Everything else that has a file in it is one."""

@@ -107,6 +107,7 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
         self.pods_there, self.controller, self.controller_from, self.next_pass, self.passed = [], ("uid-1", "airlock-controller-1"), 0, 0, []
         self.synced = []  # When the operator synced: drained at the first, off at the second.
         self.closes_the_load = True  # That operator, of the one that is open since the airlock was off.
+        self.ends_sessions, self.sessions_ended = True, set()  # Whether a restart of the database does, and the roles of those that it ended.
         self.roles = {}  # {role: [password, may log in]}
         self.schedulable, self.nodes = True, ("n1", "n2")
         self.store, self.made_events, self.asked_store = {}, {}, []
@@ -144,6 +145,10 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
     def time(self, more=0):
         return (EPOCH + datetime.timedelta(seconds=self.cluster.clock + more)).isoformat(" ", "milliseconds")
 
+    def sessions(self):
+        """[(the pod, its role)]"""
+        return [(pod["metadata"]["name"], live_check.Session(pod).variable("PGUSER")) for pod in self.cluster.objects["pods"] if live_check.USERNAME in pod["metadata"].get("annotations", {})]
+
     def session_sql(self, before, statement, env):
         answer = {"status": 0, "out": "", "error": ""}
         if "PGUSER" in env:
@@ -155,6 +160,9 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
                 return {"status": 2, "out": "", "error": f'psql: error: FATAL:  role "{env["PGUSER"]}" is not permitted to log in'}
             self.is_used(env["PGUSER"])
             return answer | {"out": env["PGUSER"] if "current_user" in statement else "1"}
+        [own] = [role for name, role in self.sessions() if name == self.asking]
+        if own in self.sessions_ended:
+            return {"status": 2, "out": "", "error": f'psql: error: FATAL:  role "{own}" is not permitted to log in'}
         if statement.endswith(" session'"):
             self.asked[statement.split("'")[1].split()[0]] = self.asking
             return answer
@@ -280,6 +288,8 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
     # The people and the records.
 
     def submit(self, session, export, body, given=None):
+        if session and session.variable("PGUSER") in self.sessions_ended:
+            raise live_airlock.Stopped("the session cannot submit: status 2")
         files = {"CONSTANTS": {f"rows-{export.key}.csv": live_airlock.CONSTANT.encode()}, "COUNTS": {f"by-year-{export.key}.csv": BY_YEAR}}.get(PROGRAMS[body], {f"counts-{export.key}.csv": b"n\n20\n"})
         self.exports[export.marker] = {"id": str(uuid.uuid4()), "code": live_airlock.program(export.marker, export.key, body, given), "state": "sent", "execution": None, "reason": None, "detail": None, "job_uid": None, "pod_uid": None, "generation": None, "marker": export.marker, "key": export.key,
                                        "what": PROGRAMS[body], "given": given, "said": {}, "claims": 0, "collections": 0, "outputs": 0, "starts": 0, "person": export.person,
@@ -408,6 +418,8 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
         self.calls.append("restart")
         self.down, self.restarted = True, self.cluster.clock
         self.holders.clear()
+        if self.ends_sessions:
+            self.sessions_ended |= {role for _, role in self.sessions()}
 
     def database_is_back(self):
         self.cluster.sleep(20)
@@ -566,6 +578,11 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
         """What the operator is asked for."""
         if text.startswith("Now log"):
             self.page.log_out(text.split()[2])
+            return
+        if text == live_airlock.NEW_SESSION.format(name=SECOND):
+            pods = self.cluster.objects["pods"]
+            pods[:] = [pod for pod in pods if pod["metadata"].get("annotations", {}).get(live_check.USERNAME) != SECOND]
+            pods.append(second_session(self.cluster, SECOND_ROLE[:-8] + "5e6f7a8b"))
             return
         if text in RESTORES:
             self.restore(text)
@@ -1111,6 +1128,7 @@ BROKEN = {
     "tre_owner stays after the close": (lambda airlock: setattr(airlock, "close_load", lambda *args: (Airlock.close_load(airlock, *args), setattr(airlock, "owner", True))), "tre_owner cannot log in after the close"),
     "the restart seals other names": (instead("data", lambda found: found | {"dataset": "other"} if found["generation"] == 2 and found["sealed"] else found), "the load is sealed after the restart, with the names that it was closed with"),
     "tre_owner comes back": (lambda airlock: setattr(airlock, "is_up", lambda: (Airlock.is_up(airlock), setattr(airlock, "owner", True))), "tre_owner cannot log in after the restart"),
+    "the restart leaves the sessions": (value(ends_sessions=False), "the restart ended both sessions, and neither can log in any more"),
     "what waited has the old generation": (instead("state", lambda found, _: found and found | {"generation": found["generation"] and 1}), "what waited has the new generation reserved"),
     "what waited does not run on the new data": (lambda airlock: setattr(airlock, "is_up", lambda: (Airlock.is_up(airlock), airlock.ends.update(CONSTANTS=("data-changed", "x")))),
                                                  "and runs on it to its bundle"),
@@ -1739,10 +1757,17 @@ class LiveAirlockTest(Base):
     def test_an_operator_who_does_not_sync(self):
         for syncs, text in ((0, live_airlock.IN_FIRST), (1, live_airlock.IN_SECOND), (2, live_airlock.IN_THIRD), (3, live_airlock.IN_THIRD)):
             def change(airlock):
-                airlock.sync = lambda _: Airlock.sync(airlock, _) if len(airlock.synced) < syncs else None  # noqa: B023
+                airlock.sync = lambda text: Airlock.sync(airlock, text) if len(airlock.synced) < syncs or text.startswith("Now stop") else None  # noqa: B023
 
             status, lines, airlock = self.check(change, "--turn-off")
             self.assertEqual((status, lines.count(BY_HAND + text), airlock.unfinished()), (1, 2, {}))
+
+    def test_a_session_that_is_not_started_again(self):
+        """The database has ended it in test 17, so nobody could submit from it, and nothing is asked for after that."""
+        for sync in (lambda *_: None, lambda airlock, text: (Airlock.sync(airlock, text), airlock.sessions_ended.add(SECOND_ROLE[:-8] + "5e6f7a8b"))):
+            status, lines, airlock = self.check(lambda airlock: setattr(airlock, "sync", functools.partial(sync, airlock)), "--turn-off")  # noqa: B023
+            self.assertEqual((status, airlock.synced, airlock.unfinished()), (1, [], {}))
+            self.assertTrue([line for line in lines if line.startswith("FAIL") and "the new session is there: not within 3600 seconds" in line])
 
     def test_an_operator_who_leaves_the_load_open(self):
         """Then no export starts, and the failure says why."""
