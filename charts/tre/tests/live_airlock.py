@@ -2177,8 +2177,9 @@ NEW_BACKUP = """The page stays away. Turning the airlock off has opened a load. 
      waits for up to an hour until the backup is on record, and looks all the time whether the page is there."""
 FOURTH_SYNC = """The new backup is on record, and the page stayed away until then. Now set airlock.drain: false, and sync apps and tre. The script waits for up to an
      hour until the page is there. After this test the airlock is on."""
-RESTORE = """Now make a new backup, as in step 5 of docs/tre-airlock.md, Turn on, and when it has succeeded do steps 1 to 5 of Restore with it. Stop before step 6: do not
-     call airlock.recover yet. The script waits for up to an hour until the records are restored, and changes nothing itself."""
+RESTORE = """Now make a new backup, as in step 5 of docs/tre-airlock.md, Turn on, and when it has succeeded do steps 1 to 5 of Restore with it. During this test, wait for any
+     unfinished backup Job and leave backup Jobs in place until the test has given its verdict; do not delete them. Stop before step 6: do not call airlock.recover yet.
+     The script waits for up to an hour until the records are restored, and changes nothing itself."""
 RECOVER = """The records are restored, and nothing can be written to them. When step 5 is done, do step 6 of docs/tre-airlock.md, Restore, which calls airlock.recover. Stop before
      step 7: make no backup yet. The script waits for up to an hour."""
 RESUME = """The approvals from before are void. Now do steps 7 and 8 of docs/tre-airlock.md, Restore: a new backup, and then the controller, the page and the automatic
