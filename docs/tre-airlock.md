@@ -2009,10 +2009,11 @@ that first.**
    If ArgoCD creates `airlock-backup` and the API server rejects another object of the last wave, such as
    `CronJob/airlock-backup`, the sync operation stays `Running` while waiting for `airlock-backup` to become
    healthy and does not retry by itself. `argocd app get tre --show-operation` shows `Phase: Running` with the
-   claim waiting and the rejected object as `SyncFailed` with its error. Correct the cause of that rejection,
-   then end the stalled operation and sync again (`argocd app terminate-op tre && argocd app sync tre`), or
-   if the CronJob already exists, make the first backup by hand as in step 5 so the claim binds. Do not set
-   `drain: false` until step 5 has succeeded.
+   claim waiting and the rejected object carrying the API server's error in the `MESSAGE` column. Correct the
+   cause of that rejection, then run `argocd app terminate-op tre`, wait until
+   `argocd app get tre --show-operation` no longer shows a running operation, and run `argocd app sync tre`.
+   If the CronJob already exists, you can instead make the first backup by hand as in step 5 so the claim binds.
+   Do not set `drain: false` until step 5 has succeeded.
 4. If a load is open, close it, see [Load data](#load-data). A test fixture that this start created is sealed
    already only if there was no other table or view in `cdm` and `vocab` and no load was open. Until the newest
    generation is sealed, no export starts. If the data may have changed since an older seal, open and close a
