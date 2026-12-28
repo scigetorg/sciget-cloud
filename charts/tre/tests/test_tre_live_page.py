@@ -1071,13 +1071,13 @@ class LivePageTest(whole.Base):
                     def backup_stopped():
                         if state["stage"] == "poll1":
                             state["stage"] = "poll1_read"
-                            return True
+                            return real_stopped()
                         if state["stage"] == "poll2":
                             if failing_read == "backup_stopped":
                                 replace_with_older()
                                 raise whole.Lost("no answer")
                             state["stage"] = "poll2_fail"
-                            return False
+                            return None
                         return real_stopped()
 
                     def backup_notes():
@@ -1101,6 +1101,83 @@ class LivePageTest(whole.Base):
                 self.assertEqual(status, 1)
                 self.assertNotIn(check_name, named(lines, "ok   "))
                 self.assertTrue(any(line.startswith(("NOT SHOWN", "FAIL ")) and check_name in line for line in lines), lines[-12:])
+
+    def test_a_delayed_backup_job_during_downtime_invalidates_the_snapshot(self):
+        """(a) Delayed Job B appears after poll 1 and the next read fails until A is restored -> NOT SHOWN; (b) ordinary downtime with unchanged Jobs -> ok."""
+        check_name = "they are from a backup that was made now"
+
+        def scenario(*, delayed_job, failing_read, unreadable_jobs=False):
+            def change(airlock):
+                real_restore = airlock.restore
+                real_gen, real_cluster, real_jobs = airlock.generation, airlock.records_cluster, airlock.backup_jobs
+                state = {"stage": "before", "older": None, "failures": 0}
+
+                def restore(text):
+                    if text != live_airlock.RESTORE:
+                        return real_restore(text)
+                    airlock.restores.append("restored")
+                    airlock.make_backup()  # Backup A; its dump holds only the notes from before the test.
+                    state["older"] = list(airlock.backups[:-1])
+                    airlock.is_suspended = True
+                    state["stage"] = "poll1"
+
+                def finish_replacement():
+                    state["stage"] = "replaced"
+                    if delayed_job:
+                        airlock.make_backup()  # Delayed hourly Job B completes before the old DB stops.
+                    airlock.backups, airlock.cluster_id, airlock.is_restored = state["older"], f"cluster-{airlock.records_generation + 1}", True
+
+                def generation():
+                    if state["stage"] == "poll2" and failing_read == "generation":
+                        state["failures"] += 1
+                        if state["failures"] >= 2:
+                            finish_replacement()
+                        raise whole.Lost("database down")
+                    return real_gen()
+
+                def records_cluster():
+                    if state["stage"] == "poll1":
+                        state["stage"] = "poll1_second"
+                    elif state["stage"] == "poll1_second":
+                        state["stage"] = "poll2"
+                    elif state["stage"] == "poll2" and failing_read == "records_cluster":
+                        state["failures"] += 1
+                        if state["failures"] >= 2:
+                            finish_replacement()
+                        raise whole.Lost("database down")
+                    return real_cluster()
+
+                def backup_jobs():
+                    if state["stage"] == "replaced" and unreadable_jobs:
+                        raise whole.Lost("cannot list backup jobs")
+                    return real_jobs()
+
+                airlock.restore, airlock.generation = restore, generation
+                airlock.records_cluster, airlock.backup_jobs = records_cluster, backup_jobs
+
+            return change
+
+        # (a) Delayed Job B appears while generation() or the first records_cluster() fails until A is restored: must be NOT SHOWN (not ok, not FAIL).
+        for failing_read in ("generation", "records_cluster"):
+            with self.subTest("delayed job", failing_read=failing_read):
+                status, lines, _ = self.check(scenario(delayed_job=True, failing_read=failing_read), "--restore")
+                self.assertEqual((status, named(lines, "FAIL ")), (1, []))
+                self.assertNotIn(check_name, named(lines, "ok   "))
+                self.assertTrue(any(line.startswith("NOT SHOWN") and check_name in line for line in lines), lines[-12:])
+
+        # (a') Unreadable Job inventory after replacement: also NOT SHOWN (not ok, not FAIL).
+        with self.subTest("unreadable jobs after replacement"):
+            status, lines, _ = self.check(scenario(delayed_job=False, failing_read="generation", unreadable_jobs=True), "--restore")
+            self.assertEqual((status, named(lines, "FAIL ")), (1, []))
+            self.assertNotIn(check_name, named(lines, "ok   "))
+            self.assertTrue(any(line.startswith("NOT SHOWN") and check_name in line for line in lines), lines[-12:])
+
+        # (b) Ordinary database downtime with unchanged backup Jobs: still ok.
+        for failing_read in ("generation", "records_cluster"):
+            with self.subTest("ordinary downtime", failing_read=failing_read):
+                status, lines, _ = self.check(scenario(delayed_job=False, failing_read=failing_read), "--restore")
+                self.assertEqual(but_for_the_options(status, lines), 0)
+                self.assertIn(check_name, named(lines, "ok   "))
 
     def test_a_delivery_verdict_of_an_interrupted_probe_is_not_lost(self):
         """A probe prints `delivered` and loses its connection during ROLLBACK; a retry would get a refusal. The printed verdict must count."""

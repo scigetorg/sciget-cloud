@@ -709,16 +709,22 @@ class Airlock:
         """The hash of each backup that the records know. A dump never has its own."""
         return set(lines_of("records", "SELECT encode(sha256, 'hex') FROM airlock.backup"))
 
+    def backup_jobs(self):
+        """The UIDs of all backup Jobs currently in tre-airlock."""
+        return {job["metadata"]["uid"] for job in get("jobs", "-n", "tre-airlock", "-l", "app=airlock-backup")}
+
     def backup_stopped(self):
-        """Whether the backup CronJob is suspended and no Job or pod of it can still run. docs/tre-airlock.md, Restore, step 1."""
+        """The UIDs of all backup Jobs when the CronJob is suspended and no Job or pod of it can still run, or None. docs/tre-airlock.md, Restore, step 1."""
         if not self.suspends_backup():
-            return False
+            return None
         jobs = get("jobs", "-n", "tre-airlock", "-l", "app=airlock-backup")
         ended = [job for job in jobs if any(each.get("type") in ("Complete", "Failed") and each.get("status") == "True" for each in job.get("status", {}).get("conditions") or ())]
         if len(ended) != len(jobs):
-            return False
+            return None
         pods = get("pods", "-n", "tre-airlock", "-l", "app=airlock-backup")
-        return all(pod.get("status", {}).get("phase") in ("Succeeded", "Failed") for pod in pods)
+        if not all(pod.get("status", {}).get("phase") in ("Succeeded", "Failed") for pod in pods):
+            return None
+        return {job["metadata"]["uid"] for job in jobs}
 
     def records_cluster(self):
         """The system identifier of the database of the records that runs now."""
@@ -2370,21 +2376,21 @@ def check_restore(test, approved):
         said = first(airlock.would_deliver_anew, name, decisions[0][1])
         report.check(what, wanted in said, safe.Plain(said == "delivered"))
 
-    final_notes, seen_notes = None, set(notes)
+    final_notes, final_jobs, seen_notes = None, None, set(notes)
 
     def is_restored():
-        nonlocal final_notes
+        nonlocal final_notes, final_jobs
         gen, ours = airlock.generation()
         if (gen, ours) == (generation, False):
             return True
         if (gen, ours) == (generation, True) and airlock.records_cluster() == cluster:
-            final_notes = None
-            stopped = airlock.backup_stopped()
+            final_notes = final_jobs = None
+            stopped_jobs = airlock.backup_stopped()
             current = airlock.backup_notes()
             if airlock.records_cluster() == cluster:
                 seen_notes.update(current)
-                if stopped:
-                    final_notes = current
+                if stopped_jobs is not None:
+                    final_notes, final_jobs = current, stopped_jobs
         return False
 
     with going_on_with(report, IN_RESTORE):
@@ -2394,6 +2400,13 @@ def check_restore(test, approved):
         same = test.in_time("every bundle is there again", lambda: airlock.manifests() == before, RESTART)
         report.check("the restored records have the same manifests, and their rows give them", same, len(before))
         # A dump never has the note of itself, and backups are serialized. After the backup jobs stop, only the newest dump lacks just its own note.
+        # Verify the backup Job inventory did not change while the old database was down (e.g. a delayed hourly Job created just before suspension).
+        if final_notes is not None:
+            try:
+                if airlock.backup_jobs() != final_jobs:
+                    final_notes = None
+            except (CannotCheck, subprocess.TimeoutExpired, json.JSONDecodeError):
+                final_notes = None
         if final_notes is not None:
             is_newest = notes < final_notes and test.in_time("the notes are there again", lambda: notes <= (found := airlock.backup_notes()) < final_notes and len(final_notes - found) == 1, RESTART)
             report.check("they are from a backup that was made now", is_newest)
@@ -2401,7 +2414,7 @@ def check_restore(test, approved):
             report.check("they are from a backup that was made now", False)
         else:
             report.leave_unseen("they are from a backup that was made now (test 18 of docs/tre-airlock.md)",
-                                "the old database stopped before the script saw the final backup notes after the backup jobs had stopped")
+                                "the old database stopped before the script saw the final backup notes after the backup jobs had stopped, or the backup Job inventory changed")
         approved_still = test.in_time("the approval is there again", lambda: airlock.decisions_of(name) == decisions and airlock.window_of(name), RESTART)
         report.check("the approval is in them, with its window open and no delivery", approved_still and not first(airlock.deliveries_of, name))
         is_young = first(airlock.backups_since)

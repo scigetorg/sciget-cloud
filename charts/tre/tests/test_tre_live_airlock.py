@@ -2002,19 +2002,21 @@ class AskTest(unittest.TestCase):
     def test_backup_stopped_checks_cronjob_jobs_and_pods(self):
         """Restore step 1: the CronJob is suspended, every backup Job has ended, and no backup pod is active."""
         cron = lambda suspended: (0, json.dumps({"spec": {"suspend": suspended}}), "")
-        done_job = {"status": {"conditions": [{"type": "Complete", "status": "True"}]}}
-        failed_job = {"status": {"conditions": [{"type": "Failed", "status": "True"}]}}
-        running_job = {"status": {"conditions": []}}
+        done_job = {"metadata": {"uid": "job-1"}, "status": {"conditions": [{"type": "Complete", "status": "True"}]}}
+        failed_job = {"metadata": {"uid": "job-2"}, "status": {"conditions": [{"type": "Failed", "status": "True"}]}}
+        running_job = {"metadata": {"uid": "job-3"}, "status": {"conditions": []}}
         done_pod = {"status": {"phase": "Succeeded"}}
         running_pod = {"status": {"phase": "Running"}}
         with self.answers(cron(False)):
-            self.assertFalse(self.airlock.backup_stopped())
+            self.assertIsNone(self.airlock.backup_stopped())
         with self.answers(cron(True), (0, json.dumps({"items": [done_job, running_job]}), "")):
-            self.assertFalse(self.airlock.backup_stopped())
+            self.assertIsNone(self.airlock.backup_stopped())
         with self.answers(cron(True), (0, json.dumps({"items": [done_job, failed_job]}), ""), (0, json.dumps({"items": [done_pod, running_pod]}), "")):
-            self.assertFalse(self.airlock.backup_stopped())
+            self.assertIsNone(self.airlock.backup_stopped())
         with self.answers(cron(True), (0, json.dumps({"items": [done_job, failed_job]}), ""), (0, json.dumps({"items": [done_pod]}), "")):
-            self.assertTrue(self.airlock.backup_stopped())
+            self.assertEqual(self.airlock.backup_stopped(), {"job-1", "job-2"})
+        with self.answers((0, json.dumps({"items": [done_job, failed_job]}), "")):
+            self.assertEqual(self.airlock.backup_jobs(), {"job-1", "job-2"})
         with self.answers((0, "7312345678901234567\n", "")):
             self.assertEqual(self.airlock.records_cluster(), "7312345678901234567")
 
