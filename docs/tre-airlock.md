@@ -452,7 +452,14 @@ is left.
 | `tre_w_<execution>`, the writer role | one for each execution | member of `tre_run_writer`; one connection; the same expiry |
 | `tre_log_reader` | `NOLOGIN`, owns `airlock.run_log` | `EXECUTE` on `pg_ls_logdir` and `pg_read_binary_file`, `SET` on `auto_explain.log_min_duration` |
 
-`pg_hba.conf` gets one line for `tre_airlock` and one for `+tre_run_writer`. **Each of the two
+**Who can log in during a cleanup of the shared catalogs.** `pg_hba.conf` gets one line for `tre_airlock`. It
+holds all the time, because the controller has to end runs then too. The line for `+tre_run_writer` is in
+`pg_hba_sessions.conf`, beside that of `+tre_reader`, which holds for the readers. The database takes this file away
+while [it cleans up](tre-hub.md#what-a-session-can-write-to-the-data-volume), so neither role of a run can log in then.
+The writer runs no submitted code, but it is no trusted login either: what it collects came from that code, and with
+its login gone nothing is collected of a run that lost its database.
+
+**Each of the two
 trusted logins, the hub's broker and `tre_airlock`, administers its own groups and the roles that it
 made.** It cannot alter or drop a role of the other, or take a group from it. PostgreSQL asks only for
 `ADMIN` on the group when a group is granted, so each could grant one of its groups to a role of the

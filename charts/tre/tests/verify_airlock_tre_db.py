@@ -110,8 +110,11 @@ class Installation:
         """The pod goes, and what the next one mounts and gets is there."""
         docker("stop", self.tre.name)
         self.tre.settings.write_text(settings)
-        [config] = [m for m in (MANIFESTS if "TRE_AIRLOCK=true" in settings.splitlines() else OFF) if m["kind"] == "ConfigMap" and m["metadata"]["name"] == "tre-postgres-config"]
-        (self.tre.files / "postgres/pg_hba.conf").write_text(config["data"]["pg_hba.conf"])
+        manifests = MANIFESTS if "TRE_AIRLOCK=true" in settings.splitlines() else OFF
+        configs = {m["metadata"]["name"]: m["data"] for m in manifests if m["kind"] == "ConfigMap"}
+        # Both files with rules for logins: that of the trusted ones, and that of what server.sh shuts out during a cleanup.
+        for config, name in (("tre-postgres-config", "pg_hba.conf"), ("tre-postgres-scripts", "pg_hba_sessions.conf")):
+            (self.tre.files / "postgres" / name).write_text(configs[config][name])
 
     def turn(self, settings, times=1):
         """What a sync does: the pod is replaced."""

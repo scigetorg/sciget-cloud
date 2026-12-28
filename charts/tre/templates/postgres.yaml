@@ -4,10 +4,17 @@
 {{- end }}
 {{- if .Values.airlock.enabled }}
 {{- $files = omit $files "airlock_off.sql" }}
-{{- /* The logins of the controller and of what collects the outputs of a run, before the
-rule for sessions, which holds for the reader role of a run too. */}}
-{{- $sessions := "hostssl  tre       +tre_reader" }}
-{{- $_ := set $files "pg_hba.conf" (get $files "pg_hba.conf" | replace $sessions (printf "hostssl  tre       tre_airlock  all      scram-sha-256\nhostssl  tre       +tre_run_writer  all  scram-sha-256\n%s" $sessions)) }}
+{{- /* The controller is a trusted login, as the broker of the hub: it has to end runs while the
+cleanup of the catalogs keeps research sessions out. So its rule is above the include. The writer
+of a run is none. It gets in by the same door as the reader, which is a member of tre_reader. */}}
+{{- $rule := "hostssl  tre       %s  all      scram-sha-256\n" }}
+{{- $broker := "hostssl  tre       tre_broker   all      scram-sha-256\n" }}
+{{- $access := get $files "pg_hba.conf" | splitList $broker }}
+{{- if ne (len $access) 2 }}
+{{- fail "files/postgres/pg_hba.conf must have the rule of tre_broker once, after which that of tre_airlock goes" }}
+{{- end }}
+{{- $_ := set $files "pg_hba.conf" (join (printf "%s%s" $broker (printf $rule "tre_airlock")) $access) }}
+{{- $_ := set $files "pg_hba_sessions.conf" (printf "%s%s" (get $files "pg_hba_sessions.conf") (printf $rule "+tre_run_writer")) }}
 {{- else }}
 {{- $files = omit $files "airlock.sql" }}
 {{- end }}

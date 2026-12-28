@@ -2,17 +2,21 @@
 import hashlib
 import importlib.util
 import json
+import pathlib
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
+import tre_render
 import yaml
 from test_tre_airlock_records import ON, SOPS_VALUES
 from test_tre_hub_files import tre_db
 from test_tre_render import DNS, DROP_ALL, IN_DATA, IN_THE_CONTRACT, IN_TRE, LOAD_JOB, NAMESPACE, SESSION, contract_peers, expect, peer, read_policy
-from tre_render import AIRLOCK_SECRETS, CHART, SECRETS, VALID_VALUES, render
+from tre_render import AIRLOCK_SECRETS, CHART, SECRETS, VALID_VALUES, helm_template, render
 
 CONTRACT = (CHART.parents[1] / "docs/tre-airlock.md").read_text()
 CONTROLLER = {"app": "airlock-controller"}
@@ -193,14 +197,34 @@ class SubmissionRenderTest(unittest.TestCase):
             self.assertIn(there, scripts)
             self.assertNotIn(gone, scripts)
 
-    def test_the_database_lets_the_controller_and_the_collectors_in_only_while_the_airlock_is_on(self):
-        on, off = ([line.split() for line in manifests["ConfigMap", "tre-data", "tre-postgres-config"]["data"]["pg_hba.conf"].splitlines()]
-                   for manifests in (self.on, self.off))  # fmt: skip
-        rules = [["hostssl", "tre", login, "all", "scram-sha-256"] for login in ("tre_airlock", "+tre_run_writer")]
-        self.assertEqual([line for line in on if line not in rules], off)
-        for rule in rules:
-            self.assertNotIn(rule, off)
-            self.assertEqual((on.count(rule), on.index(rule) < on.index(["host", "all", "all", "all", "reject"])), (1, True))
+    def access(self, manifests, config, name):
+        """The rules in one file for logins."""
+        lines = manifests["ConfigMap", "tre-data", config]["data"][name].splitlines()
+        return [line.split() for line in lines if line and not line.startswith("#")]
+
+    def test_only_the_controller_can_log_in_while_research_sessions_are_shut_out(self):
+        """What server.sh does not touch, and what it takes away during a cleanup of the shared catalogs."""
+        def rule(login):
+            return ["hostssl", "tre", login, "all", "scram-sha-256"]
+
+        door = ["include_if_exists", "/var/run/postgresql/pg_hba_sessions.conf"]
+        for manifests, trusted, research in ((self.off, [], []), (self.on, ["tre_airlock"], ["+tre_run_writer"])):
+            self.assertEqual(self.access(manifests, "tre-postgres-config", "pg_hba.conf"), [
+                ["local", "all", "postgres", "peer"], *map(rule, ["tre_owner", "tre_broker", *trusted]), door, ["host", "all", "all", "all", "reject"]])
+            self.assertEqual(self.access(manifests, "tre-postgres-scripts", "pg_hba_sessions.conf"), [rule(login) for login in ["+tre_reader", *research]])
+
+    def test_a_login_rule_cannot_be_lost_unseen(self):
+        """The template puts the one of the controller after that of the broker. When it does not find that, it stops."""
+        with tempfile.TemporaryDirectory() as scratch:
+            chart = pathlib.Path(scratch) / "tre"
+            shutil.copytree(CHART, chart, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+            rules = chart / "files/postgres/pg_hba.conf"
+            rules.write_text(rules.read_text().replace("tre_broker  ", "tre_broker "))
+            with mock.patch.object(tre_render, "CHART", chart):
+                self.assertEqual(helm_template(SOPS_VALUES).returncode, 0)
+                result = helm_template(SOPS_VALUES | ON)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must have the rule of tre_broker once", result.stderr)
 
     def test_the_password_is_in_two_secrets_and_nowhere_else(self):
         password = AIRLOCK_SECRETS["postgresAirlockPassword"]
