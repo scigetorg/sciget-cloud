@@ -1164,6 +1164,10 @@ SELECT count(*) AS connections, current_setting('max_connections') AS limit FROM
 With an error in the first, or no reason in either, restart the pod. When the connections are
 at the limit, end some of them.
 
+If it says once that `postmaster.pid cannot be read or has no status`, 30 seconds after a start, the
+container cannot see that Postgres has started. It waits for that, so no cleanup begins and no
+research session can log in. Look at the data volume and at the owner of that file, and restart the pod.
+
 If it repeats `not started: pg_hba.conf is not the one for this script`, the two ConfigMaps
 of the database are not from the same chart. Sync `tre`. Do the same for `not started: the
 list of the session roles is not whole`.

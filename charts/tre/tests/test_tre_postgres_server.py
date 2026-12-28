@@ -1062,6 +1062,30 @@ class ServerTest(unittest.TestCase):
         self.wait_until_open()
         self.stop(process)
 
+    def test_a_start_that_shows_no_status_is_reported_once(self):
+        """Nobody is let in then, for good, and nothing else says why. A long recovery has its status."""
+        self.script.write_text(self.script.read_text().replace(f"status_limit={constant('status_limit')}\n", "status_limit=5\n"))
+        file = self.state / "postmaster.pid"
+        said = f"no research session can log in: {file} cannot be read or has no status"
+        for name, change, times in (("gone", file.unlink, 1), ("not readable", lambda: file.chmod(0), 1), ("empty", lambda: file.write_text(""), 1), ("it recovers", lambda: None, 0)):
+            with self.subTest(name):
+                (self.state / "starting").touch()
+                (self.state / "signals").unlink(missing_ok=True)
+                process = self.start()
+                change()
+                time.sleep(2.5)
+                self.assertEqual((self.ran(), self.steps()), ([], []))
+                self.assertEqual(self.stop(process).count(said), times)
+        # It goes on as soon as there is one.
+        (self.state / "signals").unlink()
+        process = self.start()
+        file.rename(self.state / "away")
+        time.sleep(2)
+        (self.state / "away").rename(file)
+        (self.state / "starting").unlink()
+        self.wait_until_open()
+        self.assertEqual(self.stop(process).count(said), 1)
+
     def test_catalogs_without_a_size_are_reported(self):
         process = self.start_open()
         (self.state / "du-fails").touch()

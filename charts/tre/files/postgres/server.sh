@@ -15,6 +15,8 @@ audit=/var/log/tre-audit
 limit=90
 # One failed check may be a storage glitch, which must not end every session.
 max_unread=3
+# So many looks, one each second, without a status of Postgres at a start.
+status_limit=30
 scripts=/opt/tre-postgres
 config=/etc/tre-postgres
 cluster=/var/lib/postgresql/data/pgdata
@@ -259,8 +261,17 @@ has_started() {
   local lines=()
   [ -z "$started" ] || return 0
   { mapfile -t lines < "$cluster/postmaster.pid"; } 2>/dev/null
-  [[ "${lines[7]:-}" == ready* ]] || return 1
-  started=yes
+  if [[ "${lines[7]:-}" == ready* ]]; then
+    started=yes
+    return 0
+  fi
+  # Postgres writes its status there within moments, and "starting" for as long as it recovers. Without any, this
+  # would wait for good and say nothing. So it says it, once.
+  if [ -z "${lines[7]:-}" ]; then
+    silent=$((silent + 1))
+    [ "$silent" != "$status_limit" ] || say "no research session can log in: $cluster/postmaster.pid cannot be read or has no status, so nothing shows that Postgres has started, and the cleanup of the shared catalogs waits for that"
+  fi
+  return 1
 }
 
 # Whether the process of this file is a research session or a run. Its name has the role.
@@ -349,7 +360,7 @@ watch_catalogs() {
   # A cleanup is due at the start. The restart has ended every transaction, so what is left then is the base for
   # as long as this runs.
   local size base="" due=due why="the database has started, and the shared catalogs are cleaned up first"
-  local started="" opened="" seen="" moved="" gone="" logged="" unread=0 rest=1 again=0 watch=$BASHPID
+  local started="" opened="" seen="" moved="" gone="" logged="" unread=0 silent=0 rest=1 again=0 watch=$BASHPID
   # Not for a command in a subshell, whose failure is dealt with here.
   trap '[ "$BASHPID" != "$watch" ] || say "the watch over the shared catalogs failed in line $LINENO"' ERR
   # Postgres and the main loop have it.
