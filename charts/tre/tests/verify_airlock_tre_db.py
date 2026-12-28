@@ -1454,7 +1454,7 @@ def run(part):
     passwords = {f"TRE_{name}_PASSWORD": secrets.token_hex(32) for name in ("SUPERUSER", "OWNER", "BROKER")}
     try:
         # Room for the 100 MB of others in the evidence, which are in the log twice.
-        with postgres(images["postgres"], passwords, "600m" if part is the_evidence else "128m") as tre, airlock_postgres(images["postgres"]) as airlock, \
+        with postgres(images["postgres"], passwords, "600m" if part is the_evidence else "256m") as tre, airlock_postgres(images["postgres"]) as airlock, \
                 tempfile.TemporaryDirectory() as scratch:  # fmt: skip
             there = Installation(tre, airlock, images, scratch)
             try:

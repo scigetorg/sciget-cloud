@@ -24,6 +24,18 @@ done
 data=/var/lib/postgresql/data/pgdata
 sql=/opt/tre-postgres
 
+# server.sh has the reason. The server that is started here inherits it.
+exec {lock}>>"$data.lock"
+locked=0
+flock --timeout 130 "$lock" || locked=$?
+if [ "$locked" -eq 1 ]; then
+  echo "another container still has the data volume" >&2
+  exit 1
+elif [ "$locked" -ne 0 ]; then
+  echo "the data volume cannot be locked, flock ended with status $locked. Its file system must support locks" >&2
+  exit 1
+fi
+
 if [ ! -d "$data" ]; then
   # Build aside and rename, so an interrupted initdb is never taken as complete.
   rm -rf "$data.init"

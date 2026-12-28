@@ -19,6 +19,7 @@ import time
 
 from docker_postgres import CHART, docker, make_readable, postgres
 from tre_render import AIRLOCK, VALID_VALUES, render
+from verify_postgres import print_log
 
 BROKER_PASSWORD = "PLAINTEXT-broker-0123456789-0123456789"
 SECRETS = {
@@ -538,7 +539,7 @@ def main():
         "TRE_SUPERUSER_PASSWORD": "a" * 32, "TRE_OWNER_PASSWORD": "b" * 32,
         "TRE_BROKER_PASSWORD": BROKER_PASSWORD,
     }  # fmt: skip
-    with postgres(postgres_image, passwords) as server, tempfile.TemporaryDirectory() as scratch:
+    with postgres(postgres_image, passwords, on_failure=print_log) as server, tempfile.TemporaryDirectory() as scratch:
         work = pathlib.Path(scratch)
         name, network = server.name, server.network
         names = [f"{name}-{part}" for part in ("fakes", "proxy", "hub", "idp", "gate")]

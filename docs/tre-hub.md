@@ -293,10 +293,16 @@ fetch is cancelled. If it comes between two, the connection ends. Fetch a large
 result faster than the limit, or split it into several queries.
 
 If the connection ends and a new one fails with `role "..." is not permitted to log
-in`, the session itself was ended: it expired, or the database ended all sessions as
-described under
+in`, the session itself was ended: it expired, or the database has restarted or ended all
+sessions as described under
 [What a session can write to the data volume](#what-a-session-can-write-to-the-data-volume).
-The workspace is kept. Stop the session in the hub and start it again.
+Files in the workspace are kept, and the desktop stays open, but it gets no access to the
+database back. **Save your work to the workspace first.** Then stop the session in the hub
+and start it again. That replaces the desktop: what an editor has not saved, what programs
+such as R or Python hold in memory, and jobs that run there are lost.
+
+While the database starts, or cleans up as described there, a new connection fails with
+`pg_hba.conf rejects connection`, normally for a few seconds. If it goes on, tell the operator.
 
 On stop, and from a periodic reaper for anything expired or orphaned, the hub
 sets the role `NOLOGIN` and terminates its connections, retrying until none
@@ -545,7 +551,9 @@ the Secret `jupyter/tre-oauth-secret` holds the same value as
 After a change, the hub restarts itself. If the proxy still has the old token,
 the hub deletes the proxy pod, and the next one reads the new token. The hub may
 restart once more until then, and open desktops reconnect. This works in both
-modes. With `tre.useSecretsFile`, the gate and the database restart too. With
+modes. With `tre.useSecretsFile`, the gate and the database restart too, and a restart of
+the database ends all research sessions. Tell the researchers to
+[save their work](#what-a-restart-costs-a-researcher) before. With
 `tre.useExistingSecrets`, ArgoCD does not see the change, so restart them:
 
 ```bash
@@ -847,7 +855,8 @@ kubectl -n tre-data delete pvc tre-postgres-temp
 ```
 
 Sync `tre`, which creates the volume and starts the database again, and turn
-automatic sync on.
+automatic sync on. This ends all research sessions, see
+[What a restart costs a researcher](#what-a-restart-costs-a-researcher).
 
 **The upgrade of a TRE from before this volume** needs no migration, but check
 the values first. The chart now requires
@@ -857,8 +866,8 @@ the values first. The chart now requires
 `connectionLimit: 43` and `tempFileLimit: 256MB` it needs 26Gi. Set
 `tre.postgres.tempSize` in the same change that moves to this chart, or the sync
 does not render. The sync
-creates the volume and restarts the database once, which ends the connections of
-all sessions. Temporary files that an earlier crash left on the data volume are
+creates the volume and restarts the database once, which ends all research sessions, see
+[What a restart costs a researcher](#what-a-restart-costs-a-researcher). Temporary files that an earlier crash left on the data volume are
 removed at that start. Then check the sizes as in step 8 of
 [Enable the hub](#enable-the-hub).
 
@@ -867,6 +876,8 @@ needs no new value and no migration. It restarts the database once. Tell the
 researchers that a transaction that stays open for longer than `statementTimeout` now
 ends with its connection.
 
+- From this chart on, every start of the database ends all sessions and disables their
+  roles, see [What a restart costs a researcher](#what-a-restart-costs-a-researcher).
 - The volume for temporary files was mounted as a whole before, and now two of its
   directories are. The bootstrap makes them, after it has removed the temporary files
   and the queue of `NOTIFY` that a crash left. So the upgrade also works when these had
@@ -880,8 +891,7 @@ whole volume at `base/pgsql_tmp` again. The names of the two directories begin l
 those of temporary files, so Postgres removes them with all they hold when it starts,
 also from a full volume. Only a chart whose bootstrap makes `pg_notify` on that volume
 cannot start on a full one: replace the volume first, as described above. The event trigger stays, and so does the right of the hub to
-list the temporary files. Neither has an effect on the earlier chart, nor has the file
-`tre-catalog-base` on the data volume. If this chart comes back, growth meanwhile counts, from the base that was last saved.
+list the temporary files. Neither has an effect on the earlier chart.
 
 **Before a rollback to a chart without this volume**, restore values that it
 accepts, or it does not render:
@@ -910,13 +920,25 @@ WHERE starts_with(rolname, 'tre_s_')
   AND NOT COALESCE(rolconfig @> ARRAY['temp_file_limit=<new limit>'], false);
 ```
 
+### What a restart costs a researcher
+
+Every restart of the database ends all research sessions, also those that did nothing, and
+disables their roles. The desktop stays open, without the database. To get access again, a
+researcher stops the session in the hub and starts it again, which makes a new role and a
+new desktop. Files in the workspace stay. Lost are the running queries, and with the old
+desktop everything that is not saved: documents, what R or Python hold in memory, and jobs
+that run there.
+
+So tell the researchers before a planned restart to save their work to the workspace. After
+an unplanned one, they can still save it, as long as they do so before they stop the session.
+
 ### What a session can write to the data volume
 
 A session may write no row, no temporary file and no notification there. What is left:
 
 | What | Bound |
 |---|---|
-| Old versions of its own role and settings in the shared catalogs (`global/`) | All sessions end when it has grown by 64 MiB, see below |
+| Old versions of its own role and settings and of the row of the database, and rows of a refused `GRANT ... ON PARAMETER`, in the shared catalogs (`global/`) | All sessions end when they have grown by 64 MiB, see below |
 | Write-ahead log of these changes (`pg_wal/`) | No hard one. Postgres aims at `max_wal_size`, 1 GB. Measured, 45 seconds of small changes without a pause took it to 1.0 GiB |
 | The number of each transaction (`pg_subtrans/`, `pg_xact/`) | 4 bytes for each since the oldest one that is still open, and 2 bits for each until Postgres has frozen the tables. Measured, four connections made 37,000 in a second. At that rate the 31 minutes that a transaction can stay open make 69 million, which is about 279 MiB by calculation: 263 MiB in `pg_subtrans/` and 16 MiB in `pg_xact/`. The audit log grew four times as fast |
 
@@ -924,61 +946,179 @@ Postgres lets a role change its own settings and password and has no privilege,
 trigger or setting against it. Each change writes the whole row again. The old version
 stays until Postgres vacuums the table and, if the change was committed, until every
 transaction from before it has ended. A change that is rolled back takes the same space.
+A session has no right to grant anything, but Postgres can write before it refuses:
+
+- `GRANT ... ON PARAMETER` writes a row for each name in the statement. Measured, 100,000
+  names in one statement took 18 MiB.
+- `GRANT` or `REVOKE ... ON DATABASE` writes the row of the database again, although it
+  changes nothing and is only a warning. Measured, 20,000 of them took 4.6 MiB and 12 seconds.
 
 **So the database ends every research session, and every run of the airlock, when the
 catalogs have grown by 64 MiB.**
-The database container measures `global/` every second, against a base: the smallest size
-since the last cleanup. It keeps the base in the file `tre-catalog-base` on the data
-volume, so a restart does not forget growth. Without that file, the size at the start is
-the base. Only the base is kept, not that a cleanup is due. After a restart, a cleanup is
-due again only if the size is still 64 MiB above the base. One that failed half-way, with
-the `VACUUM` done and a `REINDEX` not, is then not repeated if the `VACUUM` gave enough
-back. A session in normal use adds less than 1 KiB. When the limit is passed, the container:
+The database container measures them every second: every shared catalog of Postgres 16,
+with its TOAST table and its indexes. The file `files/postgres/shared_catalogs` lists
+them, for the measurement and for the cleanup. None is left out.
+
+**Every start begins with a cleanup,** steps 1 to 3 below. The restart has ended every
+transaction, so no old version has to stay. The size after it is the base until the next
+restart: the rows in use, and small remnants. A table with its TOAST table, or an index, is
+not rewritten below 256 KiB, so it can keep free space inside, all together less than 12 MiB.
+The size is that of the files on the volume, rounded up to whole MiB. The base is kept in memory only, and nothing has to be remembered
+about growth or about a cleanup that did not finish. A session in normal use adds about 1 KiB.
+
+**No research session can log in while a cleanup is due,** at a start or later. The rule for
+them is not in `pg_hba.conf`, which only includes the file `pg_hba_sessions.conf`:
+
+- **To shut them out,** the container removes that file and lets Postgres load its rules
+  again. At a start it does so before Postgres runs. The cleanup begins only after a login
+  was refused by the rules. A session that the hub starts meanwhile cannot connect.
+- **To let them in,** which happens only after a cleanup that succeeded, it puts the file
+  there and tries a login that this rule decides. When Postgres shows that it has loaded the
+  rule, the container logs `research sessions can log in`, with the base.
+- **It tries that login again every minute,** as long as sessions may log in. If a reload has
+  lost the rule, the container loads it again and logs that. Until then nobody gets in, which
+  is the safe side.
+
+The owner and the hub can log in all the time, except as described in step 2 below.
+Postgres reads copies of `postgresql.conf`, `pg_hba.conf` and that rule, which the container
+makes at each start and checks. So a change of the ConfigMap has no effect before the pod
+restarts, and the chart restarts it. If `pg_hba.conf` is the one of an earlier chart, which
+can happen for a moment during an upgrade, the container does not start Postgres.
+
+**One pod uses the volume at a time.** The StatefulSet has one replica, and it replaces a pod
+only after the old one has ended. The claim is `ReadWriteOnce`, which keeps other nodes
+out, but not a second pod on the same node. That can only happen when somebody deletes the
+pod by force, or runs another one with the claim. For this case the server and the bootstrap
+hold a lock on the file `pgdata.lock` on the volume. The second one waits for up to 130
+seconds, logs `another container still has the data volume`, and does not start before the
+first has ended.
+
+**That lock has two limits:**
+
+- **It protects from this version of the chart on.** The database of an earlier version does
+  not take it, so nothing stops a second server beside such a pod, and two servers on one
+  volume destroy the data. At the first rollout of this version, and at a rollback to an
+  earlier one, let the old pod end normally, and never delete it by force. If it stays in
+  `Terminating`, make sure first that its containers have ended on the node.
+- **The file system must enforce `flock` between the pods of a node.** The volume is a claim
+  on the StorageClass in `storageClassName`, which the operator chooses. ext4 and XFS on a
+  block device of its own, as [Storage](#storage) asks for, enforce it. With another file
+  system, above all one on the network, look that up first: some accept a lock and ignore
+  it, which the container cannot see. If the file system refuses locks, the container logs
+  `the data volume cannot be locked` with the error, and Postgres does not start.
+
+A lock file that a killed server left does not stop the next start: the container removes it
+if no process of Postgres runs there. If the log still has `lock file ... already exists`,
+delete the pod.
+
+**How long a start takes** depends on what the catalogs have to give back. The pod log has
+that size when the cleanup begins (`no research session can log in until the shared
+catalogs are cleaned up. They have ... MiB now`). Measured after a kill, from the start of
+the container until sessions could log in, the recovery of Postgres included:
+
+| Catalogs before the cleanup | 8 CPUs | 0.15 of a CPU |
+|---|---|---|
+| 1 MiB | 3 s | 17 s |
+| About 110 MiB, a session that passed the limit | 5 s | 9 s |
+| More than 300 MiB, old versions of settings | 19 s | 35 to 83 s |
+| 1 GiB, the same | 82 s | Not measured |
+
+The cleanup itself took 1 to 71 s, and 2 to 19 s on the slowed container. Each of these
+starts succeeded at the first try. A slow disk was not measured. A statement may take one
+second for each MiB, so by calculation a disk that reads and writes a few MiB in a second
+is enough.
+
+**No probe restarts the container meanwhile,** however long the rewrite of a table takes. A
+login waits as long as `pg_authid` is locked, so the probes of start and liveness do not log
+in: they send a value that Postgres refuses before it looks up the role. The readiness probe
+does log in. While it fails, the Service `tre-postgres` has no address for new connections.
+
+**So a restart of the database ends all research sessions,** see
+[What a restart costs a researcher](#what-a-restart-costs-a-researcher).
+
+At a start, and when the limit is passed, the container shuts the sessions out as described
+above. Then it:
 
 1. ends the connections of all session roles and disables these roles, whoever made the
    catalogs grow. The owner, the hub and a running load are not touched. If a connection
    or a role that can log in is left, or anything else fails, it logs the error and tries
-   again after a second, until it has succeeded.
+   again after the pauses described below, until it has succeeded.
 2. resets the settings of the disabled roles, except their limit for temporary files and
    what makes the plans of a run readable (`auto_explain`), and gives the space back with
-   `VACUUM` and with `REINDEX` of each index over 1 MiB. A login can wait meanwhile: for up
-   to two seconds while a `REINDEX` waits for its lock, and then until that index is
-   rebuilt. Both together take at most eight seconds for each index. Measured under constant
-   logins, the slowest took 0.16 seconds.
-3. measures again at once. That size is the new base.
+   `VACUUM`. Then it rewrites with `VACUUM FULL` each
+   table that still has more than 256 KiB together with its TOAST table, and with
+   `REINDEX` each index over 256 KiB. `VACUUM` alone cannot shorten a table with a row in use
+   on its last page, which is where small changes leave it. If such a table still has old
+   versions, by the count of Postgres, step 2 fails instead of copying them. That count is
+   an estimate, so a success does not mean that no old version is left.
+   A rewrite needs free space for the rows in use, their indexes and the write-ahead log,
+   beside the old files.
+   Each table and each index has its own statement, small ones first, with its own limit of
+   8 seconds and one more for each MiB. So no limit covers the whole cleanup, and a try that
+   fails keeps what it has done: the next one goes on with what is still large.
+   A login can wait meanwhile: for up to two seconds while a `VACUUM FULL` or a `REINDEX`
+   waits for its lock, and then until that table or index is rebuilt, at most until the
+   limit of that statement. Measured under constant logins, the slowest `REINDEX` took
+   0.16 seconds. A `VACUUM FULL` of every catalog in turn, of the usual size, made no login take
+   longer than 0.14 seconds.
+3. measures at once. At a start, that is the base. Later, the cleanup has succeeded only if
+   less than 12 MiB above the base are left. What is left still counts as growth.
 
-**If step 2 or 3 fails,** the base stays. The container tries these two steps again after
-1 second, then after 2, 4 and so on, up to 60, and does step 1 every second in between.
-**So research sessions stay closed until the cleanup succeeds:** one that is started
-meanwhile ends within about a second, with a line in the pod log. A `VACUUM` that runs but cannot give the space back, because an older transaction
-is open, is no failure.
+**If a step fails,** the container tries again after 1 second, then after 2, 4 and so on, up
+to 60. Each try has one line in the pod log. **Research sessions stay closed until the
+cleanup succeeds:** one that the hub starts meanwhile cannot connect, and can when the
+cleanup has succeeded. Step 1 is not repeated, unless it failed or a login showed that the
+sessions were not shut out. A role that the hub makes while step 1 itself still fails can be
+disabled by its next try, and the user then stops the session and starts it again.
+
+**If the sessions cannot be shut out, the server stops.** Each try of a cleanup first shows
+that Postgres refuses them. If a login does not show that, or the file with their rule cannot
+be removed, the container ends the sessions that are there and tries again for 5 seconds.
+With the last answer that can take about 10. Then it logs `no login shows that new research
+sessions are refused. So the server must stop`, and stops, because there would be nothing to
+keep them out. A load of the owner that runs then ends with the server, and must be started
+again. Kubernetes starts the server again, with the sessions shut out before Postgres runs. A
+server that is only starting, recovering or stopping lets nobody in, and is waited for.
+
+**If the watch over the catalogs itself ends,** for whatever reason, the container stops
+the server, logs `stopping: the watch over the shared catalogs ended`, and Kubernetes
+starts both again. The server gets 110 seconds to stop, about as when the pod is deleted.
+Apart from sessions that cannot be shut out, what an operator must repair does not end the
+watch, so it causes no loop of restarts: the sessions stay closed, and the database stays up. If only the size cannot be read while the
+sessions are open, the container logs that, and the limit does not hold meanwhile.
+
+`VACUUM` reports no error when it must keep the old versions because a transaction is
+open that may still see them. That is why the container looks at what is left. A very short transaction is
+enough, if it began while an older one that writes was open. Seen in a test: an
+`ANALYZE` of autovacuum that took 0.4 seconds kept 81 MiB. The next try then succeeds. A
+long transaction, such as a load of the owner, keeps the sessions closed until it ends.
 
 This does not need the hub. It ends the sessions of researchers who did nothing, because
 Postgres cannot tell who did it: a change that was rolled back leaves no trace in the
 catalogs.
 
 **What a researcher sees:** the connection ends, and a new one fails with `role "..." is
-not permitted to log in`. The desktop stays open. Files in the workspace are kept, the
-result of a running query is lost. The researcher stops the session in the hub and
-starts it again.
+not permitted to log in`, or `pg_hba.conf rejects connection` until the cleanup is done.
+The researcher saves the work to the workspace, then stops the session in the hub and starts
+it again, as after [a restart](#what-a-restart-costs-a-researcher).
 
 **What the operator does:** the pod log has one line for each cleanup, whether it
-succeeded or failed, for each try of step 1 that failed, and for each time that step 1
-disabled a role while the cleanup waits. It also says when the size cannot be read or the
-base cannot be saved.
+succeeded or failed, and for each try that failed before the cleanup began. It also says when the size cannot be read, and
+whether research sessions can log in.
 
 ```bash
-kubectl -n tre-data logs tre-postgres-0 -c postgres | grep "shared catalogs"
+kubectl -n tre-data logs tre-postgres-0 -c postgres | grep -E "shared catalogs|research sessions can log in"
 ```
 
-The line of a cleanup names up to five roles with `ALTER` in their statements in the two
-newest files of the audit log. That is only a hint. A harmless `ALTER ROLE` is named too,
-and a session can write the statement so that it is not found. The audit log has the proof.
-Look for the sessions that repeat `ALTER ROLE` or `ALTER USER` before the time of that line:
+The line of a cleanup that is not that of a start names up to five roles with `ALTER`, `GRANT` or `REVOKE` in their
+statements in the two newest files of the audit log. That is only a hint. A harmless
+`ALTER ROLE` is named too, and a session can write the statement so that it is not found.
+The audit log has the proof. Look for the sessions that repeat `ALTER ROLE`, `ALTER USER`,
+or `GRANT` or `REVOKE` on a parameter or a database, before the time of that line:
 
 ```bash
 kubectl -n tre-data exec tre-postgres-0 -c postgres -- sh -c \
-  "grep -hiE 'role=tre_[srw]_.*alter' /var/log/tre-audit/audit-*.log | cut -c1-300 | tail -n 50"
+  "grep -hiE 'role=tre_[srw]_.*(alter|grant|revoke)' /var/log/tre-audit/audit-*.log | cut -c1-300 | tail -n 50"
 ```
 
 The hub's log has the user of each session role, `tre_s_…` (`TRE session opened`). It does
@@ -993,13 +1133,113 @@ kubectl -n tre-airlock exec airlock-postgres-0 -c postgres -- psql -U postgres -
 Remove that user from `tre.allowedUsers`. Otherwise their next session or export can do the
 same again.
 
-If the line says `The cleanup failed`, it also has the error of Postgres, with two
-exceptions. With `their size cannot be read`, the cleanup worked and step 3 failed: look at
-the data volume. With no reason at all, the cleanup took longer than ten seconds. Remove
-the cause. With `canceling statement due to lock timeout`, something holds a lock on the
-catalogs: look for an old transaction of `tre_owner` in `pg_stat_activity`. With a full
-volume, enlarge `tre.postgres.dataSize`. The container tries again by itself, within
-about a minute. To see the error at once, run the cleanup by hand with the command below.
+If the line says `The cleanup failed`, it also says why. The container tries again by
+itself, at the latest after a minute. To see the error at once, run the cleanup by hand with the
+command below. **That ends every research session,** also when the cleanup has succeeded by
+itself in the meantime. Their roles stay enabled, so programs can connect again.
+
+| The line has | What to do |
+|---|---|
+| `old versions that an open transaction may still see` | Find that transaction, as described next |
+| `MiB are left, with a base of` | Something was written meanwhile, or rows in use have grown. If the next lines say it too, see **Accept a new base** |
+| `canceling statement due to lock timeout` | Something holds a lock on the catalogs. Look for an old transaction of `tre_owner` in `pg_stat_activity` |
+| `No space left on device` | Enlarge `tre.postgres.dataSize` |
+| `their size cannot be read` | The script worked. Look at the data volume |
+| `the list of the shared catalogs is not whole` | Restart the pod. If that does not help, look at the ConfigMap `tre-postgres-scripts` |
+| `canceling statement due to statement timeout` | One table or index took longer than 8 seconds and one for each MiB. The next try goes on from there. If it comes again, look at the load of the database and at the disk |
+| `So the server must stop` | The volume of the pod for `/var/run/postgresql` cannot be written, Postgres did not load its rules, or it gave no answer. The container starts again by itself. If the line comes again, delete the pod, and look at the node and at the load of the database |
+| No reason at all | The cleanup got no answer for ten minutes and more. Look at the load of the database |
+
+If the log repeats `no login shows that research sessions can log in`, the cleanup has
+succeeded, and what is missing is the rule or an answer. The container tries again, at least
+every minute. As `postgres`, look for the reason:
+
+```sql
+SELECT file_name, line_number, error FROM pg_hba_file_rules WHERE error IS NOT NULL;
+SELECT count(*) AS connections, current_setting('max_connections') AS limit FROM pg_stat_activity;
+```
+
+With an error in the first, or no reason in either, restart the pod. When the connections are
+at the limit, end some of them.
+
+If it repeats `not started: pg_hba.conf is not the one for this script`, the two ConfigMaps
+of the database are not from the same chart. Sync `tre`.
+
+**Find the transaction.** The line names up to three connections that had the oldest open
+transactions when the cleanup began, by process, role or kind, and time. That is a hint:
+one of them can have ended since, and not each of them keeps old versions. Compare the
+process, the role and the time with what is there now, before you do anything:
+
+```sql
+SELECT pid, usename, backend_type, state, xact_start, state_change, wait_event
+FROM pg_stat_activity WHERE backend_xmin IS NOT NULL OR backend_xid IS NOT NULL
+ORDER BY xact_start;
+```
+
+Wait for that transaction to end. If it is a load that must not go on, end it as
+`postgres` with `SELECT pg_terminate_backend(<pid>)`. What it has not committed is lost.
+
+**Accept a new base.** A restart takes all rows in use into the base. It is the right step
+when rows that somebody wants have grown while the database ran, such as roles or long
+settings that an operator made. No cleanup can remove these. Look at them first, as
+`postgres` in the database `tre`:
+
+```sql
+SELECT starts_with(rolname, 'tre_s_') AS of_a_session, count(*),
+  pg_size_pretty(sum(pg_column_size(rolpassword))) AS passwords FROM pg_authid GROUP BY 1;
+SELECT CASE WHEN setrole = 0 THEN 'all roles' ELSE pg_get_userbyid(setrole) END AS role,
+  pg_size_pretty(sum(pg_column_size(setconfig))) AS settings
+FROM pg_db_role_setting GROUP BY 1 ORDER BY sum(pg_column_size(setconfig)) DESC LIMIT 10;
+SELECT count(*) AS parameters FROM pg_parameter_acl;
+SELECT relname, pg_size_pretty(pg_total_relation_size(oid)) AS size, pg_stat_get_dead_tuples(oid) AS old_versions
+FROM pg_class WHERE relisshared AND relkind = 'r' ORDER BY pg_total_relation_size(oid) DESC LIMIT 5;
+```
+
+Run them again after a minute. If the numbers go up, somebody writes now: find out who,
+as described above, before you accept anything.
+
+It is the wrong step in these cases:
+
+- The line has `old versions that an open transaction may still see`. That space comes
+  back by itself.
+- The rows belong to roles that begin with `tre_s_`. The hub drops these by itself, as
+  described next.
+- Rows are there that nobody can explain. Find out who made them. If nobody needs them,
+  remove them, and the next try succeeds.
+
+**When the roles of sessions go.** The hub keeps the disabled role of a session that has
+ended until an hour after the end of its lifetime, `rolvaliduntil`, which is the maximum
+session age after its start. So it is normal that such roles are there. Something is wrong
+only with those that this lists. Look into the hub's log for them:
+
+```sql
+SELECT rolname, rolcanlogin, rolvaliduntil, (SELECT count(*) FROM pg_stat_activity WHERE usename = rolname) AS connections
+FROM pg_roles WHERE starts_with(rolname, 'tre_s_') AND rolvaliduntil < now() - interval '1 hour 10 minutes';
+```
+
+Then restart the database, which ends all research sessions:
+
+```bash
+kubectl -n tre-data delete pod tre-postgres-0
+```
+
+It worked when the log of the new pod has `research sessions can log in`, with the new
+base, and a session that you start in the hub can run `SELECT 1` in the database.
+
+**What a restart takes into the base.** The rows in use, and the small remnants that the
+cleanup of every start may leave, all together less than 12 MiB. Of its rows in use, a session
+can keep almost none:
+
+| Statement of a session | Rows in use that it leaves | After the next cleanup |
+|---|---|---|
+| `ALTER ROLE CURRENT_USER SET ...`, in `pg_db_role_setting` | Five rows, one for all databases and one for each. All together less than 64 MiB, or the limit is passed | Gone: step 2 resets the settings, before it measures |
+| `ALTER ROLE CURRENT_USER PASSWORD ...`, in `pg_authid` | One value, with the same limit | Gone from 1,000 characters on: step 1 removes such a password |
+| `GRANT` and `REVOKE` on a database (`pg_database`) or a parameter (`pg_parameter_acl`) | None. The row of the database stays as large as it is, and those of a parameter are rolled back | |
+
+So about 2 KiB for each role are left, until the hub drops the role. Measured, a session
+left 18 MiB of settings before a restart, and the base after it did not have them. **The base
+is normally 1 or 2 MiB.** If the log shows a much larger one after a start, look at the rows
+as described above: only the owner, the hub or an operator can have made them.
 
 **How much can be added.** Measured on a test server with 8 CPUs, until the space was
 given back:
@@ -1011,6 +1251,8 @@ given back:
 | Three sessions with five connections each | 97 to 105 MiB |
 | One session that rolls back and rests whenever the database looks | no more than the others |
 | One session, five connections, one savepoint for each change | 65 MiB, and `pg_subtrans/` by 3 MiB |
+| One session, four connections that repeat a refused `GRANT ... ON PARAMETER` with 20,000 names | 71 MiB |
+| One session, four connections that repeat `GRANT ... ON DATABASE`, on a database with rights for 1,000 more roles | 65 MiB |
 
 These are observations, not a guarantee. The worst case is 64 MiB plus what is written
 until the sessions have ended, which took up to two seconds. The fastest writers reached
@@ -1022,30 +1264,49 @@ first ends the connections.
 These cases take more:
 
 - **While a transaction of the owner is open,** such as a load, committed changes from
-  after its start cannot be given back. The next base then includes them. Every new
-  session that does it again adds as much once more, until the load ends. Afterwards
-  give the space back, which is safe at any time:
+  after its start cannot be given back. The cleanup then fails until the load ends, see
+  below. It succeeds by itself within about a minute afterwards. To do it at once, with the
+  effect that every research session that is connected loses its connection and its queries:
 
   ```bash
   kubectl -n tre-data exec tre-postgres-0 -c postgres -- psql -X -v ON_ERROR_STOP=1 \
     -U postgres -d tre -f /opt/tre-postgres/reclaim_catalogs.sql
   ```
 
-- **A session that starts during the cleanup** is not ended by it, because the sessions
-  end first. What it writes until the cleanup is done is in the new base, and does not
-  count as growth. The same holds for a login that Postgres let in just before, which can
-  appear up to 36 minutes later on a disabled role. Cleanups took up to 1.7 seconds here.
-  The container waits for ten, and then the try has failed. At 110 MiB/s, ten seconds make
-  about 1.1 GiB. This stops only the client. The server has its own limit, eight seconds
-  for each statement, so a `REINDEX` that began late can run on after the client is gone.
-- **While the cleanup fails,** it is tried again after 1, 2, 4 and so on up to 60 seconds,
-  and the sessions end every second in between. A session that starts then has about a
-  second, which is about 110 MiB at 110 MiB/s, and each second allows it again. Each of
-  these seconds is a connection in the audit log. So act on that line of the log soon.
+- **A login that Postgres let in before the sessions were shut out** can appear up to 36
+  minutes later, on a disabled role. The cleanup therefore ends the connections of all
+  session roles again before each of its statements. While it waits for its next try, the
+  container ends their processes every second, by the role in the name of the process. So such
+  a login can write for as long as one statement takes. Whole cleanups after 64 MiB took up to 1.7
+  seconds here. At 110 MiB/s that makes about 190 MiB. What it writes counts as growth, and
+  from 12 MiB on the cleanup has failed. On a loaded server a statement can take longer, up
+  to its limit, and the writer is slower too. Each such login has one try, and there are at
+  most as many as Postgres admits connections.
 
-While the catalogs do not grow by 64 MiB, the check only reads the size of the files. It
-opens no connection and writes nothing to the audit log. Each time that it ends the
-sessions, it writes a few KiB there.
+**What this adds to the audit log.** Reading the size of the files adds nothing. Measured:
+
+| What | Adds |
+|---|---|
+| The login of every minute, while sessions may log in | 150 bytes each time, about 0.2 MB in a day |
+| The probes of start, liveness and readiness | About 0.5 to 0.8 KB each time, about 6 MB in a day |
+| A start, or the first try of a cleanup | About 40 KB, and 0.6 KB for each session role that is disabled or reset |
+| Each further try, while a cleanup fails | 1.7 KB, after pauses of 1, 2, 4 and so on up to 60 seconds. Measured in one hour: 62 tries and 107 KB. By calculation 77 MB (74 MiB) in 30 days |
+
+Postgres writes a line for every connection before it knows anything about it, so there is no
+way to try a login without one. The attempts of clients to log in come on top, as always.
+
+**What the audit log has of a cleanup.** Its statements are in two files, `end_sessions.sql`
+for step 1 and `reclaim_catalogs.sql` for step 2. The log gets the statements of each file in
+full the first time that the file runs in a cleanup, also when that is a later try because
+step 1 failed before, or because there was no connection or the file could not be opened. When a file runs again in the same cleanup, its statements are left
+out, also those that the earlier run did not reach because of an error. Its connection, and an
+error of Postgres, are in the log every time.
+
+What the container itself decides is not in the audit log, only in the pod log: that the size
+could not be read, that too much was left above the base, that the sessions could not be shut
+out, and when the next try comes. The command under **What the operator does** above shows
+these lines. After a restart of the container, add `--previous` to see those from before it.
+They are gone when the pod is deleted.
 
 ### Load data
 

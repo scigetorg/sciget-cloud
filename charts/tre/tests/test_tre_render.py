@@ -668,15 +668,24 @@ class RenderTest(unittest.TestCase):
             ["local", "all", "postgres", "peer"],
             ["hostssl", "tre", "tre_owner", "all", "scram-sha-256"],
             ["hostssl", "tre", "tre_broker", "all", "scram-sha-256"],
-            ["hostssl", "tre", "+tre_reader", "all", "scram-sha-256"],
+            ["include_if_exists", "/var/run/postgresql/pg_hba_sessions.conf"],
             ["host", "all", "all", "all", "reject"],
         ])  # fmt: skip
+        # The rule for sessions is with the scripts. server.sh puts it there, on a volume of the pod.
+        scripts = self.one("ConfigMap", "tre-postgres-scripts")["data"]
+        self.assertEqual([line.split() for line in scripts["pg_hba_sessions.conf"].splitlines() if not line.startswith("#")],
+                         [["hostssl", "tre", "+tre_reader", "all", "scram-sha-256"]])  # fmt: skip
+        for line in ("config=/etc/tre-postgres", "run=/var/run/postgresql", "door=$run/pg_hba_sessions.conf", "hba=$run/pg_hba.conf"):
+            self.assertIn(f"\n{line}\n", scripts["server.sh"])
 
     def test_the_database_stays_in_its_service_until_it_stops(self):
         """The broker comes through the Service too, so no fill level may end readiness."""
         [container] = self.pod("StatefulSet", "tre-postgres")["containers"]
         for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
             self.assertEqual(container[probe]["exec"]["command"][0], "pg_isready")
+        # A cleanup can lock pg_authid for minutes, and each login waits for that. verify_postgres.py shows that this does not.
+        for probe in ("startupProbe", "livenessProbe"):
+            self.assertEqual(container[probe]["exec"]["command"][2:], ["--dbname=host=/var/run/postgresql replication=none"])
 
     def test_the_server_gets_its_certificate(self):
         certificate = self.one("Certificate", "tre-postgres-tls", namespace="tre-data")["spec"]

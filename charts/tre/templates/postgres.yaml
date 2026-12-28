@@ -198,18 +198,21 @@ spec:
           ports:
             - name: postgres
               containerPort: 5432
+          # Postgres looks the role up in pg_authid before it answers a login, and a cleanup can lock that table
+          # for minutes. It refuses this value before that, also while it recovers, and that is an answer.
           startupProbe:
-            exec: &up
-              command: [pg_isready, --quiet, --host=/var/run/postgresql, --username=postgres, --dbname=postgres]
+            exec: &alive
+              command: [pg_isready, --quiet, --dbname=host=/var/run/postgresql replication=none]
             periodSeconds: 5
             timeoutSeconds: 5
             failureThreshold: 120
           readinessProbe:
-            exec: *up
+            exec:
+              command: [pg_isready, --quiet, --host=/var/run/postgresql, --username=postgres, --dbname=postgres]
             periodSeconds: 15
             timeoutSeconds: 5
           livenessProbe:
-            exec: *up
+            exec: *alive
             periodSeconds: 30
             timeoutSeconds: 5
           resources: *resources

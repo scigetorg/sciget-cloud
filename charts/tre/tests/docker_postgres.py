@@ -66,9 +66,14 @@ def make_readable(root):
         path.chmod(0o755 if path.is_dir() else 0o644)
 
 
-def wait_until_ready(name):
+def wait_until_ready(name, sessions=True):
+    """The server answers, and also lets research sessions in, which server.sh does a little later."""
     docker("exec", name, "bash", "-c", "for i in $(seq 60); do"
            " pg_isready -q -h /var/run/postgresql && exit; sleep 0.5; done; exit 1")  # fmt: skip
+    if sessions:
+        # As server.sh looks at it: the login is asked for a password when the rule for sessions is in force.
+        docker("exec", name, "bash", "-c", "for i in $(seq 60); do psql -Xwc '' 'host=localhost dbname=tre user=tre_reader sslmode=require' 2>&1"
+               " | grep -q 'no password supplied' && exit; sleep 0.5; done; exit 1")  # fmt: skip
 
 
 @dataclass
@@ -88,8 +93,12 @@ class Server:
 
 
 @contextlib.contextmanager
-def postgres(image, passwords, audit_size="128m"):
-    """Bootstrap twice, start the server and yield it on its own network."""
+def postgres(image, passwords, audit_size="256m", on_failure=lambda name: None):
+    """Bootstrap twice, start the server and yield it on its own network.
+
+    `on_failure` gets the name of the container when a command has failed. The log of it is not printed here,
+    because the scripts of the airlock may not show one.
+    """
     run = f"tre-verify-{uuid.uuid4().hex[:8]}"
     data, audit, temp, tls, socket = (f"{run}-{part}" for part in ("data", "audit", "temp", "tls", "socket"))
     settings = passwords | {
@@ -117,7 +126,8 @@ def postgres(image, passwords, audit_size="128m"):
             docker("network", "create", run)
             for volume in (data, tls):
                 docker("volume", "create", volume)
-            # Small and separate, so that a test can fill it.
+            # Small and separate, so that a test can fill it. The attacks on the catalogs write whole
+            # statements there, faster on a faster host, and server.sh stops the server at 90%.
             docker("volume", "create", "--opt", "type=tmpfs", "--opt", "device=tmpfs",
                    "--opt", f"o=size={audit_size},uid=999,gid=999", audit)  # fmt: skip
             # Empty again at each start, unless a test shares it.
@@ -150,5 +160,9 @@ def postgres(image, passwords, audit_size="128m"):
                    "tre-postgres.tre-data.svc.cluster.local", *start)  # fmt: skip
             wait_until_ready(run)
             yield Server(run, run, files, environment, log, data, audit, temp, socket, bootstrap, start)
+        except subprocess.CalledProcessError:
+            # Or nobody could see why, because the container goes away.
+            on_failure(run)
+            raise
         finally:
             clean_up(["rm", "-fv", run, f"{run}-hold"], ["volume", "rm", data, audit, temp, tls, socket], ["network", "rm", run])
