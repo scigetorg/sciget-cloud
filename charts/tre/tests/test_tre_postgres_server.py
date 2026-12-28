@@ -436,7 +436,7 @@ class ServerTest(unittest.TestCase):
         self.set_size(40)
         self.wait_until_ran(*["end_sessions.sql"] * 3)
         (self.state / "catalogs").unlink()
-        self.wait_until_ran(*["end_sessions.sql"] * 4)
+        self.wait_for_failures("end_sessions.sql", 4)
         self.assertEqual(set(self.ran()), {"end_sessions.sql"}, "and nothing is reset")
         (self.state / "end_sessions.sql-fails").unlink()
         self.wait_until_ran("end_sessions.sql", "reclaim_catalogs.sql")
