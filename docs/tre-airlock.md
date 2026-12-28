@@ -1997,6 +1997,13 @@ that first.**
 
 3. Sync `tre`. **The hub and the TRE database restart**, so choose a time without sessions. The restart
    [ends them all](tre-hub.md#what-a-restart-costs-a-researcher), and so does the one in step 4.
+   ArgoCD applies the airlock in the same waves as the hub: namespaces first, then network policies, the quota,
+   the PodTemplate and the admission policies, then Secrets, ConfigMaps, RBAC and the internal TLS certificate,
+   then the always-running workloads with `airlock-postgres-data`, and last the page's Issuer, Certificate and
+   Ingress together with the backup CronJob and its volume claim `airlock-backup`. On a StorageClass with
+   `volumeBindingMode: WaitForFirstConsumer`, `airlock-backup` stays `Pending` until a backup pod mounts it in
+   step 5, so ArgoCD shows the Application as `Progressing` until then, while the sync itself finishes and the
+   page's certificate is issued.
 4. If a load is open, close it, see [Load data](#load-data). A test fixture that this start created is sealed
    already only if there was no other table or view in `cdm` and `vocab` and no load was open. Until the newest
    generation is sealed, no export starts. If the data may have changed since an older seal, open and close a

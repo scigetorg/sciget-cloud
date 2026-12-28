@@ -179,6 +179,47 @@ class AirlockPageTest(unittest.TestCase):
         self.assertLess(wave("ConfigMap", "airlock-web"), page)
         self.assertLess(page, min(wave("Ingress", "airlock-web"), wave("Certificate", "airlock-web-tls"), wave("Issuer", "letsencrypt")))
 
+    def test_no_earlier_wave_waits_for_a_backup(self):
+        """With WaitForFirstConsumer, a PVC with no always-running consumer stays Pending (not healthy)
+        until a Job mounts it. No such claim, and no CronJob, may sit in an earlier wave than the page's
+        Ingress, Certificate and Issuer, and each sits in the last wave so ArgoCD finishes the sync
+        without waiting for a backup to run.
+        """
+        def wave(manifest):
+            return int(manifest["metadata"].get("annotations", {}).get("argocd.argoproj.io/sync-wave", 0))
+
+        for drain in (False, True):
+            with self.subTest(drain=drain):
+                manifests = self.on if not drain else self.changed(airlock=ON["airlock"] | {"drain": True})
+                page_wave = min(
+                    wave(manifests[kind, "tre-airlock", name])
+                    for kind, name in (("Ingress", "airlock-web"), ("Certificate", "airlock-web-tls"), ("Issuer", "letsencrypt"))
+                )
+                last_wave = max(wave(m) for m in manifests.values())
+                bound_by_wave = set()
+                for (kind, namespace, _), manifest in manifests.items():
+                    if kind in ("Deployment", "StatefulSet", "DaemonSet"):
+                        if kind != "DaemonSet" and manifest["spec"].get("replicas", 1) == 0:
+                            continue
+                        ns = namespace or "tre"
+                        w = wave(manifest)
+                        for volume in manifest["spec"]["template"]["spec"].get("volumes", []):
+                            if "persistentVolumeClaim" in volume:
+                                bound_by_wave.add((ns, volume["persistentVolumeClaim"]["claimName"], w))
+
+                for (kind, namespace, name), manifest in manifests.items():
+                    w = wave(manifest)
+                    if kind == "PersistentVolumeClaim":
+                        ns = namespace or "tre"
+                        if (ns, name, w) not in bound_by_wave:
+                            self.assertGreaterEqual(w, page_wave, f"{ns}/{name} has no always-running consumer in wave {w}")
+                            self.assertEqual(w, last_wave, f"{ns}/{name} would block a later sync wave")
+                    elif kind == "CronJob":
+                        self.assertGreaterEqual(w, page_wave, f"CronJob {namespace}/{name} is before the page's wave")
+                        self.assertEqual(w, last_wave, f"CronJob {namespace}/{name} would block a later sync wave")
+
+                self.assertEqual(page_wave, last_wave)
+
     def test_nothing_of_it_stays_when_the_airlock_is_off(self):
         for (kind, namespace, name), manifest in self.on.items():
             if namespace == "tre-airlock" and name in ("airlock-web", "airlock-web-tls", "acme-http01-solver", "letsencrypt"):
