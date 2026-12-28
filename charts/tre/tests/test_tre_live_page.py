@@ -1045,9 +1045,9 @@ class LivePageTest(whole.Base):
         self.assertTrue(any(line.startswith("NOT SHOWN") and check_name in line for line in lines), lines[-12:])
 
     def test_a_captured_backup_snapshot_is_discarded_when_activity_resumes_and_the_read_fails(self):
-        """Poll 1 captures final notes after backup A; poll 2 sees activity (backup B) then fails to read the old DB before A is restored."""
+        """Poll 1 captures final notes after backup A; poll 2 sees activity (backup B) or fails in backup_stopped/backup_notes/records_cluster before A is restored."""
         check_name = "they are from a backup that was made now"
-        for failing_read in ("backup_notes", "records_cluster"):
+        for failing_read in ("backup_stopped", "backup_notes", "records_cluster"):
             with self.subTest(failing_read=failing_read):
                 def change(airlock, failing_read=failing_read):
                     real_restore = airlock.restore
@@ -1063,19 +1063,22 @@ class LivePageTest(whole.Base):
                         airlock.is_suspended = True
                         state["stage"] = "poll1"
 
+                    def replace_with_older():
+                        state["stage"] = "replaced"
+                        airlock.make_backup()  # Backup B finishes before the old DB stops, then older dump A is restored.
+                        airlock.backups, airlock.cluster_id, airlock.is_restored = state["older"], f"cluster-{airlock.records_generation + 1}", True
+
                     def backup_stopped():
                         if state["stage"] == "poll1":
                             state["stage"] = "poll1_read"
                             return True
                         if state["stage"] == "poll2":
+                            if failing_read == "backup_stopped":
+                                replace_with_older()
+                                raise whole.Lost("no answer")
                             state["stage"] = "poll2_fail"
                             return False
                         return real_stopped()
-
-                    def replace_with_older():
-                        state["stage"] = "replaced"
-                        airlock.make_backup()  # Backup B finishes before the old DB stops, then older dump A is restored.
-                        airlock.backups, airlock.cluster_id, airlock.is_restored = state["older"], f"cluster-{airlock.records_generation + 1}", True
 
                     def backup_notes():
                         if state["stage"] == "poll2_fail" and failing_read == "backup_notes":

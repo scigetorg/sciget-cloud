@@ -2378,9 +2378,8 @@ def check_restore(test, approved):
         if (gen, ours) == (generation, False):
             return True
         if (gen, ours) == (generation, True) and airlock.records_cluster() == cluster:
+            final_notes = None
             stopped = airlock.backup_stopped()
-            if not stopped:
-                final_notes = None
             current = airlock.backup_notes()
             if airlock.records_cluster() == cluster:
                 seen_notes.update(current)
