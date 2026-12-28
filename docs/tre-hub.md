@@ -976,6 +976,33 @@ only if the remaining checks pass. So look at its state on the page first. One t
 So tell the researchers before a planned restart to save their work to the workspace. After
 an unplanned one, they can still save it, as long as they do so before they stop the session.
 
+### When the hub restarts itself
+
+The hub compares the files in `/etc/tre/hub` and `/etc/tre/secrets` with those it started from,
+every 5 seconds. When one differs, it ends itself, and the kubelet starts it again with the new
+files. This covers the values and the secrets, and also the hub's own code (`tre_hub.py`,
+`tre_spawner.py`, `tre_db.py`, `tre_reaper.py`). So an upgrade of the chart that changes only that
+code needs no manual step, although the hub's pod stays the same and only the restart count of its
+container goes up. As [for a new list of researchers](#add-or-remove-a-researcher), it takes about
+two minutes after the sync. Files that cannot be read restart nothing: the hub logs
+`TRE configuration cannot be read, retrying`.
+
+The reason is in the log from before the restart, for the code too:
+
+```bash
+kubectl -n tre logs deployment/hub --previous | grep 'TRE configuration changed on disk'
+```
+
+**Research sessions go on.** Their pods and database roles stay. Until the hub is back, nobody
+can log in or start a session.
+
+**A session that is just starting does not survive it**, and the researcher starts it again:
+
+- If its pod did not exist yet, the hub gives up the start and disables its database role. The
+  researcher can start again as soon as the hub is back.
+- If its pod existed but was not ready, the hub waits for it for two minutes and then stops it,
+  even if the pod has become ready meanwhile. Until then the hub refuses a new start.
+
 ### What a session can write to the data volume
 
 A session may write no row, no temporary file and no notification there. What is left:

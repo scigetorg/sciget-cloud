@@ -3,8 +3,8 @@
 
 Runs the pinned images with the configuration the chart renders, next to a fake
 Kubernetes API and a second JupyterHub that stands in for the existing hub, and
-drives them as a browser and through the gate. The airlock is off at first, and
-on after the hub's restart. Needs Docker and `helm dep build charts/tre`.
+drives them as a browser and through the gate. The hub restarts first for new code
+only, and then for new values, which turn the airlock on. Needs Docker and `helm dep build charts/tre`.
 Contracts: docs/tre-hub.md, and docs/tre-airlock.md, "Identity".
 """
 import base64
@@ -313,6 +313,15 @@ def through_the_gate():
     check("the gate sends a stranger to the login", anonymous.status_code == 302
           and "/hub/api/oauth2/authorize" in anonymous.headers["Location"])
 
+def upgraded():
+    """After a restart for new code, with the same users and secrets."""
+    cookies = json.load(open("/dev/shm/cookies"))
+    for name in ("alice", "mallory"):
+        browser = Browser()
+        browser.cookies.update(cookies[name])
+        check(f"the session of {name} survives an upgrade of the hub's code", browser.get(f"/user/{name}/x").status_code == 200)
+    check("the upgrade deleted no session", not [n for n in state()["deleted"] if n.startswith("jupyter-")], state()["deleted"])
+
 def second():
     """After a restart without mallory in allowedUsers."""
     cookies = json.load(open("/dev/shm/cookies"))
@@ -384,7 +393,7 @@ def recovered():
     check("the hub deleted no other proxy pod", state()["deleted"].count("proxy-old") == 1
           and "proxy-new" in state()["pods"], state()["deleted"])
 
-{"first": first, "gate": through_the_gate, "second": second, "airlock": airlock, "rotated": rotated, "recovered": recovered}[sys.argv[1]]()
+{"first": first, "gate": through_the_gate, "upgraded": upgraded, "second": second, "airlock": airlock, "rotated": rotated, "recovered": recovered}[sys.argv[1]]()
 '''
 
 
@@ -600,6 +609,16 @@ def main():
                    "else: raise SystemExit('the gate did not start')")  # fmt: skip
             print(docker("exec", fakes, "python3", "-B", "/work/driver.py", "gate"), end="")
 
+            # An upgrade that changes nothing but the hub's own code. The hub here must run the new code.
+            hub_files = by_name(before, "ConfigMap", "tre-hub")
+            code = hub_files["data"]
+            upgraded = f"{code['tre_spawner.py']}\nimport sys\nprint('the new code runs', file=sys.stderr)\n"
+            write_config([m if m is not hub_files else {**m, "data": code | {"tre_spawner.py": upgraded}} for m in before], work)
+            wait_for_restart(hub, 0)
+            docker("exec", hub, *wait)
+            checks["the hub restarts and runs its new code when only that changes"] = "the new code runs" in docker("logs", hub)
+            print(docker("exec", fakes, "python3", "-B", "/work/driver.py", "upgraded"), end="")
+
             # The hub here makes no groups, and what the page learns of them must not be nothing.
             docker("exec", hub, "python3", "-c",
                    "import sqlite3\n"
@@ -607,7 +626,7 @@ def main():
                    "  db.execute(\"INSERT INTO groups (name, properties) VALUES ('a-team', '{}')\")\n"
                    "  db.execute(\"INSERT INTO user_group_map SELECT u.id, g.id FROM users u, groups g WHERE u.name = 'alice'\")")  # fmt: skip
             write_config(after, work, SECRETS | AIRLOCK_TOKEN)
-            wait_for_restart(hub, 0)
+            wait_for_restart(hub, 1)
             print("ok   the hub restarts itself when the ConfigMap changes")
             docker("exec", hub, *wait)
             print(docker("exec", fakes, "python3", "-B", "/work/driver.py", "airlock"), end="")

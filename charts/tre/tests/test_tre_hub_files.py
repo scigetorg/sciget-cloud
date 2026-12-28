@@ -923,6 +923,53 @@ class ReaperTest(unittest.IsolatedAsyncioTestCase):
                 self.reaper.restart_on_new_config()
             kill.assert_called_once_with(tre_reaper.os.getpid(), signal.SIGTERM)
 
+    def mount(self, files):
+        """Mount `files` as the kubelet does: a new directory, then one rename of the symlink to it."""
+        version = pathlib.Path(tempfile.mkdtemp(prefix="..", dir=self.directory))
+        for name, text in files.items():
+            (version / name).write_text(text)
+            if not (self.directory / name).is_symlink():
+                (self.directory / name).unlink(missing_ok=True)
+                (self.directory / name).symlink_to(f"..data/{name}")
+        (self.directory / "..data_tmp").symlink_to(version.name)
+        (self.directory / "..data_tmp").replace(self.directory / "..data")
+
+    def test_the_hub_restarts_when_any_file_of_its_config_map_changes(self):
+        """Its code too. The chart cannot put a checksum of it on the pod, so nothing else restarts the hub."""
+        for airlock in ({}, {"airlock": AIRLOCK}):
+            files = next(
+                m["data"] for m in render(VALID_VALUES | airlock)
+                if (m["kind"], m["metadata"]["name"]) == ("ConfigMap", "tre-hub")
+            )  # fmt: skip
+            self.assertLessEqual({"config.json", "tre_hub.py", "tre_spawner.py", "tre_db.py", "tre_reaper.py"}, set(files))
+            self.mount(files)
+            self.reaper.loaded_digest = tre_reaper.directory_digest(self.directory)
+            for name in files:
+                with self.subTest(name, airlock=bool(airlock)), mock.patch.object(tre_reaper.os, "kill") as kill:
+                    self.mount(files)
+                    self.reaper.restart_on_new_config()
+                    kill.assert_not_called()
+                    self.mount(files | {name: files[name] + "\n"})
+                    with self.assertLogs("JupyterHub.tre", logging.WARNING):
+                        self.reaper.restart_on_new_config()
+                    kill.assert_called_once_with(tre_reaper.os.getpid(), signal.SIGTERM)
+
+    async def test_files_that_cannot_be_read_restart_nothing(self):
+        broken = mock.patch.object(pathlib.Path, "read_bytes", side_effect=OSError("Input/output error"))
+        with mock.patch.object(tre_reaper, "WATCH_SECONDS", 0.01), mock.patch.object(tre_reaper.os, "kill") as kill, \
+                self.assertLogs("JupyterHub.tre", logging.WARNING) as logs:  # fmt: skip
+            watcher = asyncio.create_task(self.reaper.watch_forever())
+            with broken:
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(0.05)
+            kill.assert_not_called()
+            self.assertIn("TRE configuration cannot be read, retrying", logs.output[0])
+            # It still watches.
+            (self.directory / "config.json").write_text('{"allowedUsers": []}')
+            await asyncio.sleep(0.05)
+            kill.assert_called_with(tre_reaper.os.getpid(), signal.SIGTERM)
+            watcher.cancel()
+
 
 class Config(dict):
     """Enough of a traitlets Config: sections appear on first use."""
