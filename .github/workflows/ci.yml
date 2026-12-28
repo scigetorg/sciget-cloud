@@ -14,7 +14,7 @@ concurrency:
 jobs:
   validate:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
@@ -88,6 +88,18 @@ jobs:
         run: python3 charts/tre/tests/verify_postgres.py
       - name: Verify the TRE hub, proxy and login
         run: python3 charts/tre/tests/verify_hub.py
+      - name: Verify the frame of the TRE airlock in k3s
+        run: python3 charts/tre/tests/verify_airlock_frame.py
+      - name: Verify the records of the TRE airlock, their backup and a restore
+        run: python3 charts/tre/tests/verify_airlock_records.py
+      - name: Verify the TRE airlock in the database, submissions, loads and runs, and its controller
+        run: python3 charts/tre/tests/verify_airlock_tre_db.py
+      - name: Verify the page of the TRE airlock, its login and its records in two browsers
+        run: python3 charts/tre/tests/verify_airlock_page.py
+      - name: Verify a run of the TRE airlock in k3s, its admission and its two programs
+        run: python3 charts/tre/tests/verify_airlock_job.py
+      - name: Verify the controller of the TRE airlock at work, its crashes and the live tests in k3s
+        run: python3 charts/tre/tests/verify_airlock_controller.py
       - name: Verify Helm renders for all example clusters
         run: |
           for ex in examples/openstack-magnum examples/k3s-generic examples/omop-vre; do

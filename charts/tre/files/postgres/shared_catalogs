@@ -1,0 +1,57 @@
+# Every shared catalog of Postgres 16, with its TOAST table and its indexes. server.sh measures them
+# and reclaim_catalogs.sql cleans them. None is left out, because what a session can write to is hard
+# to tell: a GRANT that grants nothing and one that is refused write too. If one must not be cleaned,
+# write the reason here. It is then still measured, unless only the owner, the hub or the superuser can
+# write to it. verify_postgres.py compares the list with the server. list_catalogs.awk reads it, and
+# needs the last line.
+1213 pg_tablespace
+1214 pg_shdepend
+1232 pg_shdepend_depender_index
+1233 pg_shdepend_reference_index
+1260 pg_authid
+1261 pg_auth_members
+1262 pg_database
+2396 pg_shdescription
+2397 pg_shdescription_o_c_index
+2671 pg_database_datname_index
+2672 pg_database_oid_index
+2676 pg_authid_rolname_index
+2677 pg_authid_oid_index
+2694 pg_auth_members_role_member_index
+2695 pg_auth_members_member_role_index
+2697 pg_tablespace_oid_index
+2698 pg_tablespace_spcname_index
+2846 pg_toast_2396
+2847 pg_toast_2396_index
+2964 pg_db_role_setting
+2965 pg_db_role_setting_databaseid_rol_index
+2966 pg_toast_2964
+2967 pg_toast_2964_index
+3592 pg_shseclabel
+3593 pg_shseclabel_object_index
+4060 pg_toast_3592
+4061 pg_toast_3592_index
+4175 pg_toast_1260
+4176 pg_toast_1260_index
+4177 pg_toast_1262
+4178 pg_toast_1262_index
+4181 pg_toast_6000
+4182 pg_toast_6000_index
+4183 pg_toast_6100
+4184 pg_toast_6100_index
+4185 pg_toast_1213
+4186 pg_toast_1213_index
+6000 pg_replication_origin
+6001 pg_replication_origin_roiident_index
+6002 pg_replication_origin_roname_index
+6100 pg_subscription
+6114 pg_subscription_oid_index
+6115 pg_subscription_subname_index
+6243 pg_parameter_acl
+6244 pg_toast_6243
+6245 pg_toast_6243_index
+6246 pg_parameter_acl_parname_index
+6247 pg_parameter_acl_oid_index
+6302 pg_auth_members_grantor_index
+6303 pg_auth_members_oid_index
+# These are 50 relations.

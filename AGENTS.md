@@ -33,16 +33,19 @@ SOPS-encrypted secrets belong in a separate private fleet repository (e.g.,
     Preserve `OnDelete` strategy on CVMFS nodeplugin and `lxcfs` DaemonSet.
   - `charts/home-nfs`: Keep `cni` gated; fail closed on non-Cilium CNIs unless
     explicit `allowCidrs` are configured.
-- **Keep `charts/tre` sealed.** `docs/tre-hub.md` is its contract:
+- **Keep `charts/tre` sealed.** `docs/tre-hub.md` is its contract, and
+  `docs/tre-airlock.md` for the airlock:
   - Add no option for a feature the contract does not list, and keep the locked
     `jupyterhub.*` digest in `_guards.tpl`. Recompute it only for a reviewed
-    change to those values.
+    change to those values. Nothing of the airlock comes before the unit of its
+    "Order of delivery" that first uses it.
   - Keep every `CiliumNetworkPolicy` row as the contract's Network table has it.
     Only the gate reaches the hub proxy's public port. Only the hub proxy and
     the hub reach a session's port 80. Sessions reach only the TRE database.
   - Keep hub tokens, service-account tokens and `JUPYTERHUB_*` variables out of
     session pods, and the X11 volume read-only in `desktop`.
-  - Keep session pods and `tre-data` out of the Alloy log pipeline.
+  - Keep session pods and all pods of `tre-data`, `tre-airlock` and `tre-run`
+    out of the Alloy log pipeline.
 - **Pin container images by immutable `@sha256:` digest**, especially for
   privileged DaemonSets, init containers, and `charts/argo/Dockerfile`
   downloads.

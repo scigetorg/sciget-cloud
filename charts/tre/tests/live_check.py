@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live check: a deployed TRE hub, seen from outside and from inside a session.
 
-    KUBECONFIG=... python3 charts/tre/tests/live_check.py HOST USER [--slow]
+    KUBECONFIG=... python3 charts/tre/tests/live_check.py HOST USER [--slow] [--airlock OTHER [--page FOLDER [--restore]] [--turn-off]]
 
 HOST is the public host of the hub. USER needs a running session: log in at
 https://HOST/ with a browser first. The script never logs in, mints a token or
@@ -12,20 +12,31 @@ container `desktop` of that session as the researcher could, and uses a shell in
 the database pod `tre-postgres-0` to search the audit log and, with --slow, to
 list the server's processes. What it creates (a file in the workspace, and with
 --slow a process and a file in /tmp) it removes, also after Ctrl-C or SIGTERM.
+With --airlock it does much more: see live_airlock.py, and docs/tre-hub.md, "Check a deployment".
+With --page it is also logged in on the page of the airlock, as the three people whose cookies are in FOLDER:
+see live_page.py.
 
 A check prints `ok` only when it saw what it claims. When it cannot see it, it
-prints FAIL, or SKIP with the reason. When a control fails, such as the probe that
-has to reach the database, the checks that rest on it print no `ok`. A check that
-cannot run ends its section with a FAIL, and the next section runs.
-Exit status: 0 all passed, 1 a check failed, 2 the script could not start.
+prints FAIL; or NOT SHOWN, when another run could show what the contract asks for;
+or SKIP, when this cluster has no such thing, --slow is missing, or a control has
+failed, such as the probe that has to reach the database. A check that cannot run
+ends its section with a FAIL, and the next section runs.
+The result begins with STOPPED when nothing more could be sent safely. It is
+FAILED with a FAIL or with something left TO DO BY HAND, else INCOMPLETE with a
+NOT SHOWN, and else OK, also with a SKIP. Each NOT SHOWN is listed below it.
+Exit status: 2 when the script could not start, 128 and its number after a signal,
+whatever was found until then, and else 0 for OK alone and 1 for FAILED and
+INCOMPLETE. `conclude` is the only place that decides it.
 
 The file has these parts, in this order: the contract, the programs that run in
 the cluster, reporting, kubectl and parsing, what the network sweep tries, the
 network policies, the configuration of Alloy, the session and the logs, the
 checks, and main().
-Contract: docs/tre-hub.md, "Tests".
+Contract: docs/tre-hub.md, "Tests", and with the airlock on all of
+docs/tre-airlock.md, "Live tests".
 """
 import argparse
+import base64
 import collections
 import configparser
 import contextlib
@@ -33,7 +44,9 @@ import datetime
 import hashlib
 import http.client
 import ipaddress
+import itertools
 import json
+import pathlib
 import posixpath
 import re
 import secrets
@@ -55,6 +68,10 @@ USERNAME = "hub.jupyter.org/username"
 X11 = "/tmp/.X11-unix"
 DENIED = "42501"  # insufficient_privilege
 CANCELED = "57014"  # query_canceled
+USED_UP = "2200H"  # sequence_generator_limit_exceeded
+# docs/tre-airlock.md: attempts to submit between two resets of the budget, and how long a test waits for one.
+BUDGET = 100
+BUDGET_IS_BACK = 120
 # The hub looks at the statements each minute, and a pass can be late.
 CANCEL_GRACE = 120
 # The hub issues the role before it creates the pod, and clocks differ.
@@ -79,6 +96,8 @@ GATE = {"app": "tre-gate"}
 DATABASE = {"app": "tre-postgres"}
 DATABASE_PORT = 5432
 LOAD_JOB = {"app": "tre-load-job"}
+AIRLOCK = {NAMESPACE: "tre-airlock", "app": "airlock-controller"}
+PAGE = {NAMESPACE: "tre-airlock", "app": "airlock-web"}
 SOLVER = {"acme.cert-manager.io/http01-solver": "true"}
 
 # Ports that only a privileged process can bind, on both families.
@@ -478,6 +497,32 @@ SELECT json_build_object(
     WHEN relkind = 'S' THEN has_sequence_privilege(oid, 'USAGE, UPDATE') END))
 '''.strip()
 
+# Every right that the role holds in the schema of the airlock, by itself or through a group. It uses none of them.
+AIRLOCK_RIGHTS = """
+WITH things AS (SELECT oid, relname, relkind FROM pg_class WHERE relnamespace = to_regnamespace('airlock')),
+held AS (
+  SELECT 'schema' AS thing, p FROM unnest(ARRAY['USAGE', 'CREATE', 'USAGE WITH GRANT OPTION']) p WHERE has_schema_privilege('airlock', p)
+  UNION ALL SELECT relname, p FROM things, unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) p
+    WHERE CASE WHEN relkind IN ('r', 'p', 'v', 'm', 'f') THEN has_table_privilege(oid, p) END
+  UNION ALL SELECT relname || '.' || attname, p FROM things JOIN pg_attribute ON attrelid = oid,
+    unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES', 'INSERT WITH GRANT OPTION']) p
+    WHERE CASE WHEN relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT attisdropped THEN has_column_privilege(oid, attnum, p) END
+  UNION ALL SELECT relname, p FROM things, unnest(ARRAY['USAGE', 'SELECT', 'UPDATE']) p WHERE CASE relkind WHEN 'S' THEN has_sequence_privilege(oid, p) END
+  UNION ALL SELECT proname, 'EXECUTE' FROM pg_proc WHERE pronamespace = to_regnamespace('airlock') AND has_function_privilege(oid, 'EXECUTE'))
+SELECT json_agg(thing || ' ' || p) FROM held
+""".strip()
+# docs/tre-airlock.md, "The table". The identity column is not among them.
+SUBMITTER_RIGHTS = {"schema USAGE", *(f"submission.{column} INSERT" for column in ("entrypoint", "purpose", "code"))}
+
+# Every other role that this login is in or can become, directly or through others. A right that it has only after SET ROLE
+# is in no answer of the query above, and with ADMIN it could give itself the way there. So all three are asked for.
+ROLES_IN_REACH = """
+SELECT json_agg(rolname || ' ' || p) FROM pg_roles, unnest(ARRAY['MEMBER', 'SET', 'MEMBER WITH ADMIN OPTION']) p
+WHERE rolname <> current_user AND pg_has_role(oid, p)
+""".strip()
+# docs/tre-hub.md, "Data access and audit": the two groups of a session, and SET ROLE to neither.
+SUBMITTER_ROLES = {"tre_reader MEMBER", "tre_submitter MEMBER"}
+
 
 # ------------------------------------------------------------------- Reporting
 
@@ -490,6 +535,48 @@ class NoConnection(Exception):
     """Nothing answered a request for a connection, which can be the network of this machine."""
 
 
+class Unsafe(Exception):
+    """A check failed that everything after it relies on. No section catches it: `main` ends with it.
+
+    These are the checks of this kind. Each says that what these tests send from then on, which is programs and in test 6
+    the login of a live session, could be read, changed or sent on by somebody who must not:
+
+    - test 3: a session that submits, which are both with --airlock, has a right in the schema `airlock` that it must not
+      have, or is in another role than its two groups or can become one, or something works, or cannot be seen to be
+      refused, that must be refused. Then it may read or change the
+      programs of others. Or the login of the second one is not that of its user, on the same database. Then none of this
+      says anything about what is sent as that user.
+    - tests 2 and 4: a session or a run reaches something else than its database, or a name resolves in a run. Then a program can send
+      on what it has.
+    - test 5: the audit log has another role or another address for a run or a session than its own, or the controller found one
+      for a run whose login these tests did not use. Then the evidence shows nothing, and somebody else may have a login.
+    - test 6: a wrong password for the role of a run is not seen to be refused. Then its login is no protection.
+    - test 7: something of a run is in the log of its container, in an event or in the log store, or the log of the page or of
+      the Ingress has a login or a form token. Then each request after that would write down one more.
+    - with --page: a view that the page opened is not on record for the export and the person that asked for it. Then a
+      decision with it could be about the export of somebody else.
+    - with --page: the hub or the page has another host in its configuration than these tests know. It is looked at before each
+      request with a login, also the first one, which would otherwise go to that host.
+    - with --page: the page told somebody what they must not see, in any of its answers, or an export that does not exist for them
+      yet, or not what the contract says of it. No later answer takes that back. This includes each file that is not, byte for byte and with its
+      name, one that these tests approved, or that anybody but its requester gets, or that somebody gets before the full hour or after the withdrawal.
+
+    The others are not, for one of these reasons:
+
+    - before the programs (`main`), each failure keeps the tests of --airlock from beginning at all, whatever it is. What
+      follows it there sends nothing that is worth a secret: undone inserts of `SELECT 1`, and a file with a random name;
+    - a control that failed (a probe, a login, a statement that should work) shows nothing about the airlock;
+    - how a run ends, and tests 8, 14 and 16. Such a failure does not stop what is submitted: the other
+      files of test 8 follow, and the run that prints, whose own login is used from a session. Only the sections that disrupt the hub or
+      approve something are left out: none of them begins after a check that failed. The exception is one that says what the cluster
+      lacks, and nothing about the airlock (`lacks` in live_airlock.Said): a log store, or a run on the node that test 5 needs;
+    - what else is in tests 9 to 11, 13 and 20 and in these two logs: it says who can read or decide on what is in review. A program that had a
+      login in it never gets there, and these tests approve only two outputs of their own, a count by year and a constant;
+    - tests 1 and 12: a refusal with another status, or one that left a delivery. What a file has in it is searched in each answer, as above;
+    - tests 15 and 17 to 19: within them, each step that disrupts something looks first whether a check has failed.
+    """
+
+
 class Report:
     """Prints a line for each check as it runs, and counts."""
 
@@ -498,15 +585,22 @@ class Report:
         self.failures = []
         self.manual = 0
         self.skipped = 0
-        self.secret = None  # Never printed, whatever a program answers.
+        self.not_shown = []  # What the contract asks for, and this run did not show. No check failed.
+        self.secrets = set()  # Never printed, whatever a program answers.
+        self.left_behind = []
+        self.reminders = []  # What the operator has to know at the end, and that no check failed for.
+        self.stops = []  # The checks after which nothing more was sent.
 
     def _print(self, line):
-        print(line.replace(self.secret, "[password]") if self.secret else line, flush=True)
+        for secret in self.secrets:
+            line = line.replace(secret, "[password]")
+        print(line, flush=True)
 
-    def check(self, what, condition, detail="", unless=""):
+    def check(self, what, condition, detail="", unless="", unsafe=False):
         """Returns whether it passed.
 
         `unless` says why a good result would prove nothing here. A bad one is a failure all the same.
+        `unsafe`: when it fails, nothing more may be sent (`Unsafe`).
         """
         if condition and unless:
             self.skip(what, unless)
@@ -516,21 +610,44 @@ class Report:
         else:
             self.failures.append(what)
             self._print(f"FAIL {what}" + (f": {detail}" if detail != "" else ""))
+            if unsafe:
+                self.stop(what)
         return bool(condition and not unless)
+
+    def stop(self, what):
+        """After this failure nothing more is sent. What was changed is undone on the way out."""
+        self.stops.append(what)
+        raise Unsafe(what)
 
     def skip(self, what, reason="not in this cluster"):
         self.skipped += 1
         self._print(f"SKIP ({reason}): {what}")
 
+    def leave_unseen(self, what, why):
+        """The contract asks for this, and this run does not show it, though another one could. It is no failure of what is tested, and it does not pass."""
+        self.not_shown.append(what)
+        self._print(f"NOT SHOWN ({why}): {what}")
+
     def leave(self, what, where):
         self.manual += 1
         self._print(f"SKIP (manual): {what} (docs/tre-hub.md, {where})")
+
+    def leave_behind(self, what):
+        """What a test changed or stopped in, and what an operator has to do about it now. At once, and in the last lines of all."""
+        self.left_behind.append(what)
+        self._print(f"TO DO BY HAND: {what}")
+
+    def remind(self, what):
+        """It says nothing about what was tested, and changes no result. Among the last lines."""
+        self.reminders.append(what)
 
     @contextlib.contextmanager
     def trying(self, what):
         """A check that cannot run is a failure, and the ones after it still run."""
         try:
             yield
+        except Unsafe:
+            raise
         except Exception as error:  # noqa: BLE001
             self.check(what, False, f"could not check: {type(error).__name__}: {error}")
 
@@ -540,17 +657,28 @@ class Report:
         with self.trying(f"all checks of this section ran ({title})"):
             yield
 
-    def finish(self):
-        """Print the result and return the exit status."""
+    def finish(self, number=0):
+        """Print the result and return the exit status. `number`: of the signal that ended the checks. It goes before everything else, as it does for a shell."""
         total = self.passed + len(self.failures)
-        if self.failures:
+        for what in self.stops:
+            self._print(f"STOPPED, and nothing more was sent, because this is not so: {what}")
+        if self.failures or self.left_behind:
             self._print(f"\nFAILED: {len(self.failures)} of {total} checks")
             for what in self.failures:
                 self._print(f"  {what}")
+        elif self.not_shown:
+            self._print(f"\nINCOMPLETE: no check failed and {self.passed} passed, but not all that was to be shown was shown:")
         else:
             self._print(f"\nOK: all {total} checks passed. {self.manual} are left to do by hand, marked SKIP (manual)."
                         f" {self.skipped} others did not run, marked SKIP with the reason.")  # fmt: skip
-        return 1 if self.failures else 0
+        for what in self.not_shown:
+            self._print(f"  not shown: {what}")
+        for what in self.reminders:
+            self._print(f"NOTE: {what}")
+        # Last, because a terminal shows the end.
+        for what in self.left_behind:
+            self._print(f"TO DO BY HAND: {what}")
+        return 128 + number if number else 1 if self.failures or self.left_behind or self.not_shown else 0
 
 
 # --------------------------------------------------------- kubectl and parsing
@@ -580,7 +708,8 @@ def probe_answer(status, out, error):
     try:
         return json.loads(out)
     except ValueError:
-        raise CannotCheck(f"the probe in the session printed no JSON but {out[:200]!r}") from None
+        # Not what it is: a part of an answer can be a part of what somebody submitted.
+        raise CannotCheck(f"the probe in the session printed no JSON but {len(out)} characters") from None
 
 
 def was_blocked(outcome):
@@ -773,11 +902,12 @@ def identity_providers(config):
     return list(dict.fromkeys(found))
 
 
-def expected_policies(controller, providers, identity):
+def expected_policies(controller, providers, identity, airlock=None):
     """{namespace: {name: spec}}, the Network table of docs/tre-hub.md as charts/tre writes it.
 
-    `controller` is the namespace of the ingress controller, and `identity` the
-    labels of the identity provider's pods when it is in the cluster.
+    `controller` is the namespace of the ingress controller, `identity` the labels of
+    the identity provider's pods when it is in the cluster, and `airlock` whether the
+    airlock is on.
     """
     traefik = {NAMESPACE: controller, "app.kubernetes.io/name": "traefik"}
     database = {NAMESPACE: "tre-data"} | DATABASE
@@ -807,7 +937,7 @@ def expected_policies(controller, providers, identity):
             "hub-proxy": policy(PROXY, ingress=[admits("fromEndpoints", [GATE], ["8000"]),
                                                 admits("fromEndpoints", [HUB], ["8001"])],
                                 egress=[admits("toEndpoints", [HUB], ["8081"]), admits("toEndpoints", [SESSION_LABELS], ["80"])]),
-            "hub": policy(HUB, ingress=[admits("fromEndpoints", [PROXY, GATE], ["8081"])],
+            "hub": policy(HUB, ingress=[admits("fromEndpoints", [PROXY, GATE, *([PAGE] if airlock else [])], ["8081"])],
                           egress=[admits("toEntities", ["kube-apiserver"], ["443", "6443"]),
                                   admits("toEndpoints", [PROXY], ["8001"]), admits("toEndpoints", [SESSION_LABELS], ["80"]),
                                   admits("toEndpoints", [database], ["5432"]), *login, dns(*dict.fromkeys(outside))]),
@@ -816,7 +946,7 @@ def expected_policies(controller, providers, identity):
         "tre-data": {
             "default-deny": deny,
             "postgres": policy(DATABASE, ingress=[admits("fromEndpoints", [
-                {NAMESPACE: "tre"} | SESSION_LABELS, {NAMESPACE: "tre"} | HUB, LOAD_JOB], ["5432"])]),
+                {NAMESPACE: "tre"} | SESSION_LABELS, {NAMESPACE: "tre"} | HUB, LOAD_JOB, *([AIRLOCK, {NAMESPACE: "tre-run"}] if airlock else [])], ["5432"])]),
             "load-job": policy(LOAD_JOB, egress=[admits("toEndpoints", [DATABASE], ["5432"])]),
         },
     }  # fmt: skip
@@ -955,7 +1085,7 @@ discovery.relabel "pods" {
     action = "drop"
     source_labels = ["__meta_kubernetes_namespace", "__meta_kubernetes_pod_label_component"]
     separator = ";"
-    regex = "tre-data;.*|tre;singleuser-server"
+    regex = "tre-data;.*|tre-airlock;.*|tre-run;.*|tre;singleuser-server"
   }
 }
 discovery.kubernetes "pods" { role = "pod" }
@@ -965,7 +1095,7 @@ loki.relabel "kubernetes" {
   rule {
     action = "drop"
     source_labels = ["namespace"]
-    regex = "tre|tre-data"
+    regex = "tre|tre-data|tre-airlock|tre-run"
   }
 }
 loki.source.file "auditd" { targets = [{__path__="/var/log/audit/audit.log"}] forward_to }
@@ -1169,9 +1299,9 @@ class Session:
         return self.run(SQL, [{"sql": s, "env": env, "rollback": rollback, "semicolon": semicolon} for s in statements])
 
 
-def in_database_pod(script, *args, stdin=None):
+def in_database_pod(script, *args, stdin=None, timeout=600):
     return kubectl("-n", "tre-data", "exec", "-i", "tre-postgres-0", "-c", "postgres", "--", "sh", "-c", script, "sh",
-                   *args, stdin=stdin, timeout=600, check=False)  # fmt: skip
+                   *args, stdin=stdin, timeout=timeout, check=False)  # fmt: skip
 
 
 def audit_search(texts, since):
@@ -1190,15 +1320,16 @@ def audit_search(texts, since):
     return files, counts
 
 
-def audit_log_of(marker):
-    """The records with the marker, from the files of the last hour."""
+def audit_log_of(marker, since=None, timeout=600):
+    """The records with the marker, from the files that were written to since then, or in the last hour."""
+    since = since or datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)
     done = in_database_pod(
-        f'find {AUDIT} -name "*.log" -mmin -60 -exec awk -v marker="$1" '
+        f'find {AUDIT} -name "*.log" -newermt "$2" -exec awk -v marker="$1" '
         """'/^time=/ { if (hit) printf "%s", record; record = ""; hit = 0 }
             { record = record $0 "\\n" } index($0, marker) { hit = 1 } END { if (hit) printf "%s", record }' {} +""",
-        marker)  # fmt: skip
+        marker, since.strftime("%Y-%m-%dT%H:%M:%SZ"), timeout=timeout)  # fmt: skip
     if done.returncode:
-        raise CannotCheck(f"the audit log cannot be read: {done.stderr.strip()}")
+        raise CannotCheck(f"the audit log cannot be read: status {done.returncode}")
     return audit_records(done.stdout)
 
 
@@ -1277,9 +1408,12 @@ class Outside:
         self.host = host
         self.context = ssl.create_default_context()
 
+    def connection(self, plain=False):
+        return http.client.HTTPConnection(self.host, timeout=20) if plain else http.client.HTTPSConnection(self.host, timeout=20, context=self.context)
+
     def certificate_days(self):
         """Days until the certificate ends. Raises when it is not valid for the host."""
-        connection = http.client.HTTPSConnection(self.host, timeout=20, context=self.context)
+        connection = self.connection()
         try:
             connection.connect()
             return int(ssl.cert_time_to_seconds(connection.sock.getpeercert()["notAfter"]) - time.time()) // 86400
@@ -1289,10 +1423,18 @@ class Outside:
         finally:
             connection.close()
 
+    def certificate(self):
+        """The certificate that the host serves, in DER."""
+        connection = self.connection()
+        try:
+            connection.connect()
+            return connection.sock.getpeercert(binary_form=True)
+        finally:
+            connection.close()
+
     def ask(self, path, method="GET", headers=None, plain=False):
         """(status, Location)"""
-        connection = (http.client.HTTPConnection(self.host, timeout=20) if plain
-                      else http.client.HTTPSConnection(self.host, timeout=20, context=self.context))  # fmt: skip
+        connection = self.connection(plain)
         try:
             try:
                 connection.connect()
@@ -1305,9 +1447,17 @@ class Outside:
             connection.close()
 
 
-def check_plain_http(report, outside, paths):
+def check_certificate(report, outside, of=""):
+    try:
+        days = outside.certificate_days()
+        report.check(f"the certificate{of} is valid, for {days} more days", True)
+    except ssl.SSLCertVerificationError as error:
+        report.check(f"the certificate{of} is valid", False, error.verify_message)
+
+
+def check_plain_http(report, outside, paths, what="plain HTTP serves nothing, neither the login nor the session"):
     """Each path over HTTP: not found, a redirect to HTTPS on this host, or a closed port."""
-    what, served, silent = "plain HTTP serves nothing, neither the login nor the session", {}, ""
+    served, silent = {}, ""
     with report.trying(what):
         for path in paths:
             try:
@@ -1325,11 +1475,7 @@ def check_plain_http(report, outside, paths):
 
 def check_gate(report, host, user):
     outside = Outside(host)
-    try:
-        days = outside.certificate_days()
-        report.check(f"the certificate is valid, for {days} more days", True)
-    except ssl.SSLCertVerificationError as error:
-        report.check("the certificate is valid", False, error.verify_message)
+    check_certificate(report, outside)
 
     site = f"https://{host}"
     url, way = f"{site}/", []
@@ -1364,6 +1510,72 @@ def check_gate(report, host, user):
     report.check(f"a stranger is refused all {len(ROUTES)} file, print and control routes of the stream", not served, served)
 
 
+ENFORCE = "pod-security.kubernetes.io/enforce"
+
+
+def label_since(thing, label):
+    """Since when this object has had this label as it is now, at the latest, or None.
+
+    The API server writes down who set which field, and when that writer last changed one of its fields. A writer whose value
+    another one changed is no longer in the list for that field. So the time can be too late, and never too early.
+    """
+    times = [entry["time"] for entry in thing["metadata"].get("managedFields") or []
+             if entry.get("time") and f"f:{label}" in (((entry.get("fieldsV1") or {}).get("f:metadata") or {}).get("f:labels") or {})]  # fmt: skip
+    return min(map(timestamp, times), default=None)
+
+
+def first_certificate(chain):
+    """The first one of a chain in PEM, in DER."""
+    begin, end = "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----"
+    found = re.search(f"{begin}.*?{end}", chain, re.S)
+    return ssl.PEM_cert_to_DER_cert(found[0]) if found else None
+
+
+def check_issued_while_restricted(report, outside):
+    """Test 20 of docs/tre-airlock.md. A label of today and a certificate that is ready do not say which of them came first."""
+    what = "cert-manager issued the certificate that the page serves while its namespace enforced `restricted`"
+    namespace = get("namespaces", "tre-airlock", "--show-managed-fields")
+    status = get("certificates.cert-manager.io", "airlock-web-tls", "-n", "tre-airlock").get("status") or {}
+    ready, enforced = [c["status"] for c in status.get("conditions") or [] if c["type"] == "Ready"], (namespace["metadata"].get("labels") or {}).get(ENFORCE)
+    if not report.check("the certificate of the page is ready, and its namespace enforces `restricted` now", ready == ["True"] and enforced == "restricted",
+                        f"Ready: {ready}, enforced: {enforced}"):  # fmt: skip
+        return
+    served = outside.certificate()
+    asked = [timestamp(request["metadata"]["creationTimestamp"]) for request in get("certificaterequests.cert-manager.io", "-n", "tre-airlock")
+             if (chain := (request.get("status") or {}).get("certificate")) and first_certificate(base64.b64decode(chain).decode()) == served]  # fmt: skip
+    since = label_since(namespace, ENFORCE)
+    again = "Renew the certificate airlock-web-tls with cmctl, and run this again"
+    if not asked:
+        report.leave_unseen(what, f"cert-manager has no request with that certificate. {again}")
+    elif since is None:
+        report.leave_unseen(what, "the API server does not say since when the namespace has the label")
+    elif since < min(asked):
+        # The times are whole seconds, so two that are equal do not say which came first.
+        report.check(what, True)
+    else:
+        report.leave_unseen(what, f"it was asked for at {min(asked):%Y-%m-%d %H:%M:%S} UTC, and the label is known to be there only since {since:%Y-%m-%d %H:%M:%S}. {again}")
+
+
+def check_page(report, host, hub):
+    """The page of the airlock as a stranger sees it, and test 20 of docs/tre-airlock.md."""
+    outside, some_id = Outside(host), "00000000-0000-4000-8000-000000000000"
+    check_certificate(report, outside, " of the page")
+    check_issued_while_restricted(report, outside)
+    shown = {}
+    for path in ("/exports", f"/exports/{some_id}", f"/views/{some_id}"):
+        status, location = outside.ask(path)
+        target = redirect(status, location, f"https://{host}{path}")
+        if not (target and on_site(target, hub) and urlsplit(target).path == "/hub/api/oauth2/authorize"):
+            shown[path] = status
+    report.check("the page sends a stranger to the login of the hub, from each of its paths", not shown, shown)
+    taken = {path: status for path in (f"/reviews/{some_id}", *(f"/views/{some_id}/{verdict}" for verdict in ("reject", "approve")), f"/exports/{some_id}/files/1")
+             if (status := outside.ask(path, "POST")[0]) != 403}  # fmt: skip
+    report.check("a stranger is refused a review, a decision and a download", not taken, taken)
+    status, _ = outside.ask(f"/exports/{some_id}/files/1")
+    report.check("no link leads to a download", status == 404, status)
+    check_plain_http(report, outside, ("/", "/exports", "/oauth_callback"), "plain HTTP serves nothing of the page")
+
+
 def check_identity_labels(report, pods, providers, labels):
     """The labels are from the live policy, so ask the Service of the provider whom they have to select.
 
@@ -1391,12 +1603,21 @@ def check_identity_labels(report, pods, providers, labels):
     return all(right)
 
 
+def airlock_controller(ask=None):
+    """The container of the airlock's controller, as its Deployment has it, or None while the airlock is off."""
+    for deployment in (ask or get)("deployments.apps", "-n", "tre-airlock"):
+        if deployment["metadata"]["name"] == "airlock-controller":
+            [container] = deployment["spec"]["template"]["spec"]["containers"]
+            return container
+    return None
+
+
 def check_policies(report, pods, config):
     live = {namespace: {p["metadata"]["name"]: p for p in get("ciliumnetworkpolicies.cilium.io", "-n", namespace)}
             for namespace in POLICIES}  # fmt: skip
     providers, controller = identity_providers(config), ingress_namespace(live["tre"])
     identity = identity_labels(live["tre"], providers)
-    expected = expected_policies(controller, providers, identity)
+    expected = expected_policies(controller, providers, identity, airlock_controller())
 
     # These two are not in the configuration of the hub. They are from the policies
     # that are compared below, so the comparison counts only when they are right.
@@ -1476,7 +1697,7 @@ def check_log_pipeline(report, pods):
     unless = "an Alloy runs with a configuration that was not looked at" if untied else ""
     report.check("a ConfigMap has the configuration of Alloy", configs, "none does")
     for source, text in sorted(configs.items()):
-        what = f"the configuration of Alloy in {'/'.join(source)} drops the logs of sessions and of tre-data, and the events of both"
+        what = f"the configuration of Alloy in {'/'.join(source)} drops the logs of sessions, of tre-data and of the airlock, and the events of all four"
         with report.trying(what):
             different = alloy_differences(text)
             report.check(what, not different, f"cannot tell, compare it with charts/monitoring/values.yaml by hand: {different}",
@@ -1489,7 +1710,7 @@ def check_log_pipeline(report, pods):
         report.check(f"{what} ({running} running)", not untied, untied)
         what = "each running Alloy started after the last change of its configuration"
         if old:
-            report.skip(what, f"not known for {', '.join(old)}; restart them, as in docs/tre-hub.md, Enable the hub, step 2")
+            report.leave_unseen(what, f"not known for {', '.join(old)}; restart them, as in docs/tre-hub.md, Enable the hub, step 2")
         else:
             report.check(what, True, unless=unless)
     check_grafana(report, pods, config_maps)
@@ -1592,6 +1813,13 @@ def cluster_dns(services):
     return found
 
 
+def names_of_the_controller(pods):
+    """The names that the DNS server of the cluster has for a pod without a Service. There is none while the airlock is off."""
+    addresses = [entry["ip"] for pod in pods if (pod["metadata"]["namespace"], (pod["metadata"].get("labels") or {}).get("app")) == ("tre-airlock", "airlock-controller")
+                 for entry in pod["status"].get("podIPs") or []]  # fmt: skip
+    return [f"{re.sub('[.:]', '-', address)}.tre-airlock.pod.cluster.local" for address in sorted(addresses)]
+
+
 def check_network(report, session, host, pods):
     services, slices = get("services", "-A"), get("endpointslices.discovery.k8s.io", "-A")
     control, service, pod = session.database(), set(), set()
@@ -1606,7 +1834,7 @@ def check_network(report, session, host, pods):
     outside = [("1.1.1.1", 53)] + [("2606:4700:4700::1111", 53)] * session.has_ipv6
 
     tcp, udp = sorted(set().union(*groups.values())), [*sorted(resolvers), *outside]
-    names = ["example.org", host, "kubernetes.default.svc.cluster.local", "tre-postgres.tre-data.svc.cluster.local"]
+    names = ["example.org", host, "kubernetes.default.svc.cluster.local", "tre-postgres.tre-data.svc.cluster.local", *names_of_the_controller(pods)]
     wait, parallel = 4, 64
     given = {"tcp": tcp, "dns": udp, "names": names, "database": control, "timeout": wait, "parallel": parallel}
     answer = session.run(NETWORK, given, timeout=180 + 2 * wait * (len(tcp) // parallel + 1))
@@ -1706,10 +1934,14 @@ def check_inside(report, session, marker):
                  f" at 127.0.0.1 and {', '.join(session.addresses)}", not served, served)  # fmt: skip
 
 
+def is_role_of(role, user):
+    """Whether the hub gives a role with this name to a session of this user."""
+    return re.fullmatch(f"tre_s_{hashlib.sha256(user.encode()).hexdigest()[:24]}_[0-9a-f]{{8}}", role)
+
+
 def check_database(report, session, user, limits, marker):
     role = session.variable("PGUSER")
-    expected = f"tre_s_{hashlib.sha256(user.encode()).hexdigest()[:24]}_"
-    report.check("the role is of this session and this user", re.fullmatch(re.escape(expected) + "[0-9a-f]{8}", role), role)
+    report.check("the role is of this session and this user", is_role_of(role, user), role)
 
     person, temp, timeout, lifetime, writable = session.sql(
         "SELECT current_user, count(*) FROM cdm.person", "SHOW temp_file_limit", "SHOW statement_timeout",
@@ -1730,10 +1962,13 @@ def check_database(report, session, user, limits, marker):
         report.check("the role expires with the session", times and deadline
                      and int(times[2]) < int(times[1]) <= deadline + CLOCK_TOLERANCE,
                      f"the role: {lifetime}, the pod: started {start}, may run {seconds} s")  # fmt: skip
-    with report.trying("the role can write to no schema and no table"):
+    with report.trying("the role can write to no schema"):
         rights = json.loads(writable["out"] or "null")
-        report.check("the role can write to no schema and no table", rights and rights["tables"] > 0 and not (
-            rights["database"] or rights["schemas"] or rights["write"]), writable)  # fmt: skip
+        # The one exception, which check_submission looks at. A session from before the airlock was on does not have it.
+        submission = ["airlock.submission"] if airlock_controller() else []
+        report.check("the role can write to no schema and " + ("to no table but airlock.submission" if submission else "no table"),
+                     rights and rights["tables"] > 0 and not (rights["database"] or rights["schemas"]) and rights["write"] == submission,
+                     f"{writable}{'; a session has the right to submit when it was started after the airlock was turned on' * bool(submission)}")  # fmt: skip
 
     # Harmless also where one is let through: no row matches, and all is rolled back.
     refused = {
@@ -1784,6 +2019,148 @@ def check_database(report, session, user, limits, marker):
             report.check(f"the audit log has {what} under the role", {r for r, _ in records} == {role}
                          and any(re.search(record, found) for _, found in records),
                          f"records of its kind: none; roles: {[r for r, _ in records]}")  # fmt: skip
+
+
+INSERTED, SPENT = "inserted", "the budget is used up"
+
+
+def about(answer):
+    """An answer of the session's psql without what it says: a right that the session should not have shows the code of other people."""
+    out, error = answer["out"], answer["error"]
+    return f"status {answer['status']}, SQLSTATE {sql_state(error) or 'none'}, {len(out.splitlines())} lines of output, {len(error.splitlines())} of errors"
+
+
+def try_to_submit(session, statement):
+    """(INSERTED, SPENT or, for anything else, None; the answer). It is rolled back, but it counts for the budget."""
+    [answer] = session.sql(statement)
+    # psql ends with 0 after an error of a statement, and with another status when it could not ask or was killed.
+    if answer["status"] == 0 and not answer["error"]:
+        return INSERTED, answer
+    return SPENT if answer["status"] == 0 and sql_state(answer["error"]) == USED_UP else None, answer
+
+
+def until_the_budget_is_back(session, insert, began):
+    """(whether an insert has worked by the deadline, what it said). Anything but a budget that is used up ends the wait."""
+    while True:
+        time.sleep(5)
+        outcome, answer = try_to_submit(session, insert)
+        seconds = time.monotonic() - began
+        if outcome != SPENT or seconds >= BUDGET_IS_BACK:
+            return outcome == INSERTED and seconds <= BUDGET_IS_BACK, f"after {seconds:.0f} s: {about(answer)}"
+
+
+def check_rights_to_submit(report, session, whose):
+    """What it holds now, and then what it could get by becoming another role."""
+    for what, question, expected in (
+        (f"{whose} may insert three columns of airlock.submission, and has no other right in the schema", AIRLOCK_RIGHTS, SUBMITTER_RIGHTS),
+        (f"{whose} is in its two groups and in no other role, and can become none", ROLES_IN_REACH, SUBMITTER_ROLES),
+    ):
+        [answer] = session.sql(question)
+        with report.trying(what):
+            try:
+                held = set(json.loads(answer["out"] or "null") or ())
+            except (ValueError, TypeError):
+                raise CannotCheck(f"the answer is no list: {about(answer)}") from None
+            report.check(what, answer["status"] == 0 and held == expected,
+                         f"{about(answer)}, {len(held - expected)} too many and {len(expected - held)} too few; a session has the right to submit when it was started after the airlock was turned on",
+                         unsafe=bool(held - expected))  # fmt: skip
+
+
+def check_refusals(report, session, whose, refused):
+    """All of them are sent at once, so each gets its line before this stops."""
+    let = [f"refused: {whose} may not {what}" for what, answer in zip(refused, session.sql(*refused.values()), strict=True)
+           if not report.check(f"refused: {whose} may not {what}", answer["status"] == 0 and sql_state(answer["error"]) == DENIED, about(answer))]  # fmt: skip
+    if let:
+        report.stop(let[0])
+
+
+def check_submission(report, session, marker, user=None, other=None):
+    """Test 3 of docs/tre-airlock.md. Every insert is rolled back, so nothing is submitted, but each counts for the budget.
+
+    `other` is the second session that is to submit programs, that of `user`. What it may do is looked at in the same way before anything is
+    submitted as either of them. The budget is one for all of them. Then nothing here may be skipped: a controller that is gone or drains at
+    this moment is a failure, also when it is back a little later.
+
+    Returns whether each session was asked for all its rights and for everything that must be refused. Only what comes after the last of
+    these says so. Whether the answers were right is in the report.
+    """
+    controller = airlock_controller()
+    drain = [entry.get("value") for entry in (controller or {}).get("env") or [] if entry["name"] == "AIRLOCK_DRAIN"]
+    if other:
+        report.check("the airlock is on and does not drain when both sessions are looked at", controller and drain == ["false"],
+                     "the controller is told something else" if controller else "there is no controller")  # fmt: skip
+    if not controller:
+        if not other:
+            report.skip("the session can submit to the airlock, and nothing else there", "the airlock is off")
+        return False
+    known = report.check("the controller is told once whether to drain", drain in (["true"], ["false"]), f"{len(drain)} times, or to do something else")
+
+    submitters = {"the session": session}
+    if other:
+        submitters["the other session"] = other
+        # What the tests below find is about this login, and what the first session has shown is about this database.
+        report.check("the login of the other session is that of its user, on the same database",
+                     is_role_of(other.variable("PGUSER"), user) and other.variable("PGUSER") != session.variable("PGUSER") and other.database() == session.database(),
+                     f"{other.variable('PGUSER')} at {other.database()}, and the first one at {session.database()}", unsafe=True)  # fmt: skip
+    # First the rights of all of them: with one too many, some of what comes next would change something.
+    for whose, each in submitters.items():
+        check_rights_to_submit(report, each, whose)
+    columns, values = "entrypoint, purpose, code", f"'psql', '{marker}, rolled back', 'SELECT 1'"
+    insert = f"INSERT INTO airlock.submission ({columns}) VALUES ({values})"
+    refused = {
+        "read the submissions": "SELECT count(*) FROM airlock.submission",
+        "read its own": "SELECT code FROM airlock.submission WHERE session_role = current_user",
+        "change one": "UPDATE airlock.submission SET code = code WHERE false",
+        "delete one": "DELETE FROM airlock.submission WHERE false",
+        "lock the table": "LOCK TABLE airlock.submission IN ACCESS SHARE MODE",
+        "read when the budget was set back": "SELECT last_value FROM airlock.budget_reset_at",
+        "create a table in the schema": "CREATE TABLE airlock.tre_live_check (a int)",
+        "become tre_submitter": "SET ROLE tre_submitter",
+    }  # fmt: skip
+    # With a right that the session should not have, these change the budget, and no rollback undoes that.
+    of_the_budget = {
+        "get the id back": f"{insert} RETURNING id",
+        **{f"set {column}": f"INSERT INTO airlock.submission ({columns}, {column}) VALUES ({values}, {value})" for column, value in (
+            ("id", "gen_random_uuid()"), ("session_role", "current_user"), ("submitted_at", "now()"))},
+        "set the budget back": "SELECT airlock.reset_budget()",
+    }  # fmt: skip
+    may_use_the_budget = drain == ["false"]
+    for more in (refused, *[of_the_budget] * may_use_the_budget):
+        for whose, each in submitters.items():
+            check_refusals(report, each, whose, more)
+
+    if not may_use_the_budget:
+        why = "the airlock drains, so nothing sets the budget back" if known else "whether the airlock drains is not known"
+        for whose, what in itertools.product(submitters, of_the_budget):
+            report.leave_unseen(f"refused: {whose} may not {what}", why)
+        report.skip("the session inserts into airlock.submission", why)
+        report.skip("the budget of submissions is used up, and is back within two minutes", why)
+        return False
+    use_up_the_budget(report, session, insert, f"INSERT INTO airlock.submission ({columns}) SELECT {values} FROM generate_series(1, {BUDGET})")
+    return True
+
+
+def use_up_the_budget(report, session, insert, use_up):
+    """What a session may do, as one of them: the budget is that of all sessions together."""
+    outcome, answer = try_to_submit(session, insert)
+    works = outcome == INSERTED
+    if outcome == SPENT:
+        report.skip("the first insert works", "inconclusive: the budget was used up before this check, which now waits for it")
+        works, said = until_the_budget_is_back(session, insert, time.monotonic())
+    else:
+        said = about(answer)
+    if not report.check("the session inserts into airlock.submission", works, said):
+        return
+    for _ in range(3):  # It can be set back between the two.
+        undone, batch = try_to_submit(session, use_up)
+        began = time.monotonic()
+        outcome, answer = try_to_submit(session, insert)
+        if not undone or outcome != INSERTED:
+            break
+    if not report.check("after the budget is used up with undone inserts, the next one fails", undone and outcome == SPENT, f"{about(batch)}, then {about(answer)}"):
+        return
+    works, said = until_the_budget_is_back(session, insert, began)
+    report.check(f"and it works again within two minutes ({time.monotonic() - began:.0f} s)", works, said)
 
 
 def check_password(report, session, user):
@@ -1914,6 +2291,60 @@ def check_time_limit(report, session, limits, marker):
                  f"no line in 10 minutes like {line!r}")  # fmt: skip
 
 
+def before_the_airlock(report, session, args, pods, page):
+    """(the airlock, the sessions of both people, the people on the page or None) for the tests of docs/tre-airlock.md that run programs, or None when they may not begin.
+
+    `page` is its host. Nothing is changed before this.
+    """
+    import live_airlock  # It needs what is above, which is __main__ here.
+    import live_page
+
+    with report.section("The state before anything is changed"):
+        pod = find_session(pods, args.airlock)
+        if not report.check("the other user has a running session too", session and pod, f"start one as {args.airlock}, and run this again"):
+            return None
+        if not report.check("the airlock is on", airlock_controller()):
+            return None
+        other = Session(pod)
+        report.secrets.add(other.variable("PGPASSWORD"))
+        airlock, sessions, people = live_airlock.Airlock(), {args.user: session, args.airlock: other}, None
+        if not live_airlock.check_state(report, airlock, sessions, args.turn_off, bool(args.page)):
+            return None
+        if args.page:
+            cookies = live_page.cookies_in(args.page)
+            report.secrets.update(cookies.values())
+            people = live_page.People(page, args.host, cookies, args.user, args.airlock)
+            if not people.check_logins(report, airlock):
+                return None
+        return airlock, sessions, people
+    return None
+
+
+def still_ready(report, prepared):
+    """Before the first check that uses up something that others share."""
+    if prepared:
+        import live_airlock
+
+        airlock, sessions, _ = prepared
+        live_airlock.still_ready(report, airlock, sessions)
+
+
+def run_airlock(report, args, looked_at, airlock, sessions, people):
+    """They come last: one of them ends the connections of every session. And only when all before them is as it should be.
+
+    `looked_at`: whether `check_submission` came to its end with both sessions. That something was not asked is no failure by itself.
+    """
+    import live_airlock
+
+    if not looked_at:
+        report.check("what both sessions may do was looked at before a program is submitted", False)
+    if report.failures:
+        report.skip("the tests of --airlock that run programs", "a check before them failed, so nothing is submitted")
+        return
+    with report.section("The airlock runs programs"):
+        live_airlock.check_airlock(report, airlock, sessions, args.host, args.turn_off, people, args.restore)
+
+
 def attempt(step):
     """Take a step of a cleanup, up to three times, as a connection to the cluster can be lost. Returns why it failed."""
     for pause in (2, 5, None):
@@ -1928,12 +2359,20 @@ def attempt(step):
 # ----------------------------------------------------------------------- main()
 
 
+class Signalled(SystemExit):
+    """One of SIGNALS came. `main` says what was found until then."""
+
+    def __init__(self, number):
+        super().__init__(128 + number)
+        self.number = number
+
+
 def exit_on_signals():
     """End as after an error, with what the script started cleaned up. A second signal does not disturb that."""
     def stop(number, _):
         for each in SIGNALS:
             signal.signal(each, signal.SIG_IGN)
-        sys.exit(128 + number)
+        raise Signalled(number)
 
     for each in SIGNALS:
         if signal.getsignal(each) != signal.SIG_IGN:  # As nohup leaves SIGHUP.
@@ -1945,7 +2384,22 @@ def main():
     parser.add_argument("host", help="public host of the TRE hub")
     parser.add_argument("user", help="name of a user whose session runs now")
     parser.add_argument("--slow", action="store_true", help="also wait for the hub to cancel a statement past the limit (half an hour)")
+    parser.add_argument("--airlock", metavar="OTHER", help="also run programs in the airlock, as USER and as this other user, whose session runs"
+                        " too. This deletes pods of the airlock, drains a node of one run and RESTARTS THE TRE DATABASE, which ends all sessions, also theirs. Nobody else may work then, and the"
+                        " data must be synthetic. It uses 9 of the 10 exports that USER has in 24 hours, and 9 of those of OTHER")  # fmt: skip
+    parser.add_argument("--page", metavar="FOLDER", type=pathlib.Path, help="with --airlock: also read, approve, download, withdraw and reject exports on the page of the airlock, only those of these tests. FOLDER has the files"
+                        " requester, reviewer and reviewer2, each with the value of the cookie __Host-service-tre-airlock of a browser in which USER, OTHER and"
+                        " a second reviewer are logged in on the page. It waits several times, each time for a certain part of an hour or for the next one and for up to an hour, and asks you to log the second reviewer out, for which it waits up to an hour too. It uses all 10 exports of USER")  # fmt: skip
+    parser.add_argument("--turn-off", action="store_true", help="with --airlock: also watch you turn the airlock off during a run, and on again. Only on an installation"
+                        " of its own whose state is synthetic and disposable. You start the session of OTHER again and do four syncs, a restart and a backup, when the script says so. It uses all 10 exports of OTHER, and"
+                        " with --page one of them stays approved, unless --restore voids it")  # fmt: skip
+    parser.add_argument("--restore", action="store_true", help="with --page: also watch you restore the newest backup of the airlock's records. Only on an installation of its own whose"
+                        " state is synthetic and disposable: THIS VOIDS EVERY APPROVAL. You do each step, when the script says so")  # fmt: skip
     args = parser.parse_args()
+    if (args.turn_off or args.page) and not args.airlock or args.airlock == args.user:
+        parser.error("--airlock needs another user than USER, and --page and --turn-off need --airlock")
+    if args.restore and not args.page:
+        parser.error("--restore needs --page, because it is about an approval")
     if not shutil.which("kubectl"):
         parser.exit(2, "kubectl is not installed\n")
     try:
@@ -1957,17 +2411,85 @@ def main():
         parser.exit(2, f"The TRE hub of this cluster is at {config['domain']}, not at {args.host}\n")
 
     report, marker = Report(), f"tre-live-check-{secrets.token_hex(8)}"
-    limits = config["session"]["database"]
     pod, session = find_session(pods, args.user), None
     report.check("the user has a running session", pod, f"start one: log in at https://{args.host}/ as {args.user},"
                  " wait for the desktop, and run this again")  # fmt: skip
     if pod:
         with report.trying("the session pod has what the checks need"):
             session = Session(pod)
-            report.secret = session.env.get("PGPASSWORD")
+            report.secrets |= {session.env["PGPASSWORD"]} if session.env.get("PGPASSWORD") else set()
+
+    page = (config.get("airlock") or {}).get("domain")
+    is_on, ended, number = True, "", 0
+    try:
+        is_on = is_the_airlock_on(report, page)
+        prepared = before_the_airlock(report, session, args, pods, page) if args.airlock else None
+        if args.airlock and not prepared:
+            ended = "Nothing was changed, and no other check ran: the state is not the one that the tests of --airlock need. The failed checks above say why."
+        else:
+            run_checks(report, args, session, prepared, config, pods, marker, page)
+    except Unsafe:
+        ended = "The checks end here."
+    except Signalled as end:
+        ended, number = "The checks end here: they were stopped.", end.number
+    return conclude(report, args, is_on, ended, number)
+
+
+def is_the_airlock_on(report, page):
+    """Whether there is an airlock to check. Its controller runs only while it is on, and only then the hub has the host of its page.
+
+    When they disagree something is wrong, and what the airlock needs is asked for all the same.
+    """
+    what, is_on = "the hub has a page of the airlock when the controller of the airlock is there, and only then", True
+    with report.trying(what):
+        controller = airlock_controller()
+        is_on = bool(controller or page)
+        report.check(what, bool(controller) == bool(page), "there is no page in the configuration of the hub" if controller else "there is no controller")
+    return is_on
+
+
+DISPOSABLE = "only on an installation of its own whose state is synthetic and disposable"
+
+
+def conclude(report, args, is_on, ended="", number=0):
+    """What the options left out, the result, and the exit status. Every run that began gets here, and only here, whatever ended it.
+
+    `ended`: why the checks did not come to their end, or nothing. `number`: of the signal that ended them. docs/tre-hub.md, "Check a deployment", has the same table.
+    """
+    print(f"\n{ended or 'Left to do by hand'}")
+    if ended:
+        # A signal is no failed check by itself, and neither is an end for which nobody gave a reason.
+        if number or not report.failures:
+            report.check("the checks ran to their end", False)
+        return report.finish(number)
+    if not args.slow:
+        report.skip("a statement past the limit is cancelled (docs/tre-hub.md, test 6)", "run with --slow")
+    if is_on and not args.airlock:
+        report.leave_unseen("what a run and its logs may show and reach (docs/tre-airlock.md, tests 2, 4 to 8 and 14 to 17)", "run with --airlock and --page")
+    if is_on and not args.page:
+        report.leave_unseen("what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 1 and 9 to 13)", "run with --airlock and --page")
+    if is_on and not args.restore:
+        report.leave_unseen("the newest backup restored, and no old approval good after it (docs/tre-airlock.md, test 18)", f"run with --airlock, --page and --restore, {DISPOSABLE}")
+    if is_on and not args.turn_off:
+        report.leave_unseen("the airlock turned off during a run, and on again (docs/tre-airlock.md, test 19)", f"run with --airlock and --turn-off, {DISPOSABLE}")
+    for where, what in MANUAL:
+        report.leave(what, where)
+    return report.finish()
+
+
+def run_checks(report, args, session, prepared, config, pods, marker, page):
+    """All of them, in their order. Ends early with Unsafe, or with a signal."""
+    limits, looked_at = config["session"]["database"], []
+
+    def test_3():
+        still_ready(report, prepared)
+        looked_at.append(check_submission(report, session, marker, args.airlock, prepared[1][args.airlock] if prepared else None))
 
     with report.section("Gate and login (test 1)"):
         check_gate(report, args.host, args.user)
+    if page:
+        with report.section("The page of the airlock (test 20 of docs/tre-airlock.md)"):
+            check_page(report, page, args.host)
     with report.section("Network policies and images"):
         check_deployment(report, pods, config)
     with report.section("Log pipeline"):
@@ -1976,6 +2498,7 @@ def main():
         "Network from inside the session (tests 2 and 3)": lambda: check_network(report, session, args.host, pods),
         "Credentials, stream and routes (tests 3, 4 and 5)": lambda: check_inside(report, session, marker),
         "Database (test 6)": lambda: check_database(report, session, args.user, limits, marker),
+        "Submission to the airlock (test 3 of docs/tre-airlock.md)": test_3,
         "The password in the logs (test 6)": lambda: check_password(report, session, args.user),
         "Workspace (test 8)": lambda: check_storage(report, session, args.user, config["storageClassName"], marker),
         "Statement limit (test 6)": lambda: check_time_limit(report, session, limits, marker),
@@ -1989,14 +2512,12 @@ def main():
         else:
             report.skip(title, "no session")
 
-    print("\nLeft to do by hand")
-    if not args.slow:
-        report.skip("a statement past the limit is cancelled (docs/tre-hub.md, test 6)", "run with --slow")
-    for where, what in MANUAL:
-        report.leave(what, where)
-    return report.finish()
+    if prepared:
+        run_airlock(report, args, looked_at == [True], *prepared)
 
 
 if __name__ == "__main__":
+    # live_airlock.py imports this file by its name. It has to get this one, or an exception of one would be none of the other.
+    sys.modules["live_check"] = sys.modules["__main__"]
     exit_on_signals()
     sys.exit(main())

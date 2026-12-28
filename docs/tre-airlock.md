@@ -73,7 +73,8 @@ No image is built for the airlock, and the session image does not change. Every
 image is named by digest.
 
 - The controller, the page and the `collect` container run the stock hub image that the gate uses
-  (`jupyterhub.hub.image`). Their scripts come from ConfigMaps, as for the gate.
+  (`jupyterhub.hub.image`). The scripts of the controller and the page come from ConfigMaps, as for the gate. That
+  of `collect` is in the PodTemplate, see [The pod](#the-pod).
 - The airlock Postgres, its bootstrap and its backup use `postgres.image`.
 - The `run` container uses `image`, the session image.
 
@@ -109,14 +110,32 @@ their parameter and compare with `==`. Both have a binding with
 
 | Policy | Applies to | Admits only |
 |---|---|---|
-| `tre-run-jobs` | create and update of `jobs` in `tre-run` | a Job whose `spec.template.spec` equals the spec of the PodTemplate; `backoffLimit` 0, `completions` and `parallelism` 1, `activeDeadlineSeconds` as rendered; no `ttlSecondsAfterFinished`, `podFailurePolicy`, `successPolicy` or `managedBy`, and `manualSelector` not true |
-| `tre-run-pods` | create and update of `pods`, `pods/ephemeralcontainers` and `pods/resize` in `tre-run` | a pod whose `spec` equals the spec of the PodTemplate |
+| `tre-run-jobs` | create and update of `jobs` in `tre-run` | a Job named `run-<execution>` after the label of its pod, whose `spec.template.spec` equals the spec of the PodTemplate; `backoffLimit` 0, `completions` and `parallelism` 1, `activeDeadlineSeconds` as rendered; no `ttlSecondsAfterFinished`, `podFailurePolicy`, `successPolicy` or `managedBy`, and `manualSelector` not true; no finalizer on the Job or in its pod template |
+| `tre-run-pods` | create and update of `pods`, `pods/ephemeralcontainers` and `pods/resize` in `tre-run` | a pod whose `spec` equals the spec of the PodTemplate, with no finalizer but `batch.kubernetes.io/job-tracking`, which the Job controller adds |
 | both | the metadata of the pod | the annotations listed under [The pod](#the-pod) and no other; the labels `app`, `tre-airlock/execution` and those of the Job controller, and no other |
 
 - On an update, the spec has to equal the old one instead: the Job controller has to remove its
-  finalizer, and the scheduler has set `nodeName` by then.
+  finalizer, and the scheduler has set `nodeName` by then. A finalizer can only be removed. One that nobody removes
+  would keep the object, with the code and two passwords, and the controller has no right to change it.
+- **Fixed by value:** the spec of the pod, the fields of the Job above, the label `app`, the form of the label
+  `tre-airlock/execution`, which is 32 lower-case hexadecimal digits, the name of the Job, and the finalizers.
+  **Fixed by name only:** the annotations of the pod, each of which has to be there, and the labels of the Job
+  controller, which may be missing. Their values are not checked. Nor are the labels, annotations and owners of the
+  Job itself, and the name and the owner of a pod.
+- **So a pod that equals the template, with all labels and annotations, passes the policies without a Job.** Then
+  RBAC and the quota decide, as for each request. It gets no more than a run gets.
+- **`CronJob`, `Deployment` and other objects that make Jobs or pods are not matched by the policies.** The Jobs and
+  pods that they make have to meet the same rules as any other, whoever owns them. One that matches passes, and is
+  then subject to RBAC and the quota.
+- **An assumption that the operator has to keep:** in `tre-run` nobody is granted `create` on Jobs, on pods or on an
+  object that makes them, beyond what this page lists. The chart grants nothing more, and cluster administrators and
+  the controllers of Kubernetes itself have it anyway.
+- **Outside the two policies** are the subresources `status` and `binding`, and every DELETE. They belong to the
+  parts of Kubernetes itself, and the controller has only the DELETE of a Job. The API server and the garbage
+  collector set and remove the finalizers `foregroundDeletion` and `orphan` of a Job that is deleted, and the
+  policies do not get in their way (tested with 1.30 and 1.37).
 - The comparison is an allowlist of the whole pod, so a field that nobody thought of makes the objects differ.
-  What changes between runs is in annotations.
+  What changes between runs is the code and the credentials, in annotations, and the execution, in a label.
 - The PodTemplate writes out what admission would add: the service account `tre-run`, which has no
   right and no token, the two default tolerations, `priority: 0` and `preemptionPolicy`. A field that it
   leaves out makes every run fail, not pass.
@@ -124,10 +143,11 @@ their parameter and compare with `==`. Both have a binding with
   gives, so a free choice of names can carry data to an outside registry.
 
 **3. Quota.** `tre-run` has a ResourceQuota: the pods that [Limits](#limits) allows at the same time, 20 Jobs,
-no Secret, no PersistentVolumeClaim, and CPU, memory and local disk for exactly these pods. **While nothing may
-run, it allows 0 pods and 0 Jobs**: before the unit that starts runs, while the airlock drains, and after it was
-turned off. Then the API admits no new pod there, whoever asks. A pod that it admitted before can still start,
-see [Turn off](#turn-off).
+no Secret, no PersistentVolumeClaim, and CPU, memory and local disk for exactly these pods. The totals are the
+number of pods times the larger one of the two containers, which run one after the other. **While nothing may
+run, it allows 0 pods and 0 Jobs**: while the airlock drains, and after it was
+turned off. The totals stay then. The API admits no new pod there, whoever asks. A pod that it admitted before can
+still start, see [Turn off](#turn-off).
 
 The network policy of `tre-run` applies to every pod in it, so no label that the
 controller sets, or leaves out, gives a pod more.
@@ -246,7 +266,7 @@ Every number that this contract sets is here, in the SQL below, or in the
 | Runs at the same time | 1 for a user, 4 in all |
 | Time of a pod | `airlock.run.maxSeconds` from its `startTime`. It covers the start, the code, the collection and the reading of the evidence |
 | Deadline of an execution, its Job and its roles | 900 seconds more, from the reservation, for a pod that never starts |
-| CPU, memory, local disk of `run` | `airlock.run.resources`; all three limits are required |
+| CPU, memory, local disk of `run` | `airlock.run.resources`; all three limits are required. CPU as whole cores or whole millicores (`2`, `500m`), memory and `ephemeral-storage` as a whole number of `Mi` or `Gi` (`512Mi`, `4Gi`), each with at most 6 digits, and no other form |
 | Outputs | 1 to 10 files, 256 KiB together |
 | Evidence | 4 GiB of log to read, 4 MiB of records for one run, 120 seconds for one reading, 30 seconds of trying until it is complete |
 | Statements | `session.database.statementTimeout`, held as for a session |
@@ -287,8 +307,10 @@ GRANT INSERT (entrypoint, purpose, code) ON airlock.submission TO tre_submitter;
 that is undone or refused still counts. When it is used up, every insert fails until
 `airlock.reset_budget()` sets it back. Only `tre_airlock` may call that, and does so in a pass after it
 has taken in every row that it saw. The function itself holds the two conditions under
-[Limits](#limits), and keeps the time of the last reset in a table. The second condition is there because
-removed rows keep their space while an old snapshot is open.
+[Limits](#limits), and keeps the time of the last reset in a second sequence, `airlock.budget_reset_at`,
+which it sets first: a reset that is undone or cancelled counts as well. After the clock was set back, there is
+no reset until 60 seconds after that time. The second condition is there because removed rows keep their space
+while an old snapshot is open.
 
 ### From a session
 
@@ -355,6 +377,10 @@ succeed without an answer. So the airlock does not rely on either:
 1. **Read.** The controller reads the newest [generation of the data](#the-data), the name of
    the audit file that is in use (`pg_current_logfile()`), and the PodTemplate from the
    Kubernetes API.
+   Then it sees whether the TRE database lets runs log in. It does not during a
+   [cleanup of the shared catalogs](#database-roles), with which each start of it begins. Until then the export waits:
+   its run would fail, and an export has room for one. A login of `tre_reader` shows it, which has no password and
+   gets as far as being asked for it.
 2. **Reserve.** `airlock.reserve` stores the execution: 32 random hexadecimal digits, the three things just
    read, the template as its hash and the image of `run` in it, and the deadline. An export has room for one,
    for good. Nothing exists outside the records yet.
@@ -369,11 +395,49 @@ succeed without an answer. So the airlock does not rely on either:
 6. **Collect.** The collector writes the outputs and a row that names its pod, in one
    transaction that also works once.
 
-**The records say what should exist, and the name of the Job says where to look.** From then on each pass, also
-the first one of a new controller, looks for `run-<execution>`. If it is there, the run goes on, however the
-answer to the request was lost: only the controller creates Jobs. If it is not there, the export ends with
-`system`. A request that arrives even later finds its roles closed, so its claim fails, and the sweep deletes
-it. Nothing starts a second time, and the researcher submits again. **A claim stays as long as its role
+**The records say what should exist, and the name of the Job says where to look.** From then on each pass, also the
+first one of a new controller, looks for `run-<execution>`. If it is there, the run goes on, however the answer to the
+request was lost: only the controller creates Jobs. If it is not there, the export ends, with `system` while the data
+is unchanged. Nothing starts a second time, and the researcher submits again.
+
+**That there is no Job is believed only behind closed roles.** The first answer that it is not there makes the
+controller close both roles, and then it looks again. So a request that arrives late has one of three ends once a role
+is closed, and in none of them does the export go on:
+
+- **after the roles were closed:** the claim of its launcher fails, so no submitted code runs. If the Job is there
+  at the second look, the controller deletes it when it ends the export. If it comes later, the next
+  [sweep](#the-controller) does;
+- **between the first look and the close, and its launcher has claimed:** the program loses its database when the roles
+  close. The second look finds the Job. The export ends with `system`, because the controller ended the run and not the
+  code, and the Job is deleted with it. Only if the collection had committed as well is it a run like any other;
+- **the same, and the controller stops between the close and the end of the export:** the next one finds a Job like any
+  other and waits for its end or its deadline. Nothing needs to remember that there was no Job before: **a reader role that is
+  closed or gone before the deadline of the reservation was closed by a controller or by the database**, which
+  [closes the roles of every run](#database-roles) at each start and when its shared catalogs have grown. So without a collection
+  the export ends with `system`, whatever the program did when it lost its database, and whatever else happened after that.
+
+**If the controller stops right after the first answer, before a role is closed,** the next one looks by itself: if the Job is
+there now, with open roles, the run goes on like any other. If not, it closes the roles as above.
+
+**If it stops in the middle of the close of the reader,** the connections of the program may have been ended while the role
+still lets in: they are ended first, because an open transaction can hold the lock that `NOLOGIN` needs. Nothing shows
+the next controller that this happened. It goes on with the run as with any other, so a program that fails because it
+lost its connection ends as `code-failed`. Nothing is released by it, and the requester can submit the program again.
+
+There is one claim at most in each case, because a reader role claims once.
+
+**A controller that lost the [lock](#the-controller) creates nothing from its reservation.** After `reserve` has
+committed, it proves the lock before it creates the two roles, and once more before it asks for the Job. **If a
+proof fails**, the pass ends, and nobody creates roles or a Job for that reservation later, neither this
+controller nor another. The next holder finds no Job, closes what roles there are and ends the export: with
+`system`, or with `data-changed` if a load was opened after the reservation. By then it has ended the connection
+over which the former one could still make the roles.
+
+**The lock can also go after the last proof, before the request for the Job arrives.** No proof prevents that, and
+the end of a connection to the TRE database does not stop a request to Kubernetes. So the Job may still be created
+after the next holder found none. Then it has one of the three ends above.
+
+**A claim stays as long as its role
 exists**: a second launcher may have been let in just before the role was closed, and is refused by it.
 
 ### Database roles
@@ -393,8 +457,33 @@ is left.
 | `tre_w_<execution>`, the writer role | one for each execution | member of `tre_run_writer`; one connection; the same expiry |
 | `tre_log_reader` | `NOLOGIN`, owns `airlock.run_log` | `EXECUTE` on `pg_ls_logdir` and `pg_read_binary_file`, `SET` on `auto_explain.log_min_duration` |
 
-`pg_hba.conf` gets one line for `tre_airlock` and one for `+tre_run_writer`. The
-hub's broker and `tre_airlock` cannot change each other's roles. `PUBLIC` loses
+**Who can log in during a cleanup of the shared catalogs.** `pg_hba.conf` gets one line for `tre_airlock`. It
+holds all the time, because the controller has to end runs then too. The line for `+tre_run_writer` is in
+`pg_hba_sessions.conf`, beside that of `+tre_reader`, which holds for the readers. The database takes this file away
+while [it cleans up](tre-hub.md#what-a-session-can-write-to-the-data-volume), so neither role of a run can log in then.
+The writer runs no submitted code, but it is no trusted login either: what it collects came from that code, and with
+its login gone nothing is collected of a run that lost its database.
+
+**A cleanup ends every run that still needs the database,** as it ends every session: it ends the connections of both roles,
+and then disables the roles one by one, whichever of them made the catalogs grow. It comes with each start of the database, and when the
+catalogs have grown by 64 MiB. The controller does nothing about it at that moment, and looks when the pod has ended:
+
+- **A run that had not collected fails, usually with `system` or `code-failed`.** Before the reservation deadline it is `system` when the
+  controller finds the reader closed, also when the program took no notice and ended well: its collector cannot log in. It can be
+  `code-failed` when the program failed because it lost its connection, and the controller looked before the cleanup had disabled the
+  reader. `time-limit` and `data-changed` come before `code-failed`, and after that deadline they also come first when the reader is
+  closed: the [table of reasons](#the-controller) has the order. Whatever the reason, no output leaves, and the requester submits again.
+  A program that goes on without the database ends at the time limit of its pod at the latest.
+- **A run that had collected goes on to its end like any other.** But a restart before the controller has read its evidence is a
+  restart between its marks, and the evidence then fails. Once the controller has read the evidence and the outputs, a restart
+  does not by itself stop the export from finishing. It goes to review only if the remaining checks pass.
+- **An export that waits goes on waiting** until runs can log in.
+
+**Each of the two
+trusted logins, the hub's broker and `tre_airlock`, administers its own groups and the roles that it
+made.** It cannot alter or drop a role of the other, or take a group from it. PostgreSQL asks only for
+`ADMIN` on the group when a group is granted, so each could grant one of its groups to a role of the
+other. The code of neither does. `PUBLIC` loses
 `EXECUTE` on every function of the schema in the transaction that creates it.
 
 `tre_airlock` can give itself the rights of a reader, as the hub's broker can, so the controller is trusted.
@@ -402,13 +491,31 @@ hub's broker and `tre_airlock` cannot change each other's roles. `PUBLIC` loses
 Run roles share the connections and the volume for temporary files with the sessions, under the same limits.
 
 **How long a role lives.** A reaper, a thread of the controller with its own
-connection, looks every 30 seconds, also while the main loop is busy. It
+connection to the TRE database, looks every 30 seconds, also while the main loop is busy. It
 
-- closes each `tre_r_` and `tre_w_` role that is past its deadline or whose execution is
-  not `running` in the records, also one that is disabled and still has a connection;
+- closes each `tre_r_` and `tre_w_` role that is past its deadline, and ends the connections of one that is
+  closed already;
 - ends what a run keeps going or open past the statement limit, with the hub's `cancel_overdue`;
 - drops a closed role an hour after its deadline, and in the same transaction its rows in `claim` and
   `collection`. Nothing else deletes these while the airlock is on.
+
+**The reaper asks nothing but the TRE database.** So every controller does these three things, with or without
+the [lock](#the-controller), and whether the records are up, slow or down, with the limit of its own
+configuration. They only end what is over already, so two controllers that do them at the same time have one
+outcome. The 30 seconds count from the start of a look, and after a longer one the next begins at once. If its
+connection turns out to be dead, the reaper looks again on a new one, once and at once.
+
+**The reaper waits at most 3 seconds in all for the locks on one role.** Then it goes on to the next one, and tries
+again at the next look. Two things come on top: after a role was closed, the check for half a second that no late
+login appears, and the ordinary reads of `pg_roles` and `pg_stat_activity`, which end after 5 seconds each. If
+connections are left after the close, the reaper waits for their end for what is left of the 3 seconds, or for that
+half second if it is longer. A role that is open and more than an hour past its deadline can be closed and dropped
+in one look, with up to 3 seconds of waiting for each. Postgres timeouts round up to at least one millisecond, and
+the last check for a remaining connection can follow the allowance by one polling interval of 0.2 seconds. If the
+database cannot list the roles or recheck one after an error, the rest of that batch waits for the next look.
+
+A run that ended before its deadline is closed by the [sweep](#the-controller), because only the
+records can tell.
 
 While the controller is down, three limits still hold: the kubelet ends the pod at its deadline, the role
 accepts no new login after `VALID UNTIL`, and the network policy lets only the pod and sessions reach the
@@ -484,9 +591,10 @@ of it holds:
 1. It counts the entries, and stops counting beyond the limit. There is at least one.
 2. Every name matches `[a-z0-9][a-z0-9_-]{0,63}[.](csv|json)`.
 3. It opens each one relative to the directory with `O_NOFOLLOW` and `O_NONBLOCK`, and the open file is a
-   regular file. So a link, a pipe, a directory and a file without read permission are refused, and none can
-   make it wait.
-4. No file is empty, and all together are within the limit. It never reads more than one byte beyond that.
+   regular file with one name. So a link of either kind, a pipe, a directory and a file without read permission are
+   refused, and none can make it wait.
+4. No file is empty, and all together are within the limit. It never reads more than one byte beyond that, also not
+   into a buffer.
 
 If a rule does not hold, it ends with status 3 and has written nothing. Otherwise it sends one transaction:
 `INSERT INTO airlock.collection (pod_uid, files)`, one `COPY airlock.output (name, content) FROM STDIN` with all
@@ -575,22 +683,33 @@ restart none of them exists. Loads are rare and announced, so this is the whole 
 - **At each start the bootstrap sets the login of `tre_owner`**: off, unless a load is open that
   was not closed. A restart in the middle of a load changes nothing.
 - An empty table gets an open generation, so the first load has to be closed too. Only the transaction in which
-  the bootstrap itself creates the test fixture, in a database without a CDM, writes a generation that is sealed
-  at once, as `generated-fixture`. Data that was there before, also an older fixture, has to be closed by an
-  operator.
+  the bootstrap itself creates the test fixture, while no load is open and the schemas `cdm` and `vocab` have no
+  table or view but its own `cdm.tre_metadata`, writes a generation that is sealed at once, as
+  `generated-fixture`. That table is its own only when the bootstrap's role owns it, with the columns that the
+  bootstrap makes, no keys but those that it writes, and no child, rule or trigger. Data that was there before,
+  also an older fixture or one table beside the new one, has to be closed by an operator.
+- **A seal is not checked again later.** A volume that got its seal from a version before this rule, or that went
+  back to the version of unit 3, in which `tre_owner` can always log in, and forward again, keeps that seal. If the
+  data may have changed in between, an operator opens and closes a new load before exports go on.
 - **What is missing stops everything.** Without a sealed newest generation there is nothing to
   reserve and nothing to claim. The class stands in the generation itself, so it can be neither
   missing nor there twice. If it is not the one that the chart permits, exports wait. That also
   holds after the value has changed without a load, until the next load is sealed.
 
 **A run starts on the generation that was reserved, or not at all.** The claim compares under the
-lock that an open load needs too, so one waits for the other:
+lock that an open load needs too, so one waits for the other. It refuses every isolation level but
+`read committed`, which is the default and what the launcher uses. Under another one it could wait for a load
+to be opened, and then still compare with what was there before:
 
 ```sql
 CREATE FUNCTION airlock.start_run(pod_uid uuid, generation integer, entrypoint text, code_sha256 text)
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp SET auto_explain.log_min_duration = -1 AS $f$
 BEGIN
+  -- With a snapshot from before the lock, a claim could miss a load that was opened meanwhile.
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'a claim needs the isolation level read committed';
+  END IF;
   LOCK TABLE airlock.dataset IN SHARE MODE;
   IF $2 IS DISTINCT FROM (SELECT CASE WHEN d.sealed_at IS NOT NULL THEN d.generation END
                           FROM airlock.dataset d ORDER BY d.generation DESC LIMIT 1) THEN
@@ -666,8 +785,8 @@ is written, the controller reads again until the limit.
 
 A login that is still starting is in the log as authorised and has no end, so rule 2 catches it.
 
-Rule 1 can fail a run by accident, when its pod got the address of a session that ended after the mark. The
-researcher submits again.
+Rule 1 can fail a run by accident, when its pod got the address of a session or of another run whose login was
+authorised after this run's begin mark. The researcher submits again.
 
 **What this does not show.** The marks and the line numbers show a gap in the file with a mark and inside a
 connection. A whole connection that is missing, or a whole file between two others, leaves no gap. Nor does a
@@ -696,9 +815,14 @@ A message of the simple query protocol, with one statement:
   quoted names. If a semicolon is left before the end, the message fails. What a
   backslash does in a literal depends on a setting that the log does not show, so a
   message that has a backslash and a semicolon before its end fails as well.
+- **`SET` in its plain form only.** `SET`, `SET LOCAL` or `SET SESSION`, the name without quotes, `=` or `TO`,
+  and a value. `RESET` and the name without quotes. `SET "work_mem" = '8MB'` and `SET search_path FROM CURRENT`
+  fail, although Postgres takes them for the same settings.
 - **No Unicode escapes.** `U&`, in either case, with a quote directly behind it fails anywhere in the text of
   the statement, also inside a literal or a comment. Such a name does not show what it names, neither to a
   reader nor to the [flags](#flags).
+- **A plan that is plain.** No key twice in one object, a type for each node, and whole
+  numbers as the counts of rows and loops, in every node and not only in the top one.
 - **Nothing changes data.** The claim is the only write of the reader role, and a function does it.
   The role has no right to insert, update or delete anywhere, so an attempt is an error. A
   `ModifyTable` in a plan fails too, also inside a `WITH`.
@@ -758,7 +882,7 @@ of `form`, `columns`, `values`, `small-count` that any file has, whatever the or
 columns.
 
 A name fits a kind either alone or, where the table says "prefix", with any words and
-`_` before it.
+`_` before it. More underscores are words too, so `n__` is a count.
 
 | Kind | Names |
 |---|---|
@@ -792,6 +916,8 @@ month-day     (?<![a-z])(M)B*[0-9]{1,2}(st|nd|rd|th)?(?![0-9a-z])
 **A label also fails** when the whole cell fits `only-number`, or when one of the last five but `month-name` is
 found anywhere in it, in either case. For these four, each `decimal-band`, such as `18.5-24.9`, first becomes an
 `x`: it is two numbers and no date. `1.234-5.678` and `1000.5-2000.5` are no such band, and fail.
+"In either case" is as Python's `re` compares all letters of `L`, so `ſ` counts as an `s`, and `İ` and `ı` as an `i`:
+`ſept 3` fails, and `1 Mayſ` passes, as `1 Mays` does.
 
 The check refuses the forms of a date that are listed here. Other dates can occur in a label, such as
 `3 avril 2020` or `March the 1st 2020`, and the reviewer looks for them. `1/3` passes: nobody can tell it from a
@@ -817,13 +943,34 @@ list of statements, from the stored files, code and evidence.
 | the files | small numbers | a count is `0` or `<10`. The reviewer looks for totals and percentages that give a suppressed cell away, and for a group whose zero says something about everybody in it |
 | | no count | a table has a statistic and no count: a mean could be of three people |
 | | all different | a table of more than 20 rows has a column in which no value repeats, other than a period |
-| the code | long constant | a quoted text above 100 characters, or a line with more than 60 digits |
+| the code | long constant | a quoted text above 100 characters, or what may be one, or a line with more than 60 digits |
 | | value in the code | a cell of 4 characters or more, other than a period, also stands in the code |
 | | shell | a `psql` program has `\!`, a backtick, the word `program`, or a `\|` after `\o`, `\g` or `\w` |
 | the evidence | no query | no statement read a table of `cdm` or `vocab` |
 | | other source | a statement used a table outside `cdm` and `vocab` or a function in `FROM`, or its text has `pg_`, `information_schema`, `airlock` or `current_setting` |
 | | many rows | one statement returned more than 1000 rows, or all together did |
 | | packed rows | the text has `string_agg`, `array_agg`, `json_agg`, `jsonb_agg`, `xmlagg` or an `_object_agg`, which put many rows into one |
+
+Some of these need more words. Where a rule can go either way, it raises the flag:
+
+- **Case.** Words, names of functions and settings are found in either case. "All different" compares the cells as
+  they are: `Alpha` and `ALPHA` are two values. "Value in the code" counts the 4 characters in the
+  cell as it is, and then compares without regard to case: `ſ` is an `s`, `ß` is `ss`, and `İ` and `ı` are an `i`.
+  "No query" and "other source" take the names of the plan: `"CDM".person`, in quotes and upper case, is no table
+  of `cdm`, and raises both.
+- **Empty cells.** "All different" leaves them out, so 30 different names and two blanks raise it, and so does one name in
+  21 rows. Their rows count towards the 20. A column with nothing but empty cells does not raise it.
+- **"Long constant"**, for Python, looks at each string as Python reads it. For `psql` it does not depend on what `psql` or
+  the server makes of a line, because each command reads its line in its own way. A quoted text is all of these:
+  what stands between two equal quotes (`'`, `"` or a backtick) on one line, wherever they are, also in a command or
+  a comment; what stands between two equal dollar tags, on any lines; and what a quote begins and another line ends,
+  read with the commands of `psql` and also as SQL alone. On one line, every quote can open a text, whatever stands
+  before it. From it, each later equal quote on the line gives a text, up to and with the first one that is plain: not
+  preceded by a backslash, and not doubled, that is, not directly beside another equal one. So an escaped or doubled
+  quote both ends a possible text and lets the search go on. The flag is raised if any of these texts has more than
+  100 characters. So the SQL between two literals on one line counts too if it is that long. The length is that of the text as it is written, so a quote that is doubled or escaped counts as 2.
+  If the page cannot read the code to its end, what it found until there counts, and the flag is raised in any case.
+- **"Shell"** takes a `|` anywhere later on the line of the `\o`, `\g` or `\w`.
 
 **What no check can do** is find data that is hidden in low digits, in the order of rows, in the choice of
 labels, or in constants that a researcher read in a session and wrote into the code, or notice that the
@@ -840,7 +987,7 @@ that fits decides.
 | `failed` | there is a failure | nothing |
 | `withdrawn` | it was approved and then rejected | nothing |
 | `rejected` | it was rejected | nothing |
-| `released` | there is a delivery | while the window is open: further downloads, or a rejection |
+| `released` | there is a delivery | further downloads while the window is open, or a rejection until it ends |
 | `expired` | the time for the review passed without a decision, or the time for downloads without a download | nothing |
 | `void` | the records were recovered after it was taken in | nothing |
 | `approved` | it was approved | a delivery, or a rejection |
@@ -848,10 +995,12 @@ that fits decides.
 | `running` | there is an execution | a bundle or a failure |
 | `submitted` | nothing else | an execution or a failure |
 
-- **The window** of an approval is open while there is no rejection, no recovery came after the
+- **The window** of an approval is open from the time of the approval on, while there is no rejection, no recovery came after the
   export, and the time for downloads is not over. A download needs the window and
-  [more](#operations). A rejection needs only the window, so **a withdrawal never waits for a
-  backup or anything else.**
+  [more](#operations). A rejection is possible until the window ends, also before the time of the approval, when the window is
+  not open yet. So **a withdrawal never waits for a backup or anything else.**
+- **Each window has two ends, and both are checked.** When the clock of the database went back behind the bundle, no approval is
+  taken, and behind the approval, no file is delivered or listed. A rejection is taken all the same.
 - For an export from before a recovery, time stands still at the recovery. So an approval that was
   open then is `void` for good, and does not turn into `expired` later.
 - The two times are computed from the time of the approval and of the bundle. No download extends
@@ -898,7 +1047,7 @@ then answers that it has to wait.
 | A run failed with | Meaning |
 |---|---|
 | `code` | the code or the purpose has a character or a line that is not allowed |
-| `code-failed` | the program ended with a status other than 0 |
+| `code-failed` | the program ended with a status other than 0. A restart or a cleanup of the database at that time is one cause: then submit it again |
 | `time-limit` | the pod reached its deadline |
 | `files` | no output, too many, too large, or a name or a kind of file that is not allowed |
 | `form`, `columns`, `values`, `small-count` | see [the check](#the-check) |
@@ -924,7 +1073,23 @@ The airlock has a PostgreSQL of its own, started, encrypted and reached as the T
 the bootstrap, SCRAM with channel binding over TLS, a self-signed certificate from cert-manager. **Its
 superuser has no password**, logs in through the socket of the pod only (`peer`), and owns the database
 `airlock` and everything in it. The bootstrap brings schema, functions and grants to the state of the chart
-at each start of the pod, which a sync of a new chart causes.
+at each start of the pod, which a sync of a new chart causes. It does not run when only the container of the
+server restarts. It leaves the schema as it is and refuses to start, and names what it found, when
+
+- the schema has another relation than the tables below and the view of the chart, or one of the tables is
+  unlogged or has a parent or a child,
+- a table has other columns or constraints than below, names of constraints included, or
+- the schema, a relation or a column still has, after the bootstrap took back what the owner gave, a privilege
+  that the chart does not give, that can be passed on, or that another role than the owner gave.
+
+An operator then repairs the database, with a server that was started by hand, or restores a dump into a new one.
+
+**The superuser of this database is trusted**, and so is the operator, who can act as it. These checks are
+there so that a database that was restored or changed by hand is not silently weaker than the chart's. They
+cover the relations of the schema, their columns and constraints, owners, grants and memberships. They do not
+find every change that a superuser can make: not additional indexes, rules, row security or disabled triggers
+of foreign keys, not other objects in the schema, such as types, not a table that is gone, which is made again
+without its rows, and nothing outside the schema.
 
 ### Tables
 
@@ -1053,8 +1218,8 @@ owned by the superuser, and `PUBLIC` has no right on them.
 | `finish` | controller | `running` | result, findings of the check, outputs; then the bundle if there is no finding, or else the failure | see below |
 | `fail` | controller | `submitted`, `running` | the failure, and what is known of the result | see below |
 | `open_view` | page | every state with a bundle | a view: bundle, reviewer, hash of the page | the requester |
-| `approve` | page | `in review` | an approval | a view of somebody else, or another hash of the page |
-| `reject` | page | `in review`, or while the window is open | a rejection with its word and the reviewer's own text | the same |
+| `approve` | page | `in review`, from the time of the bundle on | an approval | a view of somebody else, or another hash of the page |
+| `reject` | page | `in review`, or until the window ends | a rejection with its word and the reviewer's own text | the same |
 | `deliver` | page | while the window is open | a delivery, and returns the bytes | anybody but the requester; an export that does not [exist](#what-the-requester-sees) for them yet; a file that is not in the bundle; no backup of the newest generation that began in the 6 hours before now |
 | `note_backup` | backup | | hash, generation and start of a verified dump | a generation that is not the newest; a start in the future |
 | `recover` | superuser only | | the next generation | see [After a restore](#after-a-restore) |
@@ -1146,7 +1311,7 @@ started one of them, which `concurrencyPolicy: Forbid` does not count.
 
 1. As `airlock_backup`, it reads the newest generation, the time and the size of the database.
 2. It makes room: while the volume has less free space than one and a half times that size, it
-   removes the oldest dump. It never removes the last two, and stops with an error instead.
+   removes the dump that ended first. It never removes the last two, and stops with an error instead.
 3. It writes `pg_dump -Fc` into a temporary file on its own volume.
 4. **It reads the whole file back**: `pg_restore --exit-on-error --file=/dev/null`. The list of contents
    (`--list`) proves nothing: it also succeeds for a dump that was cut in half.
@@ -1155,6 +1320,15 @@ started one of them, which `concurrencyPolicy: Forbid` does not count.
 6. It calls `airlock.note_backup` with the hash, the generation and the start from step 1.
 7. It keeps the last two dumps, and the last one of each of the last 7 days that have one. Records
    are only ever added, so a newer dump has everything that an older one has.
+
+"Last" is the order in which the dumps ended, which the file `order` on the volume has, one name in each line.
+It is not the time in the names, because the clock of the database can go back. So the 7 days are the 7
+different dates that come last in that order, also when an earlier run has a later date.
+
+**A dump that is not in `order` is never removed by a run**, and each run that gets as far as reading `order`
+names it in its log. An operator removes it, or writes its name into `order` at its place while no backup runs.
+Without the file, each dump on the volume counts as such. When `order` is there but is not a regular file, or
+cannot be read, the backup fails and removes no dump.
 
 A failure at any step leaves the last two dumps. The daily ones stay while there is room.
 
@@ -1203,16 +1377,39 @@ keeps them outside the database: the bootstrap creates them before the restore.
 ## The controller
 
 One process, `replicas: 1` with `Recreate`. It holds an advisory lock in the airlock's
-database, so a second one does nothing. It makes a pass every 10 seconds, and has the
-[reaper](#database-roles) as a second thread:
+database. **A controller without the lock takes nothing in, starts nothing and sweeps nothing.** What every
+controller does, with the lock or without it, is to enforce deadlines and the statement limit: that is the
+[reaper](#database-roles), a second thread. The one with the lock makes a pass every 10 seconds:
 
 1. **Sweep.** For every Job in `tre-run`, every row in `output` and every open run role that belongs to no
-   `running` execution, it closes the roles first and then deletes Job and row.
+   `running` execution, it closes the roles first and then deletes Job and row. It lists what there is, then
+   reads the records in this pass, on the connection that holds the lock. It also closes every run role past its
+   deadline. A Job that cannot be deleted keeps no other one: each failure is logged with the name of its Job, the pass
+   says at its end how many are left, and the next one tries them again.
 2. **Take in** the submissions, then ask for the budget to be reset.
 3. **Start** exports while the limits allow and the newest generation is sealed. The oldest waiting
    export whose requester has no run goes first.
 4. **Finish** at most one run. So a long reading of the log delays the others by its
    timeout and no more.
+
+**The lock lives exactly as long as the connection that got it.** So a round trip on that connection proves the
+lock, and a pass ends where one fails. The sweep reads the records over it. In the intake, the controller proves
+the lock before it drops a submission, deletes one that was taken in, or resets the budget. For one that is taken
+in, the call of `take_in` is the proof.
+
+**The next holder begins by ending what the former one has in the TRE database.** Before its first step there, it
+lists the connections of other main loops, which have another `application_name` than that of a reaper. Then it
+proves the lock, so nobody in the list is the holder. Only then it ends those in the list, by process ID and start
+time, and waits until they are gone. If another main loop is there after that, its pass ends. So a former holder
+that comes late ends nothing of the next one. The warning in the log reports what the call that ends a connection
+confirmed, and the new count alone decides whether the pass continues. A main loop connects only in a pass, and reads the records before it
+writes. So a former holder writes nothing there once the next one has begun, and what it still does between its
+last proof and that moment is harmless: it is as if the lock had changed hands that moment later.
+
+**Until then, the sweep of the former holder may finish the batch that it read.** Two rules make that harmless: an
+execution that has ended never runs again, and the name of a role is never used twice. The batch has only what was
+there before the records were read, so nothing of a run that starts later is in it. The same closes and deletes by
+two controllers have one outcome, which holds for the reapers too: nobody ends the one of a former holder.
 
 **A run is over** when its row in `collection` is there and the writer role has no connection any
 more, when its Job has ended or is gone, or when its deadline has passed. That `run` ended with status
@@ -1232,6 +1429,8 @@ Then it does this, in this order, because each step makes the next one trustwort
 
 | What was seen | Reason |
 |---|---|
+| the deadline of the reservation has not passed; no row in `collection`; there was no Job at the first look, and one behind the closed roles | `system` |
+| the deadline of the reservation has not passed; no row in `collection`; the reader role was closed or gone before this pass closed it. Gone counts only with a Job, a pod or a claim | `system` |
 | the pod's `status.reason` is `DeadlineExceeded`, or its `startTime` is `airlock.run.maxSeconds` or more ago | `time-limit` |
 | the newest generation is not the reserved one | `data-changed` |
 | the deadline of the reservation has passed | `system` |
@@ -1241,32 +1440,109 @@ Then it does this, in this order, because each step makes the next one trustwort
 | what ran is not what was reserved, see below | `system`, and the detail names the field, never a value |
 | the evidence cannot be read, is not complete, or has something that is not supported | `evidence` |
 
-The time limit is read from the pod, because the Job only says `BackoffLimitExceeded`. When a server does not
+**The first two lines come first because the controller or the [database](#database-roles) ended that run**, so no other reason is known to be true. A program
+that lost its database may wait until its pod reaches the time limit, and a load may be opened meanwhile, but neither is why
+the run has no result. **From the deadline of the reservation on they say nothing:** the reaper closes every role then, so a
+closed one is the normal case, and the other lines decide. A row in `collection` is there only when the run was over
+before its roles were closed. A reservation that has no roles and nothing else of a run never got any, so nobody closed them.
+
+The time limit is read from the pod, because the Job only says `BackoffLimitExceeded`. The clock is that of the
+records, and it is read after the evidence, so that the time for it counts. When a server does not
 answer, nothing is concluded: the run is held, and the next pass tries again. After the deadline of the
-reservation it is `system`. That a Job or a pod is not there is an answer.
+reservation it is held no longer, and the table above decides on what is known: a pod that shows its time limit
+gives `time-limit` and a newer generation gives `data-changed`, also when the rest is not known. With neither of
+them it is `system`. It is always `system` when the TRE database does not answer, so that only the records are left.
+
+**That something is not there is an answer, but only when the API server says so.** For an object that was asked for by its
+name, which are the Job and the PodTemplate, that is a response with status 404 whose body is this, and no other is one:
+
+| Field | Value | May be left out |
+|---|---|---|
+| `kind` | `Status` | no |
+| `reason` | `NotFound` | no |
+| `details.kind`, `details.name` | the resource and the name that were asked for | no: a 404 of something on the way, or of a path that the server does not know, has none |
+| `apiVersion` | `v1` | yes |
+| `status` | `Failure` | yes |
+| `code` | the number 404 | yes |
+| `details.group` | the group of the resource, which is `""` for the PodTemplate | yes |
+
+A field that is there has this value and this type, and `null` is not left out. **Everything else is no answer.** Fields that
+are not in the table are not read.
+
+**That there are no pods, or no Jobs, is said by a list**: a response with status 200 that is the whole list, in the form below,
+and has no item. A 404 for a list is no answer, whatever its body is.
+
+**Any other answer counts only when it is what was asked for**: an object of the right version and kind, with the right name, in
+`tre-run`, and with each field that the controller reads in its form. What goes on into a database, a path or a log is checked before:
+a UID is a UUID, a name is one that Kubernetes gives, times and addresses can be read as such. An object with one field of
+another form is no answer, so its run is held and the others go on. A time limit in seconds is above 0, and a number of
+restarts is not negative. A key that is there twice in one object, at any depth, makes the whole body no answer, because nobody can say
+which one counts.
+
+- **The PodTemplate** has one init container, which is `run`, with an image that ends in a digest. Otherwise nothing new
+  starts in that pass, and what runs still ends.
+- **A list** is followed to its last part, and one part that does not come is no answer for the whole list. So is a list, or any
+  answer, with more than 4 MiB in all its parts, with more than 1000 items, or whose 100th part says that there is another one. `tre-run` has room for
+  20 Jobs. The pods that have ended count for no quota, so there can be more of these than of Jobs, but not 1000 of one
+  execution.
+- **`"items": null`** is an empty list only where a list of names is asked for, and only in an answer that is the whole list. Two
+  versions of Kubernetes write that. In a list of pods, in one part of a list or with a continuation it is no answer. Neither is
+  `null` in place of the answer itself.
+
+- **Each request to Kubernetes goes out once**, on a connection of its own, with 10 seconds for the connection and
+  for each wait on it. The next pass asks again, but never for a Job that was asked for.
+- **A run whose roles cannot be closed is held**, also after its deadline: nothing is read from it before. Only when
+  the TRE database does not answer at all does it end without this. Its roles have expired by then.
+- **The evidence is tried again for 30 seconds.** No reading begins after them, and the clock is read before and after each
+  pause.
+- **The runs take turns.** One that is held does not keep the others from ending. Neither does what keeps new ones from
+  starting, such as an audit log without a file: that is logged, and the pass goes on to its last step.
+- Past the deadline, what one answer said stays on record when the next one is missing: a Job that was seen has its UID
+  there. The detail then says about what there was no answer, so that it does not look as if nothing had been there.
+- Exit status, start and end on record are those of the container `run`. The detail names what was wrong, and never a
+  value. It is for the operator, and the controller logs the reason only.
+- Of an answer of Kubernetes, a log has the status, and the reason if it is one of those that the API names itself.
+  Never another text of a server.
 
 **What ran is what was reserved** when all of this holds:
 
 - one pod in all, owned by the Job `run-<execution>`; its UID in the claim and in the collection;
 - in both readings of the pod: the same UID and the same addresses, `run` ended with status 0, `collect` runs,
   no container was restarted, and the pod is not being deleted. Otherwise the evidence is thrown away;
-- the hash of its spec, without `nodeName`, is `template_sha256`;
+- the hash of its spec, without `nodeName`, is `template_sha256`, and so is that of the template in the Job;
+- the annotations that are no secret, in the Job and in the pod, are what the controller meant to write. The records
+  do not keep the address of the database, so that one is compared with what its name gives now;
 - generation, entrypoint and code hash of the claim are those of the reservation and the export;
 - as many outputs as the collection says.
 
 **After a crash of the controller:**
 
-| It stopped | Afterwards |
-|---|---|
-| after `take_in`, before the row was deleted | the same submission returns the same export, and the row is deleted |
-| after `reserve`, or while the Job was being created | the Job is found by its name and the run goes on, or the export fails with `system` |
-| while the pod runs | the same |
-| while finishing | everything is read again, with a new end mark. The pod is still there, or the export fails |
-| after `finish` or `fail` | the sweep cleans up |
+| It stopped | Afterwards | What the sweep does |
+|---|---|---|
+| after `take_in`, before the row was deleted | the same submission returns the same export, and the row is deleted | nothing |
+| after `reserve`, or while the Job was being created | the Job is found by its name and the run goes on, or the export fails, with `system` while the data is unchanged | nothing while the export is `running`. Roles without a Job are closed with the export, and dropped later. A Job that comes after that is deleted, and cannot claim |
+| after the Job was created, before it claimed | the same: the claim does not need the controller | nothing while the export is `running` |
+| while the pod runs | the same | the same |
+| after the first answer that there is no Job, before it began to close the roles | the next one looks again, and a Job that is there by then goes on | nothing while the export is `running` |
+| in the middle of the close of the reader | the role may still let in, although the program lost its connection. The run goes on, and a program that fails of this ends as `code-failed` | nothing while the export is `running` |
+| while finishing, with closed roles | everything is read again, with a new end mark. The pod is still there, or the export fails. Without a collection it fails with `system`, while its deadline has not passed | the same |
+| after `finish` or `fail` | the export has its end, and nothing changes it | closes the roles, deletes the Job and the rows in `output` |
+
+A test stops the controller at each request that it sends to a database or to Kubernetes, from the row in
+`submission` to the end of the sweep, in four ways: it is killed before the request; an error comes in place of the
+request; an error comes in place of the answer; and it loses the lock while it goes on, with another controller that
+makes a whole pass in between. In each case there is one reservation, at most one Job and one claim, the export ends
+once, and no open role, no Job and no output is left. Which end that is depends on the step, and is written down in the
+test: a run that got its Job goes on to its bundle, and one that never got it, or got it too late, ends
+with `system`. The same is done with a sweep that has something to do: the export has just ended, and its controller stopped
+before it deleted the Job and the outputs. All of this was seen with a stand-in for Kubernetes. In k3s the controller is stopped during the finish only.
 
 **When something else is down,** nothing starts and nothing is released that needs it. Without the
-controller, a pod ends at its deadline and its roles expire. A restart of the TRE database ends the
-evidence, so running exports fail. Without the Kubernetes API a finished run is held, and fails if its
+controller, a pod ends at its deadline and its roles expire. A restart of the TRE database [ends the
+runs that still need it](#database-roles). Their exports fail, usually with `system` or `code-failed`, or with `evidence` if the outputs had
+been collected before. The [table of reasons](#the-controller) has their order. A restart after the evidence and the outputs have been read does
+not by itself stop an export from finishing, and it goes to review only if the remaining checks pass. Those that wait start when the
+database lets runs in again. Without the Kubernetes API a finished run is held, and fails if its
 deadline passes first. Without the airlock's database the page shows an error, and without the hub no
 page works, because no login can be checked.
 
@@ -1294,7 +1570,8 @@ set what it logs, and a code works once, for a short time, and only with the pag
 method, path and status, and never a query, a form or a header.
 
 **Every `POST`** has an `Origin` that is exactly the page's own, and one form in its body, of at most
-16 KiB, with each expected field once and no other. One field is the form token: an HMAC of
+16 KiB, with each expected field once and no other. A body above 64 KiB, or one that comes in chunks and so does
+not say how long it is, is 404 before any of it is read. A `POST` with neither header has an empty body. One field is the form token: an HMAC of
 the login token under a random key of the process. A restart of the page makes open forms
 invalid. The person comes from the login and the export or view from the path, never from the form.
 The login classes also set a cookie `_xsrf`. The page gives nothing for it, because another host
@@ -1339,8 +1616,8 @@ Purpose, code, outputs, their names and the texts of reviewers are only inside a
 5. every statement in its order, with rows, returned expressions and tables;
 6. every output, and its hash;
 7. the line "No automated review";
-8. the form, with what the state allows: approve and reject while `in review`, reject while the window is open,
-   and nothing otherwise. A view that carries a decision has no form. Where a rejection is still possible, it
+8. the form, with what the state allows: approve and reject while `in review`; after an approval, reject until the
+   [window](#states) ends, also before the time of the approval, when it is not open yet; and nothing otherwise. A view that carries a decision has no form. Where a rejection is still possible, it
    has a button that opens a new view.
 
 Parts 2 to 7 are the reviewed part, which the view's hash covers. Parts 1 and 8 change with time and
@@ -1384,7 +1661,7 @@ and a program outside.
 | hide a query from the reviewer | [What a run may send](#what-a-run-may-send): what has no plan fails | a fault in the parser |
 | signal through state, word and time | fixed words, full hours, the limit on exports | a few bits for each export, and the time a pod runs in the metrics of the platform, which operators read |
 | attack the reviewer's browser | no script, escaped text, an origin of its own | a fault in the browser |
-| attack the controller or the page through code, output or log | they parse within limits and execute nothing | a fault in Python's `csv` or `json` |
+| attack the controller or the page through code, output or log | they parse within limits and execute nothing | a fault in Python's `re` or `json` |
 | make another person's export fail | refused logins do not count | flooding the audit log beyond the limits of a reading. It is on record under the session's role |
 | learn about a person from two releases that differ by one | the page lists the requester's earlier exports | accepted for this version |
 | exhaust the database, the nodes or the reviewers | budget, quota, the limit on exports | a session can already stop the database, on record |
@@ -1418,7 +1695,8 @@ The unit that needs a change makes it, in the chart and in `docs/tre-hub.md`:
   test 6 expects one table that a session can insert into and not read.
 - **The hub** has a second OAuth service, and researchers get one more scope.
 - **The database bootstrap** creates the schema `airlock` with the tables, functions and roles of this page,
-  seals a closed load and its own fixture, and sets the login of `tre_owner` as under [The data](#the-data).
+  seals a closed load, and its own fixture where there was no other data, and sets the login of `tre_owner`, as
+  under [The data](#the-data).
   `roles.sql` no longer gives that login by itself.
 - **With the airlock off**, the bootstrap takes the login of `tre_airlock` and the membership of
   `tre_submitter` from every session role, closes and drops every run role, and empties
@@ -1449,7 +1727,10 @@ airlock:
       limits: { cpu: "4", memory: 16Gi, ephemeral-storage: 10Gi }
 ```
 
-`charts/apps` passes exactly these on, and never a secret.
+`charts/apps` passes exactly these on, and never a secret. It refuses a value under `run` that has another form than
+[Limits](#limits) says before anything of it is in the Application, and a `null` in place of `run`, `maxSeconds`,
+`resources`, `limits` or a limit. A request that is `null` has the value of the limit. One that is not named keeps
+its default, and `ephemeral-storage`, which has none, has the value of the limit.
 
 | Key in the SOPS file | Secret and key | Unit |
 |---|---|---|
@@ -1469,15 +1750,21 @@ airlock:
 
 ## Guards
 
+`charts/tre` always refuses an entry of `allowedUsers` or `reviewers` that is no text, is empty, or has anything but
+printable ASCII characters without a space, and `charts/apps` does so before anything of it is in the Application.
+`charts/tre` also refuses a name that is twice in one list. A message has the name of the list and the number of the
+entry, counted from 1, and nothing of the entry itself.
+
 With `airlock.enabled`, `charts/tre` refuses to render when:
 
-- `reviewers` is empty, or has a name twice or one that is not in `allowedUsers`;
+- `reviewers` is empty, or has a name that is not in `allowedUsers`;
 - `dataClassification` is not `synthetic-and-open-only`;
 - `domain` is missing or no lower-case host name, or equals `existingHubHost`; or it is no sibling of the hub's
   `domain`: without the first label of each, the two are not equal, or the first labels are;
 - `drain` or `enabled` is not a boolean;
 - `run.maxSeconds` is not a whole number from 60 to 14400; one of the three limits of
-  `run.resources` is missing, is no quantity, or is zero;
+  `run.resources` is missing; a quantity has another form than [Limits](#limits) says, or is zero; a request is
+  above its limit, also the default request above a limit that was lowered alone;
 - `dataSize` is below 20Gi, or `backupSize` below four times `dataSize`;
 - a secret in the SOPS file is missing or weak;
 - Kubernetes is older than 1.30, the first version with ValidatingAdmissionPolicy in its stable API. An offline
@@ -1522,12 +1809,17 @@ the previous unit left, with the airlock on, and uses the grants of the chart. A
   a repeated and an empty close, a second open, a restart in the middle, the first generation with and without
   the fixture and with data from before, a claim before the seal, and beside an open in both orders. **A second
   launcher** whose login waits while the role is closed, its rows are swept and the role is dropped.
+  **Two controllers** that close and drop the same roles at once; one without the lock, or without the records,
+  which keeps the deadlines and sweeps nothing; a handoff before the former holder has a connection to the TRE
+  database, in the middle of a sweep, before the intake and just after a proof of the lock; a role that somebody
+  holds, also until just before the 3 seconds are over; a reaper whose connection ends between two looks, and one
+  whose read hangs.
   **Evidence**, against the real log: every supported and refused statement, a rotation, a first file that is
   gone, a cut line, a crash and a restart of the server, 100 MB of foreign traffic, 1000 refused logins by
   another session, and no copy of a statement in the log after ten readings.
 - `verify_airlock_records.py`: every state; every refusal in [Operations](#operations); **each pair of
   `reserve`, `finish`, `fail`, `approve`, `reject`, `deliver` and `recover` with two connections, in both orders
-  of commit**, and a `fail` for a waiting export behind a `reserve`; both sides of the end of a window;
+  of commit**, and a `fail` for a waiting export behind a `reserve`; both sides of the start and of the end of a window;
   [every route](#what-the-requester-sees) of the requester just before, at and after a cutoff, also for a review
   that ends by itself; no role can write a table. **Backup and recovery:** two backups started together; a dump
   that was cut in half gets no name and no note; a volume without room keeps the last two; a restored dump gives
@@ -1541,8 +1833,13 @@ the previous unit left, with the airlock on, and uses the grants of the chart. A
 - `verify_airlock_controller.py`: one export from submission to bundle; every line of the tables of
   [reasons and crashes](#the-controller), and each outage there; a load that opens while the Job waits; a
   collector that has ended while the API still says that it runs; a lost answer to the create, with and without
-  a Job, and to `finish`; a pause before and after the collector's `COMMIT`; the code of another export with its
-  own right hash; a PodTemplate that changes between reservation and create.
+  a Job, and to `finish`; **a proof of the lock that fails after `reserve`**, before the roles and before the Job:
+  the next holder ends the export with `system`, or with `data-changed` after a load was opened, and no role or Job
+  comes later; **a request for the Job that is delayed after the last proof**, until the next holder has ended the
+  export: the Job may come, no claim succeeds, and the sweep deletes it; **a Job that arrives after it was not
+  found**, before and after the roles are closed for that; a pause before and after the collector's
+  `COMMIT`; the code of another export with its own right hash; a PodTemplate that changes between reservation
+  and create.
 - `verify_airlock_page.py`, in Chromium and Firefox: hub, page and database. The login on another host and back,
   a callback that is used twice, a logout, a reviewer who is removed while a view is open; view, decision,
   download and each refusal; a bundle that is opened after the chart got another image; a lost reply to a
@@ -1561,13 +1858,13 @@ database, and what a test says about the page waits for that unit. The parts tha
 2. From `desktop`: the page, the controller, the airlock Postgres and a running run pod are
    unreachable, by address and by name.
 3. From `desktop`: the session's role inserts into `airlock.submission` and can do nothing else in the
-   schema. After the budget is used up with undone inserts the next one fails, and works again within
-   two minutes.
+   schema, also not by becoming another role. After the budget is used up with undone inserts the next one
+   fails, and works again within two minutes.
 4. From a run: no connection to the internet, cloud metadata, the Kubernetes API, the hub, the airlock
    Postgres, the page, a session or another run, and no name resolves. The same probe reaches the TRE
    database.
-5. **The addresses.** The audit log shows the run with exactly the address in the pod's
-   `status.podIPs`, and a session with its own, also when both pods are on one node and when
+5. **The addresses.** The audit log shows the run with the reader role of its execution and exactly the address in
+   the pod's `status.podIPs`, and a session with its own, also when both pods are on one node and when
    the database is on another. If this fails, the evidence has no foundation and unit 4c does
    not go on.
 6. Three programs fail with `evidence`: one logs in with the credential of a live session, which the
@@ -1577,7 +1874,7 @@ database, and what a test says about the page waits for that unit. The parts tha
    statement whose error has a value. The log store has nothing from `tre-run` or
    `tre-airlock`, neither logs nor events. The Ingress log has no name of a file.
 8. Outputs with a count of 3, a column `person_id`, a full date, a zero-width character, a
-   link, a pipe and a file `x.txt` each fail with the listed reason. None reaches the reviewer.
+   link, a pipe and a file `x-<number>.txt` each fail with the listed reason. None reaches the reviewer.
 9. A program with rows as constants passes the check, the page shows the code whole, and the
    flags "long constant" and "value in the code" are raised.
 10. The researcher sees no hash, output, name, size, exit status or time before the approval,
@@ -1593,14 +1890,15 @@ database, and what a test says about the page waits for that unit. The parts tha
     statement, compared by an operator.
 14. With the controller's service account: a Job in `tre-run` whose template has another
     image, command, mount or label is refused, and so are a Job in any other namespace,
-    reading a Secret or a log, and `exec`.
+    reading a Secret or a log, and `exec`. A right can be for one name only, so it is asked for by the name of each
+    Secret and each pod there is.
 15. The controller is deleted during a run, and once more during the finish: there is one claim and one
     Job. The run pod is deleted by an operator, and the node of another is drained: both exports fail,
     and neither program starts a second time.
 16. A program that runs too long ends with `time-limit`, its role cannot log in, and its last
     statement has ended within two minutes.
 17. A load is opened during a run: the export fails with `data-changed`. Until the load is sealed
-    nothing starts, and afterwards `tre_owner` cannot log in.
+    nothing starts, and afterwards `tre_owner` cannot log in. What waited runs then. The restart that seals it ends both sessions.
 18. The newest backup, restored as under [Restore](#restore): same manifests, no delivery before
     `recover` and a new backup, and none of an old approval ever.
 19. [Turn off](#turn-off) during a run: no pod is left before the policies of the run go, and a pod started by
@@ -1642,6 +1940,16 @@ unit runs what the units before it brought, and adds what its row names. `airloc
 unit. With it on, moving from one unit to the next is a sync: the bootstraps bring new tables and grants to the
 existing volumes when their pods restart, before any client connects.
 
+**The sync to unit 7 restarts two pods: the airlock Postgres and the page.** Choose a time without reviews. Until both are back, the
+page may not answer at all, or with 503. **Its restart ends every login on the page**: a link then leads to the login, and a form that was open before
+is refused with 403, and nothing of it is kept. Everybody opens `/exports` and logs in again. A reviewer opens the export from the review list again, which
+makes a new view, and fills the form in there. A requester opens their export again, and downloads from there. When an answer did not come, look first
+at what the page says of the export: the decision can be on record. The hub goes on.
+
+**The same version brings the [cleanup of the shared catalogs](tre-hub.md#what-a-session-can-write-to-the-data-volume), so its sync
+restarts the TRE database and the controller too.** That ends all research sessions, and every run that still needs the database. So choose a time without sessions,
+and tell the researchers [what it costs](tre-hub.md#what-a-restart-costs-a-researcher). Exports that wait start after it.
+
 | Unit | Brings | Verified by | After it |
 |---|---|---|---|
 | 1. Frame | `enabled`; both namespaces with default deny; the quota of `tre-run` at zero; `charts/apps`, `charts/argo`, `charts/monitoring`, CLAUDE.md; what stays when it is turned off | unit tests; in k3s, a Job and a pod are refused; default deny, and what stays after turning off | two sealed, empty namespaces |
@@ -1649,7 +1957,7 @@ existing volumes when their pods restart, before any client connects.
 | 3. Submission | `drain`; `submission`, `reset_budget`, the change of the broker; the controller with intake only; its password for the TRE database, its network rows, its grants on `take_in` and `fail` | `verify_airlock_tre_db.py`: `submission`, the budget, the broker, intake and their grants; `verify_postgres.py`; live test 3 | exports wait as `submitted` |
 | 4a. Run: database | run roles, `claim`, `collection`, `output`, generations of the data, `run_log`, the parser, the reaper, the sweep of rows and roles | `verify_airlock_tre_db.py`: the rest, with rows made by the test for the sweep | no Job exists yet |
 | 4b. Run: template | `run.*`; PodTemplate, both admission policies, network policy `run`, launcher, collector. The quota stays at zero | unit tests; `verify_airlock_job.py`, with its own quota, a database of fixtures and a Role that the test makes | nothing can start |
-| 4c. Run: execution | the controller's Role, the quota with its totals, the grant on `reserve`, starting, finishing and the sweep of Jobs | `verify_airlock_controller.py`: real failures, crashes, outages, and `system` in place of a check. `verify_airlock_job.py` with the shipped Role. Live tests 4 to 7, 14 to 17, 19, what they say about the page excepted | programs run. A run that fails has its real reason. One that would go on to the check ends with `system` |
+| 4c. Run: execution | the controller's Role, the quota with its totals, the grant on `reserve`, starting, finishing and the sweep of Jobs | `verify_airlock_controller.py`: real failures, crashes, outages, a proof of the lock that fails after `reserve`, a request for the Job that is delayed after the last proof, and `system` in place of a check. `verify_airlock_job.py` with the shipped Role. Live tests 4 to 7, 14 to 17, 19, what they say about the page excepted | programs run. A run that fails has its real reason. One that would go on to the check ends with `system` |
 | 5. Check and bundle | check and its cases, the grant on `finish` | unit tests; `verify_airlock_controller.py`: a bundle on record, and a lost reply to `finish`; live test 8 | exports wait `in review` |
 | 6. Review | `domain`, `reviewers`; the hub's service and its token, the page, flags, lists and views, grants on `own_exports`, `open_view` and `reject` | `verify_airlock_page.py`: login, visibility, views, a rejection and its lost reply, and that approval and download are refused; `verify_hub.py`; live tests 2, 4, 7, 9 to 11, 13, 20, with the second reviewer | exports can be rejected, and nothing can be approved |
 | 7. Release | approval and download, with the grants on `approve` and `deliver` | `verify_airlock_page.py`: approval, download and their lost replies, the cutoff with an approved export; live tests 1, 12, 18, and 19 again with an approved export | the airlock works |
@@ -1687,9 +1995,12 @@ that first.**
    # remove appAutoSync.tre and sync apps
    ```
 
-3. Sync `tre`. **The hub and the TRE database restart**, so choose a time without sessions.
+3. Sync `tre`. **The hub and the TRE database restart**, so choose a time without sessions. The restart
+   [ends them all](tre-hub.md#what-a-restart-costs-a-researcher), and so does the one in step 4.
 4. If a load is open, close it, see [Load data](#load-data). A test fixture that this start created is sealed
-   already. Until a generation is sealed, no export starts.
+   already only if there was no other table or view in `cdm` and `vocab` and no load was open. Until the newest
+   generation is sealed, no export starts. If the data may have changed since an older seal, open and close a
+   new load, see [The data](#the-data).
 5. Make a new backup, also when there are older ones. It ends well only after its note is on record:
 
    ```bash
@@ -1742,9 +2053,34 @@ stays, and its times go on. When the airlock is on again, see [Turn on](#turn-on
 gets it, one in review can be decided, and an approval whose window is open is good again. What stays may be
 deleted by hand once `tre-run` is empty, and the records only when nobody needs them.
 
+Two things about deleting by hand:
+
+- **While a pod or a Job is left in `tre-run`, neither the PodTemplate nor the namespace may go.** Without the
+  template the policies refuse every update, and to remove a finalizer is one. `tre-run-pods` then keeps a pod that
+  has the finalizer of the Job controller. `tre-run-jobs` keeps a Job that is being deleted and has the finalizer
+  `foregroundDeletion` or `orphan`. So the namespace stays as well. What has no finalizer goes, because the policies
+  do not look at a DELETE. **To write the template again helps**, but not once `tre-run` is being deleted: then
+  nothing can be created in it. What helps there is to delete the binding that is in the way, `tre-run-pods` for a
+  pod and `tre-run-jobs` for a Job.
+- **When both policies or both bindings were deleted, restart every API server before the quota is raised again.**
+  This is what 1.30.14 and 1.37.4 did, and no promise of Kubernetes: the API server went on comparing with the
+  PodTemplate from before the deletion. Two minutes later it still refused each run of a changed template, and
+  admitted the old form. While the spec of the template and its label `app` are the same, nothing shows. After a
+  restart of the API server both versions followed the template again. When the template had been deleted as well,
+  1.30.14 found none until the restart, and refused every run. When only one of the two bindings was deleted, both
+  versions went on following the template. Tried on clusters with one API server, and with no other policy that has a
+  PodTemplate as its parameter. Not tried: other versions and a longer wait.
+
+**In both cases the quota stays at zero until the template, both policies and both bindings are back and work
+again.** They do when a dry run, `kubectl create --dry-run=server`, of the Job of a run is refused by the quota only,
+and one with another spec by `tre-run-jobs`. A dry run of a Job makes no pod, so the same pair is needed for a pod,
+by someone who may create pods there: the pod of a run is refused by the quota only, and one with another spec by
+`tre-run-pods`. The comparison is kept by each API server, so every one of them is asked.
+
 ### Load data
 
-Announce it: the database restarts, which ends the connections of all sessions. With the airlock on, a load as
+Announce it: the database restarts, which [ends all research sessions](tre-hub.md#what-a-restart-costs-a-researcher) and all
+runs that still need it. With the airlock on, a load as
 in the hub's guide has one command before it and two after it. A load can be open already, as after the first
 turning on. Then the first command prints its number, and the second one is left out:
 
@@ -1821,6 +2157,7 @@ kubectl -n tre-airlock rollout restart statefulset/airlock-postgres \
 kubectl -n tre-data rollout restart statefulset/tre-postgres  # postgres-airlock-password
 ```
 
+The restart of the TRE database [ends all research sessions](tre-hub.md#what-a-restart-costs-a-researcher) and all runs that still need it.
 The hub restarts itself for `airlock-api-token`. The next backup reads its new password.
 
 ### Size the volumes
@@ -1870,7 +2207,7 @@ than this contract, the note says so, and the contract holds.
 
 **Unit 4a. Run: database and evidence**
 
-- The hub's `cancel_overdue`, `end_self_changed.sql` and `refuse_to_sessions` select `tre_s_`. They must cover
+- The hub's `cancel_overdue`, `end_sessions.sql` and `refuse_to_sessions` select `tre_s_`. They must cover
   `tre_r_` and `tre_w_` too, with a test that has an overdue run beside a live session.
 - `U&` must be looked for in the raw text, before literals are removed. The prototype of the second revision
   looked only outside of them, and `E'\''` hid it.
@@ -1882,7 +2219,7 @@ than this contract, the note says so, and the contract holds.
   chosen among names of audit files, or another file in the directory makes a good reading fail.
 - The rule for `SET` is about the statement. It must match the whole name of the setting. A `SELECT` that calls
   `set_config` is a query, has a plan and passes, and changes nothing that the evidence rests on.
-- Flags must be matched without regard to case. A function in `FROM` for which the plan has no name must be
+- The words of the flags must be matched without regard to case, as [Flags](#flags) says. A function in `FROM` for which the plan has no name must be
   shown as unknown and raise "other source". The prototype sees only nodes with a name.
 - The parser must have a version. A later one must give the same list for older evidence, or keep the older
   parser for it.
@@ -1902,9 +2239,16 @@ than this contract, the note says so, and the contract holds.
   addresses that are compared must be those that the reading of the log got.
 - If the first reading of the pod finds none, or `collect` ended, the log must not be read for it.
 - A change of the permitted class restarts the TRE database. Runs that are reserved then must fail, and the
-  controller must read the class again before each reservation.
+  controller must read the class again before each reservation. It must also see that the database lets runs in, which
+  it does not during the cleanup with which each start begins.
 - When the reply to `finish` or `fail` is lost, the controller must read the result again before it cleans up.
   If the export is still `running`, it goes on from the inputs that are still there.
+- The API server writes `"items": null` for an empty list of which only the metadata was asked for (seen with 1.30.14
+  and 1.37.4). That is no Job, and not an error. Anywhere else a `null` is no answer.
+- An execution whose reader role is closed before its deadline, and which collected nothing, was ended by a controller or by the database.
+  Its reason is `system`, and never `code-failed`, `time-limit` or `data-changed`. From the deadline on, a closed role says nothing.
+- The sweep deletes every Job in `tre-run` that belongs to no `running` execution, whatever its name is. It lists the
+  Jobs before it reads the records, so a Job of a later reservation is not in its list.
 
 **Unit 5. Check**
 

@@ -62,6 +62,10 @@ spec:
     name: in-cluster
   - namespace: tre-data
     name: in-cluster
+  - namespace: tre-airlock
+    name: in-cluster
+  - namespace: tre-run
+    name: in-cluster
   - namespace: monitoring
     name: in-cluster
   - namespace: traefik
@@ -91,6 +95,10 @@ spec:
     kind: MutatingWebhookConfiguration
   - group: admissionregistration.k8s.io
     kind: ValidatingWebhookConfiguration
+  - group: admissionregistration.k8s.io
+    kind: ValidatingAdmissionPolicy
+  - group: admissionregistration.k8s.io
+    kind: ValidatingAdmissionPolicyBinding
   - group: apiregistration.k8s.io
     kind: APIService
   - group: monitoring.coreos.com

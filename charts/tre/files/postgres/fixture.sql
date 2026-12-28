@@ -1,9 +1,23 @@
 -- GENERATED TEST DATA. Every row is made up by generate_series and describes
--- nobody. Loaded only when postgres.testFixture is true and no CDM exists yet.
+-- nobody. Loaded only when postgres.testFixture is true and no CDM exists yet, in
+-- one transaction with the airlock's file, which looks at `fixture_alone`: whether the
+-- data schemas had nothing to read but the table that the bootstrap keeps there. That one is
+-- its own only as database.sql makes it, with no other keys, and without a child, a rule or a
+-- trigger. Anything else in its place, or added to it, is data that somebody else brought.
 \set VERBOSITY terse
-SELECT to_regclass('cdm.person') IS NULL AS empty_cdm \gset
+SELECT to_regclass('cdm.person') IS NULL AS empty_cdm,
+  NOT EXISTS (SELECT FROM pg_class WHERE relnamespace IN ('cdm'::regnamespace, 'vocab'::regnamespace)
+    AND relkind IN ('r', 'p', 'v', 'm', 'f')
+    AND NOT (oid = 'cdm.tre_metadata'::regclass AND relkind = 'r' AND relowner = current_user::regrole AND (
+      SELECT string_agg(format('%s %s %s', attname, format_type(atttypid, atttypmod), attnotnull), ', ' ORDER BY attnum)
+      FROM pg_attribute WHERE attrelid = pg_class.oid AND attnum > 0 AND NOT attisdropped
+    ) = 'key text t, value text t, updated_at timestamp with time zone t'
+      AND NOT EXISTS (SELECT FROM pg_inherits WHERE pg_class.oid IN (inhparent, inhrelid))
+      AND NOT EXISTS (SELECT FROM pg_rewrite WHERE ev_class = pg_class.oid)
+      AND NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid = pg_class.oid)))
+  AND NOT EXISTS (SELECT FROM ONLY cdm.tre_metadata WHERE key NOT IN ('data_classification', 'test_fixture')) AS nothing_else \gset
 \if :empty_cdm
-BEGIN;
+\set fixture_alone :nothing_else
 INSERT INTO cdm.tre_metadata (key, value) VALUES ('test_fixture', 'generated')
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();
 SET LOCAL ROLE tre_owner;
@@ -63,5 +77,5 @@ INSERT INTO cdm.condition_occurrence
 SELECT n, 1 + n % 1000, 2000000001 + n % 20, DATE '2012-01-01' + n % 2500,
        DATE '2012-01-01' + n % 2500 + n % 30, 32817
 FROM generate_series(1, 5000) AS n;
-COMMIT;
+RESET ROLE;
 \endif

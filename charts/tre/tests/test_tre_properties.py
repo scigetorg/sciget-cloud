@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import yaml
 from test_tre_wiring import ROOT, chart_source, helm
-from tre_render import CHART, SECRETS, VALID_VALUES, Quoted, helm_template
+from tre_render import AIRLOCK_SECRETS, CHART, SECRETS, VALID_VALUES, Quoted, helm_template
 
 APPS = ROOT / "charts/apps"
 TEMPLATE = (APPS / "templates/tre.yml").read_text()
@@ -170,6 +170,10 @@ SETTINGS = {
             "database": {"connectionLimit": 5, "statementTimeout": "30min", "tempFileLimit": "512MB"},
         },
         "postgres": {"image": "x@sha256:2", "dataSize": "50Gi", "tempSize": "25Gi", "auditSize": "50Gi", "resources": QUANTITIES, "testFixture": True},
+        "airlock": {
+            "enabled": True, "drain": True, "domain": "tre-airlock.example.org", "reviewers": ["alice"], "dataSize": "20Gi", "backupSize": "80Gi",
+            "run": {"maxSeconds": 3600, "resources": {"requests": {"cpu": "1"}, "limits": {"cpu": "1", "memory": "1Gi", "ephemeral-storage": "1Gi"}}},
+        },
     },
 }  # fmt: skip
 
@@ -189,6 +193,9 @@ def expected_application(values):
     )
     if (tre.get("jupyterhubAuth") or {}).get("enabled") and not provider.get("authorizeUrl"):
         provider["authorizeUrl"] = f"https://{host}/hub/api/oauth2/authorize"
+    airlock = tre.get("airlock")
+    if (airlock or {}).get("enabled") and not airlock.get("domain"):
+        airlock = airlock | {"domain": re.sub("^[^.]*", "tre-airlock", tre.get("domain") or f"tre.{host}", count=1)}
     pods = {"hub": pick(hub, "resources", "nodeSelector"), "proxy": pick(proxy, "resources", "nodeSelector")}
     for pod in pods.values():
         if tre.get("nodeSelector") and not pod.get("nodeSelector"):
@@ -203,6 +210,7 @@ def expected_application(values):
         "postgres": pick(tre.get("postgres") or {}, "image", "dataSize", "tempSize", "auditSize", "resources", "testFixture"),
         "ingress": pick(tre.get("ingress") or {}, "className", "controllerNamespace"),
         "tls": pick(tre.get("tls") or {}, "acmeServer"), "jupyterhub": jupyterhub,
+        "airlock": airlock,
     }  # fmt: skip
     chart = {
         "cni": section("network").get("cni") or "standard", "domain": tre.get("domain") or f"tre.{host}", "existingHubHost": host,
@@ -313,7 +321,8 @@ class ForwardingTest(unittest.TestCase):
     def test_all_arrives_as_it_is_or_the_render_fails(self):
         with ThreadPoolExecutor(6) as pool:
             for chart, seed in (("checked", 1), ("unchecked", 2)):
-                cases = [values for values in self.cases(seed) if (values.get("tre") or {}).get("enabled") is True]
+                cases = [values for values in self.cases(seed)
+                         if isinstance(values.get("tre"), dict) and values["tre"].get("enabled") is True]  # fmt: skip
                 results = list(zip(cases, pool.map(lambda values: self.attempt(chart, values), cases)))
                 messages = [message for _, (message, _) in results if message]
                 for values, (_, failure) in results:
@@ -373,7 +382,9 @@ class ForwardingTest(unittest.TestCase):
                     with self.subTest(chart=chart, path=path, key=key, text=text):
                         self.assertIsNone(failure)
                         if chart == "checked":
-                            refused = text in REFUSED_TEXTS or "<no value>" in text or key and text == "<<"
+                            refused = text in REFUSED_TEXTS or "<no value>" in text or key and (text == "<<" or path[:2] == ("tre", "airlock"))
+                            # The values under it are numbers and quantities.
+                            refused = refused or path[:3] == ("tre", "airlock", "run")
                             self.assertEqual(bool(message), refused or path[-1] == "clusterPath" and "$" in text, message)
 
     def test_helm_secrets_does_not_take_the_values_for_an_encrypted_file(self):
@@ -535,19 +546,20 @@ class ChartTest(unittest.TestCase):
         },
         "postgres": {"image": IMAGE, "dataSize": "60Gi", "tempSize": "40Gi", "auditSize": "70Gi", "resources": RESOURCES, "testFixture": False},
         "ingress": {"className": "edge", "controllerNamespace": "edge"}, "tls": {"acmeServer": "https://acme.example.org/directory"},
+        "airlock": {"enabled": False, "drain": False, "domain": "tre-airlock.example.org", "reviewers": ["bob"], "dataSize": "30Gi", "backupSize": "120Gi", "run": {"maxSeconds": 900, "resources": RESOURCES}},
         "jupyterhub": {
             "hub": {"resources": OF_THE_HUB, "nodeSelector": LABELS}, "proxy": {"chp": {"resources": OF_THE_HUB, "nodeSelector": LABELS}},
             "cull": {"timeout": 3600, "every": 200, "maxAge": 7200},
         },
     }  # fmt: skip
-    # In a guard only.
-    NOT_RENDERED = {"cni", "existingHubHost"}
+    # In a guard only, and with the airlock off.
+    NOT_RENDERED = {"cni", "existingHubHost", "airlock.drain", "airlock.domain", "airlock.reviewers", "airlock.dataSize", "airlock.backupSize", "airlock.run.maxSeconds", "airlock.run.resources"}
 
     @staticmethod
     def rendered(objects):
         """Each setting, with every value that the manifests have for it."""
-        def one(kind, name):
-            [found] = [m for m in objects if m["kind"] == kind and m["metadata"]["name"] == name]
+        def one(kind, name, namespace=None):
+            [found] = [m for m in objects if m["kind"] == kind and m["metadata"]["name"] == name and namespace in (None, m["metadata"].get("namespace"))]
             return found
 
         def host(url, prefix="https://", suffix=""):
@@ -559,9 +571,10 @@ class ChartTest(unittest.TestCase):
             return node
 
         hub = json.loads(one("ConfigMap", "tre-hub")["data"]["config.json"])
-        fields(hub, "domain", "allowedUsers", "image", "storageClassName", "session", "identityProvider", "postgres")
+        on = any(m["metadata"]["name"] == "tre-airlock" for m in objects)
+        fields(hub, "domain", "allowedUsers", "image", "storageClassName", "session", "identityProvider", "postgres", *(["airlock"] if on else []))
         login = fields(hub["identityProvider"], "authorizeUrl", "tokenUrl", "userdataUrl", "usernameClaim", "scope", "loginService")
-        ingress, issuer = one("Ingress", "tre-gate")["spec"], one("Issuer", "letsencrypt")["spec"]["acme"]
+        ingress, issuer = one("Ingress", "tre-gate")["spec"], one("Issuer", "letsencrypt", "tre")["spec"]["acme"]
         pods = {
             name: one(kind, name)["spec"]["template"]["spec"]
             for kind, name in (("Deployment", "hub"), ("Deployment", "proxy"), ("Deployment", "tre-gate"), ("StatefulSet", "tre-postgres"))
@@ -587,27 +600,67 @@ class ChartTest(unittest.TestCase):
         secrets, data = one("Secret", "tre-secrets")["stringData"], one("Secret", "tre-data-secrets")["stringData"]
         session = fields(hub["session"], "nodeSelector", "workspaceSize", "gateway", "desktop", "database")
         limits = fields(session["database"], "connectionLimit", "statementTimeout", "tempFileLimit")
-        return {
+        airlock, images, taken_in, runs, ways_in, issuers = {}, [], [], [], [ingress], [issuer]
+        if on:
+            passwords = one("Secret", "tre-airlock-secrets")["stringData"]
+            pods["airlock-postgres"] = one("StatefulSet", "airlock-postgres")["spec"]["template"]["spec"]
+            pods["airlock-backup"] = one("CronJob", "airlock-backup")["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+            pods["airlock-controller"] = one("Deployment", "airlock-controller")["spec"]["template"]["spec"]
+            controller = {entry["name"]: entry.get("value") for entry in pods["airlock-controller"]["containers"][0]["env"]}
+            pods["airlock-web"] = one("Deployment", "airlock-web")["spec"]["template"]["spec"]
+            page = {entry["name"]: entry.get("value") for entry in pods["airlock-web"]["containers"][0]["env"]}
+            shown = fields(json.loads(one("ConfigMap", "airlock-web")["data"]["config.json"]), "domain", "allowedUsers", "reviewers", "records")
+            taken_in = [json.loads(one("ConfigMap", "airlock-controller")["data"]["config.json"])["allowedUsers"], shown["allowedUsers"]]
+            front = one("Ingress", "airlock-web")["spec"]
+            ways_in.append(front)
+            issuers.append(one("Issuer", "letsencrypt", "tre-airlock")["spec"]["acme"])
+            controllers += [
+                endpoint["matchLabels"][namespace] for name in ("airlock-web", "acme-http01-solver")
+                for rule in policies["tre-airlock", name]["ingress"] for endpoint in rule["fromEndpoints"]
+            ]  # fmt: skip
+            images = [container["image"] for name in ("airlock-postgres", "airlock-backup")
+                      for container in (*pods[name].get("initContainers", []), *pods[name]["containers"])]  # fmt: skip
+            runs = [one("PodTemplate", "tre-run")["template"]["spec"]]
+            [run] = runs[0]["initContainers"]
+            [seconds] = re.findall(r"activeDeadlineSeconds == (\d+)", json.dumps(one("ValidatingAdmissionPolicy", "tre-run-jobs")))
+            airlock = {
+                "airlock.domain": [
+                    fields(hub["airlock"], "domain")["domain"], shown["domain"], front["rules"][0]["host"], *front["tls"][0]["hosts"],
+                    *one("Certificate", "airlock-web-tls")["spec"]["dnsNames"], host(page["JUPYTERHUB_OAUTH_CALLBACK_URL"], suffix="/oauth_callback"), host(page["JUPYTERHUB_PUBLIC_URL"], suffix="/"),
+                ],
+                "airlock.reviewers": [shown["reviewers"]],
+                "secrets.airlockApiToken": [passwords["airlock-api-token"], secrets["airlock-api-token"]],
+                "airlock.run.maxSeconds": [runs[0]["activeDeadlineSeconds"], int(seconds) - 900],
+                "airlock.run.resources": [run["resources"]],
+                "airlock.dataSize": [sizes["airlock-postgres-data"]], "airlock.backupSize": [sizes["airlock-backup"]],
+                "airlock.drain": [{"true": True, "false": False}[controller["AIRLOCK_DRAIN"]]],
+                "secrets.postgresAirlockPassword": [passwords["postgres-airlock-password"], data["postgres-airlock-password"]],
+                "secrets.airlockControllerPassword": [passwords["controller-password"]],
+                "secrets.airlockWebPassword": [passwords["web-password"]], "secrets.airlockBackupPassword": [passwords["backup-password"]],
+            }  # fmt: skip
+        return airlock | {
             "domain": [
                 hub["domain"], ingress["rules"][0]["host"], *ingress["tls"][0]["hosts"], *one("Certificate", "tre-tls")["spec"]["dnsNames"],
                 host(gate["TRE_GATE_ORIGIN"]), host(gate["JUPYTERHUB_OAUTH_CALLBACK_URL"], suffix="/services/tre-gate/oauth_callback"),
                 host(one("Middleware", "root-to-hub")["spec"]["redirectRegex"]["replacement"], suffix="/hub/"),
+                *([host(page["JUPYTERHUB_HOST"])] if on else []),
             ],
-            "email": [issuer["email"]], "allowedUsers": [hub["allowedUsers"]], "image": [hub["image"]],
+            "email": [each["email"] for each in issuers], "allowedUsers": [hub["allowedUsers"], *taken_in], "image": [hub["image"], *(pod["initContainers"][0]["image"] for pod in runs)],
             "storageClassName": [hub["storageClassName"], *(claim["storageClassName"] for claim in claims.values())],
             "hubStorageSize": [sizes["hub-db-dir"]], "dataClassification": [database["TRE_DATA_CLASSIFICATION"]],
-            "nodeSelector": [pods[name].get("nodeSelector", {}) for name in ("tre-gate", "tre-postgres")],
+            "nodeSelector": [pods[name].get("nodeSelector", {}) for name in ("tre-gate", "tre-postgres", "airlock-postgres", "airlock-backup", "airlock-controller", "airlock-web") if name in pods],
             **{f"identityProvider.{name}": [value] for name, value in login.items()},
             "identityProvider.podLabels": provider,
-            "session.nodeSelector": [session["nodeSelector"]], "session.workspaceSize": [session["workspaceSize"]],
+            "session.nodeSelector": [session["nodeSelector"], *(pod.get("nodeSelector", {}) for pod in runs)], "session.workspaceSize": [session["workspaceSize"]],
             **{f"session.{name}.resources": [session[name]["resources"]] for name in ("gateway", "desktop")},
             **{f"session.database.{name}": [value] for name, value in limits.items()},
-            "postgres.image": [bootstrap["image"], server["image"]], "postgres.resources": [bootstrap["resources"], server["resources"]],
+            "postgres.image": [bootstrap["image"], server["image"], *images], "postgres.resources": [bootstrap["resources"], server["resources"]],
             "postgres.dataSize": [sizes["tre-postgres-data"]], "postgres.auditSize": [sizes["tre-postgres-audit"]],
             "postgres.tempSize": [sizes["tre-postgres-temp"]],
             "postgres.testFixture": [{"true": True, "false": False}[database["TRE_TEST_FIXTURE"]]],
-            "ingress.className": [ingress["ingressClassName"], issuer["solvers"][0]["http01"]["ingress"]["class"]],
-            "ingress.controllerNamespace": controllers, "tls.acmeServer": [issuer["server"]],
+            "ingress.className": [*(each["ingressClassName"] for each in ways_in), *(each["solvers"][0]["http01"]["ingress"]["class"] for each in issuers)],
+            "ingress.controllerNamespace": controllers, "tls.acmeServer": [each["server"] for each in issuers],
+            "airlock.enabled": [any(m["kind"] == "ResourceQuota" for m in objects)],
             "secrets.hubCookieSecret": [secrets["cookie-secret"]], "secrets.proxyAuthToken": [secrets["proxy-auth-token"]],
             "secrets.gateApiToken": [secrets["gate-api-token"]], "secrets.oauthClientId": [secrets["oauth-client-id"]],
             "secrets.oauthClientSecret": [secrets["oauth-client-secret"]],
@@ -665,6 +718,10 @@ class ChartTest(unittest.TestCase):
             wanted = settings
             for key in path.split("."):
                 wanted = {} if wanted.get(key) is None else wanted[key]
+            if path == "airlock.run.resources":
+                # The template has a request for each limit, as the API gives one to a pod.
+                requests = {name: value for name, value in (wanted.get("requests") or {}).items() if value is not None}
+                wanted = {"limits": wanted["limits"], "requests": wanted["limits"] | requests}
             # With a provider outside the cluster no rule has its labels.
             missing = not found and not (path == "identityProvider.podLabels" and provider[0] == {(host, port) for host, port in provider[0] if host in provider[1]})
             if missing or not all(same(value, wanted) for value in found):
@@ -699,14 +756,20 @@ class ChartTest(unittest.TestCase):
             "acmeServer": ["https://x", "https://{{x}}#'\""], "connectionLimit": [1, 2, 3.0], "every": [30, 600.0],
             "statementTimeout": ["1s", "9h"], "tempFileLimit": ["1MB"], "oauthClientId": ["true", "1", "{x}", "'\"\\"],
             "gateApiToken": ["\\\"'{}#: "[:-1] * 5, "1" * 32, "<>&%$" * 7],
+            "airlockBackupPassword": ["\\\"'{}#:$(X)" * 4, "1" * 32], "postgresAirlockPassword": ["\\\"'{}#:$(X)" * 4, "1" * 32], "airlockApiToken": ["\\\"'{}#:$(X)" * 4, "1" * 32], "dataSize": ["30Gi", "1Ti"], "backupSize": ["1e3", "4Ti"],
         }  # fmt: skip
-        for _ in range(self.CASES):
+        for number in range(self.CASES):
             values = fresh(self.VALUES)
+            if number % 2:
+                values["airlock"]["enabled"], values["dataClassification"] = True, "synthetic-and-open-only"
+                values["secrets"] |= AIRLOCK_SECRETS
             for path in generator.sample([path for path in paths(values) if path[-1] in good], 4):
                 node = values
                 for key in path[:-1]:
                     node = node[key]
                 node[path[-1]] = generator.choice(good[path[-1]])
+            # The page's host goes with that of the hub, and a reviewer is a user.
+            values["airlock"] |= {"domain": re.sub("^[^.]*", "tre-airlock", values["domain"], count=1), "reviewers": values["allowedUsers"][-1:]}
             for _ in range(generator.choice((0, 0, 1, 2))):
                 generator.change(values)
             cases.append(values)

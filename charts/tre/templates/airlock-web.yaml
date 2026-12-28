@@ -1,0 +1,258 @@
+{{- /* The page of the export airlock, docs/tre-airlock.md, "Identity" and "The page": on a host of its
+own, with the login of the TRE hub. All of it goes when the airlock is turned off. */ -}}
+{{- if .Values.airlock.enabled }}
+{{- $scripts := dict }}
+{{- range $file := list "airlock_check.py" "airlock_evidence.py" "airlock_flags.py" "airlock_html.py" "airlock_store.py" "airlock_style.css" "airlock_web.py" "tre_db.py" "tre_gate.py" }}
+{{- $_ := set $scripts $file ($.Files.Get (printf "files/%s" $file)) }}
+{{- end }}
+{{- $hub := .Values.jupyterhub.hub.image }}
+{{- $origin := printf "https://%s" .Values.airlock.domain }}
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: airlock-web
+  namespace: tre-airlock
+  annotations: { argocd.argoproj.io/sync-wave: "-2" }
+spec:
+  endpointSelector:
+    matchLabels: { app: airlock-web }
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ .Values.ingress.controllerNamespace | quote }}
+            app.kubernetes.io/name: traefik
+      toPorts:
+        - ports: [{ port: "8080", protocol: TCP }]
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: tre
+            app: jupyterhub
+            component: hub
+      toPorts:
+        - ports: [{ port: "8081", protocol: TCP }]
+    - toEndpoints:
+        - matchLabels: { app: airlock-postgres }
+      toPorts:
+        - ports: [{ port: "5432", protocol: TCP }]
+    {{- include "tre.clusterDns" . | nindent 4 }}
+---
+# cert-manager's short-lived HTTP-01 solver pods.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: acme-http01-solver
+  namespace: tre-airlock
+  annotations: { argocd.argoproj.io/sync-wave: "-2" }
+spec:
+  endpointSelector:
+    matchLabels: { acme.cert-manager.io/http01-solver: "true" }
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ .Values.ingress.controllerNamespace | quote }}
+            app.kubernetes.io/name: traefik
+      toPorts:
+        - ports: [{ port: "8089", protocol: TCP }]
+---
+# Mounted whole. The page restarts when config.json changes, and a change of a script or of the
+# style sheet replaces its pod.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: airlock-web
+  namespace: tre-airlock
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations: { argocd.argoproj.io/sync-wave: "-1" }
+data:
+  config.json: |
+    {{- dict
+      "domain" .Values.airlock.domain
+      "allowedUsers" .Values.allowedUsers
+      "reviewers" .Values.airlock.reviewers
+      "records" (dict "host" "airlock-postgres.tre-airlock.svc.cluster.local" "port" 5432 "database" "airlock")
+      | mustToPrettyJson | nindent 4 }}
+  {{- range $name, $content := $scripts }}
+  {{ $name }}: |
+    {{- $content | nindent 4 }}
+  {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: airlock-web
+  namespace: tre-airlock
+  labels:
+    app: airlock-web
+    {{- include "tre.labels" . | nindent 4 }}
+spec:
+  # Nobody reads or decides while the airlock drains, or before the first backup of a new start.
+  replicas: {{ ternary 0 1 .Values.airlock.drain }}
+  # A login in progress and the forms belong to one process.
+  strategy: { type: Recreate }
+  selector:
+    matchLabels:
+      app: airlock-web
+  template:
+    metadata:
+      labels:
+        app: airlock-web
+        {{- include "tre.labels" . | nindent 8 }}
+      annotations:
+        checksum/scripts: {{ toJson $scripts | sha256sum }}
+        {{- if not .Values.useExistingSecrets }}
+        checksum/secrets: {{ pick .Values.secrets "airlockApiToken" "airlockWebPassword" | mustToJson | sha256sum }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # As for the hub (values.yaml): the full name first.
+      dnsConfig:
+        options: [{ name: ndots, value: "1" }]
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{ include "tre.json" . }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          # The stock hub image, as for the gate.
+          image: {{ printf "%s:%s" $hub.name $hub.tag | quote }}
+          command: [python3, /etc/airlock-web/airlock_web.py]
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: JUPYTERHUB_CLIENT_ID
+              value: service-tre-airlock
+            - name: JUPYTERHUB_API_URL
+              value: http://hub.tre.svc.cluster.local:8081/hub/api
+            # Where the browser logs in.
+            - name: JUPYTERHUB_HOST
+              value: {{ printf "https://%s" .Values.domain | quote }}
+            - name: JUPYTERHUB_BASE_URL
+              value: /
+            - name: JUPYTERHUB_SERVICE_PREFIX
+              value: /
+            - name: JUPYTERHUB_OAUTH_CALLBACK_URL
+              value: {{ printf "%s/oauth_callback" $origin | quote }}
+            # Makes the cookie of a login in progress Secure.
+            - name: JUPYTERHUB_PUBLIC_URL
+              value: {{ printf "%s/" $origin | quote }}
+            {{- range $env, $key := dict "AIRLOCK_WEB_PASSWORD" "web-password" "JUPYTERHUB_API_TOKEN" "airlock-api-token" }}
+            - name: {{ $env }}
+              valueFrom:
+                secretKeyRef:
+                  name: tre-airlock-secrets
+                  key: {{ $key }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+          resources: {{ include "tre.airlockResources" . }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - { name: files, mountPath: /etc/airlock-web, readOnly: true }
+      volumes:
+        - name: files
+          configMap: { name: airlock-web }
+---
+# The same port as the pod, because Cilium may check either.
+apiVersion: v1
+kind: Service
+metadata:
+  name: airlock-web
+  namespace: tre-airlock
+  labels:
+    app: airlock-web
+    {{- include "tre.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: airlock-web
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: letsencrypt
+  namespace: tre-airlock
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations: { argocd.argoproj.io/sync-wave: "1" }
+spec:
+  acme:
+    server: {{ .Values.tls.acmeServer | quote }}
+    email: {{ .Values.email | quote }}
+    privateKeySecretRef:
+      name: letsencrypt
+    solvers:
+      - http01:
+          ingress:
+            class: {{ .Values.ingress.className | quote }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: airlock-web-tls
+  namespace: tre-airlock
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    cert-manager.io/issue-temporary-certificate: "true"
+spec:
+  secretName: airlock-web-tls
+  issuerRef:
+    name: letsencrypt
+    kind: Issuer
+  dnsNames:
+    - {{ .Values.airlock.domain | quote }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: airlock-web
+  namespace: tre-airlock
+  labels:
+    {{- include "tre.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    # Never over plain HTTP, whatever the other entry points do.
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+spec:
+  ingressClassName: {{ .Values.ingress.className | quote }}
+  tls:
+    - hosts:
+        - {{ .Values.airlock.domain | quote }}
+      secretName: airlock-web-tls
+  rules:
+    - host: {{ .Values.airlock.domain | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: airlock-web
+                port:
+                  name: http
+{{- end }}

@@ -6,7 +6,7 @@ import re
 import unittest
 
 import yaml
-from tre_render import CHART, SECRETS, VALID_VALUES, helm_template, render
+from tre_render import AIRLOCK, CHART, SECRETS, VALID_VALUES, helm_template, render
 
 SOPS_VALUES = {k: v for k, v in VALID_VALUES.items() if k != "useExistingSecrets"} | {"secrets": SECRETS}
 PROTECTED = "Prune=false,Delete=false"
@@ -668,15 +668,24 @@ class RenderTest(unittest.TestCase):
             ["local", "all", "postgres", "peer"],
             ["hostssl", "tre", "tre_owner", "all", "scram-sha-256"],
             ["hostssl", "tre", "tre_broker", "all", "scram-sha-256"],
-            ["hostssl", "tre", "+tre_reader", "all", "scram-sha-256"],
+            ["include_if_exists", "/var/run/postgresql/pg_hba_sessions.conf"],
             ["host", "all", "all", "all", "reject"],
         ])  # fmt: skip
+        # The rule for sessions is with the scripts. server.sh puts it there, on a volume of the pod.
+        scripts = self.one("ConfigMap", "tre-postgres-scripts")["data"]
+        self.assertEqual([line.split() for line in scripts["pg_hba_sessions.conf"].splitlines() if not line.startswith("#")],
+                         [["hostssl", "tre", "+tre_reader", "all", "scram-sha-256"]])  # fmt: skip
+        for line in ("config=/etc/tre-postgres", "run=/var/run/postgresql", "door=$run/pg_hba_sessions.conf", "hba=$run/pg_hba.conf"):
+            self.assertIn(f"\n{line}\n", scripts["server.sh"])
 
     def test_the_database_stays_in_its_service_until_it_stops(self):
         """The broker comes through the Service too, so no fill level may end readiness."""
         [container] = self.pod("StatefulSet", "tre-postgres")["containers"]
         for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
             self.assertEqual(container[probe]["exec"]["command"][0], "pg_isready")
+        # A cleanup can lock pg_authid for minutes, and each login waits for that. verify_postgres.py shows that this does not.
+        for probe in ("startupProbe", "livenessProbe"):
+            self.assertEqual(container[probe]["exec"]["command"][2:], ["--dbname=host=/var/run/postgresql replication=none"])
 
     def test_the_server_gets_its_certificate(self):
         certificate = self.one("Certificate", "tre-postgres-tls", namespace="tre-data")["spec"]
@@ -747,6 +756,76 @@ class RenderTest(unittest.TestCase):
     def test_no_document_is_dropped_by_a_template_mistake(self):
         result = helm_template(VALID_VALUES)
         self.assertEqual(len(re.findall(r"(?m)^kind: ", result.stdout)), len(self.manifests))
+
+
+class AirlockFrameTest(unittest.TestCase):
+    """Unit 1 of docs/tre-airlock.md: two sealed, empty namespaces."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.off = render(VALID_VALUES)
+        cls.on = render(VALID_VALUES | {"airlock": AIRLOCK})
+        cls.added = [m for m in cls.on if m not in cls.off]
+        # The rest is of the later units, see test_tre_airlock_records.py, test_tre_airlock_submission.py, test_tre_airlock_job.py and test_tre_airlock_page.py.
+        cls.frame = [m for m in cls.added if m["kind"] in ("Namespace", "ResourceQuota") or m["metadata"]["name"] == "default-deny"]
+
+    def test_off_renders_nothing_of_it(self):
+        self.assertEqual(render(VALID_VALUES | {"airlock": AIRLOCK | {"enabled": False}}), self.off)
+        self.assertNotRegex(yaml.safe_dump_all(self.off), "tre-airlock|tre-run|ResourceQuota")
+
+    def test_on_adds_these_objects_and_changes_no_other_but_those_of_the_hub_and_the_tre_database(self):
+        def place(m):
+            return m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]
+
+        there = {place(m) for m in self.off}
+        changed = {place(m) for m in self.added} & there
+        self.assertEqual(changed, {("CiliumNetworkPolicy", "tre-data", "postgres"), ("ConfigMap", "tre-data", "tre-postgres-scripts"),
+                                   ("ConfigMap", "tre-data", "tre-postgres-config"), ("StatefulSet", "tre-data", "tre-postgres"),
+                                   ("CiliumNetworkPolicy", "tre", "hub"), ("ConfigMap", "tre", "tre-hub")})  # fmt: skip
+        self.assertEqual([m for m in self.on if m not in self.added], [m for m in self.off if place(m) not in changed])
+
+        def annotations(wave):
+            return {"argocd.argoproj.io/sync-options": PROTECTED, "argocd.argoproj.io/sync-wave": wave}
+
+        labels = {"app.kubernetes.io/part-of": "tre", "app.kubernetes.io/managed-by": "Helm"}
+        restricted = {f"pod-security.kubernetes.io/{mode}": "restricted" for mode in ("enforce", "warn", "audit")}
+        expected = [
+            {
+                "apiVersion": "v1", "kind": "ResourceQuota",
+                "metadata": {"name": "tre-run", "namespace": "tre-run", "labels": labels, "annotations": annotations("-2")},
+                "spec": {"hard": {
+                    "pods": "4", "count/jobs.batch": "20", "secrets": "0", "persistentvolumeclaims": "0",
+                    "requests.cpu": "4", "requests.memory": "16Gi", "requests.ephemeral-storage": "40Gi",
+                    "limits.cpu": "16", "limits.memory": "64Gi", "limits.ephemeral-storage": "40Gi",
+                }},
+            },
+        ]  # fmt: skip
+        for namespace in ("tre-airlock", "tre-run"):
+            expected += [
+                {
+                    "apiVersion": "v1", "kind": "Namespace",
+                    "metadata": {"name": namespace, "labels": labels | restricted, "annotations": annotations("-3")},
+                },
+                {
+                    "apiVersion": "cilium.io/v2", "kind": "CiliumNetworkPolicy",
+                    "metadata": {"name": "default-deny", "namespace": namespace, "annotations": annotations("-2")},
+                    "spec": {"endpointSelector": {}, "enableDefaultDeny": {"ingress": True, "egress": True}, "ingress": [{}], "egress": [{}]},
+                },
+            ]  # fmt: skip
+        self.assertCountEqual(self.frame, expected)
+
+    def test_the_policies_are_the_default_deny_of_the_contract(self):
+        text = (CHART.parents[1] / "docs/tre-airlock.md").read_text()
+        rows = [
+            [cell.strip() for cell in line.strip("|").split("|")]
+            for line in text[text.index("## Network"):text.index("## Identity")].splitlines() if line.startswith("| ")
+        ]  # fmt: skip
+        [(_, _, namespaces, *directions)] = [row for row in rows if row[1:2] == ["`default-deny`"]]
+        self.assertEqual(directions, ["nothing", "nothing"])
+        policies = {m["metadata"]["namespace"]: m for m in self.frame if m["kind"] == "CiliumNetworkPolicy"}
+        self.assertEqual(set(re.findall(r"`([^`]+)`", namespaces)), set(policies))
+        for policy in policies.values():
+            self.assertEqual(read_policy(policy), ({}, set(), set()))
 
 
 if __name__ == "__main__":

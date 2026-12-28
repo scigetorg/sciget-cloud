@@ -3,9 +3,9 @@
 
 Runs the pinned images with the configuration the chart renders, next to a fake
 Kubernetes API and a second JupyterHub that stands in for the existing hub, and
-drives them as a browser and through the gate. Needs Docker and
-`helm dep build charts/tre`.
-Contract: docs/tre-hub.md.
+drives them as a browser and through the gate. The airlock is off at first, and
+on after the hub's restart. Needs Docker and `helm dep build charts/tre`.
+Contracts: docs/tre-hub.md, and docs/tre-airlock.md, "Identity".
 """
 import base64
 import json
@@ -18,7 +18,8 @@ import tempfile
 import time
 
 from docker_postgres import CHART, docker, make_readable, postgres
-from tre_render import VALID_VALUES, render
+from tre_render import AIRLOCK, VALID_VALUES, render
+from verify_postgres import print_log
 
 BROKER_PASSWORD = "PLAINTEXT-broker-0123456789-0123456789"
 SECRETS = {
@@ -29,6 +30,8 @@ SECRETS = {
     "oauth-client-secret": "PLAINTEXT-oauth-0123456789-0123456789",
     "postgres-broker-password": BROKER_PASSWORD,
 }
+# With the airlock on, the Secret has one more.
+AIRLOCK_TOKEN = {"airlock-api-token": "PLAINTEXT-airlock-0123456789-0123456789"}
 
 # Kubernetes API (6443), session pod (80), state (9000).
 FAKES = r'''
@@ -173,6 +176,7 @@ import json, re, sys, time, urllib.parse
 import requests
 
 PROXY, ORIGIN = "http://proxy-api:8000", "https://tre.example.org"
+PAGE = "https://tre-airlock.example.org"
 IDP, IDP_ORIGIN = "http://hub.jupyter.svc.cluster.local:8081", "https://hub.example.org"
 
 def check(what, condition, detail=""):
@@ -221,14 +225,14 @@ class Browser(requests.Session):
 
 def start_session(browser, name, options=None):
     reply = browser.post(f"/hub/api/users/{name}/server", json=options)
-    check(f"{name} starts a session", reply.status_code in (201, 202), reply.text)
+    check(f"{name} starts a session", reply.status_code in (201, 202), reply.status_code)
     wait_for(f"{name}'s session is routed through the proxy",
              lambda: f'"path": "/user/{name}/x"' in browser.get(f"/user/{name}/x").text)
 
 def first():
     alice = Browser()
     reply = alice.log_in("alice")
-    check("an allowed user logs in", reply.status_code == 302 and alice.get("/hub/home").status_code == 200, reply.text)
+    check("an allowed user logs in", reply.status_code == 302 and alice.get("/hub/home").status_code == 200, reply.status_code)
     check("login goes to the existing hub", alice.authorize.startswith(IDP_ORIGIN + "/hub/api/oauth2/authorize?"))
     check("the existing hub asks for consent", "Authorize access" in alice.consent)
     check("an unlisted user is refused", Browser().log_in("eve").status_code == 403)
@@ -246,7 +250,7 @@ def first():
         ("read the proxy table", "GET", "/hub/api/proxy", None),
     ):
         reply = alice.request(method, path, json=body)
-        check(f"a user cannot {what}", reply.status_code in (403, 404), f"{reply.status_code} {reply.text[:200]}")
+        check(f"a user cannot {what}", reply.status_code in (403, 404), reply.status_code)
     check("a user cannot start a named server",
           alice.post("/hub/api/users/alice/servers/second").status_code in (400, 403))
     start_session(alice, "alice", {"image": "evil", "profile": "evil", "note": "evil"})
@@ -260,7 +264,7 @@ def first():
     def gate_token(browser):
         reply = browser.get("/hub/api/oauth2/authorize", params={"response_type": "code", "state": "s",
             **{k: gate[k] for k in ("client_id", "redirect_uri")}})
-        check("the gate's login needs no second consent", reply.status_code == 302, reply.text)
+        check("the gate's login needs no second consent", reply.status_code == 302, reply.status_code)
         code = urllib.parse.parse_qs(urllib.parse.urlparse(reply.headers["Location"]).query)["code"][0]
         return requests.post(PROXY + "/hub/api/oauth2/token",
                              data={**gate, "grant_type": "authorization_code", "code": code}).json()["access_token"]
@@ -299,9 +303,9 @@ def through_the_gate():
     alice, mallory = Outside("http://gate:8080"), Outside("http://gate:8080")
     alice.log_in("alice")
     reply = open_session(alice, "alice")
-    check("the gate opens a user's own session", reply.status_code == 200, f"{reply.status_code} {reply.text[:200]}")
+    check("the gate opens a user's own session", reply.status_code == 200, reply.status_code)
     received = json.loads(reply.text)["headers"]
-    check("the session receives no credential", not {"Cookie", "Authorization"} & set(received), received)
+    check("the session receives no credential", not {"Cookie", "Authorization"} & set(received), sorted(received))
     check("no session answer is cached", reply.headers["Cache-Control"] == "no-store")
     mallory.log_in("mallory")
     check("the gate refuses another user's session", open_session(mallory, "alice").status_code == 403)
@@ -321,8 +325,46 @@ def second():
     wait_for("a removed user's route is gone", lambda: Browser().get("/user/mallory/x").status_code != 200)
     check("the other session survives the restart", alice.get("/user/alice/x").status_code == 200)
     reply = alice.delete("/hub/api/users/alice/server")
-    check("a user stops their own session", reply.status_code in (202, 204), reply.text)
+    check("a user stops their own session", reply.status_code in (202, 204), reply.status_code)
     wait_for("the pod is deleted", lambda: any("alice" in name for name in state()["deleted"]))
+
+def airlock():
+    """The restart turned the airlock on. Its page is a client of the hub, with a host of its own."""
+    alice = Browser()
+    # From before the restart: a login that was made without the airlock.
+    alice.cookies.update(json.load(open("/dev/shm/cookies"))["alice"])
+    def authorize(browser, **other):
+        return browser.get("/hub/api/oauth2/authorize", params={
+            "response_type": "code", "state": "s", "client_id": "service-tre-airlock", "redirect_uri": PAGE + "/oauth_callback"} | other)
+    reply = authorize(alice)
+    check("the page's login needs no second consent", reply.status_code == 302, reply.status_code)
+    back = urllib.parse.urlparse(reply.headers["Location"])
+    check("it leads to the page's own host", back._replace(query="").geturl() == PAGE + "/oauth_callback", back.netloc + back.path)
+    for what, address in (("the hub's host", ORIGIN + "/oauth_callback"), ("another path", PAGE + "/other")):
+        check(f"and never to {what}", authorize(alice, redirect_uri=address).status_code == 400)
+    form = {"client_id": "service-tre-airlock", "redirect_uri": PAGE + "/oauth_callback",
+            "grant_type": "authorization_code", "code": urllib.parse.parse_qs(back.query)["code"][0]}
+    def redeem(token):
+        return requests.post(PROXY + "/hub/api/oauth2/token", data=form | {"client_secret": token})
+    check("only the page's own token redeems the code", redeem("PLAINTEXT-gate-0123456789-0123456789").status_code in (400, 401, 403))
+    token = redeem("PLAINTEXT-airlock-0123456789-0123456789").json()["access_token"]
+    def as_page(method, path, token=token):
+        return requests.request(method, PROXY + path, headers={"Authorization": f"token {token}"})
+    who = as_page("GET", "/hub/api/user").json()
+    check("the page learns the user's name and groups, and that they may open it", (who["kind"], who["name"], who.get("groups"), sorted(who["scopes"])) == ("user", "alice", ["a-team"], [
+        "access:services!service=tre-airlock", "read:users:groups!user=alice", "read:users:name!user=alice"]), (who.get("groups"), who["scopes"]))
+    for what, method, path in (
+        ("list their tokens", "GET", "/hub/api/users/alice/tokens"),
+        ("mint a token", "POST", "/hub/api/users/alice/tokens"),
+        ("start a session", "POST", "/hub/api/users/alice/server"),
+        ("stop a session", "DELETE", "/hub/api/users/alice/server"),
+        ("read another user", "GET", "/hub/api/users/mallory"),
+    ):
+        check(f"with the user's token the page cannot {what}", as_page(method, path).status_code in (403, 404))
+    for path in ("/hub/api/users", "/hub/api/users/alice", "/hub/api/services", "/hub/api/proxy"):
+        check(f"the page's own token cannot read {path}", as_page("GET", path, "PLAINTEXT-airlock-0123456789-0123456789").status_code in (403, 404))
+    stranger = authorize(Browser())
+    check("a stranger has to log in first", stranger.status_code == 302 and stranger.headers["Location"].startswith("/hub/login"), stranger.headers.get("Location"))
 
 def rotated():
     """The hub has a new proxy token, and the proxy still has the old one."""
@@ -342,7 +384,7 @@ def recovered():
     check("the hub deleted no other proxy pod", state()["deleted"].count("proxy-old") == 1
           and "proxy-new" in state()["pods"], state()["deleted"])
 
-{"first": first, "gate": through_the_gate, "second": second, "rotated": rotated, "recovered": recovered}[sys.argv[1]]()
+{"first": first, "gate": through_the_gate, "second": second, "airlock": airlock, "rotated": rotated, "recovered": recovered}[sys.argv[1]]()
 '''
 
 
@@ -478,17 +520,26 @@ def check_session(state):
     }, environment["PGPASSWORD"]
 
 
+def without_logins(text, session_password):
+    """What a command or a log says, without a password, a token, a code or a cookie in it."""
+    for secret in filter(None, (*SECRETS.values(), *AIRLOCK_TOKEN.values(), session_password)):
+        # A short one, as the public name `service-tre`, would only hide words.
+        text = text.replace(secret, "[secret]") if len(secret) > 16 else text
+    text = re.sub(r"PLAINTEXT-[\w-]+|\b[ab]{32}\b", "[secret]", text)
+    return re.sub(r"(?i)(code|token|state|secret|password|_xsrf|cookie|authorization)(\W{1,4})(?:(?:token|bearer) )?[^\s&\"',;]+", r"\1\2[hidden]", text)
+
+
 def main():
     images = render(VALID_VALUES)
     postgres_image = by_name(images, "StatefulSet", "tre-postgres")["spec"]["template"]["spec"]["containers"][0]["image"]
     values = VALID_VALUES | {"allowedUsers": ["alice", "mallory"]}
-    before, after = render(values), render(values | {"allowedUsers": ["alice"]})
-    failures = []
+    before, after = render(values), render(values | {"allowedUsers": ["alice"], "airlock": AIRLOCK | {"reviewers": ["alice"]}})
+    failures, session_password = [], ""
     passwords = {
         "TRE_SUPERUSER_PASSWORD": "a" * 32, "TRE_OWNER_PASSWORD": "b" * 32,
         "TRE_BROKER_PASSWORD": BROKER_PASSWORD,
     }  # fmt: skip
-    with postgres(postgres_image, passwords) as server, tempfile.TemporaryDirectory() as scratch:
+    with postgres(postgres_image, passwords, on_failure=print_log) as server, tempfile.TemporaryDirectory() as scratch:
         work = pathlib.Path(scratch)
         name, network = server.name, server.network
         names = [f"{name}-{part}" for part in ("fakes", "proxy", "hub", "idp", "gate")]
@@ -549,10 +600,17 @@ def main():
                    "else: raise SystemExit('the gate did not start')")  # fmt: skip
             print(docker("exec", fakes, "python3", "-B", "/work/driver.py", "gate"), end="")
 
-            write_config(after, work)
+            # The hub here makes no groups, and what the page learns of them must not be nothing.
+            docker("exec", hub, "python3", "-c",
+                   "import sqlite3\n"
+                   "with sqlite3.connect('/srv/jupyterhub/jupyterhub.sqlite', timeout=30) as db:\n"
+                   "  db.execute(\"INSERT INTO groups (name, properties) VALUES ('a-team', '{}')\")\n"
+                   "  db.execute(\"INSERT INTO user_group_map SELECT u.id, g.id FROM users u, groups g WHERE u.name = 'alice'\")")  # fmt: skip
+            write_config(after, work, SECRETS | AIRLOCK_TOKEN)
             wait_for_restart(hub, 0)
             print("ok   the hub restarts itself when the ConfigMap changes")
             docker("exec", hub, *wait)
+            print(docker("exec", fakes, "python3", "-B", "/work/driver.py", "airlock"), end="")
             print(docker("exec", fakes, "python3", "-B", "/work/driver.py", "second"), end="")
             logins = docker("exec", name, "psql", "-U", "postgres", "-d", "tre", "-Atc",
                             "SELECT count(*) FROM pg_roles WHERE rolcanlogin AND rolname LIKE 'tre_s_%'")  # fmt: skip
@@ -560,7 +618,7 @@ def main():
 
             # A new proxy token: the running proxy refuses it until its pod is replaced.
             token = "PLAINTEXT-rotated-0123456789-0123456789"
-            write_config(after, work, SECRETS | {"proxy-auth-token": token})
+            write_config(after, work, SECRETS | AIRLOCK_TOKEN | {"proxy-auth-token": token})
             print(docker("exec", fakes, "python3", "-B", "/work/driver.py", "rotated"), end="")
             proxy_log = docker("logs", proxy)
             # The Deployment controller's part: a new pod, which reads the Secret as it is now.
@@ -572,7 +630,7 @@ def main():
             checks["the hub logs the role of each user"] = "TRE session opened: user=alice role=tre_s_" in hub_log
             checks["no secret in the hub and proxy logs"] = not any(
                 secret in hub_log + proxy_log + docker("logs", proxy)
-                for secret in [*SECRETS.values(), session_password, token] if secret != "service-tre"
+                for secret in [*SECRETS.values(), *AIRLOCK_TOKEN.values(), session_password, token] if secret != "service-tre"
             )  # fmt: skip
             # Upstream logs one for each account that delete_invalid_users removes,
             # and one when the proxy refuses the hub's token.
@@ -582,20 +640,22 @@ def main():
                 "tornado.httpclient.HTTPClientError: HTTP 403: Forbidden",
             )
             unexpected = [line for line in endings if not line.startswith(expected)]
-            checks[f"no unexpected traceback in the hub log {unexpected or ''}"] = not unexpected
+            # Only the types: the text of an exception may have a login in it.
+            kinds = sorted({re.match(r"[\w.]*", line)[0] or "?" for line in unexpected})
+            checks[f"no unexpected traceback in the hub log {kinds or ''}"] = not unexpected
             for what, passed in checks.items():
                 print("ok  " if passed else "FAIL", what)
                 if not passed:
                     failures.append(what)
         except subprocess.CalledProcessError as error:
-            failures.append(str(error))
-            print(error.stdout, file=sys.stderr)
+            failures.append(f"a command ended with {error.returncode}")
+            print(without_logins(error.stdout or "", session_password), file=sys.stderr)
         finally:
             if failures or sys.exc_info()[0]:
                 for container in (idp, hub, gate):
                     log = subprocess.run(["docker", "logs", "--tail", "120", container], text=True,
                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)  # fmt: skip
-                    print(f"--- {container}", log.stdout, sep="\n", file=sys.stderr)
+                    print(f"--- {container}", without_logins(log.stdout, session_password), sep="\n", file=sys.stderr)
             subprocess.run(["docker", "rm", "-f", *names], capture_output=True, check=False)
             subprocess.run(["docker", "volume", "rm", database], capture_output=True, check=False)
     if failures:

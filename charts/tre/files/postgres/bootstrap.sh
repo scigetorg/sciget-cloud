@@ -9,8 +9,13 @@ export LC_ALL=C
 : "${TRE_SUPERUSER_PASSWORD:?}" "${TRE_OWNER_PASSWORD:?}" "${TRE_BROKER_PASSWORD:?}"
 : "${TRE_DATA_CLASSIFICATION:?}" "${TRE_TEST_FIXTURE:?}"
 
-for name in TRE_SUPERUSER_PASSWORD TRE_OWNER_PASSWORD TRE_BROKER_PASSWORD; do
-  if [[ ! ${!name} =~ ^[[:graph:]]{32,}$ ]]; then
+names=(TRE_SUPERUSER_PASSWORD TRE_OWNER_PASSWORD TRE_BROKER_PASSWORD)
+# The chart sets this only while the airlock is on.
+if [ "${TRE_AIRLOCK:-}" = true ]; then
+  names+=(TRE_AIRLOCK_PASSWORD)
+fi
+for name in "${names[@]}"; do
+  if [[ ! ${!name:-} =~ ^[[:graph:]]{32,}$ ]]; then
     echo "$name must have at least 32 characters and no space or line break" >&2
     exit 1
   fi
@@ -18,6 +23,18 @@ done
 
 data=/var/lib/postgresql/data/pgdata
 sql=/opt/tre-postgres
+
+# server.sh has the reason. The server that is started here inherits it.
+exec {lock}>>"$data.lock"
+locked=0
+flock --timeout 130 "$lock" || locked=$?
+if [ "$locked" -eq 1 ]; then
+  echo "another container still has the data volume" >&2
+  exit 1
+elif [ "$locked" -ne 0 ]; then
+  echo "the data volume cannot be locked, flock ended with status $locked. Its file system must support locks" >&2
+  exit 1
+fi
 
 if [ ! -d "$data" ]; then
   # Build aside and rename, so an interrupted initdb is never taken as complete.
@@ -53,6 +70,15 @@ pg_ctl --pgdata="$data" --wait --timeout=300 --options="\
 export PGHOST=/var/run/postgresql PGUSER=postgres
 psql --no-psqlrc --quiet --set=ON_ERROR_STOP=1 --dbname=postgres --file="$sql/roles.sql"
 psql --no-psqlrc --quiet --set=ON_ERROR_STOP=1 --dbname=tre --file="$sql/database.sql"
+# One transaction: a start that is interrupted leaves no fixture without its generation of
+# the data, and an airlock that is all on or all off.
+files=()
 if [ "$TRE_TEST_FIXTURE" = true ]; then
-  psql --no-psqlrc --quiet --set=ON_ERROR_STOP=1 --dbname=tre --file="$sql/fixture.sql"
+  files+=(--file="$sql/fixture.sql")
 fi
+if [ "${TRE_AIRLOCK:-}" = true ]; then
+  files+=(--file="$sql/airlock.sql")
+else
+  files+=(--file="$sql/airlock_off.sql")
+fi
+psql --no-psqlrc --quiet --set=ON_ERROR_STOP=1 --single-transaction --dbname=tre "${files[@]}"

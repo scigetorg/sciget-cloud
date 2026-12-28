@@ -1,6 +1,9 @@
 """live_check.py without a cluster: its parts, and the whole script on the stand-in of fake_cluster.py."""
+import ast
 import contextlib
+import functools
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -18,9 +21,10 @@ from unittest import mock
 
 import fake_cluster
 import live_check
+from leaks import without
 from live_check import POLICIES, CannotCheck, Report
 from test_tre_wiring import ROOT, helm
-from tre_render import VALID_VALUES, render
+from tre_render import AIRLOCK, VALID_VALUES, render
 
 DIGEST = "@sha256:" + "a" * 64
 
@@ -72,6 +76,76 @@ class ReportTest(unittest.TestCase):
         self.assertIn("SKIP (manual): the clipboard (docs/tre-hub.md, test 5)", out)
         self.assertIn("OK: all 1 checks passed. 1 are left", out)
 
+    def test_what_was_not_shown_is_no_failure_and_does_not_pass(self):
+        report = Report()
+
+        def run():
+            report.check("one", True)
+            report.leave_unseen("the certificate", "nobody knows when")
+            return report.finish()
+
+        status, out = printed(run)
+        self.assertEqual((status, report.failures, report.passed, report.skipped), (1, [], 1, 0))
+        self.assertIn("NOT SHOWN (nobody knows when): the certificate\n", out)
+        self.assertIn("INCOMPLETE: no check failed and 1 passed, but not all that was to be shown was shown:\n  not shown: the certificate\n", out)
+        self.assertNotIn("OK: all", out)
+        # Beside a failure it is said as well.
+        report.check("two", False)
+        status, out = printed(report.finish)
+        self.assertEqual(status, 1)
+        self.assertTrue("FAILED: 1 of 2 checks" in out and "  not shown: the certificate\n" in out and "INCOMPLETE" not in out)
+
+    def test_the_result_of_each_mix(self):
+        """As docs/tre-hub.md, "Check a deployment", has it: the first line that fits, and the exit status."""
+        failed, by_hand, unseen, skipped = (lambda r: r.check("a", False)), (lambda r: r.leave_behind("b")), (lambda r: r.leave_unseen("c", "d")), (lambda r: r.skip("e"))
+        for kinds in itertools.product((False, True), repeat=4):
+            report = Report()
+            printed(lambda: [add(report) for add, there in zip((failed, by_hand, unseen, skipped), kinds) if there])
+            status, out = printed(report.finish)
+            wanted = ("FAILED", 1) if kinds[0] or kinds[1] else ("INCOMPLETE", 1) if kinds[2] else ("OK", 0)
+            [result] = re.findall("^(FAILED|INCOMPLETE|OK): ", out, re.M)
+            self.assertEqual((result, status, "  not shown: c\n" in out), (*wanted, kinds[2]), kinds)
+
+    def test_the_result_of_each_mix_with_each_option_and_each_end(self):
+        """`conclude` alone decides. The rows of the table of docs/tre-hub.md, from above, the first one that fits."""
+        def unsafe(report):
+            with contextlib.suppress(live_check.Unsafe):
+                report.check("open", False, unsafe=True)
+
+        ways = {"unsafe": unsafe, "failed": lambda r: r.check("a", False), "by hand": lambda r: r.leave_behind("b"), "unseen": lambda r: r.leave_unseen("c", "d"), "skipped": lambda r: r.skip("e")}
+        ends = {"it ran to its end": ("", 0), "ended early": ("The checks end here.", 0), "Ctrl-C": ("Stopped.", signal.SIGINT), "SIGTERM": ("Stopped.", signal.SIGTERM), "SIGHUP": ("Stopped.", signal.SIGHUP)}
+        results = set()
+        # As `main` takes them: the page and the turning off need the programs, and the restore needs the page.
+        asked_for = [each for each in itertools.product((False, True), repeat=4) if (each[0] or not any(each)) and (each[1] or not each[3])]
+        self.assertEqual(len(asked_for), 7)
+        for there in itertools.chain.from_iterable(itertools.combinations(ways, count) for count in range(len(ways) + 1)):
+            for (how, end), is_on, slow, (airlock, page, turn_off, restore) in itertools.product(ends.items(), *[(False, True)] * 2, asked_for):
+                report = Report()
+                printed(lambda: [ways[way](report) for way in there])  # noqa: B023
+                status, out = printed(lambda: live_check.conclude(report, mock.Mock(slow=slow, airlock=airlock, page=page, turn_off=turn_off, restore=restore), is_on, *end))  # noqa: B023
+                missing = [line for line, asked in zip(OPTIONS, (airlock, page, restore, turn_off), strict=True) if is_on and not end[0] and not asked]
+                wanted = (("FAILED", 128 + end[1]) if end[1] else ("FAILED", 1) if {"unsafe", "failed", "by hand"} & {*there} or end[0] else ("INCOMPLETE", 1) if "unseen" in there or missing else ("OK", 0))
+                [result] = re.findall("^(FAILED|INCOMPLETE|OK): ", out, re.M)
+                with self.subTest(there=there, end=how, is_on=is_on, slow=slow, airlock=airlock, page=page, turn_off=turn_off, restore=restore):
+                    self.assertEqual((result, status, "\nSTOPPED, " in out), (*wanted, "unsafe" in there))
+                    self.assertEqual([line for line in out.splitlines() if line.startswith("NOT SHOWN")], missing)
+                results.add((result, status))
+        self.assertEqual(results, {("OK", 0), ("INCOMPLETE", 1), ("FAILED", 1), ("FAILED", 130), ("FAILED", 143), ("FAILED", 129)})
+
+    def test_nothing_goes_around_the_one_that_decides(self):
+        """`finish` is called once, by `conclude`, and that once, by the only return of `main`."""
+        tree = ast.parse(pathlib.Path(live_check.__file__).read_text())
+        functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+
+        def calls(name):
+            return [where for where, node in functions.items() for call in ast.walk(node) if isinstance(call, ast.Call) and getattr(call.func, "attr", getattr(call.func, "id", "")) == name]
+
+        self.assertEqual((set(calls("finish")), calls("conclude"), calls("exit")), ({"conclude"}, ["main"], ["main"] * 3))
+        returns = [node for node in ast.walk(functions["main"]) if isinstance(node, ast.Return)]
+        self.assertEqual([ast.unparse(node) for node in returns], ["return conclude(report, args, is_on, ended, number)"])
+        for other in ("live_airlock.py", "live_page.py"):
+            self.assertNotRegex((pathlib.Path(live_check.__file__).parent / other).read_text(), r"\.finish\(|sys\.exit|SystemExit")
+
     def test_a_good_result_without_its_control_is_skipped_and_a_bad_one_still_fails(self):
         report = Report()
         _, out = printed(lambda: [report.check(what, result, unless="no control") for what, result in (("good", True), ("bad", False))])
@@ -80,9 +154,20 @@ class ReportTest(unittest.TestCase):
 
     def test_the_password_is_never_printed(self):
         report = Report()
-        report.secret = "PLAINTEXT-session"
+        report.secrets.add("PLAINTEXT-session")
         _, out = printed(lambda: report.check("x", False, "server said PLAINTEXT-session"))
-        self.assertNotIn("PLAINTEXT", out)
+        without(self, out, ("PLAINTEXT", "session"))
+        # Not only of the end of a check: also what is left to do, and the result.
+        def every_way():
+            report.check("PLAINTEXT-session", False, "PLAINTEXT-session")
+            for say in (report.leave_behind, functools.partial(report.leave, where="PLAINTEXT-session"), functools.partial(report.skip, reason="PLAINTEXT-session"),
+                        functools.partial(report.leave_unseen, why="PLAINTEXT-session")):  # fmt: skip
+                say("PLAINTEXT-session")
+            report.finish()
+
+        _, out = printed(every_way)
+        without(self, out, ("PLAINTEXT", "session"))
+        self.assertGreater(out.count("FAIL"), 1)
 
 
 class BlockedOrMissingTest(unittest.TestCase):
@@ -660,7 +745,10 @@ BROKEN = {
     "no rule drops the pods": (alloy(lambda text: text.replace(DROP_PODS, DROP_PODS.replace("drop", "keep"))), ALLOY),
     "the rule for the pods is a comment": (alloy(lambda text: text.replace(DROP_PODS, f"/* {DROP_PODS} */")), ALLOY),
     "only the pod of the database is dropped": (alloy(lambda text: text.replace("tre-data;.*", "tre-data;database")), ALLOY),
-    "no rule drops the events": (alloy(lambda text: text.replace('regex = "tre|tre-data"', 'regex = "tre"')), ALLOY),
+    "no rule drops the events": (alloy(lambda text: text.replace('regex = "tre|tre-data|', 'regex = "tre|')), ALLOY),
+    **{f"the pods of {name} are not dropped": (alloy(lambda text, name=name: text.replace(f"{name};.*|", "")), ALLOY)
+       for name in ("tre-airlock", "tre-run")},
+    "the events of the airlock are not dropped": (alloy(lambda text: text.replace("|tre-airlock|tre-run", "")), ALLOY),
     "an earlier rule hides the namespace of an event": (alloy(lambda text: text.replace(
         "forward_to = [loki.relabel.job.receiver]\n  // The events", "forward_to = [loki.relabel.job.receiver]\n"
         'rule {\n target_label = "namespace"\n replacement = "other"\n}\n// The events')), ALLOY),
@@ -833,15 +921,138 @@ BROKEN_SLOW = {
 }
 
 
+# The same, with the airlock on.
+SUBMIT = "INSERT INTO airlock.submission (entrypoint, purpose, code) VALUES"
+WRITE_CHECK = "the role can write to no schema"
+
+
+# All that the contract gives a session in the schema `airlock`, and not what the script thinks that this is.
+RIGHTS_TO_SUBMIT = ["schema USAGE", "submission.entrypoint INSERT", "submission.purpose INSERT", "submission.code INSERT"]
+
+
+def allowed(text):
+    return lambda c: c.answers.update({text: {"out": "1"}})
+
+
+def writes(*tables):
+    return lambda c: c.answers.update({"WITH schemas": {"out": json.dumps({"tables": 9, "database": False, "schemas": [], "write": tables})}})
+
+
+def holds(*more, without=()):
+    rights = [right for right in RIGHTS_TO_SUBMIT if right not in without] + list(more)
+    return lambda c: c.answers.update({"WITH things": {"out": json.dumps(rights)}})
+
+
+def drain_entries(*entries):
+    """In place of the one variable that says whether the controller drains."""
+    def change(cluster):
+        [deployment] = [d for d in cluster.objects["deployments"] if d["metadata"]["name"] == "airlock-controller"]
+        [container] = deployment["spec"]["template"]["spec"]["containers"]
+        container["env"] = [e for e in container["env"] if e["name"] != "AIRLOCK_DRAIN"] + [{"name": "AIRLOCK_DRAIN"} | entry for entry in entries]
+    return change
+
+
+def inserts(answers, **more):
+    """What some inserts say, by their number. The first is the probe, 2 uses the budget up, 3 is refused, and the rest wait."""
+    def change(cluster):
+        cluster.instead = answers
+        vars(cluster).update(more)
+    return change
+
+
+# What a run without options leaves open while the airlock is on.
+OPTIONS = [f"NOT SHOWN (run with --airlock and --page): {what}" for what in (
+    "what a run and its logs may show and reach (docs/tre-airlock.md, tests 2, 4 to 8 and 14 to 17)",
+    "what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 1 and 9 to 13)")] + [
+    f"NOT SHOWN (run with {options}, {live_check.DISPOSABLE}): {what}" for options, what in (
+        ("--airlock, --page and --restore", "the newest backup restored, and no old approval good after it (docs/tre-airlock.md, test 18)"),
+        ("--airlock and --turn-off", "the airlock turned off during a run, and on again (docs/tre-airlock.md, test 19)"))]
+SUBMITS, RIGHTS, DRAIN = "the session inserts into airlock.submission", "the session may insert three columns", "the controller is told once whether to drain"
+NEXT_FAILS, BACK = "after the budget is used up with undone inserts, the next one fails", "and it works again within two minutes"
+USED_UP = {"error": "ERROR:  2200H: nextval: reached maximum value", "status": 0, "out": ""}
+KILLED, NO_CONNECTION = {"status": -9, "out": "", "error": ""}, {"status": 2, "out": "", "error": "psql: error: connection to server failed"}
+OTHER_ERROR = {"status": 0, "out": "", "error": "ERROR:  57014: canceling statement due to statement timeout"}
+SPENT = {"budget": 0, "used_up": 0}
+
+SOME_ID = "00000000-0000-4000-8000-000000000000"
+READY, ISSUED = "the certificate of the page is ready, and its namespace enforces `restricted` now", "cert-manager issued the certificate that the page serves while its namespace enforced `restricted`"
+STRANGER = "the page sends a stranger to the login of the hub, from each of its paths"
+
+
+def of_the_page(method, path, answer, scheme="https"):
+    return lambda cluster: cluster.web.update({(scheme, method, f"{AIRLOCK['domain']}{path}"): answer})
+
+
+def certificate_is(status):
+    return lambda cluster: cluster.find("certificates", "tre-airlock", "airlock-web-tls")["status"]["conditions"][0].update(status=status)
+
+
+BROKEN_AIRLOCK = {
+    "the session cannot submit": (lambda c: c.answers.update({SUBMIT: {"error": "ERROR:  42501: x"}}), SUBMITS),
+    "the first insert is killed": (inserts({1: KILLED}), SUBMITS), "it has no connection": (inserts({1: NO_CONNECTION}), SUBMITS),
+    "the budget was used up before, and is not set back": (inserts({}, **SPENT, reset_after=1000), SUBMITS),
+    "it was used up before, and the insert after that is killed": (inserts({5: KILLED}, **SPENT), SUBMITS),
+    "using the budget up fails for another reason": (inserts({2: OTHER_ERROR, 3: USED_UP}), NEXT_FAILS), "it is killed": (inserts({2: KILLED, 3: USED_UP}), NEXT_FAILS),
+    "the insert after it fails for another reason": (inserts({3: OTHER_ERROR}), NEXT_FAILS), "that one is killed": (inserts({3: KILLED}), NEXT_FAILS),
+    "that one has the right error and is killed": (inserts({3: USED_UP | {"status": -9}}), NEXT_FAILS),
+    "the budget is back too late": (inserts({}, reset_after=121, insert_takes=3), BACK),
+    "an insert during the wait has no connection": (inserts({5: NO_CONNECTION}), BACK), "one is killed": (inserts({5: KILLED}), BACK),
+    "one fails for another reason": (inserts({5: OTHER_ERROR}), BACK),
+    **{f"the drain of the controller is {what}": (drain_entries(*entries), DRAIN) for what, entries in {
+        "missing": (), "empty": ({"value": ""},), "another word": ({"value": "False"},), "from elsewhere": ({"valueFrom": {}},),
+        "there twice": ({"value": "false"}, {"value": "false"}), "both": ({"value": "false"}, {"value": "true"})}.items()},
+    **{f"the session has the right {right}": (holds(right), RIGHTS) for right in (
+        "submission TRUNCATE", "submission.code UPDATE", "submission.budget INSERT", "submission.id SELECT", "submission.code INSERT WITH GRANT OPTION",
+        "submission_budget_seq USAGE", "budget_reset_at SELECT", "reset_budget EXECUTE", "schema CREATE")},
+    "the session lacks a right": (holds(without=["submission.code INSERT"]), RIGHTS), "the session has no right": (lambda c: c.answers.update({"WITH things": {"out": ""}}), RIGHTS),
+    "the rights cannot be read": (lambda c: c.answers.update({"WITH things": {"status": 2, "out": json.dumps(RIGHTS_TO_SUBMIT)}}), RIGHTS),
+    "a refusal that is a lost connection": (lambda c: c.answers.update({"DELETE FROM airlock": {"status": 2, "error": "ERROR:  42501: x"}}), "refused: the session may not delete one"),
+    "the session was started before the airlock was on": (writes(), WRITE_CHECK),
+    "the session can write to another table": (writes("airlock.submission", "vocab.concept"), WRITE_CHECK),
+    **{f"the session can: {what}": (allowed(text), f"refused: the session may not {what}") for what, text in {
+        "read the submissions": "SELECT count(*) FROM airlock.submission", "read its own": "session_role = current_user", "get the id back": "RETURNING",
+        "set id": "code, id)", "set session_role": "code, session_role)", "set submitted_at": "code, submitted_at)", "change one": "UPDATE airlock",
+        "delete one": "DELETE FROM airlock", "lock the table": "LOCK TABLE airlock", "set the budget back": "reset_budget",
+        "read when the budget was set back": "budget_reset", "create a table in the schema": "CREATE TABLE airlock", "become tre_submitter": "SET ROLE tre_submitter"}.items()},
+    "undone inserts do not count": (lambda c: setattr(c, "spend", lambda attempts: True), NEXT_FAILS),
+    "nothing sets the budget back": (lambda c: setattr(c, "reset_after", 1000), BACK),
+    **{f"the database does not admit {who}": (
+        lambda c, place=place: c.policy("postgres", "tre-data")["spec"]["ingress"][0]["fromEndpoints"].pop(place), POLICIES_OF.format("tre-data", 3))
+        for who, place in {"the controller": -2, "the runs": -1}.items()},
+    "the hub does not admit the page": (lambda c: c.policy("hub", "tre")["spec"]["ingress"][0]["fromEndpoints"].pop(), POLICIES_OF.format("tre", 6)),
+    "the name of the controller's pod resolves in the session": (change(lambda c: c.network, names={"10-1-0-30.tre-airlock.pod.cluster.local": "resolved: 10.1.0.30"}), "no name resolves"),
+    "the page is open to the session": (open_port("10.0.0.32", 8080), "no connection to any other service or pod"),
+    "the pod of the page is open to the session": (open_port("10.1.0.32", 8080), "no connection to any other service or pod"),
+    "the records are open to the session": (open_port("10.0.0.31", 5432), "no connection to any other service or pod"),
+    # The page as a stranger sees it, and test 20.
+    "the certificate of the page was not issued": (certificate_is("False"), READY),
+    "nobody knows whether it was": (lambda c: c.find("certificates", "tre-airlock", "airlock-web-tls").pop("status"), READY),
+    "the namespace of the page enforces less": (lambda c: c.find("namespaces", "tre", "tre-airlock")["metadata"]["labels"].update({"pod-security.kubernetes.io/enforce": "baseline"}), READY),
+    "the namespace of the page enforces nothing": (lambda c: c.find("namespaces", "tre", "tre-airlock")["metadata"]["labels"].pop("pod-security.kubernetes.io/enforce"), READY),
+    **{f"a stranger sees {path}": (of_the_page("GET", path, (200, None)), STRANGER) for path in ("/exports", f"/exports/{SOME_ID}", f"/views/{SOME_ID}")},
+    **{f"a stranger is sent {where}": (of_the_page("GET", "/exports", (302, url)), STRANGER) for where, url in {
+        "to another host": "https://other.example.org/hub/api/oauth2/authorize", "to a login without TLS": "http://tre.example.org/hub/api/oauth2/authorize",
+        "to another path": "https://tre.example.org/hub/login", "to the page itself": "/hub/api/oauth2/authorize"}.items()},
+    "a stranger can open a view": (of_the_page("POST", f"/reviews/{SOME_ID}", (303, f"/views/{SOME_ID}")), "a stranger is refused a review, a decision and a download"),
+    "a stranger can decide": (of_the_page("POST", f"/views/{SOME_ID}/reject", (303, f"/views/{SOME_ID}")), "a stranger is refused a review, a decision and a download"),
+    "a stranger can approve": (of_the_page("POST", f"/views/{SOME_ID}/approve", (303, f"/views/{SOME_ID}")), "a stranger is refused a review, a decision and a download"),
+    "a stranger can download": (of_the_page("POST", f"/exports/{SOME_ID}/files/1", (200, None)), "a stranger is refused a review, a decision and a download"),
+    "the page has no download": (of_the_page("POST", f"/exports/{SOME_ID}/files/1", (404, None)), "a stranger is refused a review, a decision and a download"),
+    "the page has a link to a file": (of_the_page("GET", f"/exports/{SOME_ID}/files/1", (302, "/x")), "no link leads to a download"),
+    "the page speaks plain HTTP": (of_the_page("GET", "/exports", (200, None), "http"), "plain HTTP serves nothing of the page"),
+    "it sends its login over plain HTTP": (of_the_page("GET", "/oauth_callback", (302, "http://tre-airlock.example.org/exports"), "http"), "plain HTTP serves nothing of the page"),
+}  # fmt: skip
+
+
 class ClusterTest(unittest.TestCase):
     """The whole script on a cluster that keeps the contract, and on one that breaks it in one place."""
 
-    def check(self, change=lambda cluster: None, *options):
+    def check(self, change=lambda cluster: None, *options, **airlock):
         with tempfile.TemporaryDirectory() as folder:
-            cluster = fake_cluster.Cluster(folder)
+            cluster = fake_cluster.Cluster(folder, **airlock)
             change(cluster)
             status, out = cluster.check(live_check, *options)
-        self.assertNotIn(fake_cluster.PASSWORD, out)
+        without(self, out, (fake_cluster.PASSWORD, "PLAINTEXT"))
         return status, out.splitlines()
 
     def test_a_cluster_that_keeps_the_contract(self):
@@ -860,6 +1071,179 @@ class ClusterTest(unittest.TestCase):
                 self.assertTrue([got for got in lines if got.startswith(f"FAIL {line}")], [got for got in lines if got[:4] == "FAIL"])
                 self.assertFalse([got for got in lines if got.startswith(f"ok   {line}")])
 
+    def test_a_cluster_with_the_airlock_on(self):
+        """Test 3 of docs/tre-airlock.md, and what the airlock adds to the checks of the hub."""
+        status, lines = self.check(enabled=True)
+        self.assertEqual([line for line in lines if line.startswith("FAIL")], [])
+        # What only --airlock and --page can show is not shown, and nothing else.
+        self.assertEqual((status, [line for line in lines if line.startswith("NOT SHOWN")]), (1, OPTIONS))
+        for line in ("ok   the role can write to no schema and to no table but airlock.submission", "ok   the session inserts into airlock.submission",
+                     "ok   after the budget is used up with undone inserts, the next one fails", "ok   and it works again within two minutes (61 s)",
+                     f"ok   {DRAIN}", f"ok   {RIGHTS} of airlock.submission, and has no other right in the schema"):  # fmt: skip
+            self.assertIn(line, lines)
+
+    def test_each_way_to_break_the_airlock_is_a_failure(self):
+        for what, (change, line) in BROKEN_AIRLOCK.items():
+            with self.subTest(what):
+                status, lines = self.check(change, enabled=True)
+                self.assertEqual(status, 1)
+                self.assertTrue([got for got in lines if got.startswith(f"FAIL {line}")], [got for got in lines if got[:4] == "FAIL"])
+                # A session that has more than the contract gives it ends the checks, and that comes first in the result.
+                stops = what.startswith(("the session has the right ", "the session can: ", "a refusal that is a lost connection"))
+                self.assertEqual("The checks end here." in lines, stops)
+                self.assertEqual(sum(got.startswith("STOPPED, and nothing more was sent, because this is not so: " + line) for got in lines), int(stops))
+                self.assertEqual(any(got.startswith("Workspace (test 8)") for got in lines), not stops)
+                self.assertFalse([got for got in lines if got.startswith(f"ok   {line}")])
+
+    def test_when_nothing_says_that_the_certificate_was_issued_under_the_label(self):
+        """All is as it should be now, and the solver may never have run under `restricted`. That is no failure, and it is not shown."""
+        def namespace(cluster):
+            return cluster.find("namespaces", "tre", "tre-airlock")["metadata"]
+
+        def label_came_later(cluster):
+            namespace(cluster)["managedFields"][0]["time"] = fake_cluster.when(fake_cluster.CREATED - 6000)
+
+        def two_writers(cluster):
+            """The one who set it last does not matter: the other one has set the same before."""
+            namespace(cluster)["managedFields"].append(namespace(cluster)["managedFields"][0] | {"manager": "another", "time": fake_cluster.when(fake_cluster.CREATED)})
+
+        for what, change, reason in (
+            ("another one is served", lambda c: setattr(c, "served", b"a temporary one"), "cert-manager has no request with that certificate"),
+            ("the request is gone", lambda c: c.objects["certificaterequests"].pop(0), "cert-manager has no request with that certificate"),
+            ("it was asked for before the label", label_came_later, "it was asked for at "),
+            ("in the same second", lambda c: namespace(c)["managedFields"][0].update(time=fake_cluster.when(fake_cluster.CREATED - 7000)), "it was asked for at "),
+            ("in the second in which the namespace was made", lambda c: c.objects["certificaterequests"][0]["metadata"].update(creationTimestamp=namespace(c)["creationTimestamp"]), "it was asked for at "),
+            ("nobody says who set the label", lambda c: namespace(c).pop("managedFields"), "the API server does not say since when"),
+            ("another label only", lambda c: namespace(c)["managedFields"].pop(0), "the API server does not say since when"),
+        ):  # fmt: skip
+            with self.subTest(what):
+                status, lines = self.check(change, enabled=True)
+                self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (1, []))
+                self.assertEqual([line.startswith(f"NOT SHOWN ({reason}") for line in lines if line.endswith(ISSUED) and "NOT SHOWN" in line], [True], lines)
+                self.assertNotIn(f"ok   {ISSUED}", lines)
+        for change in (lambda c: None, two_writers):
+            _, lines = self.check(change, enabled=True)
+            self.assertEqual((lines.count(f"ok   {ISSUED}"), [line for line in lines if line.startswith("NOT SHOWN")]), (1, OPTIONS))
+
+    def test_nothing_that_could_change_the_budget_is_sent_unless_the_airlock_works(self):
+        """Also with rights that the session should not have: a rollback undoes neither an attempt nor a reset."""
+        def sent(*changes, **airlock):
+            def change(cluster):
+                clusters.append(cluster)
+                for each in changes:
+                    each(cluster)
+
+            clusters = []
+            status, lines = self.check(change, enabled=True, **airlock)
+            of_the_airlock = [text for text in clusters[0].statements if "airlock." in text]
+            return status, lines, of_the_airlock, [text for text in of_the_airlock if re.search(r"INSERT\s+INTO|COPY|reset_budget\s*\(|(next|set)val\s*\(", text, re.I)]
+
+        drifted = (holds("submission.id INSERT", "submission.session_role INSERT", "submission.submitted_at INSERT", "submission.id SELECT", "reset_budget EXECUTE"),
+                   *(allowed(text) for text in ("code, id)", "code, session_role)", "code, submitted_at)", "RETURNING", "reset_budget")))  # fmt: skip
+        not_known, unclear = "whether the airlock drains is not known", drain_entries({"value": "maybe"})
+        self.assertGreater(len(sent()[3]), 6)
+        for what, changes, airlock, why in (
+            ("draining", (), {"drain": True}, "the airlock drains, so nothing sets the budget back"),
+            ("missing", (drain_entries(),), {}, not_known), ("unclear", (unclear,), {}, not_known),
+        ):  # fmt: skip
+            for rights in ((), drifted):
+                with self.subTest(what, drifted=bool(rights)):
+                    status, lines, statements, changing = sent(*changes, *rights, **airlock)
+                    self.assertEqual(changing, [])
+                    if rights:
+                        # Nothing at all is sent once a session has a right too many.
+                        self.assertEqual((status, statements, "The checks end here." in lines), (1, [], True))
+                        self.assertTrue([line for line in lines if line.startswith(f"FAIL {RIGHTS}")])
+                        continue
+                    # The rest is asked all the same.
+                    self.assertGreater(len(statements), 5)
+                    self.assertFalse([line for line in lines if line.startswith(f"FAIL {RIGHTS}")])
+                    self.assertEqual((status, bool([line for line in lines if line.startswith("FAIL")])), (1, bool(changes)))
+                    # That something works can be left out, and that something is refused cannot.
+                    for word, skipped in (("SKIP", SUBMITS), ("SKIP", "the budget of submissions is used up, and is back within two minutes"),
+                                          *(("NOT SHOWN", f"refused: the session may not {it}") for it in ("get the id back", "set id", "set session_role", "set submitted_at", "set the budget back"))):  # fmt: skip
+                        self.assertIn(f"{word} ({why}): {skipped}", lines)
+                        self.assertFalse([line for line in lines if line.startswith(f"ok   {skipped}")])
+
+    def test_a_hub_and_a_cluster_that_do_not_agree_on_the_airlock(self):
+        """No end with 0, and what the airlock needs is asked for, with any options."""
+        def without_a_page(cluster):
+            settings = cluster.find("configmaps", "tre", "tre-hub")["data"]
+            settings["config.json"] = json.dumps({key: value for key, value in json.loads(settings["config.json"]).items() if key != "airlock"})
+
+        def with_a_page_that_is_empty(cluster):
+            settings = cluster.find("configmaps", "tre", "tre-hub")["data"]
+            settings["config.json"] = json.dumps(json.loads(settings["config.json"]) | {"airlock": {}})
+
+        def without_a_controller(cluster):
+            cluster.objects["deployments"] = [each for each in cluster.objects["deployments"] if each["metadata"]["name"] != "airlock-controller"]
+
+        agree = "the hub has a page of the airlock when the controller of the airlock is there, and only then"
+        for what, change, why in (("no page", without_a_page, "there is no page in the configuration of the hub"), ("a page without a host", with_a_page_that_is_empty, "there is no page in the configuration of the hub"),
+                                  ("no controller", without_a_controller, "there is no controller")):  # fmt: skip
+            for options in ((), ("--airlock", "bob")):
+                with self.subTest(what, options=options):
+                    status, lines = self.check(change, *options, enabled=True)
+                    self.assertEqual((status, lines.count(f"FAIL {agree}: {why}")), (1, 1))
+                    self.assertEqual([line for line in lines if line.startswith("NOT SHOWN (run")], [] if "--airlock" in options else OPTIONS)
+        for enabled in (True, False):
+            self.assertIn(f"ok   {agree}", self.check(enabled=enabled)[1])
+
+    def test_a_signal_goes_before_all_that_was_found(self):
+        """The result is there all the same, with what was found until then."""
+        def stopped(number):
+            def section(report, *_):
+                report.check("something before it", False)
+                raise live_check.Signalled(number)
+
+            return section
+
+        for number, status in ((signal.SIGINT, 130), (signal.SIGTERM, 143), (signal.SIGHUP, 129)):
+            with mock.patch.object(live_check, "check_deployment", stopped(number)):
+                found, lines = self.check()
+            self.assertEqual((found, lines.count("  something before it"), lines.count("  the checks ran to their end")), (status, 1, 1))
+            self.assertIn("The checks end here: they were stopped.", lines)
+
+    def test_a_budget_that_was_used_up_before_proves_nothing_until_an_insert_works(self):
+        _, lines = self.check(inserts({}, **SPENT), enabled=True)
+        self.assertEqual([line for line in lines if line.startswith(("FAIL", "NOT SHOWN"))], OPTIONS)
+        first = next(i for i, line in enumerate(lines) if line.startswith("SKIP (inconclusive: the budget was used up before this check"))
+        self.assertLess(first, lines.index(f"ok   {SUBMITS}"))
+        # And where it does not come back, no insert is called a good one.
+        lines = self.check(inserts({}, **SPENT, reset_after=1000), enabled=True)[1]
+        self.assertFalse([line for line in lines if line.startswith((f"ok   {SUBMITS}", f"ok   {NEXT_FAILS}", f"ok   {BACK}"))])
+
+    def test_the_budget_may_come_back_while_it_is_used_up(self):
+        """Between the batch and the insert after it, so the insert works, and the script tries again."""
+        _, lines = self.check(inserts({3: {"status": 0, "out": "", "error": ""}}), enabled=True)
+        self.assertEqual([line for line in lines if line.startswith(("FAIL", "NOT SHOWN"))], OPTIONS)
+
+    def test_a_submission_that_is_kept_is_a_failure(self):
+        sql = live_check.Session.sql
+        for kept in ({"rollback": False}, {"semicolon": False}):
+            def keeps(session, *statements, **more):
+                return sql(session, *statements, **more | (kept if statements[0].startswith(SUBMIT) else {}))
+
+            with self.subTest(kept), mock.patch.object(live_check.Session, "sql", keeps):
+                status, lines = self.check(enabled=True)
+                self.assertEqual(status, 1)
+                self.assertTrue([line for line in lines if line.startswith("FAIL") and "not rolled back" in line], lines)
+
+    def test_psql_gets_each_statement_between_begin_and_rollback(self):
+        """The program that runs in the session, with a psql that writes down what it reads."""
+        with tempfile.TemporaryDirectory() as folder:
+            psql = pathlib.Path(folder, "psql")
+            psql.write_text(f'#!/bin/sh\ncat >> "{folder}/read"; echo end >> "{folder}/read"; echo said; echo wrong >&2; exit 3\n')
+            psql.chmod(0o755)
+            queries = [{"sql": sql, "env": {}, "rollback": True, "semicolon": True} for sql in ("INSERT 1", "INSERT 2")]
+            done = subprocess.run([sys.executable, "-I", "-c", live_check.SQL], input=json.dumps(queries), text=True, capture_output=True,
+                                  env=os.environ | {"PATH": f"{folder}:{os.environ['PATH']}"}, check=True)  # fmt: skip
+            self.assertEqual(pathlib.Path(folder, "read").read_text(), "BEGIN;\nINSERT 1;\nROLLBACK;\nend\nBEGIN;\nINSERT 2;\nROLLBACK;\nend\n")
+        self.assertEqual(json.loads(done.stdout), [{"status": 3, "out": "said", "error": "wrong"}] * 2)
+
+    def test_without_the_airlock_its_test_is_skipped(self):
+        self.assertIn("SKIP (the airlock is off): the session can submit to the airlock, and nothing else there", self.check()[1])
+
     def test_what_cannot_be_seen_is_skipped_with_the_reason(self):
         def another_session(cluster):
             other = fake_cluster.pod("tre", "jupyter-bob", dict(live_check.SESSION_LABELS), "desktop", ip="10.1.0.99")
@@ -874,12 +1258,16 @@ class ClusterTest(unittest.TestCase):
             new["status"] = {"phase": "Pending"}
             cluster.objects["pods"].append(new)
 
+        def old_alloy(cluster):
+            status_of(cluster.alloy, "alloy")["state"]["running"].update(startedAt="2020-01-01T00:00:00Z")
+
+        # A restart shows it, so it is no matter of this cluster.
+        status, lines = self.check(old_alloy)
+        self.assertEqual((status, [line.partition(";")[0] for line in lines if line.startswith(("FAIL", "NOT SHOWN"))]), (1, ["NOT SHOWN (not known for monitoring/monitoring-alloy-1/alloy"]))
         for change, reason, what in (
             (no_policy_status(), "Cilium publishes no status", "Cilium accepts all of these policies"),
             (lambda c: c.web.update({("http", "GET", "/"): live_check.NoConnection("port 80 does not answer")}),
              "port 80 does not answer from here", "plain HTTP serves nothing"),
-            (lambda c: status_of(c.alloy, "alloy")["state"]["running"].update(startedAt="2020-01-01T00:00:00Z"),
-             "not known for monitoring/monitoring-alloy-1/alloy", "each running Alloy started after"),
             (lambda c: c.objects["pods"].remove(c.alloy), "no running container has an image named alloy", TIED),
             (another_session, "not read: they are of other researchers", "the password is in no log of the 1 other sessions"),
             (restarted, "removed by the kubelet", "the password is in no log of tre/proxy-1/chp before its restart"),
@@ -891,6 +1279,60 @@ class ClusterTest(unittest.TestCase):
                 self.assertEqual(status, 0)
                 self.assertTrue([got for got in lines if got.startswith(f"SKIP ({reason}") and what in got], lines)
                 self.assertFalse([got for got in lines if got.startswith(f"ok   {what}")])
+
+    def test_what_can_be_skipped_in_a_run_that_ends_with_0(self):
+        """docs/tre-hub.md has a list of it. {a word of its item: (how, options, {the reasons that the script prints})}"""
+        def nothing(cluster):
+            pass
+
+        def pending(cluster):
+            new = fake_cluster.pod("tre", "hub-2", cluster.hub["metadata"]["labels"], "hub", ip="10.1.0.98")
+            cluster.objects["pods"].append(new | {"status": {"phase": "Pending"}})
+
+        def restarted(cluster):
+            status_of(cluster.proxy, "chp")["restartCount"] = 1
+
+        def without(namespace, *names):
+            """Neither the Services nor the pods of these."""
+            def apply(cluster):
+                for name in names:
+                    no_service(namespace, name)(cluster)
+                cluster.objects["pods"] = [pod for pod in cluster.objects["pods"] if (pod["metadata"]["namespace"], re.sub("-[01]$", "", pod["metadata"]["name"])) not in [(namespace, name.partition("-")[0]) for name in names]]
+
+            return apply
+
+        cases = {
+            "no IPv6 address": (nothing, {}, "the session has no IPv6 address): no connection to the internet over IPv6"),
+            "no other hub": (without("jupyter", "hub"), {}, "not in this cluster): no connection to the other hub"),
+            "no proxy of it": (without("jupyter", "proxy-public", "proxy-api"), {}, "not in this cluster): no connection to the proxy of the other hub"),
+            "no log store": (without("monitoring", "loki"), {}, "not in this cluster): no connection to the log store"),
+            "port 80 of a public host": (lambda c: c.web.update({("http", "GET", "/"): live_check.NoConnection("port 80 does not answer")}), {}, "port 80 does not answer from here"),
+            "no Alloy runs": (lambda c: c.objects["pods"].remove(c.alloy), {}, "no running container has an image named alloy): each running Alloy has its configuration"),
+            "Cilium publishes no status": (no_policy_status(), {}, "Cilium publishes no status for them here"),
+            "has not started": (pending, {}, "not started): the password is in no log of tre/hub-2/hub"), "no earlier log": (restarted, {}, "removed by the kubelet): the password is in no log of"),
+            "budget of submissions was used up": (inserts({}, **SPENT), {"enabled": True}, "inconclusive: the budget was used up before this check, which now waits for it): the first insert works"),
+            "the airlock is off": (nothing, {}, "the airlock is off): the session can submit to the airlock, and nothing else there"),
+            "`--slow` is missing": (nothing, {}, "run with --slow): a statement past the limit is cancelled"),
+        }  # fmt: skip
+        page = " ".join((ROOT / "docs/tre-hub.md").read_text().split("can be skipped in a run that ends with 0,")[1].split("With the airlock on, only")[0].split())
+        for word, (change, airlock, reason) in cases.items():
+            with self.subTest(word):
+                self.assertIn(word, page)
+                status, lines = self.check(change, **airlock)
+                # With the airlock on, only what the options would show keeps it from ending with 0.
+                kept = OPTIONS if airlock else []
+                bad = [line for line in lines if line.startswith(("FAIL ", "NOT SHOWN"))]
+                if word == "no other hub":
+                    # Here it is the identity provider as well, which another cluster can have elsewhere.
+                    bad = [line for line in bad if not line.startswith("FAIL the hub reaches only the identity provider in jupyter, at the pods of its Service hub: ")]
+                    status = 0
+                self.assertEqual((status, bad), (int(bool(kept)), kept))
+                self.assertTrue([line for line in lines if line.startswith(f"SKIP ({reason}")], [line for line in lines if line.startswith("SKIP")])
+        # The configuration of Alloy is needed also when none runs.
+        status, lines = self.check(lambda c: (c.objects["pods"].remove(c.alloy), c.objects["configmaps"].remove(c.config_map())))
+        self.assertEqual((status, [line for line in lines if line.startswith("FAIL ")]), (1, ["FAIL a ConfigMap has the configuration of Alloy: none does"]))
+        # Whoever adds one says there whether a run with it can end with 0. The others stand beside a FAIL or a NOT SHOWN.
+        self.assertEqual(len(re.findall(r"\breport\.skip\(", pathlib.Path(live_check.__file__).read_text())), 13)
 
     def test_without_its_control_a_check_prints_no_ok(self):
         for broken, rests, still_fails in (
@@ -1104,6 +1546,8 @@ class StatementLimitTest(unittest.TestCase):
             self.assertIn(f"ok   {self.PROCESS_GONE}", out)
             self.assertIn(f"ok   {SERVER_FREE}", out)
             self.assertEqual(process.returncode, 128 + signal.SIGTERM)
+            self.assertIn("\nThe checks end here: they were stopped.\n", out)
+            self.assertRegex(out, r"\nFAILED: \d+ of \d+ checks\n(?:  .*\n)*  the checks ran to their end\n")
 
 
 class WorkerTest(unittest.TestCase):
@@ -1203,18 +1647,18 @@ class ContractTest(unittest.TestCase):
         outside = {"tokenUrl": "https://login.example.org/token", "userdataUrl": "https://api.example.org:8443/user"}
         inside = {"podLabels": {"app": "keycloak"}, "tokenUrl": "http://keycloak.login.svc.cluster.local/token",
                   "userdataUrl": "http://keycloak.login.svc.cluster.local/user"}  # fmt: skip
-        for provider in ({}, outside, inside):
-            manifests = render(VALID_VALUES | {"identityProvider": VALID_VALUES["identityProvider"] | provider,
+        for provider, airlock in (({}, False), (outside, False), (inside, False), ({}, True)):
+            manifests = render(VALID_VALUES | {"airlock": AIRLOCK | {"enabled": airlock}, "identityProvider": VALID_VALUES["identityProvider"] | provider,
                                                "ingress": {"controllerNamespace": "edge"}})  # fmt: skip
             [hub] = [m for m in manifests if m["kind"] == "ConfigMap" and m["metadata"]["name"] == "tre-hub"]
             live = {namespace: {} for namespace in POLICIES}
             for manifest in manifests:
-                if manifest["kind"] == "CiliumNetworkPolicy":
+                if manifest["kind"] == "CiliumNetworkPolicy" and manifest["metadata"]["namespace"] in live:
                     live[manifest["metadata"]["namespace"]][manifest["metadata"]["name"]] = manifest
             self.assertEqual({namespace: set(found) for namespace, found in live.items()}, POLICIES)
             providers = live_check.identity_providers(json.loads(hub["data"]["config.json"]))
             expected = live_check.expected_policies(
-                live_check.ingress_namespace(live["tre"]), providers, live_check.identity_labels(live["tre"], providers))  # fmt: skip
+                live_check.ingress_namespace(live["tre"]), providers, live_check.identity_labels(live["tre"], providers), airlock)  # fmt: skip
             for namespace, found in live.items():
                 for name, policy in found.items():
                     self.assertEqual(live_check.policy_differences(policy, expected[namespace][name]), [], name)

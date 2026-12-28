@@ -1,4 +1,5 @@
-# Sealed trusted research environment hub. docs/tre-hub.md is the contract.
+# Sealed trusted research environment hub. docs/tre-hub.md is the contract, and
+# docs/tre-airlock.md for `airlock`.
 # The defaults do not render: every empty value below is required.
 
 # Must be cilium. charts/apps forwards network.cni.
@@ -81,6 +82,32 @@ postgres:
   # Load a small CDM generated with generate_series. Test clusters only.
   testFixture: false
 
+# The export airlock. So far a session can submit a program, a controller takes it into the
+# records, a database of its own in tre-airlock with a backup, runs it once in tre-run and
+# checks what it wrote. A reviewer reads what passes on the page of the airlock and can reject it.
+# No file gets out: nobody can approve yet.
+airlock:
+  enabled: false
+  # true: nothing is taken in, and every run ends. docs/tre-airlock.md, "Turn on" and "Turn off".
+  drain: false
+  # Host of the page: `domain` with another first label. charts/apps fills in tre-airlock.
+  domain: ""
+  # Who may read and reject the exports of others. At least one, each also in allowedUsers.
+  reviewers: []
+  # At least 20Gi. docs/tre-airlock.md, "Size the volumes".
+  dataSize: 20Gi
+  # At least four times dataSize: two dumps, and room for the next one.
+  backupSize: 80Gi
+  run:
+    # From the start of a run's pod, 60 to 14400. Its Job has 900 seconds more.
+    maxSeconds: 3600
+    # Of the container with the submitted program. All three limits are required, and no request
+    # may be above its limit: whoever lowers a limit below a request sets both. CPU in whole
+    # cores or millicores (2, 500m), the others in whole Mi or Gi (512Mi, 4Gi).
+    resources:
+      requests: { cpu: "1", memory: 4Gi }
+      limits: { cpu: "4", memory: 16Gi, ephemeral-storage: 10Gi }
+
 ingress:
   className: traefik
   controllerNamespace: traefik
@@ -89,8 +116,9 @@ tls:
   acmeServer: https://acme-v02.api.letsencrypt.org/directory
 
 # Secrets come from exactly one place: SOPS-decrypted `secrets`, or Secrets the
-# operator created beforehand (tre/tre-secrets and tre-data/tre-data-secrets).
-# docs/tre-hub.md lists the keys.
+# operator created beforehand (tre/tre-secrets and tre-data/tre-data-secrets, and
+# with the airlock tre-airlock/tre-airlock-secrets). docs/tre-hub.md lists the keys,
+# and docs/tre-airlock.md those of the airlock.
 useExistingSecrets: false
 secrets: {}
 

@@ -68,9 +68,14 @@ and later ",type:str]", and all of this is one line. JSON can write the comma as
 {{- if $pod }}{{ $_ := set $jupyterhub $name (ternary (dict "chp" $pod) $pod (eq $name "proxy")) }}{{ end -}}
 {{- end -}}
 {{- with $tre.cull }}{{ $_ := set $jupyterhub "cull" (pick . "timeout" "every" "maxAge") }}{{ end -}}
+{{- $domain := default (printf "tre.%s" $hubHost) $tre.domain -}}
+{{- $airlock := $tre.airlock -}}
+{{- if and (default dict $airlock).enabled (not $airlock.domain) -}}
+{{- $airlock = merge (dict "domain" (regexReplaceAll "^[^.]*" $domain "tre-airlock")) (omit $airlock "domain") -}}
+{{- end -}}
 {{- $conf := dict
   "cni" (default "standard" (.Values.network).cni)
-  "domain" (default (printf "tre.%s" $hubHost) $tre.domain)
+  "domain" $domain
   "existingHubHost" $hubHost
   "email" .Values.email
   "allowedUsers" (default list $tre.allowedUsers)
@@ -87,6 +92,7 @@ and later ",type:str]", and all of this is one line. JSON can write the comma as
   "postgres" (pick (default dict $tre.postgres) "image" "dataSize" "tempSize" "auditSize" "resources" "testFixture")
   "ingress" (pick (default dict $tre.ingress) "className" "controllerNamespace")
   "tls" (pick (default dict $tre.tls) "acmeServer")
+  "airlock" $airlock
   "jupyterhub" $jupyterhub -}}
 {{- if or $value (kindIs "string" $value) }}{{ $_ := set $conf $name $value }}{{ end -}}
 {{- end -}}
@@ -111,9 +117,68 @@ sources: {{ include "TreJson" (list $config $chart) }}
   "tre.domain" "string" "tre.image" "string" "tre.storageClassName" "string" "tre.dataClassification" "string"
   "tre.allowedUsers" "slice" "tre.nodeSelector" "map" "tre.session" "map" "tre.ingress" "map" "tre.tls" "map"
   "tre.cull" "map" "tre.postgres" "map" "tre.postgres.testFixture" "bool"
+  "tre.airlock" "map" "tre.airlock.enabled" "bool" "tre.airlock.drain" "bool" "tre.airlock.domain" "string" "tre.airlock.reviewers" "slice" "tre.airlock.dataSize" "string" "tre.airlock.backupSize" "string"
+  "tre.airlock.run" "map" "tre.airlock.run.resources" "map" "tre.airlock.run.resources.requests" "map" "tre.airlock.run.resources.limits" "map"
   "tre.identityProvider" "map" "tre.identityProvider.authorizeUrl" "string"
   "tre.hub" "map" "tre.hub.nodeSelector" "map" "tre.hub.storage" "string"
   "tre.proxy" "map" "tre.proxy.nodeSelector" "map")) -}}
+{{- /* charts/tre refuses these as well, but only after the Application has them, a secret included. */ -}}
+{{- $airlock := default dict .airlock -}}
+{{- $run := default dict $airlock.run -}}
+{{- $resources := default dict $run.resources -}}
+{{- range $path, $rest := dict
+  "airlock" (omit $airlock "enabled" "drain" "domain" "reviewers" "dataSize" "backupSize" "run")
+  "airlock.run" (omit $run "maxSeconds" "resources")
+  "airlock.run.resources" (omit $resources "requests" "limits")
+  "airlock.run.resources.requests" (omit (default dict $resources.requests) "cpu" "memory" "ephemeral-storage")
+  "airlock.run.resources.limits" (omit (default dict $resources.limits) "cpu" "memory" "ephemeral-storage") -}}
+{{- if $rest -}}
+{{- fail (printf "tre: tre.%s has keys that charts/tre does not know: %s" $path (keys $rest | sortAlpha | join ", ")) -}}
+{{- end -}}
+{{- end -}}
+{{- /* The text checks of TreConf accept a map in a list, and so would the Application, a password in it included.
+No message has the entry, only its number. */ -}}
+{{- range $path, $users := dict "allowedUsers" .allowedUsers "airlock.reviewers" $airlock.reviewers -}}
+{{- range $index, $user := $users -}}
+{{- $entry := printf "tre.%s entry %d" $path (add1 $index) -}}
+{{- if or (not (kindIs "string" $user)) (not $user) -}}
+{{- fail (printf "tre: %s must be a name, a text that is not empty" $entry) -}}
+{{- end -}}
+{{- include "TreCheckText" (dict "path" $entry "value" $user) -}}
+{{- if not (regexMatch "^[!-~]+$" $user) -}}
+{{- fail (printf "tre: %s must be a name of printable ASCII characters, without a space" $entry) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- /* Helm would take a null here for "no default", and charts/tre needs these. Without a request it takes the limit. */ -}}
+{{- range $path, $map := dict
+  "airlock" (pick $airlock "run")
+  "airlock.run" $run
+  "airlock.run.resources" (pick $resources "limits")
+  "airlock.run.resources.limits" (default dict $resources.limits) -}}
+{{- range $name, $value := $map -}}
+{{- if kindIs "invalid" $value -}}
+{{- fail (printf "tre: tre.%s.%s must not be null. Leave it out for the default of charts/tre" $path $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- /* No message has the value: what is no number and no quantity may be a secret. */ -}}
+{{- $seconds := $run.maxSeconds -}}
+{{- if not (kindIs "invalid" $seconds) -}}
+{{- if not (and (has (kindOf $seconds) (list "float64" "int" "int64")) (regexMatch "^[1-9][0-9]{1,4}$" (toString $seconds)) (ge (int $seconds) 60) (le (int $seconds) 14400)) -}}
+{{- fail "tre: tre.airlock.run.maxSeconds must be a whole number from 60 to 14400, without quotes" -}}
+{{- end -}}
+{{- end -}}
+{{- range $part := list "requests" "limits" -}}
+{{- range $name, $value := index $resources $part -}}
+{{- if not (kindIs "invalid" $value) -}}
+{{- /* As in charts/tre. A map or a list does not match: as a text it begins with "map[" or "[". */ -}}
+{{- if not (regexMatch (ternary "^[1-9][0-9]{0,5}m?$" "^[1-9][0-9]{0,5}[MG]i$" (eq $name "cpu")) (toString $value)) -}}
+{{- fail (printf "tre: tre.airlock.run.resources.%s.%s must be %s, with at most 6 digits" $part $name (ternary "whole cores or millicores, such as 2 or 500m" "a whole number of Mi or Gi, such as 512Mi or 4Gi" (eq $name "cpu"))) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- if .enabled }}
 {{- if hasKey . "secrets" -}}
 {{- fail "tre: secrets do not belong in the apps values. Put them in secrets/tre.yaml (tre.useSecretsFile=true) or create them yourself (tre.useExistingSecrets=true)" -}}

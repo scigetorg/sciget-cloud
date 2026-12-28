@@ -138,6 +138,33 @@ quotes around a text that it would read as one of these itself, so this finds th
 {{- include "tre.sopsGuard" . -}}
 {{- $v := .Values -}}
 {{- $jh := $v.jupyterhub -}}
+{{- /* The names come first, because the check of the text says at which key it stopped. An entry may be a secret in the wrong
+place, or a map with one as its key, so a message has only its number. */ -}}
+{{- $people := dict "allowedUsers" $v.allowedUsers -}}
+{{- if kindIs "map" $v.airlock -}}
+{{- $_ := set $people "airlock.reviewers" (index $v.airlock "reviewers") -}}
+{{- end -}}
+{{- range $path, $users := $people -}}
+{{- if not (has (kindOf $users) (list "slice" "invalid")) -}}
+{{- fail (printf "charts/tre: %s must be set, as a slice" $path) -}}
+{{- end -}}
+{{- range $index, $user := $users -}}
+{{- $entry := printf "%s entry %d" $path (add1 $index) -}}
+{{- if or (not (kindIs "string" $user)) (not $user) -}}
+{{- fail (printf "charts/tre: %s must be a name, a text that is not empty" $entry) -}}
+{{- end -}}
+{{- include "tre.checkText" (dict "path" $entry "value" $user) -}}
+{{- if not (regexMatch "^[!-~]+$" $user) -}}
+{{- fail (printf "charts/tre: %s must be a name of printable ASCII characters, without a space" $entry) -}}
+{{- end -}}
+{{- if has $user (slice $users 0 $index) -}}
+{{- fail (printf "charts/tre: %s is there a second time" $entry) -}}
+{{- end -}}
+{{- if and (eq $path "allowedUsers") (not (regexMatch "^[a-z0-9_][a-z0-9._@+-]{0,254}$" $user)) -}}
+{{- fail (printf "charts/tre: %s must be a user name in lower case, as the hub stores it, made of a-z 0-9 . _ @ + -" $entry) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{/* The digest below locks the rest of jupyterhub. */}}
 {{- range $path, $value := dict "values" (omit $v "jupyterhub") "jupyterhub.cull" $jh.cull
   "jupyterhub.hub" (pick $jh.hub "resources" "nodeSelector") "jupyterhub.proxy.chp" (pick $jh.proxy.chp "resources" "nodeSelector") -}}
@@ -165,32 +192,27 @@ quotes around a text that it would read as one of these itself, so this finds th
 {{- if not $v.allowedUsers -}}
 {{- fail "charts/tre: allowedUsers must list at least one user" -}}
 {{- end -}}
-{{- range $user := $v.allowedUsers -}}
-{{- if not (regexMatch "^[a-z0-9_][a-z0-9._@+-]{0,254}$" $user) -}}
-{{- fail (printf "charts/tre: allowedUsers entry %q must be a user name in lower case, as the hub stores it, made of a-z 0-9 . _ @ + -" $user) -}}
-{{- end -}}
-{{- end -}}
-
-{{- if ne (len $v.allowedUsers) (len (uniq $v.allowedUsers)) -}}
-{{- fail "charts/tre: allowedUsers has an entry twice" -}}
-{{- end -}}
 
 {{/* values.schema.json says the same, but Helm can be told to skip it. */}}
 {{- range $path, $kind := dict
   "identityProvider.podLabels" "map" "identityProvider.scope" "slice" "ingress" "map" "tls" "map"
   "session.nodeSelector" "map" "session.gateway.resources" "map" "session.desktop.resources" "map"
-  "session.database" "map" "postgres.resources" "map" "postgres.testFixture" "bool" "useExistingSecrets" "bool" -}}
+  "session.database" "map" "postgres.resources" "map" "postgres.testFixture" "bool" "useExistingSecrets" "bool"
+  "airlock" "map" "airlock.enabled" "bool" "airlock.drain" "bool" "airlock.domain" "string" "airlock.reviewers" "slice" "airlock.run.resources" "map" -}}
 {{- if not (kindIs $kind (include "tre.valueAt" (dict "values" $v "path" $path) | fromJson).value) -}}
 {{- fail (printf "charts/tre: %s must be set, as a %s" $path $kind) -}}
 {{- end -}}
 {{- end -}}
 {{- $size := "^[1-9][0-9]*[MGT]i?$" -}}
 {{- $large := "^[1-9][0-9]*(Gi|Ti)$" -}}
+{{- /* Below 1 EiB. Kubernetes has 63 bits for the bytes, and the guard multiplies by four. */ -}}
+{{- $bounded := "^([1-9][0-9]{0,8}Gi|[1-9][0-9]{0,5}Ti)$" -}}
 {{- $label := "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" -}}
 {{- range $path, $pattern := dict
   "email" "^[!-~]+@[!-~]+$"
   "storageClassName" "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
   "hubStorageSize" $size "session.workspaceSize" $size "postgres.dataSize" $large "postgres.tempSize" $large "postgres.auditSize" $large
+  "airlock.dataSize" $bounded "airlock.backupSize" $bounded
   "dataClassification" "^[ -~]+$"
   "identityProvider.usernameClaim" "^[!-~]+$"
   "identityProvider.loginService" "^[^\\x00-\\x1f\\x7f-\\x9f\\x{2028}\\x{2029}]+$"
@@ -205,7 +227,7 @@ quotes around a text that it would read as one of these itself, so this finds th
 {{- end -}}
 {{/* The hub calculates with these. The ranges of the culling times are below. */}}
 {{- range $path, $pattern := dict
-  "session.database.connectionLimit" "^[1-9][0-9]*$"
+  "session.database.connectionLimit" "^[1-9][0-9]*$" "airlock.run.maxSeconds" "^[1-9][0-9]*$"
   "jupyterhub.cull.timeout" "^[0-9]+$" "jupyterhub.cull.every" "^[0-9]+$" "jupyterhub.cull.maxAge" "^[0-9]+$" -}}
 {{- $value := (include "tre.valueAt" (dict "values" $v "path" $path) | fromJson).value -}}
 {{- if not (and (kindIs "float64" $value) (regexMatch $pattern (toString $value))) -}}
@@ -259,7 +281,7 @@ is before a colon as the source of a label, and "$" or "reserved." as the source
 {{- include "tre.checkLabels" (dict "path" $path "labels" $labels) -}}
 {{- end -}}
 
-{{- range $owner, $resources := dict "session.gateway" $v.session.gateway.resources "session.desktop" $v.session.desktop.resources "postgres" $v.postgres.resources "jupyterhub.hub" $jh.hub.resources "jupyterhub.proxy.chp" $jh.proxy.chp.resources -}}
+{{- range $owner, $resources := dict "session.gateway" $v.session.gateway.resources "session.desktop" $v.session.desktop.resources "postgres" $v.postgres.resources "airlock.run" $v.airlock.run.resources "jupyterhub.hub" $jh.hub.resources "jupyterhub.proxy.chp" $jh.proxy.chp.resources -}}
 {{- include "tre.checkMap" (dict "path" (print $owner ".resources") "value" $resources) -}}
 {{- if omit $resources "requests" "limits" -}}
 {{- fail (printf "charts/tre: %s.resources may have requests and limits only" $owner) -}}
@@ -277,15 +299,19 @@ is before a colon as the source of a label, and "$" or "reserved." as the source
 {{- if ne (include "tre.isName" $resource) "true" -}}
 {{- fail (printf "charts/tre: %s.resources.%s has an invalid name %q" $owner $part $resource) -}}
 {{- end -}}
-{{- if and (not (kindIs "invalid" $value)) (not (and (regexMatch $quantity $text) (regexMatch "^[+]?[0-9.]*[1-9]" $text))) -}}
+{{- if eq $owner "airlock.run" -}}
+{{- if not (or (kindIs "invalid" $value) (regexMatch (ternary "^[1-9][0-9]{0,5}m?$" "^[1-9][0-9]{0,5}[MG]i$" (eq $resource "cpu")) $text)) -}}
+{{- fail (printf "charts/tre: airlock.run.resources.%s.%s must be %s, with at most 6 digits" $part $resource (ternary "whole cores or millicores, such as 2 or 500m" "a whole number of Mi or Gi, such as 512Mi or 4Gi" (eq $resource "cpu"))) -}}
+{{- end -}}
+{{- else if and (not (kindIs "invalid" $value)) (not (and (regexMatch $quantity $text) (regexMatch "^[+]?[0-9.]*[1-9]" $text))) -}}
 {{- fail (printf "charts/tre: %s.resources.%s.%s must be a positive quantity such as 2, 500m or 4Gi (got %q)" $owner $part $resource $text) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
-{{- if hasPrefix "session." $owner -}}
+{{- if or (hasPrefix "session." $owner) (eq $owner "airlock.run") -}}
 {{- range $resource := list "cpu" "memory" "ephemeral-storage" -}}
 {{- if kindIs "invalid" (index (default dict $resources.limits) $resource) -}}
-{{- fail (printf "charts/tre: %s.resources.limits.%s must be set, so that one session cannot take a node" $owner $resource) -}}
+{{- fail (printf "charts/tre: %s.resources.limits.%s must be set, so that one session or run cannot take a node" $owner $resource) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -339,11 +365,86 @@ files/postgres/postgresql.conf. */}}
 {{- fail "charts/tre: postgres.testFixture requires dataClassification=synthetic-and-open-only" -}}
 {{- end -}}
 
+{{/* docs/tre-airlock.md, "Guards". Its other values come with the unit that uses them. */}}
+{{- with omit $v.airlock "enabled" "drain" "domain" "reviewers" "dataSize" "backupSize" "run" -}}
+{{- fail (printf "charts/tre: airlock has keys that this version of the chart does not know: %s" (keys . | sortAlpha | join ", ")) -}}
+{{- end -}}
+{{- with omit $v.airlock.run "maxSeconds" "resources" -}}
+{{- fail (printf "charts/tre: airlock.run has keys that this version of the chart does not know: %s" (keys . | sortAlpha | join ", ")) -}}
+{{- end -}}
+{{- range $part, $values := $v.airlock.run.resources -}}
+{{- with omit (default dict $values) "cpu" "memory" "ephemeral-storage" -}}
+{{- fail (printf "charts/tre: airlock.run.resources.%s may have cpu, memory and ephemeral-storage only" $part) -}}
+{{- end -}}
+{{- end -}}
+{{- /* As the pod gets them, so also the request of values.yaml beside a lower limit. */ -}}
+{{- $resources := $v.airlock.run.resources -}}
+{{- range $name := list "cpu" "memory" "ephemeral-storage" -}}
+{{- $limit := index $resources.limits $name | toString -}}
+{{- $request := index (default dict $resources.requests) $name -}}
+{{- if and (not (kindIs "invalid" $request)) (gt (include "tre.quantity" (toString $request) | int64) (include "tre.quantity" $limit | int64)) -}}
+{{- fail (printf "charts/tre: airlock.run.resources.requests.%s (%s) is above airlock.run.resources.limits.%s (%s). Set both" $name (toString $request) $name $limit) -}}
+{{- end -}}
+{{- end -}}
+{{- $seconds := int $v.airlock.run.maxSeconds -}}
+{{- if or (lt $seconds 60) (gt $seconds 14400) -}}
+{{- fail "charts/tre: airlock.run.maxSeconds must be between 60 and 14400" -}}
+{{- end -}}
+{{- /* Also with the airlock off, and without the value, as for allowedUsers. */ -}}
+{{- range $user := $v.airlock.reviewers -}}
+{{- if or (not (kindIs "string" $user)) (not $user) -}}
+{{- fail "charts/tre: airlock.reviewers must list names, each of them a text that is not empty" -}}
+{{- end -}}
+{{- end -}}
+{{- if $v.airlock.enabled -}}
+{{- if ne $v.dataClassification "synthetic-and-open-only" -}}
+{{- fail "charts/tre: airlock.enabled requires dataClassification=synthetic-and-open-only" -}}
+{{- end -}}
+{{- if not (semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version) -}}
+{{- fail (printf "charts/tre: airlock.enabled requires Kubernetes 1.30 or later (got %s)" .Capabilities.KubeVersion.Version) -}}
+{{- end -}}
+{{- $domain := $v.airlock.domain -}}
+{{- range $part := splitList "." $domain -}}
+{{- if or (not (regexMatch $label $part)) (gt (len $domain) 253) -}}
+{{- fail (printf "charts/tre: airlock.domain must be set, as a lower-case host name (got %q)" $domain) -}}
+{{- end -}}
+{{- end -}}
+{{- if eq $domain $v.existingHubHost -}}
+{{- fail (printf "charts/tre: airlock.domain must differ from the existing hub's host (both are %q)" $domain) -}}
+{{- end -}}
+{{- /* Browsers count both as one site, and the first label tells them apart. */ -}}
+{{- $first := splitList "." $domain | first -}}
+{{- $rest := trimPrefix $first $domain -}}
+{{- $hubLabel := splitList "." $v.domain | first -}}
+{{- if or (eq $first $hubLabel) (ne $rest (trimPrefix $hubLabel $v.domain)) (not (hasPrefix "." $rest)) -}}
+{{- fail (printf "charts/tre: airlock.domain must be a sibling of domain: the same but for the first label, which must be another one (got %q beside %q)" $domain $v.domain) -}}
+{{- end -}}
+{{- if not $v.airlock.reviewers -}}
+{{- fail "charts/tre: airlock.reviewers must list at least one user" -}}
+{{- end -}}
+{{- range $index, $user := $v.airlock.reviewers -}}
+{{- if not (has $user $v.allowedUsers) -}}
+{{- fail (printf "charts/tre: airlock.reviewers entry %d is not in allowedUsers" (add1 $index)) -}}
+{{- end -}}
+{{- end -}}
+{{- $records := include "tre.mib" $v.airlock.dataSize | int -}}
+{{- if lt $records 20480 -}}
+{{- fail "charts/tre: airlock.dataSize must be at least 20Gi" -}}
+{{- end -}}
+{{- if lt (include "tre.mib" $v.airlock.backupSize | int) (mul 4 $records | int) -}}
+{{- fail (printf "charts/tre: airlock.backupSize (%s) must be at least four times airlock.dataSize (%s), for two dumps and room for the next one" $v.airlock.backupSize $v.airlock.dataSize) -}}
+{{- end -}}
+{{- end -}}
+
 {{- if and $v.useExistingSecrets $v.secrets -}}
 {{- fail "charts/tre: set EITHER useExistingSecrets=true OR SOPS-decrypted secrets.*, never both" -}}
 {{- end -}}
 {{- if not $v.useExistingSecrets -}}
-{{- range $key := list "oauthClientId" "oauthClientSecret" "proxyAuthToken" "gateApiToken" "postgresSuperuserPassword" "postgresOwnerPassword" "postgresBrokerPassword" -}}
+{{- $required := list "oauthClientId" "oauthClientSecret" "proxyAuthToken" "gateApiToken" "postgresSuperuserPassword" "postgresOwnerPassword" "postgresBrokerPassword" -}}
+{{- if $v.airlock.enabled -}}
+{{- $required = concat $required (list "airlockControllerPassword" "airlockWebPassword" "airlockBackupPassword" "postgresAirlockPassword" "airlockApiToken") -}}
+{{- end -}}
+{{- range $key := $required -}}
 {{- if not (get $v.secrets $key) -}}
 {{- fail (printf "charts/tre: secrets.%s is required (or set useExistingSecrets=true), see docs/tre-hub.md" $key) -}}
 {{- end -}}

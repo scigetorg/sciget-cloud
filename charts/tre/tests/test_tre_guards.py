@@ -1,5 +1,6 @@
 """charts/tre must refuse to render anything that weakens docs/tre-hub.md."""
 import copy
+import itertools
 import json
 import re
 import tarfile
@@ -7,10 +8,11 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 import yaml
-from tre_render import CHART, SECRETS, VALID_VALUES, helm_template, render
+from tre_render import AIRLOCK, AIRLOCK_SECRETS, CHART, NO_NAMES, SECRETS, VALID_VALUES, helm_template, render, told_of
 
 DIGEST = "sha256:" + "b" * 64
 DELETE = object()
+WITH_AIRLOCK = VALID_VALUES | {"airlock": AIRLOCK}
 SOPS_VALUES = {k: v for k, v in VALID_VALUES.items() if k != "useExistingSecrets"} | {"secrets": SECRETS}
 
 
@@ -32,6 +34,13 @@ def changed(path, value, base=VALID_VALUES):
 
 
 # path, value, text the error must contain
+# Forms that Kubernetes knows, but that cannot all be compared as whole numbers, and no quantities.
+NO_QUANTITY_OF_A_RUN = {
+    "cpu": (0, "0", "0m", -1, "-1", 0.5, "0.5", "1.0", "1.0000000000000001", "1.5m", "1e3", "1k", "2 ", "02", "+2", "1n", "1Gi", "1x", "", True, 1000000, "1000000", "1000000m"),
+    **dict.fromkeys(("memory", "ephemeral-storage"), (
+        "0Gi", "0Mi", "-1Gi", "1.5Gi", "16777216.000000001G", "4G", "4M", "1T", "1Ti", "4k", "4Ki", "1e9", "4e3Mi", "1073741824", 1073741824, 4, "4", "04Gi", "4gi", "4 Gi", "4GiB", "ten", "",
+        "1000000Gi", "1000000Mi", False)),
+}  # fmt: skip
 REFUSED = [
     # The Guards section of the contract.
     ("cni", "standard", "cni must be cilium"),
@@ -127,6 +136,14 @@ REFUSED = [
     # Text that counts as true.
     ("postgres.testFixture", "false", "testFixture"),
     ("useExistingSecrets", "false", "useExistingSecrets"),
+    *((f"airlock.{name}", value, name) for name in ("enabled", "drain") for value in ("false", "true", 1)),
+    *((f"airlock.{name}", value, name) for name in ("dataSize", "backupSize") for value in ("", "500Mi", "20G", "20", 20, "20Gi\n")),
+    *(("airlock.run.maxSeconds", value, "maxSeconds") for value in (59, 14401, 0, -3600, 3600.5, "3600", "", 2**63, True)),
+    *((f"airlock.run.resources.limits.{name}", DELETE, f"missing property '{name}'") for name in ("cpu", "memory", "ephemeral-storage")),
+    ("airlock.run.resources.limits", DELETE, "missing property 'limits'"),
+    *((f"airlock.run.resources.{part}.{name}", value, name) for part in ("requests", "limits") for name, values in NO_QUANTITY_OF_A_RUN.items() for value in values),
+    # More than the guard can multiply and Kubernetes can hold.
+    *((f"airlock.{name}", value, name) for name in ("dataSize", "backupSize") for value in ("1000000000Gi", "1000000Ti", "8796093022208Ti")),
     # The hub calculates with these.
     *((f"jupyterhub.cull.{name}", value, name) for name, value in (
         ("timeout", "0x1000"), ("timeout", "3600"), ("maxAge", "43200"), ("every", "300"), ("maxAge", 43200.5))),
@@ -185,7 +202,7 @@ NO_SCHEMA = "--skip-schema-validation"
 # do without them, or because that is how an operator replaces a default.
 OPTIONAL = re.compile(
     r"nodeSelector|secrets|identityProvider\.podLabels\..+"
-    r"|postgres\.resources\..+|session\.\w+\.resources\.requests(\..+)?"
+    r"|postgres\.resources\..+|(session\.\w+|airlock\.run)\.resources\.requests(\..+)?"
 )
 
 
@@ -259,7 +276,7 @@ class GuardTest(unittest.TestCase):
         self.assertRegex(result.stderr, r"charts/tre|include \"tre\.endpoint\"")
 
     def test_every_string_is_one_line(self):
-        """Secrets have no pattern: Helm prints a value that does not match. _guards.tpl checks them."""
+        """Secrets have no pattern: Helm prints a value that does not match. _guards.tpl checks them, and the names of people."""
         defaults = yaml.safe_load((CHART / "values.yaml").read_text()) | VALID_VALUES
         cases = []
         for place, node in strings(SCHEMA):
@@ -300,7 +317,8 @@ class GuardTest(unittest.TestCase):
         """Or a guard refuses every key that the schema does not name. Upstream's schema is not ours to rely on."""
         guarded = {"global": "global.* must not be set", "sops": "not decrypted"} | dict.fromkeys(
             ("jupyterhub", "jupyterhub.hub", "jupyterhub.proxy", "jupyterhub.proxy.chp", "jupyterhub.cull"), "a locked jupyterhub.* value")
-        self.assertEqual(set(unconstrained(SCHEMA)), set(guarded))
+        # The guards look at each entry of the two lists of names, see test_a_refusal_has_nothing_of_an_entry.
+        self.assertEqual(set(unconstrained(SCHEMA)), {*guarded, "allowedUsers", "airlock.reviewers"})
         for path, message in guarded.items():
             with self.subTest(path=path):
                 result = helm_template(changed(f"{path}.unknown", {}), NO_SCHEMA)
@@ -356,7 +374,8 @@ class GuardTest(unittest.TestCase):
         """The hub restarts when its settings change, so they must not have it either."""
         self.assertGreater(set(UNKNOWN), {"extraEnv", "session.desktop.extraEnv", "identityProvider.extraEnv"})
         expected = render(VALID_VALUES)
-        for path in UNKNOWN:
+        # A guard refuses a name under airlock, see below.
+        for path in {path for path in UNKNOWN if not path.startswith("airlock.")}:
             with self.subTest(path=path):
                 values = changed(path, {"X": "- first: second"})
                 self.assertIn("extraEnv", helm_template(values).stderr)
@@ -483,6 +502,219 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(helm_template(values).returncode, 0)
         result = helm_template(changed("dataClassification", "sensitive", values))
         self.assertIn("testFixture requires dataClassification", result.stderr)
+
+    def test_no_other_name_under_airlock_renders(self):
+        """Those of docs/tre-airlock.md come with the unit that uses them. On or off, with the schema or without it."""
+        for name, value in {"host": "x", "reviewer": "bob", "agent": {}, "image": "x",
+                            "extraEnv": {}, "secrets": {"x": "PLAINTEXT"}, "Enabled": None}.items():  # fmt: skip
+            for enabled in (True, False):
+                with self.subTest(name=name, enabled=enabled):
+                    values = VALID_VALUES | {"airlock": AIRLOCK | {"enabled": enabled, name: value}}
+                    result = helm_template(values, NO_SCHEMA)
+                    self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                    self.assertIn(f"airlock has keys that this version of the chart does not know: {name}", result.stderr)
+                    self.assertNotIn("PLAINTEXT", result.stderr)
+                    self.assertNotEqual(helm_template(values).returncode, 0, "the chart rendered with the schema")
+
+    def test_a_run_takes_two_settings_and_three_resources(self):
+        for path, message in (
+            ("", "airlock.run has keys that this version of the chart does not know: more"), ("resources.", "airlock.run.resources may have requests and limits only"),
+            ("resources.requests.", "airlock.run.resources.requests may have cpu, memory and ephemeral-storage only"),
+            ("resources.limits.", "airlock.run.resources.limits may have cpu, memory and ephemeral-storage only"),
+        ):  # fmt: skip
+            for enabled in (True, False):
+                with self.subTest(path=path, enabled=enabled):
+                    values = changed(f"airlock.run.{path}more", "1Gi", changed("airlock.enabled", enabled, WITH_AIRLOCK))
+                    result = helm_template(values, NO_SCHEMA)
+                    self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                    self.assertIn(message, result.stderr)
+                    self.assertNotEqual(helm_template(values).returncode, 0, "the chart rendered with the schema")
+
+    def test_a_run_needs_all_three_limits(self):
+        for name in ("cpu", "memory", "ephemeral-storage"):
+            for enabled in (True, False):
+                values = changed(f"airlock.run.resources.limits.{name}", DELETE, changed("airlock.enabled", enabled, WITH_AIRLOCK))
+                result = helm_template(values, NO_SCHEMA)
+                self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                self.assertIn(f"airlock.run.resources.limits.{name} must be set, so that one session or run cannot take a node", result.stderr)
+
+    def test_a_run_takes_whole_numbers_of_four_units(self):
+        """Without the schema too, and with a message that says which."""
+        cases = [(f"{part}.{name}", value, enabled) for part in ("requests", "limits") for name, values in NO_QUANTITY_OF_A_RUN.items()
+                 for value in values for enabled in (True, False)]  # fmt: skip
+        with ThreadPoolExecutor(6) as pool:
+            for (path, value, _), result in zip(cases, pool.map(lambda case: helm_template(
+                    changed(f"airlock.run.resources.{case[0]}", case[1], changed("airlock.enabled", case[2], WITH_AIRLOCK)), NO_SCHEMA), cases)):  # fmt: skip
+                with self.subTest(path=path, value=value):
+                    forms = "whole cores or millicores, such as 2 or 500m" if path.endswith("cpu") else "a whole number of Mi or Gi, such as 512Mi or 4Gi"
+                    self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                    self.assertIn(f"airlock.run.resources.{path} must be {forms}, with at most 6 digits", result.stderr)
+
+    def test_a_run_asks_for_no_more_than_its_limits(self):
+        """Else no pod of a run could be created. The defaults ask for 1 CPU and 4Gi, and have limits of 4, 16Gi and 10Gi."""
+        for changes, refused in (
+            ({"limits.memory": "2Gi"}, "memory (4Gi) is above airlock.run.resources.limits.memory (2Gi)"),
+            ({"limits.cpu": "500m"}, "cpu (1) is above airlock.run.resources.limits.cpu (500m)"),
+            ({"requests.cpu": 8}, "cpu (8) is above"), ({"requests.cpu": "4001m"}, "cpu (4001m) is above"), ({"limits.cpu": "999m"}, "cpu (1) is above"),
+            ({"requests.memory": "32Gi"}, "memory (32Gi) is above"), ({"requests.ephemeral-storage": "20Gi"}, "ephemeral-storage (20Gi) is above"),
+            ({"requests.memory": "16385Mi"}, "memory (16385Mi) is above"), ({"requests.ephemeral-storage": "10241Mi"}, "ephemeral-storage (10241Mi) is above"),
+            ({"requests.memory": "1Gi", "limits.memory": "1023Mi"}, "memory (1Gi) is above"), ({"requests.memory": "1025Mi", "limits.memory": "1Gi"}, "memory (1025Mi) is above"),
+            # The largest numbers that are accepted.
+            ({"requests.memory": "999999Gi", "limits.memory": "999998Gi"}, "memory (999999Gi) is above"), ({"requests.memory": "999999Gi", "limits.memory": "999999Mi"}, "memory (999999Gi) is above"),
+            ({"requests.cpu": 999999, "limits.cpu": "999998"}, "cpu (999999) is above"), ({"requests.cpu": "1000", "limits.cpu": "999999m"}, "cpu (1000) is above"),
+            ({"requests.cpu": 999999, "limits.cpu": "999999"}, None), ({"requests.memory": "999999Gi", "limits.memory": "999999Gi"}, None),
+            ({"requests.cpu": "999999m", "limits.cpu": 1000}, None), ({"requests.ephemeral-storage": "999999Mi", "limits.ephemeral-storage": "977Gi"}, None),
+            ({"requests.cpu": "4000m"}, None), ({"requests.cpu": 4}, None), ({"limits.cpu": "1000m"}, None), ({"limits.memory": "4Gi"}, None), ({"limits.memory": "4096Mi"}, None),
+            ({"requests.memory": "1Gi", "limits.memory": "1024Mi"}, None), ({"requests.memory": "1024Mi", "limits.memory": "1Gi"}, None),
+            ({"requests.memory": DELETE, "limits.memory": "1Gi"}, None), ({"requests": DELETE, "limits.memory": "1Gi", "limits.cpu": "100m"}, None),
+        ):  # fmt: skip
+            for enabled in (True, False):
+                values = changed("airlock.enabled", enabled, WITH_AIRLOCK)
+                for path, value in changes.items():
+                    values = changed(f"airlock.run.resources.{path}", value, values)
+                for schema in ((), (NO_SCHEMA,)):
+                    with self.subTest(changes=changes, enabled=enabled, schema=schema):
+                        result = helm_template(values, *schema)
+                        self.assertEqual(result.returncode != 0, refused is not None, result.stderr)
+                        self.assertIn(f"airlock.run.resources.requests.{refused}" if refused else "", result.stderr)
+
+    def test_the_airlock_only_with_the_synthetic_classification(self):
+        real = VALID_VALUES | {"dataClassification": "sensitive"}
+        self.assertEqual(helm_template(real).returncode, 0)
+        for schema in ((), (NO_SCHEMA,)):
+            result = helm_template(real | {"airlock": AIRLOCK}, *schema)
+            self.assertNotEqual(result.returncode, 0, "the chart rendered")
+            self.assertIn("airlock.enabled requires dataClassification=synthetic-and-open-only", result.stderr)
+
+    def test_the_sizes_of_the_airlock(self):
+        for data, backup, message in (
+            ("20Gi", "80Gi", None), ("1Ti", "4Ti", None), ("1Ti", "4096Gi", None), ("30Gi", "120Gi", None),
+            ("19Gi", "80Gi", "airlock.dataSize must be at least 20Gi"), ("1Gi", "80Gi", "airlock.dataSize must be at least 20Gi"),
+            ("20Gi", "79Gi", "must be at least four times airlock.dataSize"), ("1Ti", "4095Gi", "must be at least four times airlock.dataSize"),
+            ("21Gi", "80Gi", "must be at least four times airlock.dataSize"),
+            ("249999Ti", "999996Ti", None), ("249999999Gi", "999999996Gi", None),
+        ):  # fmt: skip
+            for enabled in (True, False):
+                for schema in ((), (NO_SCHEMA,)):
+                    with self.subTest(data=data, backup=backup, enabled=enabled, schema=schema):
+                        values = VALID_VALUES | {"airlock": AIRLOCK | {"enabled": enabled, "dataSize": data, "backupSize": backup}}
+                        result = helm_template(values, *schema)
+                        self.assertEqual(result.returncode == 0, message is None or not enabled, result.stderr)
+                        if result.returncode:
+                            self.assertIn(message, result.stderr)
+
+    def test_the_sizes_of_the_airlock_cannot_overflow(self):
+        """The data is 2^62 MiB, and four times that is 0 in 64 bits."""
+        for schema, message in (((), "values don't meet the specifications of the schema"), ((NO_SCHEMA,), "airlock.dataSize must be set, as a text that matches")):
+            result = helm_template(VALID_VALUES | {"airlock": AIRLOCK | {"dataSize": "4503599627370496Gi", "backupSize": "1Gi"}}, *schema)
+            self.assertNotEqual(result.returncode, 0, "the chart rendered")
+            self.assertIn(message, result.stderr)
+
+    def test_the_secrets_of_the_airlock(self):
+        on = SOPS_VALUES | {"airlock": AIRLOCK, "secrets": SECRETS | AIRLOCK_SECRETS}
+        for schema in ((), (NO_SCHEMA,)):
+            self.assertEqual(helm_template(on, *schema).returncode, 0)
+            for key in AIRLOCK_SECRETS:
+                with self.subTest(key=key, schema=schema):
+                    self.assertIn(f"secrets.{key} is required", helm_template(changed(f"secrets.{key}", None, on), *schema).stderr)
+                    for value in ("x" * 31, "x" * 40 + "\n", "x" * 20 + " " + "x" * 20, [AIRLOCK_SECRETS[key]]):
+                        for enabled in (True, False):  # A weak one is refused also before it is used.
+                            result = helm_template(changed(f"secrets.{key}", value, changed("airlock.enabled", enabled, on)), *schema)
+                            self.assertNotEqual(result.returncode, 0, (value, enabled))
+                            self.assertRegex(result.stderr, rf"{key}\b")
+                            self.assertNotIn("PLAINTEXT", result.stderr)
+
+    def test_the_host_of_the_page(self):
+        """A sibling of the hub's: the same but for the first label. With the schema and without it, and only while the airlock is on."""
+        lab = VALID_VALUES | {"domain": "tre.lab.example", "existingHubHost": "hub.lab.example"}
+        form, sibling = "airlock.domain must be set, as a lower-case host name", "airlock.domain must be a sibling of domain"
+        long = ".".join(["l" * 47] * 4)
+        cases = [
+            (lab, "tre-airlock.lab.example", None), (lab, "review.lab.example", None), (lab, "x.lab.example", None),
+            # The two of the contract, and others that share only a part.
+            (lab, "review.other.example", sibling), (lab, "review.extra.lab.example", sibling), (lab, "lab.example", sibling), (lab, "review.example", sibling),
+            (lab, "airlock.tre.lab.example", sibling), (lab, "review.xlab.example", sibling), (lab, "reviewlab.example", sibling), (lab, "tre.lab.example", sibling), (lab, "review", sibling),
+            (lab, "hub.lab.example", "airlock.domain must differ from the existing hub's host"),
+            *((lab, value, form) for value in ("", "Review.lab.example", "review.lab.example.", ".lab.example", "review.lab.example:443", "https://review.lab.example", "-review.lab.example",
+                                               "review_x.lab.example", "*.lab.example", "review.lab.example/x", "r\u00e9view.lab.example")),
+            (lab | {"domain": "a.b"}, "c.b", None), (lab | {"domain": "a.b"}, "c.d", sibling),
+            # Each label by the rule of the DNS: 1 to 63 signs, and no hyphen at either end.
+            (lab, "a--b.lab.example", None), (lab, "0.lab.example", None), (lab, f"{'x' * 63}.lab.example", None),
+            *((lab, value, form) for value in ("review-.lab.example", "-.lab.example", f"{'x' * 64}.lab.example", "review..lab.example", "review.-lab.example", "review.lab-.example", f"review.{'x' * 64}.example")),
+            # And 253 for the whole name.
+            (lab | {"domain": f"t.{long}"}, f"{'x' * 61}.{long}", None), (lab | {"domain": f"t.{long}"}, f"{'x' * 62}.{long}", form),
+        ]  # fmt: skip
+        with ThreadPoolExecutor(6) as pool:
+            for enabled in (True, False):
+                for schema in ((), (NO_SCHEMA,)):
+                    for (base, domain, message), result in zip(cases, pool.map(lambda case: helm_template(
+                            case[0] | {"airlock": AIRLOCK | {"enabled": enabled, "domain": case[1]}}, *schema), cases)):  # fmt: skip
+                        with self.subTest(domain=domain, enabled=enabled, schema=schema):
+                            if schema or domain.isascii():
+                                self.assertEqual(result.returncode == 0, message is None or not enabled, result.stderr)
+                            else:
+                                self.assertNotEqual(result.returncode, 0)
+                            if schema and result.returncode:
+                                self.assertIn(message, result.stderr)
+
+    def test_the_reviewers(self):
+        empty, unknown, no_name = "airlock.reviewers must list at least one user", "is not in allowedUsers", "must be a name, a text that is not empty"
+        ascii_only = "must be a name of printable ASCII characters, without a space"
+        cases = [(["bob"], None), (["alice@example.org", "bob"], None), ([], empty), (["carol"], unknown), (["bob", "carol"], unknown), (["Bob"], unknown), (["bob "], ascii_only), ([" "], ascii_only), (["bob", "a b"], ascii_only), (["b\u00f6b"], ascii_only), (["bob\u00a0"], ascii_only), ([""], no_name), (["bob", ""], no_name),
+                 (["bob", "bob"], "airlock.reviewers entry 2 is there a second time"), (["bob", "alice@example.org", "bob"], "airlock.reviewers entry 3 is there a second time"),
+                 *(([value], no_name) for value in (7, 0, True, False, None, ["bob"], [], {}, {"password": "PLAINTEXT"}, [{"password": "PLAINTEXT"}])), (["bob", {"password": "PLAINTEXT"}], no_name)]  # fmt: skip
+        for reviewers, message in cases:
+            for enabled in (True, False):
+                with self.subTest(reviewers=reviewers, enabled=enabled):
+                    result = helm_template(VALID_VALUES | {"airlock": AIRLOCK | {"enabled": enabled, "reviewers": reviewers}}, NO_SCHEMA)
+                    # What is no name stays out at any time.
+                    self.assertEqual(result.returncode == 0, message is None or not enabled and message in (empty, unknown), result.stderr)
+                    self.assertNotIn("PLAINTEXT", result.stderr)
+                    if result.returncode:
+                        self.assertIn(message, result.stderr)
+            if message:
+                self.assertNotEqual(helm_template(VALID_VALUES | {"airlock": AIRLOCK | {"reviewers": reviewers}}).returncode, 0)
+        for name, value, kind in (("reviewers", "bob", "slice"), ("reviewers", DELETE, "slice"), ("domain", 1, "string"), ("domain", DELETE, "string")):
+            for enabled in (True, False):
+                result = helm_template(changed(f"airlock.{name}", value, changed("airlock.enabled", enabled, WITH_AIRLOCK)), NO_SCHEMA)
+                self.assertIn(f"airlock.{name} must be set, as a {kind}", result.stderr)
+
+    def test_a_refusal_has_nothing_of_an_entry(self):
+        """Of both lists, with the schema and without it, and also while the airlock is off."""
+        def refused(name, entry, enabled, schema):
+            lists = {"allowedUsers": ["bob"], "reviewers": ["bob"], name: ["bob", entry]}
+            result = helm_template(VALID_VALUES | {"allowedUsers": lists["allowedUsers"], "airlock": AIRLOCK | {"enabled": enabled, "reviewers": lists["reviewers"]}}, *schema)
+            return result.returncode, result.stdout + result.stderr
+
+        cases = list(itertools.product(("allowedUsers", "reviewers"), (NO_NAMES | {"a name of nobody": "7071"}).items(), (True, False), ((), (NO_SCHEMA,))))
+        with ThreadPoolExecutor(4) as pool:
+            for (name, (what, entry), enabled, schema), (status, output) in zip(cases, pool.map(lambda case: refused(case[0], case[1][1], *case[2:]), cases), strict=True):
+                with self.subTest(name=name, what=what, enabled=enabled, schema=schema):
+                    if entry == "7071" and (name == "allowedUsers" or not enabled):
+                        self.assertEqual(status, 0)
+                        continue
+                    self.assertNotEqual(status, 0)
+                    self.assertEqual(told_of(output), [])
+                    # Counted from 1. Also with the schema it is the guard that says so: Helm counts from 0.
+                    self.assertRegex(output, rf"charts/tre: (airlock\.)?{name} entry 2 (must be a name|is not in allowedUsers|has )")
+        # Nor has one of a name in another form, or of a list that is none.
+        for changes in ({"allowedUsers": ["bob", "Mallory"]}, {"allowedUsers": {"Mallory": "line\nbreak"}}, {"allowedUsers": "Mallory\n"}, {"airlock": AIRLOCK | {"reviewers": {"Mallory": "line\nbreak"}}}, {"airlock": AIRLOCK | {"reviewers": "Mallory\n"}}):
+            for schema in ((), (NO_SCHEMA,)):
+                with self.subTest(changes=changes, schema=schema):
+                    result = helm_template(VALID_VALUES | changes, *schema)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("Mallory", result.stdout + result.stderr)
+                    if schema:
+                        self.assertRegex(result.stderr, "allowedUsers entry 2 must be a user name|(allowedUsers|airlock.reviewers) must be set, as a slice")
+
+    def test_the_airlock_needs_kubernetes_1_30(self):
+        for version, accepted in (("1.29.15", False), ("1.29.15+k3s1", False), ("1.30.0", True), ("1.30.14-gke.100", True), ("1.37.4+k3s1", True)):
+            for enabled in (True, False):
+                with self.subTest(version=version, enabled=enabled):
+                    result = helm_template(VALID_VALUES | {"airlock": AIRLOCK | {"enabled": enabled}}, "--kube-version", version)
+                    self.assertEqual(result.returncode == 0, accepted or not enabled, result.stderr)
+                    if result.returncode:
+                        self.assertIn("airlock.enabled requires Kubernetes 1.30 or later", result.stderr)
 
     def test_defaults_and_wrong_namespace_do_not_render(self):
         self.assertNotEqual(helm_template({}).returncode, 0)

@@ -1,0 +1,9 @@
+# What the name of every role begins with that logs in by a rule in pg_hba_sessions.conf, and what it is.
+# The cleanup of the shared catalogs reads this, and has it from nowhere else: end_sessions.sql ends and
+# disables these roles, reclaim_catalogs.sql takes their settings away, and server.sh ends their late logins and
+# names them in the pod log. Whoever gives a researcher, or a program of one, another kind of role adds a line.
+# test_tre_postgres_server.py compares the list with the programs. list_roles.awk reads it, and needs the last line.
+tre_s_ a session of the hub
+tre_r_ the reader of a run of the airlock, with which submitted code runs
+tre_w_ the writer of a run of the airlock, which collects what that code wrote
+# These are 3 prefixes.
