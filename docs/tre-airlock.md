@@ -2001,9 +2001,18 @@ that first.**
    the PodTemplate and the admission policies, then Secrets, ConfigMaps, RBAC and the internal TLS certificate,
    then the always-running workloads with `airlock-postgres-data`, and last the page's Issuer, Certificate and
    Ingress together with the backup CronJob and its volume claim `airlock-backup`. On a StorageClass with
-   `volumeBindingMode: WaitForFirstConsumer`, `airlock-backup` stays `Pending` until a backup pod mounts it in
-   step 5, so ArgoCD shows the Application as `Progressing` until then, while the sync itself finishes and the
-   page's certificate is issued.
+   `volumeBindingMode: WaitForFirstConsumer`, a new `airlock-backup` claim can be `Pending` until the first
+   scheduled or manual backup triggers binding. When the last wave applies cleanly, the sync finishes without
+   waiting for the claim, while the Application can show as `Progressing` until it binds and the page's
+   certificate is issued independently.
+
+   If ArgoCD creates `airlock-backup` and the API server rejects another object of the last wave, such as
+   `CronJob/airlock-backup`, the sync operation stays `Running` while waiting for `airlock-backup` to become
+   healthy and does not retry by itself. `argocd app get tre --show-operation` shows `Phase: Running` with the
+   claim waiting and the rejected object as `SyncFailed` with its error. Correct the cause of that rejection,
+   then end the stalled operation and sync again (`argocd app terminate-op tre && argocd app sync tre`), or
+   if the CronJob already exists, make the first backup by hand as in step 5 so the claim binds. Do not set
+   `drain: false` until step 5 has succeeded.
 4. If a load is open, close it, see [Load data](#load-data). A test fixture that this start created is sealed
    already only if there was no other table or view in `cdm` and `vocab` and no load was open. Until the newest
    generation is sealed, no export starts. If the data may have changed since an older seal, open and close a
