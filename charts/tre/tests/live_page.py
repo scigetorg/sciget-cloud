@@ -58,11 +58,6 @@ LOOKS = "at each look, both people got of their exports what the contract says o
 TOLD = "no answer of the page had a hash, name, size, time, output or reason that this person may not get"
 HOST = "the page has the host that the configuration of the hub names"
 VIEWS = "each view that the page opened was on record as a new one, for the export and the person that asked for it"
-BACKUP_BY_HAND = """The backup of the records is suspended, or nobody can say that it is not, and without one every download stops after 6 hours. Run
-     kubectl -n tre-airlock get cronjob airlock-backup -o jsonpath='{.spec.suspend}'
-     It must print false, or nothing. If it prints true, run
-     kubectl -n tre-airlock patch cronjob airlock-backup -p '{"spec":{"suspend":false}}'
-     and after a minute the first command again: a request of these tests can still have been on its way"""
 LOGOUT = """Now log {name} out: open {url} in the browser in which they are logged in. The script waits for up to an hour until the page
      does not know that login any more. It cannot do this itself, because it has only the cookie of the page."""
 
@@ -705,7 +700,7 @@ class People:
         if airlock.suspends_backup():
             raise Stopped("the backup is suspended already, and not by these tests")
         marker = f"tre-live-check-{self.sign}"
-        test.undo.add("backup", lambda: airlock.resume_backup(marker), lambda: not airlock.suspends_backup(), BACKUP_BY_HAND, at_least_once=True)
+        test.undo.add("backup", lambda: airlock.resume_backup(marker), lambda: not airlock.suspends_backup(), live_airlock.BACKUP_BY_HAND, at_least_once=True)
         airlock.suspend_backup(marker)
         self.withdraw(export)
         answer, found = requester.post(f"{path}/files/{number}", token=token), airlock.deliveries_of(name)

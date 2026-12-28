@@ -728,6 +728,12 @@ def restored(step):
     return lambda airlock: airlock.restores[-1:] == [step]
 
 
+def backup_stays_suspended(airlock):
+    """The operator makes the backup of step 7 by hand, and does not resume the CronJob."""
+    restore = airlock.restore
+    airlock.restore = lambda text: (restore(text), setattr(airlock, "is_suspended", True))
+
+
 # With --turn-off and --restore, and an export that is approved and not downloaded.
 SECOND_APPROVAL = {
     "the reviewer sees another constant": (other_constants, SEES + "the program with constants"),
@@ -747,6 +753,7 @@ RESTORED = {
                                                                                     "no delivery before airlock.recover was called"),
     "a new approval does not wait for a backup": (instead("would_deliver_anew", lambda *_: "delivered", restored("recovered")), "no delivery of a new approval before a new backup"),
     "a new approval does not get a file after it either": (instead("would_deliver_anew", lambda *_: "airlock: no recent backup", restored("resumed")), "and a new approval is good after it"),
+    "the backup stays suspended": (backup_stays_suspended, "the backup is not suspended any more after the restore"),
     "a restored manifest is another one": (instead("manifests", lambda found: found | {"x": "y"}, lambda airlock: airlock.restores), "the restored records have the same manifests, and their rows give them"),
     "the restored records deliver at once": (instead("would_deliver", lambda *_: "delivered", restored("restored")), "no delivery before airlock.recover was called"),
     "a backup from before counts": (instead("backups_since", lambda *_: 1, restored("recovered")), "no backup from before the recovery counts"),
@@ -930,7 +937,7 @@ class LivePageTest(whole.Base):
 
     def test_records_that_restart_while_they_are_read(self):
         """As they do in step 5 of a restore. Each question that comes after it is asked again until there is an answer."""
-        asked = ("backup_notes", "decisions_of", "window_of", "deliveries_of", "backups_since", "would_deliver", "would_deliver_anew", "state", "standing")
+        asked = ("backup_notes", "decisions_of", "window_of", "deliveries_of", "backups_since", "would_deliver", "would_deliver_anew", "state", "standing", "suspends_backup")
         for step in ("restored", "recovered", "resumed"):
             for name in asked:
                 def change(airlock):
@@ -946,6 +953,14 @@ class LivePageTest(whole.Base):
                 with self.subTest(step, name=name):
                     status, lines, _ = self.check(change, "--restore")
                     self.assertEqual(but_for_the_options(status, lines), 0)
+
+    def test_a_backup_that_stays_suspended_after_the_restore(self):
+        """All the rest is as it should be. It is the operator who suspended it, so nothing here resumes it, and the last lines say what to do."""
+        status, lines, airlock = self.check(backup_stays_suspended, "--turn-off", "--restore")
+        self.assertEqual((status, named(lines, "FAIL "), airlock.is_suspended), (1, ["the backup is not suspended any more after the restore"], True))
+        last = "\n".join(lines)
+        last = last[last.index("FAILED: "):]
+        self.assertIn(whole.BY_HAND + live_airlock.BACKUP_BY_HAND, last)
 
     def test_a_new_approval_that_is_refused(self):
         """Also for want of a backup: that says nothing about a delivery, so test 18 does not go on to its end."""
@@ -966,10 +981,12 @@ class LivePageTest(whole.Base):
         self.assertEqual((status, name_of_stop(lines), len([line for line in lines if line.startswith(whole.BY_HAND) and what in line])), (1, TOLD, 2))
         self.assertTrue(airlock.window_until(counts_of(airlock)))
         # Nor can the tests withdraw the one that they keep for test 18 or 19 once its reviewer is logged out.
-        for change in (whole.lost("suspend_backup", after=True), whole.lost("would_deliver", after=True, error=live_check.Signalled(15))):
+        # In the middle of a restore the backup is suspended by the operator, and step 7 of it resumes it.
+        for change, is_suspended in ((whole.lost("suspend_backup", after=True), False), (whole.lost("would_deliver", after=True, error=live_check.Signalled(15)), True)):
             _, lines, airlock = self.check(change, "--restore")
             self.assertEqual(len([line for line in lines if line.startswith(whole.BY_HAND) and what in line]), 2)
-            self.assertEqual(([run["what"] for run in airlock.exports.values() if airlock.window_until(run)], airlock.is_suspended), (["CONSTANTS"], False))
+            self.assertEqual(([run["what"] for run in airlock.exports.values() if airlock.window_until(run)], airlock.is_suspended), (["CONSTANTS"], is_suspended))
+            self.assertEqual(whole.BY_HAND + live_airlock.IN_RESTORE in lines, is_suspended)
 
     def test_nothing_is_approved_after_a_failed_check(self):
         for what in ("another image ran", "the record has another word", "the page has one statement less: the probe"):

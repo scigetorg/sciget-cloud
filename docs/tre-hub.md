@@ -1197,7 +1197,8 @@ session image, and of anything that changes the cluster's network:
    the script reads in the records that they are from the backup that you just made, that the manifests are the same and the approval is there, and that
    nothing of this approval can be delivered: not before
    `airlock.recover`, not after it, and not after a new backup. A new approval can be given before that backup, but a delivery under it has to wait for the backup, and works after it. For all of this it asks
-   the database, in transactions that it takes back, because the page is away or has forgotten the logins.
+   the database, in transactions that it takes back, because the page is away or has forgotten the logins. When all is there again, it
+   checks that the backup is not suspended any more. It does not resume it itself.
 
 **With the airlock on, exit status 0 needs `--airlock`, `--page`, `--turn-off` and `--restore`.** The last two are only for an installation of its own
 whose state is synthetic and disposable, before anybody else has access. So on any other installation the best result is `INCOMPLETE`, with live tests 18

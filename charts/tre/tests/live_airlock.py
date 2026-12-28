@@ -2137,6 +2137,11 @@ RESUME = """The approvals from before are void. Now do steps 7 and 8 of docs/tre
      sync. The script waits for up to an hour until all of them are there."""
 # The annotation that says who suspended the backup. A run that was killed leaves it there.
 SUSPENDED_BY = "tre-live-check/suspended-by"
+BACKUP_BY_HAND = """The backup of the records is suspended, or nobody can say that it is not, and without one every download stops after 6 hours. Run
+     kubectl -n tre-airlock get cronjob airlock-backup -o jsonpath='{.spec.suspend}'
+     It must print false, or nothing. If it prints true, run
+     kubectl -n tre-airlock patch cronjob airlock-backup -p '{"spec":{"suspend":false}}'
+     and after a minute the first command again: a request of these tests can still have been on its way"""
 IN_FIRST = ("Test 19 stopped in the FIRST step of docs/tre-airlock.md, Turn off. When airlock.drain: true was synced already, the airlock drains and takes nothing in. Go on there:"
             " wait until the command of step 1 prints DRAINED, and then do step 2, or set airlock.drain: false and sync to have it on again")  # fmt: skip
 IN_THIRD = ("Test 19 stopped while the airlock was turned on again. Go on with docs/tre-airlock.md, Turn on: the page must not start before a new backup was made,"
@@ -2288,8 +2293,8 @@ def check_restore(test, approved):
         raise Stopped("so a restore would show nothing")
 
     def first(what, *given):
-        """What the records say. The operator can restart them at any moment, so it is asked until there is an answer. That one counts, also when the next question gets none."""
-        [said] = test.until("the records give an answer", lambda: [what(*given)], RESTART)
+        """What the cluster says. The operator can restart the records at any moment, so it is asked until there is an answer. That one counts, also when the next question gets none."""
+        [said] = test.until("there is an answer", lambda: [what(*given)], RESTART)
         return said
 
     def delivers_nothing(when, why):
@@ -2323,6 +2328,9 @@ def check_restore(test, approved):
         a_new_approval("no delivery of a new approval before a new backup", "no recent backup")
         ask_operator(RESUME)
         test.until("a new backup, the controller and the page are there", lambda: airlock.backups_since(since) and airlock.drain_setting() == "false" and airlock.page_pods(), SYNC)
+        # The backup of step 7 is made by hand, so it says nothing about the CronJob. These tests did not suspend it, so they leave it as it is.
+        if not report.check("the backup is not suspended any more after the restore", not first(airlock.suspends_backup)):
+            report.leave_behind(BACKUP_BY_HAND)
         delivers_nothing("of the old approval after a new backup either", "this export is void")
         a_new_approval("and a new approval is good after it", "delivered")
         if report.check("the export is void, and its requester can only submit it again", first(airlock.state, approved)["state"] == "void"):

@@ -589,11 +589,12 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
             # A dump does not have its own note.
             self.make_backup()
             self.backups.pop()
-            self.is_restored = True
+            self.is_restored = self.is_suspended = True
         elif text == live_airlock.RECOVER:
             self.is_restored, self.records_generation = False, self.records_generation + 1
             self.void |= {name for name, run in self.page.runs().items() if self.window_until(run)}
         else:
+            self.is_suspended = False
             self.make_backup()
 
     def drains(self):
