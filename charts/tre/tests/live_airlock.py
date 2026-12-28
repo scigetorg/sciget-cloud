@@ -2379,10 +2379,13 @@ def check_restore(test, approved):
             return True
         if (gen, ours) == (generation, True) and airlock.records_cluster() == cluster:
             stopped = airlock.backup_stopped()
+            if not stopped:
+                final_notes = None
             current = airlock.backup_notes()
             if airlock.records_cluster() == cluster:
                 seen_notes.update(current)
-                final_notes = current if stopped else None
+                if stopped:
+                    final_notes = current
         return False
 
     with going_on_with(report, IN_RESTORE):

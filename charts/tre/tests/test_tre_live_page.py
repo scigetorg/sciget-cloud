@@ -1044,6 +1044,61 @@ class LivePageTest(whole.Base):
         self.assertNotIn(check_name, named(lines, "ok   "))
         self.assertTrue(any(line.startswith("NOT SHOWN") and check_name in line for line in lines), lines[-12:])
 
+    def test_a_captured_backup_snapshot_is_discarded_when_activity_resumes_and_the_read_fails(self):
+        """Poll 1 captures final notes after backup A; poll 2 sees activity (backup B) then fails to read the old DB before A is restored."""
+        check_name = "they are from a backup that was made now"
+        for failing_read in ("backup_notes", "records_cluster"):
+            with self.subTest(failing_read=failing_read):
+                def change(airlock, failing_read=failing_read):
+                    real_restore = airlock.restore
+                    real_stopped, real_notes, real_cluster = airlock.backup_stopped, airlock.backup_notes, airlock.records_cluster
+                    state = {"stage": "before", "older": None}
+
+                    def restore(text):
+                        if text != live_airlock.RESTORE:
+                            return real_restore(text)
+                        airlock.restores.append("restored")
+                        airlock.make_backup()  # Backup A; its dump holds only the notes from before the test.
+                        state["older"] = list(airlock.backups[:-1])
+                        airlock.is_suspended = True
+                        state["stage"] = "poll1"
+
+                    def backup_stopped():
+                        if state["stage"] == "poll1":
+                            state["stage"] = "poll1_read"
+                            return True
+                        if state["stage"] == "poll2":
+                            state["stage"] = "poll2_fail"
+                            return False
+                        return real_stopped()
+
+                    def replace_with_older():
+                        state["stage"] = "replaced"
+                        airlock.make_backup()  # Backup B finishes before the old DB stops, then older dump A is restored.
+                        airlock.backups, airlock.cluster_id, airlock.is_restored = state["older"], f"cluster-{airlock.records_generation + 1}", True
+
+                    def backup_notes():
+                        if state["stage"] == "poll2_fail" and failing_read == "backup_notes":
+                            replace_with_older()
+                            raise whole.Lost("no answer")
+                        return real_notes()
+
+                    def records_cluster():
+                        if state["stage"] == "poll1_read":
+                            state["stage"] = "poll2"
+                        elif state["stage"] == "poll2_fail" and failing_read == "records_cluster":
+                            replace_with_older()
+                            raise whole.Lost("no answer")
+                        return real_cluster()
+
+                    airlock.restore, airlock.backup_stopped = restore, backup_stopped
+                    airlock.backup_notes, airlock.records_cluster = backup_notes, records_cluster
+
+                status, lines, _ = self.check(change, "--restore")
+                self.assertEqual(status, 1)
+                self.assertNotIn(check_name, named(lines, "ok   "))
+                self.assertTrue(any(line.startswith(("NOT SHOWN", "FAIL ")) and check_name in line for line in lines), lines[-12:])
+
     def test_a_delivery_verdict_of_an_interrupted_probe_is_not_lost(self):
         """A probe prints `delivered` and loses its connection during ROLLBACK; a retry would get a refusal. The printed verdict must count."""
         cases = (
@@ -1102,7 +1157,7 @@ class LivePageTest(whole.Base):
                         return real_manifests()
 
                     def standing(name):
-                        if interrupted:
+                        if interrupted and any(run["id"] == name and run["what"] == "CONSTANTS" for run in airlock.exports.values()):
                             return False, partial_state
                         return real_standing(name)
 
