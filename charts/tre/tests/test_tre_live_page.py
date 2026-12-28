@@ -947,6 +947,13 @@ class LivePageTest(whole.Base):
                     status, lines, _ = self.check(change, "--restore")
                     self.assertEqual(but_for_the_options(status, lines), 0)
 
+    def test_a_new_approval_that_is_refused(self):
+        """Also for want of a backup: that says nothing about a delivery, so test 18 does not go on to its end."""
+        change = whole.lost("would_deliver_anew", after=False, times=9999, error=live_airlock.Refusal("the database records gave no good answer: status 3"))
+        status, lines, airlock = self.check(change, "--restore")
+        self.assertEqual((status, airlock.restores), (1, ["restored", "recovered"]))
+        self.assertTrue(any(line.startswith("FAIL all checks of this section ran") and "status 3" in line for line in lines), lines[-12:])
+
     def test_no_recent_note_in_the_restored_records(self):
         """Then nothing shows that an old one does not count."""
         _, lines, _ = self.check(instead("backups_since", lambda *_: 0, restored("restored")), "--restore")

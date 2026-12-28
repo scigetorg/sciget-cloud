@@ -669,7 +669,10 @@ class Airlock:
                       " EXCEPTION WHEN raise_exception OR object_not_in_prerequisite_state THEN INSERT INTO said VALUES (SQLERRM); END $$; SELECT text FROM said; ROLLBACK")  # fmt: skip
 
     def would_deliver_anew(self, name, reviewer):
-        """The same for a copy of this export that was taken in an hour ago, in the newest generation, and that this reviewer approves now. Nothing of it stays."""
+        """The same for a copy of this export that was taken in an hour ago, in the newest generation, and that this reviewer approves now. Nothing of it stays.
+
+        Only what `deliver` refuses is an answer. A refusal before it, that of the approval above all, is no answer: it would say nothing about a delivery.
+        """
         def copy(table, **others):
             changed = ", ".join(f"'{column}', {given}" for column, given in ({"export_id": "fresh"} | others).items() if given)
             return f"INSERT INTO airlock.{table} SELECT (jsonb_populate_record(o, jsonb_build_object({changed}))).* FROM airlock.{table} o WHERE {'id' if table == 'export' else 'export_id'} = '{name}'"
@@ -679,10 +682,11 @@ class Airlock:
             copy("execution", execution="replace(gen_random_uuid()::text, '-', '')"), copy("result"), copy("check_result"), copy("output"),
             "INSERT INTO airlock.bundle (export_id, manifest) VALUES (fresh, airlock.manifest(fresh))",
             f"seen := airlock.open_view(fresh, {quoted(reviewer)}, page)", f"PERFORM airlock.approve(seen, {quoted(reviewer)}, page, 'A live test of the airlock')",
-            "PERFORM airlock.deliver(fresh, e.requester, 1) FROM airlock.export e WHERE e.id = fresh", "INSERT INTO said VALUES ('delivered')",
+            "BEGIN PERFORM airlock.deliver(fresh, e.requester, 1) FROM airlock.export e WHERE e.id = fresh", "INSERT INTO said VALUES ('delivered')",
+            "EXCEPTION WHEN raise_exception OR object_not_in_prerequisite_state THEN INSERT INTO said VALUES (SQLERRM)", "END",
         )  # fmt: skip
         return one_of("records", "BEGIN; CREATE TEMP TABLE said (text text) ON COMMIT DROP; DO $$ DECLARE fresh uuid := gen_random_uuid(); page bytea := sha256('a live test'); seen uuid; BEGIN "
-                      + "; ".join(steps) + "; EXCEPTION WHEN raise_exception OR object_not_in_prerequisite_state THEN INSERT INTO said VALUES (SQLERRM); END $$; SELECT text FROM said; ROLLBACK")  # fmt: skip
+                      + "; ".join(steps) + "; END $$; SELECT text FROM said; ROLLBACK")  # fmt: skip
 
     def backup_notes(self):
         """The hash of each backup that the records know. A dump never has its own."""

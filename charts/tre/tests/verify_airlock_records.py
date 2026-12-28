@@ -13,7 +13,9 @@ import shutil
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 
+import live_airlock
 import safe
 import yaml
 from docker_airlock import DEADLINE, ROLES, airlock_postgres
@@ -408,6 +410,29 @@ def restore(airlock, source):
     return safe.raw(subprocess.run(["bash", "-c", script], capture_output=True, check=False)).returncode
 
 
+def the_live_probe(airlock, name, when, wanted):
+    """What live test 18 asks for a new approval, with the same text."""
+    sent = []
+
+    def probe(change=""):
+        with mock.patch.object(live_airlock, "lines_of", lambda _, sql: airlock.psql(f"{sql.replace('BEGIN; ', f'BEGIN; {change}', 1)};").splitlines()):
+            sent.append(live_airlock.Airlock.would_deliver_anew(None, name, "reviewer"))
+        return sent[-1]
+
+    before = airlock.psql("SELECT count(*) FROM airlock.export")
+    check(f"live test 18 sees what a delivery under a new approval meets {when}", wanted in probe(), sent)
+    # All of it is taken back at the end. An approval that waits for a backup must not pass for a delivery that does.
+    try:
+        found = probe("""CREATE OR REPLACE FUNCTION airlock.approve(view uuid, person text, page_sha256 bytea, reason text) RETURNS void
+          LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'airlock: no recent backup' USING ERRCODE = '55000'; END $f$; """)
+    except subprocess.CalledProcessError as error:
+        found = safe.Raw(error.stdout)
+        check(f"and it has no answer when the approval is refused {when}", "airlock: no recent backup" in error.stdout, found)
+    else:
+        check(f"and it has no answer when the approval is refused {when}", False, found)
+    check(f"nothing of it stays {when}", airlock.psql("SELECT count(*) FROM airlock.export") == before)
+
+
 def recovery(airlock):
     fill_database(airlock)
     airlock.backup()  # Without one, nothing is delivered.
@@ -464,6 +489,7 @@ def recovery(airlock):
     approved = airlock.psql(MAKE + "SELECT pg_temp.make('approved')")
     check("the restored note is recent", airlock.psql("SELECT count(*) > 0 FROM airlock.backup WHERE begun > now() - interval '6 hours'") == "t")
     refused(airlock, "a download with a restored note only", "no recent backup", DELIVER.format(approved))
+    the_live_probe(airlock, approved, "before a new backup", "airlock: no recent backup")
     held = hold(airlock)
     airlock.psql("SELECT airlock.recover(2, 'during a backup')")
     on_volume(airlock, "touch go")
@@ -474,6 +500,7 @@ def recovery(airlock):
     status, output = airlock.backup()
     check("a new backup is on record", status == 0, output)
     check("and with it a new approval can be delivered", airlock.psql(DELIVER.format(approved)) == "n\n12")
+    the_live_probe(airlock, approved, "after a new backup", "delivered")
     refused(airlock, "a download on an approval from before the restore", "this export is", DELIVER.format(ids["approved"]))
     refused(airlock, "a download of what was released before it", "this export is", DELIVER.format(ids["released"]))
 

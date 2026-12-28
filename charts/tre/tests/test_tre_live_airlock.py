@@ -1937,6 +1937,17 @@ class AskTest(unittest.TestCase):
 
         return mock.patch.object(live_check.subprocess, "run", run)
 
+    def test_only_a_refusal_of_the_delivery_is_an_answer_about_it(self):
+        """verify_airlock_records.py runs the same text on real records."""
+        with self.answers((0, "airlock: no recent backup\n", "")):
+            self.assertEqual(self.airlock.would_deliver_anew("x", "bob"), "airlock: no recent backup")
+        before, _, after = self.asked[-1][1].partition("BEGIN PERFORM airlock.deliver(")
+        self.assertTrue("PERFORM airlock.approve(" in before and "EXCEPTION" not in before)
+        self.assertEqual((after.count("EXCEPTION"), after.partition("; END; END $$; ")[2]), (1, "SELECT text FROM said; ROLLBACK;\n"))
+        # Status 3 is that of psql after a refusal that nothing caught.
+        with self.answers((3, "", "ERROR:  55000: airlock: no recent backup")), self.assertRaises(live_airlock.Refusal):
+            self.airlock.would_deliver_anew("x", "bob")
+
     def test_a_table_that_a_restore_has_not_filled_yet(self):
         """It is asked again: an empty table there says nothing about the airlock."""
         test = live_airlock.Test.__new__(live_airlock.Test)
