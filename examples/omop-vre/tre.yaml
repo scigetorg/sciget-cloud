@@ -8,6 +8,11 @@ network:
   # charts/tre refuses to render without Cilium.
   cni: cilium
 
+monitoring:
+  # Host journal and audit logs reach the shared log store unfiltered, so only
+  # operators may reach Grafana (docs/tre-hub.md).
+  strictRoleMapping: true
+
 tre:
   enabled: true
   domain: tre.example.org

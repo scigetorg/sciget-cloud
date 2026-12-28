@@ -77,9 +77,16 @@ class AppsTest(unittest.TestCase):
 
     def test_the_tre_changes_no_other_application(self):
         def others(manifests):
-            return [m for m in manifests if m["metadata"]["name"] not in ("tre", "jupyter", "apps")]
+            return [m for m in manifests if m["metadata"]["name"] not in ("tre", "jupyter", "apps", "monitoring")]
 
         self.assertEqual(others(self.on), others(self.off))
+        # The example TRE overlay also locks Grafana down to operators.
+        off_strict = helm("apps", *CLUSTER, values={"monitoring": self.tre["monitoring"]})
+        self.assertEqual(application(self.on, "monitoring"), application(off_strict, "monitoring"))
+        mon_values = chart_source(application(self.on, "monitoring"))["helm"]["values"]
+        self.assertIn("role_attribute_strict: true", mon_values)
+        self.assertIn("&& 'Admin' || ''", mon_values)
+        self.assertNotIn("|| 'Viewer'", mon_values)
 
     def test_application(self):
         app = application(self.on, "tre")
@@ -248,7 +255,7 @@ class AppsTest(unittest.TestCase):
 
     def refused(self, change, message):
         with self.subTest(change=change):
-            result = helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | change}, check=False)
+            result = helm("apps", *CLUSTER, values={"monitoring": self.tre["monitoring"], "tre": self.tre["tre"] | change}, check=False)
             self.assertNotEqual(result.returncode, 0, "the Application rendered")
             self.assertIn(message, result.stderr)
 
@@ -275,7 +282,7 @@ class AppsTest(unittest.TestCase):
             self.assertIsNone(application(manifests, "tre"))
             self.assertEqual(application(manifests, "jupyter"), application(self.off, "jupyter"))
         for off in ({}, {"enabled": False}, {"enabled": None}, None):
-            manifests = helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"jupyterhubAuth": off}})
+            manifests = helm("apps", *CLUSTER, values={"monitoring": self.tre["monitoring"], "tre": self.tre["tre"] | {"jupyterhubAuth": off}})
             forwarded = yaml.safe_load(chart_source(application(manifests, "tre"))["helm"]["values"])
             self.assertNotIn("identityProvider", forwarded)
             self.assertEqual(application(manifests, "jupyter"), application(self.off, "jupyter"))
@@ -298,7 +305,7 @@ class AppsTest(unittest.TestCase):
     def test_the_airlock_is_forwarded(self):
         self.assertNotIn("airlock", yaml.safe_load(chart_source(application(self.on, "tre"))["helm"]["values"]))
         for enabled in (True, False):
-            app = application(helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"airlock": REVIEWERS | {"enabled": enabled}}}), "tre")
+            app = application(helm("apps", *CLUSTER, values={"monitoring": self.tre["monitoring"], "tre": self.tre["tre"] | {"airlock": REVIEWERS | {"enabled": enabled}}}), "tre")
             values = yaml.safe_load(chart_source(app)["helm"]["values"])
             self.assertEqual(values["airlock"], REVIEWERS | {"enabled": enabled} | (HOST if enabled else {}))
             quotas = [m for m in render(values | {"secrets": SECRETS | AIRLOCK_SECRETS}) if m["kind"] == "ResourceQuota"]
@@ -306,7 +313,7 @@ class AppsTest(unittest.TestCase):
 
     def test_the_sizes_of_the_airlock_are_forwarded(self):
         airlock = {"enabled": True, "dataSize": "30Gi", "backupSize": "120Gi"}
-        app = application(helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"airlock": airlock}}), "tre")
+        app = application(helm("apps", *CLUSTER, values={"monitoring": self.tre["monitoring"], "tre": self.tre["tre"] | {"airlock": airlock}}), "tre")
         self.assertEqual(yaml.safe_load(chart_source(app)["helm"]["values"])["airlock"], airlock | HOST)
         for name in ("dataSize", "backupSize"):
             for value in (30, False, {}, []):
@@ -314,14 +321,14 @@ class AppsTest(unittest.TestCase):
 
     def test_the_drain_of_the_airlock_is_forwarded(self):
         for drain in (True, False):
-            app = application(helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"airlock": {"enabled": True, "drain": drain}}}), "tre")
+            app = application(helm("apps", *CLUSTER, values={"monitoring": self.tre["monitoring"], "tre": self.tre["tre"] | {"airlock": {"enabled": True, "drain": drain}}}), "tre")
             self.assertEqual(yaml.safe_load(chart_source(app)["helm"]["values"])["airlock"], {"enabled": True, "drain": drain} | HOST)
         for value in ("true", 1, {}):
             self.refused({"airlock": {"enabled": True, "drain": value}}, "tre.airlock.drain must be true or false")
 
     def forwarded(self, run):
         """What the Application says of the airlock, and the deadline and the resources of a run that charts/tre makes of that."""
-        app = application(helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"airlock": REVIEWERS | {"run": run}}}), "tre")
+        app = application(helm("apps", *CLUSTER, values={"monitoring": self.tre["monitoring"], "tre": self.tre["tre"] | {"airlock": REVIEWERS | {"run": run}}}), "tre")
         values = yaml.safe_load(chart_source(app)["helm"]["values"])
         [pod] = [m["template"]["spec"] for m in render(values | {"secrets": SECRETS | AIRLOCK_SECRETS}) if m["kind"] == "PodTemplate"]
         return values["airlock"], pod["activeDeadlineSeconds"], pod["initContainers"][0]["resources"]
@@ -351,7 +358,7 @@ class AppsTest(unittest.TestCase):
 
         def check(case):
             (run, message), (tre, airlock) = case
-            result = helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | {"enabled": tre, "airlock": {"enabled": airlock, "run": run}}}, check=False)
+            result = helm("apps", *CLUSTER, values={"monitoring": self.tre["monitoring"], "tre": self.tre["tre"] | {"enabled": tre, "airlock": {"enabled": airlock, "run": run}}}, check=False)
             return case, result.returncode != 0 and f"tre.airlock.run.{message}" in result.stderr and "PLAINTEXT" not in result.stdout + result.stderr
 
         # The switches do not matter. Each is off with some of the values.
@@ -368,7 +375,7 @@ class AppsTest(unittest.TestCase):
             name, (_, value), switches = case
             lists = {"allowedUsers": ["bob"], "airlock.reviewers": ["bob"], name: ["bob", value]}
             values = self.tre["tre"] | switches | {"allowedUsers": lists["allowedUsers"], "airlock": switches["airlock"] | {"reviewers": lists["airlock.reviewers"]}}
-            return helm("apps", *CLUSTER, values={"tre": values}, check=False)
+            return helm("apps", *CLUSTER, values={"monitoring": self.tre["monitoring"], "tre": values}, check=False)
 
         cases = list(itertools.product(("allowedUsers", "airlock.reviewers"), NO_NAMES.items(), (
             {"airlock": {"enabled": True}}, {"airlock": {"enabled": False}}, {"enabled": False, "airlock": {}}, {"enabled": False, "airlock": {"enabled": True}})))  # fmt: skip
@@ -403,7 +410,7 @@ class AppsTest(unittest.TestCase):
             ({"domain": "tre.lab.example"}, {"domain": "review.lab.example"}, "review.lab.example"),
         ):  # fmt: skip
             with self.subTest(tre=tre, airlock=airlock):
-                app = application(helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | tre | {"airlock": REVIEWERS | airlock}}), "tre")
+                app = application(helm("apps", *CLUSTER, values={"monitoring": self.tre["monitoring"], "tre": self.tre["tre"] | tre | {"airlock": REVIEWERS | airlock}}), "tre")
                 values = yaml.safe_load(chart_source(app)["helm"]["values"])
                 self.assertEqual(values["airlock"], REVIEWERS | {"domain": host})
                 [ingress] = [m for m in render(values | {"secrets": SECRETS | AIRLOCK_SECRETS}) if m["kind"] == "Ingress" and m["metadata"]["namespace"] == "tre-airlock"]
@@ -428,7 +435,7 @@ class AppsTest(unittest.TestCase):
             ({"useExistingSecrets": True}, "exactly one of"),
             ({"useSecretsFile": False}, "exactly one of"),
         ):
-            result = helm("apps", *CLUSTER, values={"tre": self.tre["tre"] | change}, check=False)
+            result = helm("apps", *CLUSTER, values={"monitoring": self.tre["monitoring"], "tre": self.tre["tre"] | change}, check=False)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(message, result.stderr)
 
@@ -476,6 +483,75 @@ print(json.dumps([service["oauth_client_id"] for service in c.JupyterHub.service
         values["tre"]["identityProvider"] = {"authorizeUrl": "https://idp.example.org/authorize"}
         manifests = helm("apps", *CLUSTER, values=values)
         self.assertEqual(application(manifests, "jupyter"), application(self.off, "jupyter"))
+
+    def test_shared_log_store_must_be_operator_only_when_tre_is_enabled(self):
+        """Host journal and auditd logs still reach Loki unfiltered (docs/tre-hub.md)."""
+        for monitoring, message in (
+            ({}, "monitoring.strictRoleMapping must be true"),
+            ({"strictRoleMapping": False}, "monitoring.strictRoleMapping must be true"),
+            ({"strictRoleMapping": None}, "monitoring.strictRoleMapping must be true"),
+            ({"strictRoleMapping": "true"}, "tre: monitoring.strictRoleMapping must be true or false"),
+            ({"strictRoleMapping": "false"}, "tre: monitoring.strictRoleMapping must be true or false"),
+            ({"strictRoleMapping": 1}, "tre: monitoring.strictRoleMapping must be true or false"),
+            ({"strictRoleMapping": True, "networkPolicy": None}, "monitoring.networkPolicy must not be null"),
+            ({"strictRoleMapping": True, "networkPolicy": {"enabled": False}}, "monitoring.networkPolicy.enabled must not be false"),
+            ({"strictRoleMapping": True, "networkPolicy": {"enabled": None}}, "monitoring.networkPolicy.enabled must not be false"),
+            ({"strictRoleMapping": True, "networkPolicy": {"enabled": "false"}}, "tre: monitoring.networkPolicy.enabled must be true or false"),
+        ):
+            with self.subTest(monitoring=monitoring):
+                result = helm("apps", *CLUSTER, values={"tre": self.tre["tre"], "monitoring": monitoring}, check=False)
+                self.assertNotEqual(result.returncode, 0, "the Application rendered")
+                self.assertIn(message, result.stderr)
+
+        # GrafanaAdmins must be a list of non-empty strings (not a scalar string, null, or invalid entries).
+        for admins, message in (
+            ("example-admin", "tre: GrafanaAdmins must be a slice"),
+            (None, "tre: GrafanaAdmins must be set to a list of non-empty strings"),
+            ([123], "tre: GrafanaAdmins must contain only non-empty strings"),
+            ([None], "tre: GrafanaAdmins must contain only non-empty strings"),
+            ([""], "tre: GrafanaAdmins must contain only non-empty strings"),
+            (["   "], "tre: GrafanaAdmins must contain only non-empty strings"),
+            ([{}], "tre: GrafanaAdmins must contain only non-empty strings"),
+        ):
+            with self.subTest(GrafanaAdmins=admins):
+                result = helm("apps", *CLUSTER, EXAMPLE / "tre.yaml", values={"GrafanaAdmins": admins}, check=False)
+                self.assertNotEqual(result.returncode, 0, "the Application rendered")
+                self.assertIn(message, result.stderr)
+
+        # An empty list is valid and fails closed (no user gets Admin).
+        manifests = helm("apps", *CLUSTER, EXAMPLE / "tre.yaml", values={"GrafanaAdmins": []})
+        self.assertIn("contains(`[]`, login) && 'Admin' || ''", chart_source(application(manifests, "monitoring"))["helm"]["values"])
+
+        # Without security.logging, no monitoring Application is rendered.
+        manifests = helm("apps", *CLUSTER, values={"tre": self.tre["tre"], "security": {"logging": False}})
+        self.assertIsNotNone(application(manifests, "tre"))
+        self.assertIsNone(application(manifests, "monitoring"))
+
+        # GrafanaGH cannot override or shadow strict role mapping, skip_org_role_sync, or org_mapping.
+        manifests = helm(
+            "apps",
+            *CLUSTER,
+            EXAMPLE / "tre.yaml",
+            values={
+                "GrafanaGH": {
+                    "role_attribute_strict": False,
+                    "role_attribute_path": "'Viewer'",
+                    "skip_org_role_sync": True,
+                    "org_mapping": "*:1:Viewer",
+                }
+            },
+        )
+        mon_values = chart_source(application(manifests, "monitoring"))["helm"]["values"]
+        mon_ini = yaml.safe_load(mon_values)["kube-prometheus-stack"]["grafana"]["grafana.ini"]
+        self.assertIs(mon_ini["auth"]["disable_login_form"], True)
+        self.assertIs(mon_ini["auth.basic"]["enabled"], False)
+        self.assertIn("role_attribute_strict: true", mon_values)
+        self.assertIn("skip_org_role_sync: false", mon_values)
+        self.assertIn('org_mapping: ""', mon_values)
+        self.assertNotIn("role_attribute_strict: false", mon_values)
+        self.assertNotIn("skip_org_role_sync: true", mon_values)
+        self.assertNotIn("*:1:Viewer", mon_values)
+        self.assertNotIn("'Viewer'", mon_values)
 
 
 class HubTest(unittest.TestCase):
