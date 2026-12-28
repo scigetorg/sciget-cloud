@@ -2256,6 +2256,8 @@ def check_turned_on_again(test, approved, is_last=True):
     report.check(stays_away, True)
     ask_operator(NEW_BACKUP)
     test.until("a new backup is on record", look(until_then, lambda: airlock.backups_since(since)), SYNC)
+    # A pod can have come between that look for the page and the note. It stays away until the drain ends, so one more look tells.
+    test.until("the page is looked for once more", look(until_then, lambda: True), RESTART)
     report.check(until_then, True)
     ask_operator(FOURTH_SYNC)
     test.until("the page is there again", lambda: airlock.page_pods() and airlock.drain_setting() == "false", SYNC)

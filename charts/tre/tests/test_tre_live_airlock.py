@@ -901,6 +901,19 @@ def backup_is_late(airlock):
     airlock.make_backup, airlock.go_on = make_backup, go_on
 
 
+def tells_of_a_backup(airlock):
+    """It knows whether somebody has read already that the backup of test 19 is on record."""
+    before, airlock.has_told_of_a_backup = airlock.backups_since, False
+
+    def backups_since(moment=0):
+        found = before(moment)
+        airlock.has_told_of_a_backup |= bool(found) and asked_for_a_backup(airlock)
+        return found
+
+    airlock.backups_since = backups_since
+    return airlock
+
+
 NO_EXEC = "it has neither of the two rights that a server can ask for before an exec, for any pod there is, by its name"
 NO_LOG = "nor the right to read the log of any pod there is, by its name"
 NO_SECRET = "nor get, list or watch any Secret there is, by its name"
@@ -1145,6 +1158,8 @@ OFF = {
         when=asked_for_a_backup, then=lambda airlock: (airlock.backups.append(airlock.late), setattr(airlock, "late", None)))(airlock)), "and until one is on record"),
     "it is there once, and then nobody can read the backups": (lambda airlock: (backup_is_late(airlock), page_is_early(
         when=asked_for_a_backup, then=lambda airlock: lost("backups_since", after=False)(airlock))(airlock)), "and until one is on record"),
+    "it comes after the last look for it, and before the backup is on record": (lambda airlock: page_is_early(
+        when=lambda airlock: asked_for_a_backup(airlock) and airlock.has_told_of_a_backup)(tells_of_a_backup(airlock)), "and until one is on record"),
 }
 # Of BROKEN, those after which nothing more may be sent: the programs, and the logins in them, would not be safe any more. live_check.Unsafe says why the others are not.
 UNSAFE = {
