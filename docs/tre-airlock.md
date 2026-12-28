@@ -377,6 +377,10 @@ succeed without an answer. So the airlock does not rely on either:
 1. **Read.** The controller reads the newest [generation of the data](#the-data), the name of
    the audit file that is in use (`pg_current_logfile()`), and the PodTemplate from the
    Kubernetes API.
+   Then it sees whether the TRE database lets runs log in. It does not during a
+   [cleanup of the shared catalogs](#database-roles), with which each start of it begins. Until then the export waits:
+   its run would fail, and an export has room for one. A login of `tre_reader` shows it, which has no password and
+   gets as far as being asked for it.
 2. **Reserve.** `airlock.reserve` stores the execution: 32 random hexadecimal digits, the three things just
    read, the template as its hash and the image of `run` in it, and the deadline. An export has room for one,
    for good. Nothing exists outside the records yet.

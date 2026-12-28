@@ -23,6 +23,7 @@ import psycopg2
 from airlock_evidence import NotYet, Refused, judge
 from airlock_kubernetes import EXTRA_SECONDS, JOB_PREFIX, PREFIX, NoAnswer, job_manifest, spec_sha256
 from airlock_runs import IS_OPEN, READER, WRITER, close_role, open_run, there_is, transactions
+from tre_db import READER_ROLE, connect
 
 MOST_RUNS = 4
 # For one reading of the evidence, and for trying until it is complete.
@@ -54,6 +55,21 @@ def addresses_of(host):
         return [found[4][0] for found in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)]
     except OSError as error:
         raise NoAnswer(type(error).__name__) from None
+
+
+def lets_runs_in(where):
+    """An error unless the TRE database would ask the role of a run for its password.
+
+    While it cleans up its shared catalogs, which is after each start of it, its rules refuse every such role. The group
+    of the readers falls under the same rule. It has no password, so nobody ever logs in with this.
+    """
+    try:
+        connect(**where, user=READER_ROLE, password="", application_name="airlock-controller").close()
+        said = ""
+    except psycopg2.OperationalError as error:
+        said = str(error)
+    if "no password supplied" not in said:
+        raise NoAnswer("the TRE database lets no run in, or did not say so")
 
 
 # What the API says of a pod
@@ -178,7 +194,7 @@ class Executions:
     def __init__(self, settings, kubernetes):
         self.limits = {name: settings[name] for name in ("connectionLimit", "statementTimeout", "tempFileLimit")}
         self.classification = settings["dataClassification"]
-        self.database = settings["tre"]["host"]
+        self.where, self.database = settings["tre"], settings["tre"]["host"]
         self.kubernetes = kubernetes
         # When each run was last tried to be finished, so that one that is held does not keep the turn.
         self.tried = {}
@@ -217,6 +233,7 @@ class Executions:
         template = self.kubernetes.template()
         database = addresses_of(self.database)[0]
         audit_file = self._audit_file(tre)
+        lets_runs_in(self.where)
         execution, spec = secrets.token_hex(16), template["spec"]
         run = spec["initContainers"][0]
         records.execute(

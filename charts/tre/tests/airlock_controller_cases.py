@@ -1403,20 +1403,15 @@ def a_cleanup_of_the_shared_catalogs():
             waits_for_review("a run that was collected before the cleanup", collected)
             cleaned_up("and it", cluster, collected)
             meanwhile = submit()
-            passes(controller)
-            pod = cluster.launch(meanwhile)
-            check("the controller works on during a cleanup, and research logins are shut out", state(meanwhile)[0] == "running" and not DOOR.exists(), state(meanwhile))
-            base.not_let_in("the launcher during a cleanup", "pg_hba.conf rejects connection", pod.read)
-            pod.ends("run", 2)
-            passes(controller)
-            ends_with("a run that begins during a cleanup", meanwhile, "system", "nothing was collected")
-            cleaned_up("and it", cluster, meanwhile, 0, 0)
+            passes(controller, 2)
+            check("an export that arrives during a cleanup waits, because its run could not log in", state(meanwhile)[0] == "submitted" and not DOOR.exists(), state(meanwhile))
+            base.not_let_in("a run during a cleanup", "pg_hba.conf rejects connection", pod.read)
         check("when that transaction has ended, they are let in again", base.later(DOOR.exists))
-        export = submit()
+        # The file is there a moment before the server has read it.
+        base.later(lambda: passes(controller) or state(meanwhile)[0] == "running")
+        cluster.launch(meanwhile).whole()
         passes(controller)
-        cluster.launch(export).whole()
-        passes(controller)
-        waits_for_review("the next run", export)
+        waits_for_review("and what waited runs", meanwhile)
 
 
 def the_collector():
