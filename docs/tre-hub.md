@@ -996,22 +996,25 @@ kubectl -n tre logs deployment/hub --previous | grep 'TRE configuration changed 
 **Research sessions go on.** Their pods and database roles stay. Until the hub is back, nobody
 can log in or start a session.
 
-**A session that is just starting does not survive it**, and the researcher starts it again:
+**What becomes of a session that is just starting** depends on what the new hub finds when it first
+looks at its pod, while it starts:
 
-- If its pod did not exist yet, the hub gives up the start and disables its database role. The
-  researcher can start again as soon as the hub is back.
-- If its pod existed but was not ready, the hub waits for it for two minutes and then stops it,
-  even if the pod has become ready meanwhile. Until then the hub refuses a new start.
+- The pod is ready: the session goes on, with the same database role.
+- The pod exists but is not ready: the hub waits for two minutes and then stops it, even if the pod
+  becomes ready during that wait. Until then the hub refuses a new start. After it, the researcher
+  starts the session again.
+- There is no pod: the hub gives up the start and disables the database role. The researcher can
+  start again as soon as the hub is back.
 
 ### When an upgrade changes the configuration of Alloy
 
 Alloy does not restart by itself. After an upgrade that changes its configuration, for example the
 rules that drop the logs of the TRE, a sidecar in its pod tells it to load the new one, normally
 within about two minutes. So the new rules do not need a restart to apply. But when Alloy cannot load
-the new file, it goes on with the old rules, and only its log says so (`failed to reload config`). The
-[live check](#check-a-deployment) does not read that log. It says `NOT SHOWN` for `each running Alloy
-started after the last change of its configuration`, and ends as `INCOMPLETE` if nothing failed, until
-you restart Alloy after the sync:
+the new file, it goes on with the old rules. Its log then says `failed to reload config`, and the
+sidecar gets the answer HTTP 400. The [live check](#check-a-deployment) reads neither. It says
+`NOT SHOWN` for `each running Alloy started after the last change of its configuration`, and ends as
+`INCOMPLETE` if nothing failed, until you restart Alloy after the sync:
 
 ```bash
 kubectl -n monitoring rollout restart daemonset/monitor-alloy &&
