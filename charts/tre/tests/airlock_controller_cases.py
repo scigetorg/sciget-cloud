@@ -336,9 +336,13 @@ def deadline_passes(export):
     rows("ALTER TABLE airlock.execution ENABLE TRIGGER append_only", connection=RECORDS)
 
 
+# Independent of airlock_runs.IS_OPEN so a defect in the production predicate cannot hide from this check.
+ROLE_IS_OPEN = "(rolcanlogin OR EXISTS (SELECT FROM pg_stat_activity WHERE usename = rolname))"
+
+
 def left(execution):
     """What there is of a run in the TRE database: open roles, and rows."""
-    roles = [role for [role] in rows(f"SELECT rolname FROM pg_roles WHERE rolname ~ %s AND {airlock_runs.IS_OPEN}", f"^tre_[rw]_{execution}$")]
+    roles = [role for [role] in rows(f"SELECT rolname FROM pg_roles WHERE rolname ~ %s AND {ROLE_IS_OPEN}", f"^tre_[rw]_{execution}$")]
     counts = [one(f"SELECT count(*) FROM airlock.{table} WHERE {column} = %s", prefix + execution)
               for table, column, prefix in (("claim", "reader_role", "tre_r_"), ("collection", "writer_role", "tre_w_"), ("output", "writer_role", "tre_w_"))]  # fmt: skip
     return roles, *counts

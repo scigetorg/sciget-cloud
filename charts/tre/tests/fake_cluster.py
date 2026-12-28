@@ -113,7 +113,7 @@ def pod(namespace, name, labels, *names, ip, port=None, **spec):
         ports = {"ports": [{"containerPort": port}]} if port else {}
         spec = {"containers": [{"name": n, "image": f"example.org/{n}{DIGEST}"} | ports for n in names]}
     made = {
-        "metadata": {"name": name, "namespace": namespace, "labels": labels, "creationTimestamp": STARTED},
+        "metadata": {"name": name, "namespace": namespace, "uid": f"uid-{namespace}-{name}", "labels": labels, "creationTimestamp": STARTED},
         "spec": spec | {"volumes": [*spec.get("volumes", ())]},
         "status": {"phase": "Running", "podIPs": [{"ip": ip}], "hostIP": NODE_IP, "startTime": STARTED,
                    "conditions": [{"type": "Ready", "status": "True"}]},

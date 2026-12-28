@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import leaks
 import tre_render
 import yaml
 from test_tre_airlock_records import ON, SOPS_VALUES
@@ -231,8 +232,8 @@ class SubmissionRenderTest(unittest.TestCase):
         found = {place for place, manifest in self.on.items() if password in json.dumps(manifest)}
         self.assertEqual(found, {("Secret", "tre-data", "tre-data-secrets"), ("Secret", "tre-airlock", "tre-airlock-secrets")})
         for place in found:
-            self.assertEqual(self.on[place]["stringData"]["postgres-airlock-password"], password)
-        self.assertNotIn("postgres-airlock-password", self.off["Secret", "tre-data", "tre-data-secrets"]["stringData"])
+            self.assertTrue(self.on[place]["stringData"].get("postgres-airlock-password") == password, place)
+        self.assertNotIn("postgres-airlock-password", set(self.off["Secret", "tre-data", "tre-data-secrets"]["stringData"]))
 
     def test_the_policy_comes_first_and_the_controller_last(self):
         def wave(kind, namespace="tre-airlock"):
@@ -251,10 +252,11 @@ class SubmissionRenderTest(unittest.TestCase):
         script = CHART / "files/postgres/bootstrap.sh"
         names = ["TRE_SUPERUSER_PASSWORD", "TRE_OWNER_PASSWORD", "TRE_BROKER_PASSWORD", "TRE_AIRLOCK_PASSWORD"]
         base = {"PATH": "/usr/bin:/bin", "TRE_DATA_CLASSIFICATION": "x", "TRE_TEST_FIXTURE": "false", "TRE_AIRLOCK": "true"} | dict.fromkeys(names, "x" * 32)
-        for value in (None, *WEAK):
+        for case, value in enumerate((None, *WEAK)):
             env = {name: text for name, text in (base | {"TRE_AIRLOCK_PASSWORD": value}).items() if text is not None}
             done = subprocess.run(["bash", script], env=env, capture_output=True, text=True, check=False)
-            self.assertEqual((done.returncode, done.stderr), (1, "TRE_AIRLOCK_PASSWORD must have at least 32 characters and no space or line break\n"), value)
+            leaks.without(self, done.stdout + done.stderr, ("x" * 32,))
+            self.assertEqual((done.returncode, done.stderr), (1, "TRE_AIRLOCK_PASSWORD must have at least 32 characters and no space or line break\n"), case)
 
 
 class ControllerTest(unittest.TestCase):
@@ -270,13 +272,16 @@ class ControllerTest(unittest.TestCase):
 
     def test_weak_and_missing_passwords(self):
         good = dict.fromkeys(controller.PASSWORDS, "x" * 32)
-        self.assertEqual(controller.read_passwords(good | {"PATH": "x"}), good)
+        found = controller.read_passwords(good | {"PATH": "x"})
+        self.assertEqual(set(found), set(good))
+        self.assertEqual([key for key in good if found[key] != good[key]], [])
         for name in controller.PASSWORDS:
-            for value in (None, *WEAK):
+            for case, value in enumerate((None, *WEAK)):
                 environ = {key: text for key, text in (good | {name: value}).items() if text is not None}
                 with self.assertRaises(SystemExit) as refusal:
                     controller.read_passwords(environ)
-                self.assertIn(f": {name}. ", str(refusal.exception), value)
+                leaks.without(self, str(refusal.exception), ("x" * 32,))
+                self.assertIn(f": {name}. ", str(refusal.exception), case)
 
     def test_who_submitted(self):
         users = ["alice@example.org", "bob"]
@@ -316,12 +321,16 @@ class ControllerTest(unittest.TestCase):
         with mock.patch.object(tre_db.psycopg2, "connect", mock.MagicMock(), create=True) as connect:
             connection = made.connect("tre")
         self.assertIs(connection.autocommit, True)
-        connect.assert_called_once_with(
-            host="h", port=5, dbname="d", user="tre_airlock", password="secret", sslmode="require", channel_binding="require",
-            application_name="airlock-controller", connect_timeout=10, tcp_user_timeout=30000,
-            keepalives_idle=30, keepalives_interval=10, keepalives_count=3,
-            options="-c statement_timeout=30000 -c tcp_keepalives_idle=30 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=3",
-        )  # fmt: skip
+        self.assertEqual(connect.call_count, 1)
+        args, kwargs = connect.call_args
+        self.assertEqual(args, ())
+        self.assertTrue(kwargs.get("password") == "secret", "wrong password passed to connect")
+        self.assertEqual({key: value for key, value in kwargs.items() if key != "password"}, {
+            "host": "h", "port": 5, "dbname": "d", "user": "tre_airlock", "sslmode": "require", "channel_binding": "require",
+            "application_name": "airlock-controller", "connect_timeout": 10, "tcp_user_timeout": 30000,
+            "keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 3,
+            "options": "-c statement_timeout=30000 -c tcp_keepalives_idle=30 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=3",
+        })  # fmt: skip
 
 
 if __name__ == "__main__":

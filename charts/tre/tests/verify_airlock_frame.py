@@ -16,6 +16,7 @@ above showed nothing.
 Runs the oldest and the newest supported version side by side, each in one
 container. Needs Docker and Helm. Contract: docs/tre-airlock.md, units 1 to 3, 4b and 4c.
 """
+import base64
 import contextlib
 import json
 import re
@@ -115,9 +116,9 @@ class Cluster:
             return 124, f"no answer within {stalled.timeout:.0f} seconds"
         return result.returncode, result.stdout
 
-    def table(self, *args):
+    def table(self, *args, deadline=None):
         """What `kubectl get` has of these, which are names, phases, counts and ages. Any other answer is an error, and only measured."""
-        status, output = self.run("kubectl", "get", *args)
+        status, output = self.run("kubectl", "get", *args, deadline=deadline)
         return safe.Plain(f"\n{output}") if status == 0 and output.startswith(("NAMESPACE ", "NAME ")) else output
 
     def kubectl(self, *args, stdin=None, deadline=None):
@@ -150,8 +151,8 @@ class Cluster:
 
     def until(self, what, condition, seconds=240, deadline=None):
         """`condition` gets the deadline, for the commands that it runs. One that fails is tried again."""
-        began, failure = time.monotonic(), None
-        deadline = deadline or began + seconds
+        began, failure, bounded = time.monotonic(), None, deadline is not None
+        deadline = deadline if bounded else began + seconds
         while time.monotonic() < deadline:
             try:
                 if condition(deadline):
@@ -159,9 +160,10 @@ class Cluster:
                 failure = None
             except AssertionError as error:
                 failure = error
-            time.sleep(1)
-        # The table has names, phases and restarts only.
-        raise safe.Failed(f"{what}: not within {deadline - began:.0f} seconds", failure, self.table("pods", "-A"))
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+        # The table has names, phases and restarts only. With an explicit deadline (such as first_apply), no command runs after it.
+        extra = () if bounded else (self.table("pods", "-A"),)
+        raise safe.Failed(f"{what}: not within {deadline - began:.0f} seconds", failure, *extra)
 
     def address(self, name, namespace, deadline=None):
         return json.loads(self.kubectl("-n", namespace, "get", "pod", name, "-o", "json", deadline=deadline))["status"]["podIP"]
@@ -271,6 +273,7 @@ def how_it_went(what, output, program):
     Every way to end that is not in CLOSED is an error of this test: a program that is not there, one
     that did not wait, or a target that refuses. None of these says that a policy is in force.
     """
+    output = safe.Raw(output)
     said = re.search(r"^probe (\d+) (\d+)$", output, re.M)
     if not said:
         raise safe.Failed(f"{what}: the pod did not say how it went", output)
@@ -347,10 +350,32 @@ def made_by_others(postgres_image):
     ]  # fmt: skip
 
 
+# An HTTP Authorization header (Bearer, token, Basic) or a raw JWT Bearer token.
+AUTHORIZATION = re.compile(
+    r'(?:^|[\s{"\',])authorization["\']?\s*[:=]\s*["\']?(?:bearer|token|basic)\s+\S+|\bbearer\s+eyj[a-z0-9_-]+\.[a-z0-9_-]+',
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def has_authorization(text):
+    return bool(AUTHORIZATION.search(text))
+
+
 def logins_of(manifests):
-    """What is secret in the Secrets among these: the passwords, the token, and of a key the line after its first one."""
-    given = [item for m in manifests if m["kind"] == "Secret" for item in m["stringData"].items()]
-    return {value.splitlines()[1] if name == "tls.key" else value for name, value in given if name != "tls.crt"}
+    """What is secret in the Secrets among these: the passwords, the token, and of a key both its first body line and the base64 of the whole PEM."""
+    found = set()
+    for m in manifests:
+        if m["kind"] != "Secret":
+            continue
+        for name, value in m["stringData"].items():
+            if name == "tls.crt":
+                continue
+            if name == "tls.key":
+                found.add(value.splitlines()[1])
+                found.add(base64.b64encode(value.encode()).decode())
+            else:
+                found.add(value)
+    return found
 
 
 def start(k3s, manifests):

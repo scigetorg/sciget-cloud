@@ -1,6 +1,7 @@
 """live_check.py without a cluster: its parts, and the whole script on the stand-in of fake_cluster.py."""
 import ast
 import contextlib
+import copy
 import functools
 import io
 import itertools
@@ -1681,6 +1682,40 @@ class ContractTest(unittest.TestCase):
         opened = re.search(r'path not in \(("/api/[^)]*)\)', seal)[1]
         for _, path in live_check.ROUTES:
             self.assertNotIn(f'"/{path}"', opened)
+
+    def test_check_password_checks_the_second_session_in_shared_logs_and_audit(self):
+        """When a second session is supplied, its password is checked in shared container logs and audit files."""
+        second_pw = "PLAINTEXT-second-session-0123456789"
+        for where in ("log", "audit"):
+            with self.subTest(where), tempfile.TemporaryDirectory() as folder:
+                cluster = fake_cluster.Cluster(folder, enabled=True)
+                other_pod = copy.deepcopy(cluster.session)
+                other_pod["metadata"] |= {"name": "jupyter-bob", "annotations": {live_check.USERNAME: "bob"}}
+                for c in other_pod["spec"]["containers"]:
+                    for e in c.get("env") or []:
+                        if e["name"] == "PGPASSWORD":
+                            e["value"] = second_pw
+                cluster.add(other_pod)
+                if where == "log":
+                    cluster.logs["tre/hub-1/hub"] = cluster.logs.get("tre/hub-1/hub", "") + f"\nleaked {second_pw}\n"
+                else:
+                    cluster.audit("audit-new.log", f"leaked {second_pw}")
+                report = live_check.Report()
+                report.secrets.update({fake_cluster.PASSWORD, second_pw})
+                with mock.patch.object(live_check.subprocess, "run", cluster.run), contextlib.redirect_stdout(io.StringIO()):
+                    live_check.check_password(report, live_check.Session(cluster.session), fake_cluster.USER, live_check.Session(other_pod))
+                wanted = "the password is in no log of" if where == "log" else "the password is in no audit file"
+                self.assertTrue(any(f.startswith(wanted) for f in report.failures), report.failures)
+
+    def test_sql_probe_refuses_a_replaced_session_pod(self):
+        """live_check.SQL exits non-zero before running psql if the live pod's PGUSER or PGDATABASE changed."""
+        given = [{"sql": "SELECT 1", "env": {}, "rollback": False, "semicolon": True,
+                  "expect": {"PGUSER": "tre_s_expected", "PGDATABASE": "tre"}}]
+        for bad_env in ({"PGUSER": "tre_s_other", "PGDATABASE": "tre"}, {"PGUSER": "tre_s_expected", "PGDATABASE": "otherdb"}):
+            done = subprocess.run([sys.executable, "-I", "-c", live_check.SQL], input=json.dumps(given),
+                                  env={"PATH": os.environ["PATH"], **bad_env}, capture_output=True, text=True, check=False, timeout=30)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("session pod changed", done.stderr)
 
 
 if __name__ == "__main__":

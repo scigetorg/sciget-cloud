@@ -87,16 +87,18 @@ def literals():
 FIXED = literals() | STATES
 
 
+LOG_PREFIX = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} (?:INFO|WARNING|ERROR|CRITICAL) "
+
+
 def templates():
     """The lines that the controller logs, with what each of them has in its places."""
     calls = [node for path in FILES.glob("airlock_*.py") for node in ast.walk(ast.parse(path.read_text())) if isinstance(node, ast.Call) and node.args]
     found = {node.args[0].value for node in calls if isinstance(node.func, ast.Attribute) and node.func.attr in ("info", "warning", "error") and isinstance(node.args[0], ast.Constant)}
-    return [(text, re.compile(re.sub(r"%[sdr]", "(.*?)", re.escape(text).replace("%%", "%")) + r"\Z", re.S)) for text in sorted(found, key=len, reverse=True) if isinstance(text, str)]
+    return [(text, re.compile(r"\A" + LOG_PREFIX + re.sub(r"%[sdr]", "(.*?)", re.escape(text).replace("%%", "%")) + r"\Z", re.S))
+            for text in sorted(found, key=len, reverse=True) if isinstance(text, str)]
 
 
 TEMPLATES = templates()
-# The type of an error.
-TYPE = re.compile(r"[A-Z][A-Za-z]{2,40}(?:Error|Found|Answer|Canceled|Shutdown)", re.ASCII)
 
 
 def fixed(found):
@@ -180,22 +182,18 @@ def trace(problem, indent=""):
 
 
 def log_lines(log, last=MOST):
-    """The end of a log of the controller: each line that it has a form for, with `shown` in its places. Any other one is only measured."""
+    """The end of a log of the controller: each line that it has a form for, with every substitution measured. Any other one is only measured."""
     found = []
     for line in log.splitlines()[-last:]:
         for template, form in TEMPLATES:
-            match = form.search(line)
+            match = form.fullmatch(line)
             if match:
                 places = iter(match.groups())
-                found.append(re.sub(r"%[sdr]", lambda _: number_or(next(places)), template))  # noqa: B023
+                found.append(re.sub(r"%[sdr]", lambda _: measured(next(places)), template).replace("%%", "%"))  # noqa: B023
                 break
         else:
             found.append(measured(line))
     return found
-
-
-def number_or(value):
-    return value if re.fullmatch(r"\d{1,9}", value, re.ASCII) or TYPE.fullmatch(value) else shown(value)
 
 
 def line(what, passed, found=""):

@@ -45,7 +45,7 @@ from test_tre_live_airlock import CHECKS_OFF
 from test_tre_live_page import CHECKS as CHECKS_PAGE
 from test_tre_live_page import CHECKS_AGAIN, CHECKS_APPROVED, CHECKS_RESTORED
 from tre_render import AIRLOCK, VALID_VALUES, render
-from verify_airlock_frame import VERSIONS, cluster, logins_of, made_by_others, pod, psql, start, turn_off
+from verify_airlock_frame import VERSIONS, cluster, has_authorization, logins_of, made_by_others, pod, psql, start, turn_off
 from verify_airlock_job import RESOURCES, expect, import_image, stand_in
 
 HOST, PAGE_HOST = VALID_VALUES["domain"], AIRLOCK["domain"]
@@ -64,6 +64,9 @@ NOT_HERE = {
     "there is a log store to look into",  # No Loki. The chart's Alloy is checked in test_tre_live_check.py, and the queries in test_tre_live_airlock.py.
     "one of them was on another node than the TRE database",  # One node.
 }
+# Distinct fixture markers for purpose and SQL submissions, checked in every log and event.
+PURPOSE_MARKER = f"purpose-marker-{secrets.token_hex(8)}"
+SQL_MARKER = f"sql-marker-{secrets.token_hex(8)}"
 # What the program of the_quota writes. Its many rows are in the order of no sort of text or numbers that somebody would do on the way.
 BY_YEAR = "SELECT year_of_birth AS year, count(*) AS n FROM cdm.person GROUP BY 1 ORDER BY 1 DESC"
 # Where a changed controller writes the passwords of the runs that it makes. No log and no volume.
@@ -220,7 +223,7 @@ class Page:
     """The way of a browser to the page, and the logins of the three people."""
 
     def __init__(self, k3s):
-        self.k3s = k3s
+        self.k3s, self.tokens = k3s, set()
         address = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", k3s.name).strip()
         port = int(k3s.kubectl("-n", "traefik", "get", "service", "traefik", "-o", "jsonpath={.spec.ports[0].nodePort}"))
         live_check.Outside.connection = lambda outside, plain=False: http.client.HTTPConnection(address, port, timeout=30)
@@ -239,7 +242,9 @@ class Page:
         status, location, state = self.ask("/exports")
         way = urlsplit(location or "")
         expect("the page sends a browser without a login to the hub", (status, way.hostname, way.path) == (302, HOST, "/hub/api/oauth2/authorize"), status)
-        asked = urlencode({"code": f"{name}~{secrets.token_hex(16)}", "state": parse_qs(way.query)["state"][0]})
+        code = f"{name}~{secrets.token_hex(16)}"
+        self.tokens.add(code)
+        asked = urlencode({"code": code, "state": parse_qs(way.query)["state"][0]})
         status, location, cookies = self.ask(f"/oauth_callback?{asked}", *state)
         [cookie] = [each for each in cookies if each.startswith(f"{live_page.COOKIE}=")] or [None]
         expect("the login comes back to the page", (status, urlsplit(location or "").path) == (302, "/exports") and cookie, status)
@@ -376,13 +381,16 @@ def without_waiting(airlock):
 
 
 class Runs:
-    """{execution: both passwords of its run}, of every Job that there is in tre-run from now on, however short it is there.
+    """{execution: all observed passwords of its run}, of every Job that there is in tre-run from now on, however short it is there.
 
     The controller gives them to the Job and keeps them nowhere, so they are read while it is there, in a thread of its own.
+    Every observed pair per execution is kept; a changed Job UID or password pair is refused when `all()` returns.
     """
 
     def __init__(self, airlock):
-        self.found, self.problem, self.is_over = {}, None, threading.Event()
+        self.airlock = airlock
+        self.lock, self.found, self.uids, self.pairs, self.noted, self.changed = threading.Lock(), {}, {}, {}, set(), set()
+        self.problem, self.is_over = None, threading.Event()
         self.version, _ = airlock.jobs_listed()
         self.thread = threading.Thread(target=self.follow, daemon=True)
         self.thread.start()
@@ -395,9 +403,30 @@ class Runs:
             if change["type"] not in ("ADDED", "MODIFIED", "DELETED", "BOOKMARK"):
                 raise safe.Failed("the API server does not have all changes of the Jobs any more")
             if change["type"] != "BOOKMARK":
+                metadata = change["object"]["metadata"]
+                uid = metadata.get("uid")
                 inner = change["object"]["spec"]["template"]["metadata"]
-                self.found[inner["labels"][live_airlock.EXECUTION]] = {inner["annotations"].get(f"tre-airlock/{whose}-password") for whose in ("reader", "writer")}
+                execution = inner["labels"][live_airlock.EXECUTION]
+                pair = tuple(inner["annotations"].get(f"tre-airlock/{whose}-password") for whose in ("reader", "writer"))
+                with self.lock:
+                    self.found.setdefault(execution, set()).update(pair)
+                    self.pairs.setdefault(execution, set()).add(pair)
+                    if execution in self.noted or not isinstance(uid, str) or not uid:
+                        self.changed.add(execution)
+                    elif execution in self.uids and self.uids[execution] != uid:
+                        self.changed.add(execution)
+                    else:
+                        self.uids[execution] = uid
+                    if len(self.pairs[execution]) > 1:
+                        self.changed.add(execution)
             self.version = change["object"]["metadata"]["resourceVersion"]
+
+    def note(self, execution, passwords):
+        """Record the passwords of a run that never got a Job, refusing if a Job already had it."""
+        with self.lock:
+            expect("and its passwords are known without a Job", execution not in self.found and len(passwords) == 2, len(passwords))
+            self.found[execution] = set(passwords)
+            self.noted.add(execution)
 
     def follow(self):
         while not self.is_over.is_set():
@@ -411,37 +440,184 @@ class Runs:
                 return
 
     def all(self):
-        """Once, after the last run."""
+        """Once, after the last run. Ensures the watch has reached a fresh list of the Jobs."""
         self.is_over.set()
         self.thread.join(60)
         if self.problem or self.thread.is_alive():
             raise safe.Failed("the Jobs could not be followed", self.problem)
-        self.look(3)
+        goal = int(self.airlock.jobs_listed()[0])
+        deadline, empties = time.monotonic() + 60, 0
+        while True:
+            before = self.version
+            self.look(3)
+            if int(self.version) >= goal:
+                break
+            if self.version == before:
+                empties += 1
+                if empties >= 5 or time.monotonic() >= deadline:
+                    raise safe.Failed("the watch did not reach the end of the Jobs", int(self.version), goal)
+                time.sleep(1)
+            else:
+                empties = 0
+        if self.changed:
+            raise safe.Failed("a Job changed its UID or passwords while it was followed", len(self.changed))
         return self.found
 
 
+class ControllerLogs:
+    """Follows every pod of airlock-controller in tre-airlock through its termination, so no final log line is lost."""
+
+    def __init__(self, k3s, airlock):
+        self.k3s, self.airlock = k3s, airlock
+        self.lock, self.is_over = threading.Lock(), threading.Event()
+        self.logs, self.threads, self.processes = {}, {}, {}
+        self.refresh()
+        self.watcher = threading.Thread(target=self.watch, daemon=True)
+        self.watcher.start()
+
+    def attach(self, uid, name):
+        with self.lock:
+            if uid in self.threads:
+                return
+            self.logs.setdefault(uid, [])
+            thread = threading.Thread(target=self.follow_pod, args=(uid, name), daemon=True)
+            self.threads[uid] = thread
+        thread.start()
+
+    def follow_pod(self, uid, name):
+        """Stream from start of the container until it exits (EOF), retrying while it is still starting."""
+        while not self.is_over.is_set():
+            command = ["docker", "exec", self.k3s.name, "kubectl", "-n", "tre-airlock", "logs", "-f", name, "--tail=-1"]
+            chunks = []
+            with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as process:
+                with self.lock:
+                    self.processes[uid] = process
+                for line in process.stdout:
+                    chunks.append(line)
+                    with self.lock:
+                        if len(chunks) > len(self.logs[uid]):
+                            if len(self.logs[uid]) == len(chunks) - 1:
+                                self.logs[uid].append(line)
+                            else:
+                                self.logs[uid] = list(chunks)
+                status = process.wait()
+            try:
+                current = self.airlock.controllers()
+            except Exception:  # noqa: BLE001
+                return
+            if uid not in current:
+                return
+            if status == 0 and chunks:
+                time.sleep(0.5)
+                try:
+                    if uid not in self.airlock.controllers():
+                        return
+                except Exception:  # noqa: BLE001
+                    return
+            else:
+                time.sleep(0.5)
+
+    def refresh(self):
+        try:
+            current = self.airlock.controllers()
+        except Exception:  # noqa: BLE001
+            return
+        for uid, name in current.items():
+            self.attach(uid, name)
+
+    def watch(self):
+        while not self.is_over.is_set():
+            self.refresh()
+            self.is_over.wait(0.5)
+
+    def wait_for(self, uid, timeout=30):
+        """Wait for a deleted controller pod's log follower to finish reading through termination."""
+        with self.lock:
+            thread = self.threads.get(uid)
+        if thread:
+            thread.join(timeout)
+
+    def text(self):
+        """All collected controller output so far, without duplicating a pod."""
+        self.refresh()
+        with self.lock:
+            captured = {uid: "".join(chunks) for uid, chunks in self.logs.items()}
+        try:
+            current = self.airlock.controllers()
+        except Exception:  # noqa: BLE001
+            current = {}
+        for uid, name in current.items():
+            with contextlib.suppress(Exception):
+                snap = self.k3s.kubectl("-n", "tre-airlock", "logs", name, "--tail=-1")
+                if len(snap) >= len(captured.get(uid, "")):
+                    captured[uid] = snap
+        return "".join(captured.values())
+
+    def close(self):
+        """Finish reading any terminated pod, snapshot surviving pods, then stop watching."""
+        self.refresh()
+        try:
+            current = set(self.airlock.controllers())
+        except Exception:  # noqa: BLE001
+            current = set()
+        with self.lock:
+            ended = [thread for uid, thread in self.threads.items() if uid not in current]
+        for thread in ended:
+            thread.join(10)
+        final = self.text()
+        self.is_over.set()
+        with self.lock:
+            processes = [process for uid, process in self.processes.items() if uid in current]
+            threads = list(self.threads.values())
+        for process in processes:
+            with contextlib.suppress(OSError):
+                process.terminate()
+        for thread in threads:
+            thread.join(5)
+        self.watcher.join(5)
+        with self.lock:
+            after = "".join("".join(chunks) for chunks in self.logs.values())
+        return after if len(after) > len(final) else final
+
+
 class There:
-    """The cluster, and the controller's log for as long as this looks. `logins` are the passwords of the databases and the sessions."""
+    """The cluster, and the controller's log for as long as this looks. `logins` are the original passwords of the databases and the sessions."""
 
     def __init__(self, k3s, manifests, logins):
-        self.k3s, self.manifests, self.logins = k3s, manifests, logins
+        self.k3s, self.manifests, self.logins, self.live_secrets = k3s, manifests, set(logins), set()
         self.airlock = live_airlock.Airlock()
-        self.log, self.page_log, self.runs = "", "", Runs(self.airlock)
-        # Also of those that a live test deletes.
+        self.page_log, self.runs = "", Runs(self.airlock)
+        self.controller_logs = ControllerLogs(k3s, self.airlock)
+        # Keep each deleted controller pod's output through its termination.
         delete = self.airlock.delete_controller
-        self.airlock.delete_controller = lambda name, at_once=False: (self.keep_log(), delete(name, at_once))
+
+        def delete_and_keep(name, at_once=False):
+            self.controller_logs.refresh()
+            uids = [uid for uid, pod_name in self.airlock.controllers().items() if pod_name == name]
+            delete(name, at_once)
+            for uid in uids:
+                self.controller_logs.wait_for(uid)
+
+        self.airlock.delete_controller = delete_and_keep
+
+    @property
+    def log(self):
+        return self.controller_logs.text()
 
     def controller(self, *manifests):
-        """Apply these, and have a new controller. What the one before it said is kept."""
-        self.keep_log()
+        """Apply these, and have a new controller. What the one before it said is kept through its termination."""
+        self.controller_logs.refresh()
+        before = list(self.airlock.controllers())
         self.k3s.apply(manifests)
         self.k3s.kubectl("-n", "tre-airlock", "rollout", "restart", "deployment/airlock-controller")
         self.airlock.controller_is_back()
+        for uid in before:
+            self.controller_logs.wait_for(uid)
+        self.controller_logs.refresh()
 
     def keep_log(self):
-        """While there is a controller. There is none while the airlock is off and during a restore."""
-        if self.airlock.controllers():
-            self.log += self.k3s.kubectl("-n", "tre-airlock", "logs", "deployment/airlock-controller", "--tail=-1")
+        """Ensure every current controller pod is being followed."""
+        self.controller_logs.refresh()
 
     def keep_page_log(self):
         self.page_log += "\n".join(self.airlock.page_log(pod) for pod in self.airlock.page_pods())
@@ -449,9 +625,11 @@ class There:
     def submit(self, person, entrypoint, code):
         """As the row of a session, which this person does not need to have here."""
         marker = f"tre-live-check-{secrets.token_hex(8)}"
-        code = f"{'--' if entrypoint == 'psql' else '#'} {marker}\n{code}"
+        prefix = f"-- {marker} {SQL_MARKER}\n" if entrypoint == "psql" else f"# {marker}\n"
+        code = prefix + code
+        purpose = f"Counts by gender for a test {PURPOSE_MARKER}"
         live_airlock.lines_of("tre", "INSERT INTO airlock.submission (session_role, entrypoint, purpose, code) VALUES"
-                              f" ('{tre_db.role_prefix(person)}_0123abcd', '{entrypoint}', 'Counts by gender for a test', $program${code}$program$)")  # fmt: skip
+                              f" ('{tre_db.role_prefix(person)}_0123abcd', '{entrypoint}', '{purpose}', $program${code}$program$)")  # fmt: skip
         return live_airlock.Export(marker, 0, person)
 
     def until(self, what, look, seconds=120):
@@ -665,8 +843,7 @@ def stopped_in_the_middle(there):
     refused = f"the request for the Job got no good answer: execution={state['execution']} answer=422 Invalid"
     # No Job ever had these, so nobody who follows the Jobs knows them.
     noted = dict((line[0], set(line[1:])) for line in map(str.split, there.k3s.kubectl("-n", "tre-airlock", "exec", "deployment/airlock-controller", "--", "cat", NOTED).splitlines()))
-    expect("and its passwords are known without a Job", state["execution"] not in there.runs.found and len(noted.get(state["execution"], ())) == 2, len(noted))
-    there.runs.found[state["execution"]] = noted[state["execution"]]
+    there.runs.note(state["execution"], noted.get(state["execution"], ()))
     expect("the API server refused the request", any(line.endswith(refused) for line in there.log.splitlines()), [safe.log_lines(line) for line in there.log.splitlines() if "answer=" in line])
     expect("and after it the old form is refused, and the new one is admitted", (admits(SECONDS), admits(SECONDS + 1)) == ("refused", True))
     there.controller(scripts, template)
@@ -799,7 +976,8 @@ def the_live_tests(there, session_image):
             each.result()
     there.keep_page_log()
     there.keep_log()
-    there.logins |= report.secrets
+    # Keep the credentials that the live suite adds apart from the original database/session logins.
+    there.live_secrets |= report.secrets | page.tokens
     # Each line went through safe.shown, and `what` is a fixed text.
     safe.write(*(f"     {line}" for line in lines if line))
     # First, because the lines below would read like a defect.
@@ -812,11 +990,15 @@ def the_live_tests(there, session_image):
     return report.passed
 
 
-def nothing_is_in(what, text, passwords):
+def nothing_is_in(what, text, passwords, sql_statement=False):
     """It says how much there is and never what: it would tell it itself."""
-    code = sum(word in text for word in ("tre-live-check-", "until_told", "cdm.person"))
+    code = sum(word in text or base64.b64encode(word.encode()).decode() in text for word in ("tre-live-check-", "until_told", "cdm.person", SQL_MARKER))
+    purpose = int(PURPOSE_MARKER in text or base64.b64encode(PURPOSE_MARKER.encode()).decode() in text)
+    sql = int(sql_statement and "SELECT " in text)
     known = sum(password in text or base64.b64encode(password.encode()).decode() in text for password in passwords)
-    expect(f"{what} has no password and no code", not code and not known, {safe.Plain("parts of code"): code, safe.Plain("passwords"): known})
+    auth = int(has_authorization(text))
+    expect(f"{what} has no password and no code", not code and not purpose and not sql and not known and not auth,
+           {safe.Plain("parts of code"): code, safe.Plain("purpose"): purpose, safe.Plain("SQL"): sql, safe.Plain("passwords"): known, safe.Plain("authorization headers"): auth})
 
 
 def to_look_for(log, runs, logins):
@@ -835,11 +1017,15 @@ def nothing_is_told(there):
     log, events = docker("logs", there.k3s.name), there.k3s.kubectl("get", "events", "-A", "-o", "json")
     expect("there are events of the runs", '"namespace": "tre-run"' in events)
     expect("and the page has a log", there.page_log.count("request answered: ") > 50)
+    controller_log = there.controller_logs.close()
     runs = there.runs.all()
-    # What the live tests knew of their runs is among the others.
-    passwords = to_look_for(there.log, runs, there.logins.difference(*runs.values()))
-    for what, text in (("the log of the controller", there.log), ("the log of the page", there.page_log), ("an event", events), ("the log of the node", log)):
-        nothing_is_in(what, text, passwords)
+    # Original database and session logins stay apart from what the live suite added.
+    passwords = to_look_for(controller_log, runs, there.logins) | there.live_secrets
+    for what, text, check_sql in (
+        ("the log of the controller", controller_log, True), ("the log of the page", there.page_log, True),
+        ("an event", events, False), ("the log of the node", log, False),
+    ):
+        nothing_is_in(what, text, passwords, sql_statement=check_sql)
     # The one with which test 7 asks for a new line in the log store. Without Loki it does not get there.
     there.k3s.apply([{"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "monitoring"}}])
     control = "tre-live-check-of-the-verifier"
@@ -889,9 +1075,10 @@ def in_k3s(number, archive, name):
             done("the live tests")
             nothing_is_told(there)
         except Exception:
+            captured = ""
             with contextlib.suppress(Exception):
-                there.keep_log()
-            safe.write("the controller:", *(f"  {line}" for line in safe.log_lines(there.log)))
+                captured = there.controller_logs.close()
+            safe.write("the controller:", *(f"  {line}" for line in safe.log_lines(captured)))
             raise
     safe.write(f"OK: {image.partition('@')[0]} with Cilium {cilium}: runs start and end as the contract says, and {passed} checks of the live tests pass.")
 

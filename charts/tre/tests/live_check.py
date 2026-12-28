@@ -319,6 +319,10 @@ SQL = r'''
 import json, os, subprocess, sys
 answers = []
 for query in json.load(sys.stdin):
+    for key, wanted in (query.get("expect") or {}).items():
+        if os.environ.get(key) != wanted:
+            sys.stderr.write(f"session pod changed: {key} does not match\n")
+            sys.exit(1)
     # Each -c is a message of its own. Nothing is kept, whatever the server lets through.
     commands = ["BEGIN", query["sql"], "ROLLBACK"] if query["rollback"] else [query["sql"]]
     done = subprocess.run(["psql", "-X", "-q", "-A", "-t", "-w", "-v", "VERBOSITY=verbose"], text=True,
@@ -1296,7 +1300,8 @@ class Session:
         return probe_answer(done.returncode, done.stdout, done.stderr)
 
     def sql(self, *statements, rollback=True, semicolon=True, **env):
-        return self.run(SQL, [{"sql": s, "env": env, "rollback": rollback, "semicolon": semicolon} for s in statements])
+        expect = {key: self.env[key] for key in ("PGUSER", "PGHOST", "PGPORT", "PGDATABASE") if self.env.get(key)}
+        return self.run(SQL, [{"sql": s, "env": env, "rollback": rollback, "semicolon": semicolon, "expect": expect} for s in statements])
 
 
 def in_database_pod(script, *args, stdin=None, timeout=600):
@@ -2100,8 +2105,9 @@ def check_submission(report, session, marker, user=None, other=None):
         submitters["the other session"] = other
         # What the tests below find is about this login, and what the first session has shown is about this database.
         report.check("the login of the other session is that of its user, on the same database",
-                     is_role_of(other.variable("PGUSER"), user) and other.variable("PGUSER") != session.variable("PGUSER") and other.database() == session.database(),
-                     f"{other.variable('PGUSER')} at {other.database()}, and the first one at {session.database()}", unsafe=True)  # fmt: skip
+                     is_role_of(other.variable("PGUSER"), user) and other.variable("PGUSER") != session.variable("PGUSER")
+                     and other.database() == session.database() and other.variable("PGDATABASE") == session.variable("PGDATABASE") == "tre",
+                     f"{other.variable('PGUSER')} at {other.database()}/{other.variable('PGDATABASE')}, and the first one at {session.database()}/{session.variable('PGDATABASE')}", unsafe=True)  # fmt: skip
     # First the rights of all of them: with one too many, some of what comes next would change something.
     for whose, each in submitters.items():
         check_rights_to_submit(report, each, whose)
@@ -2163,13 +2169,21 @@ def use_up_the_budget(report, session, insert, use_up):
     report.check(f"and it works again within two minutes ({time.monotonic() - began:.0f} s)", works, said)
 
 
-def check_password(report, session, user):
+def check_password(report, session, user, other=None):
     """The password goes through stdin and memory only. The statement that issued the role, in the same files, is the control."""
     password, role = session.variable("PGPASSWORD"), session.variable("PGUSER")
+    passwords = [password]
+    if other is not None:
+        other_password = other.variable("PGPASSWORD")
+        if len(other_password) < 16:
+            raise CannotCheck("the other session has no password to look for")
+        passwords.append(other_password)
     if len(password) < 16:
         raise CannotCheck("the session has no password to look for")
+    since = min(session.created, other.created) - ROLE_BEFORE_POD if other is not None else session.created - ROLE_BEFORE_POD
     with report.trying("the password is in no audit file"):
-        files, (issued, leaked) = audit_search([f'ALTER ROLE "{role}" WITH LOGIN', password], session.created - ROLE_BEFORE_POD)
+        files, (issued, *leaked_counts) = audit_search([f'ALTER ROLE "{role}" WITH LOGIN', *passwords], since)
+        leaked = sum(leaked_counts)
         report.check(f"the audit files searched ({files}) have the statement that issued the role", issued,
                      "not there; were files moved to the evidence store?")  # fmt: skip
         report.check("the password is in no audit file", issued and not leaked,
@@ -2192,7 +2206,7 @@ def check_password(report, session, user):
     report.check("every container log that the kubelet has could be read", logs and not failed, failed or "no log")
     silent = [name for name in ("hub", "proxy", "tre-gate", "singleuser-server") if not by_role[name]]
     report.check("the hub, the proxy, the gate and the session have a log", not silent, f"nothing from {silent}")
-    found = [name for name, text in logs.items() if password in text]
+    found = [name for name, text in logs.items() if any(secret in text for secret in passwords)]
     report.check(f"the password is in no log of {', '.join(sorted(logs)) or 'any container'}", logs and not found, found)
     for name, why in sorted(none.items()):
         report.skip(f"the password is in no log of {name}", why)
@@ -2499,7 +2513,7 @@ def run_checks(report, args, session, prepared, config, pods, marker, page):
         "Credentials, stream and routes (tests 3, 4 and 5)": lambda: check_inside(report, session, marker),
         "Database (test 6)": lambda: check_database(report, session, args.user, limits, marker),
         "Submission to the airlock (test 3 of docs/tre-airlock.md)": test_3,
-        "The password in the logs (test 6)": lambda: check_password(report, session, args.user),
+        "The password in the logs (test 6)": lambda: check_password(report, session, args.user, prepared[1][args.airlock] if prepared else None),
         "Workspace (test 8)": lambda: check_storage(report, session, args.user, config["storageClassName"], marker),
         "Statement limit (test 6)": lambda: check_time_limit(report, session, limits, marker),
     }

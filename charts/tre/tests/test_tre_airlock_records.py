@@ -150,7 +150,10 @@ class AirlockRecordsTest(unittest.TestCase):
     def test_the_secrets(self):
         values = {"controller-password": "airlockControllerPassword", "web-password": "airlockWebPassword", "backup-password": "airlockBackupPassword",
                   "postgres-airlock-password": "postgresAirlockPassword", "airlock-api-token": "airlockApiToken"}  # fmt: skip
-        self.assertEqual(self.one("Secret", "tre-airlock-secrets")["stringData"], {key: AIRLOCK_SECRETS[name] for key, name in values.items()})
+        actual = self.one("Secret", "tre-airlock-secrets")["stringData"]
+        expected = {key: AIRLOCK_SECRETS[name] for key, name in values.items()}
+        self.assertEqual(set(actual), set(expected))
+        self.assertEqual([key for key in expected if actual[key] != expected[key]], [])
         for m in self.manifests:
             if m["kind"] != "Secret":
                 leaks.without(self, json.dumps(m), ("PLAINTEXT",), m["metadata"]["name"])
@@ -165,12 +168,13 @@ class AirlockRecordsTest(unittest.TestCase):
         bootstrap = [f"{role.upper()}_PASSWORD" for role in PASSWORDS]
         for script, names in (("bootstrap.sh", bootstrap), ("backup.sh", ["PGPASSWORD"])):
             for name in names:
-                for value in (None, "", "x" * 31, "x" * 20 + " " + "x" * 20, "x" * 40 + "\n"):
-                    with self.subTest(script=script, name=name, value=value):
+                for case, value in enumerate((None, "", "x" * 31, "x" * 20 + " " + "x" * 20, "x" * 40 + "\n")):
+                    with self.subTest(script=script, name=name, case=case):
                         env = {"PATH": os.environ["PATH"]} | dict.fromkeys(names, "x" * 32) | {name: value}
                         done = subprocess.run(["bash", CHART / "files/airlock" / script], env={key: text for key, text in env.items() if text is not None},
                                               capture_output=True, text=True, check=False)  # fmt: skip
-                        self.assertEqual((done.returncode, done.stdout), (1, ""))
+                        leaks.without(self, done.stdout + done.stderr, ("x" * 32,))
+                        self.assertEqual((done.returncode, len(done.stdout)), (1, 0))
                         self.assertEqual(done.stderr, f"{name} must have at least 32 characters and no space or line break\n")
 
     def test_the_claims_stay_and_nothing_else_does(self):

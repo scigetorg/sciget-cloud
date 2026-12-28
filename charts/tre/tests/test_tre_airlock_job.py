@@ -216,7 +216,7 @@ class Database:
     def connect(self, *args, **options):
         self.opened.append((args, options))
         if self.fail_at == 0:
-            raise OSError("SECRET")
+            raise OSError(leaks.MARKER)
         return self
 
     def cursor(self):
@@ -226,7 +226,7 @@ class Database:
         assert self.autocommit, "psycopg2 would send a BEGIN of its own"
         self.sent.append(statement)
         if len(self.sent) == self.fail_at:
-            raise OSError("SECRET")
+            raise OSError(leaks.MARKER)
 
     def copy(self, statement, file):
         self.take(statement)
@@ -381,22 +381,25 @@ class CollectorTest(unittest.TestCase):
         for number in range(5):
             with self.subTest(statement=number):
                 database = Database(fail_at=number)
-                self.assertEqual(self.collect(database), (1, ""))
+                status, said = self.collect(database)
+                leaks.without(self, said)
+                self.assertEqual((status, len(said)), (1, 0))
                 self.assertEqual((len(database.opened), len(database.sent)), (1, number))
 
     def test_it_says_nothing_even_when_a_library_does(self):
         """As the container starts it, but with another psycopg2."""
-        (self.out / "x.csv").write_text("SECRET")
+        (self.out / "x.csv").write_text(leaks.MARKER)
         text = COLLECTOR.replace('OUT = "/out"', f"OUT = {str(self.out)!r}")
         # It leaves a note of which files are open, so that a program that never came so far does not count.
         note = self.out.parent / f"{self.out.name}-note"
         self.addCleanup(note.unlink, missing_ok=True)
-        fake = ("import os, sys, types\ndef connect(_):\n    os.write(1, b'SECRET')\n    os.write(2, b'SECRET')\n"
+        fake = (f"import os, sys, types\ndef connect(_):\n    os.write(1, {leaks.MARKER.encode()!r})\n    os.write(2, {leaks.MARKER.encode()!r})\n"
                 "    links = {name: os.readlink('/proc/self/fd/' + name) for name in os.listdir('/proc/self/fd') if os.path.exists('/proc/self/fd/' + name)}\n"
-                f"    open({str(note)!r}, 'w').write(repr(links))\n    raise RuntimeError('SECRET')\n"
+                f"    open({str(note)!r}, 'w').write(repr(links))\n    raise RuntimeError({leaks.MARKER!r})\n"
                 "sys.modules['psycopg2'] = types.SimpleNamespace(connect=connect)\nexec(sys.argv[1])")  # fmt: skip
-        done = subprocess.run([sys.executable, "-I", "-c", fake, text], env={"TRE_POD_UID": self.UID}, capture_output=True, check=False, timeout=30)
-        self.assertEqual((done.returncode, done.stdout, done.stderr), (1, b"", b""))
+        done = leaks.run_apart(sys.executable, "-I", "-c", fake, text, env={"TRE_POD_UID": self.UID})
+        leaks.without(self, done.stdout + done.stderr)
+        self.assertEqual((done.returncode, len(done.stdout), len(done.stderr)), (1, 0, 0))
         self.assertTrue(note.exists(), "the library was not asked for a connection")
         self.assertEqual(note.read_text(), repr(dict.fromkeys("012", "/dev/null")))
 
