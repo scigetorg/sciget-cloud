@@ -1555,7 +1555,7 @@ session image, and of anything that changes the cluster's network:
    last test. You make a backup and do each step of [Restore](tre-airlock.md#restore), in three parts, when the script asks for it. Between them
    the script reads in the records that they are from the backup that you just made, that the manifests are the same and the approval is there, and that
    nothing of this approval can be delivered: not before
-   `airlock.recover`, not after it, and not after a new backup. A new approval can be given before that backup, but a delivery under it has to wait for the backup, and works after it. For all of this it asks
+   `airlock.recover`, not after it, and not after a new backup. If the old database stops before the script sees the final backup notes after the backup jobs have stopped, whether the restored dump is the newest is `NOT SHOWN`. A new approval can be given before that backup, but a delivery under it has to wait for the backup, and works after it. For all of this it asks
    the database, in transactions that it takes back, because the page is away or has forgotten the logins. When all is there again, it
    checks that the backup is not suspended any more. It does not resume it itself.
 

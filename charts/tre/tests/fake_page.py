@@ -179,6 +179,7 @@ class Records:
         self.approved_at, self.void, self.backups, self.is_suspended = {}, set(), [(-600, 1)], False
         self.backup_version = 1  # Of the CronJob.
         self.records_generation, self.is_restored, self.restores = 1, False, []
+        self.backup_active, self.cluster_id = False, "cluster-1"
         self.differs, self.changing, self.facts_asked, self.is_changing = False, 0, 0, False
 
     def state_and_word(self, run):
@@ -223,6 +224,12 @@ class Records:
 
     def backup_notes(self):
         return {f"{begun} {generation}" for begun, generation in self.backups}
+
+    def backup_stopped(self):
+        return self.suspends_backup() and not self.backup_active
+
+    def records_cluster(self):
+        return self.cluster_id
 
     def backups_since(self, moment=0):
         """The clock of the records began 0 long before the tests."""

@@ -988,6 +988,133 @@ class LivePageTest(whole.Base):
             self.assertEqual(([run["what"] for run in airlock.exports.values() if airlock.window_until(run)], airlock.is_suspended), (["CONSTANTS"], is_suspended))
             self.assertEqual(whole.BY_HAND + live_airlock.IN_RESTORE in lines, is_suspended)
 
+    def test_an_older_dump_after_an_hourly_backup_is_not_accepted(self):
+        """An hourly backup finishes between the test's snapshot and the backup it asked for. Restoring the older one must not pass."""
+        check_name = "they are from a backup that was made now"
+
+        def hourly_then_restore(*, restores_older, seen_stopped=True, still_active=False):
+            def change(airlock):
+                real = airlock.restore
+
+                def restore(text):
+                    if text != live_airlock.RESTORE:
+                        return real(text)
+                    airlock.restores.append("restored")
+                    # Hourly backup finishes after check_restore's snapshot, then the requested backup finishes too.
+                    airlock.make_backup()
+                    older = list(airlock.backups[:-1])
+                    airlock.make_backup()
+                    newer = list(airlock.backups[:-1])
+                    chosen = older if restores_older else newer
+                    airlock.is_suspended = True
+                    if not seen_stopped:
+                        # The old database was replaced before the script polled after the backup jobs stopped.
+                        airlock.backups, airlock.cluster_id, airlock.is_restored = chosen, f"cluster-{airlock.records_generation + 1}", True
+                    else:
+                        airlock.backup_active = still_active
+                        airlock.restore_at, airlock.restoring_backups = airlock.cluster.clock + 6, chosen
+
+                airlock.restore = restore
+
+            return change
+
+        # With the final notes observed after backup jobs stop: the older dump fails, the newer passes.
+        status, lines, _ = self.check(hourly_then_restore(restores_older=True, seen_stopped=True), "--restore")
+        self.assertEqual(status, 1)
+        self.assertIn(check_name, named(lines, "FAIL "))
+
+        status, lines, _ = self.check(hourly_then_restore(restores_older=False, seen_stopped=True), "--restore")
+        self.assertEqual(but_for_the_options(status, lines), 0)
+        self.assertIn(check_name, named(lines, "ok   "))
+
+        # If the old database stops before the script sees backup jobs stopped, the older dump cannot pass: it is NOT SHOWN.
+        status, lines, _ = self.check(hourly_then_restore(restores_older=True, seen_stopped=False), "--restore")
+        self.assertEqual(status, 1)
+        self.assertNotIn(check_name, named(lines, "ok   "))
+        self.assertTrue(any(line.startswith("NOT SHOWN") and check_name in line for line in lines), lines[-12:])
+
+        # If backup jobs stay active while polling, the script already saw both notes on the old cluster, so the older dump fails.
+        status, lines, _ = self.check(hourly_then_restore(restores_older=True, seen_stopped=True, still_active=True), "--restore")
+        self.assertEqual(status, 1)
+        self.assertIn(check_name, named(lines, "FAIL "))
+
+        # Even when restoring the newer dump, if a backup job was still active when last polled, identity is NOT SHOWN.
+        status, lines, _ = self.check(hourly_then_restore(restores_older=False, seen_stopped=True, still_active=True), "--restore")
+        self.assertEqual(status, 1)
+        self.assertNotIn(check_name, named(lines, "ok   "))
+        self.assertTrue(any(line.startswith("NOT SHOWN") and check_name in line for line in lines), lines[-12:])
+
+    def test_a_delivery_verdict_of_an_interrupted_probe_is_not_lost(self):
+        """A probe prints `delivered` and loses its connection during ROLLBACK; a retry would get a refusal. The printed verdict must count."""
+        cases = (
+            ("would_deliver", "restored", (2, "delivered\n", "connection lost"), (0, "airlock: these are restored records, call airlock.recover first\n", ""),
+             "no delivery before airlock.recover was called"),
+            ("would_deliver", "recovered", (2, "delivered\n", "connection lost"), (0, "airlock: this export is void\n", ""),
+             "no delivery of the old approval before a new backup"),
+            ("would_deliver_anew", "recovered", (2, "delivered\n", "connection lost"), (0, "airlock: no recent backup\n", ""),
+             "no delivery of a new approval before a new backup"),
+            ("would_deliver", "restored", live_airlock.subprocess.TimeoutExpired(["kubectl"], 120, output=b"delivered\n"),
+             (0, "airlock: these are restored records, call airlock.recover first\n", ""), "no delivery before airlock.recover was called"),
+            ("would_deliver", "restored", (2, "deliv", "connection lost"), (0, "airlock: these are restored records, call airlock.recover first\n", ""),
+             "all checks of this section ran"),
+        )
+        for method, step, first_answer, retry_answer, expected_failure in cases:
+            with self.subTest(method=method, step=step, first=type(first_answer).__name__):
+                calls = []
+
+                def change(airlock, method=method, step=step, first_answer=first_answer, retry_answer=retry_answer, calls=calls):
+                    real = getattr(airlock, method)
+                    bound = getattr(live_airlock.Airlock, method).__get__(airlock)
+
+                    def probe(*args):
+                        if airlock.restores[-1:] != [step]:
+                            return real(*args)
+
+                        def fake_run(command, **_):
+                            calls.append(1)
+                            answer = first_answer if len(calls) == 1 else retry_answer
+                            if isinstance(answer, BaseException):
+                                raise answer
+                            return live_airlock.subprocess.CompletedProcess(command, *answer)
+
+                        with mock.patch.object(live_check.subprocess, "run", fake_run):
+                            return bound(*args)
+
+                    setattr(airlock, method, probe)
+
+                status, lines, _ = self.check(change, "--restore")
+                self.assertEqual((status, len(calls)), (1, 1))
+                self.assertTrue(any(line.startswith(f"FAIL {expected_failure}") for line in lines), lines[-15:])
+
+    def test_a_known_approval_stays_on_the_manual_list_during_a_partial_restore(self):
+        """An interrupt after airlock.export loads and before airlock.decision loads must still name the known approval on the manual list."""
+        what = "Exports of these tests can be approved still"
+        for partial_state in ("submitted", "running", "in review"):
+            with self.subTest(state=partial_state):
+                def change(airlock, partial_state=partial_state):
+                    real_manifests, real_standing = airlock.manifests, airlock.standing
+                    interrupted = []
+
+                    def manifests():
+                        if airlock.is_restored and not interrupted:
+                            interrupted.append(1)
+                            raise live_check.Signalled(15)
+                        return real_manifests()
+
+                    def standing(name):
+                        if interrupted:
+                            return False, partial_state
+                        return real_standing(name)
+
+                    airlock.manifests, airlock.standing = manifests, standing
+
+                status, lines, airlock = self.check(change, "--restore")
+                [approved_id] = [run["id"] for run in airlock.exports.values() if run["what"] == "CONSTANTS"]
+                by_hand = [line for line in lines if line.startswith(whole.BY_HAND) and what in line]
+                self.assertEqual((status, len(by_hand)), (143, 2))
+                self.assertTrue(all(approved_id in line for line in by_hand), by_hand)
+                self.assertIn(whole.BY_HAND + live_airlock.IN_RESTORE, lines)
+
     def test_nothing_is_approved_after_a_failed_check(self):
         for what in ("another image ran", "the record has another word", "the page has one statement less: the probe"):
             with self.subTest(what):
