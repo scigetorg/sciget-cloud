@@ -2197,7 +2197,7 @@ than this contract, the note says so, and the contract holds.
 
 **Unit 4a. Run: database and evidence**
 
-- The hub's `cancel_overdue`, `end_self_changed.sql` and `refuse_to_sessions` select `tre_s_`. They must cover
+- The hub's `cancel_overdue`, `end_sessions.sql` and `refuse_to_sessions` select `tre_s_`. They must cover
   `tre_r_` and `tre_w_` too, with a test that has an overdue run beside a live session.
 - `U&` must be looked for in the raw text, before literals are removed. The prototype of the second revision
   looked only outside of them, and `E'\''` hid it.
