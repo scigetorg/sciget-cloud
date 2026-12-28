@@ -449,6 +449,12 @@ def refused(what, code, answer):
     check(f"refused: {what} ({code})", status != 0 and f"ERROR:  {code}:" in output and OTHER not in output, output or "it was done")
 
 
+def ended(there, what, session):
+    """A start of the server disables the roles of all sessions, before it lets research sessions in again."""
+    status, output = there.as_session(session, "SELECT 1")
+    check(f"ended: {what}", status != 0 and "is not permitted to log in" in output, output)
+
+
 def before_the_airlock(there):
     """The state that the previous unit left: no schema, and a session that is open."""
     check("with the airlock off, nothing of it is in the TRE database",
@@ -541,7 +547,7 @@ def the_controllers_login(there):
 
 def a_session(there, early):
     """What the right to submit is, and what it is not."""
-    refused("a session from before the airlock was on may not submit", "42501", there.as_session(early, INSERT.format(PURPOSE, CODE)))
+    ended(there, "a session from before the airlock was on, whose role is in no group of it", early)
     session = there.session("alice")
     expected = [*MEMBERS_SHIPPED, f"tre_reader|{early.role}|f|t|f", f"tre_reader|{session.role}|f|t|f", f"tre_submitter|{session.role}|f|t|f"]
     check("a new session role is a member of both groups, and the broker may give the second and not use it",
@@ -753,7 +759,8 @@ def restarted(there, session):
     there.turn(there.on)
     check("after a restart the submission still waits, the budget is still used up and the last reset is the same",
           state() == before and before[1] == 0 and "CODE-MARKER" in before[0], (before, state()))  # fmt: skip
-    refused("and the next insert", "2200H", there.as_session(session, INSERT.format(PURPOSE, "x")))
+    ended(there, "the session that submitted", session)
+    refused("the next insert, of a new session", "2200H", there.as_session(there.session("alice"), INSERT.format(PURPOSE, "x")))
     there.psql("TRUNCATE airlock.submission; SELECT setval('airlock.submission_budget_seq', 1, false)")
 
 
@@ -992,6 +999,8 @@ def outages(there, sessions):
     docker("stop", there.tre.name)
     time.sleep(2)
     there.serve()
+    ended(there, "each session, by a restart of the TRE database", sessions["dave"])
+    sessions.update({user: there.session(user) for user in USERS})
     submit(there, sessions["dave"], "SELECT 'restart'")
     check("also after a restart of the TRE database", all_taken(there) and there.exports("s.requester = 'dave'")[-1][3] == "SELECT 'restart'", there.log())
 
@@ -1097,11 +1106,11 @@ def turned_off_and_on(there):
         check(f"{when}: nobody is a member of a group of the airlock or can give one, and tre_airlock is in none", found == [], found)
         status, output = there.as_controller("SELECT 1")
         check(f"{when}: the controller is refused", status != 0 and "pg_hba.conf rejects connection" in output, output)
-        refused(f"{when}: a submission from a session that had the right", "42501", there.as_session(session, INSERT.format(PURPOSE, CODE)))
-        status, output = there.as_session(session, "SELECT count(*) > 0 FROM cdm.person")
-        check(f"{when}: which still reads the data", (status, output) == (0, "t"), output)
-    late = there.session("bob")
-    refused("off: a submission from a new session", "42501", there.as_session(late, INSERT.format(PURPOSE, CODE)))
+        ended(there, f"{when}: a session that had the right to submit", session)
+        late = there.session("bob")
+        refused(f"{when}: a submission from a new session", "42501", there.as_session(late, INSERT.format(PURPOSE, CODE)))
+        status, output = there.as_session(late, "SELECT count(*) > 0 FROM cdm.person")
+        check(f"{when}: which reads the data", (status, output) == (0, "t"), output)
     check("off: the records are as before", there.airlock.psql("SELECT count(*) FROM airlock.export") == records)
 
     # With the roles and the schema that stayed.
@@ -1111,7 +1120,7 @@ def turned_off_and_on(there):
     status, output = there.as_controller("SELECT count(*) FROM airlock.submission")
     check("on again: the controller logs in and reads", (status, output) == (0, "0"), output)
     for person, earlier in (("alice", session), ("bob", late)):
-        refused(f"on again: a submission from the earlier session of {person}", "42501", there.as_session(earlier, INSERT.format(PURPOSE, CODE)))
+        ended(there, f"on again: the earlier session of {person}", earlier)
     submit(there, there.session("carol"))
     check("on again: one from a session that starts now waits", there.waiting() == 1)
     # A restored database can have the schema without the roles, or the roles without the schema.
