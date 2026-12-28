@@ -1348,6 +1348,77 @@ def a_run_whose_roles_a_controller_closed():
         ends_with(what, export, "data-changed", changed)
 
 
+# What server.sh puts there when research logins may come, and takes away before it ends them all.
+DOOR = pathlib.Path("/var/run/postgresql/pg_hba_sessions.conf")
+
+
+def grows_the_catalogs(connection, pod):
+    """Rolled back each time, as somebody would who hides it, until server.sh ends every session and every run. `pod`: one of these."""
+    with contextlib.suppress(psycopg2.OperationalError, psycopg2.InterfaceError):
+        rows("SELECT length(set_config('search_path', (SELECT string_agg(md5(n::text), '') FROM generate_series(1, 120000) AS n), false))", connection=connection)
+        until = time.monotonic() + WAIT
+        while pod.left()[0] == "open" and time.monotonic() < until:
+            rows("BEGIN;" + "ALTER ROLE CURRENT_USER SET search_path FROM CURRENT;" * 10 + "ROLLBACK", connection=connection)
+    if not base.later(lambda: pod.left()[:2] == ("closed", "closed")):
+        raise safe.Failed("the shared catalogs grew, and nobody closed the roles of the run")
+
+
+def a_cleanup_of_the_shared_catalogs():
+    """It ends every session and every run, by the real server.sh, and here one of the runs has caused it."""
+    exports, cluster = [submit() for _ in range(3)], Cluster()
+    with at_work(cluster) as (controller, _):
+        passes(controller)
+        grower, careless, writer = pods = [cluster.launch(export).starts() for export in exports]
+        # The collector of the third is in the middle of its transaction.
+        for pod in (careless, writer):
+            pod.ends("run", 0)
+            pod.state("collect", running={})
+        with contextlib.closing(writer.write()) as collecting, contextlib.closing(grower.read()) as growing:
+            rows(f"BEGIN; INSERT INTO airlock.collection (pod_uid, files) VALUES ('{writer.pod}', 1); INSERT INTO airlock.output (name, content) VALUES ('counts.csv', 'x')", connection=collecting)
+            grows_the_catalogs(growing, grower)
+            check("a cleanup of the shared catalogs ends the run that made them grow", growing.closed or base.error(lambda: rows("SELECT 1", connection=growing)) is not None)
+            check("and the collector of another one, before its commit", base.error(lambda: rows("COMMIT", connection=collecting)) is not None)
+        check("the roles of all three are closed", all(pod.left()[:2] == ("closed", "closed") for pod in pods), [pod.left() for pod in pods])
+        check("research logins are let in again", base.later(DOOR.exists))
+        passes(controller)
+        check("nothing is judged while the pods run on", [state(export)[0] for export in exports] == ["running"] * 3, [state(export) for export in exports])
+        # The program of the second one took no notice and ended well.
+        for pod in (careless, writer):
+            base.not_let_in("the collector after a cleanup", f'role "{pod.writer}" is not permitted to log in', pod.write)
+            pod.ends("collect", 2)
+        grower.ends("run", 2)
+        passes(controller, 3)
+        for what, export in zip(("the run that made the catalogs grow", "one whose program ended well after that", "one whose collector was at work"), exports):
+            ends_with(what, export, "system", CUT)
+            cleaned_up(what, cluster, export, 1, 0)
+
+        # Now somebody holds a lock on one of the catalogs, so no try of the cleanup succeeds and nobody is let in.
+        collected = submit()
+        passes(controller)
+        pod = cluster.launch(collected).whole()
+        with contextlib.closing(base.superuser("/var/run/postgresql", "tre")) as holder, contextlib.closing(base.superuser("/var/run/postgresql", "tre")) as growing:
+            rows("BEGIN; LOCK TABLE pg_shdescription IN SHARE UPDATE EXCLUSIVE MODE", connection=holder)
+            grows_the_catalogs(growing, pod)
+            passes(controller)
+            waits_for_review("a run that was collected before the cleanup", collected)
+            cleaned_up("and it", cluster, collected)
+            meanwhile = submit()
+            passes(controller)
+            pod = cluster.launch(meanwhile)
+            check("the controller works on during a cleanup, and research logins are shut out", state(meanwhile)[0] == "running" and not DOOR.exists(), state(meanwhile))
+            base.not_let_in("the launcher during a cleanup", "pg_hba.conf rejects connection", pod.read)
+            pod.ends("run", 2)
+            passes(controller)
+            ends_with("a run that begins during a cleanup", meanwhile, "system", "nothing was collected")
+            cleaned_up("and it", cluster, meanwhile, 0, 0)
+        check("when that transaction has ended, they are let in again", base.later(DOOR.exists))
+        export = submit()
+        passes(controller)
+        cluster.launch(export).whole()
+        passes(controller)
+        waits_for_review("the next run", export)
+
+
 def the_collector():
     """Around its COMMIT, and with a status that the API shows late or in time."""
     export = submit()
@@ -1719,7 +1790,8 @@ def nothing_is_told():
 PARTS = {
     "ends": (a_good_run, what_the_check_finds, a_lost_reply, refused_by_the_records, the_time_for_evidence, reasons, what_ran),
     "outages": (without_an_answer, turns, waiting, the_sweep_of_jobs, draining),
-    "handoffs": (a_lost_lock, a_run_that_begins_during_a_sweep, a_late_request, a_job_that_arrives_after_it_was_not_found, a_run_whose_roles_a_controller_closed, the_collector, after_a_crash),
+    "handoffs": (a_lost_lock, a_run_that_begins_during_a_sweep, a_late_request, a_job_that_arrives_after_it_was_not_found, a_run_whose_roles_a_controller_closed,
+                 a_cleanup_of_the_shared_catalogs, the_collector, after_a_crash),
     "killed": (killed,), "unanswered": (unanswered,), "lost": (lost,), "lock": (lock,),
 }  # fmt: skip
 
