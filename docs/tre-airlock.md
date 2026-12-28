@@ -412,8 +412,9 @@ is closed, and in none of them does the export go on:
   code, and the Job is deleted with it. Only if the collection had committed as well is it a run like any other;
 - **the same, and the controller stops between the close and the end of the export:** the next one finds a Job like any
   other and waits for its end or its deadline. Nothing needs to remember that there was no Job before: **a reader role that is
-  closed or gone before the deadline of the reservation was closed by a controller.** So without a collection the export ends with `system`,
-  whatever the program did when it lost its database, and whatever else happened after that.
+  closed or gone before the deadline of the reservation was closed by a controller or by the database**, which
+  [closes the roles of every run](#database-roles) at each start and when its shared catalogs have grown. So without a collection
+  the export ends with `system`, whatever the program did when it lost its database, and whatever else happened after that.
 
 **If the controller stops right after the first answer, before a role is closed,** the next one looks by itself: if the Job is
 there now, with open roles, the run goes on like any other. If not, it closes the roles as above.
@@ -462,6 +463,13 @@ holds all the time, because the controller has to end runs then too. The line fo
 while [it cleans up](tre-hub.md#what-a-session-can-write-to-the-data-volume), so neither role of a run can log in then.
 The writer runs no submitted code, but it is no trusted login either: what it collects came from that code, and with
 its login gone nothing is collected of a run that lost its database.
+
+**A cleanup ends every run,** as it ends every session: it ends the connections of both roles and disables them, whichever
+of them made the catalogs grow. It comes with each start of the database, and when the catalogs have grown by 64 MiB. The controller does
+nothing about it at that moment. When the pod has ended, it finds the reader closed. A run that had not collected then ends with
+`system`, also when its program took no notice and ended well: its collector cannot log in. A program that goes on
+without the database ends at the time limit of its pod at the latest. A run that had collected goes on to its end like any other, but a
+restart between its marks is in its evidence, which then fails. An export that waits goes on waiting until runs can log in.
 
 **Each of the two
 trusted logins, the hub's broker and `tre_airlock`, administers its own groups and the roles that it
@@ -1424,7 +1432,7 @@ Then it does this, in this order, because each step makes the next one trustwort
 | what ran is not what was reserved, see below | `system`, and the detail names the field, never a value |
 | the evidence cannot be read, is not complete, or has something that is not supported | `evidence` |
 
-**The first two lines come first because the controller ended that run**, so no other reason is known to be true. A program
+**The first two lines come first because the controller or the [database](#database-roles) ended that run**, so no other reason is known to be true. A program
 that lost its database may wait until its pod reaches the time limit, and a load may be opened meanwhile, but neither is why
 the run has no result. **From the deadline of the reservation on they say nothing:** the reaper closes every role then, so a
 closed one is the normal case, and the other lines decide. A row in `collection` is there only when the run was over
@@ -1522,8 +1530,9 @@ with `system`. The same is done with a sweep that has something to do: the expor
 before it deleted the Job and the outputs. All of this was seen with a stand-in for Kubernetes. In k3s the controller is stopped during the finish only.
 
 **When something else is down,** nothing starts and nothing is released that needs it. Without the
-controller, a pod ends at its deadline and its roles expire. A restart of the TRE database ends the
-evidence, so running exports fail. Without the Kubernetes API a finished run is held, and fails if its
+controller, a pod ends at its deadline and its roles expire. A restart of the TRE database ends every run, so
+running exports fail: with `system`, or with `evidence` if the outputs had been collected before. Those that wait start when the
+database lets runs in again. Without the Kubernetes API a finished run is held, and fails if its
 deadline passes first. Without the airlock's database the page shows an error, and without the hub no
 page works, because no login can be checked.
 
@@ -1879,7 +1888,7 @@ database, and what a test says about the page waits for that unit. The parts tha
 16. A program that runs too long ends with `time-limit`, its role cannot log in, and its last
     statement has ended within two minutes.
 17. A load is opened during a run: the export fails with `data-changed`. Until the load is sealed
-    nothing starts, and afterwards `tre_owner` cannot log in.
+    nothing starts, and afterwards `tre_owner` cannot log in. What waited runs then. The restart that seals it ends both sessions.
 18. The newest backup, restored as under [Restore](#restore): same manifests, no delivery before
     `recover` and a new backup, and none of an old approval ever.
 19. [Turn off](#turn-off) during a run: no pod is left before the policies of the run go, and a pod started by
@@ -1925,7 +1934,11 @@ existing volumes when their pods restart, before any client connects.
 page may not answer at all, or with 503. **Its restart ends every login on the page**: a link then leads to the login, and a form that was open before
 is refused with 403, and nothing of it is kept. Everybody opens `/exports` and logs in again. A reviewer opens the export from the review list again, which
 makes a new view, and fills the form in there. A requester opens their export again, and downloads from there. When an answer did not come, look first
-at what the page says of the export: the decision can be on record. The hub, the controller, the TRE database and the sessions go on.
+at what the page says of the export: the decision can be on record. The hub goes on.
+
+**The same version brings the [cleanup of the shared catalogs](tre-hub.md#what-a-session-can-write-to-the-data-volume), so its sync
+restarts the TRE database and the controller too.** That ends all research sessions, and every run. So choose a time without sessions,
+and tell the researchers [what it costs](tre-hub.md#what-a-restart-costs-a-researcher). Exports that wait start after it.
 
 | Unit | Brings | Verified by | After it |
 |---|---|---|---|
@@ -1972,7 +1985,8 @@ that first.**
    # remove appAutoSync.tre and sync apps
    ```
 
-3. Sync `tre`. **The hub and the TRE database restart**, so choose a time without sessions.
+3. Sync `tre`. **The hub and the TRE database restart**, so choose a time without sessions. The restart
+   [ends them all](tre-hub.md#what-a-restart-costs-a-researcher), and so does the one in step 4.
 4. If a load is open, close it, see [Load data](#load-data). A test fixture that this start created is sealed
    already only if there was no other table or view in `cdm` and `vocab` and no load was open. Until the newest
    generation is sealed, no export starts. If the data may have changed since an older seal, open and close a
@@ -2055,7 +2069,8 @@ by someone who may create pods there: the pod of a run is refused by the quota o
 
 ### Load data
 
-Announce it: the database restarts, which ends the connections of all sessions. With the airlock on, a load as
+Announce it: the database restarts, which [ends all research sessions](tre-hub.md#what-a-restart-costs-a-researcher) and all
+runs. With the airlock on, a load as
 in the hub's guide has one command before it and two after it. A load can be open already, as after the first
 turning on. Then the first command prints its number, and the second one is left out:
 
@@ -2132,6 +2147,7 @@ kubectl -n tre-airlock rollout restart statefulset/airlock-postgres \
 kubectl -n tre-data rollout restart statefulset/tre-postgres  # postgres-airlock-password
 ```
 
+The restart of the TRE database [ends all research sessions](tre-hub.md#what-a-restart-costs-a-researcher) and all runs.
 The hub restarts itself for `airlock-api-token`. The next backup reads its new password.
 
 ### Size the volumes
@@ -2213,12 +2229,13 @@ than this contract, the note says so, and the contract holds.
   addresses that are compared must be those that the reading of the log got.
 - If the first reading of the pod finds none, or `collect` ended, the log must not be read for it.
 - A change of the permitted class restarts the TRE database. Runs that are reserved then must fail, and the
-  controller must read the class again before each reservation.
+  controller must read the class again before each reservation. It must also see that the database lets runs in, which
+  it does not during the cleanup with which each start begins.
 - When the reply to `finish` or `fail` is lost, the controller must read the result again before it cleans up.
   If the export is still `running`, it goes on from the inputs that are still there.
 - The API server writes `"items": null` for an empty list of which only the metadata was asked for (seen with 1.30.14
   and 1.37.4). That is no Job, and not an error. Anywhere else a `null` is no answer.
-- An execution whose reader role is closed before its deadline, and which collected nothing, was ended by a controller.
+- An execution whose reader role is closed before its deadline, and which collected nothing, was ended by a controller or by the database.
   Its reason is `system`, and never `code-failed`, `time-limit` or `data-changed`. From the deadline on, a closed role says nothing.
 - The sweep deletes every Job in `tre-run` that belongs to no `running` execution, whatever its name is. It lists the
   Jobs before it reads the records, so a Job of a later reservation is not in its list.

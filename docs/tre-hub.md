@@ -927,7 +927,8 @@ disables their roles. The desktop stays open, without the database. To get acces
 researcher stops the session in the hub and starts it again, which makes a new role and a
 new desktop. Files in the workspace stay. Lost are the running queries, and with the old
 desktop everything that is not saved: documents, what R or Python hold in memory, and jobs
-that run there.
+that run there. With the airlock on, every export that is running fails too, and the researcher
+submits it again from the new session. One that waits runs after the restart.
 
 So tell the researchers before a planned restart to save their work to the workspace. After
 an unplanned one, they can still save it, as long as they do so before they stop the session.
@@ -1380,8 +1381,8 @@ tre_psql -c "SELECT * FROM airlock.dataset ORDER BY generation DESC LIMIT 1"   #
 ```
 
 A load can be open already, as after the airlock was turned on. Then the first command
-prints its number, and you leave the second one out. The restart ends the connections of
-all sessions, so announce it. It is needed: closing the load stops new logins, and only the
+prints its number, and you leave the second one out. The restart
+[ends all research sessions](#what-a-restart-costs-a-researcher), so announce it. It is needed: closing the load stops new logins, and only the
 restart ends those that are there. The restart then seals the load with the class in
 `tre.dataClassification`. A test fixture that the database makes itself is sealed already
 only if no load was open and `cdm` and `vocab` had no other table or view. Otherwise you close the load.
@@ -1434,7 +1435,8 @@ session image, and of anything that changes the cluster's network:
    The script first reads whether everything is as these tests need it. **If not, it changes nothing, runs no other check
    either, and says what is wrong.** It then submits programs as both, which are the live tests 2, 4 to 8 and 14 to 17 of
    [the airlock](tre-airlock.md#live-tests). **It deletes pods of the airlock, drains the node of one run
-   and restarts the TRE database**, which ends the connections of all sessions. The data must be synthetic. It needs
+   and restarts the TRE database**, which [ends all research sessions](#what-a-restart-costs-a-researcher), also those of the
+   two users. The data must be synthetic. It needs
    9 of the 10 exports that the first user has in 24 hours and 9 of those of the second, a sealed load, and about
    `airlock.run.maxSeconds` and 20 minutes. Nobody else may submit meanwhile. Three of its checks need something
    of the cluster: Loki in `monitoring`, a run on the node of one of the two sessions, and a run on another node than the
@@ -1451,7 +1453,8 @@ session image, and of anything that changes the cluster's network:
    the next one, **each time for up to an hour**. Near its end **it asks you to log the third person out** of the hub in their
    browser, and waits up to an hour more for it. No limit is for all of this together.
 6. On an installation of its own only, whose state is synthetic and disposable, add `--turn-off` too, for live test
-   19. The second user then needs all 10 exports. **You make each change of the values and each sync** of
+   19. The second user then needs all 10 exports. The test begins when you have stopped the session of the second user and started it
+   again, because the restart before has ended it. The script asks for that too. **You make each change of the values and each sync** of
    [Turn off](tre-airlock.md#turn-off) and then of [Turn on](tre-airlock.md#turn-on), when the script asks for it. The script changes no value. It starts a run,
    waits up to an hour for each sync, and checks after the first one that the airlock is drained as `DRAINED` says, with
    the policies of the run still there. After a failure in that step it does not ask for the second one. After the

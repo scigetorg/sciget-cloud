@@ -166,7 +166,7 @@ def not_as_reserved(reserved, databases, job, pods, claim, collection, outputs):
 
 
 def reason_of(pod, too_long, same_data, late, cut, claim, collection, difference, refusal):
-    """(reason, detail) of the first line of the contract's table that fits, or None. `cut`: how a controller ended the run before it was over, or None."""
+    """(reason, detail) of the first line of the contract's table that fits, or None. `cut`: how a controller or the database ended the run before it was over, or None."""
     pod = pod or {}
     # First: what the run did after that says nothing about it. Past the deadline the reaper closes every role, so that a role is closed means nothing then.
     if cut and not collection and not late:
@@ -344,8 +344,9 @@ class Executions:
         """Each step makes the next one trustworthy, see the contract.
 
         `missing`: there was no Job when this began. One that is there now came too late: its roles were closed under it.
-        A reader that was closed before is what a controller leaves that stopped after this step, here or in an earlier pass. Without
-        one it is the same, if there is anything else of a run. If not, the controller stopped before it made the roles.
+        A reader that was closed before is what a controller leaves that stopped after this step, here or in an earlier pass, and what the
+        database leaves that has cleaned up its shared catalogs. Without one it is the same, if there is anything else of a run. If not, the
+        controller stopped before it made the roles.
         """
         closed, reader = self._close(execution, tre)
         if not closed:
