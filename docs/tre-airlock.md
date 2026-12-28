@@ -468,13 +468,15 @@ its login gone nothing is collected of a run that lost its database.
 and then disables the roles one by one, whichever of them made the catalogs grow. It comes with each start of the database, and when the
 catalogs have grown by 64 MiB. The controller does nothing about it at that moment, and looks when the pod has ended:
 
-- **A run that had not collected fails, with `system` or with `code-failed`.** It is `system` when the controller finds the reader
-  closed, also when the program took no notice and ended well: its collector cannot log in. It can be `code-failed` when the program
-  failed because it lost its connection, and the controller looked before the cleanup had disabled the reader. In both cases no
-  output leaves, and the requester submits again. A program that goes on without the database ends at the time limit of its pod at the latest.
+- **A run that had not collected fails, usually with `system` or `code-failed`.** Before the reservation deadline it is `system` when the
+  controller finds the reader closed, also when the program took no notice and ended well: its collector cannot log in. It can be
+  `code-failed` when the program failed because it lost its connection, and the controller looked before the cleanup had disabled the
+  reader. `time-limit` and `data-changed` come before `code-failed`, and after that deadline they also come first when the reader is
+  closed: the [table of reasons](#the-controller) has the order. Whatever the reason, no output leaves, and the requester submits again.
+  A program that goes on without the database ends at the time limit of its pod at the latest.
 - **A run that had collected goes on to its end like any other.** But a restart before the controller has read its evidence is a
-  restart between its marks, and the evidence then fails. Once the controller has read the evidence and the outputs, it needs
-  the TRE database for nothing more, and the export goes on to the check and to review.
+  restart between its marks, and the evidence then fails. Once the controller has read the evidence and the outputs, a restart
+  does not by itself stop the export from finishing. It goes to review only if the remaining checks pass.
 - **An export that waits goes on waiting** until runs can log in.
 
 **Each of the two
@@ -1537,8 +1539,9 @@ before it deleted the Job and the outputs. All of this was seen with a stand-in 
 
 **When something else is down,** nothing starts and nothing is released that needs it. Without the
 controller, a pod ends at its deadline and its roles expire. A restart of the TRE database [ends the
-runs that still need it](#database-roles). Their exports fail: with `system` or `code-failed`, or with `evidence` if the outputs had been
-collected before. An export whose evidence and outputs have been read goes on to the check and to review. Those that wait start when the
+runs that still need it](#database-roles). Their exports fail, usually with `system` or `code-failed`, or with `evidence` if the outputs had
+been collected before. The [table of reasons](#the-controller) has their order. A restart after the evidence and the outputs have been read does
+not by itself stop an export from finishing, and it goes to review only if the remaining checks pass. Those that wait start when the
 database lets runs in again. Without the Kubernetes API a finished run is held, and fails if its
 deadline passes first. Without the airlock's database the page shows an error, and without the hub no
 page works, because no login can be checked.

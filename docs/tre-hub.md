@@ -968,9 +968,10 @@ researcher stops the session in the hub and starts it again, which makes a new r
 new desktop. Files in the workspace stay. Lost are the running queries, and with the old
 desktop everything that is not saved: documents, what R or Python hold in memory, and jobs
 that run there. With the airlock on, a run that still reads the database ends too. Its export fails,
-as `system`, `code-failed` or `evidence`, and the researcher submits it again from the new session. An
-export whose run and log have been read by then goes on to the check and to review, so look at its
-state on the page first. One that waits runs after the restart.
+usually as `system`, `code-failed` or `evidence`, and the researcher submits it again from the new session.
+[The airlock](tre-airlock.md#the-controller) has all reasons and their order. A restart after the controller
+has read the evidence and the outputs does not by itself stop an export from finishing, and it goes to review
+only if the remaining checks pass. So look at its state on the page first. One that waits runs after the restart.
 
 So tell the researchers before a planned restart to save their work to the workspace. After
 an unplanned one, they can still save it, as long as they do so before they stop the session.
