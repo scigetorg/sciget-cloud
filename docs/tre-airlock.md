@@ -960,7 +960,7 @@ that fits decides.
 | `failed` | there is a failure | nothing |
 | `withdrawn` | it was approved and then rejected | nothing |
 | `rejected` | it was rejected | nothing |
-| `released` | there is a delivery | while the window is open: further downloads, or a rejection |
+| `released` | there is a delivery | further downloads while the window is open, or a rejection until it ends |
 | `expired` | the time for the review passed without a decision, or the time for downloads without a download | nothing |
 | `void` | the records were recovered after it was taken in | nothing |
 | `approved` | it was approved | a delivery, or a rejection |
@@ -970,8 +970,8 @@ that fits decides.
 
 - **The window** of an approval is open from the time of the approval on, while there is no rejection, no recovery came after the
   export, and the time for downloads is not over. A download needs the window and
-  [more](#operations). A rejection needs only that the window has not ended, so **a withdrawal never waits for a
-  backup or anything else.**
+  [more](#operations). A rejection is possible until the window ends, also before the time of the approval, when the window is
+  not open yet. So **a withdrawal never waits for a backup or anything else.**
 - **Each window has two ends, and both are checked.** When the clock of the database went back behind the bundle, no approval is
   taken, and behind the approval, no file is delivered or listed. A rejection is taken all the same.
 - For an export from before a recovery, time stands still at the recovery. So an approval that was
@@ -1586,8 +1586,8 @@ Purpose, code, outputs, their names and the texts of reviewers are only inside a
 5. every statement in its order, with rows, returned expressions and tables;
 6. every output, and its hash;
 7. the line "No automated review";
-8. the form, with what the state allows: approve and reject while `in review`, reject while the window is open,
-   and nothing otherwise. A view that carries a decision has no form. Where a rejection is still possible, it
+8. the form, with what the state allows: approve and reject while `in review`; after an approval, reject until the
+   [window](#states) ends, also before the time of the approval, when it is not open yet; and nothing otherwise. A view that carries a decision has no form. Where a rejection is still possible, it
    has a button that opens a new view.
 
 Parts 2 to 7 are the reviewed part, which the view's hash covers. Parts 1 and 8 change with time and
@@ -1911,8 +1911,10 @@ unit. With it on, moving from one unit to the next is a sync: the bootstraps bri
 existing volumes when their pods restart, before any client connects.
 
 **The sync to unit 7 restarts two pods: the airlock Postgres and the page.** Choose a time without reviews. Until both are back, the
-page answers 503 or not at all. **Its restart ends every login on the page**: everybody logs in again, and a reviewer opens a new view of what
-they were reading. The hub, the controller, the TRE database and the sessions go on.
+page may not answer at all, or with 503. **Its restart ends every login on the page**: a link then leads to the login, and a form that was open before
+is refused with 403, and nothing of it is kept. Everybody opens `/exports` and logs in again. A reviewer opens the export from the review list again, which
+makes a new view, and fills the form in there. A requester opens their export again, and downloads from there. When an answer did not come, look first
+at what the page says of the export: the decision can be on record. The hub, the controller, the TRE database and the sessions go on.
 
 | Unit | Brings | Verified by | After it |
 |---|---|---|---|

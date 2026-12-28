@@ -1196,7 +1196,7 @@ session image, and of anything that changes the cluster's network:
    last test. You make a backup and do each step of [Restore](tre-airlock.md#restore), in three parts, when the script asks for it. Between them
    the script reads in the records that they are from the backup that you just made, that the manifests are the same and the approval is there, and that
    nothing of this approval can be delivered: not before
-   `airlock.recover`, not after it, and not after a new backup. A new approval has to wait for that backup, and is good after it. For all of this it asks
+   `airlock.recover`, not after it, and not after a new backup. A new approval can be given before that backup, but a delivery under it has to wait for the backup, and works after it. For all of this it asks
    the database, in transactions that it takes back, because the page is away or has forgotten the logins.
 
 **With the airlock on, exit status 0 needs `--airlock`, `--page`, `--turn-off` and `--restore`.** The last two are only for an installation of its own
@@ -1362,15 +1362,26 @@ had reached. After `airlock.recover` no approval from before counts, and its ste
 
    Look again after a minute: a request of the script can still have been on its way.
 
-2. List the exports of the script that are approved, or that can still be:
+2. List the exports that can be those of the script, and that are approved or can still be:
 
    ```bash
-   airlock_psql -c "SELECT s.id, s.requester, s.state, s.may_withdraw FROM airlock.export_state s JOIN airlock.export e USING (id)
-     WHERE (s.may_withdraw OR s.state = 'in review') AND position('tre-live-check-'::bytea IN e.code) > 0"
+   airlock_psql -c "SELECT s.id, s.requester, e.submitted_at, s.state, s.may_withdraw FROM airlock.export_state s JOIN airlock.export e USING (id)
+     WHERE (s.may_withdraw OR s.state = 'in review') AND e.purpose = 'A live test of the airlock'
+     AND convert_from(e.code, 'UTF8') ~ '(?n)^(-- |MARKER, KEY = .)tre-live-check-[0-9a-f]{16}'"
    ```
 
-   **Each of them has to be rejected**: a reviewer who is not its requester opens it on the page and rejects it. Those in review as well: a rejection also keeps out an
-   approval that is still on its way. Then list them again, until there is no row.
+   **A row is only a candidate**, because a researcher can write the same text. An export is one of the script only if all of these hold:
+
+   - its requester is one of the two users whose sessions the run was given;
+   - it was submitted (`submitted_at`) while that run went on, and this user says that they submitted nothing themselves in that time;
+   - its purpose is `A live test of the airlock`, and nothing else;
+   - its code has the marker, `tre-live-check-` and 16 hexadecimal digits, in its one place. With `psql`, the first line is `-- ` and the marker, and nothing else. With
+     `python3`, the first line is `import errno`, and the fourth is `MARKER, KEY = `, the marker in double quotes, a comma and a number.
+
+   The query shows the first two, and the page the purpose and the whole code. **Do not reject an export for which one of them does not hold.** It is somebody's own, and is reviewed as any other.
+
+   **Each export of the script has to be rejected**: a reviewer who is not its requester opens it on the page, compares its id, purpose and code, and rejects it. Those in review as well: a
+   rejection also keeps out an approval that is still on its way. Then list them again, until no export of the script is there.
 
 The sweep of the network tries TCP on each port that a Service with a ready
 endpoint, a ready pod or a node declares. A program that listens on a port that
