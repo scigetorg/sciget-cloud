@@ -38,7 +38,17 @@ COOKIE = "__Host-service-tre-airlock"
 ROLES = ("requester", "reviewer", "reviewer2")
 FORM = "application/x-www-form-urlencoded"
 # What a requester must not get, by its form alone: (what it is, how to find it in an answer, with its markup and its headers).
-FORMS = (("a hash", "[0-9a-f]{40}"), ("a time of day", r"\d\d:\d\d"), ("the name of a file", r"\.(?:csv|json|txt)"), ("a size", r"\d ?(?:byte|[kM]i?B)"), ("an exit status", r"exit|status \d"))
+FORMS = (("a hash", "[0-9a-fA-F]{40}"), ("a time of day", r"\d\d:\d\d"), ("the name of a file", r"\.(?:csv|json|txt)"), ("a size", r"\d ?(?:byte|[kM]i?B)"), ("an exit status", r"exit|status \d"))
+IMF_DATE = r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d\d (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d\d:\d\d:\d\d GMT"
+# States, verdicts, rejection words and failure words that must never appear in a 403 or 404 refusal.
+REFUSAL_WORDS = re.compile(
+    r"(?<![A-Za-z0-9-])(?:"
+    r"submitted|running|in progress|in review|approved|released|rejected|withdrawn|failed|expired|void|"
+    r"approve|reject|withdraw|"
+    r"small-cells|dates|identifiers|too-many-rows|purpose-unclear|ask-the-reviewer|"
+    r"code-failed|time-limit|small-count|data-changed|code|files|form|columns|values|evidence|system"
+    r")(?![A-Za-z0-9-])", re.I,
+)
 # docs/tre-airlock.md, "What the requester sees". Test 10 needs a look at each of these.
 SITUATIONS = {
     "an export of this hour does not exist": "hidden",
@@ -70,7 +80,7 @@ OF_A_FILE = {
 }
 DISPOSITION = "Content-Disposition: "
 
-# `headers`: the lines of all of them but the time of the answer. `body`: the bytes as they arrived.
+# `headers`: the lines of all headers as they arrived. `body`: the bytes as they arrived.
 Answer = collections.namedtuple("Answer", "status location text headers body", defaults=["", b""])
 # What these tests approved. `files`: {number: (name, content)}. `until`: when the downloads end, as the page writes it. `begins`: when its requester can see it, in time.monotonic.
 Release = collections.namedtuple("Release", "role files until begins")
@@ -83,7 +93,7 @@ def disposition_of(name):
 def answer_of(status, headers, body):
     """`headers`: the pairs that came."""
     return Answer(status, next((value for name, value in headers if name.lower() == "location"), None), body.decode(errors="replace"),
-                  "\n".join(f"{name}: {value}" for name, value in headers if name.lower() != "date"), body)  # fmt: skip
+                  "\n".join(f"{name}: {value}" for name, value in headers), body)  # fmt: skip
 
 
 
@@ -99,10 +109,15 @@ def forms_of(text):
 
 
 def content_in(content, text):
-    """Whether a text has this output, whatever stands between its words: a line break, a comma, or the marker of one. Or as base64 or in hex."""
+    """Whether a text has this output, whatever stands between its words: a line break, a comma, or the marker of one. Or as base64, in hex, or as its SHA-256."""
     words = re.findall(r"\w+", content.decode(errors="replace"))
-    found = len(words) > 1 and re.search(rf"(?<!\w){r'\W+'.join(map(re.escape, words))}(?!\w)", text)
-    return bool(found) or bool(content) and any(each.rstrip("=") in text for each in (base64.b64encode(content).decode(), content.hex()))
+    if len(words) > 1 and re.search(rf"(?<!\w){r'\W+'.join(map(re.escape, words))}(?!\w)", text):
+        return True
+    digest = hashlib.sha256(content).digest()
+    lower = text.lower()
+    if digest.hex() in lower or base64.b64encode(digest).decode().rstrip("=") in text:
+        return True
+    return bool(content) and (base64.b64encode(content).decode().rstrip("=") in text or content.hex() in lower)
 
 
 class Visitor(live_check.Outside):
@@ -176,6 +191,33 @@ def tokens_in(text):
     return re.findall(r'<input(?=[^>]* name="token")[^>]* value="([^"]*)', text)
 
 
+def detail_of(text):
+    """(export, day, state, word) from the definition list of an export's detail page, or None."""
+    page = Document(text)
+    keys = [key for key, _ in page.definitions]
+    if len(keys) != len(set(keys)) or not {"Export", "Received (UTC)", "State"} <= set(keys) or set(keys) - {"Export", "Received (UTC)", "State", "Why"}:
+        return None
+    fields = dict(page.definitions)
+    if any(value is None for value in fields.values()):
+        return None
+    state = fields["State"].partition(":")[0]
+    word = fields["Why"].partition(":")[0] if "Why" in fields else None
+    return fields["Export"], fields["Received (UTC)"], state, word
+
+
+def is_plain_refusal(text, export_id):
+    """Whether a 404 refusal body reveals nothing about the export: no state or reason word, no export id, and no extra content beyond a plain 404 page."""
+    if any(export_id in form or REFUSAL_WORDS.search(form) for form in forms_of(text)):
+        return False
+    if not text.strip():
+        return True
+    try:
+        page = Document(text)
+    except AssertionError:
+        return False
+    return set(page.sections) == {""} and not page.definitions and not page.tables and bool(re.fullmatch(r"(?:\s*(?:404(?:\s+Not\s+Found)?|Not\s+Found))*", page.sections[""], re.I))
+
+
 def situation(fact):
     found, state = seen(fact), fact["state"]
     if found and found[1] != "in progress":
@@ -203,6 +245,8 @@ class People:
         self.approvable, self.unanswered, self.digests = {}, [], {}
         self.tokens = {}  # {role: the form token of this login}
         self.began, self.sent, self.ended = None, collections.Counter(), False  # The requests with a login: when the first one began, and how many there were.
+        # Unauthenticated requests of this run: the marker before the first login request, and those of check_page (HTTPS and plain HTTP).
+        self.start_sign, self.unauth, self.unauth_http = None, collections.Counter(), collections.Counter()
 
     def __getitem__(self, role):
         return self.visitors[role]
@@ -284,6 +328,14 @@ class People:
         """Whether these are the people that the tests need. Changes nothing."""
         said, settings = live_airlock.Said(report), airlock.page_settings()
         self.airlock, self.report = airlock, said
+        # Mark the start of this run in the logs before sending any login, after confirming the host.
+        self.may_send()
+        start_path = f"/live-check-{secrets.token_hex(8)}"
+        try:
+            status, _ = live_check.Outside(self.host).ask(start_path)
+        except (OSError, http.client.HTTPException) as error:
+            raise Stopped("the page cannot be asked", type(error)) from None
+        self.start_sign = ("GET", start_path, str(status))
         for role in ROLES:
             answer = self[role].get("/exports")
             if role == ROLES[0]:
@@ -370,13 +422,19 @@ class People:
             wrong.append("the list")
         for path, answer in answers.items():
             if path != "/exports":
-                found = may_be[path.rpartition("/")[2]]
+                export_id = path.rpartition("/")[2]
+                found = may_be[export_id]
                 if answer.status != 200:
-                    wrong += [f"{answer.status} for an export that they may see"] if answer.status != 404 or None not in found else []
+                    if answer.status != 404 or None not in found:
+                        wrong.append(f"{answer.status} for an export that they may see")
+                    elif not is_plain_refusal(answer.text, export_id):
+                        wrong.append("a refusal with content for an export that does not exist for them")
                 elif found == {None}:
                     wrong.append("200 for an export that does not exist for them")
-                elif not any(each and all(part in Document(answer.text).text for part in each if part) for each in found):
-                    wrong.append("the page of one export")
+                else:
+                    detail = detail_of(answer.text)
+                    if not detail or detail[0] != export_id or detail[1:] not in found:
+                        wrong.append("the page of one export")
         return wrong
 
     def has_too_much(self, role, answer, view=None, release=None):
@@ -396,13 +454,22 @@ class People:
         may_have = forms_of("\n".join((code, *(content.decode(errors="replace") for content in self.outputs.get(own, {}).values()))))
         files = [(name, content) for export, each in self.outputs.items() if export != own for name, content in each.items()]
         contents = [content for _, content in files if not any(content_in(content, each) for each in may_have)]
+        digests = ({digest.lower() for export, each in self.digests.items() if export != own for digest in each.values()}
+                   | {sha256(other_code.encode()) for _, export, other_code in self.views.values() if export != own and other_code and other_code != code})
         groups = [group for group in live_airlock.GROUPS if not any(group in each for each in may_have)]
         for form in forms_of(whole):
+            lower = form.lower()
             found |= {"the name of a file" for name, _ in files if name in form} | {"a value of an output" for content in contents if content_in(content, form)}
+            found |= {"a hash" for digest in digests if digest in lower}
             found |= {"a value of an output" for group in groups if group in form} | ({"the reason of a reviewer"} if self.sign in form and not view else set())
+        if answer.status in (403, 404) and any(REFUSAL_WORDS.search(form) for form in forms_of(whole)):
+            found.add("the state of an export in a refusal")
         if view:
             return sorted(found)
-        for form in forms_of(self.without_the_fields(role, self.without_the_login(answer, whole))):
+        headers = self.without_the_date(answer.headers)
+        headers, location = self.without_the_login(answer, headers, answer.location or "")
+        text = self.without_the_fields(role, answer.text)
+        for form in forms_of("\n".join((headers, location, text))):
             found |= {what for what, pattern in FORMS if re.search(pattern, form)}
         return sorted(found)
 
@@ -428,12 +495,28 @@ class People:
 
         return answer._replace(text=re.sub("<section><h2>Files</h2>.*?</section>", lambda section: rest(section[0]), answer.text, count=1, flags=re.S))
 
-    def without_the_login(self, answer, text):
-        """Who is not logged in is sent to the hub. Without the random state of that login, and without its cookie, which has a signature and an end."""
-        if answer.status != 302 or not (answer.location or "").startswith(f"https://{self.hub}/hub/api/oauth2/authorize?"):
-            return text
-        state = rf'Set-Cookie: {COOKIE}-oauth-state(-[A-Za-z]{{8}})?="[\w|:=+/-]{{1,400}}"; expires=\w{{3}}, \d\d \w{{3}} \d{{4}} \d\d:\d\d:\d\d GMT;'
-        return re.sub(r"([?&]state=)[\w-]{22}(?![\w-])", r"\1", re.sub(state, "Set-Cookie:", text))
+    @staticmethod
+    def without_the_date(headers):
+        """Without one standard HTTP Date header line."""
+        return re.sub(rf"(?im)^Date: {IMF_DATE}$", "Date:", headers, count=1)
+
+    def without_the_login(self, answer, headers, location):
+        """Who is not logged in is sent to the hub. Without the random state of that login in Location, and without its signed cookie and expires timestamp in Set-Cookie."""
+        if answer.status != 302 or not location.startswith(f"https://{self.hub}/hub/api/oauth2/authorize?"):
+            return headers, location
+        state_match = re.search(r"([?&]state=)([\w-]{22})(?![\w-])", location)
+        if not state_match:
+            return headers, location
+        state = state_match[2]
+        payload = base64.b64encode(state.encode()).decode()
+        cookie_name = rf"{re.escape(COOKIE)}-oauth-state(?:-[A-Za-z0-9_-]{{8}})?"
+        signed = rf'2\|1:0\|10:\d{{10}}\|\d+:(?P=name)\|{len(payload)}:{re.escape(payload)}\|[0-9a-f]{{64}}'
+        cookie_line = rf'(?im)^(Set-Cookie: )(?P<name>{cookie_name})="{signed}"; expires={IMF_DATE};'
+        headers = re.sub(cookie_line, r'\1\g<name>="";', headers, count=1)
+        loc_pattern = rf"([?&]state=){re.escape(state)}(?![\w-])"
+        headers = re.sub(rf"(?im)^(Location: [^\n]*?){loc_pattern}", r"\1\2", headers, count=1)
+        location = re.sub(loc_pattern, r"\1", location, count=1)
+        return headers, location
 
     def without_the_fields(self, role, text):
         """Without the name of this person in the header. And in the list of what a reviewer can open without the token of its forms, the names of the people, and the times of decisions and ends."""

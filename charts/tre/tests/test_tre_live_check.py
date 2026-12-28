@@ -1204,6 +1204,58 @@ class ClusterTest(unittest.TestCase):
             self.assertEqual((found, lines.count("  something before it"), lines.count("  the checks ran to their end")), (status, 1, 1))
             self.assertIn("The checks end here: they were stopped.", lines)
 
+    def test_a_signal_before_or_after_the_central_checks_still_prints_the_summary(self):
+        """Ctrl-C before the central checks (e.g. reading pods or Session) or after them (during conclude) still prints the FAILED summary."""
+        real_get = live_check.get
+
+        def interrupted_pods(*args):
+            if args == ("pods", "-A"):
+                raise live_check.Signalled(signal.SIGINT)
+            return real_get(*args)
+
+        for label, target, side_effect in (
+            ("while reading pods", "get", interrupted_pods),
+            ("while building Session", "Session", live_check.Signalled(signal.SIGINT)),
+            ("during conclude", "MANUAL", None),
+        ):
+            with self.subTest(label):
+                if target == "MANUAL":
+                    with mock.patch.object(live_check.Report, "leave", side_effect=live_check.Signalled(signal.SIGINT)):
+                        found, lines = self.check()
+                else:
+                    with mock.patch.object(live_check, target, side_effect=side_effect):
+                        found, lines = self.check()
+                self.assertEqual((found, lines.count("  the checks ran to their end")), (130, 1), lines)
+                self.assertIn("The checks end here: they were stopped.", lines)
+                self.assertTrue(any(line.startswith("FAILED: ") for line in lines), lines)
+
+        # Real OS SIGINT sent to the script as a subprocess during the initial `kubectl get pods -A` (before the old central try).
+        with tempfile.TemporaryDirectory() as folder:
+            cluster, host = fake_cluster.Cluster(folder), "tre.invalid"
+            settings = cluster.config_map("config.json")["data"]
+            settings["config.json"] = settings["config.json"].replace("tre.example.org", host)
+            path = cluster.save()
+            waiting = pathlib.Path(folder) / "waiting"
+            kubectl = path / "kubectl"
+            real_kubectl = kubectl.read_text()
+            kubectl.write_text(f'#!/bin/sh\nif [ "$1" = "get" ] && [ "$2" = "pods" ]; then touch "{waiting}"; sleep 30; fi\n' + real_kubectl.partition("\n")[2])
+            kubectl.chmod(0o755)
+            process = subprocess.Popen(
+                [sys.executable, live_check.__file__, host, fake_cluster.USER], text=True,
+                env=os.environ | {"PATH": f"{path}:{os.environ['PATH']}"}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)  # fmt: skip
+            try:
+                deadline = time.monotonic() + 30
+                while not waiting.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(waiting.exists())
+                process.send_signal(signal.SIGINT)
+                out, _ = process.communicate(timeout=30)
+            finally:
+                process.kill()
+            self.assertEqual(process.returncode, 130, out)
+            self.assertIn("\nThe checks end here: they were stopped.\n", out)
+            self.assertRegex(out, r"\nFAILED: \d+ of \d+ checks\n(?:  .*\n)*  the checks ran to their end\n")
+
     def test_a_budget_that_was_used_up_before_proves_nothing_until_an_insert_works(self):
         _, lines = self.check(inserts({}, **SPENT), enabled=True)
         self.assertEqual([line for line in lines if line.startswith(("FAIL", "NOT SHOWN"))], OPTIONS)

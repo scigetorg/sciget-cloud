@@ -309,12 +309,26 @@ class Clock(threading.local):
 CLOCK = Clock()
 
 
+def partial_of(error):
+    """What a failed or timed-out command wrote before it ended, as text (never printed)."""
+    parts = []
+    for attr in ("stdout", "stderr"):
+        value = getattr(error, attr, None)
+        if isinstance(value, bytes):
+            value = value.decode(errors="replace")
+        if value:
+            parts.append(value)
+    return "\n".join(parts)
+
+
 def kubectl(*args, stdin=None, timeout=60, check=True):
     """live_check.kubectl within the time that is left. An error has no text of the server or of an argument."""
     done = safe.raw(live_check.kubectl(*args, stdin=stdin, timeout=CLOCK.left(timeout), check=False))
     if check and done.returncode:
         words = [word for before, word in zip(("", *args), args) if before not in ("-n", "-c", "-l", "--as") and re.fullmatch("[a-z][a-z,./-]*", word)]
-        raise Stopped(f"kubectl {' '.join(words[:2])} ended with {done.returncode}", done.stderr)
+        error = Stopped(f"kubectl {' '.join(words[:2])} ended with {done.returncode}", done.stderr)
+        error.stdout, error.stderr = done.stdout, done.stderr
+        raise error
     return done
 
 
@@ -904,6 +918,8 @@ class Airlock:
                     found[container["name"]] = kubectl("-n", "tre-run", "logs", pod["metadata"]["name"], "-c", container["name"]).stdout
                 except (CannotCheck, subprocess.TimeoutExpired) as error:
                     problem = error
+                    if partial := getattr(error, "stdout", None):
+                        found[container["name"]] = partial.decode(errors="replace") if isinstance(partial, bytes) else partial
         if problem and not any(found.values()):
             raise problem
         return found
@@ -2002,22 +2018,32 @@ PAGE_LINES = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} (?:INFO|WARNING|E
                         r"|(?:request failed|no answer of the database|the hub did not say who this is): [A-Z]+ [!->@-~]+ error=\w+|[\w.]+ \w+:\d+ \w+(?: error)?)", re.ASCII)  # fmt: skip
 
 
+def request_of(line):
+    """(method, path without its query, status) of a line of the page log or of a Traefik access log, or None."""
+    if line.lstrip().startswith("{"):
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            return None
+        method, path, status = (entry.get(name) for name in ("RequestMethod", "RequestPath", "DownstreamStatus"))
+    elif request := re.search(r'"([A-Z]+) (\S+) HTTP/[0-9.]+" (\d{3})\b| request answered: ([A-Z]+) (\S+) status=(\d{3})$', line):
+        method, path, status = filter(None, request.groups())
+    else:
+        return None
+    return method, str(path).partition("?")[0], str(status)
+
+
 def requests_in(log):
     """How often each (method, path without its query, status) is in the log of the page, or in an access log of Traefik, in its common form or as JSON."""
-    found = collections.Counter()
-    for line in log.splitlines():
-        if line.lstrip().startswith("{"):
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            method, path, status = (entry.get(name) for name in ("RequestMethod", "RequestPath", "DownstreamStatus"))
-        elif request := re.search(r'"([A-Z]+) (\S+) HTTP/[0-9.]+" (\d{3})\b| request answered: ([A-Z]+) (\S+) status=(\d{3})$', line):
-            method, path, status = filter(None, request.groups())
-        else:
-            continue
-        found[method, str(path).partition("?")[0], str(status)] += 1
-    return found
+    return requests_after(log)[0]
+
+
+def requests_after(log, after=None):
+    """(Counter of requests, whether `after` was seen). When `after` is in `log`, counts only from its first line on, so lines from before this run do not stand in for missing ones."""
+    entries = [found for line in log.splitlines() if (found := request_of(line)) is not None]
+    if after is not None and after in entries:
+        return collections.Counter(entries[entries.index(after):]), True
+    return collections.Counter(entries), False
 
 
 class PodLogs:
@@ -2027,13 +2053,14 @@ class PodLogs:
     whatever a later read or another pod says, and so does a read that failed.
     """
 
-    def __init__(self, report, whose, pods, read, texts, form=None):
-        self.report, self.pods, self.read_one, self.texts, self.form = report, pods, read, texts, form
+    def __init__(self, report, whose, pods, read, texts, form=None, after=None):
+        self.report, self.pods, self.read_one, self.texts, self.form, self.after = report, pods, read, texts, form, after
         self.no_login = f"no cookie, no form token and no password of these tests is in the log of {whose}"
         self.named = set()  # Of `texts`.
         self.other = {}  # The lines that do not have the form, in their order, each once.
         self.unread = {}  # {a pod, or nothing where they are not known: why it could not be read}
         self.written = {}  # {pod: the requests}, of each the most that one read had. A log can lose its beginning.
+        self.sliced = set()  # Pods whose log was sliced from `after` on.
 
     def read(self):
         """The log of each pod, once."""
@@ -2043,26 +2070,45 @@ class PodLogs:
             self.unread[None] = described(error)
             return
         for pod in pods:
+            text, failed = "", False
             try:
                 text = self.read_one(pod)
             except Exception as error:  # noqa: BLE001
+                failed = True
                 self.unread[pod] = described(error)
+                text = partial_of(error)
+            if text:
+                if any(secret in text or quote(secret, safe="") in text for secret in self.report.secrets):
+                    self.report.check(self.no_login, False, unsafe=True)
+                self.named |= {each for each in self.texts if each in text}
+            if failed:
                 continue
-            if any(secret in text or quote(secret, safe="") in text for secret in self.report.secrets):
-                self.report.check(self.no_login, False, unsafe=True)
-            self.named |= {each for each in self.texts if each in text}
             self.other |= dict.fromkeys(line for line in text.splitlines() if self.form and not self.form.fullmatch(line))
-            self.written[pod] = self.written.get(pod, collections.Counter()) | requests_in(text)
+            counts, saw = requests_after(text, self.after)
+            if saw and pod not in self.sliced:
+                self.sliced.add(pod)
+                self.written[pod] = counts
+            elif saw or pod not in self.sliced:
+                self.written[pod] = self.written.get(pod, collections.Counter()) | counts
 
     def requests(self):
         return sum(self.written.values(), collections.Counter())
 
-    def result(self, sent, why):
-        """That no login is in it, once it was read for the last time. `sent`: the requests that had one, as in `requests`. A log without one of them shows nothing. `why`: what is missing."""
+    def result(self, sent, why, expected=None, extra_why=""):
+        """That no login is in it, once it was read for the last time.
+
+        `sent`: the requests that had a login, as in `requests`. `expected`: all requests of this run that belong in the log (defaults to `sent`).
+        A log without one of `expected`, or with extra lines matching a key of `sent` that cannot be told apart from them, shows nothing.
+        """
+        expected = sent if expected is None else expected
+        found = self.requests()
         if self.unread or not self.written:
             self.report.check(self.no_login, False, safe.Plain(f"{len(self.unread)} could not be read: {'; '.join(self.unread.values())}"))
-        elif sent - self.requests():
+        elif expected - found:
             self.report.leave_unseen(f"{self.no_login} (test 7 of docs/tre-airlock.md)", why)
+        elif extra := {key: found[key] - expected[key] for key in sent if found[key] > expected[key]}:
+            self.report.leave_unseen(f"{self.no_login} (test 7 of docs/tre-airlock.md)",
+                                     extra_why or f"none is in what it has, but it has {sum(extra.values())} extra matching lines, so requests with a login cannot be told apart from others")  # fmt: skip
         else:
             self.report.check(self.no_login, True)
 
@@ -2075,6 +2121,9 @@ def check_page_logs(test, people=None):
     """
     report, airlock = test.report, test.airlock
     began, sent, opened = (people.end() if people else None) or (test.began, collections.Counter(), {})
+    start = people.start_sign if people else None
+    unauth = people.unauth if people else collections.Counter()
+    unauth_http = people.unauth_http if people else collections.Counter()
     path, query = f"/live-check-{secrets.token_hex(8)}", f"tre-live-check-{secrets.token_hex(8)}"
     status, _ = live_check.Outside(airlock.page_settings()["domain"]).ask(f"{path}?q={query}")
     report.check("the page answers a request for a path that it does not have", status == 404, status)
@@ -2083,25 +2132,27 @@ def check_page_logs(test, people=None):
     # Of all exports of these tests, also those that failed.
     files = {name for names in airlock.files_of(airlock.ids(test.exports)).values() for name in names} if test.exports else set()
     texts = [query, *files, *(export.marker for export in test.exports)]
-    page = PodLogs(report, "the page", airlock.page_pods, airlock.page_log, texts, PAGE_LINES)
+    expected_page = (collections.Counter([start]) if start else collections.Counter()) + sent + unauth
+    page = PodLogs(report, "the page", airlock.page_pods, airlock.page_log, texts, PAGE_LINES, after=start)
 
-    def is_up_to_date(log):
+    def is_up_to_date(log, expected):
         def look():
             log.read()
-            return sign in log.requests() and not sent - log.requests()
+            return sign in log.requests() and not expected - log.requests()
 
         return look
 
-    test.in_time("the page has written them down", is_up_to_date(page), SOON / 3)
-    lacks = (sent - page.requests()).total()
-    page.result(sent, f"none is in what it has, but it lacks {lacks} of the {sent.total()} requests with a login. Was a pod of the page replaced?")
+    test.in_time("the page has written them down", is_up_to_date(page, expected_page), SOON / 3)
+    lacks = (expected_page - page.requests()).total()
+    page.result(sent, f"none is in what it has, but it lacks {lacks} of the {expected_page.total()} expected requests. Was a pod of the page replaced?", expected=expected_page)
     other = [*page.other]
     report.check("the log of the page has method, path and status of a request, and no line of another form", sign in page.requests() and not other, len(other), other[:3])
     report.check("and no query, no name of a file and nothing of a program", page.written and not page.named, len(page.named))
 
     # The Ingress has the requests of others, too. Each of these names has the number of its export in it.
-    ingress = PodLogs(report, "the Ingress", airlock.ingress_pods, lambda pod: airlock.ingress_log(pod, time.monotonic() - began + CLOCKS), files)
-    test.in_time("the Ingress has written them down", is_up_to_date(ingress), SOON / 3)
+    expected_ingress = (collections.Counter([start]) if start else collections.Counter()) + sent + unauth + unauth_http
+    ingress = PodLogs(report, "the Ingress", airlock.ingress_pods, lambda pod: airlock.ingress_log(pod, time.monotonic() - began + CLOCKS), files, after=start)
+    test.in_time("the Ingress has written them down", is_up_to_date(ingress, expected_ingress), SOON / 3)
     found = ingress.requests()
     # Only the answer with the bundle counts. The id of a view is in other requests too.
     there, missing = ([view for view in opened if (("GET", f"/views/{view}", "200") in found) is is_there] for is_there in (True, False))
@@ -2118,7 +2169,8 @@ def check_page_logs(test, people=None):
         report.leave_unseen(f"{what} (test 7 of docs/tre-airlock.md)", (
             f"no name is in it, but it does not have GET with status 200 for {len(missing)} of the {len(opened)} views that these tests opened: {', '.join(missing)}. It has {', '.join(there) or 'none'}"
             if opened else "run with --page: nobody read one") + f", {has_sign}")  # fmt: skip
-    ingress.result(sent or collections.Counter([sign]), f"none is in what it has, but it lacks {(sent - found).total()} of the {sent.total()} requests with a login, {has_sign}")
+    ingress.result(sent or collections.Counter([sign]), f"none is in what it has, but it lacks {(expected_ingress - found).total()} of the {expected_ingress.total()} expected requests, {has_sign}",
+                   expected=expected_ingress or collections.Counter([sign]))  # fmt: skip
 
 
 def ask_operator(text):

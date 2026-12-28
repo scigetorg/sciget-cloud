@@ -1131,6 +1131,53 @@ class LivePageTest(whole.Base):
         self.assertEqual((status, name_of_stop(lines)), (1, None))
         self.assertTrue([line for line in lines if line.startswith("FAIL") and "the records changed at each look at the page" in line])
 
+    def test_refusal_bodies_and_detail_page_state(self):
+        """A 404 body naming a state or extra text is refused, and detail pages must match exact Export/Received/State/Why fields."""
+        ten, export_id, day = 10 * 3600.0, "11111111-2222-3333-4444-555555555555", "1970-01-01"
+        people = people_of(USER)
+        empty_list = fake_page.html.page("Exports", USER, "<section><h2>Your exports</h2><p>There is none. An export is listed from the next full hour on.</p></section>")
+        hidden = {"id": export_id, "state": "rejected", "word": "dates", "received": ten + 5, "failed": None, "reviewed": ten + 6, "review_until": None, "hour": ten}
+
+        # Plain 404 (empty or airlock_html's 404 page) passes; 404 naming state/word/id/extra text fails both compare and (for state/word) has_too_much.
+        for plain in ("", fake_page.html.page("404 Not Found", None, "")):
+            self.assertEqual(people.compare("requester", [hidden], [hidden], {"/exports": live_page.Answer(200, None, empty_list), f"/exports/{export_id}": live_page.Answer(404, None, plain)}), [])
+            self.assertEqual(people.has_too_much("requester", live_page.Answer(404, None, plain)), [])
+        for bad_body in ("rejected", "approved", "<!-- failed -->", "small-count", "small-cells", f"<p>{export_id}</p>", fake_page.html.page("404 Not Found", None, "<p>not visible yet</p>")):
+            with self.subTest("refusal_body", bad_body=bad_body):
+                self.assertTrue(people.compare("requester", [hidden], [hidden], {"/exports": live_page.Answer(200, None, empty_list), f"/exports/{export_id}": live_page.Answer(404, None, bad_body)}))
+        for word in ("rejected", "approved", "failed", "in review", "small-count", "small-cells"):
+            with self.subTest("refusal_has_too_much", word=word):
+                self.assertIn("the state of an export in a refusal", people.has_too_much("requester", live_page.Answer(404, None, word)))
+                self.assertIn("the state of an export in a refusal", people.has_too_much("requester", live_page.Answer(403, None, f"<p>{word}</p>")))
+
+        # Detail page checks exact State and Why fields, not substring matches in descriptions or extra text.
+        def check_detail(fact, rendered_html):
+            day_s, state_s, word_s = live_page.seen(fact)
+            listed = fake_page.html.page("Exports", USER, f"<section><h2>Your exports</h2>{fake_page.html.own_exports([SimpleNamespace(id=export_id, received=day_s, state=state_s, word=word_s)])}</section>")
+            return people.compare("requester", [fact], [fact], {"/exports": live_page.Answer(200, None, listed), f"/exports/{export_id}": live_page.Answer(200, None, rendered_html)})
+
+        approved = {"id": export_id, "state": "approved", "word": None, "received": ten - 5, "failed": None, "reviewed": ten - 1, "review_until": None, "hour": ten}
+        in_prog = {"id": export_id, "state": "failed", "word": "small-count", "received": ten - 5, "failed": ten + 5, "reviewed": None, "review_until": None, "hour": ten}
+        # "withdrawn" description says "It was approved, and then rejected." — substring check falsely accepted it for approved!
+        withdrawn_html = fake_page.html.own_export(SimpleNamespace(id=export_id, received=day, state="withdrawn", word="ask-the-reviewer", window_until=None, files=()), "tok")
+        self.assertTrue(check_detail(approved, withdrawn_html))
+        # Early Why word on an in-progress detail page — substring check ignored word=None!
+        early_why_html = fake_page.html.own_export(SimpleNamespace(id=export_id, received=day, state="in progress", word=None, window_until=None, files=()), "tok").replace(
+            "</dl>", "<dt>Why</dt><dd><strong>small-count</strong>: a count is below 10</dd></dl>")
+        self.assertTrue(check_detail(in_prog, early_why_html))
+        # Failed detail page with "in progress" injected outside <dl> — substring check falsely accepted it!
+        failed_plus_html = fake_page.html.own_export(SimpleNamespace(id=export_id, received=day, state="failed", word="small-count", window_until=None, files=()), "tok") + "<p>in progress</p>"
+        self.assertTrue(check_detail(in_prog, failed_plus_html))
+        # Wrong export ID on detail page.
+        other_id_html = fake_page.html.own_export(SimpleNamespace(id="22222222-2222-3333-4444-555555555555", received=day, state="approved", word=None, window_until=None, files=()), "tok")
+        self.assertTrue(check_detail(approved, other_id_html))
+
+        # End-to-end: 404 naming a state stops with TOLD; 404 with extra non-state text stops with LOOKS.
+        for what, body, stop in (("state word in 404", "rejected", TOLD), ("extra text in 404", "<p>wait until the next hour</p>", LOOKS)):
+            with self.subTest("e2e", what=what):
+                status, lines, _ = self.check(tells({"text": body}, "GET", f"/exports/{ID}", status=404))
+                self.assertEqual((status, name_of_stop(lines)), (1, stop))
+
     def test_an_answer_is_wrong_when_neither_the_records_before_it_nor_those_after_it_allow_it(self):
         """In the list and on the page of an export, of each kind of change that can come between."""
         ten, ID = 10 * 3600.0, "11111111-2222-3333-4444-555555555555"
@@ -1211,6 +1258,68 @@ class LivePageTest(whole.Base):
         people.outputs = {}
         # A requester has no such section.
         self.assertNotEqual(people.has_too_much("requester", live_page.Answer(200, None, section(good).replace(name("status 1"), ""))), [])
+
+    def test_digests_and_header_exemptions(self):
+        """SHA-256 digests of outputs and all header values are searched first, and Date / OAuth state exemptions are restricted to their exact fields."""
+        people = people_of(USER)
+        view = str(uuid.uuid4())
+        own_file, other_file = b"n\n20\n", b"group,n\na,3\n"
+        other_sha = live_page.sha256(other_file)
+        other_sha_b64 = base64.b64encode(live_page.hashlib.sha256(other_file).digest()).decode().rstrip("=")
+        people.outputs = {"own": {"counts-1.csv": own_file}, "other": {"x-2.csv": other_file}}
+        people.views = {view: ("reviewer", "own", "SELECT 1")}
+
+        # SHA-256 of another export's output (lower, upper, base64) is caught even on a reviewer's view (where FORMS does not run) and in headers.
+        for form_name, leaked in (("lower", other_sha), ("upper", other_sha.upper()), ("base64", other_sha_b64)):
+            with self.subTest("view_sha256", form=form_name):
+                self.assertIn("a value of an output", people.has_too_much("reviewer", live_page.Answer(200, None, f"ok {leaked}"), view))
+            with self.subTest("date_header_sha256", form=form_name):
+                answer = live_page.answer_of(200, [("Date", leaked)], b"ok")
+                self.assertIn("a value of an output", people.has_too_much("requester", answer))
+
+        # Date headers are preserved by answer_of; only one exact IMF-fixdate Date header line is exempted before FORMS.
+        valid_date = "Mon, 28 Dec 2026 21:38:50 GMT"
+        self.assertEqual(people.has_too_much("requester", live_page.answer_of(200, [("Date", valid_date)], b"ok")), [])
+        for what, headers, body in (
+            ("filename in Date", [("Date", "x-2.csv")], b"ok"),
+            ("output in Date", [("Date", "group,n a,3")], b"ok"),
+            ("trailing text in Date", [("Date", f"{valid_date}; x.csv")], b"ok"),
+            ("bare time in Date", [("Date", "10:41")], b"ok"),
+            ("two Date headers", [("Date", valid_date), ("Date", valid_date)], b"ok"),
+            ("Date in body", [], f"Date: {valid_date}".encode()),
+        ):
+            with self.subTest("date", what=what):
+                self.assertTrue(people.has_too_much("requester", live_page.answer_of(200, headers, body)))
+
+        # OAuth state cookie exemption only accepts one exact Tornado v2 signed cookie matching Location's state in Set-Cookie, not arbitrary values or body text.
+        state = "XrRmIYcWEcLbC9EIakc3aA"
+        payload = base64.b64encode(state.encode()).decode()
+        cookie_name = f"{live_page.COOKIE}-oauth-state"
+        good_cookie = f'{cookie_name}="2|1:0|10:1798493930|{len(cookie_name)}:{cookie_name}|{len(payload)}:{payload}|{"a" * 64}"; expires={valid_date}; HttpOnly; Path=/; Secure'
+        loc = f"https://hub/hub/api/oauth2/authorize?client_id=service-tre-airlock&state={state}"
+        good_redirect = live_page.answer_of(302, [("Date", valid_date), ("Location", loc), ("Set-Cookie", good_cookie)], b"")
+        self.assertEqual(people.has_too_much("requester", good_redirect), [])
+        for what, headers, body in (
+            ("hash stuffed in state cookie", [("Location", loc), ("Set-Cookie", f'{cookie_name}="{"0a" * 32}"; expires={valid_date}; Secure')], b""),
+            ("mismatched payload in state cookie", [("Location", loc), ("Set-Cookie", good_cookie.replace(payload, base64.b64encode(b"OtherStateValue1234567").decode()))], b""),
+            ("state cookie in body", [("Location", loc)], f"Set-Cookie: {good_cookie}".encode()),
+            ("second state cookie", [("Location", loc), ("Set-Cookie", good_cookie), ("Set-Cookie", good_cookie)], b""),
+            ("sha256 in state cookie", [("Location", loc), ("Set-Cookie", good_cookie.replace("a" * 64, other_sha))], b""),
+        ):
+            with self.subTest("oauth_cookie", what=what):
+                self.assertTrue(people.has_too_much("requester", live_page.answer_of(302, headers, body)))
+
+        # End-to-end: a view leaking the SHA-256 of a failed run's output stops the suite with TOLD.
+        def leaks_failed_sha(airlock):
+            def change(answer, who, method, path):
+                if answer.status == 200 and method == "GET" and re.fullmatch(f"/views/{ID}", path):
+                    return answer._replace(text=answer.text + other_sha)
+                return answer
+
+            airlock.page.change = change
+
+        status, lines, _ = self.check(leaks_failed_sha)
+        self.assertEqual((status, name_of_stop(lines)), (1, TOLD))
 
     def test_a_view_has_nothing_of_another_export(self):
         """Beside everything that its own export has. In each answer that shows it."""
@@ -1372,6 +1481,178 @@ class LivePageTest(whole.Base):
         status, lines, _ = self.check(in_the_log("page_log", lambda found: found[:1] + found[2:]))
         self.assertEqual((status, [line for line in lines if line.startswith("FAIL")], len([line for line in lines if line.startswith("NOT SHOWN") and whole.NO_LOGIN.format("the page") in line])), (1, [], 1))
 
+    def test_a_pod_of_the_page_that_is_replaced(self):
+        """Log truncation or pod replacement after the last login request gives INCOMPLETE (or FAILED if the final request is gone too); a real restart during the run invalidates cookies and gives FAILED (with TO DO BY HAND if an export was already approved)."""
+        no_login = whole.NO_LOGIN.format("the page")
+        log_form = "the log of the page has method, path and status of a request, and no line of another form"
+        state = "aB3_cD4-eF5gH6iJ7kL8mN"
+        payload = base64.b64encode(state.encode()).decode()
+        oauth_cookie = f'__Host-service-tre-airlock-oauth-state="2|1:0|10:1700000000|38:__Host-service-tre-airlock-oauth-state|{len(payload)}:{payload}|{"a" * 64}"; expires=Mon, 28 Dec 2026 21:48:50 GMT; HttpOnly; Max-Age=600; Path=/; SameSite=Lax; Secure'
+        redirect_headers = f"Date: Mon, 28 Dec 2026 21:38:50 GMT\nLocation: https://{fake_page.HOST}/hub/api/oauth2/authorize?client_id=x&state={state}\nSet-Cookie: {oauth_cookie}"
+
+        def replace_pod(airlock, *, invalidate=True, offset=None):
+            """Model a replacement of airlock-web-1 by airlock-web-2: fresh log from `offset`, and optionally invalidated cookies with a real OAuth redirect."""
+            start_at = len(airlock.cluster.requests) if offset is None else offset
+            if invalidate:
+                airlock.page.logins.clear()
+                prior = airlock.page.change
+
+                def redirect(answer, who, method, path):
+                    answer = prior(answer, who, method, path)
+                    if who is None and answer.status == 302:
+                        return answer._replace(location=f"https://{fake_page.HOST}/hub/api/oauth2/authorize?client_id=x&state={state}", headers=redirect_headers)
+                    return answer
+
+                airlock.page.change = redirect
+            airlock.page_pods = lambda: ["airlock-web-2"]
+            begin = "2030-01-01 10:00:00,000 INFO "
+
+            def new_log(pod):
+                lines = [f"{begin}the page listens", *(f"{begin}request answered: {method} {path.partition('?')[0]} status={status}" for host, method, path, status in airlock.cluster.requests[start_at:] if host == fake_page.DOMAIN)]
+                return "".join(f"{line}\n" for line in lines)
+
+            airlock.page_log = new_log
+
+        # 1a. Log truncation (logins stay valid, final unauthenticated request stays): NOT SHOWN -> INCOMPLETE.
+        with self.subTest("truncated_log"):
+            status, lines, _ = self.check(in_the_log("page_log", lambda found: found[:1] + found[2:]))
+            self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (1, []))
+            self.assertTrue(any(line.startswith("NOT SHOWN") and no_login in line for line in lines), lines)
+            self.assertIn(f"ok   {log_form}", lines)
+            self.assertTrue(any(line.startswith("INCOMPLETE: ") for line in lines), lines)
+
+        # 1b. Pod replaced after the last login request, before check_page_logs sends its final probe: NOT SHOWN -> INCOMPLETE.
+        with self.subTest("replaced_after_last_login"):
+            real_end = live_page.People.end
+            airlock_ref = []
+
+            def end_and_replace(people):
+                result = real_end(people)
+                replace_pod(airlock_ref[0], invalidate=True)
+                return result
+
+            with mock.patch.object(live_page.People, "end", end_and_replace):
+                status, lines, _ = self.check(lambda airlock: airlock_ref.append(airlock))
+            self.assertEqual((status, [line for line in lines if line.startswith("FAIL")], name_of_stop(lines)), (1, [], None))
+            self.assertTrue(any(line.startswith("NOT SHOWN") and no_login in line for line in lines), lines)
+            self.assertIn(f"ok   {log_form}", lines)
+            self.assertTrue(any(line.startswith("INCOMPLETE: ") for line in lines), lines)
+            self.assertFalse(any("TO DO BY HAND" in line for line in lines), lines)
+
+        # 1c. Pod replaced after check_page_logs sent its final probe (log also lacks the final request): FAIL of form -> FAILED.
+        with self.subTest("replaced_without_final_request"):
+            status, lines, _ = self.check(in_the_log("page_log", lambda found: found[:1]))
+            self.assertEqual((status, name_of_stop(lines)), (1, None))
+            self.assertTrue(any(line.startswith("NOT SHOWN") and no_login in line for line in lines), lines)
+            self.assertTrue(any(line.startswith(f"FAIL {log_form}") for line in lines), lines)
+            self.assertTrue(any(line.startswith("FAILED: ") for line in lines), lines)
+
+        # 2a. Real restart during the run before any approval: invalidates cookies -> section fails -> FAILED, no TO DO BY HAND.
+        with self.subTest("restarted_before_approval"):
+            real_refusals = live_page.People.check_refusals
+            airlock_ref = []
+
+            def restart_then_refusals(people):
+                replace_pod(airlock_ref[0], invalidate=True)
+                return real_refusals(people)
+
+            with mock.patch.object(live_page.People, "check_refusals", restart_then_refusals):
+                status, lines, _ = self.check(lambda airlock: airlock_ref.append(airlock))
+            self.assertEqual((status, name_of_stop(lines)), (1, None))
+            self.assertTrue(any(line.startswith("FAIL all checks of this section ran (Who may read and decide") for line in lines), lines)
+            self.assertTrue(any(line.startswith("SKIP (the tests stopped before it): The logs of the page") for line in lines), lines)
+            self.assertTrue(any(line.startswith("FAILED: ") for line in lines), lines)
+            self.assertFalse(any("TO DO BY HAND" in line for line in lines), lines)
+
+        # 2b. Real restart during the run after an export was approved: invalidates cookies -> FAILED and TO DO BY HAND naming the approved export.
+        with self.subTest("restarted_after_approval"):
+            real_release = live_page.People.check_release
+            airlock_ref = []
+
+            def restart_then_release(people):
+                replace_pod(airlock_ref[0], invalidate=True)
+                return real_release(people)
+
+            with mock.patch.object(live_page.People, "check_release", restart_then_release):
+                status, lines, airlock = self.check(lambda airlock: airlock_ref.append(airlock))
+            [approved_id] = [run["id"] for run in airlock.exports.values() if airlock.window_until(run)]
+            self.assertEqual((status, name_of_stop(lines)), (1, None))
+            self.assertTrue(any(line.startswith("FAIL all checks of this section ran (The download, and an approval that is withdrawn") for line in lines), lines)
+            self.assertTrue(any(line.startswith("SKIP (the tests stopped before it): The logs of the page") for line in lines), lines)
+            self.assertTrue(any(line.startswith("FAILED: ") for line in lines), lines)
+            self.assertTrue(any("TO DO BY HAND:" in line and approved_id in line for line in lines), lines)
+
+    def test_other_requests_cannot_stand_in_for_missing_log_lines(self):
+        """Pre-existing lines, check_page's unauthenticated requests, or extra matching lines cannot stand in for a missing line of a request with a login."""
+        begin = "2030-01-01 09:00:00,000 INFO "
+        earlier = "".join(f"{begin}request answered: GET /exports status={code}\n" for code in (302, 200) for _ in range(3))
+
+        def drop_last(text, needle):
+            lines = text.splitlines(True)
+            for idx in range(len(lines) - 1, -1, -1):
+                if needle in lines[idx]:
+                    del lines[idx]
+                    break
+            return "".join(lines)
+
+        # Pre-existing lines before the run do not break a good run, and cannot stand in when a line of this run is missing.
+        status, lines, _ = self.check(instead("page_log", lambda text, *_: earlier + text))
+        self.assertEqual(but_for_the_options(status, lines), 0)
+        for code in (200, 302):
+            with self.subTest("earlier_page_log", code=code):
+                needle = f"request answered: GET /exports status={code}\n"
+                status, lines, _ = self.check(instead("page_log", lambda text, *_, needle=needle: earlier + drop_last(text, needle)))
+                self.assertEqual([line for line in lines if line.startswith("FAIL")], [])
+                self.assertIn(f"NOT SHOWN", "\n".join(lines))
+                self.assertTrue(any(line.startswith("NOT SHOWN") and whole.NO_LOGIN.format("the page") in line for line in lines), lines)
+
+        # Extra indistinguishable lines during the run (in page_log or ingress_log) must be NOT SHOWN.
+        for name, whose, extra_line in (
+            ("page_log", "the page", f"{begin}request answered: GET /exports status=200\n"),
+            ("page_log", "the page", f"{begin}request answered: GET /exports status=302\n"),
+            ("ingress_log", "the Ingress", '10.0.0.1 - - "GET /exports HTTP/2.0" 200\n'),
+            ("ingress_log", "the Ingress", '10.0.0.1 - - "GET /exports HTTP/2.0" 302\n'),
+        ):
+            with self.subTest("extra_line", name=name, line=extra_line.strip()):
+                change = instead(name, lambda text, *_, line=extra_line: text + line) if name == "page_log" else of_pod(0, lambda text, line=extra_line: text + line)
+                status, lines, _ = self.check(change)
+                self.assertEqual([line for line in lines if line.startswith("FAIL")], [])
+                self.assertTrue(any(line.startswith("NOT SHOWN") and whole.NO_LOGIN.format(whose) in line for line in lines), lines)
+
+        # Unauthenticated GET /exports -> 302 from check_page is counted too: dropping one 302 line is NOT SHOWN.
+        real_check_page = live_check.check_page
+
+        def with_real_check_page(change=lambda airlock: None):
+            real_another = self.another
+
+            def another(airlock, name, *args):
+                if name == "check_page":
+                    return real_check_page(*args)
+                return real_another(airlock, name, *args)
+
+            with mock.patch.object(self, "another", another):
+                return self.check(change)
+
+        status, lines, _ = with_real_check_page()
+        self.assertEqual(but_for_the_options(status, lines), 0)
+        for name, whose, needle in (
+            ("page_log", "the page", "request answered: GET /exports status=302\n"),
+            ("ingress_log", "the Ingress", '"GET /exports HTTP/2.0" 302\n'),
+        ):
+            with self.subTest("check_page_standin", name=name):
+                chosen = []
+
+                def drop_from_one_pod(text, pod, *_, needle=needle, chosen=chosen):
+                    if needle in text and (not chosen or chosen[0] == pod):
+                        chosen[:] = [pod]
+                        return drop_last(text, needle)
+                    return text
+
+                status, lines, _ = with_real_check_page(instead(name, drop_from_one_pod))
+                self.assertTrue(chosen)
+                self.assertEqual([line for line in lines if line.startswith("FAIL")], [])
+                self.assertTrue(any(line.startswith("NOT SHOWN") and whole.NO_LOGIN.format(whose) in line for line in lines), lines)
+
     def test_the_log_of_the_ingress_is_read_from_the_first_login_on(self):
         """That is before the first export: 2 seconds here, and more than the second that is added for the clocks."""
         real = live_page.People.check_logins
@@ -1391,6 +1672,40 @@ class LivePageTest(whole.Base):
         for name, whose, lacks in (("page_log", "the page", "/live-check-"), ("ingress_log", "the Ingress", "/views/")):
             status, lines, airlock = self.check(first_read(name, lambda _: f"2030-01-01 10:00:00,000 INFO {cookie}", lacks))
             self.assertEqual((status, name_of_stop(lines), len(airlock.cluster.requests)), (1, whole.NO_LOGIN.format(whose), airlock.asked_until_then))
+
+    def test_partial_output_of_a_failed_log_read_is_searched(self):
+        """When kubectl logs fails or times out after writing something, its partial output is still searched for credentials so STOPPED is not missed."""
+        cookie = COOKIES["reviewer"].strip('"')
+        # Direct test through live_airlock.Airlock.page_log / ingress_log + PodLogs with real kubectl non-zero exit and TimeoutExpired.
+        airlock_real = live_airlock.Airlock.__new__(live_airlock.Airlock)
+        for kind, fail_with in (
+            ("nonzero_stdout", lambda cmd, **_: live_check.subprocess.CompletedProcess(cmd, 1, f"line\n{A_COOKIE}", "connection reset")),
+            ("nonzero_stderr", lambda cmd, **_: live_check.subprocess.CompletedProcess(cmd, 1, "", f"err {cookie}")),
+            ("timeout_bytes", lambda cmd, **_: (_ for _ in ()).throw(live_check.subprocess.TimeoutExpired(cmd, 5, output=A_COOKIE.encode()))),
+        ):
+            for whose, reader, pod in (("the page", airlock_real.page_log, "airlock-web-1"), ("the Ingress", lambda p: airlock_real.ingress_log(p, 60), ("traefik", "traefik-1"))):
+                with self.subTest(kind=kind, whose=whose), mock.patch.object(live_check.subprocess, "run", fail_with):
+                    report = live_airlock.Said(live_check.Report())
+                    report.secrets.add(cookie)
+                    logs = live_airlock.PodLogs(report, whose, lambda pod=pod: [pod], reader, [])
+                    with self.assertRaises(live_check.Unsafe), whole.contextlib.redirect_stdout(whole.io.StringIO()):
+                        logs.read()
+                    self.assertEqual(report.stops, [whole.NO_LOGIN.format(whose)])
+                    # The error recorded in unread never contains the secret.
+                    self.assertFalse(any(cookie in msg for msg in logs.unread.values()))
+
+        # End-to-end through check(): a failed read with partial stdout containing a cookie stops with STOPPED, not just FAIL.
+        def fails_with_partial(name, error):
+            return lambda airlock: setattr(airlock, name, lambda *_: (_ for _ in ()).throw(error))
+
+        stopped_with_cookie = live_airlock.Stopped("kubectl logs ended with 1")
+        stopped_with_cookie.stdout = A_COOKIE
+        timed_out_with_cookie = live_check.subprocess.TimeoutExpired(["kubectl", "logs"], 300, output=A_COOKIE.encode())
+        for name, whose in (("page_log", "the page"), ("ingress_log", "the Ingress")):
+            for label, error in (("nonzero", stopped_with_cookie), ("timeout", timed_out_with_cookie)):
+                with self.subTest("e2e", name=name, label=label):
+                    status, lines, _ = self.check(fails_with_partial(name, error))
+                    self.assertEqual((status, name_of_stop(lines)), (1, whole.NO_LOGIN.format(whose)))
 
     def test_a_log_that_nobody_could_read(self):
         for people in (COOKIES, None):
