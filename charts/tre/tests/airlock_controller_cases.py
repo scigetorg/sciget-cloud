@@ -1378,7 +1378,8 @@ def a_cleanup_of_the_shared_catalogs():
             grows_the_catalogs(growing, grower)
             check("a cleanup of the shared catalogs ends the run that made them grow", growing.closed or base.error(lambda: rows("SELECT 1", connection=growing)) is not None)
             check("and the collector of another one, before its commit", base.error(lambda: rows("COMMIT", connection=collecting)) is not None)
-        check("the roles of all three are closed", all(pod.left()[:2] == ("closed", "closed") for pod in pods), [pod.left() for pod in pods])
+        # One after the other, in random order.
+        check("the roles of all three are closed", base.later(lambda: all(pod.left()[:2] == ("closed", "closed") for pod in pods)), [pod.left() for pod in pods])
         check("research logins are let in again", base.later(DOOR.exists))
         passes(controller)
         check("nothing is judged while the pods run on", [state(export)[0] for export in exports] == ["running"] * 3, [state(export) for export in exports])
