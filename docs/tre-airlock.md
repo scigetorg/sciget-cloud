@@ -464,12 +464,18 @@ while [it cleans up](tre-hub.md#what-a-session-can-write-to-the-data-volume), so
 The writer runs no submitted code, but it is no trusted login either: what it collects came from that code, and with
 its login gone nothing is collected of a run that lost its database.
 
-**A cleanup ends every run,** as it ends every session: it ends the connections of both roles and disables them, whichever
-of them made the catalogs grow. It comes with each start of the database, and when the catalogs have grown by 64 MiB. The controller does
-nothing about it at that moment. When the pod has ended, it finds the reader closed. A run that had not collected then ends with
-`system`, also when its program took no notice and ended well: its collector cannot log in. A program that goes on
-without the database ends at the time limit of its pod at the latest. A run that had collected goes on to its end like any other, but a
-restart between its marks is in its evidence, which then fails. An export that waits goes on waiting until runs can log in.
+**A cleanup ends every run that still needs the database,** as it ends every session: it ends the connections of both roles,
+and then disables the roles one by one, whichever of them made the catalogs grow. It comes with each start of the database, and when the
+catalogs have grown by 64 MiB. The controller does nothing about it at that moment, and looks when the pod has ended:
+
+- **A run that had not collected fails, with `system` or with `code-failed`.** It is `system` when the controller finds the reader
+  closed, also when the program took no notice and ended well: its collector cannot log in. It can be `code-failed` when the program
+  failed because it lost its connection, and the controller looked before the cleanup had disabled the reader. In both cases no
+  output leaves, and the requester submits again. A program that goes on without the database ends at the time limit of its pod at the latest.
+- **A run that had collected goes on to its end like any other.** But a restart before the controller has read its evidence is a
+  restart between its marks, and the evidence then fails. Once the controller has read the evidence and the outputs, it needs
+  the TRE database for nothing more, and the export goes on to the check and to review.
+- **An export that waits goes on waiting** until runs can log in.
 
 **Each of the two
 trusted logins, the hub's broker and `tre_airlock`, administers its own groups and the roles that it
@@ -1039,7 +1045,7 @@ then answers that it has to wait.
 | A run failed with | Meaning |
 |---|---|
 | `code` | the code or the purpose has a character or a line that is not allowed |
-| `code-failed` | the program ended with a status other than 0 |
+| `code-failed` | the program ended with a status other than 0. A restart or a cleanup of the database at that time is one cause: then submit it again |
 | `time-limit` | the pod reached its deadline |
 | `files` | no output, too many, too large, or a name or a kind of file that is not allowed |
 | `form`, `columns`, `values`, `small-count` | see [the check](#the-check) |
@@ -1530,8 +1536,9 @@ with `system`. The same is done with a sweep that has something to do: the expor
 before it deleted the Job and the outputs. All of this was seen with a stand-in for Kubernetes. In k3s the controller is stopped during the finish only.
 
 **When something else is down,** nothing starts and nothing is released that needs it. Without the
-controller, a pod ends at its deadline and its roles expire. A restart of the TRE database ends every run, so
-running exports fail: with `system`, or with `evidence` if the outputs had been collected before. Those that wait start when the
+controller, a pod ends at its deadline and its roles expire. A restart of the TRE database [ends the
+runs that still need it](#database-roles). Their exports fail: with `system` or `code-failed`, or with `evidence` if the outputs had been
+collected before. An export whose evidence and outputs have been read goes on to the check and to review. Those that wait start when the
 database lets runs in again. Without the Kubernetes API a finished run is held, and fails if its
 deadline passes first. Without the airlock's database the page shows an error, and without the hub no
 page works, because no login can be checked.
@@ -1937,7 +1944,7 @@ makes a new view, and fills the form in there. A requester opens their export ag
 at what the page says of the export: the decision can be on record. The hub goes on.
 
 **The same version brings the [cleanup of the shared catalogs](tre-hub.md#what-a-session-can-write-to-the-data-volume), so its sync
-restarts the TRE database and the controller too.** That ends all research sessions, and every run. So choose a time without sessions,
+restarts the TRE database and the controller too.** That ends all research sessions, and every run that still needs the database. So choose a time without sessions,
 and tell the researchers [what it costs](tre-hub.md#what-a-restart-costs-a-researcher). Exports that wait start after it.
 
 | Unit | Brings | Verified by | After it |
@@ -2070,7 +2077,7 @@ by someone who may create pods there: the pod of a run is refused by the quota o
 ### Load data
 
 Announce it: the database restarts, which [ends all research sessions](tre-hub.md#what-a-restart-costs-a-researcher) and all
-runs. With the airlock on, a load as
+runs that still need it. With the airlock on, a load as
 in the hub's guide has one command before it and two after it. A load can be open already, as after the first
 turning on. Then the first command prints its number, and the second one is left out:
 
@@ -2147,7 +2154,7 @@ kubectl -n tre-airlock rollout restart statefulset/airlock-postgres \
 kubectl -n tre-data rollout restart statefulset/tre-postgres  # postgres-airlock-password
 ```
 
-The restart of the TRE database [ends all research sessions](tre-hub.md#what-a-restart-costs-a-researcher) and all runs.
+The restart of the TRE database [ends all research sessions](tre-hub.md#what-a-restart-costs-a-researcher) and all runs that still need it.
 The hub restarts itself for `airlock-api-token`. The next backup reads its new password.
 
 ### Size the volumes

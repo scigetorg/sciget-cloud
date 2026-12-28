@@ -36,7 +36,7 @@ REJECTIONS = {
 }
 FAILURES = {
     "code": "the code or the purpose has a character or a line that is not allowed",
-    "code-failed": "the program ended with a status other than 0",
+    "code-failed": "the program ended with a status other than 0. A restart or a cleanup of the database at that time is one cause: then submit it again",
     "time-limit": "the program reached its time limit",
     "files": "no output, too many, too large, or a name or a kind of file that is not allowed",
     "form": "a file is no table that the check knows",
