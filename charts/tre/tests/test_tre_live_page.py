@@ -1179,6 +1179,104 @@ class LivePageTest(whole.Base):
                 self.assertEqual(but_for_the_options(status, lines), 0)
                 self.assertIn(check_name, named(lines, "ok   "))
 
+    def test_snapshot_survives_db_shutdown_mid_poll_and_old_job_cleanup(self):
+        """A valid snapshot is not wiped when Postgres stops after backup_stopped() confirms no new Jobs, nor when an already-finished Job disappears before recheck."""
+        check_name = "they are from a backup that was made now"
+
+        # (a) DB shuts down during poll 2's backup_notes() or second records_cluster() while backup_stopped() still confirms no new Job: still ok.
+        for failing_read in ("backup_notes", "records_cluster"):
+            with self.subTest("shutdown mid-poll", failing_read=failing_read):
+                def change(airlock, failing_read=failing_read):
+                    real_restore = airlock.restore
+                    real_notes, real_cluster = airlock.backup_notes, airlock.records_cluster
+                    state = {"stage": "before", "newest": None}
+
+                    def restore(text):
+                        if text != live_airlock.RESTORE:
+                            return real_restore(text)
+                        airlock.restores.append("restored")
+                        airlock.make_backup()
+                        state["newest"] = list(airlock.backups[:-1])
+                        airlock.is_suspended = True
+                        state["stage"] = "poll1"
+
+                    def replace():
+                        state["stage"] = "replaced"
+                        airlock.backups, airlock.cluster_id, airlock.is_restored = state["newest"], f"cluster-{airlock.records_generation + 1}", True
+
+                    def backup_notes():
+                        if state["stage"] == "poll2_after_first_cluster":
+                            if failing_read == "backup_notes":
+                                replace()
+                                raise whole.Lost("postgres stopped")
+                            state["stage"] = "poll2_after_notes"
+                        return real_notes()
+
+                    def records_cluster():
+                        if state["stage"] == "poll1":
+                            state["stage"] = "poll1_second"
+                        elif state["stage"] == "poll1_second":
+                            state["stage"] = "poll2"
+                        elif state["stage"] == "poll2":
+                            state["stage"] = "poll2_after_first_cluster"
+                        elif state["stage"] == "poll2_after_notes" and failing_read == "records_cluster":
+                            replace()
+                            raise whole.Lost("postgres stopped")
+                        return real_cluster()
+
+                    airlock.restore, airlock.backup_notes, airlock.records_cluster = restore, backup_notes, records_cluster
+
+                status, lines, _ = self.check(change, "--restore")
+                self.assertEqual(but_for_the_options(status, lines), 0)
+                self.assertIn(check_name, named(lines, "ok   "))
+
+        # (b) An already-finished Job UID disappearing between capture and recheck still passes; a new UID replacing it still gives NOT SHOWN.
+        for new_job in (False, True):
+            with self.subTest("old job removed", new_job=new_job):
+                def change(airlock, new_job=new_job):
+                    real_restore = airlock.restore
+                    real_gen, real_cluster = airlock.generation, airlock.records_cluster
+                    state = {"stage": "before", "newest": None, "old_uid": None}
+
+                    def restore(text):
+                        if text != live_airlock.RESTORE:
+                            return real_restore(text)
+                        airlock.restores.append("restored")
+                        airlock.make_backup()
+                        state["old_uid"] = next(iter(airlock.backup_job_ids))
+                        airlock.make_backup()
+                        state["newest"] = list(airlock.backups[:-1])
+                        airlock.is_suspended = True
+                        state["stage"] = "poll1"
+
+                    def generation():
+                        if state["stage"] == "poll2":
+                            state["stage"] = "replaced"
+                            airlock.backup_job_ids.discard(state["old_uid"])
+                            if new_job:
+                                airlock.make_backup()
+                            airlock.backups, airlock.cluster_id, airlock.is_restored = state["newest"], f"cluster-{airlock.records_generation + 1}", True
+                            raise whole.Lost("database down")
+                        return real_gen()
+
+                    def records_cluster():
+                        if state["stage"] == "poll1":
+                            state["stage"] = "poll1_second"
+                        elif state["stage"] == "poll1_second":
+                            state["stage"] = "poll2"
+                        return real_cluster()
+
+                    airlock.restore, airlock.generation, airlock.records_cluster = restore, generation, records_cluster
+
+                status, lines, _ = self.check(change, "--restore")
+                if new_job:
+                    self.assertEqual((status, named(lines, "FAIL ")), (1, []))
+                    self.assertNotIn(check_name, named(lines, "ok   "))
+                    self.assertTrue(any(line.startswith("NOT SHOWN") and check_name in line for line in lines), lines[-12:])
+                else:
+                    self.assertEqual(but_for_the_options(status, lines), 0)
+                    self.assertIn(check_name, named(lines, "ok   "))
+
     def test_a_delivery_verdict_of_an_interrupted_probe_is_not_lost(self):
         """A probe prints `delivered` and loses its connection during ROLLBACK; a retry would get a refusal. The printed verdict must count."""
         cases = (

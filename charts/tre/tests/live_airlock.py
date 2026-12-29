@@ -2385,8 +2385,11 @@ def check_restore(test, approved):
         if (gen, ours) == (generation, False):
             return True
         if (gen, ours) == (generation, True) and airlock.records_cluster() == cluster:
+            prev_notes, prev_jobs = final_notes, final_jobs
             final_notes = final_jobs = None
             stopped_jobs = airlock.backup_stopped()
+            if prev_notes is not None and stopped_jobs is not None and stopped_jobs <= prev_jobs:
+                final_notes, final_jobs = prev_notes, stopped_jobs
             current = airlock.backup_notes()
             if airlock.records_cluster() == cluster:
                 seen_notes.update(current)
@@ -2401,10 +2404,10 @@ def check_restore(test, approved):
         same = test.in_time("every bundle is there again", lambda: airlock.manifests() == before, RESTART)
         report.check("the restored records have the same manifests, and their rows give them", same, len(before))
         # A dump never has the note of itself, and backups are serialized. After the backup jobs stop, only the newest dump lacks just its own note.
-        # Verify the backup Job inventory did not change while the old database was down (e.g. a delayed hourly Job created just before suspension).
+        # Verify no new backup Job appeared while the old database was down (e.g. a delayed hourly Job created just before suspension).
         if final_notes is not None:
             try:
-                if airlock.backup_jobs() != final_jobs:
+                if not (airlock.backup_jobs() <= final_jobs):
                     final_notes = None
             except (CannotCheck, subprocess.TimeoutExpired, json.JSONDecodeError):
                 final_notes = None
@@ -2415,7 +2418,7 @@ def check_restore(test, approved):
             report.check("they are from a backup that was made now", False)
         else:
             report.leave_unseen("they are from a backup that was made now (test 18 of docs/tre-airlock.md)",
-                                "the old database stopped before the script saw the final backup notes after the backup jobs had stopped, or the backup Job inventory changed")
+                                "the old database stopped before the script saw the final backup notes after the backup jobs had stopped, or a new backup Job appeared or could not be checked")
         approved_still = test.in_time("the approval is there again", lambda: airlock.decisions_of(name) == decisions and airlock.window_of(name), RESTART)
         report.check("the approval is in them, with its window open and no delivery", approved_still and not first(airlock.deliveries_of, name))
         is_young = first(airlock.backups_since)
