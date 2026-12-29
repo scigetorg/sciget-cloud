@@ -292,8 +292,32 @@ shiny:
   # Strategus SQLite/DuckDB results, or dq-result.json) mounted read-only at /var/lib/shiny-results.
   # SECURITY: /shiny/ shares origin with ATLAS/WebAPI on `domain`, so this PVC MUST
   # be strictly operator-write-only (never writable by notebook users).
+  # Set EITHER resultsPvcName (pre-existing PVC) OR persistence.enabled=true (chart-managed
+  # prune-protected `omop-shiny-results` PVC), never both.
   resultsPvcName: ""
   resultsSubPath: ""
+  persistence:
+    enabled: false
+    size: 5Gi
+  # Optional in-cluster Strategus + OhdsiShinyModules results builder Job
+  # (operator-triggered; connects as dedicated `omop_ares` role and atomically
+  # publishes a self-contained SQLite results DB + OhdsiShinyAppBuilder app.R
+  # into the read-only Shiny results PVC).
+  resultsJob:
+    enabled: false
+    revision: "1"
+    # Defaults to images.ohdsihades (digest-pinned); override with another @sha256: image if needed.
+    image: ""
+    studyPreset: "gibleed-strategus"
+    smallCellCount: 5
+    numThreads: 1
+    resources:
+      requests:
+        cpu: "1"
+        memory: "2Gi"
+      limits:
+        cpu: "4"
+        memory: "8Gi"
   # Opt-in read-only DB access via dedicated `omop_shiny` role (SELECT on results schema only).
   connectResultsDb: false
   port: 3838

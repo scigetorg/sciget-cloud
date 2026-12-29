@@ -6,13 +6,15 @@ test_tre_airlock_web.py have the real ones. `Records` is a part of the airlock i
 """
 import datetime
 import re
+import subprocess
 import time
 import uuid
 from types import SimpleNamespace
 from urllib.parse import parse_qsl
 
+import live_airlock
 from fake_cluster import HOST, USER
-from live_airlock import Window
+from live_airlock import CLOCK, Window
 from live_page import Answer
 from test_tre_airlock_submission import check, evidence, load
 
@@ -179,7 +181,11 @@ class Records:
         self.approved_at, self.void, self.backups, self.is_suspended = {}, set(), [(-600, 1)], False
         self.backup_version = 1  # Of the CronJob.
         self.records_generation, self.is_restored, self.restores = 1, False, []
+        self.backup_active, self.cluster_id = False, "cluster-1"
+        self.backup_job_seq, self.backup_job_ids = 0, set()
         self.differs, self.changing, self.facts_asked, self.is_changing = False, 0, 0, False
+        # Optional simulated latency (seconds, or callable(what, pod) -> (seconds, partial_bytes)) for log/pod reads.
+        self.read_takes = None
 
     def state_and_word(self, run):
         approved, rejected = ([each for each in self.page.decisions if (each.export, each.verdict) == (run["id"], verdict)] for verdict in ("approve", "reject"))
@@ -224,6 +230,15 @@ class Records:
     def backup_notes(self):
         return {f"{begun} {generation}" for begun, generation in self.backups}
 
+    def backup_jobs(self):
+        return set(self.backup_job_ids)
+
+    def backup_stopped(self):
+        return set(self.backup_job_ids) if self.suspends_backup() and not self.backup_active else None
+
+    def records_cluster(self):
+        return self.cluster_id
+
     def backups_since(self, moment=0):
         """The clock of the records began 0 long before the tests."""
         after = max(self.cluster.clock - FRESH, moment or -FRESH)
@@ -236,6 +251,8 @@ class Records:
         """It takes a moment."""
         self.cluster.clock += 1
         self.backups.append((self.cluster.clock, self.records_generation))
+        self.backup_job_seq += 1
+        self.backup_job_ids.add(f"job-{self.backup_job_seq}")
 
     def suspends_backup(self):
         return self.is_suspended
@@ -266,19 +283,40 @@ class Records:
             return []
         return ["airlock-web-1"] if self.since_sync(1) < 6 or self.since_sync(4) >= 6 else []
 
+    def _timed_read(self, what, pod, work, timeout=60):
+        def run(limit):
+            spec = self.read_takes(what, pod) if callable(self.read_takes) else self.read_takes
+            if isinstance(spec, tuple):
+                took, partial, *rest = spec
+                err = rest[0] if rest else b""
+            else:
+                took, partial, err = spec or 0, b"", b""
+            if took and took >= limit:
+                self.cluster.clock += limit
+                raise subprocess.TimeoutExpired(["kubectl", what], limit, output=partial, stderr=err)
+            if took:
+                self.cluster.clock += took
+            return work()
+
+        return live_airlock.within_deadline(timeout, run)
+
     def page_log(self, pod):
         begin = "2030-01-01 10:00:00,000 INFO "
-        return "".join(f"{line}\n" for line in (
-            f"{begin}the page listens", *(f"{begin}request answered: {method} {path.partition('?')[0]} status={status}" for host, method, path, status in self.cluster.requests if host == DOMAIN)))  # fmt: skip
+        return self._timed_read("logs", pod, lambda: "".join(f"{line}\n" for line in (
+            f"{begin}the page listens", *(f"{begin}request answered: {method} {path.partition('?')[0]} status={status}" for host, method, path, status in self.cluster.requests if host == DOMAIN))))  # fmt: skip
 
     def ingress_pods(self):
-        return [("traefik", "traefik-1"), ("traefik", "traefik-2")]
+        return self._timed_read("get", None, lambda: [("traefik", "traefik-1"), ("traefik", "traefik-2")])
 
     def ingress_log(self, pod, seconds):
         """Each of the two has every other request. Of those from before that time it has none."""
-        begin = time.monotonic() - seconds
-        mine = [line for line, at in zip(self.cluster.requests, self.cluster.requests.moments, strict=True) if at >= begin][self.ingress_pods().index(pod)::2]
-        return "".join(f'10.0.0.1 - - "{method} {path} HTTP/2.0" {status}\n' for _, method, path, status in mine) or "a line\n"
+        def read():
+            begin = time.monotonic() - seconds
+            pods = [("traefik", "traefik-1"), ("traefik", "traefik-2")]
+            mine = [line for line, at in zip(self.cluster.requests, self.cluster.requests.moments, strict=True) if at >= begin][pods.index(pod)::2]
+            return "".join(f'10.0.0.1 - - "{method} {path} HTTP/2.0" {status}\n' for _, method, path, status in mine) or "a line\n"
+
+        return self._timed_read("logs", pod, read)
 
     def changes_once(self):
         """The next look at the facts finds other times than the one after it."""

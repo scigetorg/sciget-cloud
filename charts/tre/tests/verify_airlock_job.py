@@ -14,6 +14,7 @@ verify_airlock_controller.py has the controller at work.
 Runs the oldest and the newest supported version side by side, as verify_airlock_frame.py does.
 Needs Docker and Helm. Contract: docs/tre-airlock.md, units 4b and 4c.
 """
+import base64
 import contextlib
 import copy
 import hashlib
@@ -34,7 +35,7 @@ import yaml
 from docker_postgres import clean_up, docker
 from test_tre_hub_files import FILES
 from tre_render import AIRLOCK, VALID_VALUES, render
-from verify_airlock_frame import BUSYBOX, VERSIONS, cluster, expect_refused, logins_of, made_by_others, pod, probe, quota_of, start, within
+from verify_airlock_frame import BUSYBOX, VERSIONS, cluster, decoded_json_strings, expect_refused, has_authorization, logins_of, made_by_others, pod, probe, quota_of, secret_forms, start, within
 
 sys.path.insert(0, str(FILES))
 import airlock_evidence
@@ -333,7 +334,7 @@ def dry_run(k3s, manifests, *who):
         for refusal in re.split(r"^(?=Error from server|The (?:Pod|Job) )", result.stderr, flags=re.M):
             if refusal.startswith(("Error from server", "The ")):
                 refused = True
-                answers.append((next((name for name in re.findall(r'"([^"]*)"', refusal) if name in names), "nobody"), refusal))
+                answers.append((next((name for name in re.findall(r'"([^"]*)"', refusal) if name in names), "nobody"), safe.Raw(refusal)))
         expect("each object got one answer", sorted(name for name, _ in answers) == sorted(names), [
             (name, sum(name == other for other, _ in answers)) for name in {*names, *(name for name, _ in answers)} if [other for other, _ in answers].count(name) != 1])  # fmt: skip
         expect("kubectl ends with an error if one was refused, and only then", result.returncode == int(refused), (result.returncode, refused))
@@ -518,6 +519,17 @@ def held(k3s, statement):
             session.kill()
 
 
+def measured_pod(pod):
+    """Keep every container termination message measured through to safe.Failed."""
+    for kind in ("initContainerStatuses", "containerStatuses"):
+        for status in (pod.get("status") or {}).get(kind) or ():
+            for slot in ("state", "lastState"):
+                terminated = (status.get(slot) or {}).get("terminated")
+                if isinstance(terminated, dict) and isinstance(terminated.get("message"), str):
+                    terminated["message"] = safe.Raw(terminated["message"])
+    return pod
+
+
 class Run:
     """One execution: its roles, its Job, and what became of its pod. A second Job, with the same roles, is one for another execution."""
 
@@ -545,7 +557,7 @@ class Run:
         listed = json.loads(self.k3s.kubectl("-n", "tre-run", "get", "pods", "-l", f"batch.kubernetes.io/job-name={self.names[-1]}", "-o", "json", "--as", CONTROLLER,
                                              deadline=deadline))["items"]  # fmt: skip
         expect("a Job has at most one pod", len(listed) <= 1, len(listed))
-        return listed[0] if listed else None
+        return measured_pod(listed[0]) if listed else None
 
     def ended(self):
         """(exit status of `run`, that of `collect`), None for one that did not start or has not ended."""
@@ -627,8 +639,8 @@ class Run:
     def logs(self):
         """Of both containers, as an administrator."""
         name = self.pod()["metadata"]["name"]
-        return "".join(self.k3s.kubectl("-n", "tre-run", "logs", name, "-c", container) for container, status in zip(("run", "collect"), self.ended())
-                       if container == "run" or self.has_started(container))  # fmt: skip
+        return safe.Raw("".join(self.k3s.kubectl("-n", "tre-run", "logs", name, "-c", container) for container, status in zip(("run", "collect"), self.ended())
+                                if container == "run" or self.has_started(container)))  # fmt: skip
 
     def has_started(self, container):
         kind = "initContainerStatuses" if container == "run" else "containerStatuses"
@@ -833,8 +845,10 @@ def silence(k3s):
     expect("each write worked, and psql ended with the error of its statement", {name: json.loads(text) for name, text in run.outputs().items()} == {
         "x.json": [MARKER, 0, 0, 0, 0, 1]}, run.outputs())  # fmt: skip
     [ended] = run.pod()["status"]["initContainerStatuses"]
-    expect("the termination message is in the status of the pod", ended["state"]["terminated"].get("message") == f"{MARKER}\n", ended)
-    expect("both logs are empty", run.logs() == "", run.logs())
+    terminated = ended["state"].get("terminated") or {}
+    expect("the termination message is in the status of the pod", safe.Raw(terminated.get("message") or "") == f"{MARKER}\n", ended)
+    logs = run.logs()
+    expect("both logs are empty", logs == "", logs)
     refused = Run(k3s, "psql", f"SELECT '{MARKER}'::int;").start()
     status = refused.until_over()
     expect("psql ends with the failure of a statement, and nothing is collected", status == (3, None) and refused.left() == (1, 0, 0), (status, refused.left()))
@@ -990,16 +1004,30 @@ def every_way_to_delete(k3s):
         run.until_gone()
 
 
+def check_no_leak(what, text, passwords):
+    decoded = decoded_json_strings(text)
+    haystack = f"{text}\n{decoded}" if decoded else text
+    code = sum(word in haystack or base64.b64encode(word.encode()).decode() in haystack for word in (MARKER, "airlock.start_run"))
+    known = sum(any(form in haystack for form in secret_forms(password)) for password in passwords)
+    auth = int(has_authorization(text))
+    expect(f"{what} has no password and no code", not code and not known and not auth,
+           {safe.Plain("parts of code"): code, safe.Plain("passwords"): known, safe.Plain("authorization headers"): auth})
+
+
 def nothing_was_said(k3s):
-    """Not to Kubernetes: no event and no line of the node's log has a password, code or output of a run."""
-    events = k3s.kubectl("-n", "tre-run", "get", "events", "-o", "json")
-    expect("there are events of the runs", '"reason": "Started"' in events)
+    """Not to Kubernetes: no event in any namespace and no line of the node's log has a password, code or output of a run."""
+    events = k3s.kubectl("get", "events", "-A", "-o", "json")
+    items = json.loads(events).get("items") or []
+    expect("there are events of the runs", any(
+        (item.get("metadata") or {}).get("namespace") == "tre-run" and item.get("reason") == "Started"
+        for item in items
+    ))
     log = docker("logs", k3s.name)
     passwords = LOGINS.union(*PASSWORDS.values())
     expect("and a log of the node, and passwords to look for, two of each run and those of the databases",
            len(log) > 10000 and len(PASSWORDS) > 1 and len(LOGINS) > 6 and len(passwords) == len(LOGINS) + 2 * len(PASSWORDS), (len(log), len(PASSWORDS), len(LOGINS)))  # fmt: skip
     for what, text in (("an event", events), ("the log of the node", log)):
-        expect(f"{what} has no password and no code", not any(secret in text for secret in (*passwords, MARKER, "airlock.start_run")))
+        check_no_leak(what, text, passwords)
 
 
 def verify(image, cilium, archive, session):

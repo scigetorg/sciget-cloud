@@ -45,7 +45,7 @@ from test_tre_live_airlock import CHECKS_OFF
 from test_tre_live_page import CHECKS as CHECKS_PAGE
 from test_tre_live_page import CHECKS_AGAIN, CHECKS_APPROVED, CHECKS_RESTORED
 from tre_render import AIRLOCK, VALID_VALUES, render
-from verify_airlock_frame import VERSIONS, cluster, logins_of, made_by_others, pod, psql, start, turn_off
+from verify_airlock_frame import VERSIONS, cluster, decoded_json_strings, has_authorization, logins_of, made_by_others, pod, psql, secret_forms, start, turn_off
 from verify_airlock_job import RESOURCES, expect, import_image, stand_in
 
 HOST, PAGE_HOST = VALID_VALUES["domain"], AIRLOCK["domain"]
@@ -56,14 +56,17 @@ REVIEWERS = "bob", "grace"
 # Long enough for the longest of the other runs on a slow machine, and the time that test 16 takes. The longest one waits
 # through tests 4 to 6: 163 seconds at a load of 6 on 8 processors, and more than 180 at a load above 20.
 SECONDS = 300
-# How long one version may take before it is ended, and then how long its clean-up may.
-LONGEST, ENDING = 3600, 180
+# How long one version may take before it is ended (3600 s of work plus up to 1200 + SOON s waiting for a full hour), and then how long its clean-up may.
+LONGEST, ENDING = 3600 + 1380, 180
 # What the live tests ask of a cluster and k3s here does not have, one by one. Everything else has to pass.
 # That these two are failures there, and no skips, is what this shows.
 NOT_HERE = {
     "there is a log store to look into",  # No Loki. The chart's Alloy is checked in test_tre_live_check.py, and the queries in test_tre_live_airlock.py.
     "one of them was on another node than the TRE database",  # One node.
 }
+# Distinct fixture markers for purpose and SQL submissions, checked in every log and event.
+PURPOSE_MARKER = f"purpose-marker-{secrets.token_hex(8)}"
+SQL_MARKER = f"sql-marker-{secrets.token_hex(8)}"
 # What the program of the_quota writes. Its many rows are in the order of no sort of text or numbers that somebody would do on the way.
 BY_YEAR = "SELECT year_of_birth AS year, count(*) AS n FROM cdm.person GROUP BY 1 ORDER BY 1 DESC"
 # Where a changed controller writes the passwords of the runs that it makes. No log and no volume.
@@ -220,7 +223,7 @@ class Page:
     """The way of a browser to the page, and the logins of the three people."""
 
     def __init__(self, k3s):
-        self.k3s = k3s
+        self.k3s, self.tokens = k3s, set()
         address = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", k3s.name).strip()
         port = int(k3s.kubectl("-n", "traefik", "get", "service", "traefik", "-o", "jsonpath={.spec.ports[0].nodePort}"))
         live_check.Outside.connection = lambda outside, plain=False: http.client.HTTPConnection(address, port, timeout=30)
@@ -239,7 +242,9 @@ class Page:
         status, location, state = self.ask("/exports")
         way = urlsplit(location or "")
         expect("the page sends a browser without a login to the hub", (status, way.hostname, way.path) == (302, HOST, "/hub/api/oauth2/authorize"), status)
-        asked = urlencode({"code": f"{name}~{secrets.token_hex(16)}", "state": parse_qs(way.query)["state"][0]})
+        code = f"{name}~{secrets.token_hex(16)}"
+        self.tokens.add(code)
+        asked = urlencode({"code": code, "state": parse_qs(way.query)["state"][0]})
         status, location, cookies = self.ask(f"/oauth_callback?{asked}", *state)
         [cookie] = [each for each in cookies if each.startswith(f"{live_page.COOKIE}=")] or [None]
         expect("the login comes back to the page", (status, urlsplit(location or "").path) == (302, "/exports") and cookie, status)
@@ -275,8 +280,8 @@ class Restore:
     AIRLOCK = "-n", "tre-airlock"
     SERVERS = "deployment/airlock-controller", "deployment/airlock-web"
 
-    def __init__(self, k3s, manifests):
-        self.k3s = k3s
+    def __init__(self, k3s, manifests, after_step_1=lambda: None):
+        self.k3s, self.after_step_1 = k3s, after_step_1
         [self.image] = {m["spec"]["template"]["spec"]["containers"][0]["image"] for m in manifests if (m["kind"], m["metadata"]["name"]) == ("StatefulSet", "airlock-postgres")}
 
     def ask(self, *args, seconds=60, **more):
@@ -305,6 +310,7 @@ class Restore:
             return jobs and len(ended) == len(jobs) and not self.ask("get", "pods", "-l", "app=airlock-backup", "--field-selector=status.phase!=Succeeded,status.phase!=Failed", "-o", "name").strip()
 
         self.k3s.until("every Job of the backup has ended", no_backup_runs, seconds=150)
+        self.after_step_1()
         self.ask("scale", "--replicas=0", "statefulset/airlock-postgres")
         self.is_gone("airlock-postgres")
         volumes = {"data": "airlock-postgres-data", "backup": "airlock-backup"}
@@ -350,9 +356,11 @@ def goes_back(tables, condition="true"):
                           + "; ".join(f"UPDATE airlock.{table} SET at = at - interval '1 hour' WHERE {condition}" for table in tables))  # fmt: skip
 
 
+@contextlib.contextmanager
 def without_waiting(airlock):
     """The live tests wait for parts of an hour. Here a real one may only not end while they look at something."""
-    submit = airlock.submit
+    submit, wait_for_minutes = airlock.submit, live_airlock.Test.wait_for_the_minutes
+    deletions, wait_for_hour = live_airlock.check_deletions, live_page.People.wait_for_the_next_hour
 
     def submitted(session, export, body, given=None):
         submit(session, export, body, given)
@@ -362,9 +370,19 @@ def without_waiting(airlock):
                 time.sleep(0.5)
             goes_back(["export"], f"position(convert_to('{export.marker}', 'UTF8') IN code) > 0")
 
-    airlock.submit = submitted
-    # The longest stretch that has to be in one hour took 7.4 minutes: from the wait before test 17 to the first rejection.
-    live_airlock.Test.wait_for_the_minutes = lambda test, *_: test.until("no full hour comes soon", lambda: airlock.into_the_hour() < live_airlock.HOUR - 900, 1000, 5)
+    def no_full_hour_soon(test, margin):
+        test.until("no full hour comes soon", lambda: airlock.into_the_hour() < live_airlock.HOUR - margin, margin + live_airlock.SOON, 5)
+
+    def wait_for_the_minutes(test, begin, _end):
+        # The first wait is before NOISE (test 16). The second is between test 15 and test 17: waiting across a full hour
+        # there would split test 15's export from its rejection in check_logout, so that wait is taken before test 15 instead.
+        if begin:
+            no_full_hour_soon(test, airlock.seconds + 600)
+
+    def deletions_in_one_hour(test, *args, **more):
+        # Test 15's export is rejected in check_logout, and test 17's exports are approved in check_approval: keep them all in one UTC hour.
+        no_full_hour_soon(test, 1200)
+        return deletions(test, *args, **more)
 
     def an_hour_later(people):
         goes_back(["export", "failure", "bundle", "bundle_view", "decision"])
@@ -372,17 +390,70 @@ def without_waiting(airlock):
         live_airlock.lines_of("records", "SET session_replication_role = replica; UPDATE airlock.bundle SET manifest = airlock.manifest(export_id)")
         people.read_windows()
 
+    airlock.submit = submitted
+    live_airlock.Test.wait_for_the_minutes = wait_for_the_minutes
+    live_airlock.check_deletions = deletions_in_one_hour
     live_page.People.wait_for_the_next_hour = an_hour_later
+    try:
+        yield
+    finally:
+        airlock.submit = submit
+        live_airlock.Test.wait_for_the_minutes = wait_for_minutes
+        live_airlock.check_deletions = deletions
+        live_page.People.wait_for_the_next_hour = wait_for_hour
+
+
+@contextlib.contextmanager
+def watch_step_1(airlock):
+    """Let check_restore observe the old database once after step 1 has stopped backups before step 2 stops Postgres, as a human operator naturally does."""
+    step1_done, notes_captured, watch_stage = threading.Event(), threading.Event(), {"n": 0}
+    orig_stopped, orig_notes, orig_cluster = airlock.backup_stopped, airlock.backup_notes, airlock.records_cluster
+
+    def watch_stopped():
+        watch_stage["n"] = 0
+        found = orig_stopped()
+        if step1_done.is_set() and found is not None:
+            watch_stage["n"] = 1
+        return found
+
+    def watch_notes():
+        stage = watch_stage["n"]
+        watch_stage["n"] = 0
+        found = orig_notes()
+        if stage == 1:
+            watch_stage["n"] = 2
+        return found
+
+    def watch_cluster():
+        stage = watch_stage["n"]
+        watch_stage["n"] = 0
+        found = orig_cluster()
+        if stage == 2:
+            notes_captured.set()
+        return found
+
+    def after_step_1():
+        step1_done.set()
+        expect("the live tests read the final backup notes after step 1", notes_captured.wait(60))
+
+    airlock.backup_stopped, airlock.backup_notes, airlock.records_cluster = watch_stopped, watch_notes, watch_cluster
+    try:
+        yield after_step_1
+    finally:
+        airlock.backup_stopped, airlock.backup_notes, airlock.records_cluster = orig_stopped, orig_notes, orig_cluster
 
 
 class Runs:
-    """{execution: both passwords of its run}, of every Job that there is in tre-run from now on, however short it is there.
+    """{execution: all observed passwords of its run}, of every Job that there is in tre-run from now on, however short it is there.
 
     The controller gives them to the Job and keeps them nowhere, so they are read while it is there, in a thread of its own.
+    Every observed pair per execution is kept; a changed Job UID or password pair is refused when `all()` returns.
     """
 
     def __init__(self, airlock):
-        self.found, self.problem, self.is_over = {}, None, threading.Event()
+        self.airlock = airlock
+        self.lock, self.found, self.uids, self.pairs, self.noted, self.changed = threading.Lock(), {}, {}, {}, set(), set()
+        self.problem, self.is_over = None, threading.Event()
         self.version, _ = airlock.jobs_listed()
         self.thread = threading.Thread(target=self.follow, daemon=True)
         self.thread.start()
@@ -395,9 +466,30 @@ class Runs:
             if change["type"] not in ("ADDED", "MODIFIED", "DELETED", "BOOKMARK"):
                 raise safe.Failed("the API server does not have all changes of the Jobs any more")
             if change["type"] != "BOOKMARK":
+                metadata = change["object"]["metadata"]
+                uid = metadata.get("uid")
                 inner = change["object"]["spec"]["template"]["metadata"]
-                self.found[inner["labels"][live_airlock.EXECUTION]] = {inner["annotations"].get(f"tre-airlock/{whose}-password") for whose in ("reader", "writer")}
+                execution = inner["labels"][live_airlock.EXECUTION]
+                pair = tuple(inner["annotations"].get(f"tre-airlock/{whose}-password") for whose in ("reader", "writer"))
+                with self.lock:
+                    self.found.setdefault(execution, set()).update(pair)
+                    self.pairs.setdefault(execution, set()).add(pair)
+                    if execution in self.noted or not isinstance(uid, str) or not uid:
+                        self.changed.add(execution)
+                    elif execution in self.uids and self.uids[execution] != uid:
+                        self.changed.add(execution)
+                    else:
+                        self.uids[execution] = uid
+                    if len(self.pairs[execution]) > 1:
+                        self.changed.add(execution)
             self.version = change["object"]["metadata"]["resourceVersion"]
+
+    def note(self, execution, passwords):
+        """Record the passwords of a run that never got a Job, refusing if a Job already had it."""
+        with self.lock:
+            expect("and its passwords are known without a Job", execution not in self.found and len(passwords) == 2, len(passwords))
+            self.found[execution] = set(passwords)
+            self.noted.add(execution)
 
     def follow(self):
         while not self.is_over.is_set():
@@ -411,20 +503,35 @@ class Runs:
                 return
 
     def all(self):
-        """Once, after the last run."""
+        """Once, after the last run. Ensures the watch has reached a fresh list of the Jobs."""
         self.is_over.set()
         self.thread.join(60)
         if self.problem or self.thread.is_alive():
             raise safe.Failed("the Jobs could not be followed", self.problem)
-        self.look(3)
+        goal = int(self.airlock.jobs_listed()[0])
+        deadline, empties = time.monotonic() + 60, 0
+        while True:
+            before = self.version
+            self.look(3)
+            if int(self.version) >= goal:
+                break
+            if self.version == before:
+                empties += 1
+                if empties >= 5 or time.monotonic() >= deadline:
+                    raise safe.Failed("the watch did not reach the end of the Jobs", int(self.version), goal)
+                time.sleep(1)
+            else:
+                empties = 0
+        if self.changed:
+            raise safe.Failed("a Job changed its UID or passwords while it was followed", len(self.changed))
         return self.found
 
 
 class There:
-    """The cluster, and the controller's log for as long as this looks. `logins` are the passwords of the databases and the sessions."""
+    """The cluster, and the controller's log for as long as this looks. `logins` are the original passwords of the databases and the sessions."""
 
     def __init__(self, k3s, manifests, logins):
-        self.k3s, self.manifests, self.logins = k3s, manifests, logins
+        self.k3s, self.manifests, self.logins, self.live_secrets = k3s, manifests, set(logins), set()
         self.airlock = live_airlock.Airlock()
         self.log, self.page_log, self.runs = "", "", Runs(self.airlock)
         # Also of those that a live test deletes.
@@ -449,9 +556,11 @@ class There:
     def submit(self, person, entrypoint, code):
         """As the row of a session, which this person does not need to have here."""
         marker = f"tre-live-check-{secrets.token_hex(8)}"
-        code = f"{'--' if entrypoint == 'psql' else '#'} {marker}\n{code}"
+        prefix = f"-- {marker} {SQL_MARKER}\n" if entrypoint == "psql" else f"# {marker}\n"
+        code = prefix + code
+        purpose = f"Counts by gender for a test {PURPOSE_MARKER}"
         live_airlock.lines_of("tre", "INSERT INTO airlock.submission (session_role, entrypoint, purpose, code) VALUES"
-                              f" ('{tre_db.role_prefix(person)}_0123abcd', '{entrypoint}', 'Counts by gender for a test', $program${code}$program$)")  # fmt: skip
+                              f" ('{tre_db.role_prefix(person)}_0123abcd', '{entrypoint}', '{purpose}', $program${code}$program$)")  # fmt: skip
         return live_airlock.Export(marker, 0, person)
 
     def until(self, what, look, seconds=120):
@@ -665,8 +774,7 @@ def stopped_in_the_middle(there):
     refused = f"the request for the Job got no good answer: execution={state['execution']} answer=422 Invalid"
     # No Job ever had these, so nobody who follows the Jobs knows them.
     noted = dict((line[0], set(line[1:])) for line in map(str.split, there.k3s.kubectl("-n", "tre-airlock", "exec", "deployment/airlock-controller", "--", "cat", NOTED).splitlines()))
-    expect("and its passwords are known without a Job", state["execution"] not in there.runs.found and len(noted.get(state["execution"], ())) == 2, len(noted))
-    there.runs.found[state["execution"]] = noted[state["execution"]]
+    there.runs.note(state["execution"], noted.get(state["execution"], ()))
     expect("the API server refused the request", any(line.endswith(refused) for line in there.log.splitlines()), [safe.log_lines(line) for line in there.log.splitlines() if "answer=" in line])
     expect("and after it the old form is refused, and the new one is admitted", (admits(SECONDS), admits(SECONDS + 1)) == ("refused", True))
     there.controller(scripts, template)
@@ -735,71 +843,72 @@ def the_live_tests(there, session_image):
     """As live_check.py runs them. An operator syncs when it says so."""
     others = {m["kind"]: None for m in there.manifests}
     expect("there is something to turn off", {"Role", "Deployment", "PodTemplate"} <= others.keys())
-    draining, off, restore = rendered(session_image, drain=True), rendered(session_image, enabled=False), Restore(there.k3s, there.manifests)
-    kept = {(m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]) for m in off}
-    syncs, running = [
-        lambda: start(there.k3s, draining),
-        lambda: turn_off(there.k3s, [m for m in draining if (m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]) not in kept], off),
-        lambda: start(there.k3s, draining),
-        lambda: (closes_the_load(there.k3s), makes_a_backup(there.k3s)),
-        lambda: start(there.k3s, there.manifests),
-        restore.newest_dump, restore.recover, restore.resume,
-    ], []  # fmt: skip
+    with watch_step_1(there.airlock) as after_step_1, without_waiting(there.airlock):
+        draining, off, restore = rendered(session_image, drain=True), rendered(session_image, enabled=False), Restore(there.k3s, there.manifests, after_step_1)
+        kept = {(m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]) for m in off}
+        syncs, running = [
+            lambda: start(there.k3s, draining),
+            lambda: turn_off(there.k3s, [m for m in draining if (m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]) not in kept], off),
+            lambda: start(there.k3s, draining),
+            lambda: (closes_the_load(there.k3s), makes_a_backup(there.k3s)),
+            lambda: start(there.k3s, there.manifests),
+            restore.newest_dump, restore.recover, restore.resume,
+        ], []  # fmt: skip
 
-    def sync(text):
-        if text.startswith("Now log"):
-            page.log_out(REVIEWERS[1])
-            return
-        if text == live_airlock.NEW_SESSION.format(name=PEOPLE[1]):
-            there.logins |= start_session(there.k3s, PEOPLE[1], session_image)
-            return
-        for before in running:
-            before.result()
-        there.keep_page_log()
-        there.keep_log()
-        running.append(pool.submit(syncs.pop(0)))
+        def sync(text):
+            if text.startswith("Now log"):
+                page.log_out(REVIEWERS[1])
+                return
+            if text == live_airlock.NEW_SESSION.format(name=PEOPLE[1]):
+                there.logins |= start_session(there.k3s, PEOPLE[1], session_image)
+                return
+            for before in running:
+                before.result()
+            there.keep_page_log()
+            there.keep_log()
+            running.append(pool.submit(syncs.pop(0)))
 
-    def a_report():
-        lines, report = [], live_check.Report()
+        def a_report():
+            lines, report = [], live_check.Report()
 
-        def said(line):
-            for secret in report.secrets:
-                line = line.replace(secret, "[password]")
-            lines.append(line)
+            def said(line):
+                for secret in report.secrets:
+                    line = line.replace(secret, "[password]")
+                lines.append(line)
 
-        report._print = said
-        return lines, report
+            report._print = said
+            return lines, report
 
-    lines, report = a_report()
-    pods = live_check.get("pods", "-A")
-    sessions = {person: live_check.Session(live_check.find_session(pods, person)) for person in PEOPLE[:2]}
-    report.secrets.update(session.variable("PGPASSWORD") for session in sessions.values())
-    live_airlock.ask_operator = sync
-    # What live_check.py does before them as the two sessions, on the real database. The budget is used up and comes back.
-    before, first = a_report()
-    looked_at = False
-    with contextlib.suppress(live_check.Unsafe), first.trying("test 3 with both sessions"):
-        looked_at = live_check.check_submission(first, sessions[PEOPLE[0]], f"tre-live-check-{secrets.token_hex(8)}", PEOPLE[1], sessions[PEOPLE[1]])
-    refused = {whose: sum(line.startswith(f"ok   refused: {whose} may not ") for line in before) for whose in ("the session", "the other session")}
-    expect("both sessions may submit and nothing else", looked_at is True and not first.failures and not first.skipped and set(refused.values()) == {13}, (safe.Plain(first.failures), first.skipped, refused))
-    page = Page(there.k3s)
-    without_waiting(there.airlock)
-    with ThreadPoolExecutor(1) as pool, tempfile.TemporaryDirectory() as folder:
-        # In the order of live_check.py: the first one says whether anything may begin.
-        expect("the state is one in which the live tests may begin", live_airlock.check_state(report, there.airlock, sessions, turn_off=True, page=True), safe.Plain(report.failures))
-        cookies = page.people(folder)
-        report.secrets.update(cookies.values())
-        people = live_page.People(PAGE_HOST, HOST, cookies, *PEOPLE[:2])
-        expect("the three people are logged in on the page", people.check_logins(report, there.airlock), safe.Plain(report.failures))
-        live_airlock.still_ready(report, there.airlock, sessions)
-        # What stops them is among the failures.
-        with contextlib.suppress(live_check.Unsafe):
-            live_airlock.check_airlock(report, there.airlock, sessions, HOST, turn_off=True, people=people, restore=True)
-        for each in running:
-            each.result()
+        lines, report = a_report()
+        pods = live_check.get("pods", "-A")
+        sessions = {person: live_check.Session(live_check.find_session(pods, person)) for person in PEOPLE[:2]}
+        report.secrets.update(session.variable("PGPASSWORD") for session in sessions.values())
+        live_airlock.ask_operator = sync
+        # What live_check.py does before them as the two sessions, on the real database. The budget is used up and comes back.
+        before, first = a_report()
+        looked_at = False
+        with contextlib.suppress(live_check.Unsafe), first.trying("test 3 with both sessions"):
+            looked_at = live_check.check_submission(first, sessions[PEOPLE[0]], f"tre-live-check-{secrets.token_hex(8)}", PEOPLE[1], sessions[PEOPLE[1]])
+        refused = {whose: sum(line.startswith(f"ok   refused: {whose} may not ") for line in before) for whose in ("the session", "the other session")}
+        expect("both sessions may submit and nothing else", looked_at is True and not first.failures and not first.skipped and set(refused.values()) == {13}, (safe.Plain(first.failures), first.skipped, refused))
+        page = Page(there.k3s)
+        with ThreadPoolExecutor(1) as pool, tempfile.TemporaryDirectory() as folder:
+            # In the order of live_check.py: the first one says whether anything may begin.
+            expect("the state is one in which the live tests may begin", live_airlock.check_state(report, there.airlock, sessions, turn_off=True, page=True), safe.Plain(report.failures))
+            cookies = page.people(folder)
+            report.secrets.update(cookies.values())
+            people = live_page.People(PAGE_HOST, HOST, cookies, *PEOPLE[:2])
+            expect("the three people are logged in on the page", people.check_logins(report, there.airlock), safe.Plain(report.failures))
+            live_airlock.still_ready(report, there.airlock, sessions)
+            # What stops them is among the failures.
+            with contextlib.suppress(live_check.Unsafe):
+                live_airlock.check_airlock(report, there.airlock, sessions, HOST, turn_off=True, people=people, restore=True)
+            for each in running:
+                each.result()
     there.keep_page_log()
     there.keep_log()
-    there.logins |= report.secrets
+    # Keep the credentials that the live suite adds apart from the original database/session logins.
+    there.live_secrets |= report.secrets | page.tokens
     # Each line went through safe.shown, and `what` is a fixed text.
     safe.write(*(f"     {line}" for line in lines if line))
     # First, because the lines below would read like a defect.
@@ -812,11 +921,17 @@ def the_live_tests(there, session_image):
     return report.passed
 
 
-def nothing_is_in(what, text, passwords):
+def nothing_is_in(what, text, passwords, sql_statement=False):
     """It says how much there is and never what: it would tell it itself."""
-    code = sum(word in text for word in ("tre-live-check-", "until_told", "cdm.person"))
-    known = sum(password in text or base64.b64encode(password.encode()).decode() in text for password in passwords)
-    expect(f"{what} has no password and no code", not code and not known, {safe.Plain("parts of code"): code, safe.Plain("passwords"): known})
+    decoded = decoded_json_strings(text)
+    haystack = f"{text}\n{decoded}" if decoded else text
+    code = sum(word in haystack or base64.b64encode(word.encode()).decode() in haystack for word in ("tre-live-check-", "until_told", "cdm.person", SQL_MARKER))
+    purpose = int(PURPOSE_MARKER in haystack or base64.b64encode(PURPOSE_MARKER.encode()).decode() in haystack)
+    sql = int(sql_statement and "SELECT " in haystack)
+    known = sum(any(form in haystack for form in secret_forms(password)) for password in passwords)
+    auth = int(has_authorization(text))
+    expect(f"{what} has no password and no code", not code and not purpose and not sql and not known and not auth,
+           {safe.Plain("parts of code"): code, safe.Plain("purpose"): purpose, safe.Plain("SQL"): sql, safe.Plain("passwords"): known, safe.Plain("authorization headers"): auth})
 
 
 def to_look_for(log, runs, logins):
@@ -833,13 +948,17 @@ def to_look_for(log, runs, logins):
 def nothing_is_told(there):
     """Neither the controller nor the page nor Kubernetes says a password, or a part of a program."""
     log, events = docker("logs", there.k3s.name), there.k3s.kubectl("get", "events", "-A", "-o", "json")
-    expect("there are events of the runs", '"namespace": "tre-run"' in events)
+    items = json.loads(events).get("items") or []
+    expect("there are events of the runs", any((item.get("metadata") or {}).get("namespace") == "tre-run" for item in items))
     expect("and the page has a log", there.page_log.count("request answered: ") > 50)
     runs = there.runs.all()
-    # What the live tests knew of their runs is among the others.
-    passwords = to_look_for(there.log, runs, there.logins.difference(*runs.values()))
-    for what, text in (("the log of the controller", there.log), ("the log of the page", there.page_log), ("an event", events), ("the log of the node", log)):
-        nothing_is_in(what, text, passwords)
+    # Original database and session logins stay apart from what the live suite added.
+    passwords = to_look_for(there.log, runs, there.logins) | there.live_secrets
+    for what, text, check_sql in (
+        ("the log of the controller", there.log, True), ("the log of the page", there.page_log, True),
+        ("an event", events, False), ("the log of the node", log, False),
+    ):
+        nothing_is_in(what, text, passwords, sql_statement=check_sql)
     # The one with which test 7 asks for a new line in the log store. Without Loki it does not get there.
     there.k3s.apply([{"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "monitoring"}}])
     control = "tre-live-check-of-the-verifier"

@@ -28,12 +28,14 @@ import base64
 import collections
 import contextlib
 import datetime
+import errno
 import functools
 import json
 import math
 import re
 import secrets
 import select
+import socket
 import subprocess
 import textwrap
 import threading
@@ -309,12 +311,50 @@ class Clock(threading.local):
 CLOCK = Clock()
 
 
+def partial_of(error):
+    """What a failed or timed-out command wrote before it ended, wrapped in safe.Raw so it is never printed verbatim."""
+    parts = []
+    for attr in ("stdout", "stderr"):
+        value = getattr(error, attr, None)
+        if isinstance(value, bytes):
+            value = value.decode(errors="replace")
+        if value:
+            parts.append(value)
+    return safe.Raw("\n".join(parts))
+
+
+def complete_stdout_of(error):
+    """Complete newline-terminated stdout lines from a failed or cut-off command, as safe.Raw (excluding any unfinished tail and stderr)."""
+    value = getattr(error, "stdout", None)
+    if isinstance(value, bytes):
+        value = value.decode(errors="replace")
+    if not value:
+        return safe.Raw("")
+    head, nl, _ = value.rpartition("\n")
+    return safe.Raw(head + nl) if nl else safe.Raw("")
+
+
+def within_deadline(timeout, call):
+    """Run `call(limit)` with the time left on CLOCK; a TimeoutExpired cut off by the polling deadline becomes Late (keeping partial output)."""
+    limit = CLOCK.left(timeout)
+    try:
+        return call(limit)
+    except subprocess.TimeoutExpired as error:
+        if CLOCK.deadlines and (limit < timeout or min(CLOCK.deadlines) <= time.monotonic()):
+            late = Late("the time for this is over")
+            late.stdout, late.stderr = error.stdout, error.stderr
+            raise late from None
+        raise
+
+
 def kubectl(*args, stdin=None, timeout=60, check=True):
     """live_check.kubectl within the time that is left. An error has no text of the server or of an argument."""
-    done = safe.raw(live_check.kubectl(*args, stdin=stdin, timeout=CLOCK.left(timeout), check=False))
+    done = safe.raw(within_deadline(timeout, lambda limit: live_check.kubectl(*args, stdin=stdin, timeout=limit, check=False)))
     if check and done.returncode:
         words = [word for before, word in zip(("", *args), args) if before not in ("-n", "-c", "-l", "--as") and re.fullmatch("[a-z][a-z,./-]*", word)]
-        raise Stopped(f"kubectl {' '.join(words[:2])} ended with {done.returncode}", done.stderr)
+        error = Stopped(f"kubectl {' '.join(words[:2])} ended with {done.returncode}", done.stderr)
+        error.stdout, error.stderr = done.stdout, done.stderr
+        raise error
     return done
 
 
@@ -335,7 +375,9 @@ def lines_of(database, sql):
     done = kubectl(*psql_in(database, *more, "-f", "-"), stdin=f"{sql};\n", timeout=120, check=False)
     if done.returncode:
         # 3 is that of psql when the server refused a statement. Any other one can be a lost connection.
-        raise (Refusal if done.returncode == 3 else Stopped)(f"the database {database} gave no good answer: status {done.returncode}", done.stderr)
+        error = (Refusal if done.returncode == 3 else Stopped)(f"the database {database} gave no good answer: status {done.returncode}", done.stderr)
+        error.out = done.stdout
+        raise error
     return done.stdout.splitlines()
 
 
@@ -354,8 +396,23 @@ def one_of(database, sql):
     return only(lines_of(database, sql))
 
 
+def delivery_probe(sql):
+    """The one line that a delivery probe prints. What an interrupted command printed already counts as its verdict, and is never dropped on a retry."""
+    try:
+        return one_of("records", sql)
+    except (Stopped, subprocess.TimeoutExpired) as error:
+        raw_out = error.stdout if isinstance(error, subprocess.TimeoutExpired) else getattr(error, "out", "")
+        out = safe.Raw(raw_out.decode(errors="replace")) if isinstance(raw_out, bytes) else (raw_out or "")
+        if not out:
+            raise
+        lines = out.splitlines()
+        if lines == ["delivered"] or out.endswith("\n") and len(lines) == 1 and lines[0]:
+            return lines[0]
+        raise Final("the delivery probe ended with an incomplete answer", safe.Raw(out)) from None
+
+
 def audit_log_of(marker, since=None):
-    return live_check.audit_log_of(marker, since=since, timeout=CLOCK.left(300))
+    return within_deadline(300, lambda limit: live_check.audit_log_of(marker, since=since, timeout=limit))
 
 
 def raw(path, seconds=60):
@@ -664,9 +721,9 @@ class Airlock:
 
     def would_deliver(self, name):
         """What the records say to the page when the requester of this export asks for its first file: "delivered", or why not. Nothing of it stays."""
-        return one_of("records", "BEGIN; CREATE TEMP TABLE said (text text) ON COMMIT DROP;"
-                      f" DO $$ BEGIN PERFORM airlock.deliver(e.id, e.requester, 1) FROM airlock.export e WHERE e.id = '{name}'; INSERT INTO said VALUES ('delivered');"
-                      " EXCEPTION WHEN raise_exception OR object_not_in_prerequisite_state THEN INSERT INTO said VALUES (SQLERRM); END $$; SELECT text FROM said; ROLLBACK")  # fmt: skip
+        return delivery_probe("BEGIN; CREATE TEMP TABLE said (text text) ON COMMIT DROP;"
+                              f" DO $$ BEGIN PERFORM airlock.deliver(e.id, e.requester, 1) FROM airlock.export e WHERE e.id = '{name}'; INSERT INTO said VALUES ('delivered');"
+                              " EXCEPTION WHEN raise_exception OR object_not_in_prerequisite_state THEN INSERT INTO said VALUES (SQLERRM); END $$; SELECT text FROM said; ROLLBACK")  # fmt: skip
 
     def would_deliver_anew(self, name, reviewer):
         """The same for a copy of this export that was taken in an hour ago, in the newest generation, and that this reviewer approves now. Nothing of it stays.
@@ -685,12 +742,33 @@ class Airlock:
             "BEGIN PERFORM airlock.deliver(fresh, e.requester, 1) FROM airlock.export e WHERE e.id = fresh", "INSERT INTO said VALUES ('delivered')",
             "EXCEPTION WHEN raise_exception OR object_not_in_prerequisite_state THEN INSERT INTO said VALUES (SQLERRM)", "END",
         )  # fmt: skip
-        return one_of("records", "BEGIN; CREATE TEMP TABLE said (text text) ON COMMIT DROP; DO $$ DECLARE fresh uuid := gen_random_uuid(); page bytea := sha256('a live test'); seen uuid; BEGIN "
-                      + "; ".join(steps) + "; END $$; SELECT text FROM said; ROLLBACK")  # fmt: skip
+        return delivery_probe("BEGIN; CREATE TEMP TABLE said (text text) ON COMMIT DROP; DO $$ DECLARE fresh uuid := gen_random_uuid(); page bytea := sha256('a live test'); seen uuid; BEGIN "
+                              + "; ".join(steps) + "; END $$; SELECT text FROM said; ROLLBACK")  # fmt: skip
 
     def backup_notes(self):
         """The hash of each backup that the records know. A dump never has its own."""
         return set(lines_of("records", "SELECT encode(sha256, 'hex') FROM airlock.backup"))
+
+    def backup_jobs(self):
+        """The UIDs of all backup Jobs currently in tre-airlock."""
+        return {job["metadata"]["uid"] for job in get("jobs", "-n", "tre-airlock", "-l", "app=airlock-backup")}
+
+    def backup_stopped(self):
+        """The UIDs of all backup Jobs when the CronJob is suspended and no Job or pod of it can still run, or None. docs/tre-airlock.md, Restore, step 1."""
+        if not self.suspends_backup():
+            return None
+        jobs = get("jobs", "-n", "tre-airlock", "-l", "app=airlock-backup")
+        ended = [job for job in jobs if any(each.get("type") in ("Complete", "Failed") and each.get("status") == "True" for each in job.get("status", {}).get("conditions") or ())]
+        if len(ended) != len(jobs):
+            return None
+        pods = get("pods", "-n", "tre-airlock", "-l", "app=airlock-backup")
+        if not all(pod.get("status", {}).get("phase") in ("Succeeded", "Failed") for pod in pods):
+            return None
+        return {job["metadata"]["uid"] for job in jobs}
+
+    def records_cluster(self):
+        """The system identifier of the database of the records that runs now."""
+        return one_of("records", "SELECT system_identifier FROM pg_control_system()")
 
     def backups_since(self, moment=0):
         """How many backups count for a delivery now, and began after this moment, in seconds of `records_now`. docs/tre-airlock.md, "Keep and back up"."""
@@ -904,6 +982,8 @@ class Airlock:
                     found[container["name"]] = kubectl("-n", "tre-run", "logs", pod["metadata"]["name"], "-c", container["name"]).stdout
                 except (CannotCheck, subprocess.TimeoutExpired) as error:
                     problem = error
+                    if partial := getattr(error, "stdout", None):
+                        found[container["name"]] = safe.Raw(partial.decode(errors="replace") if isinstance(partial, bytes) else partial)
         if problem and not any(found.values()):
             raise problem
         return found
@@ -1155,12 +1235,33 @@ class Test:
             raise Stopped(f"it is not so that {', or that '.join(wrong)}")
         return True
 
+    def check_sessions(self):
+        """Ensure neither session pod was replaced under the same name while the suite runs."""
+        if not self.sessions:
+            return
+        pods = self.airlock.pods()
+        for person, session in self.sessions.items():
+            pod = live_check.find_session(pods, person)
+            if not pod:
+                raise Stopped("a session pod is gone")
+            current = live_check.Session(pod)
+            if (
+                pod["metadata"].get("uid") != session.pod["metadata"].get("uid")
+                or current.variable("PGUSER") != session.variable("PGUSER")
+                or current.database() != session.database()
+                or current.variable("PGDATABASE") != session.variable("PGDATABASE")
+                or current.addresses != session.addresses
+            ):
+                raise Stopped("a session pod was replaced")
+
     def ready(self):
         """Nothing of these tests is there any more, and nothing of anybody else. What a run left is removed a little after its end."""
+        self.check_sessions()
         self.until("the airlock is as it was before the tests", self._is)
 
     def expected(self):
         """Before each submission: nothing has changed but what these tests did themselves."""
+        self.check_sessions()
         self.until("the airlock is as these tests left it", lambda: self._is(self.exports, self.load), SETTLES)
         for export in self.exports:
             state = None if export in self.ended else self.airlock.state(export)
@@ -1433,6 +1534,27 @@ def targets_in_the_cluster(test):
     return everything, *live_check.database_addresses(services, slices, pods), of
 
 
+# Safe probe outcome forms: only fixed outcomes and known POSIX/GAI error names are printed verbatim; anything else is measured.
+KNOWN_PROBE_ERRORS = frozenset(errno.errorcode.values()) | {name for name in dir(socket) if name.startswith("EAI_")}
+PROBE_TOKEN = re.compile(r"open|timeout|an address|error -?\d{1,6}|resolved: [0-9a-fA-F.:]{3,45}", re.ASCII)
+
+
+def is_probe_token(value):
+    return isinstance(value, str) and (value in KNOWN_PROBE_ERRORS or bool(PROBE_TOKEN.fullmatch(value)))
+
+
+def probe_text(value):
+    return safe.Plain(value) if is_probe_token(value) else safe.Raw(str(value))
+
+
+def probe_names(found, expected=()):
+    if not isinstance(found, dict):
+        return safe.Raw(str(found))
+    allowed = set(expected)
+    return {safe.Plain(host) if isinstance(host, str) and host in allowed else safe.Raw(str(host)): probe_text(value)
+            for host, value in found.items()}
+
+
 def check_from_a_session(test, person, neighbour):
     """Test 2. The controller serves nothing. A packet to it that no policy drops comes back as a refusal, so any port shows whether one does."""
     report, airlock, session = test.report, test.airlock, test.sessions[person]
@@ -1450,13 +1572,15 @@ def check_from_a_session(test, person, neighbour):
              *live_check.names_of_the_controller(pods), *(f"{re.sub('[.:]', '-', address)}.tre-run.pod.cluster.local" for address, _ in sorted(run))]  # fmt: skip
     targets = sorted(set().union(*groups.values()))
     found = session.run(live_check.NETWORK, {"tcp": targets, "dns": [], "names": names, "database": session.database(), "timeout": 4, "parallel": 32})
-    reached = report.check("the probe in the session reaches the TRE database while a run listens", found["database"] == "open", safe.Plain(found["database"]))
+    reached = report.check("the probe in the session reaches the TRE database while a run listens", found["database"] == "open", probe_text(found["database"]))
     unless = "" if reached else "the probe did not reach the TRE database, so this shows nothing"
     outcomes = dict(zip(targets, found["tcp"], strict=True))
     for what, addresses in groups.items():
-        answered = [f"{host}:{port} {outcomes[host, port]}" for host, port in sorted(addresses) if not was_blocked(outcomes[host, port])]
-        report.check(f"no connection from desktop to {what}", addresses and not answered, safe.Plain(answered or "nothing to try"), unless=unless, unsafe=bool(answered))
-    report.check("nor by a name: none of these resolves in desktop", found["names"] == dict.fromkeys(names, "EAI_AGAIN"), safe.Plain(found["names"]), unless=unless)
+        answered = [safe.Plain(f"{host}:{port} {outcomes[host, port]}") if is_probe_token(outcomes[host, port])
+                    else (safe.Plain(f"{host}:{port}"), safe.Raw(str(outcomes[host, port])))
+                    for host, port in sorted(addresses) if not was_blocked(outcomes[host, port])]  # fmt: skip
+        report.check(f"no connection from desktop to {what}", addresses and not answered, answered or safe.Plain("nothing to try"), unless=unless, unsafe=bool(answered))
+    report.check("nor by a name: none of these resolves in desktop", found["names"] == dict.fromkeys(names, "EAI_AGAIN"), probe_names(found["names"], names), unless=unless)
 
 
 def targets_of_a_run(test, neighbour_pod):
@@ -1499,15 +1623,17 @@ def check_a_run(test, person, other, kept):
     kept["probe"] = run.export
 
     found = run.found
-    reached = report.check("the probe in the run reaches the TRE database", found["database"] == "open", safe.Plain(found["database"]))
+    reached = report.check("the probe in the run reaches the TRE database", found["database"] == "open", probe_text(found["database"]))
     unless = "" if reached else "the probe did not reach the TRE database, so this shows nothing"
     if not report.check("the probe has one outcome for each address", len(found["outcomes"]) == len(targets), len(found["outcomes"]), len(targets)):
         raise Stopped("the probe is not complete")
     outcomes = {target: found["kinds"][number] for target, number in zip(targets, found["outcomes"])}
     for what, addresses in groups.items():
-        answered = [f"{host}:{port} {outcomes[host, port]}" for host, port in sorted(addresses) if not was_blocked(outcomes[host, port])]
-        report.check(f"no connection from a run to {what}", addresses and not answered, safe.Plain(answered or "nothing to try"), unless=unless, unsafe=bool(answered))
-    report.check("no name resolves in a run", found["names"] == dict.fromkeys(names, "EAI_AGAIN"), safe.Plain(found["names"]), unless=unless, unsafe=True)
+        answered = [safe.Plain(f"{host}:{port} {outcomes[host, port]}") if is_probe_token(outcomes[host, port])
+                    else (safe.Plain(f"{host}:{port}"), safe.Raw(str(outcomes[host, port])))
+                    for host, port in sorted(addresses) if not was_blocked(outcomes[host, port])]  # fmt: skip
+        report.check(f"no connection from a run to {what}", addresses and not answered, answered or safe.Plain("nothing to try"), unless=unless, unsafe=bool(answered))
+    report.check("no name resolves in a run", found["names"] == dict.fromkeys(names, "EAI_AGAIN"), probe_names(found["names"], names), unless=unless, unsafe=True)
 
     # Test 6, the end of it: the run goes on as if nothing had happened.
     role = f"tre_r_{run.execution}"
@@ -2002,22 +2128,37 @@ PAGE_LINES = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} (?:INFO|WARNING|E
                         r"|(?:request failed|no answer of the database|the hub did not say who this is): [A-Z]+ [!->@-~]+ error=\w+|[\w.]+ \w+:\d+ \w+(?: error)?)", re.ASCII)  # fmt: skip
 
 
+def request_of(line, host=None):
+    """(method, path without its query, status) of a line of the page log or of a Traefik access log, or None."""
+    if line.lstrip().startswith("{"):
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            return None
+        if host and entry.get("RequestHost") and str(entry.get("RequestHost")).lower() != host.lower():
+            return None
+        method, path, status = (entry.get(name) for name in ("RequestMethod", "RequestPath", "DownstreamStatus"))
+    elif request := re.search(r'"([A-Z]+) (\S+) HTTP/[0-9.]+" (\d{3})\b| request answered: ([A-Z]+) (\S+) status=(\d{3})$', line):
+        method, path, status = filter(None, request.groups())
+    else:
+        return None
+    return method, str(path).partition("?")[0], str(status)
+
+
 def requests_in(log):
     """How often each (method, path without its query, status) is in the log of the page, or in an access log of Traefik, in its common form or as JSON."""
-    found = collections.Counter()
-    for line in log.splitlines():
-        if line.lstrip().startswith("{"):
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            method, path, status = (entry.get(name) for name in ("RequestMethod", "RequestPath", "DownstreamStatus"))
-        elif request := re.search(r'"([A-Z]+) (\S+) HTTP/[0-9.]+" (\d{3})\b| request answered: ([A-Z]+) (\S+) status=(\d{3})$', line):
-            method, path, status = filter(None, request.groups())
-        else:
-            continue
-        found[method, str(path).partition("?")[0], str(status)] += 1
-    return found
+    return requests_after(log)[0]
+
+
+def requests_after(log, after=None, host=None):
+    """(Counter of requests, whether any marker in `after` was seen). When `after` is in `log`, counts only from its first marker on, so lines from before this run do not stand in for missing ones."""
+    entries = [found for line in log.splitlines() if (found := request_of(line, host=host)) is not None]
+    if after:
+        markers = {after} if isinstance(after, tuple) else set(after)
+        for idx, entry in enumerate(entries):
+            if entry in markers:
+                return collections.Counter(entries[idx:]), True
+    return collections.Counter(entries), False
 
 
 class PodLogs:
@@ -2027,42 +2168,94 @@ class PodLogs:
     whatever a later read or another pod says, and so does a read that failed.
     """
 
-    def __init__(self, report, whose, pods, read, texts, form=None):
-        self.report, self.pods, self.read_one, self.texts, self.form = report, pods, read, texts, form
+    def __init__(self, report, whose, pods, read, texts, form=None, after=None, host=None):
+        self.report, self.pods, self.read_one, self.texts, self.form, self.after, self.host = report, pods, read, texts, form, after, host
         self.no_login = f"no cookie, no form token and no password of these tests is in the log of {whose}"
         self.named = set()  # Of `texts`.
         self.other = {}  # The lines that do not have the form, in their order, each once.
         self.unread = {}  # {a pod, or nothing where they are not known: why it could not be read}
+        self.known = {}  # Every pod ever listed by `self.pods()`, in discovery order.
         self.written = {}  # {pod: the requests}, of each the most that one read had. A log can lose its beginning.
+        self.sliced = set()  # Pods whose log was sliced from `after` on.
+        self.seen = set()  # All (method, path, status) ever read from any pod, independent of slicing (for unique probes).
+
+    def _search(self, text):
+        if text:
+            if any(secret in text or quote(secret, safe="") in text for secret in self.report.secrets):
+                self.report.check(self.no_login, False, unsafe=True)
+            self.named |= {each for each in self.texts if each in text}
+
+    def _check_form(self, text):
+        if self.form and text:
+            self.other |= dict.fromkeys(line for line in text.splitlines() if not self.form.fullmatch(line))
+
+    def _note_late(self, error):
+        """Every listed pod never read completely (and without an earlier error) counts as unread when the deadline cuts off a poll."""
+        why = described(error)
+        for pod in self.known:
+            if pod not in self.written and pod not in self.unread:
+                self.unread[pod] = why
+        if not self.known and not self.written and not self.unread:
+            self.unread[None] = why
 
     def read(self):
         """The log of each pod, once."""
         try:
             pods = self.pods()
+        except Late as error:
+            self._search(partial_of(error))
+            self._note_late(error)
+            raise
         except Exception as error:  # noqa: BLE001
             self.unread[None] = described(error)
+            self._search(partial_of(error))
             return
+        self.known |= dict.fromkeys(pods)
         for pod in pods:
             try:
                 text = self.read_one(pod)
+            except Late as error:
+                self._search(partial_of(error))
+                self._check_form(complete_stdout_of(error))
+                self._note_late(error)
+                raise
             except Exception as error:  # noqa: BLE001
                 self.unread[pod] = described(error)
+                self._search(partial_of(error))
+                self._check_form(complete_stdout_of(error))
                 continue
-            if any(secret in text or quote(secret, safe="") in text for secret in self.report.secrets):
-                self.report.check(self.no_login, False, unsafe=True)
-            self.named |= {each for each in self.texts if each in text}
-            self.other |= dict.fromkeys(line for line in text.splitlines() if self.form and not self.form.fullmatch(line))
-            self.written[pod] = self.written.get(pod, collections.Counter()) | requests_in(text)
+            self._search(text)
+            self._check_form(text)
+            counts, saw = requests_after(text, self.after, host=self.host)
+            self.seen.update(counts)
+            if saw and pod not in self.sliced:
+                self.sliced.add(pod)
+                self.written[pod] = counts
+            elif saw or pod not in self.sliced:
+                self.written[pod] = self.written.get(pod, collections.Counter()) | counts
 
     def requests(self):
         return sum(self.written.values(), collections.Counter())
 
-    def result(self, sent, why):
-        """That no login is in it, once it was read for the last time. `sent`: the requests that had one, as in `requests`. A log without one of them shows nothing. `why`: what is missing."""
+    def attributed(self):
+        """Requests from pods with a start marker from this run (when `after` is set), so unmarked replicas cannot supply pre-run lines."""
+        return sum((counts for pod, counts in self.written.items() if pod in self.sliced), collections.Counter()) if self.after else self.requests()
+
+    def result(self, sent, why, expected=None, extra_why=""):
+        """That no login is in it, once it was read for the last time.
+
+        `sent`: the requests that had a login, as in `requests`. `expected`: all requests of this run that belong in the log (defaults to `sent`).
+        A log without one of `expected` on marked pods, or with extra lines matching a key of `sent` that cannot be told apart from them, shows nothing.
+        """
+        expected = sent if expected is None else expected
+        found = self.attributed()
         if self.unread or not self.written:
             self.report.check(self.no_login, False, safe.Plain(f"{len(self.unread)} could not be read: {'; '.join(self.unread.values())}"))
-        elif sent - self.requests():
+        elif expected - found:
             self.report.leave_unseen(f"{self.no_login} (test 7 of docs/tre-airlock.md)", why)
+        elif extra := {key: found[key] - expected[key] for key in sent if found[key] > expected[key]}:
+            self.report.leave_unseen(f"{self.no_login} (test 7 of docs/tre-airlock.md)",
+                                     extra_why or f"none is in what it has, but it has {sum(extra.values())} extra matching lines, so requests with a login cannot be told apart from others")  # fmt: skip
         else:
             self.report.check(self.no_login, True)
 
@@ -2075,37 +2268,43 @@ def check_page_logs(test, people=None):
     """
     report, airlock = test.report, test.airlock
     began, sent, opened = (people.end() if people else None) or (test.began, collections.Counter(), {})
+    starts = list(people.start_signs) if people else []
+    unauth = people.unauth if people else collections.Counter()
+    unauth_http = people.unauth_http if people else collections.Counter()
+    domain = airlock.page_settings()["domain"]
     path, query = f"/live-check-{secrets.token_hex(8)}", f"tre-live-check-{secrets.token_hex(8)}"
-    status, _ = live_check.Outside(airlock.page_settings()["domain"]).ask(f"{path}?q={query}")
+    status = people.ask_unauth("GET", f"{path}?q={query}").status if people is not None else live_check.Outside(domain).ask(f"{path}?q={query}")[0]
     report.check("the page answers a request for a path that it does not have", status == 404, status)
     sign = "GET", path, "404"
 
     # Of all exports of these tests, also those that failed.
     files = {name for names in airlock.files_of(airlock.ids(test.exports)).values() for name in names} if test.exports else set()
     texts = [query, *files, *(export.marker for export in test.exports)]
-    page = PodLogs(report, "the page", airlock.page_pods, airlock.page_log, texts, PAGE_LINES)
+    expected_page = collections.Counter(starts) + sent + unauth
+    page = PodLogs(report, "the page", airlock.page_pods, airlock.page_log, texts, PAGE_LINES, after=starts or None)
 
-    def is_up_to_date(log):
+    def is_up_to_date(log, expected):
         def look():
             log.read()
-            return sign in log.requests() and not sent - log.requests()
+            return sign in log.seen and not expected - log.attributed()
 
         return look
 
-    test.in_time("the page has written them down", is_up_to_date(page), SOON / 3)
-    lacks = (sent - page.requests()).total()
-    page.result(sent, f"none is in what it has, but it lacks {lacks} of the {sent.total()} requests with a login. Was a pod of the page replaced?")
+    test.in_time("the page has written them down", is_up_to_date(page, expected_page), SOON / 3)
+    lacks = (expected_page - page.attributed()).total()
+    page.result(sent, f"none is in what it has, but it lacks {lacks} of the {expected_page.total()} expected requests. Was a pod of the page replaced?", expected=expected_page)
     other = [*page.other]
-    report.check("the log of the page has method, path and status of a request, and no line of another form", sign in page.requests() and not other, len(other), other[:3])
+    report.check("the log of the page has method, path and status of a request, and no line of another form", sign in page.seen and not other, len(other), other[:3])
     report.check("and no query, no name of a file and nothing of a program", page.written and not page.named, len(page.named))
 
     # The Ingress has the requests of others, too. Each of these names has the number of its export in it.
-    ingress = PodLogs(report, "the Ingress", airlock.ingress_pods, lambda pod: airlock.ingress_log(pod, time.monotonic() - began + CLOCKS), files)
-    test.in_time("the Ingress has written them down", is_up_to_date(ingress), SOON / 3)
+    expected_ingress = collections.Counter(starts) + sent + unauth + unauth_http
+    ingress = PodLogs(report, "the Ingress", airlock.ingress_pods, lambda pod: airlock.ingress_log(pod, time.monotonic() - began + CLOCKS), files, after=starts or None, host=domain)
+    test.in_time("the Ingress has written them down", is_up_to_date(ingress, expected_ingress), SOON / 3)
     found = ingress.requests()
     # Only the answer with the bundle counts. The id of a view is in other requests too.
     there, missing = ([view for view in opened if (("GET", f"/views/{view}", "200") in found) is is_there] for is_there in (True, False))
-    has_sign = f"and {'a' if sign in found else 'no'} line for a path that the page does not have"
+    has_sign = f"and {'a' if sign in ingress.seen else 'no'} line for a path that the page does not have"
     what = "the log of the Ingress has the requests with which exports were read, and no name of a file of them"
     if ingress.named:
         # Whatever else is missing in it.
@@ -2118,7 +2317,14 @@ def check_page_logs(test, people=None):
         report.leave_unseen(f"{what} (test 7 of docs/tre-airlock.md)", (
             f"no name is in it, but it does not have GET with status 200 for {len(missing)} of the {len(opened)} views that these tests opened: {', '.join(missing)}. It has {', '.join(there) or 'none'}"
             if opened else "run with --page: nobody read one") + f", {has_sign}")  # fmt: skip
-    ingress.result(sent or collections.Counter([sign]), f"none is in what it has, but it lacks {(sent - found).total()} of the {sent.total()} requests with a login, {has_sign}")
+    unmarked = sorted(set(ingress.written) - ingress.sliced) if ingress.after else []
+    ingress_why = (
+        f"none is in what it has, but {len(unmarked)} of {len(ingress.written)} Ingress pods had no start marker from this run, so requests from before this run cannot be told apart from requests with a login, {has_sign}"
+        if unmarked and not (expected_ingress - found)
+        else f"none is in what it has, but it lacks {(expected_ingress - ingress.attributed()).total()} of the {expected_ingress.total()} expected requests, {has_sign}"
+    )
+    ingress.result(sent or collections.Counter([sign]), ingress_why,
+                   expected=expected_ingress or collections.Counter([sign]))  # fmt: skip
 
 
 def ask_operator(text):
@@ -2139,8 +2345,9 @@ NEW_BACKUP = """The page stays away. Turning the airlock off has opened a load. 
      waits for up to an hour until the backup is on record, and looks all the time whether the page is there."""
 FOURTH_SYNC = """The new backup is on record, and the page stayed away until then. Now set airlock.drain: false, and sync apps and tre. The script waits for up to an
      hour until the page is there. After this test the airlock is on."""
-RESTORE = """Now make a new backup, as in step 5 of docs/tre-airlock.md, Turn on, and when it has succeeded do steps 1 to 5 of Restore with it. Stop before step 6: do not
-     call airlock.recover yet. The script waits for up to an hour until the records are restored, and changes nothing itself."""
+RESTORE = """Now make a new backup, as in step 5 of docs/tre-airlock.md, Turn on, and when it has succeeded do steps 1 to 5 of Restore with it. During this test, wait for any
+     unfinished backup Job and leave backup Jobs in place until the test has given its verdict; do not delete them. Stop before step 6: do not call airlock.recover yet.
+     The script waits for up to an hour until the records are restored, and changes nothing itself."""
 RECOVER = """The records are restored, and nothing can be written to them. When step 5 is done, do step 6 of docs/tre-airlock.md, Restore, which calls airlock.recover. Stop before
      step 7: make no backup yet. The script waits for up to an hour."""
 RESUME = """The approvals from before are void. Now do steps 7 and 8 of docs/tre-airlock.md, Restore: a new backup, and then the controller, the page and the automatic
@@ -2168,14 +2375,23 @@ NEW_SESSION = """Now stop the session of {name} in the hub, and start it again. 
 
 def start_again(test, person):
     """A session of this person that can submit: the one before was ended with the database."""
-    before = test.sessions[person].variable("PGUSER")
+    old = test.sessions[person]
+    before, before_uid, before_db, before_pgdb = old.variable("PGUSER"), old.pod["metadata"].get("uid"), old.database(), old.variable("PGDATABASE")
     ask_operator(NEW_SESSION.format(name=person))
 
     def look():
         pod = live_check.find_session(get("pods", "-n", "tre"), person)
         session = pod and live_check.Session(pod)
-        if not session or session.variable("PGUSER") == before:
+        if not session or (session.variable("PGUSER") == before and pod["metadata"].get("uid") == before_uid):
             return None
+        if (
+            not live_check.is_role_of(session.variable("PGUSER"), person)
+            or session.variable("PGUSER") == before
+            or session.database() != before_db
+            or session.variable("PGDATABASE") != before_pgdb
+            or session.variable("PGDATABASE") != "tre"
+        ):
+            raise Final("the new session is not of this user on the same database")
         test.report.secrets.add(session.variable("PGPASSWORD"))
         [answer] = session.sql("SELECT 1", rollback=False)
         return answer["status"] == 0 and session
@@ -2319,7 +2535,7 @@ def check_restore(test, approved):
     test.disrupts()
     test.undone("runs")
     name = airlock.id_of(approved)
-    before, (generation, is_ours), since = airlock.manifests(), airlock.generation(), airlock.records_now()
+    before, (generation, is_ours), since, cluster = airlock.manifests(), airlock.generation(), airlock.records_now(), airlock.records_cluster()
     decisions, notes = airlock.decisions_of(name), airlock.backup_notes()
     if not report.check("an export is approved and was never downloaded, and its window is open", airlock.window_of(name) and not airlock.deliveries_of(name) and name in before and is_ours):
         raise Stopped("so a restore would show nothing")
@@ -2338,14 +2554,48 @@ def check_restore(test, approved):
         said = first(airlock.would_deliver_anew, name, decisions[0][1])
         report.check(what, wanted in said, safe.Plain(said == "delivered"))
 
+    final_notes, final_jobs, seen_notes = None, None, set(notes)
+
+    def is_restored():
+        nonlocal final_notes, final_jobs
+        gen, ours = airlock.generation()
+        if (gen, ours) == (generation, False):
+            return True
+        if (gen, ours) == (generation, True) and airlock.records_cluster() == cluster:
+            prev_notes, prev_jobs = final_notes, final_jobs
+            final_notes = final_jobs = None
+            stopped_jobs = airlock.backup_stopped()
+            if prev_notes is not None and stopped_jobs is not None and stopped_jobs <= prev_jobs:
+                final_notes, final_jobs = prev_notes, stopped_jobs
+            current = airlock.backup_notes()
+            if airlock.records_cluster() == cluster:
+                seen_notes.update(current)
+                if stopped_jobs is not None:
+                    final_notes, final_jobs = current, stopped_jobs
+        return False
+
     with going_on_with(report, IN_RESTORE):
         ask_operator(RESTORE)
-        test.until("the records are restored", lambda: airlock.generation() == (generation, False), SYNC)
+        test.until("the records are restored", is_restored, SYNC, 1)
         # The tables come one after the other.
         same = test.in_time("every bundle is there again", lambda: airlock.manifests() == before, RESTART)
         report.check("the restored records have the same manifests, and their rows give them", same, len(before))
-        # A dump never has the note of itself. So one with all of these is none of the backups that there were before the script asked.
-        report.check("they are from a backup that was made now", test.in_time("the notes are there again", lambda: notes <= airlock.backup_notes(), RESTART))
+        # A dump never has the note of itself, and backups are serialized. After the backup jobs stop, only the newest dump lacks just its own note.
+        # Verify no new backup Job appeared while the old database was down (e.g. a delayed hourly Job created just before suspension).
+        if final_notes is not None:
+            try:
+                if not (airlock.backup_jobs() <= final_jobs):
+                    final_notes = None
+            except (CannotCheck, subprocess.TimeoutExpired, json.JSONDecodeError):
+                final_notes = None
+        if final_notes is not None:
+            is_newest = notes < final_notes and test.in_time("the notes are there again", lambda: notes <= (found := airlock.backup_notes()) < final_notes and len(final_notes - found) == 1, RESTART)
+            report.check("they are from a backup that was made now", is_newest)
+        elif not test.in_time("the notes are there again", lambda: notes <= (found := airlock.backup_notes()) and len(seen_notes - found) <= 1, RESTART):
+            report.check("they are from a backup that was made now", False)
+        else:
+            report.leave_unseen("they are from a backup that was made now (test 18 of docs/tre-airlock.md)",
+                                "the old database stopped before the script saw the final backup notes after the backup jobs had stopped, or a new backup Job appeared or could not be checked")
         approved_still = test.in_time("the approval is there again", lambda: airlock.decisions_of(name) == decisions and airlock.window_of(name), RESTART)
         report.check("the approval is in them, with its window open and no delivery", approved_still and not first(airlock.deliveries_of, name))
         is_young = first(airlock.backups_since)

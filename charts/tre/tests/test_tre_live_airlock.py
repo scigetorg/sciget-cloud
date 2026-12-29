@@ -42,7 +42,7 @@ import fake_page
 import live_airlock
 import live_check
 import live_page
-from leaks import has, measured, run_apart, without
+from leaks import MARKER, has, measured, run_apart, without
 from test_tre_airlock_submission import check
 from tre_render import AIRLOCK, VALID_VALUES, render
 
@@ -76,7 +76,7 @@ def may(who, verb, resource, namespace, name=None):
 def second_session(cluster, role=SECOND_ROLE):
     """That of the other person, with a login of its own."""
     second = copy.deepcopy(cluster.session)
-    second["metadata"] |= {"name": "jupyter-bob", "annotations": {live_check.USERNAME: SECOND}}
+    second["metadata"] |= {"name": "jupyter-bob", "uid": f"uid-tre-jupyter-bob-{role[-8:]}", "annotations": {live_check.USERNAME: SECOND}}
     second["status"]["podIPs"] = [{"ip": SECOND_IP}]
     given = {"PGUSER": role, "PGPASSWORD": SECOND_PASSWORD}
     for container in second["spec"]["containers"]:
@@ -106,6 +106,7 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
         self.opened, self.holders, self.waiting = {}, set(), []  # {marker: the number of its load}; the connections that hold the lock, and those that wait for it
         self.pods_there, self.controller, self.controller_from, self.next_pass, self.passed = [], ("uid-1", "airlock-controller-1"), 0, 0, []
         self.synced = []  # When the operator synced: drained at the first, off at the second.
+        self.restore_at, self.restoring_backups = None, None
         self.closes_the_load = True  # That operator, of the one that is open since the airlock was off.
         self.ends_sessions, self.sessions_ended = True, set()  # Whether a restart of the database does, and the roles of those that it ended.
         self.roles = {}  # {role: [password, may log in]}
@@ -184,6 +185,11 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
                 run["pod"]["status"]["initContainerStatuses"][0]["state"] = {"terminated": {"exitCode": 137, "message": run["message"]}}
         if self.down and now >= self.restarted + 20:
             self.is_up()
+        if self.restore_at is not None and now >= self.restore_at:
+            self.restore_at = None
+            self.backups = self.restoring_backups
+            self.cluster_id = f"cluster-{self.records_generation + 1}"
+            self.is_restored = True
         if self.page_pods() and not self.is_suspended and now >= self.backups[-1][0] + fake_page.HOUR:
             self.make_backup()
         while self.next_pass <= now:
@@ -603,10 +609,10 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
         """The three parts of it that the operator is asked for."""
         self.restores.append(RESTORES[text])
         if text == live_airlock.RESTORE:
-            # A dump does not have its own note.
+            # Step 2 replaces the database after step 1 has stopped the backups. A dump does not have its own note.
             self.make_backup()
-            self.backups.pop()
-            self.is_restored = self.is_suspended = True
+            self.is_suspended = True
+            self.restore_at, self.restoring_backups = self.cluster.clock + 6, list(self.backups[:-1])
         elif text == live_airlock.RECOVER:
             self.is_restored, self.records_generation = False, self.records_generation + 1
             self.void |= {name for name, run in self.page.runs().items() if self.window_until(run)}
@@ -1889,13 +1895,60 @@ class SubmitterTest(unittest.TestCase):
                 self.assertEqual((status, programs, later, lines[lines.index("The checks end here.") + 1]), (1, 0, 0, STOPPED + name))
                 self.assertFalse(any("airlock." in text for text in cluster.statements))
 
-        def elsewhere(cluster):
-            pod = cluster.find("pods", "tre", "jupyter-bob")
-            [entry] = [entry for container in pod["spec"]["containers"] for entry in container.get("env") or [] if entry["name"] == "PGHOST"]
-            entry["value"] = "192.0.2.9"
+        for var, bad in (("PGHOST", "192.0.2.9"), ("PGDATABASE", f"otherdb-{MARKER}")):
+            def elsewhere(cluster, var=var, bad=bad):
+                pod = cluster.find("pods", "tre", "jupyter-bob")
+                [entry] = [entry for container in pod["spec"]["containers"] for entry in container.get("env") or [] if entry["name"] == var]
+                entry["value"] = bad
 
-        status, lines, _, programs, _ = self.check(elsewhere)
-        self.assertEqual((status, programs, lines[lines.index("The checks end here.") + 1]), (1, 0, STOPPED + name))
+            with self.subTest(var=var):
+                status, lines, _, programs, _ = self.check(elsewhere)
+                self.assertEqual((status, programs, lines[lines.index("The checks end here.") + 1]), (1, 0, STOPPED + name))
+                without(self, "\n".join(lines), (MARKER,))
+
+    def test_a_replaced_session_pod_stops_the_airlock_suite(self):
+        """A session pod replaced under the same name mid-suite (changed UID, PGUSER or PGDATABASE) is refused."""
+        with tempfile.TemporaryDirectory() as folder:
+            cluster = fake_cluster.Cluster(folder, enabled=True)
+            second = second_session(cluster)
+            cluster.add(second)
+            airlock = Airlock(cluster)
+            sessions = {fake_cluster.USER: live_check.Session(copy.deepcopy(cluster.session)), SECOND: live_check.Session(copy.deepcopy(second))}
+            test = live_airlock.Test(live_check.Report(), airlock, sessions, fake_cluster.HOST)
+            test.check_sessions()
+            # Mutate the live pod in the cluster as if it were replaced under the same name.
+            for what, mutate in (
+                ("uid", lambda p: p["metadata"].update(uid="uid-replaced")),
+                ("PGUSER", lambda p: [e.update(value=SECOND_ROLE[:-8] + "ffffffff") for c in p["spec"]["containers"] for e in c.get("env") or [] if e["name"] == "PGUSER"]),
+                ("PGDATABASE", lambda p: [e.update(value="otherdb") for c in p["spec"]["containers"] for e in c.get("env") or [] if e["name"] == "PGDATABASE"]),
+                ("podIP", lambda p: p["status"].update(podIPs=[{"ip": "10.1.0.99"}])),
+            ):
+                fresh = copy.deepcopy(second)
+                mutate(fresh)
+                cluster.objects["pods"] = [p for p in cluster.objects["pods"] if p["metadata"]["name"] != "jupyter-bob"] + [fresh]
+                with self.subTest(what), self.assertRaisesRegex(live_airlock.Stopped, "a session pod was replaced"):
+                    test.check_sessions()
+
+    def test_start_again_refuses_wrong_role_or_database(self):
+        """A replacement session pod in test 19 must belong to the user on the same tre database."""
+        for what, bad_role, bad_db in (("wrong user role", fake_cluster.ROLE, "tre"), ("wrong PGDATABASE", SECOND_ROLE[:-8] + "5e6f7a8b", "otherdb")):
+            with self.subTest(what), tempfile.TemporaryDirectory() as folder:
+                cluster = fake_cluster.Cluster(folder, enabled=True)
+                second = second_session(cluster)
+                cluster.add(second)
+                airlock = Airlock(cluster)
+                sessions = {fake_cluster.USER: live_check.Session(copy.deepcopy(cluster.session)), SECOND: live_check.Session(copy.deepcopy(second))}
+                test = live_airlock.Test(live_check.Report(), airlock, sessions, fake_cluster.HOST)
+                replacement = second_session(cluster, bad_role)
+                replacement["metadata"]["uid"] = "uid-new-bob"
+                for c in replacement["spec"]["containers"]:
+                    for e in c.get("env") or []:
+                        if e["name"] == "PGDATABASE":
+                            e["value"] = bad_db
+                with mock.patch.object(live_airlock, "ask_operator", lambda _: None), \
+                        mock.patch.object(live_airlock, "get", lambda *_: [cluster.session, replacement]), \
+                        self.assertRaisesRegex(live_airlock.Final, "not of this user on the same database"):
+                    live_airlock.start_again(test, SECOND)
 
     def test_a_controller_that_is_away_for_a_moment(self):
         """At the one look of test 3, and there before and after it. Nobody has asked then what the sessions may do, so no program is sent."""
@@ -1973,6 +2026,46 @@ class AskTest(unittest.TestCase):
         # Status 3 is that of psql after a refusal that nothing caught.
         with self.answers((3, "", "ERROR:  55000: airlock: no recent backup")), self.assertRaises(live_airlock.Refusal):
             self.airlock.would_deliver_anew("x", "bob")
+
+    def test_a_delivery_probe_keeps_what_an_interrupted_command_printed(self):
+        """A verdict printed before ROLLBACK fails, or before a timeout, is evidence and is never dropped on retry."""
+        for ask in (lambda: self.airlock.would_deliver("x"), lambda: self.airlock.would_deliver_anew("x", "bob")):
+            with self.subTest("delivered then lost", ask=ask), self.answers((2, "delivered\n", "server closed the connection")):
+                self.assertEqual(ask(), "delivered")
+            with self.subTest("refusal then lost", ask=ask), self.answers((2, "airlock: this export is void\n", "server closed the connection")):
+                self.assertEqual(ask(), "airlock: this export is void")
+            with self.subTest("partial output", ask=ask), self.answers((2, "deliv", "server closed the connection")), self.assertRaises(live_airlock.Final):
+                ask()
+            with self.subTest("empty output", ask=ask), self.answers((2, "", "server closed the connection")), self.assertRaises(live_airlock.Stopped) as caught:
+                ask()
+            self.assertNotIsInstance(caught.exception, live_airlock.Final)
+            timeout = mock.patch.object(live_check.subprocess, "run", side_effect=subprocess.TimeoutExpired(["kubectl"], 120, output=b"delivered\n"))
+            with self.subTest("delivered then timeout", ask=ask), timeout:
+                self.assertEqual(ask(), "delivered")
+            empty_timeout = mock.patch.object(live_check.subprocess, "run", side_effect=subprocess.TimeoutExpired(["kubectl"], 120, output=b""))
+            with self.subTest("empty timeout", ask=ask), empty_timeout, self.assertRaises(subprocess.TimeoutExpired):
+                ask()
+
+    def test_backup_stopped_checks_cronjob_jobs_and_pods(self):
+        """Restore step 1: the CronJob is suspended, every backup Job has ended, and no backup pod is active."""
+        cron = lambda suspended: (0, json.dumps({"spec": {"suspend": suspended}}), "")
+        done_job = {"metadata": {"uid": "job-1"}, "status": {"conditions": [{"type": "Complete", "status": "True"}]}}
+        failed_job = {"metadata": {"uid": "job-2"}, "status": {"conditions": [{"type": "Failed", "status": "True"}]}}
+        running_job = {"metadata": {"uid": "job-3"}, "status": {"conditions": []}}
+        done_pod = {"status": {"phase": "Succeeded"}}
+        running_pod = {"status": {"phase": "Running"}}
+        with self.answers(cron(False)):
+            self.assertIsNone(self.airlock.backup_stopped())
+        with self.answers(cron(True), (0, json.dumps({"items": [done_job, running_job]}), "")):
+            self.assertIsNone(self.airlock.backup_stopped())
+        with self.answers(cron(True), (0, json.dumps({"items": [done_job, failed_job]}), ""), (0, json.dumps({"items": [done_pod, running_pod]}), "")):
+            self.assertIsNone(self.airlock.backup_stopped())
+        with self.answers(cron(True), (0, json.dumps({"items": [done_job, failed_job]}), ""), (0, json.dumps({"items": [done_pod]}), "")):
+            self.assertEqual(self.airlock.backup_stopped(), {"job-1", "job-2"})
+        with self.answers((0, json.dumps({"items": [done_job, failed_job]}), "")):
+            self.assertEqual(self.airlock.backup_jobs(), {"job-1", "job-2"})
+        with self.answers((0, "7312345678901234567\n", "")):
+            self.assertEqual(self.airlock.records_cluster(), "7312345678901234567")
 
     def test_a_table_that_a_restore_has_not_filled_yet(self):
         """It is asked again: an empty table there says nothing about the airlock."""

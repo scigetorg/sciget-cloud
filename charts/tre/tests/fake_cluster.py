@@ -113,7 +113,7 @@ def pod(namespace, name, labels, *names, ip, port=None, **spec):
         ports = {"ports": [{"containerPort": port}]} if port else {}
         spec = {"containers": [{"name": n, "image": f"example.org/{n}{DIGEST}"} | ports for n in names]}
     made = {
-        "metadata": {"name": name, "namespace": namespace, "labels": labels, "creationTimestamp": STARTED},
+        "metadata": {"name": name, "namespace": namespace, "uid": f"uid-{namespace}-{name}", "labels": labels, "creationTimestamp": STARTED},
         "spec": spec | {"volumes": [*spec.get("volumes", ())]},
         "status": {"phase": "Running", "podIPs": [{"ip": ip}], "hostIP": NODE_IP, "startTime": STARTED,
                    "conditions": [{"type": "Ready", "status": "True"}]},
@@ -457,6 +457,22 @@ class Cluster:
         self.requests.append((host, method, asked, answer[0]))
         return answer
 
+    def ask_full(self, path, method="GET", headers=None, plain=False, host=HOST):
+        """Stands in for Outside.ask_full: returns (status, [(header, value)], body_bytes)."""
+        key = ("http" if plain else "https", method, path if host == HOST else host + path)
+        raw = self.web.get(key)
+        if raw is None and host != HOST and not plain:
+            raw = self.web.get(("https", method, None))
+        if isinstance(raw, tuple) and len(raw) == 4:
+            status, location, hdrs, body = raw
+            self.requests.append((host, method, path, status))
+            pairs = list(hdrs) if isinstance(hdrs, list) else [(k, v) for k, _, v in (line.partition(": ") for line in hdrs.splitlines()) if k]
+            if location and not any(k.lower() == "location" for k, _ in pairs):
+                pairs.append(("Location", location))
+            return status, pairs, body if isinstance(body, bytes) else body.encode()
+        status, location = self.ask(path, method, headers, plain, host)
+        return status, ([("Location", location)] if location else []), b""
+
     def check(self, live_check, *options):
         """Run the script on this cluster. Returns its exit status and what it printed."""
         real = time.monotonic
@@ -468,6 +484,7 @@ class Cluster:
               mock.patch.object(live_check.time, "monotonic", lambda: real() + (self.clock if moving else 0)),
               mock.patch.object(live_check.socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("203.0.113.1", 443))]),
               mock.patch.object(live_check.Outside, "ask", lambda outside, *args, **more: self.ask(*args, **more, host=outside.host)),
+              mock.patch.object(live_check.Outside, "ask_full", lambda outside, *args, **more: self.ask_full(*args, **more, host=outside.host)),
               mock.patch.object(live_check.Outside, "certificate_days", return_value=60),
               mock.patch.object(live_check.Outside, "certificate", lambda _: self.served),
               mock.patch.object(sys, "argv", ["live_check.py", HOST, USER, *options]),

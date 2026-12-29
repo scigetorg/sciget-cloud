@@ -296,6 +296,11 @@ spec:
             matchLabels:
               app: omop-shiny
         {{- end }}
+        {{- if and $shinyEnabled (default false ((.Values.shiny).resultsJob).enabled) }}
+        - podSelector:
+            matchLabels:
+              app: omop-shiny-results
+        {{- end }}
         {{- if .Values.cdmPostgres.allowData2Evidence }}
         - namespaceSelector:
             matchLabels:
@@ -685,6 +690,43 @@ spec:
   {{- else }}
   egress: []
   {{- end }}
+{{- if and $cdmEnabled (default false ((.Values.shiny).resultsJob).enabled) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omop-shiny-results
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: omop-shiny-results
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app: omop-cdm-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+{{- end }}
 {{- end }}
 {{- if (.Values.etlAssetsJob).enabled }}
 ---

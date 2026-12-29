@@ -336,9 +336,13 @@ def deadline_passes(export):
     rows("ALTER TABLE airlock.execution ENABLE TRIGGER append_only", connection=RECORDS)
 
 
+# Independent of airlock_runs.IS_OPEN so a defect in the production predicate cannot hide from this check.
+ROLE_IS_OPEN = "(rolcanlogin OR EXISTS (SELECT 1 FROM pg_stat_activity WHERE usename = rolname))"
+
+
 def left(execution):
     """What there is of a run in the TRE database: open roles, and rows."""
-    roles = [role for [role] in rows(f"SELECT rolname FROM pg_roles WHERE rolname ~ %s AND {airlock_runs.IS_OPEN}", f"^tre_[rw]_{execution}$")]
+    roles = [role for [role] in rows(f"SELECT rolname FROM pg_roles WHERE rolname ~ %s AND {ROLE_IS_OPEN}", f"^tre_[rw]_{execution}$")]
     counts = [one(f"SELECT count(*) FROM airlock.{table} WHERE {column} = %s", prefix + execution)
               for table, column, prefix in (("claim", "reader_role", "tre_r_"), ("collection", "writer_role", "tre_w_"), ("output", "writer_role", "tre_w_"))]  # fmt: skip
     return roles, *counts
@@ -1352,6 +1356,15 @@ def a_run_whose_roles_a_controller_closed():
 DOOR = pathlib.Path("/var/run/postgresql/pg_hba_sessions.conf")
 
 
+def door_is_open():
+    """The server has read the door (open_door() moves it into place, runs look_at_door, and only then sends SIGHUP)."""
+    try:
+        airlock_execution.lets_runs_in(SETTINGS["tre"])
+    except NoAnswer:
+        return False
+    return True
+
+
 def grows_the_catalogs(connection, pod):
     """Rolled back each time, as somebody would who hides it, until server.sh ends every session and every run. `pod`: one of these."""
     with contextlib.suppress(psycopg2.OperationalError, psycopg2.InterfaceError):
@@ -1381,6 +1394,8 @@ def a_cleanup_of_the_shared_catalogs():
         # One after the other, in random order.
         check("the roles of all three are closed", base.later(lambda: all(pod.left()[:2] == ("closed", "closed") for pod in pods)), [pod.left() for pod in pods])
         check("research logins are let in again", base.later(DOOR.exists))
+        # The file is there before the server has read it: open_door() runs look_at_door before sending SIGHUP.
+        check("the server has read the door", base.later(door_is_open))
         passes(controller)
         check("nothing is judged while the pods run on", [state(export)[0] for export in exports] == ["running"] * 3, [state(export) for export in exports])
         # The program of the second one took no notice and ended well.

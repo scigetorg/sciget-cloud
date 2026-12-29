@@ -319,6 +319,10 @@ SQL = r'''
 import json, os, subprocess, sys
 answers = []
 for query in json.load(sys.stdin):
+    for key, wanted in (query.get("expect") or {}).items():
+        if os.environ.get(key) != wanted:
+            sys.stderr.write(f"session pod changed: {key} does not match\n")
+            sys.exit(1)
     # Each -c is a message of its own. Nothing is kept, whatever the server lets through.
     commands = ["BEGIN", query["sql"], "ROLLBACK"] if query["rollback"] else [query["sql"]]
     done = subprocess.run(["psql", "-X", "-q", "-A", "-t", "-w", "-v", "VERBOSITY=verbose"], text=True,
@@ -1296,7 +1300,8 @@ class Session:
         return probe_answer(done.returncode, done.stdout, done.stderr)
 
     def sql(self, *statements, rollback=True, semicolon=True, **env):
-        return self.run(SQL, [{"sql": s, "env": env, "rollback": rollback, "semicolon": semicolon} for s in statements])
+        expect = {key: self.env[key] for key in ("PGUSER", "PGHOST", "PGPORT", "PGDATABASE") if self.env.get(key)}
+        return self.run(SQL, [{"sql": s, "env": env, "rollback": rollback, "semicolon": semicolon, "expect": expect} for s in statements])
 
 
 def in_database_pod(script, *args, stdin=None, timeout=600):
@@ -1336,23 +1341,28 @@ def audit_log_of(marker, since=None, timeout=600):
 def pod_logs(pod):
     """The logs of each container of a pod, one by one, so that one that cannot be read hides no other.
 
-    Returns {name: text}, {name: why the kubelet has none}, {name: why it could not be read}.
+    Returns {name: text}, {name: why the kubelet has none}, {name: why it could not be read}, {name: partial text from a failed read}.
     """
-    metadata, logs, none, failed = pod["metadata"], {}, {}, {}  # Keyed by namespace, pod, container and which run of it.
+    metadata, logs, none, failed, partial = pod["metadata"], {}, {}, {}, {}  # Keyed by namespace, pod, container and which run of it.
 
     def read(name, container, *options):
         try:
             done = kubectl("logs", "-n", metadata["namespace"], metadata["name"], "-c", container, "--tail=-1", *options,
                            timeout=300, check=False)  # fmt: skip
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as error:
             failed[name] = "no answer in time"
+            if out := error.stdout:
+                partial[name] = out.decode(errors="replace") if isinstance(out, bytes) else out
             return
         if not done.returncode:
             logs[name] = done.stdout
-        elif options and re.search("previous terminated container .* not found", done.stderr):
-            none[name] = "removed by the kubelet"
         else:
-            failed[name] = done.stderr.strip()[-300:]
+            if done.stdout:
+                partial[name] = done.stdout
+            if options and re.search("previous terminated container .* not found", done.stderr):
+                none[name] = "removed by the kubelet"
+            else:
+                failed[name] = done.stderr.strip()[-300:]
 
     for kind, container in containers(pod):
         name = f"{metadata['namespace']}/{metadata['name']}/{container['name']}"
@@ -1370,7 +1380,7 @@ def pod_logs(pod):
         read(name, container["name"])
         if restarted:
             read(f"{name} before its restart", container["name"], "--previous")
-    return logs, none, failed
+    return logs, none, failed, partial
 
 
 def server_processes(role):
@@ -1432,8 +1442,8 @@ class Outside:
         finally:
             connection.close()
 
-    def ask(self, path, method="GET", headers=None, plain=False):
-        """(status, Location)"""
+    def ask_full(self, path, method="GET", headers=None, plain=False):
+        """(status, [(header, value)], body_bytes)"""
         connection = self.connection(plain)
         try:
             try:
@@ -1442,9 +1452,14 @@ class Outside:
                 raise NoConnection(f"port {connection.port} does not answer") from None
             connection.request(method, path, headers=headers or {})
             reply = connection.getresponse()
-            return reply.status, reply.headers["Location"]
+            return reply.status, reply.getheaders(), reply.read()
         finally:
             connection.close()
+
+    def ask(self, path, method="GET", headers=None, plain=False):
+        """(status, Location)"""
+        status, headers_list, _ = self.ask_full(path, method, headers, plain)
+        return status, next((value for name, value in headers_list if name.lower() == "location"), None)
 
 
 def check_certificate(report, outside, of=""):
@@ -1455,7 +1470,7 @@ def check_certificate(report, outside, of=""):
         report.check(f"the certificate{of} is valid", False, error.verify_message)
 
 
-def check_plain_http(report, outside, paths, what="plain HTTP serves nothing, neither the login nor the session"):
+def check_plain_http(report, outside, paths, what="plain HTTP serves nothing, neither the login nor the session", seen=None):
     """Each path over HTTP: not found, a redirect to HTTPS on this host, or a closed port."""
     served, silent = {}, ""
     with report.trying(what):
@@ -1467,6 +1482,8 @@ def check_plain_http(report, outside, paths, what="plain HTTP serves nothing, ne
             except NoConnection as error:
                 silent = f"{error} from here, which can be the network of this machine"
                 continue
+            if seen is not None:
+                seen["GET", path, str(status)] += 1
             target = redirect(status, location, f"http://{outside.host}{path}")
             if status != 404 and not (target and on_site(target, outside.host)):
                 served[path] = f"{status} {location or ''}".strip()
@@ -1556,24 +1573,33 @@ def check_issued_while_restricted(report, outside):
         report.leave_unseen(what, f"it was asked for at {min(asked):%Y-%m-%d %H:%M:%S} UTC, and the label is known to be there only since {since:%Y-%m-%d %H:%M:%S}. {again}")
 
 
-def check_page(report, host, hub):
+def check_page(report, host, hub, people=None):
     """The page of the airlock as a stranger sees it, and test 20 of docs/tre-airlock.md."""
     outside, some_id = Outside(host), "00000000-0000-4000-8000-000000000000"
     check_certificate(report, outside, " of the page")
     check_issued_while_restricted(report, outside)
+
+    def ask(path, method="GET"):
+        if people is not None:
+            answer = people.ask_unauth(method, path)
+            people.unauth[method, path, str(answer.status)] += 1
+            return answer.status, answer.location
+        return outside.ask(path, method)
+
     shown = {}
     for path in ("/exports", f"/exports/{some_id}", f"/views/{some_id}"):
-        status, location = outside.ask(path)
+        status, location = ask(path)
         target = redirect(status, location, f"https://{host}{path}")
         if not (target and on_site(target, hub) and urlsplit(target).path == "/hub/api/oauth2/authorize"):
             shown[path] = status
     report.check("the page sends a stranger to the login of the hub, from each of its paths", not shown, shown)
     taken = {path: status for path in (f"/reviews/{some_id}", *(f"/views/{some_id}/{verdict}" for verdict in ("reject", "approve")), f"/exports/{some_id}/files/1")
-             if (status := outside.ask(path, "POST")[0]) != 403}  # fmt: skip
+             if (status := ask(path, "POST")[0]) != 403}  # fmt: skip
     report.check("a stranger is refused a review, a decision and a download", not taken, taken)
-    status, _ = outside.ask(f"/exports/{some_id}/files/1")
+    status, _ = ask(f"/exports/{some_id}/files/1")
     report.check("no link leads to a download", status == 404, status)
-    check_plain_http(report, outside, ("/", "/exports", "/oauth_callback"), "plain HTTP serves nothing of the page")
+    check_plain_http(report, outside, ("/", "/exports", "/oauth_callback"), "plain HTTP serves nothing of the page",
+                     seen=people.unauth_http if people is not None else None)  # fmt: skip
 
 
 def check_identity_labels(report, pods, providers, labels):
@@ -2099,9 +2125,13 @@ def check_submission(report, session, marker, user=None, other=None):
     if other:
         submitters["the other session"] = other
         # What the tests below find is about this login, and what the first session has shown is about this database.
-        report.check("the login of the other session is that of its user, on the same database",
-                     is_role_of(other.variable("PGUSER"), user) and other.variable("PGUSER") != session.variable("PGUSER") and other.database() == session.database(),
-                     f"{other.variable('PGUSER')} at {other.database()}, and the first one at {session.database()}", unsafe=True)  # fmt: skip
+        wrong = [field for field, ok in (
+            ("PGUSER", is_role_of(other.variable("PGUSER"), user) and other.variable("PGUSER") != session.variable("PGUSER")),
+            ("PGHOST/PGPORT", other.database() == session.database()),
+            ("PGDATABASE", other.variable("PGDATABASE") == session.variable("PGDATABASE") == "tre"),
+        ) if not ok]
+        report.check("the login of the other session is that of its user, on the same database", not wrong,
+                     f"mismatched: {', '.join(wrong)}", unsafe=True)
     # First the rights of all of them: with one too many, some of what comes next would change something.
     for whose, each in submitters.items():
         check_rights_to_submit(report, each, whose)
@@ -2163,19 +2193,27 @@ def use_up_the_budget(report, session, insert, use_up):
     report.check(f"and it works again within two minutes ({time.monotonic() - began:.0f} s)", works, said)
 
 
-def check_password(report, session, user):
+def check_password(report, session, user, other=None):
     """The password goes through stdin and memory only. The statement that issued the role, in the same files, is the control."""
     password, role = session.variable("PGPASSWORD"), session.variable("PGUSER")
+    passwords = [password]
+    if other is not None:
+        other_password = other.variable("PGPASSWORD")
+        if len(other_password) < 16:
+            raise CannotCheck("the other session has no password to look for")
+        passwords.append(other_password)
     if len(password) < 16:
         raise CannotCheck("the session has no password to look for")
+    since = min(session.created, other.created) - ROLE_BEFORE_POD if other is not None else session.created - ROLE_BEFORE_POD
     with report.trying("the password is in no audit file"):
-        files, (issued, leaked) = audit_search([f'ALTER ROLE "{role}" WITH LOGIN', password], session.created - ROLE_BEFORE_POD)
+        files, (issued, *leaked_counts) = audit_search([f'ALTER ROLE "{role}" WITH LOGIN', *passwords], since)
+        leaked = sum(leaked_counts)
         report.check(f"the audit files searched ({files}) have the statement that issued the role", issued,
                      "not there; were files moved to the evidence store?")  # fmt: skip
         report.check("the password is in no audit file", issued and not leaked,
                      f"it is in {leaked}" if leaked else "the statement that could show it was not searched")  # fmt: skip
 
-    logs, none, failed, others, by_role = {}, {}, {}, 0, collections.Counter()
+    logs, none, failed, partial, others, by_role = {}, {}, {}, {}, 0, collections.Counter()
     hub_log = ""
     # Asked again: a pod may have restarted since the start of this script.
     for pod in [pod for namespace in POLICIES for pod in get("pods", "-n", namespace)]:
@@ -2183,7 +2221,7 @@ def check_password(report, session, user):
             others += 1
             continue
         read = pod_logs(pod)
-        for all_pods, one in zip((logs, none, failed), read, strict=True):
+        for all_pods, one in zip((logs, none, failed, partial), read, strict=True):
             all_pods |= one
         labels = pod["metadata"].get("labels") or {}
         by_role[labels.get("component") or labels.get("app")] += sum(map(len, read[0].values()))
@@ -2192,8 +2230,8 @@ def check_password(report, session, user):
     report.check("every container log that the kubelet has could be read", logs and not failed, failed or "no log")
     silent = [name for name in ("hub", "proxy", "tre-gate", "singleuser-server") if not by_role[name]]
     report.check("the hub, the proxy, the gate and the session have a log", not silent, f"nothing from {silent}")
-    found = [name for name, text in logs.items() if password in text]
-    report.check(f"the password is in no log of {', '.join(sorted(logs)) or 'any container'}", logs and not found, found)
+    found = [name for name, text in (partial | logs).items() if any(secret in text for secret in passwords)]
+    report.check(f"the password is in no log of {', '.join(sorted(logs)) or 'any container'}", bool(logs) and not found, found)
     for name, why in sorted(none.items()):
         report.skip(f"the password is in no log of {name}", why)
     if others:
@@ -2379,60 +2417,67 @@ def exit_on_signals():
             signal.signal(each, stop)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0], epilog="The cluster is the one of KUBECONFIG.")
-    parser.add_argument("host", help="public host of the TRE hub")
-    parser.add_argument("user", help="name of a user whose session runs now")
-    parser.add_argument("--slow", action="store_true", help="also wait for the hub to cancel a statement past the limit (half an hour)")
-    parser.add_argument("--airlock", metavar="OTHER", help="also run programs in the airlock, as USER and as this other user, whose session runs"
-                        " too. This deletes pods of the airlock, drains a node of one run and RESTARTS THE TRE DATABASE, which ends all sessions, also theirs. Nobody else may work then, and the"
-                        " data must be synthetic. It uses 9 of the 10 exports that USER has in 24 hours, and 9 of those of OTHER")  # fmt: skip
-    parser.add_argument("--page", metavar="FOLDER", type=pathlib.Path, help="with --airlock: also read, approve, download, withdraw and reject exports on the page of the airlock, only those of these tests. FOLDER has the files"
-                        " requester, reviewer and reviewer2, each with the value of the cookie __Host-service-tre-airlock of a browser in which USER, OTHER and"
-                        " a second reviewer are logged in on the page. It waits several times, each time for a certain part of an hour or for the next one and for up to an hour, and asks you to log the second reviewer out, for which it waits up to an hour too. It uses all 10 exports of USER")  # fmt: skip
-    parser.add_argument("--turn-off", action="store_true", help="with --airlock: also watch you turn the airlock off during a run, and on again. Only on an installation"
-                        " of its own whose state is synthetic and disposable. You start the session of OTHER again and do four syncs, a restart and a backup, when the script says so. It uses all 10 exports of OTHER, and"
-                        " with --page one of them stays approved, unless --restore voids it")  # fmt: skip
-    parser.add_argument("--restore", action="store_true", help="with --page: also watch you restore the newest backup of the airlock's records. Only on an installation of its own whose"
-                        " state is synthetic and disposable: THIS VOIDS EVERY APPROVAL. You do each step, when the script says so")  # fmt: skip
-    args = parser.parse_args()
-    if (args.turn_off or args.page) and not args.airlock or args.airlock == args.user:
-        parser.error("--airlock needs another user than USER, and --page and --turn-off need --airlock")
-    if args.restore and not args.page:
-        parser.error("--restore needs --page, because it is about an approval")
-    if not shutil.which("kubectl"):
-        parser.exit(2, "kubectl is not installed\n")
+def main(unblock=None):
+    report, args, is_on, ended, number = Report(), None, True, "", 0
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS) if unblock is None else unblock
     try:
-        config = json.loads(get("configmap", "tre-hub", "-n", "tre")["data"]["config.json"])
-        pods = get("pods", "-A")
-    except (CannotCheck, subprocess.TimeoutExpired) as error:
-        parser.exit(2, f"No TRE hub to check in this cluster (is KUBECONFIG right?): {error}\n")
-    if config["domain"] != args.host:
-        parser.exit(2, f"The TRE hub of this cluster is at {config['domain']}, not at {args.host}\n")
+        try:
+            try:
+                signal.pthread_sigmask(signal.SIG_SETMASK, before)
+                parser = argparse.ArgumentParser(description=__doc__.split("\n")[0], epilog="The cluster is the one of KUBECONFIG.")
+                parser.add_argument("host", help="public host of the TRE hub")
+                parser.add_argument("user", help="name of a user whose session runs now")
+                parser.add_argument("--slow", action="store_true", help="also wait for the hub to cancel a statement past the limit (half an hour)")
+                parser.add_argument("--airlock", metavar="OTHER", help="also run programs in the airlock, as USER and as this other user, whose session runs"
+                                    " too. This deletes pods of the airlock, drains a node of one run and RESTARTS THE TRE DATABASE, which ends all sessions, also theirs. Nobody else may work then, and the"
+                                    " data must be synthetic. It uses 9 of the 10 exports that USER has in 24 hours, and 9 of those of OTHER")  # fmt: skip
+                parser.add_argument("--page", metavar="FOLDER", type=pathlib.Path, help="with --airlock: also read, approve, download, withdraw and reject exports on the page of the airlock, only those of these tests. FOLDER has the files"
+                                    " requester, reviewer and reviewer2, each with the value of the cookie __Host-service-tre-airlock of a browser in which USER, OTHER and"
+                                    " a second reviewer are logged in on the page. It waits several times, each time for a certain part of an hour or for the next one and for up to an hour, and asks you to log the second reviewer out, for which it waits up to an hour too. It uses all 10 exports of USER")  # fmt: skip
+                parser.add_argument("--turn-off", action="store_true", help="with --airlock: also watch you turn the airlock off during a run, and on again. Only on an installation"
+                                    " of its own whose state is synthetic and disposable. You start the session of OTHER again and do four syncs, a restart and a backup, when the script says so. It uses all 10 exports of OTHER, and"
+                                    " with --page one of them stays approved, unless --restore voids it")  # fmt: skip
+                parser.add_argument("--restore", action="store_true", help="with --page: also watch you restore the newest backup of the airlock's records. Only on an installation of its own whose"
+                                    " state is synthetic and disposable: THIS VOIDS EVERY APPROVAL. You do each step, when the script says so")  # fmt: skip
+                args = parser.parse_args()
+                if (args.turn_off or args.page) and not args.airlock or args.airlock == args.user:
+                    parser.error("--airlock needs another user than USER, and --page and --turn-off need --airlock")
+                if args.restore and not args.page:
+                    parser.error("--restore needs --page, because it is about an approval")
+                if not shutil.which("kubectl"):
+                    parser.exit(2, "kubectl is not installed\n")
+                try:
+                    config = json.loads(get("configmap", "tre-hub", "-n", "tre")["data"]["config.json"])
+                    pods = get("pods", "-A")
+                except (CannotCheck, subprocess.TimeoutExpired) as error:
+                    parser.exit(2, f"No TRE hub to check in this cluster (is KUBECONFIG right?): {error}\n")
+                if config["domain"] != args.host:
+                    parser.exit(2, f"The TRE hub of this cluster is at {config['domain']}, not at {args.host}\n")
 
-    report, marker = Report(), f"tre-live-check-{secrets.token_hex(8)}"
-    pod, session = find_session(pods, args.user), None
-    report.check("the user has a running session", pod, f"start one: log in at https://{args.host}/ as {args.user},"
-                 " wait for the desktop, and run this again")  # fmt: skip
-    if pod:
-        with report.trying("the session pod has what the checks need"):
-            session = Session(pod)
-            report.secrets |= {session.env["PGPASSWORD"]} if session.env.get("PGPASSWORD") else set()
+                marker = f"tre-live-check-{secrets.token_hex(8)}"
+                pod, session = find_session(pods, args.user), None
+                report.check("the user has a running session", pod, f"start one: log in at https://{args.host}/ as {args.user},"
+                             " wait for the desktop, and run this again")  # fmt: skip
+                if pod:
+                    with report.trying("the session pod has what the checks need"):
+                        session = Session(pod)
+                        report.secrets |= {session.env["PGPASSWORD"]} if session.env.get("PGPASSWORD") else set()
 
-    page = (config.get("airlock") or {}).get("domain")
-    is_on, ended, number = True, "", 0
-    try:
-        is_on = is_the_airlock_on(report, page)
-        prepared = before_the_airlock(report, session, args, pods, page) if args.airlock else None
-        if args.airlock and not prepared:
-            ended = "Nothing was changed, and no other check ran: the state is not the one that the tests of --airlock need. The failed checks above say why."
-        else:
-            run_checks(report, args, session, prepared, config, pods, marker, page)
-    except Unsafe:
-        ended = "The checks end here."
-    except Signalled as end:
-        ended, number = "The checks end here: they were stopped.", end.number
-    return conclude(report, args, is_on, ended, number)
+                page = (config.get("airlock") or {}).get("domain")
+                is_on = is_the_airlock_on(report, page)
+                prepared = before_the_airlock(report, session, args, pods, page) if args.airlock else None
+                if args.airlock and not prepared:
+                    ended = "Nothing was changed, and no other check ran: the state is not the one that the tests of --airlock need. The failed checks above say why."
+                else:
+                    run_checks(report, args, session, prepared, config, pods, marker, page)
+            except Unsafe:
+                ended = "The checks end here."
+            signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+        except Signalled as end:
+            ended, number = "The checks end here: they were stopped.", end.number
+        return conclude(report, args, is_on, ended, number)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 def is_the_airlock_on(report, page):
@@ -2456,25 +2501,42 @@ def conclude(report, args, is_on, ended="", number=0):
 
     `ended`: why the checks did not come to their end, or nothing. `number`: of the signal that ended them. docs/tre-hub.md, "Check a deployment", has the same table.
     """
-    print(f"\n{ended or 'Left to do by hand'}")
-    if ended:
-        # A signal is no failed check by itself, and neither is an end for which nobody gave a reason.
-        if number or not report.failures:
-            report.check("the checks ran to their end", False)
-        return report.finish(number)
-    if not args.slow:
-        report.skip("a statement past the limit is cancelled (docs/tre-hub.md, test 6)", "run with --slow")
-    if is_on and not args.airlock:
-        report.leave_unseen("what a run and its logs may show and reach (docs/tre-airlock.md, tests 2, 4 to 8 and 14 to 17)", "run with --airlock and --page")
-    if is_on and not args.page:
-        report.leave_unseen("what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 1 and 9 to 13)", "run with --airlock and --page")
-    if is_on and not args.restore:
-        report.leave_unseen("the newest backup restored, and no old approval good after it (docs/tre-airlock.md, test 18)", f"run with --airlock, --page and --restore, {DISPOSABLE}")
-    if is_on and not args.turn_off:
-        report.leave_unseen("the airlock turned off during a run, and on again (docs/tre-airlock.md, test 19)", f"run with --airlock and --turn-off, {DISPOSABLE}")
-    for where, what in MANUAL:
-        report.leave(what, where)
-    return report.finish()
+    if not number and (pending := signal.sigpending() & set(SIGNALS)):
+        ended, number = "The checks end here: they were stopped.", signal.sigwait(pending)
+    if not ended:
+        active = [each for each in SIGNALS if signal.getsignal(each) != signal.SIG_IGN]
+        previous = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        try:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, active)
+            print("\nLeft to do by hand")
+            if not args.slow:
+                report.skip("a statement past the limit is cancelled (docs/tre-hub.md, test 6)", "run with --slow")
+            if is_on and not args.airlock:
+                report.leave_unseen("what a run and its logs may show and reach (docs/tre-airlock.md, tests 2, 4 to 8 and 14 to 17)", "run with --airlock and --page")
+            if is_on and not args.page:
+                report.leave_unseen("what three people see and may do on the page of the airlock (docs/tre-airlock.md, tests 1 and 9 to 13)", "run with --airlock and --page")
+            if is_on and not args.restore:
+                report.leave_unseen("the newest backup restored, and no old approval good after it (docs/tre-airlock.md, test 18)", f"run with --airlock, --page and --restore, {DISPOSABLE}")
+            if is_on and not args.turn_off:
+                report.leave_unseen("the airlock turned off during a run, and on again (docs/tre-airlock.md, test 19)", f"run with --airlock and --turn-off, {DISPOSABLE}")
+            for where, what in MANUAL:
+                report.leave(what, where)
+            status = report.finish()
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+            if not (pending := signal.sigpending() & set(SIGNALS)):
+                return status
+            ended, number = "The checks end here: they were stopped.", signal.sigwait(pending)
+        except Signalled as end:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+            ended, number = "The checks end here: they were stopped.", end.number
+        except BaseException:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+            raise
+    print(f"\n{ended}")
+    # A signal is no failed check by itself, and neither is an end for which nobody gave a reason.
+    if number or not report.failures:
+        report.check("the checks ran to their end", False)
+    return report.finish(number)
 
 
 def run_checks(report, args, session, prepared, config, pods, marker, page):
@@ -2489,7 +2551,7 @@ def run_checks(report, args, session, prepared, config, pods, marker, page):
         check_gate(report, args.host, args.user)
     if page:
         with report.section("The page of the airlock (test 20 of docs/tre-airlock.md)"):
-            check_page(report, page, args.host)
+            check_page(report, page, args.host, prepared[2] if prepared else None)
     with report.section("Network policies and images"):
         check_deployment(report, pods, config)
     with report.section("Log pipeline"):
@@ -2499,7 +2561,7 @@ def run_checks(report, args, session, prepared, config, pods, marker, page):
         "Credentials, stream and routes (tests 3, 4 and 5)": lambda: check_inside(report, session, marker),
         "Database (test 6)": lambda: check_database(report, session, args.user, limits, marker),
         "Submission to the airlock (test 3 of docs/tre-airlock.md)": test_3,
-        "The password in the logs (test 6)": lambda: check_password(report, session, args.user),
+        "The password in the logs (test 6)": lambda: check_password(report, session, args.user, prepared[1][args.airlock] if prepared else None),
         "Workspace (test 8)": lambda: check_storage(report, session, args.user, config["storageClassName"], marker),
         "Statement limit (test 6)": lambda: check_time_limit(report, session, limits, marker),
     }
@@ -2519,5 +2581,6 @@ def run_checks(report, args, session, prepared, config, pods, marker, page):
 if __name__ == "__main__":
     # live_airlock.py imports this file by its name. It has to get this one, or an exception of one would be none of the other.
     sys.modules["live_check"] = sys.modules["__main__"]
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
     exit_on_signals()
-    sys.exit(main())
+    sys.exit(main(unblock=before))
