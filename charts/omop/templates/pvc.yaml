@@ -80,3 +80,23 @@ spec:
     requests:
       storage: {{ default "40Gi" (.Values.postgresBackup).size | quote }}
 {{- end }}
+{{- $shiny := .Values.shiny | default dict -}}
+{{- $shinyPersist := $shiny.persistence | default dict -}}
+{{- $shinyResultsPvc := trim (default "" $shiny.resultsPvcName) -}}
+{{- if and $shiny.enabled $shinyPersist.enabled (empty $shinyResultsPvc) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: omop-shiny-results
+  labels:
+    {{- include "omop.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: {{ .Values.storageClassName | quote }}
+  resources:
+    requests:
+      storage: {{ default "5Gi" $shinyPersist.size | quote }}
+{{- end }}

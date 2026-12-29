@@ -146,6 +146,24 @@
         "image": { "type": "string" },
         "resultsPvcName": { "type": "string" },
         "resultsSubPath": { "type": "string" },
+        "persistence": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "size": { "type": "string" }
+          }
+        },
+        "resultsJob": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "revision": { "type": ["string", "integer"] },
+            "image": { "type": "string" },
+            "studyPreset": { "type": "string", "enum": ["gibleed-strategus"] },
+            "smallCellCount": { "type": "integer", "minimum": 1 },
+            "numThreads": { "type": "integer", "minimum": 1, "maximum": 16 }
+          }
+        },
         "connectResultsDb": { "type": "boolean" },
         "port": { "type": "integer", "minimum": 1024, "maximum": 65535 },
         "ingress": {
