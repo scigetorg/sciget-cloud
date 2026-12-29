@@ -42,7 +42,7 @@ import fake_page
 import live_airlock
 import live_check
 import live_page
-from leaks import has, measured, run_apart, without
+from leaks import MARKER, has, measured, run_apart, without
 from test_tre_airlock_submission import check
 from tre_render import AIRLOCK, VALID_VALUES, render
 
@@ -1889,7 +1889,7 @@ class SubmitterTest(unittest.TestCase):
                 self.assertEqual((status, programs, later, lines[lines.index("The checks end here.") + 1]), (1, 0, 0, STOPPED + name))
                 self.assertFalse(any("airlock." in text for text in cluster.statements))
 
-        for var, bad in (("PGHOST", "192.0.2.9"), ("PGDATABASE", "otherdb")):
+        for var, bad in (("PGHOST", "192.0.2.9"), ("PGDATABASE", f"otherdb-{MARKER}")):
             def elsewhere(cluster, var=var, bad=bad):
                 pod = cluster.find("pods", "tre", "jupyter-bob")
                 [entry] = [entry for container in pod["spec"]["containers"] for entry in container.get("env") or [] if entry["name"] == var]
@@ -1898,6 +1898,7 @@ class SubmitterTest(unittest.TestCase):
             with self.subTest(var=var):
                 status, lines, _, programs, _ = self.check(elsewhere)
                 self.assertEqual((status, programs, lines[lines.index("The checks end here.") + 1]), (1, 0, STOPPED + name))
+                without(self, "\n".join(lines), (MARKER,))
 
     def test_a_replaced_session_pod_stops_the_airlock_suite(self):
         """A session pod replaced under the same name mid-suite (changed UID, PGUSER or PGDATABASE) is refused."""

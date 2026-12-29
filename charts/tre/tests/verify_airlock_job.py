@@ -35,7 +35,7 @@ import yaml
 from docker_postgres import clean_up, docker
 from test_tre_hub_files import FILES
 from tre_render import AIRLOCK, VALID_VALUES, render
-from verify_airlock_frame import BUSYBOX, VERSIONS, cluster, expect_refused, has_authorization, logins_of, made_by_others, pod, probe, quota_of, start, within
+from verify_airlock_frame import BUSYBOX, VERSIONS, cluster, decoded_json_strings, expect_refused, has_authorization, logins_of, made_by_others, pod, probe, quota_of, secret_forms, start, within
 
 sys.path.insert(0, str(FILES))
 import airlock_evidence
@@ -1005,8 +1005,10 @@ def every_way_to_delete(k3s):
 
 
 def check_no_leak(what, text, passwords):
-    code = sum(word in text or base64.b64encode(word.encode()).decode() in text for word in (MARKER, "airlock.start_run"))
-    known = sum(password in text or base64.b64encode(password.encode()).decode() in text for password in passwords)
+    decoded = decoded_json_strings(text)
+    haystack = f"{text}\n{decoded}" if decoded else text
+    code = sum(word in haystack or base64.b64encode(word.encode()).decode() in haystack for word in (MARKER, "airlock.start_run"))
+    known = sum(any(form in haystack for form in secret_forms(password)) for password in passwords)
     auth = int(has_authorization(text))
     expect(f"{what} has no password and no code", not code and not known and not auth,
            {safe.Plain("parts of code"): code, safe.Plain("passwords"): known, safe.Plain("authorization headers"): auth})
@@ -1015,7 +1017,11 @@ def check_no_leak(what, text, passwords):
 def nothing_was_said(k3s):
     """Not to Kubernetes: no event in any namespace and no line of the node's log has a password, code or output of a run."""
     events = k3s.kubectl("get", "events", "-A", "-o", "json")
-    expect("there are events of the runs", '"namespace": "tre-run"' in events and '"reason": "Started"' in events)
+    items = json.loads(events).get("items") or []
+    expect("there are events of the runs", any(
+        (item.get("metadata") or {}).get("namespace") == "tre-run" and item.get("reason") == "Started"
+        for item in items
+    ))
     log = docker("logs", k3s.name)
     passwords = LOGINS.union(*PASSWORDS.values())
     expect("and a log of the node, and passwords to look for, two of each run and those of the databases",

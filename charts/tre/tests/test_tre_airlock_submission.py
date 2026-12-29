@@ -252,11 +252,13 @@ class SubmissionRenderTest(unittest.TestCase):
         script = CHART / "files/postgres/bootstrap.sh"
         names = ["TRE_SUPERUSER_PASSWORD", "TRE_OWNER_PASSWORD", "TRE_BROKER_PASSWORD", "TRE_AIRLOCK_PASSWORD"]
         base = {"PATH": "/usr/bin:/bin", "TRE_DATA_CLASSIFICATION": "x", "TRE_TEST_FIXTURE": "false", "TRE_AIRLOCK": "true"} | dict.fromkeys(names, "x" * 32)
+        expected = "TRE_AIRLOCK_PASSWORD must have at least 32 characters and no space or line break\n"
         for case, value in enumerate((None, *WEAK)):
             env = {name: text for name, text in (base | {"TRE_AIRLOCK_PASSWORD": value}).items() if text is not None}
             done = subprocess.run(["bash", script], env=env, capture_output=True, text=True, check=False)
-            leaks.without(self, done.stdout + done.stderr, ("x" * 32,))
-            self.assertEqual((done.returncode, done.stderr), (1, "TRE_AIRLOCK_PASSWORD must have at least 32 characters and no space or line break\n"), case)
+            secrets_to_hide = ("x" * 32, *((value,) if isinstance(value, str) and value else ()))
+            leaks.without(self, done.stdout + done.stderr, secrets_to_hide)
+            self.assertTrue(done.returncode == 1 and done.stderr == expected, f"case {case}: rc={done.returncode} stderr_len={len(done.stderr)}")
 
 
 class ControllerTest(unittest.TestCase):
@@ -280,8 +282,10 @@ class ControllerTest(unittest.TestCase):
                 environ = {key: text for key, text in (good | {name: value}).items() if text is not None}
                 with self.assertRaises(SystemExit) as refusal:
                     controller.read_passwords(environ)
-                leaks.without(self, str(refusal.exception), ("x" * 32,))
-                self.assertIn(f": {name}. ", str(refusal.exception), case)
+                text = str(refusal.exception)
+                secrets_to_hide = ("x" * 32, *((value,) if isinstance(value, str) and value else ()))
+                leaks.without(self, text, secrets_to_hide)
+                self.assertTrue(f": {name}. " in text, f"case {case}: missing name {name} in refusal (len={len(text)})")
 
     def test_who_submitted(self):
         users = ["alice@example.org", "bob"]
@@ -323,14 +327,15 @@ class ControllerTest(unittest.TestCase):
         self.assertIs(connection.autocommit, True)
         self.assertEqual(connect.call_count, 1)
         args, kwargs = connect.call_args
-        self.assertEqual(args, ())
-        self.assertTrue(kwargs.get("password") == "secret", "wrong password passed to connect")
-        self.assertEqual({key: value for key, value in kwargs.items() if key != "password"}, {
-            "host": "h", "port": 5, "dbname": "d", "user": "tre_airlock", "sslmode": "require", "channel_binding": "require",
+        self.assertEqual(len(args), 0, "unexpected positional arguments to connect")
+        expected_kwargs = {
+            "host": "h", "port": 5, "dbname": "d", "user": "tre_airlock", "password": "secret", "sslmode": "require", "channel_binding": "require",
             "application_name": "airlock-controller", "connect_timeout": 10, "tcp_user_timeout": 30000,
             "keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 3,
             "options": "-c statement_timeout=30000 -c tcp_keepalives_idle=30 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=3",
-        })  # fmt: skip
+        }
+        self.assertEqual(set(kwargs), set(expected_kwargs))
+        self.assertEqual([key for key, value in expected_kwargs.items() if kwargs[key] != value], [])
 
 
 if __name__ == "__main__":

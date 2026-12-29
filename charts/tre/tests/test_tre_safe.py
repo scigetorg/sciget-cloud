@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -326,8 +327,18 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
             result = unittest.TextTestRunner(stream=stream, verbosity=0).run(target)
             return result, stream.getvalue()
 
-        # 1. test_tre_airlock_execution: a failing subtest or unexpected NoAnswer must not print MARKER.
-        with mock.patch.object(test_tre_airlock_execution.kubernetes.Kubernetes, "job", lambda *_: None):
+        # 1. test_tre_airlock_execution: returned 404 body with MARKER or unexpected NoAnswer must not print MARKER.
+        with mock.patch.object(test_tre_airlock_execution.kubernetes.Kubernetes, "job", lambda *_: {"kind": "Status", "message": MARKER}):
+            result, out = run_one(test_tre_airlock_execution.KubernetesTest("test_that_it_is_not_there_is_an_answer"), with_suite=True)
+        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
+        without(self, out)
+
+        with mock.patch.object(test_tre_airlock_execution.kubernetes.Kubernetes, "job", lambda *_: {"kind": "Status", "message": MARKER}):
+            result, out = run_one(test_tre_airlock_execution.KubernetesTest("test_the_table_of_a_404"), with_suite=True)
+        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
+        without(self, out)
+
+        with mock.patch.object(test_tre_airlock_execution.kubernetes.Kubernetes, "template", side_effect=test_tre_airlock_execution.kubernetes.NoAnswer(f"unexpected {MARKER}")):
             result, out = run_one(test_tre_airlock_execution.KubernetesTest("test_that_it_is_not_there_is_an_answer"), with_suite=True)
         self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
         without(self, out)
@@ -337,7 +348,7 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
         self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
         without(self, out)
 
-        # 2. test_tre_airlock_records: a wrong Secret value must not print PLAINTEXT.
+        # 2. test_tre_airlock_records: wrong Secret value or echoed rejected weak password must not print secret.
         secret_obj = {"kind": "Secret", "metadata": {"name": "tre-airlock-secrets"}, "stringData": {"controller-password": "wrong"}}
         with mock.patch.object(test_tre_airlock_records.AirlockRecordsTest, "one", classmethod(lambda cls, *_: secret_obj)), \
                 mock.patch.object(test_tre_airlock_records.AirlockRecordsTest, "manifests", [], create=True):
@@ -345,15 +356,62 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
         self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
         without(self, out, ("PLAINTEXT",))
 
-        # 3. test_tre_airlock_submission: a leaked key in off Secret or wrong password must not print PLAINTEXT.
+        weak_31 = "x" * 31
+        echo_weak = subprocess.CompletedProcess(["bash"], 1, "", f"rejected {weak_31}\n")
+        with mock.patch.object(test_tre_airlock_records.subprocess, "run", lambda *_, **__: echo_weak):
+            result, out = run_one(test_tre_airlock_records.AirlockRecordsTest("test_the_scripts_refuse_a_weak_or_missing_password"))
+        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
+        without(self, out, (weak_31,))
+
+        # 3. test_tre_airlock_submission: wrong value in on Secret (with password in another field), leaked key in off Secret, echoed weak password, and positional connect arg.
+        pw = test_tre_airlock_submission.AIRLOCK_SECRETS["postgresAirlockPassword"]
+        good_on = {
+            ("Secret", "tre-data", "tre-data-secrets"): {"stringData": {"postgres-airlock-password": pw}},
+            ("Secret", "tre-airlock", "tre-airlock-secrets"): {"stringData": {"postgres-airlock-password": pw}},
+        }
+        bad_on_value = {
+            ("Secret", "tre-data", "tre-data-secrets"): {"stringData": {"postgres-airlock-password": "wrong", "other": pw}},
+            ("Secret", "tre-airlock", "tre-airlock-secrets"): {"stringData": {"postgres-airlock-password": pw}},
+        }
+        good_off = {("Secret", "tre-data", "tre-data-secrets"): {"stringData": {"other": test_tre_airlock_submission.SECRETS["postgresOwnerPassword"]}}}
         bad_off = {("Secret", "tre-data", "tre-data-secrets"): {"stringData": {"postgres-airlock-password": "x", "other": test_tre_airlock_submission.SECRETS["postgresOwnerPassword"]}}}
-        bad_on = {("Secret", "tre-data", "tre-data-secrets"): {"stringData": {"postgres-airlock-password": "wrong"}},
-                  ("Secret", "tre-airlock", "tre-airlock-secrets"): {"stringData": {"postgres-airlock-password": test_tre_airlock_submission.AIRLOCK_SECRETS["postgresAirlockPassword"]}}}
-        with mock.patch.object(test_tre_airlock_submission.SubmissionRenderTest, "on", bad_on, create=True), \
+        with mock.patch.object(test_tre_airlock_submission.SubmissionRenderTest, "on", bad_on_value, create=True), \
+                mock.patch.object(test_tre_airlock_submission.SubmissionRenderTest, "off", good_off, create=True):
+            result, out = run_one(test_tre_airlock_submission.SubmissionRenderTest("test_the_password_is_in_two_secrets_and_nowhere_else"))
+        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
+        without(self, out, ("PLAINTEXT",))
+
+        with mock.patch.object(test_tre_airlock_submission.SubmissionRenderTest, "on", good_on, create=True), \
                 mock.patch.object(test_tre_airlock_submission.SubmissionRenderTest, "off", bad_off, create=True):
             result, out = run_one(test_tre_airlock_submission.SubmissionRenderTest("test_the_password_is_in_two_secrets_and_nowhere_else"))
         self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
         without(self, out, ("PLAINTEXT",))
+
+        with mock.patch.object(test_tre_airlock_submission.subprocess, "run", lambda *_, **__: echo_weak):
+            result, out = run_one(test_tre_airlock_submission.SubmissionRenderTest("test_the_bootstrap_refuses_a_weak_or_missing_password"))
+        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
+        without(self, out, (weak_31,))
+
+        real_read = test_tre_airlock_submission.controller.read_passwords
+        def leaky_read_passwords(environ):
+            try:
+                return real_read(environ)
+            except SystemExit:
+                raise SystemExit(f"bad password: {weak_31}") from None
+        with mock.patch.object(test_tre_airlock_submission.controller, "read_passwords", leaky_read_passwords):
+            result, out = run_one(test_tre_airlock_submission.ControllerTest("test_weak_and_missing_passwords"))
+        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
+        without(self, out, (weak_31,))
+
+        orig_connect = test_tre_airlock_submission.controller.Controller.connect
+        def leaky_positional_connect(self_ctrl, which):
+            test_tre_airlock_submission.tre_db.psycopg2.connect(f"postgresql://u:{MARKER}@h/d")
+            return mock.MagicMock(autocommit=True)
+        with mock.patch.object(test_tre_airlock_submission.controller.Controller, "connect", leaky_positional_connect):
+            result, out = run_one(test_tre_airlock_submission.ControllerTest("test_a_connection_that_is_lost_is_noticed_at_both_ends"))
+        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
+        without(self, out)
+        self.assertIs(test_tre_airlock_submission.controller.Controller.connect, orig_connect)
 
         # 4. test_tre_render: a leaked secret in a rendered manifest must not print PLAINTEXT.
         leaked_sops = [{"kind": "ConfigMap", "metadata": {"name": "leaked"}, "data": {"x": test_tre_render.SECRETS["hubCookieSecret"]}}]
@@ -362,11 +420,12 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
         self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
         without(self, out, ("PLAINTEXT",))
 
-        # 5. test_tre_airlock_job: a collector that leaks MARKER on stdout/stderr must not print MARKER in failure output.
-        with mock.patch.object(test_tre_airlock_job.CollectorTest, "collect", lambda *_: (1, MARKER)):
-            result, out = run_one(test_tre_airlock_job.CollectorTest("test_any_other_error_is_another_status_and_no_second_try"))
-        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
-        without(self, out)
+        # 5. test_tre_airlock_job: a collector leaking MARKER on stdout/stderr or in SystemExit.code must not print MARKER.
+        for returned in ((1, MARKER), (MARKER, "")):
+            with mock.patch.object(test_tre_airlock_job.CollectorTest, "collect", lambda *_, r=returned: r):
+                result, out = run_one(test_tre_airlock_job.CollectorTest("test_any_other_error_is_another_status_and_no_second_try"))
+            self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
+            without(self, out)
 
     def test_the_live_tests(self):
         """Every way in which they print something that they found."""
@@ -517,13 +576,14 @@ class RunsTest(unittest.TestCase):
             ("changed uid and pair", self.change("6") + self.change("7", uid="uid-other", **{"tre-airlock/reader-password": later_reader, "tre-airlock/writer-password": later_writer}), {later_reader, later_writer}),
             ("changed uid only", self.change("6") + self.change("7", uid="uid-other"), set()),
             ("changed pair same uid", self.change("6") + self.change("7", **{"tre-airlock/reader-password": later_reader}), {later_reader}),
-            ("missing uid", self.change("6", uid=False), set()),
+            ("missing uid", self.change("7", uid=False), set()),
         )
         for what, stream, extra in cases:
             kept = []
             with self.subTest(what), self.assertRaises(safe.Failed) as caught:
                 self.followed(stream, end_version="7", keep_runs=kept)
             without(self, str(caught.exception), ("PLAINTEXT",))
+            self.assertIn("UID or passwords", str(caught.exception), what)
             self.assertTrue((self.known()[first] | extra) <= kept[0].found[first], what)
 
     def test_empty_last_watch_response_is_refused_below_goal(self):
@@ -532,14 +592,32 @@ class RunsTest(unittest.TestCase):
             self.followed(self.change("6"), end_version="7")
 
     def test_sensitive_fields_and_other_credential_forms(self):
-        """Purpose, SQL, Authorization headers, base64 of a whole PEM key, base64 of a run password, and events outside tre-run."""
+        """Purpose, SQL, Authorization headers (plain and JSON-serialized), PEM keys without count inflation, base64 run passwords, and events outside tre-run."""
         pem = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAAAAAAAAAAAAAAAA\n-----END PRIVATE KEY-----\n"
         whole_pem_b64 = base64.b64encode(pem.encode()).decode()
         manifests = [{"kind": "Secret", "stringData": {"tls.key": pem, "tls.crt": "cert", "pw": MARKER}}]
         logins = verify_airlock_frame.logins_of(manifests)
-        self.assertTrue(pem.splitlines()[1] in logins and whole_pem_b64 in logins and MARKER in logins and "cert" not in logins)
+        # One entry per distinct source credential: adding PEM search forms must not inflate credential counts.
+        self.assertEqual(len(logins), 2)
+        self.assertTrue(pem in logins and MARKER in logins and "cert" not in logins)
+        eight_with_pem = logins | {f"PLAINTEXT-login-{i}" for i in range(6)}
+        self.assertEqual(len(eight_with_pem), 8)
+        with self.assertRaises(safe.Failed):
+            verify_airlock_controller.to_look_for(self.log(*self.EXECUTIONS), self.known(), eight_with_pem)
 
-        # Purpose, SQL marker, raw SQL (when requested), Authorization header, whole PEM base64.
+        # There.submit injects both PURPOSE_MARKER and SQL_MARKER into the submitted row.
+        submitted_sql = []
+        there_stub = verify_airlock_controller.There.__new__(verify_airlock_controller.There)
+        with mock.patch.object(live_airlock, "lines_of", lambda db, sql: submitted_sql.append((db, sql))):
+            there_stub.submit("alice@example.org", "psql", "SELECT 1;")
+        self.assertEqual(len(submitted_sql), 1)
+        self.assertTrue(verify_airlock_controller.PURPOSE_MARKER in submitted_sql[0][1] and verify_airlock_controller.SQL_MARKER in submitted_sql[0][1])
+
+        # Serialized JSON event messages with escaped quotes and newlines around Authorization headers.
+        serialized_dict_auth = json.dumps({"items": [{"metadata": {"namespace": "tre-airlock"}, "message": '{"Authorization": "Bearer opaque-value"}'}]})
+        serialized_nl_auth = json.dumps({"items": [{"metadata": {"namespace": "tre-airlock"}, "message": "failed request\nAuthorization: Bearer opaque-value"}]})
+
+        # Purpose, SQL marker, raw SQL (when requested), Authorization headers (raw + JSON-serialized), PEM body line and whole PEM base64.
         for case, (text, sql_statement) in enumerate((
             (f"x {verify_airlock_controller.PURPOSE_MARKER} y", False),
             (base64.b64encode(verify_airlock_controller.PURPOSE_MARKER.encode()).decode(), False),
@@ -550,98 +628,224 @@ class RunsTest(unittest.TestCase):
             ("Authorization: Basic dXNlcjpwYXNz", False),
             ("headers={'authorization': 'Bearer xyz'}", False),
             ("Bearer eyJhbGciOiJFUzI1NiJ9.payload.sig", False),
+            (serialized_dict_auth, False),
+            (serialized_nl_auth, False),
+            (f"data: {pem.splitlines()[1]}", False),
             (f"data: {whole_pem_b64}", False),
         )):
             with self.subTest(case=case), self.assertRaises(safe.Failed) as caught:
                 verify_airlock_controller.nothing_is_in("controller", text, logins, sql_statement=sql_statement)
-            without(self, str(caught.exception), (verify_airlock_controller.PURPOSE_MARKER, verify_airlock_controller.SQL_MARKER, MARKER, whole_pem_b64, "eyJhbGci"))
+            without(self, str(caught.exception), (verify_airlock_controller.PURPOSE_MARKER, verify_airlock_controller.SQL_MARKER, MARKER, whole_pem_b64, "eyJhbGci", "opaque-value"))
         # Normal k3s prose does not trip the Authorization header check.
         verify_airlock_controller.nothing_is_in("node", "authorization-mode=RBAC connection authorized: user=tre_r_0123", logins, sql_statement=False)
 
-        # verify_airlock_job: base64 of a run password, Authorization header, whole PEM base64, and events outside tre-run.
+        # verify_airlock_job: base64 of a run password, Authorization header (plain + serialized JSON), PEM body line and whole PEM base64.
         run_pw = "PLAINTEXT-run-password-" + "9" * 20
         for case, text in enumerate((
             base64.b64encode(run_pw.encode()).decode(),
             "Authorization: Bearer eyJhbGciOiJFUzI1NiJ9.payload.sig",
+            serialized_dict_auth,
+            serialized_nl_auth,
+            pem.splitlines()[1],
             whole_pem_b64,
         )):
             with self.subTest(job_case=case), self.assertRaises(safe.Failed) as caught:
                 verify_airlock_job.check_no_leak("an event", f"x {text} y", logins | {run_pw})
-            without(self, str(caught.exception), (run_pw, whole_pem_b64, "eyJhbGci"))
+            without(self, str(caught.exception), (run_pw, whole_pem_b64, "eyJhbGci", "opaque-value"))
 
-        # Events outside tre-run are queried (-A) and checked.
-        events_json = json.dumps({"items": [
-            {"metadata": {"namespace": "tre-run"}, "reason": "Started"},
-            {"metadata": {"namespace": "tre-airlock"}, "message": base64.b64encode(run_pw.encode()).decode()},
-        ]})
-        k3s = mock.Mock(name="k3s")
-        k3s.name = "k3s"
-        asked_args = []
-        def fake_kubectl(*args, **_):
-            asked_args.append(args)
-            return safe.Raw(events_json)
-        k3s.kubectl.side_effect = fake_kubectl
-        with mock.patch.object(verify_airlock_job, "docker", lambda *_: "x" * 10001), \
-                mock.patch.object(verify_airlock_job, "LOGINS", {f"db-pw-{i}-" + "x" * 30 for i in range(7)}), \
-                mock.patch.object(verify_airlock_job, "PASSWORDS", {"0" * 32: {run_pw, "w-" + "y" * 30}, "1" * 32: {"r2-" + "z" * 30, "w2-" + "w" * 30}}), \
-                self.assertRaises(safe.Failed):
-            verify_airlock_job.nothing_was_said(k3s)
-        self.assertEqual(asked_args, [("get", "events", "-A", "-o", "json")])
+        # Events outside tre-run are queried (-A) and checked; unrelated namespace/reason events do not satisfy the Started control.
+        def run_nothing_was_said(events_payload, login_set=None):
+            k3s = mock.Mock(name="k3s")
+            k3s.name = "k3s"
+            asked_args = []
+            def fake_kubectl(*args, **_):
+                asked_args.append(args)
+                return safe.Raw(json.dumps(events_payload))
+            k3s.kubectl.side_effect = fake_kubectl
+            logins_used = login_set if login_set is not None else {f"db-pw-{i}-" + "x" * 30 for i in range(7)}
+            with mock.patch.object(verify_airlock_job, "docker", lambda *_: "x" * 10001), \
+                    mock.patch.object(verify_airlock_job, "LOGINS", logins_used), \
+                    mock.patch.object(verify_airlock_job, "PASSWORDS", {"0" * 32: {run_pw, "w-" + "y" * 30}, "1" * 32: {"r2-" + "z" * 30, "w2-" + "w" * 30}}):
+                verify_airlock_job.nothing_was_said(k3s)
+            return asked_args
+
+        with self.assertRaises(safe.Failed):
+            run_nothing_was_said({"items": [
+                {"metadata": {"namespace": "tre-run"}, "reason": "Started"},
+                {"metadata": {"namespace": "tre-airlock"}, "message": base64.b64encode(run_pw.encode()).decode()},
+            ]})
+        # Unrelated events (FailedScheduling in tre-run + Started in kube-system) must not satisfy the tre-run Started control.
+        with self.assertRaises(safe.Failed) as caught:
+            run_nothing_was_said({"items": [
+                {"metadata": {"namespace": "tre-run"}, "reason": "FailedScheduling"},
+                {"metadata": {"namespace": "kube-system"}, "reason": "Started"},
+            ]})
+        self.assertIn("events of the runs", str(caught.exception))
+        # Six distinct source logins (including a PEM key) must still fail the len(LOGINS) > 6 check.
+        six_with_pem = logins | {f"db-pw-{i}-" + "x" * 30 for i in range(4)}
+        self.assertEqual(len(six_with_pem), 6)
+        with self.assertRaises(safe.Failed):
+            run_nothing_was_said({"items": [{"metadata": {"namespace": "tre-run"}, "reason": "Started"}]}, login_set=six_with_pem)
+        # Valid tre-run Started event with clean text and > 6 logins passes, and queries -A.
+        self.assertEqual(
+            run_nothing_was_said({"items": [{"metadata": {"namespace": "tre-run"}, "reason": "Started"}]}),
+            [("get", "events", "-A", "-o", "json")],
+        )
 
     def test_controller_logs_keep_final_lines_through_termination(self):
-        """Lines written by a controller pod while terminating are captured by the follow stream."""
+        """Lines written by a controller pod while terminating are captured; failed streams, join timeouts, container restarts, and multi-pod merges are handled safely."""
+        def make_proc(lines_before, lines_after, release, exit_code=0, on_done=None):
+            class FakeProc:
+                def __init__(self):
+                    self.r, self.w = os.pipe()
+                    self.stdout = os.fdopen(self.r, "r")
+                    self.writer = threading.Thread(target=self._write, daemon=True)
+                    self.writer.start()
+
+                def _write(self):
+                    with os.fdopen(self.w, "w") as out:
+                        for line in lines_before:
+                            out.write(line)
+                            out.flush()
+                        if release is not None:
+                            release.wait(10)
+                        for line in lines_after:
+                            out.write(line)
+                            out.flush()
+                    if on_done is not None:
+                        on_done.set()
+
+                def wait(self):
+                    self.writer.join(10)
+                    return exit_code
+
+                def terminate(self):
+                    if release is not None:
+                        release.set()
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    self.stdout.close()
+
+            return FakeProc()
+
+        # 1. Successful EOF through pod termination preserves final lines.
         deleting, exited = threading.Event(), threading.Event()
         pods = {"uid-1": "airlock-controller-1"}
-
-        class FakeProc:
-            def __init__(self):
-                self.r, self.w = os.pipe()
-                self.stdout = os.fdopen(self.r, "r")
-                self.writer = threading.Thread(target=self._write, daemon=True)
-                self.writer.start()
-
-            def _write(self):
-                with os.fdopen(self.w, "w") as out:
-                    out.write("2030-01-01 10:00:00,000 INFO controller starts: drain=false\n")
-                    out.flush()
-                    deleting.wait(10)
-                    out.write(f"2030-01-01 10:00:01,000 ERROR final shutdown line {MARKER}\n")
-                    out.flush()
-                exited.set()
-
-            def wait(self):
-                self.writer.join(10)
-                return 0
-
-            def terminate(self):
-                deleting.set()
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_):
-                self.stdout.close()
-
         airlock = mock.Mock(controllers=lambda: dict(pods))
         k3s = mock.Mock()
         k3s.name = "k3s"
         k3s.kubectl.return_value = safe.Raw("2030-01-01 10:00:00,000 INFO controller starts: drain=false\n")
-        with mock.patch.object(verify_airlock_controller.subprocess, "Popen", lambda *_, **__: FakeProc()):
+        with mock.patch.object(verify_airlock_controller.subprocess, "Popen", lambda *_, **__: make_proc(
+            ["2030-01-01 10:00:00,000 INFO controller starts: drain=false\n"],
+            [f"2030-01-01 10:00:01,000 ERROR final shutdown line {MARKER}\n"], deleting, exit_code=0, on_done=exited,
+        )):
             logs = verify_airlock_controller.ControllerLogs(k3s, airlock)
-            # Simulate pod deletion: pod logs its final line during termination, then disappears from controllers().
             deleting.set()
             exited.wait(5)
             pods.clear()
             logs.wait_for("uid-1", timeout=5)
-            captured = logs.close()
+            captured = logs.close(timeout=5)
         self.assertTrue("controller starts: drain=false" in captured and MARKER in captured)
 
+        # 2. Failed stream during deletion (nonzero exit) must fail close() instead of silently succeeding.
+        deleting, exited = threading.Event(), threading.Event()
+        pods = {"uid-fail": "airlock-controller-fail"}
+        airlock = mock.Mock(controllers=lambda: dict(pods))
+        with mock.patch.object(verify_airlock_controller.subprocess, "Popen", lambda *_, **__: make_proc(
+            ["2030-01-01 10:00:00,000 INFO controller starts: drain=false\n"], [], deleting, exit_code=1, on_done=exited,
+        )):
+            logs = verify_airlock_controller.ControllerLogs(k3s, airlock)
+            pods.clear()
+            deleting.set()
+            exited.wait(5)
+            logs.wait_for("uid-fail", timeout=5)
+            with self.assertRaises(safe.Failed):
+                logs.close(timeout=5)
+
+        # 3. An unfinished follower (join timeout on a deleted pod) must fail close().
+        stuck = threading.Event()
+        pods = {"uid-stuck": "airlock-controller-stuck"}
+        airlock = mock.Mock(controllers=lambda: dict(pods))
+        try:
+            with mock.patch.object(verify_airlock_controller.subprocess, "Popen", lambda *_, **__: make_proc(
+                ["2030-01-01 10:00:00,000 INFO controller starts: drain=false\n"], [], stuck, exit_code=0,
+            )):
+                logs = verify_airlock_controller.ControllerLogs(k3s, airlock)
+                pods.clear()
+                logs.wait_for("uid-stuck", timeout=0.05)
+                with self.assertRaises(safe.Failed):
+                    logs.close(timeout=0.05)
+        finally:
+            stuck.set()
+
+        # 4. A container restart in the same pod produces a shorter stream whose first line contains MARKER; it must not be discarded.
+        first_done, second_done = threading.Event(), threading.Event()
+        attempts = iter((
+            (["line 1\n", "line 2\n", "line 3\n"], [], None, 0, first_done),
+            ([f"restarted first line {MARKER}\n"], [], None, 0, second_done),
+        ))
+        pods = {"uid-restart": "airlock-controller-restart"}
+        airlock = mock.Mock(controllers=lambda: dict(pods))
+        def popen_restart(*_, **__):
+            spec = next(attempts, None)
+            if spec is not None:
+                return make_proc(*spec)
+            wait_forever = threading.Event()
+            return make_proc([], [], wait_forever, 0)
+        k3s_restart = mock.Mock()
+        k3s_restart.name = "k3s"
+        k3s_restart.kubectl.return_value = safe.Raw(f"restarted first line {MARKER}\n")
+        with mock.patch.object(verify_airlock_controller.subprocess, "Popen", popen_restart):
+            logs = verify_airlock_controller.ControllerLogs(k3s_restart, airlock)
+            first_done.wait(5)
+            second_done.wait(5)
+            captured = logs.close(timeout=5)
+        self.assertTrue("line 1\n" in captured and "line 3\n" in captured and MARKER in captured)
+
+        # 5. Multi-pod merge preserves pod 1's final tail even when pod 2 has a much longer snapshot.
+        p1_rel, p1_done, p2_rel = threading.Event(), threading.Event(), threading.Event()
+        pods = {"uid-a": "airlock-controller-a", "uid-b": "airlock-controller-b"}
+        airlock = mock.Mock(controllers=lambda: dict(pods))
+        def popen_two(cmd, *_, **__):
+            if "airlock-controller-a" in cmd:
+                return make_proc(["a-start\n"], [f"a-tail {MARKER}\n"], p1_rel, 0, p1_done)
+            return make_proc(["b-start\n"], [], p2_rel, 0)
+        k3s_two = mock.Mock()
+        k3s_two.name = "k3s"
+        k3s_two.kubectl.return_value = safe.Raw("b-start\n" + "b-line\n" * 50)
+        with mock.patch.object(verify_airlock_controller.subprocess, "Popen", popen_two):
+            logs = verify_airlock_controller.ControllerLogs(k3s_two, airlock)
+            p1_rel.set()
+            p1_done.wait(5)
+            del pods["uid-a"]
+            logs.wait_for("uid-a", timeout=5)
+            captured = logs.close(timeout=5)
+        self.assertTrue(MARKER in captured and "b-line\n" in captured)
+
     def test_cases_do_not_use_production_is_open(self):
-        """airlock_controller_cases.py states the open-role predicate independently of airlock_runs.IS_OPEN."""
+        """airlock_controller_cases.py states the open-role predicate independently of airlock_runs.IS_OPEN, and each arm holds."""
         tree = ast.parse((HERE / "airlock_controller_cases.py").read_text())
         uses = [node.lineno for node in ast.walk(tree)
                 if (isinstance(node, ast.Attribute) and node.attr == "IS_OPEN") or (isinstance(node, ast.Name) and node.id == "IS_OPEN")]
         self.assertEqual(uses, [])
+        [predicate] = [node.value.value for node in tree.body
+                       if isinstance(node, ast.Assign) and len(node.targets) == 1
+                       and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "ROLE_IS_OPEN"
+                       and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)]
+        # Exercise each arm independently without deriving expectations from airlock_runs.
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.execute("CREATE TABLE pg_roles (rolname TEXT, rolcanlogin INTEGER)")
+        conn.execute("CREATE TABLE pg_stat_activity (usename TEXT)")
+        conn.executemany("INSERT INTO pg_roles VALUES (?, ?)", [
+            ("login_only", 1), ("session_only", 0), ("both", 1), ("closed", 0),
+        ])
+        conn.executemany("INSERT INTO pg_stat_activity VALUES (?)", [("session_only",), ("both",)])
+        found = {name for (name,) in conn.execute(f"SELECT rolname FROM pg_roles WHERE {predicate}")}
+        self.assertEqual(found, {"login_only", "session_only", "both"})
 
 
 class ProbeTest(unittest.TestCase):
@@ -659,18 +863,83 @@ class ProbeTest(unittest.TestCase):
                     went(program, other)
         with self.assertRaises(safe.Failed):
             went("wget", "probe 1 3\nwget: bad address\n")
-        # Free text in a probe output is measured even when passed as a plain string.
+        # Free text in a probe output is measured even when passed as a plain string or fixed-literal-like single line with no probe line.
+        seen_raw = []
+        real_failed = safe.Failed
+        def spy_failed(what, *found):
+            seen_raw.extend(found)
+            return real_failed(what, *found)
         for past in (*HARMLESS_ELSEWHERE, MARKER):
-            with self.subTest(past=HARMLESS_ELSEWHERE.index(past) if past in HARMLESS_ELSEWHERE else "marker"), self.assertRaises(safe.Failed) as caught:
+            seen_raw.clear()
+            with self.subTest(past=HARMLESS_ELSEWHERE.index(past) if past in HARMLESS_ELSEWHERE else "marker"), \
+                    mock.patch.object(verify_airlock_frame.safe, "Failed", spy_failed), self.assertRaises(real_failed) as caught:
                 went("wget", f"probe 1 0\n{past}\n")
             without(self, str(caught.exception), (past,))
-        # Live probe diagnostics never print free text verbatim.
-        for free in (MARKER, "OSError('SECRET')", "SELECT 1"):
-            self.assertIsInstance(live_airlock.probe_text(free), safe.Raw)
-            without(self, safe.shown(live_airlock.probe_text(free)), (free,))
-            without(self, safe.shown(live_airlock.probe_names({"example.org": free})), (free,))
+            self.assertTrue(len(seen_raw) == 1 and isinstance(seen_raw[0], safe.Raw), "how_it_went must pass Raw to safe.Failed")
+        seen_raw.clear()
+        with mock.patch.object(verify_airlock_frame.safe, "Failed", spy_failed), self.assertRaises(real_failed) as caught:
+            went("nc", "open")
+        self.assertTrue(len(seen_raw) == 1 and isinstance(seen_raw[0], safe.Raw), "how_it_went must wrap unprefixed fixed-like output in Raw")
+        self.assertNotIn(": open", str(caught.exception))
+        self.assertIn("<Raw of 4,", str(caught.exception))
+        # Live probe diagnostics never print free text, arbitrary E-prefixed tokens, or unexpected DNS keys verbatim.
+        for free in (MARKER, "OSError('SECRET')", "SELECT 1", "EPRIVATE_TOKEN"):
+            got = live_airlock.probe_text(free)
+            without(self, safe.shown(got), (free,))
+            self.assertTrue(isinstance(got, safe.Raw), "probe_text must return Raw")
+            without(self, safe.shown(live_airlock.probe_names({"example.org": free}, ("example.org",))), (free,))
+        # An unexpected hostname-shaped DNS key (such as MARKER) must be measured, not printed verbatim.
+        extra_key = live_airlock.probe_names({"example.org": "EAI_AGAIN", MARKER: "EAI_AGAIN"}, ("example.org",))
+        without(self, safe.shown(extra_key), (MARKER,))
         for ok_token in ("open", "timeout", "ECONNREFUSED", "EAI_AGAIN", "an address", "error -2", "resolved: 10.0.0.1"):
             self.assertEqual(safe.shown(live_airlock.probe_text(ok_token)), ok_token)
+        # Exercise both live_airlock probe paths (session and run) end-to-end with an unexpected DNS key and EPRIVATE_TOKEN.
+        buf = io.StringIO()
+        report = live_check.Report()
+        report._print = lambda line: buf.write(line + "\n")
+        said = live_airlock.Said(report)
+        fake_session = mock.Mock()
+        fake_session.database.return_value = ("10.0.0.10", 5432)
+        fake_session.addresses = ("10.1.0.5",)
+        fake_session.pod = {"status": {"podIPs": [{"ip": "10.1.0.5"}]}}
+        fake_session.variable.side_effect = lambda key: {"PGUSER": "tre_s_alice"}[key]
+        fake_session.run.return_value = {
+            "database": "EPRIVATE_TOKEN",
+            "tcp": ["EPRIVATE_TOKEN"],
+            "names": {"airlock.example.org": "EAI_AGAIN", MARKER: "EAI_AGAIN"},
+        }
+        fake_airlock = mock.Mock()
+        fake_airlock.pods.return_value = []
+        fake_airlock.page_pods.return_value = []
+        fake_airlock.page_settings.return_value = {"domain": "airlock.example.org"}
+        fake_airlock.clients_of.return_value = {("tre_s_alice", "10.1.0.5")}
+        fake_neighbour = mock.Mock(pod={"status": {"podIPs": [{"ip": "10.1.1.9"}]}})
+        fake_test = mock.Mock(report=said, airlock=fake_airlock, sessions={"alice": fake_session}, host="tre.example.org")
+        fake_test.database_address.return_value = "10.0.0.10"
+        with mock.patch.object(live_airlock, "targets_in_the_cluster", lambda _: ({}, set(), set(), lambda *_: set())):
+            with contextlib.suppress(live_check.Unsafe):
+                live_airlock.check_from_a_session(fake_test, "alice", fake_neighbour)
+        without(self, buf.getvalue(), (MARKER, "EPRIVATE_TOKEN"))
+        # Run probe path: check_a_run reports names/outcomes through probe_names/is_probe_token.
+        buf2 = io.StringIO()
+        report2 = live_check.Report()
+        report2._print = lambda line: buf2.write(line + "\n")
+        said2 = live_airlock.Said(report2)
+        fake_session.sql.return_value = [{"status": 0, "out": "", "error": ""}]
+        run_probe = mock.Mock(export=1, execution="0" * 32, found={
+            "database": "open",
+            "outcomes": [0],
+            "kinds": ["EPRIVATE_TOKEN"],
+            "names": {"example.org": "EAI_AGAIN", MARKER: "EAI_AGAIN"},
+        })
+        fake_test2 = mock.Mock(report=said2, airlock=fake_airlock, sessions={"alice": fake_session, "bob": fake_session}, host="tre.example.org")
+        fake_test2.database_address.return_value = "10.0.0.10"
+        fake_test2.until_it_said.side_effect = [fake_neighbour, run_probe]
+        with mock.patch.object(live_airlock, "check_from_a_session", lambda *_: None), \
+                mock.patch.object(live_airlock, "targets_of_a_run", lambda *_: {"the internet": {("1.1.1.1", 443)}}):
+            with contextlib.suppress(live_check.Unsafe):
+                live_airlock.check_a_run(fake_test2, "alice", "bob", {})
+        without(self, buf2.getvalue(), (MARKER, "EPRIVATE_TOKEN"))
 
 
 class FirstApplyTest(unittest.TestCase):

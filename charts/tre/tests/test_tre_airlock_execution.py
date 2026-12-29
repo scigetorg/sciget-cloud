@@ -613,16 +613,18 @@ class KubernetesTest(unittest.TestCase):
             return {key: value for key, value in answer.items() if key != field}
 
         said = not_found(name, "jobs")
-        for answer in (said, without(said, "code"), without(said, "status"), said | {"details": {"name": name, "group": "batch", "kind": "jobs"}}):
+        for case, answer in enumerate((said, without(said, "code"), without(said, "status"), said | {"details": {"name": name, "group": "batch", "kind": "jobs"}})):
             self.answers(404, answer)
-            self.assertIsNone(self.asked.job(EXECUTION))
-            self.assertIsNone(self.asked.delete_job(name))
+            self.assertTrue(self.asked.job(EXECUTION) is None, f"case {case}: job() returned a value")
+            self.assertTrue(self.asked.delete_job(name) is None, f"case {case}: delete_job() returned a value")
         for call in (self.asked.jobs, self.asked.template, lambda: self.asked.pods(EXECUTION), self.calls()["create"]):
             with self.assertRaises(kubernetes.NoAnswer):
                 call()
         self.answers(404, not_found("tre-run", "podtemplates"))
-        with self.assertRaisesRegex(kubernetes.NoAnswer, "^there is no PodTemplate$"):
+        with self.assertRaises(kubernetes.NoAnswer) as raised:
             self.asked.template()
+        leaks.without(self, str(raised.exception))
+        self.assertTrue(str(raised.exception) == "there is no PodTemplate", "unexpected template 404 message")
         for case, (status, answer) in enumerate((
             (404, not_found("another", "jobs")), (404, not_found(None, "jobs")), (404, not_found(name, "pods")), (404, not_found(name, None)), (404, not_found(name, "jobs", kind="Other")),
             (404, not_found(name, "jobs", reason=leaks.MARKER)), (404, not_found(name, "jobs", details=None)), (404, {}),
@@ -653,8 +655,9 @@ class KubernetesTest(unittest.TestCase):
                 try:
                     found = call()
                 except kubernetes.NoAnswer as problem:
+                    leaks.without(self, str(problem))
                     return resource == "podtemplates" and str(problem) == "there is no PodTemplate"
-                self.assertIsNone(found)
+                self.assertTrue(found is None, f"404 for {resource} returned a value")
                 return True
 
             self.assertTrue(says_so(whole) and says_so(least))

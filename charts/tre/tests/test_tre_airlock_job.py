@@ -383,7 +383,9 @@ class CollectorTest(unittest.TestCase):
                 database = Database(fail_at=number)
                 status, said = self.collect(database)
                 leaks.without(self, said)
-                self.assertEqual((status, len(said)), (1, 0))
+                if not isinstance(status, int):
+                    leaks.without(self, str(status))
+                self.assertTrue(status == 1 and len(said) == 0, f"unexpected status type={type(status).__name__} output_len={len(said)}")
                 self.assertEqual((len(database.opened), len(database.sent)), (1, number))
 
     def test_it_says_nothing_even_when_a_library_does(self):

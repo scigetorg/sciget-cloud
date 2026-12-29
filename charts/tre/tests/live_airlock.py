@@ -28,12 +28,14 @@ import base64
 import collections
 import contextlib
 import datetime
+import errno
 import functools
 import json
 import math
 import re
 import secrets
 import select
+import socket
 import subprocess
 import textwrap
 import threading
@@ -1454,18 +1456,24 @@ def targets_in_the_cluster(test):
     return everything, *live_check.database_addresses(services, slices, pods), of
 
 
-# Safe probe outcome forms: anything outside these (such as free-text error messages) is measured instead of printed verbatim.
-PROBE_TOKEN = re.compile(r"open|timeout|an address|E(?:AI_)?[A-Z0-9_]{1,24}|error -?\d{1,6}|resolved: [0-9a-fA-F.:]{3,45}", re.ASCII)
+# Safe probe outcome forms: only fixed outcomes and known POSIX/GAI error names are printed verbatim; anything else is measured.
+KNOWN_PROBE_ERRORS = frozenset(errno.errorcode.values()) | {name for name in dir(socket) if name.startswith("EAI_")}
+PROBE_TOKEN = re.compile(r"open|timeout|an address|error -?\d{1,6}|resolved: [0-9a-fA-F.:]{3,45}", re.ASCII)
+
+
+def is_probe_token(value):
+    return isinstance(value, str) and (value in KNOWN_PROBE_ERRORS or bool(PROBE_TOKEN.fullmatch(value)))
 
 
 def probe_text(value):
-    return safe.Plain(value) if isinstance(value, str) and PROBE_TOKEN.fullmatch(value) else safe.Raw(str(value))
+    return safe.Plain(value) if is_probe_token(value) else safe.Raw(str(value))
 
 
-def probe_names(found):
+def probe_names(found, expected=()):
     if not isinstance(found, dict):
         return safe.Raw(str(found))
-    return {safe.Plain(host) if isinstance(host, str) and re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host, re.ASCII) else safe.Raw(str(host)): probe_text(value)
+    allowed = set(expected)
+    return {safe.Plain(host) if isinstance(host, str) and host in allowed else safe.Raw(str(host)): probe_text(value)
             for host, value in found.items()}
 
 
@@ -1490,11 +1498,11 @@ def check_from_a_session(test, person, neighbour):
     unless = "" if reached else "the probe did not reach the TRE database, so this shows nothing"
     outcomes = dict(zip(targets, found["tcp"], strict=True))
     for what, addresses in groups.items():
-        answered = [safe.Plain(f"{host}:{port} {outcomes[host, port]}") if isinstance(outcomes[host, port], str) and PROBE_TOKEN.fullmatch(outcomes[host, port])
+        answered = [safe.Plain(f"{host}:{port} {outcomes[host, port]}") if is_probe_token(outcomes[host, port])
                     else (safe.Plain(f"{host}:{port}"), safe.Raw(str(outcomes[host, port])))
                     for host, port in sorted(addresses) if not was_blocked(outcomes[host, port])]  # fmt: skip
         report.check(f"no connection from desktop to {what}", addresses and not answered, answered or safe.Plain("nothing to try"), unless=unless, unsafe=bool(answered))
-    report.check("nor by a name: none of these resolves in desktop", found["names"] == dict.fromkeys(names, "EAI_AGAIN"), probe_names(found["names"]), unless=unless)
+    report.check("nor by a name: none of these resolves in desktop", found["names"] == dict.fromkeys(names, "EAI_AGAIN"), probe_names(found["names"], names), unless=unless)
 
 
 def targets_of_a_run(test, neighbour_pod):
@@ -1543,11 +1551,11 @@ def check_a_run(test, person, other, kept):
         raise Stopped("the probe is not complete")
     outcomes = {target: found["kinds"][number] for target, number in zip(targets, found["outcomes"])}
     for what, addresses in groups.items():
-        answered = [safe.Plain(f"{host}:{port} {outcomes[host, port]}") if isinstance(outcomes[host, port], str) and PROBE_TOKEN.fullmatch(outcomes[host, port])
+        answered = [safe.Plain(f"{host}:{port} {outcomes[host, port]}") if is_probe_token(outcomes[host, port])
                     else (safe.Plain(f"{host}:{port}"), safe.Raw(str(outcomes[host, port])))
                     for host, port in sorted(addresses) if not was_blocked(outcomes[host, port])]  # fmt: skip
         report.check(f"no connection from a run to {what}", addresses and not answered, answered or safe.Plain("nothing to try"), unless=unless, unsafe=bool(answered))
-    report.check("no name resolves in a run", found["names"] == dict.fromkeys(names, "EAI_AGAIN"), probe_names(found["names"]), unless=unless, unsafe=True)
+    report.check("no name resolves in a run", found["names"] == dict.fromkeys(names, "EAI_AGAIN"), probe_names(found["names"], names), unless=unless, unsafe=True)
 
     # Test 6, the end of it: the run goes on as if nothing had happened.
     role = f"tre_r_{run.execution}"

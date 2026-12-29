@@ -2104,10 +2104,13 @@ def check_submission(report, session, marker, user=None, other=None):
     if other:
         submitters["the other session"] = other
         # What the tests below find is about this login, and what the first session has shown is about this database.
-        report.check("the login of the other session is that of its user, on the same database",
-                     is_role_of(other.variable("PGUSER"), user) and other.variable("PGUSER") != session.variable("PGUSER")
-                     and other.database() == session.database() and other.variable("PGDATABASE") == session.variable("PGDATABASE") == "tre",
-                     f"{other.variable('PGUSER')} at {other.database()}/{other.variable('PGDATABASE')}, and the first one at {session.database()}/{session.variable('PGDATABASE')}", unsafe=True)  # fmt: skip
+        wrong = [field for field, ok in (
+            ("PGUSER", is_role_of(other.variable("PGUSER"), user) and other.variable("PGUSER") != session.variable("PGUSER")),
+            ("PGHOST/PGPORT", other.database() == session.database()),
+            ("PGDATABASE", other.variable("PGDATABASE") == session.variable("PGDATABASE") == "tre"),
+        ) if not ok]
+        report.check("the login of the other session is that of its user, on the same database", not wrong,
+                     f"mismatched: {', '.join(wrong)}", unsafe=True)
     # First the rights of all of them: with one too many, some of what comes next would change something.
     for whose, each in submitters.items():
         check_rights_to_submit(report, each, whose)

@@ -337,7 +337,7 @@ def deadline_passes(export):
 
 
 # Independent of airlock_runs.IS_OPEN so a defect in the production predicate cannot hide from this check.
-ROLE_IS_OPEN = "(rolcanlogin OR EXISTS (SELECT FROM pg_stat_activity WHERE usename = rolname))"
+ROLE_IS_OPEN = "(rolcanlogin OR EXISTS (SELECT 1 FROM pg_stat_activity WHERE usename = rolname))"
 
 
 def left(execution):

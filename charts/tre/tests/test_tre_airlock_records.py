@@ -173,9 +173,11 @@ class AirlockRecordsTest(unittest.TestCase):
                         env = {"PATH": os.environ["PATH"]} | dict.fromkeys(names, "x" * 32) | {name: value}
                         done = subprocess.run(["bash", CHART / "files/airlock" / script], env={key: text for key, text in env.items() if text is not None},
                                               capture_output=True, text=True, check=False)  # fmt: skip
-                        leaks.without(self, done.stdout + done.stderr, ("x" * 32,))
+                        secrets_to_hide = ("x" * 32, *((value,) if isinstance(value, str) and value else ()))
+                        leaks.without(self, done.stdout + done.stderr, secrets_to_hide)
+                        expected = f"{name} must have at least 32 characters and no space or line break\n"
                         self.assertEqual((done.returncode, len(done.stdout)), (1, 0))
-                        self.assertEqual(done.stderr, f"{name} must have at least 32 characters and no space or line break\n")
+                        self.assertTrue(done.stderr == expected, f"unexpected stderr length={len(done.stderr)}")
 
     def test_the_claims_stay_and_nothing_else_does(self):
         protected = [m for m in self.manifests if "argocd.argoproj.io/sync-options" in m["metadata"].get("annotations", {})]
