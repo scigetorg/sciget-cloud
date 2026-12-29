@@ -1859,14 +1859,9 @@ class LivePageTest(whole.Base):
         self.assertEqual(but_for_the_options(status, lines), 0, lines)
 
     def test_both_start_markers_on_one_ingress_replica_is_not_shown_not_fail(self):
-        """If both start markers hit replica 1 while logins also hit replica 2, complete logs hit the polling deadline cleanly (NOT SHOWN, never FAIL)."""
-        def all_markers_on_first_with_poll_latency(airlock):
-            real_pods, real_log = airlock.ingress_pods, airlock.ingress_log
-
-            def ingress_pods():
-                # Realistic 0.5s kubectl latency makes Test.until cross the deadline before the last look(), triggering CLOCK.left() -> Late.
-                airlock.cluster.clock += 0.5
-                return real_pods()
+        """If both start markers hit replica 1 while logins also hit replica 2, complete logs hit the polling deadline cleanly — both before and during a read (NOT SHOWN, never FAIL) — while genuine read failures still FAIL and partial cut-off output is still searched for secrets."""
+        def move_markers_to_first(airlock):
+            real_log = airlock.ingress_log
 
             def ingress_log(pod, seconds):
                 text = real_log(pod, seconds)
@@ -1876,13 +1871,74 @@ class LivePageTest(whole.Base):
                     return "".join(moved) + text
                 return "".join(line for line in text.splitlines(True) if line not in moved)
 
-            airlock.ingress_pods, airlock.ingress_log = ingress_pods, ingress_log
+            airlock.ingress_log = ingress_log
 
-        status, lines, _ = self.check(all_markers_on_first_with_poll_latency)
-        self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (1, []), lines)
-        self.assertIn(f"ok   {INGRESS}", lines)
-        self.assertTrue(any(line.startswith("NOT SHOWN") and whole.NO_LOGIN.format("the Ingress") in line and "start marker" in line for line in lines), lines)
-        self.assertTrue(any(line.startswith("INCOMPLETE: ") for line in lines), lines)
+        # 1. Deadline expires before a read starts (0.5s get latency).
+        with self.subTest("deadline_before_read"):
+            def before_read(airlock):
+                move_markers_to_first(airlock)
+                real_pods = airlock.ingress_pods
+
+                def ingress_pods():
+                    airlock.cluster.clock += 0.5
+                    return real_pods()
+
+                airlock.ingress_pods = ingress_pods
+
+            status, lines, _ = self.check(before_read)
+            self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (1, []), lines)
+            self.assertIn(f"ok   {INGRESS}", lines)
+            self.assertTrue(any(line.startswith("NOT SHOWN") and whole.NO_LOGIN.format("the Ingress") in line and "start marker" in line for line in lines), lines)
+            self.assertTrue(any(line.startswith("INCOMPLETE: ") for line in lines), lines)
+
+        # 2. Deadline expires DURING a healthy in-flight kubectl logs read (1.45s per log read, 0.2s per get).
+        with self.subTest("deadline_during_read"):
+            def during_read(airlock):
+                move_markers_to_first(airlock)
+                airlock.read_takes = lambda what, pod: 0.2 if what == "get" else 1.45 if isinstance(pod, tuple) else 0
+
+            status, lines, _ = self.check(during_read)
+            self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (1, []), lines)
+            self.assertIn(f"ok   {INGRESS}", lines)
+            self.assertTrue(any(line.startswith("NOT SHOWN") and whole.NO_LOGIN.format("the Ingress") in line and "start marker" in line for line in lines), lines)
+            self.assertTrue(any(line.startswith("INCOMPLETE: ") for line in lines), lines)
+
+        # 3. Partial output emitted by a read cut off at the polling deadline is still searched for secrets (STOPPED).
+        with self.subTest("deadline_during_read_with_cookie_in_partial"):
+            def during_read_leak(airlock):
+                move_markers_to_first(airlock)
+                airlock.read_takes = lambda what, pod: (0.2, b"") if what == "get" else (1.45, A_COOKIE.encode()) if isinstance(pod, tuple) else (0, b"")
+
+            status, lines, _ = self.check(during_read_leak)
+            self.assertEqual((status, name_of_stop(lines)), (1, whole.NO_LOGIN.format("the Ingress")))
+
+        # 4. A replica that hangs and is NEVER successfully read before the polling deadline must still FAIL.
+        with self.subTest("replica_never_read_before_deadline_fails"):
+            def replica_hangs(airlock):
+                airlock.read_takes = lambda what, pod: (999, b"") if pod == ("traefik", "traefik-2") else (0, b"")
+
+            status, lines, _ = self.check(replica_hangs)
+            self.assertEqual(status, 1)
+            self.assertTrue(any(line.startswith(f"FAIL {whole.NO_LOGIN.format('the Ingress')}") for line in lines), lines)
+
+        # 5. Direct test through real live_airlock.kubectl: deadline-capped TimeoutExpired becomes Late (with partial stdout),
+        # while a command timeout with polling budget remaining stays TimeoutExpired.
+        with self.subTest("kubectl_within_deadline_conversion"):
+            now = [100.0]
+
+            def fake_run(cmd, timeout=None, **_):
+                now[0] += timeout
+                raise live_check.subprocess.TimeoutExpired(cmd, timeout, output=b"partial-secret")
+
+            with mock.patch.object(live_airlock.time, "monotonic", lambda: now[0]), mock.patch.object(live_check.subprocess, "run", fake_run):
+                with live_airlock.CLOCK.within(2.5):
+                    with self.assertRaises(live_airlock.Late) as caught:
+                        live_airlock.kubectl("-n", "traefik", "logs", "traefik-1", timeout=60)
+                    self.assertEqual(caught.exception.stdout, b"partial-secret")
+                now[0] = 100.0
+                with live_airlock.CLOCK.within(120):
+                    with self.assertRaises(live_check.subprocess.TimeoutExpired):
+                        live_airlock.kubectl("-n", "traefik", "logs", "traefik-1", timeout=60)
 
     def test_the_log_of_the_ingress_is_read_from_the_first_login_on(self):
         """That is before the first export: 2 seconds here, and more than the second that is added for the clocks."""

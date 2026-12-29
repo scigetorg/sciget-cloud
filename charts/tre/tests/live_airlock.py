@@ -321,9 +321,22 @@ def partial_of(error):
     return safe.Raw("\n".join(parts))
 
 
+def within_deadline(timeout, call):
+    """Run `call(limit)` with the time left on CLOCK; a TimeoutExpired cut off by the polling deadline becomes Late (keeping partial output)."""
+    limit = CLOCK.left(timeout)
+    try:
+        return call(limit)
+    except subprocess.TimeoutExpired as error:
+        if CLOCK.deadlines and (limit < timeout or min(CLOCK.deadlines) <= time.monotonic()):
+            late = Late("the time for this is over")
+            late.stdout, late.stderr = error.stdout, error.stderr
+            raise late from None
+        raise
+
+
 def kubectl(*args, stdin=None, timeout=60, check=True):
     """live_check.kubectl within the time that is left. An error has no text of the server or of an argument."""
-    done = safe.raw(live_check.kubectl(*args, stdin=stdin, timeout=CLOCK.left(timeout), check=False))
+    done = safe.raw(within_deadline(timeout, lambda limit: live_check.kubectl(*args, stdin=stdin, timeout=limit, check=False)))
     if check and done.returncode:
         words = [word for before, word in zip(("", *args), args) if before not in ("-n", "-c", "-l", "--as") and re.fullmatch("[a-z][a-z,./-]*", word)]
         error = Stopped(f"kubectl {' '.join(words[:2])} ended with {done.returncode}", done.stderr)
@@ -369,7 +382,7 @@ def one_of(database, sql):
 
 
 def audit_log_of(marker, since=None):
-    return live_check.audit_log_of(marker, since=since, timeout=CLOCK.left(300))
+    return within_deadline(300, lambda limit: live_check.audit_log_of(marker, since=since, timeout=limit))
 
 
 def raw(path, seconds=60):
@@ -2068,20 +2081,33 @@ class PodLogs:
         self.sliced = set()  # Pods whose log was sliced from `after` on.
         self.seen = set()  # All (method, path, status) ever read from any pod, independent of slicing (for unique probes).
 
+    def _search_partial(self, error):
+        if text := partial_of(error):
+            if any(secret in text or quote(secret, safe="") in text for secret in self.report.secrets):
+                self.report.check(self.no_login, False, unsafe=True)
+            self.named |= {each for each in self.texts if each in text}
+
     def read(self):
         """The log of each pod, once."""
         try:
             pods = self.pods()
-        except Late:
+        except Late as error:
+            self._search_partial(error)
+            if not self.written and not self.unread:
+                self.unread[None] = described(error)
             raise
         except Exception as error:  # noqa: BLE001
             self.unread[None] = described(error)
+            self._search_partial(error)
             return
         for pod in pods:
             text, failed = "", False
             try:
                 text = self.read_one(pod)
-            except Late:
+            except Late as error:
+                self._search_partial(error)
+                if pod not in self.written and pod not in self.unread:
+                    self.unread[pod] = described(error)
                 raise
             except Exception as error:  # noqa: BLE001
                 failed = True

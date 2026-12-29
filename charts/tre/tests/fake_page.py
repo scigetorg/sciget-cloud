@@ -6,11 +6,13 @@ test_tre_airlock_web.py have the real ones. `Records` is a part of the airlock i
 """
 import datetime
 import re
+import subprocess
 import time
 import uuid
 from types import SimpleNamespace
 from urllib.parse import parse_qsl
 
+import live_airlock
 from fake_cluster import HOST, USER
 from live_airlock import CLOCK, Window
 from live_page import Answer
@@ -180,6 +182,8 @@ class Records:
         self.backup_version = 1  # Of the CronJob.
         self.records_generation, self.is_restored, self.restores = 1, False, []
         self.differs, self.changing, self.facts_asked, self.is_changing = False, 0, 0, False
+        # Optional simulated latency (seconds, or callable(what, pod) -> (seconds, partial_bytes)) for log/pod reads.
+        self.read_takes = None
 
     def state_and_word(self, run):
         approved, rejected = ([each for each in self.page.decisions if (each.export, each.verdict) == (run["id"], verdict)] for verdict in ("approve", "reject"))
@@ -266,22 +270,36 @@ class Records:
             return []
         return ["airlock-web-1"] if self.since_sync(1) < 6 or self.since_sync(4) >= 6 else []
 
+    def _timed_read(self, what, pod, work, timeout=60):
+        def run(limit):
+            spec = self.read_takes(what, pod) if callable(self.read_takes) else self.read_takes
+            took, partial = spec if isinstance(spec, tuple) else (spec or 0, b"")
+            if took and took >= limit:
+                self.cluster.clock += limit
+                raise subprocess.TimeoutExpired(["kubectl", what], limit, output=partial)
+            if took:
+                self.cluster.clock += took
+            return work()
+
+        return live_airlock.within_deadline(timeout, run)
+
     def page_log(self, pod):
-        CLOCK.left(60)
         begin = "2030-01-01 10:00:00,000 INFO "
-        return "".join(f"{line}\n" for line in (
-            f"{begin}the page listens", *(f"{begin}request answered: {method} {path.partition('?')[0]} status={status}" for host, method, path, status in self.cluster.requests if host == DOMAIN)))  # fmt: skip
+        return self._timed_read("logs", pod, lambda: "".join(f"{line}\n" for line in (
+            f"{begin}the page listens", *(f"{begin}request answered: {method} {path.partition('?')[0]} status={status}" for host, method, path, status in self.cluster.requests if host == DOMAIN))))  # fmt: skip
 
     def ingress_pods(self):
-        CLOCK.left(60)
-        return [("traefik", "traefik-1"), ("traefik", "traefik-2")]
+        return self._timed_read("get", None, lambda: [("traefik", "traefik-1"), ("traefik", "traefik-2")])
 
     def ingress_log(self, pod, seconds):
         """Each of the two has every other request. Of those from before that time it has none."""
-        CLOCK.left(60)
-        begin = time.monotonic() - seconds
-        mine = [line for line, at in zip(self.cluster.requests, self.cluster.requests.moments, strict=True) if at >= begin][self.ingress_pods().index(pod)::2]
-        return "".join(f'10.0.0.1 - - "{method} {path} HTTP/2.0" {status}\n' for _, method, path, status in mine) or "a line\n"
+        def read():
+            begin = time.monotonic() - seconds
+            pods = [("traefik", "traefik-1"), ("traefik", "traefik-2")]
+            mine = [line for line, at in zip(self.cluster.requests, self.cluster.requests.moments, strict=True) if at >= begin][pods.index(pod)::2]
+            return "".join(f'10.0.0.1 - - "{method} {path} HTTP/2.0" {status}\n' for _, method, path, status in mine) or "a line\n"
+
+        return self._timed_read("logs", pod, read)
 
     def changes_once(self):
         """The next look at the facts finds other times than the one after it."""
