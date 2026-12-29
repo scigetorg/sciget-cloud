@@ -177,6 +177,9 @@ jupyterhub:
     # Kept in sync with sha256(files/omop_oauth.py)[:12] (verified by unit
     # tests) so edits to omop_oauth.py update the Hub Secret and roll the Hub.
     omopOAuthModuleSha256: "3ed5c25e9989"
+    # Kept in sync with sha256(files/dual_auth.py)[:12] (verified by unit
+    # tests) so edits to dual_auth.py update the Hub Secret and roll the Hub.
+    dualAuthModuleSha256: "9259a4634fb0"
     # Kept in sync with sha256 of files/branding.py + files/branding/* (verified
     # by unit tests) so branding edits update the Hub Secret and roll the Hub.
     brandingAssetsSha256: "1420fe46f392"

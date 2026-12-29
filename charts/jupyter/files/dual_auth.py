@@ -36,8 +36,8 @@ def install(c):
             self.custom_html = (
                 '<div class="service-login">'
                 '<p id="insecure-login-warning" class="hidden">Please use HTTPS to sign in.</p>'
-                '<a class="btn btn-jupyter btn-lg" href="oauth_login">Sign in with AAF</a>'
-                ' <a class="btn btn-jupyter btn-lg" href="github/oauth_login">Sign in with GitHub</a>'
+                '<a class="btn btn-jupyter btn-lg" href="oauth_login{% if next %}?next={{ next | e }}{% endif %}">Sign in with AAF</a>'
+                ' <a class="btn btn-jupyter btn-lg" href="github/oauth_login{% if next %}?next={{ next | e }}{% endif %}">Sign in with GitHub</a>'
                 '</div>'
             )
             # Keep configured blocks and approval bans effective for both providers.
