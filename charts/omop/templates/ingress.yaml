@@ -330,6 +330,9 @@ spec:
     contentTypeNosniff: true
     customFrameOptionsValue: "SAMEORIGIN"
     referrerPolicy: "strict-origin-when-cross-origin"
+    customRequestHeaders:
+      Cookie: ""
+      Authorization: ""
     customResponseHeaders:
       Content-Security-Policy: "frame-ancestors 'self'"
 ---

@@ -704,7 +704,14 @@ Two mutually exclusive in-cluster Shiny report viewer options are supported
 - **`omop.shiny.enabled: true`** deploys a standalone `OhdsiShinyModules`/DQD
   viewer at `/shiny/` on the pinned `ohdsihades` image behind JupyterHub
   ForwardAuth, with optional read-only `results`-schema DB access via
-  `omop_shiny`.
+  `omop_shiny`. Set `omop.shiny.persistence.enabled: true` and
+  `omop.shiny.resultsJob.enabled: true` to provision a prune-protected
+  `omop-shiny-results` PVC and run the in-cluster `omop-shiny-results-<rev>`
+  Strategus job (`charts/omop/files/shiny_strategus.R`, connecting as
+  `omop_ares`), which atomically publishes a self-contained SQLite results
+  database and `OhdsiShinyAppBuilder` `app.R` (Cohorts, Cohort Diagnostics,
+  Characterization, Cohort Incidence, and CohortMethod Estimation) so the
+  live viewer stays strictly read-only with zero DB credentials and zero egress.
 
 The desktop launcher uses the configured URL (`SCIDESKTOP_SHINY_URL`). Both
 options share an origin with ATLAS, so never mount user-writable app code.
