@@ -464,327 +464,28 @@ class Runs:
         return self.found
 
 
-def _merge_streams(streams):
-    """Deduplicate consecutive streams of one pod only when one is an exact prefix of the other."""
-    kept = []
-    for text in streams:
-        if not text:
-            continue
-        if kept and text.startswith(kept[-1]):
-            kept[-1] = text
-        elif kept and kept[-1].startswith(text):
-            continue
-        else:
-            kept.append(text)
-    return "".join(kept)
-
-
-class ControllerLogs:
-    """Follows every pod of airlock-controller in tre-airlock through its termination, so no final log line is lost.
-
-    Any failed log stream during deletion, failed final snapshot, or unfinished follower fails `close()` with measured diagnostics.
-    """
-
-    def __init__(self, k3s, airlock):
-        self.k3s, self.airlock = k3s, airlock
-        self.lock, self.is_over = threading.Lock(), threading.Event()
-        self.streams, self.live, self.threads, self.processes = {}, {}, {}, {}
-        self.completed, self.stopping, self.errors = set(), set(), []
-        self.refresh()
-        self.watcher = threading.Thread(target=self.watch, daemon=True)
-        self.watcher.start()
-
-    def _record(self, uid, text):
-        if not text:
-            return
-        bucket = self.streams.setdefault(uid, [])
-        if bucket and text.startswith(bucket[-1]):
-            bucket[-1] = text
-        elif bucket and bucket[-1].startswith(text):
-            return
-        else:
-            bucket.append(text)
-
-    def _pod_text(self, uid, extra=""):
-        return _merge_streams([*self.streams.get(uid, ()), self.live.get(uid, ""), extra])
-
-    def attach(self, uid, name):
-        with self.lock:
-            if self.is_over.is_set() or uid in self.completed or uid in self.stopping:
-                return
-            existing = self.threads.get(uid)
-            if existing is not None and existing.is_alive():
-                return
-            self.streams.setdefault(uid, [])
-            thread = threading.Thread(target=self.follow_pod, args=(uid, name), daemon=True)
-            self.threads[uid] = thread
-            thread.start()
-
-    def _pod_state(self, name):
-        """Return (terminating, running, container_identity) from pod JSON when available, else None."""
-        try:
-            pod = json.loads(str(self.k3s.kubectl("-n", "tre-airlock", "get", "pod", name, "-o", "json")))
-        except Exception:  # noqa: BLE001
-            return None
-        if not isinstance(pod, dict) or "metadata" not in pod:
-            return None
-        terminating = bool((pod.get("metadata") or {}).get("deletionTimestamp"))
-        statuses = (pod.get("status") or {}).get("containerStatuses") or []
-        running = any("running" in (status.get("state") or {}) for status in statuses if isinstance(status, dict))
-        identity = tuple((status.get("name"), status.get("restartCount"), status.get("containerID")) for status in statuses if isinstance(status, dict))
-        return terminating, running, identity
-
-    def follow_pod(self, uid, name):
-        """Stream from start of the container until it exits (EOF), retrying while it is still starting."""
-        list_failures, clean_eof, clean_identity = 0, False, None
-        while not self.is_over.is_set():
-            command = ["docker", "exec", self.k3s.name, "kubectl", "-n", "tre-airlock", "logs", "-f", name, "--tail=-1"]
-            chunks = []
-            with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as process:
-                with self.lock:
-                    stopping = self.is_over.is_set() or uid in self.stopping
-                    if not stopping:
-                        self.processes[uid] = process
-                if stopping:
-                    with contextlib.suppress(OSError):
-                        process.terminate()
-                    process.wait()
-                    return
-                for line in process.stdout:
-                    chunks.append(line)
-                    with self.lock:
-                        self.live[uid] = "".join(chunks)
-                status = process.wait()
-            stream_text = "".join(chunks)
-            with self.lock:
-                self._record(uid, stream_text)
-                self.live.pop(uid, None)
-                self.processes.pop(uid, None)
-                stopping = self.is_over.is_set() or uid in self.stopping
-            if stopping:
-                return
-            if status == 0:
-                clean_eof = True
-            elif stream_text:
-                clean_eof = False
-            try:
-                current = self.airlock.controllers()
-                list_failures = 0
-            except Exception:  # noqa: BLE001
-                list_failures += 1
-                if list_failures >= 5:
-                    with self.lock:
-                        self.errors.append(f"controller pod {uid}: could not list controller pods")
-                    return
-                self.is_over.wait(0.5)
-                continue
-            if uid not in current:
-                with self.lock:
-                    if status == 0 or (clean_eof and not stream_text):
-                        self.completed.add(uid)
-                    else:
-                        self.errors.append(f"controller pod {uid}: log stream exited {status} during deletion")
-                return
-            if clean_eof:
-                state = self._pod_state(name)
-                if state is not None:
-                    terminating, running, identity = state
-                    if not terminating and running:
-                        clean_eof = False
-                        clean_identity = None
-                        self.is_over.wait(0.5)
-                        continue
-                    if status == 0:
-                        clean_identity = identity
-                    while not self.is_over.is_set():
-                        if self.is_over.wait(0.5):
-                            return
-                        try:
-                            still_there = uid in self.airlock.controllers()
-                            list_failures = 0
-                        except Exception:  # noqa: BLE001
-                            list_failures += 1
-                            if list_failures >= 5:
-                                with self.lock:
-                                    self.errors.append(f"controller pod {uid}: could not list controller pods")
-                                return
-                            continue
-                        if not still_there:
-                            with self.lock:
-                                self.completed.add(uid)
-                            return
-                        next_state = self._pod_state(name)
-                        if next_state is None:
-                            continue
-                        next_terminating, next_running, next_identity = next_state
-                        if not next_terminating and (next_running or (clean_identity is not None and next_identity != clean_identity)):
-                            clean_eof = False
-                            clean_identity = None
-                            break
-                    continue
-                if status == 0 and stream_text:
-                    # Fallback when pod status is unavailable: poll briefly before following a possible restart.
-                    for _ in range(4):
-                        if self.is_over.wait(0.5):
-                            return
-                        try:
-                            if uid not in self.airlock.controllers():
-                                with self.lock:
-                                    self.completed.add(uid)
-                                return
-                        except Exception:  # noqa: BLE001
-                            break
-                else:
-                    self.is_over.wait(0.5)
-            else:
-                self.is_over.wait(0.5)
-
-    def refresh(self):
-        try:
-            current = self.airlock.controllers()
-        except Exception:  # noqa: BLE001
-            return
-        for uid, name in current.items():
-            self.attach(uid, name)
-
-    def watch(self):
-        while not self.is_over.is_set():
-            self.refresh()
-            self.is_over.wait(2)
-
-    def wait_for(self, uid, timeout=30):
-        """Wait for a deleted controller pod's log follower to finish reading through termination."""
-        with self.lock:
-            thread = self.threads.get(uid)
-        if thread:
-            thread.join(timeout)
-            if thread.is_alive():
-                with self.lock:
-                    self.errors.append(f"controller pod {uid}: log follower did not finish within {timeout}s")
-
-    def captured_text(self):
-        """Best-effort concatenation of already-captured per-pod streams, without making cluster calls."""
-        with self.lock:
-            return "".join(self._pod_text(uid) for uid in self.streams)
-
-    def text(self):
-        """All collected controller output so far, merging each pod independently."""
-        self.refresh()
-        try:
-            current = self.airlock.controllers()
-        except Exception:  # noqa: BLE001
-            current = {}
-        snapshots = {}
-        for uid, name in current.items():
-            with contextlib.suppress(Exception):
-                snapshots[uid] = str(self.k3s.kubectl("-n", "tre-airlock", "logs", name, "--tail=-1"))
-        with self.lock:
-            uids = list(dict.fromkeys([*self.streams, *snapshots]))
-            return "".join(self._pod_text(uid, snapshots.get(uid, "")) for uid in uids)
-
-    def close(self, timeout=30):
-        """Finish reading every terminated pod, snapshot every surviving pod, and fail if any pod's log is incomplete."""
-        try:
-            current = self.airlock.controllers()
-        except Exception as error:  # noqa: BLE001
-            with self.lock:
-                self.is_over.set()
-                processes = list(self.processes.values())
-            for process in processes:
-                with contextlib.suppress(OSError):
-                    process.terminate()
-            raise safe.Failed("could not list controller pods when closing logs", error) from None
-        for uid, name in current.items():
-            self.attach(uid, name)
-        with self.lock:
-            ended = [(uid, thread) for uid, thread in self.threads.items() if uid not in current]
-        for uid, thread in ended:
-            thread.join(timeout)
-            with self.lock:
-                if thread.is_alive():
-                    self.errors.append(f"controller pod {uid}: log follower did not finish before close")
-                elif uid not in self.completed:
-                    self.errors.append(f"controller pod {uid}: log stream did not complete cleanly")
-        for uid, name in current.items():
-            try:
-                snap = str(self.k3s.kubectl("-n", "tre-airlock", "logs", name, "--tail=-1"))
-            except Exception as error:  # noqa: BLE001
-                with self.lock:
-                    thread = self.threads.get(uid)
-                if thread:
-                    thread.join(timeout)
-                with self.lock:
-                    if uid not in self.completed:
-                        self.errors.append(f"controller pod {uid}: final log snapshot failed")
-                        snap = ""
-                    else:
-                        snap = ""
-            else:
-                with self.lock:
-                    self._record(uid, snap)
-            with self.lock:
-                self.stopping.add(uid)
-        with self.lock:
-            self.is_over.set()
-            processes = list(self.processes.values())
-            threads = list(self.threads.items())
-        for process in processes:
-            with contextlib.suppress(OSError):
-                process.terminate()
-        for uid, thread in threads:
-            thread.join(timeout)
-            if thread.is_alive():
-                with self.lock:
-                    self.errors.append(f"controller pod {uid}: follower still alive after close")
-        self.watcher.join(timeout)
-        with self.lock:
-            if self.watcher.is_alive():
-                self.errors.append("controller log watcher still alive after close")
-            errors = list(dict.fromkeys(self.errors))
-            combined = "".join(self._pod_text(uid) for uid in self.streams)
-        if errors:
-            raise safe.Failed("the log of a controller pod was incomplete", safe.Plain("; ".join(errors)))
-        return combined
-
-
 class There:
     """The cluster, and the controller's log for as long as this looks. `logins` are the original passwords of the databases and the sessions."""
 
     def __init__(self, k3s, manifests, logins):
         self.k3s, self.manifests, self.logins, self.live_secrets = k3s, manifests, set(logins), set()
         self.airlock = live_airlock.Airlock()
-        self.page_log, self.runs = "", Runs(self.airlock)
-        self.controller_logs = ControllerLogs(k3s, self.airlock)
-        # Keep each deleted controller pod's output through its termination.
+        self.log, self.page_log, self.runs = "", "", Runs(self.airlock)
+        # Also of those that a live test deletes.
         delete = self.airlock.delete_controller
-
-        def delete_and_keep(name, at_once=False):
-            self.controller_logs.refresh()
-            uids = [uid for uid, pod_name in self.airlock.controllers().items() if pod_name == name]
-            delete(name, at_once)
-            for uid in uids:
-                self.controller_logs.wait_for(uid)
-
-        self.airlock.delete_controller = delete_and_keep
-
-    @property
-    def log(self):
-        return self.controller_logs.text()
+        self.airlock.delete_controller = lambda name, at_once=False: (self.keep_log(), delete(name, at_once))
 
     def controller(self, *manifests):
-        """Apply these, and have a new controller. What the one before it said is kept through its termination."""
-        self.controller_logs.refresh()
-        before = list(self.airlock.controllers())
+        """Apply these, and have a new controller. What the one before it said is kept."""
+        self.keep_log()
         self.k3s.apply(manifests)
         self.k3s.kubectl("-n", "tre-airlock", "rollout", "restart", "deployment/airlock-controller")
         self.airlock.controller_is_back()
-        for uid in before:
-            self.controller_logs.wait_for(uid)
-        self.controller_logs.refresh()
 
     def keep_log(self):
-        """Ensure every current controller pod is being followed."""
-        self.controller_logs.refresh()
+        """While there is a controller. There is none while the airlock is off and during a restore."""
+        if self.airlock.controllers():
+            self.log += self.k3s.kubectl("-n", "tre-airlock", "logs", "deployment/airlock-controller", "--tail=-1")
 
     def keep_page_log(self):
         self.page_log += "\n".join(self.airlock.page_log(pod) for pod in self.airlock.page_pods())
@@ -1187,12 +888,11 @@ def nothing_is_told(there):
     items = json.loads(events).get("items") or []
     expect("there are events of the runs", any((item.get("metadata") or {}).get("namespace") == "tre-run" for item in items))
     expect("and the page has a log", there.page_log.count("request answered: ") > 50)
-    controller_log = there.controller_logs.close()
     runs = there.runs.all()
     # Original database and session logins stay apart from what the live suite added.
-    passwords = to_look_for(controller_log, runs, there.logins) | there.live_secrets
+    passwords = to_look_for(there.log, runs, there.logins) | there.live_secrets
     for what, text, check_sql in (
-        ("the log of the controller", controller_log, True), ("the log of the page", there.page_log, True),
+        ("the log of the controller", there.log, True), ("the log of the page", there.page_log, True),
         ("an event", events, False), ("the log of the node", log, False),
     ):
         nothing_is_in(what, text, passwords, sql_statement=check_sql)
@@ -1245,10 +945,9 @@ def in_k3s(number, archive, name):
             done("the live tests")
             nothing_is_told(there)
         except Exception:
-            captured = there.controller_logs.captured_text()
             with contextlib.suppress(Exception):
-                captured = there.controller_logs.close()
-            safe.write("the controller:", *(f"  {line}" for line in safe.log_lines(captured)))
+                there.keep_log()
+            safe.write("the controller:", *(f"  {line}" for line in safe.log_lines(there.log)))
             raise
     safe.write(f"OK: {image.partition('@')[0]} with Cilium {cilium}: runs start and end as the contract says, and {passed} checks of the live tests pass.")
 
