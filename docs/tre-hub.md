@@ -1631,8 +1631,14 @@ A failure stops no other check, except in these cases:
   answer 200 counts, not an address that looks like it and not an attempt that was refused. The line says which views are there. A login or a
   name of a file in what the log does have is a `FAIL` all the same. A log that cannot be read is a `FAIL`. Without `--page` nobody reads an
   export, and it is `NOT SHOWN`.
-- The log of the page is lost, for example with a pod that was replaced: a log that cannot be read is a `FAIL`, one that lacks a request with
-  a login makes "no login is in that log" `NOT SHOWN`, and one that also lacks the last request, which has no login, is a `FAIL` of its form.
+- The log of the page is lost, or its pod is replaced:
+  - Log truncation, or a pod replaced after the last request with a login (so the logins stayed valid through the run): a log that cannot be
+    read is a `FAIL` (`FAILED`), one that lacks an expected request — or has extra indistinguishable lines for a request with a login — makes
+    "no login is in that log" `NOT SHOWN` (`INCOMPLETE`), and one that also lacks the last request, which has no login, is a `FAIL` of its
+    form (`FAILED`).
+  - A pod restarted while requests with a login are still sent: a new pod forgets every login cookie of the run, so the next request with a
+    login is refused (`302` or `403`), its section fails (`FAIL`), the sections after it are `SKIP`, and the result is `FAILED`. If an export
+    of these tests was already approved, the script cannot withdraw it with the old cookies and lists it under `TO DO BY HAND`.
 - Nothing proves that the certificate which the page serves was asked for after its namespace had the label `restricted`: live test 20 is
   `NOT SHOWN`. The script compares the certificate with the requests of cert-manager, and the time of its request with the one
   that the API server has for the label. That time can be too late, for example after another change of the labels, and never too early. Both
