@@ -288,8 +288,6 @@ spec:
       labels:
         app: omop-shiny-results
         {{- include "omop.labels" . | nindent 8 }}
-      annotations:
-        checksum/script: {{ $jobScript | sha256sum | quote }}
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false

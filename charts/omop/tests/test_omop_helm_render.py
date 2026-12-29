@@ -1771,8 +1771,11 @@ class OmopHelmRenderTest(unittest.TestCase):
         hdrs = by_kn[("Middleware", "omop-shiny-headers")]["spec"]["headers"]
         self.assertEqual(hdrs["customRequestHeaders"], {"Cookie": "", "Authorization": ""})
 
-        # Strategus builder Job co-locates with omop-shiny, runs hardened non-root as omop_ares.
+        # Strategus builder Job co-locates with omop-shiny, runs hardened non-root as omop_ares,
+        # and keeps its immutable pod template free of script checksum annotations so script edits
+        # never break ArgoCD syncs against an existing Job revision.
         job = by_kn[("Job", "omop-shiny-results-1")]
+        self.assertNotIn("annotations", job["spec"]["template"]["metadata"])
         job_pod = job["spec"]["template"]["spec"]
         self.assertFalse(job_pod["automountServiceAccountToken"])
         self.assertEqual(
