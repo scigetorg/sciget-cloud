@@ -8,56 +8,70 @@ Evaluates CryptBridge CSI (https://github.com/cryptbridge-csi/cryptbridge-csi)
 using the published image referenced by commit
 c0b3e12c2359f05d762b8b294258a3405a2f235e (`dev-774bd11@sha256:32cb0dbc...`;
 that tag does not resolve in the published git history, so any shared-cluster
-trial must use an attested build from reviewed source) with hand-written
-manifests matching its Helm chart, inside a disposable single-container k3s
-cluster in Docker layered over loop-backed `hostpath.csi.k8s.io` block volumes.
+trial must use an attested build from reviewed source) with a hand-written
+subset of its Helm chart (omitting controller/node selectors, tolerations,
+driver probes, resource limits, and the CRD keep annotation, and setting helper
+CPU to 50m), inside a disposable single-container k3s cluster in Docker layered
+over loop-backed `hostpath.csi.k8s.io` block volumes.
 
 k3s runs with unused add-ons disabled (traefik, servicelb, metrics-server,
-local-storage, coredns, helm-controller) and a digest-pinned `--pause-image`;
-every container image observed running in the cluster is checked for `@sha256:`.
+local-storage, coredns, helm-controller) and a digest-pinned `--pause-image`
+launch setting; Pod specs are checked for `@sha256:` at driver startup and
+while `writer` + helper are running (runtime image IDs and sandboxes are not
+queried separately).
 
 OpenStack Cinder, OpenStack Magnum, multi-node failover/fencing, and volume
 expansion are NOT tested here (`hostpathplugin` updates metadata/state.json
 without growing the underlying loop block device).
 
 Checks performed (real dm-crypt only; fails closed if dm_crypt is absent):
-  1. Cluster/driver registration (parsed CSINode JSON) and digest-pin inventory
-     across all running pods.
+  1. Cluster/driver registration (parsed CSINode JSON) and Pod-spec digest-pin
+     checks across cluster pods.
   2. Dynamic provisioning of `tre-data/tre-proof-data` (`restricted` PSS) with
-     the encryption Secret in a separate namespace (`tre-storage-keys`, outside
-     both `tre-data` and `cryptbridge-system`); verifies outer/backing PV
-     drivers, backing PVC/PV UIDs, `volumeMode: Block`, both secret refs, and
-     no key Secret in `tre-data`.
+     `Retain` on both StorageClasses and the encryption Secret in a separate
+     namespace (`tre-storage-keys`, outside both `tre-data` and
+     `cryptbridge-system`); verifies outer/backing PV drivers, backing PVC/PV
+     UIDs, `volumeMode: Block`, both secret refs, and no key Secret in
+     `tre-data`.
   3. Restricted-PSS pod writes a random marker; traces the full active chain
      from `/proc/self/mountinfo` device major:minor -> `/dev/mapper/<cb-id>` ->
      `dm/uuid` matching `CryptVolume.spec.uuid` -> slave major:minor -> helper
-     export device -> loop backing file `/csi-data-dir/<backing-handle>` of
-     exact 80 MiB size, plus live backing `VolumeAttachment` and tokenless
-     helper pod.
-  4. Isolation checks: bystander pods without the claim lack `/data/marker.txt`
-     and `/dev/mapper/<cb-id>`; `kubectl auth can-i get secret/tre-luks-key -n
-     tre-storage-keys` returns `no` for workload, controller, node, and helper
-     service accounts; a pod in `other-ns` cannot mount `tre-data`'s PVC.
-  5. Full unstage/detach (helper pod absent, backing `VolumeAttachment` absent,
-     `dmsetup info <cb-id>` fails confirming kernel mapper gone); raw 80 MiB
-     backing file starts with `LUKS\\xba\\xbe`, passes `cryptsetup luksDump`
-     matching UUID/cipher/512-bit/16 MiB offset, and contains zero occurrences
-     of the random marker.
+     export device (helper Pod UID and backing claim verified against CR) ->
+     exact loop backing path `/csi-data-dir/<backing-handle>` matched by inode
+     and 80 MiB size to the host backing file, plus attached backing
+     `VolumeAttachment`.
+  4. Isolation checks: volumeless pods in `tre-data` and `other-ns` lack
+     `/data/marker.txt` and `/dev/mapper/<cb-id>`; `kubectl auth can-i get
+     secret/tre-luks-key -n tre-storage-keys` returns `no` for workload,
+     controller, node, and helper service accounts; a pod in `other-ns` fails
+     scheduling with missing local claim `tre-proof-data`.
+  5. Full unstage/detach (CR node/stage cleared, helper pod absent, both outer
+     and backing `VolumeAttachment` absent, and `dmsetup ls` exits 0 without
+     `<cb-id>`); exact backing file (verified same inode and 80 MiB size)
+     starts with `LUKS\\xba\\xbe`, parses cleanly via `cryptsetup luksDump
+     --dump-json-metadata` and `luksUUID` (LUKS2, `aes-xts-plain64`, 512-bit,
+     single segment at offset 16777216, matching UUID), and contains zero
+     occurrences of the random marker.
   6. Wrong passphrase and deleted key Secret fail closed: parsed Pod-UID events
-     confirm `FailedMount` with exact cause (`cannot unlock` / `tre-luks-key`
-     `not found`), pod stays `Pending` with zero started containers, and full
-     detach occurs between attempts. Restoring the key recovers the marker.
-  7. Refusal to reformat existing data (LUKS header): after zeroing the first
-     4 MiB of the detached backing file while `CryptVolume.status.init=ready`,
-     CryptBridge emits `FailedMount` containing `LUKS initialization is
-     incomplete; refusing to reformat`, pod stays `Pending` with zero started
-     containers, and SHA-256 of both the full damaged file and its payload area
-     (`[16 MiB:]`) is byte-for-byte identical before and after.
-  8. Manual offline recovery after tearing down k3s: opening an intact copy of
-     the detached backing file with `losetup`, `cryptsetup open --type=luks2`,
-     and `mount -o ro` (no Kubernetes, no CryptBridge) recovers the marker.
-  9. Host `losetup -a` and `dmsetup ls` inventory checked before forced cleanup
-     and in independent `finally` steps (including on failure).
+     confirm `FailedMount` (`cannot unlock` under wrong-key input; naming
+     `tre-luks-key` + `not found` under missing-Secret input), pod sampled
+     `Pending` with 0 restarts/running/terminated statuses before delete, and
+     full detach between attempts. Restoring the key recovers the marker.
+  7. Refusal to reformat existing data (LUKS2 header only): after zeroing the
+     first 4 MiB of the detached backing file while `CryptVolume.status.init`
+     is `ready`, CryptBridge emits Pod-UID `FailedMount` containing `LUKS
+     initialization is incomplete; refusing to reformat`, pod sampled `Pending`
+     before delete, `status.init` remains `ready`, and SHA-256 of both the full
+     damaged file and its payload area (`[16 MiB:]`) is identical before/after.
+  8. `Retain` preserves Bound non-deleting backing PVC (original UID) when the
+     outer PVC is deleted; patching both PVs to `Delete` removes CR, backing
+     PVC, outer PV, and backing PV (confirmed via exit-0 `--ignore-not-found`
+     empty output).
+  9. Manual offline recovery after confirmed k3s removal: opening an intact
+     copy of the detached backing file with `losetup`, `cryptsetup open`, and
+     `mount -o ro` (no Kubernetes, no CryptBridge) recovers the marker.
+ 10. Enclosing `finally` checks host `losetup`/`dmsetup` deltas before forced
+     cleanup and after cleanup, with container removal guards on every helper.
 
 Design document: docs/tre-volume-encryption.md.
 """
@@ -325,7 +339,7 @@ def hostpath_manifests() -> list[dict]:
 
 
 def cryptbridge_manifests() -> list[dict]:
-    """Hand-written manifests matching CryptBridge CSI chart at c0b3e12c2359f05d762b8b294258a3405a2f235e."""
+    """Hand-written subset of CryptBridge CSI chart at c0b3e12c2359f05d762b8b294258a3405a2f235e."""
     crd = {
         "apiVersion": "apiextensions.k8s.io/v1",
         "kind": "CustomResourceDefinition",
@@ -686,7 +700,7 @@ def csinode_has_driver(container: str, driver_name: str) -> bool:
     return False
 
 
-def assert_all_cluster_images_pinned(container: str) -> int:
+def assert_all_cluster_pod_specs_pinned(container: str) -> int:
     pods = get_json(container, "pods", "-A").get("items", [])
     checked = 0
     for pod in pods:
@@ -695,11 +709,17 @@ def assert_all_cluster_images_pinned(container: str) -> int:
             img = c.get("image", "")
             require("@sha256:" in img, f"unpinned container image in {pod['metadata']['namespace']}/{pod['metadata']['name']}: {img}")
             checked += 1
-    require(checked > 0, "no running cluster containers found for image-pin check")
+    require(checked > 0, "no cluster pod specs found for image-pin check")
     return checked
 
 
-def wait_detached(container: str, cb_id: str, backing_pv: str, node_pod: str) -> None:
+def resource_absent(container: str, *args: str) -> bool:
+    """Return True only when kubectl exits 0 and --ignore-not-found outputs empty."""
+    res = k3s_exec(container, "kubectl", "get", *args, "--ignore-not-found", "-o", "name", check=True)
+    return res.stdout.strip() == ""
+
+
+def wait_detached(container: str, cb_id: str, outer_pv: str, backing_pv: str, node_pod: str) -> None:
     def _done() -> bool:
         cv = get_json(container, "-n", DRIVER_NS, "cryptvolume", cb_id)
         st = cv.get("status", {})
@@ -707,18 +727,25 @@ def wait_detached(container: str, cb_id: str, backing_pv: str, node_pod: str) ->
             return False
         vas = get_json(container, "volumeattachments").get("items", [])
         for va in vas:
-            if va.get("spec", {}).get("source", {}).get("persistentVolumeName") == backing_pv:
+            pv_name = va.get("spec", {}).get("source", {}).get("persistentVolumeName")
+            if pv_name in (outer_pv, backing_pv):
                 return False
         pods = get_json(container, "-n", DRIVER_NS, "pods", "-l", f"{CB_DRIVER}/volume={cb_id}").get("items", [])
         if pods:
             return False
+        # Require exit-0 dmsetup ls inventory and verify cb_id is absent from kernel targets.
         dm = k3s_exec(
             container, "kubectl", "-n", DRIVER_NS, "exec", node_pod, "-c", "driver", "--",
-            "dmsetup", "info", cb_id, check=False,
+            "dmsetup", "ls", check=True,
         )
-        return dm.returncode != 0
+        names = {
+            ln.strip().split()[0]
+            for ln in dm.stdout.splitlines()
+            if ln.strip() and ln.strip() != "No devices found"
+        }
+        return cb_id not in names
 
-    wait_until(f"{cb_id} fully unstaged, detached, and kernel mapper closed", _done, timeout=180)
+    wait_until(f"{cb_id} fully unstaged, outer+backing VAs gone, and kernel mapper absent", _done, timeout=180)
 
 
 def find_pod_event(container: str, namespace: str, pod_uid: str, reason: str, *required_substrings: str) -> dict | None:
@@ -735,16 +762,20 @@ def find_pod_event(container: str, namespace: str, pod_uid: str, reason: str, *r
     return None
 
 
-def assert_pod_never_started(pod: dict, label: str) -> None:
+def assert_pod_pending_no_observed_start(pod: dict, label: str) -> None:
     require(pod.get("status", {}).get("phase") == "Pending", f"{label}: phase is not Pending")
     for cs in pod.get("status", {}).get("containerStatuses") or []:
         require(cs.get("started") is not True, f"{label}: container started unexpectedly")
+        require(cs.get("restartCount", 0) == 0, f"{label}: container restartCount > 0")
         state = cs.get("state") or {}
         require("running" not in state and "terminated" not in state, f"{label}: container entered running/terminated state")
+        last_state = cs.get("lastState") or {}
+        require(not last_state, f"{label}: container has prior termination state {last_state}")
 
 
 def host_device_inventory(run_id: str, tag: str) -> tuple[set[str], set[str]]:
     """Return exact (losetup lines, dmsetup mapper names); fails closed on command error."""
+    cname = f"tre-inv-{tag}-{run_id}"
     script = (
         "set -eu\n"
         "echo '===LOSETUP==='\n"
@@ -752,19 +783,22 @@ def host_device_inventory(run_id: str, tag: str) -> tuple[set[str], set[str]]:
         "echo '===DMSETUP==='\n"
         "dmsetup ls\n"
     )
-    res = subprocess.run(
-        [
-            "docker", "run", "--rm", "--privileged",
-            "--name", f"tre-inv-{tag}-{run_id}",
-            "-v", "/dev:/dev",
-            "--entrypoint", "/bin/sh",
-            CRYPTBRIDGE_IMAGE, "-c", script,
-        ],
-        text=True,
-        capture_output=True,
-        timeout=60,
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            [
+                "docker", "run", "--rm", "--privileged",
+                "--name", cname,
+                "-v", "/dev:/dev",
+                "--entrypoint", "/bin/sh",
+                CRYPTBRIDGE_IMAGE, "-c", script,
+            ],
+            text=True,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+    finally:
+        clean_up(["rm", "-fv", cname])
     require(res.returncode == 0, f"host device inventory failed (rc={res.returncode}): {res.stderr[-300:]}")
     loops: set[str] = set()
     dms: set[str] = set()
@@ -796,9 +830,13 @@ def run_owned_leaks(
     cb_id: str,
     backing_handle: str,
 ) -> tuple[list[str], list[str]]:
+    new_loops = loops - base_loops
     leaked_loops = sorted(
-        ln for ln in (loops - base_loops)
-        if work_str in ln or (backing_handle and backing_handle in ln)
+        ln for ln in new_loops
+        if work_str in ln
+        or (backing_handle and backing_handle in ln)
+        or "/work/backing.img" in ln
+        or "/csi-data-dir/" in ln
     )
     owned_dms = {f"tre-manual-{run_id}"}
     if cb_id:
@@ -861,35 +899,45 @@ def manual_cryptsetup_recovery(
     require(res.stdout.strip() == expected_marker, "manual cryptsetup recovery marker mismatch")
 
 
-def cleanup_run_devices(run_id: str, work_str: str, cb_id: str, backing_handle: str) -> None:
-    """Targeted cleanup of only dm-crypt mappings and loop devices owned by this run."""
-    dm_targets = [f"tre-manual-{run_id}"]
-    if cb_id:
-        dm_targets.insert(0, cb_id)
-    script_lines = ["set -u"]
-    for dm in dm_targets:
+def cleanup_run_devices(
+    run_id: str,
+    base_loops: set[str],
+    base_dms: set[str],
+    work_str: str,
+    cb_id: str,
+    backing_handle: str,
+) -> None:
+    """Targeted cleanup of only run-owned dm-crypt mappings and loop devices absent from baseline."""
+    cur_loops, cur_dms = host_device_inventory(run_id, "cleanprobe")
+    leaked_loops, leaked_dms = run_owned_leaks(
+        cur_loops, cur_dms, base_loops, base_dms, run_id, work_str, cb_id, backing_handle,
+    )
+    if not leaked_loops and not leaked_dms:
+        return
+    cname = f"tre-cleanup-{run_id}"
+    script_lines = ["set -eu"]
+    for dm in leaked_dms:
         q = shlex.quote(dm)
-        script_lines.append(f"if dmsetup info {q} >/dev/null 2>&1; then cryptsetup close {q} || dmsetup remove {q}; fi")
-    match_tokens = [work_str]
-    if backing_handle:
-        match_tokens.append(backing_handle)
-    cond = " || ".join(f'index($2, "{tok}") > 0' for tok in match_tokens)
-    script_lines.append(
-        f"for dev in $(losetup -l -n -O NAME,BACK-FILE | awk '{cond} {{print $1}}'); do losetup -d \"$dev\"; done"
-    )
-    res = subprocess.run(
-        [
-            "docker", "run", "--rm", "--privileged",
-            "--name", f"tre-cleanup-{run_id}",
-            "-v", "/dev:/dev",
-            "--entrypoint", "/bin/sh",
-            CRYPTBRIDGE_IMAGE, "-c", "\n".join(script_lines),
-        ],
-        text=True,
-        capture_output=True,
-        timeout=60,
-        check=False,
-    )
+        script_lines.append(f"cryptsetup close {q} || dmsetup remove {q}")
+    for ln in leaked_loops:
+        dev = ln.split()[0]
+        script_lines.append(f"losetup -d {shlex.quote(dev)}")
+    try:
+        res = subprocess.run(
+            [
+                "docker", "run", "--rm", "--privileged",
+                "--name", cname,
+                "-v", "/dev:/dev",
+                "--entrypoint", "/bin/sh",
+                CRYPTBRIDGE_IMAGE, "-c", "\n".join(script_lines),
+            ],
+            text=True,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+    finally:
+        clean_up(["rm", "-fv", cname])
     if res.returncode != 0:
         raise RuntimeError(f"targeted device cleanup failed (rc={res.returncode}): {res.stderr[-300:]}")
 
@@ -920,416 +968,470 @@ def run_proof() -> int:
         work = pathlib.Path(tmp)
         backing_dir = work / "hostpath-data"
         backing_dir.mkdir(mode=0o755)
-        main_err: Exception | None = None
+        main_err: BaseException | None = None
         cleanup_errors: list[str] = []
+        k3s_removed = False
+        recovery_copy: pathlib.Path | None = None
+        luks_uuid = ""
 
         try:
             try:
-                docker(
-                    "run", "-d", "--name", container, "--privileged",
-                    "--tmpfs", "/run", "--tmpfs", "/var/run",
-                    "-v", f"{backing_dir}:/var/lib/csi-hostpath-data",
-                    K3S_IMAGE, "server",
-                    "--disable=traefik,servicelb,metrics-server,local-storage,coredns",
-                    "--disable-helm-controller",
-                    f"--pause-image={PAUSE_IMAGE}",
-                    timeout=180,
-                )
-                k3s_exec(
-                    container, "sh", "-ec",
-                    "mkdir -p /run/udev /var/lib/cryptbridge /var/lib/csi-hostpath-data; "
-                    "mount --make-rshared /; "
-                    "mount --bind /var/lib/cryptbridge /var/lib/cryptbridge; "
-                    "mount --make-rshared /var/lib/cryptbridge; "
-                    "mount --bind /var/lib/csi-hostpath-data /var/lib/csi-hostpath-data; "
-                    "mount --make-rshared /var/lib/csi-hostpath-data",
-                )
-                wait_until("k3s API server", lambda: k3s_exec(container, "kubectl", "get", "--raw", "/readyz", check=False).returncode == 0, timeout=180)
-                k3s_exec(container, "sh", "-ec", "mount --make-rshared /var/lib/kubelet 2>/dev/null || true")
-                wait_until(
-                    "k3s node Ready",
-                    lambda: any(
-                        c["type"] == "Ready" and c["status"] == "True"
-                        for n in get_json(container, "nodes").get("items", [])
-                        for c in n.get("status", {}).get("conditions", [])
-                    ),
-                    timeout=120,
-                )
-                print(f"ok   disposable k3s cluster ready ({container}; add-ons disabled, pause image pinned)")
-
-                # Deploy backing block CSI (hostpath.csi.k8s.io) and CryptBridge CSI.
-                apply_yaml(container, hostpath_manifests())
-                k3s_exec(container, "kubectl", "-n", BACKING_NS, "rollout", "status", "ds/csi-hostpathplugin", "--timeout=180s", timeout=190)
-                wait_until("hostpath CSINode registration", lambda: csinode_has_driver(container, HP_DRIVER), timeout=90)
-
-                apply_yaml(container, cryptbridge_manifests())
-                apply_yaml(container, [secret_doc(passphrase)], redact_output=True)
-                apply_yaml(container, [
-                    {
-                        "apiVersion": "v1",
-                        "kind": "Namespace",
-                        "metadata": {
-                            "name": WORKLOAD_NS,
-                            "labels": {
-                                "pod-security.kubernetes.io/enforce": "restricted",
-                                "pod-security.kubernetes.io/warn": "restricted",
-                                "pod-security.kubernetes.io/audit": "restricted",
-                            },
-                        },
-                    },
-                    {
-                        "apiVersion": "v1",
-                        "kind": "Namespace",
-                        "metadata": {
-                            "name": BYSTANDER_NS,
-                            "labels": {
-                                "pod-security.kubernetes.io/enforce": "restricted",
-                                "pod-security.kubernetes.io/warn": "restricted",
-                                "pod-security.kubernetes.io/audit": "restricted",
-                            },
-                        },
-                    },
-                ])
-                k3s_exec(container, "kubectl", "-n", DRIVER_NS, "rollout", "status", "deploy/cryptbridge-controller", "--timeout=180s", timeout=190)
-                k3s_exec(container, "kubectl", "-n", DRIVER_NS, "rollout", "status", "ds/cryptbridge-node", "--timeout=180s", timeout=190)
-                wait_until("CryptBridge CSINode registration", lambda: csinode_has_driver(container, CB_DRIVER), timeout=90)
-                pinned_count = assert_all_cluster_images_pinned(container)
-                print(f"ok   {HP_DRIVER} and {CB_DRIVER} registered in CSINode; {pinned_count} running cluster containers all digest-pinned")
-
-                # 2. Dynamic PVC in tre-data (restricted PSS) with key Secret in separate tre-storage-keys namespace.
-                apply_yaml(container, [{
-                    "apiVersion": "v1",
-                    "kind": "PersistentVolumeClaim",
-                    "metadata": {"name": PVC_NAME, "namespace": WORKLOAD_NS},
-                    "spec": {
-                        "accessModes": ["ReadWriteOnce"],
-                        "storageClassName": "tre-luks",
-                        "resources": {"requests": {"storage": "64Mi"}},
-                    },
-                }])
-                wait_until(
-                    "outer PVC Bound",
-                    lambda: get_json(container, "-n", WORKLOAD_NS, "pvc", PVC_NAME).get("status", {}).get("phase") == "Bound",
-                    timeout=180,
-                )
-                outer_pvc = get_json(container, "-n", WORKLOAD_NS, "pvc", PVC_NAME)
-                outer_pv = get_json(container, "pv", outer_pvc["spec"]["volumeName"])
-                require(outer_pv["spec"]["csi"]["driver"] == CB_DRIVER, "outer PV driver mismatch")
-                cb_id = outer_pv["spec"]["csi"]["volumeHandle"]
-                cv = get_json(container, "-n", DRIVER_NS, "cryptvolume", cb_id)
-                luks_uuid = cv["spec"]["uuid"]
-                backing_pv_name = cv["status"]["pv"]
-                backing_pv = get_json(container, "pv", backing_pv_name)
-                require(backing_pv["spec"]["csi"]["driver"] == HP_DRIVER, "backing PV driver mismatch")
-                backing_handle = backing_pv["spec"]["csi"]["volumeHandle"]
-                backing_pvc = get_json(container, "-n", DRIVER_NS, "pvc", cb_id)
-                require(backing_pvc["spec"]["volumeMode"] == "Block", "backing PVC is not volumeMode: Block")
-                require(backing_pvc["metadata"]["uid"] == cv["status"]["pvcUID"], "backing PVC UID mismatch")
-                require(backing_pv["metadata"]["uid"] == cv["status"]["pvUID"], "backing PV UID mismatch")
-                require(backing_pv["spec"]["persistentVolumeReclaimPolicy"] == "Retain", "backing PV reclaim policy is not Retain")
-                require(outer_pv["spec"]["persistentVolumeReclaimPolicy"] == "Retain", "outer PV reclaim policy is not Retain")
-                require(
-                    outer_pv["spec"]["csi"]["nodeStageSecretRef"] == {"name": SECRET_NAME, "namespace": KEY_NS},
-                    "outer PV nodeStageSecretRef mismatch",
-                )
-                require(
-                    outer_pv["spec"]["csi"]["nodeExpandSecretRef"] == {"name": SECRET_NAME, "namespace": KEY_NS},
-                    "outer PV nodeExpandSecretRef mismatch",
-                )
-                tre_secrets = get_json(container, "-n", WORKLOAD_NS, "secrets").get("items", [])
-                require(not any(s["metadata"]["name"] == SECRET_NAME for s in tre_secrets), f"{SECRET_NAME} unexpectedly present in {WORKLOAD_NS}")
-                print(
-                    f"ok   provisioned {WORKLOAD_NS}/{PVC_NAME} -> {cb_id} (both PVs Retain, backing Block PVC/PV UIDs pinned, "
-                    f"secret refs -> {KEY_NS}/{SECRET_NAME}, absent from {WORKLOAD_NS})"
-                )
-
-                # 3. Writer pod writes marker; trace full live device chain from writer mount to backing file.
-                apply_yaml(container, [restricted_pod("writer", WORKLOAD_NS, f"printf '%s\\n' {shlex.quote(marker)} > /data/marker.txt && sync && sleep 300")])
-                wait_until(
-                    "writer pod Ready",
-                    lambda: any(
-                        c["type"] == "Ready" and c["status"] == "True"
-                        for c in get_json(container, "-n", WORKLOAD_NS, "pod", "writer").get("status", {}).get("conditions", [])
-                    ),
-                    timeout=180,
-                )
-                wait_until(
-                    "marker written",
-                    lambda: k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "exec", "writer", "--", "cat", "/data/marker.txt", check=False).stdout.strip() == marker,
-                    timeout=60,
-                )
-                assert_all_cluster_images_pinned(container)
-
-                cv_live = get_json(container, "-n", DRIVER_NS, "cryptvolume", cb_id)
-                require(cv_live["status"].get("init") == "ready" and cv_live["status"].get("fsInit") == "ready", "CryptVolume init/fsInit not ready")
-                helper_name = f"{cb_id}-{cv_live['status']['epoch']}"
-                helper_pod = get_json(container, "-n", DRIVER_NS, "pod", helper_name)
-                require(helper_pod["spec"].get("automountServiceAccountToken") is False, "helper pod automountServiceAccountToken not false")
-
-                # Confirm live backing VolumeAttachment exists and is attached.
-                vas = get_json(container, "volumeattachments").get("items", [])
-                backing_vas = [
-                    va for va in vas
-                    if va.get("spec", {}).get("source", {}).get("persistentVolumeName") == backing_pv_name
-                    and va.get("status", {}).get("attached") is True
-                ]
-                require(len(backing_vas) == 1, f"expected 1 attached backing VolumeAttachment for {backing_pv_name}, found {len(backing_vas)}")
-
-                # Trace writer /data mount -> mapper major:minor -> dm/uuid -> slave major:minor -> helper export -> loop backing_file.
-                writer_dev = k3s_exec(
-                    container, "kubectl", "-n", WORKLOAD_NS, "exec", "writer", "--",
-                    "sh", "-ec", "awk '$5 == \"/data\" {print $3; exit}' /proc/self/mountinfo",
-                ).stdout.strip()
-                node_pod = get_json(container, "-n", DRIVER_NS, "pods", "-l", "app=cryptbridge-node")["items"][0]["metadata"]["name"]
-                trace_cmd = (
-                    "set -eu\n"
-                    f"cb={shlex.quote(cb_id)}\n"
-                    f"exp=/var/lib/cryptbridge/exports/{shlex.quote(cb_id)}/{cv_live['status']['epoch']}/device\n"
-                    "hex_to_mm() { h=$(stat -L -c '%t:%T' \"$1\"); printf '%d:%d' \"0x${h%:*}\" \"0x${h#*:}\"; }\n"
-                    "m_mm=$(hex_to_mm \"/dev/mapper/$cb\")\n"
-                    "dm_uuid=$(cat \"/sys/dev/block/$m_mm/dm/uuid\")\n"
-                    "slave=$(ls \"/sys/dev/block/$m_mm/slaves\")\n"
-                    "s_mm=$(cat \"/sys/dev/block/$m_mm/slaves/$slave/dev\")\n"
-                    "e_mm=$(hex_to_mm \"$exp\")\n"
-                    "b_file=$(cat \"/sys/block/$slave/loop/backing_file\")\n"
-                    "printf 'MAPPER=%s\\nDM_UUID=%s\\nSLAVE=%s\\nSLAVE_MM=%s\\nEXPORT_MM=%s\\nBACKING=%s\\n' "
-                    "\"$m_mm\" \"$dm_uuid\" \"$slave\" \"$s_mm\" \"$e_mm\" \"$b_file\"\n"
-                )
-                trace_out = k3s_exec(container, "kubectl", "-n", DRIVER_NS, "exec", node_pod, "-c", "driver", "--", "sh", "-ec", trace_cmd).stdout
-                trace = dict(ln.split("=", 1) for ln in trace_out.strip().splitlines() if "=" in ln)
-                expected_dm_uuid = f"CRYPT-LUKS2-{luks_uuid.replace('-', '')}-{cb_id}"
-                require(writer_dev == trace.get("MAPPER"), f"writer /data dev {writer_dev!r} != mapper {trace.get('MAPPER')!r}")
-                require(trace.get("DM_UUID") == expected_dm_uuid, f"dm/uuid mismatch: got {trace.get('DM_UUID')!r}")
-                require(trace.get("SLAVE_MM") == trace.get("EXPORT_MM"), f"mapper slave {trace.get('SLAVE_MM')} != helper export {trace.get('EXPORT_MM')}")
-                require(backing_handle in trace.get("BACKING", ""), f"loop backing_file {trace.get('BACKING')!r} does not name {backing_handle!r}")
-
-                cs_status = k3s_exec(container, "kubectl", "-n", DRIVER_NS, "exec", node_pod, "-c", "driver", "--", "cryptsetup", "status", cb_id).stdout
-                require("type:    LUKS2" in cs_status and "aes-xts-plain64" in cs_status and "512 bits" in cs_status, f"unexpected cryptsetup status: {cs_status}")
-                dm_status = k3s_exec(container, "kubectl", "-n", DRIVER_NS, "exec", node_pod, "-c", "driver", "--", "dmsetup", "status", cb_id).stdout
-                require(" crypt " in dm_status or dm_status.strip().endswith(" crypt"), f"unexpected dmsetup status: {dm_status}")
-                print(
-                    f"ok   traced live chain: writer /data ({writer_dev}) -> /dev/mapper/{cb_id} (LUKS2 aes-xts-plain64 512-bit, dm/uuid match) "
-                    f"-> {trace['SLAVE']} ({trace['SLAVE_MM']}) -> helper {helper_name} + attached backing VA -> {backing_handle}"
-                )
-
-                # 4. Isolation checks: volumeless pods, real Secret RBAC denial, cross-namespace claim refusal.
-                bystander_cmd = f"test ! -e /data/marker.txt && test ! -e /dev/mapper/{shlex.quote(cb_id)} && echo NO_DATA_NO_MAPPER"
-                apply_yaml(container, [
-                    restricted_pod("bystander-same", WORKLOAD_NS, bystander_cmd, mount_claim=None),
-                    restricted_pod("bystander-other", BYSTANDER_NS, bystander_cmd, mount_claim=None),
-                ])
-                for bns, bname in ((WORKLOAD_NS, "bystander-same"), (BYSTANDER_NS, "bystander-other")):
+                try:
+                    docker(
+                        "run", "-d", "--name", container, "--privileged",
+                        "--tmpfs", "/run", "--tmpfs", "/var/run",
+                        "-v", f"{backing_dir}:/var/lib/csi-hostpath-data",
+                        K3S_IMAGE, "server",
+                        "--disable=traefik,servicelb,metrics-server,local-storage,coredns",
+                        "--disable-helm-controller",
+                        f"--pause-image={PAUSE_IMAGE}",
+                        timeout=180,
+                    )
+                    k3s_exec(
+                        container, "sh", "-ec",
+                        "mkdir -p /run/udev /var/lib/cryptbridge /var/lib/csi-hostpath-data; "
+                        "mount --make-rshared /; "
+                        "mount --bind /var/lib/cryptbridge /var/lib/cryptbridge; "
+                        "mount --make-rshared /var/lib/cryptbridge; "
+                        "mount --bind /var/lib/csi-hostpath-data /var/lib/csi-hostpath-data; "
+                        "mount --make-rshared /var/lib/csi-hostpath-data",
+                    )
+                    wait_until("k3s API server", lambda: k3s_exec(container, "kubectl", "get", "--raw", "/readyz", check=False).returncode == 0, timeout=180)
+                    k3s_exec(container, "sh", "-ec", "mount --make-rshared /var/lib/kubelet 2>/dev/null || true")
                     wait_until(
-                        f"{bns}/{bname} Succeeded",
-                        lambda bns=bns, bname=bname: get_json(container, "-n", bns, "pod", bname).get("status", {}).get("phase") == "Succeeded",
+                        "k3s node Ready",
+                        lambda: any(
+                            c["type"] == "Ready" and c["status"] == "True"
+                            for n in get_json(container, "nodes").get("items", [])
+                            for c in n.get("status", {}).get("conditions", [])
+                        ),
+                        timeout=120,
+                    )
+                    print(f"ok   disposable k3s ready ({container}; add-ons disabled, --pause-image launch flag pinned)")
+
+                    # Deploy backing block CSI (hostpath.csi.k8s.io) and hand-written CryptBridge subset.
+                    apply_yaml(container, hostpath_manifests())
+                    k3s_exec(container, "kubectl", "-n", BACKING_NS, "rollout", "status", "ds/csi-hostpathplugin", "--timeout=180s", timeout=190)
+                    wait_until("hostpath CSINode registration", lambda: csinode_has_driver(container, HP_DRIVER), timeout=90)
+
+                    apply_yaml(container, cryptbridge_manifests())
+                    apply_yaml(container, [secret_doc(passphrase)], redact_output=True)
+                    apply_yaml(container, [
+                        {
+                            "apiVersion": "v1",
+                            "kind": "Namespace",
+                            "metadata": {
+                                "name": WORKLOAD_NS,
+                                "labels": {
+                                    "pod-security.kubernetes.io/enforce": "restricted",
+                                    "pod-security.kubernetes.io/warn": "restricted",
+                                    "pod-security.kubernetes.io/audit": "restricted",
+                                },
+                            },
+                        },
+                        {
+                            "apiVersion": "v1",
+                            "kind": "Namespace",
+                            "metadata": {
+                                "name": BYSTANDER_NS,
+                                "labels": {
+                                    "pod-security.kubernetes.io/enforce": "restricted",
+                                    "pod-security.kubernetes.io/warn": "restricted",
+                                    "pod-security.kubernetes.io/audit": "restricted",
+                                },
+                            },
+                        },
+                    ])
+                    k3s_exec(container, "kubectl", "-n", DRIVER_NS, "rollout", "status", "deploy/cryptbridge-controller", "--timeout=180s", timeout=190)
+                    k3s_exec(container, "kubectl", "-n", DRIVER_NS, "rollout", "status", "ds/cryptbridge-node", "--timeout=180s", timeout=190)
+                    wait_until("CryptBridge CSINode registration", lambda: csinode_has_driver(container, CB_DRIVER), timeout=90)
+                    driver_spec_count = assert_all_cluster_pod_specs_pinned(container)
+                    print(f"ok   {HP_DRIVER} and {CB_DRIVER} registered in CSINode; {driver_spec_count} driver Pod-spec container refs pinned by @sha256:")
+
+                    # 2. Dynamic PVC in tre-data (restricted PSS) with key Secret in separate tre-storage-keys namespace.
+                    apply_yaml(container, [{
+                        "apiVersion": "v1",
+                        "kind": "PersistentVolumeClaim",
+                        "metadata": {"name": PVC_NAME, "namespace": WORKLOAD_NS},
+                        "spec": {
+                            "accessModes": ["ReadWriteOnce"],
+                            "storageClassName": "tre-luks",
+                            "resources": {"requests": {"storage": "64Mi"}},
+                        },
+                    }])
+                    wait_until(
+                        "outer PVC Bound",
+                        lambda: get_json(container, "-n", WORKLOAD_NS, "pvc", PVC_NAME).get("status", {}).get("phase") == "Bound",
+                        timeout=180,
+                    )
+                    outer_pvc = get_json(container, "-n", WORKLOAD_NS, "pvc", PVC_NAME)
+                    outer_pv_name = outer_pvc["spec"]["volumeName"]
+                    outer_pv = get_json(container, "pv", outer_pv_name)
+                    require(outer_pv["spec"]["csi"]["driver"] == CB_DRIVER, "outer PV driver mismatch")
+                    cb_id = outer_pv["spec"]["csi"]["volumeHandle"]
+                    cv = get_json(container, "-n", DRIVER_NS, "cryptvolume", cb_id)
+                    luks_uuid = cv["spec"]["uuid"]
+                    backing_pv_name = cv["status"]["pv"]
+                    backing_pv = get_json(container, "pv", backing_pv_name)
+                    require(backing_pv["spec"]["csi"]["driver"] == HP_DRIVER, "backing PV driver mismatch")
+                    backing_handle = backing_pv["spec"]["csi"]["volumeHandle"]
+                    backing_pvc = get_json(container, "-n", DRIVER_NS, "pvc", cb_id)
+                    backing_pvc_uid = backing_pvc["metadata"]["uid"]
+                    require(backing_pvc["spec"]["volumeMode"] == "Block", "backing PVC is not volumeMode: Block")
+                    require(backing_pvc_uid == cv["status"]["pvcUID"], "backing PVC UID mismatch")
+                    require(backing_pv["metadata"]["uid"] == cv["status"]["pvUID"], "backing PV UID mismatch")
+                    require(backing_pv["spec"]["persistentVolumeReclaimPolicy"] == "Retain", "backing PV reclaim policy is not Retain")
+                    require(outer_pv["spec"]["persistentVolumeReclaimPolicy"] == "Retain", "outer PV reclaim policy is not Retain")
+                    require(
+                        outer_pv["spec"]["csi"]["nodeStageSecretRef"] == {"name": SECRET_NAME, "namespace": KEY_NS},
+                        "outer PV nodeStageSecretRef mismatch",
+                    )
+                    require(
+                        outer_pv["spec"]["csi"]["nodeExpandSecretRef"] == {"name": SECRET_NAME, "namespace": KEY_NS},
+                        "outer PV nodeExpandSecretRef mismatch",
+                    )
+                    tre_secrets = get_json(container, "-n", WORKLOAD_NS, "secrets").get("items", [])
+                    require(not any(s["metadata"]["name"] == SECRET_NAME for s in tre_secrets), f"{SECRET_NAME} unexpectedly present in {WORKLOAD_NS}")
+                    print(
+                        f"ok   provisioned {WORKLOAD_NS}/{PVC_NAME} -> {cb_id} (both PVs Retain, backing Block PVC/PV UIDs pinned, "
+                        f"secret refs -> {KEY_NS}/{SECRET_NAME}, absent from {WORKLOAD_NS})"
+                    )
+
+                    # 3. Writer pod writes marker; trace full live device chain and match backing file inode.
+                    apply_yaml(container, [restricted_pod("writer", WORKLOAD_NS, f"printf '%s\\n' {shlex.quote(marker)} > /data/marker.txt && sync && sleep 300")])
+                    wait_until(
+                        "writer pod Ready",
+                        lambda: any(
+                            c["type"] == "Ready" and c["status"] == "True"
+                            for c in get_json(container, "-n", WORKLOAD_NS, "pod", "writer").get("status", {}).get("conditions", [])
+                        ),
+                        timeout=180,
+                    )
+                    wait_until(
+                        "marker written",
+                        lambda: k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "exec", "writer", "--", "cat", "/data/marker.txt", check=False).stdout.strip() == marker,
+                        timeout=60,
+                    )
+                    active_spec_count = assert_all_cluster_pod_specs_pinned(container)
+
+                    cv_live = get_json(container, "-n", DRIVER_NS, "cryptvolume", cb_id)
+                    require(cv_live["status"].get("init") == "ready" and cv_live["status"].get("fsInit") == "ready", "CryptVolume init/fsInit not ready")
+                    helper_name = f"{cb_id}-{cv_live['status']['epoch']}"
+                    helper_pod = get_json(container, "-n", DRIVER_NS, "pod", helper_name)
+                    require(helper_pod["metadata"]["uid"] == cv_live["status"].get("helperUID"), "helper pod UID does not match CryptVolume.status.helperUID")
+                    require(helper_pod["spec"].get("automountServiceAccountToken") is False, "helper pod automountServiceAccountToken not false")
+                    helper_claims = [
+                        v.get("persistentVolumeClaim", {}).get("claimName")
+                        for v in helper_pod["spec"].get("volumes") or []
+                        if v.get("persistentVolumeClaim")
+                    ]
+                    require(helper_claims == [cb_id], f"helper pod PVC claims {helper_claims!r} != [{cb_id!r}]")
+
+                    vas = get_json(container, "volumeattachments").get("items", [])
+                    backing_vas = [
+                        va for va in vas
+                        if va.get("spec", {}).get("source", {}).get("persistentVolumeName") == backing_pv_name
+                        and va.get("status", {}).get("attached") is True
+                    ]
+                    require(len(backing_vas) == 1, f"expected 1 attached backing VolumeAttachment for {backing_pv_name}, found {len(backing_vas)}")
+
+                    writer_dev = k3s_exec(
+                        container, "kubectl", "-n", WORKLOAD_NS, "exec", "writer", "--",
+                        "sh", "-ec", "awk '$5 == \"/data\" {print $3; exit}' /proc/self/mountinfo",
+                    ).stdout.strip()
+                    node_pod = get_json(container, "-n", DRIVER_NS, "pods", "-l", "app=cryptbridge-node")["items"][0]["metadata"]["name"]
+                    trace_cmd = (
+                        "set -eu\n"
+                        f"cb={shlex.quote(cb_id)}\n"
+                        f"exp=/var/lib/cryptbridge/exports/{shlex.quote(cb_id)}/{cv_live['status']['epoch']}/device\n"
+                        "hex_to_mm() { h=$(stat -L -c '%t:%T' \"$1\"); printf '%d:%d' \"0x${h%:*}\" \"0x${h#*:}\"; }\n"
+                        "m_mm=$(hex_to_mm \"/dev/mapper/$cb\")\n"
+                        "dm_uuid=$(cat \"/sys/dev/block/$m_mm/dm/uuid\")\n"
+                        "slave=$(ls \"/sys/dev/block/$m_mm/slaves\")\n"
+                        "s_mm=$(cat \"/sys/dev/block/$m_mm/slaves/$slave/dev\")\n"
+                        "e_mm=$(hex_to_mm \"$exp\")\n"
+                        "b_file=$(cat \"/sys/block/$slave/loop/backing_file\")\n"
+                        "printf 'MAPPER=%s\\nDM_UUID=%s\\nSLAVE=%s\\nSLAVE_MM=%s\\nEXPORT_MM=%s\\nBACKING=%s\\n' "
+                        "\"$m_mm\" \"$dm_uuid\" \"$slave\" \"$s_mm\" \"$e_mm\" \"$b_file\"\n"
+                    )
+                    trace_out = k3s_exec(container, "kubectl", "-n", DRIVER_NS, "exec", node_pod, "-c", "driver", "--", "sh", "-ec", trace_cmd).stdout
+                    trace = dict(ln.split("=", 1) for ln in trace_out.strip().splitlines() if "=" in ln)
+                    expected_dm_uuid = f"CRYPT-LUKS2-{luks_uuid.replace('-', '')}-{cb_id}"
+                    expected_loop_path = f"/csi-data-dir/{backing_handle}"
+                    require(writer_dev == trace.get("MAPPER"), f"writer /data dev {writer_dev!r} != mapper {trace.get('MAPPER')!r}")
+                    require(trace.get("DM_UUID") == expected_dm_uuid, f"dm/uuid mismatch: got {trace.get('DM_UUID')!r}")
+                    require(trace.get("SLAVE_MM") == trace.get("EXPORT_MM"), f"mapper slave {trace.get('SLAVE_MM')} != helper export {trace.get('EXPORT_MM')}")
+                    require(trace.get("BACKING") == expected_loop_path, f"loop backing_file {trace.get('BACKING')!r} != {expected_loop_path!r}")
+
+                    # Match host backing file device/inode/size to the live loop's backing file inside k3s.
+                    backing_file = backing_dir / backing_handle
+                    require(backing_file.is_file(), f"expected exact backing file {backing_file} not found")
+                    live_host_stat = backing_file.stat()
+                    require(live_host_stat.st_size == EXPECTED_BACKING_BYTES, f"live backing size {live_host_stat.st_size} != {EXPECTED_BACKING_BYTES}")
+                    k3s_stat = k3s_exec(
+                        container, "stat", "-c", "%d:%i:%s", f"/var/lib/csi-hostpath-data/{backing_handle}",
+                    ).stdout.strip()
+                    require(
+                        k3s_stat == f"{live_host_stat.st_dev}:{live_host_stat.st_ino}:{live_host_stat.st_size}",
+                        f"k3s backing file stat {k3s_stat!r} != host stat {live_host_stat.st_dev}:{live_host_stat.st_ino}:{live_host_stat.st_size}",
+                    )
+
+                    cs_status = k3s_exec(container, "kubectl", "-n", DRIVER_NS, "exec", node_pod, "-c", "driver", "--", "cryptsetup", "status", cb_id).stdout
+                    require("type:    LUKS2" in cs_status and "aes-xts-plain64" in cs_status and "512 bits" in cs_status, f"unexpected cryptsetup status: {cs_status}")
+                    dm_status = k3s_exec(container, "kubectl", "-n", DRIVER_NS, "exec", node_pod, "-c", "driver", "--", "dmsetup", "status", cb_id).stdout
+                    require(" crypt " in dm_status or dm_status.strip().endswith(" crypt"), f"unexpected dmsetup status: {dm_status}")
+                    print(
+                        f"ok   traced live chain ({active_spec_count} Pod-spec refs pinned): writer /data ({writer_dev}) -> "
+                        f"/dev/mapper/{cb_id} (LUKS2 aes-xts-plain64 512-bit, dm/uuid match) -> {trace['SLAVE']} ({trace['SLAVE_MM']}) -> "
+                        f"helper {helper_name} (UID+claim match, automount=false) + attached backing VA -> {expected_loop_path} (ino={live_host_stat.st_ino})"
+                    )
+
+                    # 4. Isolation checks: volumeless pods, direct Secret GET RBAC denial, missing local claim in other-ns.
+                    bystander_cmd = f"test ! -e /data/marker.txt && test ! -e /dev/mapper/{shlex.quote(cb_id)} && echo NO_DATA_NO_MAPPER"
+                    apply_yaml(container, [
+                        restricted_pod("bystander-same", WORKLOAD_NS, bystander_cmd, mount_claim=None),
+                        restricted_pod("bystander-other", BYSTANDER_NS, bystander_cmd, mount_claim=None),
+                    ])
+                    for bns, bname in ((WORKLOAD_NS, "bystander-same"), (BYSTANDER_NS, "bystander-other")):
+                        wait_until(
+                            f"{bns}/{bname} Succeeded",
+                            lambda bns=bns, bname=bname: get_json(container, "-n", bns, "pod", bname).get("status", {}).get("phase") == "Succeeded",
+                            timeout=90,
+                        )
+                        out = k3s_exec(container, "kubectl", "-n", bns, "logs", bname).stdout.strip()
+                        require(out == "NO_DATA_NO_MAPPER", f"bystander {bns}/{bname} unexpected output: {out!r}")
+                        k3s_exec(container, "kubectl", "-n", bns, "delete", "pod", bname, "--wait=true", "--timeout=60s")
+
+                    for sa in (
+                        f"system:serviceaccount:{WORKLOAD_NS}:default",
+                        f"system:serviceaccount:{BYSTANDER_NS}:default",
+                        f"system:serviceaccount:{DRIVER_NS}:cryptbridge-controller",
+                        f"system:serviceaccount:{DRIVER_NS}:cryptbridge-node",
+                        f"system:serviceaccount:{DRIVER_NS}:cryptbridge-helper",
+                    ):
+                        res = k3s_exec(
+                            container, "kubectl", "auth", "can-i", "get", f"secret/{SECRET_NAME}",
+                            "-n", KEY_NS, f"--as={sa}", check=False,
+                        )
+                        require(res.stdout.strip() == "no", f"RBAC unexpectedly allowed Secret get for {sa}: {res.stdout!r}")
+
+                    apply_yaml(container, [restricted_pod("cross-ns-claim", BYSTANDER_NS, "cat /data/marker.txt", mount_claim=PVC_NAME)])
+                    cross_uid = get_json(container, "-n", BYSTANDER_NS, "pod", "cross-ns-claim")["metadata"]["uid"]
+                    wait_until(
+                        "other-ns missing local PVC event",
+                        lambda: find_pod_event(container, BYSTANDER_NS, cross_uid, "FailedScheduling", f'persistentvolumeclaim "{PVC_NAME}" not found') is not None,
                         timeout=90,
                     )
-                    out = k3s_exec(container, "kubectl", "-n", bns, "logs", bname).stdout.strip()
-                    require(out == "NO_DATA_NO_MAPPER", f"bystander {bns}/{bname} unexpected output: {out!r}")
-                    k3s_exec(container, "kubectl", "-n", bns, "delete", "pod", bname, "--wait=true", "--timeout=60s")
-
-                # Verify RBAC denies Secret read for workload, bystander, controller, node, and helper service accounts.
-                for sa in (
-                    f"system:serviceaccount:{WORKLOAD_NS}:default",
-                    f"system:serviceaccount:{BYSTANDER_NS}:default",
-                    f"system:serviceaccount:{DRIVER_NS}:cryptbridge-controller",
-                    f"system:serviceaccount:{DRIVER_NS}:cryptbridge-node",
-                    f"system:serviceaccount:{DRIVER_NS}:cryptbridge-helper",
-                ):
-                    res = k3s_exec(
-                        container, "kubectl", "auth", "can-i", "get", f"secret/{SECRET_NAME}",
-                        "-n", KEY_NS, f"--as={sa}", check=False,
+                    assert_pod_pending_no_observed_start(get_json(container, "-n", BYSTANDER_NS, "pod", "cross-ns-claim"), "cross-ns-claim")
+                    k3s_exec(container, "kubectl", "-n", BYSTANDER_NS, "delete", "pod", "cross-ns-claim", "--force", "--grace-period=0")
+                    print(
+                        f"ok   observed: volumeless pods lack /data/marker.txt and /dev/mapper/{cb_id}; direct RBAC denies "
+                        f"get {KEY_NS}/{SECRET_NAME} for all 5 tested SAs; {BYSTANDER_NS} pod failed scheduling (missing local claim {PVC_NAME})"
                     )
-                    require(res.stdout.strip() == "no", f"RBAC unexpectedly allowed Secret get for {sa}: {res.stdout!r}")
 
-                # Verify a pod in other-ns cannot mount tre-data's claim name.
-                apply_yaml(container, [restricted_pod("cross-ns-claim", BYSTANDER_NS, "cat /data/marker.txt", mount_claim=PVC_NAME)])
-                cross_uid = get_json(container, "-n", BYSTANDER_NS, "pod", "cross-ns-claim")["metadata"]["uid"]
-                wait_until(
-                    "cross-ns PVC mount refused",
-                    lambda: find_pod_event(container, BYSTANDER_NS, cross_uid, "FailedScheduling", f'persistentvolumeclaim "{PVC_NAME}" not found') is not None,
-                    timeout=90,
-                )
-                assert_pod_never_started(get_json(container, "-n", BYSTANDER_NS, "pod", "cross-ns-claim"), "cross-ns-claim")
-                k3s_exec(container, "kubectl", "-n", BYSTANDER_NS, "delete", "pod", "cross-ns-claim", "--force", "--grace-period=0")
-                print(
-                    f"ok   isolation verified: volumeless pods lack data/mapper; RBAC denies get {KEY_NS}/{SECRET_NAME} "
-                    f"for all 5 workload/driver SAs; {BYSTANDER_NS} pod cannot mount {WORKLOAD_NS}/{PVC_NAME}"
-                )
+                    # 5. Delete writer pod, verify full detach (outer+backing VAs, helper, kernel dmsetup ls), scan exact file.
+                    k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", "writer", "--wait=true", "--timeout=90s")
+                    wait_detached(container, cb_id, outer_pv_name, backing_pv_name, node_pod)
 
-                # 5. Delete writer pod, verify full detach (kernel mapper + VA + helper gone), scan exact backing file.
-                k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", "writer", "--wait=true", "--timeout=90s")
-                wait_detached(container, cb_id, backing_pv_name, node_pod)
+                    detach_stat = backing_file.stat()
+                    require(
+                        (detach_stat.st_dev, detach_stat.st_ino, detach_stat.st_size)
+                        == (live_host_stat.st_dev, live_host_stat.st_ino, EXPECTED_BACKING_BYTES),
+                        "backing file identity or size changed after detach",
+                    )
+                    raw_bytes = backing_file.read_bytes()
+                    require(raw_bytes[:6] == b"LUKS\xba\xbe", "raw backing file missing LUKS2 magic")
+                    require(marker.encode() not in raw_bytes, "plaintext marker found in raw backing file!")
 
-                backing_file = backing_dir / backing_handle
-                require(backing_file.is_file(), f"expected exact backing file {backing_file} not found")
-                raw_bytes = backing_file.read_bytes()
-                require(len(raw_bytes) == EXPECTED_BACKING_BYTES, f"backing file size {len(raw_bytes)} != {EXPECTED_BACKING_BYTES}")
-                require(raw_bytes[:6] == b"LUKS\xba\xbe", "raw backing file missing LUKS2 magic")
-                require(marker.encode() not in raw_bytes, "plaintext marker found in raw backing file!")
-                dump = subprocess.run(
-                    [
-                        "docker", "run", "--rm", "-v", f"{backing_file}:/work/backing.img:ro",
-                        "--entrypoint", "cryptsetup", CRYPTBRIDGE_IMAGE, "luksDump", "/work/backing.img",
-                    ],
-                    text=True, capture_output=True, check=True, timeout=60,
-                ).stdout
-                require("\t2\n" in dump or "Version:        2" in dump, "luksDump did not confirm LUKS2 version 2")
-                require("aes-xts-plain64" in dump and "512 bits" in dump and luks_uuid in dump and str(LUKS_HEADER_BYTES) in dump, "luksDump metadata mismatch")
-                print(
-                    f"ok   unstaged/detached (backing VA, helper pod, kernel mapper all gone); exact backing file "
-                    f"{backing_handle} ({len(raw_bytes)} bytes) has LUKS2 header matching UUID and zero occurrences of marker"
-                )
+                    dump_cname = f"tre-dump-{run_id}"
+                    try:
+                        dump_res = subprocess.run(
+                            [
+                                "docker", "run", "--rm", "--name", dump_cname,
+                                "-v", f"{backing_file}:/work/backing.img:ro",
+                                "--entrypoint", "/bin/sh", CRYPTBRIDGE_IMAGE, "-ec",
+                                "cryptsetup luksUUID /work/backing.img; echo '===JSON==='; cryptsetup luksDump --dump-json-metadata /work/backing.img",
+                            ],
+                            text=True, capture_output=True, check=False, timeout=60,
+                        )
+                    finally:
+                        clean_up(["rm", "-fv", dump_cname])
+                    require(dump_res.returncode == 0, f"luksDump metadata inspect failed (rc={dump_res.returncode}): {dump_res.stderr[-300:]}")
+                    got_uuid, json_part = dump_res.stdout.split("===JSON===", 1)
+                    require(got_uuid.strip() == luks_uuid, f"luksUUID {got_uuid.strip()!r} != {luks_uuid!r}")
+                    meta = json.loads(json_part)
+                    segments = meta.get("segments") or {}
+                    require(len(segments) == 1 and "0" in segments, f"unexpected LUKS2 segments: {segments}")
+                    seg0 = segments["0"]
+                    require(seg0.get("offset") == str(LUKS_HEADER_BYTES), f"unexpected LUKS2 offset: {seg0.get('offset')!r}")
+                    require(seg0.get("encryption") == "aes-xts-plain64", f"unexpected LUKS2 cipher: {seg0.get('encryption')!r}")
+                    keyslots = meta.get("keyslots") or {}
+                    require(any(ks.get("key_size") == 64 for ks in keyslots.values()), f"expected 512-bit (64-byte) LUKS2 keyslot, got {keyslots}")
+                    print(
+                        f"ok   detached (CR cleared, helper + outer/backing VAs gone, dmsetup ls exit 0 without {cb_id}); "
+                        f"same backing file (ino={detach_stat.st_ino}, {len(raw_bytes)} bytes) parsed LUKS2 JSON "
+                        f"(uuid match, aes-xts-plain64, 512-bit, offset={LUKS_HEADER_BYTES}) with zero occurrences of marker"
+                    )
 
-                # 6. Wrong passphrase and missing key Secret fail closed (verified by Pod UID, reason, message, zero starts).
-                apply_yaml(container, [secret_doc(wrong_passphrase)], redact_output=True)
-                apply_yaml(container, [restricted_pod("wrong-key", WORKLOAD_NS, "cat /data/marker.txt")])
-                wrong_uid = get_json(container, "-n", WORKLOAD_NS, "pod", "wrong-key")["metadata"]["uid"]
-                wait_until(
-                    "FailedMount on wrong passphrase",
-                    lambda: find_pod_event(container, WORKLOAD_NS, wrong_uid, "FailedMount", "cannot unlock") is not None,
-                    timeout=120,
-                )
-                assert_pod_never_started(get_json(container, "-n", WORKLOAD_NS, "pod", "wrong-key"), "wrong-key")
-                k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", "wrong-key", "--force", "--grace-period=0")
-                wait_detached(container, cb_id, backing_pv_name, node_pod)
-                print("ok   wrong passphrase refused (Pod-UID FailedMount: 'cannot unlock'; Pending, 0 starts, fully detached)")
+                    # 6. Wrong passphrase and missing Secret fail closed (Pod-UID FailedMount events, Pending at sample).
+                    apply_yaml(container, [secret_doc(wrong_passphrase)], redact_output=True)
+                    apply_yaml(container, [restricted_pod("wrong-key", WORKLOAD_NS, "cat /data/marker.txt")])
+                    wrong_uid = get_json(container, "-n", WORKLOAD_NS, "pod", "wrong-key")["metadata"]["uid"]
+                    wait_until(
+                        "FailedMount under wrong passphrase",
+                        lambda: find_pod_event(container, WORKLOAD_NS, wrong_uid, "FailedMount", "cannot unlock") is not None,
+                        timeout=120,
+                    )
+                    assert_pod_pending_no_observed_start(get_json(container, "-n", WORKLOAD_NS, "pod", "wrong-key"), "wrong-key")
+                    k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", "wrong-key", "--force", "--grace-period=0")
+                    wait_detached(container, cb_id, outer_pv_name, backing_pv_name, node_pod)
+                    print("ok   wrong-passphrase input produced Pod-UID FailedMount ('cannot unlock'); sampled Pending (0 restarts/starts) and detached")
 
-                k3s_exec(container, "kubectl", "-n", KEY_NS, "delete", "secret", SECRET_NAME, redact_output=True)
-                apply_yaml(container, [restricted_pod("missing-key", WORKLOAD_NS, "cat /data/marker.txt")])
-                missing_uid = get_json(container, "-n", WORKLOAD_NS, "pod", "missing-key")["metadata"]["uid"]
-                wait_until(
-                    "FailedMount on missing Secret",
-                    lambda: find_pod_event(container, WORKLOAD_NS, missing_uid, "FailedMount", SECRET_NAME, "not found") is not None,
-                    timeout=120,
-                )
-                assert_pod_never_started(get_json(container, "-n", WORKLOAD_NS, "pod", "missing-key"), "missing-key")
-                k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", "missing-key", "--force", "--grace-period=0")
-                wait_detached(container, cb_id, backing_pv_name, node_pod)
-                print(f"ok   missing Secret refused (Pod-UID FailedMount naming '{SECRET_NAME}' 'not found'; Pending, 0 starts, fully detached)")
+                    k3s_exec(container, "kubectl", "-n", KEY_NS, "delete", "secret", SECRET_NAME, redact_output=True)
+                    apply_yaml(container, [restricted_pod("missing-key", WORKLOAD_NS, "cat /data/marker.txt")])
+                    missing_uid = get_json(container, "-n", WORKLOAD_NS, "pod", "missing-key")["metadata"]["uid"]
+                    wait_until(
+                        "FailedMount under missing Secret",
+                        lambda: find_pod_event(container, WORKLOAD_NS, missing_uid, "FailedMount", SECRET_NAME, "not found") is not None,
+                        timeout=120,
+                    )
+                    assert_pod_pending_no_observed_start(get_json(container, "-n", WORKLOAD_NS, "pod", "missing-key"), "missing-key")
+                    k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", "missing-key", "--force", "--grace-period=0")
+                    wait_detached(container, cb_id, outer_pv_name, backing_pv_name, node_pod)
+                    print(f"ok   missing Secret produced Pod-UID FailedMount ('{SECRET_NAME}' 'not found'); sampled Pending (0 restarts/starts) and detached")
 
-                apply_yaml(container, [secret_doc(passphrase)], redact_output=True)
-                apply_yaml(container, [restricted_pod("reader", WORKLOAD_NS, "cat /data/marker.txt")])
-                wait_until(
-                    "reader pod Succeeded",
-                    lambda: get_json(container, "-n", WORKLOAD_NS, "pod", "reader").get("status", {}).get("phase") == "Succeeded",
-                    timeout=180,
-                )
-                read_back = k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "logs", "reader").stdout.strip()
-                require(read_back == marker, "marker mismatch after key restore")
-                k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", "reader", "--wait=true", "--timeout=90s")
-                wait_detached(container, cb_id, backing_pv_name, node_pod)
-                print("ok   restored right passphrase mounted volume and read exact marker back")
+                    apply_yaml(container, [secret_doc(passphrase)], redact_output=True)
+                    apply_yaml(container, [restricted_pod("reader", WORKLOAD_NS, "cat /data/marker.txt")])
+                    wait_until(
+                        "reader pod Succeeded",
+                        lambda: get_json(container, "-n", WORKLOAD_NS, "pod", "reader").get("status", {}).get("phase") == "Succeeded",
+                        timeout=180,
+                    )
+                    read_back = k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "logs", "reader").stdout.strip()
+                    require(read_back == marker, "marker mismatch after key restore")
+                    k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", "reader", "--wait=true", "--timeout=90s")
+                    wait_detached(container, cb_id, outer_pv_name, backing_pv_name, node_pod)
+                    print("ok   restored right passphrase mounted volume and read exact marker back")
 
-                # 7. Damaged LUKS2 header on initialized volume: refuse to reformat + full & payload SHA-256 unchanged.
-                recovery_copy = work / "offline-recovery.img"
-                recovery_copy.write_bytes(backing_file.read_bytes())
+                    # 7. Damaged LUKS2 header on initialized volume: refuse to reformat + full & payload SHA-256 unchanged.
+                    recovery_copy = work / "offline-recovery.img"
+                    recovery_copy.write_bytes(backing_file.read_bytes())
 
-                in_k3s_backing = f"/var/lib/csi-hostpath-data/{backing_handle}"
-                k3s_exec(
-                    container, "sh", "-ec",
-                    f"dd if=/dev/zero of={shlex.quote(in_k3s_backing)} bs=1M count=4 conv=notrunc status=none && sync",
-                )
-                damaged_before = backing_file.read_bytes()
-                require(damaged_before[:6] == b"\x00" * 6, "header zeroing failed")
-                before_full_sha = hashlib.sha256(damaged_before).hexdigest()
-                before_payload_sha = hashlib.sha256(damaged_before[LUKS_HEADER_BYTES:]).hexdigest()
+                    in_k3s_backing = f"/var/lib/csi-hostpath-data/{backing_handle}"
+                    k3s_exec(
+                        container, "sh", "-ec",
+                        f"dd if=/dev/zero of={shlex.quote(in_k3s_backing)} bs=1M count=4 conv=notrunc status=none && sync",
+                    )
+                    damaged_before = backing_file.read_bytes()
+                    require(damaged_before[:6] == b"\x00" * 6, "header zeroing failed")
+                    before_full_sha = hashlib.sha256(damaged_before).hexdigest()
+                    before_payload_sha = hashlib.sha256(damaged_before[LUKS_HEADER_BYTES:]).hexdigest()
 
-                apply_yaml(container, [restricted_pod("damaged-header", WORKLOAD_NS, "cat /data/marker.txt")])
-                damaged_uid = get_json(container, "-n", WORKLOAD_NS, "pod", "damaged-header")["metadata"]["uid"]
-                wait_until(
-                    "refusal to reformat damaged header",
-                    lambda: find_pod_event(
-                        container, WORKLOAD_NS, damaged_uid, "FailedMount",
-                        "LUKS initialization is incomplete; refusing to reformat",
-                    ) is not None,
-                    timeout=120,
-                )
-                assert_pod_never_started(get_json(container, "-n", WORKLOAD_NS, "pod", "damaged-header"), "damaged-header")
-                cv_damaged = get_json(container, "-n", DRIVER_NS, "cryptvolume", cb_id)
-                require(cv_damaged["status"].get("init") == "ready", "CryptVolume.status.init changed after damaged header refusal")
-                k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", "damaged-header", "--force", "--grace-period=0")
-                wait_detached(container, cb_id, backing_pv_name, node_pod)
+                    apply_yaml(container, [restricted_pod("damaged-header", WORKLOAD_NS, "cat /data/marker.txt")])
+                    damaged_uid = get_json(container, "-n", WORKLOAD_NS, "pod", "damaged-header")["metadata"]["uid"]
+                    wait_until(
+                        "refusal to reformat damaged header",
+                        lambda: find_pod_event(
+                            container, WORKLOAD_NS, damaged_uid, "FailedMount",
+                            "LUKS initialization is incomplete; refusing to reformat",
+                        ) is not None,
+                        timeout=120,
+                    )
+                    assert_pod_pending_no_observed_start(get_json(container, "-n", WORKLOAD_NS, "pod", "damaged-header"), "damaged-header")
+                    cv_damaged = get_json(container, "-n", DRIVER_NS, "cryptvolume", cb_id)
+                    require(cv_damaged["status"].get("init") == "ready", "CryptVolume.status.init changed after damaged header refusal")
+                    k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", "damaged-header", "--force", "--grace-period=0")
+                    wait_detached(container, cb_id, outer_pv_name, backing_pv_name, node_pod)
 
-                damaged_after = backing_file.read_bytes()
-                after_full_sha = hashlib.sha256(damaged_after).hexdigest()
-                after_payload_sha = hashlib.sha256(damaged_after[LUKS_HEADER_BYTES:]).hexdigest()
-                require(before_full_sha == after_full_sha, "damaged backing file changed after refusal to reformat")
-                require(before_payload_sha == after_payload_sha, "payload area changed after refusal to reformat")
-                print(
-                    f"ok   damaged LUKS2 header refused (Pod-UID FailedMount: refusing to reformat; status.init=ready; "
-                    f"full-file and payload SHA-256 identical before/after)"
-                )
+                    damaged_after = backing_file.read_bytes()
+                    after_full_sha = hashlib.sha256(damaged_after).hexdigest()
+                    after_payload_sha = hashlib.sha256(damaged_after[LUKS_HEADER_BYTES:]).hexdigest()
+                    require(before_full_sha == after_full_sha, "damaged backing file changed after refusal to reformat")
+                    require(before_payload_sha == after_payload_sha, "payload area changed after refusal to reformat")
+                    print(
+                        "ok   damaged LUKS2 header refused (Pod-UID FailedMount: refusing to reformat; sampled Pending; "
+                        "status.init=ready; full-file and payload [16MiB:] SHA-256 identical before/after)"
+                    )
 
-                # Verify Retain keeps outer PV and backing PVC on outer PVC delete, then cleanly release fixture so hostpathplugin detaches its loop device before k3s shutdown.
-                k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pvc", PVC_NAME, "--wait=true", "--timeout=90s")
-                wait_until(
-                    "outer PV Released under Retain",
-                    lambda: get_json(container, "pv", outer_pv["metadata"]["name"]).get("status", {}).get("phase") == "Released",
-                    timeout=60,
-                )
-                require(
-                    k3s_exec(container, "kubectl", "-n", DRIVER_NS, "get", "pvc", cb_id, check=False).returncode == 0,
-                    "backing PVC disappeared despite outer Retain",
-                )
-                k3s_exec(
-                    container, "kubectl", "patch", "pv", outer_pv["metadata"]["name"], "--type=merge",
-                    "-p", '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}',
-                )
-                wait_until(
-                    "CryptVolume cleaned after outer Delete",
-                    lambda: k3s_exec(container, "kubectl", "-n", DRIVER_NS, "get", "cryptvolume", cb_id, check=False).returncode != 0,
-                    timeout=120,
-                )
-                k3s_exec(
-                    container, "kubectl", "patch", "pv", backing_pv_name, "--type=merge",
-                    "-p", '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}',
-                )
-                wait_until(
-                    "backing PV deleted by hostpathplugin",
-                    lambda: k3s_exec(container, "kubectl", "get", "pv", backing_pv_name, check=False).returncode != 0,
-                    timeout=120,
-                )
-                print("ok   Retain preserved backing PVC on outer claim delete; fixture PVs then deleted cleanly")
-            except Exception as err:
-                main_err = err
+                    # 8. Verify Retain preserves Bound non-deleting backing PVC (original UID), then delete fixture cleanly.
+                    k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pvc", PVC_NAME, "--wait=true", "--timeout=90s")
+                    wait_until(
+                        "outer PV Released under Retain",
+                        lambda: get_json(container, "pv", outer_pv_name).get("status", {}).get("phase") == "Released",
+                        timeout=60,
+                    )
+                    bpvc_after = get_json(container, "-n", DRIVER_NS, "pvc", cb_id)
+                    require(
+                        bpvc_after["metadata"]["uid"] == backing_pvc_uid
+                        and bpvc_after["status"].get("phase") == "Bound"
+                        and not bpvc_after["metadata"].get("deletionTimestamp"),
+                        "backing PVC was altered or terminating despite outer Retain",
+                    )
+                    k3s_exec(
+                        container, "kubectl", "patch", "pv", outer_pv_name, "--type=merge",
+                        "-p", '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}',
+                    )
+                    wait_until("CryptVolume absent", lambda: resource_absent(container, "-n", DRIVER_NS, "cryptvolume", cb_id), timeout=120)
+                    wait_until("backing PVC absent", lambda: resource_absent(container, "-n", DRIVER_NS, "pvc", cb_id), timeout=120)
+                    wait_until("outer PV absent", lambda: resource_absent(container, "pv", outer_pv_name), timeout=120)
+                    k3s_exec(
+                        container, "kubectl", "patch", "pv", backing_pv_name, "--type=merge",
+                        "-p", '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}',
+                    )
+                    wait_until("backing PV absent", lambda: resource_absent(container, "pv", backing_pv_name), timeout=120)
+                    require(not backing_file.exists(), f"hostpath backing file {backing_file} still exists after backing PV deletion")
+                    print(
+                        "ok   Retain preserved original Bound non-deleting backing PVC on outer delete; "
+                        "Delete removed CR, backing PVC, outer PV, backing PV (exit-0 absent) and backing file"
+                    )
+                except BaseException as err:
+                    main_err = err
+            finally:
+                # Independent teardown stages so a failure in one never skips the others.
+                try:
+                    k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pods", "--all", "--wait=true", "--timeout=60s", check=False)
+                except BaseException as err:
+                    cleanup_errors.append(f"pod cleanup: {err}")
+                try:
+                    clean_up(["rm", "-fv", container])
+                    k3s_removed = True
+                except BaseException as err:
+                    cleanup_errors.append(f"container cleanup: {err}")
+
+            # 9. Manual offline recovery on intact copy (only if main run succeeded AND k3s removal confirmed).
+            if main_err is None and k3s_removed and recovery_copy is not None:
+                try:
+                    manual_cryptsetup_recovery(recovery_copy, passphrase, marker, luks_uuid, run_id)
+                    print("ok   after k3s removal confirmed, manual cryptsetup + passphrase on intact copy read exact marker")
+                except BaseException as err:
+                    main_err = err
         finally:
-            # Independent cleanup stages so a failure in one never skips the others.
+            # Enclosing finally: inspect host inventory before forced cleanup, run targeted cleanup independently, verify final delta.
+            pre_leaks_checked = False
             try:
-                k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pods", "--all", "--wait=true", "--timeout=60s", check=False)
-            except Exception as err:
-                cleanup_errors.append(f"pod cleanup: {err}")
-            try:
-                clean_up(["rm", "-fv", container])
-            except Exception as err:
-                cleanup_errors.append(f"container cleanup: {err}")
-
-        # 8. Manual offline recovery on intact copy (only if main run succeeded; runs inside its own cleanup guard).
-        if main_err is None:
-            try:
-                manual_cryptsetup_recovery(recovery_copy, passphrase, marker, luks_uuid, run_id)
-                print("ok   manual offline recovery on intact copy with cryptsetup + passphrase (no k3s, no driver) read exact marker")
-            except Exception as err:
-                main_err = err
-
-        # 9. Inspect host loop/dm inventory BEFORE forced cleanup; fail if normal run leaked anything.
-        try:
-            pre_loops, pre_dms = host_device_inventory(run_id, "preclean")
-            leaked_loops, leaked_dms = run_owned_leaks(pre_loops, pre_dms, base_loops, base_dms, run_id, str(work), cb_id, backing_handle)
-            if leaked_loops or leaked_dms:
-                if main_err is None:
+                pre_loops, pre_dms = host_device_inventory(run_id, "preclean")
+                leaked_loops, leaked_dms = run_owned_leaks(
+                    pre_loops, pre_dms, base_loops, base_dms, run_id, str(work), cb_id, backing_handle,
+                )
+                pre_leaks_checked = True
+                if (leaked_loops or leaked_dms) and main_err is None:
                     main_err = RuntimeError(f"run leaked host devices before forced cleanup: loops={leaked_loops} dms={leaked_dms}")
-                cleanup_run_devices(run_id, str(work), cb_id, backing_handle)
-        except Exception as err:
-            cleanup_errors.append(f"pre-clean inventory/cleanup: {err}")
+            except BaseException as err:
+                cleanup_errors.append(f"pre-clean inventory: {err}")
 
-        # Always verify final host inventory delta is clean, even after a failure.
-        try:
-            post_loops, post_dms = host_device_inventory(run_id, "after")
-            rem_loops, rem_dms = run_owned_leaks(post_loops, post_dms, base_loops, base_dms, run_id, str(work), cb_id, backing_handle)
-            require(not rem_loops and not rem_dms, f"leftover host devices after cleanup: loops={rem_loops} dms={rem_dms}")
-        except Exception as err:
-            cleanup_errors.append(f"final inventory check: {err}")
+            try:
+                cleanup_run_devices(run_id, base_loops, base_dms, str(work), cb_id, backing_handle)
+            except BaseException as err:
+                cleanup_errors.append(f"targeted device cleanup: {err}")
+
+            try:
+                post_loops, post_dms = host_device_inventory(run_id, "after")
+                rem_loops, rem_dms = run_owned_leaks(
+                    post_loops, post_dms, base_loops, base_dms, run_id, str(work), cb_id, backing_handle,
+                )
+                require(not rem_loops and not rem_dms, f"leftover host devices after cleanup: loops={rem_loops} dms={rem_dms}")
+            except BaseException as err:
+                cleanup_errors.append(f"final inventory check: {err}")
 
         if cleanup_errors:
             msg = "; ".join(cleanup_errors)
@@ -1339,7 +1441,8 @@ def run_proof() -> int:
         if main_err is not None:
             raise main_err
 
-        print("ok   host losetup and dmsetup inventory delta clean (zero leaks before forced cleanup)")
+        require(pre_leaks_checked, "pre-clean host inventory check did not run")
+        print("ok   host losetup/dmsetup delta checked before forced cleanup and after teardown (zero run-owned leaks)")
 
     print("PASS all CryptBridge CSI live dm-crypt encryption checks")
     return 0

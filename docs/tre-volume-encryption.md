@@ -48,15 +48,15 @@ Why patch CryptBridge instead of building greenfield:
 All three open-source wrappers were audited from source at a named commit.
 
 1. **CryptBridge CSI** (`cryptbridge-csi/cryptbridge-csi` @ `c0b3e12c2359f05d762b8b294258a3405a2f235e`, 2026-12-03) — **Base for a patched, locally built derivative.** Only candidate with an `Apache-2.0` `LICENSE` file, native Kubernetes Secret delivery (no Vault), LUKS2 header guard, helper-Pod backing attachment, and expansion. Requires the patches below before use; 0 releases/tags, single author across 7 commits (repo 29 days old at review).
-2. **NFCS Go CSI** (`nfcs-secure-k8s/k8s-luks-csi-go` @ `64a3376e7c344a05c7d741c48d2866dd747f533a`, 2026-07-16) — **Reject.** Hardcoded to HashiCorp Vault (`https://`), no `LICENSE` file (README states Apache 2.0), `IsLUKS()` swallows all errors and calls `luksFormat --batch-mode` (`internal/luks/luks.go:114-119`, `internal/node/node.go:121-136`), hardcodes backing PVC size to `1Gi` (`internal/app/backing.go:39`), defaults staging/backing into different namespaces across an invalid cross-namespace PVC mount, leaves Cinder discovery unimplemented (`internal/device/cinder.go:7-21`), lacks expansion, and leaves rotation unwired (`internal/luks/luks.go:93`).
-3. **NFCS Python CSI** (`nfcs-secure-k8s/k8s-block-storage-luks-csi-config` @ `f20b7abcdfa4a5c16dfdba0cc8aebe723decf69c`, 2026-12-22) — **Reject.** No license anywhere, hardcoded to Vault (defaults to `http://`), gives every node standing Vault access to `secret/data/tenants/*`, formats on any non-zero `isLuks` exit (`luks_csi_driver/node.py:157-163`), grants the node DaemonSet cluster-wide `pods` create/delete, puts backing PVCs and non-`restricted` pause pods in workload namespaces, uses lazy unmount / `dmsetup remove --force`, truncates backing PVC names at 63 chars with collision risk (`SECURITY.md` M6), writes old keys to temp files (`luks.py:113`), and lacks expansion.
+2. **NFCS Go CSI** (`nfcs-secure-k8s/k8s-luks-csi-go` @ `64a3376e7c344a05c7d741c48d2866dd747f533a`, 2026-07-16) — **Reject.** Hardcoded to HashiCorp Vault (`https://`), no `LICENSE` file (README states Apache 2.0), `IsLUKS()` returns `false, nil` on error (`internal/luks/luks.go:114-119`) and its caller invokes `Format` (`internal/node/node.go:121-136`), hardcodes backing PVC size to `1Gi` (`internal/app/backing.go:39`), defaults staging/backing into different namespaces across an invalid cross-namespace PVC mount, leaves Cinder auto-discovery unimplemented (`internal/device/cinder.go:7-21`), lacks expansion, and leaves rotation unwired (`internal/luks/luks.go:93`).
+3. **NFCS Python CSI** (`nfcs-secure-k8s/k8s-block-storage-luks-csi-config` @ `f20b7abcdfa4a5c16dfdba0cc8aebe723decf69c`, 2026-12-22) — **Reject.** No license anywhere, hardcoded to Vault (defaults to `http://`), shares one Vault Kubernetes-auth role across controller and node (effective scope depends on the deployed Vault policy, defaulting in README to `secret/data/tenants/*`), caller formats on any non-zero `is_luks` exit (`luks_csi_driver/node.py:157-163`), grants the node DaemonSet cluster-wide `pods` create/delete, picks backing PVC namespace as `backingNamespace` -> workload metadata -> operator namespace (`controller.py:70-74`, defaulting into workload namespaces with non-`restricted` pause pods when unset), uses lazy unmount / `dmsetup remove --force`, truncates backing PVC names at 63 chars with collision risk (`SECURITY.md` M6), writes old keys to temp files (`luks.py:109-110`), and lacks expansion.
 
 | Criterion | 1. CryptBridge CSI (`c0b3e12c`) | 2. NFCS Go CSI (`64a3376e`) | 3. NFCS Python CSI (`f20b7abc`) |
 |---|---|---|---|
 | Licence | Apache-2.0 (`LICENSE` present) | README says Apache 2.0; no `LICENSE` file | None |
 | Key source | Kubernetes Secret via `nodeStageSecretRef` + `nodeExpandSecretRef` (`passphrase`); no Vault | HashiCorp Vault KV v2 only (`https://`); AppRole Secret in workload ns | HashiCorp Vault KV v2 only (defaults to `http://`); shared K8s SA JWT |
-| Format safety | LUKS2 header guarded via CRD `status.init`; **filesystem still vulnerable** via second probe in `FormatAndMount` (`stage.go:149`) | Unsafe: `IsLUKS()` swallows errors and formats; `MakeFS()` formats on any non-zero `blkid` | Unsafe: `is_luks()` formats on any non-zero exit; 63-char PVC name collisions |
-| Attachment ownership | Helper Pod (`automountServiceAccountToken: false`) + PDB consuming backing block PVC via `volumeDevices` | `pause` Pod, but default namespaces split Pod and PVC; Cinder unimplemented | `pause` Pod in workload ns (breaks `restricted` PSS); cluster-wide pod RBAC |
+| Format safety | LUKS2 header guarded via CRD `status.init`; **filesystem still vulnerable** via second probe in `FormatAndMount` (`stage.go:149`) | Unsafe: `IsLUKS()` returns `false, nil` on error and caller formats; `MakeFS()` formats on any non-zero `blkid` | Unsafe: caller formats on any non-zero `is_luks` exit; 63-char PVC name collisions |
+| Attachment ownership | Helper Pod (`automountServiceAccountToken: false`) + PDB consuming backing block PVC via `volumeDevices` | `pause` Pod, but default namespaces split Pod and PVC; Cinder auto-discovery unimplemented | `pause` Pod in backing PVC's ns (defaults to workload ns unless `backingNamespace` set); cluster-wide pod RBAC |
 | Backing class needs | Registered `CSIDriver`, `volumeMode: Block`, **`Immediate` binding**, **`allowVolumeExpansion: true`** | `volumeMode: Block`, `Immediate` binding; `1Gi` hardcoded; no expansion | `volumeMode: Block`, `Immediate` binding; no expansion |
 | Kubernetes versions | Chart `>=1.36.0-0` (`k8s.io/* v0.36.3`, Linux amd64) | README 1.27+ (`k8s.io/* v0.31.0`) | README 1.28+ |
 | Expansion | Implemented (controller + node via `nodeExpandSecretRef`) | No | No |
@@ -85,69 +85,107 @@ All citations below refer to CryptBridge CSI at commit
    (`internal/driver/stage.go:136-187`, `go.mod:14` `k8s.io/mount-utils v0.36.3`).
    *What can go wrong:* `startFS` returns `nil` when `GetDiskFormat` sees an
    existing `ext4`/`xfs` signature even with `status.fsInit == "ready"`, and
-   `stage.go:149` then calls `d.mount.FormatAndMount`. `FormatAndMount` runs a
-   second `blkid` probe where exit code `2` becomes empty with no error and
-   invokes forced `mkfs`, silently wiping an initialized volume on a transient
-   or disagreeing probe.
-   *Smallest fix:* authorize explicit `mkfs` **only** in the branch that won the
-   first-use `status.fsInit: "" -> "started"` transition; call mount-only
+   `stage.go:149` then calls `d.mount.FormatAndMount`. On a writable mount,
+   `FormatAndMount` runs a second `blkid` probe where exit code `2` becomes
+   empty with no error and can invoke forced `mkfs`, wiping an initialized
+   volume on a transient or disagreeing probe.
+   *Smallest fix:* authorize explicit `mkfs` **only** after a committed
+   first-use `status.fsInit: "" -> "started"` transition (never from an aborted
+   retry, `store.go:109-132`), preserve no-format behavior on read-only
+   requests, reject mismatched signatures, and call mount-only
    (`d.mount.Mount`) for every already-initialized filesystem. Add unit tests
    for disagreeing probes and interrupted initialization proving zero subsequent
    `mkfs` calls.
-2. **Restrict node RBAC and protect `CryptVolume` status and backing PVCs from
+2. **Prevent stale restored `CryptVolume` records from authorizing first-use
+   formatting** (`internal/driver/device.go:84-114`, `stage.go:162-186`).
+   *What can go wrong:* a control-plane or etcd restore can reinstate a
+   `CryptVolume` with valid UIDs and Cinder handle but an earlier empty
+   `status.init` or `status.fsInit` while the backing disk has already been
+   initialized and written. An unreadable signature or probe failure can then
+   win "first use" again and overwrite live data; CRD CEL rules on the restored
+   object cannot detect that the record is older than the disk.
+   *Smallest fix:* add an explicit restore/quarantine gate (or cluster
+   epoch/generation check) that disables automatic `luksFormat`/`mkfs` on
+   restored or uncertain `CryptVolume` records; never restore `CryptVolume` CRs
+   from a backup directly into automatic-init service. Reconcile against the
+   independent encrypted inventory and recover via provider-side Cinder clones
+   and verified copy onto fresh encrypted volumes (`validate.go:27-33`,
+   `docs/recovery.md:44-59`).
+3. **Restrict node RBAC and protect `CryptVolume` status and backing PVCs from
    arbitrary mutation/deletion** (`charts/cryptbridge-csi/templates/rbac.yaml:79-86`,
    `crds/cryptvolumes.yaml:33-65`, `internal/driver/controller.go:231-271`,
-   `pvc.go:63-75, 207-266`, `store.go:150-157`).
+   `pvc.go:37-47, 68, 80-95, 207-266`, `store.go:95-103, 150-157`).
    *What can go wrong:* `cryptbridge-node` can `update`/`patch` **every**
    `CryptVolume` in the driver namespace, and CRD `status` has no CEL
    immutability/monotonicity rules. Any compromised or buggy node can clear
-   `status.init`/`fsInit`, alter backing IDs, or set `status.deleting = true` on
-   another node's volume; `controller.go:255-270` reconciles `status.deleting`,
-   deletes the backing PVC, and removes finalizers regardless of outer PV
-   `Retain`. In addition, `pvc.go:66` sets an `OwnerReference` from the backing
-   PVC to the `CryptVolume`, so CR deletion cascades to the backing PVC.
+   `status.init`/`fsInit` (or wipe the optional `status` object), alter backing
+   IDs, or set `status.deleting = true` on another node's volume; once
+   `status.node` is clear, `controller.go:255-270` and `pvc.go:207-266`
+   reconcile `status.deleting`, check PVC identity/reclaim, delete the backing
+   PVC, and strip finalizers (`store.go:150-157`) regardless of outer PV
+   `Retain`. In addition, `pvc.go:68` sets an `OwnerReference` on the backing
+   PVC (not immediate GC while the CR finalizer holds, `store.go:95-103`, but
+   cascading once the finalizer is removed), and `checkPVC` (`pvc.go:80-95`)
+   requires that `OwnerReference`, so simply dropping it breaks every backing
+   PVC check.
    *Smallest fix:* enforce monotonic/immutable `status` identity and init fields
-   via CRD CEL rules, separate deletion intent from node-writable status, scope
-   node updates (via admission or a node-scoped API) to staging fields of
-   volumes assigned to that node (`status.node == node`), remove cascading
-   `OwnerReferences` on backing PVCs, and enforce `Retain` at both outer and
+   via CRD CEL rules (including forbidding removal of `status` and `spec`/
+   finalizer edits by nodes); keep deletion authorization controller-only outside
+   node-writable status; authorize node updates against authenticated node
+   identity and prior `status.node` assignment (since the DaemonSet shares one
+   ServiceAccount); replace `checkPVC`'s `OwnerReference` check with a protected
+   immutable CR-UID association verified from creation through first bind before
+   removing cascading `OwnerReferences`; and enforce `Retain` at both outer and
    backing layers with a separate disposal workflow.
-3. **Verify backing Cinder volume identity and fresh dynamic allocation**
+4. **Verify backing Cinder volume identity and fresh dynamic allocation**
    (`internal/driver/pvc.go:28-95, 114-186`, `helper_pod.go:86-105`,
    `helper.go:42-53, 62-86`, `node.go:40-58`).
    *What can go wrong:* `pvc.go` pins PVC/PV UIDs and checks driver/handle
    non-emptiness, but cannot verify that a pre-existing `Available` block PV is
    empty. `helper` mounts by claim name and `node` checks helper Pod UID and
    `major:minor` device numbers, which does not verify the actual Cinder volume
-   ID or rule out every stale/reused device number.
+   ID or rule out every stale/reused device number (and `cryptbridge-node`
+   cannot read PVs, nor does `ready.json` carry the Cinder handle).
    *Smallest fix:* restrict the backing class to fresh dynamic allocations (no
-   prebinding/import), confirm the block device's Cinder serial /
-   `/dev/disk/by-id` identity matches `pv.Spec.CSI.VolumeHandle` before any
-   destructive or open step, and fail closed on mismatch.
-4. **Harden active helper Pods and advertise attachment limits**
-   (`internal/driver/attach.go:134-150, 178-194`, `helper_pod.go:18-57`,
-   `node.go:181-183`).
+   prebinding/import), carry the controller-verified Cinder handle into
+   protected `CryptVolume` state, revalidate the block device's Cinder serial /
+   `/dev/disk/by-id` identity against that handle before any destructive or open
+   step (remembering a matching serial confirms identity only, never freshness),
+   and fail closed on missing, ambiguous, or stale identity.
+5. **Harden active helper Pods against loss and budget attachment limits**
+   (`internal/driver/attach.go:134-150, 178-194`, `helper_pod.go:18-76`,
+   `values.yaml:34-36`, `node.go:181-183`).
    *What can go wrong:* PDBs (`minAvailable: 1`) cannot stop involuntary
-   eviction, OOM kill, node loss, or direct deletion. When an active helper
-   disappears while `status.stage != ""`, `attach.go:139-143` refuses
-   replacement while backing block demand disappears beneath a live `dm-crypt`
-   mapper, causing I/O errors and possible corruption. Separately,
-   `NodeGetInfo` reports no attachment limit (`node.go:181-183`), so pods can be
-   scheduled onto a worker that has already hit its Cinder/Nova attachment cap.
-   *Smallest fix:* protect helpers with `Guaranteed` QoS, a high priority class,
-   and admission blocking non-controller helper deletes; advertise a configured
-   per-node attachment limit matching Cinder/Nova headroom; and treat any
-   unexpected helper loss as a fenced storage incident (`docs/recovery.md`).
-5. **Add audited key rotation, key-buffer hygiene, and attested builds**
-   (`internal/driver/device.go:26-45, 111-118, 150-165`, `charts/cryptbridge-csi/values.yaml:2-6`).
-   *What can go wrong:* editing the Secret breaks unlock (no dual-slot rotation),
-   Go `string` passphrases are not explicitly zeroed, and the upstream dev image
-   tag (`dev-774bd11`) cannot be traced to the published commit history.
-   *Smallest fix:* build from our own reviewed commit in CI and pin by attested
-   digest; zero mutable passphrase buffers where practical; and either implement
-   slot-tracked rotation (verify new slot before retiring old, reconcile crashes
-   mid-rotation, cover inactive and retained volumes) or document volume
-   recreation as the required rotation/compromise-recovery path.
+   eviction, OOM kill, node loss, or direct deletion. The helper container
+   already sets equal positive CPU and memory requests and limits
+   (`helper_pod.go:60-76`, `values.yaml:34-36`), so it already has `Guaranteed`
+   QoS, and a container restart alone need not lose the Pod; however, if the
+   Pod itself disappears while `status.helperUID != ""` and `status.stage != ""`,
+   `attach.go:139-143` refuses replacement while backing block demand vanishes
+   beneath a live `dm-crypt` mapper, risking I/O errors and corruption.
+   Separately, `NodeGetInfo` reports no attachment limit (`node.go:181-183`).
+   *Smallest fix:* keep the existing `Guaranteed` QoS; add a high priority class
+   and admission blocking non-controller helper deletes (with an explicit fenced
+   operator recovery path) to reduce loss frequency, plus alerting/fencing on
+   unexpected helper loss (`docs/recovery.md`); advertise a configured per-node
+   attachment limit while still budgeting unrelated direct Cinder consumers on
+   the same workers (a static wrapper limit cannot reserve Cinder slots against
+   them).
+6. **Attested builds, high-entropy credentials, and rotation path**
+   (`internal/driver/device.go:26-45, 111-118, 150-165`, `node.go:61-67`,
+   `charts/cryptbridge-csi/values.yaml:2-6`).
+   *What can go wrong:* the upstream dev image tag (`dev-774bd11`) cannot be
+   traced to the published commit history; `node.go:61-67` checks only that
+   `passphrase` is non-empty (so weak or unintended credentials can initialize a
+   volume on first mount, which the 512-bit volume key does not rescue); editing
+   the Secret breaks unlock (no rotation); and Go `string` passphrases are not
+   guaranteed erased.
+   *Smallest fix:* establish owned, CI-built, attested images from reviewed
+   source first (implement patches 1–4 before any format trial); enforce
+   generated high-entropy passphrases backed up and verified before admitting
+   writers; and adopt volume recreation with fresh credentials as the simpler
+   rotation/compromise-recovery path (mutable buffers cannot erase every CSI
+   gRPC string, and online rotation is not needed to qualify recreation).
 
 ## Threat model
 
@@ -159,9 +197,9 @@ snapshots, retired physical disks, other OpenStack tenants without the key).
 - **Active backend tampering and rollback:** LUKS2 `aes-xts-plain64` provides
   confidentiality only — no integrity authentication, freshness, or rollback
   detection (NIST SP 800-38E). `CryptVolume.spec.uuid` (checked in
-  `device.go:121-147`) rejects substituting a *different* TRE image under the
-  same passphrase, though the UUID itself is unauthenticated; same-volume
-  rollback and sector modification are not detected.
+  `device.go:121-147`) rejects an unmodified different-UUID image under the same
+  passphrase, though the UUID itself is unauthenticated; same-volume rollback
+  and sector modification are not detected.
 - **Metadata and side channels:** volume sizes, allocation timing, and I/O
   patterns remain visible to the storage backend.
 - **Live node, hypervisor, and control-plane adversaries:** host root or
@@ -183,19 +221,24 @@ All CryptBridge components run in `cryptbridge-system`, outside all four TRE
 namespaces (`tre` enforces `baseline` and warns/audits `restricted`; `tre-data`,
 `tre-airlock`, and `tre-run` enforce `restricted`).
 
-**Separate key namespace:** store passphrases in a **dedicated protected
-namespace** (for example `tre-storage-keys`), **not** in `cryptbridge-system`
-and **not** in workload namespaces. `cryptbridge-controller` holds `pods`
-create/update/delete RBAC in `cryptbridge-system` (`templates/rbac.yaml:53-54`),
-and pod creation conveys Secret access in that namespace.
+**Separate key namespace:** store high-entropy generated, pre-backed-up
+passphrases in a **dedicated protected namespace** (for example
+`tre-storage-keys`), **not** in `cryptbridge-system` and **not** in workload
+namespaces, and deny workload creation in `tre-storage-keys` (include Secret
+writers and anyone permitted to create pods in `tre-storage-keys` in key
+custody). `cryptbridge-controller` holds `pods` create/update/delete RBAC in
+`cryptbridge-system` (`templates/rbac.yaml:55-56`), and pod creation conveys
+Secret access in that namespace.
 
 **Who effectively holds keys and deletion power in the upstream source:**
 - **Kubelet on every scheduled worker node:** `templates/driver.yaml:20-30` sets
-  both `nodeStageSecretRef` and `nodeExpandSecretRef`; Kubernetes marks both
-  kubelet-visible, and `NodeAuthorizer` grants access along `pod -> PVC -> PV`
-  by claim `namespace/name` even without a UID match (so reserved and released
-  claim names must also be protected). A compromised worker root or node plugin
-  can retain the passphrase across unmounts.
+  both `node-stage-secret-*` and `node-expand-secret-*` StorageClass parameters,
+  which `external-provisioner` resolves onto each PV's `nodeStageSecretRef` and
+  `nodeExpandSecretRef`. Kubernetes marks both kubelet-visible, and
+  `NodeAuthorizer` grants access along `pod -> PVC -> PV` by claim
+  `namespace/name` even without a UID match (so reserved and released claim
+  names must also be protected). A compromised worker root or node plugin can
+  retain the passphrase across unmounts.
 - **Shared vs scoped Secrets:** one shared Secret exposes every TRE volume to
   any node mounting a single workspace. Scoping via `secretName` per namespace
   or per claim in `tre-storage-keys` reduces exposure only insofar as workloads
@@ -224,32 +267,75 @@ and pod creation conveys Secret access in that namespace.
 key per volume wrapped by the Secret passphrase. Rewrapping a keyslot changes
 only the passphrase — an old header backup plus old passphrase still unlocks
 newer ciphertext (`cryptsetup-luksheaderbackup(8)`). Compromise recovery
-therefore requires creating new volumes and copying data offline. Maintain an
-encrypted, independently recoverable off-cluster inventory of claim/PV/CR UIDs,
-Cinder handles, LUKS UUIDs, exact key generations, and protected matching LUKS2
-header backups; define retention/destruction for old headers and keys, and drill
-recovery on a clone with both a lost header and a lost cluster. Removing a
+therefore requires creating new volumes and copying data offline. Verify and
+back up the intended high-entropy passphrase generation before admitting any
+writer (`node.go:61-67` accepts any non-empty string). Maintain an encrypted,
+independently recoverable off-cluster inventory of claim/PV/CR UIDs, Cinder
+handles, LUKS UUIDs, exact key generations, and protected matching LUKS2 header
+backups; define retention/destruction for old headers and keys, never restore
+older `CryptVolume` CRs from a control-plane backup directly into automatic
+initialization (reconcile against the off-cluster inventory and recover via
+provider-side Cinder clones + verified copy to fresh encrypted volumes), and
+drill recovery on a clone with both a lost header and a lost cluster. Removing a
 Secret never revokes an active mount.
 
 ## Rollout plan: create anew on synthetic data
 
-Because the current TRE deployment holds only synthetic test data
-(`dataClassification: synthetic-and-open-only`), the primary plan is **clean
-recreation on a fresh encrypted deployment** after owner acceptance that
-existing synthetic records are discarded:
+The `dataClassification: synthetic-and-open-only` setting is only a stamp
+(`docs/tre-hub.md:361-362`, `charts/tre/templates/_guards.tpl:364-366, 399-402`)
+and **does not prove that every existing volume may be discarded**:
+- `tre-postgres-audit` holds researcher-typed SQL statements and values
+  (`docs/tre-hub.md:326-332`).
+- `claim-<user>` researcher workspaces persist after a user is removed from
+  `allowedUsers` until explicitly deleted (`docs/tre-hub.md:660-661`).
+- `airlock-postgres-data` and `airlock-backup` hold export records, audit
+  evidence, decisions, deliveries, and dumps that the airlock contract requires
+  keeping (`docs/tre-airlock.md:1933`: "Keeping records — nothing is deleted";
+  `docs/tre-airlock.md:2055-2071`: `Turn off` preserves both volumes with
+  `Prune=false,Delete=false` and drops only pending submissions).
 
-1. Deploy the patched, locally built CryptBridge derivative in a dedicated
-   namespace (`cryptbridge-system`) with keys in `tre-storage-keys`, `Retain`
-   at both outer and backing layers, and TRE-only admission on `tre-luks`.
-2. Verify all Magnum/Cinder qualification tests below on a disposable cluster
-   first.
-3. Drain and turn off the airlock (`docs/tre-airlock.md`, "Turn off"), pause
-   ArgoCD auto-sync on `tre`, stop TRE workloads, remove old synthetic PVCs
-   (retaining or disposing of old Cinder volumes per provider policy), switch
-   `tre.storageClassName: tre-luks`, and bring up fresh volumes following
-   `docs/tre-hub.md` and `docs/tre-airlock.md` ("Turn on": `drain: true`, seal
-   data generation, complete a verified `airlock-backup` Job, then
-   `drain: false`).
+Clean recreation is therefore the primary rollout plan **only after** the
+disposable Magnum/Cinder qualification succeeds (touching no existing `standard`
+disk) **and** the owner freezes writes, inventories all existing claims
+(including inactive workspaces and disabled airlock volumes), and records an
+**explicit per-volume discard decision for every claim**:
+
+| Claim | What may be in it | Contract retention note & required owner check |
+|---|---|---|
+| `tre-postgres-data` | Loaded CDM/vocabularies, WAL, shared catalogs | Confirm only replaceable synthetic/fixture data; OK to destroy or must preserve |
+| `tre-postgres-audit` | Full SQL logs with researcher-typed values (`docs/tre-hub.md:326-332`) | Audit trail; archive off-cluster or explicitly approve discard |
+| `tre-postgres-temp` | Ephemeral spill files and `pg_notify` queue | Recreated empty at Postgres start; confirm safe after shutdown |
+| `claim-<user>` (all active & inactive) | Researcher files and code (`docs/tre-hub.md:660-661`) | Persists after access removal; inventory every claim and confirm discard or export |
+| `hub-db-dir` | TRE JupyterHub SQLite accounts, sessions, tokens | Confirm state may be recreated from config |
+| `airlock-postgres-data` | Export records, evidence, decisions, deliveries (`docs/tre-airlock.md:1933, 2055-2071`) | Contract keeps records ("nothing is deleted"); explicitly approve discard or preserve |
+| `airlock-backup` | Hourly `pg_dump` archives of airlock records (`docs/tre-airlock.md:2055-2071`) | Contract keeps backups on `Turn off`; explicitly approve discard or preserve |
+
+If there is any doubt about any volume, **block and use the preserving
+migration path below**. An existing PV with `reclaimPolicy: Delete` deletes its
+underlying Cinder volume as soon as its PVC is removed — neither ArgoCD's
+`Prune=false,Delete=false` nor the new `tre-luks` class's `Retain` protects it;
+set and verify `Retain` on every source PV first for anything to keep or decide
+later.
+
+Steps once the disposable qualification passes and every discarded volume is
+approved:
+
+1. Deploy the patched, locally built CryptBridge derivative on a **disposable**
+   cluster first and pass the qualification checklist below. Only after that,
+   deploy it to the target cluster in `cryptbridge-system` with keys in
+   `tre-storage-keys`, `Retain` at both outer and backing layers, and TRE-only
+   admission on `tre-luks`.
+2. Freeze writes, inventory all existing claims/PVs (recording original UIDs,
+   Cinder handles, and each PV's actual reclaim policy), and set `Retain` on
+   any source PV that must not be deleted immediately.
+3. Drain and turn off the airlock (`docs/tre-airlock.md:2033-2071`, noting
+   `Turn off` drops pending submissions), pause ArgoCD auto-sync on `tre` and
+   confirm sync is idle, stop all TRE workloads cleanly, verify unmount/detach,
+   and delete only the approved PVCs.
+4. Switch `tre.storageClassName: tre-luks`, re-enable sync, and bring up fresh
+   volumes following `docs/tre-hub.md` and `docs/tre-airlock.md` ("Turn on":
+   `drain: true`, seal data generation, complete a verified `airlock-backup`
+   Job, then `drain: false`).
 
 ### Appendix: preserving migration (unrehearsed)
 
@@ -306,13 +392,16 @@ proof inside a disposable single-container k3s cluster (`rancher/k3s:v1.37.4-k3s
 in Docker layered over loop-backed `hostpath.csi.k8s.io` block volumes, using
 the published CryptBridge image referenced by commit
 `c0b3e12c2359f05d762b8b294258a3405a2f235e` (`dev-774bd11@sha256:32cb0dbc...`,
-tag absent from published git history) and hand-written manifests matching its
-chart. It requires a privileged Docker container and loaded kernel `dm_crypt`,
-has no plaintext fallback, and is not wired into CI. Unused k3s add-ons
-(`traefik`, `servicelb`, `metrics-server`, `local-storage`, `coredns`,
-`helm-controller`) are disabled and `--pause-image` is digest-pinned; the script
-inventories every running container in the cluster and asserts `@sha256:` on
-all of them.
+tag absent from published git history) and a hand-written subset of its Helm
+chart (omitting controller/node selectors, tolerations, driver probes, resource
+limits, and the CRD `keep` annotation, and setting helper CPU to `50m`). It
+requires a privileged Docker container and loaded kernel `dm_crypt`, has no
+plaintext fallback, and is not wired into CI. Unused k3s add-ons (`traefik`,
+`servicelb`, `metrics-server`, `local-storage`, `coredns`, `helm-controller`)
+are disabled and `--pause-image` is pinned as a launch flag; Pod specs are
+checked for `@sha256:` at driver startup (13 container refs) and while `writer`
+and helper are active (15 container refs; runtime image IDs and sandboxes are
+not queried separately).
 
 **Not tested here:** OpenStack Cinder, OpenStack Magnum, multi-node
 failover/fencing, and volume expansion (`hostpathplugin` updates metadata and
@@ -320,9 +409,10 @@ persists `state.json` without growing the underlying block device; the script
 does not execute a resize step).
 
 **Observed live with real `dm-crypt` on this host (`dm_crypt` loaded):**
-- k3s cluster started with add-ons disabled and pause image pinned; parsed
-  `CSINode` JSON confirmed `hostpath.csi.k8s.io` and `cryptbridge.csi.local`
-  registered; all 13 running cluster containers carried `@sha256:` digests.
+- k3s cluster started with add-ons disabled and `--pause-image` launch flag
+  pinned; parsed `CSINode` JSON confirmed `hostpath.csi.k8s.io` and
+  `cryptbridge.csi.local` registered; all 13 initial driver Pod-spec container
+  refs (and 15 while `writer` + helper were active) carried `@sha256:` digests.
 - Dynamic provisioning of `tre-data/tre-proof-data` (`restricted` PSS) with
   `Retain` at both layers and the encryption Secret in separate namespace
   `tre-storage-keys`; verified outer/backing PV drivers, backing Block PVC/PV
@@ -332,32 +422,41 @@ does not execute a resize step).
   from `writer`'s `/proc/self/mountinfo` device `major:minor` to
   `/dev/mapper/<cb-id>` (`LUKS2`, `aes-xts-plain64`, 512-bit, `dm/uuid`
   matching `CryptVolume.spec.uuid`) to slave loop `major:minor` to helper
-  export device (tokenless helper pod + attached backing `VolumeAttachment`) to
-  the exact 80 MiB backing file.
-- Isolation verified: volumeless bystander pods in `tre-data` and `other-ns`
-  lacked `/data/marker.txt` and `/dev/mapper/<cb-id>`; `kubectl auth can-i get
-  secret/tre-luks-key -n tre-storage-keys` returned `no` for all 5 tested
-  service accounts (both workload defaults, controller, node, helper); a pod in
-  `other-ns` could not mount `tre-data/tre-proof-data`.
-- Full detach confirmed (backing `VolumeAttachment`, helper pod, and kernel
-  `dmsetup info <cb-id>` all gone); exact 80 MiB backing file started with
-  `LUKS\xba\xbe`, passed `cryptsetup luksDump` matching UUID/cipher/offset, and
-  contained zero occurrences of the marker across all raw bytes.
-- Wrong passphrase (`FailedMount: cannot unlock`) and missing Secret
-  (`FailedMount` naming `tre-luks-key` `not found`) both verified via parsed
-  Pod-UID events with `Pending`, zero started containers, and full detach
-  between attempts; restoring the right key recovered the exact marker.
+  export device (helper Pod UID + backing claim matched CR, `automount=false`,
+  attached backing `VolumeAttachment`) to exact loop backing path
+  `/csi-data-dir/<handle>` matched by device, inode, and 80 MiB size to the
+  host backing file.
+- Observed isolation checks: volumeless pods in `tre-data` and `other-ns`
+  lacked `/data/marker.txt` and `/dev/mapper/<cb-id>`; direct `kubectl auth
+  can-i get secret/tre-luks-key -n tre-storage-keys` returned `no` for all 5
+  tested service accounts (both workload defaults, controller, node, helper); a
+  pod in `other-ns` failed scheduling due to missing local claim
+  `tre-proof-data`.
+- Full detach confirmed (CR cleared, helper pod and both outer and backing
+  `VolumeAttachment` absent, exit-0 `dmsetup ls` without `<cb-id>`); the same
+  80 MiB backing file (verified identical device/inode) started with
+  `LUKS\xba\xbe`, parsed via `cryptsetup luksDump --dump-json-metadata` and
+  `luksUUID` (matching UUID, single segment at offset `16777216`,
+  `aes-xts-plain64`, 512-bit keyslot), and contained zero occurrences of the
+  marker across all raw bytes.
+- Wrong-passphrase input (`FailedMount: cannot unlock`) and missing Secret
+  (`FailedMount` naming `tre-luks-key` + `not found`) both observed via parsed
+  Pod-UID events, sampled `Pending` with 0 restarts/starts before delete, and
+  detached between attempts; restoring the right key recovered the exact marker.
 - After zeroing the first 4 MiB of the detached backing file while
   `status.init=ready`, CryptBridge emitted Pod-UID `FailedMount` containing
-  `LUKS initialization is incomplete; refusing to reformat` (`Pending`, zero
-  starts), and SHA-256 of both the full damaged file and its payload area
-  (`[16 MiB:]`) was byte-for-byte identical before and after.
-- Outer PVC deletion under `Retain` left outer PV `Released` and backing PVC
-  intact; fixture PVs were then deleted cleanly, k3s was torn down, and manual
-  offline recovery of an intact copy with `losetup`, `cryptsetup open`, and
-  `mount -o ro` (no Kubernetes, no CryptBridge) read the exact marker.
-- Host `losetup` and `dmsetup` inventory delta matched baseline with zero leaks
-  before forced cleanup.
+  `LUKS initialization is incomplete; refusing to reformat` (sampled `Pending`,
+  `status.init=ready`), and SHA-256 of both the full damaged file and its
+  payload area (`[16 MiB:]`) was identical before and after (LUKS header check
+  only; filesystem probe disagreement is covered by patch #1).
+- Outer PVC deletion under `Retain` left outer PV `Released` and the original
+  backing PVC `Bound` and non-deleting (same UID); patching both PVs to `Delete`
+  removed CR, backing PVC, outer PV, and backing PV (verified via exit-0
+  `--ignore-not-found` empty output) and the hostpath backing file. After
+  confirmed k3s removal, manual `cryptsetup open` + `mount -o ro` on the intact
+  copy (no Kubernetes, no CryptBridge) read the exact marker.
+- Enclosing `finally` verified host `losetup`/`dmsetup` deltas against baseline
+  before forced cleanup and after teardown (zero run-owned leaks observed).
 
 ## Required tests on Magnum and Cinder
 
@@ -367,7 +466,7 @@ OpenStack Magnum** (6 worker nodes) with **OpenStack Cinder CSI**
 `WaitForFirstConsumer` and allows expansion**.
 
 - Kubernetes v1.37.1 satisfies CryptBridge's `>=1.36.0-0` chart check.
-- **Every existing Cinder class fails `controller.go:75`**, which requires
+- **Every existing Cinder class fails `controller.go:79-84`**, which requires
   `Immediate` binding. Create a dedicated, non-default, expandable,
   `Immediate`-binding Cinder `StorageClass` over the working `standard` volume
   type (never reuse or prebind existing `standard` volumes). Because `Immediate`
@@ -409,12 +508,14 @@ Qualification checklist on the patched, attested build before sensitive data:
    interruption at each boundary.
 5. **Fault injection & isolation (disposable cluster for destructive items):**
    disagreeing `blkid` probes (zero `mkfs` after init), stale helper/epoch,
-   wrong device/UUID, lost CR state, concurrent first use, failed writes, crash
-   between durable transitions, helper loss, fenced node loss (`docs/recovery.md`),
-   both reclaim policies on disposable media, role and same-namespace RWO access
-   denials, TRE-only admission/binding denials, and rotation interruption.
+   wrong device/UUID, stale (restored) and missing CR state, concurrent first
+   use, failed writes, crash between durable transitions, helper loss, fenced
+   node loss (`docs/recovery.md`), both reclaim policies on disposable media,
+   role and same-namespace RWO access denials, TRE-only admission/binding
+   denials, and rotation interruption.
 6. **Existing TRE release gates:** keep the separate real-data PR and every gate
-   in `charts/tre/templates/_guards.tpl:399-402` and
+   in `charts/tre/templates/_guards.tpl:399-402`,
    `docs/tre-airlock.md:1909-1933` (linked live results, encrypted inter-node
-   traffic, dedicated IdP, off-cluster encrypted backups/restore, core/log
-   restrictions, and written custodian acceptance).
+   traffic, dedicated IdP, off-cluster backup copy and restore, written
+   custodian acceptance), and `docs/tre-hub.md:458-468` (core/log controls),
+   plus encryption of off-cluster backup copies.
