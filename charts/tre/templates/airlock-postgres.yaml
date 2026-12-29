@@ -114,7 +114,12 @@ spec:
   usages: [server auth]
   commonName: airlock-postgres.tre-airlock.svc.cluster.local
   dnsNames: [airlock-postgres.tre-airlock.svc.cluster.local]
-{{- /* No sync wave on the claims, as for the TRE's database. */}}
+{{- /* airlock-postgres-data stays in wave 0 beside its StatefulSet, because ArgoCD waits for a
+wave to be healthy and a WaitForFirstConsumer claim binds only when a pod mounts it.
+airlock-backup is mounted only by the CronJob, so it stays Pending until a backup runs; putting
+both in wave 1 (the last wave, beside the page's Ingress, Certificate and Issuer) keeps wave 0
+from waiting on a backup, and keeps wave 1 as the last wave so the sync does not wait on them
+or on the Ingress and Certificate either. */}}
 {{- range $name, $size := dict "airlock-postgres-data" .Values.airlock.dataSize "airlock-backup" .Values.airlock.backupSize }}
 ---
 apiVersion: v1
@@ -126,6 +131,9 @@ metadata:
     {{- include "tre.labels" $ | nindent 4 }}
   annotations:
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    {{- if eq $name "airlock-backup" }}
+    argocd.argoproj.io/sync-wave: "1"
+    {{- end }}
 spec:
   accessModes: [ReadWriteOnce]
   storageClassName: {{ $.Values.storageClassName | quote }}
@@ -262,6 +270,7 @@ metadata:
   labels:
     app: airlock-backup
     {{- include "tre.labels" . | nindent 4 }}
+  annotations: { argocd.argoproj.io/sync-wave: "1" }
 spec:
   schedule: "0 * * * *"
   concurrencyPolicy: Forbid

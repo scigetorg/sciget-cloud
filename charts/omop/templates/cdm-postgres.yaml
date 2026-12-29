@@ -26,7 +26,7 @@
 {{- $allowReaderResults := default false $cdm.allowReaderResults -}}
 {{- $allowScratchWrite := default false $cdm.allowReaderScratchWrite -}}
 {{- $allowD2e := default false $cdm.allowData2Evidence -}}
-{{- $allowAres := or (default false $cdm.allowAresReporter) (default false ((.Values.ares).indexerJob).enabled) -}}
+{{- $allowAres := or (default false $cdm.allowAresReporter) (default false ((.Values.ares).indexerJob).enabled) (and (default false (.Values.shiny).enabled) (default false ((.Values.shiny).resultsJob).enabled)) -}}
 {{- $allowShiny := and (default false (.Values.shiny).enabled) (default false (.Values.shiny).connectResultsDb) -}}
 apiVersion: v1
 kind: ConfigMap

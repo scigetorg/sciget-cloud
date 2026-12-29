@@ -280,8 +280,8 @@ class Restore:
     AIRLOCK = "-n", "tre-airlock"
     SERVERS = "deployment/airlock-controller", "deployment/airlock-web"
 
-    def __init__(self, k3s, manifests):
-        self.k3s = k3s
+    def __init__(self, k3s, manifests, after_step_1=lambda: None):
+        self.k3s, self.after_step_1 = k3s, after_step_1
         [self.image] = {m["spec"]["template"]["spec"]["containers"][0]["image"] for m in manifests if (m["kind"], m["metadata"]["name"]) == ("StatefulSet", "airlock-postgres")}
 
     def ask(self, *args, seconds=60, **more):
@@ -310,6 +310,7 @@ class Restore:
             return jobs and len(ended) == len(jobs) and not self.ask("get", "pods", "-l", "app=airlock-backup", "--field-selector=status.phase!=Succeeded,status.phase!=Failed", "-o", "name").strip()
 
         self.k3s.until("every Job of the backup has ended", no_backup_runs, seconds=150)
+        self.after_step_1()
         self.ask("scale", "--replicas=0", "statefulset/airlock-postgres")
         self.is_gone("airlock-postgres")
         volumes = {"data": "airlock-postgres-data", "backup": "airlock-backup"}
@@ -780,7 +781,36 @@ def the_live_tests(there, session_image):
     """As live_check.py runs them. An operator syncs when it says so."""
     others = {m["kind"]: None for m in there.manifests}
     expect("there is something to turn off", {"Role", "Deployment", "PodTemplate"} <= others.keys())
-    draining, off, restore = rendered(session_image, drain=True), rendered(session_image, enabled=False), Restore(there.k3s, there.manifests)
+    # Let check_restore observe the old database once after step 1 has stopped backups before step 2 stops Postgres, as a human operator naturally does.
+    step1_done, notes_captured, watch_stage = threading.Event(), threading.Event(), {"n": 0}
+    orig_stopped, orig_notes, orig_cluster = there.airlock.backup_stopped, there.airlock.backup_notes, there.airlock.records_cluster
+
+    def watch_stopped():
+        watch_stage["n"] = 0
+        found = orig_stopped()
+        if step1_done.is_set() and found is not None:
+            watch_stage["n"] = 1
+        return found
+
+    def watch_notes():
+        found = orig_notes()
+        if watch_stage["n"] == 1:
+            watch_stage["n"] = 2
+        return found
+
+    def watch_cluster():
+        found = orig_cluster()
+        if watch_stage["n"] == 2:
+            watch_stage["n"] = 0
+            notes_captured.set()
+        return found
+
+    def after_step_1():
+        step1_done.set()
+        expect("the live tests read the final backup notes after step 1", notes_captured.wait(60))
+
+    there.airlock.backup_stopped, there.airlock.backup_notes, there.airlock.records_cluster = watch_stopped, watch_notes, watch_cluster
+    draining, off, restore = rendered(session_image, drain=True), rendered(session_image, enabled=False), Restore(there.k3s, there.manifests, after_step_1)
     kept = {(m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]) for m in off}
     syncs, running = [
         lambda: start(there.k3s, draining),
@@ -838,10 +868,13 @@ def the_live_tests(there, session_image):
         expect("the three people are logged in on the page", people.check_logins(report, there.airlock), safe.Plain(report.failures))
         live_airlock.still_ready(report, there.airlock, sessions)
         # What stops them is among the failures.
-        with contextlib.suppress(live_check.Unsafe):
-            live_airlock.check_airlock(report, there.airlock, sessions, HOST, turn_off=True, people=people, restore=True)
-        for each in running:
-            each.result()
+        try:
+            with contextlib.suppress(live_check.Unsafe):
+                live_airlock.check_airlock(report, there.airlock, sessions, HOST, turn_off=True, people=people, restore=True)
+            for each in running:
+                each.result()
+        finally:
+            there.airlock.backup_stopped, there.airlock.backup_notes, there.airlock.records_cluster = orig_stopped, orig_notes, orig_cluster
     there.keep_page_log()
     there.keep_log()
     # Keep the credentials that the live suite adds apart from the original database/session logins.

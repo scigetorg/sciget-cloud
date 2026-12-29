@@ -988,6 +988,366 @@ class LivePageTest(whole.Base):
             self.assertEqual(([run["what"] for run in airlock.exports.values() if airlock.window_until(run)], airlock.is_suspended), (["CONSTANTS"], is_suspended))
             self.assertEqual(whole.BY_HAND + live_airlock.IN_RESTORE in lines, is_suspended)
 
+    def test_an_older_dump_after_an_hourly_backup_is_not_accepted(self):
+        """An hourly backup finishes between the test's snapshot and the backup it asked for. Restoring the older one must not pass."""
+        check_name = "they are from a backup that was made now"
+
+        def hourly_then_restore(*, restores_older, seen_stopped=True, still_active=False):
+            def change(airlock):
+                real = airlock.restore
+
+                def restore(text):
+                    if text != live_airlock.RESTORE:
+                        return real(text)
+                    airlock.restores.append("restored")
+                    # Hourly backup finishes after check_restore's snapshot, then the requested backup finishes too.
+                    airlock.make_backup()
+                    older = list(airlock.backups[:-1])
+                    airlock.make_backup()
+                    newer = list(airlock.backups[:-1])
+                    chosen = older if restores_older else newer
+                    airlock.is_suspended = True
+                    if not seen_stopped:
+                        # The old database was replaced before the script polled after the backup jobs stopped.
+                        airlock.backups, airlock.cluster_id, airlock.is_restored = chosen, f"cluster-{airlock.records_generation + 1}", True
+                    else:
+                        airlock.backup_active = still_active
+                        airlock.restore_at, airlock.restoring_backups = airlock.cluster.clock + 6, chosen
+
+                airlock.restore = restore
+
+            return change
+
+        # With the final notes observed after backup jobs stop: the older dump fails, the newer passes.
+        status, lines, _ = self.check(hourly_then_restore(restores_older=True, seen_stopped=True), "--restore")
+        self.assertEqual(status, 1)
+        self.assertIn(check_name, named(lines, "FAIL "))
+
+        status, lines, _ = self.check(hourly_then_restore(restores_older=False, seen_stopped=True), "--restore")
+        self.assertEqual(but_for_the_options(status, lines), 0)
+        self.assertIn(check_name, named(lines, "ok   "))
+
+        # If the old database stops before the script sees backup jobs stopped, the older dump cannot pass: it is NOT SHOWN.
+        status, lines, _ = self.check(hourly_then_restore(restores_older=True, seen_stopped=False), "--restore")
+        self.assertEqual(status, 1)
+        self.assertNotIn(check_name, named(lines, "ok   "))
+        self.assertTrue(any(line.startswith("NOT SHOWN") and check_name in line for line in lines), lines[-12:])
+
+        # If backup jobs stay active while polling, the script already saw both notes on the old cluster, so the older dump fails.
+        status, lines, _ = self.check(hourly_then_restore(restores_older=True, seen_stopped=True, still_active=True), "--restore")
+        self.assertEqual(status, 1)
+        self.assertIn(check_name, named(lines, "FAIL "))
+
+        # Even when restoring the newer dump, if a backup job was still active when last polled, identity is NOT SHOWN.
+        status, lines, _ = self.check(hourly_then_restore(restores_older=False, seen_stopped=True, still_active=True), "--restore")
+        self.assertEqual(status, 1)
+        self.assertNotIn(check_name, named(lines, "ok   "))
+        self.assertTrue(any(line.startswith("NOT SHOWN") and check_name in line for line in lines), lines[-12:])
+
+    def test_a_captured_backup_snapshot_is_discarded_when_activity_resumes_and_the_read_fails(self):
+        """Poll 1 captures final notes after backup A; poll 2 sees activity (backup B) or fails in backup_stopped/backup_notes/records_cluster before A is restored."""
+        check_name = "they are from a backup that was made now"
+        for failing_read in ("backup_stopped", "backup_notes", "records_cluster"):
+            with self.subTest(failing_read=failing_read):
+                def change(airlock, failing_read=failing_read):
+                    real_restore = airlock.restore
+                    real_stopped, real_notes, real_cluster = airlock.backup_stopped, airlock.backup_notes, airlock.records_cluster
+                    state = {"stage": "before", "older": None}
+
+                    def restore(text):
+                        if text != live_airlock.RESTORE:
+                            return real_restore(text)
+                        airlock.restores.append("restored")
+                        airlock.make_backup()  # Backup A; its dump holds only the notes from before the test.
+                        state["older"] = list(airlock.backups[:-1])
+                        airlock.is_suspended = True
+                        state["stage"] = "poll1"
+
+                    def replace_with_older():
+                        state["stage"] = "replaced"
+                        airlock.make_backup()  # Backup B finishes before the old DB stops, then older dump A is restored.
+                        airlock.backups, airlock.cluster_id, airlock.is_restored = state["older"], f"cluster-{airlock.records_generation + 1}", True
+
+                    def backup_stopped():
+                        if state["stage"] == "poll1":
+                            state["stage"] = "poll1_read"
+                            return real_stopped()
+                        if state["stage"] == "poll2":
+                            if failing_read == "backup_stopped":
+                                replace_with_older()
+                                raise whole.Lost("no answer")
+                            state["stage"] = "poll2_fail"
+                            return None
+                        return real_stopped()
+
+                    def backup_notes():
+                        if state["stage"] == "poll2_fail" and failing_read == "backup_notes":
+                            replace_with_older()
+                            raise whole.Lost("no answer")
+                        return real_notes()
+
+                    def records_cluster():
+                        if state["stage"] == "poll1_read":
+                            state["stage"] = "poll2"
+                        elif state["stage"] == "poll2_fail" and failing_read == "records_cluster":
+                            replace_with_older()
+                            raise whole.Lost("no answer")
+                        return real_cluster()
+
+                    airlock.restore, airlock.backup_stopped = restore, backup_stopped
+                    airlock.backup_notes, airlock.records_cluster = backup_notes, records_cluster
+
+                status, lines, _ = self.check(change, "--restore")
+                self.assertEqual(status, 1)
+                self.assertNotIn(check_name, named(lines, "ok   "))
+                self.assertTrue(any(line.startswith(("NOT SHOWN", "FAIL ")) and check_name in line for line in lines), lines[-12:])
+
+    def test_a_delayed_backup_job_during_downtime_invalidates_the_snapshot(self):
+        """(a) Delayed Job B appears after poll 1 and the next read fails until A is restored -> NOT SHOWN; (b) ordinary downtime with unchanged Jobs -> ok."""
+        check_name = "they are from a backup that was made now"
+
+        def scenario(*, delayed_job, failing_read, unreadable_jobs=False):
+            def change(airlock):
+                real_restore = airlock.restore
+                real_gen, real_cluster, real_jobs = airlock.generation, airlock.records_cluster, airlock.backup_jobs
+                state = {"stage": "before", "older": None, "failures": 0}
+
+                def restore(text):
+                    if text != live_airlock.RESTORE:
+                        return real_restore(text)
+                    airlock.restores.append("restored")
+                    airlock.make_backup()  # Backup A; its dump holds only the notes from before the test.
+                    state["older"] = list(airlock.backups[:-1])
+                    airlock.is_suspended = True
+                    state["stage"] = "poll1"
+
+                def finish_replacement():
+                    state["stage"] = "replaced"
+                    if delayed_job:
+                        airlock.make_backup()  # Delayed hourly Job B completes before the old DB stops.
+                    airlock.backups, airlock.cluster_id, airlock.is_restored = state["older"], f"cluster-{airlock.records_generation + 1}", True
+
+                def generation():
+                    if state["stage"] == "poll2" and failing_read == "generation":
+                        state["failures"] += 1
+                        if state["failures"] >= 2:
+                            finish_replacement()
+                        raise whole.Lost("database down")
+                    return real_gen()
+
+                def records_cluster():
+                    if state["stage"] == "poll1":
+                        state["stage"] = "poll1_second"
+                    elif state["stage"] == "poll1_second":
+                        state["stage"] = "poll2"
+                    elif state["stage"] == "poll2" and failing_read == "records_cluster":
+                        state["failures"] += 1
+                        if state["failures"] >= 2:
+                            finish_replacement()
+                        raise whole.Lost("database down")
+                    return real_cluster()
+
+                def backup_jobs():
+                    if state["stage"] == "replaced" and unreadable_jobs:
+                        raise whole.Lost("cannot list backup jobs")
+                    return real_jobs()
+
+                airlock.restore, airlock.generation = restore, generation
+                airlock.records_cluster, airlock.backup_jobs = records_cluster, backup_jobs
+
+            return change
+
+        # (a) Delayed Job B appears while generation() or the first records_cluster() fails until A is restored: must be NOT SHOWN (not ok, not FAIL).
+        for failing_read in ("generation", "records_cluster"):
+            with self.subTest("delayed job", failing_read=failing_read):
+                status, lines, _ = self.check(scenario(delayed_job=True, failing_read=failing_read), "--restore")
+                self.assertEqual((status, named(lines, "FAIL ")), (1, []))
+                self.assertNotIn(check_name, named(lines, "ok   "))
+                self.assertTrue(any(line.startswith("NOT SHOWN") and check_name in line for line in lines), lines[-12:])
+
+        # (a') Unreadable Job inventory after replacement: also NOT SHOWN (not ok, not FAIL).
+        with self.subTest("unreadable jobs after replacement"):
+            status, lines, _ = self.check(scenario(delayed_job=False, failing_read="generation", unreadable_jobs=True), "--restore")
+            self.assertEqual((status, named(lines, "FAIL ")), (1, []))
+            self.assertNotIn(check_name, named(lines, "ok   "))
+            self.assertTrue(any(line.startswith("NOT SHOWN") and check_name in line for line in lines), lines[-12:])
+
+        # (b) Ordinary database downtime with unchanged backup Jobs: still ok.
+        for failing_read in ("generation", "records_cluster"):
+            with self.subTest("ordinary downtime", failing_read=failing_read):
+                status, lines, _ = self.check(scenario(delayed_job=False, failing_read=failing_read), "--restore")
+                self.assertEqual(but_for_the_options(status, lines), 0)
+                self.assertIn(check_name, named(lines, "ok   "))
+
+    def test_snapshot_survives_db_shutdown_mid_poll_and_old_job_cleanup(self):
+        """A valid snapshot is not wiped when Postgres stops after backup_stopped() confirms no new Jobs, nor when an already-finished Job disappears before recheck."""
+        check_name = "they are from a backup that was made now"
+
+        # (a) DB shuts down during poll 2's backup_notes() or second records_cluster() while backup_stopped() still confirms no new Job: still ok.
+        for failing_read in ("backup_notes", "records_cluster"):
+            with self.subTest("shutdown mid-poll", failing_read=failing_read):
+                def change(airlock, failing_read=failing_read):
+                    real_restore = airlock.restore
+                    real_notes, real_cluster = airlock.backup_notes, airlock.records_cluster
+                    state = {"stage": "before", "newest": None}
+
+                    def restore(text):
+                        if text != live_airlock.RESTORE:
+                            return real_restore(text)
+                        airlock.restores.append("restored")
+                        airlock.make_backup()
+                        state["newest"] = list(airlock.backups[:-1])
+                        airlock.is_suspended = True
+                        state["stage"] = "poll1"
+
+                    def replace():
+                        state["stage"] = "replaced"
+                        airlock.backups, airlock.cluster_id, airlock.is_restored = state["newest"], f"cluster-{airlock.records_generation + 1}", True
+
+                    def backup_notes():
+                        if state["stage"] == "poll2_after_first_cluster":
+                            if failing_read == "backup_notes":
+                                replace()
+                                raise whole.Lost("postgres stopped")
+                            state["stage"] = "poll2_after_notes"
+                        return real_notes()
+
+                    def records_cluster():
+                        if state["stage"] == "poll1":
+                            state["stage"] = "poll1_second"
+                        elif state["stage"] == "poll1_second":
+                            state["stage"] = "poll2"
+                        elif state["stage"] == "poll2":
+                            state["stage"] = "poll2_after_first_cluster"
+                        elif state["stage"] == "poll2_after_notes" and failing_read == "records_cluster":
+                            replace()
+                            raise whole.Lost("postgres stopped")
+                        return real_cluster()
+
+                    airlock.restore, airlock.backup_notes, airlock.records_cluster = restore, backup_notes, records_cluster
+
+                status, lines, _ = self.check(change, "--restore")
+                self.assertEqual(but_for_the_options(status, lines), 0)
+                self.assertIn(check_name, named(lines, "ok   "))
+
+        # (b) An already-finished Job UID disappearing between capture and recheck still passes; a new UID replacing it still gives NOT SHOWN.
+        for new_job in (False, True):
+            with self.subTest("old job removed", new_job=new_job):
+                def change(airlock, new_job=new_job):
+                    real_restore = airlock.restore
+                    real_gen, real_cluster = airlock.generation, airlock.records_cluster
+                    state = {"stage": "before", "newest": None, "old_uid": None}
+
+                    def restore(text):
+                        if text != live_airlock.RESTORE:
+                            return real_restore(text)
+                        airlock.restores.append("restored")
+                        airlock.make_backup()
+                        state["old_uid"] = next(iter(airlock.backup_job_ids))
+                        airlock.make_backup()
+                        state["newest"] = list(airlock.backups[:-1])
+                        airlock.is_suspended = True
+                        state["stage"] = "poll1"
+
+                    def generation():
+                        if state["stage"] == "poll2":
+                            state["stage"] = "replaced"
+                            airlock.backup_job_ids.discard(state["old_uid"])
+                            if new_job:
+                                airlock.make_backup()
+                            airlock.backups, airlock.cluster_id, airlock.is_restored = state["newest"], f"cluster-{airlock.records_generation + 1}", True
+                            raise whole.Lost("database down")
+                        return real_gen()
+
+                    def records_cluster():
+                        if state["stage"] == "poll1":
+                            state["stage"] = "poll1_second"
+                        elif state["stage"] == "poll1_second":
+                            state["stage"] = "poll2"
+                        return real_cluster()
+
+                    airlock.restore, airlock.generation, airlock.records_cluster = restore, generation, records_cluster
+
+                status, lines, _ = self.check(change, "--restore")
+                if new_job:
+                    self.assertEqual((status, named(lines, "FAIL ")), (1, []))
+                    self.assertNotIn(check_name, named(lines, "ok   "))
+                    self.assertTrue(any(line.startswith("NOT SHOWN") and check_name in line for line in lines), lines[-12:])
+                else:
+                    self.assertEqual(but_for_the_options(status, lines), 0)
+                    self.assertIn(check_name, named(lines, "ok   "))
+
+    def test_a_delivery_verdict_of_an_interrupted_probe_is_not_lost(self):
+        """A probe prints `delivered` and loses its connection during ROLLBACK; a retry would get a refusal. The printed verdict must count."""
+        cases = (
+            ("would_deliver", "restored", (2, "delivered\n", "connection lost"), (0, "airlock: these are restored records, call airlock.recover first\n", ""),
+             "no delivery before airlock.recover was called"),
+            ("would_deliver", "recovered", (2, "delivered\n", "connection lost"), (0, "airlock: this export is void\n", ""),
+             "no delivery of the old approval before a new backup"),
+            ("would_deliver_anew", "recovered", (2, "delivered\n", "connection lost"), (0, "airlock: no recent backup\n", ""),
+             "no delivery of a new approval before a new backup"),
+            ("would_deliver", "restored", live_airlock.subprocess.TimeoutExpired(["kubectl"], 120, output=b"delivered\n"),
+             (0, "airlock: these are restored records, call airlock.recover first\n", ""), "no delivery before airlock.recover was called"),
+            ("would_deliver", "restored", (2, "deliv", "connection lost"), (0, "airlock: these are restored records, call airlock.recover first\n", ""),
+             "all checks of this section ran"),
+        )
+        for method, step, first_answer, retry_answer, expected_failure in cases:
+            with self.subTest(method=method, step=step, first=type(first_answer).__name__):
+                calls = []
+
+                def change(airlock, method=method, step=step, first_answer=first_answer, retry_answer=retry_answer, calls=calls):
+                    real = getattr(airlock, method)
+                    bound = getattr(live_airlock.Airlock, method).__get__(airlock)
+
+                    def probe(*args):
+                        if airlock.restores[-1:] != [step]:
+                            return real(*args)
+
+                        def fake_run(command, **_):
+                            calls.append(1)
+                            answer = first_answer if len(calls) == 1 else retry_answer
+                            if isinstance(answer, BaseException):
+                                raise answer
+                            return live_airlock.subprocess.CompletedProcess(command, *answer)
+
+                        with mock.patch.object(live_check.subprocess, "run", fake_run):
+                            return bound(*args)
+
+                    setattr(airlock, method, probe)
+
+                status, lines, _ = self.check(change, "--restore")
+                self.assertEqual((status, len(calls)), (1, 1))
+                self.assertTrue(any(line.startswith(f"FAIL {expected_failure}") for line in lines), lines[-15:])
+
+    def test_a_known_approval_stays_on_the_manual_list_during_a_partial_restore(self):
+        """An interrupt after airlock.export loads and before airlock.decision loads must still name the known approval on the manual list."""
+        what = "Exports of these tests can be approved still"
+        for partial_state in ("submitted", "running", "in review"):
+            with self.subTest(state=partial_state):
+                def change(airlock, partial_state=partial_state):
+                    real_manifests, real_standing = airlock.manifests, airlock.standing
+                    interrupted = []
+
+                    def manifests():
+                        if airlock.is_restored and not interrupted:
+                            interrupted.append(1)
+                            raise live_check.Signalled(15)
+                        return real_manifests()
+
+                    def standing(name):
+                        if interrupted and any(run["id"] == name and run["what"] == "CONSTANTS" for run in airlock.exports.values()):
+                            return False, partial_state
+                        return real_standing(name)
+
+                    airlock.manifests, airlock.standing = manifests, standing
+
+                status, lines, airlock = self.check(change, "--restore")
+                [approved_id] = [run["id"] for run in airlock.exports.values() if run["what"] == "CONSTANTS"]
+                by_hand = [line for line in lines if line.startswith(whole.BY_HAND) and what in line]
+                self.assertEqual((status, len(by_hand)), (143, 2))
+                self.assertTrue(all(approved_id in line for line in by_hand), by_hand)
+                self.assertIn(whole.BY_HAND + live_airlock.IN_RESTORE, lines)
+
     def test_nothing_is_approved_after_a_failed_check(self):
         for what in ("another image ran", "the record has another word", "the page has one statement less: the probe"):
             with self.subTest(what):

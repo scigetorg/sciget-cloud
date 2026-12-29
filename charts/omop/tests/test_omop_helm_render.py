@@ -1729,6 +1729,127 @@ class OmopHelmRenderTest(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0, f"Expected failure for {bad_llm}")
 
+    def test_shiny_managed_pvc_and_strategus_results_job(self) -> None:
+        base = [
+            "omop", "charts/omop", "-n", "omop",
+            "--set", "existingSecret=omop-secrets",
+            "--set", "domain=omop.example.org",
+            "--set", "email=ops@example.org",
+            "--set", "jupyterhubAuth.enabled=true",
+            "--set", "jupyterhubAuth.hubPublicUrl=https://hub.example.org",
+            "--set", "ares.ingress.enabled=true",
+            "--set", "shiny.enabled=true",
+            "--set", "shiny.ingress.enabled=true",
+            "--set", "shiny.persistence.enabled=true",
+            "--set", "shiny.resultsJob.enabled=true",
+            "--set", "shiny.resultsJob.revision=1",
+        ]
+        docs = _helm_template(base)
+        by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+
+        # Prune-protected managed PVC for Strategus results.
+        pvc = by_kn[("PersistentVolumeClaim", "omop-shiny-results")]
+        self.assertEqual(
+            pvc["metadata"]["annotations"]["argocd.argoproj.io/sync-options"],
+            "Prune=false,Delete=false",
+        )
+        self.assertEqual(pvc["spec"]["resources"]["requests"]["storage"], "5Gi")
+
+        # Live viewer mounts PVC strictly read-only, has zero DB credentials and zero egress.
+        shiny_pod = by_kn[("Deployment", "omop-shiny")]["spec"]["template"]["spec"]
+        shiny_ct = shiny_pod["containers"][0]
+        shiny_env = {e["name"]: e for e in shiny_ct["env"]}
+        self.assertNotIn("PGPASSWORD", shiny_env)
+        self.assertTrue(next(m for m in shiny_ct["volumeMounts"] if m["name"] == "results")["readOnly"])
+        self.assertEqual(
+            next(v for v in shiny_pod["volumes"] if v["name"] == "results")["persistentVolumeClaim"]["claimName"],
+            "omop-shiny-results",
+        )
+        self.assertEqual(by_kn[("NetworkPolicy", "omop-shiny")]["spec"]["egress"], [])
+
+        # Traefik strips Cookie and Authorization before forwarding to omop-shiny.
+        hdrs = by_kn[("Middleware", "omop-shiny-headers")]["spec"]["headers"]
+        self.assertEqual(hdrs["customRequestHeaders"], {"Cookie": "", "Authorization": ""})
+
+        # Strategus builder Job co-locates with omop-shiny, runs hardened non-root as omop_ares.
+        job = by_kn[("Job", "omop-shiny-results-1")]
+        job_pod = job["spec"]["template"]["spec"]
+        self.assertFalse(job_pod["automountServiceAccountToken"])
+        self.assertEqual(
+            job_pod["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]
+            ["labelSelector"]["matchLabels"],
+            {"app": "omop-shiny"},
+        )
+        job_ct = job_pod["containers"][0]
+        self.assertIn("ohdsihades", job_ct["image"])
+        self.assertIn("@sha256:", job_ct["image"])
+        self.assertTrue(job_ct["securityContext"]["readOnlyRootFilesystem"])
+        job_env = {e["name"]: e for e in job_ct["env"]}
+        self.assertEqual(job_env["PGUSER"]["value"], "omop_ares")
+        self.assertEqual(job_env["PGPASSWORD"]["valueFrom"]["secretKeyRef"]["key"], "cdm-ares-password")
+        self.assertEqual(job_env["STUDY_PRESET"]["value"], "gibleed-strategus")
+        self.assertEqual(job_env["SMALL_CELL_COUNT"]["value"], "5")
+        self.assertFalse(next(m for m in job_ct["volumeMounts"] if m["name"] == "results").get("readOnly", False))
+
+        # ConfigMap script matches repository source.
+        cm = by_kn[("ConfigMap", "omop-shiny-results-script")]
+        self.assertEqual(cm["data"]["shiny_strategus.R"], (REPO_ROOT / "charts/omop/files/shiny_strategus.R").read_text())
+
+        # NetworkPolicies isolate omop-shiny-results strictly to kube-dns and omop-cdm-postgres:5432.
+        job_np = by_kn[("NetworkPolicy", "omop-shiny-results")]
+        self.assertEqual(job_np["spec"]["ingress"], [])
+        egress_apps = {
+            peer.get("podSelector", {}).get("matchLabels", {}).get("app")
+            for rule in job_np["spec"]["egress"]
+            for peer in rule.get("to", [])
+        }
+        self.assertIn("omop-cdm-postgres", egress_apps)
+        cdm_from = by_kn[("NetworkPolicy", "omop-cdm-postgres")]["spec"]["ingress"][0]["from"]
+        allowed_apps = {p.get("podSelector", {}).get("matchLabels", {}).get("app") for p in cdm_from}
+        self.assertIn("omop-shiny-results", allowed_apps)
+
+        # omop_ares is provisioned in cdm-postgres init even when ares.indexerJob is disabled.
+        init_sh = by_kn[("ConfigMap", "omop-cdm-postgres-init")]["data"]["01-init-cdm.sh"]
+        self.assertIn("CREATE ROLE omop_ares", init_sh)
+
+        # Fail-closed guards for invalid combinations.
+        for bad_args in (
+            ["--set", "shiny.resultsPvcName=custom-pvc"],
+            ["--set", "shiny.persistence.enabled=false"],
+            ["--set", "cdmPostgres.enabled=false"],
+            ["--set", "shiny.resultsJob.studyPreset=unknown"],
+            ["--set", "shiny.resultsJob.smallCellCount=0"],
+        ):
+            proc = subprocess.run(
+                ["helm", "template", *base, *bad_args],
+                cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, f"Expected helm failure for {bad_args}")
+
+        # Parent charts/apps forwards persistence + resultsJob and wires SCIDESKTOP_SHINY_URL to /shiny/.
+        ex = REPO_ROOT / "examples" / "openstack-magnum"
+        app_docs = _helm_template([
+            "apps", "charts/apps", "-n", "argo",
+            "-f", str(ex / "config.yaml"), "-f", str(ex / "org.yaml"),
+            "-f", str(ex / "server.yaml"), "-f", str(ex / "alerts.yaml"),
+            "--set", "omop.enabled=true,omop.jupyterhubAuth.enabled=true",
+            "--set", "omop.shiny.enabled=true,omop.shiny.ingress.enabled=true",
+            "--set", "omop.shiny.persistence.enabled=true,omop.shiny.resultsJob.enabled=true",
+        ])
+        omop_app = next(d for d in app_docs if d["metadata"]["name"] == "omop")
+        omop_vals = yaml.safe_load(
+            next(s["helm"]["values"] for s in omop_app["spec"]["sources"] if s.get("path") == "charts/omop")
+        )
+        self.assertTrue(omop_vals["shiny"]["persistence"]["enabled"])
+        self.assertTrue(omop_vals["shiny"]["resultsJob"]["enabled"])
+        jup_app = next(d for d in app_docs if d["metadata"]["name"] == "jupyter")
+        jup_vals = yaml.safe_load(
+            next(s["helm"]["values"] for s in jup_app["spec"]["sources"] if s.get("path") == "charts/jupyter")
+        )
+        self.assertTrue(
+            jup_vals["jupyterhub"]["singleuser"]["extraEnv"]["SCIDESKTOP_SHINY_URL"].endswith("/shiny/")
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

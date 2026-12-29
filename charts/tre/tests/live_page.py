@@ -571,6 +571,9 @@ class People:
 
     # Tests 1 and 12.
 
+    def _approved(self):
+        return self.__dict__.setdefault("approved", set())
+
     def may_be_approved(self, *exports):
         """Before any request that can approve one of these. The way back is there whatever becomes of the request, and of its answer."""
         self.approvable |= {self.airlock.id_of(export): export for export in exports}
@@ -578,8 +581,14 @@ class People:
 
     def outstanding(self):
         """The exports of these tests that have an approval, or that can still get one: by a request whose answer said nothing of the records."""
+        approved = self._approved()
         found = [(name, export, *self.airlock.standing(name)) for name, export in self.approvable.items()]
-        return [export for name, export, is_approved, state in found if is_approved or name in self.unanswered and state == "in review"]
+        for name, _, is_approved, _ in found:
+            if is_approved:
+                approved.add(name)
+        return [export for name, export, is_approved, state in found
+                if is_approved or name in self.unanswered and state == "in review"
+                or name in approved and not (state == "withdrawn" or state == "void" and self.airlock.generation()[1])]
 
     def approvals_by_hand(self):
         names = ", ".join(f"'{name}'" for name in sorted(self.approvable))
@@ -594,6 +603,8 @@ class People:
             raise Stopped("there is no way back from an approval of this export yet")
         self.unanswered.append(name)
         answer = self[role].post(f"/views/{view}/approve", origin=origin, **token, reason=self.reason)
+        if answer.status == 303:
+            self._approved().add(name)
         if answer.status < 500:
             # The page says this only when it knows what the records have.
             self.unanswered.remove(name)
@@ -611,6 +622,8 @@ class People:
         self.may_be_approved(export)
         answer = self.ask_to_approve(role, view, token=token)
         decisions, window = airlock.decisions_of(name), airlock.window_of(name)
+        if any(verdict == "approve" for _, _, verdict, *_ in decisions):
+            self._approved().add(name)
         if not report.check(f"the approval is on record once, with the view, the reviewer and the reason: {whose}",
                             (answer.status, answer.location) == (303, f"/views/{view}") and decisions == [(view, self.names[role], "approve", None, self.reason)] and window, answer.status, len(decisions)):  # fmt: skip
             raise Stopped("the approval is not what was asked for")
@@ -624,7 +637,8 @@ class People:
         role, name = self.reviewer_of(export.person), self.airlock.id_of(export)
         view, _ = self.open(role, export)
         answer = self[role].post(f"/views/{view}/reject", token=self.token(role), word="ask-the-reviewer", reason=self.reason)
-        if answer.status != 303 or self.airlock.standing(name)[0]:
+        is_approved, state = self.airlock.standing(name)
+        if answer.status != 303 or is_approved or name in self._approved() and state != "withdrawn":
             raise Stopped(f"the {role} could not withdraw an approval of these tests", answer.status)
         self.releases.pop(name, None)
 
