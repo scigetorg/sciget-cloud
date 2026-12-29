@@ -44,7 +44,7 @@ values: |
   {{- end }}
   {{- with .shiny }}
   shiny:
-    {{- toYaml (pick . "enabled" "image" "resultsPvcName" "resultsSubPath" "persistence" "resultsJob" "connectResultsDb" "port" "ingress" "resources") | nindent 4 }}
+    {{- toYaml (pick . "enabled" "image" "resultsPvcName" "resultsSubPath" "allowCustomApp" "tmpSizeLimit" "persistence" "resultsJob" "connectResultsDb" "port" "ingress" "resources") | nindent 4 }}
   {{- end }}
   {{- with .jupyterhubAuth }}
   jupyterhubAuth:

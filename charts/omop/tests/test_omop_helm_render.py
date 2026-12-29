@@ -1755,29 +1755,50 @@ class OmopHelmRenderTest(unittest.TestCase):
         )
         self.assertEqual(pvc["spec"]["resources"]["requests"]["storage"], "5Gi")
 
-        # Live viewer mounts PVC strictly read-only, has zero DB credentials and zero egress.
+        # Live viewer mounts PVC strictly read-only, has zero DB credentials, zero egress,
+        # bounded /tmp emptyDir, HTTP startup/readiness + TCP liveness probes, and custom app disabled.
         shiny_pod = by_kn[("Deployment", "omop-shiny")]["spec"]["template"]["spec"]
         shiny_ct = shiny_pod["containers"][0]
         shiny_env = {e["name"]: e for e in shiny_ct["env"]}
         self.assertNotIn("PGPASSWORD", shiny_env)
+        self.assertEqual(shiny_env["SHINY_ALLOW_CUSTOM_APP"]["value"], "false")
         self.assertTrue(next(m for m in shiny_ct["volumeMounts"] if m["name"] == "results")["readOnly"])
         self.assertEqual(
             next(v for v in shiny_pod["volumes"] if v["name"] == "results")["persistentVolumeClaim"]["claimName"],
             "omop-shiny-results",
         )
+        self.assertEqual(
+            next(v for v in shiny_pod["volumes"] if v["name"] == "tmp")["emptyDir"],
+            {"sizeLimit": "1Gi"},
+        )
+        self.assertEqual(shiny_ct["startupProbe"]["httpGet"], {"path": "/", "port": "http"})
+        self.assertEqual(shiny_ct["readinessProbe"]["httpGet"], {"path": "/", "port": "http"})
+        self.assertEqual(shiny_ct["livenessProbe"]["tcpSocket"], {"port": "http"})
         self.assertEqual(by_kn[("NetworkPolicy", "omop-shiny")]["spec"]["egress"], [])
 
-        # Traefik strips Cookie and Authorization before forwarding to omop-shiny.
+        # Traefik strips Cookie, Authorization, and X-Forwarded-User, disables caching, and tightens CSP.
         hdrs = by_kn[("Middleware", "omop-shiny-headers")]["spec"]["headers"]
-        self.assertEqual(hdrs["customRequestHeaders"], {"Cookie": "", "Authorization": ""})
+        self.assertEqual(
+            hdrs["customRequestHeaders"],
+            {"Cookie": "", "Authorization": "", "X-Forwarded-User": ""},
+        )
+        self.assertEqual(hdrs["customResponseHeaders"]["Cache-Control"], "private, no-store")
+        self.assertEqual(
+            hdrs["customResponseHeaders"]["Content-Security-Policy"],
+            "frame-ancestors 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; connect-src 'self' wss://omop.example.org",
+        )
 
         # Strategus builder Job co-locates with omop-shiny, runs hardened non-root as omop_ares,
-        # and keeps its immutable pod template free of script checksum annotations so script edits
-        # never break ArgoCD syncs against an existing Job revision.
+        # and keeps its immutable pod template free of script checksum annotations and default
+        # emptyDir.sizeLimit changes so script edits never break ArgoCD syncs against an existing Job.
         job = by_kn[("Job", "omop-shiny-results-1")]
         self.assertNotIn("annotations", job["spec"]["template"]["metadata"])
         job_pod = job["spec"]["template"]["spec"]
         self.assertFalse(job_pod["automountServiceAccountToken"])
+        self.assertEqual(
+            next(v for v in job_pod["volumes"] if v["name"] == "tmp")["emptyDir"],
+            {},
+        )
         self.assertEqual(
             job_pod["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]
             ["labelSelector"]["matchLabels"],
@@ -1796,26 +1817,46 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertNotIn("PROTOCOL_LINK", job_env)
         self.assertFalse(next(m for m in job_ct["volumeMounts"] if m["name"] == "results").get("readOnly", False))
 
-        # ConfigMap script matches repository source, keeps a non-clipping header title with
-        # HTML-escaped source name in studyDescription, encodes protocolLink via jsonlite::toJSON,
-        # and directs DatabaseConnector error reports to tempdir().
+        # Optional resultsJob.tmpSizeLimit sets emptyDir.sizeLimit on new revisions when requested.
+        sized_docs = _helm_template([*base, "--set", "shiny.resultsJob.tmpSizeLimit=10Gi"])
+        sized_job = next(d for d in sized_docs if d["kind"] == "Job" and d["metadata"]["name"] == "omop-shiny-results-1")
+        self.assertEqual(
+            next(v for v in sized_job["spec"]["template"]["spec"]["volumes"] if v["name"] == "tmp")["emptyDir"],
+            {"sizeLimit": "10Gi"},
+        )
+
+        # ConfigMap scripts match repository sources, share shiny_bundle_check.R, keep a
+        # non-clipping header title and validated HTTPS protocolLink in run_shiny.R,
+        # sanitize Shiny errors, and never write PVC app.R.
+        bundle_check_src = (REPO_ROOT / "charts/omop/files/shiny_bundle_check.R").read_text()
         cm = by_kn[("ConfigMap", "omop-shiny-results-script")]
         strategus_r = cm["data"]["shiny_strategus.R"]
         self.assertEqual(strategus_r, (REPO_ROOT / "charts/omop/files/shiny_strategus.R").read_text())
+        self.assertEqual(cm["data"]["shiny_bundle_check.R"], bundle_check_src)
         self.assertIn("errorReportFileLocation = tempdir()", strategus_r)
-        self.assertIn('title_lit <- jsonlite::toJSON("OHDSI Strategus Results", auto_unbox = TRUE)', strategus_r)
-        self.assertNotIn("OHDSI Strategus Results — %s", strategus_r)
-        self.assertIn("html_escape(source_name)", strategus_r)
-        self.assertIn('protocol_link  <- req_env("PROTOCOL_LINK", "https://ohdsi.github.io/Strategus/")', strategus_r)
-        self.assertIn("protocol_link_lit <- jsonlite::toJSON(protocol_link, auto_unbox = TRUE)", strategus_r)
-        self.assertIn('sprintf("  protocolLink = %s", protocol_link_lit)', strategus_r)
+        self.assertNotIn("render_shiny_app_r", strategus_r)
+        self.assertIn("tableowner = current_user", strategus_r)
+        self.assertIn("pg_try_advisory_lock", strategus_r)
+        self.assertIn("publish_versioned_bundle", strategus_r)
+        self.assertIn("validate_strategus_sqlite", strategus_r)
+        self.assertIn('req_env("PROTOCOL_LINK", DEFAULT_PROTOCOL_LINK)', strategus_r)
         omop_defaults = yaml.safe_load((REPO_ROOT / "charts/omop/values.yaml").read_text())
         self.assertEqual(
             omop_defaults["shiny"]["resultsJob"]["protocolLink"],
             "https://ohdsi.github.io/Strategus/",
         )
-        run_shiny = by_kn[("ConfigMap", "omop-shiny-script")]["data"]["run_shiny.R"]
+        shiny_cm = by_kn[("ConfigMap", "omop-shiny-script")]["data"]
+        run_shiny = shiny_cm["run_shiny.R"]
+        self.assertEqual(run_shiny, (REPO_ROOT / "charts/omop/files/run_shiny.R").read_text())
+        self.assertEqual(shiny_cm["shiny_bundle_check.R"], bundle_check_src)
+        self.assertIn('app_title <- "OHDSI Strategus Results"', run_shiny)
+        self.assertNotIn("OHDSI Strategus Results — %s", run_shiny)
+        self.assertIn("protocolLink = link_check$value", run_shiny)
         self.assertIn("errorReportFileLocation = tempdir()", run_shiny)
+        self.assertIn("shiny.sanitize.errors = TRUE", run_shiny)
+        self.assertIn("htmltools::htmlEscape", run_shiny)
+        self.assertIn("validate_strategus_sqlite", run_shiny)
+        self.assertIn("simplifyVector = FALSE", run_shiny)
 
         # Custom HTTPS protocolLink propagates into the Strategus Job environment.
         custom_link = "https://study.example.org/gibleed/protocol?v=1#methods"
@@ -1860,6 +1901,8 @@ class OmopHelmRenderTest(unittest.TestCase):
             ["--set", "shiny.resultsJob.protocolLink=https://user:pass@example.org/protocol"],
             ["--set", "shiny.resultsJob.protocolLink=https://example.org/has space"],
             ["--set", 'shiny.resultsJob.protocolLink=https://example.org/"onclick="x'],
+            ["--set", "shiny.allowCustomApp=true"],
+            ["--set", "domain=omop.example.org; evil"],
         ):
             proc = subprocess.run(
                 ["helm", "template", *base, *bad_args],
@@ -1867,7 +1910,24 @@ class OmopHelmRenderTest(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0, f"Expected helm failure for {bad_args}")
 
-        # Parent charts/apps forwards persistence + resultsJob (including protocolLink) and wires SCIDESKTOP_SHINY_URL to /shiny/.
+        # Custom app opt-in succeeds when resultsJob is disabled.
+        custom_docs = _helm_template([
+            "omop", "charts/omop", "-n", "omop",
+            "--set", "existingSecret=omop-secrets",
+            "--set", "domain=omop.example.org",
+            "--set", "email=ops@example.org",
+            "--set", "jupyterhubAuth.enabled=true",
+            "--set", "jupyterhubAuth.hubPublicUrl=https://hub.example.org",
+            "--set", "shiny.enabled=true",
+            "--set", "shiny.resultsPvcName=operator-shiny-apps",
+            "--set", "shiny.allowCustomApp=true",
+        ])
+        custom_dep = next(d for d in custom_docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "omop-shiny")
+        custom_env = {e["name"]: e.get("value") for e in custom_dep["spec"]["template"]["spec"]["containers"][0]["env"]}
+        self.assertEqual(custom_env["SHINY_ALLOW_CUSTOM_APP"], "true")
+
+        # Parent charts/apps forwards persistence, resultsJob (including protocolLink),
+        # tmpSizeLimit, and allowCustomApp, and wires SCIDESKTOP_SHINY_URL to /shiny/.
         ex = REPO_ROOT / "examples" / "openstack-magnum"
         app_docs = _helm_template([
             "apps", "charts/apps", "-n", "argo",
@@ -1875,6 +1935,7 @@ class OmopHelmRenderTest(unittest.TestCase):
             "-f", str(ex / "server.yaml"), "-f", str(ex / "alerts.yaml"),
             "--set", "omop.enabled=true,omop.jupyterhubAuth.enabled=true",
             "--set", "omop.shiny.enabled=true,omop.shiny.ingress.enabled=true",
+            "--set", "omop.shiny.tmpSizeLimit=2Gi",
             "--set", "omop.shiny.persistence.enabled=true,omop.shiny.resultsJob.enabled=true",
             "--set", f"omop.shiny.resultsJob.protocolLink={custom_link}",
         ])
@@ -1885,6 +1946,7 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertTrue(omop_vals["shiny"]["persistence"]["enabled"])
         self.assertTrue(omop_vals["shiny"]["resultsJob"]["enabled"])
         self.assertEqual(omop_vals["shiny"]["resultsJob"]["protocolLink"], custom_link)
+        self.assertEqual(omop_vals["shiny"]["tmpSizeLimit"], "2Gi")
         jup_app = next(d for d in app_docs if d["metadata"]["name"] == "jupyter")
         jup_vals = yaml.safe_load(
             next(s["helm"]["values"] for s in jup_app["spec"]["sources"] if s.get("path") == "charts/jupyter")
@@ -1896,28 +1958,16 @@ class OmopHelmRenderTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("Rscript"), "Rscript not available on PATH")
     def test_shiny_strategus_r_app_rendering_and_url_validation(self) -> None:
         r_check = r"""
-exprs <- parse(file = "charts/omop/files/shiny_strategus.R")
-env <- new.env(parent = baseenv())
-for (e in exprs) {
-  if (is.call(e) && identical(e[[1]], as.name("<-")) &&
-      as.character(e[[2]]) %in% c("html_escape", "validate_https_url", "render_shiny_app_r")) {
-    eval(e, envir = env)
-  }
-}
+source("charts/omop/files/shiny_bundle_check.R")
 stopifnot(
-  is.function(env$html_escape),
-  is.function(env$validate_https_url),
-  is.function(env$render_shiny_app_r)
+  is.function(validate_https_url_value),
+  identical(DEFAULT_PROTOCOL_LINK, "https://ohdsi.github.io/Strategus/")
 )
 
-# Verify HTML escaping prevents injection into OhdsiShinyAppBuilder shiny::HTML(studyDescription).
-escaped <- env$html_escape('A & B <script>alert("x")</script> \'y\'')
-stopifnot(identical(escaped, "A &amp; B &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &#39;y&#39;"))
-
-# Verify validate_https_url accepts valid HTTPS URLs and rejects non-HTTPS or unsafe values.
-env$validate_https_url("https://ohdsi.github.io/Strategus/", "PROTOCOL_LINK")
-env$validate_https_url("https://study.example.org:8443/protocol?v=1#methods", "PROTOCOL_LINK")
-bad_urls <- c(
+# Verify validate_https_url_value accepts valid HTTPS URLs and rejects non-HTTPS or unsafe values.
+stopifnot(isTRUE(validate_https_url_value("https://ohdsi.github.io/Strategus/")$ok))
+stopifnot(isTRUE(validate_https_url_value("https://study.example.org:8443/protocol?v=1#methods")$ok))
+bad_urls <- list(
   "http://ohdsi.org",
   "javascript:alert(1)",
   "data:text/html,hi",
@@ -1927,36 +1977,13 @@ bad_urls <- c(
   "https://user:pass@example.org/protocol",
   "https://example.org/has space",
   'https://example.org/"onclick="x',
-  "https://example.org/a\nb"
+  "https://example.org/a\nb",
+  list("https://ohdsi.github.io/Strategus/")
 )
 for (u in bad_urls) {
-  failed <- FALSE
-  tryCatch(env$validate_https_url(u, "PROTOCOL_LINK"), error = function(e) { failed <<- TRUE })
-  if (!failed) stop(sprintf("Expected validate_https_url to reject %s", u))
-}
-
-if (requireNamespace("jsonlite", quietly = TRUE)) {
-  rendered <- env$render_shiny_app_r(
-    'OMOP <CDM> & "Synthetic" \'v5.5\'',
-    5L,
-    "https://study.example.org/protocol?v=1#methods"
-  )
-  # Rendered app.R must be syntactically valid R.
-  parsed_app <- parse(text = rendered)
-  stopifnot(length(parsed_app) > 0L)
-  stopifnot(grepl('title = "OHDSI Strategus Results",', rendered, fixed = TRUE))
-  stopifnot(grepl(
-    'OMOP &lt;CDM&gt; &amp; &quot;Synthetic&quot; &#39;v5.5&#39;',
-    rendered,
-    fixed = TRUE
-  ))
-  stopifnot(!grepl("<CDM>", rendered, fixed = TRUE))
-  stopifnot(grepl(
-    'protocolLink = "https://study.example.org/protocol?v=1#methods"',
-    rendered,
-    fixed = TRUE
-  ))
-  stopifnot(grepl("options(errorReportFileLocation = tempdir())", rendered, fixed = TRUE))
+  if (isTRUE(validate_https_url_value(u)$ok)) {
+    stop(sprintf("Expected validate_https_url_value to reject %s", paste(deparse(u), collapse = "")))
+  }
 }
 """
         proc = subprocess.run(

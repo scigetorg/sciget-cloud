@@ -84,6 +84,13 @@ jobs:
         run: python3 scripts/check_openmetadata_pairing.py
       - name: Verify Alloy log pipeline and secret redaction
         run: python3 tests/verify_alloy_pipeline.py
+      - name: Verify OMOP Shiny viewer and Strategus R unit tests
+        run: |
+          OHDSIHADES_IMG=$(python3 -c 'import yaml; print(yaml.safe_load(open("charts/omop/values.yaml"))["images"]["ohdsihades"])')
+          docker run --rm --network=none --user 1000:1000 --read-only --tmpfs /tmp:exec,size=512m \
+            -e HOME=/tmp -e TMPDIR=/tmp \
+            -v "$PWD":/repo:ro -w /repo \
+            "$OHDSIHADES_IMG" Rscript charts/omop/tests/test_run_shiny.R
       - name: Verify the TRE database roles and audit log
         run: python3 charts/tre/tests/verify_postgres.py
       - name: Verify the TRE hub, proxy and login
