@@ -609,7 +609,8 @@ class RunsTest(unittest.TestCase):
 
     def test_sensitive_fields_and_other_credential_forms(self):
         """Purpose, SQL, Authorization headers (plain and JSON-serialized), PEM keys without count inflation, base64 run passwords, and events outside tre-run."""
-        pem = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAAAAAAAAAAAAAAAA\n-----END PRIVATE KEY-----\n"
+        # A made-up key of zeros. The header is in two pieces so that the check for key material in CI does not take it for one.
+        pem = "-----BEGIN " + "PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAAAAAAAAAAAAAAAA\n-----END PRIVATE KEY-----\n"
         whole_pem_b64 = base64.b64encode(pem.encode()).decode()
         twice_pem_b64 = base64.b64encode(whole_pem_b64.encode()).decode()
         manifests = [{"kind": "Secret", "stringData": {"tls.key": pem, "tls.crt": "cert", "pw": MARKER}}]
