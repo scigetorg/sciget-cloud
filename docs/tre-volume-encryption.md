@@ -108,35 +108,44 @@ All citations below refer to CryptBridge CSI at commit
    epoch/generation check) that disables automatic `luksFormat`/`mkfs` on
    restored or uncertain `CryptVolume` records; never restore `CryptVolume` CRs
    from a backup directly into automatic-init service. Reconcile against the
-   independent encrypted inventory and recover via provider-side Cinder clones
-   and verified copy onto fresh encrypted volumes (`validate.go:27-33`,
-   `docs/recovery.md:44-59`).
+   independent encrypted inventory and, as this proposal's recovery addition
+   (upstream documents retention and rejects CSI volume clones in
+   `validate.go:27-33`, `docs/recovery.md:44-59`), recover via provider-side
+   Cinder clones and verified copy onto fresh encrypted volumes.
 3. **Restrict node RBAC and protect `CryptVolume` status and backing PVCs from
    arbitrary mutation/deletion** (`charts/cryptbridge-csi/templates/rbac.yaml:79-86`,
    `crds/cryptvolumes.yaml:33-65`, `internal/driver/controller.go:231-271`,
-   `pvc.go:37-47, 68, 80-95, 207-266`, `store.go:95-103, 150-157`).
+   `pvc.go:37-47, 68, 80-95, 215-267`, `store.go:95-103, 150-157`).
    *What can go wrong:* `cryptbridge-node` can `update`/`patch` **every**
    `CryptVolume` in the driver namespace, and CRD `status` has no CEL
    immutability/monotonicity rules. Any compromised or buggy node can clear
    `status.init`/`fsInit` (or wipe the optional `status` object), alter backing
    IDs, or set `status.deleting = true` on another node's volume; once
-   `status.node` is clear, `controller.go:255-270` and `pvc.go:207-266`
-   reconcile `status.deleting`, check PVC identity/reclaim, delete the backing
-   PVC, and strip finalizers (`store.go:150-157`) regardless of outer PV
-   `Retain`. In addition, `pvc.go:68` sets an `OwnerReference` on the backing
-   PVC (not immediate GC while the CR finalizer holds, `store.go:95-103`, but
-   cascading once the finalizer is removed), and `checkPVC` (`pvc.go:80-95`)
-   requires that `OwnerReference`, so simply dropping it breaks every backing
-   PVC check.
-   *Smallest fix:* enforce monotonic/immutable `status` identity and init fields
-   via CRD CEL rules (including forbidding removal of `status` and `spec`/
-   finalizer edits by nodes); keep deletion authorization controller-only outside
-   node-writable status; authorize node updates against authenticated node
-   identity and prior `status.node` assignment (since the DaemonSet shares one
-   ServiceAccount); replace `checkPVC`'s `OwnerReference` check with a protected
-   immutable CR-UID association verified from creation through first bind before
-   removing cascading `OwnerReferences`; and enforce `Retain` at both outer and
-   backing layers with a separate disposal workflow.
+   `status.node` is clear, `controller.go:255-270` and `pvc.go:215-267`
+   reconcile `status.deleting`, check backing PVC identity, and **request
+   backing PVC deletion first** (`deletePVC`, `pvc.go:218, 230-252`).
+   `checkReclaim` (`pvc.go:222, 254-267`) runs **only after the backing PVC is
+   already gone** to decide whether the controller may finish removing the CR
+   (`store.go:150-157`), so it provides no pre-deletion safeguard regardless of
+   outer PV `Retain`. In addition, `pvc.go:68` sets an `OwnerReference` on the
+   backing PVC (not immediate GC while the CR finalizer holds,
+   `store.go:95-103`, but cascading once the finalizer is removed), and
+   `checkPVC` (`pvc.go:80-95`) requires that `OwnerReference`, so simply
+   dropping it breaks every backing PVC check.
+   *Smallest fix:* use root-level CRD CEL transition rules for `status`
+   presence and monotonic/immutable `status` identity and init fields (CRD CEL
+   cannot inspect `metadata.finalizers` or the authenticated caller); enforce
+   caller-specific write restrictions (blocking node edits to `spec`,
+   finalizers, deletion state, and other nodes' volumes) and finalizer
+   protection through a validating admission policy/webhook with verified
+   caller identity and prior-object context (or a restricted controller API),
+   authorizing node updates against authenticated node identity and prior
+   `status.node` assignment (since the DaemonSet shares one ServiceAccount);
+   keep deletion authorization controller-only outside node-writable status;
+   replace `checkPVC`'s `OwnerReference` check with a protected immutable
+   CR-UID association verified from creation through first bind before removing
+   cascading `OwnerReferences`; and enforce `Retain` at both outer and backing
+   layers with a separate disposal workflow.
 4. **Verify backing Cinder volume identity and fresh dynamic allocation**
    (`internal/driver/pvc.go:28-95, 114-186`, `helper_pod.go:86-105`,
    `helper.go:42-53, 62-86`, `node.go:40-58`).
@@ -257,7 +266,7 @@ Secret access in that namespace.
 - **Deletion authority:** `cryptbridge-controller` has cluster-wide
   `persistentvolumes` delete/update (`templates/rbac.yaml:13-31`), and upstream
   `cryptbridge-node` can trigger backing deletion on any `CryptVolume` (see
-  patch 2 above). Enforce `Retain` at **both** outer and backing StorageClasses
+  patch 3 above). Enforce `Retain` at **both** outer and backing StorageClasses
   (upstream `values.yaml:37-45` defaults to `Delete`), protect namespaces, CRDs,
   finalizers, and raw claims from deletion and GitOps pruning, restrict `tre-luks`
   via admission to TRE namespaces, and do not grant the ArgoCD `workloads`
@@ -311,11 +320,14 @@ disk) **and** the owner freezes writes, inventories all existing claims
 | `airlock-backup` | Hourly `pg_dump` archives of airlock records (`docs/tre-airlock.md:2055-2071`) | Contract keeps backups on `Turn off`; explicitly approve discard or preserve |
 
 If there is any doubt about any volume, **block and use the preserving
-migration path below**. An existing PV with `reclaimPolicy: Delete` deletes its
-underlying Cinder volume as soon as its PVC is removed — neither ArgoCD's
-`Prune=false,Delete=false` nor the new `tre-luks` class's `Retain` protects it;
-set and verify `Retain` on every source PV first for anything to keep or decide
-later.
+migration path below**. Deleting a PVC bound to an existing PV with
+`reclaimPolicy: Delete` triggers asynchronous backend reclamation — neither
+ArgoCD's `Prune=false,Delete=false` nor the new `tre-luks` class's `Retain`
+stops it once started, and because provider deletion can lag or fail, PVC
+disappearance does not by itself prove Cinder disposal. Set and verify `Retain`
+on every source PV before deleting any claim to keep or decide later, and
+obtain provider-side Cinder disposal confirmation separately for destroyed
+volumes.
 
 Steps once the disposable qualification passes and every discarded volume is
 approved:
@@ -394,14 +406,13 @@ the published CryptBridge image referenced by commit
 `c0b3e12c2359f05d762b8b294258a3405a2f235e` (`dev-774bd11@sha256:32cb0dbc...`,
 tag absent from published git history) and a hand-written subset of its Helm
 chart (omitting controller/node selectors, tolerations, driver probes, resource
-limits, and the CRD `keep` annotation, and setting helper CPU to `50m`). It
-requires a privileged Docker container and loaded kernel `dm_crypt`, has no
-plaintext fallback, and is not wired into CI. Unused k3s add-ons (`traefik`,
-`servicelb`, `metrics-server`, `local-storage`, `coredns`, `helm-controller`)
-are disabled and `--pause-image` is pinned as a launch flag; Pod specs are
-checked for `@sha256:` at driver startup (13 container refs) and while `writer`
-and helper are active (15 container refs; runtime image IDs and sandboxes are
-not queried separately).
+limits, and the CRD `keep` annotation, setting helper CPU to `50m`, and using
+`Delete` reclaim on this throwaway fixture). It requires a privileged Docker
+container, loaded kernel `dm_crypt`, and a host where no other proof runs at
+the same time; it has no plaintext fallback and is not wired into CI. Every
+image named in the script (including k3s's `--pause-image` flag) is pinned by
+`@sha256:` digest in source, with unused k3s add-ons disabled; images are not
+re-checked at runtime.
 
 **Not tested here:** OpenStack Cinder, OpenStack Magnum, multi-node
 failover/fencing, and volume expansion (`hostpathplugin` updates metadata and
@@ -409,54 +420,38 @@ persists `state.json` without growing the underlying block device; the script
 does not execute a resize step).
 
 **Observed live with real `dm-crypt` on this host (`dm_crypt` loaded):**
-- k3s cluster started with add-ons disabled and `--pause-image` launch flag
-  pinned; parsed `CSINode` JSON confirmed `hostpath.csi.k8s.io` and
-  `cryptbridge.csi.local` registered; all 13 initial driver Pod-spec container
-  refs (and 15 while `writer` + helper were active) carried `@sha256:` digests.
-- Dynamic provisioning of `tre-data/tre-proof-data` (`restricted` PSS) with
-  `Retain` at both layers and the encryption Secret in separate namespace
-  `tre-storage-keys`; verified outer/backing PV drivers, backing Block PVC/PV
-  UIDs matching `CryptVolume`, both secret refs pointing at
-  `tre-storage-keys/tre-luks-key`, and absence of that Secret in `tre-data`.
-- `restricted`-PSS writer pod wrote a random marker; traced the live chain
-  from `writer`'s `/proc/self/mountinfo` device `major:minor` to
+- Active `dm-crypt` / LUKS2 mapping under the `restricted`-PSS `writer` pod's
+  `/data` mount: traced from `/proc/self/mountinfo` device `major:minor` to
   `/dev/mapper/<cb-id>` (`LUKS2`, `aes-xts-plain64`, 512-bit, `dm/uuid`
-  matching `CryptVolume.spec.uuid`) to slave loop `major:minor` to helper
-  export device (helper Pod UID + backing claim matched CR, `automount=false`,
-  attached backing `VolumeAttachment`) to exact loop backing path
-  `/csi-data-dir/<handle>` matched by device, inode, and 80 MiB size to the
-  host backing file.
-- Observed isolation checks: volumeless pods in `tre-data` and `other-ns`
-  lacked `/data/marker.txt` and `/dev/mapper/<cb-id>`; direct `kubectl auth
-  can-i get secret/tre-luks-key -n tre-storage-keys` returned `no` for all 5
-  tested service accounts (both workload defaults, controller, node, helper); a
-  pod in `other-ns` failed scheduling due to missing local claim
-  `tre-proof-data`.
-- Full detach confirmed (CR cleared, helper pod and both outer and backing
-  `VolumeAttachment` absent, exit-0 `dmsetup ls` without `<cb-id>`); the same
-  80 MiB backing file (verified identical device/inode) started with
-  `LUKS\xba\xbe`, parsed via `cryptsetup luksDump --dump-json-metadata` and
-  `luksUUID` (matching UUID, single segment at offset `16777216`,
+  matching `CryptVolume.spec.uuid`) to the slave loop device whose `losetup`
+  `BACK-MAJ:MIN` and `BACK-INO` matched the host backing file's `lstat()`
+  while live.
+- After full detach (CR `node`/`stage` cleared, helper pod and both outer and
+  backing `VolumeAttachment` absent, exit-0 `dmsetup ls` without `<cb-id>`),
+  the same 80 MiB host backing file (`lstat` device/inode unchanged) started
+  with `LUKS\xba\xbe`, parsed via `cryptsetup luksDump --dump-json-metadata`
+  and `luksUUID` (matching UUID, single segment at offset `16777216`,
   `aes-xts-plain64`, 512-bit keyslot), and contained zero occurrences of the
-  marker across all raw bytes.
+  random marker across all raw bytes.
 - Wrong-passphrase input (`FailedMount: cannot unlock`) and missing Secret
-  (`FailedMount` naming `tre-luks-key` + `not found`) both observed via parsed
-  Pod-UID events, sampled `Pending` with 0 restarts/starts before delete, and
-  detached between attempts; restoring the right key recovered the exact marker.
+  (`FailedMount` naming `tre-luks-key` + `not found`) were both refused via
+  Pod-UID events with the pods sampled `Pending` (no start observed in
+  available statuses) and detached between attempts; restoring the right key
+  mounted the volume and recovered the exact marker.
 - After zeroing the first 4 MiB of the detached backing file while
   `status.init=ready`, CryptBridge emitted Pod-UID `FailedMount` containing
-  `LUKS initialization is incomplete; refusing to reformat` (sampled `Pending`,
-  `status.init=ready`), and SHA-256 of both the full damaged file and its
-  payload area (`[16 MiB:]`) was identical before and after (LUKS header check
-  only; filesystem probe disagreement is covered by patch #1).
-- Outer PVC deletion under `Retain` left outer PV `Released` and the original
-  backing PVC `Bound` and non-deleting (same UID); patching both PVs to `Delete`
-  removed CR, backing PVC, outer PV, and backing PV (verified via exit-0
-  `--ignore-not-found` empty output) and the hostpath backing file. After
-  confirmed k3s removal, manual `cryptsetup open` + `mount -o ro` on the intact
-  copy (no Kubernetes, no CryptBridge) read the exact marker.
-- Enclosing `finally` verified host `losetup`/`dmsetup` deltas against baseline
-  before forced cleanup and after teardown (zero run-owned leaks observed).
+  `LUKS initialization is incomplete; refusing to reformat` (pod sampled
+  `Pending`, `status.init=ready`), and SHA-256 of both the full damaged file
+  and its payload area (`[16 MiB:]`) was identical before and after (LUKS
+  header check only; filesystem probe disagreement is covered by patch #1).
+- After deleting the throwaway PVC (observing backing PV absence and
+  `FileNotFoundError` from `lstat` on the backing path under an accessible
+  directory) and removing the k3s container, manual offline recovery on an
+  intact copy with `losetup`, `cryptsetup open`, and `mount -o ro` (no
+  Kubernetes, no CryptBridge) read the exact marker.
+- Cleanup removes only this run's containers and temporary directory (never
+  detaching host loop devices or dm mappings); after teardown, host
+  `losetup`/`dmsetup` inventory matched baseline with zero new entries.
 
 ## Required tests on Magnum and Cinder
 
