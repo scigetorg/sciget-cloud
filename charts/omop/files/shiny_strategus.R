@@ -230,6 +230,7 @@ render_shiny_app_r <- function(source_name, small_cell) {
     auto_unbox = TRUE
   )
   paste(
+    "options(errorReportFileLocation = tempdir())",
     "library(OhdsiShinyAppBuilder)",
     "library(OhdsiShinyModules)",
     "",

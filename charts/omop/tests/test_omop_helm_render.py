@@ -1791,9 +1791,12 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertEqual(job_env["SMALL_CELL_COUNT"]["value"], "5")
         self.assertFalse(next(m for m in job_ct["volumeMounts"] if m["name"] == "results").get("readOnly", False))
 
-        # ConfigMap script matches repository source.
+        # ConfigMap script matches repository source and directs DatabaseConnector error reports to tempdir().
         cm = by_kn[("ConfigMap", "omop-shiny-results-script")]
         self.assertEqual(cm["data"]["shiny_strategus.R"], (REPO_ROOT / "charts/omop/files/shiny_strategus.R").read_text())
+        self.assertIn("errorReportFileLocation = tempdir()", cm["data"]["shiny_strategus.R"])
+        run_shiny = by_kn[("ConfigMap", "omop-shiny-script")]["data"]["run_shiny.R"]
+        self.assertIn("errorReportFileLocation = tempdir()", run_shiny)
 
         # NetworkPolicies isolate omop-shiny-results strictly to kube-dns and omop-cdm-postgres:5432.
         job_np = by_kn[("NetworkPolicy", "omop-shiny-results")]
