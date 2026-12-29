@@ -273,10 +273,14 @@ class Records:
     def _timed_read(self, what, pod, work, timeout=60):
         def run(limit):
             spec = self.read_takes(what, pod) if callable(self.read_takes) else self.read_takes
-            took, partial = spec if isinstance(spec, tuple) else (spec or 0, b"")
+            if isinstance(spec, tuple):
+                took, partial, *rest = spec
+                err = rest[0] if rest else b""
+            else:
+                took, partial, err = spec or 0, b"", b""
             if took and took >= limit:
                 self.cluster.clock += limit
-                raise subprocess.TimeoutExpired(["kubectl", what], limit, output=partial)
+                raise subprocess.TimeoutExpired(["kubectl", what], limit, output=partial, stderr=err)
             if took:
                 self.cluster.clock += took
             return work()

@@ -321,6 +321,17 @@ def partial_of(error):
     return safe.Raw("\n".join(parts))
 
 
+def complete_stdout_of(error):
+    """Complete newline-terminated stdout lines from a failed or cut-off command, as safe.Raw (excluding any unfinished tail and stderr)."""
+    value = getattr(error, "stdout", None)
+    if isinstance(value, bytes):
+        value = value.decode(errors="replace")
+    if not value:
+        return safe.Raw("")
+    head, nl, _ = value.rpartition("\n")
+    return safe.Raw(head + nl) if nl else safe.Raw("")
+
+
 def within_deadline(timeout, call):
     """Run `call(limit)` with the time left on CLOCK; a TimeoutExpired cut off by the polling deadline becomes Late (keeping partial output)."""
     limit = CLOCK.left(timeout)
@@ -2077,49 +2088,58 @@ class PodLogs:
         self.named = set()  # Of `texts`.
         self.other = {}  # The lines that do not have the form, in their order, each once.
         self.unread = {}  # {a pod, or nothing where they are not known: why it could not be read}
+        self.known = {}  # Every pod ever listed by `self.pods()`, in discovery order.
         self.written = {}  # {pod: the requests}, of each the most that one read had. A log can lose its beginning.
         self.sliced = set()  # Pods whose log was sliced from `after` on.
         self.seen = set()  # All (method, path, status) ever read from any pod, independent of slicing (for unique probes).
 
-    def _search_partial(self, error):
-        if text := partial_of(error):
+    def _search(self, text):
+        if text:
             if any(secret in text or quote(secret, safe="") in text for secret in self.report.secrets):
                 self.report.check(self.no_login, False, unsafe=True)
             self.named |= {each for each in self.texts if each in text}
+
+    def _check_form(self, text):
+        if self.form and text:
+            self.other |= dict.fromkeys(line for line in text.splitlines() if not self.form.fullmatch(line))
+
+    def _note_late(self, error):
+        """Every listed pod never read completely (and without an earlier error) counts as unread when the deadline cuts off a poll."""
+        why = described(error)
+        for pod in self.known:
+            if pod not in self.written and pod not in self.unread:
+                self.unread[pod] = why
+        if not self.known and not self.written and not self.unread:
+            self.unread[None] = why
 
     def read(self):
         """The log of each pod, once."""
         try:
             pods = self.pods()
         except Late as error:
-            self._search_partial(error)
-            if not self.written and not self.unread:
-                self.unread[None] = described(error)
+            self._search(partial_of(error))
+            self._note_late(error)
             raise
         except Exception as error:  # noqa: BLE001
             self.unread[None] = described(error)
-            self._search_partial(error)
+            self._search(partial_of(error))
             return
+        self.known |= dict.fromkeys(pods)
         for pod in pods:
-            text, failed = "", False
             try:
                 text = self.read_one(pod)
             except Late as error:
-                self._search_partial(error)
-                if pod not in self.written and pod not in self.unread:
-                    self.unread[pod] = described(error)
+                self._search(partial_of(error))
+                self._check_form(complete_stdout_of(error))
+                self._note_late(error)
                 raise
             except Exception as error:  # noqa: BLE001
-                failed = True
                 self.unread[pod] = described(error)
-                text = partial_of(error)
-            if text:
-                if any(secret in text or quote(secret, safe="") in text for secret in self.report.secrets):
-                    self.report.check(self.no_login, False, unsafe=True)
-                self.named |= {each for each in self.texts if each in text}
-            if failed:
+                self._search(partial_of(error))
+                self._check_form(complete_stdout_of(error))
                 continue
-            self.other |= dict.fromkeys(line for line in text.splitlines() if self.form and not self.form.fullmatch(line))
+            self._search(text)
+            self._check_form(text)
             counts, saw = requests_after(text, self.after, host=self.host)
             self.seen.update(counts)
             if saw and pod not in self.sliced:

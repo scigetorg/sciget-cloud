@@ -1940,6 +1940,108 @@ class LivePageTest(whole.Base):
                     with self.assertRaises(live_check.subprocess.TimeoutExpired):
                         live_airlock.kubectl("-n", "traefik", "logs", "traefik-1", timeout=60)
 
+    def test_new_replica_after_interrupted_read_fails(self):
+        """A newly listed replica after an interrupted redundant read stays unread and must FAIL both Ingress checks."""
+        added_third, read_third = [], []
+
+        def scale_up_on_final_poll(airlock):
+            real_pods, real_log = airlock.ingress_pods, airlock.ingress_log
+
+            def ingress_pods():
+                pods = real_pods()
+                if live_airlock.CLOCK.deadlines and min(live_airlock.CLOCK.deadlines) - live_airlock.time.monotonic() < 1.45:
+                    added_third.append(True)
+                    return [*pods, ("traefik", "traefik-3")]
+                return pods
+
+            def ingress_log(pod, seconds):
+                if pod == ("traefik", "traefik-3"):
+                    read_third.append(True)
+                    return "a line\n"
+                text = real_log(pod, seconds)
+                # Move replica 2's start marker onto replica 1 without charging read_takes twice.
+                saved, airlock.read_takes = airlock.read_takes, None
+                try:
+                    other = real_log(("traefik", "traefik-2"), seconds).splitlines(True)
+                finally:
+                    airlock.read_takes = saved
+                moved = [line for line in other[:-1] if "/live-check-" in line]
+                if pod == ("traefik", "traefik-1"):
+                    return "".join(moved) + text
+                return "".join(line for line in text.splitlines(True) if line not in moved)
+
+            # 0.4s discovery + 2 * 1.45s log reads + 2s pause = 5.3s/cycle -> 58.7s after 12th discovery, leaving 1.3s < 1.45s.
+            airlock.read_takes = lambda what, pod: 0.4 if what == "get" else 1.45 if isinstance(pod, tuple) else 0
+            airlock.ingress_pods, airlock.ingress_log = ingress_pods, ingress_log
+
+        status, lines, _ = self.check(scale_up_on_final_poll)
+        self.assertTrue(added_third and not read_third, (added_third, read_third))
+        self.assertEqual(status, 1)
+        self.assertTrue(any(line.startswith(f"FAIL {INGRESS}") for line in lines), lines)
+        self.assertTrue(any(line.startswith(f"FAIL {whole.NO_LOGIN.format('the Ingress')}") for line in lines), lines)
+        self.assertNotIn(f"ok   {INGRESS}", lines)
+        self.assertFalse(any(line.startswith("NOT SHOWN") and whole.NO_LOGIN.format("the Ingress") in line for line in lines), lines)
+
+    def test_partial_stdout_of_cut_off_page_log_is_checked_for_form(self):
+        """Complete stdout lines of a cut-off page log read go through PAGE_LINES, while an unfinished tail and stderr do not (yet still scan for secrets)."""
+        form_check = "the log of the page has method, path and status of a request, and no line of another form"
+        bad_query_line = b"2030-01-01 10:00:00,000 INFO request answered: GET /exports?other=1 status=200\n"
+        valid_plus_tail = b"2030-01-01 10:00:00,000 INFO the page listens\n2030-01-01 10:00:00,000 INFO request ans"
+        kubectl_stderr = b"Error from server: context deadline exceeded\n"
+
+        def page_polls_to_cutoff(partial_stdout, partial_stderr=b""):
+            cut_off = []
+
+            def apply(airlock):
+                real_page_log = airlock.page_log
+
+                def page_log(pod):
+                    text = real_page_log(pod)
+                    # Drop one earlier login request while keeping the final probe, so polling continues after pod is in written.
+                    lines = text.splitlines(True)
+                    dropped = False
+                    kept = []
+                    for line in lines:
+                        if not dropped and "request answered: GET /exports status=200" in line:
+                            dropped = True
+                            continue
+                        kept.append(line)
+                    return "".join(kept)
+
+                def takes(what, pod):
+                    if what == "logs" and pod == "airlock-web-1":
+                        if live_airlock.CLOCK.deadlines and min(live_airlock.CLOCK.deadlines) - live_airlock.time.monotonic() < 1.45:
+                            cut_off.append(True)
+                        return (1.45, partial_stdout, partial_stderr)
+                    return 0
+
+                airlock.read_takes = takes
+                airlock.page_log = page_log
+
+            return apply, cut_off
+
+        with self.subTest("complete_malformed_line_fails"):
+            apply, cut_off = page_polls_to_cutoff(bad_query_line)
+            status, lines, _ = self.check(apply)
+            self.assertTrue(cut_off)
+            self.assertEqual(status, 1)
+            self.assertTrue(any(line.startswith(f"FAIL {form_check}") for line in lines), lines)
+            self.assertTrue(any(line.startswith("FAILED: ") for line in lines), lines)
+
+        with self.subTest("unfinished_tail_and_stderr_do_not_false_fail"):
+            apply, cut_off = page_polls_to_cutoff(valid_plus_tail, kubectl_stderr)
+            status, lines, _ = self.check(apply)
+            self.assertTrue(cut_off)
+            self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (1, []), lines)
+            self.assertIn(f"ok   {form_check}", lines)
+            self.assertTrue(any(line.startswith("INCOMPLETE: ") for line in lines), lines)
+
+        with self.subTest("cookie_in_stderr_of_cut_off_read_stops"):
+            apply, cut_off = page_polls_to_cutoff(valid_plus_tail, A_COOKIE.encode())
+            status, lines, _ = self.check(apply)
+            self.assertTrue(cut_off)
+            self.assertEqual((status, name_of_stop(lines)), (1, whole.NO_LOGIN.format("the page")))
+
     def test_the_log_of_the_ingress_is_read_from_the_first_login_on(self):
         """That is before the first export: 2 seconds here, and more than the second that is added for the clocks."""
         real = live_page.People.check_logins
