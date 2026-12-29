@@ -51,6 +51,14 @@ class Data2EvidenceHelmRenderTest(unittest.TestCase):
         self.assertEqual(env["hub-login"]["LISTEN_HOST"], "127.0.0.1")
         self.assertNotIn("TREX__SERVICE_ROLE_KEY", env["hub-login"])
         self.assertNotIn("HUB_OAUTH_CLIENT_SECRET", env["trex"])
+        hub_cm = by_name["ConfigMap", "d2e-hub-auth"]["data"]
+        self.assertIn('f"Researcher {local[:8]}"', hub_cm["hub_login.py"])
+        self.assertIn('@hub.invalid', hub_cm["hub_login.py"])
+        self.assertNotIn("claimMap", hub_cm["register.cjs"])
+        self.assertNotIn("claim_map", hub_cm["register.cjs"])
+        # Default deny and authenticated route guards stay intact.
+        self.assertIn("respond 403", gateway)
+        self.assertIn("respond @anonymous 401", gateway)
 
     def test_private_render_enforces_hardening_and_zero_egress(self):
         docs = _helm_template(
