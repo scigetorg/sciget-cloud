@@ -652,11 +652,14 @@ class KubernetesTest(unittest.TestCase):
 
             def says_so(answer, call=call, resource=resource):
                 self.answers(404, answer)
+                problem_text = None
                 try:
                     found = call()
                 except kubernetes.NoAnswer as problem:
-                    leaks.without(self, str(problem))
-                    return resource == "podtemplates" and str(problem) == "there is no PodTemplate"
+                    problem_text = str(problem)
+                if problem_text is not None:
+                    leaks.without(self, problem_text)
+                    return resource == "podtemplates" and problem_text == "there is no PodTemplate"
                 self.assertTrue(found is None, f"404 for {resource} returned a value")
                 return True
 

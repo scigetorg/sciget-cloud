@@ -393,9 +393,11 @@ def logins_of(manifests):
 
 
 def secret_forms(secret):
-    """Searchable forms of one credential: raw, base64 of the full value, and for a PEM key its first body line (raw and base64)."""
-    forms = [secret, base64.b64encode(secret.encode()).decode()]
+    """Searchable forms of one credential: raw, base64 of the full value, and for a PEM key its twice-base64 form and first body line (raw and base64)."""
+    encoded = base64.b64encode(secret.encode()).decode()
+    forms = [secret, encoded]
     if secret.startswith("-----BEGIN "):
+        forms.append(base64.b64encode(encoded.encode()).decode())
         lines = secret.splitlines()
         if len(lines) > 1 and lines[1]:
             forms.append(lines[1])

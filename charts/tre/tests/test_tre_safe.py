@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -338,6 +339,11 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
         self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
         without(self, out)
 
+        with mock.patch.object(test_tre_airlock_execution.kubernetes.Kubernetes, "job", side_effect=test_tre_airlock_execution.kubernetes.NoAnswer(f"404 {MARKER}")):
+            result, out = run_one(test_tre_airlock_execution.KubernetesTest("test_the_table_of_a_404"), with_suite=True)
+        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
+        without(self, out)
+
         with mock.patch.object(test_tre_airlock_execution.kubernetes.Kubernetes, "template", side_effect=test_tre_airlock_execution.kubernetes.NoAnswer(f"unexpected {MARKER}")):
             result, out = run_one(test_tre_airlock_execution.KubernetesTest("test_that_it_is_not_there_is_an_answer"), with_suite=True)
         self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
@@ -408,6 +414,14 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
             test_tre_airlock_submission.tre_db.psycopg2.connect(f"postgresql://u:{MARKER}@h/d")
             return mock.MagicMock(autocommit=True)
         with mock.patch.object(test_tre_airlock_submission.controller.Controller, "connect", leaky_positional_connect):
+            result, out = run_one(test_tre_airlock_submission.ControllerTest("test_a_connection_that_is_lost_is_noticed_at_both_ends"))
+        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
+        without(self, out)
+
+        def leaky_kwarg_connect(self_ctrl, which):
+            test_tre_airlock_submission.tre_db.psycopg2.connect(**{MARKER: "x"})
+            return mock.MagicMock(autocommit=True)
+        with mock.patch.object(test_tre_airlock_submission.controller.Controller, "connect", leaky_kwarg_connect):
             result, out = run_one(test_tre_airlock_submission.ControllerTest("test_a_connection_that_is_lost_is_noticed_at_both_ends"))
         self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
         without(self, out)
@@ -595,6 +609,7 @@ class RunsTest(unittest.TestCase):
         """Purpose, SQL, Authorization headers (plain and JSON-serialized), PEM keys without count inflation, base64 run passwords, and events outside tre-run."""
         pem = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAAAAAAAAAAAAAAAA\n-----END PRIVATE KEY-----\n"
         whole_pem_b64 = base64.b64encode(pem.encode()).decode()
+        twice_pem_b64 = base64.b64encode(whole_pem_b64.encode()).decode()
         manifests = [{"kind": "Secret", "stringData": {"tls.key": pem, "tls.crt": "cert", "pw": MARKER}}]
         logins = verify_airlock_frame.logins_of(manifests)
         # One entry per distinct source credential: adding PEM search forms must not inflate credential counts.
@@ -632,14 +647,15 @@ class RunsTest(unittest.TestCase):
             (serialized_nl_auth, False),
             (f"data: {pem.splitlines()[1]}", False),
             (f"data: {whole_pem_b64}", False),
+            (f"data: {twice_pem_b64}", False),
         )):
             with self.subTest(case=case), self.assertRaises(safe.Failed) as caught:
                 verify_airlock_controller.nothing_is_in("controller", text, logins, sql_statement=sql_statement)
-            without(self, str(caught.exception), (verify_airlock_controller.PURPOSE_MARKER, verify_airlock_controller.SQL_MARKER, MARKER, whole_pem_b64, "eyJhbGci", "opaque-value"))
+            without(self, str(caught.exception), (verify_airlock_controller.PURPOSE_MARKER, verify_airlock_controller.SQL_MARKER, MARKER, whole_pem_b64, twice_pem_b64, "eyJhbGci", "opaque-value"))
         # Normal k3s prose does not trip the Authorization header check.
         verify_airlock_controller.nothing_is_in("node", "authorization-mode=RBAC connection authorized: user=tre_r_0123", logins, sql_statement=False)
 
-        # verify_airlock_job: base64 of a run password, Authorization header (plain + serialized JSON), PEM body line and whole PEM base64.
+        # verify_airlock_job: base64 of a run password, Authorization header (plain + serialized JSON), PEM body line and whole PEM base64 (once and twice).
         run_pw = "PLAINTEXT-run-password-" + "9" * 20
         for case, text in enumerate((
             base64.b64encode(run_pw.encode()).decode(),
@@ -648,10 +664,11 @@ class RunsTest(unittest.TestCase):
             serialized_nl_auth,
             pem.splitlines()[1],
             whole_pem_b64,
+            twice_pem_b64,
         )):
             with self.subTest(job_case=case), self.assertRaises(safe.Failed) as caught:
                 verify_airlock_job.check_no_leak("an event", f"x {text} y", logins | {run_pw})
-            without(self, str(caught.exception), (run_pw, whole_pem_b64, "eyJhbGci", "opaque-value"))
+            without(self, str(caught.exception), (run_pw, whole_pem_b64, twice_pem_b64, "eyJhbGci", "opaque-value"))
 
         # Events outside tre-run are queried (-A) and checked; unrelated namespace/reason events do not satisfy the Started control.
         def run_nothing_was_said(events_payload, login_set=None):
@@ -824,6 +841,180 @@ class RunsTest(unittest.TestCase):
             logs.wait_for("uid-a", timeout=5)
             captured = logs.close(timeout=5)
         self.assertTrue(MARKER in captured and "b-line\n" in captured)
+
+        # 6. Delayed deletion after clean EOF followed by NotFound must complete cleanly without error.
+        first_done, second_started = threading.Event(), threading.Event()
+        pods = {"uid-delay": "airlock-controller-delay"}
+        airlock = mock.Mock(controllers=lambda: dict(pods))
+        delay_calls = [0]
+        def popen_delayed_notfound(*_, **__):
+            delay_calls[0] += 1
+            if delay_calls[0] == 1:
+                return make_proc(["start\n"], [f"final {MARKER}\n"], None, 0, first_done)
+            pods.clear()
+            second_started.set()
+            return make_proc([], [], None, 1)
+        k3s_delay = mock.Mock()
+        k3s_delay.name = "k3s"
+        k3s_delay.kubectl.return_value = safe.Raw("start\n")
+        with mock.patch.object(verify_airlock_controller.subprocess, "Popen", popen_delayed_notfound):
+            logs = verify_airlock_controller.ControllerLogs(k3s_delay, airlock)
+            self.assertTrue(first_done.wait(5))
+            self.assertTrue(second_started.wait(5))
+            logs.wait_for("uid-delay", timeout=5)
+            captured = logs.close(timeout=5)
+        self.assertTrue(MARKER in captured)
+
+        # 7. Terminating pod with deletionTimestamp waits for deletion without a redundant follow,
+        # and a distinct container restart resets clean_eof so a later failure during deletion still fails.
+        first_done = threading.Event()
+        pods = {"uid-term": "airlock-controller-term"}
+        polls_after_eof = [0]
+        def controllers_term():
+            if first_done.is_set():
+                polls_after_eof[0] += 1
+                if polls_after_eof[0] >= 6:
+                    pods.clear()
+            return dict(pods)
+        airlock = mock.Mock(controllers=controllers_term)
+        term_pod_json = json.dumps({
+            "metadata": {"deletionTimestamp": "2030-01-01T00:00:00Z"},
+            "status": {"containerStatuses": [{"name": "controller", "restartCount": 0, "containerID": "c0", "state": {"terminated": {"exitCode": 0}}}]},
+        })
+        term_popens = [0]
+        def popen_term(*_, **__):
+            term_popens[0] += 1
+            return make_proc(["start\n"], [f"term {MARKER}\n"], None, 0, first_done)
+        k3s_term = mock.Mock()
+        k3s_term.name = "k3s"
+        k3s_term.kubectl.side_effect = lambda *args, **__: safe.Raw(term_pod_json) if "get" in args else safe.Raw("start\n")
+        with mock.patch.object(verify_airlock_controller.subprocess, "Popen", popen_term):
+            logs = verify_airlock_controller.ControllerLogs(k3s_term, airlock)
+            self.assertTrue(first_done.wait(5))
+            logs.wait_for("uid-term", timeout=10)
+            captured = logs.close(timeout=5)
+        self.assertEqual(term_popens[0], 1)
+        self.assertTrue(MARKER in captured)
+
+        # Distinct restart followed by stream failure during deletion must still fail close().
+        first_done, second_done = threading.Event(), threading.Event()
+        pods = {"uid-restarted-fail": "airlock-controller-restarted-fail"}
+        pod_state_step = [0]
+        def kubectl_restarted_fail(*args, **_):
+            if "get" in args:
+                pod_state_step[0] += 1
+                if pod_state_step[0] <= 2:
+                    return safe.Raw(json.dumps({
+                        "metadata": {},
+                        "status": {"containerStatuses": [{"name": "controller", "restartCount": 0, "containerID": "c0", "state": {"terminated": {"exitCode": 0}}}]},
+                    }))
+                return safe.Raw(json.dumps({
+                    "metadata": {},
+                    "status": {"containerStatuses": [{"name": "controller", "restartCount": 1, "containerID": "c1", "state": {"running": {}}}]},
+                }))
+            return safe.Raw("start\n")
+        restart_fail_calls = [0]
+        def popen_restarted_fail(*_, **__):
+            restart_fail_calls[0] += 1
+            if restart_fail_calls[0] == 1:
+                return make_proc(["c0-start\n"], [], None, 0, first_done)
+            pods.clear()
+            return make_proc([], [], None, 1, second_done)
+        airlock = mock.Mock(controllers=lambda: dict(pods))
+        k3s_rf = mock.Mock()
+        k3s_rf.name = "k3s"
+        k3s_rf.kubectl.side_effect = kubectl_restarted_fail
+        with mock.patch.object(verify_airlock_controller.subprocess, "Popen", popen_restarted_fail):
+            logs = verify_airlock_controller.ControllerLogs(k3s_rf, airlock)
+            self.assertTrue(first_done.wait(5))
+            self.assertTrue(second_done.wait(5))
+            logs.wait_for("uid-restarted-fail", timeout=5)
+            with self.assertRaises(safe.Failed):
+                logs.close(timeout=5)
+
+        # 8. Shutdown race: follower entering Popen before close() sets is_over and registering after close() collects processes must terminate cleanly.
+        in_popen, allow_popen_return, stuck = threading.Event(), threading.Event(), threading.Event()
+        pods = {"uid-race": "airlock-controller-race"}
+        airlock = mock.Mock(controllers=lambda: dict(pods))
+        def popen_race(*_, **__):
+            in_popen.set()
+            allow_popen_return.wait(5)
+            return make_proc(["started\n"], [], stuck, 0)
+        k3s_race = mock.Mock()
+        k3s_race.name = "k3s"
+        k3s_race.kubectl.return_value = safe.Raw("snap\n")
+        close_error, close_result = [], []
+        try:
+            with mock.patch.object(verify_airlock_controller.subprocess, "Popen", popen_race):
+                logs = verify_airlock_controller.ControllerLogs(k3s_race, airlock)
+                self.assertTrue(in_popen.wait(5))
+
+                def run_close():
+                    try:
+                        close_result.append(logs.close(timeout=0.5))
+                    except Exception as err:  # noqa: BLE001
+                        close_error.append(err)
+
+                closer = threading.Thread(target=run_close, daemon=True)
+                closer.start()
+                self.assertTrue(logs.is_over.wait(5))
+                with logs.lock:
+                    pass
+                time.sleep(0.05)
+                allow_popen_return.set()
+                closer.join(5)
+                self.assertFalse(closer.is_alive())
+            self.assertEqual(close_error, [])
+            self.assertEqual(close_result, ["snap\n"])
+            # Once closing has begun, attach() must refuse new followers.
+            logs.attach("uid-late", "airlock-controller-late")
+            self.assertNotIn("uid-late", logs.threads)
+        finally:
+            allow_popen_return.set()
+            stuck.set()
+
+        # 9. Concurrent attach() calls for the same UID must not replace an unstarted follower with a second thread.
+        first_at_start, allow_first_start, dup_release = threading.Event(), threading.Event(), threading.Event()
+        pods = {}
+        airlock = mock.Mock(controllers=lambda: dict(pods))
+        k3s_dup = mock.Mock()
+        k3s_dup.name = "k3s"
+        k3s_dup.kubectl.return_value = safe.Raw("")
+        dup_threads = []
+        real_thread = threading.Thread
+
+        class TrackingThread(real_thread):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._is_dup = kwargs.get("args") == ("uid-dup", "airlock-controller-dup")
+                if self._is_dup:
+                    dup_threads.append(self)
+
+            def start(self):
+                if self._is_dup and len(dup_threads) == 1:
+                    first_at_start.set()
+                    allow_first_start.wait(0.2)
+                return super().start()
+
+        try:
+            with mock.patch.object(verify_airlock_controller.subprocess, "Popen", lambda *_, **__: make_proc([], [], dup_release, 0)):
+                logs = verify_airlock_controller.ControllerLogs(k3s_dup, airlock)
+                with mock.patch.object(verify_airlock_controller.threading, "Thread", TrackingThread):
+                    t1 = real_thread(target=logs.attach, args=("uid-dup", "airlock-controller-dup"), daemon=True)
+                    t2 = real_thread(target=logs.attach, args=("uid-dup", "airlock-controller-dup"), daemon=True)
+                    t1.start()
+                    self.assertTrue(first_at_start.wait(5))
+                    t2.start()
+                    t2.join(0.1)
+                    allow_first_start.set()
+                    t1.join(5)
+                    t2.join(5)
+                self.assertEqual(len(dup_threads), 1)
+                dup_release.set()
+                logs.close(timeout=5)
+        finally:
+            allow_first_start.set()
+            dup_release.set()
 
     def test_cases_do_not_use_production_is_open(self):
         """airlock_controller_cases.py states the open-role predicate independently of airlock_runs.IS_OPEN, and each arm holds."""

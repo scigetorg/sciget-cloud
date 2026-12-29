@@ -510,7 +510,7 @@ class ControllerLogs:
 
     def attach(self, uid, name):
         with self.lock:
-            if uid in self.completed:
+            if self.is_over.is_set() or uid in self.completed or uid in self.stopping:
                 return
             existing = self.threads.get(uid)
             if existing is not None and existing.is_alive():
@@ -518,17 +518,38 @@ class ControllerLogs:
             self.streams.setdefault(uid, [])
             thread = threading.Thread(target=self.follow_pod, args=(uid, name), daemon=True)
             self.threads[uid] = thread
-        thread.start()
+            thread.start()
+
+    def _pod_state(self, name):
+        """Return (terminating, running, container_identity) from pod JSON when available, else None."""
+        try:
+            pod = json.loads(str(self.k3s.kubectl("-n", "tre-airlock", "get", "pod", name, "-o", "json")))
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(pod, dict) or "metadata" not in pod:
+            return None
+        terminating = bool((pod.get("metadata") or {}).get("deletionTimestamp"))
+        statuses = (pod.get("status") or {}).get("containerStatuses") or []
+        running = any("running" in (status.get("state") or {}) for status in statuses if isinstance(status, dict))
+        identity = tuple((status.get("name"), status.get("restartCount"), status.get("containerID")) for status in statuses if isinstance(status, dict))
+        return terminating, running, identity
 
     def follow_pod(self, uid, name):
         """Stream from start of the container until it exits (EOF), retrying while it is still starting."""
-        list_failures = 0
+        list_failures, clean_eof, clean_identity = 0, False, None
         while not self.is_over.is_set():
             command = ["docker", "exec", self.k3s.name, "kubectl", "-n", "tre-airlock", "logs", "-f", name, "--tail=-1"]
             chunks = []
             with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as process:
                 with self.lock:
-                    self.processes[uid] = process
+                    stopping = self.is_over.is_set() or uid in self.stopping
+                    if not stopping:
+                        self.processes[uid] = process
+                if stopping:
+                    with contextlib.suppress(OSError):
+                        process.terminate()
+                    process.wait()
+                    return
                 for line in process.stdout:
                     chunks.append(line)
                     with self.lock:
@@ -542,6 +563,10 @@ class ControllerLogs:
                 stopping = self.is_over.is_set() or uid in self.stopping
             if stopping:
                 return
+            if status == 0:
+                clean_eof = True
+            elif stream_text:
+                clean_eof = False
             try:
                 current = self.airlock.controllers()
                 list_failures = 0
@@ -555,23 +580,62 @@ class ControllerLogs:
                 continue
             if uid not in current:
                 with self.lock:
-                    if status == 0:
+                    if status == 0 or (clean_eof and not stream_text):
                         self.completed.add(uid)
                     else:
                         self.errors.append(f"controller pod {uid}: log stream exited {status} during deletion")
                 return
-            if status == 0 and stream_text:
-                # A terminating pod can finish streaming EOF briefly before the API server removes it.
-                for _ in range(4):
-                    if self.is_over.wait(0.5):
-                        return
-                    try:
-                        if uid not in self.airlock.controllers():
+            if clean_eof:
+                state = self._pod_state(name)
+                if state is not None:
+                    terminating, running, identity = state
+                    if not terminating and running:
+                        clean_eof = False
+                        clean_identity = None
+                        self.is_over.wait(0.5)
+                        continue
+                    if status == 0:
+                        clean_identity = identity
+                    while not self.is_over.is_set():
+                        if self.is_over.wait(0.5):
+                            return
+                        try:
+                            still_there = uid in self.airlock.controllers()
+                            list_failures = 0
+                        except Exception:  # noqa: BLE001
+                            list_failures += 1
+                            if list_failures >= 5:
+                                with self.lock:
+                                    self.errors.append(f"controller pod {uid}: could not list controller pods")
+                                return
+                            continue
+                        if not still_there:
                             with self.lock:
                                 self.completed.add(uid)
                             return
-                    except Exception:  # noqa: BLE001
-                        break
+                        next_state = self._pod_state(name)
+                        if next_state is None:
+                            continue
+                        next_terminating, next_running, next_identity = next_state
+                        if not next_terminating and (next_running or (clean_identity is not None and next_identity != clean_identity)):
+                            clean_eof = False
+                            clean_identity = None
+                            break
+                    continue
+                if status == 0 and stream_text:
+                    # Fallback when pod status is unavailable: poll briefly before following a possible restart.
+                    for _ in range(4):
+                        if self.is_over.wait(0.5):
+                            return
+                        try:
+                            if uid not in self.airlock.controllers():
+                                with self.lock:
+                                    self.completed.add(uid)
+                                return
+                        except Exception:  # noqa: BLE001
+                            break
+                else:
+                    self.is_over.wait(0.5)
             else:
                 self.is_over.wait(0.5)
 
@@ -623,7 +687,12 @@ class ControllerLogs:
         try:
             current = self.airlock.controllers()
         except Exception as error:  # noqa: BLE001
-            self.is_over.set()
+            with self.lock:
+                self.is_over.set()
+                processes = list(self.processes.values())
+            for process in processes:
+                with contextlib.suppress(OSError):
+                    process.terminate()
             raise safe.Failed("could not list controller pods when closing logs", error) from None
         for uid, name in current.items():
             self.attach(uid, name)
@@ -655,9 +724,9 @@ class ControllerLogs:
                     self._record(uid, snap)
             with self.lock:
                 self.stopping.add(uid)
-        self.is_over.set()
         with self.lock:
-            processes = [process for uid, process in self.processes.items() if uid in current]
+            self.is_over.set()
+            processes = list(self.processes.values())
             threads = list(self.threads.items())
         for process in processes:
             with contextlib.suppress(OSError):

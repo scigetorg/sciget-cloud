@@ -334,7 +334,9 @@ class ControllerTest(unittest.TestCase):
             "keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 3,
             "options": "-c statement_timeout=30000 -c tcp_keepalives_idle=30 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=3",
         }
-        self.assertEqual(set(kwargs), set(expected_kwargs))
+        missing = sorted(set(expected_kwargs) - set(kwargs))
+        extra = len(set(kwargs) - set(expected_kwargs))
+        self.assertTrue(not missing and extra == 0, f"connect keyword mismatch: expected {len(expected_kwargs)} keys, got {len(kwargs)}, missing={missing}")
         self.assertEqual([key for key, value in expected_kwargs.items() if kwargs[key] != value], [])
 
 
