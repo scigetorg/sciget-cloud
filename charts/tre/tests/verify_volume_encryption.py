@@ -37,9 +37,14 @@ Checks performed (real dm-crypt only; fails closed if dm_crypt is absent):
   6. Manual offline recovery of an intact copy with `losetup`, `cryptsetup
      open`, and `mount -o ro` after k3s removal reads the exact marker.
 
-Cleanup removes only this run's containers and temp directory; it never
-detaches host loop devices or dm mappings. After teardown, any new host
-`losetup`/`dmsetup` entry vs baseline is reported and fails the run.
+Cleanup removes only containers created by this run (by returned container ID
+or verified per-run ownership label) and its temp directory. The manual
+recovery step closes only the host dm mapping it opened and detaches only the
+host loop device it attached; no other host loop devices or dm mappings are
+detached. After teardown, the inventory check detects new host `losetup` and
+`dmsetup` entries compared to baseline (not full equality, so removals of
+unrelated devices are not checked), reporting any new entries and failing the
+run.
 
 Design document: docs/tre-volume-encryption.md.
 """
@@ -58,7 +63,6 @@ import time
 import uuid
 
 import yaml
-from docker_postgres import clean_up, docker
 
 K3S_IMAGE = "rancher/k3s:v1.37.4-k3s1@sha256:df13d70f3ae9f8b4fc60516ef6c78d6f7da7367e41016611ed9a7f2e9b804f9a"
 PAUSE_IMAGE = "registry.k8s.io/pause:3.10@sha256:7c38f24774e3cbd906d2d33c38354ccf787635581c122965132c9bd309754d4a"
@@ -349,16 +353,60 @@ def assert_pod_pending(pod: dict, label: str) -> None:
         require(cs.get("started") is not True and cs.get("restartCount", 0) == 0 and "running" not in state and "terminated" not in state and not cs.get("lastState"), f"{label}: container started")
 
 
-def host_device_inventory(run_id: str, tag: str) -> tuple[set[str], set[str]]:
-    cname = f"tre-inv-{tag}-{run_id}"
+def remove_owned_container(cid: str) -> None:
+    res = subprocess.run(["docker", "rm", "-fv", cid], text=True, capture_output=True, timeout=60, check=False)
+    require(res.returncode == 0, f"docker rm -fv {cid[:12]} failed (rc={res.returncode}): {res.stderr[-300:]}")
+
+
+def create_owned_container(name: str, run_id: str, create_args: list[str], timeout: int = 180) -> str:
+    """Refuse if name already exists; create with per-run label and return container ID."""
+    existing = subprocess.run(
+        ["docker", "ps", "-a", "--filter", f"name=^/{name}$", "--format", "{{.ID}}"],
+        text=True, capture_output=True, timeout=30, check=False,
+    )
+    require(existing.returncode == 0, f"docker ps check for {name} failed: {existing.stderr[-300:]}")
+    require(not existing.stdout.strip(), f"container {name} already exists; refusing to touch it")
     try:
         res = subprocess.run(
-            ["docker", "run", "--rm", "--privileged", "--name", cname, "-v", "/dev:/dev", "--entrypoint", "/bin/sh", CRYPTBRIDGE_IMAGE, "-ec",
-             "echo '===LOSETUP==='; losetup -l -n -O NAME,BACK-MAJ:MIN,BACK-INO,BACK-FILE; echo '===DMSETUP==='; dmsetup ls"],
-            text=True, capture_output=True, timeout=60, check=False,
+            ["docker", "create", "--pull=missing", "--name", name, "--label", f"tre-proof-run={run_id}", *create_args],
+            text=True, capture_output=True, timeout=timeout, check=False,
+        )
+    except subprocess.TimeoutExpired as err:
+        insp = subprocess.run(
+            ["docker", "inspect", "--format", '{{.Id}} {{index .Config.Labels "tre-proof-run"}}', name],
+            text=True, capture_output=True, timeout=30, check=False,
+        )
+        if insp.returncode == 0:
+            parts = insp.stdout.strip().split(None, 1)
+            if len(parts) == 2 and parts[1] == run_id:
+                remove_owned_container(parts[0])
+                raise RuntimeError(f"docker create {name} timed out; removed verified run-owned container {parts[0][:12]}") from err
+        raise RuntimeError(f"docker create {name} timed out with unverified ownership; left untouched") from err
+    require(res.returncode == 0, f"docker create {name} failed (rc={res.returncode}): {res.stderr[-300:]}")
+    cid = res.stdout.strip()
+    require(bool(cid), f"docker create {name} returned empty container ID")
+    return cid
+
+
+def run_owned_container(name: str, run_id: str, create_args: list[str], *, stdin: str | None = None, timeout: int = 120):
+    cid = create_owned_container(name, run_id, create_args, timeout=timeout)
+    try:
+        cmd = ["docker", "start", "-a"] + (["-i"] if stdin is not None else []) + [cid]
+        return subprocess.run(
+            cmd, input=stdin, stdin=None if stdin is not None else subprocess.DEVNULL,
+            text=True, capture_output=True, timeout=timeout, check=False,
         )
     finally:
-        clean_up(["rm", "-fv", cname])
+        remove_owned_container(cid)
+
+
+def host_device_inventory(run_id: str, tag: str) -> tuple[set[str], set[str]]:
+    res = run_owned_container(
+        f"tre-inv-{tag}-{run_id}", run_id,
+        ["--privileged", "-v", "/dev:/dev", "--entrypoint", "/bin/sh", CRYPTBRIDGE_IMAGE, "-ec",
+         "echo '===LOSETUP==='; losetup -l -n -O NAME,BACK-MAJ:MIN,BACK-INO,BACK-FILE; echo '===DMSETUP==='; dmsetup ls"],
+        timeout=60,
+    )
     require(res.returncode == 0, f"host device inventory failed (rc={res.returncode}): {res.stderr[-300:]}")
     loops, dms, sec = set(), set(), ""
     for line in res.stdout.splitlines():
@@ -371,22 +419,36 @@ def host_device_inventory(run_id: str, tag: str) -> tuple[set[str], set[str]]:
 
 
 def manual_cryptsetup_recovery(backing_file: pathlib.Path, passphrase: str, expected_marker: str, expected_uuid: str, run_id: str) -> None:
-    dm_name, cname = f"tre-manual-{run_id}", f"tre-manual-recover-{run_id}"
+    dm_name = f"tre-manual-{run_id}"
     script = (
-        f"set -eu\ndm={shlex.quote(dm_name)}\nloop=$(losetup --find --show /work/backing.img)\n"
-        'cleanup() { umount /mnt 2>/dev/null || true; cryptsetup close "$dm" 2>/dev/null || true; losetup -d "$loop" 2>/dev/null || true; }\n'
-        f'trap cleanup EXIT\ncryptsetup isLuks /work/backing.img && [ "$(cryptsetup luksUUID /work/backing.img)" = {shlex.quote(expected_uuid)} ]\n'
+        f"set -eu\ndm={shlex.quote(dm_name)}\nloop=''\nopened=0\nmounted=0\n"
+        'cleanup() {\n'
+        '  if [ "$mounted" = 1 ]; then umount /mnt 2>/dev/null || true; fi\n'
+        '  if [ "$opened" = 1 ]; then cryptsetup close "$dm" 2>/dev/null || true; fi\n'
+        '  if [ -n "$loop" ]; then losetup -d "$loop" 2>/dev/null || true; fi\n'
+        '}\n'
+        "trap cleanup EXIT\n"
+        "cryptsetup isLuks /work/backing.img\n"
+        f'[ "$(cryptsetup luksUUID /work/backing.img)" = {shlex.quote(expected_uuid)} ]\n'
+        '[ ! -e "/dev/mapper/$dm" ]\n'
+        'if dmsetup info "$dm" >/dev/null 2>&1; then echo "mapper already exists" >&2; exit 1; fi\n'
+        'loop=$(losetup --find --show /work/backing.img)\n'
         'cryptsetup open --type=luks2 --key-file=- "$loop" "$dm"\n'
-        'mkdir -p /mnt && mount -o ro "/dev/mapper/$dm" /mnt && cat /mnt/marker.txt\n'
-        'umount /mnt && cryptsetup close "$dm" && losetup -d "$loop" && trap - EXIT\n'
+        "opened=1\n"
+        'mkdir -p /mnt\n'
+        'mount -o ro "/dev/mapper/$dm" /mnt\n'
+        "mounted=1\n"
+        "cat /mnt/marker.txt\n"
+        "umount /mnt; mounted=0\n"
+        'cryptsetup close "$dm"; opened=0\n'
+        'losetup -d "$loop"; loop=""\n'
+        "trap - EXIT\n"
     )
-    try:
-        res = subprocess.run(
-            ["docker", "run", "--rm", "-i", "--privileged", "--name", cname, "-v", f"{backing_file}:/work/backing.img:ro", "-v", "/dev:/dev", "--entrypoint", "/bin/sh", CRYPTBRIDGE_IMAGE, "-c", script],
-            input=passphrase, text=True, capture_output=True, timeout=120, check=False,
-        )
-    finally:
-        clean_up(["rm", "-fv", cname])
+    res = run_owned_container(
+        f"tre-manual-recover-{run_id}", run_id,
+        ["-i", "--privileged", "-v", f"{backing_file}:/work/backing.img:ro", "-v", "/dev:/dev", "--entrypoint", "/bin/sh", CRYPTBRIDGE_IMAGE, "-c", script],
+        stdin=passphrase, timeout=120,
+    )
     require(res.returncode == 0, f"manual cryptsetup recovery failed (rc={res.returncode}): {res.stderr[-400:]}")
     require(res.stdout.strip() == expected_marker, "manual cryptsetup recovery marker mismatch")
 
@@ -418,17 +480,22 @@ def run_proof() -> int:
         backing_dir.mkdir(mode=0o755)
         main_err: BaseException | None = None
         cleanup_errors: list[str] = []
-        k3s_removed, recovery_copy, luks_uuid, backing_pv_name = False, None, "", ""
+        k3s_cid, k3s_api_ready, k3s_removed, recovery_copy, luks_uuid, backing_pv_name = "", False, False, None, "", ""
 
         try:
             try:
                 try:
-                    docker(
-                        "run", "-d", "--name", container, "--privileged", "--tmpfs", "/run", "--tmpfs", "/var/run",
-                        "-v", f"{backing_dir}:/var/lib/csi-hostpath-data", K3S_IMAGE, "server",
-                        "--disable=traefik,servicelb,metrics-server,local-storage,coredns", "--disable-helm-controller",
-                        f"--pause-image={PAUSE_IMAGE}", timeout=180,
+                    k3s_cid = create_owned_container(
+                        container, run_id,
+                        ["--privileged", "--tmpfs", "/run", "--tmpfs", "/var/run",
+                         "-v", f"{backing_dir}:/var/lib/csi-hostpath-data", K3S_IMAGE, "server",
+                         "--disable=traefik,servicelb,metrics-server,local-storage,coredns", "--disable-helm-controller",
+                         f"--pause-image={PAUSE_IMAGE}"],
+                        timeout=180,
                     )
+                    start_res = subprocess.run(["docker", "start", k3s_cid], text=True, capture_output=True, timeout=60, check=False)
+                    require(start_res.returncode == 0, f"docker start {k3s_cid[:12]} failed: {start_res.stderr[-300:]}")
+                    container = k3s_cid
                     k3s_exec(
                         container, "sh", "-ec",
                         "mkdir -p /run/udev /var/lib/cryptbridge /var/lib/csi-hostpath-data; mount --make-rshared /; "
@@ -436,6 +503,7 @@ def run_proof() -> int:
                         "mount --bind /var/lib/csi-hostpath-data /var/lib/csi-hostpath-data; mount --make-rshared /var/lib/csi-hostpath-data",
                     )
                     wait_until("k3s API", lambda: k3s_exec(container, "kubectl", "get", "--raw", "/readyz", check=False).returncode == 0, timeout=180)
+                    k3s_api_ready = True
                     k3s_exec(container, "sh", "-ec", "mount --make-rshared /var/lib/kubelet 2>/dev/null || true")
                     wait_until("k3s Ready", lambda: any(c["type"] == "Ready" and c["status"] == "True" for n in get_json(container, "nodes").get("items", []) for c in n.get("status", {}).get("conditions", [])), timeout=120)
                     apply_yaml(container, manifests)
@@ -497,15 +565,12 @@ def run_proof() -> int:
                     require((detach_st.st_dev, detach_st.st_ino, detach_st.st_size) == (live_st.st_dev, live_st.st_ino, EXPECTED_BACKING_BYTES), "backing file identity changed after detach")
                     raw_bytes = backing_file.read_bytes()
                     require(raw_bytes[:6] == b"LUKS\xba\xbe" and marker.encode() not in raw_bytes, "backing file missing LUKS2 magic or contains plaintext marker")
-                    dump_cname = f"tre-dump-{run_id}"
-                    try:
-                        dump_res = subprocess.run(
-                            ["docker", "run", "--rm", "--name", dump_cname, "-v", f"{backing_file}:/work/backing.img:ro", "--entrypoint", "/bin/sh", CRYPTBRIDGE_IMAGE, "-ec",
-                             "cryptsetup luksUUID /work/backing.img; echo '===JSON==='; cryptsetup luksDump --dump-json-metadata /work/backing.img"],
-                            text=True, capture_output=True, check=False, timeout=60,
-                        )
-                    finally:
-                        clean_up(["rm", "-fv", dump_cname])
+                    dump_res = run_owned_container(
+                        f"tre-dump-{run_id}", run_id,
+                        ["-v", f"{backing_file}:/work/backing.img:ro", "--entrypoint", "/bin/sh", CRYPTBRIDGE_IMAGE, "-ec",
+                         "cryptsetup luksUUID /work/backing.img; echo '===JSON==='; cryptsetup luksDump --dump-json-metadata /work/backing.img"],
+                        timeout=60,
+                    )
                     require(dump_res.returncode == 0, f"luksDump failed (rc={dump_res.returncode}): {dump_res.stderr[-300:]}")
                     got_uuid, json_part = dump_res.stdout.split("===JSON===", 1)
                     require(got_uuid.strip() == luks_uuid, f"luksUUID {got_uuid.strip()!r} != {luks_uuid!r}")
@@ -567,18 +632,26 @@ def run_proof() -> int:
                 except BaseException as err:
                     main_err = err
             finally:
-                try:
-                    k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pods", "--all", "--wait=true", "--timeout=60s", check=False)
-                    k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pvc", PVC_NAME, "--ignore-not-found", "--wait=true", "--timeout=60s", check=False)
+                if k3s_cid and k3s_api_ready:
+                    for label, cmd in (
+                        ("pod cleanup", ("kubectl", "-n", WORKLOAD_NS, "delete", "pods", "--all", "--wait=true", "--timeout=60s")),
+                        ("pvc cleanup", ("kubectl", "-n", WORKLOAD_NS, "delete", "pvc", PVC_NAME, "--ignore-not-found", "--wait=true", "--timeout=60s")),
+                    ):
+                        try:
+                            k3s_exec(k3s_cid, *cmd, check=True)
+                        except BaseException as err:
+                            cleanup_errors.append(f"{label}: {err}")
                     if backing_pv_name:
-                        wait_until("backing PV cleanup", lambda: resource_absent(container, "pv", backing_pv_name), timeout=90)
-                except BaseException as err:
-                    cleanup_errors.append(f"k3s fixture cleanup: {err}")
-                try:
-                    clean_up(["rm", "-fv", container])
-                    k3s_removed = True
-                except BaseException as err:
-                    cleanup_errors.append(f"container cleanup: {err}")
+                        try:
+                            wait_until("backing PV cleanup", lambda: resource_absent(k3s_cid, "pv", backing_pv_name), timeout=90)
+                        except BaseException as err:
+                            cleanup_errors.append(f"backing PV cleanup: {err}")
+                if k3s_cid:
+                    try:
+                        remove_owned_container(k3s_cid)
+                        k3s_removed = True
+                    except BaseException as err:
+                        cleanup_errors.append(f"container cleanup: {err}")
 
             # 6. Manual offline recovery after k3s removal.
             if main_err is None and k3s_removed and recovery_copy is not None:
@@ -588,7 +661,7 @@ def run_proof() -> int:
                 except BaseException as err:
                     main_err = err
         finally:
-            # Report any new host loop or dm entries vs baseline; never detach host devices.
+            # Detect new host loop or dm entries vs baseline (not full equality); never detach other host devices.
             try:
                 post_loops, post_dms = host_device_inventory(run_id, "after")
                 added_loops, added_dms = sorted(post_loops - base_loops), sorted(post_dms - base_dms)
@@ -602,7 +675,7 @@ def run_proof() -> int:
             raise (RuntimeError(f"{main_err} (cleanup errors: {msg})") if main_err is not None else RuntimeError(f"FAIL: cleanup errors: {msg}"))
         if main_err is not None:
             raise main_err
-        print("info host losetup/dmsetup inventory matches baseline after teardown (no new entries)")
+        print("info host losetup/dmsetup inventory check found no new entries vs baseline after teardown")
 
     print("PASS all CryptBridge CSI live dm-crypt encryption checks")
     return 0

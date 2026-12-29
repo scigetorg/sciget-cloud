@@ -449,9 +449,12 @@ does not execute a resize step).
   directory) and removing the k3s container, manual offline recovery on an
   intact copy with `losetup`, `cryptsetup open`, and `mount -o ro` (no
   Kubernetes, no CryptBridge) read the exact marker.
-- Cleanup removes only this run's containers and temporary directory (never
-  detaching host loop devices or dm mappings); after teardown, host
-  `losetup`/`dmsetup` inventory matched baseline with zero new entries.
+- Teardown removes only containers created by the run (by container ID or
+  verified per-run ownership label) and its temporary directory; the manual
+  recovery step closes only the host dm mapping it opened and detaches only
+  the host loop it attached (no sweep of other host devices). After teardown,
+  the inventory check detects new host `losetup`/`dmsetup` entries against
+  baseline (not full equality) and reported zero new entries.
 
 ## Required tests on Magnum and Cinder
 
