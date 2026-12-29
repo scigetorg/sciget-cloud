@@ -193,7 +193,10 @@ class AirlockRecordsTest(unittest.TestCase):
         before = [wave for (kind, _), wave in waves.items() if kind == "CiliumNetworkPolicy"]
         between = [waves[place] for place in (("Secret", "tre-airlock-secrets"), ("Certificate", "airlock-postgres-tls"), ("ConfigMap", "airlock-postgres"))]
         self.assertLess(max(before), min(between))
-        self.assertLess(max(between), min(waves["StatefulSet", "airlock-postgres"], waves["CronJob", "airlock-backup"]))
+        self.assertLess(max(between), waves["StatefulSet", "airlock-postgres"])
+        self.assertEqual(waves["PersistentVolumeClaim", "airlock-postgres-data"], waves["StatefulSet", "airlock-postgres"])
+        self.assertEqual(waves["PersistentVolumeClaim", "airlock-backup"], waves["CronJob", "airlock-backup"])
+        self.assertGreater(waves["PersistentVolumeClaim", "airlock-backup"], waves["StatefulSet", "airlock-postgres"])
 
     def test_the_backup_runs_every_hour_one_at_a_time_and_once(self):
         spec = self.one("CronJob", "airlock-backup")["spec"]
