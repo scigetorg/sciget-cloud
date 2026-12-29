@@ -106,6 +106,7 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
         self.opened, self.holders, self.waiting = {}, set(), []  # {marker: the number of its load}; the connections that hold the lock, and those that wait for it
         self.pods_there, self.controller, self.controller_from, self.next_pass, self.passed = [], ("uid-1", "airlock-controller-1"), 0, 0, []
         self.synced = []  # When the operator synced: drained at the first, off at the second.
+        self.restore_at, self.restoring_backups = None, None
         self.closes_the_load = True  # That operator, of the one that is open since the airlock was off.
         self.ends_sessions, self.sessions_ended = True, set()  # Whether a restart of the database does, and the roles of those that it ended.
         self.roles = {}  # {role: [password, may log in]}
@@ -184,6 +185,11 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
                 run["pod"]["status"]["initContainerStatuses"][0]["state"] = {"terminated": {"exitCode": 137, "message": run["message"]}}
         if self.down and now >= self.restarted + 20:
             self.is_up()
+        if self.restore_at is not None and now >= self.restore_at:
+            self.restore_at = None
+            self.backups = self.restoring_backups
+            self.cluster_id = f"cluster-{self.records_generation + 1}"
+            self.is_restored = True
         if self.page_pods() and not self.is_suspended and now >= self.backups[-1][0] + fake_page.HOUR:
             self.make_backup()
         while self.next_pass <= now:
@@ -603,10 +609,10 @@ class Airlock(fake_page.Records, live_airlock.Airlock):
         """The three parts of it that the operator is asked for."""
         self.restores.append(RESTORES[text])
         if text == live_airlock.RESTORE:
-            # A dump does not have its own note.
+            # Step 2 replaces the database after step 1 has stopped the backups. A dump does not have its own note.
             self.make_backup()
-            self.backups.pop()
-            self.is_restored = self.is_suspended = True
+            self.is_suspended = True
+            self.restore_at, self.restoring_backups = self.cluster.clock + 6, list(self.backups[:-1])
         elif text == live_airlock.RECOVER:
             self.is_restored, self.records_generation = False, self.records_generation + 1
             self.void |= {name for name, run in self.page.runs().items() if self.window_until(run)}
@@ -1973,6 +1979,46 @@ class AskTest(unittest.TestCase):
         # Status 3 is that of psql after a refusal that nothing caught.
         with self.answers((3, "", "ERROR:  55000: airlock: no recent backup")), self.assertRaises(live_airlock.Refusal):
             self.airlock.would_deliver_anew("x", "bob")
+
+    def test_a_delivery_probe_keeps_what_an_interrupted_command_printed(self):
+        """A verdict printed before ROLLBACK fails, or before a timeout, is evidence and is never dropped on retry."""
+        for ask in (lambda: self.airlock.would_deliver("x"), lambda: self.airlock.would_deliver_anew("x", "bob")):
+            with self.subTest("delivered then lost", ask=ask), self.answers((2, "delivered\n", "server closed the connection")):
+                self.assertEqual(ask(), "delivered")
+            with self.subTest("refusal then lost", ask=ask), self.answers((2, "airlock: this export is void\n", "server closed the connection")):
+                self.assertEqual(ask(), "airlock: this export is void")
+            with self.subTest("partial output", ask=ask), self.answers((2, "deliv", "server closed the connection")), self.assertRaises(live_airlock.Final):
+                ask()
+            with self.subTest("empty output", ask=ask), self.answers((2, "", "server closed the connection")), self.assertRaises(live_airlock.Stopped) as caught:
+                ask()
+            self.assertNotIsInstance(caught.exception, live_airlock.Final)
+            timeout = mock.patch.object(live_check.subprocess, "run", side_effect=subprocess.TimeoutExpired(["kubectl"], 120, output=b"delivered\n"))
+            with self.subTest("delivered then timeout", ask=ask), timeout:
+                self.assertEqual(ask(), "delivered")
+            empty_timeout = mock.patch.object(live_check.subprocess, "run", side_effect=subprocess.TimeoutExpired(["kubectl"], 120, output=b""))
+            with self.subTest("empty timeout", ask=ask), empty_timeout, self.assertRaises(subprocess.TimeoutExpired):
+                ask()
+
+    def test_backup_stopped_checks_cronjob_jobs_and_pods(self):
+        """Restore step 1: the CronJob is suspended, every backup Job has ended, and no backup pod is active."""
+        cron = lambda suspended: (0, json.dumps({"spec": {"suspend": suspended}}), "")
+        done_job = {"metadata": {"uid": "job-1"}, "status": {"conditions": [{"type": "Complete", "status": "True"}]}}
+        failed_job = {"metadata": {"uid": "job-2"}, "status": {"conditions": [{"type": "Failed", "status": "True"}]}}
+        running_job = {"metadata": {"uid": "job-3"}, "status": {"conditions": []}}
+        done_pod = {"status": {"phase": "Succeeded"}}
+        running_pod = {"status": {"phase": "Running"}}
+        with self.answers(cron(False)):
+            self.assertIsNone(self.airlock.backup_stopped())
+        with self.answers(cron(True), (0, json.dumps({"items": [done_job, running_job]}), "")):
+            self.assertIsNone(self.airlock.backup_stopped())
+        with self.answers(cron(True), (0, json.dumps({"items": [done_job, failed_job]}), ""), (0, json.dumps({"items": [done_pod, running_pod]}), "")):
+            self.assertIsNone(self.airlock.backup_stopped())
+        with self.answers(cron(True), (0, json.dumps({"items": [done_job, failed_job]}), ""), (0, json.dumps({"items": [done_pod]}), "")):
+            self.assertEqual(self.airlock.backup_stopped(), {"job-1", "job-2"})
+        with self.answers((0, json.dumps({"items": [done_job, failed_job]}), "")):
+            self.assertEqual(self.airlock.backup_jobs(), {"job-1", "job-2"})
+        with self.answers((0, "7312345678901234567\n", "")):
+            self.assertEqual(self.airlock.records_cluster(), "7312345678901234567")
 
     def test_a_table_that_a_restore_has_not_filled_yet(self):
         """It is asked again: an empty table there says nothing about the airlock."""

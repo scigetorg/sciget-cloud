@@ -335,7 +335,9 @@ def lines_of(database, sql):
     done = kubectl(*psql_in(database, *more, "-f", "-"), stdin=f"{sql};\n", timeout=120, check=False)
     if done.returncode:
         # 3 is that of psql when the server refused a statement. Any other one can be a lost connection.
-        raise (Refusal if done.returncode == 3 else Stopped)(f"the database {database} gave no good answer: status {done.returncode}", done.stderr)
+        error = (Refusal if done.returncode == 3 else Stopped)(f"the database {database} gave no good answer: status {done.returncode}", done.stderr)
+        error.out = done.stdout
+        raise error
     return done.stdout.splitlines()
 
 
@@ -352,6 +354,21 @@ def only(found):
 
 def one_of(database, sql):
     return only(lines_of(database, sql))
+
+
+def delivery_probe(sql):
+    """The one line that a delivery probe prints. What an interrupted command printed already counts as its verdict, and is never dropped on a retry."""
+    try:
+        return one_of("records", sql)
+    except (Stopped, subprocess.TimeoutExpired) as error:
+        raw_out = error.stdout if isinstance(error, subprocess.TimeoutExpired) else getattr(error, "out", "")
+        out = safe.Raw(raw_out.decode(errors="replace")) if isinstance(raw_out, bytes) else (raw_out or "")
+        if not out:
+            raise
+        lines = out.splitlines()
+        if lines == ["delivered"] or out.endswith("\n") and len(lines) == 1 and lines[0]:
+            return lines[0]
+        raise Final("the delivery probe ended with an incomplete answer", safe.Raw(out)) from None
 
 
 def audit_log_of(marker, since=None):
@@ -664,9 +681,9 @@ class Airlock:
 
     def would_deliver(self, name):
         """What the records say to the page when the requester of this export asks for its first file: "delivered", or why not. Nothing of it stays."""
-        return one_of("records", "BEGIN; CREATE TEMP TABLE said (text text) ON COMMIT DROP;"
-                      f" DO $$ BEGIN PERFORM airlock.deliver(e.id, e.requester, 1) FROM airlock.export e WHERE e.id = '{name}'; INSERT INTO said VALUES ('delivered');"
-                      " EXCEPTION WHEN raise_exception OR object_not_in_prerequisite_state THEN INSERT INTO said VALUES (SQLERRM); END $$; SELECT text FROM said; ROLLBACK")  # fmt: skip
+        return delivery_probe("BEGIN; CREATE TEMP TABLE said (text text) ON COMMIT DROP;"
+                              f" DO $$ BEGIN PERFORM airlock.deliver(e.id, e.requester, 1) FROM airlock.export e WHERE e.id = '{name}'; INSERT INTO said VALUES ('delivered');"
+                              " EXCEPTION WHEN raise_exception OR object_not_in_prerequisite_state THEN INSERT INTO said VALUES (SQLERRM); END $$; SELECT text FROM said; ROLLBACK")  # fmt: skip
 
     def would_deliver_anew(self, name, reviewer):
         """The same for a copy of this export that was taken in an hour ago, in the newest generation, and that this reviewer approves now. Nothing of it stays.
@@ -685,12 +702,33 @@ class Airlock:
             "BEGIN PERFORM airlock.deliver(fresh, e.requester, 1) FROM airlock.export e WHERE e.id = fresh", "INSERT INTO said VALUES ('delivered')",
             "EXCEPTION WHEN raise_exception OR object_not_in_prerequisite_state THEN INSERT INTO said VALUES (SQLERRM)", "END",
         )  # fmt: skip
-        return one_of("records", "BEGIN; CREATE TEMP TABLE said (text text) ON COMMIT DROP; DO $$ DECLARE fresh uuid := gen_random_uuid(); page bytea := sha256('a live test'); seen uuid; BEGIN "
-                      + "; ".join(steps) + "; END $$; SELECT text FROM said; ROLLBACK")  # fmt: skip
+        return delivery_probe("BEGIN; CREATE TEMP TABLE said (text text) ON COMMIT DROP; DO $$ DECLARE fresh uuid := gen_random_uuid(); page bytea := sha256('a live test'); seen uuid; BEGIN "
+                              + "; ".join(steps) + "; END $$; SELECT text FROM said; ROLLBACK")  # fmt: skip
 
     def backup_notes(self):
         """The hash of each backup that the records know. A dump never has its own."""
         return set(lines_of("records", "SELECT encode(sha256, 'hex') FROM airlock.backup"))
+
+    def backup_jobs(self):
+        """The UIDs of all backup Jobs currently in tre-airlock."""
+        return {job["metadata"]["uid"] for job in get("jobs", "-n", "tre-airlock", "-l", "app=airlock-backup")}
+
+    def backup_stopped(self):
+        """The UIDs of all backup Jobs when the CronJob is suspended and no Job or pod of it can still run, or None. docs/tre-airlock.md, Restore, step 1."""
+        if not self.suspends_backup():
+            return None
+        jobs = get("jobs", "-n", "tre-airlock", "-l", "app=airlock-backup")
+        ended = [job for job in jobs if any(each.get("type") in ("Complete", "Failed") and each.get("status") == "True" for each in job.get("status", {}).get("conditions") or ())]
+        if len(ended) != len(jobs):
+            return None
+        pods = get("pods", "-n", "tre-airlock", "-l", "app=airlock-backup")
+        if not all(pod.get("status", {}).get("phase") in ("Succeeded", "Failed") for pod in pods):
+            return None
+        return {job["metadata"]["uid"] for job in jobs}
+
+    def records_cluster(self):
+        """The system identifier of the database of the records that runs now."""
+        return one_of("records", "SELECT system_identifier FROM pg_control_system()")
 
     def backups_since(self, moment=0):
         """How many backups count for a delivery now, and began after this moment, in seconds of `records_now`. docs/tre-airlock.md, "Keep and back up"."""
@@ -2139,8 +2177,9 @@ NEW_BACKUP = """The page stays away. Turning the airlock off has opened a load. 
      waits for up to an hour until the backup is on record, and looks all the time whether the page is there."""
 FOURTH_SYNC = """The new backup is on record, and the page stayed away until then. Now set airlock.drain: false, and sync apps and tre. The script waits for up to an
      hour until the page is there. After this test the airlock is on."""
-RESTORE = """Now make a new backup, as in step 5 of docs/tre-airlock.md, Turn on, and when it has succeeded do steps 1 to 5 of Restore with it. Stop before step 6: do not
-     call airlock.recover yet. The script waits for up to an hour until the records are restored, and changes nothing itself."""
+RESTORE = """Now make a new backup, as in step 5 of docs/tre-airlock.md, Turn on, and when it has succeeded do steps 1 to 5 of Restore with it. During this test, wait for any
+     unfinished backup Job and leave backup Jobs in place until the test has given its verdict; do not delete them. Stop before step 6: do not call airlock.recover yet.
+     The script waits for up to an hour until the records are restored, and changes nothing itself."""
 RECOVER = """The records are restored, and nothing can be written to them. When step 5 is done, do step 6 of docs/tre-airlock.md, Restore, which calls airlock.recover. Stop before
      step 7: make no backup yet. The script waits for up to an hour."""
 RESUME = """The approvals from before are void. Now do steps 7 and 8 of docs/tre-airlock.md, Restore: a new backup, and then the controller, the page and the automatic
@@ -2319,7 +2358,7 @@ def check_restore(test, approved):
     test.disrupts()
     test.undone("runs")
     name = airlock.id_of(approved)
-    before, (generation, is_ours), since = airlock.manifests(), airlock.generation(), airlock.records_now()
+    before, (generation, is_ours), since, cluster = airlock.manifests(), airlock.generation(), airlock.records_now(), airlock.records_cluster()
     decisions, notes = airlock.decisions_of(name), airlock.backup_notes()
     if not report.check("an export is approved and was never downloaded, and its window is open", airlock.window_of(name) and not airlock.deliveries_of(name) and name in before and is_ours):
         raise Stopped("so a restore would show nothing")
@@ -2338,14 +2377,48 @@ def check_restore(test, approved):
         said = first(airlock.would_deliver_anew, name, decisions[0][1])
         report.check(what, wanted in said, safe.Plain(said == "delivered"))
 
+    final_notes, final_jobs, seen_notes = None, None, set(notes)
+
+    def is_restored():
+        nonlocal final_notes, final_jobs
+        gen, ours = airlock.generation()
+        if (gen, ours) == (generation, False):
+            return True
+        if (gen, ours) == (generation, True) and airlock.records_cluster() == cluster:
+            prev_notes, prev_jobs = final_notes, final_jobs
+            final_notes = final_jobs = None
+            stopped_jobs = airlock.backup_stopped()
+            if prev_notes is not None and stopped_jobs is not None and stopped_jobs <= prev_jobs:
+                final_notes, final_jobs = prev_notes, stopped_jobs
+            current = airlock.backup_notes()
+            if airlock.records_cluster() == cluster:
+                seen_notes.update(current)
+                if stopped_jobs is not None:
+                    final_notes, final_jobs = current, stopped_jobs
+        return False
+
     with going_on_with(report, IN_RESTORE):
         ask_operator(RESTORE)
-        test.until("the records are restored", lambda: airlock.generation() == (generation, False), SYNC)
+        test.until("the records are restored", is_restored, SYNC, 1)
         # The tables come one after the other.
         same = test.in_time("every bundle is there again", lambda: airlock.manifests() == before, RESTART)
         report.check("the restored records have the same manifests, and their rows give them", same, len(before))
-        # A dump never has the note of itself. So one with all of these is none of the backups that there were before the script asked.
-        report.check("they are from a backup that was made now", test.in_time("the notes are there again", lambda: notes <= airlock.backup_notes(), RESTART))
+        # A dump never has the note of itself, and backups are serialized. After the backup jobs stop, only the newest dump lacks just its own note.
+        # Verify no new backup Job appeared while the old database was down (e.g. a delayed hourly Job created just before suspension).
+        if final_notes is not None:
+            try:
+                if not (airlock.backup_jobs() <= final_jobs):
+                    final_notes = None
+            except (CannotCheck, subprocess.TimeoutExpired, json.JSONDecodeError):
+                final_notes = None
+        if final_notes is not None:
+            is_newest = notes < final_notes and test.in_time("the notes are there again", lambda: notes <= (found := airlock.backup_notes()) < final_notes and len(final_notes - found) == 1, RESTART)
+            report.check("they are from a backup that was made now", is_newest)
+        elif not test.in_time("the notes are there again", lambda: notes <= (found := airlock.backup_notes()) and len(seen_notes - found) <= 1, RESTART):
+            report.check("they are from a backup that was made now", False)
+        else:
+            report.leave_unseen("they are from a backup that was made now (test 18 of docs/tre-airlock.md)",
+                                "the old database stopped before the script saw the final backup notes after the backup jobs had stopped, or a new backup Job appeared or could not be checked")
         approved_still = test.in_time("the approval is there again", lambda: airlock.decisions_of(name) == decisions and airlock.window_of(name), RESTART)
         report.check("the approval is in them, with its window open and no delivery", approved_still and not first(airlock.deliveries_of, name))
         is_young = first(airlock.backups_since)
