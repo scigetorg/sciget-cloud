@@ -190,6 +190,32 @@ Without that setup `/atlas/` returns 403.
 Version 0.19 has no chart setting for the button's default. An operator can
 switch off **Atlas (experimental)** under **Setup > Feature flags**.
 
+## Account screen and legal pages
+
+For federated JupyterHub sign-in, the broker keeps `sub` and `email` in the
+private `<40-hex>@hub.invalid` namespace and sets the OIDC `name` claim to the
+deterministic pseudonym `Researcher <digest[:8]>` so the raw Hub username is
+never exposed. Trex stores OIDC `name` in `trexdb."user".name` on first sign-in
+(preserving existing rows on subsequent logins) and forwards it in Trex OIDC
+`name`/`username` claims, which embedded WebAPI uses for concept set authors.
+
+Three items on **Account** are upstream v0.19.0-beta limitations with no chart
+config or OIDC claim override:
+
+- **Account Name and Email:** `alp-usermgmt` populates `usermgmt.user.username`
+  solely from the token `email` claim (used as the saved-work owner key), and
+  the portal **Account** view renders `/d2e/usermgmt/api/me` and
+  `idTokenClaims.email` rather than `idTokenClaims.name`. Both fields therefore
+  continue to show `<40-hex>@hub.invalid`.
+- **Change password / Delete account buttons:** Rendered unconditionally in the
+  portal UI without a feature flag or external-IdP gate (tracked upstream as
+  `OHDSI/Data2Evidence#3029`).
+- **Legal pages (Terms of use, Privacy policy, Imprint):** Loaded only from the
+  `portal.config` database table (no environment variable, chart file, or
+  separate contact link setting). Without saved entries the card shows "No legal
+  pages configured"; an operator can populate them privately under **Setup >
+  Platform content & legal texts**.
+
 ## Data quality and characterization tabs
 
 Upstream reads both tabs from Prefect run history, which this chart does not

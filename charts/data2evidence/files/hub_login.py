@@ -31,10 +31,27 @@ class ResearcherBroker(bridge.OidcBroker):
 
 class ResearcherSigner(bridge.OpenSslRsaSigner):
     def sign_jwt(self, claims):
-        # Trex maps the email field from sub. Both must match for first login.
-        if not claims["email"].endswith("@hub.invalid"):
+        # Trex maps email from sub (both must match for first login) and stores
+        # OIDC `name` in trexdb."user".name on first sign-in. Use a short
+        # deterministic pseudonym derived from the digest instead of the raw
+        # 40-hex local part, never exposing the Hub username or changing
+        # `sub`/`email`.
+        email = claims.get("email")
+        if not isinstance(email, str):
             raise ValueError("Unexpected researcher identity")
-        return super().sign_jwt({**claims, "sub": claims["email"]})
+        local, sep, domain = email.partition("@")
+        if (
+            sep != "@"
+            or domain != "hub.invalid"
+            or len(local) != 40
+            or any(c not in "0123456789abcdef" for c in local)
+        ):
+            raise ValueError("Unexpected researcher identity")
+        return super().sign_jwt({
+            **claims,
+            "sub": email,
+            "name": f"Researcher {local[:8]}",
+        })
 
 
 def login_redirect(raw):

@@ -1,4 +1,6 @@
 """JupyterHub federation and first-login behavior for the training portal."""
+import hashlib
+import hmac
 import io
 import json
 import os
@@ -35,6 +37,67 @@ class HubLoginTest(unittest.TestCase):
         fetch.return_value = {"kind": "service", "name": "alpha"}
         with self.assertRaises(login.bridge.BridgeError):
             client.fetch_user("test")
+
+    @patch.dict(os.environ, SUBJECT_KEY="local-test-key")
+    @patch.object(login.bridge.HubClient, "fetch_user")
+    def test_signer_sets_pseudonym_name_and_preserves_sub_and_email(self, fetch):
+        captured = []
+
+        def fake_super_sign(self_signer, claims):
+            captured.append(claims)
+            return "signed.jwt.token"
+
+        signer = object.__new__(login.ResearcherSigner)
+        config = SimpleNamespace(
+            issuer="https://d2e.example.org/jh-auth",
+            oidc_client_id="d2e-hub",
+            id_token_ttl_seconds=900,
+        )
+        client = login.ResearcherClient(None)
+        broker = login.ResearcherBroker(config, signer, client)
+
+        with patch.object(login.bridge.OpenSslRsaSigner, "sign_jwt", fake_super_sign):
+            for hub_user in ("alice@uni.example.edu", "bob-researcher"):
+                fetch.return_value = {"kind": "user", "name": hub_user}
+                resolved_hub = client.fetch_user("tok")
+                identity = login.bridge.resolve_user_identity(resolved_hub["name"])
+                token = broker._mint_id_token(identity, nonce="n1", now=1700000000.0)
+                self.assertEqual(token, "signed.jwt.token")
+
+                expected_digest = hmac.new(
+                    b"local-test-key", hub_user.encode(), hashlib.sha256
+                ).hexdigest()[:40]
+                expected_email = f"{expected_digest}@hub.invalid"
+                claims = captured[-1]
+                self.assertEqual(claims["sub"], expected_email)
+                self.assertEqual(claims["email"], expected_email)
+                self.assertEqual(claims["preferred_username"], expected_email)
+                self.assertTrue(claims["email_verified"])
+                self.assertEqual(claims["name"], f"Researcher {expected_digest[:8]}")
+                # Raw Hub username must never appear in any claim.
+                for val in claims.values():
+                    if isinstance(val, str):
+                        self.assertNotIn(hub_user, val)
+                        self.assertNotIn("alice", val)
+                        self.assertNotIn("bob", val)
+
+            self.assertNotEqual(captured[0]["name"], captured[1]["name"])
+
+            # Reject unexpected or malformed researcher identities.
+            for bad_claims in (
+                {},
+                {"email": None},
+                {"email": "alice@example.org"},
+                {"email": "@hub.invalid"},
+                {"email": "short@hub.invalid"},
+                {"email": ("A" * 40) + "@hub.invalid"},
+                {"email": ("g" * 40) + "@hub.invalid"},
+                {"email": ("a" * 39) + "@hub.invalid"},
+                {"email": ("a" * 41) + "@hub.invalid"},
+                {"email": ("a" * 40) + "@sub.hub.invalid"},
+            ):
+                with self.subTest(bad_claims), self.assertRaises(ValueError):
+                    signer.sign_jwt(bad_claims)
 
     @patch.object(login.bridge._NO_REDIRECT_OPENER, "open")
     def test_first_login_syncs_then_refreshes_before_returning(self, send):
