@@ -36,6 +36,9 @@
 # aggregate results from /var/lib/shiny-results (readOnly, operator-write-only
 # PVC) or a read-only status page when no results bundle is staged yet.
 setwd(tempdir())
+# shiny::runApp(appDir = results_dir) changes getwd() to the read-only PVC mount;
+# DatabaseConnector 8.x validates errorReportFileLocation on every querySql() call.
+options(errorReportFileLocation = tempdir())
 port <- as.integer(Sys.getenv("SHINY_PORT", "3838"))
 results_dir <- Sys.getenv("SHINY_RESULTS_DIR", "/var/lib/shiny-results")
 app_file <- file.path(results_dir, "app.R")
