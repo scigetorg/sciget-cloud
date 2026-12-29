@@ -1,5 +1,7 @@
 {{- if .Values.ingress.enabled }}
 {{- $secretName := default "webknossos-tls" (get (.Values.tls | default dict) "secretName") -}}
+{{- $domain := required "webknossos domain must be set" .Values.domain -}}
+{{- $rootLandingEnabled := eq (include "webknossos.rootLandingEnabled" .) "true" -}}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -14,10 +16,10 @@ spec:
   ingressClassName: {{ .Values.ingress.className }}
   tls:
     - hosts:
-        - {{ required "webknossos domain must be set" .Values.domain }}
+        - {{ $domain }}
       secretName: {{ $secretName }}
   rules:
-    - host: {{ required "webknossos domain must be set" .Values.domain }}
+    - host: {{ $domain }}
       http:
         paths:
           {{- if (.Values.jupyterhubAuth).enabled }}
@@ -36,4 +38,70 @@ spec:
                 name: webknossos
                 port:
                   number: 9000
+{{ if $rootLandingEnabled -}}
+{{- $rootLanding := (.Values.jupyterhubAuth).rootLanding | default dict -}}
+{{- $rootAnnotations := deepCopy (.Values.ingress.annotations | default dict) -}}
+{{- $basePriority := 0 -}}
+{{- $hasBasePriority := hasKey $rootAnnotations "traefik.ingress.kubernetes.io/router.priority" -}}
+{{- if $hasBasePriority -}}
+  {{- $rawBase := toString (get $rootAnnotations "traefik.ingress.kubernetes.io/router.priority") | trim -}}
+  {{- if not (regexMatch "^-?[0-9]+$" $rawBase) -}}
+    {{- fail (printf "charts/webknossos: ingress.annotations['traefik.ingress.kubernetes.io/router.priority'] must be an integer (got %q)" $rawBase) -}}
+  {{- end -}}
+  {{- $basePriority = atoi $rawBase -}}
+{{- end -}}
+{{- $priority := 1000 -}}
+{{- if and (hasKey $rootLanding "ingressPriority") (not (kindIs "invalid" $rootLanding.ingressPriority)) -}}
+  {{- $rawP := $rootLanding.ingressPriority -}}
+  {{- if not (or (kindIs "int" $rawP) (kindIs "int64" $rawP) (kindIs "float64" $rawP)) -}}
+    {{- fail (printf "charts/webknossos: jupyterhubAuth.rootLanding.ingressPriority must be an integer (got %v)" $rawP) -}}
+  {{- end -}}
+  {{- if ne (float64 (int $rawP)) (float64 $rawP) -}}
+    {{- fail (printf "charts/webknossos: jupyterhubAuth.rootLanding.ingressPriority must be an integer (got %v)" $rawP) -}}
+  {{- end -}}
+  {{- $priority = int $rawP -}}
+{{- end -}}
+{{- if lt $priority 300 -}}
+  {{- fail (printf "charts/webknossos: jupyterhubAuth.rootLanding.ingressPriority (%d) must be >= 300 so exact '/' outranks Traefik's auto-computed PathPrefix('/') rule length" $priority) -}}
+{{- end -}}
+{{- if gt $priority 2147482647 -}}
+  {{- fail (printf "charts/webknossos: jupyterhubAuth.rootLanding.ingressPriority (%d) exceeds Traefik max user priority" $priority) -}}
+{{- end -}}
+{{- if and $hasBasePriority (le $priority $basePriority) -}}
+  {{- fail (printf "charts/webknossos: jupyterhubAuth.rootLanding.ingressPriority (%d) must be greater than ingress.annotations['traefik.ingress.kubernetes.io/router.priority'] (%d)" $priority $basePriority) -}}
+{{- end -}}
+{{- $_ := set $rootAnnotations "traefik.ingress.kubernetes.io/router.priority" (printf "%d" $priority) -}}
+---
+# Dedicated Ingress for the opt-in exact `/` SSO landing page.
+# Kept separate from `webknossos` because Traefik's default rule-length priority
+# ranks `PathPrefix("/")` (15 chars) above `Path("/")` (9 chars); setting an
+# explicit higher `router.priority` here guarantees exact `/` wins while leaving
+# `/auth/*`, `/api/*`, `/dashboard`, `/datasets`, `/assets/*`, and `/jh-auth/*`
+# completely untouched.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: webknossos-root-landing
+  labels:
+    {{- include "webknossos.labels" . | nindent 4 }}
+  annotations:
+    {{- toYaml $rootAnnotations | nindent 4 }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  tls:
+    - hosts:
+        - {{ $domain }}
+      secretName: {{ $secretName }}
+  rules:
+    - host: {{ $domain }}
+      http:
+        paths:
+          - path: /
+            pathType: Exact
+            backend:
+              service:
+                name: webknossos-jh-auth
+                port:
+                  number: 8080
+{{- end }}
 {{- end }}

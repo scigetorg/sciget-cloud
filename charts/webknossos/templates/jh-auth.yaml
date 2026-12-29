@@ -4,6 +4,7 @@
 {{- $hubPublicUrl := required "webknossos.jupyterhubAuth.hubPublicUrl must be set" $auth.hubPublicUrl -}}
 {{- $orgId := required "webknossos.jupyterhubAuth.organizationId must be set" $auth.organizationId -}}
 {{- $pathPrefix := default "/jh-auth" $auth.pathPrefix -}}
+{{- $rootLandingEnabled := eq (include "webknossos.rootLandingEnabled" .) "true" -}}
 {{- $bridgeScript := .Files.Get "files/jh_auth_bridge.py" -}}
 apiVersion: v1
 kind: ConfigMap
@@ -113,6 +114,8 @@ spec:
               value: {{ default "" $auth.usernameEmailDomain | quote }}
             - name: WK_DEFAULT_NEXT
               value: {{ default "/dashboard" $auth.defaultNext | quote }}
+            - name: ROOT_LANDING_ENABLED
+              value: {{ ternary "true" "false" $rootLandingEnabled | quote }}
             - name: PYTHONDONTWRITEBYTECODE
               value: "1"
           readinessProbe:

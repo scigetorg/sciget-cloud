@@ -102,6 +102,17 @@ jupyterhubAuth:
   # accept only email-formatted JupyterHub usernames.
   usernameEmailDomain: ""
   defaultNext: /dashboard
+  # Optional SciGet-branded SSO landing page at exact `/` so researchers see
+  # "Sign in with SciGetHub" instead of WEBKNOSSOS's upstream local login form.
+  # Disabled by default for backwards compatibility; when enabled alongside
+  # ingress.enabled and jupyterhubAuth.enabled, renders a dedicated exact-`/`
+  # Ingress with explicit Traefik priority above the main `/` Prefix route.
+  rootLanding:
+    enabled: false
+    # Explicit Traefik router priority for the exact `/` Ingress so it
+    # deterministically outranks Traefik's auto-computed `PathPrefix("/")`
+    # rule-length priority.
+    ingressPriority: 1000
   resources:
     requests:
       cpu: 50m
