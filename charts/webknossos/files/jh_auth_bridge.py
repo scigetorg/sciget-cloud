@@ -49,6 +49,8 @@ HOST_STATE_COOKIE_NAME = "__Host-wk_jh_oauth_state"
 DEFAULT_WK_AUTH_COOKIE_NAME = "id"
 COOKIE_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 MAX_WK_COOKIE_LEN = 4096
+DEFAULT_ROOT_SESSION_TIMEOUT_SECONDS = 3
+MAX_SESSION_CHECK_RESPONSE_BYTES = 65536
 LOCAL_LOGIN_PATH = "/auth/login"
 MAX_FINGERPRINT_HEADER_LEN = 512
 MAX_CONCURRENT_REQUESTS = 64
@@ -121,6 +123,7 @@ class BridgeConfig:
     wk_auth_cookie_name: str = DEFAULT_WK_AUTH_COOKIE_NAME
     state_ttl_seconds: int = 300
     http_timeout_seconds: int = 15
+    root_session_timeout_seconds: int | float = DEFAULT_ROOT_SESSION_TIMEOUT_SECONDS
     default_next: str = "/dashboard"
     allow_provision_domains: tuple[str, ...] = ()
     allow_privileged_emails: tuple[str, ...] = ()
@@ -218,6 +221,15 @@ class BridgeConfig:
             wk_auth_cookie_name=cookie_name,
             state_ttl_seconds=max(60, int(src.get("STATE_TTL_SECONDS", "300"))),
             http_timeout_seconds=max(3, int(src.get("HTTP_TIMEOUT_SECONDS", "15"))),
+            root_session_timeout_seconds=max(
+                1,
+                int(
+                    src.get(
+                        "ROOT_SESSION_TIMEOUT_SECONDS",
+                        str(DEFAULT_ROOT_SESSION_TIMEOUT_SECONDS),
+                    )
+                ),
+            ),
             default_next=src.get("WK_DEFAULT_NEXT", "/dashboard").strip() or "/dashboard",
             allow_provision_domains=domains,
             allow_privileged_emails=privileged_emails,
@@ -274,21 +286,41 @@ class HttpClient:
         *,
         headers: dict[str, str] | None = None,
         body: bytes | None = None,
+        timeout_seconds: int | float | None = None,
+        max_response_bytes: int | None = None,
     ) -> HttpResponse:
         req = Request(url, data=body, headers=headers or {}, method=method)
         # Ensure urllib does not inject Python-urllib/x.y when caller passes User-Agent="".
         if headers and "User-Agent" in headers:
             req.add_unredirected_header("User-Agent", headers["User-Agent"])
+        timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
+
+        def read_bounded(stream: Any) -> bytes:
+            if max_response_bytes is None:
+                return stream.read()
+            data = stream.read(max_response_bytes + 1)
+            if len(data) > max_response_bytes:
+                raise BridgeError(
+                    HTTPStatus.BAD_GATEWAY,
+                    "Received oversized response from upstream authentication service.",
+                    f"Upstream response for {urlsplit(url).path} exceeded {max_response_bytes} bytes",
+                )
+            return data
+
         try:
-            with self._opener.open(req, timeout=self.timeout_seconds) as resp:
+            with self._opener.open(req, timeout=timeout) as resp:
                 return HttpResponse(
                     status=resp.status,
                     headers=resp.headers,
-                    body=resp.read(),
+                    body=read_bounded(resp),
                 )
         except HTTPError as exc:
             try:
-                err_body = exc.read()
+                err_body = (
+                    exc.read(max_response_bytes)
+                    if max_response_bytes is not None
+                    else exc.read()
+                )
             finally:
                 exc.close()
             return HttpResponse(
@@ -296,6 +328,12 @@ class HttpClient:
                 headers=exc.headers,
                 body=err_body,
             )
+        except TimeoutError as exc:
+            raise BridgeError(
+                HTTPStatus.BAD_GATEWAY,
+                "Upstream authentication service timed out. Please try again.",
+                f"Upstream request timed out for {urlsplit(url).path}",
+            ) from exc
         except URLError as exc:
             raise BridgeError(
                 HTTPStatus.BAD_GATEWAY,
@@ -656,6 +694,8 @@ class AuthBridge:
                 "GET",
                 f"{self.config.wk_internal_url}/api/user",
                 headers=self._wk_headers(fingerprint=fingerprint, cookie=wk_cookie),
+                timeout_seconds=self.config.root_session_timeout_seconds,
+                max_response_bytes=MAX_SESSION_CHECK_RESPONSE_BYTES,
             )
         except BridgeError as exc:
             LOG.warning("Root session check could not reach WEBKNOSSOS: %s", exc.log_message)
@@ -667,6 +707,13 @@ class AuthBridge:
         if resp.status != HTTPStatus.OK:
             if resp.status >= 500:
                 LOG.warning("Root session check /api/user returned status %s", resp.status)
+            return False
+
+        if len(resp.body) > MAX_SESSION_CHECK_RESPONSE_BYTES:
+            LOG.warning(
+                "Root session check /api/user response exceeded %d bytes",
+                MAX_SESSION_CHECK_RESPONSE_BYTES,
+            )
             return False
 
         try:
@@ -1378,6 +1425,33 @@ def make_handler(bridge: AuthBridge) -> type[BaseHTTPRequestHandler]:
                 return
             LOG.info("%s %s %s", self.command, path_only, args[1])
 
+        def _has_disallowed_body_headers(self) -> bool:
+            if not hasattr(self.headers, "get_all"):
+                return False
+            cl_headers = self.headers.get_all("Content-Length") or []
+            return bool(
+                self.headers.get_all("Transfer-Encoding")
+                or len(cl_headers) > 1
+                or (len(cl_headers) == 1 and cl_headers[0].strip() != "0")
+            )
+
+        def handle_expect_100(self) -> bool:
+            self.close_connection = True
+            if self.command in ("GET", "HEAD") and self._has_disallowed_body_headers():
+                self.send_error(HTTPStatus.BAD_REQUEST)
+            else:
+                self.send_error(HTTPStatus.EXPECTATION_FAILED)
+            return False
+
+        def parse_request(self) -> bool:
+            if not super().parse_request():
+                return False
+            if self.command in ("GET", "HEAD") and self._has_disallowed_body_headers():
+                self.close_connection = True
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return False
+            return True
+
         def send_error(
             self,
             code: int,
@@ -1401,6 +1475,7 @@ def make_handler(bridge: AuthBridge) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             if getattr(self, "command", None) != "HEAD" and code >= 200 and code not in (204, 304):
                 self.wfile.write(body)
+            self.wfile.flush()
 
         def do_HEAD(self) -> None:  # noqa: N802
             raw_path = self.path.split("?", 1)[0].split("#", 1)[0]

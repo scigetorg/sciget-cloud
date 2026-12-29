@@ -241,8 +241,11 @@ When enabled (alongside `ingress.enabled: true` and `jupyterhubAuth.enabled: tru
 - Unauthenticated visitors to `/` see a static sign-in card with a primary **Sign in with
   SciGetHub** action (`/jh-auth/login`) and a secondary **Local admin sign-in** link
   (`/auth/login`) for break-glass local access. The page never auto-redirects to `/jh-auth/login`,
-  so WEBKNOSSOS logout (which redirects to `/`) lands cleanly on the sign-in screen without a
-  re-login loop.
+  so normal WEBKNOSSOS logout (which clears the session cookie and navigates to `/`) lands cleanly
+  on the sign-in screen without a re-login loop. **"Log out everywhere"** in WEBKNOSSOS 26.12.1
+  invalidates all sessions server-side and navigates directly to `/auth/login` (and any other tab
+  that later visits `/` with a revoked session cookie fails `/api/user` and also lands on the
+  sign-in page).
 - Already-signed-in visitors to `/` (SSO users and local admins alike) are verified server-side
   against internal WEBKNOSSOS `GET /api/user` using only the WEBKNOSSOS session cookie (`id`) and
   browser Silhouette fingerprint headers (never reading, logging, or forwarding the bridge's

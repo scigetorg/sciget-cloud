@@ -6,11 +6,14 @@ import base64
 from email.message import Message
 import hashlib
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import pathlib
 import re
+import socket
 import sys
 import threading
+import time
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
@@ -66,6 +69,7 @@ class FakeHttpClient:
     def __init__(self, responses: list[bridge_mod.HttpResponse]):
         self._responses = list(responses)
         self.calls: list[tuple[str, str, dict[str, str], bytes | None]] = []
+        self.request_options: list[dict[str, object]] = []
 
     def request(
         self,
@@ -74,8 +78,16 @@ class FakeHttpClient:
         *,
         headers: dict[str, str] | None = None,
         body: bytes | None = None,
+        timeout_seconds: int | float | None = None,
+        max_response_bytes: int | None = None,
     ) -> bridge_mod.HttpResponse:
         self.calls.append((method, url, dict(headers or {}), body))
+        self.request_options.append(
+            {
+                "timeout_seconds": timeout_seconds,
+                "max_response_bytes": max_response_bytes,
+            }
+        )
         if not self._responses:
             raise AssertionError(f"Unexpected HTTP call: {method} {url}")
         return self._responses.pop(0)
@@ -1107,6 +1119,10 @@ class RootLandingConfigTest(unittest.TestCase):
     def test_from_env_root_landing_defaults_false_and_validates_booleans(self):
         cfg_default = bridge_mod.BridgeConfig.from_env(self.BASE_ENV)
         self.assertFalse(cfg_default.root_landing_enabled)
+        self.assertEqual(
+            cfg_default.root_session_timeout_seconds,
+            bridge_mod.DEFAULT_ROOT_SESSION_TIMEOUT_SECONDS,
+        )
 
         cfg_false = bridge_mod.BridgeConfig.from_env(
             {**self.BASE_ENV, "ROOT_LANDING_ENABLED": "false"}
@@ -1114,9 +1130,14 @@ class RootLandingConfigTest(unittest.TestCase):
         self.assertFalse(cfg_false.root_landing_enabled)
 
         cfg_true = bridge_mod.BridgeConfig.from_env(
-            {**self.BASE_ENV, "ROOT_LANDING_ENABLED": "true"}
+            {
+                **self.BASE_ENV,
+                "ROOT_LANDING_ENABLED": "true",
+                "ROOT_SESSION_TIMEOUT_SECONDS": "2",
+            }
         )
         self.assertTrue(cfg_true.root_landing_enabled)
+        self.assertEqual(cfg_true.root_session_timeout_seconds, 2)
 
         with self.assertRaises(ValueError):
             bridge_mod.BridgeConfig.from_env(
@@ -1433,7 +1454,7 @@ class RootLandingBehaviorTest(unittest.TestCase):
             server.server_close()
 
         self.assertEqual(len(fake_http.calls), 3)
-        for call in fake_http.calls:
+        for call, opts in zip(fake_http.calls, fake_http.request_options, strict=True):
             self.assertEqual(call[0], "GET")
             self.assertEqual(call[1], "http://webknossos:9000/api/user")
             self.assertEqual(call[2]["Host"], "webknossos.example.org")
@@ -1441,11 +1462,34 @@ class RootLandingBehaviorTest(unittest.TestCase):
             self.assertEqual(call[2]["User-Agent"], BROWSER_FP.user_agent)
             self.assertEqual(call[2]["Accept-Language"], BROWSER_FP.accept_language)
             self.assertEqual(call[2]["Accept-Charset"], BROWSER_FP.accept_charset)
+            self.assertEqual(
+                opts["timeout_seconds"],
+                bridge_mod.DEFAULT_ROOT_SESSION_TIMEOUT_SECONDS,
+            )
+            self.assertEqual(
+                opts["max_response_bytes"],
+                bridge_mod.MAX_SESSION_CHECK_RESPONSE_BYTES,
+            )
 
     def test_invalid_deactivated_anonymous_and_upstream_error_sessions_fail_closed(self):
         class FlakyHttpClient(FakeHttpClient):
-            def request(self, method, url, *, headers=None, body=None):
+            def request(
+                self,
+                method,
+                url,
+                *,
+                headers=None,
+                body=None,
+                timeout_seconds=None,
+                max_response_bytes=None,
+            ):
                 self.calls.append((method, url, dict(headers or {}), body))
+                self.request_options.append(
+                    {
+                        "timeout_seconds": timeout_seconds,
+                        "max_response_bytes": max_response_bytes,
+                    }
+                )
                 item = self._responses.pop(0)
                 if isinstance(item, Exception):
                     raise item
@@ -1619,6 +1663,247 @@ class RootLandingBehaviorTest(unittest.TestCase):
         self.assertNotIn(secret_state_val, all_logs)
         self.assertNotIn("wk_jh_oauth_state", all_logs)
         self.assertNotIn(wk_sess_val, all_logs)
+
+    def test_rejects_get_and_head_request_bodies_and_closes_socket_against_smuggling(self):
+        bridge = bridge_mod.AuthBridge(
+            make_config(root_landing_enabled=True), FakeHttpClient([])
+        )
+        server, port = self._start_server(bridge)
+        smuggled = (
+            b"GET /jh-auth/callback?code=evil&state=evil HTTP/1.1\r\n"
+            b"Host: webknossos.example.org\r\n"
+            b"\r\n"
+        )
+        chunked_smuggled = (
+            f"{len(smuggled):x}\r\n".encode("ascii") + smuggled + b"\r\n0\r\n\r\n"
+        )
+
+        def send_and_read_until_eof(payload: bytes) -> bytes:
+            chunks: list[bytes] = []
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.settimeout(3)
+                sock.sendall(payload)
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+            return b"".join(chunks)
+
+        try:
+            smuggle_cases = [
+                (
+                    "GET / with non-zero Content-Length",
+                    (
+                        b"GET / HTTP/1.1\r\n"
+                        b"Host: webknossos.example.org\r\n"
+                        b"Connection: keep-alive\r\n"
+                        + f"Content-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                        + smuggled
+                    ),
+                ),
+                (
+                    "GET /jh-auth/login with non-zero Content-Length",
+                    (
+                        b"GET /jh-auth/login HTTP/1.1\r\n"
+                        b"Host: webknossos.example.org\r\n"
+                        b"Connection: keep-alive\r\n"
+                        + f"Content-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                        + smuggled
+                    ),
+                ),
+                (
+                    "GET / with Transfer-Encoding: chunked",
+                    (
+                        b"GET / HTTP/1.1\r\n"
+                        b"Host: webknossos.example.org\r\n"
+                        b"Connection: keep-alive\r\n"
+                        b"Transfer-Encoding: chunked\r\n\r\n"
+                        + chunked_smuggled
+                    ),
+                ),
+                (
+                    "GET /jh-auth/login with Transfer-Encoding: chunked",
+                    (
+                        b"GET /jh-auth/login HTTP/1.1\r\n"
+                        b"Host: webknossos.example.org\r\n"
+                        b"Connection: keep-alive\r\n"
+                        b"Transfer-Encoding: chunked\r\n\r\n"
+                        + chunked_smuggled
+                    ),
+                ),
+                (
+                    "HEAD / with non-zero Content-Length",
+                    (
+                        b"HEAD / HTTP/1.1\r\n"
+                        b"Host: webknossos.example.org\r\n"
+                        b"Connection: keep-alive\r\n"
+                        + f"Content-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                        + smuggled
+                    ),
+                ),
+                (
+                    "GET / with duplicate Content-Length headers",
+                    (
+                        b"GET / HTTP/1.1\r\n"
+                        b"Host: webknossos.example.org\r\n"
+                        b"Connection: keep-alive\r\n"
+                        b"Content-Length: 0\r\n"
+                        + f"Content-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                        + smuggled
+                    ),
+                ),
+                (
+                    "GET / with duplicate zero Content-Length headers",
+                    (
+                        b"GET / HTTP/1.1\r\n"
+                        b"Host: webknossos.example.org\r\n"
+                        b"Connection: keep-alive\r\n"
+                        b"Content-Length: 0\r\n"
+                        b"Content-Length: 0\r\n\r\n"
+                    ),
+                ),
+                (
+                    "GET / with Expect: 100-continue and non-zero Content-Length",
+                    (
+                        b"GET / HTTP/1.1\r\n"
+                        b"Host: webknossos.example.org\r\n"
+                        b"Connection: keep-alive\r\n"
+                        b"Expect: 100-continue\r\n"
+                        + f"Content-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                        + smuggled
+                    ),
+                ),
+            ]
+            for label, wire_req in smuggle_cases:
+                raw_resp = send_and_read_until_eof(wire_req)
+                self.assertTrue(
+                    raw_resp.startswith(b"HTTP/1.1 400 Bad Request\r\n"),
+                    msg=f"{label}: unexpected status line: {raw_resp[:120]!r}",
+                )
+                # Exactly one HTTP response must be emitted and socket closed immediately.
+                self.assertEqual(
+                    raw_resp.count(b"HTTP/1.1 "),
+                    1,
+                    msg=f"{label}: smuggled second response detected: {raw_resp!r}",
+                )
+                self.assertIn(b"\r\nConnection: close\r\n", raw_resp, msg=label)
+                self.assertNotIn(b"100 Continue", raw_resp, msg=label)
+                self.assertNotIn(b"Set-Cookie:", raw_resp, msg=label)
+                if label.startswith("HEAD "):
+                    self.assertTrue(raw_resp.endswith(b"\r\n\r\n"), msg=label)
+
+            # Legitimate GET with Content-Length: 0 still works cleanly on keep-alive.
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("GET", "/", headers={"Content-Length": "0"})
+                r1 = conn.getresponse()
+                r1.read()
+                self.assertEqual(r1.status, 200)
+                conn.request("GET", "/jh-auth/healthz")
+                r2 = conn.getresponse()
+                self.assertEqual(r2.status, 200)
+                self.assertEqual(r2.read(), b"ok\n")
+            finally:
+                conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_root_session_check_enforces_short_timeout_and_response_size_cap(self):
+        release_hang = threading.Event()
+        mode = {"value": "valid"}
+
+        class FakeWkHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                cur = mode["value"]
+                if cur == "hang":
+                    release_hang.wait(timeout=5.0)
+                    return
+                if cur == "oversized":
+                    payload = json.dumps(
+                        {
+                            "id": "u-big",
+                            "email": "big@example.org",
+                            "isActive": True,
+                            "isAnonymous": False,
+                            "pad": "x" * (bridge_mod.MAX_SESSION_CHECK_RESPONSE_BYTES + 4096),
+                        }
+                    ).encode("utf-8")
+                else:
+                    payload = json.dumps(
+                        {
+                            "id": "u-ok",
+                            "email": "ok@example.org",
+                            "isActive": True,
+                            "isAnonymous": False,
+                        }
+                    ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                try:
+                    self.wfile.write(payload)
+                except OSError:
+                    pass
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), FakeWkHandler)
+        upstream.daemon_threads = True
+        upstream_port = upstream.server_address[1]
+        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        upstream_thread.start()
+        try:
+            cfg = make_config(
+                wk_internal_url=f"http://127.0.0.1:{upstream_port}",
+                http_timeout_seconds=15,
+                root_session_timeout_seconds=0.25,
+                root_landing_enabled=True,
+            )
+            bridge = bridge_mod.AuthBridge(cfg)
+
+            # 1. Normal active user within size limit succeeds.
+            mode["value"] = "valid"
+            self.assertTrue(
+                bridge.has_active_wk_session(
+                    cookie_header="id=valid-sess",
+                    fingerprint=BROWSER_FP,
+                )
+            )
+
+            # 2. Oversized /api/user response (> 64 KiB) fails closed to False.
+            mode["value"] = "oversized"
+            self.assertFalse(
+                bridge.has_active_wk_session(
+                    cookie_header="id=valid-sess",
+                    fingerprint=BROWSER_FP,
+                )
+            )
+
+            # 3. Hung /api/user fails closed using short root_session_timeout_seconds, not 15s.
+            mode["value"] = "hang"
+            started = time.monotonic()
+            self.assertFalse(
+                bridge.has_active_wk_session(
+                    cookie_header="id=valid-sess",
+                    fingerprint=BROWSER_FP,
+                )
+            )
+            elapsed = time.monotonic() - started
+            self.assertLess(
+                elapsed,
+                1.5,
+                msg=f"Expected short root session timeout (~0.25s), took {elapsed:.2f}s",
+            )
+        finally:
+            release_hang.set()
+            upstream.shutdown()
+            upstream.server_close()
 
 
 if __name__ == "__main__":
