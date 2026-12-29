@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qsl
 
 from fake_cluster import HOST, USER
-from live_airlock import Window
+from live_airlock import CLOCK, Window
 from live_page import Answer
 from test_tre_airlock_submission import check, evidence, load
 
@@ -267,15 +267,18 @@ class Records:
         return ["airlock-web-1"] if self.since_sync(1) < 6 or self.since_sync(4) >= 6 else []
 
     def page_log(self, pod):
+        CLOCK.left(60)
         begin = "2030-01-01 10:00:00,000 INFO "
         return "".join(f"{line}\n" for line in (
             f"{begin}the page listens", *(f"{begin}request answered: {method} {path.partition('?')[0]} status={status}" for host, method, path, status in self.cluster.requests if host == DOMAIN)))  # fmt: skip
 
     def ingress_pods(self):
+        CLOCK.left(60)
         return [("traefik", "traefik-1"), ("traefik", "traefik-2")]
 
     def ingress_log(self, pod, seconds):
         """Each of the two has every other request. Of those from before that time it has none."""
+        CLOCK.left(60)
         begin = time.monotonic() - seconds
         mine = [line for line, at in zip(self.cluster.requests, self.cluster.requests.moments, strict=True) if at >= begin][self.ingress_pods().index(pod)::2]
         return "".join(f'10.0.0.1 - - "{method} {path} HTTP/2.0" {status}\n' for _, method, path, status in mine) or "a line\n"

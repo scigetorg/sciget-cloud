@@ -2072,6 +2072,8 @@ class PodLogs:
         """The log of each pod, once."""
         try:
             pods = self.pods()
+        except Late:
+            raise
         except Exception as error:  # noqa: BLE001
             self.unread[None] = described(error)
             return
@@ -2079,6 +2081,8 @@ class PodLogs:
             text, failed = "", False
             try:
                 text = self.read_one(pod)
+            except Late:
+                raise
             except Exception as error:  # noqa: BLE001
                 failed = True
                 self.unread[pod] = described(error)
@@ -2181,7 +2185,13 @@ def check_page_logs(test, people=None):
         report.leave_unseen(f"{what} (test 7 of docs/tre-airlock.md)", (
             f"no name is in it, but it does not have GET with status 200 for {len(missing)} of the {len(opened)} views that these tests opened: {', '.join(missing)}. It has {', '.join(there) or 'none'}"
             if opened else "run with --page: nobody read one") + f", {has_sign}")  # fmt: skip
-    ingress.result(sent or collections.Counter([sign]), f"none is in what it has, but it lacks {(expected_ingress - ingress.attributed()).total()} of the {expected_ingress.total()} expected requests, {has_sign}",
+    unmarked = sorted(set(ingress.written) - ingress.sliced) if ingress.after else []
+    ingress_why = (
+        f"none is in what it has, but {len(unmarked)} of {len(ingress.written)} Ingress pods had no start marker from this run, so requests from before this run cannot be told apart from requests with a login, {has_sign}"
+        if unmarked and not (expected_ingress - found)
+        else f"none is in what it has, but it lacks {(expected_ingress - ingress.attributed()).total()} of the {expected_ingress.total()} expected requests, {has_sign}"
+    )
+    ingress.result(sent or collections.Counter([sign]), ingress_why,
                    expected=expected_ingress or collections.Counter([sign]))  # fmt: skip
 
 

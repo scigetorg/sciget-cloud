@@ -1304,6 +1304,47 @@ sys.exit(status)
                 self.assertIn("\nThe checks end here: they were stopped.\n", out)
                 self.assertRegex(out, r"\nFAILED: \d+ of \d+ checks\n(?:  .*\n)*  the checks ran to their end\n")
 
+        # Real pending SIGINT arriving after conclude()'s initial sigpending() check and delivered right at SIG_UNBLOCK.
+        with self.subTest("pending_signal_at_conclude_unblock"), tempfile.TemporaryDirectory() as folder:
+            script = f"""
+import os, signal, sys
+from unittest import mock
+sys.path.insert(0, {str(pathlib.Path(live_check.__file__).parent)!r})
+import fake_cluster, live_check
+cluster = fake_cluster.Cluster({folder!r})
+before = signal.pthread_sigmask(signal.SIG_BLOCK, live_check.SIGNALS)
+live_check.exit_on_signals()
+real_getsignal = signal.getsignal
+sent = False
+def send_before_unblock(sig):
+    global sent
+    if not sent:
+        sent = True
+        os.kill(os.getpid(), signal.SIGINT)
+    return real_getsignal(sig)
+real_conclude = live_check.conclude
+def conclude_with_left_behind(report, *args, **kwargs):
+    report.leave_behind("undo this by hand")
+    with mock.patch.object(signal, "getsignal", send_before_unblock):
+        return real_conclude(report, *args, **kwargs)
+with (mock.patch.object(live_check, "conclude", conclude_with_left_behind),
+      mock.patch.object(live_check.subprocess, "run", cluster.run),
+      mock.patch.object(live_check.shutil, "which", return_value="kubectl"),
+      mock.patch.object(live_check.socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("203.0.113.1", 443))]),
+      mock.patch.object(live_check.Outside, "ask", lambda outside, *a, **k: cluster.ask(*a, **k, host=outside.host)),
+      mock.patch.object(live_check.Outside, "certificate_days", return_value=60),
+      mock.patch.object(live_check.Outside, "certificate", lambda _: cluster.served),
+      mock.patch.object(sys, "argv", ["live_check.py", fake_cluster.HOST, fake_cluster.USER])):
+    status = live_check.main(unblock=before)
+assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == before, "signal mask not restored"
+sys.exit(status)
+"""
+            done = subprocess.run([sys.executable, "-c", script], text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30, check=False)
+            self.assertEqual(done.returncode, 130, done.stdout)
+            self.assertIn("\nThe checks end here: they were stopped.\n", done.stdout)
+            self.assertRegex(done.stdout, r"\nFAILED: \d+ of \d+ checks\n(?:  .*\n)*  the checks ran to their end\n")
+            self.assertEqual(done.stdout.count("TO DO BY HAND: undo this by hand"), 2, done.stdout)
+
         # Also verify main(unblock=before) restores the caller's signal mask on a normal run.
         before = signal.pthread_sigmask(signal.SIG_BLOCK, live_check.SIGNALS)
         try:

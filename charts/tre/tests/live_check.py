@@ -2488,8 +2488,9 @@ def conclude(report, args, is_on, ended="", number=0):
         ended, number = "The checks end here: they were stopped.", signal.sigwait(pending)
     if not ended:
         active = [each for each in SIGNALS if signal.getsignal(each) != signal.SIG_IGN]
-        previous = signal.pthread_sigmask(signal.SIG_UNBLOCK, active)
+        previous = signal.pthread_sigmask(signal.SIG_BLOCK, [])
         try:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, active)
             print("\nLeft to do by hand")
             if not args.slow:
                 report.skip("a statement past the limit is cancelled (docs/tre-hub.md, test 6)", "run with --slow")

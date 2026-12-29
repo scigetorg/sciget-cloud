@@ -50,6 +50,15 @@ REFUSAL_WORDS = re.compile(
 )
 # Additional export states that never belong in a 404 (not-found) response.
 REFUSAL_404_WORDS = re.compile(r"(?<![A-Za-z])(?:failed|expired|void)(?![A-Za-z])", re.I)
+# All export states, verdicts, rejection words and failure reasons of the contract: none belongs in a 403/404 response header.
+REFUSAL_HEADER_WORDS = re.compile(
+    r"(?<![A-Za-z])(?:"
+    r"submitted|running|in progress|in review|approved|released|rejected|withdrawn|failed|expired|void|"
+    r"approve|reject|withdraw|"
+    r"small-cells|dates|identifiers|too-many-rows|purpose-unclear|ask-the-reviewer|"
+    r"code-failed|time-limit|small-count|data-changed|code|files|form|columns|values|evidence|system"
+    r")(?![A-Za-z])", re.I,
+)
 EXPORT_STATES = ("in progress", "in review", "approved", "released", "rejected", "withdrawn", "failed", "expired", "void")
 # docs/tre-airlock.md, "What the requester sees". Test 10 needs a look at each of these.
 SITUATIONS = {
@@ -233,12 +242,45 @@ def detail_of(text):
     return fields["Export"][0], fields["Received (UTC)"][0], state, word
 
 
-def is_plain_refusal(text, export_id, control=None):
-    """Whether a 404 refusal body reveals nothing about the export. When `control` (the page's 404 for a nonexistent export) is given, the body must match it exactly."""
+def refusal_headers_for_scan(headers):
+    """403/404 headers with only the standard CSP `form-action` directive token stripped before scanning for contract state/reason words."""
+    return re.sub(r"^(?i:Content-Security-Policy): [^\n]*", lambda match: re.sub(r"\bform-action\b", "", match[0]), headers, flags=re.M)
+
+
+def normalized_refusal_headers(headers):
+    """Headers of a 404 normalized for comparison with the nonexistent-resource control.
+
+    Only one exact IMF-fixdate Date header and standard Connection keep-alive/close are exempted;
+    every other header (including any custom header or malformed Date) must match identically.
+    """
+    found, saw_date = [], False
+    for line in headers.splitlines():
+        if not line:
+            continue
+        name, sep, value = line.partition(": ")
+        lower = name.lower() if sep else ""
+        if lower == "date" and not saw_date and re.fullmatch(IMF_DATE, value):
+            saw_date = True
+            found.append(("date", ""))
+        elif lower == "connection" and value.lower() in ("keep-alive", "close"):
+            continue
+        else:
+            found.append((lower, value) if sep else ("", line))
+    return sorted(found)
+
+
+def is_plain_refusal(answer, export_id, control=None):
+    """Whether a 404 refusal (body and headers) reveals nothing about the export. When `control` is given, body and normalized headers must match it."""
+    text, headers = (answer.text, answer.headers) if isinstance(answer, Answer) else (answer, "")
     if any(export_id in form or REFUSAL_WORDS.search(form) or REFUSAL_404_WORDS.search(form) for form in forms_of(text)):
         return False
+    if any(export_id in form or REFUSAL_HEADER_WORDS.search(form) for form in forms_of(refusal_headers_for_scan(headers))):
+        return False
     if control is not None:
-        return text == control
+        control_text, control_headers = control if isinstance(control, tuple) else (control, None)
+        if text != control_text:
+            return False
+        return control_headers is None or normalized_refusal_headers(headers) == control_headers
     if "<!--" in text or "-->" in text:
         return False
     if not text.strip():
@@ -403,7 +445,7 @@ class People:
             if role in ("requester", "reviewer"):
                 control = self[role].get(f"/exports/not-an-export-{secrets.token_hex(4)}")
                 if control.status == 404:
-                    self.not_found[role] = control.text
+                    self.not_found[role] = (control.text, normalized_refusal_headers(control.headers))
         return not said.wrong
 
     # Test 10.
@@ -482,7 +524,7 @@ class People:
                 if answer.status != 200:
                     if answer.status != 404 or None not in found:
                         wrong.append(f"{answer.status} for an export that they may see")
-                    elif not is_plain_refusal(answer.text, export_id, self.not_found.get(role)):
+                    elif not is_plain_refusal(answer, export_id, self.not_found.get(role)):
                         wrong.append("a refusal with content for an export that does not exist for them")
                 elif found == {None}:
                     wrong.append("200 for an export that does not exist for them")
@@ -522,8 +564,12 @@ class People:
             found |= {"the name of a file" for name, _ in files if name in form} | {"a value of an output" for content in contents if content_in(content, form)}
             found |= {"a hash" for digest in digests if digest in lower} | {"a hash" for encoded in digest_b64 if encoded in form}
             found |= {"a value of an output" for group in groups if group in form} | ({"the reason of a reviewer"} if self.sign in form and not view else set())
-        if answer.status in (403, 404) and any(REFUSAL_WORDS.search(form) or (answer.status == 404 and REFUSAL_404_WORDS.search(form)) for form in forms_of(whole)):
-            found.add("the state of an export in a refusal")
+        if answer.status in (403, 404):
+            body_forms = forms_of(answer.text)
+            header_forms = forms_of("\n".join((refusal_headers_for_scan(answer.headers), answer.location or "")))
+            if (any(REFUSAL_WORDS.search(form) or (answer.status == 404 and REFUSAL_404_WORDS.search(form)) for form in body_forms)
+                    or any(REFUSAL_HEADER_WORDS.search(form) for form in header_forms)):
+                found.add("the state of an export in a refusal")
         if view:
             return sorted(found)
         headers = self.without_the_date(answer.headers)

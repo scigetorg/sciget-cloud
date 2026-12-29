@@ -1200,17 +1200,29 @@ class LivePageTest(whole.Base):
         other_id_html = fake_page.html.own_export(SimpleNamespace(id="22222222-2222-3333-4444-555555555555", received=day, state="approved", word=None, window_until=None, files=()), "tok")
         self.assertTrue(check_detail(approved, other_id_html))
 
-        # End-to-end: harmless generic 404 (matching nonexistent control) and generic 403 ("Invalid form token") pass;
-        # compact comment <!--approved--> on hidden export 404 stops with TOLD; extra non-state text on hidden export only stops with LOOKS.
+        # End-to-end: harmless generic 404 (matching nonexistent control, with standard CSP + varying IMF Date) and generic 403 ("Invalid form token") pass;
+        # header-only disclosures (e.g. X-Export-Reason: evidence or extra export-specific header) and body disclosures stop.
+        csp_header = "Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+        for word in ("evidence", "columns", "values", "form", "code", "files", "system", "dates", "identifiers", "approved", "failed"):
+            with self.subTest("header_reason_word", word=word):
+                self.assertIn("the state of an export in a refusal", people.has_too_much("requester", live_page.answer_of(404, [("X-Export-Reason", word)], b"")))
+                self.assertIn("the state of an export in a refusal", people.has_too_much("requester", live_page.answer_of(403, [("X-Export-Reason", word)], b"")))
+        self.assertEqual(people.has_too_much("requester", live_page.Answer(403, None, "Invalid form token", f"{csp_header}\nDate: Mon, 28 Dec 2026 21:38:50 GMT")), [])
+        self.assertEqual(people.has_too_much("requester", live_page.Answer(404, None, generic_404, f"{csp_header}\nDate: Mon, 28 Dec 2026 21:38:50 GMT")), [])
+
+        ticks = [0]
+
         def generic_errors(airlock):
             real = airlock.page.change
 
             def change(answer, who, method, path):
                 answer = real(answer, who, method, path)
+                ticks[0] = (ticks[0] + 1) % 60
+                hdrs = f"{csp_header}\nDate: Mon, 28 Dec 2026 21:38:{ticks[0]:02d} GMT\nCache-Control: no-store"
                 if answer.status == 404:
-                    return answer._replace(text=generic_404)
+                    return answer._replace(text=generic_404, headers=hdrs)
                 if answer.status == 403:
-                    return answer._replace(text="Invalid form token")
+                    return answer._replace(text="Invalid form token", headers=hdrs)
                 return answer
 
             airlock.page.change = change
@@ -1219,19 +1231,22 @@ class LivePageTest(whole.Base):
             status, lines, _ = self.check(generic_errors)
             self.assertEqual(but_for_the_options(status, lines), 0, lines)
 
-        for what, body, stop in (
-            ("state word in 404", "rejected", TOLD),
-            ("compact comment in 404", plain_404 + "<!--approved-->", TOLD),
-            ("extra text in 404", "<p>wait until the next hour</p>", LOOKS),
+        for what, update, stop in (
+            ("state word in 404", {"text": "rejected"}, TOLD),
+            ("compact comment in 404", {"text": plain_404 + "<!--approved-->"}, TOLD),
+            ("extra text in 404", {"text": "<p>wait until the next hour</p>"}, LOOKS),
+            ("failure reason evidence in 404 header", {"headers": "X-Export-Reason: evidence"}, TOLD),
+            ("failure reason columns in 404 header", {"headers": "X-Export-Reason: columns"}, TOLD),
+            ("extra non-word header on hidden export 404 only", {"headers": "X-Hidden-Export: yes"}, LOOKS),
         ):
             with self.subTest("e2e", what=what):
-                def only_existing(airlock, body=body):
+                def only_existing(airlock, update=update):
                     real = airlock.page.change
 
                     def change(answer, who, method, path):
                         answer = real(answer, who, method, path)
                         if answer.status == 404 and method == "GET" and path.startswith("/exports/") and path.rpartition("/")[2] in airlock.page.runs():
-                            return answer._replace(text=body)
+                            return answer._replace(**update)
                         return answer
 
                     airlock.page.change = change
@@ -1842,6 +1857,32 @@ class LivePageTest(whole.Base):
 
         status, lines, _ = self.check(rotated)
         self.assertEqual(but_for_the_options(status, lines), 0, lines)
+
+    def test_both_start_markers_on_one_ingress_replica_is_not_shown_not_fail(self):
+        """If both start markers hit replica 1 while logins also hit replica 2, complete logs hit the polling deadline cleanly (NOT SHOWN, never FAIL)."""
+        def all_markers_on_first_with_poll_latency(airlock):
+            real_pods, real_log = airlock.ingress_pods, airlock.ingress_log
+
+            def ingress_pods():
+                # Realistic 0.5s kubectl latency makes Test.until cross the deadline before the last look(), triggering CLOCK.left() -> Late.
+                airlock.cluster.clock += 0.5
+                return real_pods()
+
+            def ingress_log(pod, seconds):
+                text = real_log(pod, seconds)
+                other = real_log(("traefik", "traefik-2"), seconds).splitlines(True)
+                moved = [line for line in other[:-1] if "/live-check-" in line]
+                if pod == ("traefik", "traefik-1"):
+                    return "".join(moved) + text
+                return "".join(line for line in text.splitlines(True) if line not in moved)
+
+            airlock.ingress_pods, airlock.ingress_log = ingress_pods, ingress_log
+
+        status, lines, _ = self.check(all_markers_on_first_with_poll_latency)
+        self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (1, []), lines)
+        self.assertIn(f"ok   {INGRESS}", lines)
+        self.assertTrue(any(line.startswith("NOT SHOWN") and whole.NO_LOGIN.format("the Ingress") in line and "start marker" in line for line in lines), lines)
+        self.assertTrue(any(line.startswith("INCOMPLETE: ") for line in lines), lines)
 
     def test_the_log_of_the_ingress_is_read_from_the_first_login_on(self):
         """That is before the first export: 2 seconds here, and more than the second that is added for the clocks."""
