@@ -1204,6 +1204,168 @@ class ClusterTest(unittest.TestCase):
             self.assertEqual((found, lines.count("  something before it"), lines.count("  the checks ran to their end")), (status, 1, 1))
             self.assertIn("The checks end here: they were stopped.", lines)
 
+    def test_a_signal_before_or_after_the_central_checks_still_prints_the_summary(self):
+        """Ctrl-C before the central checks (e.g. reading pods or Session) or after them (during conclude) still prints the FAILED summary."""
+        real_get = live_check.get
+
+        def interrupted_pods(*args):
+            if args == ("pods", "-A"):
+                raise live_check.Signalled(signal.SIGINT)
+            return real_get(*args)
+
+        for label, target, side_effect in (
+            ("while reading pods", "get", interrupted_pods),
+            ("while building Session", "Session", live_check.Signalled(signal.SIGINT)),
+            ("during conclude", "MANUAL", None),
+        ):
+            with self.subTest(label):
+                if target == "MANUAL":
+                    with mock.patch.object(live_check.Report, "leave", side_effect=live_check.Signalled(signal.SIGINT)):
+                        found, lines = self.check()
+                else:
+                    with mock.patch.object(live_check, target, side_effect=side_effect):
+                        found, lines = self.check()
+                self.assertEqual((found, lines.count("  the checks ran to their end")), (130, 1), lines)
+                self.assertIn("The checks end here: they were stopped.", lines)
+                self.assertTrue(any(line.startswith("FAILED: ") for line in lines), lines)
+
+        # Real OS SIGINT sent to the script as a subprocess during the initial `kubectl get pods -A` (before the old central try).
+        with tempfile.TemporaryDirectory() as folder:
+            cluster, host = fake_cluster.Cluster(folder), "tre.invalid"
+            settings = cluster.config_map("config.json")["data"]
+            settings["config.json"] = settings["config.json"].replace("tre.example.org", host)
+            path = cluster.save()
+            waiting = pathlib.Path(folder) / "waiting"
+            kubectl = path / "kubectl"
+            real_kubectl = kubectl.read_text()
+            kubectl.write_text(f'#!/bin/sh\nif [ "$1" = "get" ] && [ "$2" = "pods" ]; then touch "{waiting}"; sleep 30; fi\n' + real_kubectl.partition("\n")[2])
+            kubectl.chmod(0o755)
+            process = subprocess.Popen(
+                [sys.executable, live_check.__file__, host, fake_cluster.USER], text=True,
+                env=os.environ | {"PATH": f"{path}:{os.environ['PATH']}"}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)  # fmt: skip
+            try:
+                deadline = time.monotonic() + 30
+                while not waiting.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(waiting.exists())
+                process.send_signal(signal.SIGINT)
+                out, _ = process.communicate(timeout=30)
+            finally:
+                process.kill()
+            self.assertEqual(process.returncode, 130, out)
+            self.assertIn("\nThe checks end here: they were stopped.\n", out)
+            self.assertRegex(out, r"\nFAILED: \d+ of \d+ checks\n(?:  .*\n)*  the checks ran to their end\n")
+
+        # Real OS SIGINT delivered via the CLI signal mask during conclude (Report.leave and Report.finish),
+        # and verify the caller's signal mask is restored after main(unblock=before).
+        for hook in ("leave", "finish"):
+            with self.subTest("real_signal_during_conclude", hook=hook), tempfile.TemporaryDirectory() as folder:
+                waiting = pathlib.Path(folder) / "waiting"
+                script = f"""
+import pathlib, signal, sys, time
+from unittest import mock
+sys.path.insert(0, {str(pathlib.Path(live_check.__file__).parent)!r})
+import fake_cluster, live_check
+cluster = fake_cluster.Cluster({folder!r})
+real = getattr(live_check.Report, {hook!r})
+fired = False
+def slow(self, *args, **kwargs):
+    global fired
+    if not fired:
+        fired = True
+        pathlib.Path({str(waiting)!r}).write_text("ready")
+        time.sleep(10)
+    return real(self, *args, **kwargs)
+before = signal.pthread_sigmask(signal.SIG_BLOCK, live_check.SIGNALS)
+live_check.exit_on_signals()
+with (mock.patch.object(live_check.Report, {hook!r}, slow),
+      mock.patch.object(live_check.subprocess, "run", cluster.run),
+      mock.patch.object(live_check.shutil, "which", return_value="kubectl"),
+      mock.patch.object(live_check.socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("203.0.113.1", 443))]),
+      mock.patch.object(live_check.Outside, "ask", lambda outside, *a, **k: cluster.ask(*a, **k, host=outside.host)),
+      mock.patch.object(live_check.Outside, "certificate_days", return_value=60),
+      mock.patch.object(live_check.Outside, "certificate", lambda _: cluster.served),
+      mock.patch.object(sys, "argv", ["live_check.py", fake_cluster.HOST, fake_cluster.USER])):
+    status = live_check.main(unblock=before)
+assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == before, "signal mask not restored"
+sys.exit(status)
+"""
+                process = subprocess.Popen([sys.executable, "-c", script], text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                try:
+                    deadline = time.monotonic() + 30
+                    while not waiting.exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue(waiting.exists())
+                    process.send_signal(signal.SIGINT)
+                    out, _ = process.communicate(timeout=30)
+                finally:
+                    process.kill()
+                self.assertEqual(process.returncode, 130, out)
+                self.assertIn("\nThe checks end here: they were stopped.\n", out)
+                self.assertRegex(out, r"\nFAILED: \d+ of \d+ checks\n(?:  .*\n)*  the checks ran to their end\n")
+
+        # Real pending SIGINT arriving after conclude()'s initial sigpending() check and delivered right at SIG_UNBLOCK.
+        with self.subTest("pending_signal_at_conclude_unblock"), tempfile.TemporaryDirectory() as folder:
+            script = f"""
+import os, signal, sys
+from unittest import mock
+sys.path.insert(0, {str(pathlib.Path(live_check.__file__).parent)!r})
+import fake_cluster, live_check
+cluster = fake_cluster.Cluster({folder!r})
+before = signal.pthread_sigmask(signal.SIG_BLOCK, live_check.SIGNALS)
+live_check.exit_on_signals()
+real_getsignal = signal.getsignal
+sent = False
+def send_before_unblock(sig):
+    global sent
+    if not sent:
+        sent = True
+        os.kill(os.getpid(), signal.SIGINT)
+    return real_getsignal(sig)
+real_conclude = live_check.conclude
+def conclude_with_left_behind(report, *args, **kwargs):
+    report.leave_behind("undo this by hand")
+    with mock.patch.object(signal, "getsignal", send_before_unblock):
+        return real_conclude(report, *args, **kwargs)
+with (mock.patch.object(live_check, "conclude", conclude_with_left_behind),
+      mock.patch.object(live_check.subprocess, "run", cluster.run),
+      mock.patch.object(live_check.shutil, "which", return_value="kubectl"),
+      mock.patch.object(live_check.socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("203.0.113.1", 443))]),
+      mock.patch.object(live_check.Outside, "ask", lambda outside, *a, **k: cluster.ask(*a, **k, host=outside.host)),
+      mock.patch.object(live_check.Outside, "certificate_days", return_value=60),
+      mock.patch.object(live_check.Outside, "certificate", lambda _: cluster.served),
+      mock.patch.object(sys, "argv", ["live_check.py", fake_cluster.HOST, fake_cluster.USER])):
+    status = live_check.main(unblock=before)
+assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == before, "signal mask not restored"
+sys.exit(status)
+"""
+            done = subprocess.run([sys.executable, "-c", script], text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30, check=False)
+            self.assertEqual(done.returncode, 130, done.stdout)
+            self.assertIn("\nThe checks end here: they were stopped.\n", done.stdout)
+            self.assertRegex(done.stdout, r"\nFAILED: \d+ of \d+ checks\n(?:  .*\n)*  the checks ran to their end\n")
+            self.assertEqual(done.stdout.count("TO DO BY HAND: undo this by hand"), 2, done.stdout)
+
+        # Also verify main(unblock=before) restores the caller's signal mask on a normal run.
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, live_check.SIGNALS)
+        try:
+            cluster = fake_cluster.Cluster(tempfile.mkdtemp())
+            try:
+                with (mock.patch.object(live_check.subprocess, "run", cluster.run),
+                      mock.patch.object(live_check.shutil, "which", return_value="kubectl"),
+                      mock.patch.object(live_check.time, "sleep", cluster.sleep),
+                      mock.patch.object(live_check.socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("203.0.113.1", 443))]),
+                      mock.patch.object(live_check.Outside, "ask", lambda outside, *a, **k: cluster.ask(*a, **k, host=outside.host)),
+                      mock.patch.object(live_check.Outside, "certificate_days", return_value=60),
+                      mock.patch.object(live_check.Outside, "certificate", lambda _: cluster.served),
+                      mock.patch.object(sys, "argv", ["live_check.py", fake_cluster.HOST, fake_cluster.USER]),
+                      contextlib.redirect_stdout(io.StringIO())):
+                    live_check.main(unblock=before)
+                self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, []), before)
+            finally:
+                shutil.rmtree(cluster.folder, ignore_errors=True)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
     def test_a_budget_that_was_used_up_before_proves_nothing_until_an_insert_works(self):
         _, lines = self.check(inserts({}, **SPENT), enabled=True)
         self.assertEqual([line for line in lines if line.startswith(("FAIL", "NOT SHOWN"))], OPTIONS)
@@ -1279,6 +1441,61 @@ class ClusterTest(unittest.TestCase):
                 self.assertEqual(status, 0)
                 self.assertTrue([got for got in lines if got.startswith(f"SKIP ({reason}") and what in got], lines)
                 self.assertFalse([got for got in lines if got.startswith(f"ok   {what}")])
+
+    def test_partial_pod_logs_cannot_make_the_password_check_pass(self):
+        """Partial output from failed/timed-out kubectl logs is searched for the password, but never counts as a read log proving absence; --previous stdout is captured too."""
+        # 1. Every kubectl logs call fails, one with benign partial stdout: must FAIL, not pass as "ok ... any container".
+        def all_logs_fail_with_benign_partial(cluster):
+            real = cluster.run
+
+            def run(cmd, **kwargs):
+                if cmd[:2] == ["kubectl", "logs"]:
+                    return subprocess.CompletedProcess(cmd, 1, "benign prefix\n" if "hub-1" in cmd else "", "connection reset")
+                return real(cmd, **kwargs)
+
+            cluster.run = run
+
+        with self.subTest("all_fail_benign_partial"):
+            status, lines = self.check(all_logs_fail_with_benign_partial)
+            self.assertEqual(status, 1)
+            self.assertTrue(any(line.startswith("FAIL the password is in no log of any container") for line in lines), lines)
+            self.assertFalse(any(line.startswith("ok   the password is in no log of") for line in lines), lines)
+
+        # 2. Failed or timed-out read with password in partial stdout reports FAIL naming that container.
+        for kind in ("nonzero", "timeout"):
+            def one_log_leaks_partial(cluster, kind=kind):
+                real = cluster.run
+
+                def run(cmd, **kwargs):
+                    if cmd[:2] == ["kubectl", "logs"] and "proxy-1" in cmd:
+                        if kind == "timeout":
+                            raise subprocess.TimeoutExpired(cmd, 300, output=f"leaked {fake_cluster.PASSWORD}\n".encode())
+                        return subprocess.CompletedProcess(cmd, 1, f"leaked {fake_cluster.PASSWORD}\n", "connection reset")
+                    return real(cmd, **kwargs)
+
+                cluster.run = run
+
+            with self.subTest("partial_leak", kind=kind):
+                status, lines = self.check(one_log_leaks_partial)
+                self.assertEqual(status, 1)
+                self.assertTrue(any(line.startswith("FAIL the password is in no log of") and "tre/proxy-1/chp" in line for line in lines), lines)
+
+        # 3. --previous returns "previous terminated container ... not found" on stderr alongside password on stdout: must still catch the password.
+        def previous_leaks_stdout(cluster):
+            status_of(cluster.proxy, "chp")["restartCount"] = 1
+            real = cluster.run
+
+            def run(cmd, **kwargs):
+                if cmd[:2] == ["kubectl", "logs"] and "--previous" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, f"leaked {fake_cluster.PASSWORD}\n", "Error from server (BadRequest): previous terminated container \"chp\" in pod \"proxy-1\" not found")
+                return real(cmd, **kwargs)
+
+            cluster.run = run
+
+        with self.subTest("previous_stdout_leak"):
+            status, lines = self.check(previous_leaks_stdout)
+            self.assertEqual(status, 1)
+            self.assertTrue(any(line.startswith("FAIL the password is in no log of") and "tre/proxy-1/chp before its restart" in line for line in lines), lines)
 
     def test_what_can_be_skipped_in_a_run_that_ends_with_0(self):
         """docs/tre-hub.md has a list of it. {a word of its item: (how, options, {the reasons that the script prints})}"""

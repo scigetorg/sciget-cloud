@@ -23,6 +23,8 @@ class Document(html.parser.HTMLParser):
         self.outputs = []
         # {title: its text} and {title: rows of cells}. What is in no section has the title "".
         self.sections, self.tables = {"": ""}, {}
+        # [(term, [[dd_text, [strong_texts]], ...])] of definition lists (<dl>), in document order.
+        self.definitions = []
         self.header, self.heading, self.title = "", "", ""
         self.feed(text)
         self.close()
@@ -47,6 +49,15 @@ class Document(html.parser.HTMLParser):
             self.tables.setdefault(self.title, []).append([])
         if tag == "td":
             self.tables[self.title][-1].append("")
+        if tag == "dt":
+            self.definitions.append(["", []])
+        if tag == "dd":
+            if self.definitions:
+                self.definitions[-1][1].append(["", []])
+            else:
+                self.definitions.append([None, [["", []]]])
+        if tag == "strong" and "dd" in self.open and self.definitions and self.definitions[-1][1]:
+            self.definitions[-1][1][-1][1].append("")
 
     def handle_endtag(self, tag):
         assert self.open.pop() == tag
@@ -71,6 +82,12 @@ class Document(html.parser.HTMLParser):
             self.heading += data
         elif "td" in self.open:
             self.tables[self.title][-1][-1] += data
+        if "dt" in self.open:
+            self.definitions[-1][0] += data
+        elif "dd" in self.open and self.definitions and self.definitions[-1][1]:
+            self.definitions[-1][1][-1][0] += data
+            if "strong" in self.open and self.definitions[-1][1][-1][1]:
+                self.definitions[-1][1][-1][1][-1] += data
         if "header" in self.open:
             self.header += data
         elif self.open and self.open[-1] != "h2":
