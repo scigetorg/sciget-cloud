@@ -1,0 +1,27 @@
+{% extends "error.html" %}
+{% block title %}
+  {%- if branding_enabled -%}
+    Page not found — {{ branding_title | default("SciGetHub") }}
+  {%- else -%}
+    {{ super() }}
+  {%- endif -%}
+{% endblock title %}
+{% block scigethub_error_badge %}
+  <p class="scigethub-error-code" aria-hidden="true">404</p>
+{% endblock scigethub_error_badge %}
+{% block h1_error %}
+  {% if branding_enabled %}
+    <h1 id="scigethub-error-heading" class="scigethub-card-title">Page not found</h1>
+  {% else %}
+    {{ super() }}
+  {% endif %}
+{% endblock h1_error %}
+{% block error_detail %}
+  {% if branding_enabled %}
+    <p>
+      The page you requested does not exist on {{ branding_title | default("SciGetHub") }}, or the link may have moved.
+    </p>
+  {% else %}
+    <p>Jupyter has lots of moons, but this is not one...</p>
+  {% endif %}
+{% endblock error_detail %}

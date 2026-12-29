@@ -1,13 +1,18 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 808 136" role="img" aria-label="SciGetHub">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 808 136" class="jpy-logo scigethub-logo-svg" role="img" aria-label="SciGetHub">
   <defs>
     <style>
-      .emblem-bg { fill: #c7cedb; }
-      .emblem-edge { fill: #2b3a67; }
-      .emblem-node { fill: #6779af; }
-      .word-sci { fill: #6c80ba; }
-      .word-get { fill: #909da9; }
-      .word-hub { fill: #f37524; }
+      .scigethub-logo-svg .emblem-bg { fill: #c7cedb; }
+      .scigethub-logo-svg .emblem-edge { fill: #2b3a67; }
+      .scigethub-logo-svg .emblem-node { fill: #6779af; }
+      .scigethub-logo-svg .word-sci { fill: #6c80ba; }
+      .scigethub-logo-svg .word-get { fill: #909da9; }
+      .scigethub-logo-svg .word-hub { fill: #f37524; }
+      @media (prefers-color-scheme: dark) {
+        .scigethub-logo-svg .emblem-bg { fill: #dbe2ee; }
+        .scigethub-logo-svg .word-sci { fill: #a8bbf2; }
+        .scigethub-logo-svg .word-get { fill: #c5d0dc; }
+        .scigethub-logo-svg .word-hub { fill: #ff8a3d; }
+      }
     </style>
   </defs>
   <g transform="translate(-14.56 3.94) scale(0.3607)">
