@@ -1352,6 +1352,15 @@ def a_run_whose_roles_a_controller_closed():
 DOOR = pathlib.Path("/var/run/postgresql/pg_hba_sessions.conf")
 
 
+def door_is_open():
+    """The server has read the door (open_door() moves it into place, runs look_at_door, and only then sends SIGHUP)."""
+    try:
+        airlock_execution.lets_runs_in(SETTINGS["tre"])
+    except NoAnswer:
+        return False
+    return True
+
+
 def grows_the_catalogs(connection, pod):
     """Rolled back each time, as somebody would who hides it, until server.sh ends every session and every run. `pod`: one of these."""
     with contextlib.suppress(psycopg2.OperationalError, psycopg2.InterfaceError):
@@ -1381,6 +1390,8 @@ def a_cleanup_of_the_shared_catalogs():
         # One after the other, in random order.
         check("the roles of all three are closed", base.later(lambda: all(pod.left()[:2] == ("closed", "closed") for pod in pods)), [pod.left() for pod in pods])
         check("research logins are let in again", base.later(DOOR.exists))
+        # The file is there before the server has read it: open_door() runs look_at_door before sending SIGHUP.
+        check("the server has read the door", base.later(door_is_open))
         passes(controller)
         check("nothing is judged while the pods run on", [state(export)[0] for export in exports] == ["running"] * 3, [state(export) for export in exports])
         # The program of the second one took no notice and ended well.

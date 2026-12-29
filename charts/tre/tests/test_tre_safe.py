@@ -234,6 +234,11 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
                 verify_airlock_controller.one_version(0, "archive", "name")
             self.assertEqual([process.returncode for process in started], [-signal.SIGKILL])
 
+    def test_longest_covers_the_full_hour_wait(self):
+        """A version with 1320 s of work, a 1200 s hour wait, and 1180 s of remaining work stays inside LONGEST."""
+        self.assertGreater(verify_airlock_controller.LONGEST, 1320 + 1200 + 1180)
+        self.assertGreaterEqual(verify_airlock_controller.LONGEST, 3600 + 1200 + live_airlock.SOON)
+
     def test_a_check_that_looks_for_a_leak(self):
         """When it finds one, it is the last one to say what it is."""
         for text in (f"x {MARKER} y", f"SELECT 1 -- tre-live-check-{MARKER}", base64.b64encode(MARKER.encode()).decode()):
