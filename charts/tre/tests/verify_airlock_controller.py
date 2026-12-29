@@ -56,8 +56,9 @@ REVIEWERS = "bob", "grace"
 # Long enough for the longest of the other runs on a slow machine, and the time that test 16 takes. The longest one waits
 # through tests 4 to 6: 163 seconds at a load of 6 on 8 processors, and more than 180 at a load above 20.
 SECONDS = 300
-# How long one version may take before it is ended, and then how long its clean-up may.
-LONGEST, ENDING = 3600, 180
+# How long one version may take before it is ended, how long its clean-up may, and the most a deliberate wait for a full hour may add.
+LONGEST, ENDING, MAX_HOUR_WAIT = 3600, 180, 1200 + live_airlock.SOON
+WAITING_FOR_HOUR, WAITED_FOR_HOUR = "waiting for the next full hour", "the next full hour began"
 # What the live tests ask of a cluster and k3s here does not have, one by one. Everything else has to pass.
 # That these two are failures there, and no skips, is what this shows.
 NOT_HERE = {
@@ -366,7 +367,22 @@ def without_waiting(airlock):
             goes_back(["export"], f"position(convert_to('{export.marker}', 'UTF8') IN code) > 0")
 
     def no_full_hour_soon(test, margin):
-        test.until("no full hour comes soon", lambda: airlock.into_the_hour() < live_airlock.HOUR - margin, margin + live_airlock.SOON, 5)
+        waiting = False
+
+        def ready():
+            nonlocal waiting
+            if airlock.into_the_hour() < live_airlock.HOUR - margin:
+                return True
+            if not waiting:
+                waiting = True
+                safe.write(WAITING_FOR_HOUR)
+            return False
+
+        try:
+            test.until("no full hour comes soon", ready, margin + live_airlock.SOON, 5)
+        finally:
+            if waiting:
+                safe.write(WAITED_FOR_HOUR)
 
     def wait_for_the_minutes(test, begin, _end):
         # The first wait is before NOISE (test 16). The second is between test 15 and test 17: waiting across a full hour
@@ -966,6 +982,67 @@ def in_k3s(number, archive, name):
 LAST = {}
 
 
+class Deadline:
+    """Stops a child process after `longest` seconds of active work, excluding deliberate waits for a full hour (capped at `max_wait`)."""
+
+    def __init__(self, terminate, kill, longest, ending, max_wait, clock=time.monotonic, timer=threading.Timer):
+        self._terminate, self._kill = terminate, kill
+        self._ending, self._clock, self._timer = ending, clock, timer
+        self._lock = threading.Lock()
+        self._remaining, self._wait_left = float(longest), float(max_wait)
+        self._waiting, self._since, self._closed, self._fired, self._gen = False, clock(), False, False, 0
+        self._current, self._killer = None, None
+        self._arm(self._remaining)
+
+    def _arm(self, delay):
+        if self._current:
+            self._current.cancel()
+        self._gen += 1
+        gen = self._gen
+        self._current = self._timer(max(0.0, delay), self._expire, (gen,))
+        self._current.start()
+
+    def _expire(self, gen):
+        with self._lock:
+            if self._closed or self._fired or gen != self._gen:
+                return
+            self._fired = True
+            self._killer = self._timer(self._ending, self._kill)
+            self._killer.start()
+        self._terminate()
+
+    def pause(self):
+        with self._lock:
+            if self._closed or self._fired or self._waiting:
+                return
+            now = self._clock()
+            self._remaining = max(0.0, self._remaining - (now - self._since))
+            self._since, self._waiting = now, True
+            self._arm(self._wait_left)
+
+    def resume(self):
+        with self._lock:
+            if self._closed or self._fired or not self._waiting:
+                return
+            now = self._clock()
+            self._wait_left = max(0.0, self._wait_left - (now - self._since))
+            self._since, self._waiting = now, False
+            self._arm(self._remaining)
+
+    def observe(self, line):
+        if line == WAITING_FOR_HOUR:
+            self.pause()
+        elif line == WAITED_FOR_HOUR:
+            self.resume()
+
+    def cancel(self):
+        with self._lock:
+            self._closed = True
+            for end in (self._current, self._killer):
+                if end:
+                    end.cancel()
+
+
 def one_version(number, archive, name):
     """Returns whether all is well. Each line says which version it is of, because two of them write at the same time."""
     [version] = re.findall(r"v([\d.]+)-", VERSIONS[number][0])
@@ -973,12 +1050,12 @@ def one_version(number, archive, name):
     past, mark, shown = [], safe.marked(), []
     with tempfile.TemporaryFile("w+") as complaints, subprocess.Popen(command, text=True, stdout=subprocess.PIPE, stderr=complaints, env=os.environ | mark) as process:
         # Its own clean-up runs after SIGTERM, which comes as an exception there.
-        ends = [threading.Timer(LONGEST, process.terminate), threading.Timer(LONGEST + ENDING, process.kill)]
-        for end in ends:
-            end.start()
+        deadline = Deadline(process.terminate, process.kill, LONGEST, ENDING, MAX_HOUR_WAIT, time.monotonic, threading.Timer)
         try:
             for said in process.stdout:
                 lines, other = safe.passed_on(said, mark)
+                for line in lines:
+                    deadline.observe(line)
                 shown.extend(f"{version}: {line}" for line in lines)
                 safe.write(*shown[len(shown) - len(lines):])
                 past.append(other)
@@ -992,8 +1069,7 @@ def one_version(number, archive, name):
                 process.wait()
             raise
         finally:
-            for end in ends:
-                end.cancel()
+            deadline.cancel()
         complaints.seek(0)
         lines, good = safe.outcome("the script", status, "\n".join(filter(None, past)), complaints.read(), mark)
     lines = [f"{version}: {line}" for line in lines]
