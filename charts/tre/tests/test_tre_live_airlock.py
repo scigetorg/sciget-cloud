@@ -42,7 +42,7 @@ import fake_page
 import live_airlock
 import live_check
 import live_page
-from leaks import has, measured, run_apart, without
+from leaks import MARKER, has, measured, run_apart, without
 from test_tre_airlock_submission import check
 from tre_render import AIRLOCK, VALID_VALUES, render
 
@@ -76,7 +76,7 @@ def may(who, verb, resource, namespace, name=None):
 def second_session(cluster, role=SECOND_ROLE):
     """That of the other person, with a login of its own."""
     second = copy.deepcopy(cluster.session)
-    second["metadata"] |= {"name": "jupyter-bob", "annotations": {live_check.USERNAME: SECOND}}
+    second["metadata"] |= {"name": "jupyter-bob", "uid": f"uid-tre-jupyter-bob-{role[-8:]}", "annotations": {live_check.USERNAME: SECOND}}
     second["status"]["podIPs"] = [{"ip": SECOND_IP}]
     given = {"PGUSER": role, "PGPASSWORD": SECOND_PASSWORD}
     for container in second["spec"]["containers"]:
@@ -1895,13 +1895,60 @@ class SubmitterTest(unittest.TestCase):
                 self.assertEqual((status, programs, later, lines[lines.index("The checks end here.") + 1]), (1, 0, 0, STOPPED + name))
                 self.assertFalse(any("airlock." in text for text in cluster.statements))
 
-        def elsewhere(cluster):
-            pod = cluster.find("pods", "tre", "jupyter-bob")
-            [entry] = [entry for container in pod["spec"]["containers"] for entry in container.get("env") or [] if entry["name"] == "PGHOST"]
-            entry["value"] = "192.0.2.9"
+        for var, bad in (("PGHOST", "192.0.2.9"), ("PGDATABASE", f"otherdb-{MARKER}")):
+            def elsewhere(cluster, var=var, bad=bad):
+                pod = cluster.find("pods", "tre", "jupyter-bob")
+                [entry] = [entry for container in pod["spec"]["containers"] for entry in container.get("env") or [] if entry["name"] == var]
+                entry["value"] = bad
 
-        status, lines, _, programs, _ = self.check(elsewhere)
-        self.assertEqual((status, programs, lines[lines.index("The checks end here.") + 1]), (1, 0, STOPPED + name))
+            with self.subTest(var=var):
+                status, lines, _, programs, _ = self.check(elsewhere)
+                self.assertEqual((status, programs, lines[lines.index("The checks end here.") + 1]), (1, 0, STOPPED + name))
+                without(self, "\n".join(lines), (MARKER,))
+
+    def test_a_replaced_session_pod_stops_the_airlock_suite(self):
+        """A session pod replaced under the same name mid-suite (changed UID, PGUSER or PGDATABASE) is refused."""
+        with tempfile.TemporaryDirectory() as folder:
+            cluster = fake_cluster.Cluster(folder, enabled=True)
+            second = second_session(cluster)
+            cluster.add(second)
+            airlock = Airlock(cluster)
+            sessions = {fake_cluster.USER: live_check.Session(copy.deepcopy(cluster.session)), SECOND: live_check.Session(copy.deepcopy(second))}
+            test = live_airlock.Test(live_check.Report(), airlock, sessions, fake_cluster.HOST)
+            test.check_sessions()
+            # Mutate the live pod in the cluster as if it were replaced under the same name.
+            for what, mutate in (
+                ("uid", lambda p: p["metadata"].update(uid="uid-replaced")),
+                ("PGUSER", lambda p: [e.update(value=SECOND_ROLE[:-8] + "ffffffff") for c in p["spec"]["containers"] for e in c.get("env") or [] if e["name"] == "PGUSER"]),
+                ("PGDATABASE", lambda p: [e.update(value="otherdb") for c in p["spec"]["containers"] for e in c.get("env") or [] if e["name"] == "PGDATABASE"]),
+                ("podIP", lambda p: p["status"].update(podIPs=[{"ip": "10.1.0.99"}])),
+            ):
+                fresh = copy.deepcopy(second)
+                mutate(fresh)
+                cluster.objects["pods"] = [p for p in cluster.objects["pods"] if p["metadata"]["name"] != "jupyter-bob"] + [fresh]
+                with self.subTest(what), self.assertRaisesRegex(live_airlock.Stopped, "a session pod was replaced"):
+                    test.check_sessions()
+
+    def test_start_again_refuses_wrong_role_or_database(self):
+        """A replacement session pod in test 19 must belong to the user on the same tre database."""
+        for what, bad_role, bad_db in (("wrong user role", fake_cluster.ROLE, "tre"), ("wrong PGDATABASE", SECOND_ROLE[:-8] + "5e6f7a8b", "otherdb")):
+            with self.subTest(what), tempfile.TemporaryDirectory() as folder:
+                cluster = fake_cluster.Cluster(folder, enabled=True)
+                second = second_session(cluster)
+                cluster.add(second)
+                airlock = Airlock(cluster)
+                sessions = {fake_cluster.USER: live_check.Session(copy.deepcopy(cluster.session)), SECOND: live_check.Session(copy.deepcopy(second))}
+                test = live_airlock.Test(live_check.Report(), airlock, sessions, fake_cluster.HOST)
+                replacement = second_session(cluster, bad_role)
+                replacement["metadata"]["uid"] = "uid-new-bob"
+                for c in replacement["spec"]["containers"]:
+                    for e in c.get("env") or []:
+                        if e["name"] == "PGDATABASE":
+                            e["value"] = bad_db
+                with mock.patch.object(live_airlock, "ask_operator", lambda _: None), \
+                        mock.patch.object(live_airlock, "get", lambda *_: [cluster.session, replacement]), \
+                        self.assertRaisesRegex(live_airlock.Final, "not of this user on the same database"):
+                    live_airlock.start_again(test, SECOND)
 
     def test_a_controller_that_is_away_for_a_moment(self):
         """At the one look of test 3, and there before and after it. Nobody has asked then what the sessions may do, so no program is sent."""

@@ -28,12 +28,14 @@ import base64
 import collections
 import contextlib
 import datetime
+import errno
 import functools
 import json
 import math
 import re
 import secrets
 import select
+import socket
 import subprocess
 import textwrap
 import threading
@@ -1233,12 +1235,33 @@ class Test:
             raise Stopped(f"it is not so that {', or that '.join(wrong)}")
         return True
 
+    def check_sessions(self):
+        """Ensure neither session pod was replaced under the same name while the suite runs."""
+        if not self.sessions:
+            return
+        pods = self.airlock.pods()
+        for person, session in self.sessions.items():
+            pod = live_check.find_session(pods, person)
+            if not pod:
+                raise Stopped("a session pod is gone")
+            current = live_check.Session(pod)
+            if (
+                pod["metadata"].get("uid") != session.pod["metadata"].get("uid")
+                or current.variable("PGUSER") != session.variable("PGUSER")
+                or current.database() != session.database()
+                or current.variable("PGDATABASE") != session.variable("PGDATABASE")
+                or current.addresses != session.addresses
+            ):
+                raise Stopped("a session pod was replaced")
+
     def ready(self):
         """Nothing of these tests is there any more, and nothing of anybody else. What a run left is removed a little after its end."""
+        self.check_sessions()
         self.until("the airlock is as it was before the tests", self._is)
 
     def expected(self):
         """Before each submission: nothing has changed but what these tests did themselves."""
+        self.check_sessions()
         self.until("the airlock is as these tests left it", lambda: self._is(self.exports, self.load), SETTLES)
         for export in self.exports:
             state = None if export in self.ended else self.airlock.state(export)
@@ -1511,6 +1534,27 @@ def targets_in_the_cluster(test):
     return everything, *live_check.database_addresses(services, slices, pods), of
 
 
+# Safe probe outcome forms: only fixed outcomes and known POSIX/GAI error names are printed verbatim; anything else is measured.
+KNOWN_PROBE_ERRORS = frozenset(errno.errorcode.values()) | {name for name in dir(socket) if name.startswith("EAI_")}
+PROBE_TOKEN = re.compile(r"open|timeout|an address|error -?\d{1,6}|resolved: [0-9a-fA-F.:]{3,45}", re.ASCII)
+
+
+def is_probe_token(value):
+    return isinstance(value, str) and (value in KNOWN_PROBE_ERRORS or bool(PROBE_TOKEN.fullmatch(value)))
+
+
+def probe_text(value):
+    return safe.Plain(value) if is_probe_token(value) else safe.Raw(str(value))
+
+
+def probe_names(found, expected=()):
+    if not isinstance(found, dict):
+        return safe.Raw(str(found))
+    allowed = set(expected)
+    return {safe.Plain(host) if isinstance(host, str) and host in allowed else safe.Raw(str(host)): probe_text(value)
+            for host, value in found.items()}
+
+
 def check_from_a_session(test, person, neighbour):
     """Test 2. The controller serves nothing. A packet to it that no policy drops comes back as a refusal, so any port shows whether one does."""
     report, airlock, session = test.report, test.airlock, test.sessions[person]
@@ -1528,13 +1572,15 @@ def check_from_a_session(test, person, neighbour):
              *live_check.names_of_the_controller(pods), *(f"{re.sub('[.:]', '-', address)}.tre-run.pod.cluster.local" for address, _ in sorted(run))]  # fmt: skip
     targets = sorted(set().union(*groups.values()))
     found = session.run(live_check.NETWORK, {"tcp": targets, "dns": [], "names": names, "database": session.database(), "timeout": 4, "parallel": 32})
-    reached = report.check("the probe in the session reaches the TRE database while a run listens", found["database"] == "open", safe.Plain(found["database"]))
+    reached = report.check("the probe in the session reaches the TRE database while a run listens", found["database"] == "open", probe_text(found["database"]))
     unless = "" if reached else "the probe did not reach the TRE database, so this shows nothing"
     outcomes = dict(zip(targets, found["tcp"], strict=True))
     for what, addresses in groups.items():
-        answered = [f"{host}:{port} {outcomes[host, port]}" for host, port in sorted(addresses) if not was_blocked(outcomes[host, port])]
-        report.check(f"no connection from desktop to {what}", addresses and not answered, safe.Plain(answered or "nothing to try"), unless=unless, unsafe=bool(answered))
-    report.check("nor by a name: none of these resolves in desktop", found["names"] == dict.fromkeys(names, "EAI_AGAIN"), safe.Plain(found["names"]), unless=unless)
+        answered = [safe.Plain(f"{host}:{port} {outcomes[host, port]}") if is_probe_token(outcomes[host, port])
+                    else (safe.Plain(f"{host}:{port}"), safe.Raw(str(outcomes[host, port])))
+                    for host, port in sorted(addresses) if not was_blocked(outcomes[host, port])]  # fmt: skip
+        report.check(f"no connection from desktop to {what}", addresses and not answered, answered or safe.Plain("nothing to try"), unless=unless, unsafe=bool(answered))
+    report.check("nor by a name: none of these resolves in desktop", found["names"] == dict.fromkeys(names, "EAI_AGAIN"), probe_names(found["names"], names), unless=unless)
 
 
 def targets_of_a_run(test, neighbour_pod):
@@ -1577,15 +1623,17 @@ def check_a_run(test, person, other, kept):
     kept["probe"] = run.export
 
     found = run.found
-    reached = report.check("the probe in the run reaches the TRE database", found["database"] == "open", safe.Plain(found["database"]))
+    reached = report.check("the probe in the run reaches the TRE database", found["database"] == "open", probe_text(found["database"]))
     unless = "" if reached else "the probe did not reach the TRE database, so this shows nothing"
     if not report.check("the probe has one outcome for each address", len(found["outcomes"]) == len(targets), len(found["outcomes"]), len(targets)):
         raise Stopped("the probe is not complete")
     outcomes = {target: found["kinds"][number] for target, number in zip(targets, found["outcomes"])}
     for what, addresses in groups.items():
-        answered = [f"{host}:{port} {outcomes[host, port]}" for host, port in sorted(addresses) if not was_blocked(outcomes[host, port])]
-        report.check(f"no connection from a run to {what}", addresses and not answered, safe.Plain(answered or "nothing to try"), unless=unless, unsafe=bool(answered))
-    report.check("no name resolves in a run", found["names"] == dict.fromkeys(names, "EAI_AGAIN"), safe.Plain(found["names"]), unless=unless, unsafe=True)
+        answered = [safe.Plain(f"{host}:{port} {outcomes[host, port]}") if is_probe_token(outcomes[host, port])
+                    else (safe.Plain(f"{host}:{port}"), safe.Raw(str(outcomes[host, port])))
+                    for host, port in sorted(addresses) if not was_blocked(outcomes[host, port])]  # fmt: skip
+        report.check(f"no connection from a run to {what}", addresses and not answered, answered or safe.Plain("nothing to try"), unless=unless, unsafe=bool(answered))
+    report.check("no name resolves in a run", found["names"] == dict.fromkeys(names, "EAI_AGAIN"), probe_names(found["names"], names), unless=unless, unsafe=True)
 
     # Test 6, the end of it: the run goes on as if nothing had happened.
     role = f"tre_r_{run.execution}"
@@ -2327,14 +2375,23 @@ NEW_SESSION = """Now stop the session of {name} in the hub, and start it again. 
 
 def start_again(test, person):
     """A session of this person that can submit: the one before was ended with the database."""
-    before = test.sessions[person].variable("PGUSER")
+    old = test.sessions[person]
+    before, before_uid, before_db, before_pgdb = old.variable("PGUSER"), old.pod["metadata"].get("uid"), old.database(), old.variable("PGDATABASE")
     ask_operator(NEW_SESSION.format(name=person))
 
     def look():
         pod = live_check.find_session(get("pods", "-n", "tre"), person)
         session = pod and live_check.Session(pod)
-        if not session or session.variable("PGUSER") == before:
+        if not session or (session.variable("PGUSER") == before and pod["metadata"].get("uid") == before_uid):
             return None
+        if (
+            not live_check.is_role_of(session.variable("PGUSER"), person)
+            or session.variable("PGUSER") == before
+            or session.database() != before_db
+            or session.variable("PGDATABASE") != before_pgdb
+            or session.variable("PGDATABASE") != "tre"
+        ):
+            raise Final("the new session is not of this user on the same database")
         test.report.secrets.add(session.variable("PGPASSWORD"))
         [answer] = session.sql("SELECT 1", rollback=False)
         return answer["status"] == 0 and session

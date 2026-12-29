@@ -5,6 +5,7 @@ import pathlib
 import re
 import unittest
 
+import leaks
 import yaml
 from tre_render import AIRLOCK, CHART, SECRETS, VALID_VALUES, helm_template, render
 
@@ -526,7 +527,7 @@ class RenderTest(unittest.TestCase):
                 text += "".join(base64.b64decode(v).decode() for v in m["data"].values())
             for name, value in SECRETS.items():
                 if name != "oauthClientId":
-                    self.assertNotIn(value, text, f"{name} in {m['kind']}/{m['metadata']['name']}")
+                    leaks.without(self, text, (value,), f"{name} in {m['kind']}/{m['metadata']['name']}")
         self.assertEqual(found, homes)
 
     def test_existing_secrets_render_no_secret_object(self):
