@@ -259,6 +259,14 @@ spec:
 {{- fail (printf "charts/omop: shiny.resultsJob.smallCellCount must be >= 1 (got %d)" $smallCellCount) -}}
 {{- end -}}
 {{- $numThreads := default 1 $job.numThreads -}}
+{{- $defaultProtocolLink := "https://ohdsi.github.io/Strategus/" -}}
+{{- $protocolLink := $defaultProtocolLink -}}
+{{- if hasKey $job "protocolLink" -}}
+{{- $protocolLink = trim (toString $job.protocolLink) -}}
+{{- end -}}
+{{- if not (regexMatch "^https://[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*(:[0-9]{1,5})?([/?#][^\\s\"'<>`\\\\\\x00-\\x1f\\x7f]*)?$" $protocolLink) -}}
+{{- fail (printf "charts/omop: shiny.resultsJob.protocolLink %q must be a valid https:// URL without embedded credentials" $protocolLink) -}}
+{{- end -}}
 {{- $jobResources := $job.resources | default (dict "requests" (dict "cpu" "1" "memory" "2Gi") "limits" (dict "cpu" "4" "memory" "8Gi")) -}}
 {{- $jobScript := required "Missing shiny_strategus.R" (.Files.Get "files/shiny_strategus.R") }}
 ---
@@ -359,6 +367,11 @@ spec:
               value: {{ $numThreads | quote }}
             - name: SHINY_RESULTS_DIR
               value: {{ $resultsDir | quote }}
+            {{- /* Keep existing revision pod templates immutable when protocolLink is at default. */}}
+            {{- if ne $protocolLink $defaultProtocolLink }}
+            - name: PROTOCOL_LINK
+              value: {{ $protocolLink | quote }}
+            {{- end }}
           resources:
             {{- toYaml $jobResources | nindent 12 }}
           volumeMounts:

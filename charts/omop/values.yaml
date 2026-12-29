@@ -311,6 +311,9 @@ shiny:
     studyPreset: "gibleed-strategus"
     smallCellCount: 5
     numThreads: 1
+    # HTTPS URL for the OhdsiShinyAppBuilder "View Study Protocol" link (replaces
+    # upstream's cleartext http://ohdsi.org default). Must use the https:// scheme.
+    protocolLink: "https://ohdsi.github.io/Strategus/"
     resources:
       requests:
         cpu: "1"

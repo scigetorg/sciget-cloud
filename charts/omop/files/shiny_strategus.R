@@ -38,6 +38,24 @@ validate_pg_ident <- function(val, label) {
   }
 }
 
+html_escape <- function(val) {
+  val <- as.character(val)
+  val <- gsub("&", "&amp;", val, fixed = TRUE)
+  val <- gsub("<", "&lt;", val, fixed = TRUE)
+  val <- gsub(">", "&gt;", val, fixed = TRUE)
+  val <- gsub("\"", "&quot;", val, fixed = TRUE)
+  val <- gsub("'", "&#39;", val, fixed = TRUE)
+  val
+}
+
+validate_https_url <- function(val, label) {
+  if (!is.character(val) || length(val) != 1L || !nzchar(val) ||
+      grepl("[[:space:]\"'<>`\\\\[:cntrl:]]", val) ||
+      !grepl("^https://[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*(:[0-9]{1,5})?([/?#].*)?$", val)) {
+    stop(sprintf("Invalid https:// URL for %s", label), call. = FALSE)
+  }
+}
+
 build_gibleed_strategus_spec <- function() {
   cohort_def_set <- CohortGenerator::getCohortDefinitionSet(
     settingsFileName = "testdata/Cohorts.csv",
@@ -214,8 +232,12 @@ build_gibleed_strategus_spec <- function() {
     addModuleSpecifications(cm_spec)
 }
 
-render_shiny_app_r <- function(source_name, small_cell) {
-  title_lit <- jsonlite::toJSON(sprintf("OHDSI Strategus Results — %s", source_name), auto_unbox = TRUE)
+render_shiny_app_r <- function(source_name, small_cell, protocol_link) {
+  validate_https_url(protocol_link, "PROTOCOL_LINK")
+  # OhdsiShinyAppBuilder hardcodes dashboardHeader(titleWidth = 300); keep the
+  # header title short so it never clips with an ellipsis, and show the full
+  # HTML-escaped CDM source name inside studyDescription instead.
+  title_lit <- jsonlite::toJSON("OHDSI Strategus Results", auto_unbox = TRUE)
   desc_lit <- jsonlite::toJSON(
     sprintf(
       paste(
@@ -225,10 +247,11 @@ render_shiny_app_r <- function(source_name, small_cell) {
         "Characterization, Cohort Incidence, and Population-Level Estimation",
         "with small-cell suppression (minCellCount = %d)."
       ),
-      source_name, small_cell
+      html_escape(source_name), small_cell
     ),
     auto_unbox = TRUE
   )
+  protocol_link_lit <- jsonlite::toJSON(protocol_link, auto_unbox = TRUE)
   paste(
     "options(errorReportFileLocation = tempdir())",
     "library(OhdsiShinyAppBuilder)",
@@ -270,7 +293,8 @@ render_shiny_app_r <- function(source_name, small_cell) {
     "  connectionDetails = connectionDetails,",
     "  resultDatabaseSettings = resultDatabaseSettings,",
     sprintf("  title = %s,", title_lit),
-    sprintf("  studyDescription = %s", desc_lit),
+    sprintf("  studyDescription = %s,", desc_lit),
+    sprintf("  protocolLink = %s", protocol_link_lit),
     ")",
     sep = "\n"
   )
@@ -323,7 +347,10 @@ main <- function() {
   study_preset   <- tolower(req_env("STUDY_PRESET", "gibleed-strategus"))
   small_cell     <- as.integer(req_env("SMALL_CELL_COUNT", "5"))
   num_threads    <- as.integer(req_env("NUM_THREADS", "1"))
+  protocol_link  <- req_env("PROTOCOL_LINK", "https://ohdsi.github.io/Strategus/")
   jdbc_dir       <- req_env("DATABASECONNECTOR_JAR_FOLDER", "/opt/ohdsi/jdbc_drivers")
+
+  validate_https_url(protocol_link, "PROTOCOL_LINK")
 
   if (!identical(study_preset, "gibleed-strategus")) {
     stop(sprintf("Unsupported STUDY_PRESET=%s (expected 'gibleed-strategus')", study_preset), call. = FALSE)
@@ -459,7 +486,7 @@ main <- function() {
     }
 
     staged_app <- file.path(staging_root, "app.R")
-    writeLines(render_shiny_app_r(source_name, small_cell), staged_app)
+    writeLines(render_shiny_app_r(source_name, small_cell, protocol_link), staged_app)
 
     staged_manifest <- file.path(staging_root, "manifest.json")
     manifest <- list(
@@ -467,6 +494,7 @@ main <- function() {
       source_name = source_name,
       source_key = source_key,
       small_cell_count = small_cell,
+      protocol_link = protocol_link,
       published_at = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"),
       sqlite_bytes = file.size(staged_sqlite),
       modules = c("About", "DataSources", "Cohorts", "CohortDiagnostics", "Characterization", "Estimation"),
