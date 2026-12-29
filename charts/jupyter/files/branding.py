@@ -44,25 +44,30 @@ def install(c, get_config, assets_dir: str = DEFAULT_ASSETS_DIR):
             template_paths.append(assets_str)
         c.JupyterHub.template_paths = template_paths
 
+    default_logo_file = assets_path / LOGO_FILENAME
+    existing_logo = _get_configured_attr(c.JupyterHub, "logo_file")
+    existing_logo_str = existing_logo.strip() if isinstance(existing_logo, str) else ""
+    has_custom_logo = bool(existing_logo_str) and existing_logo_str != str(default_logo_file)
+
     existing_vars = _get_configured_attr(c.JupyterHub, "template_vars")
     template_vars = dict(existing_vars) if isinstance(existing_vars, dict) else {}
     template_vars["branding_enabled"] = enabled
     template_vars["branding_title"] = title
     if enabled:
+        template_vars["branding_custom_logo"] = has_custom_logo
         favicon_uri = _load_favicon_data_uri(assets_path)
         if favicon_uri:
             template_vars["branding_favicon_href"] = favicon_uri
     else:
         template_vars.pop("branding_favicon_href", None)
+        template_vars.pop("branding_custom_logo", None)
     c.JupyterHub.template_vars = template_vars
 
     if not enabled:
         return
 
-    existing_logo = _get_configured_attr(c.JupyterHub, "logo_file")
-    if isinstance(existing_logo, str) and existing_logo.strip():
+    if has_custom_logo:
         return
 
-    logo_file = assets_path / LOGO_FILENAME
-    if logo_file.is_file():
-        c.JupyterHub.logo_file = str(logo_file)
+    if default_logo_file.is_file():
+        c.JupyterHub.logo_file = str(default_logo_file)

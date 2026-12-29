@@ -8,6 +8,9 @@
   {{- end -}}
   {{- $validHttps := regexMatch "^https://[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(:[0-9]{1,5})?([/?#][^[:space:][:cntrl:]<>\"'\\\\]*)?$" $supportUrl -}}
   {{- $validMailto := regexMatch "^mailto:[A-Za-z0-9._%+-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(\\?[A-Za-z0-9._~=&%+-]*)?$" $supportUrl -}}
+  {{- if and $validMailto (regexMatch "(?i)%0[ad]" $supportUrl) -}}
+    {{- fail (printf "jupyterhub.custom.branding.supportUrl must not contain percent-encoded CR/LF in mailto: URLs (got %q)" $supportUrl) -}}
+  {{- end -}}
   {{- if not (or $validHttps $validMailto) -}}
     {{- fail (printf "jupyterhub.custom.branding.supportUrl must be an https:// URL (without embedded credentials) or mailto: address (got %q)" $supportUrl) -}}
   {{- end -}}

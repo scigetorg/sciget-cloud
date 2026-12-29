@@ -272,7 +272,11 @@ class BrandingInstallTest(unittest.TestCase):
         self.assertEqual(c.JupyterHub["template_paths"], [str(BRANDING_DIR)])
         tvars = c.JupyterHub["template_vars"]
         self.assertIs(tvars["branding_enabled"], True)
+        self.assertIs(tvars["branding_custom_logo"], False)
         self.assertEqual(tvars["branding_title"], "SciGetHub")
+        # Idempotent second call must keep branding_custom_logo False for the default logo
+        branding.install(c, lambda key, default=None: default, assets_dir=str(BRANDING_DIR))
+        self.assertIs(c.JupyterHub["template_vars"]["branding_custom_logo"], False)
         self.assertTrue(
             tvars["branding_favicon_href"].startswith("data:image/svg+xml;base64,")
         )
@@ -307,6 +311,7 @@ class BrandingInstallTest(unittest.TestCase):
         self.assertEqual(c.JupyterHub.template_vars["custom_key"], "keep-me")
         self.assertEqual(c.JupyterHub.template_vars["branding_title"], "My Custom Hub")
         self.assertIs(c.JupyterHub.template_vars["branding_enabled"], True)
+        self.assertIs(c.JupyterHub.template_vars["branding_custom_logo"], True)
 
     def test_disabled_keeps_template_path_for_ga4_inheritance_without_overriding_logo(self):
         c = make_traitlets_config(template_paths=["/usr/local/etc/jupyterhub/templates"])
@@ -323,6 +328,7 @@ class BrandingInstallTest(unittest.TestCase):
         )
         self.assertIs(c.JupyterHub["template_vars"]["branding_enabled"], False)
         self.assertNotIn("branding_favicon_href", c.JupyterHub["template_vars"])
+        self.assertNotIn("branding_custom_logo", c.JupyterHub["template_vars"])
 
 
 @unittest.skipUnless(jinja2 is not None, "jinja2 is required for template rendering tests")
@@ -377,6 +383,15 @@ class BrandingTemplatesTest(unittest.TestCase):
             inspector.theme_toggle_occurrences[0]["in_collapse"],
             "Theme toggle must stay outside .navbar-collapse so it remains reachable on mobile",
         )
+
+    def test_page_template_preserves_operator_custom_logo_img(self):
+        c = make_namespace_config(logo_file="/custom/org-logo.png")
+        branding.install(c, lambda key, default=None: {"enabled": True, "title": "OrgHub"}, assets_dir=str(BRANDING_DIR))
+        html = self._render_template("page.html", **c.JupyterHub.template_vars)
+
+        self.assertIn('src="/hub/logo"', html)
+        self.assertIn('alt="OrgHub logo"', html)
+        self.assertNotIn('class="jpy-logo scigethub-logo-svg"', html)
 
     def test_page_template_falls_back_to_upstream_when_disabled(self):
         html = self._render_template("page.html", branding_enabled=False, branding_title="SciGetHub")
@@ -453,11 +468,43 @@ class BrandingTemplatesTest(unittest.TestCase):
         self.assertNotIn("&lt;a class=", html)
         self.assertIn("Institutional sign-in (AAF)", html)
         self.assertIn("GitHub sign-in", html)
+        self.assertIn('<div class="scigethub-login-guidance" aria-label="Sign-in options">', html)
+        self.assertNotIn('class="scigethub-login-guidance scigethub-login-guidance-single"', html)
         # Support link omitted by default
         self.assertNotIn('<p class="scigethub-support-note">', html)
         # Mobile theme toggle reachable even when logged out on /hub/login
         self.assertEqual(len(inspector.theme_toggle_occurrences), 1)
         self.assertFalse(inspector.theme_toggle_occurrences[0]["in_collapse"])
+
+    def test_login_template_renders_per_provider_guidance_only_for_present_providers(self):
+        tvars = self._default_branding_vars()
+
+        aaf_only = self._render_template(
+            "login.html",
+            custom_html='<div class="service-login"><a class="btn btn-jupyter btn-lg" href="oauth_login">Sign in with AAF</a></div>',
+            **tvars,
+        )
+        self.assertIn("Institutional sign-in (AAF)", aaf_only)
+        self.assertNotIn("GitHub sign-in", aaf_only)
+        self.assertIn('class="scigethub-login-guidance scigethub-login-guidance-single"', aaf_only)
+
+        gh_only = self._render_template(
+            "login.html",
+            custom_html='<div class="service-login"><a class="btn btn-jupyter btn-lg" href="github/oauth_login">Sign in with GitHub</a></div>',
+            **tvars,
+        )
+        self.assertNotIn("Institutional sign-in (AAF)", gh_only)
+        self.assertIn("GitHub sign-in", gh_only)
+        self.assertIn('class="scigethub-login-guidance scigethub-login-guidance-single"', gh_only)
+
+        other_only = self._render_template(
+            "login.html",
+            custom_html='<div class="service-login"><a class="btn btn-jupyter btn-lg" href="oauth_login">Sign in with SSO</a></div>',
+            **tvars,
+        )
+        self.assertNotIn("Institutional sign-in (AAF)", other_only)
+        self.assertNotIn("GitHub sign-in", other_only)
+        self.assertNotIn('<div class="scigethub-login-guidance', other_only)
 
     def test_login_template_optional_support_link_validation(self):
         tvars = self._default_branding_vars()
@@ -498,7 +545,7 @@ class BrandingTemplatesTest(unittest.TestCase):
         self.assertEqual(len(support), 1)
         self.assertEqual(support[0]["href"], "mailto:support@example.org")
 
-        # Unsafe schemes & malformed URLs must be rejected and omitted
+        # Unsafe schemes, malformed URLs, and encoded CRLF in mailto: must be rejected and omitted
         unsafe_urls = [
             "javascript:alert(1)",
             "JAVASCRIPT:alert(1)",
@@ -508,6 +555,8 @@ class BrandingTemplatesTest(unittest.TestCase):
             "https://user:pass@example.org/help",
             "https://localhost/help",
             "mailto:not-an-email",
+            "mailto:support@example.org?subject=Hi%0ABcc:evil@example.org",
+            "mailto:support@example.org?subject=Hi%0d%0aX-Test:1",
             "https://example.org/\" onclick=\"alert(1)",
         ]
         for bad_url in unsafe_urls:
@@ -638,7 +687,9 @@ class BrandingChartWiringTest(unittest.TestCase):
     def test_responsive_mobile_css_rules_present(self):
         page_text = (BRANDING_DIR / "scigethub_page.html").read_text(encoding="utf-8")
         self.assertRegex(page_text, r"#login-main\s+\.service-login\s*\{[^}]*display:\s*flex[^}]*gap:\s*0\.75rem")
+        self.assertRegex(page_text, r"#login-main\s+\.service-login\s+\.btn\s*\{[^}]*font-size:\s*1\.05rem[^}]*white-space:\s*nowrap")
         self.assertRegex(page_text, r"@media\s*\(max-width:\s*575\.98px\)[\s\S]*?#login-main\s+\.service-login\s*\{[^}]*flex-direction:\s*column")
+        self.assertRegex(page_text, r"@media\s*\(max-width:\s*359\.98px\)[\s\S]*?#login-main\s+\.service-login\s+\.btn\s*\{[^}]*white-space:\s*normal")
         self.assertIn("scigethub-theme-toggle", page_text)
         self.assertIn('id="dark-theme-toggle"', page_text)
 
@@ -740,17 +791,19 @@ class BrandingChartWiringTest(unittest.TestCase):
             self.assertIn('href="https://docs.example.org/support?ref=login"', rendered)
             self.assertIn("Support Desk", rendered)
 
-        # Valid mailto: URL succeeds
-        res_mailto = render_branding("--set", "jupyterhub.custom.branding.supportUrl=mailto:support@example.org")
+        # Valid mailto: URL (with safe query) succeeds
+        res_mailto = render_branding("--set", "jupyterhub.custom.branding.supportUrl=mailto:support@example.org?subject=Login%20Help")
         self.assertEqual(res_mailto.returncode, 0, res_mailto.stderr)
 
-        # Unsafe supportUrl and template injection values must fail Helm rendering
+        # Unsafe supportUrl, encoded CRLF in mailto:, and template injection values must fail Helm rendering
         for bad_set in (
             "jupyterhub.custom.branding.supportUrl=javascript:alert(1)",
             "jupyterhub.custom.branding.supportUrl=http://insecure.example.org",
             "jupyterhub.custom.branding.supportUrl=data:text/html,hi",
             "jupyterhub.custom.branding.supportUrl=https://user:pass@example.org",
             "jupyterhub.custom.branding.supportUrl=mailto:invalid",
+            "jupyterhub.custom.branding.supportUrl=mailto:support@example.org?subject=Hi%0ABcc:evil@example.org",
+            "jupyterhub.custom.branding.supportUrl=mailto:support@example.org?subject=Hi%0d%0aX-Test:1",
             "jupyterhub.custom.branding.supportLabel={{ 7*7 }}",
             "jupyterhub.custom.branding.supportLabel=%}injected{%",
         ):

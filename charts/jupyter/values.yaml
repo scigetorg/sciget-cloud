@@ -182,7 +182,7 @@ jupyterhub:
     dualAuthModuleSha256: "9259a4634fb0"
     # Kept in sync with sha256 of files/branding.py + files/branding/* (verified
     # by unit tests) so branding edits update the Hub Secret and roll the Hub.
-    brandingAssetsSha256: "92394baa45ef"
+    brandingAssetsSha256: "a2b6ba082127"
     branding:
       enabled: true
       title: SciGetHub

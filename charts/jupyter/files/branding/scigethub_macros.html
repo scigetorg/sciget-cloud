@@ -18,9 +18,10 @@
         {{- u -}}
       {%- endif -%}
     {%- elif u.startswith('mailto:') -%}
+      {%- set u_lower = u | lower -%}
       {%- set addr = u[7:].split('?', 1)[0] -%}
       {%- set parts = addr.split('@') -%}
-      {%- if (parts | length == 2) and parts[0] and parts[1] and ('.' in parts[1]) and (not parts[1].startswith('.')) and (not parts[1].endswith('.')) -%}
+      {%- if ('%0a' not in u_lower) and ('%0d' not in u_lower) and (parts | length == 2) and parts[0] and parts[1] and ('.' in parts[1]) and (not parts[1].startswith('.')) and (not parts[1].endswith('.')) -%}
         {{- u -}}
       {%- endif -%}
     {%- endif -%}
