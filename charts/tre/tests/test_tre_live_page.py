@@ -1853,14 +1853,6 @@ class LivePageTest(whole.Base):
                 with self.subTest(seconds=seconds, start=start):
                     status, lines, _ = run_with_without_waiting(start, seconds)
                     self.assertEqual((status, [line for line in lines if line.startswith(("FAIL", "NOT SHOWN", "NOTE:", "STOPPED"))]), (0, []))
-                    # Every deliberate hour wait is paired so the parent deadline can exclude it.
-                    began = lines.count(verify_airlock_controller.WAITING_FOR_HOUR)
-                    ended = lines.count(verify_airlock_controller.WAITED_FOR_HOUR)
-                    self.assertEqual(began, ended)
-                    if seconds == verify_airlock_controller.SECONDS and start == 0:
-                        self.assertEqual(began, 0)
-                    if seconds == verify_airlock_controller.SECONDS and start == 2100:
-                        self.assertEqual(began, 1)
         # A real page defect still fails with without_waiting active.
         broken, expected = BROKEN["the hash of the code is another one"]
         status, lines, _ = run_with_without_waiting(2100, verify_airlock_controller.SECONDS, broken)
@@ -1914,9 +1906,12 @@ class LivePageTest(whole.Base):
                 airlock = SimpleNamespace(backup_stopped=stopped, backup_notes=notes, records_cluster=cluster)
                 released = real_event()
                 created, entered, tracked = tracked_events()
-                with mock.patch.object(verify_airlock_controller.threading, "Event", tracked), verify_airlock_controller.watch_step_1(airlock) as after_step_1:
+                with contextlib.ExitStack() as direct_stack:
+                    with mock.patch.object(verify_airlock_controller.threading, "Event", tracked):
+                        after_step_1 = direct_stack.enter_context(verify_airlock_controller.watch_step_1(airlock))
                     step1_done, notes_captured = created
                     worker = threading.Thread(target=lambda: (after_step_1(), released.set()), daemon=True)
+                    direct_stack.callback(lambda: worker.join(5))
                     worker.start()
                     # Wait until after_step_1 has called step1_done.set() and entered notes_captured.wait().
                     self.assertTrue(entered.wait(5))

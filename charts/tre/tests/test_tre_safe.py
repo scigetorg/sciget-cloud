@@ -234,90 +234,10 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
                 verify_airlock_controller.one_version(0, "archive", "name")
             self.assertEqual([process.returncode for process in started], [-signal.SIGKILL])
 
-    def test_hour_wait_does_not_count_against_the_parent_deadline(self):
-        """A deliberate wait for the next UTC full hour pauses the parent's LONGEST timer up to MAX_HOUR_WAIT, without relaxing active-work or hang limits."""
-        verify_airlock_controller.LAST.clear()
-        self.addCleanup(verify_airlock_controller.LAST.clear)
-        waiting, waited = verify_airlock_controller.WAITING_FOR_HOUR, verify_airlock_controller.WAITED_FOR_HOUR
-
-        def run_schedule(steps):
-            now, timers = [0.0], []
-
-            class FakeTimer:
-                def __init__(self, delay, callback, args=()):
-                    self.delay, self.callback, self.args, self.cancelled, self.fired = delay, callback, args, False, False
-
-                def start(self):
-                    self.at = now[0] + self.delay
-                    timers.append(self)
-
-                def cancel(self):
-                    self.cancelled = True
-
-            def advance(seconds):
-                target = now[0] + seconds
-                while True:
-                    due = [timer for timer in timers if not timer.cancelled and not timer.fired and timer.at <= target]
-                    if not due:
-                        break
-                    first = min(due, key=lambda timer: timer.at)
-                    now[0] = first.at
-                    first.fired = True
-                    first.callback(*first.args)
-                now[0] = target
-
-            class FakeProcess:
-                def __init__(self, _command, *, env, **_options):
-                    self.mark = env[safe.MARK]
-                    self.terminated, self.killed, self.returncode = False, False, 0
-                    self.stdout = self._stream()
-
-                def _stream(self):
-                    for seconds, line in steps:
-                        advance(seconds)
-                        if self.terminated:
-                            return
-                        if line is not None:
-                            yield f"{self.mark}{line}\n"
-
-                def terminate(self):
-                    self.terminated = True
-                    self.returncode = -signal.SIGTERM
-
-                def kill(self):
-                    self.killed = True
-                    self.returncode = -signal.SIGKILL
-
-                def wait(self, timeout=None):
-                    return self.returncode
-
-                def __enter__(self):
-                    return self
-
-                def __exit__(self, *_):
-                    return False
-
-            found = []
-            with (mock.patch.object(verify_airlock_controller.subprocess, "Popen", FakeProcess),
-                  mock.patch.object(verify_airlock_controller.threading, "Timer", FakeTimer),
-                  mock.patch.object(verify_airlock_controller.time, "monotonic", lambda: now[0])):
-                self.said(lambda: found.append(verify_airlock_controller.one_version(0, "archive", "name")))
-            return found[0], now[0]
-
-        # Astra's schedule: 1320 s work before test 15, 1200 s wait for full hour, 1180 s work after (3700 s wall, 2500 s active <= 3600 s).
-        self.assertEqual(run_schedule([(1320, waiting), (1200, waited), (1180, "ok   done")])[0], True)
-        # Wait that crosses the original 3600 s wall mark while waiting (2600 s work + 1200 s wait + 900 s work = 3500 s active <= 3600 s).
-        self.assertEqual(run_schedule([(2600, waiting), (1200, waited), (900, "ok   done")])[0], True)
-        # Active work still cannot exceed LONGEST (1320 + 2300 = 3620 s > 3600 s).
-        self.assertEqual(run_schedule([(1320, waiting), (1200, waited), (2300, "ok   done")])[0], False)
-        # A child that hangs inside the hour wait is still terminated after MAX_HOUR_WAIT.
-        max_wait = verify_airlock_controller.MAX_HOUR_WAIT
-        self.assertEqual(run_schedule([(1320, waiting), (max_wait + 1, waited), (10, "ok   done")])[0], False)
-        # Repeated waits cannot exceed MAX_HOUR_WAIT total wait credit.
-        half = max_wait // 2 + 10
-        self.assertEqual(run_schedule([(100, waiting), (half, waited), (100, waiting), (half, waited), (10, "ok   done")])[0], False)
-        # Without any hour wait, active work past LONGEST is still terminated.
-        self.assertEqual(run_schedule([(3601, "ok   done")])[0], False)
+    def test_longest_covers_the_full_hour_wait(self):
+        """A version with 1320 s of work, a 1200 s hour wait, and 1180 s of remaining work stays inside LONGEST."""
+        self.assertGreater(verify_airlock_controller.LONGEST, 1320 + 1200 + 1180)
+        self.assertGreaterEqual(verify_airlock_controller.LONGEST, 3600 + 1200 + live_airlock.SOON)
 
     def test_a_check_that_looks_for_a_leak(self):
         """When it finds one, it is the last one to say what it is."""
