@@ -53,7 +53,21 @@ kube-prometheus-stack:
     ingress:
       enabled: true
       path: /grafana
+    extraConfigmapMounts:
+      - name: grafana-home-dashboard
+        mountPath: /etc/grafana/home
+        configMap: grafana-home-dashboard
+        readOnly: true
     grafana.ini:
+      analytics:
+        reporting_enabled: false
+        check_for_updates: false
+        check_for_plugin_updates: false
+        feedback_links_enabled: false
+      news:
+        news_feed_enabled: false
+      dashboards:
+        default_home_dashboard_path: /etc/grafana/home/home.json
       security:
         disable_initial_admin_creation: true
         cookie_secure: true
