@@ -4,6 +4,7 @@ Its page is the model in fake_page.py. Here each check of live_page.py is shown 
 is on record, breaks the contract in one place. verify_airlock_controller.py runs the same against the real page.
 """
 import base64
+import contextlib
 import datetime
 import itertools
 import json
@@ -2541,6 +2542,192 @@ class LivePageTest(whole.Base):
             rows = fake_page.html.own_exports([SimpleNamespace(id=name, received=days[name], state="failed", word="code") for name in order])
             answer = live_page.Answer(200, None, fake_page.html.page("Exports", USER, f"<section><h2>Your exports</h2>{rows}</section>"))
             self.assertEqual(people.compare("requester", facts, facts, {"/exports": answer}), [] if "".join(order) == "cdab" else ["the order of the list"])
+
+    def test_without_waiting_never_splits_a_full_hour(self):
+        """Across starting minutes of an hour, without_waiting keeps the hour-sensitive steps in one hour, and a real page failure still fails."""
+        import verify_airlock_controller
+
+        def run_with_without_waiting(start, seconds, extra=lambda airlock: None):
+            stack = contextlib.ExitStack()
+
+            def change(airlock):
+                airlock.seconds = seconds
+                airlock.cluster.clock = 2 * HOUR + start
+                extra(airlock)
+
+                def goes_back(tables, condition="true"):
+                    if condition == "true":
+                        for run in airlock.exports.values():
+                            run["received"] -= HOUR
+                            if run["over"] is not None:
+                                run["over"] -= HOUR
+                        airlock.approved_at = {name: at - HOUR for name, at in airlock.approved_at.items()}
+                    else:
+                        for marker, run in airlock.exports.items():
+                            if marker in condition:
+                                run["received"] -= HOUR
+
+                stack.enter_context(verify_airlock_controller.without_waiting(airlock))
+                stack.enter_context(mock.patch.object(verify_airlock_controller.time, "sleep", airlock.cluster.sleep))
+                stack.enter_context(mock.patch.object(verify_airlock_controller, "goes_back", goes_back))
+                stack.enter_context(mock.patch.object(live_airlock, "lines_of", lambda *_: []))
+
+            with stack:
+                return self.check(change, "--turn-off", "--restore")
+
+        # With k3s's 300 s limit and with the fake's 1800 s limit, starting at minutes that used to cross a full hour at wait #2.
+        for seconds, starts in ((verify_airlock_controller.SECONDS, (0, 1800, 2000, 2100, 2250, 2350, 2700, 3400)), (1800, (500, 1000, 2500))):
+            for start in starts:
+                with self.subTest(seconds=seconds, start=start):
+                    status, lines, _ = run_with_without_waiting(start, seconds)
+                    self.assertEqual((status, [line for line in lines if line.startswith(("FAIL", "NOT SHOWN", "NOTE:", "STOPPED"))]), (0, []))
+        # A real page defect still fails with without_waiting active.
+        broken, expected = BROKEN["the hash of the code is another one"]
+        status, lines, _ = run_with_without_waiting(2100, verify_airlock_controller.SECONDS, broken)
+        self.assertEqual(status, 1)
+        self.assertIn(expected, named(lines, "FAIL "))
+
+    def test_after_step_1_clears_stage_when_cluster_read_raises(self):
+        """If the second records_cluster read raises, the first read of the next poll must not release after_step_1."""
+        import verify_airlock_controller
+
+        real_event = threading.Event
+
+        def tracked_events():
+            """Instrument watch_step_1's Events so tests synchronize deterministically on entry into notes_captured.wait()."""
+            created, entered = [], real_event()
+
+            class TrackedEvent(real_event):
+                def __init__(self):
+                    super().__init__()
+                    created.append(self)
+
+                def wait(self, timeout=None):
+                    entered.set()
+                    return super().wait(timeout)
+
+            return created, entered, TrackedEvent
+
+        # Direct state-machine test of watch_step_1.
+        for failing in ("records_cluster", "backup_notes"):
+            with self.subTest(direct=failing):
+                calls = {"cluster": 0, "notes": 0}
+                fail_next = {"cluster": failing == "records_cluster", "notes": failing == "backup_notes"}
+
+                def stopped():
+                    return {"job-1"}
+
+                def notes():
+                    calls["notes"] += 1
+                    if fail_next["notes"]:
+                        fail_next["notes"] = False
+                        raise whole.Lost("no answer")
+                    return {"n1"}
+
+                def cluster():
+                    calls["cluster"] += 1
+                    if calls["cluster"] == 2 and fail_next["cluster"]:
+                        fail_next["cluster"] = False
+                        raise whole.Lost("no answer")
+                    return "cluster-1"
+
+                airlock = SimpleNamespace(backup_stopped=stopped, backup_notes=notes, records_cluster=cluster)
+                released = real_event()
+                created, entered, tracked = tracked_events()
+                with contextlib.ExitStack() as direct_stack:
+                    with mock.patch.object(verify_airlock_controller.threading, "Event", tracked):
+                        after_step_1 = direct_stack.enter_context(verify_airlock_controller.watch_step_1(airlock))
+                    step1_done, notes_captured = created
+                    worker = threading.Thread(target=lambda: (after_step_1(), released.set()), daemon=True)
+                    direct_stack.callback(lambda: worker.join(5))
+                    worker.start()
+                    # Wait until after_step_1 has called step1_done.set() and entered notes_captured.wait().
+                    self.assertTrue(entered.wait(5))
+                    self.assertTrue(step1_done.is_set())
+                    # Poll 1: opening cluster read, backup_stopped, then a failing notes or closing cluster read.
+                    self.assertEqual(airlock.records_cluster(), "cluster-1")
+                    self.assertEqual(airlock.backup_stopped(), {"job-1"})
+                    if failing == "backup_notes":
+                        with self.assertRaises(whole.Lost):
+                            airlock.backup_notes()
+                    else:
+                        self.assertEqual(airlock.backup_notes(), {"n1"})
+                        with self.assertRaises(whole.Lost):
+                            airlock.records_cluster()
+                    # Poll 2 opening cluster read must NOT set notes_captured.
+                    self.assertEqual(airlock.records_cluster(), "cluster-1")
+                    self.assertFalse(notes_captured.is_set())
+                    # Finishing Poll 2 sets notes_captured only on the closing cluster read and unblocks the worker.
+                    self.assertEqual(airlock.backup_stopped(), {"job-1"})
+                    self.assertEqual(airlock.backup_notes(), {"n1"})
+                    self.assertFalse(notes_captured.is_set())
+                    self.assertEqual(airlock.records_cluster(), "cluster-1")
+                    self.assertTrue(notes_captured.is_set())
+                    self.assertTrue(released.wait(5))
+                    worker.join(5)
+
+        # End-to-end with check_restore: Poll 1's second records_cluster raises; Poll 2 must still capture final_notes before restore replaces Postgres.
+        check_name = "they are from a backup that was made now"
+        stack = contextlib.ExitStack()
+
+        def change_e2e(airlock):
+            real_restore, real_cluster = airlock.restore, airlock.records_cluster
+            created, entered, tracked = tracked_events()
+            state = {"stage": "before", "older": None, "released": real_event()}
+
+            def failing_cluster():
+                if state["stage"] == "poll1":
+                    state["stage"] = "poll1_second"
+                    return real_cluster()
+                if state["stage"] == "poll1_second":
+                    state["stage"] = "poll2_first"
+                    raise whole.Lost("transient read failure")
+                return real_cluster()
+
+            airlock.records_cluster = failing_cluster
+            with mock.patch.object(verify_airlock_controller.threading, "Event", tracked):
+                after_step_1 = stack.enter_context(verify_airlock_controller.watch_step_1(airlock))
+            _step1_done, notes_captured = created
+            watched_cluster = airlock.records_cluster
+
+            def outer_cluster():
+                found = watched_cluster()
+                if state["stage"] == "poll2_first":
+                    state["stage"] = "poll2_second"
+                    # If the hook released prematurely on Poll 2's opening read, wait for replace_db() deterministically.
+                    if notes_captured.is_set():
+                        self.assertTrue(state["released"].wait(5))
+                elif state["stage"] == "poll2_second":
+                    state["stage"] = "done"
+                    self.assertTrue(notes_captured.is_set())
+                    self.assertTrue(state["released"].wait(5))
+                return found
+
+            def replace_db():
+                airlock.backups = state["older"]
+                airlock.cluster_id = f"cluster-{airlock.records_generation + 1}"
+                airlock.is_restored = True
+                state["released"].set()
+
+            def restore(text):
+                if text != live_airlock.RESTORE:
+                    return real_restore(text)
+                airlock.restores.append("restored")
+                airlock.make_backup()
+                state["older"] = list(airlock.backups[:-1])
+                airlock.is_suspended = True
+                state["stage"] = "poll1"
+                worker = threading.Thread(target=lambda: (after_step_1(), replace_db()), daemon=True)
+                stack.callback(lambda: worker.join(5))
+                worker.start()
+                self.assertTrue(entered.wait(5))
+
+            airlock.records_cluster, airlock.restore = outer_cluster, restore
+
+        with stack:
+            status, lines, _ = self.check(change_e2e, "--restore")
+        self.assertEqual(but_for_the_options(status, lines), 0)
+        self.assertIn(check_name, named(lines, "ok   "))
 
 
 if __name__ == "__main__":
