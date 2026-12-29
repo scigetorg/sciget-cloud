@@ -1351,12 +1351,13 @@ def pod_logs(pod):
             return
         if not done.returncode:
             logs[name] = done.stdout
-        elif options and re.search("previous terminated container .* not found", done.stderr):
-            none[name] = "removed by the kubelet"
         else:
-            failed[name] = done.stderr.strip()[-300:]
             if done.stdout:
                 partial[name] = done.stdout
+            if options and re.search("previous terminated container .* not found", done.stderr):
+                none[name] = "removed by the kubelet"
+            else:
+                failed[name] = done.stderr.strip()[-300:]
 
     for kind, container in containers(pod):
         name = f"{metadata['namespace']}/{metadata['name']}/{container['name']}"
@@ -1436,8 +1437,8 @@ class Outside:
         finally:
             connection.close()
 
-    def ask(self, path, method="GET", headers=None, plain=False):
-        """(status, Location)"""
+    def ask_full(self, path, method="GET", headers=None, plain=False):
+        """(status, [(header, value)], body_bytes)"""
         connection = self.connection(plain)
         try:
             try:
@@ -1446,9 +1447,14 @@ class Outside:
                 raise NoConnection(f"port {connection.port} does not answer") from None
             connection.request(method, path, headers=headers or {})
             reply = connection.getresponse()
-            return reply.status, reply.headers["Location"]
+            return reply.status, reply.getheaders(), reply.read()
         finally:
             connection.close()
+
+    def ask(self, path, method="GET", headers=None, plain=False):
+        """(status, Location)"""
+        status, headers_list, _ = self.ask_full(path, method, headers, plain)
+        return status, next((value for name, value in headers_list if name.lower() == "location"), None)
 
 
 def check_certificate(report, outside, of=""):
@@ -1569,10 +1575,11 @@ def check_page(report, host, hub, people=None):
     check_issued_while_restricted(report, outside)
 
     def ask(path, method="GET"):
-        status, location = outside.ask(path, method)
         if people is not None:
-            people.unauth[method, path, str(status)] += 1
-        return status, location
+            answer = people.ask_unauth(method, path)
+            people.unauth[method, path, str(answer.status)] += 1
+            return answer.status, answer.location
+        return outside.ask(path, method)
 
     shown = {}
     for path in ("/exports", f"/exports/{some_id}", f"/views/{some_id}"):
@@ -2207,7 +2214,7 @@ def check_password(report, session, user):
     silent = [name for name in ("hub", "proxy", "tre-gate", "singleuser-server") if not by_role[name]]
     report.check("the hub, the proxy, the gate and the session have a log", not silent, f"nothing from {silent}")
     found = [name for name, text in (partial | logs).items() if password in text]
-    report.check(f"the password is in no log of {', '.join(sorted(logs)) or 'any container'}", (logs or partial) and not found, found)
+    report.check(f"the password is in no log of {', '.join(sorted(logs)) or 'any container'}", bool(logs) and not found, found)
     for name, why in sorted(none.items()):
         report.skip(f"the password is in no log of {name}", why)
     if others:
@@ -2398,65 +2405,62 @@ def main(unblock=None):
     before = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS) if unblock is None else unblock
     try:
         try:
-            signal.pthread_sigmask(signal.SIG_SETMASK, before)
-            parser = argparse.ArgumentParser(description=__doc__.split("\n")[0], epilog="The cluster is the one of KUBECONFIG.")
-            parser.add_argument("host", help="public host of the TRE hub")
-            parser.add_argument("user", help="name of a user whose session runs now")
-            parser.add_argument("--slow", action="store_true", help="also wait for the hub to cancel a statement past the limit (half an hour)")
-            parser.add_argument("--airlock", metavar="OTHER", help="also run programs in the airlock, as USER and as this other user, whose session runs"
-                                " too. This deletes pods of the airlock, drains a node of one run and RESTARTS THE TRE DATABASE, which ends all sessions, also theirs. Nobody else may work then, and the"
-                                " data must be synthetic. It uses 9 of the 10 exports that USER has in 24 hours, and 9 of those of OTHER")  # fmt: skip
-            parser.add_argument("--page", metavar="FOLDER", type=pathlib.Path, help="with --airlock: also read, approve, download, withdraw and reject exports on the page of the airlock, only those of these tests. FOLDER has the files"
-                                " requester, reviewer and reviewer2, each with the value of the cookie __Host-service-tre-airlock of a browser in which USER, OTHER and"
-                                " a second reviewer are logged in on the page. It waits several times, each time for a certain part of an hour or for the next one and for up to an hour, and asks you to log the second reviewer out, for which it waits up to an hour too. It uses all 10 exports of USER")  # fmt: skip
-            parser.add_argument("--turn-off", action="store_true", help="with --airlock: also watch you turn the airlock off during a run, and on again. Only on an installation"
-                                " of its own whose state is synthetic and disposable. You start the session of OTHER again and do four syncs, a restart and a backup, when the script says so. It uses all 10 exports of OTHER, and"
-                                " with --page one of them stays approved, unless --restore voids it")  # fmt: skip
-            parser.add_argument("--restore", action="store_true", help="with --page: also watch you restore the newest backup of the airlock's records. Only on an installation of its own whose"
-                                " state is synthetic and disposable: THIS VOIDS EVERY APPROVAL. You do each step, when the script says so")  # fmt: skip
-            args = parser.parse_args()
-            if (args.turn_off or args.page) and not args.airlock or args.airlock == args.user:
-                parser.error("--airlock needs another user than USER, and --page and --turn-off need --airlock")
-            if args.restore and not args.page:
-                parser.error("--restore needs --page, because it is about an approval")
-            if not shutil.which("kubectl"):
-                parser.exit(2, "kubectl is not installed\n")
             try:
-                config = json.loads(get("configmap", "tre-hub", "-n", "tre")["data"]["config.json"])
-                pods = get("pods", "-A")
-            except (CannotCheck, subprocess.TimeoutExpired) as error:
-                parser.exit(2, f"No TRE hub to check in this cluster (is KUBECONFIG right?): {error}\n")
-            if config["domain"] != args.host:
-                parser.exit(2, f"The TRE hub of this cluster is at {config['domain']}, not at {args.host}\n")
+                signal.pthread_sigmask(signal.SIG_SETMASK, before)
+                parser = argparse.ArgumentParser(description=__doc__.split("\n")[0], epilog="The cluster is the one of KUBECONFIG.")
+                parser.add_argument("host", help="public host of the TRE hub")
+                parser.add_argument("user", help="name of a user whose session runs now")
+                parser.add_argument("--slow", action="store_true", help="also wait for the hub to cancel a statement past the limit (half an hour)")
+                parser.add_argument("--airlock", metavar="OTHER", help="also run programs in the airlock, as USER and as this other user, whose session runs"
+                                    " too. This deletes pods of the airlock, drains a node of one run and RESTARTS THE TRE DATABASE, which ends all sessions, also theirs. Nobody else may work then, and the"
+                                    " data must be synthetic. It uses 9 of the 10 exports that USER has in 24 hours, and 9 of those of OTHER")  # fmt: skip
+                parser.add_argument("--page", metavar="FOLDER", type=pathlib.Path, help="with --airlock: also read, approve, download, withdraw and reject exports on the page of the airlock, only those of these tests. FOLDER has the files"
+                                    " requester, reviewer and reviewer2, each with the value of the cookie __Host-service-tre-airlock of a browser in which USER, OTHER and"
+                                    " a second reviewer are logged in on the page. It waits several times, each time for a certain part of an hour or for the next one and for up to an hour, and asks you to log the second reviewer out, for which it waits up to an hour too. It uses all 10 exports of USER")  # fmt: skip
+                parser.add_argument("--turn-off", action="store_true", help="with --airlock: also watch you turn the airlock off during a run, and on again. Only on an installation"
+                                    " of its own whose state is synthetic and disposable. You start the session of OTHER again and do four syncs, a restart and a backup, when the script says so. It uses all 10 exports of OTHER, and"
+                                    " with --page one of them stays approved, unless --restore voids it")  # fmt: skip
+                parser.add_argument("--restore", action="store_true", help="with --page: also watch you restore the newest backup of the airlock's records. Only on an installation of its own whose"
+                                    " state is synthetic and disposable: THIS VOIDS EVERY APPROVAL. You do each step, when the script says so")  # fmt: skip
+                args = parser.parse_args()
+                if (args.turn_off or args.page) and not args.airlock or args.airlock == args.user:
+                    parser.error("--airlock needs another user than USER, and --page and --turn-off need --airlock")
+                if args.restore and not args.page:
+                    parser.error("--restore needs --page, because it is about an approval")
+                if not shutil.which("kubectl"):
+                    parser.exit(2, "kubectl is not installed\n")
+                try:
+                    config = json.loads(get("configmap", "tre-hub", "-n", "tre")["data"]["config.json"])
+                    pods = get("pods", "-A")
+                except (CannotCheck, subprocess.TimeoutExpired) as error:
+                    parser.exit(2, f"No TRE hub to check in this cluster (is KUBECONFIG right?): {error}\n")
+                if config["domain"] != args.host:
+                    parser.exit(2, f"The TRE hub of this cluster is at {config['domain']}, not at {args.host}\n")
 
-            marker = f"tre-live-check-{secrets.token_hex(8)}"
-            pod, session = find_session(pods, args.user), None
-            report.check("the user has a running session", pod, f"start one: log in at https://{args.host}/ as {args.user},"
-                         " wait for the desktop, and run this again")  # fmt: skip
-            if pod:
-                with report.trying("the session pod has what the checks need"):
-                    session = Session(pod)
-                    report.secrets |= {session.env["PGPASSWORD"]} if session.env.get("PGPASSWORD") else set()
+                marker = f"tre-live-check-{secrets.token_hex(8)}"
+                pod, session = find_session(pods, args.user), None
+                report.check("the user has a running session", pod, f"start one: log in at https://{args.host}/ as {args.user},"
+                             " wait for the desktop, and run this again")  # fmt: skip
+                if pod:
+                    with report.trying("the session pod has what the checks need"):
+                        session = Session(pod)
+                        report.secrets |= {session.env["PGPASSWORD"]} if session.env.get("PGPASSWORD") else set()
 
-            page = (config.get("airlock") or {}).get("domain")
-            is_on = is_the_airlock_on(report, page)
-            prepared = before_the_airlock(report, session, args, pods, page) if args.airlock else None
-            if args.airlock and not prepared:
-                ended = "Nothing was changed, and no other check ran: the state is not the one that the tests of --airlock need. The failed checks above say why."
-            else:
-                run_checks(report, args, session, prepared, config, pods, marker, page)
-        except Unsafe:
-            ended = "The checks end here."
+                page = (config.get("airlock") or {}).get("domain")
+                is_on = is_the_airlock_on(report, page)
+                prepared = before_the_airlock(report, session, args, pods, page) if args.airlock else None
+                if args.airlock and not prepared:
+                    ended = "Nothing was changed, and no other check ran: the state is not the one that the tests of --airlock need. The failed checks above say why."
+                else:
+                    run_checks(report, args, session, prepared, config, pods, marker, page)
+            except Unsafe:
+                ended = "The checks end here."
+            signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
         except Signalled as end:
             ended, number = "The checks end here: they were stopped.", end.number
-        finally:
-            signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
-        if not number and (pending := signal.sigpending() & set(SIGNALS)):
-            ended, number = "The checks end here: they were stopped.", signal.sigwait(pending)
         return conclude(report, args, is_on, ended, number)
     finally:
-        if unblock is None:
-            signal.pthread_sigmask(signal.SIG_SETMASK, before)
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 def is_the_airlock_on(report, page):
@@ -2480,7 +2484,11 @@ def conclude(report, args, is_on, ended="", number=0):
 
     `ended`: why the checks did not come to their end, or nothing. `number`: of the signal that ended them. docs/tre-hub.md, "Check a deployment", has the same table.
     """
+    if not number and (pending := signal.sigpending() & set(SIGNALS)):
+        ended, number = "The checks end here: they were stopped.", signal.sigwait(pending)
     if not ended:
+        active = [each for each in SIGNALS if signal.getsignal(each) != signal.SIG_IGN]
+        previous = signal.pthread_sigmask(signal.SIG_UNBLOCK, active)
         try:
             print("\nLeft to do by hand")
             if not args.slow:
@@ -2495,15 +2503,22 @@ def conclude(report, args, is_on, ended="", number=0):
                 report.leave_unseen("the airlock turned off during a run, and on again (docs/tre-airlock.md, test 19)", f"run with --airlock and --turn-off, {DISPOSABLE}")
             for where, what in MANUAL:
                 report.leave(what, where)
+            status = report.finish()
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+            if not (pending := signal.sigpending() & set(SIGNALS)):
+                return status
+            ended, number = "The checks end here: they were stopped.", signal.sigwait(pending)
         except Signalled as end:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
             ended, number = "The checks end here: they were stopped.", end.number
-    if ended:
-        print(f"\n{ended}")
-        # A signal is no failed check by itself, and neither is an end for which nobody gave a reason.
-        if number or not report.failures:
-            report.check("the checks ran to their end", False)
-        return report.finish(number)
-    return report.finish()
+        except BaseException:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+            raise
+    print(f"\n{ended}")
+    # A signal is no failed check by itself, and neither is an end for which nobody gave a reason.
+    if number or not report.failures:
+        report.check("the checks ran to their end", False)
+    return report.finish(number)
 
 
 def run_checks(report, args, session, prepared, config, pods, marker, page):
