@@ -215,17 +215,41 @@ the prior bundle automatically if any copy/move fails mid-swap:
 ```sh
 set -euo pipefail
 STAGE="$WORK_DIR/csiro-qld-1000"
-TARGET=/export/etl-source/csiro-qld-1000
-NEW=/export/etl-source/.csiro-qld-1000.new
-BACKUP=/export/etl-source/.csiro-qld-1000.backup
+PARENT=/export/etl-source
+NAME=csiro-qld-1000
+TARGET="$PARENT/$NAME"
+NEW="$PARENT/.$NAME.new.$$"
+BACKUP="$PARENT/.$NAME.backup.$$"
 
+if compgen -G "$PARENT/.$NAME.backup"* >/dev/null; then
+  echo "ERROR: Existing unrecovered backup found matching $PARENT/.$NAME.backup*; recover or remove it before retrying." >&2
+  exit 1
+fi
 test -z "$(find "$STAGE" -type l)"
 test -z "$(find "$TARGET" -type l 2>/dev/null || true)"
+if [ -e "$TARGET/csv" ] && { [ ! -d "$TARGET/csv" ] || [ -L "$TARGET/csv" ]; }; then
+  echo "ERROR: $TARGET/csv must be a regular directory" >&2
+  exit 1
+fi
 test -z "$(find "$TARGET/csv" -mindepth 1 -type d 2>/dev/null || true)"
-rm -rf "$NEW" "$BACKUP"
+for meta in manifest.json ATTRIBUTION.md README.txt; do
+  if [ -e "$TARGET/$meta" ] || [ -L "$TARGET/$meta" ]; then
+    if [ -L "$TARGET/$meta" ] || [ ! -f "$TARGET/$meta" ]; then
+      echo "ERROR: $TARGET/$meta must be a regular file (found directory or symlink)" >&2
+      exit 1
+    fi
+  fi
+done
+
+rm -rf "$NEW"
 rsync -a --no-links "$STAGE/" "$NEW/"
 chown -R 0:0 "$NEW"
 chmod -R a+rX,go-w "$NEW"
+EXPECTED_CSVS=()
+for f in "$NEW"/csv/*.csv; do
+  [ -f "$f" ] || continue
+  EXPECTED_CSVS+=("$(basename "$f")")
+done
 mkdir -p "$TARGET/csv"
 cp -a "$TARGET" "$BACKUP"
 
@@ -241,15 +265,15 @@ rollback() {
   done
   for f in "$BACKUP"/csv/*.csv; do
     [ -f "$f" ] || continue
-    mv -f "$f" "$TARGET/csv/" || failed=1
+    cp -af "$f" "$TARGET/csv/" || failed=1
   done
   if [ -f "$BACKUP/ATTRIBUTION.md" ]; then
-    mv -f "$BACKUP/ATTRIBUTION.md" "$TARGET/ATTRIBUTION.md" || failed=1
+    cp -af "$BACKUP/ATTRIBUTION.md" "$TARGET/ATTRIBUTION.md" || failed=1
   else
     rm -f "$TARGET/ATTRIBUTION.md" || failed=1
   fi
   if [ -f "$BACKUP/manifest.json" ]; then
-    mv -f "$BACKUP/manifest.json" "$TARGET/manifest.json" || failed=1
+    cp -af "$BACKUP/manifest.json" "$TARGET/manifest.json" || failed=1
   else
     rm -f "$TARGET/manifest.json" || failed=1
   fi
@@ -257,7 +281,7 @@ rollback() {
   if [ "$failed" -eq 0 ]; then
     rm -rf "$BACKUP"
   else
-    echo "ERROR: Rollback incomplete; backup preserved at $BACKUP" >&2
+    echo "ERROR: Rollback incomplete; complete backup preserved at $BACKUP" >&2
   fi
   return 1
 }
@@ -271,7 +295,14 @@ done
 for f in "$TARGET"/csv/*.csv; do
   [ -f "$f" ] || continue
   base="$(basename "$f")"
-  if [ ! -f "$STAGE/csv/$base" ]; then
+  keep=0
+  for exp in "${EXPECTED_CSVS[@]}"; do
+    if [ "$exp" = "$base" ]; then
+      keep=1
+      break
+    fi
+  done
+  if [ "$keep" -eq 0 ]; then
     rm -f "$f" || { rollback; exit 1; }
   fi
 done
@@ -281,12 +312,14 @@ rm -rf "$NEW" "$BACKUP"
 ```
 
 If an operator session is killed mid-swap or rollback reports an error,
-`/export/etl-source/.csiro-qld-1000.backup/` is preserved intact: remove any
+`/export/etl-source/.csiro-qld-1000.backup.<pid>/` is preserved complete and
+intact (because rollback restores via `cp -af`, never `mv`, and retries refuse
+to proceed while any `.csiro-qld-1000.backup*` directory exists): remove any
 newly introduced CSV in `/export/etl-source/csiro-qld-1000/csv/` that is absent
-from `.csiro-qld-1000.backup/csv/`, move all backup files back into
-`/export/etl-source/csiro-qld-1000/` (replacing `manifest.json` last), remove
-`.csiro-qld-1000.new` and `.csiro-qld-1000.backup`, and verify every SHA-256
-entry in `manifest.json` against the files on disk.
+from the backup's `csv/`, copy all backup files back into
+`/export/etl-source/csiro-qld-1000/` (`cp -af`, replacing `manifest.json`
+last), verify every SHA-256 entry in `manifest.json` against the files on disk,
+and only then remove the `.new.*` and `.backup.*` directories.
 
 ---
 

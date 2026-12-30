@@ -995,6 +995,26 @@ def _validate_existing_bundle_before_overwrite(output_dir: Path) -> None:
             raise ValueError(f"Refusing to overwrite {output_dir}: {entry} is not a regular file")
 
 
+def _restore_file_non_destructive(backup_file: Path, target_file: Path) -> None:
+    """Restore target_file from backup_file without consuming backup_file."""
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target_file.parent,
+            prefix=f".{target_file.name}.rb.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+        shutil.copy2(backup_file, tmp_path)
+        os.replace(tmp_path, target_file)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def _overwrite_directory_with_rollback(staging_dir: Path, output_dir: Path) -> None:
     """Replace staged bundle files inside output_dir with full rollback on error."""
     _validate_existing_bundle_before_overwrite(output_dir)
@@ -1026,48 +1046,65 @@ def _overwrite_directory_with_rollback(staging_dir: Path, output_dir: Path) -> N
             existed = dst.exists()
             if existed:
                 shutil.copy2(src=dst, dst=bkp)
-            os.replace(src, dst)
-            if existed:
+                # Record BEFORE os.replace so a BaseException right after replace still rolls back.
                 replaced.append((dst, bkp))
             else:
                 added.append(dst)
+            os.replace(src, dst)
 
         for existing in sorted(target_csv.iterdir()):
             if existing.name not in new_csv_names:
                 bkp_stale = backup_csv / f".stale-{existing.name}"
-                os.replace(existing, bkp_stale)
+                shutil.copy2(src=existing, dst=bkp_stale)
                 removed.append((existing, bkp_stale))
+                existing.unlink()
 
         os.chmod(target_csv, 0o755)
         os.chmod(output_dir, 0o755)
         cleanup_backup = True
     except BaseException as exc:
         rollback_errors: list[str] = []
-        for dst, bkp in reversed(replaced):
-            try:
-                os.replace(bkp, dst)
-            except OSError as rb_exc:
-                rollback_errors.append(f"restore {dst}: {rb_exc}")
-        for dst in reversed(added):
-            try:
-                dst.unlink(missing_ok=True)
-            except OSError as rb_exc:
-                rollback_errors.append(f"remove added {dst}: {rb_exc}")
-        for orig, bkp_stale in reversed(removed):
-            try:
-                os.replace(bkp_stale, orig)
-            except OSError as rb_exc:
-                rollback_errors.append(f"restore stale {orig}: {rb_exc}")
-        if created_target_csv:
-            try:
-                target_csv.rmdir()
-            except OSError as rb_exc:
-                rollback_errors.append(f"rmdir {target_csv}: {rb_exc}")
+        try:
+            for dst, bkp in reversed(replaced):
+                try:
+                    _restore_file_non_destructive(bkp, dst)
+                except OSError as rb_exc:
+                    rollback_errors.append(f"restore {dst}: {rb_exc}")
+            for dst in reversed(added):
+                try:
+                    dst.unlink(missing_ok=True)
+                except OSError as rb_exc:
+                    rollback_errors.append(f"remove added {dst}: {rb_exc}")
+            for orig, bkp_stale in reversed(removed):
+                try:
+                    if bkp_stale.exists():
+                        _restore_file_non_destructive(bkp_stale, orig)
+                except OSError as rb_exc:
+                    rollback_errors.append(f"restore stale {orig}: {rb_exc}")
+            if created_target_csv:
+                try:
+                    target_csv.rmdir()
+                except OSError as rb_exc:
+                    rollback_errors.append(f"rmdir {target_csv}: {rb_exc}")
+        except BaseException as rb_interrupt:
+            print(
+                f"ERROR: Rollback of {output_dir} interrupted ({rb_interrupt!r}); "
+                f"complete backup preserved at {backup_dir}",
+                file=sys.stderr,
+            )
+            raise RuntimeError(
+                f"Overwrite of {output_dir} failed ({exc!r}) and rollback was interrupted "
+                f"({rb_interrupt!r}); complete backup preserved at {backup_dir}"
+            ) from rb_interrupt
 
         if rollback_errors:
+            print(
+                f"ERROR: Rollback of {output_dir} failed; complete backup preserved at {backup_dir}",
+                file=sys.stderr,
+            )
             raise RuntimeError(
                 f"Overwrite of {output_dir} failed ({exc!r}) and rollback failed "
-                f"({'; '.join(rollback_errors)}); backup preserved at {backup_dir}"
+                f"({'; '.join(rollback_errors)}); complete backup preserved at {backup_dir}"
             ) from exc
         cleanup_backup = True
         raise
@@ -1100,16 +1137,39 @@ def render_publish_shell(
     return (
         "set -euo pipefail\n"
         f'STAGE="{staged_dir}"\n'
+        f'PARENT="{parent}"\n'
+        f'NAME="{name}"\n'
         f'TARGET="{nfs_target}"\n'
-        f'NEW="{parent}/.{name}.new"\n'
-        f'BACKUP="{parent}/.{name}.backup"\n'
+        'NEW="$PARENT/.$NAME.new.$$"\n'
+        'BACKUP="$PARENT/.$NAME.backup.$$"\n'
+        'if compgen -G "$PARENT/.$NAME.backup"* >/dev/null; then\n'
+        '  echo "ERROR: Existing unrecovered backup found matching $PARENT/.$NAME.backup*; recover or remove it before retrying." >&2\n'
+        "  exit 1\n"
+        "fi\n"
         'test -z "$(find "$STAGE" -type l)"\n'
         'test -z "$(find "$TARGET" -type l 2>/dev/null || true)"\n'
+        'if [ -e "$TARGET/csv" ] && { [ ! -d "$TARGET/csv" ] || [ -L "$TARGET/csv" ]; }; then\n'
+        '  echo "ERROR: $TARGET/csv must be a regular directory" >&2\n'
+        "  exit 1\n"
+        "fi\n"
         'test -z "$(find "$TARGET/csv" -mindepth 1 -type d 2>/dev/null || true)"\n'
-        'rm -rf "$NEW" "$BACKUP"\n'
+        'for meta in manifest.json ATTRIBUTION.md README.txt; do\n'
+        '  if [ -e "$TARGET/$meta" ] || [ -L "$TARGET/$meta" ]; then\n'
+        '    if [ -L "$TARGET/$meta" ] || [ ! -f "$TARGET/$meta" ]; then\n'
+        '      echo "ERROR: $TARGET/$meta must be a regular file (found directory or symlink)" >&2\n'
+        "      exit 1\n"
+        "    fi\n"
+        "  fi\n"
+        "done\n"
+        'rm -rf "$NEW"\n'
         'rsync -a --no-links "$STAGE/" "$NEW/"\n'
         f"{chown_new}"
         'chmod -R a+rX,go-w "$NEW"\n'
+        "EXPECTED_CSVS=()\n"
+        'for f in "$NEW"/csv/*.csv; do\n'
+        '  [ -f "$f" ] || continue\n'
+        '  EXPECTED_CSVS+=("$(basename "$f")")\n'
+        "done\n"
         'mkdir -p "$TARGET/csv"\n'
         'cp -a "$TARGET" "$BACKUP"\n'
         "rollback() {\n"
@@ -1124,15 +1184,15 @@ def render_publish_shell(
         "  done\n"
         '  for f in "$BACKUP"/csv/*.csv; do\n'
         '    [ -f "$f" ] || continue\n'
-        '    mv -f "$f" "$TARGET/csv/" || failed=1\n'
+        '    cp -af "$f" "$TARGET/csv/" || failed=1\n'
         "  done\n"
         '  if [ -f "$BACKUP/ATTRIBUTION.md" ]; then\n'
-        '    mv -f "$BACKUP/ATTRIBUTION.md" "$TARGET/ATTRIBUTION.md" || failed=1\n'
+        '    cp -af "$BACKUP/ATTRIBUTION.md" "$TARGET/ATTRIBUTION.md" || failed=1\n'
         "  else\n"
         '    rm -f "$TARGET/ATTRIBUTION.md" || failed=1\n'
         "  fi\n"
         '  if [ -f "$BACKUP/manifest.json" ]; then\n'
-        '    mv -f "$BACKUP/manifest.json" "$TARGET/manifest.json" || failed=1\n'
+        '    cp -af "$BACKUP/manifest.json" "$TARGET/manifest.json" || failed=1\n'
         "  else\n"
         '    rm -f "$TARGET/manifest.json" || failed=1\n'
         "  fi\n"
@@ -1140,7 +1200,7 @@ def render_publish_shell(
         '  if [ "$failed" -eq 0 ]; then\n'
         '    rm -rf "$BACKUP"\n'
         "  else\n"
-        '    echo "ERROR: Rollback incomplete; backup preserved at $BACKUP" >&2\n'
+        '    echo "ERROR: Rollback incomplete; complete backup preserved at $BACKUP" >&2\n'
         "  fi\n"
         "  return 1\n"
         "}\n"
@@ -1153,7 +1213,14 @@ def render_publish_shell(
         'for f in "$TARGET"/csv/*.csv; do\n'
         '  [ -f "$f" ] || continue\n'
         '  base="$(basename "$f")"\n'
-        '  if [ ! -f "$STAGE/csv/$base" ]; then\n'
+        "  keep=0\n"
+        '  for exp in "${EXPECTED_CSVS[@]}"; do\n'
+        '    if [ "$exp" = "$base" ]; then\n'
+        "      keep=1\n"
+        "      break\n"
+        "    fi\n"
+        "  done\n"
+        '  if [ "$keep" -eq 0 ]; then\n'
         '    rm -f "$f" || { rollback; exit 1; }\n'
         "  fi\n"
         "done\n"

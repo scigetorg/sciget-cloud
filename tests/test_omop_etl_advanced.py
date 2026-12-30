@@ -324,7 +324,7 @@ class StageCsiroSyntheaTests(unittest.TestCase):
         real_replace = os.replace
 
         def failing_replace(src, dst):
-            if Path(dst).name == "manifest.json":
+            if ".rb." not in Path(src).name and Path(dst).name == "manifest.json":
                 raise OSError("simulated disk full during manifest.json replace")
             return real_replace(src, dst)
 
@@ -349,27 +349,79 @@ class StageCsiroSyntheaTests(unittest.TestCase):
         _write_synthetic_csiro_source(src_v1)
         out = self.root / "out_rb_fail"
         self.mod.sample_csiro_dataset(src_v1, out, sample_size=1)
+        orig_csv_names = sorted(p.name for p in (out / "csv").iterdir())
 
         src_v2 = self.root / "src_rb_v2"
         _write_synthetic_csiro_source(src_v2)
         real_replace = os.replace
 
         def fail_manifest_and_rollback(src, dst):
-            if Path(dst).name == "manifest.json":
+            if ".rb." not in Path(src).name and Path(dst).name == "manifest.json":
                 raise OSError("simulated failure replacing manifest.json")
-            # Fail when rollback tries to restore conditions.csv from backup.
-            if "-backup-" in str(src) and Path(dst).name == "conditions.csv":
+            # Fail when rollback tries to restore conditions.csv via temp file.
+            if ".rb." in Path(src).name and Path(dst).name == "conditions.csv":
                 raise OSError("simulated failure restoring conditions.csv")
             return real_replace(src, dst)
 
         with mock.patch.object(os, "replace", side_effect=fail_manifest_and_rollback):
-            with self.assertRaisesRegex(RuntimeError, "backup preserved at"):
+            with self.assertRaisesRegex(RuntimeError, "complete backup preserved at"):
                 self.mod.sample_csiro_dataset(src_v2, out, sample_size=2, overwrite=True)
 
-        # Backup directory must be preserved intact with backed-up original files!
+        # Complete backup directory must be preserved intact with ALL original files!
         backups = list(self.root.glob(".out_rb_fail-backup-*"))
         self.assertEqual(len(backups), 1)
+        self.assertEqual(sorted(p.name for p in (backups[0] / "csv").iterdir()), orig_csv_names)
+        self.assertTrue((backups[0] / "ATTRIBUTION.md").is_file())
+
+    def test_overwrite_interrupt_after_replace_triggers_rollback_and_interrupt_in_rollback_preserves_backup(self):
+        src_v1 = self.root / "src_int_v1"
+        _write_synthetic_csiro_source(src_v1)
+        out = self.root / "out_int"
+        self.mod.sample_csiro_dataset(src_v1, out, sample_size=1)
+        before = {
+            str(p.relative_to(out)): p.read_bytes()
+            for p in sorted(out.rglob("*"))
+            if p.is_file()
+        }
+
+        src_v2 = self.root / "src_int_v2"
+        _write_synthetic_csiro_source(src_v2)
+        real_replace = os.replace
+
+        # Case A: KeyboardInterrupt raised right AFTER os.replace succeeds on conditions.csv.
+        def interrupt_after_replace(src, dst):
+            res = real_replace(src, dst)
+            if ".rb." not in Path(src).name and Path(dst).name == "conditions.csv":
+                raise KeyboardInterrupt("simulated Ctrl-C right after os.replace")
+            return res
+
+        with mock.patch.object(os, "replace", side_effect=interrupt_after_replace):
+            with self.assertRaises(KeyboardInterrupt):
+                self.mod.sample_csiro_dataset(src_v2, out, sample_size=2, overwrite=True)
+
+        after = {
+            str(p.relative_to(out)): p.read_bytes()
+            for p in sorted(out.rglob("*"))
+            if p.is_file()
+        }
+        self.assertEqual(after, before)
+
+        # Case B: KeyboardInterrupt raised INSIDE rollback must preserve complete backup_dir.
+        def interrupt_in_rollback(src, dst):
+            if ".rb." not in Path(src).name and Path(dst).name == "manifest.json":
+                raise OSError("trigger rollback")
+            if ".rb." in Path(src).name and Path(dst).name == "conditions.csv":
+                raise KeyboardInterrupt("Ctrl-C during rollback")
+            return real_replace(src, dst)
+
+        with mock.patch.object(os, "replace", side_effect=interrupt_in_rollback):
+            with self.assertRaisesRegex(RuntimeError, "rollback was interrupted.*complete backup preserved at"):
+                self.mod.sample_csiro_dataset(src_v2, out, sample_size=2, overwrite=True)
+
+        backups = list(self.root.glob(".out_int-backup-*"))
+        self.assertEqual(len(backups), 1)
         self.assertTrue((backups[0] / "csv/conditions.csv").is_file())
+        self.assertTrue((backups[0] / "ATTRIBUTION.md").is_file())
 
     def test_overwrite_refuses_unexpected_subdirectory_and_preserves_it(self):
         src_v1 = self.root / "src_unexp_v1"
@@ -400,7 +452,7 @@ class StageCsiroSyntheaTests(unittest.TestCase):
         self.assertEqual(notes.read_text(encoding="utf-8"), "operator archive notes")
 
     @unittest.skipIf(os.name == "nt", "POSIX shell publish script")
-    def test_generated_publish_shell_aborts_and_rolls_back_on_early_mv_failure(self):
+    def test_generated_publish_shell_rollback_backup_stage_removal_and_preflight(self):
         src_v1 = self.root / "sh_v1"
         _write_synthetic_csiro_source(src_v1)
         target = self.root / "nfs/csiro-qld-1000"
@@ -418,17 +470,16 @@ class StageCsiroSyntheaTests(unittest.TestCase):
         tables_v2 = list(self.mod.CORE_TABLES) + ["payer_transitions.csv"]
         self.mod.sample_csiro_dataset(src_v2, staged_v2, sample_size=2, tables=tables_v2)
 
-        # Create a fake mv wrapper that fails on payers.csv inside the loop — AFTER
-        # existing CSVs AND newly added payer_transitions.csv have already been moved in,
-        # and BEFORE providers.csv, ATTRIBUTION.md, and manifest.json.
+        # 1. Early mv failure rolls back byte-for-byte via cp -af and removes newly added CSV.
         shim_bin = self.root / "shim_bin"
         shim_bin.mkdir()
         real_mv = shutil.which("mv")
-        assert real_mv is not None
+        real_cp = shutil.which("cp")
+        assert real_mv is not None and real_cp is not None
         mv_shim = shim_bin / "mv"
         mv_shim.write_text(
             f"#!/usr/bin/env bash\n"
-            f'if [[ "$*" == *".new/csv/payers.csv"* ]]; then\n'
+            f'if [[ "$*" == *".new."*"/csv/payers.csv"* ]]; then\n'
             f'  echo "simulated early mv failure on payers.csv" >&2\n'
             f"  exit 1\n"
             f"fi\n"
@@ -446,9 +497,6 @@ class StageCsiroSyntheaTests(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("Swap failed; restoring previous dataset", res.stderr)
-
-        # Target must be rolled back byte-for-byte to v1 (newly added payer_transitions.csv gone,
-        # earlier replaced conditions.csv/encounters.csv restored, old manifest.json intact).
         after = {
             str(p.relative_to(target)): p.read_bytes()
             for p in sorted(target.rglob("*"))
@@ -457,6 +505,69 @@ class StageCsiroSyntheaTests(unittest.TestCase):
         self.assertEqual(after, before)
         self.assertFalse((target / "csv/payer_transitions.csv").exists())
         self.assertEqual(list(target.parent.glob(".csiro-qld-1000.*")), [])
+
+        # 2. Failed rollback preserves a COMPLETE backup (non-destructive cp -af) AND blocks retries.
+        cp_shim = shim_bin / "cp"
+        cp_shim.write_text(
+            f"#!/usr/bin/env bash\n"
+            f'if [[ "$*" == *".backup."*"/csv/patients.csv"* ]]; then\n'
+            f'  echo "simulated rollback cp failure on patients.csv" >&2\n'
+            f"  exit 1\n"
+            f"fi\n"
+            f'exec "{real_cp}" "$@"\n',
+            encoding="utf-8",
+        )
+        cp_shim.chmod(0o755)
+        res_rb_fail = subprocess.run(
+            ["bash", "-c", script],
+            env={**os.environ, "PATH": f"{shim_bin}:{os.environ.get('PATH', '')}"},
+            text=True,
+            capture_output=True,
+        )
+        self.assertNotEqual(res_rb_fail.returncode, 0)
+        self.assertIn("complete backup preserved at", res_rb_fail.stderr)
+        preserved = list(target.parent.glob(".csiro-qld-1000.backup.*"))
+        self.assertEqual(len(preserved), 1)
+        # Because cp -af was used (not mv), ALL original CSVs + manifest remain in backup!
+        self.assertEqual(
+            sorted(p.name for p in (preserved[0] / "csv").iterdir()),
+            sorted(self.mod.CORE_TABLES),
+        )
+        self.assertTrue((preserved[0] / "manifest.json").is_file())
+
+        # Retrying while unrecovered backup exists must fail closed without touching backup!
+        res_retry = subprocess.run(["bash", "-c", script], text=True, capture_output=True)
+        self.assertNotEqual(res_retry.returncode, 0)
+        self.assertIn("Existing unrecovered backup found", res_retry.stderr)
+        self.assertTrue(preserved[0].is_dir())
+        shutil.rmtree(preserved[0])
+
+        # Restore target cleanly to v1 for next checks.
+        self.mod.sample_csiro_dataset(src_v1, target, sample_size=1, overwrite=True)
+
+        # 3. Deleting $STAGE right after rsync must NOT wipe $TARGET/csv (stale check uses EXPECTED_CSVS).
+        staged_disappear = self.root / "staged_disappear"
+        shutil.copytree(staged_v2, staged_disappear)
+        script_disappear = self.mod.render_publish_shell(staged_disappear, str(target), chown_root=False)
+        # Inject `rm -rf "$STAGE"` immediately after `EXPECTED_CSVS` capture (before moving CSVs).
+        marker = 'mkdir -p "$TARGET/csv"\n'
+        self.assertIn(marker, script_disappear)
+        script_disappear = script_disappear.replace(marker, f'rm -rf "$STAGE"\n{marker}', 1)
+        res_dis = subprocess.run(["bash", "-c", script_disappear], text=True, capture_output=True)
+        self.assertEqual(res_dis.returncode, 0, res_dis.stderr)
+        self.assertEqual(
+            sorted(p.name for p in (target / "csv").iterdir()),
+            sorted(tables_v2),
+        )
+
+        # 4. A directory named manifest.json in $TARGET must be rejected during preflight.
+        bad_target = self.root / "nfs/bad-meta-dir"
+        (bad_target / "csv").mkdir(parents=True)
+        (bad_target / "manifest.json").mkdir()
+        script_bad = self.mod.render_publish_shell(staged_v2, str(bad_target), chown_root=False)
+        res_bad = subprocess.run(["bash", "-c", script_bad], text=True, capture_output=True)
+        self.assertNotEqual(res_bad.returncode, 0)
+        self.assertIn("manifest.json must be a regular file", res_bad.stderr)
 
     def test_remote_download_security_caps_and_mocked_http_errors(self):
         with self.assertRaisesRegex(ValueError, "non-HTTPS"):
