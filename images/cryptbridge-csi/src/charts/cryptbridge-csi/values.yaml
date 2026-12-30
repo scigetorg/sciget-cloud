@@ -1,3 +1,5 @@
+# Modified by SciGet Contributors from upstream commit c0b3e12c:
+# storageClass.reclaimPolicy is Retain.
 driverName: cryptbridge.csi.local
 image:
   repository: docker.io/webberhuang/cryptbridge-csi
@@ -42,4 +44,4 @@ storageClass:
   fsType: ext4
   secretName: cryptbridge-key
   secretNamespace: '${pvc.namespace}'
-  reclaimPolicy: Delete
+  reclaimPolicy: Retain

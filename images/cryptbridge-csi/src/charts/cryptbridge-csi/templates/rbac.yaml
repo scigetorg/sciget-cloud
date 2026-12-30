@@ -1,3 +1,5 @@
+# Modified by SciGet Contributors from upstream commit c0b3e12c: the node
+# account writes only the status of a record.
 {{- range $role := list "controller" "node" "helper" }}
 apiVersion: v1
 kind: ServiceAccount
@@ -49,7 +51,7 @@ metadata:
   name: cryptbridge-controller
 rules:
   - apiGroups: [cryptbridge.csi.local]
-    resources: [cryptvolumes]
+    resources: [cryptvolumes, cryptvolumes/status]
     verbs: [get, list, watch, create, update, patch, delete]
   - apiGroups: [""]
     resources: [persistentvolumeclaims, pods]
@@ -80,7 +82,10 @@ metadata:
 rules:
   - apiGroups: [cryptbridge.csi.local]
     resources: [cryptvolumes]
-    verbs: [get, update, patch]
+    verbs: [get]
+  - apiGroups: [cryptbridge.csi.local]
+    resources: [cryptvolumes/status]
+    verbs: [update]
   - apiGroups: [""]
     resources: [pods]
     verbs: [get]

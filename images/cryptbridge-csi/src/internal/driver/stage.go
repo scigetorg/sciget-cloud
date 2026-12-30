@@ -75,7 +75,7 @@ func (d *Driver) stageDevice(ctx context.Context, vol *Volume) (string, error) {
 func (d *Driver) startStage(ctx context.Context, vol *Volume, path string) (*Volume, error) {
 	return d.store.Change(ctx, vol.Name, func(v *Volume) error {
 		if v.Status.Node != d.cfg.Node || v.Status.Epoch != vol.Status.Epoch ||
-			v.Status.Detaching || v.Status.Deleting {
+			v.Status.Detaching || v.Spec.Deleting {
 			return status.Error(codes.Aborted, "attachment changed")
 		}
 		if v.Status.Path != "" && v.Status.Path != path {

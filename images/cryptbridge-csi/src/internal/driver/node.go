@@ -1,3 +1,6 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: the deletion intent is in
+// the spec.
+
 package driver
 
 import (
@@ -31,7 +34,7 @@ func (d *Driver) nodeVolume(ctx context.Context, id string) (*Volume, error) {
 	if err != nil {
 		return nil, err
 	}
-	if vol.Status.Node != d.cfg.Node || vol.Status.Detaching || vol.Status.Deleting {
+	if vol.Status.Node != d.cfg.Node || vol.Status.Detaching || vol.Spec.Deleting {
 		return nil, status.Error(codes.FailedPrecondition, "volume is not attached to this node")
 	}
 	return vol, nil

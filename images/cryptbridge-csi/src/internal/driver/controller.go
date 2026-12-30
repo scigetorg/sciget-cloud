@@ -1,3 +1,6 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: the reclaim policy of the
+// backing volume is read before the deletion intent is recorded.
+
 package driver
 
 import (
@@ -124,11 +127,15 @@ func (d *Driver) DeleteVolume(
 }
 
 func (d *Driver) markDeleting(ctx context.Context, id string) error {
-	_, err := d.store.Change(ctx, id, func(v *Volume) error {
+	_, err := d.store.ChangeSpec(ctx, id, func(v *Volume) error {
 		if v.Status.Node != "" || v.Status.Stage != "" {
 			return status.Error(codes.FailedPrecondition, "volume is still attached")
 		}
-		v.Status.Deleting = true
+		keep, err := d.retained(ctx, v)
+		if err != nil || keep {
+			return err
+		}
+		v.Spec.Deleting = true
 		return nil
 	})
 	return err
@@ -174,7 +181,7 @@ func (d *Driver) requestSize(ctx context.Context, req *csi.ControllerExpandVolum
 	if err != nil {
 		return nil, err
 	}
-	return d.store.Change(ctx, vol.Name, func(v *Volume) error {
+	return d.store.ChangeSpec(ctx, vol.Name, func(v *Volume) error {
 		if size > v.Spec.Bytes {
 			v.Spec.Bytes = size
 		}
@@ -261,7 +268,7 @@ func (d *Driver) syncVolume(ctx context.Context, vol *Volume) {
 	// Bound each attempt so one unavailable backend cannot block all volumes.
 	job, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	if vol.Status.Deleting {
+	if vol.Spec.Deleting {
 		_, _ = d.deleteBacking(job, vol.Name)
 		return
 	}

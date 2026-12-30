@@ -1,3 +1,6 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: a backing PVC is tied to
+// its record without an owner reference, and a retained volume is never deleted.
+
 package driver
 
 import (
@@ -10,6 +13,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+// volumeUIDKey ties a backing PVC to its record until the record holds the UID of
+// the PVC. The chart's admission policy lets only the controller write it.
+const volumeUIDKey = Group + "/volume-uid"
 
 func (d *Driver) provisionPVC(ctx context.Context, vol *Volume) (*Volume, error) {
 	if err := d.ensurePVC(ctx, vol); err != nil {
@@ -65,7 +72,9 @@ func (d *Driver) backingPVC(vol *Volume) *core.PersistentVolumeClaim {
 	return &core.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: vol.Name, Namespace: d.cfg.Namespace,
-			Labels: map[string]string{Group + "/volume": vol.Name}, OwnerReferences: owner(vol),
+			Labels: map[string]string{Group + "/volume": vol.Name},
+			// No owner reference: deleting the record must not delete the data.
+			Annotations: map[string]string{volumeUIDKey: string(vol.UID)},
 		},
 		Spec: core.PersistentVolumeClaimSpec{
 			StorageClassName: &vol.Spec.BaseClass, VolumeMode: &mode,
@@ -78,13 +87,8 @@ func (d *Driver) backingPVC(vol *Volume) *core.PersistentVolumeClaim {
 }
 
 func checkPVC(vol *Volume, pvc *core.PersistentVolumeClaim) error {
-	owned := false
-	for _, ref := range pvc.OwnerReferences {
-		if ref.UID == vol.UID {
-			owned = true
-		}
-	}
-	if !owned || pvc.Spec.StorageClassName == nil || *pvc.Spec.StorageClassName != vol.Spec.BaseClass ||
+	if vol.UID == "" || pvc.Annotations[volumeUIDKey] != string(vol.UID) ||
+		pvc.Spec.StorageClassName == nil || *pvc.Spec.StorageClassName != vol.Spec.BaseClass ||
 		pvc.Spec.VolumeMode == nil || *pvc.Spec.VolumeMode != core.PersistentVolumeBlock ||
 		vol.Status.PVCUID != "" && string(pvc.UID) != vol.Status.PVCUID {
 		return status.Error(codes.FailedPrecondition, "backing PVC identity or configuration differs")
@@ -212,7 +216,14 @@ func (d *Driver) deleteBacking(ctx context.Context, id string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if !vol.Status.Deleting || vol.Status.Node != "" {
+	if vol.Status.Node != "" {
+		return false, nil
+	}
+	keep, err := d.retained(ctx, vol)
+	if err != nil || keep {
+		return keep, err
+	}
+	if !vol.Spec.Deleting {
 		return false, nil
 	}
 	done, err := d.deletePVC(ctx, vol)
@@ -255,13 +266,49 @@ func (d *Driver) checkReclaim(ctx context.Context, vol *Volume) (bool, error) {
 	if vol.Status.PV == "" {
 		return true, nil
 	}
-	pv, err := d.kube.CoreV1().PersistentVolumes().Get(ctx, vol.Status.PV, metav1.GetOptions{})
+	_, err := d.kube.CoreV1().PersistentVolumes().Get(ctx, vol.Status.PV, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return true, nil
 	}
-	if err != nil {
-		return false, err
+	return false, err
+}
+
+// retained reports whether the backing volume must be kept. Deleting its PVC would
+// already hand the volume to the backing driver, so this comes before any deletion.
+// A backing volume that is not provably this record's own is an error.
+func (d *Driver) retained(ctx context.Context, vol *Volume) (bool, error) {
+	name := vol.Status.PV
+	if name == "" {
+		api := d.kube.CoreV1().PersistentVolumeClaims(d.cfg.Namespace)
+		pvc, err := api.Get(ctx, vol.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		name = pvc.Spec.VolumeName
 	}
-	return string(pv.UID) != vol.Status.PVUID ||
-		pv.Spec.PersistentVolumeReclaimPolicy != core.PersistentVolumeReclaimDelete, nil
+	// Not found must not look like a missing record, which is a finished deletion.
+	unknown := func(err error) error {
+		return status.Errorf(codes.FailedPrecondition, "cannot read the reclaim policy: %v", err)
+	}
+	if name == "" {
+		sc, err := d.kube.StorageV1().StorageClasses().Get(ctx, vol.Spec.BaseClass, metav1.GetOptions{})
+		if err != nil {
+			return false, unknown(err)
+		}
+		return sc.ReclaimPolicy != nil && *sc.ReclaimPolicy != core.PersistentVolumeReclaimDelete, nil
+	}
+	pv, err := d.kube.CoreV1().PersistentVolumes().Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) && vol.Spec.Deleting {
+		return false, nil // Our own deletion has removed it.
+	}
+	if err != nil {
+		return false, unknown(err)
+	}
+	if pv.Spec.PersistentVolumeReclaimPolicy != core.PersistentVolumeReclaimDelete {
+		return true, nil
+	}
+	return false, checkPV(vol, pv, "")
 }

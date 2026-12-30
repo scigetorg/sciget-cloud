@@ -1,3 +1,6 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: the deletion intent is in
+// the spec.
+
 package driver
 
 import (
@@ -21,7 +24,7 @@ func TestStageOwnership(t *testing.T) {
 		{"other node", func(v *Volume) { v.Status.Node = "node-b" }, codes.Aborted},
 		{"new attachment", func(v *Volume) { v.Status.Epoch++ }, codes.Aborted},
 		{"detaching", func(v *Volume) { v.Status.Detaching = true }, codes.Aborted},
-		{"deleting", func(v *Volume) { v.Status.Deleting = true }, codes.Aborted},
+		{"deleting", func(v *Volume) { v.Spec.Deleting = true }, codes.Aborted},
 		{"other path", func(v *Volume) { v.Status.Path = "/other" }, codes.AlreadyExists},
 	}
 	for _, tc := range cases {

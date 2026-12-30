@@ -1,3 +1,6 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: the deletion intent is in
+// the spec, and the status is written through its own subresource.
+
 package driver
 
 import (
@@ -36,6 +39,7 @@ type VolumeSpec struct {
 	FS        string `json:"fs,omitempty"`
 	Bytes     int64  `json:"bytes"`
 	UUID      string `json:"uuid"`
+	Deleting  bool   `json:"deleting,omitempty"`
 }
 
 type VolumeStatus struct {
@@ -50,7 +54,6 @@ type VolumeStatus struct {
 	Path      string `json:"path,omitempty"`
 	Init      string `json:"init,omitempty"`
 	FSInit    string `json:"fsInit,omitempty"`
-	Deleting  bool   `json:"deleting,omitempty"`
 	Detaching bool   `json:"detaching,omitempty"`
 }
 
@@ -106,8 +109,20 @@ func (s *Store) Create(ctx context.Context, vol *Volume) (*Volume, error) {
 	return decode(obj)
 }
 
-// Change retries the transaction against current state, never a stale snapshot.
+// Change writes the status only. It is all that the node account may write.
 func (s *Store) Change(ctx context.Context, id string, fn func(*Volume) error) (*Volume, error) {
+	return s.change(ctx, id, fn, "status")
+}
+
+// ChangeSpec writes everything but the status. Only the controller may do so.
+func (s *Store) ChangeSpec(ctx context.Context, id string, fn func(*Volume) error) (*Volume, error) {
+	return s.change(ctx, id, fn)
+}
+
+// change retries the transaction against current state, never a stale snapshot.
+func (s *Store) change(
+	ctx context.Context, id string, fn func(*Volume) error, sub ...string,
+) (*Volume, error) {
 	var result *Volume
 	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		vol, err := s.Get(ctx, id)
@@ -121,7 +136,7 @@ func (s *Store) Change(ctx context.Context, id string, fn func(*Volume) error) (
 		if err != nil {
 			return err
 		}
-		obj, err = s.api.Update(ctx, obj, metav1.UpdateOptions{})
+		obj, err = s.api.Update(ctx, obj, metav1.UpdateOptions{}, sub...)
 		if err != nil {
 			return err
 		}
@@ -148,7 +163,7 @@ func (s *Store) List(ctx context.Context) ([]*Volume, error) {
 }
 
 func (s *Store) Delete(ctx context.Context, id string) error {
-	vol, err := s.Change(ctx, id, func(v *Volume) error { v.Finalizers = nil; return nil })
+	vol, err := s.ChangeSpec(ctx, id, func(v *Volume) error { v.Finalizers = nil; return nil })
 	if err != nil {
 		return err
 	}

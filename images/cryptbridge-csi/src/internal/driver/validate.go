@@ -1,3 +1,6 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: the deletion intent is in
+// the spec.
+
 package driver
 
 import (
@@ -50,7 +53,7 @@ func createSpec(req *csi.CreateVolumeRequest) (VolumeSpec, error) {
 }
 
 func matchVolume(vol *Volume, spec VolumeSpec, cap *csi.CapacityRange) error {
-	if vol.Status.Deleting || !vol.DeletionTimestamp.IsZero() {
+	if vol.Spec.Deleting || !vol.DeletionTimestamp.IsZero() {
 		return status.Error(codes.Aborted, "volume is deleting")
 	}
 	have := vol.Spec
@@ -73,7 +76,7 @@ func checkExpand(vol *Volume, req *csi.ControllerExpandVolumeRequest) (int64, er
 	if err != nil {
 		return 0, err
 	}
-	if vol.Status.Deleting {
+	if vol.Spec.Deleting {
 		return 0, status.Error(codes.FailedPrecondition, "volume is deleting")
 	}
 	if req.CapacityRange.GetLimitBytes() > 0 && vol.Spec.Bytes > req.CapacityRange.GetLimitBytes() {

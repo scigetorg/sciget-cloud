@@ -1,3 +1,6 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: the deletion intent is in
+// the spec.
+
 package driver
 
 import (
@@ -73,7 +76,7 @@ func assignNode(vol *Volume, req *csi.ControllerPublishVolumeRequest) error {
 	if err := matchCap(vol, req.VolumeCapability); err != nil {
 		return err
 	}
-	if vol.Status.Deleting || vol.Status.Detaching || !vol.DeletionTimestamp.IsZero() {
+	if vol.Spec.Deleting || vol.Status.Detaching || !vol.DeletionTimestamp.IsZero() {
 		return status.Error(codes.Aborted, "volume is detaching or deleting")
 	}
 	if vol.Status.Node != "" && vol.Status.Node != req.NodeId {
@@ -125,7 +128,7 @@ func (d *Driver) loadAttach(ctx context.Context, want *Volume) (*Volume, error) 
 		return nil, err
 	}
 	if vol.Status.Node != want.Status.Node || vol.Status.Epoch != want.Status.Epoch ||
-		vol.Status.Detaching || vol.Status.Deleting {
+		vol.Status.Detaching || vol.Spec.Deleting {
 		return nil, status.Error(codes.Aborted, "attachment changed")
 	}
 	return vol, nil

@@ -4,7 +4,7 @@ Our own build of [CryptBridge CSI](https://github.com/cryptbridge-csi/cryptbridg
 the base for encrypting the TRE volumes. [The proposal](../../docs/tre-volume-encryption.md)
 explains why, and lists the six patches it needs.
 
-**Do not deploy this image yet.** It has patches 1 and 2 and the driver part of 6
+**Do not deploy this image yet.** It has patches 1 to 3 and the driver part of 6
 only, and is not fit for confidential data without the others.
 
 | Path | Origin |
@@ -13,6 +13,7 @@ only, and is not fit for confidential data without the others.
 | `DEVIATIONS` | Files in `src/` that differ from upstream on purpose |
 | `verify_upstream.py` | Compares `src/` with the upstream commit |
 | `smoke.sh` | Checks a built image |
+| `verify_policies.py` | Checks the chart's rules and policies on a real API server |
 | `NOTICE` | Origin and license |
 
 ## Verify the source
@@ -78,6 +79,85 @@ delete the claim and create a new one. If the backend never returns zeros,
 overwrite the first 32 MiB of the backing volume with zeros instead. **This
 destroys the LUKS header, and with it all data on the volume.**
 
+## Who may change what
+
+The chart installs CRD rules, RBAC and two `ValidatingAdmissionPolicy` objects.
+`verify_policies.py` sends real requests against them. It needs Docker and Helm,
+but no privileges.
+
+| Account | What it may write |
+| --- | --- |
+| `cryptbridge-controller` | Everything in a `CryptVolume`, and the backing PVCs |
+| `cryptbridge-node` | `stage`, `path`, `init` and `fsInit` in the status of a volume that is assigned to the node of the calling pod |
+| Anybody else | What their RBAC allows, except the `spec` of a `CryptVolume` and the tie between a backing PVC and its record |
+
+- **Which node calls.** All node pods share one service account. Kubernetes puts
+  the node of the pod into the token, and the API server passes it on as
+  `authentication.kubernetes.io/node-name`. A token without it is refused.
+- **Who assigns a volume.** Only the controller writes `status.node`, when the
+  attacher asks for it. A node cannot claim a volume, and it loses its access when
+  the controller detaches the volume.
+- **What nobody can do.** The API server refuses to change the recorded identity
+  of the backing volume, to move `init` or `fsInit` back, to lower the attachment
+  generation, to drop the status, or to take a deletion back. This also binds
+  administrators, so a volume with a wrong record needs a new record.
+- **Backing PVC.** It carries the UID of its record in the annotation
+  `cryptbridge.csi.local/volume-uid` instead of an owner reference. Once the record
+  holds the UID of the PVC, that UID decides.
+
+### Deletion
+
+`spec.deleting` holds the deletion intent. The controller reads the reclaim policy
+of the backing PV before it records the intent, and again before it deletes.
+
+- With `Delete`, it deletes the backing PVC, waits until the PV is gone, and then
+  removes the record.
+- With any other policy, it deletes nothing: PV, PVC and record all stay, and the
+  outer PV goes away. The record keeps the LUKS UUID and the backing volume.
+- If it cannot tell, for example because the PV is missing or is not the recorded
+  one, it reports an error and deletes nothing.
+
+Set `Retain` on the backing class as well as on the outer one. The chart's default
+for the outer class is `Retain`.
+
+To dispose of a retained volume, first make sure that it is not attached and that
+nobody needs its data. This deletes the record and lets the backing driver act on
+the reclaim policy that you set:
+
+```bash
+kubectl patch pv <backing PV> --type=merge -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}'
+uid=$(kubectl -n <namespace> get pvc <volume ID> -o jsonpath='{.metadata.uid}')
+kubectl -n <namespace> annotate pvc <volume ID> cryptbridge.csi.local/allow-delete="$uid"
+kubectl -n <namespace> delete pvc <volume ID>
+kubectl -n <namespace> patch cryptvolume <volume ID> --type=merge -p '{"metadata":{"finalizers":null}}'
+kubectl -n <namespace> delete cryptvolume <volume ID>
+```
+
+### What stays open
+
+- **Who can create pods in the driver namespace is the controller.** Such a pod can
+  use the controller's service account. The same holds for anybody who can request
+  its tokens. Give nobody else rights in this namespace.
+- **Root on the node that runs the controller is the controller**, because the
+  kubelet there can get its token. The chart has one `nodeSelector` for the
+  controller and the node plugin, so it cannot yet pin the controller to a
+  protected node.
+- **Root on a node can do anything to the volumes assigned to it**: read them, write
+  them, and mark them as unstaged while they are still open. The controller then
+  detaches them, and another node can attach them.
+- **A cluster administrator can remove the policies and the CRD rules**, or change
+  the reclaim policy of a PV. The confirmation annotation stops accidents and
+  controllers, not somebody who wants to delete the PVC.
+- **A policy is checked when a request arrives.** Without the policies, for example
+  between their removal and the next sync, the annotation can be forged by anybody
+  who can create a PVC in the driver namespace. This matters only until the record
+  holds the UID of the PVC.
+- `helm upgrade` does not update CRDs. Apply `crds/` yourself when it changes.
+
+The documents in `src/docs/` describe upstream. Where they differ, this file is
+right. For example, `kubectl edit cryptvolume` needs `--subresource=status` to
+change the status.
+
 ## Change the source
 
 1. Edit the file in `src/`.
@@ -88,8 +168,9 @@ destroys the LUKS header, and with it all data on the volume.**
 
 ## Build and publish
 
-`.github/workflows/cryptbridge-csi-image.yml` compares the source, runs `go vet`
-and `go test -race` in the build stage, builds the image and runs `smoke.sh`. It
+`.github/workflows/cryptbridge-csi-image.yml` compares the source, runs
+`verify_policies.py`, runs `go vet` and `go test -race` in the build stage, builds
+the image and runs `smoke.sh`. It
 uses the upstream `src/Dockerfile`, which already pins both base images by
 digest. The Debian packages are not pinned to a version. The workflow runs on
 every pull request and every push to `main`, whichever files change.
@@ -104,5 +185,5 @@ gh attestation verify oci://ghcr.io/scigetorg/sciget-cloud/cryptbridge-csi@sha25
 ```
 
 Upstream's `src/.github/`, `src/Makefile` and `src/charts/` are kept for the
-comparison. Nothing here runs them. The chart defaults to the upstream
+comparison. Nothing here deploys them. The chart defaults to the upstream
 development image, which must not be used.

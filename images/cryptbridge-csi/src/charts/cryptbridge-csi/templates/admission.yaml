@@ -1,0 +1,96 @@
+# Added by SciGet Contributors; not part of upstream CryptBridge CSI.
+{{- $account := printf "system:serviceaccount:%s:cryptbridge" .Release.Namespace }}
+# The node account may change the status of a record that the controller assigned to
+# the node of the calling pod. All node pods share one account, so the node name
+# comes from the pod-bound token. A token without one is refused.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Release.Name }}-cryptbridge-records
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [cryptbridge.csi.local]
+        apiVersions: ["*"]
+        operations: ["*"]
+        resources: [cryptvolumes, cryptvolumes/status]
+  variables:
+    - name: byNode
+      expression: request.userInfo.username == "{{ $account }}-node"
+    - name: node
+      expression: request.userInfo.?extra[?"authentication.kubernetes.io/node-name"][?0].orValue("")
+  validations:
+    - expression: >-
+        !variables.byNode || request.operation == "UPDATE" && request.?subResource.orValue("") == "status"
+      message: The node account may change only the status of a volume
+    # An unchanged status stays allowed: a repeated unstage writes one after detach.
+    - expression: >-
+        !variables.byNode || object.?status == oldObject.?status ||
+        variables.node != "" && oldObject.?status.?node.orValue("") == variables.node
+      message: The volume is not assigned to the node of the calling pod
+    # Everything but stage, path, init and fsInit belongs to the controller.
+    - expression: >-
+        !variables.byNode ||
+        {{- range $i, $field := list "pvcUID" "pv" "pvUID" "bytes" "node" "epoch" "helperUID" "detaching" }}
+        {{ if $i }}&& {{ end }}object.?status.?{{ $field }} == oldObject.?status.?{{ $field }}
+        {{- end }}
+      message: The node account may change only stage, path, init and fsInit
+    - expression: >-
+        request.operation != "UPDATE" || object.spec == oldObject.spec ||
+        request.userInfo.username == "{{ $account }}-controller"
+      message: Only the controller may change the spec, which holds the deletion intent
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Release.Name }}-cryptbridge-records
+spec:
+  policyName: {{ .Release.Name }}-cryptbridge-records
+  validationActions: [Deny]
+---
+# In the driver namespace, only the controller ties a PVC to a record, and nobody
+# else deletes a backing PVC by accident.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Release.Name }}-cryptbridge-backing
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: {{ .Release.Namespace }}}
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [persistentvolumeclaims]
+  matchConditions:
+    - name: not-the-controller
+      expression: request.userInfo.username != "{{ $account }}-controller"
+  variables:
+    - name: old
+      expression: oldObject.?metadata.?annotations[?"cryptbridge.csi.local/volume-uid"].orValue("")
+    - name: new
+      expression: object.?metadata.?annotations[?"cryptbridge.csi.local/volume-uid"].orValue("")
+    - name: confirmed
+      expression: >-
+        has(oldObject.metadata.deletionTimestamp) ||
+        oldObject.metadata.?annotations[?"cryptbridge.csi.local/allow-delete"].orValue("") == oldObject.metadata.uid
+  validations:
+    - expression: >-
+        request.operation == "DELETE" || variables.old == variables.new &&
+        (request.operation != "CREATE" || !object.metadata.?name.orValue("").matches("^cb-[a-f0-9]{32}$"))
+      message: Only the controller may create a backing PVC or tie one to a volume
+    - expression: request.operation != "DELETE" || variables.old == "" || variables.confirmed
+      message: >-
+        This PVC holds an encrypted volume. To delete it anyway, first set its annotation
+        cryptbridge.csi.local/allow-delete to its UID
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Release.Name }}-cryptbridge-backing
+spec:
+  policyName: {{ .Release.Name }}-cryptbridge-backing
+  validationActions: [Deny]
