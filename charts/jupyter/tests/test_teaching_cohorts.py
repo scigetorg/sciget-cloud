@@ -8,7 +8,6 @@ import hashlib
 import os
 import pathlib
 import re
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -27,6 +26,7 @@ if str(FILES_DIR) not in sys.path:
 import omop_oauth  # noqa: E402
 import openmetadata_oauth  # noqa: E402
 import teaching_cohorts  # noqa: E402
+import user_approval  # noqa: E402
 import webknossos_oauth  # noqa: E402
 
 
@@ -38,12 +38,17 @@ def make_config_obj(services=None, load_roles=None, load_groups=None, admin_acce
         load_groups=dict(load_groups or {}),
         admin_access=admin_access,
     )
+    c.Spawner = types.SimpleNamespace(pre_spawn_hook=None)
+    c.Authenticator = types.SimpleNamespace(post_auth_hook=None)
     return c
 
 
 class FakeOrmUser:
-    def __init__(self, name: str):
+    def __init__(self, name: str, *, cookie_id="orig-cookie", api_tokens=None, oauth_codes=None):
         self.name = name
+        self.cookie_id = cookie_id
+        self.api_tokens = list(api_tokens or [])
+        self.oauth_codes = list(oauth_codes or [])
 
     @classmethod
     def find(cls, db, name: str):
@@ -91,31 +96,63 @@ class FakeDb:
     def commit(self):
         self.commits += 1
 
+    def delete(self, obj):
+        pass
+
 
 class FakeSpawner:
-    def __init__(self, active=True):
+    def __init__(self, active=True, *, fail_direct_stops: int = 0, pending: bool = False):
         self.active = active
-        self.ready = active
-        self.pending = False
+        self.ready = active and not pending
+        self.pending = pending
         self.server = object() if active else None
+        self._fail_direct_stops = fail_direct_stops
+        self.direct_stops = 0
+
+    async def stop(self, now: bool = False):
+        if self._fail_direct_stops > 0:
+            self._fail_direct_stops -= 1
+            raise RuntimeError("spawner.stop failed")
+        self.direct_stops += 1
+        self.active = False
+        self.ready = False
+        self.pending = False
+        self.server = None
 
 
 class FakeHubUser:
-    def __init__(self, name: str, spawners=None, *, fail_stops: int = 0):
+    def __init__(
+        self,
+        name: str,
+        spawners=None,
+        *,
+        fail_stops: int = 0,
+        pop_on_failed_stop: bool = False,
+        orm_user=None,
+        spawn_pending: bool = False,
+    ):
         self.name = name
         self.spawners = dict(spawners or {})
         self.stopped: list[str] = []
         self._fail_stops = fail_stops
+        self._pop_on_failed_stop = pop_on_failed_stop
+        self.orm_user = orm_user
+        self.spawn_pending = spawn_pending
 
     async def stop(self, server_name: str = ""):
         if self._fail_stops > 0:
             self._fail_stops -= 1
+            if self._pop_on_failed_stop:
+                # Reproduces real JupyterHub 5.5.5 User.stop() popping the spawner
+                # even when underlying spawner.stop() raises an exception!
+                self.spawners.pop(server_name, None)
             raise RuntimeError("transient stop failure")
         self.stopped.append(server_name)
         spawner = self.spawners.get(server_name)
         if spawner is not None:
             spawner.active = False
             spawner.ready = False
+            spawner.pending = False
             spawner.server = None
 
 
@@ -382,15 +419,14 @@ class TeachingCohortsTest(unittest.TestCase):
         app = types.SimpleNamespace(db=db, users=hub_users, authenticator=auth, log=None)
 
         with tempfile.TemporaryDirectory() as tmpdir:
+            # P1-1: Use the REAL user_approval.ApprovalStore schema (approval_users table)!
             db_path = os.path.join(tmpdir, "approval.sqlite3")
-            conn = sqlite3.connect(db_path)
-            conn.execute("CREATE TABLE users (username TEXT PRIMARY KEY, status TEXT NOT NULL)")
-            conn.execute("INSERT INTO users VALUES ('prof-keep', 'approved')")
-            conn.execute("INSERT INTO users VALUES ('stu-keep', 'approved')")
-            conn.execute("INSERT INTO users VALUES ('stu-banned', 'banned')")
-            conn.execute("INSERT INTO users VALUES ('stu-pending', 'pending')")
-            conn.commit()
-            conn.close()
+            store = user_approval.ApprovalStore(db_path)
+            store.initialize()
+            store.grandfather(["prof-keep", "stu-keep"])
+            rec_banned = store.record_identity("gh-banned-1", "stu-banned")
+            store.decide(rec_banned["id"], rec_banned["revision"], "ban", actor="admin")
+            store.record_identity("gh-pending-2", "stu-pending")
 
             cohorts = teaching_cohorts.parse_cohorts(
                 {
@@ -546,47 +582,212 @@ class TeachingCohortsTest(unittest.TestCase):
         # Unmanaged group untouched
         self.assertEqual([u.name for u in db.groups["lab-gpu-users"].users], ["unmanaged-u"])
 
-    def test_failed_server_stop_is_retained_and_retried_until_success(self):
+    def test_failed_server_stop_pops_spawner_revokes_creds_and_retries_unconditionally(self):
+        # P1-3: Reproduces JupyterHub 5.5.5 User.stop() popping the spawner even when stop fails!
         db = FakeDb()
-        db.add(FakeOrmUser("prof-departed"))
+        orm_user = FakeOrmUser(
+            "prof-departed",
+            cookie_id="cookie-before",
+            api_tokens=["tok1"],
+            oauth_codes=["code1"],
+        )
+        db.add(orm_user)
         db.add(
             FakeOrmGroup(
                 "cohort-bio101-instructors",
-                [db.users["prof-departed"]],
+                [orm_user],
                 properties=managed_props("bio101"),
             )
         )
-        # First stop attempt fails transiently; second attempt succeeds
+        sp = FakeSpawner(active=True, fail_direct_stops=1)
         hub_users = {
             "prof-departed": FakeHubUser(
-                "prof-departed", {"": FakeSpawner(active=True)}, fail_stops=1
+                "prof-departed",
+                {"": sp},
+                fail_stops=1,
+                pop_on_failed_stop=True,
+                orm_user=orm_user,
             )
         }
         app = types.SimpleNamespace(db=db, users=hub_users, authenticator=FakeAuthenticator(), log=None)
         cohorts = teaching_cohorts.parse_cohorts(
             {"cohorts": [{"name": "bio101", "instructors": [], "students": []}]}
         )
-        pending: set[str] = set()
+        pending_map: dict[str, set[str]] = {}
+        failed_spawners: dict[tuple[str, str], object] = {}
 
-        # Pass 1: user removed from group, stop fails -> retained in pending_stop_users
+        # Pass 1: user.stop() pops spawner AND raises -> credentials MUST be revoked immediately,
+        # and user MUST stay in pending_stop_users even though user.spawners is now empty!
         s1 = asyncio.run(
             teaching_cohorts.reconcile_cohort_groups(
-                app, cohorts, stop_servers_on_revocation=True, orm_module=FakeOrmModule, pending_stop_users=pending
+                app,
+                cohorts,
+                stop_servers_on_revocation=True,
+                orm_module=FakeOrmModule,
+                pending_stop_users=pending_map,
+                failed_spawners=failed_spawners,
             )
         )
         self.assertEqual(s1["stopped_servers"], [])
         self.assertEqual(s1["pending_stop_users"], ["prof-departed"])
-        self.assertTrue(hub_users["prof-departed"].spawners[""].active)
+        self.assertEqual(hub_users["prof-departed"].spawners, {})
+        self.assertNotEqual(orm_user.cookie_id, "cookie-before")
+        self.assertEqual(orm_user.api_tokens, [])
+        self.assertEqual(orm_user.oauth_codes, [])
 
-        # Pass 2: group is already empty, but pending retry stops the server and clears queue
+        # Pass 2: cached spawner.stop(now=True) raises once -> STILL stays in pending_stop_users!
         s2 = asyncio.run(
             teaching_cohorts.reconcile_cohort_groups(
-                app, cohorts, stop_servers_on_revocation=True, orm_module=FakeOrmModule, pending_stop_users=pending
+                app,
+                cohorts,
+                stop_servers_on_revocation=True,
+                orm_module=FakeOrmModule,
+                pending_stop_users=pending_map,
+                failed_spawners=failed_spawners,
             )
         )
-        self.assertEqual(s2["stopped_servers"], [("prof-departed", "")])
+        self.assertEqual(s2["pending_stop_users"], ["prof-departed"])
+
+        # Pass 3: cached spawner.stop(now=True) succeeds -> cleared from pending_stop_users!
+        s3 = asyncio.run(
+            teaching_cohorts.reconcile_cohort_groups(
+                app,
+                cohorts,
+                stop_servers_on_revocation=True,
+                orm_module=FakeOrmModule,
+                pending_stop_users=pending_map,
+                failed_spawners=failed_spawners,
+            )
+        )
+        self.assertEqual(s3["stopped_servers"], [("prof-departed", "")])
+        self.assertEqual(s3["pending_stop_users"], [])
+        self.assertEqual(sp.direct_stops, 1)
+        self.assertFalse(sp.active)
+
+    def test_never_creates_synthetic_users_and_syncs_on_spawn_login(self):
+        # P1-5: Cohort reconciliation must NEVER pre-create synthetic orm.User rows
+        # even when userApproval is disabled!
+        db = FakeDb()
+        db.add(FakeOrmUser("existing-stu"))
+        app = types.SimpleNamespace(db=db, users={}, authenticator=FakeAuthenticator(), log=None)
+        cohorts = teaching_cohorts.parse_cohorts(
+            {
+                "cohorts": [
+                    {
+                        "name": "bio101",
+                        "instructors": ["never-logged-in-prof"],
+                        "students": ["existing-stu", "never-logged-in-stu"],
+                    }
+                ]
+            }
+        )
+        asyncio.run(
+            teaching_cohorts.reconcile_cohort_groups(
+                app, cohorts, orm_module=FakeOrmModule, approval_cfg={"enabled": False}
+            )
+        )
+        self.assertNotIn("never-logged-in-prof", db.users)
+        self.assertNotIn("never-logged-in-stu", db.users)
+        self.assertEqual([u.name for u in db.groups["cohort-bio101-students"].users], ["existing-stu"])
+
+        # Once a real user authenticates (orm.User created by Hub), reconcile_user_cohorts adds them immediately
+        new_stu = FakeOrmUser("never-logged-in-stu")
+        db.add(new_stu)
+        res = teaching_cohorts.reconcile_user_cohorts(
+            db, new_stu, cohorts, authenticator=FakeAuthenticator(), orm_module=FakeOrmModule
+        )
+        self.assertEqual(res["added_groups"], ["cohort-bio101-students"])
+        self.assertEqual(
+            sorted(u.name for u in db.groups["cohort-bio101-students"].users),
+            ["existing-stu", "never-logged-in-stu"],
+        )
+
+    def test_disabling_teaching_cohorts_still_cleans_up_persisted_managed_groups(self):
+        # P1-4: Turning enabled from true -> false and restarting Hub clears managed groups!
+        class FakeHub:
+            def __init__(self, db, users):
+                self.db = db
+                self.users = users
+                self.authenticator = FakeAuthenticator()
+                self.log = None
+                self.started = False
+
+            async def start(self):
+                self.started = True
+
+        c = make_config_obj()
+        teaching_cohorts.install(
+            c,
+            lambda key, default=None: {"enabled": False} if "teachingCohorts" in key else default,
+            hub_cls=FakeHub,
+        )
+
+        db = FakeDb()
+        u_inst = FakeOrmUser("prof-old", cookie_id="old-cookie", api_tokens=["t1"])
+        u_stu = FakeOrmUser("stu-old", cookie_id="stu-cookie")
+        db.add(u_inst)
+        db.add(u_stu)
+        g_inst = FakeOrmGroup("cohort-bio101-instructors", [u_inst], properties=managed_props("bio101"))
+        g_stu = FakeOrmGroup("cohort-bio101-students", [u_stu], properties=managed_props("bio101"))
+        r_inst = FakeOrmRole("cohort-bio101-instructor", scopes=["admin-ui"], groups=[g_inst])
+        db.add(g_inst)
+        db.add(g_stu)
+        db.add(r_inst)
+
+        hub_users = {
+            "prof-old": FakeHubUser("prof-old", {"": FakeSpawner(active=True)}, orm_user=u_inst),
+            "stu-old": FakeHubUser("stu-old", {"": FakeSpawner(active=True)}, orm_user=u_stu),
+        }
+        hub = FakeHub(db, hub_users)
+        with mock.patch.dict(sys.modules, {"jupyterhub": types.SimpleNamespace(orm=FakeOrmModule)}):
+            asyncio.run(hub.start())
+
+        self.assertTrue(hub.started)
+        self.assertEqual(g_inst.users, [])
+        self.assertEqual(g_stu.users, [])
+        self.assertEqual(r_inst.scopes, [])
+        self.assertEqual(r_inst.groups, [])
+        self.assertEqual(hub_users["prof-old"].stopped, [""])
+        self.assertEqual(hub_users["stu-old"].stopped, [""])
+        self.assertNotEqual(u_inst.cookie_id, "old-cookie")
+        self.assertEqual(u_inst.api_tokens, [])
+
+    def test_pending_spawner_initialization_retains_revoked_user_for_retry(self):
+        # P2-3: If init_spawners() is still pending when revoking, retain user in pending_stop_users
+        db = FakeDb()
+        u = FakeOrmUser("prof-pending")
+        db.add(u)
+        db.add(FakeOrmGroup("cohort-bio101-instructors", [u], properties=managed_props("bio101")))
+        hub_user = FakeHubUser("prof-pending", {}, orm_user=u, spawn_pending=True)
+        app = types.SimpleNamespace(
+            db=db,
+            users={"prof-pending": hub_user},
+            authenticator=FakeAuthenticator(),
+            log=None,
+            _teaching_cohorts_init_spawners_pending=True,
+        )
+        cohorts = teaching_cohorts.parse_cohorts(
+            {"cohorts": [{"name": "bio101", "instructors": [], "students": []}]}
+        )
+        pending_map: dict[str, set[str]] = {}
+        s1 = asyncio.run(
+            teaching_cohorts.reconcile_cohort_groups(
+                app, cohorts, orm_module=FakeOrmModule, pending_stop_users=pending_map
+            )
+        )
+        self.assertEqual(s1["pending_stop_users"], ["prof-pending"])
+
+        # Once init_spawners completes and server becomes visible, retry stops it and clears queue
+        app._teaching_cohorts_init_spawners_pending = False
+        hub_user.spawn_pending = False
+        hub_user.spawners[""] = FakeSpawner(active=True)
+        s2 = asyncio.run(
+            teaching_cohorts.reconcile_cohort_groups(
+                app, cohorts, orm_module=FakeOrmModule, pending_stop_users=pending_map
+            )
+        )
+        self.assertEqual(s2["stopped_servers"], [("prof-pending", "")])
         self.assertEqual(s2["pending_stop_users"], [])
-        self.assertFalse(hub_users["prof-departed"].spawners[""].active)
 
     def test_startup_reconciliation_runs_before_start_and_fails_fast(self):
         events = []

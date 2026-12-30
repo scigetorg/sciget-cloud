@@ -41,15 +41,21 @@ teachingCohorts:
   and periodically on `reconcileIntervalSeconds` (must be `> 0`). Existing
   unmanaged groups or groups carrying unexpected role bindings fail closed.
 - Configured usernames are normalized via the Hub authenticator; blocked
-  (`authenticator.blocked_users`) and banned `user_approval` accounts are
-  excluded on every pass, and unapproved accounts are never pre-created when
-  `userApproval.enabled` is `true`.
+  (`authenticator.blocked_users`) and banned `user_approval` (`approval_users`)
+  accounts are excluded on every pass. Cohort reconciliation never creates
+  synthetic `orm.User` rows: memberships are reconciled for existing Hub users
+  and synced on login/spawn (`post_auth_hook` / `pre_spawn_hook`).
+- Even when `teachingCohorts.enabled` is switched back to `false`, a startup
+  cleanup pass empties persisted `managed_by == "sciget-teaching-cohorts"`
+  groups, clears their roles, revokes user credentials, and stops affected
+  servers.
 - When `expiresAt` passes, **both** the instructor and student groups are
   emptied (preventing student GPU/workspace entitlements from outliving expiry)
   and the cohort role is cleared. Removing a cohort from config similarly
-  empties its persisted managed groups and revokes its role. Active servers of
-  revoked users are stopped when `stopServersOnRevocation: true`, with failed
-  stops retained in a retry queue for subsequent reconciliation passes.
+  empties its persisted managed groups and revokes its role. Revoked users have
+  cookies rotated and tokens/OAuth codes deleted immediately, and active or
+  pending servers are stopped with failed stops retained in a retry queue until
+  stopping succeeds.
 
 ## 2. Group-Scoped Shared Project Workspaces
 
