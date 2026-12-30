@@ -1,6 +1,30 @@
 {{- define "profileItem" -}}
 {{- $res := default (dict) .resources -}}
 {{- $sec := default (dict) .security -}}
+{{- if not (kindIs "map" $sec) -}}
+{{- fail "security must be a mapping" -}}
+{{- end -}}
+{{- $dropCaps := false -}}
+{{- if hasKey $sec "dropCapabilities" -}}
+{{- if not (kindIs "bool" (get $sec "dropCapabilities")) -}}
+{{- fail (printf "security.dropCapabilities must be a boolean (got %s)" (kindOf (get $sec "dropCapabilities"))) -}}
+{{- end -}}
+{{- $dropCaps = get $sec "dropCapabilities" -}}
+{{- end -}}
+{{- $useSeccomp := false -}}
+{{- if hasKey $sec "seccomp" -}}
+{{- if not (kindIs "bool" (get $sec "seccomp")) -}}
+{{- fail (printf "security.seccomp must be a boolean (got %s)" (kindOf (get $sec "seccomp"))) -}}
+{{- end -}}
+{{- $useSeccomp = get $sec "seccomp" -}}
+{{- end -}}
+{{- $useAppArmor := false -}}
+{{- if hasKey $sec "appArmor" -}}
+{{- if not (kindIs "bool" (get $sec "appArmor")) -}}
+{{- fail (printf "security.appArmor must be a boolean (got %s)" (kindOf (get $sec "appArmor"))) -}}
+{{- end -}}
+{{- $useAppArmor = get $sec "appArmor" -}}
+{{- end -}}
 - display_name: "{{ .displayName }}"
   description: "{{ .description }}"
   {{- with .images }}
@@ -36,14 +60,14 @@
         privileged: false
         runAsUser: 1000
         runAsGroup: 100
-        {{- if (get $sec "dropCapabilities") }}
+        {{- if $dropCaps }}
         capabilities:
           drop: [ ALL ]
         {{- end }}
-        {{- if (get $sec "seccomp") }}
+        {{- if $useSeccomp }}
         seccompProfile: { type: Localhost, localhostProfile: operator/log.json }
         {{- end }}
-        {{- if (get $sec "appArmor") }}
+        {{- if $useAppArmor }}
         appArmorProfile: { type: Localhost, localhostProfile: notebook }
         {{- end }}
 {{- end }}
@@ -75,7 +99,7 @@
 {{- range $profile := $profiles -}}
 {{- $startTimeout = max $startTimeout (default 600 $profile.startTimeout) -}}
 {{- end -}}
-{{- $defaultResources := omit $resources "storage" "profiles" -}}
+{{- $defaultResources := pick $resources "limits" "guarantees" -}}
 {{- $hubConfig := dict -}}
 {{- $ga4MeasurementId := "" -}}
 {{- $approval := default (dict) .userApproval -}}
@@ -270,9 +294,18 @@
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- $profileAllowedKeys := list "displayName" "description" "limits" "guarantees" "nodeSelector" "tolerations" "startTimeout" "httpTimeout" "allowedGroups" -}}
 {{- $profileAccess := dict -}}
 {{- range $profileName, $profile := $profiles -}}
-{{- if and (kindIs "map" $profile) (hasKey $profile "allowedGroups") -}}
+{{- if not (kindIs "map" $profile) -}}
+{{- fail (printf "resources.profiles.%s must be a mapping" $profileName) -}}
+{{- end -}}
+{{- range $pk, $_ := $profile -}}
+{{- if not (has $pk $profileAllowedKeys) -}}
+{{- fail (printf "resources.profiles.%s contains unrecognized key %q" $profileName $pk) -}}
+{{- end -}}
+{{- end -}}
+{{- if hasKey $profile "allowedGroups" -}}
 {{- $rawGroups := get $profile "allowedGroups" -}}
 {{- if or (eq $rawGroups nil) (not (kindIs "slice" $rawGroups)) -}}
 {{- fail (printf "resources.profiles.%s.allowedGroups must be a list of group names (omit the key for an unrestricted profile)" $profileName) -}}
@@ -284,10 +317,11 @@
 {{- end -}}
 {{- $cleanGroups = append $cleanGroups (trim $g) -}}
 {{- end -}}
-{{- $pDisplayName := default (printf "%s Environment" (title $profileName)) (get $profile "displayName") -}}
+{{- $pDefaultDisplay := printf "%s Environment" (title $profileName) -}}
 {{- if eq $profileName "small" -}}
-{{- $pDisplayName = default "Default Environment" (get $profile "displayName") -}}
+{{- $pDefaultDisplay = "Default Environment" -}}
 {{- end -}}
+{{- $pDisplayName := default $pDefaultDisplay (get $profile "displayName") -}}
 {{- $_ := set $profileAccess $profileName (dict "displayName" $pDisplayName "allowedGroups" $cleanGroups) -}}
 {{- end -}}
 {{- end -}}
@@ -305,7 +339,7 @@
 {{- end -}}
 {{- end -}}
 {{- if $defaultProfileName -}}
-{{- $defaultResources = omit (index $profiles $defaultProfileName) "displayName" "description" "nodeSelector" "tolerations" "startTimeout" "httpTimeout" "allowedGroups" -}}
+{{- $defaultResources = pick (index $profiles $defaultProfileName) "limits" "guarantees" -}}
 {{- else if gt (len $profiles) 0 -}}
 {{- /* All profiles are group-restricted: keep singleuser.extraResource empty so restricted limits never leak via KubeSpawner dict merge. */ -}}
 {{- $defaultResources = dict -}}
@@ -1009,11 +1043,14 @@ values: |
       {{- $knownProfiles := list "small" "medium" "large" -}}
 {{- range $profileName := $knownProfiles }}
       {{- if hasKey $profiles $profileName }}
-      {{- $displayName := printf "%s Environment" (title $profileName) -}}
+      {{- $profile := index $profiles $profileName }}
+      {{- $defaultDisplayName := printf "%s Environment" (title $profileName) -}}
       {{- if eq $profileName "small" -}}
-      {{- $displayName = "Default Environment" -}}
+      {{- $defaultDisplayName = "Default Environment" -}}
       {{- end }}
-{{ include "profileItem" (dict "displayName" $displayName "description" (include "profileDescription" (index $profiles $profileName) | trim) "resources" (index $profiles $profileName) "security" $root.security "images" $root.notebookImages) | nindent 6 }}
+      {{- $displayName := default $defaultDisplayName (get $profile "displayName") -}}
+      {{- $description := default (include "profileDescription" $profile | trim) (get $profile "description") -}}
+{{ include "profileItem" (dict "displayName" $displayName "description" $description "resources" $profile "security" $root.security "images" $root.notebookImages) | nindent 6 }}
       {{- end }}
       {{- end }}
       {{- range $profileName := keys $profiles | sortAlpha }}
@@ -1191,7 +1228,17 @@ sources:
   ref: platform
 - helm:
     {{- $rootSec := default (dict) .root.security }}
-    {{- $includeNetpolFile := and (default false (get $rootSec "netpol")) (not .egressLockdownEnabled) }}
+    {{- if not (kindIs "map" $rootSec) }}
+      {{- fail "security must be a mapping" }}
+    {{- end }}
+    {{- $rootNetpol := false }}
+    {{- if hasKey $rootSec "netpol" }}
+      {{- if not (kindIs "bool" (get $rootSec "netpol")) }}
+        {{- fail (printf "security.netpol must be a boolean (got %s)" (kindOf (get $rootSec "netpol"))) }}
+      {{- end }}
+      {{- $rootNetpol = get $rootSec "netpol" }}
+    {{- end }}
+    {{- $includeNetpolFile := and $rootNetpol (not .egressLockdownEnabled) }}
     {{- if or $includeNetpolFile .useSecretsFile }}
     valueFiles:
     {{- if $includeNetpolFile }}

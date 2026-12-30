@@ -174,6 +174,47 @@ class JupyterCertTemplateTest(unittest.TestCase):
             stderr4,
         )
 
+    def test_strict_rfc1123_dns_hostname_validation(self):
+        # Valid wildcard host succeeds
+        rc_ok, stdout_ok, stderr_ok = _render_cert(
+            values={
+                "jupyterhub": {
+                    "ingress": {
+                        "enabled": True,
+                        "tls": [{"secretName": "wild-tls", "hosts": ["*.example.org"]}],
+                    }
+                }
+            }
+        )
+        self.assertEqual(rc_ok, 0, stderr_ok)
+        cert = next(d for d in yaml.safe_load_all(stdout_ok) if d and d["kind"] == "Certificate")
+        self.assertEqual(cert["spec"]["dnsNames"], ["*.example.org"])
+
+        # Invalid DNS hostnames fail closed
+        for bad_host in (
+            "https://hub.example.org",
+            "hub..example.org",
+            "bad host.example.org",
+            "UPPER.example.org",
+            "-bad.example.org",
+            "hub.example.org:443",
+            "a" * 64 + ".example.org",
+            ("a" * 50 + ".") * 5 + "example.org",
+        ):
+            with self.subTest(bad_host=bad_host):
+                rc, _, stderr = _render_cert(
+                    values={
+                        "jupyterhub": {
+                            "ingress": {
+                                "enabled": True,
+                                "tls": [{"secretName": "jupyter-tls", "hosts": [bad_host]}],
+                            }
+                        }
+                    }
+                )
+                self.assertNotEqual(rc, 0, f"Expected failure for invalid DNS host {bad_host!r}")
+                self.assertIn("invalid TLS DNS hostname", stderr)
+
     def test_malformed_tls_fails_closed(self):
         malformed_cases = [
             (

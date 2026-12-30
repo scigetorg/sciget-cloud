@@ -71,7 +71,16 @@ def _slugify(text: str) -> str:
 
 
 def _is_gpu_key(key: str) -> bool:
-    return key in GPU_RESOURCE_KEYS or str(key).endswith("/gpu")
+    """Match standard, MIG, shared/fractional, and vendor accelerator resource keys."""
+    lower = str(key).strip().lower()
+    return (
+        lower in GPU_RESOURCE_KEYS
+        or "gpu" in lower
+        or lower.startswith("nvidia.com/")
+        or lower.startswith("amd.com/")
+        or lower.startswith("gpu.intel.com/")
+        or lower.startswith("habana.ai/")
+    )
 
 
 def parse_cpu_quantity(value) -> float:
@@ -478,6 +487,18 @@ async def validate_spawn_request(spawner, raw_profiles, policies: dict[str, dict
     if selected is None:
         return None
 
+    # P2-1: Replace inherited baseline resources from the authorized selected
+    # profile FIRST so a larger default baseline (e.g. 4 CPU) never triggers a
+    # false 403 when selecting a smaller profile (e.g. 1 CPU), and stale keys
+    # from prior spawns cannot leak across KubeSpawner's dict merge.
+    override = selected.get("kubespawner_override") or {}
+    spawner.extra_resource_limits = copy.deepcopy(
+        dict(override.get("extra_resource_limits") or {})
+    )
+    spawner.extra_resource_guarantees = copy.deepcopy(
+        dict(override.get("extra_resource_guarantees") or {})
+    )
+
     envelope = _profile_resource_envelope(selected)
     for attr in ("extra_resource_limits", "extra_resource_guarantees"):
         current_map = getattr(spawner, attr, None)
@@ -486,15 +507,6 @@ async def validate_spawn_request(spawner, raw_profiles, policies: dict[str, dict
                 current_map, envelope, context=f"spawner.{attr}"
             )
 
-    # Explicitly reset spawner extra resource baselines to the selected
-    # authorized profile so restricted keys never leak across spawns/merges.
-    override = selected.get("kubespawner_override") or {}
-    spawner.extra_resource_limits = copy.deepcopy(
-        dict(override.get("extra_resource_limits") or {})
-    )
-    spawner.extra_resource_guarantees = copy.deepcopy(
-        dict(override.get("extra_resource_guarantees") or {})
-    )
     spawner._profile_access_selected = copy.deepcopy(selected)
     return selected
 
@@ -578,6 +590,29 @@ async def validate_pod_resources(spawner, pod, raw_profiles, policies: dict[str,
             total_cpu += cpu_v
             total_mem += mem_v
 
+        for idx, ict in enumerate(init_containers):
+            ict_name = (
+                ict.get("name") if isinstance(ict, dict) else getattr(ict, "name", None)
+            ) or f"initContainer[{idx}]"
+            gpus, cpu_v, mem_v = _check_resource_map_against_envelope(
+                _container_resource_map(ict, field),
+                envelope,
+                context=f"initContainer {ict_name!r} {field}",
+            )
+            # P2-2: Native Kubernetes sidecars (KEP-753: initContainers with
+            # restartPolicy == "Always") run concurrently with regular containers
+            # and therefore count toward aggregate pod resource limits/requests.
+            restart_policy = (
+                (ict.get("restartPolicy") or ict.get("restart_policy"))
+                if isinstance(ict, dict)
+                else (getattr(ict, "restart_policy", None) or getattr(ict, "restartPolicy", None))
+            )
+            if restart_policy == "Always":
+                for k, qty in gpus.items():
+                    total_gpus[k] = total_gpus.get(k, 0.0) + qty
+                total_cpu += cpu_v
+                total_mem += mem_v
+
         for k, qty in total_gpus.items():
             allowed_qty = envelope["gpus"].get(k, 0.0)
             if qty > allowed_qty:
@@ -591,16 +626,6 @@ async def validate_pod_resources(spawner, pod, raw_profiles, policies: dict[str,
         if envelope["memory"] is not None and total_mem > envelope["memory"] + 1e-6:
             raise ProfileAccessDenied(
                 f"Aggregate pod container {field} memory exceeds allowed profile memory limit."
-            )
-
-        for idx, ict in enumerate(init_containers):
-            ict_name = (
-                ict.get("name") if isinstance(ict, dict) else getattr(ict, "name", None)
-            ) or f"initContainer[{idx}]"
-            _check_resource_map_against_envelope(
-                _container_resource_map(ict, field),
-                envelope,
-                context=f"initContainer {ict_name!r} {field}",
             )
 
     return pod

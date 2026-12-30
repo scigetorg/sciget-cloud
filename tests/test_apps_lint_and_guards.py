@@ -121,6 +121,18 @@ class AppsLintAndGuardsTest(unittest.TestCase):
         )
         self.assertEqual(rc4, 0, stderr4)
 
+    def test_notebook_security_flags_reject_string_booleans(self):
+        for flag in ("dropCapabilities", "seccomp", "appArmor", "netpol"):
+            with self.subTest(flag=flag):
+                rc, _, stderr = _render_apps(
+                    values={
+                        "global": {"domain": "hub.example.org"},
+                        "security": {flag: "false"},
+                    }
+                )
+                self.assertNotEqual(rc, 0, f"Expected failure for security.{flag}='false'")
+                self.assertIn(f"security.{flag} must be a boolean", stderr)
+
     def test_apps_jupyter_includes_netpol_only_when_enabled_and_not_locked_down(self):
         rc, stdout, stderr = _render_apps(
             "--set", "global.domain=hub.example.org",

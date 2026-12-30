@@ -189,7 +189,7 @@ jupyterhub:
     omopOAuthModuleSha256: "3ed5c25e9989"
     # Kept in sync with sha256(files/teaching_cohorts.py)[:12] (verified by unit
     # tests) so edits to teaching_cohorts.py update the Hub Secret and roll the Hub.
-    teachingCohortsModuleSha256: "f1644d33193e"
+    teachingCohortsModuleSha256: "830448325d0f"
     teachingCohorts:
       enabled: false
       cohorts: []
@@ -203,7 +203,7 @@ jupyterhub:
       workspaces: []
     # Kept in sync with sha256(files/profile_access.py)[:12] (verified by unit
     # tests) so edits to profile_access.py update the Hub Secret and roll the Hub.
-    profileAccessModuleSha256: "1624845b2133"
+    profileAccessModuleSha256: "cc711bd576fc"
     profileAccess: {}
     # Kept in sync with sha256(files/dual_auth.py)[:12] (verified by unit
     # tests) so edits to dual_auth.py update the Hub Secret and roll the Hub.

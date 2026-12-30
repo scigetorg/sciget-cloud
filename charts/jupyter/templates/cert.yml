@@ -53,6 +53,11 @@
     {{- else -}}
       {{- fail "domain or jupyterhub.ingress.tls[0].hosts must be non-empty when TLS is configured" -}}
     {{- end -}}
+    {{- range $dnsHost := $dnsNames -}}
+      {{- if or (gt (len $dnsHost) 253) (not (regexMatch "^(\\*\\.)?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$" $dnsHost)) -}}
+        {{- fail (printf "invalid TLS DNS hostname %q: must be an RFC 1123 lowercase DNS hostname (optional *. wildcard)" $dnsHost) -}}
+      {{- end -}}
+    {{- end -}}
     {{- $tls := .Values.jupyterTls | default dict -}}
     {{- $issuer := default "letsencrypt" (get $tls "issuerName") -}}
     {{- $acmeServer := default "https://acme-v02.api.letsencrypt.org/directory" (get $tls "acmeServer") -}}

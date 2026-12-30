@@ -90,6 +90,7 @@ def make_pod(containers=None, init_containers=None):
     def _build_ct(spec):
         return types.SimpleNamespace(
             name=spec.get("name", "notebook"),
+            restart_policy=spec.get("restartPolicy") or spec.get("restart_policy"),
             resources=types.SimpleNamespace(
                 limits=dict(spec.get("limits") or {}),
                 requests=dict(spec.get("requests") or {}),
@@ -190,18 +191,33 @@ class ProfileAccessTest(unittest.TestCase):
                     asyncio.run(pre_spawn(sp))
                 self.assertEqual(ctx.exception.status_code, 403)
 
-        # Direct GPU or excess memory injection rejected for non-GPU user
-        for bad_limits in ({"nvidia.com/gpu": 1}, {"memory": "64G"}, {"cpu": 16}):
-            sp_inject = make_spawner(
-                "bob",
-                groups=["students"],
-                user_options={"profile": "default-environment"},
-                extra_limits=bad_limits,
-            )
-            with self.assertRaises(profile_access.ProfileAccessDenied):
-                asyncio.run(pre_spawn(sp_inject))
-
-        self.assertEqual(chained_calls, [])
+        # P2-1: Larger inherited baseline (e.g. 8 CPU / 32G or stale GPU from prior spawn)
+        # is replaced from the authorized selected profile FIRST (no false 403 on smaller profile!)
+        smaller_profiles = [
+            {
+                "display_name": "Tiny Environment",
+                "kubespawner_override": {
+                    "extra_resource_limits": {"cpu": 1, "memory": "2G"},
+                    "extra_resource_guarantees": {"cpu": 1, "memory": "2G"},
+                },
+            },
+            *PROFILES,
+        ]
+        c_small = make_config(profiles=smaller_profiles, pre_spawn_hook=existing_pre_spawn)
+        profile_access.install(
+            c_small, lambda k, d=None: POLICIES if k == "custom.profileAccess" else d
+        )
+        sp_tiny = make_spawner(
+            "bob",
+            groups=["students"],
+            user_options={"profile": "tiny-environment"},
+            extra_limits={"cpu": 4, "memory": "8G", "nvidia.com/gpu": 1},
+            extra_guarantees={"cpu": 2, "memory": "4G", "nvidia.com/gpu": 1},
+        )
+        asyncio.run(c_small.Spawner.pre_spawn_hook(sp_tiny))
+        self.assertEqual(sp_tiny.extra_resource_limits, {"cpu": 1, "memory": "2G"})
+        self.assertEqual(sp_tiny.extra_resource_guarantees, {"cpu": 1, "memory": "2G"})
+        self.assertEqual(chained_calls, ["bob"])
 
         # Authorized legacy saved slug "default-environment" succeeds and resets baseline cleanly
         sp_ok = make_spawner(
@@ -211,7 +227,7 @@ class ProfileAccessTest(unittest.TestCase):
             extra_limits={"cpu": 2, "memory": "4G", "ephemeral-storage": "1Gi"},
         )
         asyncio.run(pre_spawn(sp_ok))
-        self.assertEqual(chained_calls, ["bob"])
+        self.assertEqual(chained_calls, ["bob", "bob"])
         # P1-4: extra_resource_limits explicitly replaced with selected profile's limits
         self.assertEqual(sp_ok.extra_resource_limits, {"cpu": 4, "memory": "8G"})
         self.assertEqual(sp_ok.extra_resource_guarantees, {"cpu": 2, "memory": "4G"})
@@ -283,10 +299,46 @@ class ProfileAccessTest(unittest.TestCase):
         with self.assertRaises(profile_access.ProfileAccessDenied):
             asyncio.run(pod_hook(alice, gpu_split_pod))
 
-        # AMD GPU on NVIDIA-only profile rejected
-        amd_pod = make_pod(containers=[{"name": "notebook", "limits": {"amd.com/gpu": "1"}}])
+        # AMD GPU, MIG slice, shared GPU, Intel GPU, and Habana accelerator rejected on unauthorized profiles
+        for bad_gpu_key in (
+            "amd.com/gpu",
+            "nvidia.com/mig-1g.5gb",
+            "nvidia.com/gpu.shared",
+            "gpu.intel.com/xe",
+            "habana.ai/gaudi",
+            "example.com/vgpu",
+        ):
+            with self.subTest(bad_gpu_key=bad_gpu_key):
+                bad_gpu_pod = make_pod(containers=[{"name": "notebook", "limits": {bad_gpu_key: "1"}}])
+                with self.assertRaises(profile_access.ProfileAccessDenied):
+                    asyncio.run(pod_hook(alice, bad_gpu_pod))
+
+        # P2-2: Native sidecar initContainer (restartPolicy: Always) counts toward aggregate limits!
+        sidecar_gpu_pod = make_pod(
+            containers=[{"name": "notebook", "limits": {"cpu": "4", "memory": "16G", "nvidia.com/gpu": "1"}}],
+            init_containers=[
+                {
+                    "name": "native-sidecar",
+                    "restartPolicy": "Always",
+                    "limits": {"cpu": "1", "memory": "4G", "nvidia.com/gpu": "1"},
+                }
+            ],
+        )
         with self.assertRaises(profile_access.ProfileAccessDenied):
-            asyncio.run(pod_hook(alice, amd_pod))
+            asyncio.run(pod_hook(alice, sidecar_gpu_pod))
+
+        sidecar_cpu_overflow = make_pod(
+            containers=[{"name": "notebook", "limits": {"cpu": "4", "memory": "6G"}}],
+            init_containers=[
+                {
+                    "name": "native-sidecar-cpu",
+                    "restartPolicy": "Always",
+                    "limits": {"cpu": "1", "memory": "3G"},
+                }
+            ],
+        )
+        with self.assertRaises(profile_access.ProfileAccessDenied):
+            asyncio.run(pod_hook(bob, sidecar_cpu_overflow))
 
     def test_helm_apps_restricted_baseline_never_leaks_and_null_allowed_groups_rejected(self):
         # 1) Mixed restricted + unrestricted: extraResource picks unrestricted small, no slug override
@@ -387,6 +439,81 @@ class ProfileAccessTest(unittest.TestCase):
                     )
                     self.assertNotEqual(proc.returncode, 0)
                     self.assertIn("allowedGroups must be a list", proc.stderr)
+
+        # 4) P1-2: Built-in profile (large) with custom displayName matches in BOTH profileList and profileAccess
+        builtin_custom_yaml = yaml.safe_dump(
+            {
+                "global": {"domain": "hub.example.org"},
+                "email": "ops@example.org",
+                "resources": {
+                    "storage": "50Gi",
+                    "profiles": {
+                        "small": {"limits": {"cpu": 4, "memory": "8G"}},
+                        "large": {
+                            "displayName": "Microscopy GPU",
+                            "allowedGroups": ["microscopy-gpu"],
+                            "limits": {"cpu": 8, "memory": "32G", "nvidia.com/gpu": 1},
+                        },
+                    },
+                },
+            }
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml") as tf:
+            tf.write(builtin_custom_yaml)
+            tf.flush()
+            rendered_bc = subprocess.check_output(
+                ["helm", "template", "apps", str(ROOT / "charts/apps"), "-n", "argo", "-f", tf.name],
+                text=True,
+            )
+        jup_bc = next(
+            d for d in yaml.safe_load_all(rendered_bc) if d and d["metadata"]["name"] == "jupyter"
+        )
+        jup_src_bc = next(s for s in jup_bc["spec"]["sources"] if s.get("path") == "charts/jupyter")
+        jup_vals_bc = yaml.safe_load(jup_src_bc["helm"]["values"])
+        pl_bc = jup_vals_bc["jupyterhub"]["singleuser"]["profileList"]
+        pa_bc = jup_vals_bc["jupyterhub"]["custom"]["profileAccess"]
+        self.assertEqual([p["display_name"] for p in pl_bc], ["Default Environment", "Microscopy GPU"])
+        self.assertEqual(
+            pa_bc,
+            {"large": {"displayName": "Microscopy GPU", "allowedGroups": ["microscopy-gpu"]}},
+        )
+        # Verify profile_access enforces the rendered profileList + profileAccess pair end-to-end
+        c_bc = make_config(profiles=pl_bc)
+        profile_access.install(c_bc, lambda k, d=None: pa_bc if k == "custom.profileAccess" else d)
+        bob_list = asyncio.run(c_bc.KubeSpawner.profile_list(make_spawner("bob", groups=["students"])))
+        self.assertEqual([p["display_name"] for p in bob_list], ["Default Environment"])
+        for attempt in ("Microscopy GPU", "microscopy-gpu", "large"):
+            with self.assertRaises(profile_access.ProfileAccessDenied):
+                asyncio.run(
+                    c_bc.Spawner.pre_spawn_hook(
+                        make_spawner("bob", groups=["students"], user_options={"profile": attempt})
+                    )
+                )
+
+        # 5) P1-6: Secret-bearing / unrecognized keys on resources.profiles.<name> rejected fail-closed
+        for bad_key in ("password", "secret", "token", "unknownField"):
+            with self.subTest(bad_key=bad_key):
+                bad_profile_yaml = yaml.safe_dump(
+                    {
+                        "global": {"domain": "hub.example.org"},
+                        "resources": {
+                            "profiles": {
+                                "small": {"limits": {"cpu": 4}, bad_key: "top-secret"},
+                            }
+                        },
+                    }
+                )
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml") as tf:
+                    tf.write(bad_profile_yaml)
+                    tf.flush()
+                    proc = subprocess.run(
+                        ["helm", "template", "apps", str(ROOT / "charts/apps"), "-n", "argo", "-f", tf.name],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("unrecognized key", proc.stderr)
 
 
 if __name__ == "__main__":
