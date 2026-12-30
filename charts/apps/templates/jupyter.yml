@@ -183,6 +183,25 @@
 {{- if and (not $d2ePublicUrl) (default false (get $d2e "enabled")) (default false (get $d2eIngress "enabled")) -}}
 {{- $d2ePublicUrl = printf "https://%s/" $d2eDomain -}}
 {{- end -}}
+{{- $clowder := default (dict) .clowder -}}
+{{- if not (kindIs "map" $clowder) -}}
+{{- fail "clowder must be a mapping" -}}
+{{- end -}}
+{{- range $forbidden := list "apiKey" "api_key" "key" "token" "secret" "password" -}}
+{{- if hasKey $clowder $forbidden -}}
+{{- fail (printf "clowder.%s is forbidden: do not inject global Clowder credentials into notebook pods" $forbidden) -}}
+{{- end -}}
+{{- end -}}
+{{- $clowderRawUrl := get $clowder "url" -}}
+{{- if and (hasKey $clowder "url") (ne $clowderRawUrl nil) (not (kindIs "string" $clowderRawUrl)) -}}
+{{- fail "clowder.url must be a string" -}}
+{{- end -}}
+{{- $clowderUrl := trim (default "" $clowderRawUrl) -}}
+{{- if $clowderUrl -}}
+{{- if or (contains "@" $clowderUrl) (contains "?" $clowderUrl) (contains "#" $clowderUrl) (contains ".." $clowderUrl) (not (regexMatch "^https://([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)(:[1-9][0-9]{0,4})?(/[A-Za-z0-9._~/-]*)?$" $clowderUrl)) -}}
+{{- fail (printf "clowder.url must be a valid https:// URL with host and optional path prefix only (no credentials, query, or fragment; got %q)" $clowderUrl) -}}
+{{- end -}}
+{{- end -}}
 {{- $tre := default (dict) .tre -}}
 {{- $treAuth := default (dict) (get $tre "jupyterhubAuth") -}}
 {{- $treAuthEnabled := and (default false (get $tre "enabled")) (default false (get $treAuth "enabled")) -}}
@@ -826,7 +845,7 @@ values: |
           privateIPs: false
         egress: []
       {{- end }}
-      {{- $hasSingleuserEnv := or $wkAuthEnabled $omPublicUrl $omopAtlasUrl $omopAresUrl $omopWebapiUrl $omopCdmVersion $omopHecateUrl $omopShinyUrl $d2ePublicUrl }}
+      {{- $hasSingleuserEnv := or $wkAuthEnabled $omPublicUrl $omopAtlasUrl $omopAresUrl $omopWebapiUrl $omopCdmVersion $omopHecateUrl $omopShinyUrl $d2ePublicUrl $clowderUrl }}
       {{- if $hasSingleuserEnv }}
       extraEnv:
         {{- if $wkAuthEnabled }}
@@ -855,6 +874,9 @@ values: |
         {{- end }}
         {{- if $d2ePublicUrl }}
         SCIDESKTOP_DATA2EVIDENCE_URL: {{ $d2ePublicUrl | quote }}
+        {{- end }}
+        {{- if $clowderUrl }}
+        SCIDESKTOP_CLOWDER_URL: {{ $clowderUrl | quote }}
         {{- end }}
       {{- end }}
       profileList:

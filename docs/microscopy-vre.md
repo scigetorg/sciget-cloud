@@ -154,3 +154,21 @@ For hard, atomic multi-tenant GPU quotas across faculties, labs, or courses:
   `jupyterhub.cull` idle timeouts and node-pool autoscaling caps for overall
   cluster GPU budget control.
 
+## 4. Optional Clowder Endpoint Injection
+
+To expose a Clowder data-management portal URL to notebook sessions without
+distributing shared credentials, set `clowder.url` in the cluster config:
+
+```yaml
+clowder:
+  url: https://clowder.example.org/clowder
+```
+
+- Renders `SCIDESKTOP_CLOWDER_URL` into `jupyterhub.singleuser.extraEnv`.
+- Strictly validated to `https://` with a valid host and optional path prefix
+  only: `http://`, embedded credentials (`user:pass@`), query strings (`?`),
+  fragments (`#`), and path traversal (`..`) are rejected at render time.
+- Global API keys or tokens (`clowder.apiKey`, `clowder.token`, etc.) are
+  explicitly rejected; users authenticate individually to Clowder.
+
+
