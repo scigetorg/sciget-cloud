@@ -1,0 +1,95 @@
+# Microscopy VRE Platform Enhancements
+
+This document describes the opt-in JupyterHub platform capabilities in
+`sciget-cloud` that support multi-group microscopy teaching, shared project
+datasets, group-gated compute profiles, and external data-portal wiring while
+preserving fail-closed defaults.
+
+## 1. Teaching Cohorts & Scoped Instructor RBAC
+
+Opt-in `teachingCohorts` lets operators grant instructors scoped access to a
+specific class cohort's student servers **without** enabling global
+`JupyterHub.admin_access` (which always stays `false`).
+
+```yaml
+teachingCohorts:
+  enabled: true
+  reconcileIntervalSeconds: 300
+  stopServersOnRevocation: true
+  cohorts:
+    - name: micro-2026
+      instructors: [prof-alice]
+      students: [student-1, student-2]
+      expiresAt: "2026-12-31T23:59:59Z"
+      allowAdminServers: false
+```
+
+- Each cohort creates two managed groups (`cohort-<name>-instructors` and
+  `cohort-<name>-students`) and one role (`cohort-<name>-instructor`).
+- Instructors receive **only** `admin-ui`,
+  `list:users!group=cohort-<name>-students`,
+  `servers!group=cohort-<name>-students`, and
+  `access:servers!group=cohort-<name>-students` (plus
+  `admin:servers!group=cohort-<name>-students` only when
+  `allowAdminServers: true`). Global admin, `admin:users`, `groups`, and
+  `tokens` are never granted.
+- Because JupyterHub's `load_groups` is additive-only, `teaching_cohorts.py`
+  runs managed group reconciliation at Hub startup and periodically on
+  `reconcileIntervalSeconds`. Only `cohort-<name>-instructors` and
+  `cohort-<name>-students` groups for configured cohorts are reconciled;
+  unmanaged groups are never touched.
+- When `expiresAt` passes, the instructor group is emptied, the cohort role's
+  scopes and group assignments are cleared, and active servers of revoked users
+  are stopped when `stopServersOnRevocation: true`.
+
+## 2. Group-Scoped Shared Project Workspaces
+
+Opt-in `sharedWorkspaces` attaches pre-created operator PVCs to notebook pods
+strictly under `/shared/<slug>` based on server-side JupyterHub group
+membership.
+
+```yaml
+sharedWorkspaces:
+  enabled: true
+  workspaces:
+    - name: project-alpha
+      claimName: shared-project-alpha
+      mountPath: /shared/project-alpha
+      allowedGroups: [project-alpha-members]
+      readOnly: true
+      onlyForImages: []
+```
+
+### Security & Validation Rules
+
+- **Fail-closed defaults:** `sharedWorkspaces.enabled` is `false` by default,
+  and each workspace's `readOnly` defaults to `true`.
+- **Server-side group check:** At pod creation time, the Hub resolves the
+  user's group membership directly from JupyterHub (`orm_user.groups`). If
+  group lookup fails or the user is not in `allowedGroups`, the PVC is **not**
+  mounted.
+- **Strict mount paths:** `mountPath` must match
+  `^/shared/[a-z0-9][a-z0-9-]*(/[a-z0-9][a-z0-9._-]*)*$`. Path traversal
+  (`..`, `.`, `//`), reserved paths (`/home`, `/etc`, `/opt`, etc.), duplicate
+  mount paths, and `subPath` are rejected.
+- **Non-empty `allowedGroups`:** Every workspace must specify at least one
+  trusted JupyterHub group.
+
+### Shared UID 1000 POSIX Boundary & Revocation
+
+All notebook containers execute as UID `1000` / GID `100` (`runAsUser: 1000`,
+`runAsGroup: 100`). As a result:
+
+1. **Per-project PVCs isolate projects at mount time, not via POSIX UIDs.**
+   Two users who both mount the same read-write PVC share UID `1000` inside
+   their containers and can read/write each other's files within that PVC.
+   Keep distinct projects on separate PVCs (`claimName`), and keep shared
+   reference datasets `readOnly: true` unless collaborative write access is
+   explicitly intended.
+2. **Stopping a user's running server is required on group removal.**
+   Kubernetes attaches volumes when a pod is created and keeps them mounted for
+   the lifetime of that pod. Removing a user from an `allowedGroups` group
+   prevents any *future* spawn from mounting the workspace, but does not unmount
+   the PVC from an already-running notebook pod. Operators (or cohort
+   reconciliation when `stopServersOnRevocation: true`) must stop the user's
+   active server after revoking group membership.

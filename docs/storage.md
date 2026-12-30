@@ -93,6 +93,14 @@ When enabled, the mounts chart creates a static read-only PV/PVC in the
 `jupyter` namespace and JupyterHub attaches it to notebook pods at
 `/data/openneuro`.
 
+## Group-Scoped Shared Project Workspaces
+
+Opt-in per-project shared PVCs (`sharedWorkspaces`) mount pre-created operator
+PVCs strictly under `/shared/<slug>` based on server-side JupyterHub group
+membership (`readOnly: true` by default). See
+[`docs/microscopy-vre.md`](microscopy-vre.md) for the configuration schema,
+the shared UID 1000 POSIX boundary, and revocation requirements.
+
 ## Alerts
 
 Storage alerts are defined in `config/alerts.yaml`:

@@ -79,6 +79,10 @@ teachingCohorts:
   reconcileIntervalSeconds: 300
   stopServersOnRevocation: true
 
+sharedWorkspaces:
+  enabled: false
+  workspaces: []
+
 omopCdmAccess:
   enabled: false
   namespace: omop
@@ -191,6 +195,12 @@ jupyterhub:
       cohorts: []
       reconcileIntervalSeconds: 300
       stopServersOnRevocation: true
+    # Kept in sync with sha256(files/shared_workspaces.py)[:12] (verified by unit
+    # tests) so edits to shared_workspaces.py update the Hub Secret and roll the Hub.
+    sharedWorkspacesModuleSha256: "32616e6060a7"
+    sharedWorkspaces:
+      enabled: false
+      workspaces: []
     # Kept in sync with sha256(files/dual_auth.py)[:12] (verified by unit
     # tests) so edits to dual_auth.py update the Hub Secret and roll the Hub.
     dualAuthModuleSha256: "9259a4634fb0"
@@ -1284,6 +1294,15 @@ jupyterhub:
         from teaching_cohorts import install as _install_teaching_cohorts
 
         _install_teaching_cohorts(c, get_config)
+      shared-workspaces: |
+        import sys
+        from tornado.log import app_log as _sw_log
+
+        if "/opt/neurocloud" not in sys.path:
+            sys.path.insert(0, "/opt/neurocloud")
+        from shared_workspaces import install as _install_shared_workspaces
+
+        _install_shared_workspaces(c, get_config, log=_sw_log)
       omop-mounts: |
         # Attach optional OMOP VRE read-only PVCs, scoped CDM PGPASSFILE + pod
         # labels, and Phase 1 download-UI ConfigMap by chaining onto

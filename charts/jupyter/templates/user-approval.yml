@@ -22,6 +22,8 @@ data:
 {{ .Files.Get "files/omop_oauth.py" | indent 4 }}
   teaching_cohorts.py: |
 {{ .Files.Get "files/teaching_cohorts.py" | indent 4 }}
+  shared_workspaces.py: |
+{{ .Files.Get "files/shared_workspaces.py" | indent 4 }}
   dual_auth.py: |
 {{ .Files.Get "files/dual_auth.py" | indent 4 }}
   branding.py: |

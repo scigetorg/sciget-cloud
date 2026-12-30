@@ -343,6 +343,63 @@
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- if and (hasKey . "sharedWorkspaces") (hasKey $jupyterCfg "sharedWorkspaces") -}}
+{{- fail "Set sharedWorkspaces at top-level or under jupyter.sharedWorkspaces, not both" -}}
+{{- end -}}
+{{- $sharedWorkspaces := default (default (dict) (get $jupyterCfg "sharedWorkspaces")) .sharedWorkspaces -}}
+{{- if not (kindIs "map" $sharedWorkspaces) -}}
+{{- fail "sharedWorkspaces must be a mapping" -}}
+{{- end -}}
+{{- $sharedWorkspacesEnabled := false -}}
+{{- if hasKey $sharedWorkspaces "enabled" -}}
+{{- if not (kindIs "bool" $sharedWorkspaces.enabled) -}}
+{{- fail "sharedWorkspaces.enabled must be a boolean" -}}
+{{- end -}}
+{{- $sharedWorkspacesEnabled = $sharedWorkspaces.enabled -}}
+{{- end -}}
+{{- if $sharedWorkspacesEnabled -}}
+{{- $swList := get $sharedWorkspaces "workspaces" | default list -}}
+{{- if not (kindIs "slice" $swList) -}}
+{{- fail "sharedWorkspaces.workspaces must be a list" -}}
+{{- end -}}
+{{- $swSeenNames := dict -}}
+{{- $swSeenPaths := dict -}}
+{{- range $idx, $ws := $swList -}}
+{{- if not (kindIs "map" $ws) -}}
+{{- fail (printf "sharedWorkspaces.workspaces[%d] must be a mapping" $idx) -}}
+{{- end -}}
+{{- if or (hasKey $ws "subPath") (hasKey $ws "sub_path") -}}
+{{- fail (printf "sharedWorkspaces.workspaces[%d] must not specify subPath" $idx) -}}
+{{- end -}}
+{{- $wname := toString (default "" (get $ws "name")) -}}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9-]{0,47}$" $wname) -}}
+{{- fail (printf "sharedWorkspaces.workspaces[%d].name %q must be a lowercase slug" $idx $wname) -}}
+{{- end -}}
+{{- if hasKey $swSeenNames $wname -}}
+{{- fail (printf "duplicate sharedWorkspaces name %q" $wname) -}}
+{{- end -}}
+{{- $_ := set $swSeenNames $wname true -}}
+{{- $claim := toString (default "" (get $ws "claimName")) -}}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$" $claim) -}}
+{{- fail (printf "sharedWorkspaces[%q].claimName %q must be a valid PVC name" $wname $claim) -}}
+{{- end -}}
+{{- $mpath := toString (default "" (get $ws "mountPath")) -}}
+{{- if or (contains ".." $mpath) (contains "//" $mpath) (not (regexMatch "^/shared/[a-z0-9][a-z0-9-]*(/[a-z0-9][a-z0-9._-]*)*$" $mpath)) -}}
+{{- fail (printf "sharedWorkspaces[%q].mountPath %q must be strictly under /shared/<slug> without traversal" $wname $mpath) -}}
+{{- end -}}
+{{- if hasKey $swSeenPaths $mpath -}}
+{{- fail (printf "duplicate sharedWorkspaces mountPath %q" $mpath) -}}
+{{- end -}}
+{{- $_ := set $swSeenPaths $mpath true -}}
+{{- $groups := get $ws "allowedGroups" -}}
+{{- if or (not (kindIs "slice" $groups)) (eq (len $groups) 0) -}}
+{{- fail (printf "sharedWorkspaces[%q].allowedGroups must be a non-empty list" $wname) -}}
+{{- end -}}
+{{- if and (hasKey $ws "readOnly") (not (kindIs "bool" (get $ws "readOnly"))) -}}
+{{- fail (printf "sharedWorkspaces[%q].readOnly must be a boolean" $wname) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 values: |
   domain: {{ $globalDomain }}
   email: {{ .email }}
@@ -489,6 +546,9 @@ values: |
   {{- end }}
   {{- if $teachingCohortsEnabled }}
   teachingCohorts: {{ toYaml $teachingCohorts | nindent 4 }}
+  {{- end }}
+  {{- if $sharedWorkspacesEnabled }}
+  sharedWorkspaces: {{ toYaml $sharedWorkspaces | nindent 4 }}
   {{- end }}
   jupyterhub:
     custom:
@@ -655,6 +715,9 @@ values: |
       {{- end }}
       {{- if $teachingCohortsEnabled }}
       teachingCohorts: {{ toYaml $teachingCohorts | nindent 8 }}
+      {{- end }}
+      {{- if $sharedWorkspacesEnabled }}
+      sharedWorkspaces: {{ toYaml $sharedWorkspaces | nindent 8 }}
       {{- end }}
     ingress: { tls: [{ secretName: jupyter-tls, hosts: [{{ $globalDomain }}] }] }
     {{- with .userPlaceholder }}
