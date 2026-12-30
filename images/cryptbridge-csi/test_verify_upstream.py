@@ -144,6 +144,25 @@ class VerifyUpstreamTest(unittest.TestCase):
         self.assertEqual(code, 1, lines)
         self.assertRegex("\n".join(lines), r"^tree ID differs: [0-9a-f]{40}, upstream [0-9a-f]{40}$")
 
+    def test_a_declaration_does_not_cover_a_mode_that_git_lists_as_another(self):
+        (self.ours / "crlf.txt").write_bytes(b"patched\n")
+        self.deviations.write_text("crlf.txt\n")
+        commit_all(self.repo)
+
+        def group_writable(entries):
+            return entries.replace("100644 blob", "100664 blob")
+
+        def change(entries):
+            old = git(self.repo, "rev-parse", "HEAD:images/driver/src/cmd").strip()
+            nested = group_writable(git(self.repo, "ls-tree", old))
+            return group_writable(entries).replace(old, git(self.repo, "mktree", stdin=nested).strip())
+
+        self.commit_source_entries(change)
+        self.assertEqual(
+            self.verify(commit=False),
+            (1, ["tree ID does not match its listing: .", "tree ID does not match its listing: cmd"]),
+        )
+
     def test_reports_a_source_directory_that_is_a_symlink(self):
         self.ours.rename(self.package / "elsewhere")
         self.ours.symlink_to("elsewhere")

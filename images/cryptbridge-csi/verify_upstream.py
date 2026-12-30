@@ -63,6 +63,27 @@ def git_tree(repo: Path | str, treeish: str) -> Tree:
     return tree
 
 
+def hidden_entry_problems(repo: Path, tree_id: str) -> list[str]:
+    """Every directory that is not the tree its listing describes.
+
+    ls-tree shows a file mode such as 100664 as 100644. Hashing what it shows
+    gives another ID than the one git stored.
+    """
+    listed, content = {"": tree_id}, {"": b""}
+    for entry in git(repo, "ls-tree", "-r", "-t", "-z", "--full-tree", tree_id).split("\0")[:-1]:
+        meta, path = entry.split("\t", 1)
+        mode, kind, object_id = meta.split()
+        if kind == "tree":
+            listed[path], content[path] = object_id, b""
+        parent, _, name = path.rpartition("/")
+        content[parent] += os.fsencode(f"{mode.lstrip('0')} {name}\0") + bytes.fromhex(object_id)
+    return [
+        f"tree ID does not match its listing: {path or '.'}"
+        for path, data in content.items()
+        if hashlib.sha1(b"tree %d\0" % len(data) + data).hexdigest() != listed[path]
+    ]
+
+
 def committed_tree(root: Path) -> tuple[str, Tree] | None:
     """Tree ID and files at HEAD, or None if HEAD has no directory there."""
     entry = git(root.parent, "ls-tree", "-z", "HEAD", "--", root.name)
@@ -150,7 +171,9 @@ def main() -> int:
         return 1
     found = problems(upstream, committed, declared) + checkout_problems(committed, local_tree(SOURCE))
     # The lists above explain a difference. The tree ID also covers what they miss.
-    if not declared and not found and committed_id != upstream_id:
+    if declared:
+        found += hidden_entry_problems(SOURCE.parent, committed_id)
+    elif not found and committed_id != upstream_id:
         found.append(f"tree ID differs: {committed_id}, upstream {upstream_id}")
     for line in found:
         print(line)
