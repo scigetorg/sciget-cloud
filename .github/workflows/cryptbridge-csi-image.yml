@@ -10,9 +10,11 @@ on:
 
 permissions: {}
 
+# A push to main runs to its end. A later one must not cancel it between the
+# publication of its image and the attestation.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   IMAGE: ghcr.io/scigetorg/sciget-cloud/cryptbridge-csi
