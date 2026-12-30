@@ -151,9 +151,11 @@ when they are deleted. For Cinder on thick LVM that is `volume_clear = zero` wit
    use, stop here.
 5. Read `persistentVolumeReclaimPolicy` of both PVs. Only if both are `Delete`, the
    provider's volume goes away with the claim. For a volume that passed step 4, set
-   `Delete` on the **backing PV first**, then on the outer PV. In the other order, or
-   with only the outer PV on `Delete`, the driver removes its record and leaves the
-   backing PV and the provider's volume behind.
+   `Delete` on the backing PV and on the outer PV, and read both again before step 6.
+   If the outer PV is reclaimed while the backing PV still has `Retain`, the driver
+   removes its record and leaves the backing PV and the provider's volume behind.
+   Change the backing PV first as a precaution: an outer PV that is already released
+   is reclaimed as soon as its policy is `Delete`.
 6. Delete the claim. Wait until the outer PV, the `CryptVolume` and the backing PV are
    gone, and confirm with the provider that its volume is gone.
 7. Create the claim again and start the workload.
