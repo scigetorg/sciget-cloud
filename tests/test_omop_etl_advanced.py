@@ -423,6 +423,47 @@ class StageCsiroSyntheaTests(unittest.TestCase):
         self.assertTrue((backups[0] / "csv/conditions.csv").is_file())
         self.assertTrue((backups[0] / "ATTRIBUTION.md").is_file())
 
+    def test_overwrite_early_double_interrupt_preserves_complete_backup(self):
+        src_v1 = self.root / "src_dbl_v1"
+        _write_synthetic_csiro_source(src_v1)
+        out = self.root / "out_dbl"
+        self.mod.sample_csiro_dataset(src_v1, out, sample_size=1)
+        (out / "README.txt").write_text("optional readme\n", encoding="utf-8")
+        before = {
+            str(p.relative_to(out)): p.read_bytes()
+            for p in sorted(out.rglob("*"))
+            if p.is_file()
+        }
+
+        src_v2 = self.root / "src_dbl_v2"
+        _write_synthetic_csiro_source(src_v2)
+        real_replace = os.replace
+
+        # Interrupt immediately after replacing the VERY FIRST CSV (conditions.csv),
+        # then interrupt again during rollback of that same first CSV.
+        def double_interrupt(src, dst):
+            if ".rb." in Path(src).name and Path(dst).name == "conditions.csv":
+                raise KeyboardInterrupt("second Ctrl-C during rollback")
+            res = real_replace(src, dst)
+            if ".rb." not in Path(src).name and Path(dst).name == "conditions.csv":
+                raise KeyboardInterrupt("first Ctrl-C right after first file replace")
+            return res
+
+        with mock.patch.object(os, "replace", side_effect=double_interrupt):
+            with self.assertRaisesRegex(RuntimeError, "rollback was interrupted.*complete backup preserved at"):
+                self.mod.sample_csiro_dataset(src_v2, out, sample_size=2, overwrite=True)
+
+        backups = list(self.root.glob(".out_dbl-backup-*"))
+        self.assertEqual(len(backups), 1)
+        backup_snapshot = {
+            str(p.relative_to(backups[0])): p.read_bytes()
+            for p in sorted(backups[0].rglob("*"))
+            if p.is_file()
+        }
+        # Complete pre-mutation backup must contain EVERY original file byte-for-byte
+        # (all 7 CSVs + ATTRIBUTION.md + manifest.json + README.txt).
+        self.assertEqual(backup_snapshot, before)
+
     def test_overwrite_refuses_unexpected_subdirectory_and_preserves_it(self):
         src_v1 = self.root / "src_unexp_v1"
         _write_synthetic_csiro_source(src_v1)

@@ -971,7 +971,7 @@ def sample_csiro_dataset(
 def _validate_existing_bundle_before_overwrite(output_dir: Path) -> None:
     """Fail closed if output_dir contains symlinks or unexpected directories/files."""
     assert_no_symlinks(output_dir)
-    allowed_top = {"csv", "ATTRIBUTION.md", "manifest.json"}
+    allowed_top = {"csv", "ATTRIBUTION.md", "manifest.json", "README.txt"}
     for entry in sorted(output_dir.iterdir()):
         if entry.is_symlink():
             raise ValueError(f"Refusing to overwrite {output_dir}: symlink present at {entry}")
@@ -1022,7 +1022,6 @@ def _overwrite_directory_with_rollback(staging_dir: Path, output_dir: Path) -> N
     staged_csv = staging_dir / "csv"
     target_csv = output_dir / "csv"
     created_target_csv = not target_csv.exists()
-    target_csv.mkdir(mode=0o755, exist_ok=True)
 
     backup_dir = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}-backup-", dir=output_dir.parent))
     backup_csv = backup_dir / "csv"
@@ -1032,21 +1031,31 @@ def _overwrite_directory_with_rollback(staging_dir: Path, output_dir: Path) -> N
     added: list[Path] = []
     removed: list[tuple[Path, Path]] = []
     cleanup_backup = False
-
-    new_csv_files = sorted(staged_csv.iterdir())
-    new_csv_names = {p.name for p in new_csv_files}
-    plan: list[tuple[Path, Path, Path]] = [
-        (src, target_csv / src.name, backup_csv / src.name) for src in new_csv_files
-    ]
-    plan.append((staging_dir / "ATTRIBUTION.md", output_dir / "ATTRIBUTION.md", backup_dir / "ATTRIBUTION.md"))
-    plan.append((staging_dir / "manifest.json", output_dir / "manifest.json", backup_dir / "manifest.json"))
+    mutated = False
 
     try:
+        # Phase 1: Snapshot EVERY existing bundle file into backup_dir BEFORE any mutation.
+        if target_csv.exists():
+            for existing in sorted(target_csv.iterdir()):
+                shutil.copy2(src=existing, dst=backup_csv / existing.name)
+        for meta_name in ("ATTRIBUTION.md", "manifest.json", "README.txt"):
+            meta_path = output_dir / meta_name
+            if meta_path.exists():
+                shutil.copy2(src=meta_path, dst=backup_dir / meta_name)
+
+        target_csv.mkdir(mode=0o755, exist_ok=True)
+        new_csv_files = sorted(staged_csv.iterdir())
+        new_csv_names = {p.name for p in new_csv_files}
+        plan: list[tuple[Path, Path, Path]] = [
+            (src, target_csv / src.name, backup_csv / src.name) for src in new_csv_files
+        ]
+        plan.append((staging_dir / "ATTRIBUTION.md", output_dir / "ATTRIBUTION.md", backup_dir / "ATTRIBUTION.md"))
+        plan.append((staging_dir / "manifest.json", output_dir / "manifest.json", backup_dir / "manifest.json"))
+
+        # Phase 2: Replace staged files in place (manifest.json last), recording before each write.
+        mutated = True
         for src, dst, bkp in plan:
-            existed = dst.exists()
-            if existed:
-                shutil.copy2(src=dst, dst=bkp)
-                # Record BEFORE os.replace so a BaseException right after replace still rolls back.
+            if bkp.exists():
                 replaced.append((dst, bkp))
             else:
                 added.append(dst)
@@ -1054,8 +1063,7 @@ def _overwrite_directory_with_rollback(staging_dir: Path, output_dir: Path) -> N
 
         for existing in sorted(target_csv.iterdir()):
             if existing.name not in new_csv_names:
-                bkp_stale = backup_csv / f".stale-{existing.name}"
-                shutil.copy2(src=existing, dst=bkp_stale)
+                bkp_stale = backup_csv / existing.name
                 removed.append((existing, bkp_stale))
                 existing.unlink()
 
@@ -1063,6 +1071,9 @@ def _overwrite_directory_with_rollback(staging_dir: Path, output_dir: Path) -> N
         os.chmod(output_dir, 0o755)
         cleanup_backup = True
     except BaseException as exc:
+        if not mutated:
+            cleanup_backup = True
+            raise
         rollback_errors: list[str] = []
         try:
             for dst, bkp in reversed(replaced):
