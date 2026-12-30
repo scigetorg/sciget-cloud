@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
@@ -303,6 +304,52 @@ func (l lostReply) Update(
 		return nil, err
 	}
 	return nil, errors.New("connection lost")
+}
+
+// boundedAPI rejects a request that could hang forever.
+type boundedAPI struct{ dynamic.ResourceInterface }
+
+func bounded(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if end, ok := ctx.Deadline(); !ok || time.Until(end) > time.Minute {
+		return errors.New("request without a deadline")
+	}
+	return nil
+}
+
+func (b boundedAPI) Get(
+	ctx context.Context, name string, opts metav1.GetOptions, sub ...string,
+) (*unstructured.Unstructured, error) {
+	if err := bounded(ctx); err != nil {
+		return nil, err
+	}
+	return b.ResourceInterface.Get(ctx, name, opts, sub...)
+}
+
+func (b boundedAPI) Update(
+	ctx context.Context, obj *unstructured.Unstructured, opts metav1.UpdateOptions, sub ...string,
+) (*unstructured.Unstructured, error) {
+	if err := bounded(ctx); err != nil {
+		return nil, err
+	}
+	return b.ResourceInterface.Update(ctx, obj, opts, sub...)
+}
+
+// mountStage ignores the kubelet's deadline, but a stalled API server must not hold
+// the volume lock. TestDeviceFormat covers the last change of mountStage.
+func TestStagingBoundsItsRequests(t *testing.T) {
+	k := newDisk(t)
+	vol, req, ctx := k.record(), k.request(), context.Background()
+	k.store.api = boundedAPI{k.store.api}
+	first, err := k.initCrypt(ctx, vol, k.path, testKey, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := k.stageFS(ctx, vol, req, first, false); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (k *disk) mustNotFormat() {
@@ -728,9 +775,12 @@ func TestDeviceFormat(t *testing.T) {
 			cancel()
 			vol, err = d.store.Get(ctx, vol.Name)
 			must(err)
+			api := d.store.api
+			d.store.api = boundedAPI{api}
 			must(d.mountStage(expired, vol, &csi.NodeStageVolumeRequest{
 				StagingTargetPath: stage, VolumeCapability: capability(fs),
 			}, device, testKey, false))
+			d.store.api = api
 			must(os.WriteFile(filepath.Join(stage, "marker"), []byte(fs), 0600))
 			must(mount(ctx))
 			closeAll()

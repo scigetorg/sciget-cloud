@@ -1,7 +1,7 @@
 // Modified by SciGet Contributors from upstream commit c0b3e12c: only the call that
 // created the LUKS volume runs mkfs, an existing filesystem is only checked and
-// mounted, staging outlives the kubelet's deadline, and conflicting ro and rw mount
-// flags are rejected.
+// mounted, conflicting ro and rw mount flags are rejected, and staging outlives the
+// kubelet's deadline, but none of its API requests lasts longer than 30 seconds.
 
 package driver
 
@@ -118,11 +118,19 @@ func (d *Driver) mountStage(
 	if err := d.mountData(ctx, vol, req, first, readonly); err != nil {
 		return err
 	}
-	_, err = d.store.Change(ctx, vol.Name, func(v *Volume) error {
+	_, err = d.change(ctx, vol.Name, func(v *Volume) error {
 		v.Status.Init, v.Status.Stage = "ready", "staged"
 		return nil
 	})
 	return err
+}
+
+// change bounds one change of the record after mountStage gave up the kubelet's
+// deadline, so that a stalled API server does not hold the volume lock forever.
+func (d *Driver) change(ctx context.Context, id string, fn func(*Volume) error) (*Volume, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return d.store.Change(ctx, id, fn)
 }
 
 // readOnly returns the one mode for the format, the check and the mount. One mount
@@ -200,7 +208,7 @@ func (d *Driver) stageFS(
 	if _, err := mount.NewResizeFs(d.mount.Exec).Resize(mapper(vol.Name), path); err != nil {
 		return err
 	}
-	_, err = d.store.Change(ctx, vol.Name, func(v *Volume) error {
+	_, err = d.change(ctx, vol.Name, func(v *Volume) error {
 		v.Status.FSInit = "ready"
 		return nil
 	})

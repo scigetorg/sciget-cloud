@@ -1,6 +1,6 @@
 // Modified by SciGet Contributors from upstream commit c0b3e12c: stageFS takes a
-// permit and the mode. TestConcurrentFirstUse in format_test.go replaces the "concurrent format"
-// case, because the record now changes before luksFormat.
+// permit and the mode. TestConcurrentFirstUse in format_test.go replaces the
+// "concurrent format" case, because the record now changes before luksFormat.
 
 package driver
 

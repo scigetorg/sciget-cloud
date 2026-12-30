@@ -51,7 +51,7 @@ func (d *Driver) authorizeFormat(
 	if err := checkEmpty(vol, device); err != nil {
 		return nil, err
 	}
-	_, err := d.store.Change(ctx, vol.Name, func(v *Volume) error {
+	_, err := d.change(ctx, vol.Name, func(v *Volume) error {
 		if v.Status.Init != "" || v.Status.FSInit != "" {
 			return status.Error(codes.Aborted, "initialization state changed")
 		}
