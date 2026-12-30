@@ -1,0 +1,250 @@
+# OMOP CDM v5.5 Advanced Offline ETL & CSIRO Queensland Synthea Staging
+
+This document records the technical spike results and operator procedures for:
+
+1. Staging a deterministic, referentially intact 1,000-patient sample of the
+   **CSIRO Queensland Synthea** dataset (`doi:10.25919/efcw-bm49`).
+2. Running the offline multi-table **OMOP CDM v5.5 `dbt` + `dqdbt`-style ETL**
+   module ([`examples/omop-vre/workshop-etl-advanced/`](../examples/omop-vre/workshop-etl-advanced/))
+   against pinned `dbt/1.12.8` (`dbt-duckdb 1.12.0`) and the read-only
+   `vocab.duckdb` produced by `etlAssetsJob`.
+
+---
+
+## 1. Technical Spike Findings
+
+### 1.1 CSIRO Queensland Synthea (`csiro:61499v1`, DOI `10.25919/efcw-bm49`)
+
+Inspected directly via the CSIRO Data Access Portal v2 API
+(`https://data.csiro.au/dap/ws/v2/collections/61499/data`) and S3 byte-range
+headers:
+
+- **Licence & attribution:** Publicly downloadable without authentication under
+  **Creative Commons Attribution 4.0 International Licence (`CC-BY-4.0`)**.
+  > Diouf, Ibrahima; O'Brien, Mitchell; Hassanzadeh, Hamed; Truran, Donna;
+  > Ngo, Hoa; Raniga, Parnesh; Bauer, Denis; Hansen, David; Khanna, Sankalp;
+  > Reguant Comellas, Roc; Lawley, Michael; & Grimes, John (2024): Australian
+  > synthetic healthcare data with Synthea. v1. CSIRO. Data Collection.
+  > https://doi.org/10.25919/efcw-bm49
+- **Archive layout (2,010 files, 70.20 GiB total):** The collection contains
+  **three distinct subsets**—operators must select only `csv/`:
+  - `csv/` (**17 files, 15.51 GiB**, dated `2024-02-15`): **117,258 synthetic
+    Queensland patients** (Queensland cities/postcodes/LGAs, Queensland
+    hospitals such as Alpha/Atherton/Augathella Hospital, `Medicare` and
+    `NO_INSURANCE` payers).
+  - `300k/fhir/` (**20 `.ndjson.gz` files + 1 metadata JSON, ~51.5 GiB**):
+    **Massachusetts** cohort (`"state": "Massachusetts"`, `patientCount: 342876`,
+    Synthea `v3.1.0-496-g055bdcfee`)—**not Queensland**. Never stage as
+    Queensland data.
+  - `fhir/` (**1,972 individual patient FHIR JSON bundles, ~3.2 GiB**):
+    Queensland Synthea `master-branch-latest` bundles.
+- **CSV schema & omitted tables:**
+  - `csv/` uses Synthea v3.x tabular columns: `patients.csv` has 26 columns (no
+    `FIPS`), `conditions.csv` has 6 columns (no `SYSTEM`), and `procedures.csv`
+    has 9 columns (no `SYSTEM`). By contrast, Synthea 4.0.0 (`synthea-100/csv`)
+    adds `FIPS` and `SYSTEM`.
+  - **`csv/observations.csv` and `csv/claims_transactions.csv` are absent
+    upstream** in `csiro:61499v1`.
+  - `csv/sample.csv` (1,488 bytes) is a 10-row R preview file with an unnamed
+    row-index column and is ignored.
+- **Clinical code systems:** Despite Australian demographics, geography,
+  hospitals, and payers, the clinical codes in `csv/` are **standard
+  international Synthea vocabularies**—**not** SNOMED CT-AU or AMT:
+  - `conditions.csv`, `procedures.csv`, `allergies.csv`: **SNOMED CT**
+    (e.g., `65363002` Otitis media, `430193006` Medication Reconciliation).
+  - `medications.csv`: **RxNorm** (e.g., `198405` Ibuprofen 100 MG Oral Tablet,
+    `313782` Acetaminophen 325 MG Oral Tablet).
+  - `immunizations.csv`: **CVX** (e.g., `08` Hep B, `49` Hib).
+  Standard Athena `SNOMED`, `RxNorm`, and `CVX` vocabularies map this cohort
+  directly without Australian extension vocabularies.
+- **Checksums:** CSIRO DAP publishes immutable `dap_id`, `fileSize`, S3
+  `x-amz-version-id`, and S3 `ETag` (multipart for files >16 MiB), but does not
+  publish SHA-256 digests. [`scripts/omop/stage_csiro_synthea.py`](../scripts/omop/stage_csiro_synthea.py)
+  pins all DAP IDs, byte sizes, S3 version IDs, and ETags, embeds verified
+  SHA-256 digests for small reference CSVs (`payers.csv`, `organizations.csv`,
+  `providers.csv`), enforces hard download byte caps, and fails closed on
+  remote downloads unless SHA-256 pins are supplied via `--checksums-file` (or
+  explicitly captured via `--bootstrap-checksums-out`).
+
+### 1.2 Upstream `OHDSI/dbt-synthea` + `dqdbt` Compatibility
+
+Inspected `https://github.com/OHDSI/dbt-synthea` (`main`) against our pinned
+container `ghcr.io/neurodesk/dbt:1.12.8` (`dbt-core 1.12.8`,
+`dbt-duckdb 1.12.0`, `duckdb 2.0.1`). Upstream `OHDSI/dbt-synthea` is **not
+compatible as-is** for five empirically verified reasons:
+
+1. **OMOP CDM version mismatch:** `models/omop/cdm_source.sql` hardcodes
+   `'5.4' AS cdm_version` and `generate_dbt_yaml.py` supports only CDM v5.3 and
+   v5.4. SciGet OMOP VRE targets **OMOP CDM v5.5**.
+2. **Synthea version & table requirements:** Upstream `README.md` explicitly
+   states *"This project currently only supports Synthea v3.0.0"* and requires
+   all **18** Synthea CSVs—including `observations.csv` and
+   `claims_transactions.csv`, which are absent from CSIRO `csiro:61499v1`. It
+   also does not account for Synthea 4.0.0 schema additions (`FIPS`, `SYSTEM`).
+3. **Runtime & transitive dbt package constraints:** Upstream pins
+   `dbt-core==1.11.11`, `dbt-duckdb==1.10.1`, `duckdb==1.1.1` and requires
+   three external dbt Hub packages (`dbt-labs/dbt_utils 1.3.0`,
+   `metaplane/dbt_expectations 0.10.8`, `godatadriven/dbt_date 0.13.0`) fetched
+   online via `dbt deps`, which is blocked under `egressLockdown`.
+4. **Starter vocabulary `INNER JOIN` drops:** Upstream `condition_occurrence.sql`
+   and `int__drug_medications.sql` use `INNER JOIN int__source_to_standard_vocab_map`,
+   silently dropping ~99–100% of rows when run against the 445-concept starter
+   vocabulary and immediately failing `person_completeness` (95%) and
+   `concept_record_completeness` (5%).
+5. **Single-DuckDB seed model:** Upstream seeds Synthea and vocabulary CSVs
+   into one database via `dbt seed` (`seed_source: true`) instead of reading
+   external `SYNTHEA_CSV` files and attaching a shared read-only `vocab.duckdb`.
+
+**Decision:** Rather than patching or shipping a broken vendored copy of
+`OHDSI/dbt-synthea`, [`examples/omop-vre/workshop-etl-advanced/`](../examples/omop-vre/workshop-etl-advanced/)
+implements a clean, self-contained, zero-package, 100%-offline **OMOP CDM v5.5**
+dbt project following the same `staging -> intermediate -> omop` architecture
+and `dqdbt` quality test taxonomy. It works identically on both Synthea 4.0.0
+(`synthea-100/csv`) and the CSIRO Queensland 1,000-patient sample
+(`csiro-qld-1000/csv`).
+
+### 1.3 Starter Vocabulary Compatibility (`etlAssetsJob`)
+
+Inspected [`charts/omop/templates/etl-assets-job.yaml`](../charts/omop/templates/etl-assets-job.yaml)
+against the 9 starter Athena CSVs staged on `/export/vocabularies`:
+
+- **Required 9 Athena TSVs:** `CONCEPT.csv`, `VOCABULARY.csv`, `DOMAIN.csv`,
+  `CONCEPT_CLASS.csv`, `CONCEPT_RELATIONSHIP.csv`, `RELATIONSHIP.csv`,
+  `CONCEPT_SYNONYM.csv`, `CONCEPT_ANCESTOR.csv`, `DRUG_STRENGTH.csv` (plus 4
+  optional CDM v5.5 / mapping TSVs: `SOURCE_TO_CONCEPT_MAP.csv`,
+  `PACK_CONTENT.csv`, `CONCEPT_METADATA.csv`, `CONCEPT_RELATIONSHIP_METADATA.csv`).
+- **Type safety:** `build_vocab_duckdb.R` supplies explicit OMOP CDM v5.5
+  `types = {...}`, `delim = '\t'`, `quote = ''`, `nullstr = ''`, and
+  `dateformat = '%Y%m%d'`, so header-only optional/starter files and
+  leading-zero `concept_code` strings load cleanly without DuckDB auto-detect
+  drift. It runs `CHECKPOINT`, rejects leftover `.wal` files, smoke-tests
+  `read_only = TRUE`, enforces `0:0` / `0444`, and publishes atomically to
+  `/export/etl-source/vocab.duckdb`.
+- **DuckDB read-only attachment compatibility:** `etlAssetsJob` builds
+  `vocab.duckdb` using `images.ohdsihades` (R `duckdb` >= 1.0 storage format),
+  which `dbt/1.12.8` (`duckdb 2.0.1`) attaches safely with `read_only: true` in
+  `profiles.yml`. The `0444` file mode and `READ_ONLY` attach guarantee learner
+  sessions can never mutate or upgrade the shared `vocab.duckdb`.
+- **High unmapped concept rate caveat on starter vocabularies:** The starter
+  GiBleed vocabulary staged on `/export/vocabularies` has only **445 concepts**
+  and **3 `Maps to` rows** (missing most SNOMED CT and RxNorm clinical codes as
+  well as standard record type concepts). Accordingly:
+  - `condition_occurrence` and `drug_exposure` use `LEFT JOIN` to
+    `vocab.duckdb`, preserving every clinical row with `concept_id = 0` when
+    unmapped (never silently dropping rows).
+  - `etl_mapping_coverage` and `etl_unmapped_concepts` report exact mapped vs.
+    unmapped rates and top unmapped codes.
+  - `concept_record_completeness` runs at `severity: warn` by default so
+    starter-vocab runs succeed while surfacing unmapped rates clearly. Once
+    full approved Athena vocabularies are loaded and `etlAssetsJob` is rerun
+    (bumping `etlAssetsJob.revision`), learners and instructors can enforce
+    hard completeness errors with
+    `--vars '{"strict_vocab_completeness": true}'`.
+
+---
+
+## 2. Staging the CSIRO Queensland 1,000-Patient Sample
+
+Never commit bulk CSV datasets to git. Run [`scripts/omop/stage_csiro_synthea.py`](../scripts/omop/stage_csiro_synthea.py)
+on an operator host with outbound HTTPS access to `data.csiro.au` and
+`s3.data.csiro.au`.
+
+### Step 1 — Audited first-time checksum capture (remote download)
+
+The core 7 clinical/reference CSVs (`patients`, `organizations`, `providers`,
+`payers`, `encounters`, `conditions`, `medications`) total ~4.57 GiB (within
+the default 5.0 GiB `--max-total-bytes` cap):
+
+```sh
+python3 scripts/omop/stage_csiro_synthea.py \
+  --download-dir /tmp/csiro-qld-raw \
+  --bootstrap-checksums-out /tmp/csiro-qld-checksums.json \
+  --output-dir /tmp/csiro-qld-1000 \
+  --sample-size 1000 \
+  --read-only
+```
+
+Review `/tmp/csiro-qld-checksums.json` and store it in your operator records.
+Subsequent remote runs use `--checksums-file /tmp/csiro-qld-checksums.json`
+(failing closed if any SHA-256, DAP file ID, byte size, S3 version ID, or S3
+ETag drifts). Offline re-sampling from an existing local copy uses
+`--source-dir`:
+
+```sh
+python3 scripts/omop/stage_csiro_synthea.py \
+  --source-dir /tmp/csiro-qld-raw \
+  --checksums-file /tmp/csiro-qld-checksums.json \
+  --output-dir /tmp/csiro-qld-1000 \
+  --sample-size 1000 \
+  --overwrite \
+  --read-only
+```
+
+### Step 2 — What the staging script guarantees
+
+- **Deterministic sorted-ID sampling (no RNG):** Sorts `patients.csv` by `Id`
+  ascending (UTF-8 lexicographical order) and selects the first 1,000 patients.
+- **Complete foreign-key verification:** Re-reads every written `csv/*.csv`
+  from disk and verifies unique sorted patient IDs, `providers.ORGANIZATION`,
+  `encounters.{PATIENT,ORGANIZATION,PROVIDER,PAYER}`, and same-patient
+  `ENCOUNTER` / `PATIENT` / `PAYER` FKs across all event tables.
+- **Governance & provenance artifacts:** Writes CC-BY 4.0 `ATTRIBUTION.md`
+  citing `https://doi.org/10.25919/efcw-bm49` and `manifest.json` stamped with
+  `"classification": "synthetic-and-open-only"`, per-file SHA-256 digests, and
+  row counts. Refuses symlinks in both source and output directories.
+
+### Step 3 — Atomic publish to shared NFS
+
+Publish `/tmp/csiro-qld-1000` into `omop-shared-nfs-data:/export/etl-source/csiro-qld-1000`
+using a sibling directory and in-place swap so the mounted `/export/etl-source`
+inode is preserved, every file is owned `0:0` with `a+rX,go-w`, and zero
+symlinks exist:
+
+```sh
+test -z "$(find /tmp/csiro-qld-1000 -type l)"
+rsync -a --no-links /tmp/csiro-qld-1000/ /export/etl-source/.csiro-qld-1000.new/
+chown -R 0:0 /export/etl-source/.csiro-qld-1000.new
+chmod -R a+rX,go-w /export/etl-source/.csiro-qld-1000.new
+mkdir -p /export/etl-source/csiro-qld-1000
+rm -rf /export/etl-source/.csiro-qld-1000.prev
+mv /export/etl-source/csiro-qld-1000 /export/etl-source/.csiro-qld-1000.prev
+mv /export/etl-source/.csiro-qld-1000.new /export/etl-source/csiro-qld-1000
+rm -rf /export/etl-source/.csiro-qld-1000.prev
+```
+
+---
+
+## 3. Staging & Verifying `workshop-etl-advanced`
+
+1. Stage [`examples/omop-vre/workshop-etl-advanced`](../examples/omop-vre/workshop-etl-advanced)
+   to `/export/etl-source/workshop-etl-advanced` (excluding `target/`, `logs/`,
+   and `*.duckdb*`) with `0:0`, `a+rX,go-w`, LF line endings, and zero symlinks.
+2. Confirm `/export/etl-source/vocab.duckdb` exists (built by `etlAssetsJob`).
+3. Sign in as an ordinary OMOP desktop trainee and verify in a terminal:
+
+```sh
+mkdir ~/omop-etl-advanced &&
+cp -r /data/omop/etl-source/workshop-etl-advanced/. ~/omop-etl-advanced/ &&
+chmod -R u+rwX,go-rwx ~/omop-etl-advanced &&
+cd ~/omop-etl-advanced
+
+module load dbt/1.12.8
+python3 workshop.py dbt build
+python3 workshop.py check
+```
+
+Expected verification outcomes:
+
+- Direct `dbt build --profiles-dir .` fails closed with
+  `SYNTHEA_CSV did not reach dbt` (or missing `OMOP_VOCAB_DUCKDB`).
+- `python3 workshop.py dbt build` builds all 6 OMOP CDM v5.5 tables (`person`,
+  `observation_period`, `visit_occurrence`, `condition_occurrence`,
+  `drug_exposure`, `cdm_source`) and both reporting tables
+  (`etl_mapping_coverage`, `etl_unmapped_concepts`) offline into
+  `workshop_etl_advanced.duckdb` while attaching `vocab.duckdb` read-only.
+- `python3 workshop.py check` passes baseline, catches deliberate temporal
+  defects (`visit_dates` and `condition_dates`), passes after restoring clean
+  data, and leaves `workshop_etl_advanced.duckdb` and source CSVs untouched.
+- Switching `export SYNTHEA_CSV=/data/omop/etl-source/csiro-qld-1000/csv` and
+  rerunning `python3 workshop.py dbt build` succeeds identically against the
+  Queensland 1,000-patient cohort.

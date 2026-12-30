@@ -1,0 +1,342 @@
+version: 2
+
+models:
+  - name: person
+    description: OMOP CDM v5.5 person table derived from Synthea patients.csv.
+    data_tests:
+      - expect_columns_present:
+          arguments:
+            required_columns:
+              - person_id
+              - gender_concept_id
+              - year_of_birth
+              - month_of_birth
+              - day_of_birth
+              - birth_datetime
+              - race_concept_id
+              - ethnicity_concept_id
+              - location_id
+              - provider_id
+              - care_site_id
+              - person_source_value
+              - gender_source_value
+              - gender_source_concept_id
+              - race_source_value
+              - race_source_concept_id
+              - ethnicity_source_value
+              - ethnicity_source_concept_id
+    columns:
+      - name: person_id
+        data_tests:
+          - unique
+          - not_null
+          - expect_column_types:
+              arguments:
+                allowed_types: ["BIGINT", "INTEGER"]
+      - name: gender_concept_id
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [0, 8507, 8532]
+                quote: false
+          - standard_valid_concept:
+              arguments:
+                domain_id: Gender
+              config:
+                severity: "{{ 'error' if var('strict_vocab_completeness', false) else 'warn' }}"
+      - name: year_of_birth
+        data_tests:
+          - not_null
+          - expect_column_types:
+              arguments:
+                allowed_types: ["INTEGER", "BIGINT"]
+      - name: race_concept_id
+        data_tests: [not_null]
+      - name: ethnicity_concept_id
+        data_tests: [not_null]
+
+  - name: observation_period
+    description: OMOP CDM v5.5 observation_period spanning each person's recorded clinical events.
+    data_tests:
+      - expect_columns_present:
+          arguments:
+            required_columns:
+              - observation_period_id
+              - person_id
+              - observation_period_start_date
+              - observation_period_end_date
+              - period_type_concept_id
+      - person_completeness:
+          arguments:
+            threshold: "{{ var('person_completeness_threshold', 5) }}"
+    columns:
+      - name: observation_period_id
+        data_tests:
+          - unique
+          - not_null
+          - expect_column_types:
+              arguments:
+                allowed_types: ["BIGINT", "INTEGER"]
+      - name: person_id
+        data_tests:
+          - unique
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('person')
+                field: person_id
+      - name: observation_period_start_date
+        data_tests:
+          - not_null
+          - expect_column_types:
+              arguments:
+                allowed_types: ["DATE"]
+      - name: observation_period_end_date
+        data_tests:
+          - not_null
+          - expect_column_types:
+              arguments:
+                allowed_types: ["DATE"]
+      - name: period_type_concept_id
+        data_tests: [not_null]
+
+  - name: visit_occurrence
+    description: OMOP CDM v5.5 visit_occurrence table derived from Synthea encounters.csv.
+    data_tests:
+      - expect_columns_present:
+          arguments:
+            required_columns:
+              - visit_occurrence_id
+              - person_id
+              - visit_concept_id
+              - visit_start_date
+              - visit_start_datetime
+              - visit_end_date
+              - visit_end_datetime
+              - visit_type_concept_id
+              - provider_id
+              - care_site_id
+              - visit_source_value
+              - visit_source_concept_id
+              - admitted_from_concept_id
+              - admitted_from_source_value
+              - discharged_to_concept_id
+              - discharged_to_source_value
+              - preceding_visit_occurrence_id
+      - person_completeness:
+          arguments:
+            threshold: "{{ var('person_completeness_threshold', 5) }}"
+    columns:
+      - name: visit_occurrence_id
+        data_tests:
+          - unique
+          - not_null
+          - expect_column_types:
+              arguments:
+                allowed_types: ["BIGINT", "INTEGER"]
+      - name: person_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('person')
+                field: person_id
+      - name: visit_concept_id
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [0, 262, 9201, 9202, 9203]
+                quote: false
+          - standard_valid_concept:
+              arguments:
+                domain_id: Visit
+              config:
+                severity: "{{ 'error' if var('strict_vocab_completeness', false) else 'warn' }}"
+      - name: visit_start_date
+        data_tests:
+          - not_null
+          - expect_column_types:
+              arguments:
+                allowed_types: ["DATE"]
+      - name: visit_end_date
+        data_tests:
+          - not_null
+          - expect_column_types:
+              arguments:
+                allowed_types: ["DATE"]
+      - name: visit_type_concept_id
+        data_tests: [not_null]
+
+  - name: condition_occurrence
+    description: OMOP CDM v5.5 condition_occurrence table derived from Synthea conditions.csv and vocab.duckdb.
+    data_tests:
+      - expect_columns_present:
+          arguments:
+            required_columns:
+              - condition_occurrence_id
+              - person_id
+              - condition_concept_id
+              - condition_start_date
+              - condition_start_datetime
+              - condition_end_date
+              - condition_end_datetime
+              - condition_type_concept_id
+              - condition_status_concept_id
+              - stop_reason
+              - provider_id
+              - visit_occurrence_id
+              - visit_detail_id
+              - condition_source_value
+              - condition_source_concept_id
+              - condition_status_source_value
+    columns:
+      - name: condition_occurrence_id
+        data_tests:
+          - unique
+          - not_null
+          - expect_column_types:
+              arguments:
+                allowed_types: ["BIGINT", "INTEGER"]
+      - name: person_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('person')
+                field: person_id
+      - name: visit_occurrence_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('visit_occurrence')
+                field: visit_occurrence_id
+      - name: condition_concept_id
+        data_tests:
+          - not_null
+          - expect_column_types:
+              arguments:
+                allowed_types: ["INTEGER", "BIGINT"]
+          - standard_valid_concept:
+              arguments:
+                domain_id: Condition
+          - concept_record_completeness:
+              arguments:
+                threshold: "{{ var('concept_completeness_threshold', 5) }}"
+              config:
+                severity: "{{ 'error' if var('strict_vocab_completeness', false) else 'warn' }}"
+      - name: condition_start_date
+        data_tests:
+          - not_null
+          - expect_column_types:
+              arguments:
+                allowed_types: ["DATE"]
+      - name: condition_type_concept_id
+        data_tests: [not_null]
+
+  - name: drug_exposure
+    description: OMOP CDM v5.5 drug_exposure table derived from Synthea medications.csv and vocab.duckdb.
+    data_tests:
+      - expect_columns_present:
+          arguments:
+            required_columns:
+              - drug_exposure_id
+              - person_id
+              - drug_concept_id
+              - drug_exposure_start_date
+              - drug_exposure_start_datetime
+              - drug_exposure_end_date
+              - drug_exposure_end_datetime
+              - verbatim_end_date
+              - drug_type_concept_id
+              - stop_reason
+              - refills
+              - quantity
+              - days_supply
+              - sig
+              - route_concept_id
+              - lot_number
+              - provider_id
+              - visit_occurrence_id
+              - visit_detail_id
+              - drug_source_value
+              - drug_source_concept_id
+              - route_source_value
+              - dose_unit_source_value
+    columns:
+      - name: drug_exposure_id
+        data_tests:
+          - unique
+          - not_null
+          - expect_column_types:
+              arguments:
+                allowed_types: ["BIGINT", "INTEGER"]
+      - name: person_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('person')
+                field: person_id
+      - name: visit_occurrence_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('visit_occurrence')
+                field: visit_occurrence_id
+      - name: drug_concept_id
+        data_tests:
+          - not_null
+          - expect_column_types:
+              arguments:
+                allowed_types: ["INTEGER", "BIGINT"]
+          - standard_valid_concept:
+              arguments:
+                domain_id: Drug
+          - concept_record_completeness:
+              arguments:
+                threshold: "{{ var('concept_completeness_threshold', 5) }}"
+              config:
+                severity: "{{ 'error' if var('strict_vocab_completeness', false) else 'warn' }}"
+      - name: drug_exposure_start_date
+        data_tests:
+          - not_null
+          - expect_column_types:
+              arguments:
+                allowed_types: ["DATE"]
+      - name: drug_exposure_end_date
+        data_tests:
+          - not_null
+          - expect_column_types:
+              arguments:
+                allowed_types: ["DATE"]
+      - name: drug_type_concept_id
+        data_tests: [not_null]
+
+  - name: cdm_source
+    description: OMOP CDM v5.5 provenance row recording ETL and attached vocabulary versions.
+    data_tests:
+      - expect_columns_present:
+          arguments:
+            required_columns:
+              - cdm_source_name
+              - cdm_source_abbreviation
+              - cdm_holder
+              - source_description
+              - source_documentation_reference
+              - cdm_etl_reference
+              - source_release_date
+              - cdm_release_date
+              - cdm_version
+              - cdm_version_concept_id
+              - vocabulary_version
+    columns:
+      - name: cdm_source_name
+        data_tests: [not_null]
+      - name: cdm_version
+        data_tests: [not_null]
+      - name: cdm_version_concept_id
+        data_tests: [not_null]
+      - name: vocabulary_version
+        data_tests: [not_null]
