@@ -1,3 +1,4 @@
+# Modified by SciGet Contributors from upstream commit c0b3e12c: priority class.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -42,6 +43,7 @@ spec:
             - --helper-cpu={{ .Values.helper.cpu }}
             - {{ printf "--helper-tolerations=%s" (toJson .Values.tolerations) | quote }}
             - --helper-memory={{ .Values.helper.memory }}
+            - --helper-priority-class={{ .Values.helper.priorityClassName }}
             - --pull-secret={{ .Values.imagePullSecret }}
           resources:
             {{- toYaml .Values.controller.resources | nindent 12 }}

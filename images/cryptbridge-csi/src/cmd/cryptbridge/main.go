@@ -55,6 +55,8 @@ func start(ctx context.Context, args []string) error {
 	flags.StringVar(&cfg.PullSecret, "pull-secret", "", "helper image pull Secret")
 	flags.Func("unverified-driver", "backing CSI driver whose volumes need no identity check; repeatable",
 		func(name string) error { cfg.Unverified = append(cfg.Unverified, name); return nil })
+	flags.StringVar(&cfg.HelperPriority, "helper-priority-class", "", "helper priority class")
+	flags.Int64Var(&cfg.MaxVolumes, "max-volumes", 0, "volumes per node that the scheduler may place, 0 for no limit")
 	flags.StringVar(&kubeconfig, "kubeconfig", "", "kubeconfig for local testing")
 	flags.StringVar(&export.Volume, "id", "", "volume ID")
 	flags.StringVar(&export.VolumeUID, "volume-uid", "", "volume record UID")
@@ -91,6 +93,9 @@ func start(ctx context.Context, args []string) error {
 	}
 	if mode == "controller" && cfg.Image == "" {
 		return fmt.Errorf("--image is required for controller mode")
+	}
+	if cfg.MaxVolumes < 0 {
+		return fmt.Errorf("--max-volumes must not be negative")
 	}
 	if mode == "node" && cfg.Node == "" {
 		return fmt.Errorf("--node is required for node mode")

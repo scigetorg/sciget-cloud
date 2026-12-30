@@ -5,6 +5,7 @@
 Dockerfile
 charts/cryptbridge-csi/crds/cryptvolumes.yaml
 charts/cryptbridge-csi/templates/admission.yaml
+charts/cryptbridge-csi/templates/controller.yaml
 charts/cryptbridge-csi/templates/node.yaml
 charts/cryptbridge-csi/templates/rbac.yaml
 charts/cryptbridge-csi/values.yaml
@@ -16,6 +17,9 @@ internal/driver/controller_test.go
 internal/driver/device.go
 internal/driver/driver.go
 internal/driver/format_test.go
+internal/driver/helper_loss.go
+internal/driver/helper_loss_test.go
+internal/driver/helper_pod.go
 internal/driver/identity.go
 internal/driver/identity_test.go
 internal/driver/node.go

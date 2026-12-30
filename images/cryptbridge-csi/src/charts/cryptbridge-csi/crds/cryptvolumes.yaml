@@ -69,7 +69,7 @@ spec:
                 node: {type: string}
                 epoch: {type: integer, format: int64}
                 helperUID: {type: string}
-                stage: {type: string, enum: [staging, staged]}
+                stage: {type: string, enum: [staging, staged, failed]}
                 path: {type: string}
                 init: {type: string, maxLength: 7, enum: [started, ready]}
                 fsInit: {type: string, maxLength: 7, enum: [started, ready]}

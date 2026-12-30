@@ -4,8 +4,8 @@ Our own build of [CryptBridge CSI](https://github.com/cryptbridge-csi/cryptbridg
 the base for encrypting the TRE volumes. [The proposal](../../docs/tre-volume-encryption.md)
 explains why, and lists the six patches it needs.
 
-**Do not deploy this image yet.** It has patches 1 to 4 and the driver part of 6
-only, and is not fit for confidential data without the others.
+**Do not deploy this image yet.** It has patches 1 to 5 and the driver part of 6,
+but nobody has tested it on Magnum and Cinder. The proposal lists the required tests.
 
 | Path | Origin |
 | --- | --- |
@@ -194,6 +194,58 @@ kubectl -n <namespace> delete cryptvolume <volume ID>
 The documents in `src/docs/` describe upstream. Where they differ, this file is
 right. For example, `kubectl edit cryptvolume` needs `--subresource=status` to
 change the status.
+
+## When the helper pod is lost
+
+One helper pod per attached volume keeps the backing disk on the node. If it goes
+away while the volume is open, the disk can be detached under the running pods.
+
+To make a loss less likely:
+
+- The helper has the priority class `system-node-critical`. The kubelet does not
+  evict it when the node runs out of memory or disk, and no other pod preempts it.
+- Only the controller deletes a helper pod. The admission policy refuses everybody
+  else, including an administrator. Its PodDisruptionBudget blocks evictions, so
+  `kubectl drain` waits until the volume is detached.
+- A node reports `node.maxVolumes` (16) to the scheduler. This limit does not know
+  about volumes that pods use directly from the backing driver. Leave room for them.
+
+If it is lost anyway, the node plugin notices within about 10 seconds and replaces the
+encrypted device by one that fails every read and write. The same happens if the record
+assigns the volume to another node. Writes that were not yet synced are lost. The
+plugin sets `status.stage` to `failed` and logs `stopped all I/O of a volume`. Alert on
+both. An unreachable API server is not a loss, because then the node cannot know.
+
+**To recover**, delete all pods that use the volume. The node then closes it, the
+controller detaches it, and the next pod gets a new helper. Data that was synced
+before the loss is still there.
+
+**To delete a helper pod by hand**, first stop the pods that use the volume, or fence
+the node if it is unreachable. Then confirm with the UID of the pod:
+
+```bash
+uid=$(kubectl -n <namespace> get pod <helper pod> -o jsonpath='{.metadata.uid}')
+kubectl -n <namespace> annotate pod <helper pod> cryptbridge.csi.local/allow-delete="$uid"
+kubectl -n <namespace> delete pod <helper pod>
+```
+
+After a node loss, follow `src/docs/recovery.md`. Its step 4 needs this command:
+
+```bash
+kubectl -n <namespace> patch cryptvolume <volume ID> --subresource=status \
+  --type=merge -p '{"status":{"stage":null,"path":null}}'
+```
+
+### What stays open
+
+- **Up to about 10 seconds of writes** can go to a disk that is on its way out.
+- **A node without the API server keeps writing.** If you detach its volumes by force,
+  fence it first. Kubernetes cannot do this for you.
+- The confirmation stops accidents. Somebody who may change pods in the driver
+  namespace can set it, or can break a helper pod in another way.
+- The kubelet can still lose the helper in a crash, and root on the node can kill it.
+- Deleting the driver namespace gets stuck while helper pods or backing PVCs exist.
+  Kubernetes needs the same confirmation for them.
 
 ## Change the source
 

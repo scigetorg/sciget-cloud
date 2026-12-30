@@ -20,6 +20,10 @@ controller:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {memory: 512Mi}
 node:
+  # Volumes that the scheduler may place on one node. Each uses one attachment of the
+  # backing driver, so stay below the limit of that driver in the CSINode, minus the
+  # volumes that other pods on the node use directly. 0 reports no limit.
+  maxVolumes: 16
   resources:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {memory: 768Mi}
@@ -36,6 +40,9 @@ tolerations:
 helper:
   cpu: 100m
   memory: 64Mi
+  # The kubelet does not evict a pod of this class when the node runs out of memory or
+  # disk, and nothing preempts it.
+  priorityClassName: system-node-critical
 # The node opens or formats a backing device only if the kernel reports that it is the
 # recorded volume. It knows how for cinder.csi.openstack.org and hostpath.csi.k8s.io.
 # Any other backing driver is refused unless its CSI name is in this list, which

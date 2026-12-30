@@ -15,7 +15,7 @@ if [ "$actual" != "$VERSION" ]; then
 fi
 
 docker run --rm --network=none --entrypoint sh "$IMAGE" -ec '
-  for tool in cryptsetup blockdev blkid mount umount \
+  for tool in cryptsetup dmsetup blockdev blkid mount umount \
       fsck mkfs.ext4 resize2fs mkfs.xfs xfs_growfs; do
     command -v "$tool" >/dev/null || { echo "ERROR: $tool is missing" >&2; exit 1; }
   done

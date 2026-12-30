@@ -1,4 +1,5 @@
-// Modified by SciGet Contributors from upstream commit c0b3e12c: more settings.
+// Modified by SciGet Contributors from upstream commit c0b3e12c: more settings,
+// and the node watches the helper pods.
 
 package driver
 
@@ -38,6 +39,9 @@ type Config struct {
 	PullSecret   string
 	Tolerations  []core.Toleration
 	Unverified   []string
+	MaxVolumes   int64
+
+	HelperPriority string
 }
 
 type Driver struct {
@@ -117,6 +121,7 @@ func (d *Driver) Serve(ctx context.Context, mode string) error {
 	}
 	if mode == "node" {
 		csi.RegisterNodeServer(server, d)
+		go d.watchHelpers(ctx)
 	}
 	go func() { <-ctx.Done(); server.Stop() }()
 	slog.Info("CSI server listening", "mode", mode, "endpoint", path, "version", Version)

@@ -1,5 +1,6 @@
 // Modified by SciGet Contributors from upstream commit c0b3e12c: the deletion intent is in
-// the spec, and the backing device must be the recorded volume.
+// the spec, and the backing device must be the recorded volume. The node reports a
+// volume limit.
 
 package driver
 
@@ -187,7 +188,9 @@ func (d *Driver) NodeExpandVolume(
 }
 
 func (d *Driver) NodeGetInfo(context.Context, *csi.NodeGetInfoRequest) (*csi.NodeGetInfoResponse, error) {
-	return &csi.NodeGetInfoResponse{NodeId: d.cfg.Node, AccessibleTopology: nodeTopology(d.cfg.Node)}, nil
+	return &csi.NodeGetInfoResponse{
+		NodeId: d.cfg.Node, AccessibleTopology: nodeTopology(d.cfg.Node), MaxVolumesPerNode: d.cfg.MaxVolumes,
+	}, nil
 }
 
 func (d *Driver) NodeGetCapabilities(

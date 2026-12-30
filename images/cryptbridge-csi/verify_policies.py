@@ -69,9 +69,9 @@ def wait(label, check, seconds=60):
         time.sleep(0.5)
 
 
-def node_pod(node):
-    return {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": f"plugin-{node}", "namespace": NS},
-            "spec": {"nodeName": node, "serviceAccountName": "cryptbridge-node",
+def node_pod(node, name, account):
+    return {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": NS},
+            "spec": {"nodeName": node, "serviceAccountName": account,
                      "containers": [{"name": "c", "image": "none.invalid/none"}]}}
 
 
@@ -172,6 +172,19 @@ def run(cluster):
     uid = cluster.get("pvc", ID)["metadata"]["uid"]
     cluster.must("annotate", "--overwrite", "pvc", ID, f"{GROUP}/allow-delete={uid}")
     expect("a confirmed deletion passes", cluster.kubectl("delete", "pvc", ID, "--wait=false"))
+
+    helper = node_pod("node-a", "helper", "cryptbridge-helper")
+    keep, delete = "keeps an encrypted volume attached", ("delete", "pod", "helper", "--wait=false")
+    expect("controller creates a helper pod", cluster.kubectl("create", "-f", "-", user="controller", stdin=helper))
+    expect("nobody else deletes it", cluster.kubectl(*delete), keep)
+    expect("nobody else deletes it by force", cluster.kubectl(*delete, "--force"), keep)
+    expect("nobody else deletes it in bulk", cluster.kubectl("delete", "--raw", f"/api/v1/namespaces/{NS}/pods"), keep)
+    expect("controller deletes it", cluster.kubectl(*delete, user="controller"))
+    expect("a deletion that has begun can finish", cluster.kubectl(*delete, "--force"))
+    cluster.must("create", "-f", "-", user="controller", stdin=helper)
+    uid = cluster.get("pod", "helper")["metadata"]["uid"]
+    cluster.must("annotate", "pod", "helper", f"{GROUP}/allow-delete={uid}")
+    expect("a confirmed deletion of a helper passes", cluster.kubectl(*delete))
     return failed
 
 
@@ -211,7 +224,7 @@ def main():
             raise RuntimeError(f"chart: {apply.stderr[-1500:]}")
         for node in ("node-a", "node-b"):
             cluster.must("create", "-f", "-", stdin={"apiVersion": "v1", "kind": "Node", "metadata": {"name": node}})
-            cluster.must("create", "-f", "-", stdin=node_pod(node))
+            cluster.must("create", "-f", "-", stdin=node_pod(node, f"plugin-{node}", "cryptbridge-node"))
             cluster.login(node, "cryptbridge-node", f"plugin-{node}")
         cluster.login("node-unbound", "cryptbridge-node")
         cluster.login("controller", "cryptbridge-controller")
