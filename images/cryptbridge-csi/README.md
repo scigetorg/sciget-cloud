@@ -21,9 +21,10 @@ not fit for confidential data.
 images/cryptbridge-csi/verify_upstream.py
 ```
 
-The script fetches the commit from GitHub and compares every file by git blob ID
-and mode. It prints each missing, extra or differing file and fails. CI runs it
-on every pull request.
+The script fetches the commit from GitHub and compares every file at `HEAD` by
+git blob ID and mode. It prints each missing, extra or differing file and fails.
+It also fails if `src/` on disk is not what `HEAD` holds, so commit a change
+before you run it. CI runs it on every pull request.
 
 While `DEVIATIONS` is empty, you can check the same thing without the script.
 Both commands must print the same tree ID:
@@ -46,7 +47,8 @@ gh api repos/cryptbridge-csi/cryptbridge-csi/commits/c0b3e12c2359f05d762b8b29425
 `.github/workflows/cryptbridge-csi-image.yml` compares the source, runs `go vet`
 and `go test -race` in the build stage, builds the image and runs `smoke.sh`. It
 uses the upstream `src/Dockerfile`, which already pins both base images by
-digest. The Debian packages are not pinned to a version.
+digest. The Debian packages are not pinned to a version. The workflow runs on
+every pull request and every push to `main`, whichever files change.
 
 On `main` it also publishes
 `ghcr.io/scigetorg/sciget-cloud/cryptbridge-csi:<commit>`, prints the digest in
