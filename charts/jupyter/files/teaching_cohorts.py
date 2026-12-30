@@ -422,15 +422,17 @@ def _spawner_is_running_or_pending(spawner) -> bool:
 def _has_active_startup_poll(app, user, spawner=None) -> bool:
     """Return True if Hub's startup init_spawners() poll is still in flight.
 
-    Calling ``user.stop()`` concurrently with ``init_spawners()`` clears
-    ``spawner.server`` mid-poll and causes ``AttributeError`` in JupyterHub.
+    IMPORTANT: Never access ``user.spawn_pending`` or ``user.spawner`` properties
+    because real JupyterHub implicitly instantiates a fresh default ``""``
+    spawner in ``user.spawners`` when those properties are read. Inspect
+    ``user.spawners`` and ``user.__dict__`` directly instead (P1-2).
     """
     if getattr(app, "_teaching_cohorts_init_spawners_pending", False):
         return True
-    if user is not None and (
-        getattr(user, "spawn_pending", False) or getattr(user, "_spawn_pending", False)
-    ):
-        return True
+    if user is not None:
+        user_dict = getattr(user, "__dict__", {})
+        if user_dict.get("_spawn_pending", False):
+            return True
     if spawner is not None and (
         getattr(spawner, "_spawn_pending", False)
         or getattr(spawner, "pending", False)
@@ -438,8 +440,8 @@ def _has_active_startup_poll(app, user, spawner=None) -> bool:
     ):
         return True
     if user is not None:
-        for sp in list(getattr(user, "spawners", {}).values()):
-            if getattr(sp, "_init_pending", False):
+        for sp in list((getattr(user, "spawners", None) or {}).values()):
+            if getattr(sp, "_init_pending", False) or getattr(sp, "_spawn_pending", False):
                 return True
     return False
 
@@ -455,13 +457,13 @@ async def _stop_user_servers(
     """Stop all active/retried servers for *username* safely.
 
     - Defers calling ``user.stop()`` whenever a startup ``init_spawners()``
-      poll is still in flight (P2-1), returning the server in ``remaining`` so
-      periodic reconciliation stops it cleanly after ``init_spawners()`` ends.
+      poll is still in flight (P2-1).
     - Snapshots ``spawner.get_state()`` (and ``pod_name``) BEFORE calling
-      ``user.stop()`` so that if ``User.stop()`` clears KubeSpawner state and
-      pops the spawner on failure, every subsequent retry restores the original
-      ``pod_name`` via ``spawner.load_state(saved_state)`` before calling
-      ``spawner.stop(now=True)`` (P1-2).
+      ``user.stop()`` so retries restore the original ``pod_name`` via
+      ``spawner.load_state(saved_state)`` (P1-2).
+    - Whenever ``(username, server_name)`` is in ``failed_spawners``, ALWAYS
+      runs the cached ``(spawner, saved_state)`` retry FIRST (even if
+      ``user.spawners`` contains a freshly instantiated default spawner).
     """
     stopped: list[tuple[str, str]] = []
     remaining: set[str] = set()
@@ -477,14 +479,12 @@ async def _stop_user_servers(
     if user is None:
         return stopped, set(retry_servers)
 
-    live_spawners = dict(getattr(user, "spawners", {}) or {})
+    live_spawners = dict(getattr(user, "spawners", None) or {})
     target_servers: set[str] = set(retry_servers)
     for server_name, spawner in live_spawners.items():
         if _spawner_is_running_or_pending(spawner):
             target_servers.add(server_name)
 
-    # If init_spawners() is still pending/timed out, defer stop without calling
-    # user.stop() concurrently with the in-flight startup poll.
     if _has_active_startup_poll(app, user) and not target_servers:
         return stopped, {""}
 
@@ -492,26 +492,28 @@ async def _stop_user_servers(
         cached_entry = failed_spawners.get((username, server_name))
         cached_spawner, saved_state = (cached_entry if cached_entry is not None else (None, {}))
         live_spawner = live_spawners.get(server_name)
-        spawner = live_spawner or cached_spawner
+        spawner = cached_spawner or live_spawner
 
-        # P2-1: Never call user.stop() concurrently during pending init_spawners() poll.
-        if _has_active_startup_poll(app, user, spawner):
+        if _has_active_startup_poll(app, user, live_spawner or cached_spawner):
             if spawner is not None:
                 snap = saved_state or _snapshot_spawner_state(spawner)
                 failed_spawners[(username, server_name)] = (spawner, snap)
             remaining.add(server_name)
             continue
 
-        # P1-2: Snapshot KubeSpawner state BEFORE calling user.stop()/spawner.stop()
-        # because User.stop() calls KubeSpawner.clear_state() even when stop raises!
         if spawner is not None and not saved_state:
             saved_state = _snapshot_spawner_state(spawner)
 
         had_error = False
 
-        # Retry cached spawner (popped from user.spawners on an earlier failed stop):
-        # restore saved_state (including original pod_name) before stop(now=True).
-        if cached_spawner is not None and server_name not in live_spawners:
+        # P1-2: Whenever a popped/orphaned cached failed (spawner, saved_state)
+        # exists (i.e. cached_spawner is not the current live_spawner object),
+        # ALWAYS restore saved_state and retry cached_spawner.stop(now=True) FIRST
+        # even if a fresh default spawner was later placed in user.spawners!
+        # When cached_spawner IS the still-live spawner (e.g. deferred during
+        # init_spawners), fall through to live_spawner so user.stop() also cleans
+        # up JupyterHub proxy routes and DB state.
+        if cached_spawner is not None and cached_spawner is not live_spawner:
             _restore_spawner_state(cached_spawner, saved_state)
             if hasattr(cached_spawner, "stop") and callable(cached_spawner.stop):
                 try:
@@ -539,9 +541,29 @@ async def _stop_user_servers(
                             username,
                             server_name,
                         )
-
-        if not had_error:
-            if live_spawner is not None and saved_state:
+            # If the cached spawner stop succeeded AND a separate live spawner
+            # is also running, stop that live spawner as well.
+            if not had_error and live_spawner is not None and _spawner_is_running_or_pending(live_spawner):
+                if live_spawner is cached_spawner:
+                    _restore_spawner_state(live_spawner, saved_state)
+                try:
+                    result = user.stop(server_name)
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception:
+                    had_error = True
+                    failed_spawners[(username, server_name)] = (
+                        live_spawner,
+                        dict(saved_state or _snapshot_spawner_state(live_spawner)),
+                    )
+                    if log is not None:
+                        log.exception(
+                            "Failed to stop live server %r for revoked user %s (will retry)",
+                            server_name,
+                            username,
+                        )
+        elif live_spawner is not None:
+            if saved_state:
                 _restore_spawner_state(live_spawner, saved_state)
             try:
                 result = user.stop(server_name)
@@ -549,22 +571,83 @@ async def _stop_user_servers(
                     await result
             except Exception:
                 had_error = True
-                if spawner is not None:
-                    failed_spawners[(username, server_name)] = (spawner, dict(saved_state))
+                failed_spawners[(username, server_name)] = (live_spawner, dict(saved_state))
                 if log is not None:
                     log.exception(
                         "Failed to stop server %r for revoked cohort member %s (will retry)",
                         server_name,
                         username,
                     )
+        else:
+            # No cached or live spawner object available, but server_name was queued for retry.
+            if saved_state and hasattr(user, "spawners") and hasattr(user.spawners, "__getitem__"):
+                try:
+                    sp_for_retry = user.spawners[server_name]
+                except Exception:
+                    sp_for_retry = None
+                if sp_for_retry is not None:
+                    spawner = sp_for_retry
+                    _restore_spawner_state(sp_for_retry, saved_state)
+                    if hasattr(sp_for_retry, "stop") and callable(sp_for_retry.stop):
+                        try:
+                            res = sp_for_retry.stop(now=True)
+                            if inspect.isawaitable(res):
+                                await res
+                        except TypeError:
+                            try:
+                                res = sp_for_retry.stop()
+                                if inspect.isawaitable(res):
+                                    await res
+                            except Exception:
+                                had_error = True
+                                if log is not None:
+                                    log.exception(
+                                        "Retry restored spawner.stop() failed for %s/%r",
+                                        username,
+                                        server_name,
+                                    )
+                        except Exception:
+                            had_error = True
+                            if log is not None:
+                                log.exception(
+                                    "Retry restored spawner.stop(now=True) failed for %s/%r",
+                                    username,
+                                    server_name,
+                                )
+                else:
+                    try:
+                        result = user.stop(server_name)
+                        if inspect.isawaitable(result):
+                            await result
+                    except Exception:
+                        had_error = True
+                        if log is not None:
+                            log.exception(
+                                "Retry user.stop(%r) failed for revoked user %s (will retry)",
+                                server_name,
+                                username,
+                            )
+            else:
+                try:
+                    result = user.stop(server_name)
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception:
+                    had_error = True
+                    if log is not None:
+                        log.exception(
+                            "Retry user.stop(%r) failed for revoked user %s (will retry)",
+                            server_name,
+                            username,
+                        )
 
-        post_spawner = getattr(user, "spawners", {}).get(server_name)
+        post_spawner = (getattr(user, "spawners", None) or {}).get(server_name)
         still_running = (post_spawner is not None and _spawner_is_running_or_pending(post_spawner)) or (
-            spawner is not None and _spawner_is_running_or_pending(spawner)
+            cached_spawner is not None and _spawner_is_running_or_pending(cached_spawner)
         )
         if had_error or still_running:
             remaining.add(server_name)
-            if spawner is not None:
+            if spawner is not None or saved_state:
                 failed_spawners[(username, server_name)] = (spawner, dict(saved_state))
         else:
             failed_spawners.pop((username, server_name), None)
@@ -628,7 +711,7 @@ async def reconcile_cohort_groups(
     approval_store=None,
     pending_stop_users: set[str] | dict[str, set[str]] | None = None,
     failed_spawners: dict[tuple[str, str], tuple[object, dict]] | None = None,
-    revoked_blocked_users: set[str] | None = None,
+    revoked_blocked_users: dict[str, str] | set[str] | None = None,
 ) -> dict:
     """Reconcile managed cohort groups and roles in JupyterHub's database."""
     if orm_module is None:
@@ -638,8 +721,10 @@ async def reconcile_cohort_groups(
     log = getattr(app, "log", None)
     if failed_spawners is None:
         failed_spawners = {}
-    if revoked_blocked_users is None:
-        revoked_blocked_users = set()
+    if isinstance(revoked_blocked_users, dict):
+        rotated_blocked_cookies: dict[str, str] = revoked_blocked_users
+    else:
+        rotated_blocked_cookies = {}
 
     caller_pending_set = pending_stop_users if isinstance(pending_stop_users, set) else None
     if isinstance(pending_stop_users, dict):
@@ -848,13 +933,27 @@ async def reconcile_cohort_groups(
     if dirty:
         app.db.commit()
 
-    # 3. P1-3: Also revoke blocked/banned users whose group memberships were
-    # already stripped by Hub's init_blocked_users() before reconciliation ran!
+    # 3. P1-3a & P1-3b: Sweep EVERY blocked/banned orm.User in Hub's DB (even
+    # outside current cohort config and with 0 tokens/servers) so their
+    # cookie_id is rotated at startup / upon becoming blocked/banned, while
+    # tracking (username -> last_rotated_cookie_id) to avoid needless DB churn
+    # on subsequent periodic ticks!
     blocked_or_banned_targets: set[str] = set()
     for uname in sorted(excluded):
         has_live = _user_has_live_artifacts(app, uname, orm_module=orm_module)
-        in_cohort_cfg = uname in cohort_member_norms
-        if has_live or (in_cohort_cfg and uname not in revoked_blocked_users):
+        orm_user = None
+        users_map = getattr(app, "users", None)
+        if users_map is not None:
+            hub_u = users_map.get(uname)
+            if hub_u is not None:
+                orm_user = getattr(hub_u, "orm_user", None)
+        if orm_user is None and getattr(app, "db", None) is not None:
+            orm_user = orm_module.User.find(app.db, uname)
+        cur_cookie = getattr(orm_user, "cookie_id", None) if orm_user is not None else None
+        needs_cookie_rotation = orm_user is not None and (
+            uname not in rotated_blocked_cookies or rotated_blocked_cookies.get(uname) != cur_cookie
+        )
+        if has_live or needs_cookie_rotation:
             blocked_or_banned_targets.add(uname)
 
     users_to_revoke = removed_users | blocked_or_banned_targets
@@ -864,6 +963,13 @@ async def reconcile_cohort_groups(
         cred_res = _revoke_user_credentials(app, uname, orm_module=orm_module)
         if cred_res["cookie_rotated"] or cred_res["tokens_deleted"] or cred_res["codes_deleted"]:
             summary["revoked_credentials"].append(uname)
+        if uname in excluded:
+            orm_user = orm_module.User.find(app.db, uname) if getattr(app, "db", None) is not None else None
+            if orm_user is None and getattr(app, "users", None) is not None:
+                hub_u = app.users.get(uname)
+                orm_user = getattr(hub_u, "orm_user", None) if hub_u is not None else None
+            if orm_user is not None and hasattr(orm_user, "cookie_id"):
+                rotated_blocked_cookies[uname] = orm_user.cookie_id
 
     if stop_servers_on_revocation:
         users_to_stop = set(pending_map.keys()) | users_to_revoke
@@ -880,15 +986,10 @@ async def reconcile_cohort_groups(
                 pending_map[uname] = remaining
             else:
                 pending_map.pop(uname, None)
-                if uname in excluded:
-                    revoked_blocked_users.add(uname)
-    else:
-        for uname in blocked_or_banned_targets:
-            if uname in excluded:
-                revoked_blocked_users.add(uname)
 
-    # Clear tracking for users who are no longer blocked/banned.
-    revoked_blocked_users.intersection_update(excluded)
+    for stale_u in list(rotated_blocked_cookies.keys()):
+        if stale_u not in excluded:
+            rotated_blocked_cookies.pop(stale_u, None)
 
     if caller_pending_set is not None:
         caller_pending_set.clear()
@@ -1121,6 +1222,174 @@ def ensure_managed_cohort_groups(app, cohorts: list[dict], *, orm_module=None) -
         app.db.commit()
 
 
+def _users_have_pending_spawner_poll(app) -> bool:
+    """Inspect user.spawners directly without ever touching user.spawn_pending."""
+    for u in list((getattr(app, "users", None) or {}).values()):
+        user_dict = getattr(u, "__dict__", {})
+        if user_dict.get("_spawn_pending", False):
+            return True
+        for sp in list((getattr(u, "spawners", None) or {}).values()):
+            if getattr(sp, "_init_pending", False) or getattr(sp, "_spawn_pending", False):
+                return True
+    return False
+
+
+def _snapshot_blocked_orm_spawner_states(
+    app,
+    excluded: set[str],
+    *,
+    orm_module=None,
+) -> dict[tuple[str, str], dict]:
+    """Snapshot persisted orm_spawner.state for blocked/banned users BEFORE init_spawners()."""
+    if orm_module is None:
+        try:
+            from jupyterhub import orm as orm_module  # type: ignore
+        except ImportError:
+            return {}
+    db = getattr(app, "db", None)
+    if db is None:
+        return {}
+    snapshots: dict[tuple[str, str], dict] = {}
+    for uname in sorted(excluded):
+        orm_user = orm_module.User.find(db, uname)
+        if orm_user is None:
+            continue
+        orm_spawners = getattr(orm_user, "orm_spawners", None)
+        if isinstance(orm_spawners, dict):
+            spawner_iter = orm_spawners.items()
+        elif isinstance(orm_spawners, (list, tuple)):
+            spawner_iter = ((getattr(s, "name", ""), s) for s in orm_spawners)
+        else:
+            spawner_iter = ()
+        for srv_name, orm_sp in spawner_iter:
+            raw_state = getattr(orm_sp, "state", None)
+            if isinstance(raw_state, dict) and raw_state:
+                snapshots[(orm_user.name, str(srv_name or ""))] = copy.deepcopy(raw_state)
+    return snapshots
+
+
+async def run_init_spawners_with_blocked_snapshot(
+    app,
+    orig_init_spawners,
+    *,
+    approval_cfg: dict | None,
+    shared_state: dict,
+    orm_module=None,
+    approval_store=None,
+    args=(),
+    kwargs=None,
+):
+    """Wrap Hub init_spawners() to preserve blocked/banned KubeSpawner state across stop failures (P1-3a)."""
+    kwargs = dict(kwargs or {})
+    blocked = _blocked_usernames(app)
+    _, approval_statuses, _ = _load_approval_statuses(
+        app, approval_cfg, approval_store=approval_store
+    )
+    banned = {u for u, st in approval_statuses.items() if st == "banned"}
+    excluded = blocked | banned
+
+    pre_init_states = _snapshot_blocked_orm_spawner_states(app, excluded, orm_module=orm_module)
+
+    # Guard user.stop() on blocked/banned users during orig_init_spawners so any
+    # failed stop immediately captures (spawner, saved_state) before clear_state() wipes pod_name!
+    # Also temporarily wrap jupyterhub.user.User.stop when available so lazily
+    # instantiated User wrappers created during init_spawners() are covered too.
+    wrapped_users: list[tuple[object, object]] = []
+    wrapped_user_cls = None
+    orig_user_cls_stop = None
+    try:
+        from jupyterhub.user import User as _JHUser  # type: ignore
+
+        if callable(getattr(_JHUser, "stop", None)):
+            wrapped_user_cls = _JHUser
+            orig_user_cls_stop = _JHUser.stop
+
+            async def _cls_guarded_stop(self, server_name="", *stop_args, **stop_kwargs):
+                uname = getattr(self, "name", "")
+                norm_u = _normalize_username(app, uname)
+                if norm_u not in excluded and uname not in excluded:
+                    res = orig_user_cls_stop(self, server_name, *stop_args, **stop_kwargs)
+                    if inspect.isawaitable(res):
+                        return await res
+                    return res
+                sp = (getattr(self, "spawners", None) or {}).get(server_name)
+                snap = _snapshot_spawner_state(sp)
+                if not snap and (uname, server_name) in pre_init_states:
+                    snap = copy.deepcopy(pre_init_states[(uname, server_name)])
+                try:
+                    res = orig_user_cls_stop(self, server_name, *stop_args, **stop_kwargs)
+                    if inspect.isawaitable(res):
+                        return await res
+                    return res
+                except Exception:
+                    if sp is not None or snap:
+                        shared_state["failed_spawners"][(uname, server_name)] = (sp, dict(snap))
+                    shared_state["pending_stop_map"].setdefault(uname, set()).add(server_name)
+                    raise
+
+            _JHUser.stop = _cls_guarded_stop
+    except ImportError:
+        pass
+
+    users_map = getattr(app, "users", None)
+    if users_map is not None:
+        for uname in sorted(excluded):
+            hub_user = users_map.get(uname)
+            if hub_user is None or not callable(getattr(hub_user, "stop", None)):
+                continue
+            if wrapped_user_cls is not None and isinstance(hub_user, wrapped_user_cls):
+                continue
+            orig_stop = hub_user.stop
+
+            async def _guarded_stop(
+                server_name="",
+                *,
+                _hub_user=hub_user,
+                _orig_stop=orig_stop,
+                _uname=hub_user.name,
+            ):
+                sp = (getattr(_hub_user, "spawners", None) or {}).get(server_name)
+                snap = _snapshot_spawner_state(sp)
+                if not snap and (_uname, server_name) in pre_init_states:
+                    snap = copy.deepcopy(pre_init_states[(_uname, server_name)])
+                try:
+                    res = _orig_stop(server_name)
+                    if inspect.isawaitable(res):
+                        return await res
+                    return res
+                except Exception:
+                    if sp is not None or snap:
+                        shared_state["failed_spawners"][(_uname, server_name)] = (sp, dict(snap))
+                    shared_state["pending_stop_map"].setdefault(_uname, set()).add(server_name)
+                    raise
+
+            hub_user.stop = _guarded_stop
+            wrapped_users.append((hub_user, orig_stop))
+
+    app._teaching_cohorts_init_spawners_pending = True
+    try:
+        result = await orig_init_spawners(app, *args, **kwargs)
+    finally:
+        if wrapped_user_cls is not None and orig_user_cls_stop is not None:
+            wrapped_user_cls.stop = orig_user_cls_stop
+        for hub_user, orig_stop in wrapped_users:
+            hub_user.stop = orig_stop
+        # If any pre-init blocked spawner failed to clear cleanly or left a live spawner, preserve its snapshot.
+        for (uname, srv_name), snap in pre_init_states.items():
+            if (uname, srv_name) in shared_state["failed_spawners"]:
+                sp_obj, existing_snap = shared_state["failed_spawners"][(uname, srv_name)]
+                if not existing_snap and snap:
+                    shared_state["failed_spawners"][(uname, srv_name)] = (sp_obj, copy.deepcopy(snap))
+            elif users_map is not None:
+                hub_user = users_map.get(uname)
+                sp_live = (getattr(hub_user, "spawners", None) or {}).get(srv_name) if hub_user else None
+                if sp_live is not None and _spawner_is_running_or_pending(sp_live):
+                    shared_state["failed_spawners"][(uname, srv_name)] = (sp_live, copy.deepcopy(snap))
+                    shared_state["pending_stop_map"].setdefault(uname, set()).add(srv_name)
+        app._teaching_cohorts_init_spawners_pending = _users_have_pending_spawner_poll(app)
+    return result
+
+
 def _install_hub_reconciler(
     cohorts: list[dict],
     *,
@@ -1141,7 +1410,7 @@ def _install_hub_reconciler(
         shared_state = {
             "pending_stop_map": {},
             "failed_spawners": {},
-            "revoked_blocked": set(),
+            "revoked_blocked": {},
             "app": None,
         }
 
@@ -1157,21 +1426,14 @@ def _install_hub_reconciler(
     orig_init_spawners = getattr(hub_cls, "init_spawners", None)
     if callable(orig_init_spawners):
         async def _init_spawners_tracking(self, *args, **kwargs):
-            self._teaching_cohorts_init_spawners_pending = True
-            try:
-                result = await orig_init_spawners(self, *args, **kwargs)
-            finally:
-                any_pending = any(
-                    getattr(u, "spawn_pending", False)
-                    or getattr(u, "_spawn_pending", False)
-                    or any(
-                        getattr(sp, "_init_pending", False) or getattr(sp, "_spawn_pending", False)
-                        for sp in list(getattr(u, "spawners", {}).values())
-                    )
-                    for u in list(getattr(self, "users", {}).values())
-                )
-                self._teaching_cohorts_init_spawners_pending = any_pending
-            return result
+            return await run_init_spawners_with_blocked_snapshot(
+                self,
+                orig_init_spawners,
+                approval_cfg=approval_cfg,
+                shared_state=shared_state,
+                args=args,
+                kwargs=kwargs,
+            )
 
         hub_cls.init_spawners = _init_spawners_tracking
 
@@ -1203,17 +1465,7 @@ def _install_hub_reconciler(
                     while True:
                         await asyncio.sleep(reconcile_interval_seconds)
                         try:
-                            # Refresh init_spawners pending state before polling retries.
-                            any_pending = any(
-                                getattr(u, "spawn_pending", False)
-                                or getattr(u, "_spawn_pending", False)
-                                or any(
-                                    getattr(sp, "_init_pending", False) or getattr(sp, "_spawn_pending", False)
-                                    for sp in list(getattr(u, "spawners", {}).values())
-                                )
-                                for u in list(getattr(self, "users", {}).values())
-                            )
-                            self._teaching_cohorts_init_spawners_pending = any_pending
+                            self._teaching_cohorts_init_spawners_pending = _users_have_pending_spawner_poll(self)
                             await reconcile_cohort_groups(
                                 self,
                                 cohorts if enabled else [],
@@ -1395,7 +1647,7 @@ def install(c, get_config, *, now: datetime | None = None, hub_cls=None):
     shared_state = {
         "pending_stop_map": {},
         "failed_spawners": {},
-        "revoked_blocked": set(),
+        "revoked_blocked": {},
         "app": None,
     }
 

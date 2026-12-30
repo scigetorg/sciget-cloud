@@ -19,6 +19,7 @@ import copy
 import inspect
 import json
 import re
+import unicodedata
 
 try:
     from tornado.web import HTTPError as _BaseHTTPError
@@ -67,7 +68,13 @@ _MEMORY_FACTORS = {
 
 
 def _slugify(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", text.strip().lower()).strip("-")
+    """Normalize *text* to an ASCII slug matching KubeSpawner's NFKD slugify."""
+    decomposed = (
+        unicodedata.normalize("NFKD", str(text))
+        .encode("ascii", "ignore")
+        .decode("ascii")
+    )
+    return re.sub(r"[^a-z0-9]+", "-", decomposed.strip().lower()).strip("-")
 
 
 def _is_gpu_key(key: str) -> bool:
@@ -240,7 +247,79 @@ def parse_profile_access(raw_access) -> dict[str, dict]:
             "display_name": display_name,
             "allowed_groups": allowed,
         }
+    _validate_policy_uniqueness(policies)
     return policies
+
+
+def _validate_policy_uniqueness(policies: dict[str, dict]) -> None:
+    """Reject colliding policy display names or NFKD-ASCII slugs fail-closed (P1-4)."""
+    seen_slugs: dict[str, str] = {}
+    seen_displays: dict[str, str] = {}
+    seen_display_slugs: dict[str, str] = {}
+    for key, policy in policies.items():
+        norm_key_slug = _slugify(key)
+        if not norm_key_slug:
+            raise ValueError(f"custom.profileAccess key {key!r} produces an empty slug")
+        if norm_key_slug in seen_slugs and seen_slugs[norm_key_slug] != key:
+            raise ValueError(
+                f"custom.profileAccess key {key!r} slug {norm_key_slug!r} collides with {seen_slugs[norm_key_slug]!r}"
+            )
+        seen_slugs[norm_key_slug] = key
+
+        display = str(policy.get("display_name") or "").strip()
+        if display:
+            display_lower = display.lower()
+            if display_lower in seen_displays and seen_displays[display_lower] != key:
+                raise ValueError(
+                    f"custom.profileAccess displayName {display!r} for {key!r} collides with {seen_displays[display_lower]!r}"
+                )
+            seen_displays[display_lower] = key
+            display_slug = _slugify(display)
+            if not display_slug:
+                raise ValueError(
+                    f"custom.profileAccess displayName {display!r} for {key!r} produces an empty slug"
+                )
+            if display_slug in seen_display_slugs and seen_display_slugs[display_slug] != key:
+                raise ValueError(
+                    f"custom.profileAccess displayName {display!r} slug {display_slug!r} for {key!r} collides with {seen_display_slugs[display_slug]!r}"
+                )
+            seen_display_slugs[display_slug] = key
+
+
+def _validate_profile_uniqueness(profiles: list[dict], policies: dict[str, dict]) -> None:
+    """Reject colliding display names or NFKD-ASCII slugs across profiles fail-closed (P1-4)."""
+    _validate_policy_uniqueness(policies)
+    seen_displays: dict[str, str] = {}
+    seen_slugs: dict[str, str] = {}
+    for idx, profile in enumerate(profiles):
+        if not isinstance(profile, dict):
+            continue
+        raw_display = profile.get("display_name")
+        raw_slug = profile.get("slug")
+        display = str(raw_display).strip() if isinstance(raw_display, str) else ""
+        slug = str(raw_slug).strip() if isinstance(raw_slug, str) else ""
+        label = slug or display or f"profile[{idx}]"
+
+        if display:
+            display_lower = display.lower()
+            if display_lower in seen_displays:
+                raise ValueError(
+                    f"Profile display_name {display!r} collides with {seen_displays[display_lower]!r}"
+                )
+            seen_displays[display_lower] = label
+
+        effective_source = slug or display
+        if effective_source:
+            effective_slug = _slugify(effective_source)
+            if not effective_slug:
+                raise ValueError(
+                    f"Profile {label!r} produces an empty ASCII slug"
+                )
+            if effective_slug in seen_slugs:
+                raise ValueError(
+                    f"Profile {label!r} slug {effective_slug!r} collides with {seen_slugs[effective_slug]!r}"
+                )
+            seen_slugs[effective_slug] = label
 
 
 def _profile_identifiers(profile: dict, policies: dict[str, dict] | None = None) -> set[str]:
@@ -433,6 +512,7 @@ def is_user_authorized_for_groups(user_groups: frozenset[str] | None, allowed_gr
 
 def filter_profiles(profiles: list[dict], user_groups: frozenset[str] | None, policies: dict[str, dict]) -> list[dict]:
     """Return only profiles authorized for *user_groups*, stripping policy metadata."""
+    _validate_profile_uniqueness(profiles, policies)
     authorized: list[dict] = []
     for profile in profiles:
         allowed = _policy_for_profile(profile, policies)
@@ -726,6 +806,7 @@ def install(c, get_config, *, log=None) -> bool:
     # Detach static list from traitlets Config before wrapping.
     if isinstance(raw_profiles, list):
         base_profiles = json.loads(json.dumps(raw_profiles))
+        _validate_profile_uniqueness(base_profiles, policies)
     else:
         base_profiles = raw_profiles
 

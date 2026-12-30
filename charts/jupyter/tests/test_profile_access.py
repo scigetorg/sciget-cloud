@@ -627,6 +627,118 @@ class ProfileAccessTest(unittest.TestCase):
                     self.assertNotEqual(proc.returncode, 0)
                     self.assertIn("unrecognized key", proc.stderr)
 
+    def test_unicode_nfkd_slugify_and_collision_rejection_python(self):
+        # P1-4: _slugify uses NFKD ASCII decomposition matching KubeSpawner, and
+        # colliding Unicode lookalikes, duplicate display names, or empty slugs fail closed!
+        self.assertEqual(profile_access._slugify("Café"), "cafe")
+        self.assertEqual(profile_access._slugify("Cafe"), "cafe")
+        self.assertEqual(profile_access._slugify("GPU A100"), "gpu-a100")
+
+        colliding_profiles = [
+            {"display_name": "Cafe", "kubespawner_override": {"extra_resource_limits": {"cpu": 2}}},
+            {
+                "display_name": "Café",
+                "allowedGroups": ["gpu-users"],
+                "kubespawner_override": {"extra_resource_limits": {"cpu": 8, "nvidia.com/gpu": 1}},
+            },
+        ]
+        c = make_config(profiles=colliding_profiles)
+        with self.assertRaisesRegex(ValueError, "collides"):
+            profile_access.install(c, lambda k, d=None: d)
+
+        with self.assertRaisesRegex(ValueError, "collides"):
+            profile_access.filter_profiles(colliding_profiles, frozenset({"gpu-users"}), {})
+
+        # Policy-level Unicode slug collision fails closed in parse_profile_access
+        with self.assertRaisesRegex(ValueError, "collides"):
+            profile_access.parse_profile_access(
+                {
+                    "a": {"displayName": "Café", "allowedGroups": ["g1"]},
+                    "b": {"displayName": "Cafe", "allowedGroups": ["g2"]},
+                }
+            )
+
+        # Empty-slug display_name fails closed
+        with self.assertRaisesRegex(ValueError, "empty ASCII slug"):
+            profile_access.filter_profiles(
+                [{"display_name": "---", "allowedGroups": ["g1"]}],
+                frozenset({"g1"}),
+                {},
+            )
+
+    def test_helm_apps_rejects_non_ascii_multiline_whitespace_empty_slug_display_names(self):
+        # P1-4: Helm charts/apps enforces single-line printable ASCII displayName without
+        # leading/trailing whitespace, non-empty ASCII slug, and quotes display_name safely.
+        bad_cases = [
+            ("Microscopy\nGPU", "single-line printable ASCII"),
+            ("Microscopy\rGPU", "single-line printable ASCII"),
+            ("Café GPU", "single-line printable ASCII"),
+            (" Microscopy GPU ", "single-line printable ASCII"),
+            ("---", "at least one ASCII letter or digit"),
+        ]
+        for bad_name, expected_err in bad_cases:
+            with self.subTest(bad_name=bad_name):
+                bad_yaml = yaml.safe_dump(
+                    {
+                        "global": {"domain": "hub.example.org"},
+                        "resources": {
+                            "profiles": {
+                                "gpu": {
+                                    "displayName": bad_name,
+                                    "allowedGroups": ["gpu-users"],
+                                    "limits": {"cpu": 4, "nvidia.com/gpu": 1},
+                                }
+                            }
+                        },
+                    }
+                )
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml") as tf:
+                    tf.write(bad_yaml)
+                    tf.flush()
+                    proc = subprocess.run(
+                        ["helm", "template", "apps", str(ROOT / "charts/apps"), "-n", "argo", "-f", tf.name],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(expected_err, proc.stderr)
+
+        # Valid printable ASCII with quotes renders identically in profileList and profileAccess
+        quoted_yaml = yaml.safe_dump(
+            {
+                "global": {"domain": "hub.example.org"},
+                "email": "ops@example.org",
+                "resources": {
+                    "storage": "50Gi",
+                    "profiles": {
+                        "small": {"limits": {"cpu": 2, "memory": "4G"}},
+                        "gpu": {
+                            "displayName": 'GPU "A100"',
+                            "allowedGroups": ["gpu-users"],
+                            "limits": {"cpu": 8, "memory": "32G", "nvidia.com/gpu": 1},
+                        },
+                    },
+                },
+            }
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml") as tf:
+            tf.write(quoted_yaml)
+            tf.flush()
+            rendered = subprocess.check_output(
+                ["helm", "template", "apps", str(ROOT / "charts/apps"), "-n", "argo", "-f", tf.name],
+                text=True,
+            )
+        jup = next(
+            d for d in yaml.safe_load_all(rendered) if d and d["metadata"]["name"] == "jupyter"
+        )
+        jup_src = next(s for s in jup["spec"]["sources"] if s.get("path") == "charts/jupyter")
+        jup_vals = yaml.safe_load(jup_src["helm"]["values"])
+        pl = jup_vals["jupyterhub"]["singleuser"]["profileList"]
+        pa = jup_vals["jupyterhub"]["custom"]["profileAccess"]
+        self.assertEqual([p["display_name"] for p in pl], ["Default Environment", 'GPU "A100"'])
+        self.assertEqual(pa["gpu"]["displayName"], 'GPU "A100"')
+
 
 if __name__ == "__main__":
     unittest.main()

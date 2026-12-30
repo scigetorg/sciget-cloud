@@ -25,8 +25,8 @@
 {{- end -}}
 {{- $useAppArmor = get $sec "appArmor" -}}
 {{- end -}}
-- display_name: "{{ .displayName }}"
-  description: "{{ .description }}"
+- display_name: {{ .displayName | quote }}
+  description: {{ .description | quote }}
   {{- with .images }}
   profile_options:
     image:
@@ -316,7 +316,10 @@
 {{- if eq $profileName "small" -}}
 {{- $pDefaultDisplay = "Default Environment" -}}
 {{- end -}}
-{{- $pDisplayName := default $pDefaultDisplay (get $profile "displayName") -}}
+{{- $pDisplayName := $pDefaultDisplay -}}
+{{- if hasKey $profile "displayName" -}}
+{{- $pDisplayName = get $profile "displayName" -}}
+{{- end -}}
 {{- if not (kindIs "string" $pDisplayName) -}}
 {{- fail (printf "resources.profiles.%s.displayName must be a string" $profileName) -}}
 {{- end -}}
@@ -324,12 +327,18 @@
 {{- if not $pDisplayTrim -}}
 {{- fail (printf "resources.profiles.%s.displayName must not be empty" $profileName) -}}
 {{- end -}}
-{{- $pDisplayKey := lower $pDisplayTrim -}}
+{{- if or (ne $pDisplayName $pDisplayTrim) (not (regexMatch "^[ -~]+$" $pDisplayName)) -}}
+{{- fail (printf "resources.profiles.%s.displayName must be single-line printable ASCII without leading or trailing whitespace" $profileName) -}}
+{{- end -}}
+{{- $pDisplayKey := lower $pDisplayName -}}
 {{- if hasKey $seenProfileDisplays $pDisplayKey -}}
-{{- fail (printf "resources.profiles.%s displayName %q collides with profile %q" $profileName $pDisplayTrim (get $seenProfileDisplays $pDisplayKey)) -}}
+{{- fail (printf "resources.profiles.%s displayName %q collides with profile %q" $profileName $pDisplayName (get $seenProfileDisplays $pDisplayKey)) -}}
 {{- end -}}
 {{- $_ := set $seenProfileDisplays $pDisplayKey $profileName -}}
 {{- $pNormSlug := regexReplaceAll "[^a-z0-9]+" $pDisplayKey "-" | trimAll "-" -}}
+{{- if not $pNormSlug -}}
+{{- fail (printf "resources.profiles.%s displayName %q must contain at least one ASCII letter or digit" $profileName $pDisplayName) -}}
+{{- end -}}
 {{- if hasKey $seenProfileSlugs $pNormSlug -}}
 {{- fail (printf "resources.profiles.%s normalized slug %q collides with profile %q" $profileName $pNormSlug (get $seenProfileSlugs $pNormSlug)) -}}
 {{- end -}}

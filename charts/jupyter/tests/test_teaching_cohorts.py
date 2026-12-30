@@ -165,7 +165,7 @@ class FakeHubUser:
         self._pop_on_failed_stop = pop_on_failed_stop
         self._clear_state_on_failed_stop = clear_state_on_failed_stop
         self.orm_user = orm_user
-        self.spawn_pending = spawn_pending
+        self._spawn_pending = spawn_pending
 
     async def stop(self, server_name: str = ""):
         self.stop_attempts += 1
@@ -870,7 +870,7 @@ class TeachingCohortsTest(unittest.TestCase):
 
         # Pass 2 (init_spawners finished): now stop() executes safely and clears pending queue!
         app._teaching_cohorts_init_spawners_pending = False
-        hub_user.spawn_pending = False
+        hub_user._spawn_pending = False
         sp.pending = False
         sp._spawn_pending = False
         s2 = asyncio.run(
@@ -1080,6 +1080,228 @@ class TeachingCohortsTest(unittest.TestCase):
                     )
                     self.assertNotEqual(proc.returncode, 0)
                     self.assertIn(expected_err, proc.stderr)
+
+    def test_never_reads_spawn_pending_or_spawner_and_runs_cached_retry_first(self):
+        # P1-2: Reading user.spawn_pending or user.spawner in real JupyterHub
+        # implicitly instantiates a fresh default "" spawner in user.spawners.
+        # Verify those properties are NEVER accessed, and when (user, "") is in
+        # failed_spawners, cached (spawner, saved_state) runs FIRST even if a
+        # fresh default spawner already sits in user.spawners[""]!
+        class StrictNoPropHubUser(FakeHubUser):
+            @property
+            def spawn_pending(self):
+                raise AssertionError("Must NEVER read user.spawn_pending")
+
+            @property
+            def spawner(self):
+                raise AssertionError("Must NEVER read user.spawner")
+
+        db = FakeDb()
+        u = FakeOrmUser("prof-retry")
+        db.add(u)
+        db.add(FakeOrmGroup("cohort-bio101-instructors", [u], properties=managed_props("bio101")))
+
+        orig_sp = FakeSpawner(active=True, pod_name="jupyter-prof-retry--orig-pod")
+        hub_user = StrictNoPropHubUser(
+            "prof-retry",
+            {"": orig_sp},
+            fail_stops=1,
+            pop_on_failed_stop=True,
+            clear_state_on_failed_stop=True,
+            orm_user=u,
+        )
+        app = types.SimpleNamespace(
+            db=db, users={"prof-retry": hub_user}, authenticator=FakeAuthenticator(), log=None
+        )
+        cohorts = teaching_cohorts.parse_cohorts(
+            {"cohorts": [{"name": "bio101", "instructors": [], "students": []}]}
+        )
+        pending_map: dict[str, set[str]] = {}
+        failed_spawners: dict[tuple[str, str], tuple[object, dict]] = {}
+
+        # Pass 1: user.stop() fails, wipes orig_sp.pod_name, and pops "" from hub_user.spawners.
+        s1 = asyncio.run(
+            teaching_cohorts.reconcile_cohort_groups(
+                app,
+                cohorts,
+                orm_module=FakeOrmModule,
+                pending_stop_users=pending_map,
+                failed_spawners=failed_spawners,
+            )
+        )
+        self.assertEqual(s1["pending_stop_users"], ["prof-retry"])
+        self.assertEqual(orig_sp.pod_name, "jupyter-user--fresh-wrong-pod")
+        self.assertEqual(hub_user.spawners, {})
+
+        # Simulate something else inserting a fresh inactive default spawner in user.spawners[""].
+        fresh_default_sp = FakeSpawner(active=False, pod_name="jupyter-prof-retry--fresh-default")
+        hub_user.spawners[""] = fresh_default_sp
+
+        # Pass 2: cached (orig_sp, saved_state) MUST run FIRST on orig-pod, never touching properties!
+        s2 = asyncio.run(
+            teaching_cohorts.reconcile_cohort_groups(
+                app,
+                cohorts,
+                orm_module=FakeOrmModule,
+                pending_stop_users=pending_map,
+                failed_spawners=failed_spawners,
+            )
+        )
+        self.assertEqual(s2["pending_stop_users"], [])
+        self.assertEqual(s2["stopped_servers"], [("prof-retry", "")])
+        self.assertEqual(orig_sp.stopped_pod_names, ["jupyter-prof-retry--orig-pod"])
+        self.assertEqual(fresh_default_sp.stopped_pod_names, [])
+        self.assertEqual(failed_spawners, {})
+
+    def test_init_spawners_snapshots_blocked_orm_state_before_failed_stop(self):
+        # P1-3a: Hub's init_spawners() calls user.stop() on blocked users before
+        # startup reconciliation; if that stop transiently fails, KubeSpawner.clear_state()
+        # wipes pod_name from DB. Wrapping init_spawners must snapshot orm_spawner.state
+        # beforehand and capture (spawner, saved_state) for retry!
+        db = FakeDb()
+        u_blocked = FakeOrmUser("blocked-init", cookie_id="c-init")
+        u_blocked.orm_spawners = {
+            "": types.SimpleNamespace(name="", state={"pod_name": "jupyter-blocked-init--persisted-pod"})
+        }
+        db.add(u_blocked)
+
+        sp = FakeSpawner(active=True, pod_name="jupyter-blocked-init--persisted-pod")
+        hub_user = FakeHubUser(
+            "blocked-init",
+            {"": sp},
+            fail_stops=1,
+            pop_on_failed_stop=True,
+            clear_state_on_failed_stop=True,
+            orm_user=u_blocked,
+        )
+        auth = FakeAuthenticator(blocked_users={"blocked-init"})
+        app = types.SimpleNamespace(
+            db=db, users={"blocked-init": hub_user}, authenticator=auth, log=None
+        )
+        shared_state = {
+            "pending_stop_map": {},
+            "failed_spawners": {},
+            "revoked_blocked": {},
+            "app": app,
+        }
+
+        async def fake_hub_init_spawners(hub_app):
+            # Reproduces JupyterHub init_spawners() catching user.stop() error after clear_state()!
+            try:
+                await hub_app.users["blocked-init"].stop("")
+            except RuntimeError:
+                pass
+            # Persist cleared state in ORM just like real Hub
+            u_blocked.orm_spawners[""].state = {}
+
+        asyncio.run(
+            teaching_cohorts.run_init_spawners_with_blocked_snapshot(
+                app,
+                fake_hub_init_spawners,
+                approval_cfg={"enabled": False},
+                shared_state=shared_state,
+                orm_module=FakeOrmModule,
+            )
+        )
+        self.assertEqual(sp.pod_name, "jupyter-user--fresh-wrong-pod")
+        self.assertEqual(hub_user.spawners, {})
+        self.assertIn(("blocked-init", ""), shared_state["failed_spawners"])
+        self.assertEqual(
+            shared_state["failed_spawners"][("blocked-init", "")][1],
+            {"pod_name": "jupyter-blocked-init--persisted-pod"},
+        )
+        self.assertEqual(shared_state["pending_stop_map"], {"blocked-init": {""}})
+
+        # Startup reconciliation restores persisted pod_name and stops the real pod!
+        s = asyncio.run(
+            teaching_cohorts.reconcile_cohort_groups(
+                app,
+                [],
+                orm_module=FakeOrmModule,
+                pending_stop_users=shared_state["pending_stop_map"],
+                failed_spawners=shared_state["failed_spawners"],
+                revoked_blocked_users=shared_state["revoked_blocked"],
+            )
+        )
+        self.assertEqual(s["stopped_servers"], [("blocked-init", "")])
+        self.assertEqual(sp.stopped_pod_names, ["jupyter-blocked-init--persisted-pod"])
+        self.assertEqual(shared_state["pending_stop_map"], {})
+        self.assertNotEqual(u_blocked.cookie_id, "c-init")
+
+    def test_blocked_and_banned_users_outside_cohorts_with_zero_tokens_rotate_cookie_once(self):
+        # P1-3b: Every blocked/banned orm.User in Hub DB must have cookie_id rotated
+        # on startup (and upon newly becoming blocked/banned) even when NOT in any
+        # cohort config and holding 0 tokens/oauth_codes/servers, without churning on
+        # subsequent periodic ticks!
+        with tempfile.TemporaryDirectory() as td:
+            db_path = os.path.join(td, "user-approval.sqlite")
+            store = user_approval.ApprovalStore(db_path)
+            store.initialize()
+            rec_banned = store.record_identity("gh-banned-outside", "banned-outside")
+            store.decide(rec_banned["id"], rec_banned["revision"], "ban", actor="admin")
+
+            db = FakeDb()
+            u_blocked = FakeOrmUser("blocked-outside", cookie_id="c-blocked-0")
+            u_banned = FakeOrmUser("banned-outside", cookie_id="c-banned-0")
+            u_later = FakeOrmUser("newly-blocked", cookie_id="c-later-0")
+            u_normal = FakeOrmUser("normal-user", cookie_id="c-normal-0")
+            for u in (u_blocked, u_banned, u_later, u_normal):
+                db.add(u)
+
+            auth = FakeAuthenticator(blocked_users={"blocked-outside"})
+            app = types.SimpleNamespace(db=db, users={}, authenticator=auth, log=None)
+            approval_cfg = {"enabled": True, "databasePath": db_path}
+            revoked_blocked: dict[str, str] = {}
+
+            # Pass 1 (startup): blocked & banned outside cohorts both rotate cookie_id!
+            s1 = asyncio.run(
+                teaching_cohorts.reconcile_cohort_groups(
+                    app,
+                    [],
+                    orm_module=FakeOrmModule,
+                    approval_cfg=approval_cfg,
+                    revoked_blocked_users=revoked_blocked,
+                )
+            )
+            self.assertNotEqual(u_blocked.cookie_id, "c-blocked-0")
+            self.assertNotEqual(u_banned.cookie_id, "c-banned-0")
+            self.assertEqual(u_later.cookie_id, "c-later-0")
+            self.assertEqual(u_normal.cookie_id, "c-normal-0")
+            self.assertEqual(sorted(s1["revoked_credentials"]), ["banned-outside", "blocked-outside"])
+
+            c_blocked_1 = u_blocked.cookie_id
+            c_banned_1 = u_banned.cookie_id
+
+            # Pass 2 (periodic tick): no unnecessary cookie churn for already-rotated users!
+            s2 = asyncio.run(
+                teaching_cohorts.reconcile_cohort_groups(
+                    app,
+                    [],
+                    orm_module=FakeOrmModule,
+                    approval_cfg=approval_cfg,
+                    revoked_blocked_users=revoked_blocked,
+                )
+            )
+            self.assertEqual(u_blocked.cookie_id, c_blocked_1)
+            self.assertEqual(u_banned.cookie_id, c_banned_1)
+            self.assertEqual(s2["revoked_credentials"], [])
+
+            # Pass 3: newly blocked user rotates immediately; prior ones remain stable.
+            auth.blocked_users.add("newly-blocked")
+            s3 = asyncio.run(
+                teaching_cohorts.reconcile_cohort_groups(
+                    app,
+                    [],
+                    orm_module=FakeOrmModule,
+                    approval_cfg=approval_cfg,
+                    revoked_blocked_users=revoked_blocked,
+                )
+            )
+            self.assertEqual(u_blocked.cookie_id, c_blocked_1)
+            self.assertEqual(u_banned.cookie_id, c_banned_1)
+            self.assertNotEqual(u_later.cookie_id, "c-later-0")
+            self.assertEqual(u_normal.cookie_id, "c-normal-0")
+            self.assertEqual(s3["revoked_credentials"], ["newly-blocked"])
 
 
 if __name__ == "__main__":
