@@ -212,7 +212,54 @@ stdlib-only Python login bridge (`webknossos-jh-auth`) alongside unmodified
 
 3. Setting `webknossos.disablePublicRegistration: true` disables unauthenticated `/register`
    signups (`features.registerToDefaultOrgaEnabled = false`) while keeping JupyterHub OAuth2
-   auto-provisioning and local admin `/login` working.
+   auto-provisioning and local admin `/auth/login` working.
+
+### Optional SSO landing page at `/` (`jupyterhubAuth.rootLanding`)
+
+By default (`jupyterhubAuth.rootLanding.enabled: false`), visiting `https://webknossos.example.org/`
+reaches WEBKNOSSOS directly and displays its upstream local email/password login form. To present
+researchers with a SciGet-branded sign-in page at exact `/`, opt in via:
+
+```yaml
+webknossos:
+  jupyterhubAuth:
+    enabled: true
+    rootLanding:
+      enabled: true
+      # Optional; defaults to 1000 (must exceed Traefik's auto-computed PathPrefix("/") priority).
+      ingressPriority: 1000
+```
+
+When enabled (alongside `ingress.enabled: true` and `jupyterhubAuth.enabled: true`):
+
+- The chart renders a dedicated `Ingress/webknossos-root-landing` for exact `/` (`pathType: Exact`)
+  with explicit `traefik.ingress.kubernetes.io/router.priority` (default `"1000"`). Separating it
+  from `Ingress/webknossos` is required because Traefik's default rule-length priority ranks
+  `PathPrefix("/")` above `Path("/")`. All other paths (`/auth/*`, `/api/*`, `/dashboard`,
+  `/datasets`, `/assets/*`, `/jh-auth/*`) continue routing as before, and unauthenticated API
+  requests still return `401` from WEBKNOSSOS directly.
+- Unauthenticated visitors to `/` see a static sign-in card with a primary **Sign in with
+  SciGetHub** action (`/jh-auth/login`) and a secondary **Local admin sign-in** link
+  (`/auth/login`) for break-glass local access. The page never auto-redirects to `/jh-auth/login`,
+  so normal WEBKNOSSOS logout (which clears the session cookie and navigates to `/`) lands cleanly
+  on the sign-in screen without a re-login loop. **"Log out everywhere"** in WEBKNOSSOS 26.12.1
+  invalidates all sessions server-side and navigates directly to `/auth/login` (and any other tab
+  that later visits `/` with a revoked session cookie fails `/api/user` and also lands on the
+  sign-in page).
+- Already-signed-in visitors to `/` (SSO users and local admins alike) are verified server-side
+  against internal WEBKNOSSOS `GET /api/user` using only the WEBKNOSSOS session cookie (`id`) and
+  browser Silhouette fingerprint headers (never reading, logging, or forwarding the bridge's
+  `__Host-wk_jh_oauth_state` cookie) and redirected (`302`) to `/dashboard`. Invalid, expired,
+  revoked, or unverifiable cookies fail closed to the sign-in page.
+
+### Team and dataset provisioning
+
+The JupyterHub OAuth2 bridge is strictly **auth-only**: it provisions activated password-less
+accounts in `jupyterhubAuth.organizationId` without granting team memberships or enabling
+`sampleOrganization` (`sampleOrganization.enabled: false`, `disablePublicRegistration: true`).
+After researchers sign in for the first time (or by pre-creating teams), organization
+administrators assign team memberships and dataset access permissions in WEBKNOSSOS under
+**Admin → Teams** and **Datasets → Sharing**.
 
 ## Production operations: backups, volume retention, and alerts
 

@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import base64
 from email.message import Message
+import hashlib
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import pathlib
+import re
+import socket
 import sys
 import threading
+import time
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
@@ -63,6 +69,7 @@ class FakeHttpClient:
     def __init__(self, responses: list[bridge_mod.HttpResponse]):
         self._responses = list(responses)
         self.calls: list[tuple[str, str, dict[str, str], bytes | None]] = []
+        self.request_options: list[dict[str, object]] = []
 
     def request(
         self,
@@ -71,8 +78,16 @@ class FakeHttpClient:
         *,
         headers: dict[str, str] | None = None,
         body: bytes | None = None,
+        timeout_seconds: int | float | None = None,
+        max_response_bytes: int | None = None,
     ) -> bridge_mod.HttpResponse:
         self.calls.append((method, url, dict(headers or {}), body))
+        self.request_options.append(
+            {
+                "timeout_seconds": timeout_seconds,
+                "max_response_bytes": max_response_bytes,
+            }
+        )
         if not self._responses:
             raise AssertionError(f"Unexpected HTTP call: {method} {url}")
         return self._responses.pop(0)
@@ -1085,6 +1100,810 @@ class HttpServerIntegrationTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class RootLandingConfigTest(unittest.TestCase):
+    BASE_ENV = {
+        "WK_PUBLIC_ORIGIN": "https://webknossos.example.org",
+        "WK_INTERNAL_URL": "http://webknossos:9000",
+        "WK_ORGANIZATION_ID": "Scigetorg",
+        "WK_BRIDGE_EMAIL": "jh-sso-bridge@sciget.org",
+        "WK_BRIDGE_PASSWORD": "secret-password",
+        "HUB_PUBLIC_URL": "https://play.example.org",
+        "HUB_INTERNAL_URL": "http://hub.jupyter.svc.cluster.local:8081",
+        "OAUTH_CLIENT_ID": "service-webknossos",
+        "OAUTH_CLIENT_SECRET": "oauth-secret",
+        "STATE_COOKIE_SECRET": "0123456789abcdef0123456789abcdef",
+    }
+
+    def test_from_env_root_landing_defaults_false_and_validates_booleans(self):
+        cfg_default = bridge_mod.BridgeConfig.from_env(self.BASE_ENV)
+        self.assertFalse(cfg_default.root_landing_enabled)
+        self.assertEqual(
+            cfg_default.root_session_timeout_seconds,
+            bridge_mod.DEFAULT_ROOT_SESSION_TIMEOUT_SECONDS,
+        )
+
+        cfg_false = bridge_mod.BridgeConfig.from_env(
+            {**self.BASE_ENV, "ROOT_LANDING_ENABLED": "false"}
+        )
+        self.assertFalse(cfg_false.root_landing_enabled)
+
+        cfg_true = bridge_mod.BridgeConfig.from_env(
+            {
+                **self.BASE_ENV,
+                "ROOT_LANDING_ENABLED": "true",
+                "ROOT_SESSION_TIMEOUT_SECONDS": "2",
+            }
+        )
+        self.assertTrue(cfg_true.root_landing_enabled)
+        self.assertEqual(cfg_true.root_session_timeout_seconds, 2)
+
+        with self.assertRaises(ValueError):
+            bridge_mod.BridgeConfig.from_env(
+                {**self.BASE_ENV, "ROOT_LANDING_ENABLED": "maybe"}
+            )
+
+    def test_auth_cookie_name_cannot_collide_with_state_cookie_or_be_malformed(self):
+        for bad_name in (
+            bridge_mod.PLAIN_STATE_COOKIE_NAME,
+            bridge_mod.HOST_STATE_COOKIE_NAME,
+            "__host-wk_jh_oauth_state",
+            "id; evil=1",
+            "id\r\nX-Inject: 1",
+        ):
+            with self.assertRaises(ValueError, msg=f"bad_name={bad_name!r}"):
+                bridge_mod.BridgeConfig.from_env(
+                    {**self.BASE_ENV, "WK_AUTH_COOKIE_NAME": bad_name}
+                )
+
+    def test_authenticated_root_redirect_target_never_loops_to_root(self):
+        for default_next, expected in (
+            ("/dashboard", "/dashboard"),
+            ("/datasets", "/datasets"),
+            ("/", "/dashboard"),
+            ("/?foo=1", "/dashboard"),
+            ("///", "/dashboard"),
+            ("/jh-auth/login", "/dashboard"),
+            ("https://evil.example/x", "/dashboard"),
+        ):
+            bridge = bridge_mod.AuthBridge(
+                make_config(default_next=default_next, root_landing_enabled=True),
+                FakeHttpClient([]),
+            )
+            self.assertEqual(
+                bridge.authenticated_root_redirect_target(),
+                expected,
+                msg=f"default_next={default_next!r}",
+            )
+
+
+class RootLandingBehaviorTest(unittest.TestCase):
+    def _start_server(self, bridge: bridge_mod.AuthBridge):
+        server = bridge_mod.BridgeHTTPServer(("127.0.0.1", 0), bridge_mod.make_handler(bridge))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, port
+
+    def test_disabled_default_keeps_root_404_with_no_upstream_calls(self):
+        fake_http = FakeHttpClient([])
+        bridge = bridge_mod.AuthBridge(make_config(root_landing_enabled=False), fake_http)
+        server, port = self._start_server(bridge)
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                for method in ("GET", "HEAD"):
+                    conn.request(method, "/")
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 404, msg=f"method={method}")
+            finally:
+                conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(fake_http.calls, [])
+
+    def test_enabled_unauthenticated_root_renders_branded_landing_with_strict_csp(self):
+        fake_http = FakeHttpClient([])
+        bridge = bridge_mod.AuthBridge(make_config(root_landing_enabled=True), fake_http)
+        server, port = self._start_server(bridge)
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/")
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8")
+
+            self.assertEqual(resp.status, 200)
+            self.assertIsNone(resp.getheader("Location"))
+            self.assertEqual(resp.headers.get_all("Set-Cookie") or [], [])
+            self.assertEqual(resp.getheader("Content-Type"), "text/html; charset=utf-8")
+            self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+            self.assertEqual(resp.getheader("Pragma"), "no-cache")
+            self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(resp.getheader("X-Frame-Options"), "DENY")
+            self.assertEqual(resp.getheader("Referrer-Policy"), "no-referrer")
+            self.assertEqual(resp.getheader("Cross-Origin-Opener-Policy"), "same-origin")
+            self.assertIsNotNone(resp.getheader("Permissions-Policy"))
+            self.assertEqual(resp.getheader("Vary"), "Cookie")
+
+            csp = resp.getheader("Content-Security-Policy") or ""
+            self.assertIn("default-src 'none'", csp)
+            self.assertIn("script-src 'none'", csp)
+            self.assertIn("img-src 'none'", csp)
+            self.assertIn("form-action 'none'", csp)
+            self.assertIn("frame-ancestors 'none'", csp)
+            self.assertIn("base-uri 'none'", csp)
+            self.assertNotIn("unsafe-inline", csp)
+            self.assertNotIn("unsafe-eval", csp)
+
+            # Verify the CSP style-src sha256 hash matches the exact <style> contents.
+            style_match = re.search(r"<style>(.*?)</style>", body, flags=re.DOTALL)
+            self.assertIsNotNone(style_match)
+            expected_digest = base64.b64encode(
+                hashlib.sha256(style_match.group(1).encode("utf-8")).digest()
+            ).decode("ascii")
+            self.assertIn(f"style-src 'sha256-{expected_digest}'", csp)
+
+            # Primary SSO CTA + secondary local admin link, no auto-redirect, no inline scripts/styles, no cluster hosts.
+            self.assertIn('href="/jh-auth/login"', body)
+            self.assertIn("Sign in with SciGetHub", body)
+            self.assertIn('href="/auth/login"', body)
+            self.assertIn("Local admin sign-in", body)
+            self.assertNotIn("<script", body.lower())
+            self.assertNotIn("http-equiv=\"refresh\"", body.lower())
+            self.assertNotIn("style=", body.lower())
+            self.assertNotIn("example.org", body)
+            self.assertNotIn("bridge-secret-password", body)
+            self.assertNotIn("hub-oauth-client-secret", body)
+
+            # HEAD / returns 200 with matching Content-Length, security headers, and empty body.
+            conn.request("HEAD", "/")
+            head_resp = conn.getresponse()
+            head_body = head_resp.read()
+            self.assertEqual(head_resp.status, 200)
+            self.assertEqual(head_body, b"")
+            self.assertEqual(head_resp.getheader("Content-Length"), str(len(body.encode("utf-8"))))
+            self.assertEqual(head_resp.getheader("Content-Security-Policy"), csp)
+            self.assertEqual(head_resp.getheader("X-Frame-Options"), "DENY")
+
+            # Non-root paths are NOT served as landing page.
+            for other_path in (
+                "/auth/login",
+                "/login",
+                "/api/user",
+                "/dashboard",
+                "/datasets",
+                "/assets/app.js",
+            ):
+                conn.request("GET", other_path)
+                other_resp = conn.getresponse()
+                other_resp.read()
+                self.assertEqual(other_resp.status, 404, msg=f"path={other_path!r}")
+
+            # Query string on exact `/` still renders static landing without reflecting query input.
+            conn.request("GET", "/?next=https://evil.example&probe=UNIQUE_MARKER")
+            q_resp = conn.getresponse()
+            q_body = q_resp.read().decode("utf-8")
+            self.assertEqual(q_resp.status, 200)
+            self.assertNotIn("evil.example", q_body)
+            self.assertNotIn("UNIQUE_MARKER", q_body)
+
+            # Non-GET/HEAD methods keep strict security headers.
+            conn.request("POST", "/", body=b"{}")
+            post_resp = conn.getresponse()
+            post_resp.read()
+            self.assertEqual(post_resp.status, 501)
+            self.assertEqual(post_resp.getheader("X-Frame-Options"), "DENY")
+            self.assertIn("default-src 'none'", post_resp.getheader("Content-Security-Policy") or "")
+        finally:
+            conn.close()
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(fake_http.calls, [])
+
+    def test_landing_page_respects_custom_path_prefix(self):
+        bridge = bridge_mod.AuthBridge(
+            make_config(path_prefix="/custom-sso", root_landing_enabled=True),
+            FakeHttpClient([]),
+        )
+        server, port = self._start_server(bridge)
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/")
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 200)
+            self.assertIn('href="/custom-sso/login"', body)
+            self.assertIn('href="/auth/login"', body)
+            conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_logout_landing_does_not_auto_redirect_to_sso_or_dashboard(self):
+        fake_http = FakeHttpClient(
+            [
+                # Revoked session after logoutEverywhere
+                bridge_mod.HttpResponse(401, make_headers(), b'{"message":"Unauthorized"}'),
+            ]
+        )
+        bridge = bridge_mod.AuthBridge(make_config(root_landing_enabled=True), fake_http)
+        server, port = self._start_server(bridge)
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            # Case 1: Post-logout redirect to / with cleared (absent) id cookie
+            conn.request("GET", "/")
+            resp1 = conn.getresponse()
+            body1 = resp1.read().decode("utf-8")
+            self.assertEqual(resp1.status, 200)
+            self.assertIsNone(resp1.getheader("Location"))
+            self.assertIn("Sign in with SciGetHub", body1)
+
+            # Case 2: Post-logout redirect to / with empty id= cookie
+            conn.request("GET", "/", headers={"Cookie": "id="})
+            resp2 = conn.getresponse()
+            body2 = resp2.read().decode("utf-8")
+            self.assertEqual(resp2.status, 200)
+            self.assertIsNone(resp2.getheader("Location"))
+            self.assertIn("Sign in with SciGetHub", body2)
+            self.assertEqual(fake_http.calls, [])
+
+            # Case 3: Post-logoutEverywhere with stale id cookie rejected by /api/user
+            conn.request("GET", "/", headers={"Cookie": "id=revoked-session-token"})
+            resp3 = conn.getresponse()
+            body3 = resp3.read().decode("utf-8")
+            self.assertEqual(resp3.status, 200)
+            self.assertIsNone(resp3.getheader("Location"))
+            self.assertEqual(resp3.headers.get_all("Set-Cookie") or [], [])
+            self.assertIn("Sign in with SciGetHub", body3)
+            conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(len(fake_http.calls), 1)
+        self.assertEqual(fake_http.calls[0][1], "http://webknossos:9000/api/user")
+
+    def test_signed_in_user_visiting_root_redirects_to_dashboard_without_trapping(self):
+        fake_http = FakeHttpClient(
+            [
+                # 1. GET / by SSO user
+                bridge_mod.HttpResponse(
+                    200,
+                    make_headers(),
+                    json.dumps(
+                        {
+                            "id": "u-researcher",
+                            "email": "researcher@example.org",
+                            "organization": "Scigetorg",
+                            "isActive": True,
+                            "isAnonymous": False,
+                            "isAdmin": False,
+                        }
+                    ).encode(),
+                ),
+                # 2. GET / by break-glass local admin (even outside allow_privileged_emails)
+                bridge_mod.HttpResponse(
+                    200,
+                    make_headers(),
+                    json.dumps(
+                        {
+                            "id": "u-local-admin",
+                            "email": "local.admin@example.org",
+                            "organization": "OtherOrg",
+                            "isActive": True,
+                            "isAnonymous": False,
+                            "isAdmin": True,
+                        }
+                    ).encode(),
+                ),
+                # 3. HEAD / by signed-in user
+                bridge_mod.HttpResponse(
+                    200,
+                    make_headers(),
+                    json.dumps(
+                        {
+                            "id": "u-researcher",
+                            "email": "researcher@example.org",
+                            "organization": "Scigetorg",
+                            "isActive": True,
+                            "isAnonymous": False,
+                        }
+                    ).encode(),
+                ),
+            ]
+        )
+        bridge = bridge_mod.AuthBridge(
+            make_config(root_landing_enabled=True, default_next="/"),
+            fake_http,
+        )
+        server, port = self._start_server(bridge)
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            fp_headers = {
+                "User-Agent": BROWSER_FP.user_agent,
+                "Accept-Language": BROWSER_FP.accept_language,
+                "Accept-Charset": BROWSER_FP.accept_charset,
+                "Cookie": "id=valid-sso-sess",
+            }
+            conn.request("GET", "/", headers=fp_headers)
+            resp1 = conn.getresponse()
+            resp1.read()
+            self.assertEqual(resp1.status, 302)
+            # Even with default_next="/", redirect target safely falls back to /dashboard.
+            self.assertEqual(resp1.getheader("Location"), "/dashboard")
+            self.assertEqual(resp1.getheader("Vary"), "Cookie")
+            self.assertEqual(resp1.getheader("Cache-Control"), "no-store")
+            self.assertEqual(resp1.headers.get_all("Set-Cookie") or [], [])
+
+            conn.request("GET", "/", headers={**fp_headers, "Cookie": "id=local-admin-sess"})
+            resp2 = conn.getresponse()
+            resp2.read()
+            self.assertEqual(resp2.status, 302)
+            self.assertEqual(resp2.getheader("Location"), "/dashboard")
+
+            conn.request("HEAD", "/", headers=fp_headers)
+            resp3 = conn.getresponse()
+            self.assertEqual(resp3.read(), b"")
+            self.assertEqual(resp3.status, 302)
+            self.assertEqual(resp3.getheader("Location"), "/dashboard")
+            conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        self.assertEqual(len(fake_http.calls), 3)
+        for call, opts in zip(fake_http.calls, fake_http.request_options, strict=True):
+            self.assertEqual(call[0], "GET")
+            self.assertEqual(call[1], "http://webknossos:9000/api/user")
+            self.assertEqual(call[2]["Host"], "webknossos.example.org")
+            self.assertEqual(call[2]["Origin"], "https://webknossos.example.org")
+            self.assertEqual(call[2]["User-Agent"], BROWSER_FP.user_agent)
+            self.assertEqual(call[2]["Accept-Language"], BROWSER_FP.accept_language)
+            self.assertEqual(call[2]["Accept-Charset"], BROWSER_FP.accept_charset)
+            self.assertEqual(
+                opts["timeout_seconds"],
+                bridge_mod.DEFAULT_ROOT_SESSION_TIMEOUT_SECONDS,
+            )
+            self.assertEqual(
+                opts["max_response_bytes"],
+                bridge_mod.MAX_SESSION_CHECK_RESPONSE_BYTES,
+            )
+
+    def test_invalid_deactivated_anonymous_and_upstream_error_sessions_fail_closed(self):
+        class FlakyHttpClient(FakeHttpClient):
+            def request(
+                self,
+                method,
+                url,
+                *,
+                headers=None,
+                body=None,
+                timeout_seconds=None,
+                max_response_bytes=None,
+            ):
+                self.calls.append((method, url, dict(headers or {}), body))
+                self.request_options.append(
+                    {
+                        "timeout_seconds": timeout_seconds,
+                        "max_response_bytes": max_response_bytes,
+                    }
+                )
+                item = self._responses.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        fake_http = FlakyHttpClient(
+            [
+                # Deactivated user
+                bridge_mod.HttpResponse(
+                    200,
+                    make_headers(),
+                    json.dumps({"id": "u1", "email": "x@example.org", "isActive": False}).encode(),
+                ),
+                # Anonymous session
+                bridge_mod.HttpResponse(
+                    200,
+                    make_headers(),
+                    json.dumps(
+                        {"id": "u2", "email": "anon@example.org", "isActive": True, "isAnonymous": True}
+                    ).encode(),
+                ),
+                # Missing id
+                bridge_mod.HttpResponse(
+                    200,
+                    make_headers(),
+                    json.dumps({"email": "x@example.org", "isActive": True}).encode(),
+                ),
+                # Bridge service account itself
+                bridge_mod.HttpResponse(
+                    200,
+                    make_headers(),
+                    json.dumps(
+                        {"id": "u-bridge", "email": "jh-sso-bridge@sciget.org", "isActive": True}
+                    ).encode(),
+                ),
+                # Malformed JSON
+                bridge_mod.HttpResponse(200, make_headers(), b"not-json"),
+                # Upstream 503
+                bridge_mod.HttpResponse(503, make_headers(), b"restarting"),
+                # Upstream network failure
+                bridge_mod.BridgeError(502, "upstream down", "Upstream request error for /api/user: connection refused"),
+            ]
+        )
+        bridge = bridge_mod.AuthBridge(make_config(root_landing_enabled=True), fake_http)
+        server, port = self._start_server(bridge)
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            # Duplicate, malformed, and oversized cookies never hit upstream.
+            for bad_cookie_hdr in (
+                "id=first; id=second",
+                "id=bad value with spaces",
+                'id=bad"quote',
+                "id=" + ("a" * (bridge_mod.MAX_WK_COOKIE_LEN + 1)),
+            ):
+                conn.request("GET", "/", headers={"Cookie": bad_cookie_hdr})
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 200, msg=f"bad_cookie_hdr={bad_cookie_hdr[:40]!r}")
+
+            # Duplicate id across separate Cookie header lines also fails closed without hitting upstream.
+            conn.putrequest("GET", "/")
+            conn.putheader("Cookie", "id=first")
+            conn.putheader("Cookie", "id=second")
+            conn.endheaders()
+            split_resp = conn.getresponse()
+            split_resp.read()
+            self.assertEqual(split_resp.status, 200)
+            self.assertEqual(fake_http.calls, [])
+
+            # All 7 upstream failure / invalid-profile cases fall back cleanly to 200 landing page.
+            for i in range(7):
+                conn.request("GET", "/", headers={"Cookie": f"id=candidate-{i}"})
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8")
+                self.assertEqual(resp.status, 200, msg=f"case={i}")
+                self.assertIsNone(resp.getheader("Location"))
+                self.assertIn("Sign in with SciGetHub", body)
+            conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(len(fake_http.calls), 7)
+
+    def test_bridge_oauth_state_cookie_is_never_read_logged_or_forwarded_on_root(self):
+        secret_state_val = "top-secret-state-payload.hmac-signature-xyz"
+        wk_sess_val = "real-wk-session-token-987"
+        fake_http = FakeHttpClient(
+            [
+                # 1. Valid session check with both state cookie + id cookie present
+                bridge_mod.HttpResponse(
+                    200,
+                    make_headers(),
+                    json.dumps(
+                        {
+                            "id": "u-alice",
+                            "email": "alice.researcher@example.org",
+                            "organization": "Scigetorg",
+                            "isActive": True,
+                            "isAnonymous": False,
+                        }
+                    ).encode(),
+                ),
+                # 2. Upstream 503 check to ensure warning logs never contain cookies
+                bridge_mod.HttpResponse(503, make_headers(), b"unavailable"),
+            ]
+        )
+        bridge = bridge_mod.AuthBridge(make_config(root_landing_enabled=True), fake_http)
+        server, port = self._start_server(bridge)
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            with self.assertLogs("webknossos_jh_auth", level="DEBUG") as log_cm:
+                # 1. Only __Host-wk_jh_oauth_state present: zero upstream calls.
+                conn.request(
+                    "GET",
+                    "/",
+                    headers={"Cookie": f"__Host-wk_jh_oauth_state={secret_state_val}"},
+                )
+                resp1 = conn.getresponse()
+                body1 = resp1.read().decode("utf-8")
+                self.assertEqual(resp1.status, 200)
+                self.assertEqual(fake_http.calls, [])
+                self.assertNotIn(secret_state_val, body1)
+                self.assertNotIn("wk_jh_oauth_state", body1)
+
+                # 2. Both __Host-wk_jh_oauth_state AND id present: ONLY id forwarded to /api/user.
+                conn.request(
+                    "GET",
+                    "/",
+                    headers={
+                        "Cookie": (
+                            f"__Host-wk_jh_oauth_state={secret_state_val}; "
+                            f"wk_jh_oauth_state={secret_state_val}; "
+                            f"id={wk_sess_val}; unrelated=abc"
+                        ),
+                        "Authorization": "Bearer should-never-forward",
+                    },
+                )
+                resp2 = conn.getresponse()
+                resp2.read()
+                self.assertEqual(resp2.status, 302)
+                self.assertEqual(resp2.getheader("Location"), "/dashboard")
+
+                # 3. Same mixed cookies during upstream 503 error.
+                conn.request(
+                    "GET",
+                    "/",
+                    headers={
+                        "Cookie": f"__Host-wk_jh_oauth_state={secret_state_val}; id={wk_sess_val}"
+                    },
+                )
+                resp3 = conn.getresponse()
+                resp3.read()
+                self.assertEqual(resp3.status, 200)
+            conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        self.assertEqual(len(fake_http.calls), 2)
+        for call in fake_http.calls:
+            hdrs = call[2]
+            self.assertEqual(hdrs.get("Cookie"), f"id={wk_sess_val}")
+            self.assertNotIn("Authorization", hdrs)
+            serialized_hdrs = json.dumps(hdrs)
+            self.assertNotIn(secret_state_val, serialized_hdrs)
+            self.assertNotIn("wk_jh_oauth_state", serialized_hdrs)
+            self.assertNotIn("unrelated", serialized_hdrs)
+            self.assertNotIn("should-never-forward", serialized_hdrs)
+
+        all_logs = "\n".join(log_cm.output)
+        self.assertNotIn(secret_state_val, all_logs)
+        self.assertNotIn("wk_jh_oauth_state", all_logs)
+        self.assertNotIn(wk_sess_val, all_logs)
+
+    def test_rejects_get_and_head_request_bodies_and_closes_socket_against_smuggling(self):
+        bridge = bridge_mod.AuthBridge(
+            make_config(root_landing_enabled=True), FakeHttpClient([])
+        )
+        server, port = self._start_server(bridge)
+        smuggled = (
+            b"GET /jh-auth/callback?code=evil&state=evil HTTP/1.1\r\n"
+            b"Host: webknossos.example.org\r\n"
+            b"\r\n"
+        )
+        chunked_smuggled = (
+            f"{len(smuggled):x}\r\n".encode("ascii") + smuggled + b"\r\n0\r\n\r\n"
+        )
+
+        def send_and_read_until_eof(payload: bytes) -> bytes:
+            chunks: list[bytes] = []
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.settimeout(3)
+                sock.sendall(payload)
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+            return b"".join(chunks)
+
+        try:
+            smuggle_cases = [
+                (
+                    "GET / with non-zero Content-Length",
+                    (
+                        b"GET / HTTP/1.1\r\n"
+                        b"Host: webknossos.example.org\r\n"
+                        b"Connection: keep-alive\r\n"
+                        + f"Content-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                        + smuggled
+                    ),
+                ),
+                (
+                    "GET /jh-auth/login with non-zero Content-Length",
+                    (
+                        b"GET /jh-auth/login HTTP/1.1\r\n"
+                        b"Host: webknossos.example.org\r\n"
+                        b"Connection: keep-alive\r\n"
+                        + f"Content-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                        + smuggled
+                    ),
+                ),
+                (
+                    "GET / with Transfer-Encoding: chunked",
+                    (
+                        b"GET / HTTP/1.1\r\n"
+                        b"Host: webknossos.example.org\r\n"
+                        b"Connection: keep-alive\r\n"
+                        b"Transfer-Encoding: chunked\r\n\r\n"
+                        + chunked_smuggled
+                    ),
+                ),
+                (
+                    "GET /jh-auth/login with Transfer-Encoding: chunked",
+                    (
+                        b"GET /jh-auth/login HTTP/1.1\r\n"
+                        b"Host: webknossos.example.org\r\n"
+                        b"Connection: keep-alive\r\n"
+                        b"Transfer-Encoding: chunked\r\n\r\n"
+                        + chunked_smuggled
+                    ),
+                ),
+                (
+                    "HEAD / with non-zero Content-Length",
+                    (
+                        b"HEAD / HTTP/1.1\r\n"
+                        b"Host: webknossos.example.org\r\n"
+                        b"Connection: keep-alive\r\n"
+                        + f"Content-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                        + smuggled
+                    ),
+                ),
+                (
+                    "GET / with duplicate Content-Length headers",
+                    (
+                        b"GET / HTTP/1.1\r\n"
+                        b"Host: webknossos.example.org\r\n"
+                        b"Connection: keep-alive\r\n"
+                        b"Content-Length: 0\r\n"
+                        + f"Content-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                        + smuggled
+                    ),
+                ),
+                (
+                    "GET / with duplicate zero Content-Length headers",
+                    (
+                        b"GET / HTTP/1.1\r\n"
+                        b"Host: webknossos.example.org\r\n"
+                        b"Connection: keep-alive\r\n"
+                        b"Content-Length: 0\r\n"
+                        b"Content-Length: 0\r\n\r\n"
+                    ),
+                ),
+                (
+                    "GET / with Expect: 100-continue and non-zero Content-Length",
+                    (
+                        b"GET / HTTP/1.1\r\n"
+                        b"Host: webknossos.example.org\r\n"
+                        b"Connection: keep-alive\r\n"
+                        b"Expect: 100-continue\r\n"
+                        + f"Content-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                        + smuggled
+                    ),
+                ),
+            ]
+            for label, wire_req in smuggle_cases:
+                raw_resp = send_and_read_until_eof(wire_req)
+                self.assertTrue(
+                    raw_resp.startswith(b"HTTP/1.1 400 Bad Request\r\n"),
+                    msg=f"{label}: unexpected status line: {raw_resp[:120]!r}",
+                )
+                # Exactly one HTTP response must be emitted and socket closed immediately.
+                self.assertEqual(
+                    raw_resp.count(b"HTTP/1.1 "),
+                    1,
+                    msg=f"{label}: smuggled second response detected: {raw_resp!r}",
+                )
+                self.assertIn(b"\r\nConnection: close\r\n", raw_resp, msg=label)
+                self.assertNotIn(b"100 Continue", raw_resp, msg=label)
+                self.assertNotIn(b"Set-Cookie:", raw_resp, msg=label)
+                if label.startswith("HEAD "):
+                    self.assertTrue(raw_resp.endswith(b"\r\n\r\n"), msg=label)
+
+            # Legitimate GET with Content-Length: 0 still works cleanly on keep-alive.
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("GET", "/", headers={"Content-Length": "0"})
+                r1 = conn.getresponse()
+                r1.read()
+                self.assertEqual(r1.status, 200)
+                conn.request("GET", "/jh-auth/healthz")
+                r2 = conn.getresponse()
+                self.assertEqual(r2.status, 200)
+                self.assertEqual(r2.read(), b"ok\n")
+            finally:
+                conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_root_session_check_enforces_short_timeout_and_response_size_cap(self):
+        release_hang = threading.Event()
+        mode = {"value": "valid"}
+
+        class FakeWkHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                cur = mode["value"]
+                if cur == "hang":
+                    release_hang.wait(timeout=5.0)
+                    return
+                if cur == "oversized":
+                    payload = json.dumps(
+                        {
+                            "id": "u-big",
+                            "email": "big@example.org",
+                            "isActive": True,
+                            "isAnonymous": False,
+                            "pad": "x" * (bridge_mod.MAX_SESSION_CHECK_RESPONSE_BYTES + 4096),
+                        }
+                    ).encode("utf-8")
+                else:
+                    payload = json.dumps(
+                        {
+                            "id": "u-ok",
+                            "email": "ok@example.org",
+                            "isActive": True,
+                            "isAnonymous": False,
+                        }
+                    ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                try:
+                    self.wfile.write(payload)
+                except OSError:
+                    pass
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), FakeWkHandler)
+        upstream.daemon_threads = True
+        upstream_port = upstream.server_address[1]
+        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        upstream_thread.start()
+        try:
+            cfg = make_config(
+                wk_internal_url=f"http://127.0.0.1:{upstream_port}",
+                http_timeout_seconds=15,
+                root_session_timeout_seconds=0.25,
+                root_landing_enabled=True,
+            )
+            bridge = bridge_mod.AuthBridge(cfg)
+
+            # 1. Normal active user within size limit succeeds.
+            mode["value"] = "valid"
+            self.assertTrue(
+                bridge.has_active_wk_session(
+                    cookie_header="id=valid-sess",
+                    fingerprint=BROWSER_FP,
+                )
+            )
+
+            # 2. Oversized /api/user response (> 64 KiB) fails closed to False.
+            mode["value"] = "oversized"
+            self.assertFalse(
+                bridge.has_active_wk_session(
+                    cookie_header="id=valid-sess",
+                    fingerprint=BROWSER_FP,
+                )
+            )
+
+            # 3. Hung /api/user fails closed using short root_session_timeout_seconds, not 15s.
+            mode["value"] = "hang"
+            started = time.monotonic()
+            self.assertFalse(
+                bridge.has_active_wk_session(
+                    cookie_header="id=valid-sess",
+                    fingerprint=BROWSER_FP,
+                )
+            )
+            elapsed = time.monotonic() - started
+            self.assertLess(
+                elapsed,
+                1.5,
+                msg=f"Expected short root session timeout (~0.25s), took {elapsed:.2f}s",
+            )
+        finally:
+            release_hang.set()
+            upstream.shutdown()
+            upstream.server_close()
 
 
 if __name__ == "__main__":

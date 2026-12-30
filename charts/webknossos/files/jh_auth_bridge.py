@@ -47,9 +47,27 @@ SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9\- ]+")
 PLAIN_STATE_COOKIE_NAME = "wk_jh_oauth_state"
 HOST_STATE_COOKIE_NAME = "__Host-wk_jh_oauth_state"
 DEFAULT_WK_AUTH_COOKIE_NAME = "id"
+COOKIE_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+MAX_WK_COOKIE_LEN = 4096
+DEFAULT_ROOT_SESSION_TIMEOUT_SECONDS = 3
+MAX_SESSION_CHECK_RESPONSE_BYTES = 65536
+LOCAL_LOGIN_PATH = "/auth/login"
 MAX_FINGERPRINT_HEADER_LEN = 512
 MAX_CONCURRENT_REQUESTS = 64
 OAUTH_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _parse_bool_env(raw: str | None, *, default: bool = False, key: str = "") -> bool:
+    if raw is None:
+        return default
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return default
+    if cleaned in ("true", "1", "yes", "on"):
+        return True
+    if cleaned in ("false", "0", "no", "off"):
+        return False
+    raise ValueError(f"Invalid boolean value for {key or 'setting'}: {raw!r}")
 
 
 class BridgeError(RuntimeError):
@@ -105,10 +123,25 @@ class BridgeConfig:
     wk_auth_cookie_name: str = DEFAULT_WK_AUTH_COOKIE_NAME
     state_ttl_seconds: int = 300
     http_timeout_seconds: int = 15
+    root_session_timeout_seconds: int | float = DEFAULT_ROOT_SESSION_TIMEOUT_SECONDS
     default_next: str = "/dashboard"
     allow_provision_domains: tuple[str, ...] = ()
     allow_privileged_emails: tuple[str, ...] = ()
     username_email_domain: str = ""
+    root_landing_enabled: bool = False
+
+    def __post_init__(self) -> None:
+        if not COOKIE_NAME_RE.match(self.wk_auth_cookie_name):
+            raise ValueError(
+                f"WK_AUTH_COOKIE_NAME is not a valid cookie name: {self.wk_auth_cookie_name!r}"
+            )
+        if self.wk_auth_cookie_name.lower() in (
+            PLAIN_STATE_COOKIE_NAME.lower(),
+            HOST_STATE_COOKIE_NAME.lower(),
+        ):
+            raise ValueError(
+                "WK_AUTH_COOKIE_NAME must be distinct from the bridge OAuth state cookie name"
+            )
 
     @property
     def wk_public_host(self) -> str:
@@ -188,10 +221,24 @@ class BridgeConfig:
             wk_auth_cookie_name=cookie_name,
             state_ttl_seconds=max(60, int(src.get("STATE_TTL_SECONDS", "300"))),
             http_timeout_seconds=max(3, int(src.get("HTTP_TIMEOUT_SECONDS", "15"))),
+            root_session_timeout_seconds=max(
+                1,
+                int(
+                    src.get(
+                        "ROOT_SESSION_TIMEOUT_SECONDS",
+                        str(DEFAULT_ROOT_SESSION_TIMEOUT_SECONDS),
+                    )
+                ),
+            ),
             default_next=src.get("WK_DEFAULT_NEXT", "/dashboard").strip() or "/dashboard",
             allow_provision_domains=domains,
             allow_privileged_emails=privileged_emails,
             username_email_domain=username_email_domain,
+            root_landing_enabled=_parse_bool_env(
+                src.get("ROOT_LANDING_ENABLED"),
+                default=False,
+                key="ROOT_LANDING_ENABLED",
+            ),
         )
         if not cfg.wk_public_host:
             raise ValueError("WK_PUBLIC_ORIGIN must include scheme and host")
@@ -239,21 +286,41 @@ class HttpClient:
         *,
         headers: dict[str, str] | None = None,
         body: bytes | None = None,
+        timeout_seconds: int | float | None = None,
+        max_response_bytes: int | None = None,
     ) -> HttpResponse:
         req = Request(url, data=body, headers=headers or {}, method=method)
         # Ensure urllib does not inject Python-urllib/x.y when caller passes User-Agent="".
         if headers and "User-Agent" in headers:
             req.add_unredirected_header("User-Agent", headers["User-Agent"])
+        timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
+
+        def read_bounded(stream: Any) -> bytes:
+            if max_response_bytes is None:
+                return stream.read()
+            data = stream.read(max_response_bytes + 1)
+            if len(data) > max_response_bytes:
+                raise BridgeError(
+                    HTTPStatus.BAD_GATEWAY,
+                    "Received oversized response from upstream authentication service.",
+                    f"Upstream response for {urlsplit(url).path} exceeded {max_response_bytes} bytes",
+                )
+            return data
+
         try:
-            with self._opener.open(req, timeout=self.timeout_seconds) as resp:
+            with self._opener.open(req, timeout=timeout) as resp:
                 return HttpResponse(
                     status=resp.status,
                     headers=resp.headers,
-                    body=resp.read(),
+                    body=read_bounded(resp),
                 )
         except HTTPError as exc:
             try:
-                err_body = exc.read()
+                err_body = (
+                    exc.read(max_response_bytes)
+                    if max_response_bytes is not None
+                    else exc.read()
+                )
             finally:
                 exc.close()
             return HttpResponse(
@@ -261,6 +328,12 @@ class HttpClient:
                 headers=exc.headers,
                 body=err_body,
             )
+        except TimeoutError as exc:
+            raise BridgeError(
+                HTTPStatus.BAD_GATEWAY,
+                "Upstream authentication service timed out. Please try again.",
+                f"Upstream request timed out for {urlsplit(url).path}",
+            ) from exc
         except URLError as exc:
             raise BridgeError(
                 HTTPStatus.BAD_GATEWAY,
@@ -482,6 +555,13 @@ def derive_names_from_email(email: str) -> tuple[str, str]:
     return first, last
 
 
+def _is_valid_cookie_value(value: str) -> bool:
+    """Validate a single cookie value before sending it in an outbound Cookie header."""
+    if not value or len(value) > MAX_WK_COOKIE_LEN:
+        return False
+    return all(33 <= ord(ch) <= 126 and ch not in ';,\\"' for ch in value)
+
+
 def parse_request_cookie(cookie_header: str | None, name: str) -> str | None:
     """Extract a single cookie value from a raw Cookie header safely.
 
@@ -578,6 +658,82 @@ class AuthBridge:
 
     def clear_state_cookie_header(self) -> str:
         return self._format_state_cookie("", max_age=0)
+
+    def authenticated_root_redirect_target(self) -> str:
+        """Return a safe non-root on-site redirect target for signed-in `/` visits."""
+        target = sanitize_next_path(
+            self.config.default_next,
+            default="/dashboard",
+            path_prefix=self.config.path_prefix,
+        )
+        if (urlsplit(target).path.rstrip("/") or "/") == "/":
+            return "/dashboard"
+        return target
+
+    def has_active_wk_session(
+        self,
+        *,
+        cookie_header: str | None,
+        fingerprint: BrowserFingerprint,
+    ) -> bool:
+        """Verify whether the caller holds an active WEBKNOSSOS session.
+
+        Reads ONLY the configured WEBKNOSSOS auth cookie (never reading,
+        logging, or forwarding the bridge OAuth state cookie or unrelated
+        cookies) and validates it server-side against WEBKNOSSOS `/api/user`
+        with the caller's Silhouette browser fingerprint headers. Fails closed
+        to False on missing, malformed, expired, revoked, or unverifiable
+        sessions so unauthenticated visitors see the sign-in landing page.
+        """
+        wk_cookie = parse_request_cookie(cookie_header, self.config.wk_auth_cookie_name)
+        if not wk_cookie or not _is_valid_cookie_value(wk_cookie):
+            return False
+
+        try:
+            resp = self.http.request(
+                "GET",
+                f"{self.config.wk_internal_url}/api/user",
+                headers=self._wk_headers(fingerprint=fingerprint, cookie=wk_cookie),
+                timeout_seconds=self.config.root_session_timeout_seconds,
+                max_response_bytes=MAX_SESSION_CHECK_RESPONSE_BYTES,
+            )
+        except BridgeError as exc:
+            LOG.warning("Root session check could not reach WEBKNOSSOS: %s", exc.log_message)
+            return False
+        except Exception as exc:
+            LOG.warning("Root session check failed unexpectedly: %s", type(exc).__name__)
+            return False
+
+        if resp.status != HTTPStatus.OK:
+            if resp.status >= 500:
+                LOG.warning("Root session check /api/user returned status %s", resp.status)
+            return False
+
+        if len(resp.body) > MAX_SESSION_CHECK_RESPONSE_BYTES:
+            LOG.warning(
+                "Root session check /api/user response exceeded %d bytes",
+                MAX_SESSION_CHECK_RESPONSE_BYTES,
+            )
+            return False
+
+        try:
+            profile = json.loads(resp.body.decode("utf-8"))
+        except Exception:
+            LOG.warning("Root session check /api/user returned invalid JSON")
+            return False
+
+        if not isinstance(profile, dict):
+            return False
+        if not str(profile.get("id") or "").strip():
+            return False
+        if profile.get("isActive") is not True:
+            return False
+        if profile.get("isAnonymous") is True:
+            return False
+        actual_email = str(profile.get("email") or "").strip().lower()
+        if actual_email and actual_email == self.config.wk_bridge_email:
+            return False
+        return True
 
     def _format_state_cookie(self, value: str, *, max_age: int) -> str:
         parts = [
@@ -1145,31 +1301,106 @@ class AuthBridge:
         return next_path, user_cookies
 
 
+_STRICT_NON_HTML_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+
+_LANDING_CSS = (
+    ":root{color-scheme:light;}"
+    "*{box-sizing:border-box;}"
+    "body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;"
+    "padding:1.5rem;background:#f4f6fa;color:#111827;"
+    "font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"
+    "-webkit-font-smoothing:antialiased;}"
+    ".card{width:100%;max-width:25rem;background:#ffffff;border:1px solid #d9e0ec;"
+    "border-radius:12px;padding:2rem 1.75rem;box-shadow:0 8px 24px rgba(43,58,103,0.08);"
+    "text-align:center;}"
+    ".brand{display:inline-flex;align-items:center;gap:0.45rem;padding:0.25rem 0.7rem;"
+    "border-radius:999px;background:#eef1f7;color:#2b3a67;font-size:0.78rem;"
+    "font-weight:600;letter-spacing:0.04em;text-transform:uppercase;}"
+    ".brand-dot{width:0.5rem;height:0.5rem;border-radius:50%;background:#6779af;display:inline-block;}"
+    "h1{margin:1rem 0 0.5rem;font-size:1.5rem;font-weight:700;letter-spacing:-0.01em;color:#1b2544;}"
+    ".subtitle{margin:0 0 1.75rem;font-size:0.95rem;line-height:1.5;color:#4b5563;}"
+    ".btn-primary{display:block;width:100%;padding:0.8rem 1.15rem;border-radius:8px;"
+    "background:#2b3a67;color:#ffffff;font-size:0.98rem;font-weight:600;text-decoration:none;"
+    "transition:background-color 0.15s ease;}"
+    ".btn-primary:hover{background:#1f2b4f;}"
+    ".btn-primary:focus-visible{outline:3px solid #6779af;outline-offset:2px;}"
+    ".divider{margin:1.5rem 0 1rem;border:0;border-top:1px solid #e5e7eb;}"
+    ".secondary-link{display:inline-block;font-size:0.84rem;color:#6b7280;"
+    "text-decoration:none;padding:0.25rem 0.4rem;border-radius:4px;}"
+    ".secondary-link:hover{color:#2b3a67;text-decoration:underline;}"
+    ".secondary-link:focus-visible{outline:2px solid #6779af;outline-offset:2px;}"
+)
+
+_ERROR_CSS = (
+    "body{font-family:system-ui,-apple-system,sans-serif;max-width:34rem;"
+    "margin:4rem auto;padding:0 1.25rem;color:#1f2937;}"
+    ".card{border:1px solid #d1d5db;border-radius:8px;padding:1.5rem;background:#fff;}"
+    "h1{font-size:1.25rem;margin-top:0;}"
+    "a.btn{display:inline-block;margin-top:1rem;padding:0.6rem 1rem;"
+    "background:#2563eb;color:#fff;text-decoration:none;border-radius:6px;}"
+)
+
+
+def _style_csp(css: str) -> str:
+    digest = base64.b64encode(hashlib.sha256(css.encode("utf-8")).digest()).decode("ascii")
+    return (
+        f"default-src 'none'; style-src 'sha256-{digest}'; img-src 'none'; "
+        "script-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'"
+    )
+
+
+_LANDING_CSP = _style_csp(_LANDING_CSS)
+_ERROR_CSP = _style_csp(_ERROR_CSS)
+
+
+def _render_landing_page(login_path: str, local_login_path: str = LOCAL_LOGIN_PATH) -> bytes:
+    escaped_login = html.escape(login_path, quote=True)
+    escaped_local = html.escape(local_login_path, quote=True)
+    body = (
+        "<!doctype html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '  <meta charset="utf-8">\n'
+        '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        "  <title>Sign in — WEBKNOSSOS | SciGet</title>\n"
+        f"  <style>{_LANDING_CSS}</style>\n"
+        "</head>\n"
+        "<body>\n"
+        '  <main class="card">\n'
+        '    <div class="brand"><span class="brand-dot" aria-hidden="true"></span>SciGet</div>\n'
+        "    <h1>WEBKNOSSOS</h1>\n"
+        '    <p class="subtitle">Sign in with your SciGetHub account to view and annotate 3D microscopy datasets.</p>\n'
+        f'    <a class="btn-primary" href="{escaped_login}">Sign in with SciGetHub</a>\n'
+        '    <hr class="divider">\n'
+        f'    <a class="secondary-link" href="{escaped_local}">Local admin sign-in</a>\n'
+        "  </main>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+    return body.encode("utf-8")
+
+
 def _render_error_page(status: int, message: str, login_path: str) -> bytes:
     escaped_msg = html.escape(message)
     escaped_login = html.escape(login_path, quote=True)
-    body = f"""<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>WEBKNOSSOS Sign-In Error</title>
-  <style>
-    body {{ font-family: system-ui, -apple-system, sans-serif; max-width: 34rem; margin: 4rem auto; padding: 0 1.25rem; color: #1f2937; }}
-    .card {{ border: 1px solid #d1d5db; border-radius: 8px; padding: 1.5rem; background: #fff; }}
-    h1 {{ font-size: 1.25rem; margin-top: 0; }}
-    a.btn {{ display: inline-block; margin-top: 1rem; padding: 0.6rem 1rem; background: #2563eb; color: #fff; text-decoration: none; border-radius: 6px; }}
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h1>Sign-in could not be completed ({status})</h1>
-    <p>{escaped_msg}</p>
-    <a class="btn" href="{escaped_login}">Try signing in with JupyterHub again</a>
-  </div>
-</body>
-</html>
-"""
+    body = (
+        "<!doctype html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '  <meta charset="utf-8">\n'
+        '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        "  <title>WEBKNOSSOS Sign-In Error</title>\n"
+        f"  <style>{_ERROR_CSS}</style>\n"
+        "</head>\n"
+        "<body>\n"
+        '  <div class="card">\n'
+        f"    <h1>Sign-in could not be completed ({status})</h1>\n"
+        f"    <p>{escaped_msg}</p>\n"
+        f'    <a class="btn" href="{escaped_login}">Try signing in with JupyterHub again</a>\n'
+        "  </div>\n"
+        "</body>\n"
+        "</html>\n"
+    )
     return body.encode("utf-8")
 
 
@@ -1194,7 +1425,63 @@ def make_handler(bridge: AuthBridge) -> type[BaseHTTPRequestHandler]:
                 return
             LOG.info("%s %s %s", self.command, path_only, args[1])
 
+        def _has_disallowed_body_headers(self) -> bool:
+            if not hasattr(self.headers, "get_all"):
+                return False
+            cl_headers = self.headers.get_all("Content-Length") or []
+            return bool(
+                self.headers.get_all("Transfer-Encoding")
+                or len(cl_headers) > 1
+                or (len(cl_headers) == 1 and cl_headers[0].strip() != "0")
+            )
+
+        def handle_expect_100(self) -> bool:
+            self.close_connection = True
+            if self.command in ("GET", "HEAD") and self._has_disallowed_body_headers():
+                self.send_error(HTTPStatus.BAD_REQUEST)
+            else:
+                self.send_error(HTTPStatus.EXPECTATION_FAILED)
+            return False
+
+        def parse_request(self) -> bool:
+            if not super().parse_request():
+                return False
+            if self.command in ("GET", "HEAD") and self._has_disallowed_body_headers():
+                self.close_connection = True
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return False
+            return True
+
+        def send_error(
+            self,
+            code: int,
+            message: str | None = None,
+            explain: str | None = None,
+        ) -> None:
+            """Override stdlib error page so unhandled methods keep security headers."""
+            if getattr(self, "request_version", "HTTP/0.9") == "HTTP/0.9":
+                self.request_version = self.protocol_version
+            try:
+                shortmsg = HTTPStatus(code).phrase
+            except ValueError:
+                shortmsg = "Error"
+            body = f"{code} {shortmsg}\n".encode("ascii")
+            self.send_response(code, shortmsg)
+            self._send_security_headers()
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            self.end_headers()
+            if getattr(self, "command", None) != "HEAD" and code >= 200 and code not in (204, 304):
+                self.wfile.write(body)
+            self.wfile.flush()
+
         def do_HEAD(self) -> None:  # noqa: N802
+            raw_path = self.path.split("?", 1)[0].split("#", 1)[0]
+            if bridge.config.root_landing_enabled and raw_path == "/":
+                self._handle_root(head_only=True)
+                return
             parsed = urlsplit(self.path)
             path = parsed.path.rstrip("/") or "/"
             if path == f"{prefix}/healthz":
@@ -1209,11 +1496,15 @@ def make_handler(bridge: AuthBridge) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        def _send_security_headers(self) -> None:
+        def _send_security_headers(self, *, csp: str = _STRICT_NON_HTML_CSP) -> None:
             self.send_header("Cache-Control", "no-store")
             self.send_header("Pragma", "no-cache")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+            self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+            self.send_header("Content-Security-Policy", csp)
 
         def _send_text(self, status: int, text: str) -> None:
             payload = text.encode("utf-8")
@@ -1227,7 +1518,7 @@ def make_handler(bridge: AuthBridge) -> type[BaseHTTPRequestHandler]:
         def _send_error_html(self, status: int, message: str, *, clear_state: bool = False) -> None:
             payload = _render_error_page(status, message, f"{prefix}/login")
             self.send_response(status)
-            self._send_security_headers()
+            self._send_security_headers(csp=_ERROR_CSP)
             if clear_state:
                 self.send_header("Set-Cookie", bridge.clear_state_cookie_header())
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1235,7 +1526,38 @@ def make_handler(bridge: AuthBridge) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(payload)
 
+        def _handle_root(self, *, head_only: bool) -> None:
+            fingerprint = BrowserFingerprint.from_headers(self.headers)
+            cookie_headers = self.headers.get_all("Cookie") or []
+            joined_cookies = "; ".join(cookie_headers) if cookie_headers else None
+            if bridge.has_active_wk_session(
+                cookie_header=joined_cookies,
+                fingerprint=fingerprint,
+            ):
+                target = bridge.authenticated_root_redirect_target()
+                self.send_response(HTTPStatus.FOUND)
+                self._send_security_headers()
+                self.send_header("Vary", "Cookie")
+                self.send_header("Location", target)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            payload = _render_landing_page(f"{prefix}/login", LOCAL_LOGIN_PATH)
+            self.send_response(HTTPStatus.OK)
+            self._send_security_headers(csp=_LANDING_CSP)
+            self.send_header("Vary", "Cookie")
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(payload)
+
         def do_GET(self) -> None:  # noqa: N802
+            raw_path = self.path.split("?", 1)[0].split("#", 1)[0]
+            if bridge.config.root_landing_enabled and raw_path == "/":
+                self._handle_root(head_only=False)
+                return
             parsed = urlsplit(self.path)
             path = parsed.path.rstrip("/") or "/"
             query = parse_qs(parsed.query, keep_blank_values=False)
@@ -1341,11 +1663,12 @@ def main() -> None:
     bridge = AuthBridge(config)
     server = BridgeHTTPServer((config.listen_host, config.listen_port), make_handler(bridge))
     LOG.info(
-        "Starting WEBKNOSSOS JupyterHub OAuth2 bridge on %s:%d (prefix=%s, org=%s)",
+        "Starting WEBKNOSSOS JupyterHub OAuth2 bridge on %s:%d (prefix=%s, org=%s, root_landing=%s)",
         config.listen_host,
         config.listen_port,
         config.path_prefix,
         config.wk_organization_id,
+        config.root_landing_enabled,
     )
     try:
         server.serve_forever()
