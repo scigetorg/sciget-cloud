@@ -1,0 +1,338 @@
+{
+  "schema_version": 1,
+  "benchmark_kind": "tool-level-retrieval-benchmark",
+  "groundworkers_version": "0.19.1",
+  "description": "Reviewed synthetic OMOP vocabulary retrieval gold set for Groundworkers stdio MCP tools (no LLM connected). Evaluates deterministic lookup, lexical/synonym search, standard mapping navigation, ambiguous multi-concept recall, expected abstentions, and optional backend capabilities.",
+  "queries": [
+    {
+      "id": "id-aspirin-ingredient",
+      "category": "exact_id",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_get",
+      "arguments": {"concept_id": 1112807},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [1112807],
+      "expected_fields": {
+        "vocabulary_id": "RxNorm",
+        "domain_id": "Drug",
+        "concept_code": "1191",
+        "standard_concept": true
+      },
+      "notes": "Standard RxNorm ingredient present in both GiBleed starter and full Athena."
+    },
+    {
+      "id": "id-aspirin-81mg",
+      "category": "exact_id",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_get",
+      "arguments": {"concept_id": 19059056},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [19059056],
+      "expected_fields": {
+        "vocabulary_id": "RxNorm",
+        "domain_id": "Drug",
+        "concept_code": "243670",
+        "standard_concept": true
+      },
+      "notes": "Workshop index drug: Aspirin 81 MG Oral Tablet."
+    },
+    {
+      "id": "id-gi-hemorrhage",
+      "category": "exact_id",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_get",
+      "arguments": {"concept_id": 192671},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [192671],
+      "expected_fields": {
+        "vocabulary_id": "SNOMED",
+        "domain_id": "Condition",
+        "concept_code": "74474003",
+        "standard_concept": true
+      },
+      "notes": "Primary GiBleed outcome condition: Gastrointestinal hemorrhage."
+    },
+    {
+      "id": "id-otitis-media",
+      "category": "exact_id",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_get",
+      "arguments": {"concept_id": 372328},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [372328],
+      "expected_fields": {
+        "vocabulary_id": "SNOMED",
+        "domain_id": "Condition",
+        "concept_code": "65363002",
+        "standard_concept": true
+      },
+      "notes": "Workshop reference condition: Otitis media."
+    },
+    {
+      "id": "id-celecoxib-ingredient",
+      "category": "exact_id",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_get",
+      "arguments": {"concept_id": 1118084},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [1118084],
+      "expected_fields": {
+        "vocabulary_id": "RxNorm",
+        "domain_id": "Drug",
+        "concept_code": "140587",
+        "standard_concept": true
+      },
+      "notes": "Comparator NSAID ingredient in GiBleed longitudinal exercise."
+    },
+    {
+      "id": "id-icd10cm-k922-nonstandard",
+      "category": "exact_id",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_get",
+      "arguments": {"concept_id": 35208414},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [35208414],
+      "expected_fields": {
+        "vocabulary_id": "ICD10CM",
+        "domain_id": "Condition",
+        "concept_code": "K92.2",
+        "standard_concept": false
+      },
+      "notes": "Non-standard ICD10CM source concept for Gastrointestinal hemorrhage, unspecified."
+    },
+    {
+      "id": "id-t2dm-full-vocab",
+      "category": "exact_id",
+      "vocab_modes": ["full"],
+      "tool": "concept_get",
+      "arguments": {"concept_id": 201826},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [201826],
+      "expected_fields": {
+        "vocabulary_id": "SNOMED",
+        "domain_id": "Condition",
+        "concept_code": "44054006",
+        "standard_concept": true
+      },
+      "notes": "Type 2 diabetes mellitus: absent from GiBleed starter set, present in full Athena SNOMED."
+    },
+    {
+      "id": "code-rxnorm-aspirin",
+      "category": "code_lookup",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_by_code",
+      "arguments": {"vocabulary_id": "RxNorm", "concept_code": "1191"},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [1112807],
+      "notes": "Deterministic RxNorm code lookup for Aspirin."
+    },
+    {
+      "id": "code-snomed-gi-hemorrhage",
+      "category": "code_lookup",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_by_code",
+      "arguments": {"vocabulary_id": "SNOMED", "concept_code": "74474003"},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [192671],
+      "notes": "Deterministic SNOMED code lookup for Gastrointestinal hemorrhage."
+    },
+    {
+      "id": "code-icd10cm-k922",
+      "category": "code_lookup",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_by_code",
+      "arguments": {"vocabulary_id": "ICD10CM", "concept_code": "K92.2"},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [35208414],
+      "notes": "Deterministic ICD10CM billing code lookup."
+    },
+    {
+      "id": "exact-name-aspirin",
+      "category": "name_search",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_search_exact",
+      "arguments": {"query": "Aspirin", "domain_id": "Drug", "include_synonyms": true, "limit": 10},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [1112807],
+      "notes": "Exact name lookup for Aspirin in Drug domain."
+    },
+    {
+      "id": "exact-name-gi-hemorrhage",
+      "category": "name_search",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_search_exact",
+      "arguments": {"query": "Gastrointestinal hemorrhage", "domain_id": "Condition", "include_synonyms": true, "limit": 10},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [192671],
+      "notes": "Exact name lookup for Gastrointestinal hemorrhage."
+    },
+    {
+      "id": "exact-name-sprain-ankle",
+      "category": "name_search",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_search_exact",
+      "arguments": {"query": "Sprain of ankle", "domain_id": "Condition", "include_synonyms": true, "limit": 10},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [81151],
+      "notes": "Exact name lookup for workshop condition Sprain of ankle."
+    },
+    {
+      "id": "synonym-collar-bone-fracture",
+      "category": "synonym_search",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_search_exact",
+      "arguments": {"query": "Fracture of collar bone", "domain_id": "Condition", "include_synonyms": true, "limit": 10},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [4237458],
+      "notes": "Synonym lookup in concept_synonym resolving to Fracture of clavicle (4237458)."
+    },
+    {
+      "id": "synonym-cystic-fibrosis",
+      "category": "synonym_search",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_search_exact",
+      "arguments": {"query": "Cystic fibrosis (disorder)", "domain_id": "Condition", "include_synonyms": true, "limit": 10},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [441267],
+      "notes": "SNOMED fully-specified synonym lookup for Cystic fibrosis."
+    },
+    {
+      "id": "normalized-otitis-media",
+      "category": "normalized_search",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_search_normalized",
+      "arguments": {"query": "otitis-media", "domain_id": "Condition", "include_synonyms": true},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [372328],
+      "notes": "Hyphenated and lowercased lexical normalization to Otitis media."
+    },
+    {
+      "id": "map-icd10cm-k922-to-standard",
+      "category": "standard_mapping",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_navigate_to_standard",
+      "arguments": {"concept_ids": [35208414]},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [192671],
+      "notes": "Maps non-standard ICD10CM K92.2 (35208414) to standard SNOMED 192671 via Maps to."
+    },
+    {
+      "id": "map-ndc-celecoxib-to-standard",
+      "category": "standard_mapping",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_navigate_to_standard",
+      "arguments": {"concept_ids": [44923712]},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [1118088],
+      "notes": "Maps non-standard NDC celecoxib capsule (44923712) to standard RxNorm 1118088."
+    },
+    {
+      "id": "ambiguous-sinusitis",
+      "category": "ambiguous_term",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_ground",
+      "arguments": {"query": "sinusitis", "domain_id": "Condition", "limit": 10, "include_embedding": false},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [4283893],
+      "acceptable_concept_ids": [4283893, 4294548, 40481087, 257012],
+      "min_hits": 1,
+      "notes": "Ambiguous condition family (Sinusitis, Acute bacterial, Viral, Chronic); lexical tier only."
+    },
+    {
+      "id": "ambiguous-fracture",
+      "category": "ambiguous_term",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_ground",
+      "arguments": {"query": "fracture", "domain_id": "Condition", "limit": 10, "include_embedding": false},
+      "expected_outcome": "hit",
+      "acceptable_concept_ids": [4237458, 4278672, 4142905, 4230399, 4059173, 4048695, 4066995, 4134304, 40480160],
+      "min_hits": 2,
+      "notes": "Broad ambiguous clinical term expected to surface multiple fracture candidates for human/agent review."
+    },
+    {
+      "id": "ambiguous-acetaminophen",
+      "category": "ambiguous_term",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_ground",
+      "arguments": {"query": "acetaminophen", "domain_id": "Drug", "limit": 10, "include_embedding": false},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [1125315],
+      "acceptable_concept_ids": [1125315, 1127078, 1127433],
+      "min_hits": 1,
+      "notes": "Ingredient vs multiple clinical drug strengths; lexical tier only."
+    },
+    {
+      "id": "ambiguous-aspirin-candidate-bundle",
+      "category": "ambiguous_term",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_candidate_bundle",
+      "arguments": {
+        "query": "aspirin",
+        "domain_id": "Drug",
+        "include_embedding": false,
+        "include_normalized": true,
+        "include_fulltext": false,
+        "include_standard_mappings": true
+      },
+      "expected_outcome": "hit",
+      "expected_concept_ids": [1112807],
+      "notes": "Multi-channel candidate packet without embeddings or LLM."
+    },
+    {
+      "id": "absent-id-32020-starter",
+      "category": "absent_concept",
+      "vocab_modes": ["starter"],
+      "tool": "concept_get",
+      "arguments": {"concept_id": 32020},
+      "expected_outcome": "abstention",
+      "notes": "EHR condition type concept (32020) is intentionally absent from the 445-concept GiBleed starter vocabulary."
+    },
+    {
+      "id": "absent-id-201826-starter",
+      "category": "absent_concept",
+      "vocab_modes": ["starter"],
+      "tool": "concept_get",
+      "arguments": {"concept_id": 201826},
+      "expected_outcome": "abstention",
+      "notes": "Type 2 diabetes mellitus (201826) is absent from GiBleed starter vocabulary; must return NOT_FOUND."
+    },
+    {
+      "id": "absent-id-999999999",
+      "category": "absent_concept",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_get",
+      "arguments": {"concept_id": 999999999},
+      "expected_outcome": "abstention",
+      "notes": "Sentinel non-existent OMOP concept_id expected to return NOT_FOUND in all vocabularies."
+    },
+    {
+      "id": "absent-code-nonexistent",
+      "category": "absent_concept",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_by_code",
+      "arguments": {"vocabulary_id": "SNOMED", "concept_code": "SCIGET-NONEXISTENT-999999"},
+      "expected_outcome": "abstention",
+      "notes": "Synthetic nonexistent SNOMED code expected to return zero matches or NOT_FOUND."
+    },
+    {
+      "id": "absent-term-nonexistent",
+      "category": "absent_concept",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_search_exact",
+      "arguments": {"query": "nonexistent synthetic disorder xyzzy", "include_synonyms": true, "limit": 5},
+      "expected_outcome": "abstention",
+      "notes": "Synthetic nonexistent clinical phrase expected to abstain with zero hits."
+    },
+    {
+      "id": "capability-fulltext-gi-hemorrhage",
+      "category": "optional_capability",
+      "vocab_modes": ["starter", "full"],
+      "tool": "concept_search_fulltext",
+      "arguments": {"query": "gastrointestinal hemorrhage", "domain_id": "Condition", "limit": 5},
+      "expected_outcome": "hit",
+      "expected_concept_ids": [192671],
+      "optional_capability": true,
+      "notes": "Requires PostgreSQL concept_name_tsvector sidecar column; classified as unsupported_capability when tsvector_available is false."
+    }
+  ]
+}
