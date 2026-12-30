@@ -1,3 +1,25 @@
+{{- $branding := default (dict) (((.Values.jupyterhub).custom).branding) -}}
+{{- $supportUrl := trim (toString (default "" (get $branding "supportUrl"))) -}}
+{{- $supportLabel := trim (toString (default "" (get $branding "supportLabel"))) -}}
+{{- $jinjaDelims := "(\\{\\{|\\}\\}|\\{%|%\\}|\\{#|#\\})" -}}
+{{- if $supportUrl -}}
+  {{- if or (regexMatch "[[:cntrl:]]" $supportUrl) (regexMatch $jinjaDelims $supportUrl) -}}
+    {{- fail (printf "jupyterhub.custom.branding.supportUrl contains invalid characters or template delimiters (got %q)" $supportUrl) -}}
+  {{- end -}}
+  {{- $validHttps := regexMatch "^https://[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(:[0-9]{1,5})?([/?#][^[:space:][:cntrl:]<>\"'\\\\]*)?$" $supportUrl -}}
+  {{- $validMailto := regexMatch "^mailto:[A-Za-z0-9._%+-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(\\?[A-Za-z0-9._~=&%+-]*)?$" $supportUrl -}}
+  {{- if and $validMailto (regexMatch "(?i)%0[ad]" $supportUrl) -}}
+    {{- fail (printf "jupyterhub.custom.branding.supportUrl must not contain percent-encoded CR/LF in mailto: URLs (got %q)" $supportUrl) -}}
+  {{- end -}}
+  {{- if not (or $validHttps $validMailto) -}}
+    {{- fail (printf "jupyterhub.custom.branding.supportUrl must be an https:// URL (without embedded credentials) or mailto: address (got %q)" $supportUrl) -}}
+  {{- end -}}
+{{- end -}}
+{{- if $supportLabel -}}
+  {{- if or (regexMatch "[[:cntrl:]]" $supportLabel) (regexMatch $jinjaDelims $supportLabel) -}}
+    {{- fail (printf "jupyterhub.custom.branding.supportLabel contains invalid characters or template delimiters (got %q)" $supportLabel) -}}
+  {{- end -}}
+{{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -13,5 +35,18 @@ data:
 {{ .Files.Get "files/branding/scigethub-favicon.svg" | indent 4 }}
   scigethub_page.html: |
 {{ .Files.Get "files/branding/scigethub_page.html" | indent 4 }}
+  scigethub_macros.html: |
+{{ .Files.Get "files/branding/scigethub_macros.html" | indent 4 }}
+  scigethub_vars.html: |
+    {{ "{%" }} set scigethub_default_support_url = {{ $supportUrl | toJson }} {{ "%}" }}
+    {{ "{%" }} set scigethub_default_support_label = {{ $supportLabel | toJson }} {{ "%}" }}
   page.html: |
 {{ .Files.Get "files/branding/page.html" | indent 4 }}
+  login.html: |
+{{ .Files.Get "files/branding/login.html" | indent 4 }}
+  error.html: |
+{{ .Files.Get "files/branding/error.html" | indent 4 }}
+  404.html: |
+{{ .Files.Get "files/branding/404.html" | indent 4 }}
+  home.html: |
+{{ .Files.Get "files/branding/home.html" | indent 4 }}

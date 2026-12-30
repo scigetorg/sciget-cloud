@@ -1,0 +1,39 @@
+{%- macro safe_support_url(raw_url) -%}
+  {%- set u = (raw_url | default('', true) | string | trim) -%}
+  {%- if u
+        and (' ' not in u)
+        and ('\t' not in u)
+        and ('\n' not in u)
+        and ('\r' not in u)
+        and ('<' not in u)
+        and ('>' not in u)
+        and ('"' not in u)
+        and ("'" not in u)
+        and ('\\' not in u) -%}
+    {%- if u.startswith('https://') -%}
+      {%- set rest = u[8:] -%}
+      {%- set authority = rest.split('/', 1)[0].split('?', 1)[0].split('#', 1)[0] -%}
+      {%- set host = authority.split(':', 1)[0] -%}
+      {%- if authority and ('@' not in authority) and host and ('.' in host) and (not host.startswith('.')) and (not host.endswith('.')) -%}
+        {{- u -}}
+      {%- endif -%}
+    {%- elif u.startswith('mailto:') -%}
+      {%- set u_lower = u | lower -%}
+      {%- set addr = u[7:].split('?', 1)[0] -%}
+      {%- set parts = addr.split('@') -%}
+      {%- if ('%0a' not in u_lower) and ('%0d' not in u_lower) and (parts | length == 2) and parts[0] and parts[1] and ('.' in parts[1]) and (not parts[1].startswith('.')) and (not parts[1].endswith('.')) -%}
+        {{- u -}}
+      {%- endif -%}
+    {%- endif -%}
+  {%- endif -%}
+{%- endmacro -%}
+{%- macro render_support_note(raw_url, raw_label, prompt_text="Need help?") -%}
+  {%- set validated_url = safe_support_url(raw_url) | trim -%}
+  {%- set label = (raw_label | default('', true) | string | trim) -%}
+  {%- if validated_url -%}
+    <p class="scigethub-support-note">
+      {{ prompt_text }}
+      <a href="{{ validated_url }}"{% if validated_url.startswith('https://') %} rel="noopener noreferrer"{% endif %}>{{ label or "Contact support" }}</a>
+    </p>
+  {%- endif -%}
+{%- endmacro -%}
