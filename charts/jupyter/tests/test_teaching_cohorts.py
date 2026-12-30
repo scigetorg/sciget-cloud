@@ -1303,6 +1303,160 @@ class TeachingCohortsTest(unittest.TestCase):
             self.assertEqual(u_normal.cookie_id, "c-normal-0")
             self.assertEqual(s3["revoked_credentials"], ["newly-blocked"])
 
+    def test_init_spawners_wraps_jupyterhub_user_class_stop_without_name_error(self):
+        # P1-3a: Exercise the exact jupyterhub.user.User.stop class-wrapper path
+        # (_cls_guarded_stop) during run_init_spawners_with_blocked_snapshot so
+        # normalize_username() and state capture are verified end-to-end!
+        class MockJHUser:
+            def __init__(self, name, spawners, *, fail_stop=False):
+                self.name = name
+                self.spawners = dict(spawners)
+                self._fail_stop = fail_stop
+                self.stop_calls = 0
+
+            async def stop(self, server_name=""):
+                self.stop_calls += 1
+                sp = self.spawners.get(server_name)
+                if self._fail_stop:
+                    if sp is not None:
+                        sp.clear_state()
+                    self.spawners.pop(server_name, None)
+                    raise RuntimeError("transient init stop error")
+                if sp is not None:
+                    sp.active = False
+                    sp.ready = False
+
+        orig_stop_fn = MockJHUser.stop
+        fake_jh_user_mod = types.ModuleType("jupyterhub.user")
+        fake_jh_user_mod.User = MockJHUser
+        fake_jh_pkg = types.ModuleType("jupyterhub")
+        fake_jh_pkg.orm = FakeOrmModule
+        fake_jh_pkg.user = fake_jh_user_mod
+
+        db = FakeDb()
+        u_blocked = FakeOrmUser("Blocked-Cls", cookie_id="c-b-cls")
+        u_blocked.orm_spawners = {
+            "": types.SimpleNamespace(name="", state={"pod_name": "jupyter-blocked-cls--orig"})
+        }
+        u_normal = FakeOrmUser("normal-cls", cookie_id="c-n-cls")
+        db.add(u_blocked)
+        db.add(u_normal)
+
+        sp_blocked = FakeSpawner(active=True, pod_name="jupyter-blocked-cls--orig")
+        sp_normal = FakeSpawner(active=True, pod_name="jupyter-normal-cls--orig")
+        jh_blocked = MockJHUser("Blocked-Cls", {"": sp_blocked}, fail_stop=True)
+        jh_normal = MockJHUser("normal-cls", {"": sp_normal}, fail_stop=False)
+        auth = FakeAuthenticator(blocked_users={"blocked-cls"})
+        app = types.SimpleNamespace(
+            db=db,
+            users={"Blocked-Cls": jh_blocked, "normal-cls": jh_normal},
+            authenticator=auth,
+            log=None,
+        )
+        shared_state = {
+            "pending_stop_map": {},
+            "failed_spawners": {},
+            "revoked_blocked": {},
+            "app": app,
+        }
+
+        async def fake_init_spawners(hub_app):
+            # Non-blocked user passes through _cls_guarded_stop untouched
+            await hub_app.users["normal-cls"].stop("")
+            # Blocked user fails stop after clear_state(); _cls_guarded_stop captures snapshot
+            try:
+                await hub_app.users["Blocked-Cls"].stop("")
+            except RuntimeError:
+                pass
+
+        with mock.patch.dict(
+            sys.modules,
+            {"jupyterhub": fake_jh_pkg, "jupyterhub.user": fake_jh_user_mod},
+        ):
+            asyncio.run(
+                teaching_cohorts.run_init_spawners_with_blocked_snapshot(
+                    app,
+                    fake_init_spawners,
+                    approval_cfg={"enabled": False},
+                    shared_state=shared_state,
+                    orm_module=FakeOrmModule,
+                )
+            )
+
+        # Class method is cleanly restored after init_spawners() finishes
+        self.assertIs(MockJHUser.stop, orig_stop_fn)
+        self.assertEqual(jh_normal.stop_calls, 1)
+        self.assertFalse(sp_normal.active)
+        self.assertNotIn("normal-cls", shared_state["pending_stop_map"])
+        self.assertIn(("Blocked-Cls", ""), shared_state["failed_spawners"])
+        self.assertEqual(
+            shared_state["failed_spawners"][("Blocked-Cls", "")][1],
+            {"pod_name": "jupyter-blocked-cls--orig"},
+        )
+        self.assertEqual(shared_state["pending_stop_map"], {"Blocked-Cls": {""}})
+
+    def test_cached_retry_pops_before_stopping_replacement_live_spawner(self):
+        # P1-2: When orphaned cached_spawner retry succeeds and a replacement
+        # live_spawner's stop subsequently fails, failed_spawners MUST record
+        # ONLY the replacement (live_spawner, live_saved_state) — never re-stopping
+        # the already-stopped old pod on the next pass!
+        db = FakeDb()
+        u = FakeOrmUser("prof-replace")
+        db.add(u)
+
+        old_sp = FakeSpawner(active=False, pod_name="jupyter-user--fresh-wrong-pod")
+        live_sp = FakeSpawner(active=True, pod_name="jupyter-prof-replace--replacement-pod")
+        hub_user = FakeHubUser(
+            "prof-replace",
+            {"": live_sp},
+            fail_stops=1,
+            pop_on_failed_stop=True,
+            clear_state_on_failed_stop=True,
+            orm_user=u,
+        )
+        app = types.SimpleNamespace(
+            db=db, users={"prof-replace": hub_user}, authenticator=FakeAuthenticator(), log=None
+        )
+        pending_map: dict[str, set[str]] = {"prof-replace": {""}}
+        failed_spawners: dict[tuple[str, str], tuple[object, dict]] = {
+            ("prof-replace", ""): (old_sp, {"pod_name": "jupyter-prof-replace--old-pod"})
+        }
+
+        # Pass 1: old_sp stops old-pod cleanly, then live_sp stop fails & wipes pod_name.
+        s1 = asyncio.run(
+            teaching_cohorts.reconcile_cohort_groups(
+                app,
+                [],
+                orm_module=FakeOrmModule,
+                pending_stop_users=pending_map,
+                failed_spawners=failed_spawners,
+            )
+        )
+        self.assertEqual(old_sp.direct_stops, 1)
+        self.assertEqual(old_sp.stopped_pod_names, ["jupyter-prof-replace--old-pod"])
+        self.assertEqual(s1["pending_stop_users"], ["prof-replace"])
+        self.assertEqual(live_sp.pod_name, "jupyter-user--fresh-wrong-pod")
+        self.assertIs(failed_spawners[("prof-replace", "")][0], live_sp)
+        self.assertEqual(
+            failed_spawners[("prof-replace", "")][1],
+            {"pod_name": "jupyter-prof-replace--replacement-pod"},
+        )
+
+        # Pass 2: retries ONLY live_sp on replacement-pod; old_sp is NOT called again!
+        s2 = asyncio.run(
+            teaching_cohorts.reconcile_cohort_groups(
+                app,
+                [],
+                orm_module=FakeOrmModule,
+                pending_stop_users=pending_map,
+                failed_spawners=failed_spawners,
+            )
+        )
+        self.assertEqual(old_sp.direct_stops, 1)
+        self.assertEqual(live_sp.stopped_pod_names, ["jupyter-prof-replace--replacement-pod"])
+        self.assertEqual(s2["pending_stop_users"], [])
+        self.assertEqual(failed_spawners, {})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -541,27 +541,35 @@ async def _stop_user_servers(
                             username,
                             server_name,
                         )
-            # If the cached spawner stop succeeded AND a separate live spawner
-            # is also running, stop that live spawner as well.
-            if not had_error and live_spawner is not None and _spawner_is_running_or_pending(live_spawner):
-                if live_spawner is cached_spawner:
-                    _restore_spawner_state(live_spawner, saved_state)
-                try:
-                    result = user.stop(server_name)
-                    if inspect.isawaitable(result):
-                        await result
-                except Exception:
-                    had_error = True
-                    failed_spawners[(username, server_name)] = (
-                        live_spawner,
-                        dict(saved_state or _snapshot_spawner_state(live_spawner)),
-                    )
-                    if log is not None:
-                        log.exception(
-                            "Failed to stop live server %r for revoked user %s (will retry)",
-                            server_name,
-                            username,
+            # P1-2: Once the orphaned cached retry succeeds, immediately pop it
+            # from failed_spawners and clear cached_spawner/saved_state BEFORE
+            # attempting to stop any replacement live spawner — so if the
+            # replacement stop fails, failed_spawners records ONLY the
+            # replacement (live_spawner, live_saved_state)!
+            if not had_error:
+                failed_spawners.pop((username, server_name), None)
+                cached_spawner = None
+                spawner = live_spawner
+                saved_state = {}
+                if live_spawner is not None and _spawner_is_running_or_pending(live_spawner):
+                    live_snap = _snapshot_spawner_state(live_spawner)
+                    saved_state = live_snap
+                    try:
+                        result = user.stop(server_name)
+                        if inspect.isawaitable(result):
+                            await result
+                    except Exception:
+                        had_error = True
+                        failed_spawners[(username, server_name)] = (
+                            live_spawner,
+                            dict(live_snap),
                         )
+                        if log is not None:
+                            log.exception(
+                                "Failed to stop live server %r for revoked user %s (will retry)",
+                                server_name,
+                                username,
+                            )
         elif live_spawner is not None:
             if saved_state:
                 _restore_spawner_state(live_spawner, saved_state)
@@ -1306,7 +1314,7 @@ async def run_init_spawners_with_blocked_snapshot(
 
             async def _cls_guarded_stop(self, server_name="", *stop_args, **stop_kwargs):
                 uname = getattr(self, "name", "")
-                norm_u = _normalize_username(app, uname)
+                norm_u = normalize_username(app, uname)
                 if norm_u not in excluded and uname not in excluded:
                     res = orig_user_cls_stop(self, server_name, *stop_args, **stop_kwargs)
                     if inspect.isawaitable(res):

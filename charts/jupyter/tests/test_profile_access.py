@@ -633,6 +633,22 @@ class ProfileAccessTest(unittest.TestCase):
         self.assertEqual(profile_access._slugify("Café"), "cafe")
         self.assertEqual(profile_access._slugify("Cafe"), "cafe")
         self.assertEqual(profile_access._slugify("GPU A100"), "gpu-a100")
+        self.assertEqual(profile_access._slugify("GPU 1,000"), "gpu-1000")
+        self.assertEqual(profile_access._slugify("GPU 1000"), "gpu-1000")
+
+        # P1-4: GPU 1000 vs GPU 1,000 collapses to gpu-1000 in Django/KubeSpawner slugify!
+        comma_colliding = [
+            {"display_name": "GPU 1000", "kubespawner_override": {"extra_resource_limits": {"cpu": 2}}},
+            {
+                "display_name": "GPU 1,000",
+                "allowedGroups": ["gpu-users"],
+                "kubespawner_override": {"extra_resource_limits": {"cpu": 8, "nvidia.com/gpu": 1}},
+            },
+        ]
+        with self.assertRaisesRegex(ValueError, "collides"):
+            profile_access.install(make_config(profiles=comma_colliding), lambda k, d=None: d)
+        with self.assertRaisesRegex(ValueError, "collides"):
+            profile_access.filter_profiles(comma_colliding, frozenset({"gpu-users"}), {})
 
         colliding_profiles = [
             {"display_name": "Cafe", "kubespawner_override": {"extra_resource_limits": {"cpu": 2}}},
@@ -738,6 +754,34 @@ class ProfileAccessTest(unittest.TestCase):
         pa = jup_vals["jupyterhub"]["custom"]["profileAccess"]
         self.assertEqual([p["display_name"] for p in pl], ["Default Environment", 'GPU "A100"'])
         self.assertEqual(pa["gpu"]["displayName"], 'GPU "A100"')
+
+        # P1-4: Helm charts/apps rejects GPU 1000 vs GPU 1,000 slug collision fail-closed
+        comma_helm_yaml = yaml.safe_dump(
+            {
+                "global": {"domain": "hub.example.org"},
+                "resources": {
+                    "profiles": {
+                        "small": {"displayName": "GPU 1000", "limits": {"cpu": 2}},
+                        "gpu": {
+                            "displayName": "GPU 1,000",
+                            "allowedGroups": ["gpu-users"],
+                            "limits": {"cpu": 8, "nvidia.com/gpu": 1},
+                        },
+                    }
+                },
+            }
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml") as tf:
+            tf.write(comma_helm_yaml)
+            tf.flush()
+            proc = subprocess.run(
+                ["helm", "template", "apps", str(ROOT / "charts/apps"), "-n", "argo", "-f", tf.name],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("collides", proc.stderr)
 
 
 if __name__ == "__main__":

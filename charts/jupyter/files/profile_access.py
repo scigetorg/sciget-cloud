@@ -68,13 +68,37 @@ _MEMORY_FACTORS = {
 
 
 def _slugify(text: str) -> str:
-    """Normalize *text* to an ASCII slug matching KubeSpawner's NFKD slugify."""
+    """Normalize *text* to an ASCII slug matching Django/KubeSpawner's two-step slugify.
+
+    NFKD-decomposes to ASCII, strips non-word/non-hyphen/non-space punctuation
+    (so ``GPU 1,000`` and ``GPU 1000`` both collapse to ``gpu-1000``), and folds
+    runs of ``-``, ``_``, and whitespace to single hyphens.
+    """
+    decomposed = (
+        unicodedata.normalize("NFKD", str(text))
+        .encode("ascii", "ignore")
+        .decode("ascii")
+    )
+    stripped = re.sub(r"[^a-z0-9_\s-]+", "", decomposed.strip().lower())
+    return re.sub(r"[-_\s]+", "-", stripped).strip("-")
+
+
+def _separator_slugify(text: str) -> str:
+    """Alternate separator-style ASCII slug (e.g. python-slugify on ``GPU.1`` -> ``gpu-1``)."""
     decomposed = (
         unicodedata.normalize("NFKD", str(text))
         .encode("ascii", "ignore")
         .decode("ascii")
     )
     return re.sub(r"[^a-z0-9]+", "-", decomposed.strip().lower()).strip("-")
+
+
+def _slug_variants(text: str) -> tuple[str, ...]:
+    primary = _slugify(text)
+    alt = _separator_slugify(text)
+    if alt and alt != primary:
+        return (primary, alt) if primary else (alt,)
+    return (primary,) if primary else ()
 
 
 def _is_gpu_key(key: str) -> bool:
@@ -274,16 +298,17 @@ def _validate_policy_uniqueness(policies: dict[str, dict]) -> None:
                     f"custom.profileAccess displayName {display!r} for {key!r} collides with {seen_displays[display_lower]!r}"
                 )
             seen_displays[display_lower] = key
-            display_slug = _slugify(display)
-            if not display_slug:
+            variants = _slug_variants(display)
+            if not variants:
                 raise ValueError(
                     f"custom.profileAccess displayName {display!r} for {key!r} produces an empty slug"
                 )
-            if display_slug in seen_display_slugs and seen_display_slugs[display_slug] != key:
-                raise ValueError(
-                    f"custom.profileAccess displayName {display!r} slug {display_slug!r} for {key!r} collides with {seen_display_slugs[display_slug]!r}"
-                )
-            seen_display_slugs[display_slug] = key
+            for display_slug in variants:
+                if display_slug in seen_display_slugs and seen_display_slugs[display_slug] != key:
+                    raise ValueError(
+                        f"custom.profileAccess displayName {display!r} slug {display_slug!r} for {key!r} collides with {seen_display_slugs[display_slug]!r}"
+                    )
+                seen_display_slugs[display_slug] = key
 
 
 def _validate_profile_uniqueness(profiles: list[dict], policies: dict[str, dict]) -> None:
@@ -310,16 +335,17 @@ def _validate_profile_uniqueness(profiles: list[dict], policies: dict[str, dict]
 
         effective_source = slug or display
         if effective_source:
-            effective_slug = _slugify(effective_source)
-            if not effective_slug:
+            variants = _slug_variants(effective_source)
+            if not variants:
                 raise ValueError(
                     f"Profile {label!r} produces an empty ASCII slug"
                 )
-            if effective_slug in seen_slugs:
-                raise ValueError(
-                    f"Profile {label!r} slug {effective_slug!r} collides with {seen_slugs[effective_slug]!r}"
-                )
-            seen_slugs[effective_slug] = label
+            for effective_slug in variants:
+                if effective_slug in seen_slugs:
+                    raise ValueError(
+                        f"Profile {label!r} slug {effective_slug!r} collides with {seen_slugs[effective_slug]!r}"
+                    )
+                seen_slugs[effective_slug] = label
 
 
 def _profile_identifiers(profile: dict, policies: dict[str, dict] | None = None) -> set[str]:
@@ -332,8 +358,7 @@ def _profile_identifiers(profile: dict, policies: dict[str, dict] | None = None)
     if isinstance(display, str) and display.strip():
         ids.add(display.strip())
         ids.add(display.strip().lower())
-        slugified = _slugify(display)
-        if slugified:
+        for slugified in _slug_variants(display):
             ids.add(slugified)
     if policies and isinstance(display, str) and display.strip():
         # Prefer exact display_name match first; only match by slugified key when policy has no displayName.
