@@ -73,6 +73,8 @@ python3 -m unittest discover -s charts/omop/tests -p 'test_*.py'
 python3 -m unittest discover -s charts/data2evidence/tests -p 'test_*.py'
 python3 -m unittest discover -s charts/tre/tests -p 'test_*.py'
 python3 -m unittest discover -s images/home-image-csi -p 'test_*.py'
+python3 -m unittest discover -s images/cryptbridge-csi -p 'test_*.py'
+python3 images/cryptbridge-csi/verify_upstream.py  # needs network
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 

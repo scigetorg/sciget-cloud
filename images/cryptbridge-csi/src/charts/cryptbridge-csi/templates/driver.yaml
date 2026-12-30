@@ -1,0 +1,31 @@
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: {{ .Values.driverName }}
+spec:
+  attachRequired: true
+  podInfoOnMount: false
+  fsGroupPolicy: File
+  volumeLifecycleModes: [Persistent]
+---
+{{- if .Values.storageClass.enabled }}
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ .Values.storageClass.name }}
+  {{- with .Values.storageClass.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+provisioner: {{ .Values.driverName }}
+volumeBindingMode: Immediate
+allowVolumeExpansion: true
+reclaimPolicy: {{ .Values.storageClass.reclaimPolicy }}
+parameters:
+  baseStorageClass: {{ required "storageClass.baseStorageClass is required" .Values.storageClass.baseStorageClass | quote }}
+  csi.storage.k8s.io/fstype: {{ .Values.storageClass.fsType | quote }}
+  csi.storage.k8s.io/node-stage-secret-name: {{ .Values.storageClass.secretName | quote }}
+  csi.storage.k8s.io/node-stage-secret-namespace: {{ .Values.storageClass.secretNamespace | quote }}
+  csi.storage.k8s.io/node-expand-secret-name: {{ .Values.storageClass.secretName | quote }}
+  csi.storage.k8s.io/node-expand-secret-namespace: {{ .Values.storageClass.secretNamespace | quote }}
+{{- end }}

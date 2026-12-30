@@ -76,6 +76,17 @@ Confidential Containers `caa-csi-block` (requires TEE + KBS); and database-only
 `pg_tde` (Percona documents that temporary spill files are unencrypted, nor are
 audit logs, workspaces, hub SQLite, or airlock backups).
 
+## Source and image
+
+The source is in this repository, in `images/cryptbridge-csi/src/`: the upstream
+tree at the audited commit, so far without a patch.
+`images/cryptbridge-csi/verify_upstream.py` compares it with that commit on
+GitHub and fails on a difference that `images/cryptbridge-csi/DEVIATIONS` does
+not list. `.github/workflows/cryptbridge-csi-image.yml` tests the source, builds
+the image, and on `main` publishes it with a signed provenance attestation.
+[The README beside the source](../images/cryptbridge-csi/README.md) has the
+commands. The image must not be deployed before the patches below.
+
 ## What must change in the driver before use
 
 All citations below refer to CryptBridge CSI at commit

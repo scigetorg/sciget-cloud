@@ -72,6 +72,7 @@ jobs:
             charts/omop/tests \
             charts/data2evidence/tests \
             charts/tre/tests \
+            images/cryptbridge-csi/test_verify_upstream.py \
             images/home-image-csi/test_driver.py \
             images/tre-desktop/test/test_seal.py \
             scripts/test_glycin_policy.py \
@@ -82,6 +83,8 @@ jobs:
         run: python3 scripts/check_webknossos_pairing.py
       - name: Verify OpenMetadata and Elasticsearch image pairing
         run: python3 scripts/check_openmetadata_pairing.py
+      - name: Verify the CryptBridge CSI source against its upstream commit
+        run: python3 images/cryptbridge-csi/verify_upstream.py
       - name: Verify Alloy log pipeline and secret redaction
         run: python3 tests/verify_alloy_pipeline.py
       - name: Verify OMOP Shiny viewer and Strategus R unit tests

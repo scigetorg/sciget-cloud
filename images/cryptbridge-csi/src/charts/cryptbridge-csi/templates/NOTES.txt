@@ -1,0 +1,11 @@
+CryptBridge CSI is installed as {{ .Values.driverName }}.
+
+Create a Secret with a passphrase in each workload namespace, then use the
+example StorageClasses and PVCs from the project examples directory.
+Back up keys separately. Losing a key makes its volumes unrecoverable.
+
+Inspect volume state:
+  kubectl -n {{ .Release.Namespace }} get cryptvolumes
+
+Before uninstalling, unmount workloads and delete or deliberately retain their
+PVCs. Backing data and CryptVolume records are not removed by Helm uninstall.
