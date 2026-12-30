@@ -1,3 +1,6 @@
 # Files in src/ that differ from the upstream commit on purpose: changed, added
 # or removed. One path per line, relative to src/. verify_upstream.py fails on a
 # difference that is missing here, and on a path here that does not differ.
+
+internal/driver/format_test.go
+internal/driver/stage.go

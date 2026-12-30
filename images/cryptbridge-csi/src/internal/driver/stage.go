@@ -1,11 +1,17 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: only a committed
+// first-use transition runs mkfs, and an existing filesystem is only mounted.
+
 package driver
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -13,6 +19,7 @@ import (
 	"google.golang.org/grpc/status"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/mount-utils"
+	utilexec "k8s.io/utils/exec"
 )
 
 func (d *Driver) loadStage(ctx context.Context, req *csi.NodeStageVolumeRequest) (*Volume, error) {
@@ -142,11 +149,12 @@ func (d *Driver) stageFS(ctx context.Context, vol *Volume, req *csi.NodeStageVol
 	if ok {
 		return checkMount(vol.Name, path, false)
 	}
-	if err := d.startFS(ctx, vol); err != nil {
+	options := append([]string{"noatime"}, req.VolumeCapability.GetMount().MountFlags...)
+	readonly := slices.Contains(strings.Split(strings.Join(options, ","), ","), "ro")
+	if err := d.startFS(ctx, vol, readonly); err != nil {
 		return err
 	}
-	options := append([]string{"noatime"}, req.VolumeCapability.GetMount().MountFlags...)
-	if err := d.mount.FormatAndMount(mapper(vol.Name), path, vol.Spec.FS, options); err != nil {
+	if err := d.mount.Mount(mapper(vol.Name), path, vol.Spec.FS, options); err != nil {
 		return err
 	}
 	if _, err := mount.NewResizeFs(d.mount.Exec).Resize(mapper(vol.Name), path); err != nil {
@@ -159,7 +167,9 @@ func (d *Driver) stageFS(ctx context.Context, vol *Volume, req *csi.NodeStageVol
 	return err
 }
 
-func (d *Driver) startFS(ctx context.Context, vol *Volume) error {
+// startFS leaves a filesystem of the recorded type on the mapper. Only this call's
+// own committed change of fsInit from empty to "started" authorizes mkfs.
+func (d *Driver) startFS(ctx context.Context, vol *Volume, readonly bool) error {
 	format, err := d.mount.GetDiskFormat(mapper(vol.Name))
 	if err != nil {
 		return err
@@ -168,13 +178,19 @@ func (d *Driver) startFS(ctx context.Context, vol *Volume) error {
 		return status.Error(codes.FailedPrecondition, "decrypted device has a different filesystem")
 	}
 	if format != "" {
-		return nil
+		if readonly {
+			return nil
+		}
+		return d.repairFS(vol)
 	}
 	if vol.Status.FSInit != "" {
 		return status.Error(
 			codes.FailedPrecondition,
 			"filesystem initialization is incomplete; refusing to reformat",
 		)
+	}
+	if readonly {
+		return status.Error(codes.FailedPrecondition, "refusing to format for a read-only mount")
 	}
 	_, err = d.store.Change(ctx, vol.Name, func(v *Volume) error {
 		if v.Status.FSInit != "" {
@@ -183,7 +199,29 @@ func (d *Driver) startFS(ctx context.Context, vol *Volume) error {
 		v.Status.FSInit = "started"
 		return nil
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	// Without a force flag, mkfs itself also refuses a device that is in use or
+	// carries a signature.
+	args := []string{mapper(vol.Name)}
+	if vol.Spec.FS == "ext4" {
+		args = []string{"-m0", mapper(vol.Name)}
+	}
+	if err := d.mount.Exec.Command("mkfs."+vol.Spec.FS, args...).Run(); err != nil {
+		return fmt.Errorf("mkfs.%s failed: %w", vol.Spec.FS, err)
+	}
+	return nil
+}
+
+// repairFS runs the check that FormatAndMount ran before it mounted a filesystem.
+func (d *Driver) repairFS(vol *Volume) error {
+	err := d.mount.Exec.Command("fsck", "-a", mapper(vol.Name)).Run()
+	var exit utilexec.ExitError
+	if errors.As(err, &exit) && exit.ExitStatus() == 4 {
+		return status.Error(codes.FailedPrecondition, "filesystem has errors that fsck cannot repair")
+	}
+	return nil
 }
 
 // unstage is called with the node's per-volume lock held.
