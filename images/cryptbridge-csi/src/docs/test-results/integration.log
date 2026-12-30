@@ -1,0 +1,56 @@
+Run: cb-e2e-release
+PASS ext4 provisioned
+PASS ext4 mounted
+PASS LUKS identity and backing ciphertext
+PASS ext4 expanded
+PASS ext4 writes continue after expansion
+PASS controller and node restart
+PASS helper process restart
+PASS helper disruption protection
+PASS same-node second consumer
+PASS second consumer removed
+PASS ext4 detached
+PASS missing Secret rejected
+PASS incorrect key rejected
+PASS correct key remount
+PASS ext4 detached
+PASS ext4 reattached on harvester-node-1
+PASS ext4 final detach
+PASS ext4 outer PV deleted
+PASS ext4 backing resources deleted
+PASS mapper and export mounts removed on every node
+PASS xfs provisioned
+PASS xfs mounted
+PASS LUKS identity and backing ciphertext
+PASS xfs expanded
+PASS xfs writes continue after expansion
+PASS xfs detached
+PASS xfs reattached on harvester-node-1
+PASS xfs final detach
+PASS xfs outer PV deleted
+PASS xfs backing resources deleted
+PASS mapper and export mounts removed on every node
+PASS block provisioned
+PASS block mounted
+PASS LUKS identity and backing ciphertext
+PASS block expanded
+PASS block detached
+PASS block reattached on harvester-node-1
+PASS block final detach
+PASS block outer PV deleted
+PASS block backing resources deleted
+PASS mapper and export mounts removed on every node
+PASS single provisioned
+PASS ReadWriteOncePod mounted
+PASS second ReadWriteOncePod consumer rejected
+PASS ReadWriteOncePod detached
+PASS ReadWriteOncePod PV deleted
+PASS ReadWriteOncePod backing deleted
+PASS mapper and export mounts removed on every node
+PASS retain provisioned
+PASS retained PVC released
+PASS outer Retain preserves backing storage
+PASS retained test volume cleaned
+PASS retained backing record cleaned
+PASS integration scenarios, nodes=3
+NOT RUN destructive node-loss and infrastructure fencing

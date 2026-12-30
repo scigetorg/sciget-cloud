@@ -1,0 +1,5 @@
+=== RUN   TestDeviceLUKS
+=== RUN   TestDeviceLUKS/export_identity
+--- PASS: TestDeviceLUKS (11.41s)
+    --- PASS: TestDeviceLUKS/export_identity (0.03s)
+PASS

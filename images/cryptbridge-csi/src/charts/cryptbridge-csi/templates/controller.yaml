@@ -1,0 +1,83 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cryptbridge-controller
+  labels:
+    {{- include "cryptbridge.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: cryptbridge-controller}
+  template:
+    metadata:
+      labels: {app: cryptbridge-controller}
+    spec:
+      serviceAccountName: cryptbridge-controller
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      nodeSelector:
+        {{- toYaml .Values.nodeSelector | nindent 8 }}
+      tolerations:
+        {{- toYaml .Values.tolerations | nindent 8 }}
+      {{- if .Values.imagePullSecret }}
+      imagePullSecrets:
+        - name: {{ .Values.imagePullSecret }}
+      {{- end }}
+      containers:
+        - name: driver
+          image: {{ include "cryptbridge.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - controller
+            - --driver={{ .Values.driverName }}
+            - --namespace={{ .Release.Namespace }}
+            - --image={{ include "cryptbridge.image" . }}
+            - --root={{ .Values.stateDir }}
+            - --kubelet={{ .Values.kubeletDir }}
+            - --helper-cpu={{ .Values.helper.cpu }}
+            - {{ printf "--helper-tolerations=%s" (toJson .Values.tolerations) | quote }}
+            - --helper-memory={{ .Values.helper.memory }}
+            - --pull-secret={{ .Values.imagePullSecret }}
+          resources:
+            {{- toYaml .Values.controller.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: socket, mountPath: /csi}
+          livenessProbe:
+            httpGet: {path: /healthz, port: 9808}
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /healthz, port: 9808}
+            periodSeconds: 5
+        - name: provisioner
+          image: {{ .Values.sidecars.provisioner }}
+          args: ["--csi-address=/csi/csi.sock", "--leader-election", "--timeout=120s", "--extra-create-metadata"]
+          volumeMounts: [{name: socket, mountPath: /csi}]
+          resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {memory: 256Mi}}
+        - name: attacher
+          image: {{ .Values.sidecars.attacher }}
+          args: ["--csi-address=/csi/csi.sock", "--leader-election", "--timeout=120s"]
+          volumeMounts: [{name: socket, mountPath: /csi}]
+          resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {memory: 256Mi}}
+        - name: resizer
+          image: {{ .Values.sidecars.resizer }}
+          args: ["--csi-address=/csi/csi.sock", "--leader-election", "--timeout=120s", "--handle-volume-inuse-error=false"]
+          volumeMounts: [{name: socket, mountPath: /csi}]
+          resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {memory: 256Mi}}
+        - name: liveness
+          image: {{ .Values.sidecars.liveness }}
+          args: ["--csi-address=/csi/csi.sock", "--health-port=9808"]
+          volumeMounts: [{name: socket, mountPath: /csi}]
+          resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 64Mi}}
+      volumes:
+        - name: socket
+          emptyDir: {}

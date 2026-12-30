@@ -1,0 +1,18 @@
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: cb-base-lvm
+  annotations:
+    cdi.harvesterhci.io/storageProfileVolumeModeAccessModes: '{"Block":["ReadWriteOnce"],"Filesystem":["ReadWriteOnce"]}'
+    cdi.harvesterhci.io/storageProfileCloneStrategy: copy
+provisioner: cryptbridge.csi.local
+allowVolumeExpansion: true
+volumeBindingMode: Immediate
+reclaimPolicy: Delete
+parameters:
+  baseStorageClass: lvm
+  csi.storage.k8s.io/fstype: ext4
+  csi.storage.k8s.io/node-stage-secret-name: cryptbridge-key
+  csi.storage.k8s.io/node-stage-secret-namespace: '${pvc.namespace}'
+  csi.storage.k8s.io/node-expand-secret-name: cryptbridge-key
+  csi.storage.k8s.io/node-expand-secret-namespace: '${pvc.namespace}'

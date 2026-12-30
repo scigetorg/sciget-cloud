@@ -1,0 +1,35 @@
+Run: cb-topology-1130063337
+PASS block provisioned
+PASS outer PV preserves backing accessibility on harvester-node-1
+PASS block scheduled and mounted
+PASS scheduler rejects incompatible node
+PASS incompatible pod removed
+PASS LUKS identity and backing ciphertext
+PASS block expanded
+PASS block local detach
+PASS block local reattach
+PASS block final detach
+PASS block outer PV deleted
+PASS block backing resources deleted
+PASS ext4 provisioned
+PASS outer PV preserves backing accessibility on harvester-node-1
+PASS ext4 scheduled and mounted
+PASS LUKS identity and backing ciphertext
+PASS ext4 expanded
+PASS ext4 local detach
+PASS ext4 local reattach
+PASS ext4 final detach
+PASS ext4 outer PV deleted
+PASS ext4 backing resources deleted
+Run: cb-topology-1130063337-network
+PASS block provisioned
+PASS block mounted
+PASS LUKS identity and backing ciphertext
+PASS block expanded
+PASS block detached
+PASS block reattached on harvester-node-1
+PASS block final detach
+PASS block outer PV deleted
+PASS block backing resources deleted
+PASS mapper and export mounts removed on every node
+PASS local topology and expansion; network backend remains portable

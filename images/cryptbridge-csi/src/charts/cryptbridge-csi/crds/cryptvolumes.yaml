@@ -1,0 +1,65 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: cryptvolumes.cryptbridge.csi.local
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  group: cryptbridge.csi.local
+  scope: Namespaced
+  names:
+    plural: cryptvolumes
+    singular: cryptvolume
+    kind: CryptVolume
+    shortNames: [cv]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - {name: Base, type: string, jsonPath: .spec.baseClass}
+        - {name: Mode, type: string, jsonPath: .spec.mode}
+        - {name: Node, type: string, jsonPath: .status.node}
+        - {name: Stage, type: string, jsonPath: .status.stage}
+        - {name: Bytes, type: integer, jsonPath: .status.bytes}
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            apiVersion: {type: string}
+            kind: {type: string}
+            metadata: {type: object}
+            spec:
+              type: object
+              required: [name, baseClass, mode, bytes, uuid]
+              properties:
+                name: {type: string, minLength: 1}
+                baseClass: {type: string, minLength: 1}
+                mode: {type: string, enum: [Block, Filesystem]}
+                fs: {type: string, enum: [ext4, xfs]}
+                bytes: {type: integer, format: int64, minimum: 4096}
+                uuid: {type: string, format: uuid}
+              x-kubernetes-validations:
+                - rule: self.name == oldSelf.name && self.baseClass == oldSelf.baseClass && self.mode == oldSelf.mode && self.uuid == oldSelf.uuid
+                  message: Volume identity is immutable
+                - rule: self.bytes >= oldSelf.bytes
+                  message: Volume capacity cannot shrink
+                - rule: has(self.fs) == has(oldSelf.fs) && (!has(self.fs) || self.fs == oldSelf.fs)
+                  message: Filesystem is immutable
+            status:
+              type: object
+              properties:
+                pvcUID: {type: string}
+                pv: {type: string}
+                pvUID: {type: string}
+                bytes: {type: integer, format: int64}
+                node: {type: string}
+                epoch: {type: integer, format: int64}
+                helperUID: {type: string}
+                stage: {type: string, enum: [staging, staged]}
+                path: {type: string}
+                init: {type: string, enum: [started, ready]}
+                fsInit: {type: string, enum: [started, ready]}
+                deleting: {type: boolean}
+                detaching: {type: boolean}
