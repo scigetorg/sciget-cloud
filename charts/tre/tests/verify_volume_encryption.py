@@ -37,6 +37,12 @@ Checks performed (real dm-crypt only; fails closed if dm_crypt is absent):
   6. Manual offline recovery of an intact copy with `losetup`, `cryptsetup
      open`, and `mount -o ro` after k3s removal reads the exact marker.
 
+With `--image <local image>` the proof runs a build of `images/cryptbridge-csi/src`
+from the local Docker instead of the published upstream image, and also checks:
+  7. With the header still damaged and `status.init`/`fsInit` cleared, as in a
+     restored older record, the volume is refused and its SHA-256 is unchanged.
+     The upstream image would run `luksFormat` here.
+
 Cleanup removes only containers created by this run (by returned container ID
 or verified per-run ownership label) and its temp directory. The manual
 recovery step closes only the host dm mapping it opened and detaches only the
@@ -49,6 +55,7 @@ run.
 Design document: docs/tre-volume-encryption.md.
 """
 
+import argparse
 import base64
 import hashlib
 import json
@@ -339,6 +346,12 @@ def wait_detached(container: str, cb_id: str, outer_pv: str, backing_pv: str, no
     wait_until(f"{cb_id} detached", _done, timeout=180)
 
 
+def load_local_image(container: str, image: str) -> None:
+    with subprocess.Popen(["docker", "save", image], stdout=subprocess.PIPE) as save:
+        load = subprocess.run(["docker", "exec", "-i", container, "ctr", "-n", "k8s.io", "images", "import", "-"], stdin=save.stdout, capture_output=True, text=True, timeout=180, check=False)
+    require(save.returncode == 0 and load.returncode == 0, f"loading {image} into k3s failed: {load.stderr[-300:]}")
+
+
 def find_pod_event(container: str, pod_uid: str, reason: str, *substrings: str) -> dict | None:
     for ev in get_json(container, "-n", WORKLOAD_NS, "events", "--field-selector", f"involvedObject.uid={pod_uid}").get("items", []):
         if ev.get("reason") == reason and all(s in ev.get("message", "") for s in substrings):
@@ -453,7 +466,9 @@ def manual_cryptsetup_recovery(backing_file: pathlib.Path, passphrase: str, expe
     require(res.stdout.strip() == expected_marker, "manual cryptsetup recovery marker mismatch")
 
 
-def run_proof() -> int:
+def run_proof(local_image: str | None = None) -> int:
+    global CRYPTBRIDGE_IMAGE
+    CRYPTBRIDGE_IMAGE = local_image or CRYPTBRIDGE_IMAGE
     tmpdir = os.environ.get("TMPDIR")
     require(bool(tmpdir) and tmpdir != "/tmp", "TMPDIR must be set to a non-/tmp directory")
     require(pathlib.Path("/sys/module/dm_crypt").is_dir(), "/sys/module/dm_crypt not loaded; refusing plaintext fallback")
@@ -463,7 +478,7 @@ def run_proof() -> int:
     passphrase = base64.b64encode(secrets.token_bytes(32)).decode()
     wrong_passphrase = base64.b64encode(secrets.token_bytes(32)).decode()
     marker = f"TRE-CRYPTBRIDGE-PROOF-{secrets.token_hex(16)}"
-    print(f"info CryptBridge commit={CRYPTBRIDGE_COMMIT} (hostpath loop block; Cinder/Magnum/expansion NOT tested)")
+    print(f"info CryptBridge {f'local image={local_image}' if local_image else f'commit={CRYPTBRIDGE_COMMIT}'} (hostpath loop block; Cinder/Magnum/expansion NOT tested)")
     print(f"info passphrase: base64 random 32-byte key (len={len(passphrase)}); marker len={len(marker)}")
 
     base_loops, base_dms = host_device_inventory(run_id, "before")
@@ -506,6 +521,8 @@ def run_proof() -> int:
                     k3s_api_ready = True
                     k3s_exec(container, "sh", "-ec", "mount --make-rshared /var/lib/kubelet 2>/dev/null || true")
                     wait_until("k3s Ready", lambda: any(c["type"] == "Ready" and c["status"] == "True" for n in get_json(container, "nodes").get("items", []) for c in n.get("status", {}).get("conditions", [])), timeout=120)
+                    if local_image:
+                        load_local_image(container, local_image)
                     apply_yaml(container, manifests)
                     apply_yaml(container, [secret_doc(passphrase)], redact=True)
                     k3s_exec(container, "kubectl", "-n", BACKING_NS, "rollout", "status", "ds/csi-hostpathplugin", "--timeout=180s", timeout=190)
@@ -625,6 +642,20 @@ def run_proof() -> int:
                     require(hashlib.sha256(damaged_after).hexdigest() == before_full and hashlib.sha256(damaged_after[LUKS_HEADER_BYTES:]).hexdigest() == before_payload, "damaged file or payload changed")
                     print("ok   damaged LUKS2 header refused without reformatting (Pod-UID FailedMount; sampled Pending; status.init=ready; full-file and payload [16MiB:] SHA-256 identical before/after)")
 
+                    # 7. The same disk with an older record that says it was never initialized.
+                    if local_image:
+                        k3s_exec(container, "kubectl", "-n", DRIVER_NS, "patch", "cryptvolume", cb_id, "--type=merge", "-p", '{"status":{"init":null,"fsInit":null}}')
+                        apply_yaml(container, [restricted_pod("restored-record", "cat /data/marker.txt")])
+                        restored_uid = get_json(container, "-n", WORKLOAD_NS, "pod", "restored-record")["metadata"]["uid"]
+                        wait_until("restored record refusal", lambda: find_pod_event(container, restored_uid, "FailedMount", "backing device is not empty") is not None, timeout=120)
+                        assert_pod_pending(get_json(container, "-n", WORKLOAD_NS, "pod", "restored-record"), "restored-record")
+                        restored_status = get_json(container, "-n", DRIVER_NS, "cryptvolume", cb_id)["status"]
+                        require(not restored_status.get("init") and not restored_status.get("fsInit"), "refusal changed status.init or status.fsInit")
+                        k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", "restored-record", "--force", "--grace-period=0")
+                        wait_detached(container, cb_id, outer_pv_name, backing_pv_name, node_pod)
+                        require(hashlib.sha256(backing_file.read_bytes()).hexdigest() == before_full, "disk changed under a restored record")
+                        print("ok   cleared status.init/fsInit over the damaged disk refused without formatting (Pod-UID FailedMount 'backing device is not empty'; sampled Pending; fields still empty; full-file SHA-256 identical)")
+
                     # Delete fixture PVC so hostpathplugin detaches its loop inside k3s before container removal.
                     k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pvc", PVC_NAME, "--wait=true", "--timeout=90s")
                     wait_until("backing PV deleted", lambda: resource_absent(container, "pv", backing_pv_name), timeout=120)
@@ -682,4 +713,6 @@ def run_proof() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_proof())
+    parser = argparse.ArgumentParser(description="Live proof of CryptBridge CSI encryption in disposable k3s.")
+    parser.add_argument("--image", help="local Docker image to test instead of the published upstream image")
+    raise SystemExit(run_proof(parser.parse_args().image))
