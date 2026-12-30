@@ -1,5 +1,8 @@
 -- Uses LEFT JOIN against vocab.duckdb so unmapped RxNorm codes remain visible
 -- as drug_concept_id = 0 instead of being silently dropped.
+-- Per OMOP CDM v5.5 conventions: Synthea DISPENSES (fill count) is not mapped
+-- to quantity, and days_supply is not derived from exposure duration; both
+-- remain NULL when unavailable in source data.
 select
     cast(
         row_number() over (
@@ -11,23 +14,21 @@ select
     m.medication_start_date as drug_exposure_start_date,
     coalesce(m.medication_start_datetime, cast(m.medication_start_date as timestamp)) as drug_exposure_start_datetime,
     coalesce(m.medication_stop_date, m.medication_start_date) as drug_exposure_end_date,
-    coalesce(
-        m.medication_stop_datetime,
-        cast(coalesce(m.medication_stop_date, m.medication_start_date) as timestamp)
-    ) as drug_exposure_end_datetime,
+    case
+        when m.medication_stop_datetime is not null then m.medication_stop_datetime
+        when m.medication_stop_date is not null and m.medication_stop_date <> m.medication_start_date
+            then cast(m.medication_stop_date as timestamp)
+        else coalesce(
+            m.medication_start_datetime,
+            cast(coalesce(m.medication_stop_date, m.medication_start_date) as timestamp)
+        )
+    end as drug_exposure_end_datetime,
     m.medication_stop_date as verbatim_end_date,
     cast(32838 as integer) as drug_type_concept_id,
     cast(null as varchar) as stop_reason,
     cast(null as integer) as refills,
-    cast(m.dispenses as double) as quantity,
-    cast(
-        case
-            when m.medication_stop_date is not null
-             and m.medication_stop_date >= m.medication_start_date
-            then datediff('day', m.medication_start_date, m.medication_stop_date)
-            else null
-        end as integer
-    ) as days_supply,
+    cast(null as double) as quantity,
+    cast(null as integer) as days_supply,
     cast(null as varchar) as sig,
     cast(0 as integer) as route_concept_id,
     cast(null as varchar) as lot_number,

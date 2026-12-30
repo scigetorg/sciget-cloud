@@ -104,6 +104,7 @@ def container_env(
         ("SYNTHEA_CSV", str(csv_dir)),
         ("OMOP_VOCAB_DUCKDB", str(vocab_db)),
         ("OMOP_TARGET_DUCKDB", target_db),
+        ("DBT_SEND_ANONYMOUS_USAGE_STATS", "false"),
     ):
         out[key] = out[f"APPTAINERENV_{key}"] = val
         out.pop(f"SINGULARITYENV_{key}", None)

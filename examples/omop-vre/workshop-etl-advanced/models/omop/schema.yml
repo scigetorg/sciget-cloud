@@ -331,6 +331,7 @@ models:
               - cdm_version
               - cdm_version_concept_id
               - vocabulary_version
+              - cdm_release_identifier
     columns:
       - name: cdm_source_name
         data_tests: [not_null]
@@ -340,3 +341,8 @@ models:
         data_tests: [not_null]
       - name: vocabulary_version
         data_tests: [not_null]
+      - name: cdm_release_identifier
+        data_tests:
+          - expect_column_types:
+              arguments:
+                allowed_types: ["VARCHAR"]

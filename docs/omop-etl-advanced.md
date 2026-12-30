@@ -62,9 +62,10 @@ headers:
   publish SHA-256 digests. [`scripts/omop/stage_csiro_synthea.py`](../scripts/omop/stage_csiro_synthea.py)
   pins all DAP IDs, byte sizes, S3 version IDs, and ETags, embeds verified
   SHA-256 digests for small reference CSVs (`payers.csv`, `organizations.csv`,
-  `providers.csv`), enforces hard download byte caps, and fails closed on
-  remote downloads unless SHA-256 pins are supplied via `--checksums-file` (or
-  explicitly captured via `--bootstrap-checksums-out`).
+  `providers.csv`), enforces hard download byte caps, separates capture-only
+  lockfile generation (`--capture-checksums-out`, which never publishes a
+  dataset) from staging (`--output-dir`), and fails closed on remote downloads
+  unless every requested file has a pinned SHA-256 via `--checksums-file`.
 
 ### 1.2 Upstream `OHDSI/dbt-synthea` + `dqdbt` Compatibility
 
@@ -147,69 +148,84 @@ against the 9 starter Athena CSVs staged on `/export/vocabularies`:
 
 Never commit bulk CSV datasets to git. Run [`scripts/omop/stage_csiro_synthea.py`](../scripts/omop/stage_csiro_synthea.py)
 on an operator host with outbound HTTPS access to `data.csiro.au` and
-`s3.data.csiro.au`.
+`s3.data.csiro.au`, using a scratch location under `${TMPDIR:-/var/tmp}` (avoid
+small `/tmp` mounts for multi-GiB caches).
 
-### Step 1 — Audited first-time checksum capture (remote download)
+### Step 1 — Capture-only lockfile generation (no dataset published)
 
 The core 7 clinical/reference CSVs (`patients`, `organizations`, `providers`,
 `payers`, `encounters`, `conditions`, `medications`) total ~4.57 GiB (within
-the default 5.0 GiB `--max-total-bytes` cap):
+the default 5.0 GiB `--max-total-bytes` cap). Capture-only mode verifies DAP
+file IDs, byte sizes, S3 version IDs, and S3 ETags, writes an **unreviewed**
+SHA-256 lockfile, and exits without staging a dataset:
 
 ```sh
+WORK_DIR="${TMPDIR:-/var/tmp}/csiro-qld-work"
+mkdir -p "$WORK_DIR"
+
 python3 scripts/omop/stage_csiro_synthea.py \
-  --download-dir /tmp/csiro-qld-raw \
-  --bootstrap-checksums-out /tmp/csiro-qld-checksums.json \
-  --output-dir /tmp/csiro-qld-1000 \
-  --sample-size 1000 \
-  --read-only
+  --download-dir "$WORK_DIR/raw" \
+  --capture-checksums-out "$WORK_DIR/csiro-qld-checksums.json"
 ```
 
-Review `/tmp/csiro-qld-checksums.json` and store it in your operator records.
-Subsequent remote runs use `--checksums-file /tmp/csiro-qld-checksums.json`
-(failing closed if any SHA-256, DAP file ID, byte size, S3 version ID, or S3
-ETag drifts). Offline re-sampling from an existing local copy uses
-`--source-dir`:
+Inspect and approve `$WORK_DIR/csiro-qld-checksums.json` before using it for
+staging.
+
+### Step 2 — Pinned staging & offline resampling
+
+Once the SHA-256 lockfile is reviewed, stage the deterministic 1,000-patient
+sample (failing closed if any file is missing from `--checksums-file` or any
+SHA-256, DAP ID, byte size, S3 version ID, or S3 ETag drifts):
 
 ```sh
 python3 scripts/omop/stage_csiro_synthea.py \
-  --source-dir /tmp/csiro-qld-raw \
-  --checksums-file /tmp/csiro-qld-checksums.json \
-  --output-dir /tmp/csiro-qld-1000 \
+  --source-dir "$WORK_DIR/raw" \
+  --checksums-file "$WORK_DIR/csiro-qld-checksums.json" \
+  --output-dir "$WORK_DIR/csiro-qld-1000" \
   --sample-size 1000 \
   --overwrite \
   --read-only
 ```
 
-### Step 2 — What the staging script guarantees
+### Step 3 — What the staging script guarantees
 
 - **Deterministic sorted-ID sampling (no RNG):** Sorts `patients.csv` by `Id`
   ascending (UTF-8 lexicographical order) and selects the first 1,000 patients.
 - **Complete foreign-key verification:** Re-reads every written `csv/*.csv`
   from disk and verifies unique sorted patient IDs, `providers.ORGANIZATION`,
   `encounters.{PATIENT,ORGANIZATION,PROVIDER,PAYER}`, and same-patient
-  `ENCOUNTER` / `PATIENT` / `PAYER` FKs across all event tables.
+  `ENCOUNTER` / `PATIENT` / `PAYER` / `SECONDARY_PAYER` FKs across all tables.
 - **Governance & provenance artifacts:** Writes CC-BY 4.0 `ATTRIBUTION.md`
   citing `https://doi.org/10.25919/efcw-bm49` and `manifest.json` stamped with
   `"classification": "synthetic-and-open-only"`, per-file SHA-256 digests, and
-  row counts. Refuses symlinks in both source and output directories.
+  row counts. Refuses symlinks at any ancestor or descendant path and writes
+  downloads via exclusive `0600` temporary files.
 
-### Step 3 — Atomic publish to shared NFS
+### Step 4 — Gapless atomic publish to shared NFS
 
-Publish `/tmp/csiro-qld-1000` into `omop-shared-nfs-data:/export/etl-source/csiro-qld-1000`
-using a sibling directory and in-place swap so the mounted `/export/etl-source`
-inode is preserved, every file is owned `0:0` with `a+rX,go-w`, and zero
-symlinks exist:
+Publish `$WORK_DIR/csiro-qld-1000` into
+`omop-shared-nfs-data:/export/etl-source/csiro-qld-1000` using a sibling
+staging directory and single-syscall per-file `mv -f` replacements inside the
+preserved target directory inode (`manifest.json` last). This preserves both
+`/export/etl-source` and `/export/etl-source/csiro-qld-1000` inodes (preventing
+NFSv4 `ESTALE`), leaves zero gap where the directory is missing, enforces
+`0:0` / `a+rX,go-w`, and verifies zero symlinks:
 
 ```sh
-test -z "$(find /tmp/csiro-qld-1000 -type l)"
-rsync -a --no-links /tmp/csiro-qld-1000/ /export/etl-source/.csiro-qld-1000.new/
+test -z "$(find "$WORK_DIR/csiro-qld-1000" -type l)"
+rm -rf /export/etl-source/.csiro-qld-1000.new
+rsync -a --no-links "$WORK_DIR/csiro-qld-1000/" /export/etl-source/.csiro-qld-1000.new/
 chown -R 0:0 /export/etl-source/.csiro-qld-1000.new
 chmod -R a+rX,go-w /export/etl-source/.csiro-qld-1000.new
-mkdir -p /export/etl-source/csiro-qld-1000
-rm -rf /export/etl-source/.csiro-qld-1000.prev
-mv /export/etl-source/csiro-qld-1000 /export/etl-source/.csiro-qld-1000.prev
-mv /export/etl-source/.csiro-qld-1000.new /export/etl-source/csiro-qld-1000
-rm -rf /export/etl-source/.csiro-qld-1000.prev
+mkdir -p /export/etl-source/csiro-qld-1000/csv
+chown 0:0 /export/etl-source/csiro-qld-1000 /export/etl-source/csiro-qld-1000/csv
+chmod 0755 /export/etl-source/csiro-qld-1000 /export/etl-source/csiro-qld-1000/csv
+for f in /export/etl-source/.csiro-qld-1000.new/csv/*.csv; do
+  mv -f "$f" /export/etl-source/csiro-qld-1000/csv/
+done
+mv -f /export/etl-source/.csiro-qld-1000.new/ATTRIBUTION.md /export/etl-source/csiro-qld-1000/ATTRIBUTION.md
+mv -f /export/etl-source/.csiro-qld-1000.new/manifest.json /export/etl-source/csiro-qld-1000/manifest.json
+rm -rf /export/etl-source/.csiro-qld-1000.new
 ```
 
 ---

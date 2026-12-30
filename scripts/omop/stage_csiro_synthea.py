@@ -16,14 +16,16 @@ Important spike-verified facts about csiro:61499v1:
   - The 20 gzipped NDJSON files under `300k/fhir/` are a Massachusetts cohort
     (342,876 patients), NOT Queensland, and are never downloaded by this tool.
   - CSIRO DAP v2 publishes file IDs, exact byte sizes, and S3 version IDs /
-    ETags, but does not publish SHA-256 digests. Remote downloads therefore
-    fail closed unless every requested file has a pinned SHA-256 (built-in or
-    via `--checksums-file`), or `--bootstrap-checksums-out` is explicitly used
-    for an operator-audited checksum lockfile capture.
+    ETags, but does not publish SHA-256 digests. Remote staging therefore
+    fails closed unless every requested file has a pinned SHA-256 (built-in or
+    via `--checksums-file`). Capture-only lockfile generation
+    (`--capture-checksums-out`) is strictly separated from dataset publication
+    and never stages an output bundle.
 
 Never commit staged CSV outputs to git. Stage outputs onto the shared read-only
 ETL volume (`/export/etl-source/csiro-qld-1000`) owned by `0:0`, `a+rX,go-w`,
-with zero symlinks, using a sibling directory + in-place swap.
+with zero symlinks, using gapless in-place file swaps inside the preserved
+directory inode.
 """
 
 from __future__ import annotations
@@ -270,10 +272,19 @@ def _open_https(url: str, accept: str | None = None, timeout: float = 60.0):
     return opener.open(Request(url, headers=headers), timeout=timeout)
 
 
+def assert_no_symlink_ancestors(path: Path) -> None:
+    """Refuse symlinks at path or any of its ancestor directory components."""
+    raw = Path(os.path.abspath(os.fspath(path)))
+    current = Path(raw.anchor)
+    for part in raw.parts[1:]:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"Refusing symlink component in path {path}: {current}")
+
+
 def assert_no_symlinks(root: Path) -> None:
-    """Refuse symlinks at root or anywhere beneath it."""
-    if root.is_symlink():
-        raise ValueError(f"Refusing symlink path: {root}")
+    """Refuse symlinks at root, any ancestor component, or anywhere beneath root."""
+    assert_no_symlink_ancestors(root)
     if not root.exists():
         return
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
@@ -282,14 +293,6 @@ def assert_no_symlinks(root: Path) -> None:
             p = dp / name
             if p.is_symlink():
                 raise ValueError(f"Refusing symlink inside {root}: {p}")
-
-
-def assert_path_not_symlink(path: Path) -> None:
-    """Refuse a path whose leaf or immediate parent is a symlink."""
-    if path.is_symlink():
-        raise ValueError(f"Refusing symlink path: {path}")
-    if path.parent.is_symlink():
-        raise ValueError(f"Refusing symlink parent directory: {path.parent}")
 
 
 def sha256_file(path: Path) -> tuple[str, int]:
@@ -306,6 +309,7 @@ def sha256_file(path: Path) -> tuple[str, int]:
 
 
 def load_checksums_file(path: Path) -> dict[str, str]:
+    assert_no_symlink_ancestors(path)
     raw = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(raw, dict) and "files" in raw and isinstance(raw["files"], dict):
         raw = raw["files"]
@@ -320,6 +324,8 @@ def load_checksums_file(path: Path) -> dict[str, str]:
             raise ValueError(f"Invalid SHA-256 hex digest for {key!r}: {val!r}")
         norm_key = Path(key).name
         out[norm_key] = digest
+    if not out:
+        raise ValueError(f"Checksum file {path} is empty; refusing to skip SHA-256 verification")
     return out
 
 
@@ -347,20 +353,21 @@ def download_csiro_csvs(
     expected_sha256: dict[str, str | None],
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
-    allow_unpinned_bootstrap: bool = False,
+    allow_unpinned_capture: bool = False,
     timeout: float = 60.0,
 ) -> dict[str, dict[str, Any]]:
     """Download pinned CSIRO Queensland CSVs with strict size, version, and SHA-256 checks."""
     missing_pins = [t for t in tables if not expected_sha256.get(t)]
-    if missing_pins and not allow_unpinned_bootstrap:
+    if missing_pins and not allow_unpinned_capture:
         raise ValueError(
             "Refusing remote download without pinned SHA-256 checksums for: "
             + ", ".join(missing_pins)
-            + ". Provide --checksums-file <json>, or run once with "
-            "--bootstrap-checksums-out <json> to audit DAP ID / size / S3 version / ETag "
-            "and capture SHA-256 pins."
+            + ". Provide --checksums-file <json>, or run capture-only mode first with "
+            "--capture-checksums-out <json> (without --output-dir) and review the lockfile "
+            "before staging."
         )
 
+    assert_no_symlink_ancestors(dest_dir)
     planned_total = 0
     for tbl in tables:
         spec = PINNED_FILES[tbl]
@@ -403,7 +410,8 @@ def download_csiro_csvs(
             raise RuntimeError(f"Missing presignedLink for {spec.remote_name}")
 
         target_path = dest_dir / tbl
-        tmp_path = dest_dir / f".{tbl}.part"
+        assert_no_symlink_ancestors(target_path)
+        tmp_path: Path | None = None
         h = hashlib.sha256()
         nbytes = 0
         try:
@@ -420,7 +428,16 @@ def download_csiro_csvs(
                     raise RuntimeError(
                         f"S3 version mismatch for {spec.remote_name}: expected {spec.s3_version_id}, got {got_ver}"
                     )
-                with tmp_path.open("wb") as out_fh:
+                # Exclusive 0600 temp file (O_CREAT | O_EXCL) avoids predictable .part races.
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=dest_dir,
+                    prefix=f".{tbl}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as out_fh:
+                    tmp_path = Path(out_fh.name)
+                    os.chmod(tmp_path, 0o600)
                     while True:
                         chunk = resp.read(STREAM_CHUNK_BYTES)
                         if not chunk:
@@ -446,10 +463,13 @@ def download_csiro_csvs(
                 raise RuntimeError(
                     f"SHA-256 mismatch for {spec.remote_name}: expected {exp}, got {digest}"
                 )
+            assert tmp_path is not None
+            os.chmod(tmp_path, 0o644)
             os.replace(tmp_path, target_path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
         downloaded_total += nbytes
         provenance[tbl] = {
@@ -601,6 +621,7 @@ def verify_staged_fk_integrity(csv_dir: Path, tables: list[str]) -> dict[str, An
         event_counts[tbl] = len(rows)
         has_encounter = "ENCOUNTER" in hdr
         has_payer = "PAYER" in hdr
+        has_secondary_payer = "SECONDARY_PAYER" in hdr
         for idx, row in enumerate(rows, start=1):
             pid = row["PATIENT"].strip()
             if pid not in patient_set:
@@ -619,6 +640,10 @@ def verify_staged_fk_integrity(csv_dir: Path, tables: list[str]) -> dict[str, An
                 pyid = row["PAYER"].strip()
                 if pyid and pyid not in payer_set:
                     raise ValueError(f"{tbl} row {idx} references missing PAYER {pyid}")
+            if has_secondary_payer:
+                spyid = row["SECONDARY_PAYER"].strip()
+                if spyid and spyid not in payer_set:
+                    raise ValueError(f"{tbl} row {idx} references missing SECONDARY_PAYER {spyid}")
 
     return {
         "verified": True,
@@ -680,12 +705,13 @@ def sample_csiro_dataset(
             raise ValueError(f"Core table {req!r} is required")
 
     assert_no_symlinks(source_csv_dir)
-    if output_dir.is_symlink():
-        raise ValueError(f"Refusing symlink output_dir: {output_dir}")
-    if output_dir.exists() and not overwrite:
-        raise FileExistsError(
-            f"Output directory {output_dir} already exists (pass --overwrite to replace)"
-        )
+    assert_no_symlink_ancestors(output_dir)
+    if output_dir.exists():
+        assert_no_symlinks(output_dir)
+        if not overwrite:
+            raise FileExistsError(
+                f"Output directory {output_dir} already exists (pass --overwrite to replace)"
+            )
 
     for tbl in selected_tables:
         p = source_csv_dir / tbl
@@ -721,10 +747,9 @@ def sample_csiro_dataset(
     selected_patient_ids = {r["Id"] for r in sampled_patients}
 
     # Prepare sibling staging directory for atomic publish.
-    assert_path_not_symlink(output_dir)
+    assert_no_symlink_ancestors(output_dir)
     output_dir.parent.mkdir(parents=True, exist_ok=True)
-    if output_dir.parent.is_symlink():
-        raise ValueError(f"Refusing symlink parent directory: {output_dir.parent}")
+    assert_no_symlink_ancestors(output_dir.parent)
     staging_dir = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}-staging-", dir=output_dir.parent))
     try:
         staged_csv = staging_dir / "csv"
@@ -778,6 +803,7 @@ def sample_csiro_dataset(
                 hdr = _validate_header(src, tbl, reader.fieldnames)
                 has_enc = "ENCOUNTER" in hdr
                 has_payer = "PAYER" in hdr
+                has_secondary_payer = "SECONDARY_PAYER" in hdr
                 for row in reader:
                     pid = row["PATIENT"].strip()
                     if pid not in selected_patient_ids:
@@ -795,6 +821,8 @@ def sample_csiro_dataset(
                             )
                     if has_payer and row["PAYER"].strip():
                         ref_payers.add(row["PAYER"].strip())
+                    if has_secondary_payer and row["SECONDARY_PAYER"].strip():
+                        ref_payers.add(row["SECONDARY_PAYER"].strip())
                     kept.append(row)
             row_counts[tbl] = _write_csv_sorted(staged_csv / tbl, hdr, kept, tbl)
 
@@ -906,17 +934,23 @@ def sample_csiro_dataset(
         for p in list(staged_csv.iterdir()) + [attr_path, manifest_path]:
             os.chmod(p, file_mode)
 
-        # Atomic publish into output_dir (preserving no-symlink guarantee).
+        # Gapless atomic publish into output_dir: when updating an existing
+        # directory, replace each file in place via single-syscall os.replace
+        # (manifest.json last) so readers never observe a missing directory.
         if output_dir.exists():
-            backup = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}-old-", dir=output_dir.parent))
-            backup.rmdir()
-            os.replace(output_dir, backup)
-            try:
-                os.replace(staging_dir, output_dir)
-            except Exception:
-                os.replace(backup, output_dir)
-                raise
-            shutil.rmtree(backup, ignore_errors=True)
+            target_csv = output_dir / "csv"
+            target_csv.mkdir(mode=0o755, exist_ok=True)
+            new_csv_names = {p.name for p in staged_csv.iterdir()}
+            for p in sorted(staged_csv.iterdir()):
+                os.replace(p, target_csv / p.name)
+            for existing in list(target_csv.iterdir()):
+                if existing.name not in new_csv_names and not existing.is_symlink():
+                    existing.unlink()
+            os.replace(attr_path, output_dir / "ATTRIBUTION.md")
+            os.replace(manifest_path, output_dir / "manifest.json")
+            os.chmod(target_csv, 0o755)
+            os.chmod(output_dir, 0o755)
+            shutil.rmtree(staging_dir, ignore_errors=True)
         else:
             os.replace(staging_dir, output_dir)
         staging_dir = None  # published
@@ -937,15 +971,16 @@ def atomic_staging_instructions(staged_dir: Path, nfs_target: str = "/export/etl
     parent = str(Path(nfs_target).parent)
     name = Path(nfs_target).name
     return (
-        "\nAtomic shared-NFS staging instructions (preserve mounted directory inode, 0:0, a+rX, no symlinks):\n"
-        f"  1. Confirm zero symlinks:   find {staged_dir} -type l\n"
+        "\nGapless shared-NFS staging instructions (preserves directory inodes, 0:0, a+rX,go-w, no symlinks):\n"
+        f"  1. Confirm zero symlinks:   test -z \"$(find {staged_dir} -type l)\"\n"
         f"  2. Copy to sibling dir:     rsync -a --no-links {staged_dir}/ {parent}/.{name}.new/\n"
         f"  3. Fix ownership & perms:   chown -R 0:0 {parent}/.{name}.new && chmod -R a+rX,go-w {parent}/.{name}.new\n"
-        f"  4. In-place atomic swap:    mkdir -p {nfs_target} && \\\n"
-        f"                              rm -rf {parent}/.{name}.prev && \\\n"
-        f"                              mv {nfs_target} {parent}/.{name}.prev && \\\n"
-        f"                              mv {parent}/.{name}.new {nfs_target} && \\\n"
-        f"                              rm -rf {parent}/.{name}.prev\n"
+        f"  4. In-place file swap:      mkdir -p {nfs_target}/csv && chown 0:0 {nfs_target} {nfs_target}/csv && \\\n"
+        f"                              chmod 0755 {nfs_target} {nfs_target}/csv && \\\n"
+        f"                              for f in {parent}/.{name}.new/csv/*.csv; do mv -f \"$f\" {nfs_target}/csv/; done && \\\n"
+        f"                              mv -f {parent}/.{name}.new/ATTRIBUTION.md {nfs_target}/ATTRIBUTION.md && \\\n"
+        f"                              mv -f {parent}/.{name}.new/manifest.json {nfs_target}/manifest.json && \\\n"
+        f"                              rm -rf {parent}/.{name}.new\n"
     )
 
 
@@ -962,13 +997,22 @@ def build_parser() -> argparse.ArgumentParser:
     src.add_argument(
         "--download-dir",
         type=Path,
-        help="Download pinned CSIRO Queensland CSVs into this cache directory before sampling.",
+        help="Download pinned CSIRO Queensland CSVs into this cache directory (use $TMPDIR for multi-GiB caches).",
     )
-    p.add_argument(
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
         "--output-dir",
         type=Path,
-        required=True,
         help="Destination directory for sampled csv/, ATTRIBUTION.md, and manifest.json.",
+    )
+    mode.add_argument(
+        "--capture-checksums-out",
+        type=Path,
+        help=(
+            "Capture-only mode (requires --download-dir; never publishes a dataset): "
+            "verifies DAP file ID, exact byte size, S3 version ID, and S3 ETag, then "
+            "writes an unreviewed SHA-256 lockfile for operator inspection."
+        ),
     )
     p.add_argument(
         "--sample-size",
@@ -989,15 +1033,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--checksums-file",
         type=Path,
-        help="JSON file mapping filename -> SHA-256 hex digest for source verification.",
-    )
-    p.add_argument(
-        "--bootstrap-checksums-out",
-        type=Path,
-        help=(
-            "Audit mode for initial remote capture: verifies DAP file ID, exact byte size, "
-            "S3 version ID, and S3 ETag, then writes computed SHA-256 pins to this JSON path."
-        ),
+        help="JSON file mapping filename -> SHA-256 hex digest for source verification (must cover every requested table).",
     )
     p.add_argument(
         "--max-file-bytes",
@@ -1014,7 +1050,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--overwrite",
         action="store_true",
-        help="Atomically replace --output-dir if it already exists.",
+        help="Atomically update --output-dir in place if it already exists.",
     )
     p.add_argument(
         "--read-only",
@@ -1024,15 +1060,68 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _write_lockfile_atomic(dest: Path, payload: dict[str, Any]) -> None:
+    assert_no_symlink_ancestors(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    assert_no_symlink_ancestors(dest.parent)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=dest.parent,
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            os.chmod(tmp_path, 0o600)
+            fh.write(json.dumps(payload, indent=2) + "\n")
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, dest)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     tables = list(CORE_TABLES) + (list(OPTIONAL_TABLES) if args.include_optional else [])
     ext_checksums = load_checksums_file(args.checksums_file) if args.checksums_file else None
 
+    if args.capture_checksums_out is not None:
+        if args.download_dir is None:
+            raise ValueError("--capture-checksums-out requires --download-dir")
+        assert_no_symlink_ancestors(args.download_dir)
+        assert_no_symlink_ancestors(args.capture_checksums_out)
+        expected_sha = resolve_expected_sha256(tables, ext_checksums)
+        provenance = download_csiro_csvs(
+            tables,
+            args.download_dir.resolve(),
+            expected_sha256=expected_sha,
+            max_file_bytes=args.max_file_bytes,
+            max_total_bytes=args.max_total_bytes,
+            allow_unpinned_capture=True,
+        )
+        lock = {
+            "collection": CSIRO_COLLECTION_ID,
+            "doi": CSIRO_DOI,
+            "status": "unreviewed-capture",
+            "files": {k: v["sha256"] for k, v in sorted(provenance.items())},
+        }
+        _write_lockfile_atomic(args.capture_checksums_out, lock)
+        print(
+            f"Captured unreviewed SHA-256 lockfile at {args.capture_checksums_out}. "
+            "No dataset was staged; review the digests and rerun with --checksums-file and --output-dir."
+        )
+        return 0
+
+    assert args.output_dir is not None
     provenance: dict[str, dict[str, Any]] | None = None
     if args.download_dir is not None:
+        assert_no_symlink_ancestors(args.download_dir)
         expected_sha = resolve_expected_sha256(tables, ext_checksums)
-        assert_path_not_symlink(args.download_dir)
         source_dir = args.download_dir.resolve()
         provenance = download_csiro_csvs(
             tables,
@@ -1040,41 +1129,35 @@ def main(argv: list[str] | None = None) -> int:
             expected_sha256=expected_sha,
             max_file_bytes=args.max_file_bytes,
             max_total_bytes=args.max_total_bytes,
-            allow_unpinned_bootstrap=args.bootstrap_checksums_out is not None,
+            allow_unpinned_capture=False,
         )
-        if args.bootstrap_checksums_out is not None:
-            lock = {
-                "collection": CSIRO_COLLECTION_ID,
-                "doi": CSIRO_DOI,
-                "files": {k: v["sha256"] for k, v in sorted(provenance.items())},
-            }
-            args.bootstrap_checksums_out.parent.mkdir(parents=True, exist_ok=True)
-            args.bootstrap_checksums_out.write_text(
-                json.dumps(lock, indent=2) + "\n", encoding="utf-8"
-            )
-            print(f"Wrote audited SHA-256 lockfile to {args.bootstrap_checksums_out}")
     else:
         assert args.source_dir is not None
-        assert_path_not_symlink(args.source_dir)
+        assert_no_symlink_ancestors(args.source_dir)
         source_dir = args.source_dir.resolve()
         assert_no_symlinks(source_dir)
-        if ext_checksums:
+        if ext_checksums is not None:
+            missing_entries = [t for t in tables if t not in ext_checksums]
+            if missing_entries:
+                raise ValueError(
+                    f"Checksum file {args.checksums_file} is incomplete; missing SHA-256 entries for: "
+                    + ", ".join(missing_entries)
+                )
             provenance = {}
             for tbl in tables:
-                exp = ext_checksums.get(tbl)
-                if exp:
-                    digest, size = sha256_file(source_dir / tbl)
-                    if digest != exp:
-                        raise ValueError(
-                            f"Local SHA-256 mismatch for {tbl}: expected {exp}, got {digest}"
-                        )
-                    provenance[tbl] = {
-                        "bytes": size,
-                        "sha256": digest,
-                        "sha256_verified_against_pin": True,
-                    }
+                exp = ext_checksums[tbl]
+                digest, size = sha256_file(source_dir / tbl)
+                if digest != exp:
+                    raise ValueError(
+                        f"Local SHA-256 mismatch for {tbl}: expected {exp}, got {digest}"
+                    )
+                provenance[tbl] = {
+                    "bytes": size,
+                    "sha256": digest,
+                    "sha256_verified_against_pin": True,
+                }
 
-    assert_path_not_symlink(args.output_dir)
+    assert_no_symlink_ancestors(args.output_dir)
     out_dir = args.output_dir.resolve()
     manifest = sample_csiro_dataset(
         source_dir,

@@ -21,6 +21,7 @@ select
     current_date as cdm_release_date,
     'v5.5' as cdm_version,
     cast(coalesce(cdm_ver.cdm_version_concept_id, 798878) as integer) as cdm_version_concept_id,
-    coalesce(nullif(trim(vocab_meta.vocabulary_version), ''), 'unknown') as vocabulary_version
+    coalesce(nullif(trim(vocab_meta.vocabulary_version), ''), 'unknown') as vocabulary_version,
+    cast(null as varchar) as cdm_release_identifier
 from vocab_meta
 cross join cdm_ver

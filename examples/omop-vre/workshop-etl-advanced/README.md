@@ -42,10 +42,10 @@ Always run dbt through `workshop.py`. Desktop containers start with Apptainer
 ### `dqdbt`-style data-quality checks
 
 - **Schema & types (`cdmField` / `cdmDatatype`):** `expect_columns_present`, `expect_column_types`
-- **Primary & foreign keys (`isPrimaryKey` / `isForeignKey` / `isRequired`):** `unique`, `not_null`, `relationships`, `visit_linkage_same_person`
+- **Primary, foreign & source keys (`isPrimaryKey` / `isForeignKey` / `isRequired`):** `unique`, `not_null`, `relationships`, `visit_linkage_same_person`, `source_referential_integrity`, `source_to_target_row_counts`
 - **Vocabulary conformance (`isStandardValidConcept` / `fkDomain`):** `standard_valid_concept`
 - **Completeness (`measurePersonCompleteness` / `standardConceptRecordCompleteness`):** `person_completeness`, `concept_record_completeness`
-- **Temporal & plausibility (`plausibleStartBeforeEnd` / `plausibleAfterBirth` / `withinObservationPeriod`):** `observation_period_dates`, `visit_dates`, `condition_dates`, `drug_dates`, `nonempty`, `cdm_source_version`
+- **Temporal & plausibility (`plausibleStartBeforeEnd` / `plausibleAfterBirth` / `withinObservationPeriod`):** `observation_period_dates`, `visit_dates` (including timestamp order), `condition_dates`, `drug_dates` (including timestamp order), `nonempty`, `cdm_source_version`
 
 ## Starter vocabulary caveat
 

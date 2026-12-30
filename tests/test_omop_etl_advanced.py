@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import csv
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -13,11 +13,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 STAGE_SCRIPT = ROOT / "scripts/omop/stage_csiro_synthea.py"
 ADV_WORKSHOP = ROOT / "examples/omop-vre/workshop-etl-advanced"
 ETL_ASSETS_TEMPLATE = ROOT / "charts/omop/templates/etl-assets-job.yaml"
+DBT_IMAGE = "ghcr.io/neurodesk/dbt:1.12.8"
 
 
 def _load_stage_module():
@@ -29,7 +31,42 @@ def _load_stage_module():
     return mod
 
 
-def _write_synthetic_csiro_source(src_dir: Path, *, synthea_v4: bool = False, reverse_patients: bool = False) -> None:
+def _has_local_dbt_image() -> bool:
+    if not shutil.which("docker"):
+        return False
+    return (
+        subprocess.run(
+            ["docker", "image", "inspect", DBT_IMAGE],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        == 0
+    )
+
+
+class _FakeHTTPResponse:
+    def __init__(self, body: bytes, *, status: int = 200, headers: dict[str, str] | None = None):
+        self._stream = io.BytesIO(body)
+        self.status = status
+        self.headers = headers or {}
+
+    def read(self, n: int = -1) -> bytes:
+        return self._stream.read(n)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+def _write_synthetic_csiro_source(
+    src_dir: Path,
+    *,
+    synthea_v4: bool = False,
+    reverse_patients: bool = False,
+    include_payer_transitions: bool = False,
+) -> None:
     src_dir.mkdir(parents=True, exist_ok=True)
     extra_p_hdr = ",FIPS" if synthea_v4 else ""
     extra_p_val = ",25017" if synthea_v4 else ""
@@ -62,7 +99,8 @@ def _write_synthetic_csiro_source(src_dir: Path, *, synthea_v4: bool = False, re
     (src_dir / "payers.csv").write_text(
         "Id,NAME\n"
         "pay-1,Medicare\n"
-        "pay-2,NO_INSURANCE\n",
+        "pay-2,NO_INSURANCE\n"
+        "pay-sec,Secondary Insurer\n",
         encoding="utf-8",
     )
     (src_dir / "encounters.csv").write_text(
@@ -83,11 +121,17 @@ def _write_synthetic_csiro_source(src_dir: Path, *, synthea_v4: bool = False, re
     )
     (src_dir / "medications.csv").write_text(
         "START,STOP,PATIENT,PAYER,ENCOUNTER,CODE,DESCRIPTION,BASE_COST,PAYER_COVERAGE,DISPENSES,TOTALCOST,REASONCODE,REASONDESCRIPTION\n"
-        "2022-05-01T15:00:00Z,2022-05-05T15:00:00Z,p-002,pay-1,enc-2,888888,Unmapped drug,20,15,2,40,,\n"
-        "2022-03-10T09:30:00Z,2022-03-20T09:30:00Z,p-001,pay-1,enc-1,198405,Ibuprofen 100 MG Oral Tablet,10,8,1,10,,\n"
+        "2022-05-01T15:00:00Z,,p-002,pay-1,enc-2,888888,Unmapped drug,20,15,2,40,,\n"
+        "2022-03-10T09:30:00Z,2022-03-20T09:30:00Z,p-001,pay-1,enc-1,198405,Ibuprofen 100 MG Oral Tablet,10,8,3,10,,\n"
         "2022-06-01T08:30:00Z,2022-06-04T08:30:00Z,p-003,pay-2,enc-3,198405,Ibuprofen 100 MG Oral Tablet,10,8,1,10,,\n",
         encoding="utf-8",
     )
+    if include_payer_transitions:
+        (src_dir / "payer_transitions.csv").write_text(
+            "PATIENT,MEMBERID,START_YEAR,END_YEAR,PAYER,SECONDARY_PAYER,OWNERSHIP,OWNERNAME\n"
+            "p-001,,2022-01-01T00:00:00Z,2023-01-01T00:00:00Z,pay-1,pay-sec,,\n",
+            encoding="utf-8",
+        )
 
 
 FAKE_DBT = '''#!{python}
@@ -169,7 +213,6 @@ class StageCsiroSyntheaTests(unittest.TestCase):
         self.assertEqual(manifest_a["fk_integrity"]["payers"], 1)
         self.assertEqual(manifest_a["fk_integrity"]["encounters"], 2)
 
-        # Verify every manifest SHA-256 matches file bytes and out_a == out_b byte-for-byte.
         for entry in manifest_a["files"]:
             pa = out_a / entry["path"]
             pb = out_b / entry["path"]
@@ -181,6 +224,23 @@ class StageCsiroSyntheaTests(unittest.TestCase):
         self.assertIn("CC-BY-4.0", attr)
         self.assertIn("synthetic-and-open-only", attr)
 
+    def test_payer_transitions_secondary_payer_included_and_verified(self):
+        src = self.root / "src_pt"
+        _write_synthetic_csiro_source(src, include_payer_transitions=True)
+        out = self.root / "out_pt"
+        tables = list(self.mod.CORE_TABLES) + ["payer_transitions.csv"]
+        manifest = self.mod.sample_csiro_dataset(src, out, sample_size=2, tables=tables)
+        self.assertTrue(manifest["fk_integrity"]["verified"])
+        # Both primary (pay-1) and secondary (pay-sec) payers must be retained.
+        self.assertEqual(manifest["fk_integrity"]["payers"], 2)
+        self.assertIn("pay-sec", (out / "csv/payers.csv").read_text(encoding="utf-8"))
+
+        # Dangling SECONDARY_PAYER must fail FK verification.
+        pt = src / "payer_transitions.csv"
+        pt.write_text(pt.read_text(encoding="utf-8").replace("pay-sec", "pay-missing"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "missing SECONDARY_PAYER"):
+            self.mod.sample_csiro_dataset(src, self.root / "out_pt_bad", sample_size=2, tables=tables)
+
     def test_accepts_synthea_v4_extra_columns(self):
         src = self.root / "src_v4"
         out = self.root / "out_v4"
@@ -188,27 +248,20 @@ class StageCsiroSyntheaTests(unittest.TestCase):
         manifest = self.mod.sample_csiro_dataset(src, out, sample_size=2)
         self.assertTrue(manifest["fk_integrity"]["verified"])
 
-    def test_fails_closed_on_dangling_encounter_fk(self):
+    def test_fails_closed_on_dangling_and_cross_patient_fks(self):
         src = self.root / "src_bad_fk"
         _write_synthetic_csiro_source(src)
         cond = src / "conditions.csv"
-        cond.write_text(
-            cond.read_text(encoding="utf-8").replace("enc-1", "enc-missing"),
-            encoding="utf-8",
-        )
+        cond.write_text(cond.read_text(encoding="utf-8").replace("enc-1", "enc-missing"), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "missing encounter"):
             self.mod.sample_csiro_dataset(src, self.root / "out_bad_fk", sample_size=2)
 
-    def test_fails_closed_on_cross_patient_encounter_fk(self):
-        src = self.root / "src_cross_fk"
-        _write_synthetic_csiro_source(src)
-        cond = src / "conditions.csv"
-        cond.write_text(
-            cond.read_text(encoding="utf-8").replace("p-001,enc-1", "p-001,enc-2"),
-            encoding="utf-8",
-        )
+        src2 = self.root / "src_cross_fk"
+        _write_synthetic_csiro_source(src2)
+        cond2 = src2 / "conditions.csv"
+        cond2.write_text(cond2.read_text(encoding="utf-8").replace("p-001,enc-1", "p-001,enc-2"), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "owned by p-002"):
-            self.mod.sample_csiro_dataset(src, self.root / "out_cross_fk", sample_size=2)
+            self.mod.sample_csiro_dataset(src2, self.root / "out_cross_fk", sample_size=2)
 
     def test_fails_closed_on_missing_required_columns(self):
         src = self.root / "src_bad_schema"
@@ -217,7 +270,7 @@ class StageCsiroSyntheaTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing required columns"):
             self.mod.sample_csiro_dataset(src, self.root / "out_bad_schema", sample_size=2)
 
-    def test_refuses_symlinks_in_source_and_output(self):
+    def test_refuses_symlinks_in_source_output_ancestors_and_lockfiles(self):
         src = self.root / "src_sym"
         _write_synthetic_csiro_source(src)
         (src / "evil-link").symlink_to(src / "patients.csv")
@@ -226,12 +279,25 @@ class StageCsiroSyntheaTests(unittest.TestCase):
 
         clean_src = self.root / "clean_src"
         _write_synthetic_csiro_source(clean_src)
-        sym_out = self.root / "sym_out"
-        sym_out.symlink_to(self.root / "nonexistent_target")
-        with self.assertRaisesRegex(ValueError, "Refusing symlink"):
-            self.mod.sample_csiro_dataset(clean_src, sym_out, sample_size=2)
 
-    def test_remote_download_security_and_size_caps(self):
+        # Symlinked multi-level ancestor of output_dir must be refused.
+        real_parent = self.root / "real_parent"
+        real_parent.mkdir()
+        sym_ancestor = self.root / "sym_ancestor"
+        sym_ancestor.symlink_to(real_parent)
+        nested_out = sym_ancestor / "sub" / "out"
+        with self.assertRaisesRegex(ValueError, "Refusing symlink component"):
+            self.mod.sample_csiro_dataset(clean_src, nested_out, sample_size=2)
+
+        # Symlinked lockfile must be refused by load_checksums_file.
+        real_lock = self.root / "real_lock.json"
+        real_lock.write_text(json.dumps({"files": {"patients.csv": "a" * 64}}), encoding="utf-8")
+        sym_lock = self.root / "sym_lock.json"
+        sym_lock.symlink_to(real_lock)
+        with self.assertRaisesRegex(ValueError, "Refusing symlink component"):
+            self.mod.load_checksums_file(sym_lock)
+
+    def test_remote_download_security_caps_and_mocked_http_errors(self):
         with self.assertRaisesRegex(ValueError, "non-HTTPS"):
             self.mod.validate_https_url("http://data.csiro.au/x")
         with self.assertRaisesRegex(ValueError, "outside allowlist"):
@@ -239,7 +305,7 @@ class StageCsiroSyntheaTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "embedded credentials"):
             self.mod.validate_https_url("https://user:pass@data.csiro.au/x")
 
-        # Missing SHA-256 pin for patients.csv must fail closed unless bootstrap mode is explicit.
+        # Missing SHA-256 pin fails closed unless capture-only mode is explicit.
         expected = self.mod.resolve_expected_sha256(list(self.mod.CORE_TABLES))
         with self.assertRaisesRegex(ValueError, "Refusing remote download without pinned SHA-256"):
             self.mod.download_csiro_csvs(
@@ -248,7 +314,7 @@ class StageCsiroSyntheaTests(unittest.TestCase):
                 expected_sha256=expected,
             )
 
-        # Exceeding per-file or total size cap fails before any network call.
+        # Per-file and total size caps fail before any network call.
         full_pins = {t: "a" * 64 for t in self.mod.CORE_TABLES}
         with self.assertRaisesRegex(ValueError, "exceeds --max-file-bytes"):
             self.mod.download_csiro_csvs(
@@ -265,7 +331,91 @@ class StageCsiroSyntheaTests(unittest.TestCase):
                 max_total_bytes=100_000,
             )
 
-    def test_cli_offline_with_checksum_verification_and_mismatch_failure(self):
+        # Mocked HTTP tests against pinned payers.csv (604 bytes).
+        spec = self.mod.PINNED_FILES["payers.csv"]
+        good_body = b"x" * spec.size_bytes
+        good_sha = hashlib.sha256(good_body).hexdigest()
+        presigned = "https://s3.data.csiro.au/dapprd/000061499v001/data/csv/payers.csv"
+
+        def make_dap(dap_id=spec.dap_id, file_size=spec.size_bytes):
+            return json.dumps({
+                "file": [{
+                    "filename": spec.remote_name,
+                    "id": dap_id,
+                    "fileSize": file_size,
+                    "presignedLink": {"href": presigned},
+                }]
+            }).encode("utf-8")
+
+        def run_mock(dap_bytes, body_bytes, hdrs, exp_sha):
+            dl_dir = self.root / f"dl_{hashlib.sha256(dap_bytes + body_bytes + str(hdrs).encode()).hexdigest()[:8]}"
+            def fake_open(url, accept=None, timeout=60.0):
+                if url == self.mod.CSIRO_DAP_DATA_URL:
+                    return _FakeHTTPResponse(dap_bytes)
+                return _FakeHTTPResponse(body_bytes, headers=hdrs)
+            with mock.patch.object(self.mod, "_open_https", side_effect=fake_open):
+                return dl_dir, self.mod.download_csiro_csvs(
+                    ["payers.csv"], dl_dir, expected_sha256={"payers.csv": exp_sha}
+                )
+
+        good_hdrs = {"ETag": f'"{spec.s3_etag}"', "x-amz-version-id": spec.s3_version_id}
+
+        # 1. Valid download succeeds and leaves zero temp files.
+        dl_ok, prov = run_mock(make_dap(), good_body, good_hdrs, good_sha)
+        self.assertEqual(prov["payers.csv"]["sha256"], good_sha)
+        self.assertEqual(list(dl_ok.glob("*.tmp")), [])
+
+        # 2. SHA-256 mismatch fails and leaves no leftover temp or target file.
+        with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+            run_mock(make_dap(), good_body, good_hdrs, "0" * 64)
+
+        # 3. Truncated body fails.
+        with self.assertRaisesRegex(RuntimeError, "Truncated download"):
+            run_mock(make_dap(), good_body[:-10], good_hdrs, good_sha)
+
+        # 4. Oversized body fails.
+        with self.assertRaisesRegex(RuntimeError, "exceeded expected/cap size"):
+            run_mock(make_dap(), good_body + b"extra", good_hdrs, good_sha)
+
+        # 5. DAP ID, fileSize, ETag, and S3 version drift all fail closed.
+        with self.assertRaisesRegex(RuntimeError, "DAP file ID drift"):
+            run_mock(make_dap(dap_id=999), good_body, good_hdrs, good_sha)
+        with self.assertRaisesRegex(RuntimeError, "DAP fileSize drift"):
+            run_mock(make_dap(file_size=spec.size_bytes + 1), good_body, good_hdrs, good_sha)
+        with self.assertRaisesRegex(RuntimeError, "S3 ETag mismatch"):
+            run_mock(make_dap(), good_body, {**good_hdrs, "ETag": '"wrong"'}, good_sha)
+        with self.assertRaisesRegex(RuntimeError, "S3 version mismatch"):
+            run_mock(make_dap(), good_body, {**good_hdrs, "x-amz-version-id": "wrong"}, good_sha)
+
+    def test_capture_mode_is_isolated_from_staging(self):
+        dl_dir = self.root / "cap_dl"
+        cap_lock = self.root / "captured.json"
+
+        # Combining --capture-checksums-out with --output-dir is rejected by argparse.
+        with self.assertRaises(SystemExit):
+            self.mod.main([
+                "--download-dir", str(dl_dir),
+                "--capture-checksums-out", str(cap_lock),
+                "--output-dir", str(self.root / "should_not_exist"),
+            ])
+
+        # Capture mode writes unreviewed lockfile and never publishes a dataset.
+        fake_prov = {t: {"sha256": "b" * 64} for t in self.mod.CORE_TABLES}
+        with mock.patch.object(self.mod, "download_csiro_csvs", return_value=fake_prov) as m_dl, \
+             mock.patch.object(self.mod, "sample_csiro_dataset") as m_sample:
+            rc = self.mod.main([
+                "--download-dir", str(dl_dir),
+                "--capture-checksums-out", str(cap_lock),
+            ])
+        self.assertEqual(rc, 0)
+        m_dl.assert_called_once()
+        self.assertTrue(m_dl.call_args.kwargs["allow_unpinned_capture"])
+        m_sample.assert_not_called()
+        doc = json.loads(cap_lock.read_text(encoding="utf-8"))
+        self.assertEqual(doc["status"], "unreviewed-capture")
+        self.assertEqual(len(doc["files"]), len(self.mod.CORE_TABLES))
+
+    def test_cli_offline_checksum_completeness_and_mismatch(self):
         src = self.root / "cli_src"
         _write_synthetic_csiro_source(src)
         checksums = {
@@ -286,7 +436,43 @@ class StageCsiroSyntheaTests(unittest.TestCase):
         self.assertTrue((out / "manifest.json").is_file())
         self.assertTrue((out / "ATTRIBUTION.md").is_file())
 
-        # Tampered checksum must fail closed.
+        # In-place overwrite preserves output directory inode cleanly.
+        inode_before = out.stat().st_ino
+        rc_ov = self.mod.main([
+            "--source-dir", str(src),
+            "--checksums-file", str(cs_file),
+            "--output-dir", str(out),
+            "--sample-size", "2",
+            "--overwrite",
+        ])
+        self.assertEqual(rc_ov, 0)
+        self.assertEqual(out.stat().st_ino, inode_before)
+
+        # Empty checksum file must fail closed.
+        empty_cs = self.root / "empty.json"
+        empty_cs.write_text(json.dumps({"files": {}}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "is empty"):
+            self.mod.main([
+                "--source-dir", str(src),
+                "--checksums-file", str(empty_cs),
+                "--output-dir", str(out),
+                "--overwrite",
+            ])
+
+        # Incomplete checksum file missing one requested table must fail closed.
+        partial = dict(checksums)
+        partial.pop("medications.csv")
+        partial_cs = self.root / "partial.json"
+        partial_cs.write_text(json.dumps({"files": partial}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "is incomplete.*medications.csv"):
+            self.mod.main([
+                "--source-dir", str(src),
+                "--checksums-file", str(partial_cs),
+                "--output-dir", str(out),
+                "--overwrite",
+            ])
+
+        # Tampered digest must fail closed.
         checksums["patients.csv"] = "0" * 64
         cs_file.write_text(json.dumps({"files": checksums}), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "Local SHA-256 mismatch"):
@@ -342,24 +528,27 @@ class AdvancedWorkshopTests(unittest.TestCase):
     def dbt_env(self) -> dict[str, str]:
         return json.loads((self.project / "dbt-env.json").read_text(encoding="utf-8"))
 
-    def test_apptainer_env_forwarding_and_ro_binds(self):
+    def test_apptainer_env_forwarding_telemetry_off_and_ro_binds(self):
         res = self.run_workshop(
             "dbt", "build",
             SYNTHEA_CSV=str(self.private_csv),
             APPTAINERENV_SYNTHEA_CSV=str(self.shared_csv),
             SINGULARITYENV_SYNTHEA_CSV=str(self.shared_csv),
             SINGULARITYENV_OMOP_VOCAB_DUCKDB="/stale/vocab.duckdb",
+            SINGULARITYENV_DBT_SEND_ANONYMOUS_USAGE_STATS="true",
         )
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn(f"Input confirmed in compiled SQL", res.stdout)
+        self.assertIn("Input confirmed in compiled SQL", res.stdout)
         self.assertIn(str(self.private_csv), res.stdout)
         env = self.dbt_env()
         self.assertEqual(env["APPTAINERENV_SYNTHEA_CSV"], str(self.private_csv))
         self.assertEqual(env["APPTAINERENV_OMOP_VOCAB_DUCKDB"], str(self.vocab_db))
         self.assertEqual(env["APPTAINERENV_OMOP_TARGET_DUCKDB"], "workshop_etl_advanced.duckdb")
+        self.assertEqual(env["DBT_SEND_ANONYMOUS_USAGE_STATS"], "false")
+        self.assertEqual(env["APPTAINERENV_DBT_SEND_ANONYMOUS_USAGE_STATS"], "false")
         self.assertNotIn("SINGULARITYENV_SYNTHEA_CSV", env)
         self.assertNotIn("SINGULARITYENV_OMOP_VOCAB_DUCKDB", env)
-        # Shared vocab dir outside $HOME is bound :ro; private_csv inside $HOME is not duplicated.
+        self.assertNotIn("SINGULARITYENV_DBT_SEND_ANONYMOUS_USAGE_STATS", env)
         self.assertIn(f"{self.shared_etl}:{self.shared_etl}:ro", env.get("APPTAINER_BINDPATH", ""))
         self.assertNotIn(str(self.private_csv), env.get("APPTAINER_BINDPATH", ""))
 
@@ -404,24 +593,20 @@ class AdvancedWorkshopTests(unittest.TestCase):
         self.assertIn("FAILED: bad encounter date", res.stderr)
 
     def test_offline_module_structure_and_contracts(self):
-        # Strictly offline: no dbt Hub packages.yml.
         self.assertFalse((ADV_WORKSHOP / "packages.yml").exists())
         self.assertFalse((ADV_WORKSHOP / "package-lock.yml").exists())
 
-        # profiles.yml attaches read-only vocab.duckdb with no silent shared path.
         prof = (ADV_WORKSHOP / "profiles.yml").read_text(encoding="utf-8")
         self.assertIn("OMOP_VOCAB_DUCKDB", prof)
         self.assertIn("read_only: true", prof)
         self.assertNotIn("/data/omop", prof)
 
-        # All 4 staging models call synthea_csv() and have no hardcoded /data/omop path.
         for name in ("stg_patients", "stg_encounters", "stg_conditions", "stg_medications"):
             sql = (ADV_WORKSHOP / f"models/staging/{name}.sql").read_text(encoding="utf-8")
             self.assertIn("synthea_csv(", sql)
             self.assertNotIn("/data/omop", sql)
         self.assertIn("raise_compiler_error", (ADV_WORKSHOP / "macros/synthea_csv.sql").read_text(encoding="utf-8"))
 
-        # All 6 OMOP CDM v5.5 models + 2 reporting models exist.
         for name in (
             "models/omop/person.sql",
             "models/omop/observation_period.sql",
@@ -431,10 +616,14 @@ class AdvancedWorkshopTests(unittest.TestCase):
             "models/omop/cdm_source.sql",
             "models/reporting/etl_mapping_coverage.sql",
             "models/reporting/etl_unmapped_concepts.sql",
+            "tests/source_referential_integrity.sql",
+            "tests/source_to_target_row_counts.sql",
         ):
             self.assertTrue((ADV_WORKSHOP / name).is_file(), f"Missing {name}")
 
-        # Verify etlAssetsJob covers the exact 9 required Athena CSV tables.
+        cdm_src = (ADV_WORKSHOP / "models/omop/cdm_source.sql").read_text(encoding="utf-8")
+        self.assertIn("cdm_release_identifier", cdm_src)
+
         etl_tpl = ETL_ASSETS_TEMPLATE.read_text(encoding="utf-8")
         for csv_name in (
             "CONCEPT.csv",
@@ -448,6 +637,166 @@ class AdvancedWorkshopTests(unittest.TestCase):
             "DRUG_STRENGTH.csv",
         ):
             self.assertIn(csv_name, etl_tpl)
+
+
+@unittest.skipUnless(_has_local_dbt_image(), f"Requires local {DBT_IMAGE} image (never pulled in tests)")
+class OfflineDbtContainerRegressionTests(unittest.TestCase):
+    """Real DuckDB + dbt 1.12.8 SQL regression suite executed with --network=none."""
+
+    def test_offline_dbt_sql_models_and_defect_gates(self):
+        script = r"""
+import duckdb, json, os, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    raw = root / "raw"
+    raw.mkdir()
+    (raw / "patients.csv").write_text(
+        "Id,BIRTHDATE,DEATHDATE,SSN,DRIVERS,PASSPORT,PREFIX,FIRST,LAST,SUFFIX,MAIDEN,MARITAL,RACE,ETHNICITY,GENDER,BIRTHPLACE,ADDRESS,CITY,STATE,COUNTY,ZIP,LAT,LON,HEALTHCARE_EXPENSES,HEALTHCARE_COVERAGE,INCOME\n"
+        "p-001,1975-06-01,,999-00-0001,,,,C,D,,,,native,nonhispanic,M,Alpha Queensland AU,2 St,Alpha,Queensland,Barcaldine (R),4724,-23.6,146.6,200,100,60000\n"
+        "p-002,1992-11-20,,999-00-0002,,,,E,F,,,,asian,nonhispanic,F,Kedron Queensland AU,3 St,Kedron,Queensland,Brisbane (C),4031,-27.4,153.0,150,75,55000\n"
+    )
+    (raw / "organizations.csv").write_text(
+        "Id,NAME,ADDRESS,CITY,STATE,ZIP,LAT,LON,PHONE,REVENUE,UTILIZATION\n"
+        "org-1,Alpha Hospital,1 Burns St,Alpha,Queensland,4724,-23.6,146.6,748097000,0.0,10\n"
+    )
+    (raw / "providers.csv").write_text(
+        "Id,ORGANIZATION,NAME,GENDER,SPECIALITY,ADDRESS,CITY,STATE,ZIP,LAT,LON,UTILIZATION\n"
+        "prov-1,org-1,Dr One,F,GENERAL PRACTICE,1 Burns St,Alpha,Queensland,4724,-23.6,146.6,10\n"
+    )
+    (raw / "payers.csv").write_text("Id,NAME\npay-1,Medicare\n")
+    (raw / "encounters.csv").write_text(
+        "Id,START,STOP,PATIENT,ORGANIZATION,PROVIDER,PAYER,ENCOUNTERCLASS,CODE,DESCRIPTION,BASE_ENCOUNTER_COST,TOTAL_CLAIM_COST,PAYER_COVERAGE,REASONCODE,REASONDESCRIPTION\n"
+        "enc-1,2022-03-10T09:00:00Z,2022-03-10T10:00:00Z,p-001,org-1,prov-1,pay-1,ambulatory,185349003,Check up,100,100,80,,\n"
+        "enc-2,2022-05-01T14:00:00Z,2022-05-03T11:00:00Z,p-002,org-1,prov-1,pay-1,inpatient,32485007,Admission,500,500,400,,\n"
+    )
+    (raw / "conditions.csv").write_text(
+        "START,STOP,PATIENT,ENCOUNTER,CODE,DESCRIPTION\n"
+        "2022-03-10,2022-03-20,p-001,enc-1,65363002,Otitis media\n"
+        "2022-05-01,,p-002,enc-2,999999999,Unmapped condition\n"
+    )
+    # Row 2 has 15:00 START and missing STOP (must NOT produce 00:00 end_datetime).
+    (raw / "medications.csv").write_text(
+        "START,STOP,PATIENT,PAYER,ENCOUNTER,CODE,DESCRIPTION,BASE_COST,PAYER_COVERAGE,DISPENSES,TOTALCOST,REASONCODE,REASONDESCRIPTION\n"
+        "2022-03-10T09:30:00Z,2022-03-20T09:30:00Z,p-001,pay-1,enc-1,198405,Ibuprofen 100 MG Oral Tablet,10,8,3,10,,\n"
+        "2022-05-01T15:00:00Z,,p-002,pay-1,enc-2,888888,Unmapped drug,20,15,2,40,,\n"
+    )
+
+    vocab_db = root / "vocab.duckdb"
+    con = duckdb.connect(str(vocab_db))
+    con.execute('''
+        CREATE TABLE concept (
+            concept_id INTEGER, concept_name VARCHAR, domain_id VARCHAR,
+            vocabulary_id VARCHAR, concept_class_id VARCHAR, standard_concept VARCHAR,
+            concept_code VARCHAR, valid_start_date DATE, valid_end_date DATE, invalid_reason VARCHAR
+        );
+        CREATE TABLE concept_relationship (
+            concept_id_1 INTEGER, concept_id_2 INTEGER, relationship_id VARCHAR,
+            valid_start_date DATE, valid_end_date DATE, invalid_reason VARCHAR
+        );
+        CREATE TABLE vocabulary (
+            vocabulary_id VARCHAR, vocabulary_name VARCHAR, vocabulary_reference VARCHAR,
+            vocabulary_version VARCHAR, vocabulary_concept_id INTEGER
+        );
+        INSERT INTO vocabulary VALUES ('None', 'OMOP Vocab', 'Athena', 'v5.0 2026-01-01', 44819096);
+        INSERT INTO concept VALUES
+            (8507, 'MALE', 'Gender', 'Gender', 'Gender', 'S', 'M', DATE '1970-01-01', DATE '2099-12-31', NULL),
+            (8532, 'FEMALE', 'Gender', 'Gender', 'Gender', 'S', 'F', DATE '1970-01-01', DATE '2099-12-31', NULL),
+            (9201, 'Inpatient Visit', 'Visit', 'Visit', 'Visit', 'S', 'IP', DATE '1970-01-01', DATE '2099-12-31', NULL),
+            (9202, 'Outpatient Visit', 'Visit', 'Visit', 'Visit', 'S', 'OP', DATE '1970-01-01', DATE '2099-12-31', NULL),
+            (380731, 'Otitis media', 'Condition', 'SNOMED', 'Clinical Finding', 'S', '65363002', DATE '1970-01-01', DATE '2099-12-31', NULL),
+            (19019073, 'Ibuprofen 100 MG Oral Tablet', 'Drug', 'RxNorm', 'Clinical Drug', 'S', '198405', DATE '1970-01-01', DATE '2099-12-31', NULL),
+            (798878, 'OMOP CDM Version 5.5', 'Metadata', 'CDM', 'CDM', NULL, 'CDM v5.5', DATE '1970-01-01', DATE '2099-12-31', NULL);
+        INSERT INTO concept_relationship VALUES
+            (380731, 380731, 'Maps to', DATE '1970-01-01', DATE '2099-12-31', NULL),
+            (19019073, 19019073, 'Maps to', DATE '1970-01-01', DATE '2099-12-31', NULL);
+        CHECKPOINT;
+    ''')
+    con.close()
+    os.chmod(vocab_db, 0o444)
+
+    proj = root / "workshop-etl-advanced"
+    shutil.copytree("/repo/examples/omop-vre/workshop-etl-advanced", proj)
+    base_env = {**os.environ, "HOME": str(root), "OMOP_VOCAB_DUCKDB": str(vocab_db)}
+
+    def run_build(csv_path, db_name):
+        r = subprocess.run(
+            [sys.executable, "workshop.py", "dbt", "build"],
+            cwd=proj,
+            env={**base_env, "SYNTHEA_CSV": str(csv_path), "OMOP_TARGET_DUCKDB": db_name},
+            capture_output=True, text=True,
+        )
+        rr = json.loads((proj / "target/run_results.json").read_text())["results"]
+        failed = sorted(x["unique_id"].split(".")[2] for x in rr if x["status"] not in {"success", "pass", "warn"})
+        return r.returncode, failed, r.stdout + r.stderr
+
+    # 1. Clean baseline build: verifies cdm_release_identifier, missing-STOP end_datetime >= start_datetime,
+    #    and NULL quantity/days_supply per OMOP CDM v5.5 conventions.
+    rc, failed, out = run_build(raw, "clean.duckdb")
+    assert rc == 0 and failed == [], f"Clean build failed: {failed}\n{out}"
+    db = duckdb.connect(str(proj / "clean.duckdb"), read_only=True)
+    cdm_cols = [r[0].lower() for r in db.sql("DESCRIBE cdm_source").fetchall()]
+    assert "cdm_release_identifier" in cdm_cols, cdm_cols
+    med_rows = db.sql(
+        "SELECT drug_source_value, drug_exposure_start_datetime, drug_exposure_end_datetime, quantity, days_supply "
+        "FROM drug_exposure ORDER BY drug_source_value"
+    ).fetchall()
+    assert len(med_rows) == 2
+    for src_code, start_dt, end_dt, qty, ds in med_rows:
+        assert end_dt >= start_dt, f"Inverted datetime for {src_code}: {start_dt} -> {end_dt}"
+        assert qty is None, f"quantity must be NULL (not DISPENSES), got {qty}"
+        assert ds is None, f"days_supply must be NULL, got {ds}"
+    unmapped_row = [r for r in med_rows if r[0] == "888888"][0]
+    assert unmapped_row[1] == unmapped_row[2], f"Missing STOP must match start_datetime (15:00), got {unmapped_row}"
+    db.close()
+
+    # 2. Same-day inverted timestamp (STOP 14:00 < START 15:00) must fail drug_dates.
+    bad_ts = root / "bad_ts"
+    shutil.copytree(raw, bad_ts)
+    (bad_ts / "medications.csv").write_text(
+        (bad_ts / "medications.csv").read_text().replace(
+            "2022-05-01T15:00:00Z,,", "2022-05-01T15:00:00Z,2022-05-01T14:00:00Z,"
+        )
+    )
+    rc, failed, out = run_build(bad_ts, "bad_ts.duckdb")
+    assert rc != 0 and "drug_dates" in failed, f"Expected drug_dates failure, got {failed}\n{out}"
+
+    # 3. Cross-patient encounter link must fail source_referential_integrity (never silently nullified).
+    bad_cross = root / "bad_cross"
+    shutil.copytree(raw, bad_cross)
+    (bad_cross / "conditions.csv").write_text(
+        (bad_cross / "conditions.csv").read_text().replace("p-001,enc-1", "p-001,enc-2")
+    )
+    rc, failed, out = run_build(bad_cross, "bad_cross.duckdb")
+    assert rc != 0 and "source_referential_integrity" in failed, f"Expected source_referential_integrity, got {failed}\n{out}"
+
+    # 4. Unknown patient in conditions.csv must fail BOTH source_referential_integrity and source_to_target_row_counts.
+    bad_pat = root / "bad_pat"
+    shutil.copytree(raw, bad_pat)
+    (bad_pat / "conditions.csv").write_text(
+        (bad_pat / "conditions.csv").read_text()
+        + "2022-04-01,2022-04-05,p-unknown,,65363002,Otitis media\n"
+    )
+    rc, failed, out = run_build(bad_pat, "bad_pat.duckdb")
+    assert rc != 0 and "source_referential_integrity" in failed and "source_to_target_row_counts" in failed, (
+        f"Expected source_referential_integrity + source_to_target_row_counts, got {failed}\n{out}"
+    )
+
+    print("ALL REAL DUCKDB + DBT 1.12.8 REGRESSION CHECKS PASSED")
+"""
+        proc = subprocess.run(
+            [
+                "docker", "run", "--rm", "--network=none",
+                "-v", f"{ROOT}:/repo:ro",
+                "--entrypoint", "/opt/dbt-venv/bin/python3",
+                DBT_IMAGE, "-c", script,
+            ],
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+        self.assertIn("ALL REAL DUCKDB + DBT 1.12.8 REGRESSION CHECKS PASSED", proc.stdout)
 
 
 if __name__ == "__main__":
