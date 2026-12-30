@@ -47,7 +47,7 @@ def decode(manifest):
 
 def render(text, digest):
     values = fill(yaml.safe_load((CHART / "values.yaml").read_text()), text)
-    values["storageClass"]["enabled"] = True
+    values["storageClass"].update(enabled=True, annotations={"note": text})
     values["unverifiedBackingDrivers"] = [text]
     if not digest:
         values["image"]["digest"] = ""
