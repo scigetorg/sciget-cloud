@@ -1,0 +1,13 @@
+CryptBridge CSI, as built by SciGet Cloud
+
+The directory src/ is a copy of CryptBridge CSI
+(https://github.com/cryptbridge-csi/cryptbridge-csi) at commit
+c0b3e12c2359f05d762b8b294258a3405a2f235e, licensed under the Apache License,
+Version 2.0. The license text is in src/LICENSE. Upstream ships no NOTICE file.
+
+The file DEVIATIONS lists every file in src/ that SciGet Contributors changed,
+added or removed. The git history of
+https://github.com/scigetorg/sciget-cloud records each change. If DEVIATIONS
+lists no path, src/ is unmodified.
+
+This build is not published or endorsed by the CryptBridge CSI authors.

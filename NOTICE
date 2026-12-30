@@ -40,7 +40,12 @@ Third-Party Components and Notices
    https://github.com/OHDSI/WebAPI, https://github.com/OHDSI/Ares, and
    https://github.com/OHDSI/Data2Evidence) under the Apache-2.0 License.
 
-7. Upstream Helm Charts & Tools
+7. CryptBridge CSI (Apache-2.0)
+   images/cryptbridge-csi/src/ is a copy of
+   https://github.com/cryptbridge-csi/cryptbridge-csi. See
+   images/cryptbridge-csi/NOTICE for the commit and our changes.
+
+8. Upstream Helm Charts & Tools
    This platform references upstream charts from Argo Project (Apache-2.0),
    cert-manager (Apache-2.0), Zero to JupyterHub (BSD-3-Clause),
    prometheus-community (Apache-2.0), Grafana Labs (AGPL-3.0 / Apache-2.0),
