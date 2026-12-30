@@ -1586,9 +1586,9 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertIn("pq_concepts != n_concepts", script)
         self.assertIn('final_parquet_dir <- file.path(target_dir, "vocab-parquet")', script)
         self.assertIn("if (!dir.exists(final_parquet_dir))", script)
-        self.assertIn('Sys.chmod(src_pq, mode = "0444", use_umask = FALSE)', script)
+        self.assertIn('checked_chmod(src_pq, "0444")', script)
         self.assertIn("file.rename(src_pq, dst_pq)", script)
-        self.assertIn('unlink(entry_path, force = TRUE, expand = FALSE)', script)
+        self.assertIn("unlink(path, recursive = recursive, force = TRUE, expand = FALSE)", script)
         self.assertIn("rollback_publish <- function", script)
         self.assertIn("Post-publish verification failed", script)
 

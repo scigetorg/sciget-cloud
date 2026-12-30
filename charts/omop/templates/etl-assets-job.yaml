@@ -277,6 +277,19 @@ run_build <- function() {
     expected_pq <- paste0(loaded_tables, ".parquet")
 
     # Preflight ALL target destinations before any mutation or rename.
+    checked_chmod <- function(path, mode) {
+      res <- Sys.chmod(path, mode = mode, use_umask = FALSE)
+      if (!isTRUE(all(res))) {
+        stop(sprintf("chmod %s failed on %s", mode, path), call. = FALSE)
+      }
+    }
+    checked_unlink <- function(path, recursive = FALSE) {
+      rc <- unlink(path, recursive = recursive, force = TRUE, expand = FALSE)
+      if (rc != 0L || file.exists(path) || dir.exists(path) || is_symlink(path)) {
+        stop(sprintf("Failed to remove %s", path), call. = FALSE)
+      }
+    }
+
     if (is_symlink(target_dir)) {
       stop(sprintf("Refusing symlink at %s", target_dir), call. = FALSE)
     }
@@ -300,6 +313,18 @@ run_build <- function() {
     }
     had_prev_db <- file.exists(final_path)
     had_prev_pq_dir <- dir.exists(final_parquet_dir)
+    if (had_prev_pq_dir) {
+      pq_mode <- file.info(final_parquet_dir)$mode
+      if (
+        is.na(pq_mode) ||
+        (as.integer(pq_mode) %% 512L) == 0L ||
+        file.access(final_parquet_dir, mode = 4) != 0L ||
+        file.access(final_parquet_dir, mode = 2) != 0L ||
+        file.access(final_parquet_dir, mode = 1) != 0L
+      ) {
+        stop(sprintf("Existing Parquet directory %s is not readable/writable/searchable", final_parquet_dir), call. = FALSE)
+      }
+    }
     prev_pq_entries <- if (had_prev_pq_dir) list.files(final_parquet_dir, all.files = TRUE, no.. = TRUE) else character(0)
     for (entry in prev_pq_entries) {
       entry_path <- file.path(final_parquet_dir, entry)
@@ -316,14 +341,14 @@ run_build <- function() {
       status <- system2("chown", args = c("0:0", staged_db))
       if (status != 0L) stop("chown failed on staged DuckDB file", call. = FALSE)
     }
-    Sys.chmod(staged_db, mode = "0444", use_umask = FALSE)
+    checked_chmod(staged_db, "0444")
     for (tbl in loaded_tables) {
       src_pq <- file.path(staged_parquet_dir, paste0(tbl, ".parquet"))
       if (is_root) {
         status <- system2("chown", args = c("0:0", src_pq))
         if (status != 0L) stop(sprintf("chown failed on staged Parquet file %s", src_pq), call. = FALSE)
       }
-      Sys.chmod(src_pq, mode = "0444", use_umask = FALSE)
+      checked_chmod(src_pq, "0444")
     }
 
     # Snapshot complete prior generation on the same filesystem before mutating targets
@@ -356,31 +381,6 @@ run_build <- function() {
       }
     }
 
-    if (!dir.exists(target_dir)) {
-      if (!dir.create(target_dir, recursive = TRUE, showWarnings = FALSE)) {
-        stop(sprintf("Failed to create %s", target_dir), call. = FALSE)
-      }
-    }
-    if (is_root) {
-      status <- system2("chown", args = c("0:0", target_dir))
-      if (status != 0L) stop("chown failed on target ETL directory", call. = FALSE)
-    }
-    Sys.chmod(target_dir, mode = "0755", use_umask = FALSE)
-
-    # Ensure <TARGET_ETL_DIR>/vocab-parquet exists without deleting/recreating it
-    # (preserves directory inode so live NFS readers never hit ESTALE; concurrent
-    # readers spanning a live upgrade window should re-run once the job finishes).
-    if (!dir.exists(final_parquet_dir)) {
-      if (!dir.create(final_parquet_dir, recursive = FALSE, showWarnings = FALSE)) {
-        stop(sprintf("Failed to create %s", final_parquet_dir), call. = FALSE)
-      }
-    }
-    if (is_root) {
-      status <- system2("chown", args = c("0:0", final_parquet_dir))
-      if (status != 0L) stop("chown failed on target Parquet directory", call. = FALSE)
-    }
-    Sys.chmod(final_parquet_dir, mode = "0755", use_umask = FALSE)
-
     rollback_publish <- function(orig_msg) {
       rb_ok <- TRUE
       rb_err_msg <- ""
@@ -394,27 +394,20 @@ run_build <- function() {
             status <- system2("chown", args = c("0:0", rb_db_tmp))
             if (status != 0L) stop("chown failed during vocab.duckdb rollback", call. = FALSE)
           }
-          Sys.chmod(rb_db_tmp, mode = "0444", use_umask = FALSE)
+          checked_chmod(rb_db_tmp, "0444")
           if (!file.rename(rb_db_tmp, final_path)) {
-            unlink(rb_db_tmp, force = TRUE, expand = FALSE)
+            try(checked_unlink(rb_db_tmp), silent = TRUE)
             stop(sprintf("Failed atomic rename during rollback -> %s", final_path), call. = FALSE)
           }
         } else if (file.exists(final_path)) {
-          rc <- unlink(final_path, force = TRUE, expand = FALSE)
-          if (rc != 0L || file.exists(final_path)) {
-            stop(sprintf("Failed removing newly published %s during rollback", final_path), call. = FALSE)
-          }
+          checked_unlink(final_path)
         }
 
         if (dir.exists(final_parquet_dir)) {
           cur_entries <- list.files(final_parquet_dir, all.files = TRUE, no.. = TRUE)
           for (entry in cur_entries) {
             if (!(entry %in% prev_pq_entries)) {
-              ep <- file.path(final_parquet_dir, entry)
-              rc <- unlink(ep, force = TRUE, expand = FALSE)
-              if (rc != 0L || file.exists(ep) || is_symlink(ep)) {
-                stop(sprintf("Failed removing newly published %s during rollback", ep), call. = FALSE)
-              }
+              checked_unlink(file.path(final_parquet_dir, entry))
             }
           }
           for (entry in prev_pq_entries) {
@@ -430,15 +423,15 @@ run_build <- function() {
               status <- system2("chown", args = c("0:0", rb_pq_tmp))
               if (status != 0L) stop(sprintf("chown failed during rollback of %s", entry), call. = FALSE)
             }
-            Sys.chmod(rb_pq_tmp, mode = "0444", use_umask = FALSE)
+            checked_chmod(rb_pq_tmp, "0444")
             dst_ep <- file.path(final_parquet_dir, entry)
             if (!file.rename(rb_pq_tmp, dst_ep)) {
-              unlink(rb_pq_tmp, force = TRUE, expand = FALSE)
+              try(checked_unlink(rb_pq_tmp), silent = TRUE)
               stop(sprintf("Failed atomic rename during rollback -> %s", dst_ep), call. = FALSE)
             }
           }
           if (!had_prev_pq_dir && length(prev_pq_entries) == 0L) {
-            unlink(final_parquet_dir, recursive = TRUE, force = TRUE, expand = FALSE)
+            checked_unlink(final_parquet_dir, recursive = TRUE)
           }
         }
       }, error = function(e) {
@@ -466,6 +459,31 @@ run_build <- function() {
     mutated <- FALSE
     tryCatch({
       mutated <- TRUE
+      if (!dir.exists(target_dir)) {
+        if (!dir.create(target_dir, recursive = TRUE, showWarnings = FALSE)) {
+          stop(sprintf("Failed to create %s", target_dir), call. = FALSE)
+        }
+      }
+      if (is_root) {
+        status <- system2("chown", args = c("0:0", target_dir))
+        if (status != 0L) stop("chown failed on target ETL directory", call. = FALSE)
+      }
+      checked_chmod(target_dir, "0755")
+
+      # Ensure <TARGET_ETL_DIR>/vocab-parquet exists without deleting/recreating it
+      # (preserves directory inode so live NFS readers never hit ESTALE; concurrent
+      # readers spanning a live upgrade window should re-run once the job finishes).
+      if (!dir.exists(final_parquet_dir)) {
+        if (!dir.create(final_parquet_dir, recursive = FALSE, showWarnings = FALSE)) {
+          stop(sprintf("Failed to create %s", final_parquet_dir), call. = FALSE)
+        }
+      }
+      if (is_root) {
+        status <- system2("chown", args = c("0:0", final_parquet_dir))
+        if (status != 0L) stop("chown failed on target Parquet directory", call. = FALSE)
+      }
+      checked_chmod(final_parquet_dir, "0755")
+
       if (!file.rename(staged_db, final_path)) {
         stop(sprintf("Failed atomic rename %s -> %s", staged_db, final_path), call. = FALSE)
       }
@@ -481,10 +499,7 @@ run_build <- function() {
       for (entry in existing_entries) {
         entry_path <- file.path(final_parquet_dir, entry)
         if ((grepl("\\.parquet$", entry) && !(entry %in% expected_pq)) || grepl("\\.tmp$", entry)) {
-          rc <- unlink(entry_path, force = TRUE, expand = FALSE)
-          if (rc != 0L || file.exists(entry_path) || is_symlink(entry_path)) {
-            stop(sprintf("Failed to remove stale file %s", entry_path), call. = FALSE)
-          }
+          checked_unlink(entry_path)
         }
       }
 

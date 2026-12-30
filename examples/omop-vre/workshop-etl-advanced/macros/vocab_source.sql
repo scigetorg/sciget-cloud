@@ -8,13 +8,10 @@
   {%- endif -%}
   {%- set parquet_dir = env_var("OMOP_VOCAB_PARQUET_DIR", "") -%}
   {%- if parquet_dir -%}
-    {%- set forbidden = ["'", '"', ";", ",", ":", "\\", "*", "?", "[", "]", "\n", "\r", "\t"] -%}
-    {%- for ch in forbidden -%}
-      {%- if ch in parquet_dir -%}
-        {{ exceptions.raise_compiler_error(
-            "OMOP_VOCAB_PARQUET_DIR contains forbidden character or DuckDB glob metacharacter.") }}
-      {%- endif -%}
-    {%- endfor -%}
+    {%- if modules.re.search('[\x00-\x1f\x7f,:\'"\\\\*?\\[\\];]', parquet_dir) -%}
+      {{ exceptions.raise_compiler_error(
+          "OMOP_VOCAB_PARQUET_DIR contains forbidden character, control character, or DuckDB glob metacharacter.") }}
+    {%- endif -%}
     {%- if ".." in parquet_dir.split("/") -%}
       {{ exceptions.raise_compiler_error(
           "OMOP_VOCAB_PARQUET_DIR must not contain parent '..' traversal.") }}

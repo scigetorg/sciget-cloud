@@ -1273,17 +1273,24 @@ with tempfile.TemporaryDirectory() as td:
     assert chk_pq.returncode == 0, f"Parquet workshop.py check failed:\n{chk_pq.stdout}\n{chk_pq.stderr}"
     assert "read-only vocab-parquet" in chk_pq.stdout
 
-    # 0b. Direct dbt invocation with DuckDB glob metacharacters (*, ?, [a-z]) must fail closed
-    #     in macros/vocab_source.sql instead of silently matching multiple directories.
-    for glob_pattern in (f"{root}/vocab-*", f"{root}/vocab-parque?", f"{root}/vocab-[p]arquet"):
-        glob_res = subprocess.run(
-            ["dbt", "build", "--target", "parquet", "--profiles-dir", "."],
+    # 0b. Direct dbt invocation with DuckDB glob metacharacters (*, ?, [a-z]) or ASCII control
+    #     characters (\x01, \x1b, \x7f) must fail closed in macros/vocab_source.sql.
+    for bad_pattern in (
+        f"{root}/vocab-*",
+        f"{root}/vocab-parque?",
+        f"{root}/vocab-[p]arquet",
+        f"{root}/vocab-\x01parquet",
+        f"{root}/vocab-\x1bparquet",
+        f"{root}/vocab-\x7fparquet",
+    ):
+        bad_res = subprocess.run(
+            ["dbt", "parse", "--target", "parquet", "--profiles-dir", "."],
             cwd=proj,
-            env={**os.environ, "HOME": str(root), "SYNTHEA_CSV": str(raw), "OMOP_VOCAB_PARQUET_DIR": glob_pattern},
+            env={**os.environ, "HOME": str(root), "SYNTHEA_CSV": str(raw), "OMOP_VOCAB_PARQUET_DIR": bad_pattern},
             capture_output=True, text=True,
         )
-        assert glob_res.returncode != 0, f"Expected glob rejection for {glob_pattern}, got rc=0"
-        assert "glob metacharacter" in (glob_res.stdout + glob_res.stderr), glob_res.stdout + glob_res.stderr
+        assert bad_res.returncode != 0, f"Expected rejection for {bad_pattern!r}, got rc=0"
+        assert "glob metacharacter" in (bad_res.stdout + bad_res.stderr), bad_res.stdout + bad_res.stderr
 
     # 1. Clean baseline build in DuckDB attach mode: verifies cdm_release_identifier,
     #    missing-STOP end_datetime >= start_datetime, and NULL quantity/days_supply.
@@ -1599,6 +1606,84 @@ class EtlAssetsPublisherExecutionTests(unittest.TestCase):
         self.assertEqual(pq_after, pq_before)
         self.assertEqual(pq_dir.stat().st_ino, inode_before)
         self.assertEqual(list(work.glob(".etl-assets-backup-*")), [])
+
+    def test_unreadable_parquet_dir_fails_closed_without_mutating_or_deleting_files(self) -> None:
+        work = Path(tempfile.mkdtemp(dir=self.base))
+        vocab_dir = self._make_vocab_dir(work / "vocab")
+        target_dir = work / "etl-source"
+        pq_dir = target_dir / "vocab-parquet"
+
+        res1 = self._run_builder(vocab_dir, target_dir, work, gen="gen1")
+        self.assertEqual(res1.returncode, 0, res1.stdout + "\n" + res1.stderr)
+        db_before = (target_dir / "vocab.duckdb").read_bytes()
+        pq_before = {p.name: p.read_bytes() for p in sorted(pq_dir.iterdir())}
+        inode_before = pq_dir.stat().st_ino
+
+        pq_dir.chmod(0o000)
+        try:
+            res2 = self._run_builder(vocab_dir, target_dir, work, gen="gen2")
+        finally:
+            pq_dir.chmod(0o755)
+
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn("not readable/writable/searchable", res2.stderr)
+        self.assertEqual((target_dir / "vocab.duckdb").read_bytes(), db_before)
+        self.assertEqual({p.name: p.read_bytes() for p in sorted(pq_dir.iterdir())}, pq_before)
+        self.assertEqual(pq_dir.stat().st_ino, inode_before)
+
+    def test_chmod_failure_and_failed_new_dir_rollback_preserve_backup(self) -> None:
+        # (a) Failed Sys.chmod() must raise an error.
+        work_a = Path(tempfile.mkdtemp(dir=self.base))
+        vocab_dir_a = self._make_vocab_dir(work_a / "vocab")
+        target_dir_a = work_a / "etl-source"
+        profile_chmod = work_a / "fail_chmod.R"
+        profile_chmod.write_text(
+            'unlockBinding("Sys.chmod", baseenv())\n'
+            'orig_chmod <- base::Sys.chmod\n'
+            'assign("Sys.chmod", function(paths, mode = "0777", use_umask = TRUE) {\n'
+            '  if (any(grepl("concept\\\\.parquet$", paths))) return(rep(FALSE, length(paths)))\n'
+            '  orig_chmod(paths, mode = mode, use_umask = use_umask)\n'
+            '}, envir = baseenv())\n',
+            encoding="utf-8",
+        )
+        res_chmod = self._run_builder(vocab_dir_a, target_dir_a, work_a, gen="gen1", r_profile=profile_chmod)
+        self.assertNotEqual(res_chmod.returncode, 0)
+        self.assertIn("chmod 0444 failed", res_chmod.stderr)
+        self.assertFalse((target_dir_a / "vocab.duckdb").exists())
+
+        # (b) Prior vocab.duckdb exists, vocab-parquet does NOT exist yet; mid-publish rename fails
+        #     AND removing newly created vocab-parquet during rollback fails -> rollback must fail
+        #     and preserve the complete backup directory with its exact path reported.
+        work_b = Path(tempfile.mkdtemp(dir=self.base))
+        vocab_dir_b = self._make_vocab_dir(work_b / "vocab")
+        target_dir_b = work_b / "etl-source"
+        target_dir_b.mkdir(parents=True)
+        (target_dir_b / "vocab.duckdb").write_text("DUCKDB-gen1\n", encoding="utf-8")
+        (target_dir_b / "vocab.duckdb").chmod(0o444)
+
+        profile_rb_fail = work_b / "fail_new_dir_rollback.R"
+        profile_rb_fail.write_text(
+            'suppressMessages(trace(base::file.rename, tracer = quote({\n'
+            '  if (grepl("vocab-parquet/domain\\\\.parquet$", to) && !grepl("\\\\.rb-pq-", from)) {\n'
+            '    stop("simulated rename failure on domain.parquet", call. = FALSE)\n'
+            '  }\n'
+            '}), print = FALSE))\n'
+            'unlockBinding("unlink", baseenv())\n'
+            'orig_unlink <- base::unlink\n'
+            'assign("unlink", function(x, recursive = FALSE, force = FALSE, expand = TRUE) {\n'
+            '  if (any(grepl("etl-source/vocab-parquet$", x))) return(1L)\n'
+            '  orig_unlink(x, recursive = recursive, force = force, expand = expand)\n'
+            '}, envir = baseenv())\n',
+            encoding="utf-8",
+        )
+        res_rb = self._run_builder(vocab_dir_b, target_dir_b, work_b, gen="gen2", r_profile=profile_rb_fail)
+        self.assertNotEqual(res_rb.returncode, 0)
+        self.assertIn("rollback failed", res_rb.stderr)
+        self.assertIn("complete backup preserved at", res_rb.stderr)
+        backups = list(work_b.glob(".etl-assets-backup-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertIn(str(backups[0]), res_rb.stderr)
+        self.assertEqual((backups[0] / "vocab.duckdb").read_text(encoding="utf-8"), "DUCKDB-gen1\n")
 
 
 if __name__ == "__main__":
