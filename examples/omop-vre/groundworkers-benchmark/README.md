@@ -40,9 +40,9 @@ OMOP_AGENTS_ENABLE=1 OMOP_GROUNDWORKERS_TRANSPORT=stdio \
 OMOP_GROUNDWORKERS_VERSION=0.19.1 \
   /opt/omop-env/bin/python -I scripts/omop/benchmark_groundworkers.py
 
-# Full Athena vocabulary load (JSON report):
+# Full Athena vocabulary load (explicit --min-concepts required; JSON report):
 OMOP_AGENTS_ENABLE=1 OMOP_GROUNDWORKERS_TRANSPORT=stdio \
 OMOP_GROUNDWORKERS_VERSION=0.19.1 \
   /opt/omop-env/bin/python -I scripts/omop/benchmark_groundworkers.py \
-    --vocab-mode full --json
+    --vocab-mode full --min-concepts 100000 --json
 ```

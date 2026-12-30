@@ -13,8 +13,8 @@ Run as the session user inside an opted-in OMOP desktop terminal:
     OMOP_GROUNDWORKERS_VERSION=0.19.1 \
       /opt/omop-env/bin/python -I scripts/omop/benchmark_groundworkers.py
 
-    # After a full Athena vocabulary upgrade:
-    ... scripts/omop/benchmark_groundworkers.py --vocab-mode full --json
+    # After a full Athena vocabulary upgrade (explicit --min-concepts required):
+    ... scripts/omop/benchmark_groundworkers.py --vocab-mode full --min-concepts 100000 --json
 
 Reuses the bounded MCP stdio client, secret-stripping environment filter, and
 model-free configuration validation from ``scripts/omop/check_groundworkers.py``.
@@ -126,57 +126,115 @@ def load_gold_set(path: Path, vocab_mode: str) -> list[dict[str, Any]]:
     return selected
 
 
-def _extract_concept_ids(tool: str, payload: Mapping[str, Any]) -> list[int]:
-    """Extract ordered, deduplicated concept_ids from groundworkers/0.19.1 tool replies."""
+def _extract_id_list(
+    items: Any, *, field_name: str, tool: str
+) -> tuple[list[int] | None, str | None]:
+    if not isinstance(items, list):
+        return None, f"{tool} returned malformed '{field_name}' (expected list)"
     ids: list[int] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            return None, f"{tool} returned non-object item in '{field_name}'"
+        cid = item.get("concept_id")
+        if type(cid) is not int or cid <= 0:
+            return None, f"{tool} returned invalid concept_id in '{field_name}'"
+        if cid not in ids:
+            ids.append(cid)
+    return ids, None
 
-    def add(value: Any) -> None:
-        if type(value) is int and value not in ids:
-            ids.append(value)
 
+def _validate_and_extract(
+    tool: str, payload: Mapping[str, Any]
+) -> tuple[list[int] | None, str | None]:
+    """Validate groundworkers/0.19.1 tool payload schema and extract concept_ids.
+
+    Returns ``(concept_ids, None)`` on a schema-valid payload, or
+    ``(None, reason)`` when the payload is malformed (classified as
+    ``backend_failure`` so broken responses can never pass as abstentions).
+    """
     if tool == "concept_get":
-        add(payload.get("concept_id"))
-        return ids
+        cid = payload.get("concept_id")
+        cname = payload.get("concept_name")
+        if type(cid) is not int or cid <= 0 or not isinstance(cname, str) or not cname.strip():
+            return (
+                None,
+                "concept_get returned malformed non-error payload (expected integer concept_id "
+                "and non-empty concept_name; missing concepts must return NOT_FOUND)",
+            )
+        return [cid], None
 
     if tool == "concept_by_code":
-        concepts = payload.get("concepts")
-        if isinstance(concepts, list):
-            for item in concepts:
-                if isinstance(item, Mapping):
-                    add(item.get("concept_id"))
-        return ids
+        if "concepts" not in payload:
+            return None, "concept_by_code returned payload missing 'concepts' list"
+        return _extract_id_list(payload["concepts"], field_name="concepts", tool=tool)
 
     if tool == "concept_navigate_to_standard":
         results = payload.get("results")
-        if isinstance(results, list):
-            for item in results:
-                if not isinstance(item, Mapping):
-                    continue
-                standards = item.get("standard_concepts")
-                if isinstance(standards, list):
-                    for std in standards:
-                        if isinstance(std, Mapping):
-                            add(std.get("concept_id"))
-        return ids
+        if not isinstance(results, list):
+            return None, "concept_navigate_to_standard returned payload missing 'results' list"
+        ids: list[int] = []
+        for item in results:
+            if not isinstance(item, Mapping):
+                return None, "concept_navigate_to_standard returned non-object item in 'results'"
+            standards = item.get("standard_concepts")
+            if not isinstance(standards, list):
+                return (
+                    None,
+                    "concept_navigate_to_standard item missing 'standard_concepts' list",
+                )
+            for std in standards:
+                if not isinstance(std, Mapping):
+                    return (
+                        None,
+                        "concept_navigate_to_standard returned non-object in 'standard_concepts'",
+                    )
+                cid = std.get("concept_id")
+                if type(cid) is not int or cid <= 0:
+                    return (
+                        None,
+                        "concept_navigate_to_standard returned invalid concept_id in 'standard_concepts'",
+                    )
+                if cid not in ids:
+                    ids.append(cid)
+        return ids, None
 
     if tool == "concept_candidate_bundle":
-        for key in ("standardized_candidates", "candidate_union", "results"):
-            items = payload.get(key)
-            if isinstance(items, list):
-                for item in items:
-                    if isinstance(item, Mapping):
-                        add(item.get("concept_id"))
-        return ids
+        present_keys = [
+            key for key in ("standardized_candidates", "candidate_union") if key in payload
+        ]
+        if not present_keys:
+            return (
+                None,
+                "concept_candidate_bundle returned payload missing 'standardized_candidates' "
+                "and 'candidate_union'",
+            )
+        ids: list[int] = []
+        for key in present_keys:
+            extracted, err = _extract_id_list(payload[key], field_name=key, tool=tool)
+            if err is not None or extracted is None:
+                return None, err
+            for cid in extracted:
+                if cid not in ids:
+                    ids.append(cid)
+        return ids, None
 
-    # concept_search_exact, concept_search_normalized, concept_search_fulltext,
-    # concept_ground, and compatible list-returning tools.
+    if tool in {
+        "concept_search_exact",
+        "concept_search_normalized",
+        "concept_search_fulltext",
+        "concept_ground",
+    }:
+        if "results" not in payload:
+            return None, f"{tool} returned payload missing 'results' list"
+        if "status" in payload and not isinstance(payload["status"], str):
+            return None, f"{tool} returned malformed 'status'"
+        return _extract_id_list(payload["results"], field_name="results", tool=tool)
+
+    # Generic fallback for custom gold-set tools: require an explicit list field.
     for key in ("results", "concepts", "items"):
-        items = payload.get(key)
-        if isinstance(items, list):
-            for item in items:
-                if isinstance(item, Mapping):
-                    add(item.get("concept_id"))
-    return ids
+        if key in payload:
+            return _extract_id_list(payload[key], field_name=key, tool=tool)
+    return None, f"{tool} returned unrecognized payload shape (missing results/concepts list)"
 
 
 def _field_mismatches(payload: Mapping[str, Any], expected_fields: Mapping[str, Any]) -> list[str]:
@@ -285,6 +343,14 @@ def evaluate_query(
     # Special capability check: concept_search_fulltext reports tsvector_available=false
     # when the optional concept_name_tsvector sidecar column is not installed.
     if tool == "concept_search_fulltext" and payload.get("tsvector_available") is False:
+        if "results" in payload and not isinstance(payload["results"], list):
+            return {
+                **base,
+                "classification": "backend_failure",
+                "reason": "concept_search_fulltext returned malformed 'results' (expected list)",
+                "latency_ms": elapsed_ms,
+                "returned_count": 0,
+            }
         return {
             **base,
             "classification": "unsupported_capability",
@@ -293,9 +359,28 @@ def evaluate_query(
             "returned_count": 0,
         }
 
-    returned_ids = _extract_concept_ids(tool, payload)
+    returned_ids, schema_error = _validate_and_extract(tool, payload)
+    if schema_error is not None or returned_ids is None:
+        return {
+            **base,
+            "classification": "backend_failure",
+            "reason": schema_error or f"{tool} returned malformed payload",
+            "latency_ms": elapsed_ms,
+            "returned_count": 0,
+        }
 
     if expected_outcome == "abstention":
+        if tool == "concept_get":
+            # A valid non-error concept_get always carries a positive concept_id,
+            # so reaching here means the concept was unexpectedly found.
+            return {
+                **base,
+                "classification": "retrieval_miss",
+                "reason": f"expected NOT_FOUND abstention but returned concept_id {returned_ids[0]}",
+                "returned_concept_ids": returned_ids[:10],
+                "latency_ms": elapsed_ms,
+                "returned_count": len(returned_ids),
+            }
         if not returned_ids:
             return {
                 **base,
@@ -379,11 +464,16 @@ def run_benchmark(
         if vocab_mode == "starter" and min_concepts is not None:
             raise gw.Prerequisite("--min-concepts is only valid with --vocab-mode full.")
         if vocab_mode == "full":
-            threshold = gw.FULL_VOCAB_MIN_CONCEPTS if min_concepts is None else min_concepts
-            if threshold <= gw.STARTER_CONCEPTS:
+            if min_concepts is None:
+                raise gw.Prerequisite(
+                    f"--min-concepts is required with --vocab-mode full "
+                    f"(must be > {gw.STARTER_CONCEPTS})."
+                )
+            if min_concepts <= gw.STARTER_CONCEPTS:
                 raise gw.Prerequisite(
                     f"--min-concepts in full mode must be greater than {gw.STARTER_CONCEPTS}."
                 )
+            threshold = min_concepts
         else:
             threshold = gw.STARTER_CONCEPTS
 
@@ -566,7 +656,7 @@ def main(argv: list[str] | None = None) -> int:
         type=gw._positive_int,
         default=None,
         metavar="N",
-        help=f"minimum concept count required with --vocab-mode full (default {gw.FULL_VOCAB_MIN_CONCEPTS})",
+        help=f"minimum concept count (required with --vocab-mode full, must be > {gw.STARTER_CONCEPTS})",
     )
     parser.add_argument(
         "--gold-set",

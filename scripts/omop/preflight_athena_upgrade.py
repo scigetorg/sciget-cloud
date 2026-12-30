@@ -274,15 +274,17 @@ def _inspect_tsv(
                 malformed_rows += 1
                 continue
             for col_idx in extract_vocab_cols:
-                val = parts[col_idx].strip()
+                # Preserve exact TSV cell bytes (no .strip()) so preflight matches
+                # seedJob's awk/PostgreSQL and etlAssetsJob's DuckDB literal comparison.
+                val = parts[col_idx]
                 if val:
                     vocab_ids.add(val)
-            if count_standard_col is not None and parts[count_standard_col].strip() == "S":
+            if count_standard_col is not None and parts[count_standard_col] == "S":
                 standard_concepts += 1
-            if count_maps_to and parts[2].strip() == "Maps to" and not parts[5].strip():
+            if count_maps_to and parts[2] == "Maps to" and parts[5] == "":
                 maps_to_active += 1
-            if extract_none_version and parts[0].strip() == "None" and parts[3].strip():
-                vocabulary_version = parts[3].strip()
+            if extract_none_version and parts[0] == "None" and parts[3]:
+                vocabulary_version = parts[3]
 
     return {
         "size_bytes": size_bytes,
@@ -504,7 +506,7 @@ def estimate_resources(
 def inspect_athena_dir(
     vocab_dir: Path,
     *,
-    vocabulary_allowlist: Sequence[str] = (),
+    vocabulary_allowlist: Sequence[str] | None = None,
     budget: ChartBudget = ChartBudget(),
 ) -> dict[str, Any]:
     """Run all offline Athena TSV checks and resource estimates on ``vocab_dir``."""
@@ -600,16 +602,26 @@ def inspect_athena_dir(
             f"{', '.join(undeclared_vocabs)}"
         )
 
-    cleaned_allowlist = sorted({v.strip() for v in vocabulary_allowlist if v.strip()})
+    cleaned_allowlist: list[str] = []
     disallowed_vocabs: list[str] = []
-    if cleaned_allowlist:
-        allowed_set = set(cleaned_allowlist)
-        disallowed_vocabs = sorted(v for v in all_present_vocabs if v not in allowed_set)
-        if disallowed_vocabs:
+    if vocabulary_allowlist is not None:
+        # Match seedJob's btrim() on the configured CSV allowlist while comparing
+        # TSV vocabulary_id values literally (unstripped).
+        cleaned_allowlist = sorted({v.strip() for v in vocabulary_allowlist if v.strip()})
+        if not cleaned_allowlist:
             errors.append(
-                "Vocabulary allowlist violation — disallowed vocabulary_id(s): "
-                + ", ".join(disallowed_vocabs)
+                "Vocabulary allowlist was explicitly provided but contains no vocabulary_id entries; "
+                "refusing to disable allowlist enforcement."
             )
+            disallowed_vocabs = list(all_present_vocabs)
+        else:
+            allowed_set = set(cleaned_allowlist)
+            disallowed_vocabs = sorted(v for v in all_present_vocabs if v not in allowed_set)
+            if disallowed_vocabs:
+                errors.append(
+                    "Vocabulary allowlist violation — disallowed vocabulary_id(s): "
+                    + ", ".join(repr(v) if v != v.strip() else v for v in disallowed_vocabs)
+                )
 
     vocab_sha = compute_vocab_fingerprint(vocab_dir)
     concept_info = file_reports["CONCEPT.csv"]
@@ -744,9 +756,13 @@ def format_report(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _parse_allowlist(raw_items: Sequence[str], allowlist_file: Path | None) -> list[str]:
+def _parse_allowlist(
+    raw_items: Sequence[str] | None, allowlist_file: Path | None
+) -> list[str] | None:
+    if raw_items is None and allowlist_file is None:
+        return None
     values: list[str] = []
-    for item in raw_items:
+    for item in raw_items or ():
         for part in item.split(","):
             part = part.strip()
             if part:
@@ -768,8 +784,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--vocabulary-allowlist",
         action="append",
-        default=[],
-        help="Comma-separated or repeated allowed vocabulary_id values (fail-closed)",
+        default=None,
+        help="Comma-separated or repeated allowed vocabulary_id values (fail-closed; empty list is rejected)",
     )
     parser.add_argument(
         "--vocabulary-allowlist-file",

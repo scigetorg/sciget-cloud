@@ -34,7 +34,7 @@ mcp_transport = "stdio"
 MOCK_BENCH_SERVER = r"""
 import json, os, sys
 
-mode = sys.argv[1]  # starter | full | minimal_tools | miss | backend_fail | unsafe | fulltext_ok
+mode = sys.argv[1]  # starter | full | minimal_tools | miss | backend_fail | unsafe | fulltext_ok | malformed_neg | malformed_pos
 assert not set(os.environ).intersection({"API_KEY", "OPENAI_API_KEY", "PGPASSWORD"})
 print("secret-stderr-marker-do-not-print", file=sys.stderr, flush=True)
 
@@ -172,6 +172,12 @@ for line in sys.stdin:
             cid = args["concept_id"]
             if mode == "backend_fail" and cid == 19059056:
                 result = {"isError": True, "structuredContent": {"code": "BACKEND_UNAVAIL"}}
+            elif mode == "malformed_neg" and cid == 32020:
+                # Malformed empty non-error payload on an absent concept must fail, never pass as abstention.
+                result = {"structuredContent": {}}
+            elif mode == "malformed_pos" and cid == 1112807:
+                # Malformed positive reply (non-int concept_id) must be classified as backend_failure.
+                result = {"structuredContent": {"concept_id": "1112807", "concept_name": "Aspirin"}}
             elif mode == "miss" and cid == 32020:
                 # Unexpected hit on intentionally absent concept
                 result = {"structuredContent": {"concept_id": 32020, "concept_name": "Fake"}}
@@ -180,12 +186,20 @@ for line in sys.stdin:
             else:
                 result = {"isError": True, "structuredContent": {"code": "NOT_FOUND"}}
         elif name == "concept_by_code":
-            hits = BY_CODE.get((args.get("vocabulary_id"), args.get("concept_code")), [])
-            result = {"structuredContent": {"concepts": hits}}
+            if mode == "malformed_neg" and args.get("concept_code") == "SCIGET-NONEXISTENT-999999":
+                result = {"structuredContent": {}}
+            else:
+                hits = BY_CODE.get((args.get("vocabulary_id"), args.get("concept_code")), [])
+                result = {"structuredContent": {"concepts": hits}}
         elif name == "concept_search_exact":
             q = (args.get("query") or "").strip().lower()
-            hits = [] if (mode == "miss" and q == "aspirin") else EXACT_MAP.get(q, [])
-            result = {"structuredContent": {"query": args.get("query"), "status": "ok", "results": hits}}
+            if mode == "malformed_neg" and "nonexistent" in q:
+                result = {"structuredContent": {"results": "not-a-list"}}
+            elif mode == "malformed_pos" and q == "aspirin":
+                result = {"structuredContent": {"status": "ok", "results": [1112807]}}
+            else:
+                hits = [] if (mode == "miss" and q == "aspirin") else EXACT_MAP.get(q, [])
+                result = {"structuredContent": {"query": args.get("query"), "status": "ok", "results": hits}}
         elif name == "concept_search_normalized":
             q = (args.get("query") or "").strip().lower()
             hits = [{"concept_id": 372328}] if "otitis" in q else []
@@ -208,15 +222,18 @@ for line in sys.stdin:
                     }
                 }
         elif name == "concept_navigate_to_standard":
-            out = [
-                {
-                    "status": "ok",
-                    "source_concept_id": cid,
-                    "standard_concepts": MAPS_TO.get(cid, []),
-                }
-                for cid in args.get("concept_ids", [])
-            ]
-            result = {"structuredContent": {"status": "ok", "results": out}}
+            if mode == "malformed_pos":
+                result = {"structuredContent": {"status": "ok", "results": [{"source_concept_id": 35208414}]}}
+            else:
+                out = [
+                    {
+                        "status": "ok",
+                        "source_concept_id": cid,
+                        "standard_concepts": MAPS_TO.get(cid, []),
+                    }
+                    for cid in args.get("concept_ids", [])
+                ]
+                result = {"structuredContent": {"status": "ok", "results": out}}
         elif name == "concept_ground":
             q = (args.get("query") or "").strip().lower()
             result = {
@@ -281,9 +298,23 @@ class GroundworkersModeAndBenchmarkTests(unittest.TestCase):
         self.assertIn("id-t2dm-full-vocab", {q["id"] for q in full_queries})
 
     def test_check_groundworkers_vocab_mode_full_and_starter_guards(self):
+        # Full mode without --min-concepts must fail closed BEFORE launching subprocess.
+        out_missing = io.StringIO()
+        with (
+            patch.object(os, "geteuid", return_value=1000),
+            patch.object(gw.subprocess, "Popen") as popen,
+            contextlib.redirect_stdout(out_missing),
+        ):
+            code = gw.run(self.env, 5, launcher=self._launcher("full"), vocab_mode="full")
+        self.assertEqual(code, 2, out_missing.getvalue())
+        self.assertIn("--min-concepts is required", out_missing.getvalue())
+        popen.assert_not_called()
+
         out = io.StringIO()
         with patch.object(os, "geteuid", return_value=1000), contextlib.redirect_stdout(out):
-            code = gw.run(self.env, 5, launcher=self._launcher("full"), vocab_mode="full")
+            code = gw.run(
+                self.env, 5, launcher=self._launcher("full"), vocab_mode="full", min_concepts=100000
+            )
         self.assertEqual(code, 0, out.getvalue())
         self.assertIn("400000 concepts", out.getvalue())
         self.assertIn("999999999 is NOT_FOUND", out.getvalue())
@@ -291,7 +322,9 @@ class GroundworkersModeAndBenchmarkTests(unittest.TestCase):
         # Full mode rejects starter 445-concept vocabulary.
         out_fail = io.StringIO()
         with patch.object(os, "geteuid", return_value=1000), contextlib.redirect_stdout(out_fail):
-            code = gw.run(self.env, 5, launcher=self._launcher("starter"), vocab_mode="full")
+            code = gw.run(
+                self.env, 5, launcher=self._launcher("starter"), vocab_mode="full", min_concepts=10000
+            )
         self.assertEqual(code, 1, out_fail.getvalue())
         self.assertIn("below the --vocab-mode full threshold", out_fail.getvalue())
 
@@ -362,9 +395,23 @@ class GroundworkersModeAndBenchmarkTests(unittest.TestCase):
         self.assertEqual(strict_code, 1)
 
     def test_benchmark_full_mode_and_fulltext_supported(self):
+        # Full mode without --min-concepts fails closed BEFORE launching subprocess.
+        with patch.object(os, "geteuid", return_value=1000), patch.object(gw.subprocess, "Popen") as popen:
+            missing_code, missing_report = bench.run_benchmark(
+                self.env, timeout=5, vocab_mode="full", launcher=self._launcher("full")
+            )
+        self.assertEqual(missing_code, 2)
+        self.assertEqual(missing_report["status"], "NOT_RUN")
+        self.assertIn("--min-concepts is required", missing_report["reason"])
+        popen.assert_not_called()
+
         with patch.object(os, "geteuid", return_value=1000):
             code, report = bench.run_benchmark(
-                self.env, timeout=5, vocab_mode="full", launcher=self._launcher("full")
+                self.env,
+                timeout=5,
+                vocab_mode="full",
+                min_concepts=100000,
+                launcher=self._launcher("full"),
             )
         self.assertEqual(code, 0, report)
         by_id = {r["id"]: r for r in report["results"]}
@@ -381,6 +428,31 @@ class GroundworkersModeAndBenchmarkTests(unittest.TestCase):
             )
         self.assertEqual(code_ft, 0, report_ft)
         self.assertEqual(report_ft["summary"]["unsupported_capabilities"], 0)
+
+    def test_benchmark_classifies_malformed_negative_and_positive_payloads_as_backend_failure(self):
+        with patch.object(os, "geteuid", return_value=1000):
+            neg_code, neg_report = bench.run_benchmark(
+                self.env, timeout=5, vocab_mode="starter", launcher=self._launcher("malformed_neg")
+            )
+        self.assertEqual(neg_code, 1, neg_report)
+        neg_by_id = {r["id"]: r for r in neg_report["results"]}
+        self.assertEqual(neg_by_id["absent-id-32020-starter"]["classification"], "backend_failure")
+        self.assertEqual(neg_by_id["absent-code-nonexistent"]["classification"], "backend_failure")
+        self.assertEqual(neg_by_id["absent-term-nonexistent"]["classification"], "backend_failure")
+        self.assertEqual(neg_report["summary"]["backend_failures"], 3)
+        self.assertEqual(neg_report["summary"]["expected_abstentions"], 2)
+
+        with patch.object(os, "geteuid", return_value=1000):
+            pos_code, pos_report = bench.run_benchmark(
+                self.env, timeout=5, vocab_mode="starter", launcher=self._launcher("malformed_pos")
+            )
+        self.assertEqual(pos_code, 1, pos_report)
+        pos_by_id = {r["id"]: r for r in pos_report["results"]}
+        self.assertEqual(pos_by_id["id-aspirin-ingredient"]["classification"], "backend_failure")
+        self.assertEqual(pos_by_id["exact-name-aspirin"]["classification"], "backend_failure")
+        self.assertEqual(pos_by_id["map-icd10cm-k922-to-standard"]["classification"], "backend_failure")
+        self.assertEqual(pos_by_id["map-ndc-celecoxib-to-standard"]["classification"], "backend_failure")
+        self.assertEqual(pos_report["summary"]["backend_failures"], 4)
 
     def test_benchmark_distinguishes_retrieval_misses_from_backend_failures(self):
         with patch.object(os, "geteuid", return_value=1000):
@@ -467,10 +539,28 @@ class WorkshopReadersVocabModeAndLimitTests(unittest.TestCase):
         )
         self.assertIn("5 simultaneous readers returned 10000 people across 250000 concepts", ex_msg)
 
+    def test_full_vocab_mode_requires_explicit_expectations_before_connecting(self):
+        opener = Mock(side_effect=AssertionError("opener must not be called"))
+        for kwargs in (
+            {"vocab_mode": "full"},
+            {"vocab_mode": "full", "expect_people": 10000},
+            {"vocab_mode": "full", "expect_min_concepts": 100000},
+        ):
+            with self.subTest(**kwargs):
+                with self.assertRaises(readers.CheckFailed):
+                    readers.check(10, opener=opener, **kwargs)
+        opener.assert_not_called()
+
     def test_full_vocab_mode_rejects_starter_counts_and_mismatched_people(self):
         starter_row = ["omop_reader", "on", "synthetic-and-open-only", 2694, 445, 55, 120, 0, 2]
         with self.assertRaises(readers.CheckFailed):
-            readers.check(10, opener=self._make_opener(starter_row, (2694, 2694)), vocab_mode="full")
+            readers.check(
+                10,
+                opener=self._make_opener(starter_row, (2694, 2694)),
+                vocab_mode="full",
+                expect_people=2694,
+                expect_min_concepts=10000,
+            )
 
         full_row = ["omop_reader", "on", "synthetic-and-open-only", 5000, 200000, 55, 120, 0, 2]
         with self.assertRaises(readers.CheckFailed):
@@ -479,6 +569,7 @@ class WorkshopReadersVocabModeAndLimitTests(unittest.TestCase):
                 opener=self._make_opener(full_row, (5000, 5000)),
                 vocab_mode="full",
                 expect_people=2694,
+                expect_min_concepts=100000,
             )
 
     def test_starter_mode_rejects_full_only_flags(self):

@@ -3,9 +3,9 @@
 
 Run with the OMOP desktop's Python and its existing libpq environment.
 By default this opens one connection and checks headroom only in strict
-``starter`` mode (2,694 people, 445 concepts). Pass ``--vocab-mode full`` after
-a full Athena vocabulary load (optionally with ``--expect-people`` and
-``--expect-min-concepts``). ``--exercise`` opens one connection per seat for one
+``starter`` mode (2,694 people, 445 concepts). Pass ``--vocab-mode full`` with
+explicit ``--expect-people`` and ``--expect-min-concepts`` after a full Athena
+vocabulary load. ``--exercise`` opens one connection per seat for one
 aggregate query, then closes them.
 
 No Hub servers are launched. PostgreSQL connection headroom alone does not
@@ -72,17 +72,18 @@ def _validate_mode_args(vocab_mode, expect_people, expect_min_concepts):
             raise CheckFailed(
                 "--expect-people and --expect-min-concepts are only valid with --vocab-mode full."
             )
-        return None, STARTER_CONCEPTS
-    if expect_people is not None and expect_people < 1:
+        return STARTER_PEOPLE, STARTER_CONCEPTS
+    if expect_people is None or expect_min_concepts is None:
+        raise CheckFailed(
+            "--expect-people and --expect-min-concepts are both required with --vocab-mode full."
+        )
+    if expect_people < 1:
         raise CheckFailed("--expect-people must be >= 1.")
-    min_concepts = (
-        FULL_DEFAULT_MIN_CONCEPTS if expect_min_concepts is None else expect_min_concepts
-    )
-    if min_concepts <= STARTER_CONCEPTS:
+    if expect_min_concepts <= STARTER_CONCEPTS:
         raise CheckFailed(
             f"--expect-min-concepts in full mode must be greater than {STARTER_CONCEPTS}."
         )
-    return expect_people, min_concepts
+    return expect_people, expect_min_concepts
 
 
 def check(
@@ -215,13 +216,13 @@ def main(argv=None):
         "--expect-people",
         type=int,
         default=None,
-        help="expected cdm.person row count (only valid with --vocab-mode full)",
+        help="expected cdm.person row count (required with --vocab-mode full)",
     )
     parser.add_argument(
         "--expect-min-concepts",
         type=int,
         default=None,
-        help=f"minimum vocab.concept row count with --vocab-mode full (default {FULL_DEFAULT_MIN_CONCEPTS})",
+        help=f"minimum vocab.concept row count (required with --vocab-mode full, must be > {STARTER_CONCEPTS})",
     )
     args = parser.parse_args(argv)
     try:

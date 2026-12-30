@@ -168,6 +168,49 @@ class AthenaPreflightTests(unittest.TestCase):
         self.assertEqual(report_stcm["status"], "FAIL")
         self.assertEqual(report_stcm["summary"]["disallowed_vocabularies"], ["CPT4"])
 
+    def test_explicit_empty_allowlist_fails_closed(self):
+        report_empty_list = preflight.inspect_athena_dir(
+            self.vocab_dir,
+            vocabulary_allowlist=[],
+        )
+        self.assertEqual(report_empty_list["status"], "FAIL")
+        self.assertTrue(any("contains no vocabulary_id entries" in e for e in report_empty_list["errors"]))
+
+        for cli_args in (
+            [str(self.vocab_dir), "--vocabulary-allowlist", ""],
+            [str(self.vocab_dir), "--vocabulary-allowlist", " ,  "],
+        ):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = preflight.main(cli_args)
+            self.assertEqual(code, 1, out.getvalue())
+            self.assertIn("contains no vocabulary_id entries", out.getvalue())
+
+        empty_file = self.vocab_dir / "allowlist.txt"
+        empty_file.write_text("# comment only\n   \n", encoding="utf-8")
+        out_file = io.StringIO()
+        with contextlib.redirect_stdout(out_file):
+            code_file = preflight.main([str(self.vocab_dir), "--vocabulary-allowlist-file", str(empty_file)])
+        self.assertEqual(code_file, 1, out_file.getvalue())
+
+    def test_whitespace_in_tsv_vocabulary_id_is_compared_literally_like_loaders(self):
+        _write_tsv(
+            self.vocab_dir / "CONCEPT.csv",
+            preflight.REQUIRED_ATHENA_SCHEMAS["CONCEPT.csv"],
+            [
+                ["1112807", "Aspirin", "Drug", "RxNorm", "Ingredient", "S", "1191", "19700101", "20991231", ""],
+                ["192671", "Gastrointestinal hemorrhage", "Condition", " SNOMED ", "Clinical Finding", " S ", "74474003", "19700101", "20991231", ""],
+            ],
+        )
+        report = preflight.inspect_athena_dir(
+            self.vocab_dir,
+            vocabulary_allowlist=["None", "SNOMED", "RxNorm", "ICD10CM"],
+        )
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["summary"]["disallowed_vocabularies"], [" SNOMED "])
+        # " S " is not literal "S" (matching usagi-index-job.yaml awk $6 == "S").
+        self.assertEqual(report["summary"]["standard_concepts"], 1)
+
     def test_crlf_warning_and_empty_core_table_error(self):
         _write_tsv(
             self.vocab_dir / "DOMAIN.csv",

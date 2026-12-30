@@ -4,7 +4,7 @@
 Run it as the session user in an OMOP desktop terminal that opted in to the pilot:
 
     python3 -I scripts/omop/check_groundworkers.py
-    python3 -I scripts/omop/check_groundworkers.py --vocab-mode full
+    python3 -I scripts/omop/check_groundworkers.py --vocab-mode full --min-concepts 100000
 
 It starts /opt/omop-agents/bin/omop-groundworkers-mcp and makes these requests:
 
@@ -12,7 +12,7 @@ It starts /opt/omop-agents/bin/omop-groundworkers-mcp and makes these requests:
   2. tools/list: concept_get must be offered, and every tool must be read-only
   3. system_vocabulary_catalogue:
      - starter (default): must report the 445-concept starter vocabulary
-     - full: must report at least --min-concepts concepts (default 10000)
+     - full: must report at least the operator-supplied --min-concepts (> 445)
   4. concept_get(1112807): must return RxNorm Aspirin
   5. absent concept lookup:
      - starter (default): concept_get(32020) must return NOT_FOUND
@@ -591,15 +591,18 @@ def _checks_for_mode(vocab_mode: str, min_concepts: int | None) -> tuple[tuple[s
         if min_concepts is not None:
             raise Prerequisite("--min-concepts is only valid with --vocab-mode full.")
         return CHECKS
-    threshold = FULL_VOCAB_MIN_CONCEPTS if min_concepts is None else min_concepts
-    if threshold <= STARTER_CONCEPTS:
+    if min_concepts is None:
+        raise Prerequisite(
+            f"--min-concepts is required with --vocab-mode full (must be > {STARTER_CONCEPTS})."
+        )
+    if min_concepts <= STARTER_CONCEPTS:
         raise Prerequisite(
             f"--min-concepts in full mode must be greater than {STARTER_CONCEPTS}."
         )
     return (
         ("initialize", _initialize),
         ("tools/list", _list_tools),
-        ("full vocabulary", lambda session: _full_vocabulary(session, threshold)),
+        ("full vocabulary", lambda session: _full_vocabulary(session, min_concepts)),
         ("concept lookup", lambda session: _lookup(session, vocab_mode="full")),
         ("absent concept", lambda session: _absent_lookup(session, FULL_ABSENT_CONCEPT_ID)),
     )
@@ -665,7 +668,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--min-concepts", type=_positive_int, default=None, metavar="N",
-        help=f"minimum concept count required with --vocab-mode full (default {FULL_VOCAB_MIN_CONCEPTS})",
+        help=f"minimum concept count (required with --vocab-mode full, must be > {STARTER_CONCEPTS})",
     )
     args = parser.parse_args(argv)
     return run(

@@ -121,8 +121,12 @@ and validate:
    `vocab_source_sha256` and `loaded_vocabularies` in
    `cdm.sciget_vre_metadata`, updates `cdm_source.vocabulary_version`, and
    builds all B-tree and `pg_trgm` GIN indexes.
-3. **Immediately reset `cdmPostgres.seedJob.force: false`** in git once the Job
-   succeeds so no subsequent revision can accidentally truncate vocabularies.
+3. **Immediately disable the completed Job and reset `force: false`** in git
+   once `omop-cdm-seed-<next-rev>` succeeds (`cdmPostgres.seedJob.enabled: false`
+   and `cdmPostgres.seedJob.force: false`). Kubernetes `batch/v1` Job pod
+   templates are immutable — never flip `force` while keeping `enabled: true`
+   on an already-completed `revision`; use a fresh `revision` with `force: false`
+   for any subsequent run.
 4. Confirm the logged `vocab_source_sha256` matches Step 0.
 
 ### Step 5: Rebuild Usagi index pinned with `expectedVocabSha256`
@@ -198,9 +202,25 @@ Because `scripts/omop/d2e_cache.py` refuses to overwrite a populated DuckDB
 cache, publish the full-Athena dataset as a **new dataset registration** in
 Data2Evidence:
 
-1. As CDM DB administrator, re-apply `scripts/omop/d2e_training.sql` (if
-   training views were updated), `scripts/omop/d2e_counts.sql`, and
-   `scripts/omop/d2e_characterization.sql`.
+1. **Do not rerun one-time `scripts/omop/d2e_training.sql` on an existing
+   database** — it unconditionally creates the `d2e_training_reader` role,
+   `d2e_training`/`d2e_results` schemas, and `d2e_results.cohort` table and will
+   fail if they already exist. Because `d2e_training.concept`,
+   `d2e_training.concept_ancestor`, `d2e_training.concept_relationship`, and
+   `d2e_training.concept_synonym` are views over `vocab.*` joined to
+   `training_analysis.concept`, they automatically reflect the updated Athena
+   vocabulary once loaded:
+   - If `training_analysis` view definitions changed, rerun idempotent
+     `scripts/omop/training_analysis.sql` as `omop_etl` (uses
+     `CREATE OR REPLACE VIEW`).
+   - Verify `d2e_training_reader` still holds `USAGE` on `d2e_training` and
+     `SELECT` on all views in `d2e_training` (and no `USAGE` on `cdm`, `vocab`,
+     or `results`).
+   - Recreate `d2e_results.achilles_result_concept_count` as CDM DB
+     administrator (`DROP VIEW IF EXISTS d2e_results.achilles_result_concept_count;`
+     if still present, then run `scripts/omop/d2e_counts.sql`), and rerun
+     idempotent `scripts/omop/d2e_characterization.sql` to refresh the
+     aggregate copy tables and `d2e_results.concept_hierarchy` grants.
 2. Restart `d2e-trex` so Trex discovers recreated tables:
    ```bash
    kubectl -n data2evidence rollout restart deployment/d2e-trex
@@ -243,14 +263,19 @@ Run all post-upgrade checks before opening the cluster to learners:
    PostgreSQL `EXPLAIN ANALYZE` uses the `pg_trgm` GIN indexes and adequate
    PostgreSQL memory is allocated.
 2. **Workshop reader headroom & concurrency check (full mode):**
+   Both `--expect-people` and `--expect-min-concepts` are required in `full`
+   mode (the check fails closed before connecting if either is omitted):
    ```bash
    /opt/omop-env/bin/python scripts/omop/check_workshop_readers.py \
-     --vocab-mode full --seats 50 --expect-min-concepts 100000
+     --vocab-mode full --seats 50 --expect-people <expected-person-count> \
+     --expect-min-concepts 100000
    # In a quiet window:
    /opt/omop-env/bin/python scripts/omop/check_workshop_readers.py \
-     --vocab-mode full --seats 50 --expect-min-concepts 100000 --exercise
+     --vocab-mode full --seats 50 --expect-people <expected-person-count> \
+     --expect-min-concepts 100000 --exercise
    ```
 3. **Groundworkers smoke check & tool-level retrieval benchmark (if pilot enabled):**
+   `--min-concepts` is required in `full` mode:
    ```bash
    OMOP_AGENTS_ENABLE=1 OMOP_GROUNDWORKERS_TRANSPORT=stdio \
    OMOP_GROUNDWORKERS_VERSION=0.19.1 \
@@ -264,7 +289,11 @@ Run all post-upgrade checks before opening the cluster to learners:
    ```
 4. **End-to-end VRE verification:**
    ```bash
-   python3 scripts/omop/verify_vre_e2e.py --require-auth --require-dqd
+   WEBAPI_BEARER_TOKEN="<jwt>" ARES_SESSION_COOKIE="<cookie>" \
+     python3 scripts/omop/verify_vre_e2e.py \
+       --base-url https://omop.example.org \
+       --source-key OMOP_CDM_V55 \
+       --require-auth --require-dqd
    ```
 
 ---
@@ -295,66 +324,226 @@ PVCs or namespaces during a drill.
 
 ### Tier 1: CDM PostgreSQL (`omop-cdm-*.dump`)
 
+`omop-postgres-backup` runs `pg_dump --no-owner --no-privileges`, so restoring
+as `postgres` leaves every restored table, view, and sequence owned by
+`postgres` without application grants. `01-init-cdm.sh` (`bootstrapJob`)
+reconciles grants, default privileges, and `achilles_*` ownership, **not**
+general `cdm.*` / `vocab.*` / `results.*` / `d2e_training.*` / `d2e_results.*`
+object ownership. Reconcile ownership explicitly before declaring recovery:
+
 1. Start an isolated PostgreSQL 16 instance in the drill namespace with fresh
    storage and run `01-init-cdm.sh` (from `omop-cdm-postgres-init`) with drill
    passwords to recreate extensions (`pg_trgm`), roles (`omop_etl`,
-   `omop_webapi`, `omop_reader`, `omop_ares`, `omop_d2e`), and schemas.
-2. Restore the dump cleanly:
+   `omop_webapi`, `omop_reader`, `omop_ares`, `omop_d2e`), and schemas. If the
+   restricted D2E training portal is deployed, also create the
+   `d2e_training_reader` login role (with a drill password, `NOSUPERUSER
+   NOCREATEDB NOCREATEROLE CONNECTION LIMIT 12`, `statement_timeout='60s'`,
+   `temp_file_limit='256MB'`, and `GRANT CONNECT, TEMP ON DATABASE omop_cdm`).
+2. Restore the dump cleanly as `postgres`:
    ```bash
    pg_restore \
      --host=127.0.0.1 --port=5432 --username=postgres --dbname=omop_cdm \
      --clean --if-exists --no-owner --no-privileges --exit-on-error \
      /backups/omop-cdm-<TS>.dump
    ```
-3. Re-run `01-init-cdm.sh` (matching `cdmPostgres.bootstrapJob`) to restore
-   object ownership, `GRANT`/`REVOKE` rules, and `ALTER DEFAULT PRIVILEGES`.
-4. Verify restored data and security boundaries:
-   - Run `scripts/omop/check_cdm_integrity.sql` as `omop_reader`.
-   - Compare `cdm.person`, `vocab.concept`, `vocab.concept_relationship`, and
-     `cdm.sciget_vre_metadata` (`vocab_source_sha256`, `data_classification`,
-     `seed_completed`) against the source cluster.
-   - Verify `pg_trgm` GIN indexes exist (`\di vocab.*trgm*`).
-   - **Negative security check:** connect as `omop_reader` and verify
-     `CREATE TABLE cdm._drill_write_test (id int);` fails with a read-only /
-     permission error.
+3. Reassign object ownership back to the application roles (tables, views,
+   materialized views, sequences, and schemas) before reapplying bootstrap
+   grants:
+   ```sql
+   -- Run as postgres against omop_cdm after pg_restore:
+   DO $$
+   DECLARE
+     rec RECORD;
+     target_owner TEXT;
+   BEGIN
+     FOR rec IN
+       SELECT n.nspname AS sch, c.relname AS obj, c.relkind
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname IN (
+         'cdm', 'vocab', 'results', 'scratch',
+         'training_analysis', 'd2e_training', 'd2e_results', 'd2e'
+       )
+         AND c.relkind IN ('r', 'p', 'v', 'm', 'S')
+     LOOP
+       target_owner := CASE
+         WHEN rec.sch IN ('cdm', 'vocab', 'training_analysis', 'd2e_training') THEN 'omop_etl'
+         WHEN rec.sch = 'results' AND (rec.obj LIKE 'achilles_%' OR rec.obj = 'dqdashboard_results') THEN 'omop_ares'
+         WHEN rec.sch IN ('results', 'scratch') THEN 'omop_webapi'
+         WHEN rec.sch = 'd2e' THEN 'omop_d2e'
+         WHEN rec.sch = 'd2e_results' AND rec.obj = 'cohort' THEN 'd2e_training_reader'
+         ELSE 'omop_etl'
+       END;
+       IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = target_owner) THEN
+         IF rec.relkind = 'S' THEN
+           EXECUTE format('ALTER SEQUENCE %I.%I OWNER TO %I', rec.sch, rec.obj, target_owner);
+         ELSIF rec.relkind = 'v' THEN
+           EXECUTE format('ALTER VIEW %I.%I OWNER TO %I', rec.sch, rec.obj, target_owner);
+         ELSIF rec.relkind = 'm' THEN
+           EXECUTE format('ALTER MATERIALIZED VIEW %I.%I OWNER TO %I', rec.sch, rec.obj, target_owner);
+         ELSE
+           EXECUTE format('ALTER TABLE %I.%I OWNER TO %I', rec.sch, rec.obj, target_owner);
+         END IF;
+       END IF;
+     END LOOP;
+   END $$;
+
+   -- Reapply restricted training-portal schema ownership & grants when present:
+   DO $$
+   BEGIN
+     IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'training_analysis') THEN
+       ALTER SCHEMA training_analysis OWNER TO omop_etl;
+       REVOKE ALL ON SCHEMA training_analysis FROM PUBLIC;
+       GRANT USAGE ON SCHEMA training_analysis TO omop_reader;
+       GRANT SELECT ON ALL TABLES IN SCHEMA training_analysis TO omop_reader;
+     END IF;
+     IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'd2e_training')
+        AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'd2e_training_reader') THEN
+       ALTER SCHEMA d2e_training OWNER TO omop_etl;
+       REVOKE ALL ON SCHEMA d2e_training FROM PUBLIC;
+       GRANT USAGE ON SCHEMA d2e_training TO d2e_training_reader;
+       GRANT SELECT ON ALL TABLES IN SCHEMA d2e_training TO d2e_training_reader;
+     END IF;
+     IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'd2e_results')
+        AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'd2e_training_reader') THEN
+       ALTER SCHEMA d2e_results OWNER TO d2e_training_reader;
+       GRANT USAGE, CREATE ON SCHEMA d2e_results TO d2e_training_reader;
+       GRANT SELECT ON ALL TABLES IN SCHEMA d2e_results TO d2e_training_reader;
+     END IF;
+   END $$;
+   ```
+4. Re-run `01-init-cdm.sh` (matching `cdmPostgres.bootstrapJob`) to reapply all
+   role connection limits, `GRANT`/`REVOKE` rules, and `ALTER DEFAULT
+   PRIVILEGES`.
+5. Run **application-role verification queries** (do not test only as
+   `postgres`):
+   - As `omop_reader`: run `scripts/omop/check_cdm_integrity.sql`, confirm
+     `cdm.person`, `vocab.concept`, `vocab.concept_relationship`, and
+     `cdm.sciget_vre_metadata` match the source cluster, verify `pg_trgm` GIN
+     indexes (`\di vocab.*trgm*`), and confirm a negative write test fails:
+     `CREATE TABLE cdm._drill_write_test (id int);` (must error).
+   - As `omop_etl`: verify ownership (`SELECT tableowner FROM pg_tables WHERE
+     schemaname = 'cdm' AND tablename = 'person';` returns `omop_etl`; same for
+     `vocab.concept`) and confirm `ANALYZE cdm.person;` succeeds.
+   - As `omop_webapi`: confirm `SELECT count(*) FROM vocab.concept;` succeeds
+     and a rolled-back write in `scratch` succeeds (`BEGIN; CREATE TABLE
+     scratch._drill_ok (id int); ROLLBACK;`).
+   - As `d2e_training_reader` (when restricted training views are installed):
+     confirm `SELECT count(*) FROM d2e_training.person;` and `SELECT count(*)
+     FROM d2e_results.cohort;` succeed, and confirm
+     `SELECT has_schema_privilege('cdm','USAGE'), has_schema_privilege('vocab','USAGE'), has_schema_privilege('results','USAGE');`
+     returns `(false, false, false)`.
 
 ### Tier 2: WebAPI PostgreSQL (`omop-webapi-*.dump`)
 
-1. Start an isolated PostgreSQL 16 instance with the `webapi` database and
-   `ohdsi_admin_user` / `ohdsi_app_user` roles (matching `webapi-postgres.yaml`).
-2. Restore the dump:
+1. Start an isolated PostgreSQL 16 instance and run `01-init-webapi.sh` (from
+   `omop-webapi-postgres-init`) to create `ohdsi_admin_user`, `ohdsi_app_user`,
+   and the `webapi` database/schema.
+2. Restore the dump as `postgres`:
    ```bash
    pg_restore \
      --host=127.0.0.1 --port=5432 --username=postgres --dbname=webapi \
      --clean --if-exists --no-owner --no-privileges --exit-on-error \
      /backups/omop-webapi-<TS>.dump
    ```
-3. Reconcile role privileges for `ohdsi_admin_user` and `ohdsi_app_user`.
-4. Verify:
-   - `webapi.source` and `webapi.source_daimon` contain `OMOP_CDM_V55` with
-     `cdm`, `vocab`, `results`, and `scratch` daimons.
-   - `webapi.cohort_definition`, `webapi.concept_set`, and `webapi.sec_user`
-     row counts match the live instance.
-   - `webapi.schema_version` latest migration matches the pinned WebAPI image.
+3. Reassign ownership of all restored objects in `webapi` to
+   `ohdsi_admin_user` and re-run `01-init-webapi.sh` so `ohdsi_app_user`
+   regains DML and sequence grants:
+   ```sql
+   DO $$
+   DECLARE rec RECORD;
+   BEGIN
+     FOR rec IN
+       SELECT c.relname AS obj, c.relkind
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'webapi' AND c.relkind IN ('r', 'p', 'v', 'm', 'S')
+     LOOP
+       IF rec.relkind = 'S' THEN
+         EXECUTE format('ALTER SEQUENCE webapi.%I OWNER TO ohdsi_admin_user', rec.obj);
+       ELSIF rec.relkind = 'v' THEN
+         EXECUTE format('ALTER VIEW webapi.%I OWNER TO ohdsi_admin_user', rec.obj);
+       ELSE
+         EXECUTE format('ALTER TABLE webapi.%I OWNER TO ohdsi_admin_user', rec.obj);
+       END IF;
+     END LOOP;
+   END $$;
+   ```
+4. Verify with application roles (not `postgres`):
+   - As `ohdsi_admin_user`: confirm `tableowner = 'ohdsi_admin_user'` on
+     `webapi.source` and `webapi.schema_version` (Flyway history matches the
+     pinned WebAPI image).
+   - As `ohdsi_app_user`: confirm `webapi.source` and `webapi.source_daimon`
+     list `OMOP_CDM_V55` with `cdm`, `vocab`, `results`, and `scratch` daimons,
+     and compare `webapi.cohort_definition`, `webapi.concept_set`, and
+     `webapi.sec_user` row counts against the source instance.
 
 ### Tier 3: Data2Evidence PostgreSQL (`d2e-alp-*.dump`) + `d2e-trex-data` PVC
 
 `d2e-postgres` (`alp` database) and `d2e-trex-data` (`/usr/src/data`) are
-tightly coupled by dataset UUIDs and encryption keys.
+tightly coupled by dataset UUIDs and encryption keys. Because
+`d2e-postgres-backup` also runs `pg_dump --no-owner --no-privileges`, restore
+ownership and grants for `d2e_user`, `alp_pg_admin_user`, and
+`alp_pg_write_user`:
 
-1. Restore `d2e-alp-<TS>.dump` into an isolated PostgreSQL 16 `alp` database:
+1. Start an isolated PostgreSQL 16 instance, run `01-init-d2e.sh` (creating
+   `d2e_user` and database `alp`), and pre-create `alp_pg_admin_user` and
+   `alp_pg_write_user` with drill passwords matching `pg-manager-password` and
+   `postgres-password` in the chart Secret.
+2. Restore `d2e-alp-<TS>.dump` into `alp` as `postgres`:
    ```bash
    pg_restore \
      --host=127.0.0.1 --port=5432 --username=postgres --dbname=alp \
      --clean --if-exists --no-owner --no-privileges --exit-on-error \
      /backups/d2e-alp-<TS>.dump
    ```
-2. Verify `trexdb.setting`, `portal.config` (legal texts & feature flag
-   overrides), and registered dataset UUIDs in `alp`.
-3. Restore the matching `d2e-trex-data` PVC snapshot (or mount a clean PVC and
+3. Reassign ownership and grants on the restored `alp` schemas (`portal`,
+   `trexdb`, `usermgmt`, `cdw_config`, `qe_config`, `terminology`, `jobplugins`,
+   `notebook`, `analytics`, `storage`, `files_manager`, `strategus`, `public`,
+   `webapi`, `webapi_security`):
+   ```sql
+   ALTER DATABASE alp OWNER TO d2e_user;
+   DO $$
+   DECLARE
+     sch TEXT;
+     rec RECORD;
+   BEGIN
+     FOR sch IN
+       SELECT nspname FROM pg_namespace
+       WHERE nspname NOT LIKE 'pg_%' AND nspname <> 'information_schema'
+     LOOP
+       EXECUTE format('GRANT USAGE ON SCHEMA %I TO d2e_user, alp_pg_admin_user, alp_pg_write_user', sch);
+       EXECUTE format('GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA %I TO d2e_user, alp_pg_admin_user', sch);
+       EXECUTE format('GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA %I TO d2e_user, alp_pg_admin_user', sch);
+       EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO alp_pg_write_user', sch);
+       EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %I TO alp_pg_write_user', sch);
+       IF sch IN ('portal', 'trexdb', 'usermgmt', 'cdw_config', 'qe_config', 'terminology', 'analytics') THEN
+         FOR rec IN
+           SELECT c.relname AS obj, c.relkind
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE n.nspname = sch AND c.relkind IN ('r', 'p', 'v', 'S')
+         LOOP
+           IF rec.relkind = 'S' THEN
+             EXECUTE format('ALTER SEQUENCE %I.%I OWNER TO d2e_user', sch, rec.obj);
+           ELSIF rec.relkind = 'v' THEN
+             EXECUTE format('ALTER VIEW %I.%I OWNER TO d2e_user', sch, rec.obj);
+           ELSE
+             EXECUTE format('ALTER TABLE %I.%I OWNER TO d2e_user', sch, rec.obj);
+           END IF;
+         END LOOP;
+       END IF;
+     END LOOP;
+   END $$;
+   ```
+4. Verify directly as `d2e_user` (not `postgres`):
+   - `psql -U d2e_user -d alp -c "SELECT count(*) FROM portal.config;"`
+   - `psql -U d2e_user -d alp -c "SELECT count(*) FROM trexdb.setting;"`
+   - Confirm registered dataset UUIDs in `alp` match the source instance.
+5. Restore the matching `d2e-trex-data` PVC snapshot (or mount a clean PVC and
    verify cache rebuild via `scripts/omop/d2e_cache.py <dataset-uuid>` against
    the restored CDM).
-4. Start an isolated `d2e-trex` instance pointing at the restored `alp` DB and
+6. Start an isolated `d2e-trex` instance pointing at the restored `alp` DB and
    restored `d2e-trex-data` PVC (using the backed-up `trex-root-key` and
    `db-credentials-private-key`), and confirm:
    - `/trex/_internal/health` returns `200`,
@@ -370,17 +559,28 @@ tightly coupled by dataset UUIDs and encryption keys.
      `etl-source/`, `jdbc-drivers/`, `agent-assets/`, `sciget-catalog/`.
    - All published files are owned `0:0` and world-readable (`a+rX,go-w`); zero
      symlinks exist under `jdbc-drivers/`.
-3. Verify cross-tier fingerprint parity:
-   - Run `scripts/omop/preflight_athena_upgrade.py <restored>/vocabularies` (or
-     `vocab_fingerprint.sh`) and confirm `vocab_source_sha256` equals both:
-     - `cdm.sciget_vre_metadata` (`vocab_source_sha256`) in the restored Tier 1
-       CDM database, and
-     - `<restored>/usagi-index/sciget-vocab-source.txt`.
-4. Smoke-test restored binary artifacts:
-   - Open `<restored>/etl-source/vocab.duckdb` in strict read-only DuckDB mode
-     and verify `SELECT COUNT(*) FROM concept` matches Tier 1.
-   - Run `usagi-build-index --search <restored>/usagi-index hemorrhage 5` in
-     the pinned `images.usagi` container and verify structured hits return.
+3. Run the **mode-appropriate** asset parity checks:
+   - **Starter / Eunomia baseline (before full Athena load):**
+     - Eunomia starter loads record `seed_source_sha256` (the SHA-256 of
+       `GiBleed_5.5.sqlite`) in `cdm.sciget_vre_metadata` and have **no**
+       Athena `vocab_source_sha256`. Do not fail a starter drill for missing
+       `vocab_source_sha256` or empty `/export/vocabularies`.
+     - Confirm Tier 1 `cdm.sciget_vre_metadata` holds the expected
+       `seed_source_sha256`, `seed_completed`, `data_classification=synthetic-and-open-only`,
+       `cdm.person = 2,694`, and `vocab.concept = 445`.
+     - Confirm `<restored>/etl-source/workshop-cdm55` (and any staged
+       `vocab.duckdb` / `usagi-index`, comparing concept counts if present) is
+       readable and intact.
+   - **Post-Athena release (after full Athena load):**
+     - Run `scripts/omop/preflight_athena_upgrade.py <restored>/vocabularies`
+       (or `charts/omop/files/vocab_fingerprint.sh`) and confirm
+       `vocab_source_sha256` matches both:
+       - `cdm.sciget_vre_metadata` (`vocab_source_sha256`) in Tier 1, and
+       - `<restored>/usagi-index/sciget-vocab-source.txt`.
+     - Open `<restored>/etl-source/vocab.duckdb` in strict read-only DuckDB
+       mode and verify `SELECT COUNT(*) FROM concept` matches Tier 1.
+     - Run `usagi-build-index --search <restored>/usagi-index hemorrhage 5` in
+       the pinned `images.usagi` container and verify structured hits return.
 
 ### Drill acceptance checklist & cleanup
 
@@ -388,9 +588,14 @@ Record in your private operator log (never commit to this public repository):
 - Drill date, backup timestamps, elapsed restore time (RTO), and backup age (RPO).
 - Row-count parity for Tier 1 (`person`, `concept`, `concept_relationship`),
   Tier 2 (`source`, `cohort_definition`), and Tier 3 (`portal.config`, datasets).
-- Cross-tier `vocab_source_sha256` match across CDM DB, `vocabularies/`, and
-  `usagi-index/`.
-- Pass result for `omop_reader` write denial.
+- Application-role checks passed for `omop_reader` (including write denial),
+  `omop_etl` (ownership + `ANALYZE`), `omop_webapi`, `ohdsi_admin_user`,
+  `ohdsi_app_user`, `d2e_user`, and (when deployed) `d2e_training_reader`.
+- Mode-specific parity gate:
+  - **Starter / Eunomia:** `seed_source_sha256` + `2,694` people / `445`
+    concepts + `omop-shared-nfs-data` permissions/workshop assets.
+  - **Post-Athena:** `vocab_source_sha256` match across CDM DB,
+    `vocabularies/`, and `usagi-index/`, plus `vocab.duckdb` and Usagi search.
 - Tear down the isolated drill namespace and delete temporary drill PVCs.
 
 ---
@@ -401,8 +606,19 @@ In Data2Evidence `v0.19.0-beta`, legal pages (**Terms of use**, **Privacy
 policy**, **Imprint**) are stored in the `portal.config` table of the `alp`
 database and managed through the Trex portal administration UI. **Do not use a
 direct-DB SQL mutation script** to edit `portal.config`: schema/serialization
-details belong to Trex, and the public Caddy gateway intentionally blocks all
-administrative routes (`403`).
+details belong to Trex, and the public Caddy gateway (`charts/data2evidence/files/Caddyfile`)
+intentionally blocks all administrative routes (`403`).
+
+### Why plain HTTP loopback and native passwords fail on a federated deployment
+
+- `charts/data2evidence/files/trex-env.yaml` pins `TREX_OIDC_ISSUER`,
+  `TREX_OIDC_LOGIN_URL`, `TREX_OIDC_CLIENT_REDIRECT_URIS`, and `SECURITY_ORIGIN`
+  to `https://<domain>` (`PUBLIC_HOST`). Visiting plain `http://127.0.0.1:33001`
+  fails OIDC redirect and origin validation.
+- When `jupyterhubAuth.enabled: true`, `charts/data2evidence/templates/trex.yaml`
+  sets `TREX_NATIVE_PASSWORD_LOGIN_ENABLED="false"` and enables the local OIDC
+  broker (`hub-login` on pod loopback port `9081`). Native passwords are only
+  accepted during private bootstrap (`jupyterhubAuth.enabled: false`).
 
 ### Step 1: Export existing `portal.config` before editing
 
@@ -417,26 +633,49 @@ kubectl -n data2evidence exec deploy/d2e-postgres -- \
 
 Also confirm a recent verified `d2e-alp-*.dump` exists on `d2e-postgres-backup`.
 
-### Step 2: Open the private Trex administration UI
+### Step 2: Open the private Trex administration UI over HTTPS with the configured hostname
 
-The public Caddy gateway (port `9090` / Service `33001`) blocks all admin
-endpoints. To administer legal texts, forward directly to the `trex` container's
-internal port `33001` from an authorized operator workstation:
+Keep the public Caddy gateway unchanged (never open admin routes on public
+ingress). Forward the Trex pod port(s) directly to your operator workstation
+and terminate TLS locally for `https://<domain>` (matching `PUBLIC_HOST` in
+`trex-env.yaml`):
 
-```bash
-TREX_POD="$(kubectl -n data2evidence get pod -l app=d2e-trex -o jsonpath='{.items[0].metadata.name}')"
-kubectl -n data2evidence port-forward "pod/${TREX_POD}" 33001:33001
-```
+1. Identify the running `d2e-trex` pod and forward internal ports:
+   ```bash
+   TREX_POD="$(kubectl -n data2evidence get pod -l app=d2e-trex -o jsonpath='{.items[0].metadata.name}')"
+   # If jupyterhubAuth.enabled=false (private bootstrap):
+   kubectl -n data2evidence port-forward "pod/${TREX_POD}" 33001:33001
 
-Open `http://127.0.0.1:33001/d2e/portal/` in a private browser window and sign
-in with the operator administrator account.
+   # If jupyterhubAuth.enabled=true (federated deployment), also forward hub-login (9081):
+   kubectl -n data2evidence port-forward "pod/${TREX_POD}" 33001:33001 9081:9081
+   ```
+2. Run a local private HTTPS reverse proxy on your operator workstation for
+   `https://<domain>` (with a locally trusted certificate and temporary
+   `/etc/hosts` or browser `--host-resolver-rules` mapping `<domain>` to
+   `127.0.0.1`), sending `Host: <domain>` and `X-Forwarded-Proto: https`:
+   - Route `/d2e/oauth/token`, `/jh-auth/authorize`, `/jh-auth/callback`, and
+     `/d2e-login/` to `127.0.0.1:9081` when `jupyterhubAuth.enabled: true`.
+   - Route all other paths (including `/d2e/portal/*`, `/d2e/system-portal/*`,
+     `/trex/*`) to `127.0.0.1:33001`.
+3. Open `https://<domain>/d2e/portal/` in a private browser window and sign in
+   using the auth mode active on your cluster:
+   - **Private bootstrap (`jupyterhubAuth.enabled: false`):** sign in with the
+     provisioned native operator administrator account.
+   - **Federated deployment (`jupyterhubAuth.enabled: true`):** sign in through
+     JupyterHub OIDC with an administrator account that has been granted the
+     Trex portal administrator role (assigned via Trex's internal role
+     administration endpoint using `TREX__SERVICE_ROLE_KEY`; native password
+     login stays disabled). If no federated account holds the portal admin role
+     yet, grant it privately first or perform this edit during a private
+     bootstrap window with `ingress.enabled: false`.
 
 ### Step 3: Update legal texts in the UI
 
 1. Navigate to **Setup > Platform content & legal texts**.
 2. Populate and save your institutional **Terms of use**, **Privacy policy**,
    and **Imprint** (including your approved institutional contact link/text).
-3. Close the `kubectl port-forward` immediately after saving.
+3. Close the local HTTPS proxy, remove any temporary `/etc/hosts` override, and
+   stop the `kubectl port-forward` immediately after saving.
 
 ### Step 4: Verify persistence across a `d2e-trex` restart
 
