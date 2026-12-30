@@ -200,8 +200,9 @@ The workshop directory (`examples/omop-vre/workshop/`) includes:
 - `WORKSHOP_VERSION` — Single-line version marker read by desktop launchers and
   `bootstrap.py` to detect stale trainee copies.
 - `bootstrap.py` — Copies the staged workshop atomically into a private (`0700`)
-  temp directory inside `$HOME` with `umask 077`, under a home-scoped exclusive
-  `flock` lock, and publishes via Linux `renameat2(..., RENAME_NOREPLACE)` (never
+  temp directory inside `$HOME` using explicit restrictive modes (`0700`/`0600`,
+  without mutating process-wide `umask`), under a home-scoped exclusive `flock`
+  lock, and publishes via Linux `renameat2(..., RENAME_NOREPLACE)` (never
   replacing even an empty competing destination). Never overwrites an existing
   trainee folder; if an existing copy lags `WORKSHOP_VERSION`, it prints both
   versions and leaves trainee files untouched. Validates every ancestor component

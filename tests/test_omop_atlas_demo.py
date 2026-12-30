@@ -92,6 +92,10 @@ class FakeWebApiState:
         # (cohortId, sourceId) -> list of generation info snapshots popped on poll
         self.generation_queues: dict[tuple[int, int], list[dict]] = {}
         self.generation_current: dict[tuple[int, int], dict] = {}
+        # Spring Batch execution tracking for /WebAPI/job/execution{,/{id}}
+        self.next_exec_id = 500
+        self.batch_executions: dict[int, dict] = {}
+        self.batch_execution_queues: dict[int, list[str]] = {}
         self.person_counts_by_name: dict[str, int | None] = {
             "[Demo] First recorded aspirin 81 mg tablet (no washout)": 1927,
             "[Demo] First recorded aspirin 81 mg tablet (>= 365d prior obs)": 1473,
@@ -103,6 +107,7 @@ class FakeWebApiState:
         self.role_list_status: int | None = None
         self.grant_status: int | None = None
         self.error_cohort_name: str | None = None
+        self.error_fail_message: str = "simulated SQL error"
         self.stuck_cohort_name: str | None = None
         self.refuse_delete_cohort_id: int | None = None
         self.echo_token_on_sources: bool = False
@@ -208,6 +213,27 @@ def _start_fake_webapi(state: FakeWebApiState) -> tuple[ThreadingHTTPServer, str
                     rids = state.grants.get((etype, eid, atype), set())
                     self._send(200, [r for r in state.roles if r["id"] in rids])
                     return
+            if path == "/WebAPI/job/execution":
+                job_name = (qs.get("jobName") or [""])[0]
+                rows = [
+                    row
+                    for row in state.batch_executions.values()
+                    if not job_name or row.get("jobInstance", {}).get("name") == job_name
+                ]
+                self._send(200, {"content": rows})
+                return
+            if path.startswith("/WebAPI/job/execution/"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4:
+                    eid = int(parts[3])
+                    if eid not in state.batch_executions:
+                        self._send(404, {"message": "not found"})
+                        return
+                    queue = state.batch_execution_queues.get(eid)
+                    if queue:
+                        state.batch_executions[eid]["status"] = queue.pop(0)
+                    self._send(200, state.batch_executions[eid])
+                    return
             if path == "/WebAPI/conceptset":
                 self._send(200, list(state.concept_sets.values()))
                 return
@@ -291,7 +317,7 @@ def _start_fake_webapi(state: FakeWebApiState) -> tuple[ThreadingHTTPServer, str
                                 "status": "ERROR",
                                 "isValid": False,
                                 "isCanceled": False,
-                                "failMessage": "simulated SQL error",
+                                "failMessage": state.error_fail_message,
                                 "startTime": st,
                             },
                         ]
@@ -333,27 +359,29 @@ def _start_fake_webapi(state: FakeWebApiState) -> tuple[ThreadingHTTPServer, str
                         sid = int(src["sourceId"])
                         prev = state.generation_current.get((cid, sid), {})
                         st = prev.get("startTime") or state.tick_ms()
-                        # Simulate asynchronous cancel taking N polls to reach terminal state.
-                        q = [
-                            {
-                                "id": {"cohortDefinitionId": cid, "sourceId": sid},
-                                "status": "RUNNING",
-                                "isValid": False,
-                                "isCanceled": False,
-                                "startTime": st,
-                            }
-                            for _ in range(state.cancel_delay_polls)
-                        ]
-                        q.append(
-                            {
-                                "id": {"cohortDefinitionId": cid, "sourceId": sid},
-                                "status": "COMPLETE",
-                                "isValid": False,
-                                "isCanceled": True,
-                                "startTime": st,
-                            }
-                        )
-                        state.generation_queues[(cid, sid)] = q
+                        # Reproduce real WebAPI 3.0.2 invalidateExecution(): generation info
+                        # flips IMMEDIATELY to COMPLETE/isValid=false/'Invalidated by system',
+                        # while the underlying Spring Batch job execution stays STOPPING.
+                        state.generation_current[(cid, sid)] = {
+                            "id": {"cohortDefinitionId": cid, "sourceId": sid},
+                            "status": "COMPLETE",
+                            "isValid": False,
+                            "isCanceled": False,
+                            "failMessage": "Invalidated by system",
+                            "startTime": st,
+                        }
+                        state.generation_queues.pop((cid, sid), None)
+                        for eid, row in state.batch_executions.items():
+                            params = row.get("jobParameters") or {}
+                            if (
+                                str(params.get("cohort_definition_id")) == str(cid)
+                                and str(params.get("source_id")) == str(sid)
+                                and row.get("status") not in ("STOPPED", "COMPLETED", "FAILED", "ABANDONED")
+                            ):
+                                row["status"] = "STOPPING"
+                                state.batch_execution_queues[eid] = (
+                                    ["STOPPING"] * state.cancel_delay_polls + ["STOPPED"]
+                                )
                     self._send(200, {"canceled": True})
                     return
             self._send(404, {"message": f"unknown GET {path}"})
@@ -364,6 +392,27 @@ def _start_fake_webapi(state: FakeWebApiState) -> tuple[ThreadingHTTPServer, str
             if not self._check_auth():
                 return
             body = self._read_json()
+            if path == "/WebAPI/job/execution":
+                job_name = (qs.get("jobName") or [""])[0]
+                rows = [
+                    row
+                    for row in state.batch_executions.values()
+                    if not job_name or row.get("jobInstance", {}).get("name") == job_name
+                ]
+                self._send(200, {"content": rows})
+                return
+            if path.startswith("/WebAPI/job/execution/"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4:
+                    eid = int(parts[3])
+                    if eid not in state.batch_executions:
+                        self._send(404, {"message": "not found"})
+                        return
+                    queue = state.batch_execution_queues.get(eid)
+                    if queue:
+                        state.batch_executions[eid]["status"] = queue.pop(0)
+                    self._send(200, state.batch_executions[eid])
+                    return
             if path == "/WebAPI/conceptset":
                 cid = state.next_cs_id
                 state.next_cs_id += 1
@@ -790,6 +839,69 @@ class AtlasDemoSeederTests(unittest.TestCase):
         seeder.run_delete(self._client(), self.manifest, execute=True, poll_interval=0.0)
         self.assertIn(50, self.state.cohorts)
 
+    def test_strict_managed_identity_rejects_case_rename_zeroed_fp_and_trailing_notes(self):
+        spec = self.manifest.cohorts[3]  # [Demo] First recorded GI hemorrhage
+        # 1. Same owner, case-renamed + zeroed fingerprint + trailing notes -> MUST NOT be deleted.
+        self.state.cohorts[601] = {
+            "id": 601,
+            "name": spec.name.lower(),
+            "description": (
+                f"User edited\n\n[sciget-atlas-demo:id={spec.slug};sha256=0000000000000000]\n"
+                "My personal notes after the marker"
+            ),
+            "expressionType": "SIMPLE_EXPRESSION",
+            "expression": spec.expression,
+            "createdBy": {"id": 1, "login": self.state.login},
+        }
+        # 2. Same owner, exact name, valid fingerprint, BUT trailing notes after marker -> NOT managed.
+        self.state.cohorts[602] = {
+            "id": 602,
+            "name": spec.name,
+            "description": f"{spec.managed_description}\nExtra trailing note",
+            "expressionType": "SIMPLE_EXPRESSION",
+            "expression": spec.expression,
+            "createdBy": {"id": 1, "login": self.state.login},
+        }
+        # 3. Same owner, exact name, zeroed/tampered fingerprint (no trailing notes) -> NOT managed.
+        self.state.cohorts[603] = {
+            "id": 603,
+            "name": spec.name,
+            "description": f"Tampered\n\n[sciget-atlas-demo:id={spec.slug};sha256=0000000000000000]",
+            "expressionType": "SIMPLE_EXPRESSION",
+            "expression": spec.expression,
+            "createdBy": {"id": 1, "login": self.state.login},
+        }
+        del_plan = seeder.run_delete(self._client(), self.manifest, execute=False, poll_interval=0.0)
+        self.assertEqual(del_plan["entities"], [])
+        del_exec = seeder.run_delete(self._client(), self.manifest, execute=True, poll_interval=0.0)
+        self.assertEqual(del_exec["deleted_cohort_ids"], [])
+        self.assertEqual(sorted(self.state.cohorts.keys()), [601, 602, 603])
+
+        # Case-renamed colliding entity must also refuse overwrite on --apply with 0 writes.
+        self.state.cohorts.pop(602)
+        self.state.cohorts.pop(603)
+        client = self._client()
+        with self.assertRaisesRegex(seeder.SeederError, "Refusing to overwrite non-managed"):
+            seeder.run_seed(client, self.manifest, share_roles=[], apply=True, poll_interval=0.0)
+        self.assertEqual(client.write_count, 0)
+
+    def test_mismatched_owner_login_fails_closed_before_creating_entities(self):
+        client = self._client()
+        with self.assertRaisesRegex(
+            seeder.SeederError, "Refusing to create demo entities with --owner-login="
+        ):
+            seeder.run_seed(
+                client,
+                self.manifest,
+                owner_login="github:someone-else",
+                share_roles=[],
+                apply=True,
+                poll_interval=0.0,
+            )
+        self.assertEqual(client.write_count, 0)
+        self.assertEqual(self.state.concept_sets, {})
+        self.assertEqual(self.state.cohorts, {})
+
     def test_permission_endpoints_write_grant_guard_and_include_personal_param(self):
         # 403 on role suggest fails cleanly.
         self.state.suggest_status = 403
@@ -832,13 +944,19 @@ class AtlasDemoSeederTests(unittest.TestCase):
             )
 
     def test_generation_error_async_cancel_freshness_and_null_count(self):
-        # 1. Terminal WebAPI GenerationStatus.ERROR fails cleanly.
+        # 1. Terminal WebAPI GenerationStatus.ERROR fails cleanly AND redacts bearer tokens in failMessage.
+        secret = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.failMsgSecret777"
+        self.state.expected_token = secret
         self.state.error_cohort_name = "[Demo] First recorded GI hemorrhage"
-        with self.assertRaisesRegex(seeder.SeederError, "simulated SQL error"):
+        self.state.error_fail_message = f"Backend rejected Bearer {secret} raw={secret}"
+        with self.assertRaises(seeder.SeederError) as err_ctx:
             seeder.run_seed(
                 self._client(), self.manifest, share_roles=[], apply=True, poll_interval=0.0
             )
+        self.assertNotIn(secret, str(err_ctx.exception))
+        self.assertIn("[REDACTED]", str(err_ctx.exception))
         self.state.error_cohort_name = None
+        self.state.error_fail_message = "simulated SQL error"
 
         # 2. Null personCount fails closed when count verification is enabled.
         self.state.person_counts_by_name["[Demo] First recorded GI hemorrhage"] = None
@@ -900,9 +1018,18 @@ class AtlasDemoSeederTests(unittest.TestCase):
         self.assertEqual(gi_rep["generation_action"], "generated")
         self.assertTrue(any(f"/cohortdefinition/{gi_id}/generate/" in p for _, p in self.state.requests))
 
-        # 4. Async cancellation wait: when a cohort is RUNNING and regenerated, wait until cancel settles
-        #    before calling /generate/.
+        # 4. Async cancellation wait: reproduce WebAPI 3.0.2 setting generation info immediately
+        #    to COMPLETE (isValid=false, failMessage='Invalidated by system') while the underlying
+        #    Spring Batch execution stays STOPPING. Seeder MUST poll /WebAPI/job/execution/{id}
+        #    until STOPPED before calling /generate/.
         self.state.cancel_delay_polls = 2
+        exec_id = 777
+        self.state.batch_executions[exec_id] = {
+            "executionId": exec_id,
+            "status": "STARTED",
+            "jobInstance": {"name": "generateCohort"},
+            "jobParameters": {"cohort_definition_id": str(gi_id), "source_id": "1"},
+        }
         self.state.generation_current[(gi_id, 1)] = {
             "id": {"cohortDefinitionId": gi_id, "sourceId": 1},
             "status": "RUNNING",
@@ -925,11 +1052,12 @@ class AtlasDemoSeederTests(unittest.TestCase):
         gen_idx = next(
             i for i, (_, p) in enumerate(self.state.requests) if f"/cohortdefinition/{gi_id}/generate/" in p
         )
-        info_between = [
-            p for _, p in self.state.requests[cancel_idx + 1 : gen_idx] if p == f"/WebAPI/cohortdefinition/{gi_id}/info"
+        batch_polls_between = [
+            p for _, p in self.state.requests[cancel_idx + 1 : gen_idx] if p == f"/WebAPI/job/execution/{exec_id}"
         ]
-        # Must have polled /info until the async cancel completed (>= 3 polls for 2 RUNNING + 1 canceled).
-        self.assertGreaterEqual(len(info_between), 3)
+        # Must have polled /WebAPI/job/execution/777 through 2 STOPPING + 1 STOPPED before /generate/.
+        self.assertGreaterEqual(len(batch_polls_between), 3)
+        self.assertEqual(self.state.batch_executions[exec_id]["status"], "STOPPED")
 
         # 5. Stuck RUNNING job times out cleanly and requests cancellation.
         self.state.cancel_delay_polls = 0
@@ -1045,31 +1173,49 @@ class WorkshopBootstrapTests(unittest.TestCase):
         self.assertEqual(list(target.iterdir()), [])
         self.assertEqual(list(self.home.glob(".omop-workshop-tmp-*")), [])
 
-        # 2. Concurrent threads publishing the same target serialize cleanly under flock.
-        results: list[bootstrap.BootstrapResult] = []
-        errors: list[Exception] = []
-        barrier = threading.Barrier(4)
+        # 2. Concurrent threads publishing the same target serialize cleanly under flock
+        #    AND preserve the caller's process-wide umask (0o022) while still creating 0700/0600 files.
+        original_umask = os.umask(0o022)
+        try:
+            results: list[bootstrap.BootstrapResult] = []
+            observed_umasks: list[int] = []
+            errors: list[Exception] = []
+            barrier = threading.Barrier(4)
 
-        def worker():
-            try:
-                barrier.wait()
-                results.append(
-                    bootstrap.bootstrap_workshop(
-                        source=self.staged, home=self.home, target_name="concurrent-target"
+            def worker():
+                try:
+                    barrier.wait()
+                    results.append(
+                        bootstrap.bootstrap_workshop(
+                            source=self.staged, home=self.home, target_name="concurrent-target"
+                        )
                     )
-                )
-            except Exception as exc:
-                errors.append(exc)
+                    cur = os.umask(0o022)
+                    os.umask(cur)
+                    observed_umasks.append(cur)
+                except Exception as exc:
+                    errors.append(exc)
 
-        threads = [threading.Thread(target=worker) for _ in range(4)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+            threads = [threading.Thread(target=worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            after_umask = os.umask(0o022)
+            os.umask(after_umask)
+        finally:
+            os.umask(original_umask)
+
         self.assertEqual(errors, [])
+        self.assertEqual(observed_umasks, [0o022, 0o022, 0o022, 0o022])
+        self.assertEqual(after_umask, 0o022)
         statuses = sorted(r.status for r in results)
         self.assertEqual(statuses.count("created"), 1)
         self.assertEqual(statuses.count("up_to_date"), 3)
+        concurrent_target = self.home / "concurrent-target"
+        self.assertEqual(concurrent_target.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((concurrent_target / "WORKSHOP_VERSION").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.home / ".omop-workshop.lock").stat().st_mode & 0o777, 0o600)
         self.assertEqual(list(self.home.glob(".omop-workshop-tmp-*")), [])
 
     def test_detects_stale_and_unversioned_existing_copies_without_overwriting(self):

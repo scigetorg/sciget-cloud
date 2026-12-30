@@ -67,6 +67,9 @@ _HTTP_ERRORS = (OSError, HTTPException, ValueError)
 # FAILED/STOPPED/ABANDONED are included defensively for compatibility.
 _TERMINAL_GEN_STATES = frozenset({"COMPLETE", "ERROR", "FAILED", "STOPPED", "ABANDONED"})
 _RUNNING_GEN_STATES = frozenset({"PENDING", "STARTING", "STARTED", "RUNNING", "STOPPING"})
+# Spring Batch BatchStatus values returned by /WebAPI/job/execution/{executionId}.
+_BATCH_TERMINAL_STATES = frozenset({"STOPPED", "COMPLETED", "FAILED", "ABANDONED"})
+_BATCH_ACTIVE_STATES = frozenset({"STARTING", "STARTED", "STOPPING", "UNKNOWN"})
 
 # Known Circe 1.14.2 primitive boolean defaults injected by Jackson Utils.serialize.
 _CIRCE_CRITERIA_DEFAULTS: dict[str, dict[str, Any]] = {
@@ -226,13 +229,26 @@ def format_managed_description(base_description: str, slug: str, sha256_short: s
 
 
 def parse_managed_marker(description: str | None) -> tuple[str, str] | None:
+    """Parse the managed marker ONLY when it is the sole, trailing footer of description."""
     if not description:
         return None
-    matches = list(MANAGED_MARKER_RE.finditer(description))
+    trimmed = description.strip()
+    matches = list(MANAGED_MARKER_RE.finditer(trimmed))
     if len(matches) != 1:
         return None
     match = matches[0]
+    if match.end() != len(trimmed):
+        return None
     return match.group("slug"), match.group("sha256")
+
+
+def strip_managed_marker(description: str) -> str:
+    """Remove the verified trailing managed marker footer to recover the base description."""
+    trimmed = description.strip()
+    match = MANAGED_MARKER_RE.search(trimmed)
+    if match is None or match.end() != len(trimmed):
+        return trimmed
+    return trimmed[: match.start()].strip()
 
 
 def _extract_owner_login(row: dict[str, Any]) -> str:
@@ -535,6 +551,11 @@ class WebApiClient:
         except (UnicodeDecodeError, json.JSONDecodeError):
             return status, raw.decode("utf-8", errors="replace")
 
+    def redact(self, text: str) -> str:
+        """Redact active bearer token, Bearer headers, and JWTs from server-supplied text."""
+        cleaned = _redact_secrets(text, secret=self._token)
+        return re.sub(r"[\x00-\x1f\x7f]+", " ", cleaned).strip()
+
     def get_current_user(self) -> str:
         _, data = self.request("GET", "/WebAPI/user/me")
         if isinstance(data, dict):
@@ -676,6 +697,33 @@ class WebApiClient:
                 f"GET /WebAPI/cohortdefinition/{entity_id}/info did not return a JSON list"
             )
         return [row for row in data if isinstance(row, dict)]
+
+    def list_job_executions(
+        self, *, job_name: str = "generateCohort", page_size: int = 100
+    ) -> tuple[int, list[dict[str, Any]]]:
+        qs = urlencode({"jobName": job_name, "pageSize": page_size})
+        status, data = self.request(
+            "GET",
+            f"/WebAPI/job/execution?{qs}",
+            allow_statuses=(200, 403, 404),
+        )
+        if status != 200:
+            return status, []
+        if isinstance(data, dict) and isinstance(data.get("content"), list):
+            return 200, [r for r in data["content"] if isinstance(r, dict)]
+        if isinstance(data, list):
+            return 200, [r for r in data if isinstance(r, dict)]
+        return 200, []
+
+    def get_job_execution(self, execution_id: int) -> tuple[int, dict[str, Any] | None]:
+        status, data = self.request(
+            "GET",
+            f"/WebAPI/job/execution/{execution_id}",
+            allow_statuses=(200, 403, 404),
+        )
+        if status != 200 or not isinstance(data, dict):
+            return status, None
+        return 200, data
 
     def suggest_roles(self, role_search: str) -> tuple[int, Any]:
         qs = urlencode({"roleSearch": role_search})
@@ -830,12 +878,15 @@ def _is_owned_managed_entity(
     prefix: str,
     owner_login: str,
     expected_names_by_slug: dict[str, str],
+    expected_fingerprints_by_slug: dict[str, str] | None = None,
+    live_fingerprint_fn=None,
 ) -> str | None:
-    """Return managed slug iff row is owned by owner_login, has exact managed name, and valid marker.
+    """Return managed slug iff row is owned by owner_login, has exact case-sensitive managed
+    name, trailing managed marker, and a valid SHA-256 fingerprint.
 
-    Trainee copies (e.g. 'COPY OF [Demo] ...') and renamed copies (e.g. '[Demo] My exercises')
-    preserve the description marker in WebAPI 3; requiring owner match + exact manifest name
-    ensures non-owner copies are never treated as managed or deleted.
+    Trainee copies ('COPY OF [Demo] ...'), renamed copies ('[Demo] My exercises'),
+    case-renamed copies, entities with trailing notes after the marker, or entities
+    with a zeroed/tampered fingerprint are never treated as managed or deleted.
     """
     row_owner = _extract_owner_login(row)
     if not row_owner or row_owner != owner_login.strip().lower():
@@ -846,13 +897,68 @@ def _is_owned_managed_entity(
     marker = parse_managed_marker(row.get("description"))
     if marker is None:
         return None
-    slug = marker[0]
+    slug, marker_sha = marker
     expected_name = expected_names_by_slug.get(slug)
     if expected_name is None:
         return None
-    if row_name.lower() != expected_name.strip().lower():
+    # Exact case-sensitive name match required for managed identity.
+    if row_name != expected_name:
         return None
+    if expected_fingerprints_by_slug is not None:
+        expected_fp = expected_fingerprints_by_slug.get(slug)
+        if marker_sha != expected_fp:
+            # Allow legitimately managed entities from an earlier manifest revision only
+            # when their marker SHA-256 matches the recomputed live entity fingerprint.
+            live_fp = live_fingerprint_fn(slug, row) if live_fingerprint_fn is not None else None
+            if not live_fp or marker_sha != live_fp:
+                return None
     return slug
+
+
+def _compute_live_concept_set_fingerprint(
+    client: WebApiClient, slug: str, row: dict[str, Any]
+) -> str | None:
+    entity_id = row.get("id")
+    if entity_id is None:
+        return None
+    items = _normalize_cs_items(client.get_concept_set_items(int(entity_id)))
+    base_desc = strip_managed_marker(str(row.get("description") or ""))
+    return _fingerprint(
+        {
+            "kind": "concept_set",
+            "slug": slug,
+            "name": str(row.get("name") or "").strip(),
+            "description": base_desc,
+            "items": items,
+        }
+    )
+
+
+def _compute_live_cohort_fingerprint(
+    client: WebApiClient, slug: str, row: dict[str, Any]
+) -> str | None:
+    entity_id = row.get("id")
+    if entity_id is None:
+        return None
+    status, full_doc = client.get_cohort(int(entity_id))
+    if status != 200 or not isinstance(full_doc, dict):
+        return None
+    try:
+        expr = canonicalize_circe_expression(full_doc.get("expression"))
+    except (SeederError, ValueError):
+        return None
+    base_desc = strip_managed_marker(str(full_doc.get("description") or ""))
+    expr_type = str(full_doc.get("expressionType") or "SIMPLE_EXPRESSION").strip()
+    return _fingerprint(
+        {
+            "kind": "cohort_definition",
+            "slug": slug,
+            "name": str(full_doc.get("name") or "").strip(),
+            "description": base_desc,
+            "expressionType": expr_type,
+            "expression": expr,
+        }
+    )
 
 
 def _match_existing(
@@ -860,14 +966,17 @@ def _match_existing(
     *,
     slug: str,
     name: str,
+    fingerprint: str,
     prefix: str,
     owner_login: str,
     kind_label: str,
+    live_fingerprint_fn=None,
 ) -> dict[str, Any] | None:
     """Find the existing managed entity for (slug, name, owner_login) or refuse on collision."""
     expected_map = {slug: name}
+    expected_fps = {slug: fingerprint}
     managed_matches: list[dict[str, Any]] = []
-    target_name = name.strip().lower()
+    target_name_lower = name.strip().lower()
 
     for row in existing:
         if (
@@ -876,6 +985,8 @@ def _match_existing(
                 prefix=prefix,
                 owner_login=owner_login,
                 expected_names_by_slug=expected_map,
+                expected_fingerprints_by_slug=expected_fps,
+                live_fingerprint_fn=live_fingerprint_fn,
             )
             == slug
         ):
@@ -890,12 +1001,13 @@ def _match_existing(
 
     matched = managed_matches[0] if managed_matches else None
 
-    # Refuse any exact-name collision with a non-managed or non-owner entity.
+    # Refuse any colliding name (case-insensitive) owned by another user or lacking valid
+    # trailing marker / fingerprint.
     for row in existing:
         if matched is not None and row.get("id") == matched.get("id"):
             continue
         row_name = str(row.get("name") or "").strip()
-        if row_name.lower() == target_name:
+        if row_name.lower() == target_name_lower:
             row_owner = _extract_owner_login(row) or "unknown"
             raise SeederError(
                 f"Refusing to overwrite non-managed {kind_label} {row_name!r} "
@@ -939,6 +1051,48 @@ def _is_valid_complete_generation(
     return True
 
 
+def _matching_generate_cohort_executions(
+    executions: list[dict[str, Any]], cohort_id: int, source_id: int
+) -> list[dict[str, Any]]:
+    matched: list[dict[str, Any]] = []
+    cid_str = str(cohort_id)
+    sid_str = str(source_id)
+    for row in executions:
+        inst = row.get("jobInstance")
+        job_name = inst.get("name") if isinstance(inst, dict) else row.get("jobName")
+        if job_name and str(job_name) != "generateCohort":
+            continue
+        params = row.get("jobParameters")
+        if not isinstance(params, dict):
+            continue
+        if (
+            str(params.get("cohort_definition_id", "")) == cid_str
+            and str(params.get("source_id", "")) == sid_str
+        ):
+            matched.append(row)
+    return matched
+
+
+def _find_active_batch_execution_ids(
+    client: WebApiClient, cohort_id: int, source_id: int
+) -> list[int]:
+    status, executions = client.list_job_executions(job_name="generateCohort")
+    if status == 403:
+        raise SeederError(
+            "GET /WebAPI/job/execution returned HTTP 403 while checking active cohort "
+            "generation batch jobs; cannot safely confirm cancellation"
+        )
+    if status != 200:
+        return []
+    active_ids: list[int] = []
+    for row in _matching_generate_cohort_executions(executions, cohort_id, source_id):
+        bstatus = str(row.get("status") or "").upper()
+        exec_id = row.get("executionId")
+        if exec_id is not None and bstatus not in _BATCH_TERMINAL_STATES:
+            active_ids.append(int(exec_id))
+    return active_ids
+
+
 def _wait_for_cancel_terminal(
     client: WebApiClient,
     *,
@@ -946,25 +1100,58 @@ def _wait_for_cancel_terminal(
     cohort_name: str,
     source_key: str,
     source_id: int,
+    tracked_execution_ids: list[int],
     timeout_seconds: float,
     poll_interval: float,
 ) -> Any:
-    """Wait until an asynchronously canceled generation reaches a terminal state."""
+    """Wait until both cohort generation info AND underlying Spring Batch execution terminate.
+
+    WebAPI 3.0.2 invalidates cohort_generation_info immediately (status=COMPLETE,
+    isValid=false, failMessage='Invalidated by system') while the Spring Batch job
+    execution can still be STOPPING. Polling /WebAPI/job/execution/{executionId}
+    prevents triggering a replacement generation before the prior execution stops.
+    """
     deadline = time.monotonic() + timeout_seconds
     last_status = "UNKNOWN"
+    last_batch_status = "NONE"
+    exec_ids: set[int] = set(tracked_execution_ids)
+
     while True:
         info = _find_generation_for_source(client.get_cohort_info(cohort_id), source_id)
-        if info is None:
-            return None
-        status = str(info.get("status") or "").upper()
-        last_status = status
-        if status in _TERMINAL_GEN_STATES or bool(info.get("isCanceled", False)):
-            return info.get("startTime")
+        info_terminal = True
+        start_time = None
+        if info is not None:
+            status = str(info.get("status") or "").upper()
+            last_status = status
+            start_time = info.get("startTime")
+            info_terminal = status in _TERMINAL_GEN_STATES or bool(info.get("isCanceled", False))
+
+        # Discover any active generateCohort batch jobs if we don't have one tracked yet.
+        if not exec_ids:
+            exec_ids.update(_find_active_batch_execution_ids(client, cohort_id, source_id))
+
+        batch_terminal = True
+        for exec_id in sorted(exec_ids):
+            b_code, b_doc = client.get_job_execution(exec_id)
+            if b_code == 403:
+                raise SeederError(
+                    f"GET /WebAPI/job/execution/{exec_id} returned HTTP 403 while waiting "
+                    f"for canceled generation of {cohort_name!r} to stop"
+                )
+            if b_code == 404 or b_doc is None:
+                continue
+            b_status = str(b_doc.get("status") or "").upper()
+            last_batch_status = b_status
+            if b_status not in _BATCH_TERMINAL_STATES:
+                batch_terminal = False
+
+        if info_terminal and batch_terminal:
+            return start_time
         if time.monotonic() >= deadline:
             raise SeederError(
                 f"Timed out after {timeout_seconds:.1f}s waiting for canceled generation of "
                 f"{cohort_name!r} (id={cohort_id}) on {source_key} to stop "
-                f"(last status={last_status})"
+                f"(info_status={last_status}, batch_status={last_batch_status})"
             )
         time.sleep(max(0.0, poll_interval))
 
@@ -1001,9 +1188,11 @@ def _poll_generation(
             last_status = status
             if saw_new_run and status in _TERMINAL_GEN_STATES:
                 if status != "COMPLETE" or info.get("isCanceled") or info.get("failMessage"):
+                    raw_msg = info.get("failMessage")
                     msg = (
-                        info.get("failMessage")
-                        or f"status={status}, canceled={info.get('isCanceled')}"
+                        client.redact(str(raw_msg))[:200]
+                        if raw_msg
+                        else f"status={status}, canceled={info.get('isCanceled')}"
                     )
                     raise SeederError(
                         f"Cohort generation failed for {cohort_name!r} (id={cohort_id}) "
@@ -1150,9 +1339,11 @@ def run_seed(
             existing_cs,
             slug=spec.slug,
             name=spec.name,
+            fingerprint=spec.fingerprint,
             prefix=manifest.managed_prefix,
             owner_login=effective_owner,
             kind_label="concept set",
+            live_fingerprint_fn=lambda sl, r: _compute_live_concept_set_fingerprint(client, sl, r),
         )
     matched_cohorts: dict[str, dict[str, Any] | None] = {}
     for spec in manifest.cohorts:
@@ -1160,9 +1351,22 @@ def run_seed(
             existing_cohorts,
             slug=spec.slug,
             name=spec.name,
+            fingerprint=spec.fingerprint,
             prefix=manifest.managed_prefix,
             owner_login=effective_owner,
             kind_label="cohort definition",
+            live_fingerprint_fn=lambda sl, r: _compute_live_cohort_fingerprint(client, sl, r),
+        )
+
+    # Refuse mismatched --owner-login when any entity would be created (WebAPI assigns
+    # createdBy to the authenticated /WebAPI/user/me principal, not --owner-login).
+    needs_creation = any(v is None for v in matched_cs.values()) or any(
+        v is None for v in matched_cohorts.values()
+    )
+    if needs_creation and effective_owner.lower() != login.lower():
+        raise SeederError(
+            f"Refusing to create demo entities with --owner-login={effective_owner!r} while "
+            f"authenticated as {login!r}: WebAPI assigns ownership to the authenticated user"
         )
 
     reports: list[EntityReport] = []
@@ -1375,9 +1579,13 @@ def run_seed(
                     str(current_gen.get("status") or "").upper() if current_gen else ""
                 )
                 prev_start = current_gen.get("startTime") if current_gen else None
-                # Wait for async cancel to finish before starting a fresh generation.
+                # Wait for async cancel (both generation info AND Spring Batch execution)
+                # to reach terminal state before starting a fresh generation.
                 must_trigger = cohort_changed or regenerate or current_status not in _RUNNING_GEN_STATES
                 if current_status in _RUNNING_GEN_STATES and must_trigger:
+                    active_exec_ids = _find_active_batch_execution_ids(
+                        client, cohort_id, resolved_source_id
+                    )
                     client.cancel_cohort_generation(cohort_id, resolved_source_key)
                     prev_start = _wait_for_cancel_terminal(
                         client,
@@ -1385,6 +1593,7 @@ def run_seed(
                         cohort_name=spec.name,
                         source_key=resolved_source_key,
                         source_id=resolved_source_id,
+                        tracked_execution_ids=active_exec_ids,
                         timeout_seconds=generate_timeout,
                         poll_interval=poll_interval,
                     )
@@ -1469,7 +1678,9 @@ def run_delete(
     login = client.get_current_user()
     effective_owner = (owner_login.strip() if owner_login else "") or login
     expected_cs_names = {s.slug: s.name for s in manifest.concept_sets}
+    expected_cs_fps = {s.slug: s.fingerprint for s in manifest.concept_sets}
     expected_cohort_names = {s.slug: s.name for s in manifest.cohorts}
+    expected_cohort_fps = {s.slug: s.fingerprint for s in manifest.cohorts}
 
     existing_cohorts = client.list_cohorts()
     existing_cs = client.list_concept_sets()
@@ -1483,6 +1694,8 @@ def run_delete(
                 prefix=manifest.managed_prefix,
                 owner_login=effective_owner,
                 expected_names_by_slug=expected_cohort_names,
+                expected_fingerprints_by_slug=expected_cohort_fps,
+                live_fingerprint_fn=lambda sl, r: _compute_live_cohort_fingerprint(client, sl, r),
             )
         )
         is not None
@@ -1496,6 +1709,10 @@ def run_delete(
                 prefix=manifest.managed_prefix,
                 owner_login=effective_owner,
                 expected_names_by_slug=expected_cs_names,
+                expected_fingerprints_by_slug=expected_cs_fps,
+                live_fingerprint_fn=lambda sl, r: _compute_live_concept_set_fingerprint(
+                    client, sl, r
+                ),
             )
         )
         is not None

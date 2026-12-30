@@ -2,9 +2,10 @@
 """Atomic, private, version-aware bootstrap for the OMOP CDM 5.5 workshop.
 
 Copies the staged read-only workshop directory into a private folder inside
-``$HOME`` (default: ``~/omop-workshop``) using ``umask 077``, a private temp
-directory in ``$HOME``, a home-scoped exclusive ``flock`` lock, and atomic
-no-replace publication via Linux ``renameat2(..., RENAME_NOREPLACE)``.
+``$HOME`` (default: ``~/omop-workshop``) with explicit restrictive file and
+directory modes (``0700`` / ``0600``, without mutating process-wide ``umask``),
+a private temp directory in ``$HOME``, a home-scoped exclusive ``flock`` lock,
+and atomic no-replace publication via Linux ``renameat2(..., RENAME_NOREPLACE)``.
 
 Safety properties:
   - Never overwrites an existing trainee folder (including an empty directory
@@ -518,7 +519,8 @@ def bootstrap_workshop(
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     _validate_no_symlink_components(parent, stop_at=resolved_home.resolve())
 
-    old_umask = os.umask(0o077)
+    # Never mutate process-wide os.umask(); every created directory, file, and lock
+    # uses explicit restrictive modes (0o700 / 0o600) + fchmod/chmod.
     lock_fd: int | None = None
     staging_parent: Path | None = None
     try:
@@ -545,7 +547,6 @@ def bootstrap_workshop(
                 f"Atomic no-replace publish into {target} failed: {exc.strerror or exc}"
             ) from None
     finally:
-        os.umask(old_umask)
         if staging_parent is not None and staging_parent.exists():
             shutil.rmtree(staging_parent, ignore_errors=True)
         if lock_fd is not None:
