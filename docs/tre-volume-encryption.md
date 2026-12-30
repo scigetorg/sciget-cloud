@@ -461,9 +461,11 @@ does not execute a resize step).
   confirmed deletion, the record had `status.helperLost` and one event, no helper
   replaced it, and the open volume kept its mapping and accepted a synced write. New
   pods were refused until the mark was cleared. Then a pod read the exact marker.
-- The README's release of one volume stopped while a pod used the claim, and while
-  the mapper was open. It cleared a record that the script had written. No node was
-  restarted.
+- The README's release of one volume stopped while a pod used the claim, with only the
+  mapper open, with only the path mounted, and with `Conflict` after a detach during its
+  checks. It cleared a record that the script had written. No node was restarted.
+- Release and disposal stopped at a PV of another CSI driver, and at another PV, that
+  had the handle of the volume.
 - The API server refused to clear `status.init`. With those CRD rules removed, a
   record of another disk (`not the recorded backing volume`) and a record without
   `init` and `fsInit` (`backing device is not empty`) were both refused, and the
@@ -474,7 +476,9 @@ does not execute a resize step).
   were unchanged. The README's disposal then ran in its order and in one shell. It
   named the right disk, and removed all of them. The record was still there when the
   backing file was gone (`FileNotFoundError` from `lstat` under an accessible
-  directory). A second volume, whose claim still existed, gave the same result.
+  directory). A volume whose claim still existed, and one without claim and outer PV,
+  gave the same result. With another UID for one of the five objects, the disposal
+  stopped before it changed anything.
 - After removing the k3s container, manual offline recovery on an
   intact copy with `losetup`, `cryptsetup open`, and `mount -o ro` (no
   Kubernetes, no CryptBridge) read the exact marker.
