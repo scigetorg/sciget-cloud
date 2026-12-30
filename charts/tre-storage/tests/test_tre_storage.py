@@ -178,6 +178,7 @@ class ChartTest(unittest.TestCase):
         short, few, driver = "a1-b2-c3-d4-e5-f6-g7-h8-i9-j0-k", "abcdefg" * 6, "cryptbridge-csi"
         cases = {
             "image must be pinned": [{f"{driver}/image/digest": None}, {f"{driver}/image/digest": ""}, {f"{driver}/image/digest": "sha256:abc"},
+                                     {f"{driver}/image/digest": "PLACEHOLDER-sha256-digest-of-the-published-image"},
                                      {f"{driver}/image/repository": "example.org/driver:tag #"}],
             "sidecars.registrar must be pinned": [{f"{driver}/sidecars/registrar": image} for image in (
                 "", None, "example.org/registrar:v1", f"example.org/registrar:v1 #@{DIGEST}")],

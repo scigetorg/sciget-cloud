@@ -628,9 +628,8 @@ TRE hub does.
 ### Enable the driver
 
 1. **Check the image.**
-   - Before: `platform.revision` of the cluster names a platform revision whose
-     `charts/tre-storage/values.yaml` has a digest. With the placeholder the chart does not
-     render, unless a values file sets another digest.
+   - Before: `platform.revision` of the cluster names a platform revision that has
+     `charts/tre-storage`. The digest is `cryptbridge-csi.image.digest` in its `values.yaml`.
    - Verify: this succeeds for that digest.
 
      ```bash
