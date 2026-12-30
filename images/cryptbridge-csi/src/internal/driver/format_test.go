@@ -20,6 +20,8 @@ import (
 	"k8s.io/mount-utils"
 )
 
+const testKey = "test-only-randomish-key-never-use-for-real-data"
+
 // disk stands in for a node with one attached volume: the backing device is a
 // sparse file, and the host tools are scripts that record how they were called.
 type disk struct {
@@ -57,9 +59,7 @@ esac`, vol.Spec.UUID, HeaderBytes))
 	if err := os.WriteFile(k.path, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Truncate(k.path, 4*HeaderBytes); err != nil {
-		t.Fatal(err)
-	}
+	k.resize(4 * HeaderBytes)
 	return k
 }
 
@@ -92,6 +92,20 @@ func (k *disk) write(offset int64) {
 	}
 	defer file.Close()
 	if _, err := file.WriteAt([]byte{1}, offset); err != nil {
+		k.t.Fatal(err)
+	}
+}
+
+func (k *disk) resize(size int64) {
+	k.t.Helper()
+	if err := os.Truncate(k.path, size); err != nil {
+		k.t.Fatal(err)
+	}
+}
+
+func (k *disk) remove() {
+	k.t.Helper()
+	if err := os.Remove(k.path); err != nil {
 		k.t.Fatal(err)
 	}
 }
@@ -232,4 +246,65 @@ func TestDamagedFilesystemIsNotMounted(t *testing.T) {
 	if err := k.stage(); err == nil || len(k.fake.MountPoints) != 0 {
 		t.Fatalf("mounted a filesystem that fsck cannot repair: %v", err)
 	}
+}
+
+// A control-plane restore can bring back a record that is older than the disk.
+// blkid finds nothing in these cases, so only the disk can prevent the format.
+func TestRestoredRecordNeverFormats(t *testing.T) {
+	luks := func(k *disk) error { return k.initCrypt(context.Background(), k.record(), k.path, testKey) }
+	mkfs := func(k *disk) error { return k.stage() }
+	cases := []struct {
+		name   string
+		init   string
+		format func(*disk) error
+		damage func(*disk)
+	}{
+		{"LUKS header", "", luks, func(k *disk) { k.write(0) }},
+		{"LUKS keyslots", "", luks, func(k *disk) { k.write(HeaderBytes - 1) }},
+		{"payload behind a lost header", "", luks, func(k *disk) { k.write(HeaderBytes) }},
+		{"end of the checked range", "", luks, func(k *disk) { k.write(2*HeaderBytes - 1) }},
+		{"unreadable backing device", "", luks, func(k *disk) { k.remove() }},
+		{"filesystem", "ready", mkfs, func(k *disk) { k.write(HeaderBytes) }},
+		{"end of the checked filesystem", "ready", mkfs, func(k *disk) { k.write(2*HeaderBytes - 1) }},
+		{"unreadable filesystem", "ready", mkfs, func(k *disk) { k.remove() }},
+		{"no payload to check", "ready", mkfs, func(k *disk) { k.resize(HeaderBytes) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			k := newDisk(t)
+			k.set(tc.init, "")
+			tc.damage(k)
+			before := k.record().Status
+			if err := tc.format(k); err == nil {
+				t.Fatal("formatted a disk that may hold data")
+			}
+			if k.calls("mkfs") != 0 || k.calls("cryptsetup luksFormat") != 0 {
+				t.Fatal("ran a format on a disk that may hold data")
+			}
+			if k.record().Status != before {
+				t.Fatal("a refused format changed the volume record")
+			}
+		})
+	}
+	t.Run("smallest empty disk", func(t *testing.T) {
+		k := newDisk(t)
+		k.resize(HeaderBytes + 4096)
+		if err := luks(k); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("empty disk", func(t *testing.T) {
+		k := newDisk(t)
+		if err := luks(k); err != nil {
+			t.Fatal(err)
+		}
+		// The header that luksFormat wrote must not block the filesystem.
+		k.write(0)
+		if err := mkfs(k); err != nil {
+			t.Fatal(err)
+		}
+		if k.calls("cryptsetup luksFormat") != 1 || k.calls("mkfs") != 1 {
+			t.Fatal("did not initialize an empty disk exactly once")
+		}
+	})
 }

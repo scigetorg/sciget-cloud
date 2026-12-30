@@ -1,10 +1,15 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: the first format
+// needs a backing device that reads as zeros.
+
 package driver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -102,6 +107,9 @@ func (d *Driver) initCrypt(ctx context.Context, vol *Volume, device, key string)
 		if v.Status.Init != "" {
 			return status.Error(codes.Aborted, "initialization state changed")
 		}
+		if err := checkUnused(ctx, device, 0); err != nil {
+			return err
+		}
 		v.Status.Init = "started"
 		return nil
 	})
@@ -116,6 +124,44 @@ func (d *Driver) initCrypt(ctx context.Context, vol *Volume, device, key string)
 		return err
 	}
 	return checkHeader(ctx, device, vol.Spec.UUID)
+}
+
+// checkUnused is the evidence for a first format: the LUKS area and as much of the
+// payload read as zeros. The record is no evidence, since a restored control plane
+// can hold an older one than the disk. Direct reads avoid stale cached zeros,
+// because dm-crypt writes past the page cache of the backing device.
+func checkUnused(ctx context.Context, device string, from int64) error {
+	file, err := os.OpenFile(device, os.O_RDONLY|unix.O_DIRECT, 0)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	// Direct reads need an aligned buffer.
+	buf, err := unix.Mmap(-1, 0, 1<<20, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+	if err != nil {
+		return err
+	}
+	defer unix.Munmap(buf)
+	for at := from; at < 2*HeaderBytes; at += int64(len(buf)) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, err := file.ReadAt(buf, at)
+		if bytes.Count(buf[:n], []byte{0}) != n {
+			return status.Error(
+				codes.FailedPrecondition,
+				"backing device is not empty; refusing to format a volume that may hold data",
+			)
+		}
+		// A small volume may end inside the range, but not before it.
+		if errors.Is(err, io.EOF) && at+int64(n) > from {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("cannot confirm that the backing device is empty: %w", err)
+		}
+	}
+	return nil
 }
 
 func checkHeader(ctx context.Context, device, uuid string) error {

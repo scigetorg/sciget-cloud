@@ -1,5 +1,6 @@
 // Modified by SciGet Contributors from upstream commit c0b3e12c: only a committed
-// first-use transition runs mkfs, and an existing filesystem is only mounted.
+// first-use transition on an unused disk runs mkfs, and an existing filesystem is
+// only mounted.
 
 package driver
 
@@ -195,6 +196,11 @@ func (d *Driver) startFS(ctx context.Context, vol *Volume, readonly bool) error 
 	_, err = d.store.Change(ctx, vol.Name, func(v *Volume) error {
 		if v.Status.FSInit != "" {
 			return status.Error(codes.Aborted, "filesystem state changed")
+		}
+		// dm-crypt shows zeros as noise, so look at the ciphertext.
+		device := filepath.Join(d.exportPath(vol), "device")
+		if err := checkUnused(ctx, device, HeaderBytes); err != nil {
+			return err
 		}
 		v.Status.FSInit = "started"
 		return nil

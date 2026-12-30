@@ -4,13 +4,13 @@ Our own build of [CryptBridge CSI](https://github.com/cryptbridge-csi/cryptbridg
 the base for encrypting the TRE volumes. [The proposal](../../docs/tre-volume-encryption.md)
 explains why, and lists the six patches it needs.
 
-**Do not deploy this image yet.** It is the unpatched upstream source, which is
-not fit for confidential data.
+**Do not deploy this image yet.** It has patches 1 and 2 only, and is not fit for
+confidential data without the others.
 
 | Path | Origin |
 | --- | --- |
 | `src/` | Upstream tree at commit `c0b3e12c2359f05d762b8b294258a3405a2f235e` |
-| `DEVIATIONS` | Files in `src/` that differ from upstream on purpose, now none |
+| `DEVIATIONS` | Files in `src/` that differ from upstream on purpose |
 | `verify_upstream.py` | Compares `src/` with the upstream commit |
 | `smoke.sh` | Checks a built image |
 | `NOTICE` | Origin and license |
@@ -26,13 +26,51 @@ git blob ID and mode. It prints each missing, extra or differing file and fails.
 It also fails if `src/` on disk is not what `HEAD` holds, so commit a change
 before you run it. CI runs it on every pull request.
 
-While `DEVIATIONS` is empty, you can check the same thing without the script.
-Both commands must print the same tree ID:
+## When a volume is formatted
 
-```bash
-git rev-parse HEAD:images/cryptbridge-csi/src
-gh api repos/cryptbridge-csi/cryptbridge-csi/commits/c0b3e12c2359f05d762b8b294258a3405a2f235e --jq .commit.tree.sha
-```
+The driver runs `luksFormat` and `mkfs` once each, on the first use of a volume.
+Both need all of the following. Otherwise the volume stays unmounted and the pod
+reports `FailedMount`.
+
+- `blkid` finds no signature.
+- The backing device reads as zeros. `luksFormat` needs the first 32 MiB: the
+  16 MiB LUKS area and the first 16 MiB of ciphertext. `mkfs` needs those 16 MiB
+  of ciphertext. A byte that is not zero, or that cannot be read, refuses.
+- This call itself changed `status.init` or `status.fsInit` of the `CryptVolume`
+  from empty to `started`, and the API server confirmed it.
+- For `mkfs`, the mount is not read-only.
+
+An existing filesystem is only checked with `fsck -a` and mounted.
+
+The check of the disk is there because the record can be wrong. A restored
+control plane can bring back a record with empty fields for a disk that holds
+data. We chose it over a quarantine flag or a cluster generation number, because
+those live in the same control plane and can be restored or forgotten with it.
+
+### What the check does not catch
+
+- Data on a disk whose first 32 MiB are all zeros, for example after somebody
+  wiped the start of the disk, or if the storage backend wrongly returns zeros.
+  The record must also be empty for this to end in a format.
+- A volume used as a raw block device, once it has its LUKS header. What a
+  pod does to such a volume is up to the pod.
+- An older image of the same volume with a valid header and filesystem. The
+  driver mounts it. LUKS2 does not detect a rollback.
+- A swapped volume that is really empty. The driver formats it. Patch 4 is about
+  the identity of the backing volume.
+
+### If a new volume is refused
+
+The storage backend must hand out volumes that read as zeros. A backend that
+returns old blocks, such as thick LVM, makes every first use fail with `backing
+device is not empty`. An interrupted first format also stays refused, with
+`initialization is incomplete`.
+
+The driver has no override. First prove that the volume holds no data: compare
+its ID with the inventory and the backups, not with the `CryptVolume`. Then
+delete the claim and create a new one. If the backend never returns zeros,
+overwrite the first 32 MiB of the backing volume with zeros instead. **This
+destroys the LUKS header, and with it all data on the volume.**
 
 ## Change the source
 
