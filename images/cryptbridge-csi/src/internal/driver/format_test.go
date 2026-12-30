@@ -358,3 +358,109 @@ func TestFailedToolHidesPassphrase(t *testing.T) {
 		t.Fatal("the passphrase is in a command line")
 	}
 }
+
+// This opt-in test uses real tools on its own sparse file and loop device. See
+// TestDeviceLUKS for the requirements.
+func TestDeviceFormat(t *testing.T) {
+	if os.Getenv("CRYPTBRIDGE_DEVICE_TEST") != "1" {
+		t.Skip("requires isolated privileged Linux environment")
+	}
+	for _, fs := range []string{"ext4", "xfs"} {
+		t.Run(fs, func(t *testing.T) {
+			d, _, vol := helperFixture(t)
+			ctx := context.Background()
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			record := func(init, fsInit string) {
+				t.Helper()
+				var err error
+				vol, err = d.store.Change(ctx, vol.Name, func(v *Volume) error {
+					v.Spec.FS, v.Status.Init, v.Status.FSInit = fs, init, fsInit
+					return nil
+				})
+				must(err)
+			}
+			record("", "")
+			image, stage := filepath.Join(t.TempDir(), "disk"), filepath.Join(t.TempDir(), "stage")
+			must(os.WriteFile(image, nil, 0600))
+			must(os.Truncate(image, 512<<20))
+			out, err := run(ctx, "", "losetup", "--find", "--show", image)
+			must(err)
+			device := strings.TrimSpace(string(out))
+			export := filepath.Join(d.exportPath(vol), "device")
+			t.Cleanup(func() {
+				_ = unmount(d.mount, stage)
+				_ = closeCrypt(ctx, vol.Name)
+				_, _ = run(ctx, "", "losetup", "--detach", device)
+			})
+			must(os.MkdirAll(filepath.Dir(export), 0700))
+			must(os.Symlink(device, export))
+			open := func() error {
+				if err := d.initCrypt(ctx, vol, export, testKey); err != nil {
+					return err
+				}
+				return openCrypt(ctx, vol, export, testKey)
+			}
+			mount := func() error {
+				must(os.MkdirAll(stage, 0700))
+				return d.stageFS(ctx, vol, &csi.NodeStageVolumeRequest{
+					StagingTargetPath: stage, VolumeCapability: capability(fs),
+				})
+			}
+			closeAll := func() {
+				t.Helper()
+				must(unmount(d.mount, stage))
+				must(closeCrypt(ctx, vol.Name))
+			}
+			sum := func() string {
+				t.Helper()
+				out, err := run(ctx, "", "sha256sum", device)
+				must(err)
+				return string(out)
+			}
+
+			must(open())
+			must(mount())
+			must(os.WriteFile(filepath.Join(stage, "marker"), []byte(fs), 0600))
+			closeAll()
+
+			// An older record over an intact disk mounts the data.
+			record("", "")
+			must(open())
+			must(mount())
+			if data, err := os.ReadFile(filepath.Join(stage, "marker")); err != nil || string(data) != fs {
+				t.Fatalf("data is gone: %q, %v", data, err)
+			}
+			must(unmount(d.mount, stage))
+
+			// The filesystem signature is lost, behind an intact LUKS header.
+			_, err = run(ctx, "", "wipefs", "--all", mapper(vol.Name))
+			must(err)
+			record("ready", "")
+			before := sum()
+			if err := mount(); status.Code(err) != codes.FailedPrecondition {
+				t.Fatalf("lost filesystem signature: %v", err)
+			}
+			must(closeCrypt(ctx, vol.Name))
+
+			// The LUKS header is lost too.
+			if sum() != before {
+				t.Fatal("refusing mkfs changed the disk")
+			}
+			_, err = run(ctx, "", "dd", "if=/dev/zero", "of="+device, "bs=1M", "count=16", "conv=fsync")
+			must(err)
+			record("", "")
+			before = sum()
+			if err := open(); status.Code(err) != codes.FailedPrecondition {
+				t.Fatalf("lost LUKS header: %v", err)
+			}
+			if sum() != before {
+				t.Fatal("refusing luksFormat changed the disk")
+			}
+		})
+	}
+}
