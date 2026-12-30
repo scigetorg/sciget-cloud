@@ -123,19 +123,21 @@ class ChartTest(unittest.TestCase):
         ])
 
     def test_the_order_of_a_sync(self):
-        own = {(m["kind"], m["metadata"]["name"]): wave(m) for m in self.all if wave(m)}
-        self.assertEqual(own, {
+        # The driver's chart decides about its CRD. Argo CD never deletes a CRD with an Application.
+        protected = {(m["kind"], m["metadata"]["name"]): wave(m) for m in self.all if m["kind"] != "CustomResourceDefinition"
+                     and m["metadata"].get("annotations", {}).get("argocd.argoproj.io/sync-options") == PROTECTED}
+        self.assertEqual(protected, {
             ("Namespace", DRIVER_NS): -3, ("Namespace", KEY_NS): -3, ("ResourceQuota", "no-pods"): -3,
             **{("Secret", name): -2 for name in KEYS},
             ("ValidatingAdmissionPolicy", "tre-storage-classes"): -2, ("ValidatingAdmissionPolicyBinding", "tre-storage-classes"): -2,
             ("StorageClass", "tre-luks-backing"): -1,
-            # After the driver, its CRD and its policies, which have wave 0. Without the class no volume starts.
             ("StorageClass", "tre-luks"): 1,
         })
-        for manifest in self.all:
-            if wave(manifest):
-                self.assertEqual(manifest["metadata"]["annotations"]["argocd.argoproj.io/sync-options"], PROTECTED, manifest["metadata"]["name"])
+        # Without the class no volume starts. So it comes after the driver, its CRD and its policies.
         self.one("CustomResourceDefinition", "cryptvolumes.cryptbridge.csi.local")
+        for manifest in self.all:
+            if manifest["metadata"]["name"] != "tre-luks":
+                self.assertLess(wave(manifest), 1, manifest["metadata"]["name"])
 
     def test_the_driver_runs_our_image_by_digest(self):
         for kind, name in (("Deployment", "cryptbridge-controller"), ("DaemonSet", "cryptbridge-node")):

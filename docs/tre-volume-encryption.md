@@ -570,8 +570,10 @@ contain user names, as the log of the TRE hub does.
    kubectl get volumeattachment -o custom-columns=NODE:.spec.nodeName --no-headers | sort | uniq -c
    ```
 
-   The limit is the number of volumes that the VM can attach, minus what other pods use
-   on the fullest node, minus some room. The TRE needs three on the node of its database,
+   The limit is the number of disks that the VM can attach, minus what the fullest node
+   has already, its system disk included, minus some room. With virtio-blk a VM takes
+   about 25 disks. Do not take the number from the CSINode, where the Cinder driver
+   reports 256. The TRE needs three on the node of its database,
    and one for each of the hub, the airlock's database, its backup and each session.
 3. Add the block `treStorage` to `server.yaml`, as in `examples/omop-vre/tre-storage.yaml`.
    Leave `tre.storageClassName` as it is.
