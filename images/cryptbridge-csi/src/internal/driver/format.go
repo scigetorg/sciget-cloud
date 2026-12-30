@@ -1,0 +1,147 @@
+// Added by SciGet Contributors; not part of upstream CryptBridge CSI.
+
+package driver
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"strings"
+
+	"golang.org/x/sys/unix"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	utilexec "k8s.io/utils/exec"
+)
+
+// firstUse permits the formats of one volume. Only authorizeFormat creates one,
+// luksFormat and mkfs are its methods, and no other file may format or create one
+// (TestOnlyTheGateFormats). It lives as long as the stage call that created it, so
+// a retry has none.
+type firstUse struct {
+	vol    *Volume
+	device string
+}
+
+// authorizeFormat is the only way to a format. It returns a permit only if
+//   - the staging is read-write,
+//   - the passphrase has the minimum strength,
+//   - every byte of the backing device was read and is zero, and
+//   - this call committed the record from "never initialized" to "started".
+//
+// luksFormat therefore destroys nothing. mkfs needs no evidence of its own: it only
+// runs on the LUKS volume that this permit created, whose new key reads no old data.
+func (d *Driver) authorizeFormat(
+	ctx context.Context, vol *Volume, device, key string, readonly bool,
+) (*firstUse, error) {
+	if readonly {
+		return nil, status.Error(codes.FailedPrecondition, "refusing to format for a read-only mount")
+	}
+	if err := checkStrength(key); err != nil {
+		return nil, err
+	}
+	if err := checkEmpty(vol, device); err != nil {
+		return nil, err
+	}
+	_, err := d.store.Change(ctx, vol.Name, func(v *Volume) error {
+		if v.Status.Init != "" || v.Status.FSInit != "" {
+			return status.Error(codes.Aborted, "initialization state changed")
+		}
+		// Reading the device can take minutes.
+		if v.UID != vol.UID || v.Status.Node != vol.Status.Node || v.Status.Epoch != vol.Status.Epoch ||
+			v.Status.Detaching || v.Status.Deleting {
+			return status.Error(codes.Aborted, "attachment changed")
+		}
+		v.Status.Init = "started"
+		if v.Spec.Mode == "Filesystem" {
+			v.Status.FSInit = "started"
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &firstUse{vol: vol, device: device}, nil
+}
+
+func (f *firstUse) luksFormat(ctx context.Context, key string) error {
+	_, err := run(ctx, key, "cryptsetup", "luksFormat", "--batch-mode", "--type=luks2",
+		"--cipher=aes-xts-plain64", "--key-size=512", "--offset=32768", "--sector-size=4096",
+		"--pbkdf=argon2id", "--pbkdf-memory=65536", "--pbkdf-parallel=1", "--iter-time=1000",
+		"--uuid="+f.vol.Spec.UUID, "--key-file=-", f.device)
+	return err
+}
+
+// mkfs has no force flag, so that it also refuses a device that is in use or
+// carries a signature.
+func (f *firstUse) mkfs(exec utilexec.Interface) error {
+	args := []string{mapper(f.vol.Name)}
+	if f.vol.Spec.FS == "ext4" {
+		args = []string{"-m0", mapper(f.vol.Name)}
+	}
+	if err := exec.Command("mkfs."+f.vol.Spec.FS, args...).Run(); err != nil {
+		return fmt.Errorf("mkfs.%s failed: %w", f.vol.Spec.FS, err)
+	}
+	return nil
+}
+
+// checkStrength rejects what cannot be a generated 128-bit key, which takes at
+// least 32 characters as hex. It must never prevent unlocking a volume.
+func checkStrength(key string) error {
+	key = strings.TrimSpace(key)
+	distinct := map[rune]bool{}
+	for _, char := range key {
+		distinct[char] = true
+	}
+	if len(key) < 32 || len(distinct) < 8 {
+		return status.Error(codes.InvalidArgument, "passphrase is too weak to initialize a volume")
+	}
+	return nil
+}
+
+// checkEmpty reads the whole backing device. A sample is not enough: data can
+// follow any range that reads as zeros. The record is no evidence either, since a
+// restored control plane can hold an older one than the disk. Direct reads avoid
+// stale cached zeros, because dm-crypt writes past the page cache of the device.
+func checkEmpty(vol *Volume, device string) error {
+	file, err := os.OpenFile(device, os.O_RDONLY|unix.O_DIRECT, 0)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	size, err := file.Seek(0, io.SeekEnd)
+	if err != nil {
+		return err
+	}
+	if vol.Status.Bytes <= 0 || size < vol.Status.Bytes+HeaderBytes {
+		return status.Error(codes.FailedPrecondition, "backing device is smaller than its record; refusing to format")
+	}
+	// Direct reads need an aligned buffer.
+	buf, err := unix.Mmap(-1, 0, 4<<20, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+	if err != nil {
+		return err
+	}
+	defer unix.Munmap(buf)
+	slog.Info("reading the whole backing device before its first format", "volume", vol.Name, "bytes", size)
+	return readZeros(file, size, buf)
+}
+
+// readZeros succeeds only if it read every one of the size bytes and all are zero.
+func readZeros(device io.ReaderAt, size int64, buf []byte) error {
+	for at := int64(0); at < size; at += int64(len(buf)) {
+		buf = buf[:min(int64(len(buf)), size-at)]
+		n, err := device.ReadAt(buf, at)
+		if err != nil || n != len(buf) {
+			return status.Errorf(codes.FailedPrecondition,
+				"cannot confirm that the backing device is empty: read %d of %d bytes at %d: %v", n, len(buf), at, err)
+		}
+		if bytes.Count(buf, []byte{0}) != n {
+			return status.Error(codes.FailedPrecondition,
+				"backing device is not empty; refusing to format a volume that may hold data")
+		}
+	}
+	return nil
+}

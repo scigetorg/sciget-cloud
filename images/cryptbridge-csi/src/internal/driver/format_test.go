@@ -7,8 +7,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -40,14 +42,16 @@ func newDisk(t *testing.T, probes ...string) *disk {
 	k := &disk{Driver: d, t: t, vol: vol, dir: t.TempDir(), fake: mount.NewFakeMounter(nil)}
 	d.mount.Interface = k.fake
 	k.probes(probes...)
-	k.tool("blkid", `[ -e "$dir/formatted" ] && kind=ext4 || kind=none
+	k.tool("blkid", `case "$*" in */dev/mapper/*) made=mkfs is=ext4 ;; *) made=luks is=crypto_LUKS ;; esac
+[ -e "$dir/$made" ] && kind=$is || kind=none
 if [ -s "$dir/probes" ]; then read -r kind < "$dir/probes"; sed -i 1d "$dir/probes"; fi
 [ "$kind" = none ] && exit 2
 echo "TYPE=$kind"`)
-	k.tool("mkfs.ext4", `: > "$dir/formatted"`)
+	k.tool("mkfs.ext4", `: > "$dir/mkfs"`)
 	k.tool("fsck", "")
 	k.tool("resize2fs", "")
 	k.tool("cryptsetup", fmt.Sprintf(`case "$1" in
+luksFormat) : > "$dir/luks" ;;
 luksUUID) echo %s ;;
 luksDump) echo '{"segments":{"0":{"offset":"%d","encryption":"aes-xts-plain64"}}}' ;;
 esac`, vol.Spec.UUID, HeaderBytes))
@@ -61,6 +65,10 @@ esac`, vol.Spec.UUID, HeaderBytes))
 		t.Fatal(err)
 	}
 	k.resize(4 * HeaderBytes)
+	k.vol, _ = d.store.Change(context.Background(), vol.Name, func(v *Volume) error {
+		v.Status.Bytes = 3 * HeaderBytes
+		return nil
+	})
 	return k
 }
 
@@ -73,7 +81,7 @@ func (k *disk) tool(name, script string) {
 }
 
 // probes overrides what the next blkid calls find. "none" is exit code 2.
-// After that, blkid finds a filesystem if mkfs made one.
+// After that, blkid finds what luksFormat and mkfs made.
 func (k *disk) probes(kinds ...string) {
 	k.t.Helper()
 	var data string
@@ -123,15 +131,28 @@ func (k *disk) set(init, fsInit string) {
 	k.vol = vol
 }
 
-// stage mounts the filesystem from the current record, as a kubelet retry does.
-func (k *disk) stage(flags ...string) error {
-	k.t.Helper()
-	vol := k.record()
+func (k *disk) request(flags ...string) *csi.NodeStageVolumeRequest {
 	cap := capability("ext4")
 	cap.GetMount().MountFlags = flags
-	return k.stageFS(context.Background(), vol, &csi.NodeStageVolumeRequest{
+	return &csi.NodeStageVolumeRequest{
 		StagingTargetPath: filepath.Join(k.dir, "stage"), VolumeCapability: cap,
-	})
+	}
+}
+
+func (k *disk) init(key string) (*firstUse, error) {
+	k.t.Helper()
+	return k.initCrypt(context.Background(), k.record(), k.path, key, false)
+}
+
+// stage does what mountStage does from the current record, except for the mapper,
+// which only a real device has. TestDeviceFormat covers mountStage.
+func (k *disk) stage() error {
+	k.t.Helper()
+	first, err := k.init(testKey)
+	if err != nil {
+		return err
+	}
+	return k.stageFS(context.Background(), k.record(), k.request(), first)
 }
 
 func (k *disk) record() *Volume {
@@ -154,12 +175,39 @@ func (k *disk) calls(prefix string) int {
 
 func TestFirstUseFormatsOnce(t *testing.T) {
 	k := newDisk(t)
-	if err := k.stage(); err != nil {
+	for range 2 {
+		if err := k.stage(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if k.calls("cryptsetup luksFormat") != 1 || k.calls("mkfs") != 1 || k.record().Status.FSInit != "ready" {
+		t.Fatalf("first use: %d luksFormat, %d mkfs, fsInit %q",
+			k.calls("cryptsetup luksFormat"), k.calls("mkfs"), k.record().Status.FSInit)
+	}
+	if len(k.fake.MountPoints) == 0 || k.fake.MountPoints[0].Type != "ext4" {
+		t.Fatalf("new filesystem is not mounted: %v", k.fake.MountPoints)
+	}
+}
+
+// Every formatting command has to be behind authorizeFormat.
+func TestOnlyTheGateFormats(t *testing.T) {
+	format := regexp.MustCompile(`"luksFormat"|"mkfs|\.FormatAndMount\(|firstUse\{`)
+	files, err := filepath.Glob("*.go")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if k.calls("mkfs") != 1 || len(k.fake.MountPoints) != 1 || k.record().Status.FSInit != "ready" {
-		t.Fatalf("first use: %d mkfs, mounts %v, fsInit %q",
-			k.calls("mkfs"), k.fake.MountPoints, k.record().Status.FSInit)
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		uses := format.FindAllString(string(data), -1)
+		if gate := name == "format.go"; gate != (len(uses) != 0) {
+			t.Errorf("only format.go may format; %s has %v", name, uses)
+		}
 	}
 }
 
@@ -167,7 +215,7 @@ func TestFirstUseFormatsOnce(t *testing.T) {
 func TestDisagreeingProbesNeverFormat(t *testing.T) {
 	for _, state := range []string{"ready", "started", ""} {
 		t.Run("fsInit="+state, func(t *testing.T) {
-			k := newDisk(t, "ext4", "none", "none")
+			k := newDisk(t, "crypto_LUKS", "ext4", "none", "none")
 			k.set("ready", state)
 			if err := k.stage(); err != nil {
 				t.Fatal(err)
@@ -183,18 +231,29 @@ func TestDisagreeingProbesNeverFormat(t *testing.T) {
 }
 
 func TestInterruptedInitNeverFormatsAgain(t *testing.T) {
-	k := newDisk(t)
-	k.tool("mkfs.ext4", "exit 1")
-	if err := k.stage(); err == nil {
-		t.Fatal("a failed mkfs staged the volume")
-	}
-	k.tool("mkfs.ext4", "")
-	for _, probes := range [][]string{{"none", "none", "none"}, {"ext4", "none", "none"}} {
-		k.probes(probes...)
-		_ = k.stage()
-	}
-	if got := k.calls("mkfs"); got != 1 {
-		t.Fatalf("mkfs ran %d times; want only the interrupted one", got)
+	for _, tool := range []string{"cryptsetup", "mkfs.ext4"} {
+		t.Run(tool, func(t *testing.T) {
+			k := newDisk(t)
+			work, err := os.ReadFile(filepath.Join(k.dir, tool))
+			if err != nil {
+				t.Fatal(err)
+			}
+			k.tool(tool, "exit 1")
+			if err := k.stage(); err == nil {
+				t.Fatal("a failed format staged the volume")
+			}
+			if err := os.WriteFile(filepath.Join(k.dir, tool), work, 0700); err != nil {
+				t.Fatal(err)
+			}
+			luks, mkfs := k.calls("cryptsetup luksFormat"), k.calls("mkfs")
+			for _, probes := range [][]string{{}, {"none", "none"}, {"crypto_LUKS", "none"}, {"crypto_LUKS", "ext4", "none"}} {
+				k.probes(probes...)
+				_ = k.stage()
+			}
+			if k.calls("cryptsetup luksFormat") != luks || k.calls("mkfs") != mkfs {
+				t.Fatal("formatted again after an interrupted format")
+			}
+		})
 	}
 }
 
@@ -210,6 +269,13 @@ func (l lostReply) Update(
 	return nil, errors.New("connection lost")
 }
 
+func (k *disk) mustNotFormat() {
+	k.t.Helper()
+	if luks, mkfs := k.calls("cryptsetup luksFormat"), k.calls("mkfs"); luks+mkfs != 0 {
+		k.t.Fatalf("ran %d luksFormat and %d mkfs", luks, mkfs)
+	}
+}
+
 func TestUnconfirmedTransitionNeverFormats(t *testing.T) {
 	k := newDisk(t)
 	api := k.store.api
@@ -221,27 +287,57 @@ func TestUnconfirmedTransitionNeverFormats(t *testing.T) {
 	if err := k.stage(); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("retry after an unconfirmed transition: %v", err)
 	}
-	if k.calls("mkfs") != 0 {
-		t.Fatal("formatted without a confirmed transition")
+	k.mustNotFormat()
+}
+
+// The record changes while this call reads the disk.
+func TestConcurrentFirstUse(t *testing.T) {
+	for name, change := range map[string]func(*Volume){
+		"init":      func(v *Volume) { v.Status.Init = "started" },
+		"fsInit":    func(v *Volume) { v.Status.FSInit = "started" },
+		"record":    func(v *Volume) { v.UID = "other" },
+		"node":      func(v *Volume) { v.Status.Node = "node-b" },
+		"epoch":     func(v *Volume) { v.Status.Epoch++ },
+		"detaching": func(v *Volume) { v.Status.Detaching = true },
+		"deleting":  func(v *Volume) { v.Status.Deleting = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			k := newDisk(t)
+			ctx, stale := context.Background(), k.record()
+			if _, err := k.store.Change(ctx, k.vol.Name, func(v *Volume) error { change(v); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := k.initCrypt(ctx, stale, k.path, testKey, false); status.Code(err) != codes.Aborted {
+				t.Fatalf("first use after a concurrent change: %v", err)
+			}
+			k.mustNotFormat()
+		})
 	}
 }
 
 func TestReadOnlyNeverFormats(t *testing.T) {
-	for _, flag := range []string{"ro", "nodev,ro"} {
+	for _, flag := range []string{"ro", "nodev,ro", "ro=recursive"} {
 		t.Run(flag, func(t *testing.T) {
 			k := newDisk(t)
-			if err := k.stage(flag); status.Code(err) != codes.FailedPrecondition {
+			before := k.record().Status
+			err := k.mountStage(context.Background(), k.record(), k.request(flag), k.path, testKey)
+			if status.Code(err) != codes.FailedPrecondition {
 				t.Fatalf("read-only first use: %v", err)
 			}
-			if k.calls("mkfs") != 0 || k.record().Status.FSInit != "" {
-				t.Fatal("a read-only request used up or ran the first format")
+			k.mustNotFormat()
+			if k.record().Status != before {
+				t.Fatal("a read-only request used up the first format")
+			}
+			k.probes("crypto_LUKS")
+			if _, err := k.initCrypt(context.Background(), k.record(), k.path, testKey, true); err != nil {
+				t.Fatalf("read-only staging of an existing volume: %v", err)
 			}
 		})
 	}
 }
 
 func TestDamagedFilesystemIsNotMounted(t *testing.T) {
-	k := newDisk(t, "ext4", "ext4", "ext4")
+	k := newDisk(t, "crypto_LUKS", "ext4", "ext4")
 	k.set("ready", "ready")
 	k.tool("fsck", "exit 4")
 	if err := k.stage(); err == nil || len(k.fake.MountPoints) != 0 {
@@ -250,64 +346,80 @@ func TestDamagedFilesystemIsNotMounted(t *testing.T) {
 }
 
 // A control-plane restore can bring back a record that is older than the disk.
-// blkid finds nothing in these cases, so only the disk can prevent the format.
+// blkid finds nothing where the case says so. Only the disk can prevent the format.
 func TestRestoredRecordNeverFormats(t *testing.T) {
-	luks := func(k *disk) error { return k.initCrypt(context.Background(), k.record(), k.path, testKey) }
-	mkfs := func(k *disk) error { return k.stage() }
 	cases := []struct {
 		name   string
 		init   string
-		format func(*disk) error
+		probes []string
 		damage func(*disk)
 	}{
-		{"LUKS header", "", luks, func(k *disk) { k.write(0) }},
-		{"LUKS keyslots", "", luks, func(k *disk) { k.write(HeaderBytes - 1) }},
-		{"payload behind a lost header", "", luks, func(k *disk) { k.write(HeaderBytes) }},
-		{"end of the checked range", "", luks, func(k *disk) { k.write(2*HeaderBytes - 1) }},
-		{"unreadable backing device", "", luks, func(k *disk) { k.remove() }},
-		{"filesystem", "ready", mkfs, func(k *disk) { k.write(HeaderBytes) }},
-		{"end of the checked filesystem", "ready", mkfs, func(k *disk) { k.write(2*HeaderBytes - 1) }},
-		{"unreadable filesystem", "ready", mkfs, func(k *disk) { k.remove() }},
-		{"no payload to check", "ready", mkfs, func(k *disk) { k.resize(HeaderBytes) }},
+		{"LUKS header", "", nil, func(k *disk) { k.write(0) }},
+		{"data behind a lost header", "", nil, func(k *disk) { k.write(HeaderBytes) }},
+		{"data behind 32 MiB of zeros", "", nil, func(k *disk) { k.write(2 * HeaderBytes) }},
+		{"data in the last byte", "", nil, func(k *disk) { k.write(4*HeaderBytes - 1) }},
+		{"data beyond the recorded size", "", nil, func(k *disk) {
+			k.resize(5 * HeaderBytes)
+			k.write(5*HeaderBytes - 1)
+		}},
+		{"unreadable disk", "", nil, func(k *disk) { k.remove() }},
+		{"disk shorter than its record", "", nil, func(k *disk) { k.resize(4*HeaderBytes - 4096) }},
+		{"zeros behind an intact header", "started", []string{"crypto_LUKS", "none"}, func(k *disk) {
+			k.write(0)
+			k.write(3 * HeaderBytes)
+		}},
+		{"zeros behind an intact header, record empty", "", []string{"crypto_LUKS", "none"}, func(k *disk) {
+			k.write(0)
+			k.write(3 * HeaderBytes)
+		}},
+		{"nothing behind an intact header", "started", []string{"crypto_LUKS", "none"}, func(k *disk) { k.write(0) }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			k := newDisk(t)
+			k := newDisk(t, tc.probes...)
 			k.set(tc.init, "")
 			tc.damage(k)
 			before := k.record().Status
-			if err := tc.format(k); err == nil {
-				t.Fatal("formatted a disk that may hold data")
+			if err := k.stage(); err == nil {
+				t.Fatal("staged a disk that may hold data")
 			}
-			if k.calls("mkfs") != 0 || k.calls("cryptsetup luksFormat") != 0 {
-				t.Fatal("ran a format on a disk that may hold data")
-			}
+			k.mustNotFormat()
 			if k.record().Status != before {
 				t.Fatal("a refused format changed the volume record")
 			}
 		})
 	}
-	t.Run("smallest empty disk", func(t *testing.T) {
-		k := newDisk(t)
-		k.resize(HeaderBytes + 4096)
-		if err := luks(k); err != nil {
-			t.Fatal(err)
+}
+
+// shortReader has fewer zeros than its size promises.
+type shortReader struct {
+	*bytes.Reader
+	err error
+}
+
+func (r shortReader) ReadAt(buf []byte, at int64) (int, error) {
+	n, err := r.Reader.ReadAt(buf, at)
+	if err != nil {
+		err = r.err
+	}
+	return n, err
+}
+
+func TestShortReadIsNotEmpty(t *testing.T) {
+	const chunk, size = 4096, 4 * 4096
+	for _, failure := range []error{io.EOF, io.ErrUnexpectedEOF, nil} {
+		for _, have := range []int{0, 1, chunk, size - chunk, size - 1} {
+			r := shortReader{bytes.NewReader(make([]byte, have)), failure}
+			if err := readZeros(r, size, make([]byte, chunk)); err == nil {
+				t.Errorf("accepted %d of %d bytes, read error %v", have, size, failure)
+			}
 		}
-	})
-	t.Run("empty disk", func(t *testing.T) {
-		k := newDisk(t)
-		if err := luks(k); err != nil {
-			t.Fatal(err)
+	}
+	for _, size := range []int64{size, size - 512} {
+		if err := readZeros(bytes.NewReader(make([]byte, size)), size, make([]byte, chunk)); err != nil {
+			t.Errorf("rejected %d zeros: %v", size, err)
 		}
-		// The header that luksFormat wrote must not block the filesystem.
-		k.write(0)
-		if err := mkfs(k); err != nil {
-			t.Fatal(err)
-		}
-		if k.calls("cryptsetup luksFormat") != 1 || k.calls("mkfs") != 1 {
-			t.Fatal("did not initialize an empty disk exactly once")
-		}
-	})
+	}
 }
 
 func TestWeakPassphraseNeverInitializes(t *testing.T) {
@@ -318,26 +430,27 @@ func TestWeakPassphraseNeverInitializes(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			k := newDisk(t)
-			err := k.initCrypt(context.Background(), k.record(), k.path, key)
+			_, err := k.init(key)
 			if status.Code(err) != codes.InvalidArgument {
 				t.Fatalf("weak passphrase: %v; want %v", err, codes.InvalidArgument)
 			}
 			if strings.Contains(err.Error(), strings.TrimSpace(key)) {
 				t.Fatal("error contains the passphrase")
 			}
-			if k.calls("cryptsetup luksFormat") != 0 || k.record().Status.Init != "" {
+			k.mustNotFormat()
+			if k.record().Status.Init != "" {
 				t.Fatal("a weak passphrase started the initialization")
 			}
 			k.probes("crypto_LUKS")
 			k.set("ready", "ready")
-			if err := k.initCrypt(context.Background(), k.record(), k.path, key); err != nil {
+			if _, err := k.init(key); err != nil {
 				t.Fatalf("existing volume rejected its passphrase: %v", err)
 			}
 		})
 	}
 	t.Run("shortest accepted", func(t *testing.T) {
 		k := newDisk(t)
-		if err := k.initCrypt(context.Background(), k.record(), k.path, "0123456789abcdef0123456789abcdef"); err != nil {
+		if _, err := k.init("0123456789abcdef0123456789abcdef"); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -345,13 +458,10 @@ func TestWeakPassphraseNeverInitializes(t *testing.T) {
 
 func TestFailedToolHidesPassphrase(t *testing.T) {
 	k := newDisk(t)
-	k.tool("cryptsetup", "cat; cat >&2; exit 1")
-	err := k.initCrypt(context.Background(), k.record(), k.path, testKey)
+	k.tool("cryptsetup", `cat; cat >&2; exit 1`)
+	_, err := k.init(testKey)
 	if err == nil || strings.Contains(err.Error(), testKey) {
-		t.Fatalf("unexpected luksFormat error: %v", err)
-	}
-	if k.calls("cryptsetup luksFormat") != 1 || k.calls("cryptsetup") != 1 {
-		t.Fatal("luksFormat did not run exactly once")
+		t.Fatal("no error, or the passphrase is in it")
 	}
 	log, err := os.ReadFile(filepath.Join(k.dir, "log"))
 	if err != nil || bytes.Contains(log, []byte(testKey)) {
@@ -375,11 +485,12 @@ func TestDeviceFormat(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			const size = 512 << 20
 			record := func(init, fsInit string) {
 				t.Helper()
-				var err error
-				vol, err = d.store.Change(ctx, vol.Name, func(v *Volume) error {
-					v.Spec.FS, v.Status.Init, v.Status.FSInit = fs, init, fsInit
+				_, err := d.store.Change(ctx, vol.Name, func(v *Volume) error {
+					v.Spec.FS, v.Status.Bytes = fs, size-HeaderBytes
+					v.Status.Init, v.Status.FSInit = init, fsInit
 					return nil
 				})
 				must(err)
@@ -387,29 +498,24 @@ func TestDeviceFormat(t *testing.T) {
 			record("", "")
 			image, stage := filepath.Join(t.TempDir(), "disk"), filepath.Join(t.TempDir(), "stage")
 			must(os.WriteFile(image, nil, 0600))
-			must(os.Truncate(image, 512<<20))
+			must(os.Truncate(image, size))
 			out, err := run(ctx, "", "losetup", "--find", "--show", image)
 			must(err)
 			device := strings.TrimSpace(string(out))
-			export := filepath.Join(d.exportPath(vol), "device")
 			t.Cleanup(func() {
 				_ = unmount(d.mount, stage)
 				_ = closeCrypt(ctx, vol.Name)
 				_, _ = run(ctx, "", "losetup", "--detach", device)
 			})
-			must(os.MkdirAll(filepath.Dir(export), 0700))
-			must(os.Symlink(device, export))
-			open := func() error {
-				if err := d.initCrypt(ctx, vol, export, testKey); err != nil {
-					return err
-				}
-				return openCrypt(ctx, vol, export, testKey)
-			}
-			mount := func() error {
-				must(os.MkdirAll(stage, 0700))
-				return d.stageFS(ctx, vol, &csi.NodeStageVolumeRequest{
-					StagingTargetPath: stage, VolumeCapability: capability(fs),
-				})
+			mount := func(ctx context.Context, flags ...string) error {
+				t.Helper()
+				vol, err := d.store.Get(ctx, vol.Name)
+				must(err)
+				cap := capability(fs)
+				cap.GetMount().MountFlags = flags
+				return d.mountStage(ctx, vol, &csi.NodeStageVolumeRequest{
+					StagingTargetPath: stage, VolumeCapability: cap,
+				}, device, testKey)
 			}
 			closeAll := func() {
 				t.Helper()
@@ -422,45 +528,55 @@ func TestDeviceFormat(t *testing.T) {
 				must(err)
 				return string(out)
 			}
+			zero := func(from, count string) {
+				t.Helper()
+				_, err := run(ctx, "", "dd", "if=/dev/zero", "of="+device, "bs=1M", "seek="+from, "count="+count, "conv=fsync")
+				must(err)
+			}
+			refused := func(why string, flags ...string) {
+				t.Helper()
+				before := sum()
+				if err := mount(ctx, flags...); status.Code(err) != codes.FailedPrecondition {
+					t.Fatalf("%s: %v", why, err)
+				}
+				closeAll()
+				if sum() != before {
+					t.Fatalf("%s: refusing changed the disk", why)
+				}
+			}
 
-			must(open())
-			must(mount())
+			refused("read-only first use", "nodev,ro")
+
+			// The kubelet's deadline expires during the first use. The retry finds the
+			// volume staged.
+			expired, cancel := context.WithCancel(ctx)
+			cancel()
+			vol, err = d.store.Get(ctx, vol.Name)
+			must(err)
+			must(d.mountStage(expired, vol, &csi.NodeStageVolumeRequest{
+				StagingTargetPath: stage, VolumeCapability: capability(fs),
+			}, device, testKey))
 			must(os.WriteFile(filepath.Join(stage, "marker"), []byte(fs), 0600))
+			must(mount(ctx))
 			closeAll()
 
 			// An older record over an intact disk mounts the data.
 			record("", "")
-			must(open())
-			must(mount())
+			must(mount(ctx))
 			if data, err := os.ReadFile(filepath.Join(stage, "marker")); err != nil || string(data) != fs {
 				t.Fatalf("data is gone: %q, %v", data, err)
 			}
-			must(unmount(d.mount, stage))
+			closeAll()
 
-			// The filesystem signature is lost, behind an intact LUKS header.
-			_, err = run(ctx, "", "wipefs", "--all", mapper(vol.Name))
-			must(err)
-			record("ready", "")
-			before := sum()
-			if err := mount(); status.Code(err) != codes.FailedPrecondition {
-				t.Fatalf("lost filesystem signature: %v", err)
-			}
-			must(closeCrypt(ctx, vol.Name))
+			// Zeros behind an intact LUKS header, with later data.
+			zero("16", "16")
+			record("started", "")
+			refused("lost filesystem signature")
 
-			// The LUKS header is lost too.
-			if sum() != before {
-				t.Fatal("refusing mkfs changed the disk")
-			}
-			_, err = run(ctx, "", "dd", "if=/dev/zero", "of="+device, "bs=1M", "count=16", "conv=fsync")
-			must(err)
+			// The first 32 MiB are zeros, with later data.
+			zero("0", "16")
 			record("", "")
-			before = sum()
-			if err := open(); status.Code(err) != codes.FailedPrecondition {
-				t.Fatalf("lost LUKS header: %v", err)
-			}
-			if sum() != before {
-				t.Fatal("refusing luksFormat changed the disk")
-			}
+			refused("lost LUKS header")
 		})
 	}
 }

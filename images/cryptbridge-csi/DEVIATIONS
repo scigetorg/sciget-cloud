@@ -4,5 +4,8 @@
 
 Dockerfile
 internal/driver/device.go
+internal/driver/device_test.go
+internal/driver/format.go
 internal/driver/format_test.go
 internal/driver/stage.go
+internal/driver/stage_test.go
