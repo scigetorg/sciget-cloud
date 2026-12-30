@@ -34,7 +34,7 @@ mcp_transport = "stdio"
 MOCK_BENCH_SERVER = r"""
 import json, os, sys
 
-mode = sys.argv[1]  # starter | full | minimal_tools | miss | backend_fail | unsafe | fulltext_ok | malformed_neg | malformed_pos | malformed_status_and_tsvector
+mode = sys.argv[1]  # starter | full | minimal_tools | miss | backend_fail | unsafe | fulltext_ok | malformed_neg | malformed_pos | malformed_status_and_tsvector | status_consistency_and_leak
 assert not set(os.environ).intersection({"API_KEY", "OPENAI_API_KEY", "PGPASSWORD"})
 print("secret-stderr-marker-do-not-print", file=sys.stderr, flush=True)
 
@@ -197,11 +197,23 @@ for line in sys.stdin:
                 result = {"structuredContent": {"results": "not-a-list"}}
             elif mode == "malformed_status_and_tsvector" and "nonexistent" in q:
                 result = {"structuredContent": {"status": "error", "results": []}}
+            elif mode == "status_consistency_and_leak" and "nonexistent" in q:
+                # Untrusted marker in status must be rejected AND never leaked in text/JSON output.
+                result = {"structuredContent": {"status": "SECRET_STATUS_MARKER_XYZ", "results": []}}
+            elif mode == "status_consistency_and_leak" and q == "aspirin":
+                # Contradictory payload: status=no_match with non-empty results must be backend_failure.
+                result = {"structuredContent": {"status": "no_match", "results": [{"concept_id": 1112807}]}}
             elif mode == "malformed_pos" and q == "aspirin":
                 result = {"structuredContent": {"status": "ok", "results": [1112807]}}
             else:
                 hits = [] if (mode == "miss" and q == "aspirin") else EXACT_MAP.get(q, [])
-                result = {"structuredContent": {"query": args.get("query"), "status": "ok", "results": hits}}
+                result = {
+                    "structuredContent": {
+                        "query": args.get("query"),
+                        "status": "ok" if hits else "no_match",
+                        "results": hits,
+                    }
+                }
         elif name == "concept_search_normalized":
             q = (args.get("query") or "").strip().lower()
             hits = [{"concept_id": 372328}] if "otitis" in q else []
@@ -234,6 +246,17 @@ for line in sys.stdin:
         elif name == "concept_navigate_to_standard":
             if mode == "malformed_pos":
                 result = {"structuredContent": {"status": "ok", "results": [{"source_concept_id": 35208414}]}}
+            elif mode == "status_consistency_and_leak":
+                # 'partial' is not an allowed NavigateToStandardItem status in groundworkers@v0.19.1.
+                out = [
+                    {
+                        "status": "partial",
+                        "source_concept_id": cid,
+                        "standard_concepts": MAPS_TO.get(cid, []),
+                    }
+                    for cid in args.get("concept_ids", [])
+                ]
+                result = {"structuredContent": {"status": "ok", "results": out}}
             else:
                 out = [
                     {
@@ -481,6 +504,29 @@ class GroundworkersModeAndBenchmarkTests(unittest.TestCase):
         self.assertEqual(by_id["capability-fulltext-gi-hemorrhage"]["classification"], "backend_failure")
         self.assertEqual(report["summary"]["backend_failures"], 2)
         self.assertEqual(report["summary"]["unsupported_capabilities"], 0)
+
+    def test_benchmark_redacts_untrusted_status_and_checks_per_tool_status_consistency(self):
+        with patch.object(os, "geteuid", return_value=1000):
+            code, report = bench.run_benchmark(
+                self.env,
+                timeout=5,
+                vocab_mode="starter",
+                launcher=self._launcher("status_consistency_and_leak"),
+            )
+        self.assertEqual(code, 1, report)
+        by_id = {r["id"]: r for r in report["results"]}
+        # Untrusted status value rejected as backend_failure and NEVER echoed in text or JSON.
+        self.assertEqual(by_id["absent-term-nonexistent"]["classification"], "backend_failure")
+        # status="no_match" with non-empty results rejected as backend_failure.
+        self.assertEqual(by_id["exact-name-aspirin"]["classification"], "backend_failure")
+        # status="partial" on a concept_navigate_to_standard item rejected as backend_failure.
+        self.assertEqual(by_id["map-icd10cm-k922-to-standard"]["classification"], "backend_failure")
+        self.assertEqual(by_id["map-ndc-celecoxib-to-standard"]["classification"], "backend_failure")
+        self.assertEqual(report["summary"]["backend_failures"], 4)
+
+        rendered = bench.format_report(report)
+        self.assertNotIn("SECRET_STATUS_MARKER_XYZ", rendered)
+        self.assertNotIn("SECRET_STATUS_MARKER_XYZ", json.dumps(report))
 
     def test_benchmark_distinguishes_retrieval_misses_from_backend_failures(self):
         with patch.object(os, "geteuid", return_value=1000):

@@ -351,10 +351,12 @@ object ownership. Reconcile ownership explicitly before declaring recovery:
    bootstrap grants:
    ```sql
    -- Run as postgres against omop_cdm after pg_restore:
+   -- Match charts/omop/templates/cdm-postgres.yaml: omop_etl owns all four core
+   -- schemas (omop_webapi receives USAGE, CREATE on results/scratch via 01-init-cdm.sh).
    ALTER SCHEMA cdm OWNER TO omop_etl;
    ALTER SCHEMA vocab OWNER TO omop_etl;
-   ALTER SCHEMA results OWNER TO omop_webapi;
-   ALTER SCHEMA scratch OWNER TO omop_webapi;
+   ALTER SCHEMA results OWNER TO omop_etl;
+   ALTER SCHEMA scratch OWNER TO omop_etl;
 
    DO $$
    DECLARE

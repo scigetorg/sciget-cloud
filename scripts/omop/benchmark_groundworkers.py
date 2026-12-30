@@ -143,19 +143,35 @@ def _extract_id_list(
     return ids, None
 
 
-# Non-error status values returned by groundworkers/0.19.1 read tools.
-_VALID_NON_ERROR_STATUSES = frozenset({"ok", "no_match", "ambiguous", "partial"})
+# Per-tool allowed non-error status literals from groundworkers@v0.19.1
+# (search_tools.py, mapping_tools.py, concept_tools.py, resolver_tools.py).
+_TOOL_ALLOWED_STATUSES: dict[str, frozenset[str]] = {
+    "concept_get": frozenset(),
+    "concept_by_code": frozenset(),
+    "concept_search_exact": frozenset({"ok", "no_match"}),
+    "concept_search_normalized": frozenset({"ok", "no_match"}),
+    "concept_search_fulltext": frozenset({"ok", "no_match"}),
+    "concept_ground": frozenset({"ok", "no_match", "ambiguous"}),
+    "concept_candidate_bundle": frozenset({"ok", "no_match"}),
+    "concept_navigate_to_standard": frozenset({"ok", "partial"}),
+}
+_NAVIGATE_ITEM_ALLOWED_STATUSES = frozenset({"ok", "no_match"})
+_DEFAULT_ALLOWED_STATUSES = frozenset({"ok", "no_match"})
 
 
-def _check_status_field(tool: str, payload: Mapping[str, Any]) -> str | None:
-    """Validate optional 'status' field; reject non-strings and error/unknown statuses."""
+def _check_status_field(
+    tool: str, payload: Mapping[str, Any], allowed: frozenset[str]
+) -> str | None:
+    """Validate optional 'status' field without echoing untrusted server text."""
     if "status" not in payload:
         return None
+    if not allowed:
+        return f"{tool} returned an unexpected status field."
     status = payload["status"]
     if not isinstance(status, str):
-        return f"{tool} returned malformed 'status' (expected string)"
-    if status not in _VALID_NON_ERROR_STATUSES:
-        return f"{tool} returned non-ok status {status!r}"
+        return f"{tool} returned a malformed status field."
+    if status not in allowed:
+        return f"{tool} returned an unexpected or error status."
     return None
 
 
@@ -165,11 +181,12 @@ def _validate_and_extract(
     """Validate groundworkers/0.19.1 tool payload schema and extract concept_ids.
 
     Returns ``(concept_ids, None)`` on a schema-valid payload, or
-    ``(None, reason)`` when the payload is malformed or reports an error status
-    (classified as ``backend_failure`` so broken responses can never pass as
-    abstentions or unsupported capabilities).
+    ``(None, reason)`` when the payload is malformed, reports an unexpected/error
+    status, or contradicts its result list (classified as ``backend_failure`` so
+    broken responses can never pass as abstentions or unsupported capabilities).
     """
-    status_err = _check_status_field(tool, payload)
+    allowed_statuses = _TOOL_ALLOWED_STATUSES.get(tool, _DEFAULT_ALLOWED_STATUSES)
+    status_err = _check_status_field(tool, payload, allowed_statuses)
     if status_err is not None:
         return None, status_err
 
@@ -197,7 +214,9 @@ def _validate_and_extract(
         for item in results:
             if not isinstance(item, Mapping):
                 return None, "concept_navigate_to_standard returned non-object item in 'results'"
-            item_status_err = _check_status_field(f"{tool}.results[]", item)
+            item_status_err = _check_status_field(
+                f"{tool}.results[]", item, _NAVIGATE_ITEM_ALLOWED_STATUSES
+            )
             if item_status_err is not None:
                 return None, item_status_err
             standards = item.get("standard_concepts")
@@ -206,6 +225,7 @@ def _validate_and_extract(
                     None,
                     "concept_navigate_to_standard item missing 'standard_concepts' list",
                 )
+            item_ids: list[int] = []
             for std in standards:
                 if not isinstance(std, Mapping):
                     return (
@@ -218,8 +238,19 @@ def _validate_and_extract(
                         None,
                         "concept_navigate_to_standard returned invalid concept_id in 'standard_concepts'",
                     )
+                item_ids.append(cid)
                 if cid not in ids:
                     ids.append(cid)
+            if item.get("status") == "no_match" and item_ids:
+                return (
+                    None,
+                    "concept_navigate_to_standard item reported no_match with non-empty standard_concepts",
+                )
+            if item.get("status") == "ok" and not item_ids:
+                return (
+                    None,
+                    "concept_navigate_to_standard item reported ok with empty standard_concepts",
+                )
         return ids, None
 
     if tool == "concept_candidate_bundle":
@@ -240,6 +271,8 @@ def _validate_and_extract(
             for cid in extracted:
                 if cid not in ids:
                     ids.append(cid)
+        if payload.get("status") == "no_match" and ids:
+            return None, "concept_candidate_bundle reported no_match with non-empty candidates"
         return ids, None
 
     if tool in {
@@ -256,6 +289,8 @@ def _validate_and_extract(
         extracted, err = _extract_id_list(payload["results"], field_name="results", tool=tool)
         if err is not None or extracted is None:
             return None, err
+        if payload.get("status") == "no_match" and extracted:
+            return None, f"{tool} reported no_match with non-empty results"
         if tool == "concept_search_fulltext" and payload.get("tsvector_available") is False and extracted:
             return (
                 None,
@@ -266,7 +301,12 @@ def _validate_and_extract(
     # Generic fallback for custom gold-set tools: require an explicit list field.
     for key in ("results", "concepts", "items"):
         if key in payload:
-            return _extract_id_list(payload[key], field_name=key, tool=tool)
+            extracted, err = _extract_id_list(payload[key], field_name=key, tool=tool)
+            if err is not None or extracted is None:
+                return None, err
+            if payload.get("status") == "no_match" and extracted:
+                return None, f"{tool} reported no_match with non-empty {key}"
+            return extracted, None
     return None, f"{tool} returned unrecognized payload shape (missing results/concepts list)"
 
 
