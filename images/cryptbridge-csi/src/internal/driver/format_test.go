@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -307,4 +308,53 @@ func TestRestoredRecordNeverFormats(t *testing.T) {
 			t.Fatal("did not initialize an empty disk exactly once")
 		}
 	})
+}
+
+func TestWeakPassphraseNeverInitializes(t *testing.T) {
+	for name, key := range map[string]string{
+		"short":        testKey[:31],
+		"padded":       testKey[:31] + "\n \n",
+		"one repeated": strings.Repeat("a", 64),
+	} {
+		t.Run(name, func(t *testing.T) {
+			k := newDisk(t)
+			err := k.initCrypt(context.Background(), k.record(), k.path, key)
+			if status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("weak passphrase: %v; want %v", err, codes.InvalidArgument)
+			}
+			if strings.Contains(err.Error(), strings.TrimSpace(key)) {
+				t.Fatal("error contains the passphrase")
+			}
+			if k.calls("cryptsetup luksFormat") != 0 || k.record().Status.Init != "" {
+				t.Fatal("a weak passphrase started the initialization")
+			}
+			k.probes("crypto_LUKS")
+			k.set("ready", "ready")
+			if err := k.initCrypt(context.Background(), k.record(), k.path, key); err != nil {
+				t.Fatalf("existing volume rejected its passphrase: %v", err)
+			}
+		})
+	}
+	t.Run("shortest accepted", func(t *testing.T) {
+		k := newDisk(t)
+		if err := k.initCrypt(context.Background(), k.record(), k.path, "0123456789abcdef0123456789abcdef"); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestFailedToolHidesPassphrase(t *testing.T) {
+	k := newDisk(t)
+	k.tool("cryptsetup", "cat; cat >&2; exit 1")
+	err := k.initCrypt(context.Background(), k.record(), k.path, testKey)
+	if err == nil || strings.Contains(err.Error(), testKey) {
+		t.Fatalf("unexpected luksFormat error: %v", err)
+	}
+	if k.calls("cryptsetup luksFormat") != 1 || k.calls("cryptsetup") != 1 {
+		t.Fatal("luksFormat did not run exactly once")
+	}
+	log, err := os.ReadFile(filepath.Join(k.dir, "log"))
+	if err != nil || bytes.Contains(log, []byte(testKey)) {
+		t.Fatal("the passphrase is in a command line")
+	}
 }

@@ -4,8 +4,8 @@ Our own build of [CryptBridge CSI](https://github.com/cryptbridge-csi/cryptbridg
 the base for encrypting the TRE volumes. [The proposal](../../docs/tre-volume-encryption.md)
 explains why, and lists the six patches it needs.
 
-**Do not deploy this image yet.** It has patches 1 and 2 only, and is not fit for
-confidential data without the others.
+**Do not deploy this image yet.** It has patches 1 and 2 and the driver part of 6
+only, and is not fit for confidential data without the others.
 
 | Path | Origin |
 | --- | --- |
@@ -46,6 +46,12 @@ The check of the disk is there because the record can be wrong. A restored
 control plane can bring back a record with empty fields for a disk that holds
 data. We chose it over a quarantine flag or a cluster generation number, because
 those live in the same control plane and can be restored or forgotten with it.
+
+`luksFormat` also refuses a weak `passphrase`: one with fewer than 32 characters
+without surrounding whitespace, or with fewer than 8 different characters. 32
+characters hold 128 bits if they are random hex. The driver cannot measure
+randomness, so generate the key, for example with `openssl rand -base64 32`.
+Unlocking an existing volume never checks the strength.
 
 ### What the check does not catch
 

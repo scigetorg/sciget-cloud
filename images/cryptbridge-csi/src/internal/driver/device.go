@@ -1,5 +1,5 @@
 // Modified by SciGet Contributors from upstream commit c0b3e12c: the first format
-// needs a backing device that reads as zeros.
+// needs a backing device that reads as zeros and a passphrase of minimum strength.
 
 package driver
 
@@ -103,6 +103,9 @@ func (d *Driver) initCrypt(ctx context.Context, vol *Volume, device, key string)
 			"LUKS initialization is incomplete; refusing to reformat",
 		)
 	}
+	if err := checkStrength(key); err != nil {
+		return err
+	}
 	_, err = d.store.Change(ctx, vol.Name, func(v *Volume) error {
 		if v.Status.Init != "" {
 			return status.Error(codes.Aborted, "initialization state changed")
@@ -124,6 +127,20 @@ func (d *Driver) initCrypt(ctx context.Context, vol *Volume, device, key string)
 		return err
 	}
 	return checkHeader(ctx, device, vol.Spec.UUID)
+}
+
+// checkStrength rejects what cannot be a generated 128-bit key, which takes at
+// least 32 characters as hex. It must never prevent unlocking a volume.
+func checkStrength(key string) error {
+	key = strings.TrimSpace(key)
+	distinct := map[rune]bool{}
+	for _, char := range key {
+		distinct[char] = true
+	}
+	if len(key) < 32 || len(distinct) < 8 {
+		return status.Error(codes.InvalidArgument, "passphrase is too weak to initialize a volume")
+	}
+	return nil
 }
 
 // checkUnused is the evidence for a first format: the LUKS area and as much of the
