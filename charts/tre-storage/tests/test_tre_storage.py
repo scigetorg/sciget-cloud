@@ -1,4 +1,6 @@
-"""Render checks for charts/tre-storage and its Application. Needs `helm dep build` of this chart and of charts/tre."""
+"""Render checks for charts/tre-storage and its Application. Needs `helm dep build` of this chart, of charts/tre and
+of charts/argo. verify_admission.py sends real requests to the policy."""
+import base64
 import copy
 import json
 import pathlib
@@ -45,7 +47,7 @@ def storage(**changes):
         *parents, last = path.split("/")
         target = values
         for key in parents:
-            target = target[key]
+            target = target.setdefault(key, {})
         target[last] = value
     return helm("tre-storage", values, namespace=DRIVER_NS)
 
@@ -94,9 +96,22 @@ class ChartTest(unittest.TestCase):
         claiming = {m["metadata"]["namespace"] for m in tre if m["kind"] == "PersistentVolumeClaim"} | {"tre"}
         secrets = {m["metadata"]["name"]: m for m in self.all if m["kind"] == "Secret"}
         self.assertEqual(set(secrets), claiming)
-        for secret in secrets.values():
+        for name, secret in secrets.items():
             self.assertEqual((secret["metadata"]["namespace"], secret["immutable"], list(secret["data"])), (KEY_NS, True, ["passphrase"]))
-        self.assertEqual(len({s["data"]["passphrase"] for s in secrets.values()}), 3)
+            # No message may have a key.
+            self.assertTrue(base64.b64decode(secret["data"]["passphrase"]).decode() == KEYS[name], f"the key of {name} is not the one in the file")
+
+    def test_a_key_is_only_in_its_secret(self):
+        rest = copy.deepcopy(self.all)
+        for manifest in rest:
+            if manifest["kind"] == "Secret":
+                self.assertEqual(set(manifest), {"apiVersion", "kind", "metadata", "type", "immutable", "data"})
+                del manifest["data"]["passphrase"]
+        text = json.dumps(rest)
+        for name, key in KEYS.items():
+            # The middle of the key, at each of the three positions that Base64 knows.
+            forms = [key, *(base64.b64encode(b"x" * shift + key.encode()).decode()[4:-4] for shift in range(3))]
+            self.assertFalse([1 for form in forms if form in text], f"the key of {name} is also somewhere else")
 
     def test_nothing_runs_beside_the_keys(self):
         labels = self.one("Namespace", KEY_NS)["metadata"]["labels"]
@@ -107,20 +122,29 @@ class ChartTest(unittest.TestCase):
     def test_the_policy_guards_both_classes(self):
         policy, binding = (self.one(kind, "tre-storage-classes") for kind in ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"))
         self.assertEqual(binding["spec"], {"policyName": "tre-storage-classes", "validationActions": ["Deny"]})
-        spec = policy["spec"]
-        self.assertEqual(spec["failurePolicy"], "Fail")
-        self.assertEqual(spec["matchConstraints"], {"resourceRules": [
-            {"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE"], "resources": ["persistentvolumeclaims"]}]})
-        self.assertNotIn("matchConditions", spec)
-        for variable in spec["variables"]:
-            self.assertIn("spec.?storageClassName", variable["expression"])
-            self.assertIn('"volume.beta.kubernetes.io/storage-class"', variable["expression"])
         account = self.one("ServiceAccount", "cryptbridge-controller")["metadata"]["name"]
-        self.assertEqual([rule["expression"] for rule in spec["validations"]], [
-            '!("tre-luks" in variables.new) || "tre-luks" in variables.old || request.namespace in ["tre","tre-data","tre-airlock"]',
-            '!("tre-luks-backing" in variables.new) || "tre-luks-backing" in variables.old || '
-            f'request.userInfo.username == "system:serviceaccount:{DRIVER_NS}:{account}"',
-        ])
+
+        def classes(claim):
+            return (f'[string({claim}.spec.?storageClassName.orValue("")), '
+                    f'string({claim}.metadata.?annotations[?"volume.beta.kubernetes.io/storage-class"].orValue(""))]')
+
+        self.assertEqual(policy["spec"], {
+            "failurePolicy": "Fail",
+            "matchConstraints": {"resourceRules": [{
+                "apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE"],
+                "resources": ["persistentvolumeclaims", "persistentvolumeclaims/status"]}]},
+            "variables": [
+                {"name": "new", "expression": classes("object")},
+                {"name": "old", "expression": f'request.operation == "CREATE" ? ["", ""] : {classes("oldObject")}'},
+            ],
+            "validations": [
+                {"expression": '!("tre-luks" in variables.new) || request.namespace in ["tre","tre-data","tre-airlock"]',
+                 "message": "Only claims in the namespaces of the TRE may use the StorageClass tre-luks"},
+                {"expression": f'!("tre-luks-backing" in variables.new) || request.namespace == "{DRIVER_NS}" && '
+                               f'("tre-luks-backing" in variables.old || request.userInfo.username == "system:serviceaccount:{DRIVER_NS}:{account}")',
+                 "message": "Only the encryption driver may use the StorageClass tre-luks-backing, whose volumes are not encrypted"},
+            ],
+        })
 
     def test_the_order_of_a_sync(self):
         # The driver's chart decides about its CRD. Argo CD never deletes a CRD with an Application.
@@ -133,11 +157,11 @@ class ChartTest(unittest.TestCase):
             ("StorageClass", "tre-luks-backing"): -1,
             ("StorageClass", "tre-luks"): 1,
         })
-        # Without the class no volume starts. So it comes after the driver, its CRD and its policies.
-        self.one("CustomResourceDefinition", "cryptvolumes.cryptbridge.csi.local")
-        for manifest in self.all:
-            if manifest["metadata"]["name"] != "tre-luks":
-                self.assertLess(wave(manifest), 1, manifest["metadata"]["name"])
+        driver = {kind: {wave(m) for m in self.all if m["kind"] == kind and m["metadata"]["name"] != "tre-storage-classes"}
+                  for kind in ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding", "CustomResourceDefinition", "Deployment", "DaemonSet")}
+        # In one wave, Argo CD applies a CRD before the workloads and waits until it is established.
+        self.assertEqual(driver, {"ValidatingAdmissionPolicy": {-1}, "ValidatingAdmissionPolicyBinding": {-1},
+                                  "CustomResourceDefinition": {0}, "Deployment": {0}, "DaemonSet": {0}})
 
     def test_the_driver_runs_our_image_by_digest(self):
         for kind, name in (("Deployment", "cryptbridge-controller"), ("DaemonSet", "cryptbridge-node")):
@@ -151,7 +175,11 @@ class ChartTest(unittest.TestCase):
     def test_refusals(self):
         short, few, driver = "a1-b2-c3-d4-e5-f6-g7-h8-i9-j0-k", "abcdefg" * 6, "cryptbridge-csi"
         cases = {
-            "image.digest": [{f"{driver}/image": {}}, {f"{driver}/image/digest": ""}, {f"{driver}/image/digest": "sha256:abc"}],
+            "image must be pinned": [{f"{driver}/image": {}}, {f"{driver}/image/digest": ""}, {f"{driver}/image/digest": "sha256:abc"},
+                                     {f"{driver}/image/repository": "example.org/driver:tag #"}],
+            "sidecars.registrar must be pinned": [{f"{driver}/sidecars/registrar": image} for image in (
+                "", None, "example.org/registrar:v1", f"example.org/registrar:v1 #@{DIGEST}")],
+            "sidecars.more must be pinned": [{f"{driver}/sidecars/more": "example.org/more:v1"}],
             "node.maxVolumes": [{f"{driver}/node": {}}, *({f"{driver}/node/maxVolumes": n} for n in (0, -1, None, 1.5, "many"))],
             "volumeType must": [{"volumeType": ""}, {"volumeType": None}],
             "availabilityZone must": [{"availabilityZone": ""}, {"availabilityZone": None}],
@@ -169,6 +197,23 @@ class ChartTest(unittest.TestCase):
                     self.assertIn(message, result.stderr)
                     for key in (*KEYS.values(), short, few, "PLAINTEXT"):
                         self.assertNotIn(key, result.stderr)
+
+    def test_the_values_file_cannot_undo_the_protection(self):
+        """The SOPS file is a values file, so it could change the driver's chart as well."""
+        annotations = yaml.safe_load((ROOT / "charts/tre-storage/values.yaml").read_text())["cryptbridge-csi"]["storageClass"]["annotations"]
+        changes = {
+            "storageClass": {"enabled": False, "name": "standard", "baseStorageClass": "standard", "reclaimPolicy": "Delete", "fsType": "xfs",
+                             "secretName": "${pvc.name}", "secretNamespace": "tre-data", "allowedTopologies": []},
+            "storageClass/annotations": {"storageclass.kubernetes.io/is-default-class": "true", **dict.fromkeys(annotations, "")},
+        }
+        cases = [(part, f"{part}/{key}", value) for part, values in changes.items() for key, value in values.items()]
+        cases += [("driverName", "driverName", "other.csi.local"), ("unverifiedBackingDrivers", "unverifiedBackingDrivers", ["cinder.csi.openstack.org"]),
+                  ("storageClass", "storageClass/annotations", None)]
+        for part, path, value in cases:
+            with self.subTest(path):
+                result = storage(**{f"cryptbridge-csi/{path}": value})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"cryptbridge-csi.{part.split('/')[0]} must stay", result.stderr)
 
     def test_the_defaults_do_not_render(self):
         self.assertIn("must be", helm("tre-storage", namespace=DRIVER_NS).stderr)
@@ -198,14 +243,35 @@ class PlatformTest(unittest.TestCase):
         rendered = manifests(helm("tre-storage", forwarded | {"keys": KEYS}, namespace=DRIVER_NS))
         self.assertIn("--max-volumes=8", json.dumps(rendered))
 
-    def test_a_missing_limit_does_not_become_the_default_of_the_driver(self):
-        app = application(manifests(helm("apps", {"treStorage": {"maxVolumesPerNode": None}}, [*CLUSTER, *OVERLAYS])))
-        self.assertEqual(yaml.safe_load(spec_source(app)["helm"]["values"])["cryptbridge-csi"]["node"]["maxVolumes"], 0)
+    def refused(self, change, message, files=(*CLUSTER, *OVERLAYS)):
+        """Refused before there is an Application, with nothing of the value in the message."""
+        with self.subTest(change):
+            result = helm("apps", change, files)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(message, result.stderr)
+            self.assertNotIn("PLAINTEXT", result.stderr + result.stdout)
 
     def test_a_key_in_the_wrong_file_is_refused(self):
-        result = helm("apps", {"treStorage": {"keys": {"tre": "PLAINTEXT"}}}, [*CLUSTER, *OVERLAYS])
-        self.assertIn("secrets/tre-storage.yaml", result.stderr)
-        self.assertNotIn("PLAINTEXT", result.stderr + result.stdout)
+        key = {"tre": "PLAINTEXT"}
+        self.refused({"treStorage": {"keys": key}}, "secrets/tre-storage.yaml")
+        for name in ("volumeType", "availabilityZone", "maxVolumesPerNode"):
+            for value in ({"keys": key}, ["PLAINTEXT"], True):
+                self.refused({"treStorage": {name: value}}, f"treStorage.{name}")
+
+    def test_values_of_the_wrong_kind_are_refused(self):
+        self.refused({"treStorage": "PLAINTEXT"}, "treStorage")
+        for enabled in ("false", "true", 1, {"PLAINTEXT": 1}):
+            self.refused({"treStorage": {"enabled": enabled}}, "treStorage.enabled must be true or false")
+        for name in ("volumeType", "availabilityZone"):
+            for value in (None, "", 7, "PLAINTEXT\n"):
+                self.refused({"treStorage": {name: value}}, f"treStorage.{name}")
+        for value in (None, 0, -1, 1.5, 1000, "8", "PLAINTEXT"):
+            self.refused({"treStorage": {"maxVolumesPerNode": value}}, "treStorage.maxVolumesPerNode")
+
+    def test_the_path_of_the_key_file_names_one_directory(self):
+        # Without tre, whose template has the same check.
+        for path in ("clusters/*", "clusters/?", "clusters/[a]", "clusters/{a,b}", "../other", "clusters/../other", "clusters/..", "$x", "a,b", "!a", "a\\b"):
+            self.refused({"tre": {"enabled": False}, "configRepo": {"clusterPath": path}}, "clusterPath must name one directory")
 
     def test_only_the_platform_project_may_deploy_it(self):
         projects = {m["metadata"]["name"]: m["spec"] for m in manifests(helm("argo", {"projects": {
@@ -215,6 +281,20 @@ class PlatformTest(unittest.TestCase):
             destination = {"namespace": namespace, "name": "in-cluster"}
             self.assertIn(destination, projects["platform-admin"]["destinations"])
             self.assertNotIn(destination, projects["workloads"]["destinations"])
+
+    def test_the_project_is_explicit(self):
+        for missing in (None, ""):
+            self.refused({"appProjects": {"platform": missing}}, "appProjects.platform must be set")
+        for other in ("workloads", "default", ""):
+            self.refused({"appProjects": {"tre-storage": other}}, "appProjects.tre-storage must not differ from appProjects.platform")
+        app = application(manifests(helm("apps", {"appProjects": {"platform": "mine", "tre-storage": "mine"}}, [*CLUSTER, *OVERLAYS])))
+        self.assertEqual(app["spec"]["project"], "mine")
+
+    def test_the_example_does_not_switch_the_tre(self):
+        """The class changes in a step of its own, when the driver is verified."""
+        with_storage, without = (next(m for m in manifests(helm("apps", files=files)) if m["metadata"]["name"] == "tre")
+                                 for files in ([*CLUSTER, *OVERLAYS], [*CLUSTER, OVERLAYS[0]]))
+        self.assertEqual(with_storage, without)
 
 
 def spec_source(app):

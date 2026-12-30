@@ -8,14 +8,45 @@ app.kubernetes.io/part-of: tre-storage
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
+{{/* What must stay as values.yaml has it. The SOPS file is a values file too, and could
+otherwise move the keys into another namespace, or drop the protection of the class. */}}
+{{- define "tre-storage.fixed" -}}
+{{- dict
+  "driverName" "cryptbridge.csi.local"
+  "unverifiedBackingDrivers" list
+  "storageClass" (dict
+    "enabled" true
+    "name" "tre-luks"
+    "baseStorageClass" "tre-luks-backing"
+    "fsType" "ext4"
+    "secretName" "${pvc.namespace}"
+    "secretNamespace" "tre-storage-keys"
+    "reclaimPolicy" "Retain"
+    "annotations" (dict
+      "argocd.argoproj.io/sync-options" "Prune=false,Delete=false"
+      "argocd.argoproj.io/sync-wave" "1"))
+  | toJson -}}
+{{- end -}}
+
 {{/* No message has a key in it. */}}
 {{- define "tre-storage.guards" -}}
 {{- if .Values.sops -}}
 {{- fail "SOPS-encrypted values file was not decrypted by helm-secrets before rendering charts/tre-storage!" -}}
 {{- end -}}
 {{- $driver := index .Values "cryptbridge-csi" -}}
-{{- if not (regexMatch "^sha256:[a-f0-9]{64}$" (toString $driver.image.digest)) -}}
-{{- fail "charts/tre-storage: cryptbridge-csi.image.digest must be the sha256:<64-hex> digest of the published image" -}}
+{{- range $name, $value := include "tre-storage.fixed" . | fromJson -}}
+{{- if ne (toJson $value) (toJson (index $driver $name)) -}}
+{{- fail (printf "charts/tre-storage: cryptbridge-csi.%s must stay as charts/tre-storage/values.yaml has it" $name) -}}
+{{- end -}}
+{{- end -}}
+{{- $images := dict "image" (printf "%s@%s" (toString $driver.image.repository) (toString $driver.image.digest)) -}}
+{{- range $name := list "provisioner" "attacher" "resizer" "registrar" "liveness" | concat (keys $driver.sidecars) | uniq -}}
+{{- $_ := set $images (printf "sidecars.%s" $name) (toString (index $driver.sidecars $name)) -}}
+{{- end -}}
+{{- range $name, $image := $images -}}
+{{- if not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[a-f0-9]{64}$" $image) -}}
+{{- fail (printf "charts/tre-storage: cryptbridge-csi.%s must be pinned by its sha256:<64-hex> digest" $name) -}}
+{{- end -}}
 {{- end -}}
 {{- if not (regexMatch "^[1-9][0-9]{0,2}$" (toString $driver.node.maxVolumes)) -}}
 {{- fail "charts/tre-storage: cryptbridge-csi.node.maxVolumes must be set to a whole number from 1 to 999" -}}

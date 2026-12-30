@@ -1,7 +1,10 @@
 {{- $class := (index .Values "cryptbridge-csi").storageClass -}}
 {{- $annotation := "volume.beta.kubernetes.io/storage-class" -}}
-# Kubernetes still takes the class of a claim from the old annotation, and a claim
-# without a class can get one later. So the policy reads both fields, on both requests.
+# Keeps namespace users and mistakes away from the two classes. It is no barrier against
+# somebody who can create PersistentVolumes or change policies.
+# Kubernetes still takes the class of a claim from the old annotation, a claim without a
+# class can get one later, and a write to the status can set the annotation too. So the
+# policy reads both fields, on all of these requests.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -18,25 +21,25 @@ spec:
       - apiGroups: [""]
         apiVersions: [v1]
         operations: [CREATE, UPDATE]
-        resources: [persistentvolumeclaims]
+        resources: [persistentvolumeclaims, persistentvolumeclaims/status]
   variables:
     - name: new
       expression: >-
         [string(object.spec.?storageClassName.orValue("")),
         string(object.metadata.?annotations[?"{{ $annotation }}"].orValue(""))]
-    # A claim that has the class already may change otherwise, for example when it is bound.
+    # Others than the driver change its claims too, for example when they are bound.
     - name: old
       expression: >-
         request.operation == "CREATE" ? ["", ""] : [string(oldObject.spec.?storageClassName.orValue("")),
         string(oldObject.metadata.?annotations[?"{{ $annotation }}"].orValue(""))]
   validations:
     - expression: >-
-        !("{{ $class.name }}" in variables.new) || "{{ $class.name }}" in variables.old ||
-        request.namespace in {{ include "tre-storage.namespaces" . }}
-      message: Only the namespaces of the TRE may use the StorageClass {{ $class.name }}
+        !("{{ $class.name }}" in variables.new) || request.namespace in {{ include "tre-storage.namespaces" . }}
+      message: Only claims in the namespaces of the TRE may use the StorageClass {{ $class.name }}
     - expression: >-
-        !("{{ $class.baseStorageClass }}" in variables.new) || "{{ $class.baseStorageClass }}" in variables.old ||
-        request.userInfo.username == "system:serviceaccount:{{ .Release.Namespace }}:cryptbridge-controller"
+        !("{{ $class.baseStorageClass }}" in variables.new) || request.namespace == "{{ .Release.Namespace }}" &&
+        ("{{ $class.baseStorageClass }}" in variables.old ||
+        request.userInfo.username == "system:serviceaccount:{{ .Release.Namespace }}:cryptbridge-controller")
       message: Only the encryption driver may use the StorageClass {{ $class.baseStorageClass }}, whose volumes are not encrypted
 ---
 apiVersion: admissionregistration.k8s.io/v1

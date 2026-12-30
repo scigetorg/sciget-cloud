@@ -23,7 +23,7 @@ cryptbridge-csi:
     # attachments that the node's other pods use, and stay below the limit of the VM.
     maxVolumes: 0
   # The class for charts/tre. The driver's chart renders it, and templates/ reads the
-  # names from here.
+  # names from here. All of it is fixed, see "tre-storage.fixed" in _helpers.tpl.
   storageClass:
     enabled: true
     name: tre-luks
@@ -31,6 +31,7 @@ cryptbridge-csi:
     # external-provisioner replaces this by the namespace of the claim.
     secretName: ${pvc.namespace}
     secretNamespace: tre-storage-keys
+    fsType: ext4
     reclaimPolicy: Retain
     annotations:
       argocd.argoproj.io/sync-options: Prune=false,Delete=false

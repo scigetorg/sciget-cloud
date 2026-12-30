@@ -14,20 +14,45 @@ sources:
       availabilityZone: {{ .cfg.availabilityZone | toJson }}
       cryptbridge-csi:
         node:
-          maxVolumes: {{ default 0 .cfg.maxVolumesPerNode | toJson }}
+          maxVolumes: {{ int .cfg.maxVolumesPerNode }}
 {{- end }}
 {{- with .Values.treStorage }}
+{{- /* TreCheckTypes and TreCheckText are in tre.yml. No message has a value: it may be a key in the wrong file. */ -}}
+{{- include "TreCheckTypes" (dict "values" $.Values "types" (dict
+  "treStorage" "map" "treStorage.enabled" "bool" "treStorage.volumeType" "string" "treStorage.availabilityZone" "string"
+  "configRepo" "map" "configRepo.clusterPath" "string" "appProjects" "map" "appProjects.platform" "string")) -}}
 {{- if .enabled }}
-{{- /* No message and no Application may have a key that is in the wrong file. */ -}}
 {{- if omit . "enabled" "volumeType" "availabilityZone" "maxVolumesPerNode" -}}
 {{- fail "treStorage: only enabled, volumeType, availabilityZone and maxVolumesPerNode belong here. The keys of the volumes belong in secrets/tre-storage.yaml" -}}
 {{- end -}}
+{{- range $name := list "volumeType" "availabilityZone" -}}
+{{- $value := index $.Values.treStorage $name -}}
+{{- if not $value -}}
+{{- fail (printf "treStorage.%s must be set" $name) -}}
+{{- end -}}
+{{- include "TreCheckText" (dict "path" (printf "treStorage.%s" $name) "value" $value) -}}
+{{- end -}}
+{{- if not (and (has (kindOf .maxVolumesPerNode) (list "float64" "int" "int64")) (regexMatch "^[1-9][0-9]{0,2}$" (toString .maxVolumesPerNode))) -}}
+{{- fail "treStorage.maxVolumesPerNode must be a whole number from 1 to 999, without quotes" -}}
+{{- end -}}
+{{- /* As in tre.yml. A glob could read the keys of another cluster. */ -}}
+{{- $clusterPath := include "clusterPath" $ -}}
+{{- if regexMatch `[*?\[\]{}$,!\\]|(^|/)[.][.](/|$)` $clusterPath -}}
+{{- fail (printf "treStorage: configRepo.clusterPath must name one directory, without any of * ? [ ] { } $ , ! \\ and without .. (got %q)" $clusterPath) -}}
+{{- end -}}
+{{- /* The driver may write every PersistentVolume, so it is never in the project of the workloads. */ -}}
+{{- $projects := default dict $.Values.appProjects -}}
+{{- $project := $projects.platform -}}
+{{- if not $project -}}
+{{- fail "treStorage: appProjects.platform must be set" -}}
+{{- end -}}
+{{- if and (hasKey $projects "tre-storage") (ne (toString (index $projects "tre-storage")) $project) -}}
+{{- fail "treStorage: appProjects.tre-storage must not differ from appProjects.platform" -}}
+{{- end -}}
 {{- $platform := dict "url" (include "platformRepo" $) "branch" (include "platformRev" $) -}}
 {{- $autoSync := eq (include "appAutoSync" (dict "root" $ "name" "tre-storage")) "true" -}}
-{{- /* Never the workloads project: the driver may write every PersistentVolume. */ -}}
-{{- $project := include "appProject" (dict "root" $ "name" "tre-storage" "defaultProject" (($.Values.appProjects).platform | default "default")) -}}
-{{- $ctx := dict "cfg" . "platform" $platform "configUrl" (include "configRepoUrl" $) "configRev" (include "configRepoRev" $) "clusterPath" (include "clusterPath" $) -}}
-{{- /* No pruning at all, because the CRD and the policies of the driver's chart cannot say it themselves. */ -}}
+{{- $ctx := dict "cfg" . "platform" $platform "configUrl" (include "configRepoUrl" $) "configRev" (include "configRepoRev" $) "clusterPath" $clusterPath -}}
+{{- /* No automatic pruning at all, because the driver's chart does not protect all of its objects. */ -}}
 {{- dict "name" "tre-storage" "namespace" "cryptbridge-system" "project" $project "chartOwnsNamespace" true "pruneProtection" true "prune" false "autoSync" $autoSync "extra" (include "TreStorageExtra" $ctx) | include "app" -}}
 {{- end }}
 {{- end }}
