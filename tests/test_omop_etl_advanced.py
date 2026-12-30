@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STAGE_SCRIPT = ROOT / "scripts/omop/stage_csiro_synthea.py"
 ADV_WORKSHOP = ROOT / "examples/omop-vre/workshop-etl-advanced"
 ETL_ASSETS_TEMPLATE = ROOT / "charts/omop/templates/etl-assets-job.yaml"
-DBT_IMAGE = "ghcr.io/neurodesk/dbt:1.12.8"
+DBT_IMAGE = "ghcr.io/neurodesk/dbt:1.12.8@sha256:b14676a94d85f7a2035adb12eede89bda3a552c599fc0b6f14b47db62cb48e77"
 
 
 def _load_stage_module():
@@ -296,6 +296,53 @@ class StageCsiroSyntheaTests(unittest.TestCase):
         sym_lock.symlink_to(real_lock)
         with self.assertRaisesRegex(ValueError, "Refusing symlink component"):
             self.mod.load_checksums_file(sym_lock)
+
+        # Unnormalized /symlink/../target traversal must be rejected before normalization.
+        dotdot_via_symlink = Path(f"{sym_ancestor}/../target_out")
+        with self.assertRaisesRegex(ValueError, "Refusing parent-traversal"):
+            self.mod.assert_no_symlink_ancestors(dotdot_via_symlink)
+        with self.assertRaisesRegex(ValueError, "Refusing parent-traversal"):
+            self.mod.sample_csiro_dataset(clean_src, dotdot_via_symlink, sample_size=2)
+
+    def test_overwrite_failure_rolls_back_completely(self):
+        src_v1 = self.root / "src_v1"
+        _write_synthetic_csiro_source(src_v1)
+        out = self.root / "out_rollback"
+        self.mod.sample_csiro_dataset(src_v1, out, sample_size=1)
+
+        # Capture exact pre-update snapshot of every file in out.
+        before = {
+            str(p.relative_to(out)): p.read_bytes()
+            for p in sorted(out.rglob("*"))
+            if p.is_file()
+        }
+
+        # Prepare a v2 source (2 patients + extra optional payer_transitions.csv) and inject
+        # a failure when os.replace reaches manifest.json (after CSVs & ATTRIBUTION.md replaced).
+        src_v2 = self.root / "src_v2"
+        _write_synthetic_csiro_source(src_v2, include_payer_transitions=True)
+        real_replace = os.replace
+
+        def failing_replace(src, dst):
+            if Path(dst).name == "manifest.json":
+                raise OSError("simulated disk full during manifest.json replace")
+            return real_replace(src, dst)
+
+        tables_v2 = list(self.mod.CORE_TABLES) + ["payer_transitions.csv"]
+        with mock.patch.object(os, "replace", side_effect=failing_replace):
+            with self.assertRaisesRegex(OSError, "simulated disk full"):
+                self.mod.sample_csiro_dataset(src_v2, out, sample_size=2, tables=tables_v2, overwrite=True)
+
+        # Every pre-existing file must match v1 byte-for-byte, and newly added payer_transitions.csv
+        # must have been removed by rollback, with zero leftover backup/staging dirs.
+        after = {
+            str(p.relative_to(out)): p.read_bytes()
+            for p in sorted(out.rglob("*"))
+            if p.is_file()
+        }
+        self.assertEqual(after, before)
+        self.assertFalse((out / "csv/payer_transitions.csv").exists())
+        self.assertEqual(list(self.root.glob(".out_rollback-*")), [])
 
     def test_remote_download_security_caps_and_mocked_http_errors(self):
         with self.assertRaisesRegex(ValueError, "non-HTTPS"):

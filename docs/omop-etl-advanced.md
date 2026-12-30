@@ -201,32 +201,58 @@ python3 scripts/omop/stage_csiro_synthea.py \
   row counts. Refuses symlinks at any ancestor or descendant path and writes
   downloads via exclusive `0600` temporary files.
 
-### Step 4 — Gapless atomic publish to shared NFS
+### Step 4 — Gapless atomic publish to shared NFS (with rollback)
 
 Publish `$WORK_DIR/csiro-qld-1000` into
 `omop-shared-nfs-data:/export/etl-source/csiro-qld-1000` using a sibling
-staging directory and single-syscall per-file `mv -f` replacements inside the
-preserved target directory inode (`manifest.json` last). This preserves both
-`/export/etl-source` and `/export/etl-source/csiro-qld-1000` inodes (preventing
-NFSv4 `ESTALE`), leaves zero gap where the directory is missing, enforces
-`0:0` / `a+rX,go-w`, and verifies zero symlinks:
+staging directory, a pre-swap backup copy, and single-syscall per-file `mv -f`
+replacements inside the preserved target directory inode (`manifest.json` last).
+This preserves both `/export/etl-source` and `/export/etl-source/csiro-qld-1000`
+inodes (preventing NFSv4 `ESTALE`), leaves zero gap where the directory is
+missing, enforces `0:0` / `a+rX,go-w`, verifies zero symlinks, and restores
+the prior bundle automatically if any copy/move fails mid-swap:
 
 ```sh
+set -euo pipefail
+TARGET=/export/etl-source/csiro-qld-1000
+NEW=/export/etl-source/.csiro-qld-1000.new
+BACKUP=/export/etl-source/.csiro-qld-1000.backup
+
 test -z "$(find "$WORK_DIR/csiro-qld-1000" -type l)"
-rm -rf /export/etl-source/.csiro-qld-1000.new
-rsync -a --no-links "$WORK_DIR/csiro-qld-1000/" /export/etl-source/.csiro-qld-1000.new/
-chown -R 0:0 /export/etl-source/.csiro-qld-1000.new
-chmod -R a+rX,go-w /export/etl-source/.csiro-qld-1000.new
-mkdir -p /export/etl-source/csiro-qld-1000/csv
-chown 0:0 /export/etl-source/csiro-qld-1000 /export/etl-source/csiro-qld-1000/csv
-chmod 0755 /export/etl-source/csiro-qld-1000 /export/etl-source/csiro-qld-1000/csv
-for f in /export/etl-source/.csiro-qld-1000.new/csv/*.csv; do
-  mv -f "$f" /export/etl-source/csiro-qld-1000/csv/
+rm -rf "$NEW" "$BACKUP"
+rsync -a --no-links "$WORK_DIR/csiro-qld-1000/" "$NEW/"
+chown -R 0:0 "$NEW"
+chmod -R a+rX,go-w "$NEW"
+mkdir -p "$TARGET/csv"
+cp -a "$TARGET" "$BACKUP"
+
+rollback() {
+  echo "Swap failed; restoring previous dataset from $BACKUP" >&2
+  for f in "$BACKUP"/csv/*.csv; do
+    [ -f "$f" ] && mv -f "$f" "$TARGET/csv/"
+  done
+  [ -f "$BACKUP/ATTRIBUTION.md" ] && mv -f "$BACKUP/ATTRIBUTION.md" "$TARGET/ATTRIBUTION.md"
+  [ -f "$BACKUP/manifest.json" ] && mv -f "$BACKUP/manifest.json" "$TARGET/manifest.json"
+  rm -rf "$NEW" "$BACKUP"
+}
+trap rollback ERR
+
+chown 0:0 "$TARGET" "$TARGET/csv"
+chmod 0755 "$TARGET" "$TARGET/csv"
+for f in "$NEW"/csv/*.csv; do
+  mv -f "$f" "$TARGET/csv/"
 done
-mv -f /export/etl-source/.csiro-qld-1000.new/ATTRIBUTION.md /export/etl-source/csiro-qld-1000/ATTRIBUTION.md
-mv -f /export/etl-source/.csiro-qld-1000.new/manifest.json /export/etl-source/csiro-qld-1000/manifest.json
-rm -rf /export/etl-source/.csiro-qld-1000.new
+mv -f "$NEW/ATTRIBUTION.md" "$TARGET/ATTRIBUTION.md"
+mv -f "$NEW/manifest.json" "$TARGET/manifest.json"
+trap - ERR
+rm -rf "$NEW" "$BACKUP"
 ```
+
+If an operator session is killed mid-swap before the `ERR` trap runs, recover
+by moving all files from `/export/etl-source/.csiro-qld-1000.backup/` back into
+`/export/etl-source/csiro-qld-1000/` (replacing `manifest.json` last), removing
+`.csiro-qld-1000.new` and `.csiro-qld-1000.backup`, and verifying every SHA-256
+entry in `manifest.json` against the files on disk.
 
 ---
 

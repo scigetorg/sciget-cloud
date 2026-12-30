@@ -273,10 +273,22 @@ def _open_https(url: str, accept: str | None = None, timeout: float = 60.0):
 
 
 def assert_no_symlink_ancestors(path: Path) -> None:
-    """Refuse symlinks at path or any of its ancestor directory components."""
-    raw = Path(os.path.abspath(os.fspath(path)))
-    current = Path(raw.anchor)
-    for part in raw.parts[1:]:
+    """Refuse '..' traversal segments and symlinks at any raw path component."""
+    raw_str = os.fspath(path)
+    raw_parts = Path(raw_str).parts
+    if ".." in raw_parts:
+        raise ValueError(f"Refusing parent-traversal '..' segment in path: {path}")
+    if not os.path.isabs(raw_str):
+        cwd_parts = Path(os.getcwd()).parts
+        if ".." in cwd_parts:
+            raise ValueError(f"Refusing parent-traversal '..' in working directory: {os.getcwd()}")
+        full_parts = cwd_parts + tuple(p for p in raw_parts if p not in ("", "."))
+    else:
+        full_parts = tuple(p for p in raw_parts if p not in ("", "."))
+    current = Path(full_parts[0])
+    if current.is_symlink():
+        raise ValueError(f"Refusing symlink component in path {path}: {current}")
+    for part in full_parts[1:]:
         current = current / part
         if current.is_symlink():
             raise ValueError(f"Refusing symlink component in path {path}: {current}")
@@ -934,22 +946,11 @@ def sample_csiro_dataset(
         for p in list(staged_csv.iterdir()) + [attr_path, manifest_path]:
             os.chmod(p, file_mode)
 
-        # Gapless atomic publish into output_dir: when updating an existing
-        # directory, replace each file in place via single-syscall os.replace
-        # (manifest.json last) so readers never observe a missing directory.
+        # Transactional gapless publish into output_dir: when updating an existing
+        # directory, back up each pre-existing file before replacing it in place
+        # (manifest.json last) and roll back completely if any step fails.
         if output_dir.exists():
-            target_csv = output_dir / "csv"
-            target_csv.mkdir(mode=0o755, exist_ok=True)
-            new_csv_names = {p.name for p in staged_csv.iterdir()}
-            for p in sorted(staged_csv.iterdir()):
-                os.replace(p, target_csv / p.name)
-            for existing in list(target_csv.iterdir()):
-                if existing.name not in new_csv_names and not existing.is_symlink():
-                    existing.unlink()
-            os.replace(attr_path, output_dir / "ATTRIBUTION.md")
-            os.replace(manifest_path, output_dir / "manifest.json")
-            os.chmod(target_csv, 0o755)
-            os.chmod(output_dir, 0o755)
+            _overwrite_directory_with_rollback(staging_dir, output_dir)
             shutil.rmtree(staging_dir, ignore_errors=True)
         else:
             os.replace(staging_dir, output_dir)
@@ -967,20 +968,100 @@ def sample_csiro_dataset(
             shutil.rmtree(staging_dir, ignore_errors=True)
 
 
+def _overwrite_directory_with_rollback(staging_dir: Path, output_dir: Path) -> None:
+    """Replace staged bundle files inside output_dir with full rollback on error."""
+    staged_csv = staging_dir / "csv"
+    target_csv = output_dir / "csv"
+    created_target_csv = not target_csv.exists()
+    target_csv.mkdir(mode=0o755, exist_ok=True)
+
+    backup_dir = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}-backup-", dir=output_dir.parent))
+    backup_csv = backup_dir / "csv"
+    backup_csv.mkdir(mode=0o700)
+
+    replaced: list[tuple[Path, Path]] = []
+    added: list[Path] = []
+    removed: list[tuple[Path, Path]] = []
+
+    new_csv_files = sorted(staged_csv.iterdir())
+    new_csv_names = {p.name for p in new_csv_files}
+    plan: list[tuple[Path, Path, Path]] = [
+        (src, target_csv / src.name, backup_csv / src.name) for src in new_csv_files
+    ]
+    plan.append((staging_dir / "ATTRIBUTION.md", output_dir / "ATTRIBUTION.md", backup_dir / "ATTRIBUTION.md"))
+    plan.append((staging_dir / "manifest.json", output_dir / "manifest.json", backup_dir / "manifest.json"))
+
+    try:
+        for src, dst, bkp in plan:
+            existed = dst.exists()
+            if existed:
+                shutil.copy2(src=dst, dst=bkp)
+            os.replace(src, dst)
+            if existed:
+                replaced.append((dst, bkp))
+            else:
+                added.append(dst)
+
+        for existing in sorted(target_csv.iterdir()):
+            if existing.name not in new_csv_names and not existing.is_symlink():
+                bkp_stale = backup_csv / f".stale-{existing.name}"
+                os.replace(existing, bkp_stale)
+                removed.append((existing, bkp_stale))
+
+        os.chmod(target_csv, 0o755)
+        os.chmod(output_dir, 0o755)
+    except Exception:
+        for dst, bkp in reversed(replaced):
+            try:
+                os.replace(bkp, dst)
+            except OSError:
+                pass
+        for dst in reversed(added):
+            try:
+                dst.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for orig, bkp_stale in reversed(removed):
+            try:
+                os.replace(bkp_stale, orig)
+            except OSError:
+                pass
+        if created_target_csv:
+            try:
+                target_csv.rmdir()
+            except OSError:
+                pass
+        raise
+    finally:
+        for root_p, _, files in os.walk(backup_dir):
+            try:
+                os.chmod(root_p, 0o700)
+            except OSError:
+                pass
+            for fn in files:
+                try:
+                    os.chmod(Path(root_p) / fn, stat.S_IWUSR | stat.S_IRUSR)
+                except OSError:
+                    pass
+        shutil.rmtree(backup_dir, ignore_errors=True)
+
+
 def atomic_staging_instructions(staged_dir: Path, nfs_target: str = "/export/etl-source/csiro-qld-1000") -> str:
     parent = str(Path(nfs_target).parent)
     name = Path(nfs_target).name
     return (
-        "\nGapless shared-NFS staging instructions (preserves directory inodes, 0:0, a+rX,go-w, no symlinks):\n"
+        "\nGapless shared-NFS staging instructions (preserves directory inodes, 0:0, a+rX,go-w, no symlinks, with rollback backup):\n"
         f"  1. Confirm zero symlinks:   test -z \"$(find {staged_dir} -type l)\"\n"
-        f"  2. Copy to sibling dir:     rsync -a --no-links {staged_dir}/ {parent}/.{name}.new/\n"
+        f"  2. Copy to sibling dir:     rm -rf {parent}/.{name}.new && rsync -a --no-links {staged_dir}/ {parent}/.{name}.new/\n"
         f"  3. Fix ownership & perms:   chown -R 0:0 {parent}/.{name}.new && chmod -R a+rX,go-w {parent}/.{name}.new\n"
-        f"  4. In-place file swap:      mkdir -p {nfs_target}/csv && chown 0:0 {nfs_target} {nfs_target}/csv && \\\n"
-        f"                              chmod 0755 {nfs_target} {nfs_target}/csv && \\\n"
+        f"  4. Backup & swap in place:  mkdir -p {nfs_target}/csv && rm -rf {parent}/.{name}.backup && \\\n"
+        f"                              cp -a {nfs_target} {parent}/.{name}.backup && \\\n"
+        f"                              chown 0:0 {nfs_target} {nfs_target}/csv && chmod 0755 {nfs_target} {nfs_target}/csv && \\\n"
         f"                              for f in {parent}/.{name}.new/csv/*.csv; do mv -f \"$f\" {nfs_target}/csv/; done && \\\n"
         f"                              mv -f {parent}/.{name}.new/ATTRIBUTION.md {nfs_target}/ATTRIBUTION.md && \\\n"
         f"                              mv -f {parent}/.{name}.new/manifest.json {nfs_target}/manifest.json && \\\n"
-        f"                              rm -rf {parent}/.{name}.new\n"
+        f"                              rm -rf {parent}/.{name}.new {parent}/.{name}.backup\n"
+        f"  (If step 4 is interrupted, restore {parent}/.{name}.backup files back into {nfs_target} and verify manifest.json SHA-256s.)\n"
     )
 
 
