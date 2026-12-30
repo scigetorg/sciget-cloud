@@ -296,7 +296,14 @@
 {{- end -}}
 {{- $profileAllowedKeys := list "displayName" "description" "limits" "guarantees" "nodeSelector" "tolerations" "startTimeout" "httpTimeout" "allowedGroups" -}}
 {{- $profileAccess := dict -}}
-{{- range $profileName, $profile := $profiles -}}
+{{- $seenProfileDisplays := dict -}}
+{{- $seenProfileSlugs := dict -}}
+{{- $profileLowerKeys := dict -}}
+{{- range $pn, $_ := $profiles -}}
+{{- $_ := set $profileLowerKeys (lower $pn) $pn -}}
+{{- end -}}
+{{- range $profileName := keys $profiles | sortAlpha -}}
+{{- $profile := index $profiles $profileName -}}
 {{- if not (kindIs "map" $profile) -}}
 {{- fail (printf "resources.profiles.%s must be a mapping" $profileName) -}}
 {{- end -}}
@@ -304,6 +311,31 @@
 {{- if not (has $pk $profileAllowedKeys) -}}
 {{- fail (printf "resources.profiles.%s contains unrecognized key %q" $profileName $pk) -}}
 {{- end -}}
+{{- end -}}
+{{- $pDefaultDisplay := printf "%s Environment" (title $profileName) -}}
+{{- if eq $profileName "small" -}}
+{{- $pDefaultDisplay = "Default Environment" -}}
+{{- end -}}
+{{- $pDisplayName := default $pDefaultDisplay (get $profile "displayName") -}}
+{{- if not (kindIs "string" $pDisplayName) -}}
+{{- fail (printf "resources.profiles.%s.displayName must be a string" $profileName) -}}
+{{- end -}}
+{{- $pDisplayTrim := trim $pDisplayName -}}
+{{- if not $pDisplayTrim -}}
+{{- fail (printf "resources.profiles.%s.displayName must not be empty" $profileName) -}}
+{{- end -}}
+{{- $pDisplayKey := lower $pDisplayTrim -}}
+{{- if hasKey $seenProfileDisplays $pDisplayKey -}}
+{{- fail (printf "resources.profiles.%s displayName %q collides with profile %q" $profileName $pDisplayTrim (get $seenProfileDisplays $pDisplayKey)) -}}
+{{- end -}}
+{{- $_ := set $seenProfileDisplays $pDisplayKey $profileName -}}
+{{- $pNormSlug := regexReplaceAll "[^a-z0-9]+" $pDisplayKey "-" | trimAll "-" -}}
+{{- if hasKey $seenProfileSlugs $pNormSlug -}}
+{{- fail (printf "resources.profiles.%s normalized slug %q collides with profile %q" $profileName $pNormSlug (get $seenProfileSlugs $pNormSlug)) -}}
+{{- end -}}
+{{- $_ := set $seenProfileSlugs $pNormSlug $profileName -}}
+{{- if and (hasKey $profileLowerKeys $pNormSlug) (ne (get $profileLowerKeys $pNormSlug) $profileName) -}}
+{{- fail (printf "resources.profiles.%s normalized slug %q collides with profile key %q" $profileName $pNormSlug (get $profileLowerKeys $pNormSlug)) -}}
 {{- end -}}
 {{- if hasKey $profile "allowedGroups" -}}
 {{- $rawGroups := get $profile "allowedGroups" -}}
@@ -317,12 +349,7 @@
 {{- end -}}
 {{- $cleanGroups = append $cleanGroups (trim $g) -}}
 {{- end -}}
-{{- $pDefaultDisplay := printf "%s Environment" (title $profileName) -}}
-{{- if eq $profileName "small" -}}
-{{- $pDefaultDisplay = "Default Environment" -}}
-{{- end -}}
-{{- $pDisplayName := default $pDefaultDisplay (get $profile "displayName") -}}
-{{- $_ := set $profileAccess $profileName (dict "displayName" $pDisplayName "allowedGroups" $cleanGroups) -}}
+{{- $_ := set $profileAccess $profileName (dict "displayName" $pDisplayTrim "allowedGroups" $cleanGroups) -}}
 {{- end -}}
 {{- end -}}
 {{- $defaultProfileName := "" -}}

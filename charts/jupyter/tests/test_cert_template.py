@@ -190,8 +190,11 @@ class JupyterCertTemplateTest(unittest.TestCase):
         cert = next(d for d in yaml.safe_load_all(stdout_ok) if d and d["kind"] == "Certificate")
         self.assertEqual(cert["spec"]["dnsNames"], ["*.example.org"])
 
-        # Invalid DNS hostnames fail closed
+        # Invalid DNS hostnames (including whitespace-padded hosts) fail closed
         for bad_host in (
+            " hub.example.org",
+            "hub.example.org ",
+            " https://hub.example.org ",
             "https://hub.example.org",
             "hub..example.org",
             "bad host.example.org",
@@ -214,6 +217,36 @@ class JupyterCertTemplateTest(unittest.TestCase):
                 )
                 self.assertNotEqual(rc, 0, f"Expected failure for invalid DNS host {bad_host!r}")
                 self.assertIn("invalid TLS DNS hostname", stderr)
+
+        # Whitespace-padded domain fails closed
+        rc_dom, _, stderr_dom = _render_cert(
+            values={
+                "domain": " hub.example.org ",
+                "jupyterhub": {
+                    "ingress": {"enabled": True, "tls": [{"secretName": "jupyter-tls"}]}
+                },
+            }
+        )
+        self.assertNotEqual(rc_dom, 0)
+        self.assertIn("invalid TLS DNS hostname", stderr_dom)
+
+        # Malformed host in a secondary tls[1] entry fails closed (all tls entries validated!)
+        rc_t1, _, stderr_t1 = _render_cert(
+            values={
+                "domain": "hub.example.org",
+                "jupyterhub": {
+                    "ingress": {
+                        "enabled": True,
+                        "tls": [
+                            {"secretName": "jupyter-tls", "hosts": ["hub.example.org"]},
+                            {"secretName": "extra-tls", "hosts": ["https://bad-second.example.org"]},
+                        ],
+                    }
+                },
+            }
+        )
+        self.assertNotEqual(rc_t1, 0)
+        self.assertIn("tls[1].hosts[0]", stderr_t1)
 
     def test_malformed_tls_fails_closed(self):
         malformed_cases = [

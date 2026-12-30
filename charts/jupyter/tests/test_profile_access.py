@@ -340,6 +340,118 @@ class ProfileAccessTest(unittest.TestCase):
         with self.assertRaises(profile_access.ProfileAccessDenied):
             asyncio.run(pod_hook(bob, sidecar_cpu_overflow))
 
+    def test_exact_display_name_match_precedes_slug_lookup_and_helm_rejects_collisions(self):
+        # P1-4: Restricted `large` named "GPU" alongside unrestricted `gpu` named "Shared GPU"
+        # must NOT collide in policy matching!
+        profiles_p14 = [
+            {
+                "display_name": "GPU",
+                "kubespawner_override": {"extra_resource_limits": {"cpu": 8, "nvidia.com/gpu": 1}},
+            },
+            {
+                "display_name": "Shared GPU",
+                "kubespawner_override": {"extra_resource_limits": {"cpu": 4}},
+            },
+        ]
+        policies_p14 = {
+            "large": {"displayName": "GPU", "allowedGroups": ["vip-gpu"]},
+            "gpu": {"displayName": "Shared GPU", "allowedGroups": ["shared-gpu"]},
+        }
+        c = make_config(profiles=profiles_p14)
+        profile_access.install(c, lambda k, d=None: policies_p14 if k == "custom.profileAccess" else d)
+
+        # User in shared-gpu sees ONLY "Shared GPU" (never accidentally matches "GPU" via key "gpu"!)
+        shared_list = asyncio.run(c.KubeSpawner.profile_list(make_spawner("s1", groups=["shared-gpu"])))
+        self.assertEqual([p["display_name"] for p in shared_list], ["Shared GPU"])
+        with self.assertRaises(profile_access.ProfileAccessDenied):
+            asyncio.run(
+                c.Spawner.pre_spawn_hook(
+                    make_spawner("s1", groups=["shared-gpu"], user_options={"profile": "GPU"})
+                )
+            )
+
+        # User in vip-gpu sees ONLY "GPU"
+        vip_list = asyncio.run(c.KubeSpawner.profile_list(make_spawner("v1", groups=["vip-gpu"])))
+        self.assertEqual([p["display_name"] for p in vip_list], ["GPU"])
+
+        # Helm template rejects colliding normalized slugs / displayNames across profiles
+        for bad_profiles, expected_err in (
+            (
+                {
+                    "large": {"displayName": "GPU", "allowedGroups": ["vip"], "limits": {"cpu": 8}},
+                    "gpu": {"displayName": "Shared GPU", "limits": {"cpu": 4}},
+                },
+                "collides with profile key",
+            ),
+            (
+                {
+                    "alpha": {"displayName": "Same Name", "limits": {"cpu": 4}},
+                    "beta": {"displayName": "same name", "limits": {"cpu": 8}},
+                },
+                "collides with profile",
+            ),
+            (
+                {
+                    "alpha": {"displayName": "GPU-Node", "limits": {"cpu": 4}},
+                    "beta": {"displayName": "GPU Node", "limits": {"cpu": 8}},
+                },
+                "normalized slug",
+            ),
+        ):
+            with self.subTest(bad_profiles=bad_profiles):
+                bad_yaml = yaml.safe_dump(
+                    {"global": {"domain": "hub.example.org"}, "resources": {"profiles": bad_profiles}}
+                )
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml") as tf:
+                    tf.write(bad_yaml)
+                    tf.flush()
+                    proc = subprocess.run(
+                        ["helm", "template", "apps", str(ROOT / "charts/apps"), "-n", "argo", "-f", tf.name],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(expected_err, proc.stderr)
+
+    def test_kep753_sidecar_plus_ordinary_init_container_effective_envelope(self):
+        # P2-3: 500m sidecar BEFORE 1-CPU ordinary initContainer = 1.5 CPU effective peak -> FAILS 1-CPU envelope!
+        tiny_profiles = [
+            {
+                "display_name": "Tiny Environment",
+                "kubespawner_override": {
+                    "extra_resource_limits": {"cpu": 1, "memory": "2G"},
+                    "extra_resource_guarantees": {"cpu": 1, "memory": "2G"},
+                },
+            },
+            PROFILES[1],
+        ]
+        c = make_config(profiles=tiny_profiles)
+        profile_access.install(c, lambda k, d=None: POLICIES if k == "custom.profileAccess" else d)
+        bob = make_spawner("bob", groups=["students"], user_options={"profile": "tiny-environment"})
+        asyncio.run(c.Spawner.pre_spawn_hook(bob))
+
+        # Sidecar (500m) starts FIRST, then ordinary initContainer (1 CPU) runs concurrently -> 1.5 CPU > 1 CPU!
+        bad_init_peak_pod = make_pod(
+            containers=[{"name": "notebook", "limits": {"cpu": "500m", "memory": "1G"}}],
+            init_containers=[
+                {"name": "sidecar", "restartPolicy": "Always", "limits": {"cpu": "500m", "memory": "512Mi"}},
+                {"name": "setup-init", "limits": {"cpu": "1", "memory": "1G"}},
+            ],
+        )
+        with self.assertRaises(profile_access.ProfileAccessDenied):
+            asyncio.run(c.KubeSpawner.modify_pod_hook(bob, bad_init_peak_pod))
+
+        # Ordinary initContainer (1 CPU) runs BEFORE sidecar starts (500m) + notebook (500m) -> peaks at 1.0 CPU <= 1 CPU!
+        ok_ordered_pod = make_pod(
+            containers=[{"name": "notebook", "limits": {"cpu": "500m", "memory": "1G"}}],
+            init_containers=[
+                {"name": "setup-init", "limits": {"cpu": "1", "memory": "1G"}},
+                {"name": "sidecar", "restartPolicy": "Always", "limits": {"cpu": "500m", "memory": "512Mi"}},
+            ],
+        )
+        self.assertIs(asyncio.run(c.KubeSpawner.modify_pod_hook(bob, ok_ordered_pod)), ok_ordered_pod)
+
     def test_helm_apps_restricted_baseline_never_leaks_and_null_allowed_groups_rejected(self):
         # 1) Mixed restricted + unrestricted: extraResource picks unrestricted small, no slug override
         mixed_yaml = yaml.safe_dump(

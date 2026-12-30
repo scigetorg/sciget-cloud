@@ -257,19 +257,44 @@ def _profile_identifiers(profile: dict, policies: dict[str, dict] | None = None)
         if slugified:
             ids.add(slugified)
     if policies and isinstance(display, str) and display.strip():
+        # Prefer exact display_name match first; only match by slugified key when policy has no displayName.
+        matched_exact = False
         for policy_key, policy in policies.items():
-            if (
-                (policy["display_name"] and policy["display_name"] == display.strip())
-                or _slugify(display) == policy_key.lower()
-            ):
+            if policy["display_name"] and policy["display_name"] == display.strip():
                 ids.add(policy_key)
                 ids.add(policy_key.lower())
+                matched_exact = True
+        if not matched_exact:
+            for policy_key, policy in policies.items():
+                if not policy["display_name"] and _slugify(display) == policy_key.lower():
+                    ids.add(policy_key)
+                    ids.add(policy_key.lower())
     return ids
+
+
+def _match_profile(requested_profile: str, profiles: list[dict], policies: dict[str, dict]) -> dict | None:
+    """Resolve *requested_profile* preferring exact display_name before slug/key lookup."""
+    req_lower = requested_profile.lower()
+    for profile in profiles:
+        display = str(profile.get("display_name") or "").strip()
+        if display and (display == requested_profile or display.lower() == req_lower):
+            return profile
+    for profile in profiles:
+        slug = str(profile.get("slug") or "").strip()
+        if slug and (slug == requested_profile or slug.lower() == req_lower):
+            return profile
+    for profile in profiles:
+        ids = _profile_identifiers(profile, policies)
+        if requested_profile in ids or req_lower in ids:
+            return profile
+    return None
 
 
 def _policy_for_profile(profile: dict, policies: dict[str, dict]) -> frozenset[str] | None:
     """Return allowed_groups frozenset if restricted, or None if unrestricted.
 
+    Exact ``display_name`` match ALWAYS precedes slug/key lookup so a restricted
+    profile with a custom displayName cannot collide with another profile's key.
     Explicitly ``null`` or non-list ``allowedGroups`` / ``allowed_groups`` on a
     profile raises ``ValueError`` (fail-closed).
     """
@@ -278,15 +303,25 @@ def _policy_for_profile(profile: dict, policies: dict[str, dict]) -> frozenset[s
         if key in profile:
             return _validate_group_list(profile[key], label)
 
-    slug = str(profile.get("slug") or "").strip()
     display = str(profile.get("display_name") or "").strip()
-    if slug and slug in policies:
-        return policies[slug]["allowed_groups"]
+    slug = str(profile.get("slug") or "").strip()
+
+    # 1. Exact display_name match FIRST (P1-4).
     if display:
         for policy in policies.values():
             if policy["display_name"] and policy["display_name"] == display:
                 return policy["allowed_groups"]
-            if _slugify(display) == policy["slug"].lower():
+
+    # 2. Explicit slug match.
+    if slug and slug in policies:
+        return policies[slug]["allowed_groups"]
+
+    # 3. Fallback: slugified display_name matches policy key ONLY when that
+    # policy has no distinct display_name set.
+    if display:
+        slugified = _slugify(display)
+        for policy in policies.values():
+            if not policy["display_name"] and slugified == policy["slug"].lower():
                 return policy["allowed_groups"]
     return None
 
@@ -423,11 +458,9 @@ def _select_authorized_profile(
     if not authorized_profiles:
         return None
     if requested_profile is not None:
-        req_lower = requested_profile.lower()
-        for profile in authorized_profiles:
-            ids = _profile_identifiers(profile, policies)
-            if requested_profile in ids or req_lower in ids:
-                return profile
+        matched = _match_profile(requested_profile, authorized_profiles, policies)
+        if matched is not None:
+            return matched
     for profile in authorized_profiles:
         if profile.get("default"):
             return profile
@@ -454,12 +487,7 @@ async def validate_spawn_request(spawner, raw_profiles, policies: dict[str, dict
 
     if requested_profile is not None:
         req_lower = requested_profile.lower()
-        matched_profile = None
-        for profile in all_profiles:
-            ids = _profile_identifiers(profile, policies)
-            if requested_profile in ids or req_lower in ids:
-                matched_profile = profile
-                break
+        matched_profile = _match_profile(requested_profile, all_profiles, policies)
 
         if matched_profile is not None:
             allowed = _policy_for_profile(matched_profile, policies)
@@ -571,10 +599,26 @@ async def validate_pod_resources(spawner, pod, raw_profiles, policies: dict[str,
     regular_containers = _pod_containers(pod, "containers", "containers")
     init_containers = _pod_containers(pod, "init_containers", "initContainers")
 
+    def _assert_totals(gpus_map: dict[str, float], cpu_tot: float, mem_tot: float, label: str) -> None:
+        for k, qty in gpus_map.items():
+            allowed_qty = envelope["gpus"].get(k, 0.0)
+            if qty > allowed_qty:
+                raise ProfileAccessDenied(
+                    f"{label} GPU request {k}={qty:g} exceeds allowed {allowed_qty:g}."
+                )
+        if envelope["cpu"] is not None and cpu_tot > envelope["cpu"] + 1e-9:
+            raise ProfileAccessDenied(
+                f"{label} CPU ({cpu_tot:g}) exceeds allowed profile CPU limit ({envelope['cpu']:g})."
+            )
+        if envelope["memory"] is not None and mem_tot > envelope["memory"] + 1e-6:
+            raise ProfileAccessDenied(
+                f"{label} memory exceeds allowed profile memory limit."
+            )
+
     for field in ("limits", "requests"):
-        total_gpus: dict[str, float] = {}
-        total_cpu = 0.0
-        total_mem = 0.0
+        reg_gpus: dict[str, float] = {}
+        reg_cpu = 0.0
+        reg_mem = 0.0
 
         for idx, ct in enumerate(regular_containers):
             ct_name = (
@@ -586,9 +630,17 @@ async def validate_pod_resources(spawner, pod, raw_profiles, policies: dict[str,
                 context=f"container {ct_name!r} {field}",
             )
             for k, qty in gpus.items():
-                total_gpus[k] = total_gpus.get(k, 0.0) + qty
-            total_cpu += cpu_v
-            total_mem += mem_v
+                reg_gpus[k] = reg_gpus.get(k, 0.0) + qty
+            reg_cpu += cpu_v
+            reg_mem += mem_v
+
+        # P2-3 (KEP-753): Walk initContainers in order tracking preceding native
+        # sidecars (restartPolicy == "Always"). Each ordinary initContainer[i]
+        # runs concurrently with all preceding sidecars, and steady-state runs
+        # all regular containers concurrently with all native sidecars.
+        sidecar_gpus: dict[str, float] = {}
+        sidecar_cpu = 0.0
+        sidecar_mem = 0.0
 
         for idx, ict in enumerate(init_containers):
             ict_name = (
@@ -599,9 +651,6 @@ async def validate_pod_resources(spawner, pod, raw_profiles, policies: dict[str,
                 envelope,
                 context=f"initContainer {ict_name!r} {field}",
             )
-            # P2-2: Native Kubernetes sidecars (KEP-753: initContainers with
-            # restartPolicy == "Always") run concurrently with regular containers
-            # and therefore count toward aggregate pod resource limits/requests.
             restart_policy = (
                 (ict.get("restartPolicy") or ict.get("restart_policy"))
                 if isinstance(ict, dict)
@@ -609,24 +658,35 @@ async def validate_pod_resources(spawner, pod, raw_profiles, policies: dict[str,
             )
             if restart_policy == "Always":
                 for k, qty in gpus.items():
-                    total_gpus[k] = total_gpus.get(k, 0.0) + qty
-                total_cpu += cpu_v
-                total_mem += mem_v
-
-        for k, qty in total_gpus.items():
-            allowed_qty = envelope["gpus"].get(k, 0.0)
-            if qty > allowed_qty:
-                raise ProfileAccessDenied(
-                    f"Aggregate pod container {field} GPU request {k}={qty:g} exceeds allowed {allowed_qty:g}."
+                    sidecar_gpus[k] = sidecar_gpus.get(k, 0.0) + qty
+                sidecar_cpu += cpu_v
+                sidecar_mem += mem_v
+                _assert_totals(
+                    sidecar_gpus,
+                    sidecar_cpu,
+                    sidecar_mem,
+                    f"Aggregate sidecar initContainer {field}",
                 )
-        if envelope["cpu"] is not None and total_cpu > envelope["cpu"] + 1e-9:
-            raise ProfileAccessDenied(
-                f"Aggregate pod container {field} CPU ({total_cpu:g}) exceeds allowed profile CPU limit ({envelope['cpu']:g})."
-            )
-        if envelope["memory"] is not None and total_mem > envelope["memory"] + 1e-6:
-            raise ProfileAccessDenied(
-                f"Aggregate pod container {field} memory exceeds allowed profile memory limit."
-            )
+            else:
+                init_peak_gpus = dict(sidecar_gpus)
+                for k, qty in gpus.items():
+                    init_peak_gpus[k] = init_peak_gpus.get(k, 0.0) + qty
+                _assert_totals(
+                    init_peak_gpus,
+                    sidecar_cpu + cpu_v,
+                    sidecar_mem + mem_v,
+                    f"Effective initContainer {ict_name!r} + preceding sidecars {field}",
+                )
+
+        steady_gpus = dict(reg_gpus)
+        for k, qty in sidecar_gpus.items():
+            steady_gpus[k] = steady_gpus.get(k, 0.0) + qty
+        _assert_totals(
+            steady_gpus,
+            reg_cpu + sidecar_cpu,
+            reg_mem + sidecar_mem,
+            f"Aggregate pod container + sidecar {field}",
+        )
 
     return pod
 
