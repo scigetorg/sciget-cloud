@@ -59,7 +59,7 @@ func (d *Driver) authorizeFormat(
 		}
 		// Reading the device can take minutes.
 		if v.UID != vol.UID || v.Status.Node != vol.Status.Node || v.Status.Epoch != vol.Status.Epoch ||
-			v.Status.Detaching || v.Status.Deleting {
+			v.Status.Detaching || v.Status.Deleting || v.Status.HelperLost {
 			return status.Error(codes.Aborted, "attachment changed")
 		}
 		// The sizes were equal before, so this also refuses an expansion that has begun.

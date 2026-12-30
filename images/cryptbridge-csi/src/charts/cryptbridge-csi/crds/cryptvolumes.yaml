@@ -1,9 +1,14 @@
+# Modified by SciGet Contributors from upstream commit c0b3e12c: status
+# subresource, transition rules, and more fields. status.deleting is gone, because the
+# driver deletes nothing. The API server drops the field if somebody sends it.
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: cryptvolumes.cryptbridge.csi.local
   annotations:
     helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    argocd.argoproj.io/sync-wave: "-2"
 spec:
   group: cryptbridge.csi.local
   scope: Namespaced
@@ -16,6 +21,8 @@ spec:
     - name: v1alpha1
       served: true
       storage: true
+      subresources:
+        status: {}
       additionalPrinterColumns:
         - {name: Base, type: string, jsonPath: .spec.baseClass}
         - {name: Mode, type: string, jsonPath: .spec.mode}
@@ -26,6 +33,9 @@ spec:
         openAPIV3Schema:
           type: object
           required: [spec]
+          x-kubernetes-validations:
+            - rule: '!has(oldSelf.status) || has(self.status)'
+              message: Status cannot be dropped
           properties:
             apiVersion: {type: string}
             kind: {type: string}
@@ -50,16 +60,33 @@ spec:
             status:
               type: object
               properties:
-                pvcUID: {type: string}
-                pv: {type: string}
-                pvUID: {type: string}
+                pvcUID: {type: string, maxLength: 64}
+                pv: {type: string, maxLength: 253}
+                pvUID: {type: string, maxLength: 64}
+                driver: {type: string, maxLength: 63}
+                handle: {type: string, maxLength: 256}
                 bytes: {type: integer, format: int64}
                 node: {type: string}
                 epoch: {type: integer, format: int64}
                 helperUID: {type: string}
                 stage: {type: string, enum: [staging, staged]}
                 path: {type: string}
-                init: {type: string, enum: [started, ready]}
-                fsInit: {type: string, enum: [started, ready]}
-                deleting: {type: boolean}
+                init: {type: string, maxLength: 7, enum: [started, ready]}
+                fsInit: {type: string, maxLength: 7, enum: [started, ready]}
                 detaching: {type: boolean}
+                helperLost: {type: boolean}
+              x-kubernetes-validations:
+                - rule: '!has(oldSelf.pvcUID) || has(self.pvcUID) && self.pvcUID == oldSelf.pvcUID'
+                  message: Backing PVC identity is immutable
+                - rule: '(!has(oldSelf.pv) || has(self.pv) && self.pv == oldSelf.pv) && (!has(oldSelf.pvUID) || has(self.pvUID) && self.pvUID == oldSelf.pvUID)'
+                  message: Backing PV identity is immutable
+                - rule: '(!has(oldSelf.driver) || has(self.driver) && self.driver == oldSelf.driver) && (!has(oldSelf.handle) || has(self.handle) && self.handle == oldSelf.handle)'
+                  message: Backing volume identity is immutable
+                - rule: self.?bytes.orValue(0) >= oldSelf.?bytes.orValue(0)
+                  message: Confirmed capacity cannot shrink
+                - rule: self.?epoch.orValue(0) >= oldSelf.?epoch.orValue(0)
+                  message: Attachment generation cannot go back
+                - rule: '!has(oldSelf.init) || has(self.init) && (self.init == oldSelf.init || self.init == "ready")'
+                  message: LUKS initialization cannot go back
+                - rule: '!has(oldSelf.fsInit) || has(self.fsInit) && (self.fsInit == oldSelf.fsInit || self.fsInit == "ready")'
+                  message: Filesystem initialization cannot go back

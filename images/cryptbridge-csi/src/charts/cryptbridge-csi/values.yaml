@@ -1,3 +1,5 @@
+# Modified by SciGet Contributors from upstream commit c0b3e12c:
+# storageClass.reclaimPolicy is Retain, and more settings.
 driverName: cryptbridge.csi.local
 image:
   repository: docker.io/webberhuang/cryptbridge-csi
@@ -18,6 +20,12 @@ controller:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {memory: 512Mi}
 node:
+  # Encrypted volumes that the scheduler may place on one node. SET THIS PER CLUSTER. The
+  # default fits no particular cloud. The bound is the number of disks that the hypervisor
+  # allows per instance, minus the disks that the busiest node already has. For
+  # virtio-blk on OpenStack that is about 25 in all. The CSINode does not show it: the
+  # Cinder driver reports 256 there. 0 reports no limit.
+  maxVolumes: 16
   resources:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {memory: 768Mi}
@@ -34,6 +42,14 @@ tolerations:
 helper:
   cpu: 100m
   memory: 64Mi
+  # The kubelet does not evict a pod of this class when the node runs out of memory or
+  # disk, and nothing preempts it.
+  priorityClassName: system-node-critical
+# The node opens or formats a backing device only if the kernel reports that it is the
+# recorded volume. It knows how for cinder.csi.openstack.org and hostpath.csi.k8s.io.
+# Any other backing driver is refused unless its CSI name is in this list, which
+# turns the check off for it.
+unverifiedBackingDrivers: []
 storageClass:
   enabled: false
   annotations: {}
@@ -42,4 +58,4 @@ storageClass:
   fsType: ext4
   secretName: cryptbridge-key
   secretNamespace: '${pvc.namespace}'
-  reclaimPolicy: Delete
+  reclaimPolicy: Retain

@@ -3,10 +3,33 @@
 # difference that is missing here, and on a path here that does not differ.
 
 Dockerfile
+charts/cryptbridge-csi/crds/cryptvolumes.yaml
+charts/cryptbridge-csi/templates/admission.yaml
+charts/cryptbridge-csi/templates/controller.yaml
+charts/cryptbridge-csi/templates/driver.yaml
+charts/cryptbridge-csi/templates/node.yaml
+charts/cryptbridge-csi/templates/rbac.yaml
+charts/cryptbridge-csi/values.yaml
+cmd/cryptbridge/main.go
+internal/driver/attach.go
+internal/driver/authority_test.go
+internal/driver/controller.go
+internal/driver/controller_test.go
 internal/driver/device.go
 internal/driver/device_test.go
+internal/driver/driver.go
+internal/driver/expand.go
 internal/driver/format.go
 internal/driver/format_test.go
+internal/driver/helper_loss.go
+internal/driver/helper_loss_test.go
+internal/driver/helper_pod.go
+internal/driver/identity.go
+internal/driver/identity_test.go
+internal/driver/node.go
+internal/driver/pvc.go
+internal/driver/pvc_test.go
+internal/driver/serve_test.go
 internal/driver/stage.go
 internal/driver/stage_test.go
 internal/driver/store.go

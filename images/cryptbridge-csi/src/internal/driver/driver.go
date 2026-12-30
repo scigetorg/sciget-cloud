@@ -1,3 +1,6 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: more settings, and
+// a shutdown finishes the calls that are running.
+
 package driver
 
 import (
@@ -35,6 +38,10 @@ type Config struct {
 	HelperMemory string
 	PullSecret   string
 	Tolerations  []core.Toleration
+	Unverified   []string
+	MaxVolumes   int64
+
+	HelperPriority string
 }
 
 type Driver struct {
@@ -47,11 +54,16 @@ type Driver struct {
 	mount *mount.SafeFormatAndMount
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
+
+	// Tests without a block device replace these.
+	checkExport func(string) (*Export, error)
+	sysfs       string
 }
 
 func New(cfg Config, kube kubernetes.Interface, store *Store) *Driver {
 	return &Driver{cfg: cfg, kube: kube, store: store,
-		mount: newMounter(), locks: map[string]*sync.Mutex{}}
+		mount: newMounter(), locks: map[string]*sync.Mutex{},
+		checkExport: CheckExport, sysfs: "/sys"}
 }
 
 func (d *Driver) getLock(id string) *sync.Mutex {
@@ -115,7 +127,7 @@ func (d *Driver) Serve(ctx context.Context, mode string) error {
 	if mode == "node" {
 		csi.RegisterNodeServer(server, d)
 	}
-	go func() { <-ctx.Done(); server.Stop() }()
+	go func() { <-ctx.Done(); server.GracefulStop() }()
 	slog.Info("CSI server listening", "mode", mode, "endpoint", path, "version", Version)
 	return server.Serve(listener)
 }

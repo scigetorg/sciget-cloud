@@ -1,3 +1,6 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: a lost helper pod
+// is reported and not replaced, and a record of an older driver is refused.
+
 package driver
 
 import (
@@ -82,6 +85,9 @@ func assignNode(vol *Volume, req *csi.ControllerPublishVolumeRequest) error {
 	if vol.Status.PVUID == "" {
 		return status.Error(codes.FailedPrecondition, "backing volume is not provisioned")
 	}
+	if err := checkRecord(vol); err != nil {
+		return err
+	}
 	if vol.Status.Node == "" {
 		vol.Status.Node = req.NodeId
 		vol.Status.Epoch++
@@ -137,11 +143,8 @@ func (d *Driver) ensurePod(ctx context.Context, vol *Volume) (*core.Pod, error) 
 	if !apierrors.IsNotFound(err) {
 		return pod, err
 	}
-	if vol.Status.HelperUID != "" && vol.Status.Stage != "" {
-		return nil, status.Error(
-			codes.FailedPrecondition,
-			"active helper disappeared; unstage before replacement",
-		)
+	if vol.Status.HelperUID != "" {
+		return nil, d.missingHelper(ctx, vol, err)
 	}
 	pod, err = api.Create(ctx, d.helperPod(vol), metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
@@ -166,7 +169,7 @@ func (d *Driver) recordHelper(ctx context.Context, vol *Volume, pod *core.Pod) e
 		if v.Status.Node != vol.Status.Node || v.Status.Epoch != vol.Status.Epoch || v.Status.Detaching {
 			return status.Error(codes.Aborted, "attachment changed")
 		}
-		if v.Status.HelperUID != "" && v.Status.HelperUID != string(pod.UID) && v.Status.Stage != "" {
+		if v.Status.HelperUID != "" && v.Status.HelperUID != string(pod.UID) {
 			return status.Error(codes.FailedPrecondition, "active helper identity changed")
 		}
 		v.Status.HelperUID = string(pod.UID)
@@ -272,7 +275,7 @@ func (d *Driver) releaseHelper(ctx context.Context, vol *Volume) (bool, error) {
 func (d *Driver) deleteHelper(ctx context.Context, vol *Volume) (bool, error) {
 	api := d.kube.CoreV1().Pods(d.cfg.Namespace)
 	pod, err := api.Get(ctx, helperName(vol), metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
+	if podGone(err, helperName(vol)) {
 		return true, nil
 	}
 	if err != nil {

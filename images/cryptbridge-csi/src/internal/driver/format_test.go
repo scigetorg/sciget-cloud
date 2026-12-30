@@ -68,11 +68,22 @@ esac`, vol.Spec.UUID, HeaderBytes))
 		t.Fatal(err)
 	}
 	k.resize(4 * HeaderBytes)
-	k.vol, _ = d.store.Change(context.Background(), vol.Name, func(v *Volume) error {
-		v.Spec.Bytes, v.Status.Bytes = 3*HeaderBytes, 3*HeaderBytes
-		return nil
-	})
+	k.vol = setBytes(t, d.store, vol.Name, 3*HeaderBytes, 3*HeaderBytes)
 	return k
+}
+
+// setBytes changes the size in the spec and in the status, which are separate requests.
+func setBytes(t *testing.T, store *Store, id string, spec, status int64) *Volume {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := store.ChangeSpec(ctx, id, func(v *Volume) error { v.Spec.Bytes = spec; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	vol, err := store.Change(ctx, id, func(v *Volume) error { v.Status.Bytes = status; return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return vol
 }
 
 // readHook runs a function when the driver starts to read the backing device, after
@@ -510,22 +521,28 @@ func TestUnconfirmedTransitionNeverFormats(t *testing.T) {
 // The record changes while this call reads the disk.
 func TestConcurrentFirstUse(t *testing.T) {
 	for name, change := range map[string]func(*Volume){
-		"init":      func(v *Volume) { v.Status.Init = "started" },
-		"fsInit":    func(v *Volume) { v.Status.FSInit = "started" },
-		"record":    func(v *Volume) { v.UID = "other" },
-		"node":      func(v *Volume) { v.Status.Node = "node-b" },
-		"epoch":     func(v *Volume) { v.Status.Epoch++ },
-		"detaching": func(v *Volume) { v.Status.Detaching = true },
-		"deleting":  func(v *Volume) { v.Status.Deleting = true },
+		"init":        func(v *Volume) { v.Status.Init = "started" },
+		"fsInit":      func(v *Volume) { v.Status.FSInit = "started" },
+		"record":      func(v *Volume) { v.UID = "other" },
+		"node":        func(v *Volume) { v.Status.Node = "node-b" },
+		"epoch":       func(v *Volume) { v.Status.Epoch++ },
+		"detaching":   func(v *Volume) { v.Status.Detaching = true },
+		"helper lost": func(v *Volume) { v.Status.HelperLost = true },
 	} {
 		t.Run(name, func(t *testing.T) {
 			k := newDisk(t)
-			ctx, stale := context.Background(), k.record()
-			if _, err := k.store.Change(ctx, k.vol.Name, func(v *Volume) error { change(v); return nil }); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := k.initCrypt(ctx, stale, k.path, testKey, false); status.Code(err) != codes.Aborted {
-				t.Fatalf("first use after a concurrent change: %v", err)
+			duringRead(t, func() {
+				for _, write := range []func(context.Context, string, func(*Volume) error) (*Volume, error){
+					k.store.ChangeSpec, k.store.Change,
+				} {
+					_, err := write(context.Background(), k.vol.Name, func(v *Volume) error { change(v); return nil })
+					if err != nil {
+						t.Error(err)
+					}
+				}
+			})
+			if first, err := k.init(testKey); first != nil || status.Code(err) != codes.Aborted {
+				t.Fatalf("first use during a concurrent change: %v", err)
 			}
 			k.mustNotFormat()
 		})
@@ -535,15 +552,7 @@ func TestConcurrentFirstUse(t *testing.T) {
 // The backing volume or its recorded size changes while this call reads the disk.
 func TestResizeDuringFirstUseNeverFormats(t *testing.T) {
 	const size = 4 * HeaderBytes
-	record := func(k *disk, spec, status int64) {
-		_, err := k.store.Change(context.Background(), k.vol.Name, func(v *Volume) error {
-			v.Spec.Bytes, v.Status.Bytes = spec, status
-			return nil
-		})
-		if err != nil {
-			k.t.Error(err)
-		}
-	}
+	record := func(k *disk, spec, status int64) { setBytes(k.t, k.store, k.vol.Name, spec, status) }
 	grow := func(k *disk) {
 		k.resize(size + HeaderBytes)
 		k.write(size + HeaderBytes - 1)
@@ -924,12 +933,14 @@ func TestDeviceFormat(t *testing.T) {
 			record := func(init, fsInit string) {
 				t.Helper()
 				_, err := d.store.Change(ctx, vol.Name, func(v *Volume) error {
-					v.Spec.FS, v.Spec.Bytes, v.Status.Bytes = fs, size-HeaderBytes, size-HeaderBytes
 					v.Status.Init, v.Status.FSInit = init, fsInit
 					return nil
 				})
 				must(err)
 			}
+			_, err := d.store.ChangeSpec(ctx, vol.Name, func(v *Volume) error { v.Spec.FS = fs; return nil })
+			must(err)
+			setBytes(t, d.store, vol.Name, size-HeaderBytes, size-HeaderBytes)
 			record("", "")
 			image, stage := filepath.Join(t.TempDir(), "disk"), filepath.Join(t.TempDir(), "stage")
 			must(os.WriteFile(image, nil, 0600))

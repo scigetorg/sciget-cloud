@@ -1,3 +1,5 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: priority class.
+
 package driver
 
 import (
@@ -26,6 +28,7 @@ func (d *Driver) helperPod(vol *Volume) *core.Pod {
 			Volumes:     d.helperVolumes(vol),
 		},
 	}
+	pod.Spec.PriorityClassName = d.cfg.HelperPriority
 	if d.cfg.PullSecret != "" {
 		pod.Spec.ImagePullSecrets = []core.LocalObjectReference{{Name: d.cfg.PullSecret}}
 	}

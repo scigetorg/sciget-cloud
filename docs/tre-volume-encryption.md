@@ -79,15 +79,16 @@ audit logs, workspaces, hub SQLite, or airlock backups).
 ## Source and image
 
 The source is in this repository, in `images/cryptbridge-csi/src/`: the upstream
-tree at the audited commit with patches 1 and 2 and the driver part of patch 6
+tree at the audited commit with patches 1 to 5 and the driver part of patch 6
 below. For patch 2 the driver checks the disk instead of using a restore gate or
-an epoch; the README states the design and what it does not catch.
+an epoch. The README states the design of each patch and what it leaves open.
 `images/cryptbridge-csi/verify_upstream.py` compares it with that commit on
 GitHub and fails on a difference that `images/cryptbridge-csi/DEVIATIONS` does
 not list. `.github/workflows/cryptbridge-csi-image.yml` tests the source, builds
 the image, and on `main` publishes it with a signed provenance attestation.
 [The README beside the source](../images/cryptbridge-csi/README.md) has the
-commands. The image must not be deployed before all patches below are in.
+commands. The image must not be deployed before it has passed the
+[required tests on Magnum and Cinder](#required-tests-on-magnum-and-cinder).
 
 ## What must change in the driver before use
 
@@ -276,8 +277,10 @@ Secret access in that namespace.
   from SOPS via ArgoCD, **ArgoCD repo-server, Redis plaintext cache/API, and
   SOPS decryptors** are inside key custody; prefer an independently provisioned
   external Secret if ArgoCD must be excluded.
-- **Deletion authority:** `cryptbridge-controller` has cluster-wide
-  `persistentvolumes` delete/update (`templates/rbac.yaml:13-31`), and upstream
+- **Deletion authority:** our build deletes no PV, PVC or record, and its RBAC does
+  not allow it. An operator disposes of a volume by hand. Upstream's
+  `cryptbridge-controller` has cluster-wide
+  `persistentvolumes` delete/update (`templates/rbac.yaml:13-31`), and upstream's
   `cryptbridge-node` can trigger backing deletion on any `CryptVolume` (see
   patch 3 above). Enforce `Retain` at **both** outer and backing StorageClasses
   (upstream `values.yaml:37-45` defaults to `Delete`), protect namespaces, CRDs,
@@ -414,21 +417,16 @@ must be rehearsed end-to-end on a disposable copy first):
 
 `charts/tre/tests/verify_volume_encryption.py` runs a real `dm-crypt` / LUKS2
 proof inside a disposable single-container k3s cluster (`rancher/k3s:v1.37.4-k3s1`)
-in Docker layered over loop-backed `hostpath.csi.k8s.io` block volumes, using
-the published CryptBridge image referenced by commit
-`c0b3e12c2359f05d762b8b294258a3405a2f235e` (`dev-774bd11@sha256:32cb0dbc...`,
-tag absent from published git history) and a hand-written subset of its Helm
-chart (omitting controller/node selectors, tolerations, driver probes, resource
-limits, and the CRD `keep` annotation, setting helper CPU to `50m`, and using
-`Delete` reclaim on this throwaway fixture). It requires a privileged Docker
-container, loaded kernel `dm_crypt`, and a host where no other proof runs at
-the same time; it has no plaintext fallback and is not wired into CI. Every
+in Docker layered over loop-backed `hostpath.csi.k8s.io` block volumes. It takes a
+local build of `images/cryptbridge-csi/src` with `--image` and installs the Helm
+chart of the same source tree with its defaults, except for the image, a helper
+CPU of `50m`, and a `tre-luks` class. It requires `helm`, a privileged Docker container, loaded kernel `dm_crypt`, and a host where no other proof runs at the same time; it has no plaintext fallback and is not wired into CI. Every
 image named in the script (including k3s's `--pause-image` flag) is pinned by
 `@sha256:` digest in source, with unused k3s add-ons disabled; images are not
 re-checked at runtime.
 
 **Not tested here:** OpenStack Cinder, OpenStack Magnum, multi-node
-failover/fencing, and volume expansion (`hostpathplugin` updates metadata and
+failover/fencing, the recovery steps for a dead node, and volume expansion (`hostpathplugin` updates metadata and
 persists `state.json` without growing the underlying block device; the script
 does not execute a resize step).
 
@@ -457,9 +455,31 @@ does not execute a resize step).
   `Pending`, `status.init=ready`), and SHA-256 of both the full damaged file
   and its payload area (`[16 MiB:]`) was identical before and after (LUKS
   header check only; filesystem probe disagreement is covered by patch #1).
-- After deleting the throwaway PVC (observing backing PV absence and
-  `FileNotFoundError` from `lstat` on the backing path under an accessible
-  directory) and removing the k3s container, manual offline recovery on an
+- `kubectl drain` waited for the helper pod of a mounted volume, and finished after
+  the workload pod was gone.
+- Deleting the active helper pod as an administrator was refused. After a
+  confirmed deletion, the record had `status.helperLost` and one event, no helper
+  replaced it, and the open volume kept its mapping and accepted a synced write. New
+  pods were refused until the mark was cleared. Then a pod read the exact marker.
+- The README's release of one volume stopped while a pod used the claim, with only the
+  mapper open, with only the path mounted, and with `Conflict` after a detach during its
+  checks. It cleared a record that the script had written. No node was restarted.
+- Release and disposal stopped at a PV of another CSI driver, and at another PV, that
+  had the handle of the volume.
+- The API server refused to clear `status.init`. With those CRD rules removed, a
+  record of another disk (`not the recorded backing volume`) and a record without
+  `init` and `fsInit` (`backing device is not empty`) were both refused, and the
+  disk was unchanged. The checks of the README's disposal stopped at the record of
+  another disk, and at a missing claim.
+- With `Delete` on the outer PV, deleting the claim deleted nothing: the outer PV
+  stayed `Released` with `VolumeFailedDelete`, and backing PV, PVC, record and disk
+  were unchanged. The README's disposal then ran in its order and in one shell. It
+  named the right disk, and removed all of them. The record was still there when the
+  backing file was gone (`FileNotFoundError` from `lstat` under an accessible
+  directory). A volume whose claim still existed, and one without claim and outer PV,
+  gave the same result. With another UID for one of the five objects, the disposal
+  stopped before it changed anything.
+- After removing the k3s container, manual offline recovery on an
   intact copy with `losetup`, `cryptsetup open`, and `mount -o ro` (no
   Kubernetes, no CryptBridge) read the exact marker.
 - Teardown removes only containers created by the run (by container ID or

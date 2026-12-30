@@ -1,3 +1,6 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: the driver never
+// deletes a backing volume or a record, and drains see that helper pods are managed.
+
 package driver
 
 import (
@@ -92,46 +95,24 @@ func (d *Driver) baseClass(ctx context.Context, name string) (*storage.StorageCl
 }
 
 func owner(vol *Volume) []metav1.OwnerReference {
+	// kubectl drain refuses to evict a pod without a controller.
+	controller := true
 	return []metav1.OwnerReference{
-		{APIVersion: Group + "/v1alpha1", Kind: "CryptVolume", Name: vol.Name, UID: vol.UID},
+		{APIVersion: Group + "/v1alpha1", Kind: "CryptVolume", Name: vol.Name, UID: vol.UID, Controller: &controller},
 	}
 }
 
+// DeleteVolume always refuses. Disposing of a volume is a procedure for an operator,
+// and the RBAC of the controller has no right to delete a PVC, a PV or a record.
 func (d *Driver) DeleteVolume(
-	ctx context.Context,
+	_ context.Context,
 	req *csi.DeleteVolumeRequest,
 ) (*csi.DeleteVolumeResponse, error) {
 	if err := checkID(req.VolumeId); err != nil {
 		return nil, err
 	}
-	unlock, err := d.lock(ctx, req.VolumeId)
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
-	err = d.markDeleting(ctx, req.VolumeId)
-	if apierrors.IsNotFound(err) {
-		return &csi.DeleteVolumeResponse{}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	err = wait(ctx, func() (bool, error) { return d.deleteBacking(ctx, req.VolumeId) })
-	if err != nil {
-		return nil, err
-	}
-	return &csi.DeleteVolumeResponse{}, nil
-}
-
-func (d *Driver) markDeleting(ctx context.Context, id string) error {
-	_, err := d.store.Change(ctx, id, func(v *Volume) error {
-		if v.Status.Node != "" || v.Status.Stage != "" {
-			return status.Error(codes.FailedPrecondition, "volume is still attached")
-		}
-		v.Status.Deleting = true
-		return nil
-	})
-	return err
+	return nil, status.Error(codes.FailedPrecondition,
+		"the driver deletes no volume; follow \"Dispose of a volume\" in images/cryptbridge-csi/README.md")
 }
 
 func (d *Driver) ControllerExpandVolume(
@@ -174,7 +155,10 @@ func (d *Driver) requestSize(ctx context.Context, req *csi.ControllerExpandVolum
 	if err != nil {
 		return nil, err
 	}
-	return d.store.Change(ctx, vol.Name, func(v *Volume) error {
+	return d.store.ChangeSpec(ctx, vol.Name, func(v *Volume) error {
+		if v.Status.HelperLost {
+			return errHelperLost
+		}
 		if size > v.Spec.Bytes {
 			v.Spec.Bytes = size
 		}
@@ -261,10 +245,6 @@ func (d *Driver) syncVolume(ctx context.Context, vol *Volume) {
 	// Bound each attempt so one unavailable backend cannot block all volumes.
 	job, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	if vol.Status.Deleting {
-		_, _ = d.deleteBacking(job, vol.Name)
-		return
-	}
 	if vol.Status.Node == "" || vol.Status.Detaching {
 		return
 	}

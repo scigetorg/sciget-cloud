@@ -1,3 +1,7 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: the fake API keeps
+// spec and status apart, the backing PV looks like one of external-provisioner, and
+// TestDeleteVolumeDeletesNothing in authority_test.go replaces the deletion test.
+
 package driver
 
 import (
@@ -36,6 +40,28 @@ func fixture(t *testing.T) (*Driver, *fake.Clientset) {
 	dyn.PrependReactor("create", "cryptvolumes", func(action ktest.Action) (bool, runtime.Object, error) {
 		obj := action.(ktest.CreateAction).GetObject().(*unstructured.Unstructured)
 		obj.SetUID(types.UID("record-" + obj.GetName()))
+		delete(obj.Object, "status")
+		return false, nil, nil
+	})
+	// The fake client ignores that the status is a subresource.
+	dyn.PrependReactor("update", "cryptvolumes", func(action ktest.Action) (bool, runtime.Object, error) {
+		obj := action.(ktest.UpdateAction).GetObject().(*unstructured.Unstructured)
+		stored, err := dyn.Tracker().Get(volumeResource, obj.GetNamespace(), obj.GetName())
+		if err != nil {
+			return true, nil, err
+		}
+		next := stored.(*unstructured.Unstructured).DeepCopy().Object
+		if action.GetSubresource() == "status" {
+			next["status"] = obj.Object["status"]
+		} else {
+			state, ok := next["status"]
+			next = obj.DeepCopy().Object
+			delete(next, "status")
+			if ok {
+				next["status"] = state
+			}
+		}
+		obj.Object = next
 		return false, nil, nil
 	})
 	kube.PrependReactor(
@@ -44,12 +70,13 @@ func fixture(t *testing.T) (*Driver, *fake.Clientset) {
 		func(action ktest.Action) (bool, runtime.Object, error) {
 			pvc := action.(ktest.CreateAction).GetObject().(*core.PersistentVolumeClaim)
 			pvc.UID = types.UID("claim-" + pvc.Name)
-			pvc.Spec.VolumeName = "pv-" + pvc.Name
+			pvc.Spec.VolumeName = "pvc-" + string(pvc.UID)
 			pvc.Status.Phase = core.ClaimBound
 			pv := &core.PersistentVolume{
 				ObjectMeta: metav1.ObjectMeta{
-					Name: pvc.Spec.VolumeName,
-					UID:  types.UID("pv-uid-" + pvc.Name),
+					Name:        pvc.Spec.VolumeName,
+					UID:         types.UID("pv-uid-" + pvc.Name),
+					Annotations: map[string]string{"pv.kubernetes.io/provisioned-by": "base.csi.test"},
 				},
 				Spec: core.PersistentVolumeSpec{
 					Capacity: pvc.Spec.Resources.Requests, VolumeMode: pvc.Spec.VolumeMode,
@@ -71,7 +98,8 @@ func fixture(t *testing.T) (*Driver, *fake.Clientset) {
 		},
 	)
 	cfg := Config{Name: Group, Namespace: "system", Node: "node-a", Root: t.TempDir(),
-		Kubelet: "/var/lib/kubelet", Image: "test:v1", HelperCPU: "10m", HelperMemory: "64Mi"}
+		Kubelet: "/var/lib/kubelet", Image: "test:v1", HelperCPU: "10m", HelperMemory: "64Mi",
+		Unverified: []string{"base.csi.test"}}
 	return New(cfg, kube, NewStore(dyn, "system")), kube
 }
 
@@ -215,30 +243,6 @@ func TestDetachRequiresNodeCleanup(t *testing.T) {
 	})
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("moved active volume: %v", err)
-	}
-}
-
-func TestRetainAndDelete(t *testing.T) {
-	d, kube := fixture(t)
-	ctx := context.Background()
-	resp, err := d.CreateVolume(ctx, createReq("retained", ""))
-	if err != nil {
-		t.Fatal(err)
-	}
-	vol, _ := d.store.Get(ctx, resp.Volume.VolumeId)
-	pv, _ := kube.CoreV1().PersistentVolumes().Get(ctx, vol.Status.PV, metav1.GetOptions{})
-	pv.Spec.PersistentVolumeReclaimPolicy = core.PersistentVolumeReclaimRetain
-	_, _ = kube.CoreV1().PersistentVolumes().Update(ctx, pv, metav1.UpdateOptions{})
-	_, err = d.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: vol.Name})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := kube.CoreV1().PersistentVolumes().Get(ctx, pv.Name, metav1.GetOptions{}); err != nil {
-		t.Fatal("retained PV was deleted")
-	}
-	_, err = d.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: vol.Name})
-	if err != nil {
-		t.Fatal("idempotent delete:", err)
 	}
 }
 

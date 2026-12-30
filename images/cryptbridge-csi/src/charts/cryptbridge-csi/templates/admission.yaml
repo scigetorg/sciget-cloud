@@ -1,0 +1,133 @@
+# Added by SciGet Contributors; not part of upstream CryptBridge CSI.
+{{- $account := printf "system:serviceaccount:%s:cryptbridge" .Release.Namespace }}
+# These policies stop one node from disturbing the volumes of another, and accidents.
+# What holds without them is in images/cryptbridge-csi/README.md, "Who may change what".
+# In ArgoCD, the CRD has wave -2 and the policies wave -1, before the workloads. Helm
+# applies them last. A Helm hook would not help: Helm deletes and creates a hook again on
+# every upgrade.
+#
+# All node pods share one account, so the node name comes from the pod-bound token. A
+# token without one cannot change a status.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Release.Name }}-cryptbridge-records
+  annotations: {argocd.argoproj.io/sync-wave: "-1"}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: {{ .Release.Namespace }}}
+    resourceRules:
+      - apiGroups: [cryptbridge.csi.local]
+        apiVersions: ["*"]
+        operations: ["*"]
+        resources: [cryptvolumes, cryptvolumes/status]
+  matchConditions:
+    - name: not-the-controller
+      expression: request.userInfo.username != "{{ $account }}-controller"
+  variables:
+    - name: byNode
+      expression: request.userInfo.username == "{{ $account }}-node"
+    - name: node
+      expression: request.userInfo.?extra[?"authentication.kubernetes.io/node-name"][?0].orValue("")
+  validations:
+    - expression: >-
+        !variables.byNode || request.operation == "UPDATE" && request.?subResource.orValue("") == "status"
+      message: The node account may change only the status of a volume
+    # An unchanged status stays allowed: a repeated unstage writes one after detach.
+    - expression: >-
+        !variables.byNode || object.?status == oldObject.?status ||
+        variables.node != "" && oldObject.?status.?node.orValue("") == variables.node
+      message: The volume is not assigned to the node of the calling pod
+    - expression: >-
+        !variables.byNode ||
+        {{- range $i, $field := list "detaching" "helperLost" }}
+        {{ if $i }}&& {{ end }}object.?status.?{{ $field }} == oldObject.?status.?{{ $field }}
+        {{- end }}
+      message: The node account may change only stage, path, init and fsInit
+    - expression: >-
+        variables.byNode || request.operation != "UPDATE" ||
+        {{- range $i, $field := list "init" "fsInit" }}
+        {{ if $i }}&& {{ end }}object.?status.?{{ $field }} == oldObject.?status.?{{ $field }}
+        {{- end }}
+      message: Only the node may change init and fsInit
+    # What is left for an administrator is what the recovery steps need: stage, path,
+    # detaching and helperLost.
+    - expression: >-
+        request.operation != "UPDATE" ||
+        {{- range $i, $field := list "pvcUID" "pv" "pvUID" "driver" "handle" "bytes" "node" "epoch" "helperUID" }}
+        {{ if $i }}&& {{ end }}object.?status.?{{ $field }} == oldObject.?status.?{{ $field }}
+        {{- end }}
+      message: Only the controller may change this status field
+    - expression: request.operation != "CREATE" && (request.operation != "UPDATE" || object.spec == oldObject.spec)
+      message: Only the controller may create a record or change its spec
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Release.Name }}-cryptbridge-records
+  annotations: {argocd.argoproj.io/sync-wave: "-1"}
+spec:
+  policyName: {{ .Release.Name }}-cryptbridge-records
+  validationActions: [Deny]
+---
+# In the driver namespace, only the controller ties a PVC to a record, and nobody
+# deletes a backing PVC or a helper pod by accident. A pod that is already being
+# deleted may go, so that the kubelet and the pod garbage collector can finish. An
+# eviction is not a DELETE request. The PodDisruptionBudget of the helper answers it.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Release.Name }}-cryptbridge-backing
+  annotations: {argocd.argoproj.io/sync-wave: "-1"}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: {{ .Release.Namespace }}}
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [persistentvolumeclaims, persistentvolumeclaims/status]
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [DELETE]
+        resources: [pods]
+  matchConditions:
+    - name: not-the-controller
+      expression: request.userInfo.username != "{{ $account }}-controller"
+  variables:
+    - name: old
+      expression: oldObject.?metadata.?annotations[?"cryptbridge.csi.local/volume-uid"].orValue("")
+    - name: new
+      expression: object.?metadata.?annotations[?"cryptbridge.csi.local/volume-uid"].orValue("")
+    - name: confirmed
+      expression: >-
+        has(oldObject.metadata.deletionTimestamp) ||
+        oldObject.metadata.?annotations[?"cryptbridge.csi.local/allow-delete"].orValue("") == oldObject.metadata.uid
+  validations:
+    - expression: >-
+        request.operation == "DELETE" || variables.old == variables.new &&
+        (request.operation != "CREATE" || !object.metadata.?name.orValue("").matches("^cb-[a-f0-9]{32}$"))
+      message: Only the controller may create a backing PVC or tie one to a volume
+    - expression: request.operation != "DELETE" || variables.old == "" || variables.confirmed
+      message: >-
+        This PVC holds an encrypted volume. To delete it anyway, first set its annotation
+        cryptbridge.csi.local/allow-delete to its UID
+    - expression: >-
+        request.resource.resource != "pods" || variables.confirmed ||
+        oldObject.spec.?serviceAccountName.orValue("") != "cryptbridge-helper"
+      message: >-
+        This pod keeps an encrypted volume attached. To delete it anyway, first set its
+        annotation cryptbridge.csi.local/allow-delete to its UID
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Release.Name }}-cryptbridge-backing
+  annotations: {argocd.argoproj.io/sync-wave: "-1"}
+spec:
+  policyName: {{ .Release.Name }}-cryptbridge-backing
+  validationActions: [Deny]
