@@ -57,7 +57,10 @@ enough, since data can follow any range that reads as zeros.
 
 If the filesystem exists, the driver only checks it with `fsck -a` and mounts it. It
 mounts a filesystem that is clean or repaired, and refuses it if errors are left or
-the check did not work.
+the check did not work. After the mount, it grows the filesystem if the volume has
+become larger. With the mount flag `ro` it mounts without the check, because the check
+writes. It rejects `ro` together with `rw`, and a value such as `ro=vfs`, before it
+touches the volume.
 
 32 characters hold 128 bits if they are random hex. The driver cannot measure
 randomness, so generate the key, for example with `openssl rand -base64 32`.

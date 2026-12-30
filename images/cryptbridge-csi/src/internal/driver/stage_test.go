@@ -1,5 +1,5 @@
 // Modified by SciGet Contributors from upstream commit c0b3e12c: stageFS takes a
-// permit. TestConcurrentFirstUse in format_test.go replaces the "concurrent format"
+// permit and the mode. TestConcurrentFirstUse in format_test.go replaces the "concurrent format"
 // case, because the record now changes before luksFormat.
 
 package driver
@@ -108,7 +108,7 @@ func TestFSInitGuard(t *testing.T) {
 			req := &csi.NodeStageVolumeRequest{
 				StagingTargetPath: filepath.Join(t.TempDir(), "stage"), VolumeCapability: capability("ext4"),
 			}
-			if err := d.stageFS(ctx, vol, req, nil); status.Code(err) != tc.want {
+			if err := d.stageFS(ctx, vol, req, nil, false); status.Code(err) != tc.want {
 				t.Fatalf("filesystem initialization guard: %v; want %v", err, tc.want)
 			}
 			after, err := d.store.Get(ctx, vol.Name)

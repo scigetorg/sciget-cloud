@@ -1,6 +1,7 @@
 // Modified by SciGet Contributors from upstream commit c0b3e12c: only the call that
 // created the LUKS volume runs mkfs, an existing filesystem is only checked and
-// mounted, and staging outlives the kubelet's deadline.
+// mounted, staging outlives the kubelet's deadline, and conflicting ro and rw mount
+// flags are rejected.
 
 package driver
 
@@ -37,6 +38,10 @@ func (d *Driver) loadStage(ctx context.Context, req *csi.NodeStageVolumeRequest)
 }
 
 func (d *Driver) stage(ctx context.Context, vol *Volume, req *csi.NodeStageVolumeRequest) error {
+	readonly, err := readOnly(req)
+	if err != nil {
+		return err
+	}
 	key, err := secret(req.Secrets)
 	if err != nil {
 		return err
@@ -49,7 +54,7 @@ func (d *Driver) stage(ctx context.Context, vol *Volume, req *csi.NodeStageVolum
 	if err != nil {
 		return err
 	}
-	if err := d.mountStage(ctx, vol, req, device, key); err != nil {
+	if err := d.mountStage(ctx, vol, req, device, key, readonly); err != nil {
 		d.rollbackStage(ctx, vol)
 		return err
 	}
@@ -98,19 +103,19 @@ func (d *Driver) rollbackStage(ctx context.Context, vol *Volume) {
 }
 
 func (d *Driver) mountStage(
-	ctx context.Context, vol *Volume, req *csi.NodeStageVolumeRequest, device, key string,
+	ctx context.Context, vol *Volume, req *csi.NodeStageVolumeRequest, device, key string, readonly bool,
 ) error {
 	// Reading a new device or repairing a filesystem can outlast the kubelet's
 	// deadline. Finish anyway: the retry waits for the volume lock, then finds it staged.
 	ctx = context.WithoutCancel(ctx)
-	first, err := d.stageCrypt(ctx, vol, device, key, readOnly(req))
+	first, err := d.stageCrypt(ctx, vol, device, key, readonly)
 	if err != nil {
 		return err
 	}
 	if err := os.MkdirAll(req.StagingTargetPath, 0750); err != nil {
 		return err
 	}
-	if err := d.mountData(ctx, vol, req, first); err != nil {
+	if err := d.mountData(ctx, vol, req, first, readonly); err != nil {
 		return err
 	}
 	_, err = d.store.Change(ctx, vol.Name, func(v *Volume) error {
@@ -120,17 +125,24 @@ func (d *Driver) mountStage(
 	return err
 }
 
-// readOnly reports whether the staging mount is requested read-only. One mount flag
-// can hold several options.
-func readOnly(req *csi.NodeStageVolumeRequest) bool {
+// readOnly returns the one mode for the format, the check and the mount. One mount
+// flag can hold several options. It rejects "ro" together with "rw", where the last
+// one would win, and values such as "ro=vfs", which keep the filesystem writable.
+func readOnly(req *csi.NodeStageVolumeRequest) (bool, error) {
+	var ro, rw bool
 	for _, flag := range req.VolumeCapability.GetMount().GetMountFlags() {
 		for _, option := range strings.Split(flag, ",") {
-			if option == "ro" || strings.HasPrefix(option, "ro=") {
-				return true
+			ro = ro || option == "ro"
+			rw = rw || option == "rw"
+			if strings.HasPrefix(option, "ro=") || strings.HasPrefix(option, "rw=") {
+				return false, status.Error(codes.InvalidArgument, "mount flags ro and rw take no value")
 			}
 		}
 	}
-	return false
+	if ro && rw {
+		return false, status.Error(codes.InvalidArgument, "mount flags ro and rw exclude each other")
+	}
+	return ro, nil
 }
 
 func (d *Driver) stageCrypt(
@@ -153,17 +165,17 @@ func (d *Driver) stageCrypt(
 }
 
 func (d *Driver) mountData(
-	ctx context.Context, vol *Volume, req *csi.NodeStageVolumeRequest, first *firstUse,
+	ctx context.Context, vol *Volume, req *csi.NodeStageVolumeRequest, first *firstUse, readonly bool,
 ) error {
 	if vol.Spec.Mode == "Filesystem" {
-		return d.stageFS(ctx, vol, req, first)
+		return d.stageFS(ctx, vol, req, first, readonly)
 	}
 	path := filepath.Join(req.StagingTargetPath, "block")
 	return bind(d.mount, mapper(vol.Name), path, true, false)
 }
 
 func (d *Driver) stageFS(
-	ctx context.Context, vol *Volume, req *csi.NodeStageVolumeRequest, first *firstUse,
+	ctx context.Context, vol *Volume, req *csi.NodeStageVolumeRequest, first *firstUse, readonly bool,
 ) error {
 	path := req.StagingTargetPath
 	ok, err := mounted(path)
@@ -173,10 +185,15 @@ func (d *Driver) stageFS(
 	if ok {
 		return checkMount(vol.Name, path, false)
 	}
-	if err := d.startFS(vol, first, readOnly(req)); err != nil {
+	if err := d.startFS(vol, first, readonly); err != nil {
 		return err
 	}
+	mode := "rw"
+	if readonly {
+		mode = "ro"
+	}
 	options := append([]string{"noatime"}, req.VolumeCapability.GetMount().MountFlags...)
+	options = append(options, mode)
 	if err := d.mount.Mount(mapper(vol.Name), path, vol.Spec.FS, options); err != nil {
 		return err
 	}

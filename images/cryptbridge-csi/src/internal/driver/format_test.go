@@ -177,13 +177,18 @@ func (k *disk) init(key string) (*firstUse, error) {
 
 // stage does what mountStage does from the current record, except for the mapper,
 // which only a real device has. TestDeviceFormat covers mountStage.
-func (k *disk) stage() error {
+func (k *disk) stage(flags ...string) error {
 	k.t.Helper()
-	first, err := k.init(testKey)
+	ctx, req := context.Background(), k.request(flags...)
+	readonly, err := readOnly(req)
 	if err != nil {
 		return err
 	}
-	return k.stageFS(context.Background(), k.record(), k.request(), first)
+	first, err := k.initCrypt(ctx, k.record(), k.path, testKey, readonly)
+	if err != nil {
+		return err
+	}
+	return k.stageFS(ctx, k.record(), req, first, readonly)
 }
 
 func (k *disk) record() *Volume {
@@ -401,11 +406,11 @@ func TestResizeDuringFirstUseNeverFormats(t *testing.T) {
 }
 
 func TestReadOnlyNeverFormats(t *testing.T) {
-	for _, flag := range []string{"ro", "nodev,ro", "ro=recursive"} {
+	for _, flag := range []string{"ro", "nodev,ro"} {
 		t.Run(flag, func(t *testing.T) {
 			k := newDisk(t)
 			before := k.record().Status
-			err := k.mountStage(context.Background(), k.record(), k.request(flag), k.path, testKey)
+			err := k.mountStage(context.Background(), k.record(), k.request(flag), k.path, testKey, true)
 			if status.Code(err) != codes.FailedPrecondition {
 				t.Fatalf("read-only first use: %v", err)
 			}
@@ -416,6 +421,42 @@ func TestReadOnlyNeverFormats(t *testing.T) {
 			k.probes("crypto_LUKS")
 			if _, err := k.initCrypt(context.Background(), k.record(), k.path, testKey, true); err != nil {
 				t.Fatalf("read-only staging of an existing volume: %v", err)
+			}
+		})
+	}
+}
+
+// With "ro,rw" the mount is writable, so the check must not be skipped.
+func TestConflictingModesNeverMount(t *testing.T) {
+	for _, flags := range [][]string{{"ro,rw"}, {"rw,ro"}, {"ro", "noexec,rw"}, {"rw", "ro"}, {"ro=vfs"}, {"rw=fs", "ro"}} {
+		t.Run(strings.Join(flags, " "), func(t *testing.T) {
+			k := newDisk(t, "crypto_LUKS", "ext4", "ext4")
+			k.set("ready", "ready")
+			k.tool("fsck", "exit 5")
+			before := k.record().Status
+			req := k.request(flags...)
+			req.Secrets = map[string]string{"passphrase": testKey}
+			for _, err := range []error{k.stage(flags...), k.Driver.stage(context.Background(), k.record(), req)} {
+				if status.Code(err) != codes.InvalidArgument {
+					t.Fatalf("conflicting modes: %v", err)
+				}
+			}
+			if len(k.fake.MountPoints) != 0 || k.calls("resize2fs") != 0 || k.record().Status != before {
+				t.Fatalf("started to stage: %v", k.fake.MountPoints)
+			}
+		})
+	}
+	for flag, checks := range map[string]int{"ro": 0, "rw": 1, "ro,ro": 0, "errors=remount-ro": 1} {
+		t.Run(flag, func(t *testing.T) {
+			k := newDisk(t, "crypto_LUKS", "ext4", "ext4")
+			k.set("ready", "ready")
+			if err := k.stage(flag); err != nil {
+				t.Fatal(err)
+			}
+			mode := map[int]string{0: "ro", 1: "rw"}[checks]
+			if k.calls("fsck") != checks || len(k.fake.MountPoints) != 1 ||
+				!strings.HasSuffix(strings.Join(k.fake.MountPoints[0].Opts, ","), ","+mode) {
+				t.Fatalf("%d checks, mounts %v", k.calls("fsck"), k.fake.MountPoints)
 			}
 		})
 	}
@@ -630,9 +671,10 @@ func TestDeviceFormat(t *testing.T) {
 				must(err)
 				cap := capability(fs)
 				cap.GetMount().MountFlags = flags
-				return d.mountStage(ctx, vol, &csi.NodeStageVolumeRequest{
-					StagingTargetPath: stage, VolumeCapability: cap,
-				}, device, testKey)
+				req := &csi.NodeStageVolumeRequest{StagingTargetPath: stage, VolumeCapability: cap}
+				readonly, err := readOnly(req)
+				must(err)
+				return d.mountStage(ctx, vol, req, device, testKey, readonly)
 			}
 			closeAll := func() {
 				t.Helper()
@@ -688,7 +730,7 @@ func TestDeviceFormat(t *testing.T) {
 			must(err)
 			must(d.mountStage(expired, vol, &csi.NodeStageVolumeRequest{
 				StagingTargetPath: stage, VolumeCapability: capability(fs),
-			}, device, testKey))
+			}, device, testKey, false))
 			must(os.WriteFile(filepath.Join(stage, "marker"), []byte(fs), 0600))
 			must(mount(ctx))
 			closeAll()
