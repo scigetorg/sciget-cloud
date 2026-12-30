@@ -3,14 +3,18 @@
 
 Copies the staged read-only workshop directory into a private folder inside
 ``$HOME`` (default: ``~/omop-workshop``) using ``umask 077``, a private temp
-directory in ``$HOME``, and atomic ``os.rename``.
+directory in ``$HOME``, a home-scoped exclusive ``flock`` lock, and atomic
+no-replace publication via Linux ``renameat2(..., RENAME_NOREPLACE)``.
 
 Safety properties:
-  - Never overwrites an existing trainee folder.
+  - Never overwrites an existing trainee folder (including an empty directory
+    created concurrently right before publication).
   - Compares ``WORKSHOP_VERSION`` between an existing copy and the staged
     source and reports cleanly when the existing copy lags.
-  - Rejects symlinks (in source or target paths) and path traversal outside
-    ``$HOME``.
+  - Validates every ancestor component of source and target paths before
+    resolution and rejects symlinks, FIFOs, non-regular files, and path
+    traversal outside ``$HOME`` using ``O_NOFOLLOW`` / ``O_NONBLOCK`` /
+    ``dir_fd`` operations and ``fstat`` verification.
   - Handles a missing shared directory cleanly with actionable guidance.
   - Uses only the Python standard library.
 """
@@ -18,8 +22,10 @@ Safety properties:
 from __future__ import annotations
 
 import argparse
+import ctypes
 from dataclasses import asdict, dataclass
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -27,10 +33,16 @@ import shutil
 import stat
 import sys
 import tempfile
+from typing import Callable
 
 DEFAULT_SUBDIR = "workshop-cdm55"
 DEFAULT_TARGET_NAME = "omop-workshop"
 VERSION_FILE = "WORKSHOP_VERSION"
+LOCK_FILE = ".omop-workshop.lock"
+
+# Linux constants for renameat2(2).
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
 
 # Files/directories excluded when staging or copying a clean workshop tree.
 IGNORED_NAMES = frozenset(
@@ -40,10 +52,13 @@ IGNORED_NAMES = frozenset(
         "study-output",
         "target",
         "logs",
+        LOCK_FILE,
     }
 )
 IGNORED_PREFIXES = ("override-check-", ".omop-workshop-tmp-")
 IGNORED_SUFFIXES = (".duckdb", ".duckdb.wal", ".duckdb.tmp", ".pyc")
+_MAX_VERSION_BYTES = 256
+_COPY_CHUNK_BYTES = 65536
 
 
 class BootstrapError(RuntimeError):
@@ -66,18 +81,6 @@ def default_source_dir(env: dict[str, str] | None = None) -> Path:
     return Path(shared) / DEFAULT_SUBDIR
 
 
-def read_version(directory: Path) -> str | None:
-    path = directory / VERSION_FILE
-    if path.is_symlink():
-        raise BootstrapError(f"Refusing symlink version marker: {path}")
-    if not path.is_file():
-        return None
-    raw = path.read_text(encoding="utf-8").strip()
-    if not raw or "\n" in raw or "\r" in raw:
-        raise BootstrapError(f"Invalid {VERSION_FILE} in {directory}")
-    return raw
-
-
 def _should_skip(name: str) -> bool:
     if name in IGNORED_NAMES:
         return True
@@ -88,20 +91,139 @@ def _should_skip(name: str) -> bool:
     return False
 
 
+def _validate_every_ancestor_no_symlink(path: Path) -> None:
+    """Validate every component from filesystem root down to path has no symlink."""
+    if not path.is_absolute():
+        raise BootstrapError(f"Expected absolute path for symlink check: {path}")
+    cur = Path(path.anchor)
+    for part in path.parts[1:]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            # Non-existent tail components are checked later; existing ancestors were verified.
+            return
+        except OSError as exc:
+            raise BootstrapError(f"Cannot inspect path {cur}: {exc.strerror or exc}") from None
+        if stat.S_ISLNK(st.st_mode):
+            raise BootstrapError(f"Refusing symlink path component: {cur}")
+
+
 def _validate_no_symlink_components(path: Path, stop_at: Path | None = None) -> None:
     """Ensure neither path nor any component down to stop_at is a symlink."""
+    if stop_at is None:
+        _validate_every_ancestor_no_symlink(path)
+        return
     cur = path
     visited: set[Path] = set()
     while cur not in visited:
         visited.add(cur)
-        if os.path.islink(cur):
-            raise BootstrapError(f"Refusing symlink path: {cur}")
-        if stop_at is not None and cur == stop_at:
+        try:
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode):
+                raise BootstrapError(f"Refusing symlink path: {cur}")
+        except FileNotFoundError:
+            pass
+        if cur == stop_at:
             break
         parent = cur.parent
         if parent == cur:
             break
         cur = parent
+
+
+def _open_dir_nofollow(path: Path, *, dir_fd: int | None = None) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        fd = os.open(
+            str(path) if dir_fd is None else os.fspath(path),
+            flags,
+            dir_fd=dir_fd,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise BootstrapError(f"Refusing symlink directory: {path}") from None
+        if exc.errno == errno.ENOTDIR:
+            raise BootstrapError(f"Path is not a directory: {path}") from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise BootstrapError(f"Path is not a directory: {path}")
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _read_regular_file_nofollow(
+    name: str | Path,
+    *,
+    dir_fd: int | None = None,
+    max_bytes: int | None = None,
+    label: str | None = None,
+) -> bytes:
+    """Open a regular file without following symlinks or blocking on FIFOs."""
+    display = label or str(name)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(os.fspath(name), flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise BootstrapError(f"Refusing symlink file: {display}") from None
+        if exc.errno == errno.ENXIO:
+            raise BootstrapError(f"Refusing non-regular file (FIFO/device): {display}") from None
+        raise BootstrapError(f"Cannot open {display}: {exc.strerror or exc}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BootstrapError(f"Refusing non-regular file: {display}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, _COPY_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                raise BootstrapError(f"File exceeds size limit ({max_bytes} bytes): {display}")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_version(directory: Path) -> str | None:
+    try:
+        dir_fd = _open_dir_nofollow(directory)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise BootstrapError(
+            f"Cannot open directory {directory}: {exc.strerror or exc}"
+        ) from None
+    try:
+        try:
+            raw_bytes = _read_regular_file_nofollow(
+                VERSION_FILE,
+                dir_fd=dir_fd,
+                max_bytes=_MAX_VERSION_BYTES,
+                label=str(directory / VERSION_FILE),
+            )
+        except FileNotFoundError:
+            return None
+    finally:
+        os.close(dir_fd)
+
+    try:
+        raw = raw_bytes.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise BootstrapError(f"Invalid UTF-8 in {VERSION_FILE} under {directory}") from None
+    if not raw or "\n" in raw or "\r" in raw:
+        raise BootstrapError(f"Invalid {VERSION_FILE} in {directory}")
+    return raw
 
 
 def _resolve_target(home: Path, target_arg: str) -> Path:
@@ -111,11 +233,8 @@ def _resolve_target(home: Path, target_arg: str) -> Path:
     if "\x00" in raw or "\n" in raw or "\r" in raw:
         raise BootstrapError("Target path contains illegal control characters")
 
-    home_raw = Path(os.path.abspath(str(home)))
-    if os.path.islink(home_raw):
-        home_resolved = home_raw.resolve()
-    else:
-        home_resolved = home_raw
+    home_abs = Path(os.path.abspath(str(home)))
+    home_resolved = home_abs.resolve()
     if not home_resolved.is_dir():
         raise BootstrapError(f"Home directory does not exist: {home_resolved}")
 
@@ -123,7 +242,6 @@ def _resolve_target(home: Path, target_arg: str) -> Path:
     if not candidate.is_absolute():
         candidate = home_resolved / candidate
 
-    # Reject explicit traversal segments before normalization.
     if ".." in candidate.parts:
         raise BootstrapError(f"Refusing path traversal in target: {raw!r}")
 
@@ -137,63 +255,203 @@ def _resolve_target(home: Path, target_arg: str) -> Path:
 
 
 def _validate_source(source: Path) -> Path:
-    if os.path.islink(source):
-        raise BootstrapError(f"Refusing symlink source directory: {source}")
-    if not source.exists():
+    if ".." in source.parts:
+        raise BootstrapError(f"Refusing path traversal in source: {source}")
+    source_abs = Path(os.path.abspath(str(source)))
+    _validate_every_ancestor_no_symlink(source_abs)
+
+    if not os.path.lexists(source_abs):
         raise BootstrapError(
-            f"Shared workshop directory not found: {source}. "
+            f"Shared workshop directory not found: {source_abs}. "
             "Check OMOP_ETL_DATA_DIR or ask your instructor to stage workshop-cdm55."
         )
-    if not source.is_dir():
-        raise BootstrapError(f"Workshop source is not a directory: {source}")
-    if not os.access(source, os.R_OK | os.X_OK):
-        raise BootstrapError(f"Workshop source is not readable: {source}")
-    resolved = source.resolve()
-    if not (resolved / "Start here.ipynb").is_file():
+    try:
+        dir_fd = _open_dir_nofollow(source_abs)
+    except OSError as exc:
         raise BootstrapError(
-            f"Workshop source {resolved} is incomplete (missing 'Start here.ipynb')"
+            f"Workshop source is not readable: {source_abs} ({exc.strerror or exc})"
+        ) from None
+    try:
+        try:
+            _read_regular_file_nofollow(
+                "Start here.ipynb",
+                dir_fd=dir_fd,
+                max_bytes=10 * 1024 * 1024,
+                label=str(source_abs / "Start here.ipynb"),
+            )
+        except FileNotFoundError:
+            raise BootstrapError(
+                f"Workshop source {source_abs} is incomplete (missing 'Start here.ipynb')"
+            ) from None
+    finally:
+        os.close(dir_fd)
+
+    return source_abs
+
+
+def _copy_file_nofollow(src_dir_fd: int, name: str, dst_path: Path, src_label: str) -> None:
+    """Copy one regular file using dir_fd + O_NOFOLLOW|O_NONBLOCK + fstat."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        in_fd = os.open(name, flags, dir_fd=src_dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise BootstrapError(f"Refusing symlink inside workshop source: {src_label}") from None
+        if exc.errno == errno.ENXIO:
+            raise BootstrapError(
+                f"Refusing non-regular file inside workshop source: {src_label}"
+            ) from None
+        raise BootstrapError(
+            f"Failed reading workshop source file {src_label}: {exc.strerror or exc}"
+        ) from None
+
+    try:
+        st = os.fstat(in_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BootstrapError(
+                f"Refusing non-regular file inside workshop source: {src_label}"
+            )
+        mode = 0o700 if (st.st_mode & stat.S_IXUSR) else 0o600
+        out_fd = os.open(
+            str(dst_path),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            mode,
         )
-    return resolved
+        try:
+            while True:
+                chunk = os.read(in_fd, _COPY_CHUNK_BYTES)
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                written = 0
+                while written < len(view):
+                    written += os.write(out_fd, view[written:])
+            os.fchmod(out_fd, mode)
+        finally:
+            os.close(out_fd)
+    finally:
+        os.close(in_fd)
 
 
 def _copy_tree_private(src: Path, dst: Path) -> None:
-    """Copy src into dst strictly rejecting symlinks and enforcing private perms."""
+    """Copy src into dst strictly via dir_fd + O_NOFOLLOW, enforcing private perms."""
     os.mkdir(dst, 0o700)
     os.chmod(dst, 0o700)
 
-    def _walk(cur_src: Path, cur_dst: Path) -> None:
-        with os.scandir(cur_src) as entries:
-            for entry in sorted(entries, key=lambda e: e.name):
-                if _should_skip(entry.name):
-                    continue
-                if entry.is_symlink():
-                    raise BootstrapError(
-                        f"Refusing symlink inside workshop source: {entry.path}"
-                    )
-                st = entry.stat(follow_symlinks=False)
-                dst_path = cur_dst / entry.name
-                if stat.S_ISDIR(st.st_mode):
+    def _walk(src_fd: int, cur_src_path: Path, cur_dst: Path) -> None:
+        names = sorted(os.listdir(src_fd))
+        for name in names:
+            if _should_skip(name):
+                continue
+            entry_label = str(cur_src_path / name)
+            try:
+                st = os.lstat(name, dir_fd=src_fd)
+            except OSError as exc:
+                raise BootstrapError(
+                    f"Cannot inspect workshop source entry {entry_label}: {exc.strerror or exc}"
+                ) from None
+            if stat.S_ISLNK(st.st_mode):
+                raise BootstrapError(
+                    f"Refusing symlink inside workshop source: {entry_label}"
+                )
+            dst_path = cur_dst / name
+            if stat.S_ISDIR(st.st_mode):
+                child_fd = _open_dir_nofollow(Path(name), dir_fd=src_fd)
+                try:
                     os.mkdir(dst_path, 0o700)
                     os.chmod(dst_path, 0o700)
-                    _walk(Path(entry.path), dst_path)
-                elif stat.S_ISREG(st.st_mode):
-                    shutil.copyfile(entry.path, dst_path, follow_symlinks=False)
-                    mode = 0o700 if (st.st_mode & stat.S_IXUSR) else 0o600
-                    os.chmod(dst_path, mode)
-                else:
-                    raise BootstrapError(
-                        f"Refusing non-regular file in workshop source: {entry.path}"
-                    )
+                    _walk(child_fd, cur_src_path / name, dst_path)
+                finally:
+                    os.close(child_fd)
+            elif stat.S_ISREG(st.st_mode):
+                _copy_file_nofollow(src_fd, name, dst_path, entry_label)
+            else:
+                raise BootstrapError(
+                    f"Refusing non-regular file in workshop source: {entry_label}"
+                )
 
-    _walk(src, dst)
+    root_fd = _open_dir_nofollow(src)
+    try:
+        _walk(root_fd, src, dst)
+    finally:
+        os.close(root_fd)
+
+
+def _rename_noreplace(src: Path, dst: Path) -> None:
+    """Atomically rename src to dst without replacing an existing destination.
+
+    Uses Linux renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE) and
+    fails closed if unavailable (never falling back to racy os.rename).
+    """
+    if not sys.platform.startswith("linux"):
+        raise BootstrapError(
+            "Atomic no-replace rename (renameat2 RENAME_NOREPLACE) requires Linux"
+        )
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        fn = getattr(libc, "renameat2")
+    except (OSError, AttributeError) as exc:
+        raise BootstrapError(
+            f"Atomic no-replace rename (renameat2) is unavailable: {exc}"
+        ) from None
+    fn.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    fn.restype = ctypes.c_int
+    rc = fn(_AT_FDCWD, os.fsencode(src), _AT_FDCWD, os.fsencode(dst), _RENAME_NOREPLACE)
+    if rc != 0:
+        err = ctypes.get_errno()
+        if err == errno.EEXIST:
+            raise FileExistsError(err, os.strerror(err), str(dst))
+        if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+            raise BootstrapError(
+                f"Atomic no-replace rename (renameat2 RENAME_NOREPLACE) unsupported "
+                f"on destination filesystem ({os.strerror(err)})"
+            )
+        raise OSError(err, os.strerror(err), str(dst))
+
+
+def _acquire_home_lock(parent: Path) -> int:
+    """Acquire an exclusive flock on a private regular lock file inside parent."""
+    lock_path = parent / LOCK_FILE
+    try:
+        fd = os.open(
+            str(lock_path),
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise BootstrapError(f"Refusing symlink lock file: {lock_path}") from None
+        raise BootstrapError(
+            f"Cannot open bootstrap lock file {lock_path}: {exc.strerror or exc}"
+        ) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BootstrapError(f"Refusing non-regular lock file: {lock_path}")
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
 
 
 def _compare_existing(
     source: Path, target: Path, staged_version: str
 ) -> BootstrapResult:
-    if os.path.islink(target):
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        raise BootstrapError(f"Target disappeared during inspection: {target}") from None
+    if stat.S_ISLNK(st.st_mode):
         raise BootstrapError(f"Refusing existing symlink at target: {target}")
-    if not target.is_dir():
+    if not stat.S_ISDIR(st.st_mode):
         raise BootstrapError(
             f"Target exists and is not a directory: {target} (refusing to overwrite)"
         )
@@ -242,6 +500,7 @@ def bootstrap_workshop(
     home: Path | None = None,
     target_name: str = DEFAULT_TARGET_NAME,
     env: dict[str, str] | None = None,
+    _before_publish: Callable[[Path, Path], None] | None = None,
 ) -> BootstrapResult:
     """Atomically bootstrap a private workshop copy into $HOME, or inspect an existing copy."""
     resolved_home = home if home is not None else Path.home()
@@ -255,34 +514,45 @@ def bootstrap_workshop(
         )
 
     target = _resolve_target(resolved_home, target_name)
-    if os.path.lexists(target):
-        return _compare_existing(resolved_source, target, staged_version)
-
     parent = target.parent
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     _validate_no_symlink_components(parent, stop_at=resolved_home.resolve())
 
     old_umask = os.umask(0o077)
+    lock_fd: int | None = None
     staging_parent: Path | None = None
     try:
+        lock_fd = _acquire_home_lock(parent)
+        if os.path.lexists(target):
+            return _compare_existing(resolved_source, target, staged_version)
+
         staging_parent = Path(
             tempfile.mkdtemp(prefix=".omop-workshop-tmp-", dir=str(parent))
         )
         os.chmod(staging_parent, 0o700)
         staged_copy = staging_parent / "copy"
         _copy_tree_private(resolved_source, staged_copy)
+
+        if _before_publish is not None:
+            _before_publish(staged_copy, target)
+
         try:
-            os.rename(staged_copy, target)
+            _rename_noreplace(staged_copy, target)
+        except FileExistsError:
+            return _compare_existing(resolved_source, target, staged_version)
         except OSError as exc:
-            if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
-                return _compare_existing(resolved_source, target, staged_version)
             raise BootstrapError(
-                f"Atomic rename into {target} failed: {exc.strerror or exc}"
+                f"Atomic no-replace publish into {target} failed: {exc.strerror or exc}"
             ) from None
     finally:
         os.umask(old_umask)
         if staging_parent is not None and staging_parent.exists():
             shutil.rmtree(staging_parent, ignore_errors=True)
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
 
     return BootstrapResult(
         status="created",

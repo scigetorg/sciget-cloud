@@ -1,7 +1,7 @@
 {
   "slug": "cohort-first-aspirin-81mg-365d-prior",
   "name": "[Demo] First recorded aspirin 81 mg tablet (>= 365d prior obs)",
-  "description": "Synthetic GiBleed 5.5 teaching cohort matching examples/omop-vre/workshop/study/cohort.sql: selects each person's earliest-in-history exposure to Aspirin 81 MG Oral Tablet (concept 19059056, First=true) BEFORE applying the >= 365 days prior observation requirement. Expected count on GiBleed 5.5: 1,473 people (454 excluded).",
+  "description": "Synthetic GiBleed 5.5 teaching cohort matching examples/omop-vre/workshop/study/cohort.sql and study/definition.json: selects each person's earliest-in-history exposure to Aspirin 81 MG Oral Tablet (concept 19059056, First=true) BEFORE applying >= 365 days prior observation and >= 365 days post observation. Expected count on GiBleed 5.5: 1,473 people (454 excluded).",
   "expected_person_count": 1473,
   "expressionType": "SIMPLE_EXPRESSION",
   "expression": {
@@ -37,13 +37,14 @@
         {
           "DrugExposure": {
             "CodesetId": 0,
-            "First": true
+            "First": true,
+            "DrugTypeExclude": false
           }
         }
       ],
       "ObservationWindow": {
         "PriorDays": 365,
-        "PostDays": 0
+        "PostDays": 365
       },
       "PrimaryCriteriaLimit": {
         "Type": "First"

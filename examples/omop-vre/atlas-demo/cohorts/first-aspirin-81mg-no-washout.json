@@ -37,7 +37,8 @@
         {
           "DrugExposure": {
             "CodesetId": 0,
-            "First": true
+            "First": true,
+            "DrugTypeExclude": false
           }
         }
       ],

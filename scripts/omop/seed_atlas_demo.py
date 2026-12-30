@@ -13,13 +13,19 @@ Safety properties:
     remove managed entities.
   - Accepts WebAPI bearer JWT strictly via ``WEBAPI_BEARER_TOKEN`` (or
     ``--token-env``) or ``--token-file``. Never logs or prints credentials,
-    rejects embedded URL credentials, and refuses plaintext ``http://`` auth
-    unless ``--allow-insecure-http-auth`` is explicitly passed.
-  - Identifies managed entities by both a reserved name prefix (``[Demo] ``)
-    and a deterministic marker/fingerprint footer in ``description``. Refuses
-    to overwrite or delete any colliding non-managed entity.
-  - Idempotent reruns make zero mutating requests when definitions, per-entity
-    read grants, and valid cohort generations already match.
+    redacts bearer/JWT patterns from any server error body, rejects embedded
+    URL credentials, and refuses plaintext ``http://`` auth unless
+    ``--allow-insecure-http-auth`` is explicitly passed.
+  - Identifies managed entities strictly by owner principal (matching
+    ``--owner-login`` or ``/WebAPI/user/me``), exact manifest name starting
+    with ``[Demo] ``, and a deterministic marker/fingerprint footer in
+    ``description``. Ignores trainee copies/renames (which inherit the
+    description marker via WebAPI copy) and refuses to overwrite or delete
+    any colliding non-managed entity.
+  - Normalizes Circe 1.14.2 / WebAPI serialization defaults (such as
+    ``DrugTypeExclude: false``) so idempotent reruns make zero mutating
+    requests when definitions, per-entity read grants, and fresh cohort
+    generations already match.
   - ``--delete`` removes only managed entities (cohorts first, then concept
     sets), verifies WebAPI removal, and prints operator ``psql`` SQL to verify
     ``results.cohort`` cleanup (since WebAPI 3.0.2 can report cleanup jobs
@@ -30,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 import hashlib
 from http.client import HTTPException
 import json
@@ -52,9 +59,26 @@ MANAGED_MARKER_RE = re.compile(
     r"\[sciget-atlas-demo:id=(?P<slug>[a-z0-9-]+);sha256=(?P<sha256>[0-9a-f]{16})\]"
 )
 SOURCE_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+_AUTH_HDR_RE = re.compile(r"(?i)\bAuthorization\s*[:=]\s*[^\s,;\"']+(?:\s+[^\s,;\"']+)?")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b")
 _HTTP_ERRORS = (OSError, HTTPException, ValueError)
-_TERMINAL_GEN_STATES = frozenset({"COMPLETE", "FAILED", "STOPPED", "ABANDONED"})
+# WebAPI 3.0.2 GenerationStatus enum: ERROR, PENDING, RUNNING, COMPLETE.
+# FAILED/STOPPED/ABANDONED are included defensively for compatibility.
+_TERMINAL_GEN_STATES = frozenset({"COMPLETE", "ERROR", "FAILED", "STOPPED", "ABANDONED"})
 _RUNNING_GEN_STATES = frozenset({"PENDING", "STARTING", "STARTED", "RUNNING", "STOPPING"})
+
+# Known Circe 1.14.2 primitive boolean defaults injected by Jackson Utils.serialize.
+_CIRCE_CRITERIA_DEFAULTS: dict[str, dict[str, Any]] = {
+    "DrugExposure": {"DrugTypeExclude": False},
+    "ConditionOccurrence": {"ConditionTypeExclude": False},
+    "ProcedureOccurrence": {"ProcedureTypeExclude": False},
+    "Measurement": {"MeasurementTypeExclude": False},
+    "Observation": {"ObservationTypeExclude": False},
+    "DeviceExposure": {"DeviceTypeExclude": False},
+    "VisitOccurrence": {"VisitTypeExclude": False},
+    "Death": {"DeathTypeExclude": False},
+}
 
 
 class SeederError(RuntimeError):
@@ -148,6 +172,45 @@ def _normalize_cohort_expression(expression: Any) -> dict[str, Any]:
     return parsed
 
 
+def _canonicalize_circe_node(node: Any, *, key_name: str | None = None) -> Any:
+    """Recursively normalize Circe 1.14.2 / Jackson serialization defaults."""
+    if isinstance(node, list):
+        return [_canonicalize_circe_node(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+
+    out: dict[str, Any] = {}
+    for k, v in node.items():
+        if v is None:
+            continue
+        out[k] = _canonicalize_circe_node(v, key_name=k)
+
+    # Normalize Circe criteria type-exclusion boolean defaults (e.g., DrugTypeExclude=false).
+    if key_name in _CIRCE_CRITERIA_DEFAULTS:
+        for default_k, default_v in _CIRCE_CRITERIA_DEFAULTS[key_name].items():
+            out.setdefault(default_k, default_v)
+
+    # Normalize concept set expression item boolean defaults.
+    if "concept" in out and isinstance(out["concept"], dict):
+        out["isExcluded"] = bool(out.get("isExcluded", False))
+        out["includeDescendants"] = bool(out.get("includeDescendants", False))
+        out["includeMapped"] = bool(out.get("includeMapped", False))
+
+    return out
+
+
+def canonicalize_circe_expression(expression: Any) -> dict[str, Any]:
+    """Return a normalized Circe expression for idempotent comparison."""
+    parsed = _normalize_cohort_expression(expression)
+    norm = _canonicalize_circe_node(parsed)
+    assert isinstance(norm, dict)
+    norm.setdefault("ConceptSets", [])
+    norm.setdefault("InclusionRules", [])
+    norm.setdefault("CensoringCriteria", [])
+    norm.setdefault("CensorWindow", {})
+    return norm
+
+
 def _assert_no_descendants(items: list[dict[str, Any]], label: str) -> None:
     for item in items:
         if bool(item.get("includeDescendants", False)):
@@ -170,6 +233,42 @@ def parse_managed_marker(description: str | None) -> tuple[str, str] | None:
         return None
     match = matches[0]
     return match.group("slug"), match.group("sha256")
+
+
+def _extract_owner_login(row: dict[str, Any]) -> str:
+    created_by = row.get("createdBy")
+    if isinstance(created_by, dict):
+        login = created_by.get("login")
+        if isinstance(login, str) and login.strip():
+            return login.strip().lower()
+    elif isinstance(created_by, str) and created_by.strip():
+        return created_by.strip().lower()
+    return ""
+
+
+def _parse_timestamp_ms(value: Any) -> int | None:
+    """Parse WebAPI epoch-ms, epoch-s, or ISO-8601 timestamp into integer epoch ms."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = int(value)
+        return num if num > 0 else None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if re.fullmatch(r"\d+", cleaned):
+            num = int(cleaned)
+            return num if num > 0 else None
+        try:
+            iso = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return int(dt.timestamp() * 1000)
+        except ValueError:
+            return None
+    return None
 
 
 def _fingerprint(payload: dict[str, Any]) -> str:
@@ -295,7 +394,7 @@ def load_manifest(manifest_path: Path) -> DemoManifest:
                 "name": name,
                 "description": base_desc,
                 "expressionType": expr_type,
-                "expression": expr,
+                "expression": canonicalize_circe_expression(expr),
             }
         )
         cohorts.append(
@@ -318,6 +417,43 @@ def load_manifest(manifest_path: Path) -> DemoManifest:
         concept_sets=concept_sets,
         cohorts=cohorts,
     )
+
+
+def _redact_secrets(text: str, secret: str = "") -> str:
+    redacted = text
+    if secret:
+        redacted = redacted.replace(secret, "[REDACTED]")
+        encoded = quote(secret, safe="")
+        if encoded and encoded != secret:
+            redacted = redacted.replace(encoded, "[REDACTED]")
+    redacted = _BEARER_RE.sub("Bearer [REDACTED]", redacted)
+    redacted = _AUTH_HDR_RE.sub("Authorization: [REDACTED]", redacted)
+    redacted = _JWT_RE.sub("[REDACTED_JWT]", redacted)
+    return redacted
+
+
+def _safe_error_snippet(raw: bytes, *, secret: str = "") -> str:
+    if not raw:
+        return ""
+    snippet = ""
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+        if isinstance(parsed, dict):
+            for key in ("payload", "message", "error"):
+                val = parsed.get(key)
+                if isinstance(val, dict) and isinstance(val.get("message"), str):
+                    snippet = val["message"]
+                    break
+                if isinstance(val, str) and val.strip():
+                    snippet = val.strip()
+                    break
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        pass
+    if not snippet:
+        snippet = raw.decode("utf-8", errors="replace").strip()
+    snippet = _redact_secrets(snippet, secret=secret)
+    snippet = re.sub(r"[\x00-\x1f\x7f]+", " ", snippet).strip()
+    return snippet[:160]
 
 
 class WebApiClient:
@@ -387,7 +523,7 @@ class WebApiClient:
             ) from None
 
         if status not in allow_statuses:
-            detail = _safe_error_snippet(raw)
+            detail = _safe_error_snippet(raw, secret=self._token)
             raise SeederError(
                 f"{verb} {path} returned HTTP {status}"
                 + (f": {detail}" if detail else "")
@@ -405,7 +541,11 @@ class WebApiClient:
             if isinstance(data.get("login"), str) and data["login"].strip():
                 return data["login"].strip()
             user = data.get("user")
-            if isinstance(user, dict) and isinstance(user.get("login"), str) and user["login"].strip():
+            if (
+                isinstance(user, dict)
+                and isinstance(user.get("login"), str)
+                and user["login"].strip()
+            ):
                 return user["login"].strip()
         raise SeederError("GET /WebAPI/user/me did not return an authenticated user login")
 
@@ -472,7 +612,7 @@ class WebApiClient:
 
     def create_cohort(
         self, name: str, description: str, expression_type: str, expression: dict[str, Any]
-    ) -> int:
+    ) -> dict[str, Any]:
         _, data = self.request(
             "POST",
             "/WebAPI/cohortdefinition",
@@ -485,7 +625,7 @@ class WebApiClient:
         )
         if not isinstance(data, dict) or data.get("id") is None:
             raise SeederError(f"POST /WebAPI/cohortdefinition for {name!r} returned no id")
-        return int(data["id"])
+        return data
 
     def update_cohort(
         self,
@@ -494,8 +634,8 @@ class WebApiClient:
         description: str,
         expression_type: str,
         expression: dict[str, Any],
-    ) -> None:
-        self.request(
+    ) -> dict[str, Any]:
+        _, data = self.request(
             "PUT",
             f"/WebAPI/cohortdefinition/{entity_id}",
             body={
@@ -506,6 +646,7 @@ class WebApiClient:
                 "expression": expression,
             },
         )
+        return data if isinstance(data, dict) else {"id": entity_id}
 
     def delete_cohort(self, entity_id: int) -> None:
         self.request("DELETE", f"/WebAPI/cohortdefinition/{entity_id}")
@@ -547,14 +688,16 @@ class WebApiClient:
     def list_system_roles(self) -> tuple[int, Any]:
         return self.request(
             "GET",
-            "/WebAPI/role?includePersonalRoles=false",
+            "/WebAPI/role?include_personal=false",
             allow_statuses=(200, 403, 404),
         )
 
-    def get_entity_read_roles(self, entity_type: str, entity_id: int) -> tuple[int, Any]:
+    def get_entity_access_roles(
+        self, entity_type: str, entity_id: int, access_type: str
+    ) -> tuple[int, Any]:
         return self.request(
             "GET",
-            f"/WebAPI/permission/access/{entity_type}/{entity_id}/READ",
+            f"/WebAPI/permission/access/{entity_type}/{entity_id}/{access_type}",
             allow_statuses=(200, 403, 404),
         )
 
@@ -567,28 +710,20 @@ class WebApiClient:
         )
 
 
-def _safe_error_snippet(raw: bytes) -> str:
-    if not raw:
-        return ""
-    try:
-        parsed = json.loads(raw.decode("utf-8"))
-        if isinstance(parsed, dict):
-            for key in ("payload", "message", "error"):
-                val = parsed.get(key)
-                if isinstance(val, dict) and isinstance(val.get("message"), str):
-                    return val["message"][:200]
-                if isinstance(val, str) and val.strip():
-                    return val.strip()[:200]
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        pass
-    text = raw.decode("utf-8", errors="replace").strip().replace("\n", " ")
-    return text[:160]
+def _has_cdm_daimon(source: dict[str, Any]) -> bool:
+    daimons = source.get("daimons")
+    if not isinstance(daimons, list):
+        return False
+    return any(
+        isinstance(d, dict) and str(d.get("daimonType", "")).upper() == "CDM"
+        for d in daimons
+    )
 
 
 def resolve_source(
     sources: list[dict[str, Any]], requested_key: str | None
 ) -> tuple[str, int]:
-    """Select one CDM source key + sourceId from /WebAPI/source/sources."""
+    """Select one CDM-capable source key + sourceId from /WebAPI/source/sources."""
     if requested_key is not None and requested_key.strip():
         key = requested_key.strip()
         if not SOURCE_KEY_RE.fullmatch(key):
@@ -602,24 +737,26 @@ def resolve_source(
         src = matches[0]
         if src.get("sourceId") is None:
             raise SeederError(f"Source {key!r} is missing sourceId")
+        if not _has_cdm_daimon(src):
+            raise SeederError(
+                f"Source {key!r} has no CDM daimon (vocabulary-only sources cannot generate cohorts)"
+            )
         return key, int(src["sourceId"])
 
-    cdm_sources = [
-        s
-        for s in sources
-        if any(
-            isinstance(d, dict) and str(d.get("daimonType", "")).upper() == "CDM"
-            for d in (s.get("daimons") or [])
-        )
-    ]
-    candidates = cdm_sources if cdm_sources else sources
-    if len(candidates) != 1:
-        keys = [s.get("sourceKey") for s in candidates]
+    cdm_sources = [s for s in sources if _has_cdm_daimon(s)]
+    if not cdm_sources:
+        available = [s.get("sourceKey") for s in sources]
         raise SeederError(
-            f"Expected exactly 1 CDM source for auto-discovery, found {len(candidates)} "
+            f"No CDM-capable source found in /WebAPI/source/sources (found non-CDM sources: "
+            f"{available}); register a CDM daimon or verify WebAPI source configuration"
+        )
+    if len(cdm_sources) != 1:
+        keys = [s.get("sourceKey") for s in cdm_sources]
+        raise SeederError(
+            f"Expected exactly 1 CDM source for auto-discovery, found {len(cdm_sources)} "
             f"({keys}); pass --source-key explicitly"
         )
-    src = candidates[0]
+    src = cdm_sources[0]
     key = str(src.get("sourceKey") or "").strip()
     if not key or src.get("sourceId") is None:
         raise SeederError("Discovered WebAPI source is missing sourceKey or sourceId")
@@ -651,13 +788,14 @@ def resolve_share_roles(
                 r_status, r_data = client.list_system_roles()
                 if r_status == 403:
                     raise SeederError(
-                        "Role listing endpoint GET /WebAPI/role returned HTTP 403; "
-                        "cannot resolve share roles"
+                        "Role listing endpoint GET /WebAPI/role?include_personal=false "
+                        "returned HTTP 403; cannot resolve share roles"
                     )
                 if r_status != 200 or not isinstance(r_data, list):
                     raise SeederError(
-                        f"Neither /WebAPI/permission/access/suggest nor /WebAPI/role is "
-                        f"available (HTTP {status} / HTTP {r_status}); pass --no-share if "
+                        f"Neither /WebAPI/permission/access/suggest nor "
+                        f"/WebAPI/role?include_personal=false is available "
+                        f"(HTTP {status} / HTTP {r_status}); pass --no-share if "
                         f"entity sharing is managed separately"
                     )
                 fallback_roles = [r for r in r_data if isinstance(r, dict)]
@@ -686,64 +824,84 @@ def resolve_share_roles(
     return resolved
 
 
+def _is_owned_managed_entity(
+    row: dict[str, Any],
+    *,
+    prefix: str,
+    owner_login: str,
+    expected_names_by_slug: dict[str, str],
+) -> str | None:
+    """Return managed slug iff row is owned by owner_login, has exact managed name, and valid marker.
+
+    Trainee copies (e.g. 'COPY OF [Demo] ...') and renamed copies (e.g. '[Demo] My exercises')
+    preserve the description marker in WebAPI 3; requiring owner match + exact manifest name
+    ensures non-owner copies are never treated as managed or deleted.
+    """
+    row_owner = _extract_owner_login(row)
+    if not row_owner or row_owner != owner_login.strip().lower():
+        return None
+    row_name = str(row.get("name") or "").strip()
+    if not row_name.startswith(prefix):
+        return None
+    marker = parse_managed_marker(row.get("description"))
+    if marker is None:
+        return None
+    slug = marker[0]
+    expected_name = expected_names_by_slug.get(slug)
+    if expected_name is None:
+        return None
+    if row_name.lower() != expected_name.strip().lower():
+        return None
+    return slug
+
+
 def _match_existing(
     existing: list[dict[str, Any]],
     *,
     slug: str,
     name: str,
     prefix: str,
+    owner_login: str,
     kind_label: str,
 ) -> dict[str, Any] | None:
-    """Find the existing managed entity for (slug, name) or refuse on collision."""
-    by_slug: list[dict[str, Any]] = []
-    by_name: list[dict[str, Any]] = []
+    """Find the existing managed entity for (slug, name, owner_login) or refuse on collision."""
+    expected_map = {slug: name}
+    managed_matches: list[dict[str, Any]] = []
     target_name = name.strip().lower()
 
     for row in existing:
-        row_name = str(row.get("name") or "").strip()
-        marker = parse_managed_marker(row.get("description"))
-        if marker is not None and marker[0] == slug:
-            by_slug.append(row)
-        if row_name.lower() == target_name:
-            by_name.append(row)
+        if (
+            _is_owned_managed_entity(
+                row,
+                prefix=prefix,
+                owner_login=owner_login,
+                expected_names_by_slug=expected_map,
+            )
+            == slug
+        ):
+            managed_matches.append(row)
 
-    if len(by_slug) > 1:
-        ids = [r.get("id") for r in by_slug]
+    if len(managed_matches) > 1:
+        ids = [r.get("id") for r in managed_matches]
         raise SeederError(
-            f"Multiple managed {kind_label} entries share slug {slug!r} (ids={ids}); "
-            f"clean up duplicates before rerunning"
+            f"Multiple managed {kind_label} entries owned by {owner_login!r} share "
+            f"slug {slug!r} (ids={ids}); clean up duplicates before rerunning"
         )
 
-    matched = by_slug[0] if by_slug else None
-    for row in by_name:
+    matched = managed_matches[0] if managed_matches else None
+
+    # Refuse any exact-name collision with a non-managed or non-owner entity.
+    for row in existing:
         if matched is not None and row.get("id") == matched.get("id"):
             continue
-        marker = parse_managed_marker(row.get("description"))
-        if marker is None or marker[0] != slug or not str(row.get("name") or "").startswith(prefix):
+        row_name = str(row.get("name") or "").strip()
+        if row_name.lower() == target_name:
+            row_owner = _extract_owner_login(row) or "unknown"
             raise SeederError(
-                f"Refusing to overwrite non-managed {kind_label} {row.get('name')!r} "
-                f"(id={row.get('id')}) colliding with demo {slug!r}"
+                f"Refusing to overwrite non-managed {kind_label} {row_name!r} "
+                f"(id={row.get('id')}, owner={row_owner!r}) colliding with demo {slug!r}"
             )
-    if matched is not None and not str(matched.get("name") or "").startswith(prefix):
-        raise SeederError(
-            f"Refusing to modify {kind_label} id={matched.get('id')} ({matched.get('name')!r}): "
-            f"missing required prefix {prefix!r}"
-        )
     return matched
-
-
-def _is_managed_entity(row: dict[str, Any], prefix: str, allowed_slugs: set[str] | None = None) -> str | None:
-    """Return managed slug iff row carries both the reserved prefix and valid marker."""
-    name = str(row.get("name") or "")
-    if not name.startswith(prefix):
-        return None
-    marker = parse_managed_marker(row.get("description"))
-    if marker is None:
-        return None
-    slug = marker[0]
-    if allowed_slugs is not None and slug not in allowed_slugs:
-        return None
-    return slug
 
 
 def _find_generation_for_source(
@@ -758,16 +916,57 @@ def _find_generation_for_source(
     return None
 
 
-def _is_valid_complete_generation(gen_info: dict[str, Any] | None) -> bool:
+def _is_valid_complete_generation(
+    gen_info: dict[str, Any] | None,
+    *,
+    definition_modified_ms: int | None = None,
+) -> bool:
     if not isinstance(gen_info, dict):
         return False
     status = str(gen_info.get("status") or "").upper()
-    return (
-        status == "COMPLETE"
-        and gen_info.get("isValid") is not False
-        and not bool(gen_info.get("isCanceled", False))
-        and not bool(gen_info.get("failMessage"))
-    )
+    if (
+        status != "COMPLETE"
+        or gen_info.get("isValid") is False
+        or bool(gen_info.get("isCanceled", False))
+        or bool(gen_info.get("failMessage"))
+        or gen_info.get("personCount") is None
+    ):
+        return False
+    if definition_modified_ms is not None:
+        start_ms = _parse_timestamp_ms(gen_info.get("startTime"))
+        if start_ms is None or start_ms < definition_modified_ms:
+            return False
+    return True
+
+
+def _wait_for_cancel_terminal(
+    client: WebApiClient,
+    *,
+    cohort_id: int,
+    cohort_name: str,
+    source_key: str,
+    source_id: int,
+    timeout_seconds: float,
+    poll_interval: float,
+) -> Any:
+    """Wait until an asynchronously canceled generation reaches a terminal state."""
+    deadline = time.monotonic() + timeout_seconds
+    last_status = "UNKNOWN"
+    while True:
+        info = _find_generation_for_source(client.get_cohort_info(cohort_id), source_id)
+        if info is None:
+            return None
+        status = str(info.get("status") or "").upper()
+        last_status = status
+        if status in _TERMINAL_GEN_STATES or bool(info.get("isCanceled", False)):
+            return info.get("startTime")
+        if time.monotonic() >= deadline:
+            raise SeederError(
+                f"Timed out after {timeout_seconds:.1f}s waiting for canceled generation of "
+                f"{cohort_name!r} (id={cohort_id}) on {source_key} to stop "
+                f"(last status={last_status})"
+            )
+        time.sleep(max(0.0, poll_interval))
 
 
 def _poll_generation(
@@ -778,26 +977,34 @@ def _poll_generation(
     source_key: str,
     source_id: int,
     previous_start_time: Any,
+    min_start_ms: int | None,
     timeout_seconds: float,
     poll_interval: float,
 ) -> dict[str, Any]:
     deadline = time.monotonic() + timeout_seconds
     last_status = "UNKNOWN"
-    saw_new_run = previous_start_time is None
+    saw_new_run = previous_start_time is None and min_start_ms is None
 
     while True:
         info = _find_generation_for_source(client.get_cohort_info(cohort_id), source_id)
         if info is not None:
             status = str(info.get("status") or "").upper()
             start_time = info.get("startTime")
+            start_ms = _parse_timestamp_ms(start_time)
             if previous_start_time is not None and start_time != previous_start_time:
                 saw_new_run = True
+            if min_start_ms is not None and start_ms is not None and start_ms >= min_start_ms:
+                if previous_start_time is None or start_time != previous_start_time:
+                    saw_new_run = True
             if status in _RUNNING_GEN_STATES:
                 saw_new_run = True
             last_status = status
             if saw_new_run and status in _TERMINAL_GEN_STATES:
                 if status != "COMPLETE" or info.get("isCanceled") or info.get("failMessage"):
-                    msg = info.get("failMessage") or f"status={status}, canceled={info.get('isCanceled')}"
+                    msg = (
+                        info.get("failMessage")
+                        or f"status={status}, canceled={info.get('isCanceled')}"
+                    )
                     raise SeederError(
                         f"Cohort generation failed for {cohort_name!r} (id={cohort_id}) "
                         f"on {source_key}: {msg}"
@@ -806,6 +1013,12 @@ def _poll_generation(
                     raise SeederError(
                         f"Cohort generation for {cohort_name!r} (id={cohort_id}) "
                         f"on {source_key} completed with isValid=false"
+                    )
+                if min_start_ms is not None and (start_ms is None or start_ms < min_start_ms):
+                    raise SeederError(
+                        f"Cohort generation for {cohort_name!r} (id={cohort_id}) "
+                        f"on {source_key} returned stale startTime={start_time!r} "
+                        f"older than definition timestamp {min_start_ms}"
                     )
                 return info
 
@@ -850,7 +1063,31 @@ def _ensure_entity_read_grants(
     if entity_id is None:
         return "would_grant", list(role_ids.keys())
 
-    status, data = client.get_entity_read_roles(entity_type, entity_id)
+    # Fail closed if any target trainee role already has WRITE access on this demo entity.
+    w_status, w_data = client.get_entity_access_roles(entity_type, entity_id, "WRITE")
+    if w_status == 403:
+        raise SeederError(
+            f"GET /WebAPI/permission/access/{entity_type}/{entity_id}/WRITE returned HTTP 403 "
+            f"for {entity_name!r}"
+        )
+    if w_status == 404:
+        raise SeederError(
+            f"GET /WebAPI/permission/access/{entity_type}/{entity_id}/WRITE returned HTTP 404; "
+            f"WebAPI entity access API unavailable"
+        )
+    existing_write_role_ids = {
+        int(r["id"]) for r in (w_data or []) if isinstance(r, dict) and r.get("id") is not None
+    }
+    writable_shared = [
+        rname for rname, rid in role_ids.items() if rid in existing_write_role_ids
+    ]
+    if writable_shared:
+        raise SeederError(
+            f"Refusing to leave share role(s) {writable_shared} with WRITE access on "
+            f"read-only demo {entity_type} {entity_name!r} (id={entity_id}); revoke WRITE first"
+        )
+
+    status, data = client.get_entity_access_roles(entity_type, entity_id, "READ")
     if status == 403:
         raise SeederError(
             f"GET /WebAPI/permission/access/{entity_type}/{entity_id}/READ returned HTTP 403 "
@@ -887,6 +1124,7 @@ def run_seed(
     manifest: DemoManifest,
     *,
     source_key: str | None = None,
+    owner_login: str | None = None,
     share_roles: list[str] | None = None,
     apply: bool = False,
     skip_generate: bool = False,
@@ -897,6 +1135,7 @@ def run_seed(
 ) -> dict[str, Any]:
     """Plan or apply demo concept sets, cohorts, READ grants, and generation."""
     login = client.get_current_user()
+    effective_owner = (owner_login.strip() if owner_login else "") or login
     sources = client.list_sources()
     resolved_source_key, resolved_source_id = resolve_source(sources, source_key)
     resolved_roles = resolve_share_roles(client, share_roles or [])
@@ -912,6 +1151,7 @@ def run_seed(
             slug=spec.slug,
             name=spec.name,
             prefix=manifest.managed_prefix,
+            owner_login=effective_owner,
             kind_label="concept set",
         )
     matched_cohorts: dict[str, dict[str, Any] | None] = {}
@@ -921,6 +1161,7 @@ def run_seed(
             slug=spec.slug,
             name=spec.name,
             prefix=manifest.managed_prefix,
+            owner_login=effective_owner,
             kind_label="cohort definition",
         )
 
@@ -1018,6 +1259,7 @@ def run_seed(
     for spec in manifest.cohorts:
         existing = matched_cohorts[spec.slug]
         cohort_changed = False
+        definition_modified_ms: int | None = None
         if existing is None:
             if not apply:
                 share_act, shared = _ensure_entity_read_grants(
@@ -1042,8 +1284,12 @@ def run_seed(
                     )
                 )
                 continue
-            cohort_id = client.create_cohort(
+            created_doc = client.create_cohort(
                 spec.name, spec.managed_description, spec.expression_type, spec.expression
+            )
+            cohort_id = int(created_doc["id"])
+            definition_modified_ms = _parse_timestamp_ms(
+                created_doc.get("modifiedDate") or created_doc.get("createdDate")
             )
             action = "created"
             cohort_changed = True
@@ -1054,13 +1300,20 @@ def run_seed(
                 raise SeederError(
                     f"GET /WebAPI/cohortdefinition/{cohort_id} failed while inspecting {spec.name!r}"
                 )
-            live_expr = _normalize_cohort_expression(full_doc.get("expression"))
+            live_expr = canonicalize_circe_expression(full_doc.get("expression"))
+            desired_expr = canonicalize_circe_expression(spec.expression)
             live_type = str(full_doc.get("expressionType") or "SIMPLE_EXPRESSION").strip()
             same_def = (
                 str(full_doc.get("name") or "").strip() == spec.name
                 and str(full_doc.get("description") or "").strip() == spec.managed_description
                 and live_type == spec.expression_type
-                and _canonical_json(live_expr) == _canonical_json(spec.expression)
+                and _canonical_json(live_expr) == _canonical_json(desired_expr)
+            )
+            definition_modified_ms = _parse_timestamp_ms(
+                full_doc.get("modifiedDate")
+                or full_doc.get("createdDate")
+                or existing.get("modifiedDate")
+                or existing.get("createdDate")
             )
             if same_def:
                 action = "unchanged"
@@ -1068,12 +1321,17 @@ def run_seed(
                 action = "would_update"
                 cohort_changed = True
             else:
-                client.update_cohort(
+                updated_doc = client.update_cohort(
                     cohort_id,
                     spec.name,
                     spec.managed_description,
                     spec.expression_type,
                     spec.expression,
+                )
+                definition_modified_ms = _parse_timestamp_ms(
+                    updated_doc.get("modifiedDate")
+                    or updated_doc.get("createdDate")
+                    or definition_modified_ms
                 )
                 action = "updated"
                 cohort_changed = True
@@ -1097,7 +1355,13 @@ def run_seed(
             current_gen = _find_generation_for_source(
                 client.get_cohort_info(cohort_id), resolved_source_id
             )
-            needs_gen = cohort_changed or regenerate or not _is_valid_complete_generation(current_gen)
+            needs_gen = (
+                cohort_changed
+                or regenerate
+                or not _is_valid_complete_generation(
+                    current_gen, definition_modified_ms=definition_modified_ms
+                )
+            )
             if not needs_gen:
                 gen_action = "unchanged"
                 if current_gen and current_gen.get("personCount") is not None:
@@ -1111,9 +1375,20 @@ def run_seed(
                     str(current_gen.get("status") or "").upper() if current_gen else ""
                 )
                 prev_start = current_gen.get("startTime") if current_gen else None
-                if current_status in _RUNNING_GEN_STATES and cohort_changed:
+                # Wait for async cancel to finish before starting a fresh generation.
+                must_trigger = cohort_changed or regenerate or current_status not in _RUNNING_GEN_STATES
+                if current_status in _RUNNING_GEN_STATES and must_trigger:
                     client.cancel_cohort_generation(cohort_id, resolved_source_key)
-                if current_status not in _RUNNING_GEN_STATES or cohort_changed:
+                    prev_start = _wait_for_cancel_terminal(
+                        client,
+                        cohort_id=cohort_id,
+                        cohort_name=spec.name,
+                        source_key=resolved_source_key,
+                        source_id=resolved_source_id,
+                        timeout_seconds=generate_timeout,
+                        poll_interval=poll_interval,
+                    )
+                if must_trigger:
                     client.trigger_cohort_generation(cohort_id, resolved_source_key)
                 final_gen = _poll_generation(
                     client,
@@ -1121,11 +1396,8 @@ def run_seed(
                     cohort_name=spec.name,
                     source_key=resolved_source_key,
                     source_id=resolved_source_id,
-                    previous_start_time=(
-                        prev_start
-                        if (cohort_changed or current_status not in _RUNNING_GEN_STATES)
-                        else None
-                    ),
+                    previous_start_time=prev_start if must_trigger else None,
+                    min_start_ms=definition_modified_ms,
                     timeout_seconds=generate_timeout,
                     poll_interval=poll_interval,
                 )
@@ -1133,17 +1405,25 @@ def run_seed(
                 if final_gen.get("personCount") is not None:
                     person_count = int(final_gen["personCount"])
 
-            if person_count is not None and spec.expected_person_count is not None:
-                count_matched = person_count == spec.expected_person_count
-                if not count_matched:
-                    detail = (
-                        f"personCount={person_count} != expected {spec.expected_person_count} "
-                        f"on {resolved_source_key}"
-                    )
+            if spec.expected_person_count is not None:
+                if person_count is None:
                     if apply and not skip_count_check:
                         raise SeederError(
-                            f"Cohort {spec.name!r} (id={cohort_id}) count mismatch: {detail}"
+                            f"Cohort {spec.name!r} (id={cohort_id}) completed on "
+                            f"{resolved_source_key} without a reported personCount "
+                            f"(expected {spec.expected_person_count})"
                         )
+                else:
+                    count_matched = person_count == spec.expected_person_count
+                    if not count_matched:
+                        detail = (
+                            f"personCount={person_count} != expected {spec.expected_person_count} "
+                            f"on {resolved_source_key}"
+                        )
+                        if apply and not skip_count_check:
+                            raise SeederError(
+                                f"Cohort {spec.name!r} (id={cohort_id}) count mismatch: {detail}"
+                            )
 
         reports.append(
             EntityReport(
@@ -1166,6 +1446,7 @@ def run_seed(
     return {
         "mode": "apply" if apply else "plan",
         "login": login,
+        "owner_login": effective_owner,
         "dataset": manifest.dataset,
         "source_key": resolved_source_key,
         "source_id": resolved_source_id,
@@ -1179,14 +1460,16 @@ def run_delete(
     client: WebApiClient,
     manifest: DemoManifest,
     *,
+    owner_login: str | None = None,
     execute: bool = False,
     verify_timeout: float = 30.0,
     poll_interval: float = 1.0,
 ) -> dict[str, Any]:
-    """Plan or delete ONLY managed demo entities and verify WebAPI removal."""
+    """Plan or delete ONLY managed demo entities owned by effective_owner and verify removal."""
     login = client.get_current_user()
-    allowed_cs_slugs = {s.slug for s in manifest.concept_sets}
-    allowed_cohort_slugs = {s.slug for s in manifest.cohorts}
+    effective_owner = (owner_login.strip() if owner_login else "") or login
+    expected_cs_names = {s.slug: s.name for s in manifest.concept_sets}
+    expected_cohort_names = {s.slug: s.name for s in manifest.cohorts}
 
     existing_cohorts = client.list_cohorts()
     existing_cs = client.list_concept_sets()
@@ -1194,13 +1477,27 @@ def run_delete(
     managed_cohorts = [
         (slug, row)
         for row in existing_cohorts
-        if (slug := _is_managed_entity(row, manifest.managed_prefix, allowed_cohort_slugs))
+        if (
+            slug := _is_owned_managed_entity(
+                row,
+                prefix=manifest.managed_prefix,
+                owner_login=effective_owner,
+                expected_names_by_slug=expected_cohort_names,
+            )
+        )
         is not None
     ]
     managed_cs = [
         (slug, row)
         for row in existing_cs
-        if (slug := _is_managed_entity(row, manifest.managed_prefix, allowed_cs_slugs))
+        if (
+            slug := _is_owned_managed_entity(
+                row,
+                prefix=manifest.managed_prefix,
+                owner_login=effective_owner,
+                expected_names_by_slug=expected_cs_names,
+            )
+        )
         is not None
     ]
 
@@ -1289,6 +1586,7 @@ def run_delete(
     return {
         "mode": "delete" if execute else "delete_plan",
         "login": login,
+        "owner_login": effective_owner,
         "dataset": manifest.dataset,
         "writes_performed": client.write_count,
         "deleted_cohort_ids": deleted_cohort_ids,
@@ -1341,6 +1639,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--owner-login",
+        default="",
+        help=(
+            "Expected WebAPI owner login for managed demo entities "
+            "(default: authenticated /WebAPI/user/me login)"
+        ),
+    )
+    p.add_argument(
         "--manifest",
         default=str(DEFAULT_MANIFEST),
         help="Path to atlas-demo manifest.json",
@@ -1364,7 +1670,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--delete",
         action="store_true",
-        help="Delete ONLY managed demo entities and verify WebAPI removal",
+        help="Delete ONLY managed demo entities owned by the operator and verify WebAPI removal",
     )
     p.add_argument(
         "--share-role",
@@ -1421,7 +1727,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _print_human_report(report: dict[str, Any]) -> None:
     mode = report["mode"]
-    print(f"ATLAS demo seeder mode={mode} login={report['login']} dataset={report['dataset']}")
+    print(
+        f"ATLAS demo seeder mode={mode} login={report['login']} "
+        f"owner={report['owner_login']} dataset={report['dataset']}"
+    )
     if "source_key" in report:
         print(f"Source: {report['source_key']} (sourceId={report['source_id']})")
     if report.get("share_roles"):
@@ -1462,10 +1771,12 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout,
             ssl_context=ssl_ctx,
         )
+        owner = args.owner_login.strip() or None
         if args.delete:
             report = run_delete(
                 client,
                 manifest,
+                owner_login=owner,
                 execute=True,
                 poll_interval=min(args.poll_interval, 1.0),
             )
@@ -1475,6 +1786,7 @@ def main(argv: list[str] | None = None) -> int:
                 client,
                 manifest,
                 source_key=args.source_key.strip() or None,
+                owner_login=owner,
                 share_roles=roles,
                 apply=args.apply,
                 skip_generate=args.skip_generate,

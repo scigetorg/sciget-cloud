@@ -29,18 +29,22 @@ GiBleed reference concepts absent from its 445-concept vocabulary.
 
 All cohorts set `"First": true` inside the primary criterion (`DrugExposure` or
 `ConditionOccurrence`) so Circe selects each person's earliest-in-history record
-**before** applying `ObservationWindow.PriorDays`. For the 365-day aspirin
-washout cohort, this matches
+**before** applying `ObservationWindow.PriorDays` / `PostDays`. Drug cohorts
+explicitly set `"DrugTypeExclude": false` (matching Circe 1.14.2's serialized
+form) and `seed_atlas_demo.py` normalizes Circe serialization defaults on
+comparison. For the 365-day aspirin washout cohort, setting both `PriorDays: 365`
+and `PostDays: 365` matches
 [`examples/omop-vre/workshop/study/cohort.sql`](../examples/omop-vre/workshop/study/cohort.sql)
+and [`examples/omop-vre/workshop/study/definition.json`](../examples/omop-vre/workshop/study/definition.json)
 (1,473 people, 454 excluded—rather than 1,837 if a later qualifying record were
 allowed to stand in for an ineligible first exposure).
 
-| Slug | Name | Primary event | Prior obs | Expected people (GiBleed 5.5) |
+| Slug | Name | Primary event | Observation window | Expected people (GiBleed 5.5) |
 | --- | --- | --- | --- | --- |
-| `cohort-first-aspirin-81mg-no-washout` | `[Demo] First recorded aspirin 81 mg tablet (no washout)` | Drug `19059056` (`First: true`) | 0 days | 1,927 |
-| `cohort-first-aspirin-81mg-365d-prior` | `[Demo] First recorded aspirin 81 mg tablet (>= 365d prior obs)` | Drug `19059056` (`First: true`) | 365 days | 1,473 |
-| `cohort-first-celecoxib-365d-prior` | `[Demo] First recorded celecoxib exposure (>= 365d prior obs)` | Drug `1118084` (`First: true`) | 365 days | 1,800 |
-| `cohort-first-gi-hemorrhage` | `[Demo] First recorded GI hemorrhage` | Condition `192671` (`First: true`) | 0 days | 479 |
+| `cohort-first-aspirin-81mg-no-washout` | `[Demo] First recorded aspirin 81 mg tablet (no washout)` | Drug `19059056` (`First: true`) | 0d prior / 0d post | 1,927 |
+| `cohort-first-aspirin-81mg-365d-prior` | `[Demo] First recorded aspirin 81 mg tablet (>= 365d prior obs)` | Drug `19059056` (`First: true`) | 365d prior / 365d post | 1,473 |
+| `cohort-first-celecoxib-365d-prior` | `[Demo] First recorded celecoxib exposure (>= 365d prior obs)` | Drug `1118084` (`First: true`) | 365d prior / 0d post | 1,800 |
+| `cohort-first-gi-hemorrhage` | `[Demo] First recorded GI hemorrhage` | Condition `192671` (`First: true`) | 0d prior / 0d post | 479 |
 
 ## Running `scripts/omop/seed_atlas_demo.py`
 
@@ -81,27 +85,44 @@ WEBAPI_BEARER_TOKEN="<jwt>" python3 scripts/omop/seed_atlas_demo.py \
 
 ### Managed identity and collision safety
 
-Every managed concept set and cohort definition carries:
-1. The reserved name prefix `[Demo] `, and
-2. A deterministic marker footer in `description`:
+Every managed concept set and cohort definition is identified strictly by:
+1. Ownership (`createdBy` login matching `--owner-login`, defaulting to the
+   authenticated `/WebAPI/user/me` login),
+2. The exact manifest name starting with `[Demo] `, and
+3. A deterministic marker footer in `description`:
    `[sciget-atlas-demo:id=<slug>;sha256=<16-char-hex>]`.
 
-Before writing anything, the seeder checks for name collisions across all live
-concept sets and cohort definitions. If any existing entity has a colliding name
-without the matching managed marker, the script refuses to overwrite it and exits
-non-zero with zero writes. `--delete` likewise removes only entities that carry
-both the `[Demo] ` prefix and a matching manifest marker.
+Because WebAPI's copy endpoint preserves `description` (including the marker),
+trainee copies such as `COPY OF [Demo] ...` or renamed copies such as
+`[Demo] My exercises` are ignored during reruns and are never eligible for
+`--delete`. Before writing anything, the seeder checks for exact-name collisions
+across all live concept sets and cohort definitions; if any non-owner or
+non-managed entity already holds a colliding manifest name, the script refuses
+to overwrite it and exits non-zero with zero writes.
 
 ## Trainee visibility under `auth.defaultGlobalReadPermissions: false`
 
 Do **not** set `auth.defaultGlobalReadPermissions: true` to make demo items
 visible—doing so exposes trainees' own cohorts and concept sets to one another.
 
+In `charts/omop`, `omop-webapi` runs with `SECURITY_DEFAULTGLOBALREADPERMISSIONS=false`
+and leaves `security.defaultRoles` empty (`""`), while `omop-jh-auth` does not
+emit an OIDC `rolesClaim`. Consequently, newly provisioned OIDC trainees start
+with only their personal role (`systemRole: false`) until an administrator
+assigns them a non-global-read system role in WebAPI—such as WebAPI 3.0.2's
+built-in `Read-restricted` role (`id=15`, which grants `create` without global
+`read:*`) or a dedicated course role (for example `omop-trainees`). Avoid
+assigning the built-in `public` role (`id=1`) when trainee isolation is required,
+because `public` carries global `read` permission.
+
 Instead, WebAPI 3.0.2 supports per-entity role access grants via
 `PermissionController`:
 
 - `GET /WebAPI/permission/access/suggest?roleSearch=<role>` (fallback:
-  `GET /WebAPI/role?includePersonalRoles=false`) resolves system role IDs.
+  `GET /WebAPI/role?include_personal=false`) resolves system role IDs.
+- `GET /WebAPI/permission/access/{entityType}/{entityId}/WRITE` checks that no
+  target `--share-role` holds `WRITE` access on a read-only demo entity (failing
+  closed if one does).
 - `GET /WebAPI/permission/access/{entityType}/{entityId}/READ` checks existing
   `READ` grants (`CONCEPT_SET` or `COHORT_DEFINITION`) so reruns make zero
   writes when grants are already present.
@@ -109,13 +130,13 @@ Instead, WebAPI 3.0.2 supports per-entity role access grants via
   body `{"accessType": "READ"}` grants per-entity read-only access to the target
   role (requires entity ownership or `admin:security`).
 
-By default, `seed_atlas_demo.py` grants per-entity `READ` access to WebAPI
-3.0.2's built-in `Read-restricted` role (`--share-role "Read-restricted"`).
-Pass `--share-role <role-name>` (repeatable) if your cluster assigns trainees to
-another non-global-read role, or `--no-share` to manage sharing separately. If
-the permission endpoint returns HTTP `403` or `404`, or the requested system
-role cannot be resolved uniquely, the script fails closed with an actionable
-message rather than silently leaving demo assets invisible.
+By default, `seed_atlas_demo.py` grants per-entity `READ` access to
+`Read-restricted` (`--share-role "Read-restricted"`). Pass
+`--share-role <role-name>` (repeatable) if your cluster assigns trainees to a
+dedicated course role, or `--no-share` to manage sharing separately. If the
+permission endpoint returns HTTP `403` or `404`, or the requested system role
+cannot be resolved uniquely, the script fails closed with an actionable message
+rather than silently leaving demo assets invisible.
 
 ### Verifying read-only trainee sharing
 
@@ -179,10 +200,14 @@ The workshop directory (`examples/omop-vre/workshop/`) includes:
 - `WORKSHOP_VERSION` — Single-line version marker read by desktop launchers and
   `bootstrap.py` to detect stale trainee copies.
 - `bootstrap.py` — Copies the staged workshop atomically into a private (`0700`)
-  temp directory inside `$HOME` with `umask 077` before renaming to
-  `~/omop-workshop`. Never overwrites an existing trainee folder; if an existing
-  copy lags `WORKSHOP_VERSION`, it prints both versions and leaves trainee files
-  untouched. Rejects symlinks and path traversal outside `$HOME`.
+  temp directory inside `$HOME` with `umask 077`, under a home-scoped exclusive
+  `flock` lock, and publishes via Linux `renameat2(..., RENAME_NOREPLACE)` (never
+  replacing even an empty competing destination). Never overwrites an existing
+  trainee folder; if an existing copy lags `WORKSHOP_VERSION`, it prints both
+  versions and leaves trainee files untouched. Validates every ancestor component
+  of source and target paths before resolution and uses `O_NOFOLLOW` /
+  `O_NONBLOCK` / `dir_fd` + `fstat` regular-file checks to reject symlinks,
+  FIFOs, and path traversal outside `$HOME`.
 - `START_HERE.md` — Generic trainee quick-start covering pathway selection
   (ATLAS 3, Ares, Shiny, D2E, Desktop), generating `CDMV5.5.csv` for
   Rabbit-in-a-Hat, and starter GiBleed 5.5 dataset limits.
