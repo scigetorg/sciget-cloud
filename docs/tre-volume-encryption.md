@@ -471,7 +471,7 @@ does not execute a resize step).
 ## Required tests on Magnum and Cinder
 
 **Real cluster facts:** the target cluster runs **Kubernetes v1.37.1 by
-OpenStack Magnum** (6 worker nodes) with **OpenStack Cinder CSI**
+OpenStack Magnum** (6 nodes, 3 of them workers) with **OpenStack Cinder CSI**
 (`cinder.csi.openstack.org`), where **every existing Cinder `StorageClass` uses
 `WaitForFirstConsumer` and allows expansion**.
 
@@ -520,7 +520,7 @@ The steps for a lost helper pod, a dead node and the disposal are in
 
 On the published, attested image, with claims `luks-trial-*` in `tre-data`:
 
-1. **Nodes and capacity:** all 6 workers are `amd64` with `dm_crypt`, mount propagation and
+1. **Nodes and capacity:** all 6 nodes are `amd64` with `dm_crypt`, mount propagation and
    Cinder block support. Budget the attachments and the helpers' resources (`100m` CPU and
    `64 MiB` each) for three Postgres volumes, the hub, the airlock's database and backup and
    the sessions. More trial volumes than `maxVolumesPerNode` on one node: the next pod
@@ -596,8 +596,8 @@ of the backups and a restore, written acceptance by the custodian) and in `docs/
 ## Operator procedure
 
 **This is a procedure for an operator who checks each object by hand.** It is not automated
-and not tested as a script. Nobody has carried it out yet. The first time is on the test
-cluster, and its record belongs here. Go on to a step only when what stands under it as
+and not tested as a script. It was carried out once, on the test cluster: see
+[the record](#record-of-the-first-run), which also says what that run left out. Go on to a step only when what stands under it as
 "before" is true, and stop when a check gives anything else than what is written here.
 
 `charts/tre-storage` installs the driver from `images/cryptbridge-csi/src` and adds what
@@ -624,6 +624,70 @@ With `security.logging` on, the driver's logs go to the shared log store. They a
 have methods, result codes and the names of volumes and claims, and neither keys nor data,
 which the trial checks. The names of workspace claims contain user names, as the log of the
 TRE hub does.
+
+### Record of the first run
+
+On 2026-12-30, on the test cluster (Magnum, Kubernetes v1.37.1, Cinder CSI, virtio-blk
+disks, synthetic data only), with the image
+`sha256:5bf8fc98ec412a2db1c7b5bae0e9e48f2468cb061f584db1b62ed3e4c00201c2` and platform
+revision `dc431c4`. An operator with cluster-admin access and access to the provider did
+every step, and nobody else changed the objects meanwhile.
+
+**Enable the driver:** all steps. ArgoCD synced `tre-storage` by itself, with the chart of
+the driver as a `file://` dependency. The CSINode of each of the 6 nodes showed the limit
+of `maxVolumesPerNode`. Not done: comparing the keys in the cluster with a backup outside
+the fleet repository. The keys were generated straight into the SOPS file, and the owner
+takes the copy from there.
+
+**Trial**, with one claim of 2 GiB and one of 20 GiB:
+
+| Check of the trial | Result |
+|---|---|
+| 3, encryption | `LUKS2`, `aes-xts-plain64`, 512 bits. The `serial` of the disk was the first 20 characters of the Cinder ID in the record. A second pod mounted read-only, and `flock` held across the two pods |
+| 4, raw media | a marker written 2001 times was 2001 times in the mapping and not once on the attached Cinder disk. Read on the node, not from a detached volume or a snapshot |
+| 6, expansion | online only, from 2 to 4 GiB: the file system had the new size after 20 seconds, with its data. Not tried: offline, over quota, concurrent writes, interruptions |
+| 7, faults | a restart of the node plugin and of the controller under a mounted volume: the data stayed readable and writable. The volume then moved to another node in 18 seconds, with its data and without a new format. 3 GiB written, read again after a remount with the same checksum. The other faults were not tried on the cluster |
+| 2, drains | only in parts: the eviction of a helper pod whose volume was in use was refused by its PodDisruptionBudget. After the workload was gone, the helper pod, the budget and both attachments were gone within 20 seconds. No node was drained |
+| 9, access | the three dry runs of step 6 of "Enable the driver" as written. A pod in `tre-storage-keys` was refused |
+| 10, disposal | deleting the claim left the outer PV `Released` and the Cinder disk `available`. The README's steps removed both trial disks, once with the claim and once in the form for a claim that is gone. Cinder no longer listed them |
+| 11, logs and events | neither a key nor the marker in the logs of the driver and in the events of the cluster |
+| First mount | 20 GiB about 80 seconds from attachment to a running pod, 80 GiB about 4.5 minutes |
+
+Not tried on the cluster: checks 5 (offline recovery from a clone) and 8 (loss of a node,
+restart of a node or of the control plane), the saturation of attachments in check 1, and
+a full drain of a node. **They stay open before real data.**
+
+Two things happened that the checks do not name:
+
+- A search over the raw disk, run by the operator inside the `driver` container, used more
+  memory than the container may have. The container was restarted once. The mounted
+  volume stayed in use and readable. Do not run memory-hungry commands in that container.
+- When the 20 GiB volume was formatted, the kernel logged one refused read beyond the end
+  of the new mapping (`Buffer I/O error on dev dm-0 ... async page read`), next to the
+  moment when the mapping was set to its size. Nothing else pointed to a fault, and the
+  checksum test above was on this volume. If it shows again with a fault beside it,
+  look into it.
+
+**Make the volumes again:** all steps, for the seven approved claims and no other. The
+airlock printed `DRAINED` before it was turned off. One export in review and the
+workspace of the tester were lost with the old volumes, as approved. After the cut-over
+the sync of `tre` took 4.5 minutes. The test fixture was not sealed by itself, because the
+airlock was off when the database started, so the open load was closed by hand. The list
+of step 6 is in the fleet repository, encrypted, as `secrets/tre-volumes.yaml`.
+
+**Acceptance:**
+
+| Check of the acceptance | Result |
+|---|---|
+| 1, all claims | seven claims on `tre-luks`, none on another class. The six in use showed the encryption as in check 3 of the trial. The record of `airlock-backup` had `ready` twice |
+| 2, the TRE database | three file systems of 49, 25 and 49 GiB. It came back after a restart, on another node. Its pod was not killed |
+| 3, the hub and a session | `live_check.py --slow`: no check failed, 125 passed. Login in a browser, and the desktop showed. A file in the workspace was there in the next session, which started in 20 seconds |
+| 4, the airlock | a new backup on record. An export from a session ran, was checked and came to `in review`, and two others were refused by the collector and by the check. The page showed for a reviewer. The live tests of the airlock were not run, because they need a second and a third account |
+| 5, placement | the node of the TRE database had 19 Cinder disks afterwards, 3 of them the database's |
+
+**Dispose of the old disks:** all seven, one at a time. None had a snapshot or a backup at
+Cinder. After each one, Cinder no longer listed its ID and still listed the seven new
+disks. The provider was not asked how its backend clears deleted volumes.
 
 ### Enable the driver
 
@@ -741,7 +805,8 @@ the TRE's own volumes and nothing else.
      testers, name by name, and check that the class is there. This sync opens the hub again.
    - Sync `tre`. It makes the volumes of the hub and of the TRE database, and starts both.
    - **The first mount of each volume takes long**, because the driver reads the whole empty
-     disk before it formats it: about 2 minutes for 20 GiB and 7 for 80 GiB at 200 MiB/s.
+     disk before it formats it. On the test cluster that took about 80 seconds for 20 GiB and
+     4.5 minutes for 80 GiB.
      Meanwhile the pod shows `FailedMount` with `DeadlineExceeded`. Do not restart the node
      plugin, and do not expand a volume before its first mount is done.
    - Do step 8 of [Enable the hub](tre-hub.md#enable-the-hub). If the test fixture is off, load
@@ -750,7 +815,8 @@ the TRE's own volumes and nothing else.
    - With the airlock, do all steps of [Turn on](tre-airlock.md#turn-on), with
      `drain: false` only after the new backup. Its reviewers must be testers too for now.
    - Start a session as a tester. JupyterHub gives up after 5 minutes, but the driver goes on
-     with the first mount. Then start the session again.
+     with the first mount. If that happens, start the session again. On the test cluster the
+     first start of a 20 GiB workspace took 90 seconds.
 6. **Write down the new volumes.** Recovery needs this, see
    [the driver's README](../images/cryptbridge-csi/README.md#dispose-of-a-volume) and
    [the inventory](#key-custody-and-deletion-authority). For each volume, with no gap:
