@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Prove that src/ is the CryptBridge CSI source at the audited upstream commit.
 
-Fetches that one commit from GitHub and compares every file in src/ with it by
-git blob ID and file mode, in both directions. Git names a commit by the hash of
-its content, so the commit ID below is all a reviewer has to trust.
+Fetches that one commit from GitHub and compares every file of src/, as committed
+at HEAD, with it by git blob ID and file mode, in both directions. Git names a
+commit by the hash of its content, so the commit ID below is all a reviewer has
+to trust. src/ on disk, which the image is built from, must equal src/ at HEAD:
+commit a change before you run this.
 
 A path we change on purpose is listed in DEVIATIONS. The check fails on a
-difference that is not listed, and on a listed path that does not differ.
+difference that is not listed, and on a listed path that does not differ. It
+covers no difference between HEAD and the disk.
 
 Needs git, Python 3.10+ and network. Runs nothing from the fetched source.
 """
@@ -31,6 +34,34 @@ DEVIATIONS = HERE / "DEVIATIONS"
 Tree = dict[str, tuple[str, str]]
 
 
+def git(repo: Path | str, *args: str, isolated: bool = False) -> str:
+    """Run git in a directory. Isolated, it also ignores the caller's settings."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    if isolated:
+        env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
+    result = subprocess.run(
+        ["git", "-C", str(repo), *args], env=env, check=True, stdout=subprocess.PIPE, timeout=120
+    )
+    return os.fsdecode(result.stdout)
+
+
+def git_tree(repo: Path | str, treeish: str) -> Tree:
+    """List every entry of a git tree. A submodule is an entry of mode 160000."""
+    tree: Tree = {}
+    for entry in git(repo, "ls-tree", "-r", "-z", "--full-tree", treeish).split("\0")[:-1]:
+        meta, path = entry.split("\t", 1)
+        mode, _kind, blob = meta.split()
+        tree[path] = (mode, blob)
+    return tree
+
+
+def committed_tree(root: Path) -> Tree | None:
+    """The directory as committed at HEAD, or None if HEAD has no directory there."""
+    entry = git(root.parent, "ls-tree", "-z", "HEAD", "--", root.name)
+    mode, _kind, tree_id = entry.split("\t")[0].split() if entry else ("", "", "")
+    return git_tree(root.parent, tree_id) if mode == "040000" else None
+
+
 def local_tree(root: Path) -> Tree:
     """Read a directory from disk as git would store it, ignoring no file."""
     tree: Tree = {}
@@ -49,29 +80,11 @@ def local_tree(root: Path) -> Tree:
 
 def upstream_tree(url: str, commit: str) -> Tree:
     """Fetch one commit into a throwaway repository and list its files."""
-    # Ignore the caller's git configuration and repository, which could
-    # redirect the URL.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
-
     with tempfile.TemporaryDirectory(prefix="cryptbridge-upstream.") as repo:
-
-        def git(*args: str) -> str:
-            result = subprocess.run(
-                ["git", "-C", repo, *args], env=env, check=True, stdout=subprocess.PIPE, timeout=120
-            )
-            return os.fsdecode(result.stdout)
-
-        git("init", "--quiet", "--bare")
-        git("fetch", "--quiet", "--depth=1", url, commit)
-        listing = git("ls-tree", "-r", "-z", "--full-tree", commit)
-
-    tree: Tree = {}
-    for entry in listing.split("\0")[:-1]:
-        meta, path = entry.split("\t", 1)
-        mode, _kind, blob = meta.split()
-        tree[path] = (mode, blob)
-    return tree
+        git(repo, "init", "--quiet", "--bare", isolated=True)
+        # The caller's git settings could redirect the URL.
+        git(repo, "fetch", "--quiet", "--depth=1", url, commit, isolated=True)
+        return git_tree(repo, commit)
 
 
 def read_deviations(text: str) -> set[str]:
@@ -100,13 +113,33 @@ def problems(upstream: Tree, ours: Tree, declared: set[str]) -> list[str]:
     return found
 
 
+def checkout_problems(committed: Tree, disk: Tree) -> list[str]:
+    """Every way the files on disk are not the committed ones."""
+    found = []
+    for path in sorted(committed.keys() | disk.keys()):
+        if path not in disk:
+            found.append(f"committed but not on disk: {path}")
+        elif path not in committed:
+            found.append(f"on disk but not committed: {path}")
+        elif committed[path] != disk[path]:
+            found.append(f"differs from its commit on disk: {path}")
+    return found
+
+
 def main() -> int:
+    committed = committed_tree(SOURCE)
+    if committed is None:
+        print(f"not a directory in the commit: {SOURCE.name}")
+        return 1
+    if SOURCE.is_symlink() or not SOURCE.is_dir():
+        print(f"not a directory on disk: {SOURCE.name}")
+        return 1
     declared = read_deviations(DEVIATIONS.read_text())
     upstream = upstream_tree(UPSTREAM_URL, UPSTREAM_COMMIT)
     if not upstream:
         print("ERROR: the upstream commit lists no files", file=sys.stderr)
         return 1
-    found = problems(upstream, local_tree(SOURCE), declared)
+    found = problems(upstream, committed, declared) + checkout_problems(committed, local_tree(SOURCE))
     for line in found:
         print(line)
     if found:

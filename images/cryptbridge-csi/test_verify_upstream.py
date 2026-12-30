@@ -1,4 +1,4 @@
-"""Test the upstream comparison offline, against a local git repository."""
+"""Test the upstream comparison offline, against local git repositories."""
 
 import contextlib
 import io
@@ -14,13 +14,27 @@ sys.path.insert(0, str(Path(__file__).parent))
 import verify_upstream
 
 
+def git(repo, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    config = ("-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "core.autocrlf=false")
+    return subprocess.run(
+        ["git", "-C", str(repo), *config, *args], env=env, check=True, capture_output=True, text=True
+    ).stdout
+
+
+def commit_all(repo):
+    git(repo, "add", "--all")
+    git(repo, "commit", "--quiet", "--allow-empty", "-m", "change")
+
+
 class VerifyUpstreamTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.upstream, self.ours = Path(tmp.name, "upstream"), Path(tmp.name, "src")
-        self.deviations = Path(tmp.name, "DEVIATIONS")
-        self.deviations.write_text("# nothing declared\n\n")
+        self.upstream, self.repo = Path(tmp.name, "upstream"), Path(tmp.name, "repo")
+        self.package = self.repo / "images/driver"
+        self.ours, self.deviations = self.package / "src", self.package / "DEVIATIONS"
 
         for root in (self.upstream, self.ours):
             (root / "cmd").mkdir(parents=True)
@@ -30,19 +44,17 @@ class VerifyUpstreamTest(unittest.TestCase):
             (root / "run.sh").write_bytes(b"#!/bin/sh\n")
             (root / "run.sh").chmod(0o755)
             (root / "link").symlink_to("run.sh")
-        self.git("init", "--quiet")
-        self.git("-c", "core.autocrlf=false", "add", "--all")
-        self.git("-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "--quiet", "-m", "base")
-        self.commit = self.git("rev-parse", "HEAD").strip()
+            (root / "utf8.txt").write_bytes("caf\u00e9\n".encode())
+        self.deviations.write_text("# nothing declared\n\n")
+        for repo in (self.upstream, self.repo):
+            git(repo, "init", "--quiet")
+            commit_all(repo)
+        self.commit = git(self.upstream, "rev-parse", "HEAD").strip()
 
-    def git(self, *args):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-        return subprocess.run(
-            ["git", "-C", str(self.upstream), *args], env=env, check=True, capture_output=True, text=True
-        ).stdout
-
-    def verify(self, **override):
+    def verify(self, commit=True, **override):
+        """Commit the current state, unless told not to, and run the check."""
+        if commit:
+            commit_all(self.repo)
         settings = {
             "UPSTREAM_URL": self.upstream.as_uri(),
             "UPSTREAM_COMMIT": self.commit,
@@ -61,7 +73,7 @@ class VerifyUpstreamTest(unittest.TestCase):
     def test_identical_tree_passes(self):
         code, lines = self.verify()
         self.assertEqual(code, 0, lines)
-        self.assertIn("5 upstream files", lines[0])
+        self.assertIn("6 upstream files", lines[0])
 
     def test_reports_changed_extra_and_missing_files(self):
         (self.ours / "cmd/main.go").write_bytes(b"package main \n")
@@ -90,10 +102,50 @@ class VerifyUpstreamTest(unittest.TestCase):
         (self.ours / "link").write_bytes(b"#!/bin/sh\n")
         self.assertEqual(self.verify(), (1, ["differs (content): link"]))
 
-    def test_reports_files_that_git_would_ignore(self):
+    def test_reports_a_submodule_even_if_declared(self):
+        git(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{self.commit},images/driver/src/module")
+        git(self.repo, "commit", "--quiet", "-m", "gitlink")
+        (self.ours / "module").mkdir()
+        self.assertEqual(
+            self.verify(commit=False), (1, ["extra: module", "committed but not on disk: module"])
+        )
+
+        self.deviations.write_text("module\n")
+        git(self.repo, "commit", "--quiet", "-m", "declared", "images/driver/DEVIATIONS")
+        self.assertEqual(self.verify(commit=False), (1, ["committed but not on disk: module"]))
+
+    def test_reports_a_source_directory_that_is_a_symlink(self):
+        self.ours.rename(self.package / "elsewhere")
+        self.ours.symlink_to("elsewhere")
+        self.assertEqual(self.verify(), (1, ["not a directory in the commit: src"]))
+
+    def test_reports_an_uncommitted_symlink_as_source_directory(self):
+        self.ours.rename(self.package / "elsewhere")
+        self.ours.symlink_to("elsewhere")
+        self.assertEqual(self.verify(commit=False), (1, ["not a directory on disk: src"]))
+
+    def test_reports_a_blob_that_the_checkout_transforms_back(self):
+        (self.package / ".gitattributes").write_text("src/utf8.txt working-tree-encoding=ISO-8859-1\n")
+        (self.ours / "utf8.txt").touch()
+        git(self.repo, "add", "--renormalize", "images/driver")
+        code, lines = self.verify()
+        self.assertEqual((self.ours / "utf8.txt").read_bytes(), "caf\u00e9\n".encode())
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual(
+            (code, lines), (1, ["differs (content): utf8.txt", "differs from its commit on disk: utf8.txt"])
+        )
+
+    def test_reports_uncommitted_files_even_if_ignored_or_declared(self):
+        self.deviations.write_text(".gitignore\ncmd/main.go\n")
         (self.ours / ".gitignore").write_text("*.o\n")
+        (self.ours / "cmd/main.go").write_bytes(b"package main // patched\n")
         (self.ours / "cmd/main.o").write_bytes(b"")
-        self.assertEqual(self.verify(), (1, ["extra: .gitignore", "extra: cmd/main.o"]))
+        commit_all(self.repo)
+        (self.ours / "cmd/main.go").write_bytes(b"package main // edited again\n")
+        self.assertEqual(
+            self.verify(commit=False),
+            (1, ["differs from its commit on disk: cmd/main.go", "on disk but not committed: cmd/main.o"]),
+        )
 
     def test_declared_deviations_pass(self):
         (self.ours / "cmd/main.go").write_bytes(b"package main // patched\n")
