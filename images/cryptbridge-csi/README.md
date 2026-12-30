@@ -40,7 +40,9 @@ in `src/internal/driver/format.go`. A unit test fails if another file formats.
    and at least 8 different ones.
 4. **Every byte of the whole backing device was read and is zero**, and the device
    is not smaller than its record says. A short read or a read error refuses.
-5. This call changed the empty status fields to `started`, and the API server
+5. No expansion is pending, and neither the device nor the sizes in the record
+   changed during the read. A larger device can show blocks that were not read.
+6. This call changed the empty status fields to `started`, and the API server
    confirmed it.
 
 `mkfs` runs only in a call whose own `luksFormat` just created the LUKS volume. The
@@ -89,6 +91,10 @@ Unlocking an existing volume never checks the strength.
   empty for this to end in a format.
 - Another writer on the backing volume during the check or the format. Patches 3 to 5
   are about who can reach it.
+- An expansion that begins after the last size check, while the format runs. The
+  controller does not wait for the node. The driver assumes that the capacity of the
+  backing volume is stable during the first format, so do not expand a volume before
+  its first mount is done. The format itself stays inside the size that was read.
 - An older image of the same volume with a valid header and filesystem. The driver
   mounts it. LUKS2 does not detect a rollback.
 - A swapped volume that is really empty. The driver formats it. Patch 4 is about the

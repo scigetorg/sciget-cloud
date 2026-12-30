@@ -79,8 +79,10 @@ func TestDeviceLUKS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	vol, _ := d.store.Get(ctx, resp.Volume.VolumeId)
-	vol.Status.Bytes = 64 * 1024 * 1024
+	vol, _ := d.store.Change(ctx, resp.Volume.VolumeId, func(v *Volume) error {
+		v.Spec.Bytes, v.Status.Bytes = 64*1024*1024, 64*1024*1024
+		return nil
+	})
 	key := "test-only-randomish-key-never-use-for-real-data"
 	if _, err := d.initCrypt(ctx, vol, device, key, false); err != nil {
 		t.Fatal(err)

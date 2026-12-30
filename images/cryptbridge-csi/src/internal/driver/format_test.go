@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -66,10 +68,39 @@ esac`, vol.Spec.UUID, HeaderBytes))
 	}
 	k.resize(4 * HeaderBytes)
 	k.vol, _ = d.store.Change(context.Background(), vol.Name, func(v *Volume) error {
-		v.Status.Bytes = 3 * HeaderBytes
+		v.Spec.Bytes, v.Status.Bytes = 3*HeaderBytes, 3*HeaderBytes
 		return nil
 	})
 	return k
+}
+
+// readHook runs a function when the driver starts to read the backing device, after
+// it took the size.
+type readHook struct {
+	slog.Handler
+	run func()
+}
+
+func (h readHook) Handle(_ context.Context, r slog.Record) error {
+	if strings.HasPrefix(r.Message, "reading the whole backing device") {
+		h.run()
+	}
+	return nil
+}
+
+func duringRead(t *testing.T, run func()) {
+	t.Helper()
+	logger, out, flags := slog.Default(), log.Writer(), log.Flags()
+	ran := false
+	slog.SetDefault(slog.New(readHook{slog.NewTextHandler(io.Discard, nil), func() { ran = true; run() }}))
+	t.Cleanup(func() {
+		slog.SetDefault(logger)
+		log.SetOutput(out)
+		log.SetFlags(flags)
+		if !ran {
+			t.Error("the driver did not read the device, so this test shows nothing")
+		}
+	})
 }
 
 func (k *disk) tool(name, script string) {
@@ -315,6 +346,60 @@ func TestConcurrentFirstUse(t *testing.T) {
 	}
 }
 
+// The backing volume or its recorded size changes while this call reads the disk.
+func TestResizeDuringFirstUseNeverFormats(t *testing.T) {
+	const size = 4 * HeaderBytes
+	record := func(k *disk, spec, status int64) {
+		_, err := k.store.Change(context.Background(), k.vol.Name, func(v *Volume) error {
+			v.Spec.Bytes, v.Status.Bytes = spec, status
+			return nil
+		})
+		if err != nil {
+			k.t.Error(err)
+		}
+	}
+	grow := func(k *disk) {
+		k.resize(size + HeaderBytes)
+		k.write(size + HeaderBytes - 1)
+	}
+	for name, change := range map[string]func(*disk){
+		"device grows": grow,
+		"device and record grow": func(k *disk) {
+			grow(k)
+			record(k, size, size)
+		},
+		"device shrinks":    func(k *disk) { k.resize(size - 4096) },
+		"only record grows": func(k *disk) { record(k, size, size) },
+		"expansion starts":  func(k *disk) { record(k, size, size-HeaderBytes) },
+		"record shrinks":    func(k *disk) { record(k, size-HeaderBytes, size-2*HeaderBytes) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			k := newDisk(t)
+			duringRead(t, func() { change(k) })
+			err := k.stage()
+			if code := status.Code(err); code != codes.Aborted && code != codes.FailedPrecondition {
+				t.Fatalf("first use during a resize: %v", err)
+			}
+			k.mustNotFormat()
+			if k.record().Status.Init != "" {
+				t.Fatal("a resize used up the first format")
+			}
+		})
+	}
+	t.Run("expansion is pending", func(t *testing.T) {
+		k := newDisk(t)
+		record(k, size, size-HeaderBytes)
+		if err := k.stage(); status.Code(err) != codes.Unavailable {
+			t.Fatalf("first use with a pending expansion: %v", err)
+		}
+		k.mustNotFormat()
+		record(k, size-HeaderBytes, size-HeaderBytes)
+		if err := k.stage(); err != nil {
+			t.Fatalf("first use after the expansion: %v", err)
+		}
+	})
+}
+
 func TestReadOnlyNeverFormats(t *testing.T) {
 	for _, flag := range []string{"ro", "nodev,ro", "ro=recursive"} {
 		t.Run(flag, func(t *testing.T) {
@@ -521,7 +606,7 @@ func TestDeviceFormat(t *testing.T) {
 			record := func(init, fsInit string) {
 				t.Helper()
 				_, err := d.store.Change(ctx, vol.Name, func(v *Volume) error {
-					v.Spec.FS, v.Status.Bytes = fs, size-HeaderBytes
+					v.Spec.FS, v.Spec.Bytes, v.Status.Bytes = fs, size-HeaderBytes, size-HeaderBytes
 					v.Status.Init, v.Status.FSInit = init, fsInit
 					return nil
 				})
@@ -578,6 +663,22 @@ func TestDeviceFormat(t *testing.T) {
 			}
 
 			refused("read-only first use", "nodev,ro")
+
+			// The device grows while the driver reads it. After that, it stays larger
+			// than its record, like an allocation that the backend rounded up.
+			t.Run("grows", func(t *testing.T) {
+				duringRead(t, func() {
+					must(os.Truncate(image, size+HeaderBytes))
+					_, err := run(ctx, "", "losetup", "--set-capacity", device)
+					must(err)
+				})
+				if err := mount(ctx); status.Code(err) != codes.Aborted {
+					t.Fatalf("first use of a growing device: %v", err)
+				}
+				if out, err := run(ctx, "", "blkid", "-p", device); err == nil {
+					t.Fatalf("formatted a growing device: %s", out)
+				}
+			})
 
 			// The kubelet's deadline expires during the first use. The retry finds the
 			// volume staged.
