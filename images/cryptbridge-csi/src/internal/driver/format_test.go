@@ -226,9 +226,23 @@ func TestFirstUseFormatsOnce(t *testing.T) {
 	}
 }
 
-// Every formatting command has to be behind authorizeFormat.
+// This is a tripwire for the obvious regression, not a proof that every formatting
+// command is behind authorizeFormat. A review of the callers of format.go is the proof.
 func TestOnlyTheGateFormats(t *testing.T) {
-	format := regexp.MustCompile(`"luksFormat"|"mkfs|\.FormatAndMount\(|firstUse\{`)
+	format := regexp.MustCompile("[\"`](luksFormat|mkfs)|\\.FormatAndMount|firstUse\\{|new\\(firstUse\\)")
+	for _, code := range []string{
+		`run(ctx, key, "cryptsetup", "luksFormat", device)`,
+		"exec.Command(`mkfs.ext4`, device)",
+		`exec.Command("mkfs."+fs, device)`,
+		`d.mount.FormatAndMount(device, path, fs, nil)`,
+		`d.mount.FormatAndMountSensitive(device, path, fs, nil, nil)`,
+		`first := &firstUse{vol: vol}`,
+		`first := new(firstUse)`,
+	} {
+		if !format.MatchString(code) {
+			t.Errorf("does not notice %s", code)
+		}
+	}
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)

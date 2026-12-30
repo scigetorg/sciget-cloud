@@ -19,9 +19,8 @@ import (
 )
 
 // firstUse permits the formats of one volume. Only authorizeFormat creates one,
-// luksFormat and mkfs are its methods, and no other file may format or create one
-// (TestOnlyTheGateFormats). It lives as long as the stage call that created it, so
-// a retry has none.
+// luksFormat and mkfs are its methods, and no other file may format or create one.
+// It lives as long as the stage call that created it, so a retry has none.
 type firstUse struct {
 	vol    *Volume
 	device string

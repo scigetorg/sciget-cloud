@@ -29,7 +29,9 @@ before you run it. CI runs it on every pull request.
 ## When a volume is formatted
 
 The driver formats a volume once, in the stage call of its first use. All of it is
-in `src/internal/driver/format.go`. A unit test fails if another file formats.
+in `src/internal/driver/format.go`. The proof that nothing else formats is a review of
+the callers of that file. `TestOnlyTheGateFormats` is only a tripwire: it searches the
+other files for the obvious ways to format, and does not find every one.
 
 `luksFormat` runs only if all of these hold in the same call:
 
