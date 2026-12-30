@@ -1,6 +1,42 @@
-{{- $tls := .Values.jupyterTls | default dict -}}
-{{- $issuer := default "letsencrypt" (get $tls "issuerName") -}}
-{{- $acmeServer := default "https://acme-v02.api.letsencrypt.org/directory" (get $tls "acmeServer") -}}
+{{- $jh := .Values.jupyterhub | default dict -}}
+{{- $ingress := $jh.ingress | default dict -}}
+{{- $ingressEnabled := default false (get $ingress "enabled") -}}
+{{- $tlsEntries := get $ingress "tls" -}}
+{{- if and $ingressEnabled $tlsEntries -}}
+  {{- if not (kindIs "slice" $tlsEntries) -}}
+    {{- fail "jupyterhub.ingress.tls must be a list" -}}
+  {{- end -}}
+  {{- if gt (len $tlsEntries) 0 -}}
+    {{- $firstTls := first $tlsEntries -}}
+    {{- if not (kindIs "map" $firstTls) -}}
+      {{- fail "jupyterhub.ingress.tls[0] must be a mapping" -}}
+    {{- end -}}
+    {{- $cert := trim (toString (default "" (get $firstTls "secretName"))) -}}
+    {{- if not $cert -}}
+      {{- fail "jupyterhub.ingress.tls[0].secretName must be non-empty when TLS is configured" -}}
+    {{- end -}}
+    {{- $hosts := get $firstTls "hosts" -}}
+    {{- if and (hasKey $firstTls "hosts") (ne $hosts nil) (not (kindIs "slice" $hosts)) -}}
+      {{- fail "jupyterhub.ingress.tls[0].hosts must be a list" -}}
+    {{- end -}}
+    {{- $dnsNames := list -}}
+    {{- $domain := trim (toString (default "" .Values.domain)) -}}
+    {{- if $domain -}}
+      {{- $dnsNames = append $dnsNames $domain -}}
+    {{- else if and $hosts (kindIs "slice" $hosts) -}}
+      {{- range $h := $hosts -}}
+        {{- $hs := trim (toString $h) -}}
+        {{- if $hs -}}
+          {{- $dnsNames = append $dnsNames $hs -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if eq (len $dnsNames) 0 -}}
+      {{- fail "domain or jupyterhub.ingress.tls[0].hosts must be non-empty when TLS is configured" -}}
+    {{- end -}}
+    {{- $tls := .Values.jupyterTls | default dict -}}
+    {{- $issuer := default "letsencrypt" (get $tls "issuerName") -}}
+    {{- $acmeServer := default "https://acme-v02.api.letsencrypt.org/directory" (get $tls "acmeServer") -}}
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata: { name: {{$issuer}} }
@@ -11,7 +47,6 @@ spec:
     privateKeySecretRef: { name: {{$issuer}} }
     solvers: [{ http01: { ingress: { class: traefik } } }]
 ---
-{{- $cert := get (.Values.jupyterhub.ingress.tls | first) "secretName" }}
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
@@ -20,4 +55,6 @@ metadata:
 spec:
   secretName: {{$cert}}
   issuerRef: { name: {{$issuer}}, kind: Issuer }
-  dnsNames: [{{.Values.domain}}]
+  dnsNames: {{ toJson $dnsNames }}
+  {{- end -}}
+{{- end -}}

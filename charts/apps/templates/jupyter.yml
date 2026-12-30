@@ -1,4 +1,6 @@
 {{- define "profileItem" -}}
+{{- $res := default (dict) .resources -}}
+{{- $sec := default (dict) .security -}}
 - display_name: "{{ .displayName }}"
   description: "{{ .description }}"
   {{- with .images }}
@@ -14,18 +16,18 @@
         {{- end }}
   {{- end }}
   kubespawner_override:
-    start_timeout: {{ default 600 .resources.startTimeout }}
-    http_timeout: {{ default 120 .resources.httpTimeout }}
-    {{- if .resources.limits }}
-    extra_resource_limits: {{ toYaml .resources.limits | nindent 6 }}
+    start_timeout: {{ default 600 $res.startTimeout }}
+    http_timeout: {{ default 120 $res.httpTimeout }}
+    {{- if $res.limits }}
+    extra_resource_limits: {{ toYaml $res.limits | nindent 6 }}
     {{- end }}
-    {{- if .resources.guarantees }}
-    extra_resource_guarantees: {{ toYaml .resources.guarantees | nindent 6 }}
+    {{- if $res.guarantees }}
+    extra_resource_guarantees: {{ toYaml $res.guarantees | nindent 6 }}
     {{- end }}
-    {{- with .resources.nodeSelector }}
+    {{- with $res.nodeSelector }}
     node_selector: {{ toYaml . | nindent 6 }}
     {{- end }}
-    {{- with .resources.tolerations }}
+    {{- with $res.tolerations }}
     tolerations: {{ toYaml . | nindent 6 }}
     {{- end }}
     extra_container_config:
@@ -34,14 +36,14 @@
         privileged: false
         runAsUser: 1000
         runAsGroup: 100
-        {{- if ((.security).dropCapabilities) }}
+        {{- if (get $sec "dropCapabilities") }}
         capabilities:
           drop: [ ALL ]
         {{- end }}
-        {{- if .security.seccomp }}
+        {{- if (get $sec "seccomp") }}
         seccompProfile: { type: Localhost, localhostProfile: operator/log.json }
         {{- end }}
-        {{- if .security.appArmor }}
+        {{- if (get $sec "appArmor") }}
         appArmorProfile: { type: Localhost, localhostProfile: notebook }
         {{- end }}
 {{- end }}
@@ -65,12 +67,15 @@
 {{- end }}
 {{- define "JHVals" }}
 {{- $root := . -}}
-{{- $profiles := default (dict) .resources.profiles -}}
+{{- $global := default (dict) .global -}}
+{{- $globalDomain := default "" (get $global "domain") -}}
+{{- $resources := default (dict) .resources -}}
+{{- $profiles := default (dict) (get $resources "profiles") -}}
 {{- $startTimeout := 600 -}}
 {{- range $profile := $profiles -}}
 {{- $startTimeout = max $startTimeout (default 600 $profile.startTimeout) -}}
 {{- end -}}
-{{- $defaultResources := omit .resources "storage" "profiles" -}}
+{{- $defaultResources := omit $resources "storage" "profiles" -}}
 {{- $hubConfig := dict -}}
 {{- $ga4MeasurementId := "" -}}
 {{- $approval := default (dict) .userApproval -}}
@@ -88,7 +93,7 @@
 {{- $wkIngress := default (dict) (get $wk "ingress") -}}
 {{- $wkAuth := default (dict) (get $wk "jupyterhubAuth") -}}
 {{- $wkAuthEnabled := and (default false (get $wk "enabled")) (default false (get $wkIngress "enabled")) (default false (get $wkAuth "enabled")) -}}
-{{- $wkDomain := default (printf "webknossos.%s" .global.domain) (get $wk "domain") -}}
+{{- $wkDomain := default (printf "webknossos.%s" $globalDomain) (get $wk "domain") -}}
 {{- $wkPathPrefix := default "/jh-auth" (get $wkAuth "pathPrefix") -}}
 {{- $wkClientId := default "service-webknossos" (get $wkAuth "clientId") -}}
 {{- $wkHubSecretName := default "webknossos-oauth-secret" (get $wkAuth "hubSecretName") -}}
@@ -99,7 +104,7 @@
 {{- $omAuth := default (dict) (get $om "jupyterhubAuth") -}}
 {{- $omIngressEnabled := and (default false (get $om "enabled")) (default false (get $omIngress "enabled")) -}}
 {{- $omAuthEnabled := and $omIngressEnabled (default false (get $omAuth "enabled")) -}}
-{{- $omDomain := default (printf "openmetadata.%s" .global.domain) (get $om "domain") -}}
+{{- $omDomain := default (printf "openmetadata.%s" $globalDomain) (get $om "domain") -}}
 {{- $omPathPrefix := trimSuffix "/" (default "/jh-auth" (get $omAuth "pathPrefix")) -}}
 {{- $omClientId := default "service-openmetadata" (get $omAuth "clientId") -}}
 {{- $omHubSecretName := default "openmetadata-oauth-secret" (get $omAuth "hubSecretName") -}}
@@ -107,7 +112,7 @@
 {{- $omPublicUrl := ternary (printf "https://%s" $omDomain) "" $omIngressEnabled -}}
 {{- $omop := default (dict) .omop -}}
 {{- $omopEnabled := default false (get $omop "enabled") -}}
-{{- $omopDomain := default (printf "omop.%s" .global.domain) (get $omop "domain") -}}
+{{- $omopDomain := default (printf "omop.%s" $globalDomain) (get $omop "domain") -}}
 {{- $omopAtlas := default (dict) (get $omop "atlas") -}}
 {{- $omopAtlasEnabled := true -}}
 {{- if hasKey $omopAtlas "enabled" }}{{- $omopAtlasEnabled = $omopAtlas.enabled }}{{- end -}}
@@ -170,7 +175,7 @@
 {{- $d2e := default (dict) .data2evidence -}}
 {{- $d2eAuthEnabled := and $d2e.enabled ($d2e.jupyterhubAuth).enabled -}}
 {{- $d2eIngress := default (dict) (get $d2e "ingress") -}}
-{{- $d2eDomain := default (printf "d2e.%s" .global.domain) (get $d2e "domain") -}}
+{{- $d2eDomain := default (printf "d2e.%s" $globalDomain) (get $d2e "domain") -}}
 {{- $d2ePublicUrl := trim (default "" (get $d2e "externalUrl")) -}}
 {{- if and (not $d2ePublicUrl) (default false (get $d2e "enabled")) (default false (get $d2eIngress "enabled")) -}}
 {{- $d2ePublicUrl = printf "https://%s/" $d2eDomain -}}
@@ -178,7 +183,7 @@
 {{- $tre := default (dict) .tre -}}
 {{- $treAuth := default (dict) (get $tre "jupyterhubAuth") -}}
 {{- $treAuthEnabled := and (default false (get $tre "enabled")) (default false (get $treAuth "enabled")) -}}
-{{- $treDomain := default (printf "tre.%s" .global.domain) (get $tre "domain") -}}
+{{- $treDomain := default (printf "tre.%s" $globalDomain) (get $tre "domain") -}}
 {{- $omopStorage := default (dict) .omopStorage -}}
 {{- $vocabCfg := default (dict) (get $omopStorage "vocabularies") -}}
 {{- $usagiCfg := default (dict) (get $omopStorage "usagiIndex") -}}
@@ -298,7 +303,7 @@
 {{- fail "jupyter.egressLockdown.enabled=true with omop.enabled=true requires jupyter.offlineScigetCatalog.enabled=true (otherwise singleuser pods cannot reach the online sciget catalog; set jupyter.egressLockdown.allowOnlineCatalog=true only if an internal mirror serves it)" -}}
 {{- end -}}
 values: |
-  domain: {{ .global.domain }}
+  domain: {{ $globalDomain }}
   email: {{ .email }}
   cni: {{ $cni | quote }}
   userApproval:
@@ -445,7 +450,7 @@ values: |
 {{ omit $approval "adminEmail" "smtpPassword" "tokenSecret" | toYaml | nindent 8 }}
         adminEmail: {{ $approvalAdminEmail | quote }}
         smtpUsername: {{ .email | quote }}
-        publicUrl: {{ printf "https://%s" .global.domain | quote }}
+        publicUrl: {{ printf "https://%s" $globalDomain | quote }}
       homeResize: {{ toYaml .homeResize | nindent 8 }}
       imageReleases: {{ toJson $imageReleases }}
       {{- with .openneuro }}
@@ -600,7 +605,7 @@ values: |
       {{- with $jupyterCfg.branding }}
       branding: {{ toYaml . | nindent 8 }}
       {{- end }}
-    ingress: { tls: [{ secretName: jupyter-tls, hosts: [{{ .global.domain }}] }] }
+    ingress: { tls: [{ secretName: jupyter-tls, hosts: [{{ $globalDomain }}] }] }
     {{- with .userPlaceholder }}
     scheduling:
       podPriority:
@@ -647,7 +652,7 @@ values: |
       nodeSelector: {{ toYaml . | nindent 8 }}
       {{- end }}
       storage:
-        capacity: {{ .resources.storage }}
+        capacity: {{ get $resources "storage" }}
         {{- with $jupyterCfg.storageClassName }}
         dynamic: { storageClass: {{ . | quote }} }
         {{- end }}
@@ -856,19 +861,19 @@ values: |
         KubeSpawner:
 {{ toYaml $kubeSpawnerConfig | nindent 10 }}
         {{- $authCfg := deepCopy (default (dict) (get $hubConfig "Authenticator")) }}
-        {{- $_ := set $authCfg "admin_users" (concat .admins (default (list) .githubAdmins) | uniq) }}
+        {{- $_ := set $authCfg "admin_users" (concat (default (list) .admins) (default (list) .githubAdmins) | uniq) }}
         {{- $_ := set $authCfg "blocked_users" (default (list) .jupyterBlockedUsers) }}
         Authenticator:
 {{ toYaml $authCfg | nindent 10 }}
         {{- if .OAuth }}
         GenericOAuthenticator:
 {{ toYaml (omit .OAuth "client_secret") | nindent 10 }}
-          oauth_callback_url: https://{{ .global.domain }}/hub/oauth_callback
+          oauth_callback_url: https://{{ $globalDomain }}/hub/oauth_callback
         {{- end }}
         {{- if .GitHubOAuth }}
         GitHubOAuthenticator:
 {{ toYaml (omit .GitHubOAuth "client_secret") | nindent 10 }}
-          oauth_callback_url: https://{{ .global.domain }}/hub/github/oauth_callback
+          oauth_callback_url: https://{{ $globalDomain }}/hub/github/oauth_callback
         {{- end }}
 {{- end -}}
 {{- define "JHExtra" }}
@@ -880,7 +885,8 @@ sources:
   targetRevision: {{ .platform.branch }}
   ref: platform
 - helm:
-    {{- $includeNetpolFile := and .root.security.netpol (not .egressLockdownEnabled) }}
+    {{- $rootSec := default (dict) .root.security }}
+    {{- $includeNetpolFile := and (default false (get $rootSec "netpol")) (not .egressLockdownEnabled) }}
     {{- if or $includeNetpolFile .useSecretsFile }}
     valueFiles:
     {{- if $includeNetpolFile }}

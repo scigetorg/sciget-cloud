@@ -1,4 +1,8 @@
-{{ if .Values.enableComponent.DNSFilter }}
+{{- $ec := .Values.enableComponent | default dict -}}
+{{- if not (kindIs "map" $ec) }}{{- fail "enableComponent must be a mapping" }}{{- end -}}
+{{- if $ec.DNSFilter }}
+{{- $pattern := trim (toString (default "" .Values.dnsFilter)) -}}
+{{- if not $pattern }}{{- fail "dnsFilter must be non-empty when enableComponent.DNSFilter is true" }}{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -7,8 +11,8 @@ metadata:
 data:
   BlockCrypto.override: |
     template ANY ANY {
-      match {{ .Values.dnsFilter }}
+      match {{ $pattern }}
       rcode NXDOMAIN
       fallthrough
     }
-{{end}}
+{{- end }}

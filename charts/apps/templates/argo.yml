@@ -76,13 +76,14 @@ sources:
 {{- if hasKey $argoCfg "ingressEnabled" -}}
   {{- $ingressEnabled = $argoCfg.ingressEnabled -}}
 {{- end -}}
+{{- $globalDomain := ((.Values.global).domain) | default "" -}}
 {{- $ctx := dict
   "platform" $platform
   "configUrl" $configUrl
   "configRev" $configRev
   "clusterPath" $clusterPath
-  "domain" .Values.global.domain
-  "argoDomain" (default .Values.global.domain $argoCfg.domain)
+  "domain" $globalDomain
+  "argoDomain" (default $globalDomain $argoCfg.domain)
   "argoCfg" $argoCfg
   "sopsSecret" ($argoCfg.sopsSecret | default "")
   "ingressEnabled" $ingressEnabled
