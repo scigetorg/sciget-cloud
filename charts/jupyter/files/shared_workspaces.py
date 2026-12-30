@@ -5,8 +5,12 @@ Design invariants:
 - Every workspace references a pre-created operator PVC (``claimName``) and
   mounts strictly under ``/shared/<slug>`` (rejecting traversal, reserved
   paths, duplicates, or any ``subPath``).
+- Protected/system PVC names (``hub-db-dir``, ``hub-db-backup``, ``cvmfs``,
+  ``home-nfs``, and ``claim-*`` user home PVCs) are rejected.
 - ``readOnly`` defaults to ``True`` (fail-closed).
 - ``allowedGroups`` must be a non-empty list of trusted JupyterHub group names.
+- ``onlyForImages`` uses exact tag/digest matching when a tag or digest is
+  specified, and boundary-checked repository matching when untagged.
 - Group membership is resolved server-side from JupyterHub at pod creation
   time; if lookup fails or the user is not in ``allowedGroups``, the workspace
   is NOT mounted (fail-closed).
@@ -23,6 +27,27 @@ WORKSPACE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 CLAIM_NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
 MOUNT_PATH_RE = re.compile(r"^/shared/[a-z0-9][a-z0-9-]*(/[a-z0-9][a-z0-9._-]*)*$")
 VOLUME_PREFIX = "shared-ws-"
+PROTECTED_CLAIM_NAMES = frozenset({"hub-db-dir", "hub-db-backup", "cvmfs", "home-nfs"})
+PROTECTED_CLAIM_PREFIXES = ("claim-",)
+ALLOWED_TOP_KEYS = frozenset({"enabled", "workspaces"})
+ALLOWED_WORKSPACE_KEYS = frozenset(
+    {"name", "claimName", "mountPath", "allowedGroups", "readOnly", "onlyForImages"}
+)
+
+
+def validate_claim_name(raw_claim, workspace_name: str) -> str:
+    """Validate PVC claimName and reject protected system/user home PVCs."""
+    if not isinstance(raw_claim, str) or not CLAIM_NAME_RE.fullmatch(raw_claim):
+        raise ValueError(
+            f"sharedWorkspaces[{workspace_name!r}].claimName must be a valid PVC name (got {raw_claim!r})"
+        )
+    if raw_claim in PROTECTED_CLAIM_NAMES or any(
+        raw_claim.startswith(prefix) for prefix in PROTECTED_CLAIM_PREFIXES
+    ):
+        raise ValueError(
+            f"sharedWorkspaces[{workspace_name!r}].claimName {raw_claim!r} is a protected system or user-home PVC"
+        )
+    return raw_claim
 
 
 def validate_mount_path(raw_path, workspace_name: str) -> str:
@@ -49,6 +74,12 @@ def validate_mount_path(raw_path, workspace_name: str) -> str:
 
 def parse_workspaces(cfg: dict) -> list[dict]:
     """Validate and normalize ``sharedWorkspaces.workspaces``."""
+    if not isinstance(cfg, dict):
+        raise ValueError("custom.sharedWorkspaces must be a mapping")
+    unknown_top = sorted(set(cfg.keys()) - ALLOWED_TOP_KEYS)
+    if unknown_top:
+        raise ValueError(f"custom.sharedWorkspaces contains unrecognized keys: {unknown_top}")
+
     raw_list = cfg.get("workspaces")
     if raw_list is None:
         return []
@@ -68,6 +99,12 @@ def parse_workspaces(cfg: dict) -> list[dict]:
                 f"custom.sharedWorkspaces.workspaces[{idx}] must not specify subPath"
             )
 
+        unknown_keys = sorted(set(entry.keys()) - ALLOWED_WORKSPACE_KEYS)
+        if unknown_keys:
+            raise ValueError(
+                f"custom.sharedWorkspaces.workspaces[{idx}] contains unrecognized keys: {unknown_keys}"
+            )
+
         name = entry.get("name")
         if not isinstance(name, str) or not WORKSPACE_NAME_RE.fullmatch(name):
             raise ValueError(
@@ -78,11 +115,7 @@ def parse_workspaces(cfg: dict) -> list[dict]:
             raise ValueError(f"duplicate sharedWorkspaces name {name!r}")
         seen_names.add(name)
 
-        claim_name = entry.get("claimName")
-        if not isinstance(claim_name, str) or not CLAIM_NAME_RE.fullmatch(claim_name):
-            raise ValueError(
-                f"sharedWorkspaces[{name!r}].claimName must be a valid PVC name (got {claim_name!r})"
-            )
+        claim_name = validate_claim_name(entry.get("claimName"), name)
 
         mount_path = validate_mount_path(entry.get("mountPath"), name)
         if mount_path in seen_paths:
@@ -195,12 +228,41 @@ def resolve_user_groups(spawner, log=None) -> frozenset[str] | None:
     return frozenset(names)
 
 
-def _image_matches(img: str, prefix: str) -> bool:
-    if not img or not prefix:
+def _split_image_ref(ref: str) -> tuple[str, str | None, str | None]:
+    """Split a container image reference into ``(repository, tag, digest)``."""
+    digest = None
+    rest = ref
+    if "@" in ref:
+        rest, digest = ref.split("@", 1)
+    last_slash = rest.rfind("/")
+    last_colon = rest.rfind(":")
+    if last_colon > last_slash:
+        repo = rest[:last_colon]
+        tag = rest[last_colon + 1 :]
+    else:
+        repo = rest
+        tag = None
+    return repo, tag, digest
+
+
+def _image_matches(img: str, pattern: str) -> bool:
+    """Match container image *img* against *pattern* with exact tag/digest boundaries."""
+    if not img or not pattern:
         return False
-    if prefix.endswith((":", "@", "/")) or ":" in prefix.rsplit("/", 1)[-1] or "@" in prefix:
-        return img.startswith(prefix)
-    return img == prefix or img.startswith(prefix + ":") or img.startswith(prefix + "@")
+    if pattern.endswith("/"):
+        # Registry / organization prefix match (e.g. "ghcr.io/scigetorg/").
+        return img.startswith(pattern)
+
+    img_repo, img_tag, img_digest = _split_image_ref(img)
+    pat_repo, pat_tag, pat_digest = _split_image_ref(pattern)
+
+    if img_repo != pat_repo:
+        return False
+    if pat_tag is not None and img_tag != pat_tag:
+        return False
+    if pat_digest is not None and img_digest != pat_digest:
+        return False
+    return True
 
 
 def _matches_prefixes(pod, prefixes: tuple[str, ...]) -> bool:
@@ -300,7 +362,14 @@ def apply_shared_workspaces(spawner, pod, workspaces: list[dict], *, k8s_client=
 def install(c, get_config, *, k8s_client=None, log=None):
     """Chain group-scoped shared workspace mounting onto ``c.KubeSpawner.modify_pod_hook``."""
     cfg = get_config("custom.sharedWorkspaces", {}) or get_config("sharedWorkspaces", {}) or {}
-    if not cfg.get("enabled"):
+    if not isinstance(cfg, dict):
+        raise ValueError("custom.sharedWorkspaces must be a mapping")
+    enabled = cfg.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValueError(
+            f"custom.sharedWorkspaces.enabled must be a boolean (got {enabled!r})"
+        )
+    if not enabled:
         return []
 
     workspaces = parse_workspaces(cfg)

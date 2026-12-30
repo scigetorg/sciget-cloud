@@ -3,13 +3,14 @@
 Two-layer fail-closed enforcement:
 1. Dynamic ``c.KubeSpawner.profile_list`` filtering so users only see profiles
    they are authorized for (profiles with no ``allowedGroups`` remain visible
-   to all users).
-2. Server-side ``c.Spawner.pre_spawn_hook`` (plus ``modify_pod_hook`` GPU
-   resource defense-in-depth) that rejects unauthorized profile or GPU requests
-   submitted via direct API calls or resumed ``user_options``.
+   to all users; explicit ``allowedGroups: null`` is rejected fail-closed).
+2. Server-side ``c.Spawner.pre_spawn_hook`` (resetting spawner extra resource
+   baselines to the selected authorized profile) plus ``modify_pod_hook`` full
+   pod resource envelope validation across ALL containers and ``init_containers``
+   (exact GPU counts, CPU, and memory limits/requests).
 
 When no profile defines ``allowedGroups``, ``install()`` is a no-op to preserve
-100% backwards compatibility.
+100% backwards compatibility and existing KubeSpawner profile slugs.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ except ImportError:
 
 
 class ProfileAccessDenied(_BaseHTTPError):
-    """Raised when a user attempts to spawn an unauthorized profile or GPU resource."""
+    """Raised when a user attempts to spawn an unauthorized profile or resource envelope."""
 
     def __init__(self, message: str):
         super().__init__(403, message)
@@ -45,9 +46,88 @@ GPU_RESOURCE_KEYS = frozenset(
     }
 )
 
+_QUANTITY_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)([A-Za-z]+)?$")
+_CPU_FACTORS = {"": 1.0, "m": 1e-3, "k": 1e3}
+_MEMORY_FACTORS = {
+    "": 1.0,
+    "Ki": 1024.0,
+    "Mi": 1024.0 ** 2,
+    "Gi": 1024.0 ** 3,
+    "Ti": 1024.0 ** 4,
+    "Pi": 1024.0 ** 5,
+    "Ei": 1024.0 ** 6,
+    "K": 1000.0,
+    "k": 1000.0,
+    "M": 1000.0 ** 2,
+    "G": 1000.0 ** 3,
+    "T": 1000.0 ** 4,
+    "P": 1000.0 ** 5,
+    "E": 1000.0 ** 6,
+}
+
 
 def _slugify(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.strip().lower()).strip("-")
+
+
+def _is_gpu_key(key: str) -> bool:
+    return key in GPU_RESOURCE_KEYS or str(key).endswith("/gpu")
+
+
+def parse_cpu_quantity(value) -> float:
+    """Parse a Kubernetes CPU quantity into cores."""
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid CPU quantity {value!r}")
+    if isinstance(value, (int, float)):
+        if value < 0:
+            raise ValueError(f"Negative CPU quantity {value!r}")
+        return float(value)
+    text = str(value).strip()
+    match = _QUANTITY_RE.fullmatch(text)
+    if not match:
+        raise ValueError(f"Unsupported CPU quantity {value!r}")
+    number = float(match.group(1))
+    suffix = match.group(2) or ""
+    if suffix not in _CPU_FACTORS:
+        raise ValueError(f"Unsupported CPU quantity suffix {value!r}")
+    return number * _CPU_FACTORS[suffix]
+
+
+def parse_memory_quantity(value) -> float:
+    """Parse a Kubernetes memory quantity into bytes."""
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid memory quantity {value!r}")
+    if isinstance(value, (int, float)):
+        if value < 0:
+            raise ValueError(f"Negative memory quantity {value!r}")
+        return float(value)
+    text = str(value).strip()
+    match = _QUANTITY_RE.fullmatch(text)
+    if not match:
+        raise ValueError(f"Unsupported memory quantity {value!r}")
+    number = float(match.group(1))
+    suffix = match.group(2) or ""
+    if suffix not in _MEMORY_FACTORS:
+        raise ValueError(f"Unsupported memory quantity suffix {value!r}")
+    return number * _MEMORY_FACTORS[suffix]
+
+
+def parse_gpu_quantity(value) -> float:
+    """Parse a Kubernetes GPU resource quantity into numeric count."""
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid GPU quantity {value!r}")
+    if isinstance(value, (int, float)):
+        if value < 0:
+            raise ValueError(f"Negative GPU quantity {value!r}")
+        return float(value)
+    text = str(value).strip()
+    try:
+        parsed = float(text)
+    except ValueError as err:
+        raise ValueError(f"Unsupported GPU quantity {value!r}") from err
+    if parsed < 0:
+        raise ValueError(f"Negative GPU quantity {value!r}")
+    return parsed
 
 
 def resolve_user_groups(spawner, log=None) -> frozenset[str] | None:
@@ -103,7 +183,10 @@ def resolve_user_groups(spawner, log=None) -> frozenset[str] | None:
 
 def _validate_group_list(raw_groups, label: str) -> frozenset[str]:
     if not isinstance(raw_groups, list):
-        raise ValueError(f"profile {label!r} allowedGroups must be a list of group names")
+        raise ValueError(
+            f"profile {label!r} allowedGroups must be a list of group names "
+            f"(omit the key for an unrestricted profile; got {raw_groups!r})"
+        )
     cleaned: set[str] = set()
     for item in raw_groups:
         if not isinstance(item, str) or not item.strip() or any(ch.isspace() or ord(ch) < 32 for ch in item.strip()):
@@ -113,8 +196,12 @@ def _validate_group_list(raw_groups, label: str) -> frozenset[str]:
 
 
 def parse_profile_access(raw_access) -> dict[str, dict]:
-    """Parse ``custom.profileAccess`` mapping into normalized policy entries."""
-    if not raw_access:
+    """Parse ``custom.profileAccess`` mapping into normalized policy entries.
+
+    Explicitly ``null`` or non-list ``allowedGroups`` values are rejected
+    fail-closed rather than silently opening restricted profiles.
+    """
+    if raw_access is None or raw_access == {}:
         return {}
     if not isinstance(raw_access, dict):
         raise ValueError("custom.profileAccess must be a mapping")
@@ -128,12 +215,16 @@ def parse_profile_access(raw_access) -> dict[str, dict]:
             allowed = _validate_group_list(entry, slug_key)
             display_name = ""
         elif isinstance(entry, dict):
-            if "allowedGroups" not in entry or entry["allowedGroups"] is None:
-                continue
+            if "allowedGroups" not in entry:
+                raise ValueError(
+                    f"custom.profileAccess[{slug_key!r}] must define allowedGroups as a list"
+                )
             allowed = _validate_group_list(entry["allowedGroups"], slug_key)
             display_name = str(entry.get("displayName") or "").strip()
         else:
-            raise ValueError(f"custom.profileAccess[{slug_key!r}] must be a mapping or list")
+            raise ValueError(
+                f"custom.profileAccess[{slug_key!r}] must be a mapping or list (got {entry!r})"
+            )
 
         policies[slug_key] = {
             "slug": slug_key,
@@ -143,7 +234,7 @@ def parse_profile_access(raw_access) -> dict[str, dict]:
     return policies
 
 
-def _profile_identifiers(profile: dict) -> set[str]:
+def _profile_identifiers(profile: dict, policies: dict[str, dict] | None = None) -> set[str]:
     ids: set[str] = set()
     slug = profile.get("slug")
     if isinstance(slug, str) and slug.strip():
@@ -156,14 +247,27 @@ def _profile_identifiers(profile: dict) -> set[str]:
         slugified = _slugify(display)
         if slugified:
             ids.add(slugified)
+    if policies and isinstance(display, str) and display.strip():
+        for policy_key, policy in policies.items():
+            if (
+                (policy["display_name"] and policy["display_name"] == display.strip())
+                or _slugify(display) == policy_key.lower()
+            ):
+                ids.add(policy_key)
+                ids.add(policy_key.lower())
     return ids
 
 
 def _policy_for_profile(profile: dict, policies: dict[str, dict]) -> frozenset[str] | None:
-    """Return allowed_groups frozenset if restricted, or None if unrestricted."""
+    """Return allowed_groups frozenset if restricted, or None if unrestricted.
+
+    Explicitly ``null`` or non-list ``allowedGroups`` / ``allowed_groups`` on a
+    profile raises ``ValueError`` (fail-closed).
+    """
+    label = str(profile.get("slug") or profile.get("display_name") or "?")
     for key in ("allowed_groups", "allowedGroups"):
-        if key in profile and profile[key] is not None:
-            return _validate_group_list(profile[key], str(profile.get("slug") or profile.get("display_name") or "?"))
+        if key in profile:
+            return _validate_group_list(profile[key], label)
 
     slug = str(profile.get("slug") or "").strip()
     display = str(profile.get("display_name") or "").strip()
@@ -185,36 +289,94 @@ def _strip_access_keys(profile: dict) -> dict:
     return cleaned
 
 
-def _profile_gpu_keys(profile: dict) -> set[str]:
+def _profile_resource_envelope(profile: dict) -> dict:
+    """Extract the exact numeric CPU, memory, and GPU envelope for *profile*."""
     override = profile.get("kubespawner_override") or {}
-    found: set[str] = set()
-    for field in ("extra_resource_limits", "extra_resource_guarantees"):
-        res = override.get(field) or {}
-        if isinstance(res, dict):
-            for k, v in res.items():
-                if k in GPU_RESOURCE_KEYS or str(k).endswith("/gpu"):
-                    try:
-                        if float(v) > 0:
-                            found.add(str(k))
-                    except (TypeError, ValueError):
-                        if str(v).strip() not in ("", "0"):
-                            found.add(str(k))
-    return found
+    limits = dict(override.get("extra_resource_limits") or {})
+    guarantees = dict(override.get("extra_resource_guarantees") or {})
+
+    gpus: dict[str, float] = {}
+    for res_map in (limits, guarantees):
+        for k, v in res_map.items():
+            if _is_gpu_key(str(k)):
+                count = parse_gpu_quantity(v)
+                gpus[str(k)] = max(gpus.get(str(k), 0.0), count)
+
+    cpu_limit = None
+    if "cpu_limit" in override and override["cpu_limit"] is not None:
+        cpu_limit = parse_cpu_quantity(override["cpu_limit"])
+    elif "cpu" in limits and limits["cpu"] is not None:
+        cpu_limit = parse_cpu_quantity(limits["cpu"])
+    if "cpu" in guarantees and guarantees["cpu"] is not None:
+        g_cpu = parse_cpu_quantity(guarantees["cpu"])
+        if cpu_limit is not None:
+            cpu_limit = max(cpu_limit, g_cpu)
+
+    mem_limit = None
+    if "mem_limit" in override and override["mem_limit"] is not None:
+        mem_limit = parse_memory_quantity(override["mem_limit"])
+    elif "memory" in limits and limits["memory"] is not None:
+        mem_limit = parse_memory_quantity(limits["memory"])
+    if "memory" in guarantees and guarantees["memory"] is not None:
+        g_mem = parse_memory_quantity(guarantees["memory"])
+        if mem_limit is not None:
+            mem_limit = max(mem_limit, g_mem)
+
+    return {
+        "gpus": gpus,
+        "cpu": cpu_limit,
+        "memory": mem_limit,
+    }
 
 
-def _requested_gpu_keys_from_mapping(mapping) -> set[str]:
-    found: set[str] = set()
-    if not isinstance(mapping, dict):
-        return found
-    for k, v in mapping.items():
-        if k in GPU_RESOURCE_KEYS or str(k).endswith("/gpu"):
+def _check_resource_map_against_envelope(
+    res_map,
+    envelope: dict,
+    *,
+    context: str,
+) -> tuple[dict[str, float], float, float]:
+    """Validate a single resource dict against *envelope* and return totals."""
+    gpus: dict[str, float] = {}
+    cpu_val = 0.0
+    mem_val = 0.0
+    if not isinstance(res_map, dict):
+        return gpus, cpu_val, mem_val
+
+    for raw_k, raw_v in res_map.items():
+        if raw_v is None:
+            continue
+        k = str(raw_k)
+        if _is_gpu_key(k):
             try:
-                if float(v) > 0:
-                    found.add(str(k))
-            except (TypeError, ValueError):
-                if str(v).strip() not in ("", "0"):
-                    found.add(str(k))
-    return found
+                qty = parse_gpu_quantity(raw_v)
+            except ValueError as err:
+                raise ProfileAccessDenied(f"Invalid GPU quantity in {context}: {err}") from err
+            allowed_qty = envelope["gpus"].get(k, 0.0)
+            if qty > allowed_qty:
+                raise ProfileAccessDenied(
+                    f"Unauthorized GPU request in {context}: {k}={qty:g} exceeds allowed {allowed_qty:g}."
+                )
+            gpus[k] = qty
+        elif k == "cpu":
+            try:
+                cpu_val = parse_cpu_quantity(raw_v)
+            except ValueError as err:
+                raise ProfileAccessDenied(f"Invalid CPU quantity in {context}: {err}") from err
+            if envelope["cpu"] is not None and cpu_val > envelope["cpu"] + 1e-9:
+                raise ProfileAccessDenied(
+                    f"Unauthorized CPU request in {context}: {raw_v} exceeds allowed profile CPU limit."
+                )
+        elif k == "memory":
+            try:
+                mem_val = parse_memory_quantity(raw_v)
+            except ValueError as err:
+                raise ProfileAccessDenied(f"Invalid memory quantity in {context}: {err}") from err
+            if envelope["memory"] is not None and mem_val > envelope["memory"] + 1e-6:
+                raise ProfileAccessDenied(
+                    f"Unauthorized memory request in {context}: {raw_v} exceeds allowed profile memory limit."
+                )
+
+    return gpus, cpu_val, mem_val
 
 
 def is_user_authorized_for_groups(user_groups: frozenset[str] | None, allowed_groups: frozenset[str] | None) -> bool:
@@ -244,8 +406,32 @@ async def _resolve_profiles(raw_profiles, spawner) -> list[dict]:
     return list(profiles or [])
 
 
-async def validate_spawn_request(spawner, raw_profiles, policies: dict[str, dict], *, log=None) -> None:
-    """Fail-closed server-side validation of requested profile and GPU resources."""
+def _select_authorized_profile(
+    requested_profile: str | None,
+    authorized_profiles: list[dict],
+    policies: dict[str, dict],
+) -> dict | None:
+    if not authorized_profiles:
+        return None
+    if requested_profile is not None:
+        req_lower = requested_profile.lower()
+        for profile in authorized_profiles:
+            ids = _profile_identifiers(profile, policies)
+            if requested_profile in ids or req_lower in ids:
+                return profile
+    for profile in authorized_profiles:
+        if profile.get("default"):
+            return profile
+    return authorized_profiles[0]
+
+
+async def validate_spawn_request(spawner, raw_profiles, policies: dict[str, dict], *, log=None) -> dict | None:
+    """Fail-closed server-side validation of requested profile and resource overrides.
+
+    Resets ``spawner.extra_resource_limits`` and ``spawner.extra_resource_guarantees``
+    from the selected authorized profile so restricted keys cannot leak from
+    defaults or prior spawns via KubeSpawner's dict merge.
+    """
     all_profiles = await _resolve_profiles(raw_profiles, spawner)
     user_groups = resolve_user_groups(spawner, log=log)
     authorized_profiles = filter_profiles(all_profiles, user_groups, policies)
@@ -257,12 +443,11 @@ async def validate_spawn_request(spawner, raw_profiles, policies: dict[str, dict
         if isinstance(raw_req, str) and raw_req.strip():
             requested_profile = raw_req.strip()
 
-    # Check if the requested profile matches any configured profile or policy.
     if requested_profile is not None:
         req_lower = requested_profile.lower()
         matched_profile = None
         for profile in all_profiles:
-            ids = _profile_identifiers(profile)
+            ids = _profile_identifiers(profile, policies)
             if requested_profile in ids or req_lower in ids:
                 matched_profile = profile
                 break
@@ -274,8 +459,6 @@ async def validate_spawn_request(spawner, raw_profiles, policies: dict[str, dict
                     f"You are not authorized to spawn profile {requested_profile!r}."
                 )
         else:
-            # Also check policies directly in case a policy slug was submitted
-            # even when not present in the filtered list.
             for slug, policy in policies.items():
                 policy_ids = {slug, slug.lower()}
                 if policy["display_name"]:
@@ -288,61 +471,158 @@ async def validate_spawn_request(spawner, raw_profiles, policies: dict[str, dict
                             f"You are not authorized to spawn profile {requested_profile!r}."
                         )
 
-    # Fail closed if profiles exist, some are restricted, and the user has zero authorized profiles.
     if all_profiles and not authorized_profiles:
         raise ProfileAccessDenied("You are not authorized for any available compute profile.")
 
-    # Defense in depth: reject direct GPU resource overrides if user has no authorized GPU profile.
-    authorized_gpu_keys: set[str] = set()
-    for profile in authorized_profiles:
-        authorized_gpu_keys.update(_profile_gpu_keys(profile))
+    selected = _select_authorized_profile(requested_profile, authorized_profiles, policies)
+    if selected is None:
+        return None
 
+    envelope = _profile_resource_envelope(selected)
     for attr in ("extra_resource_limits", "extra_resource_guarantees"):
-        req_gpus = _requested_gpu_keys_from_mapping(getattr(spawner, attr, None))
-        unauthorized_gpus = req_gpus - authorized_gpu_keys
-        if unauthorized_gpus:
-            raise ProfileAccessDenied(
-                f"You are not authorized to request GPU resources ({', '.join(sorted(unauthorized_gpus))})."
+        current_map = getattr(spawner, attr, None)
+        if isinstance(current_map, dict) and current_map:
+            _check_resource_map_against_envelope(
+                current_map, envelope, context=f"spawner.{attr}"
             )
 
+    # Explicitly reset spawner extra resource baselines to the selected
+    # authorized profile so restricted keys never leak across spawns/merges.
+    override = selected.get("kubespawner_override") or {}
+    spawner.extra_resource_limits = copy.deepcopy(
+        dict(override.get("extra_resource_limits") or {})
+    )
+    spawner.extra_resource_guarantees = copy.deepcopy(
+        dict(override.get("extra_resource_guarantees") or {})
+    )
+    spawner._profile_access_selected = copy.deepcopy(selected)
+    return selected
 
-async def validate_pod_gpu_resources(spawner, pod, raw_profiles, policies: dict[str, dict], *, log=None):
-    """Defense-in-depth pod check rejecting unauthorized GPU requests at pod build time."""
+
+def _container_resource_map(container, field: str) -> dict:
+    resources = (
+        container.get("resources")
+        if isinstance(container, dict)
+        else getattr(container, "resources", None)
+    )
+    if resources is None:
+        return {}
+    if isinstance(resources, dict):
+        val = resources.get(field)
+    else:
+        val = getattr(resources, field, None)
+    return val if isinstance(val, dict) else {}
+
+
+def _pod_containers(pod, attr_snake: str, attr_camel: str) -> list:
+    spec = pod.get("spec") if isinstance(pod, dict) else getattr(pod, "spec", None)
+    if spec is None:
+        return []
+    if isinstance(spec, dict):
+        val = spec.get(attr_camel)
+        if val is None:
+            val = spec.get(attr_snake)
+        return list(val or [])
+    val = getattr(spec, attr_snake, None)
+    if val is None:
+        val = getattr(spec, attr_camel, None)
+    return list(val or [])
+
+
+async def validate_pod_resources(spawner, pod, raw_profiles, policies: dict[str, dict], *, log=None):
+    """Defense-in-depth check validating ALL containers & init_containers against
+    the selected authorized profile's exact GPU, CPU, and memory envelope."""
     all_profiles = await _resolve_profiles(raw_profiles, spawner)
     user_groups = resolve_user_groups(spawner, log=log)
     authorized_profiles = filter_profiles(all_profiles, user_groups, policies)
 
-    authorized_gpu_keys: set[str] = set()
-    for profile in authorized_profiles:
-        authorized_gpu_keys.update(_profile_gpu_keys(profile))
+    if all_profiles and not authorized_profiles:
+        raise ProfileAccessDenied("You are not authorized for any available compute profile.")
 
-    for ct in (getattr(getattr(pod, "spec", None), "containers", None) or []):
-        resources = getattr(ct, "resources", None)
-        if resources is None:
-            continue
-        for field in ("limits", "requests"):
-            res_map = getattr(resources, field, None)
-            if isinstance(resources, dict):
-                res_map = resources.get(field)
-            req_gpus = _requested_gpu_keys_from_mapping(res_map)
-            unauthorized_gpus = req_gpus - authorized_gpu_keys
-            if unauthorized_gpus:
+    selected = getattr(spawner, "_profile_access_selected", None)
+    if selected is not None:
+        # Re-verify that the previously selected profile is still authorized.
+        selected_ids = _profile_identifiers(selected, policies)
+        still_authorized = any(
+            bool(_profile_identifiers(p, policies) & selected_ids) for p in authorized_profiles
+        )
+        if not still_authorized:
+            raise ProfileAccessDenied("Selected compute profile is no longer authorized.")
+    else:
+        user_options = getattr(spawner, "user_options", None) or {}
+        req = user_options.get("profile") if isinstance(user_options, dict) else None
+        req_str = req.strip() if isinstance(req, str) and req.strip() else None
+        selected = _select_authorized_profile(req_str, authorized_profiles, policies)
+
+    envelope = _profile_resource_envelope(selected) if selected is not None else {"gpus": {}, "cpu": None, "memory": None}
+
+    regular_containers = _pod_containers(pod, "containers", "containers")
+    init_containers = _pod_containers(pod, "init_containers", "initContainers")
+
+    for field in ("limits", "requests"):
+        total_gpus: dict[str, float] = {}
+        total_cpu = 0.0
+        total_mem = 0.0
+
+        for idx, ct in enumerate(regular_containers):
+            ct_name = (
+                ct.get("name") if isinstance(ct, dict) else getattr(ct, "name", None)
+            ) or f"container[{idx}]"
+            gpus, cpu_v, mem_v = _check_resource_map_against_envelope(
+                _container_resource_map(ct, field),
+                envelope,
+                context=f"container {ct_name!r} {field}",
+            )
+            for k, qty in gpus.items():
+                total_gpus[k] = total_gpus.get(k, 0.0) + qty
+            total_cpu += cpu_v
+            total_mem += mem_v
+
+        for k, qty in total_gpus.items():
+            allowed_qty = envelope["gpus"].get(k, 0.0)
+            if qty > allowed_qty:
                 raise ProfileAccessDenied(
-                    f"Pod requests unauthorized GPU resources ({', '.join(sorted(unauthorized_gpus))})."
+                    f"Aggregate pod container {field} GPU request {k}={qty:g} exceeds allowed {allowed_qty:g}."
                 )
+        if envelope["cpu"] is not None and total_cpu > envelope["cpu"] + 1e-9:
+            raise ProfileAccessDenied(
+                f"Aggregate pod container {field} CPU ({total_cpu:g}) exceeds allowed profile CPU limit ({envelope['cpu']:g})."
+            )
+        if envelope["memory"] is not None and total_mem > envelope["memory"] + 1e-6:
+            raise ProfileAccessDenied(
+                f"Aggregate pod container {field} memory exceeds allowed profile memory limit."
+            )
+
+        for idx, ict in enumerate(init_containers):
+            ict_name = (
+                ict.get("name") if isinstance(ict, dict) else getattr(ict, "name", None)
+            ) or f"initContainer[{idx}]"
+            _check_resource_map_against_envelope(
+                _container_resource_map(ict, field),
+                envelope,
+                context=f"initContainer {ict_name!r} {field}",
+            )
+
     return pod
 
 
+# Backwards-compatible alias
+validate_pod_gpu_resources = validate_pod_resources
+
+
 def _has_any_restrictions(raw_profiles, policies: dict[str, dict]) -> bool:
-    if policies:
-        return True
     if isinstance(raw_profiles, list):
         for profile in raw_profiles:
-            if isinstance(profile, dict) and (
-                profile.get("allowed_groups") is not None or profile.get("allowedGroups") is not None
-            ):
-                return True
-    return False
+            if isinstance(profile, dict):
+                for key in ("allowed_groups", "allowedGroups"):
+                    if key in profile:
+                        # Validate immediately so explicit null fails closed even if policies is empty.
+                        _validate_group_list(
+                            profile[key],
+                            str(profile.get("slug") or profile.get("display_name") or "?"),
+                        )
+                        return True
+    return bool(policies)
 
 
 def install(c, get_config, *, log=None) -> bool:
@@ -351,7 +631,7 @@ def install(c, get_config, *, log=None) -> bool:
     Returns ``True`` if profile access gating was installed, ``False`` when no
     profile defines ``allowedGroups`` (preserving full backwards compatibility).
     """
-    raw_access = get_config("custom.profileAccess", {}) or {}
+    raw_access = get_config("custom.profileAccess", {})
     policies = parse_profile_access(raw_access)
 
     raw_profiles = getattr(c.KubeSpawner, "profile_list", None)
@@ -391,7 +671,7 @@ def install(c, get_config, *, log=None) -> bool:
 
     c.Spawner.pre_spawn_hook = _profile_access_pre_spawn_hook
 
-    # Chain onto c.KubeSpawner.modify_pod_hook as defense-in-depth against GPU bypass.
+    # Chain onto c.KubeSpawner.modify_pod_hook as defense-in-depth against resource bypass.
     prev_modify_pod = getattr(c.KubeSpawner, "modify_pod_hook", None)
     if not callable(prev_modify_pod):
         prev_modify_pod = None
@@ -401,7 +681,7 @@ def install(c, get_config, *, log=None) -> bool:
             pod = prev_modify_pod(spawner, pod)
             if inspect.isawaitable(pod):
                 pod = await pod
-        return await validate_pod_gpu_resources(spawner, pod, base_profiles, policies, log=log)
+        return await validate_pod_resources(spawner, pod, base_profiles, policies, log=log)
 
     c.KubeSpawner.modify_pod_hook = _profile_access_modify_pod_hook
     if log is not None:

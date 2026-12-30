@@ -189,7 +189,7 @@ jupyterhub:
     omopOAuthModuleSha256: "3ed5c25e9989"
     # Kept in sync with sha256(files/teaching_cohorts.py)[:12] (verified by unit
     # tests) so edits to teaching_cohorts.py update the Hub Secret and roll the Hub.
-    teachingCohortsModuleSha256: "71582ec25baf"
+    teachingCohortsModuleSha256: "f1644d33193e"
     teachingCohorts:
       enabled: false
       cohorts: []
@@ -197,13 +197,13 @@ jupyterhub:
       stopServersOnRevocation: true
     # Kept in sync with sha256(files/shared_workspaces.py)[:12] (verified by unit
     # tests) so edits to shared_workspaces.py update the Hub Secret and roll the Hub.
-    sharedWorkspacesModuleSha256: "32616e6060a7"
+    sharedWorkspacesModuleSha256: "14f5f564174e"
     sharedWorkspaces:
       enabled: false
       workspaces: []
     # Kept in sync with sha256(files/profile_access.py)[:12] (verified by unit
     # tests) so edits to profile_access.py update the Hub Secret and roll the Hub.
-    profileAccessModuleSha256: "e96528abe577"
+    profileAccessModuleSha256: "1624845b2133"
     profileAccess: {}
     # Kept in sync with sha256(files/dual_auth.py)[:12] (verified by unit
     # tests) so edits to dual_auth.py update the Hub Secret and roll the Hub.
