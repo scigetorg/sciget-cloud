@@ -366,6 +366,126 @@ func TestStagingBoundsItsRequests(t *testing.T) {
 	}
 }
 
+// stalledAPI interrupts one request at its deadline. The API server can have stored
+// the update anyway.
+type stalledAPI struct {
+	dynamic.ResourceInterface
+	op     string
+	skip   *int
+	stored bool
+	err    error
+}
+
+func stall(api dynamic.ResourceInterface, op string, skip int, stored bool) dynamic.ResourceInterface {
+	return stalledAPI{api, op, &skip, stored, context.DeadlineExceeded}
+}
+
+func (s stalledAPI) now(op string) bool {
+	if op != s.op {
+		return false
+	}
+	*s.skip--
+	return *s.skip == -1
+}
+
+func (s stalledAPI) Get(
+	ctx context.Context, name string, opts metav1.GetOptions, sub ...string,
+) (*unstructured.Unstructured, error) {
+	if s.now("get") {
+		return nil, fmt.Errorf("get: %w", s.err)
+	}
+	return s.ResourceInterface.Get(ctx, name, opts, sub...)
+}
+
+func (s stalledAPI) Update(
+	ctx context.Context, obj *unstructured.Unstructured, opts metav1.UpdateOptions, sub ...string,
+) (*unstructured.Unstructured, error) {
+	if !s.now("update") {
+		return s.ResourceInterface.Update(ctx, obj, opts, sub...)
+	}
+	if s.stored {
+		if _, err := s.ResourceInterface.Update(ctx, obj, opts, sub...); err != nil {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("update: %w", s.err)
+}
+
+var stalls = []struct {
+	name, op string
+	stored   bool
+}{{"get", "get", false}, {"update lost", "update", false}, {"reply lost", "update", true}}
+
+func TestInterruptedChangeIsAnError(t *testing.T) {
+	for _, tc := range stalls {
+		for _, cause := range []error{context.DeadlineExceeded, context.Canceled} {
+			t.Run(tc.name+" "+cause.Error(), func(t *testing.T) {
+				k := newDisk(t)
+				skip := 0
+				k.store.api = stalledAPI{k.store.api, tc.op, &skip, tc.stored, cause}
+				vol, err := k.store.Change(context.Background(), k.vol.Name, func(v *Volume) error { return nil })
+				if vol != nil || err == nil {
+					t.Fatalf("unconfirmed change: %v, %v", vol, err)
+				}
+			})
+		}
+	}
+}
+
+// The deadline of the change to "started" expires.
+func TestInterruptedTransitionNeverFormats(t *testing.T) {
+	for _, tc := range stalls {
+		t.Run(tc.name, func(t *testing.T) {
+			k := newDisk(t)
+			vol, api := k.record(), k.store.api
+			k.store.api = stall(api, tc.op, 0, tc.stored)
+			first, err := k.initCrypt(context.Background(), vol, k.path, testKey, false)
+			if first != nil || err == nil {
+				t.Errorf("permit without a confirmed transition: %v", err)
+			}
+			k.mustNotFormat()
+			k.store.api = api
+			err = k.stage()
+			if tc.stored {
+				if status.Code(err) != codes.FailedPrecondition {
+					t.Fatalf("retry after a stored transition: %v", err)
+				}
+				k.mustNotFormat()
+			} else if err != nil {
+				t.Fatalf("retry after a lost transition: %v", err)
+			}
+		})
+	}
+}
+
+// The deadline of the change to fsInit "ready" expires. TestDeviceFormat covers the
+// last change of mountStage.
+func TestInterruptedMountIsRetried(t *testing.T) {
+	for _, tc := range stalls {
+		t.Run(tc.name, func(t *testing.T) {
+			k := newDisk(t, "crypto_LUKS", "ext4", "ext4", "crypto_LUKS", "ext4", "ext4")
+			k.set("ready", "ready")
+			vol, req, api := k.record(), k.request(), k.store.api
+			first, err := k.initCrypt(context.Background(), vol, k.path, testKey, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			k.store.api = stall(api, tc.op, 0, tc.stored)
+			if err := k.stageFS(context.Background(), vol, req, first, false); err == nil {
+				t.Error("staged without a confirmed change")
+			}
+			k.store.api = api
+			if err := k.stage(); err != nil {
+				t.Fatalf("retry: %v", err)
+			}
+			k.mustNotFormat()
+			if len(k.fake.MountPoints) == 0 {
+				t.Fatal("not mounted")
+			}
+		})
+	}
+}
+
 func (k *disk) mustNotFormat() {
 	k.t.Helper()
 	if luks, mkfs := k.calls("cryptsetup luksFormat"), k.calls("mkfs"); luks+mkfs != 0 {
@@ -798,6 +918,27 @@ func TestDeviceFormat(t *testing.T) {
 			must(os.WriteFile(filepath.Join(stage, "marker"), []byte(fs), 0600))
 			must(mount(ctx))
 			closeAll()
+
+			// The deadline of the last change expires on an initialized volume. Before
+			// it come one update, and two reads: by mount and for that update.
+			for _, tc := range stalls {
+				_, err := d.store.Change(ctx, vol.Name, func(v *Volume) error { v.Status.Stage = "staging"; return nil })
+				must(err)
+				skip := 1
+				if tc.op == "get" {
+					skip = 2
+				}
+				d.store.api = stall(api, tc.op, skip, tc.stored)
+				if err := mount(ctx); err == nil {
+					t.Fatalf("%s: staged without a confirmed change", tc.name)
+				}
+				d.store.api = api
+				if v, err := d.store.Get(ctx, vol.Name); err != nil || (v.Status.Stage == "staged") != tc.stored {
+					t.Fatalf("%s: a different change was interrupted: %v, %v", tc.name, v, err)
+				}
+				must(mount(ctx))
+				closeAll()
+			}
 
 			// An older record over an intact disk mounts the data.
 			record("", "")

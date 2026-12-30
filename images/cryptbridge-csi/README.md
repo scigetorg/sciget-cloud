@@ -45,7 +45,8 @@ other files for the obvious ways to format, and does not find every one.
 5. No expansion is pending, and neither the device nor the sizes in the record
    changed during the read. A larger device can show blocks that were not read.
 6. This call changed the empty status fields to `started`, and the API server
-   confirmed it.
+   confirmed it by returning the changed record. A request that is interrupted
+   confirms nothing, even if the API server stored the change.
 
 `mkfs` runs only in a call whose own `luksFormat` just created the LUKS volume. The
 volume has a new key then, so nothing older can be read through it. The driver never
