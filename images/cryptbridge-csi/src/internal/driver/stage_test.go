@@ -1,4 +1,6 @@
-// Modified by SciGet Contributors from upstream commit c0b3e12c: the deletion intent is in
+// Modified by SciGet Contributors from upstream commit c0b3e12c: stageFS takes a
+// permit. TestConcurrentFirstUse in format_test.go replaces the "concurrent format"
+// case, because the record now changes before luksFormat. The deletion intent is in
 // the spec.
 
 package driver
@@ -85,13 +87,11 @@ func formatExec(t *testing.T, format string) utilexec.Interface {
 func TestFSInitGuard(t *testing.T) {
 	cases := []struct {
 		name, format, init string
-		stale              bool
 		want               codes.Code
 	}{
 		{name: "different filesystem", format: "TYPE=xfs\n", want: codes.FailedPrecondition},
 		{name: "incomplete format", init: "started", want: codes.FailedPrecondition},
 		{name: "missing signature", init: "ready", want: codes.FailedPrecondition},
-		{name: "concurrent format", init: "started", stale: true, want: codes.Aborted},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -104,14 +104,12 @@ func TestFSInitGuard(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !tc.stale {
-				vol = current
-			}
+			vol = current
 			d.mount.Exec = formatExec(t, tc.format)
 			req := &csi.NodeStageVolumeRequest{
 				StagingTargetPath: filepath.Join(t.TempDir(), "stage"), VolumeCapability: capability("ext4"),
 			}
-			if err := d.stageFS(ctx, vol, req); status.Code(err) != tc.want {
+			if err := d.stageFS(ctx, vol, req, nil); status.Code(err) != tc.want {
 				t.Fatalf("filesystem initialization guard: %v; want %v", err, tc.want)
 			}
 			after, err := d.store.Get(ctx, vol.Name)

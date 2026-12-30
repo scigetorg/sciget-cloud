@@ -1,15 +1,13 @@
-// Modified by SciGet Contributors from upstream commit c0b3e12c: the first format
-// needs a backing device that reads as zeros and a passphrase of minimum strength.
+// Modified by SciGet Contributors from upstream commit c0b3e12c: format.go decides
+// about the first format and runs it.
 
 package driver
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -86,99 +84,34 @@ func deviceSize(ctx context.Context, path string) (int64, error) {
 
 func mapper(id string) string { return filepath.Join("/dev/mapper", id) }
 
-func (d *Driver) initCrypt(ctx context.Context, vol *Volume, device, key string) error {
+// initCrypt returns a permit only if this call created the LUKS volume.
+func (d *Driver) initCrypt(
+	ctx context.Context, vol *Volume, device, key string, readonly bool,
+) (*firstUse, error) {
 	format, err := d.mount.GetDiskFormat(device)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if format == "crypto_LUKS" {
-		return checkHeader(ctx, device, vol.Spec.UUID)
+		return nil, checkHeader(ctx, device, vol.Spec.UUID)
 	}
 	if format != "" {
-		return status.Error(codes.FailedPrecondition, "backing device contains an unexpected signature")
+		return nil, status.Error(codes.FailedPrecondition, "backing device contains an unexpected signature")
 	}
-	if vol.Status.Init != "" {
-		return status.Error(
+	if vol.Status.Init != "" || vol.Status.FSInit != "" {
+		return nil, status.Error(
 			codes.FailedPrecondition,
 			"LUKS initialization is incomplete; refusing to reformat",
 		)
 	}
-	if err := checkStrength(key); err != nil {
-		return err
-	}
-	_, err = d.store.Change(ctx, vol.Name, func(v *Volume) error {
-		if v.Status.Init != "" {
-			return status.Error(codes.Aborted, "initialization state changed")
-		}
-		if err := checkUnused(ctx, device, 0); err != nil {
-			return err
-		}
-		v.Status.Init = "started"
-		return nil
-	})
+	first, err := d.authorizeFormat(ctx, vol, device, key, readonly)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	_, err = run(ctx, key, "cryptsetup", "luksFormat", "--batch-mode", "--type=luks2",
-		"--cipher=aes-xts-plain64", "--key-size=512", "--offset=32768", "--sector-size=4096",
-		"--pbkdf=argon2id", "--pbkdf-memory=65536", "--pbkdf-parallel=1", "--iter-time=1000",
-		"--uuid="+vol.Spec.UUID, "--key-file=-", device)
-	if err != nil {
-		return err
+	if err := first.luksFormat(ctx, key); err != nil {
+		return nil, err
 	}
-	return checkHeader(ctx, device, vol.Spec.UUID)
-}
-
-// checkStrength rejects what cannot be a generated 128-bit key, which takes at
-// least 32 characters as hex. It must never prevent unlocking a volume.
-func checkStrength(key string) error {
-	key = strings.TrimSpace(key)
-	distinct := map[rune]bool{}
-	for _, char := range key {
-		distinct[char] = true
-	}
-	if len(key) < 32 || len(distinct) < 8 {
-		return status.Error(codes.InvalidArgument, "passphrase is too weak to initialize a volume")
-	}
-	return nil
-}
-
-// checkUnused is the evidence for a first format: the LUKS area and as much of the
-// payload read as zeros. The record is no evidence, since a restored control plane
-// can hold an older one than the disk. Direct reads avoid stale cached zeros,
-// because dm-crypt writes past the page cache of the backing device.
-func checkUnused(ctx context.Context, device string, from int64) error {
-	file, err := os.OpenFile(device, os.O_RDONLY|unix.O_DIRECT, 0)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	// Direct reads need an aligned buffer.
-	buf, err := unix.Mmap(-1, 0, 1<<20, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
-	if err != nil {
-		return err
-	}
-	defer unix.Munmap(buf)
-	for at := from; at < 2*HeaderBytes; at += int64(len(buf)) {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		n, err := file.ReadAt(buf, at)
-		if bytes.Count(buf[:n], []byte{0}) != n {
-			return status.Error(
-				codes.FailedPrecondition,
-				"backing device is not empty; refusing to format a volume that may hold data",
-			)
-		}
-		// A small volume may end inside the range, but not before it.
-		if errors.Is(err, io.EOF) && at+int64(n) > from {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("cannot confirm that the backing device is empty: %w", err)
-		}
-	}
-	return nil
+	return first, checkHeader(ctx, device, vol.Spec.UUID)
 }
 
 func checkHeader(ctx context.Context, device, uuid string) error {

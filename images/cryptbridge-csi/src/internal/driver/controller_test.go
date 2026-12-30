@@ -1,5 +1,5 @@
 // Modified by SciGet Contributors from upstream commit c0b3e12c: the backing PV looks
-// like one of external-provisioner.
+// like one of external-provisioner, and there is no backing device to verify.
 
 package driver
 
@@ -76,7 +76,9 @@ func fixture(t *testing.T) (*Driver, *fake.Clientset) {
 	)
 	cfg := Config{Name: Group, Namespace: "system", Node: "node-a", Root: t.TempDir(),
 		Kubelet: "/var/lib/kubelet", Image: "test:v1", HelperCPU: "10m", HelperMemory: "64Mi"}
-	return New(cfg, kube, NewStore(dyn, "system")), kube
+	d := New(cfg, kube, NewStore(dyn, "system"))
+	d.verifyDevice = func(context.Context, *Volume) (string, error) { return "", nil }
+	return d, kube
 }
 
 func readyHelpers(kube *fake.Clientset) {

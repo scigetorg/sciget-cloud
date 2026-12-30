@@ -146,7 +146,7 @@ func TestDeviceHelperLoss(t *testing.T) {
 	}
 	image, stage := filepath.Join(t.TempDir(), "disk"), filepath.Join(t.TempDir(), "stage")
 	must(os.WriteFile(image, nil, 0600))
-	must(os.Truncate(image, 128<<20))
+	must(os.Truncate(image, vol.Status.Bytes+HeaderBytes))
 	out, err := run(ctx, "", "losetup", "--find", "--show", image)
 	must(err)
 	device := strings.TrimSpace(string(out))
@@ -158,10 +158,12 @@ func TestDeviceHelperLoss(t *testing.T) {
 	export := filepath.Join(d.exportPath(vol), "device")
 	must(os.MkdirAll(filepath.Dir(export), 0700))
 	must(os.Symlink(device, export))
-	must(d.initCrypt(ctx, vol, device, testKey))
+	first, err := d.initCrypt(ctx, vol, device, testKey, false)
+	must(err)
 	must(openCrypt(ctx, vol, device, testKey))
 	must(os.MkdirAll(stage, 0700))
-	must(d.stageFS(ctx, vol, &csi.NodeStageVolumeRequest{StagingTargetPath: stage, VolumeCapability: capability("ext4")}))
+	req := &csi.NodeStageVolumeRequest{StagingTargetPath: stage, VolumeCapability: capability("ext4")}
+	must(d.stageFS(ctx, vol, req, first))
 	write := func() error {
 		file, err := os.Create(filepath.Join(stage, "file"))
 		if err != nil {

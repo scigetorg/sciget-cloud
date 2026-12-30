@@ -54,11 +54,16 @@ type Driver struct {
 	mount *mount.SafeFormatAndMount
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
+
+	// verifyDevice is backingDevice. Tests without a block device replace it.
+	verifyDevice func(context.Context, *Volume) (string, error)
 }
 
 func New(cfg Config, kube kubernetes.Interface, store *Store) *Driver {
-	return &Driver{cfg: cfg, kube: kube, store: store,
+	d := &Driver{cfg: cfg, kube: kube, store: store,
 		mount: newMounter(), locks: map[string]*sync.Mutex{}}
+	d.verifyDevice = d.backingDevice
+	return d
 }
 
 func (d *Driver) getLock(id string) *sync.Mutex {

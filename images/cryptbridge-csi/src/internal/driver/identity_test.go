@@ -132,3 +132,19 @@ func TestCopiedClaimIsRefused(t *testing.T) {
 		t.Fatalf("accepted a claim that copies another volume: %v", err)
 	}
 }
+
+// Reading a new disk takes minutes. The device can change meanwhile.
+func TestDeviceIsVerifiedAgainBeforeFormat(t *testing.T) {
+	k := newDisk(t)
+	before := k.record().Status
+	k.verifyDevice = func(context.Context, *Volume) (string, error) {
+		return "", status.Error(codes.FailedPrecondition, "another disk")
+	}
+	if _, err := k.init(testKey); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("formatted a device that is another disk by now: %v", err)
+	}
+	k.mustNotFormat()
+	if k.record().Status != before {
+		t.Fatal("the refusal used up the first format")
+	}
+}

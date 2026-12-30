@@ -15,7 +15,9 @@ internal/driver/authority_test.go
 internal/driver/controller.go
 internal/driver/controller_test.go
 internal/driver/device.go
+internal/driver/device_test.go
 internal/driver/driver.go
+internal/driver/format.go
 internal/driver/format_test.go
 internal/driver/helper_loss.go
 internal/driver/helper_loss_test.go
