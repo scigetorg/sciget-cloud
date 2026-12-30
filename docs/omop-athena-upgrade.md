@@ -346,28 +346,38 @@ object ownership. Reconcile ownership explicitly before declaring recovery:
      --clean --if-exists --no-owner --no-privileges --exit-on-error \
      /backups/omop-cdm-<TS>.dump
    ```
-3. Reassign object ownership back to the application roles (tables, views,
-   materialized views, sequences, and schemas) before reapplying bootstrap
-   grants:
+3. Reassign schema and object ownership back to the application roles (schemas,
+   tables, views, materialized views, and sequences) before reapplying
+   bootstrap grants:
    ```sql
    -- Run as postgres against omop_cdm after pg_restore:
+   ALTER SCHEMA cdm OWNER TO omop_etl;
+   ALTER SCHEMA vocab OWNER TO omop_etl;
+   ALTER SCHEMA results OWNER TO omop_webapi;
+   ALTER SCHEMA scratch OWNER TO omop_webapi;
+
    DO $$
    DECLARE
      rec RECORD;
      target_owner TEXT;
    BEGIN
+     IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'd2e')
+        AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'omop_d2e') THEN
+       ALTER SCHEMA d2e OWNER TO omop_d2e;
+     END IF;
      FOR rec IN
        SELECT n.nspname AS sch, c.relname AS obj, c.relkind
        FROM pg_class c
        JOIN pg_namespace n ON n.oid = c.relnamespace
        WHERE n.nspname IN (
          'cdm', 'vocab', 'results', 'scratch',
-         'training_analysis', 'd2e_training', 'd2e_results', 'd2e'
+         'training_analysis', 'training_longitudinal',
+         'd2e_training', 'd2e_results', 'd2e'
        )
          AND c.relkind IN ('r', 'p', 'v', 'm', 'S')
      LOOP
        target_owner := CASE
-         WHEN rec.sch IN ('cdm', 'vocab', 'training_analysis', 'd2e_training') THEN 'omop_etl'
+         WHEN rec.sch IN ('cdm', 'vocab', 'training_analysis', 'training_longitudinal', 'd2e_training') THEN 'omop_etl'
          WHEN rec.sch = 'results' AND (rec.obj LIKE 'achilles_%' OR rec.obj = 'dqdashboard_results') THEN 'omop_ares'
          WHEN rec.sch IN ('results', 'scratch') THEN 'omop_webapi'
          WHEN rec.sch = 'd2e' THEN 'omop_d2e'
@@ -388,7 +398,7 @@ object ownership. Reconcile ownership explicitly before declaring recovery:
      END LOOP;
    END $$;
 
-   -- Reapply restricted training-portal schema ownership & grants when present:
+   -- Reapply training-view and restricted training-portal schema ownership & grants when present:
    DO $$
    BEGIN
      IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'training_analysis') THEN
@@ -396,6 +406,12 @@ object ownership. Reconcile ownership explicitly before declaring recovery:
        REVOKE ALL ON SCHEMA training_analysis FROM PUBLIC;
        GRANT USAGE ON SCHEMA training_analysis TO omop_reader;
        GRANT SELECT ON ALL TABLES IN SCHEMA training_analysis TO omop_reader;
+     END IF;
+     IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'training_longitudinal') THEN
+       ALTER SCHEMA training_longitudinal OWNER TO omop_etl;
+       REVOKE ALL ON SCHEMA training_longitudinal FROM PUBLIC;
+       GRANT USAGE ON SCHEMA training_longitudinal TO omop_reader;
+       GRANT SELECT ON ALL TABLES IN SCHEMA training_longitudinal TO omop_reader;
      END IF;
      IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'd2e_training')
         AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'd2e_training_reader') THEN
@@ -446,10 +462,11 @@ object ownership. Reconcile ownership explicitly before declaring recovery:
      --clean --if-exists --no-owner --no-privileges --exit-on-error \
      /backups/omop-webapi-<TS>.dump
    ```
-3. Reassign ownership of all restored objects in `webapi` to
-   `ohdsi_admin_user` and re-run `01-init-webapi.sh` so `ohdsi_app_user`
+3. Reassign ownership of the `webapi` schema and all restored objects inside it
+   to `ohdsi_admin_user`, then re-run `01-init-webapi.sh` so `ohdsi_app_user`
    regains DML and sequence grants:
    ```sql
+   ALTER SCHEMA webapi OWNER TO ohdsi_admin_user;
    DO $$
    DECLARE rec RECORD;
    BEGIN
@@ -471,8 +488,8 @@ object ownership. Reconcile ownership explicitly before declaring recovery:
    ```
 4. Verify with application roles (not `postgres`):
    - As `ohdsi_admin_user`: confirm `tableowner = 'ohdsi_admin_user'` on
-     `webapi.source` and `webapi.schema_version` (Flyway history matches the
-     pinned WebAPI image).
+     `webapi.source` and `webapi.flyway_schema_history` (Flyway history matches
+     `SPRING_FLYWAY_TABLE=flyway_schema_history` in `charts/omop/templates/webapi.yaml`).
    - As `ohdsi_app_user`: confirm `webapi.source` and `webapi.source_daimon`
      list `OMOP_CDM_V55` with `cdm`, `vocab`, `results`, and `scratch` daimons,
      and compare `webapi.cohort_definition`, `webapi.concept_set`, and
@@ -483,8 +500,11 @@ object ownership. Reconcile ownership explicitly before declaring recovery:
 `d2e-postgres` (`alp` database) and `d2e-trex-data` (`/usr/src/data`) are
 tightly coupled by dataset UUIDs and encryption keys. Because
 `d2e-postgres-backup` also runs `pg_dump --no-owner --no-privileges`, restore
-ownership and grants for `d2e_user`, `alp_pg_admin_user`, and
-`alp_pg_write_user`:
+ownership and grants strictly scoped to each role's intended schemas in
+`charts/data2evidence/files/trex-env.yaml` (`POSTGRES_MANAGE_CONFIG`).
+**Never grant `alp_pg_write_user` or `alp_pg_admin_user` privileges on
+`trexdb`** (which holds `trexdb.setting` / `auth.serviceRoleKey` and is accessed
+exclusively by Trex core over `DATABASE_URL` as `postgres`):
 
 1. Start an isolated PostgreSQL 16 instance, run `01-init-d2e.sh` (creating
    `d2e_user` and database `alp`), and pre-create `alp_pg_admin_user` and
@@ -497,27 +517,48 @@ ownership and grants for `d2e_user`, `alp_pg_admin_user`, and
      --clean --if-exists --no-owner --no-privileges --exit-on-error \
      /backups/d2e-alp-<TS>.dump
    ```
-3. Reassign ownership and grants on the restored `alp` schemas (`portal`,
-   `trexdb`, `usermgmt`, `cdw_config`, `qe_config`, `terminology`, `jobplugins`,
-   `notebook`, `analytics`, `storage`, `files_manager`, `strategus`, `public`,
-   `webapi`, `webapi_security`):
+3. Reassign ownership and grants strictly on the 17 `POSTGRES_MANAGE_CONFIG`
+   application schemas while keeping `trexdb`, `webapi`, and `webapi_security`
+   owned by `postgres` and isolated from `alp_pg_write_user`:
    ```sql
    ALTER DATABASE alp OWNER TO d2e_user;
+   GRANT CONNECT ON DATABASE alp TO alp_pg_admin_user, alp_pg_write_user;
+
+   -- Keep trexdb (contains auth.serviceRoleKey) strictly owned by postgres and
+   -- inaccessible to non-superuser application roles.
+   DO $$
+   BEGIN
+     IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'trexdb') THEN
+       ALTER SCHEMA trexdb OWNER TO postgres;
+       REVOKE ALL ON SCHEMA trexdb FROM PUBLIC, d2e_user, alp_pg_admin_user, alp_pg_write_user;
+       REVOKE ALL ON ALL TABLES IN SCHEMA trexdb FROM PUBLIC, d2e_user, alp_pg_admin_user, alp_pg_write_user;
+       REVOKE ALL ON ALL SEQUENCES IN SCHEMA trexdb FROM PUBLIC, d2e_user, alp_pg_admin_user, alp_pg_write_user;
+     END IF;
+   END $$;
+
+   -- Scope alp_pg_admin_user, alp_pg_write_user, and d2e_user strictly to the
+   -- managed application schemas listed in charts/data2evidence/files/trex-env.yaml.
    DO $$
    DECLARE
      sch TEXT;
      rec RECORD;
    BEGIN
-     FOR sch IN
-       SELECT nspname FROM pg_namespace
-       WHERE nspname NOT LIKE 'pg_%' AND nspname <> 'information_schema'
-     LOOP
-       EXECUTE format('GRANT USAGE ON SCHEMA %I TO d2e_user, alp_pg_admin_user, alp_pg_write_user', sch);
-       EXECUTE format('GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA %I TO d2e_user, alp_pg_admin_user', sch);
-       EXECUTE format('GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA %I TO d2e_user, alp_pg_admin_user', sch);
-       EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO alp_pg_write_user', sch);
-       EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %I TO alp_pg_write_user', sch);
-       IF sch IN ('portal', 'trexdb', 'usermgmt', 'cdw_config', 'qe_config', 'terminology', 'analytics') THEN
+     FOREACH sch IN ARRAY ARRAY[
+       'cdw_config', 'jobplugins', 'logto', 'portal', 'public',
+       'qe_config', 'terminology', 'usermgmt', 'files_manager',
+       'perseus', 'white_rabbit', 'trex', 'storage', 'strategus',
+       'notebook', 'network', 'analytics'
+     ] LOOP
+       IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = sch) THEN
+         IF sch <> 'public' THEN
+           EXECUTE format('ALTER SCHEMA %I OWNER TO alp_pg_admin_user', sch);
+         END IF;
+         EXECUTE format('GRANT USAGE, CREATE ON SCHEMA %I TO alp_pg_admin_user', sch);
+         EXECUTE format('GRANT USAGE ON SCHEMA %I TO d2e_user, alp_pg_write_user', sch);
+         EXECUTE format('GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA %I TO alp_pg_admin_user', sch);
+         EXECUTE format('GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA %I TO alp_pg_admin_user', sch);
+         EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO d2e_user, alp_pg_write_user', sch);
+         EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %I TO d2e_user, alp_pg_write_user', sch);
          FOR rec IN
            SELECT c.relname AS obj, c.relkind
            FROM pg_class c
@@ -525,21 +566,28 @@ ownership and grants for `d2e_user`, `alp_pg_admin_user`, and
            WHERE n.nspname = sch AND c.relkind IN ('r', 'p', 'v', 'S')
          LOOP
            IF rec.relkind = 'S' THEN
-             EXECUTE format('ALTER SEQUENCE %I.%I OWNER TO d2e_user', sch, rec.obj);
+             EXECUTE format('ALTER SEQUENCE %I.%I OWNER TO alp_pg_admin_user', sch, rec.obj);
            ELSIF rec.relkind = 'v' THEN
-             EXECUTE format('ALTER VIEW %I.%I OWNER TO d2e_user', sch, rec.obj);
+             EXECUTE format('ALTER VIEW %I.%I OWNER TO alp_pg_admin_user', sch, rec.obj);
            ELSE
-             EXECUTE format('ALTER TABLE %I.%I OWNER TO d2e_user', sch, rec.obj);
+             EXECUTE format('ALTER TABLE %I.%I OWNER TO alp_pg_admin_user', sch, rec.obj);
            END IF;
          END LOOP;
        END IF;
      END LOOP;
    END $$;
    ```
-4. Verify directly as `d2e_user` (not `postgres`):
-   - `psql -U d2e_user -d alp -c "SELECT count(*) FROM portal.config;"`
-   - `psql -U d2e_user -d alp -c "SELECT count(*) FROM trexdb.setting;"`
-   - Confirm registered dataset UUIDs in `alp` match the source instance.
+4. Verify application-role access and negative privilege boundaries:
+   - As `d2e_user`: confirm `SELECT count(*) FROM portal.config;` succeeds.
+   - As `alp_pg_write_user`: confirm `SELECT count(*) FROM portal.config;`
+     succeeds **and** confirm `trexdb` isolation:
+     ```sql
+     SELECT has_schema_privilege('alp_pg_write_user', 'trexdb', 'USAGE'); -- must be false
+     SELECT count(*) FROM trexdb.setting;                                  -- must fail with permission denied
+     ```
+   - As `postgres` (Trex core `DATABASE_URL` role): confirm
+     `SELECT count(*) FROM trexdb.setting;` succeeds and registered dataset
+     UUIDs in `alp` match the source instance.
 5. Restore the matching `d2e-trex-data` PVC snapshot (or mount a clean PVC and
    verify cache rebuild via `scripts/omop/d2e_cache.py <dataset-uuid>` against
    the restored CDM).

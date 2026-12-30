@@ -34,7 +34,7 @@ mcp_transport = "stdio"
 MOCK_BENCH_SERVER = r"""
 import json, os, sys
 
-mode = sys.argv[1]  # starter | full | minimal_tools | miss | backend_fail | unsafe | fulltext_ok | malformed_neg | malformed_pos
+mode = sys.argv[1]  # starter | full | minimal_tools | miss | backend_fail | unsafe | fulltext_ok | malformed_neg | malformed_pos | malformed_status_and_tsvector
 assert not set(os.environ).intersection({"API_KEY", "OPENAI_API_KEY", "PGPASSWORD"})
 print("secret-stderr-marker-do-not-print", file=sys.stderr, flush=True)
 
@@ -195,6 +195,8 @@ for line in sys.stdin:
             q = (args.get("query") or "").strip().lower()
             if mode == "malformed_neg" and "nonexistent" in q:
                 result = {"structuredContent": {"results": "not-a-list"}}
+            elif mode == "malformed_status_and_tsvector" and "nonexistent" in q:
+                result = {"structuredContent": {"status": "error", "results": []}}
             elif mode == "malformed_pos" and q == "aspirin":
                 result = {"structuredContent": {"status": "ok", "results": [1112807]}}
             else:
@@ -205,7 +207,15 @@ for line in sys.stdin:
             hits = [{"concept_id": 372328}] if "otitis" in q else []
             result = {"structuredContent": {"status": "ok", "results": hits}}
         elif name == "concept_search_fulltext":
-            if mode == "fulltext_ok":
+            if mode == "malformed_status_and_tsvector":
+                result = {
+                    "structuredContent": {
+                        "tsvector_available": False,
+                        "status": 123,
+                        "results": [42],
+                    }
+                }
+            elif mode == "fulltext_ok":
                 result = {
                     "structuredContent": {
                         "tsvector_available": True,
@@ -453,6 +463,24 @@ class GroundworkersModeAndBenchmarkTests(unittest.TestCase):
         self.assertEqual(pos_by_id["map-icd10cm-k922-to-standard"]["classification"], "backend_failure")
         self.assertEqual(pos_by_id["map-ndc-celecoxib-to-standard"]["classification"], "backend_failure")
         self.assertEqual(pos_report["summary"]["backend_failures"], 4)
+
+    def test_benchmark_rejects_error_status_empty_results_and_malformed_tsvector_payload(self):
+        with patch.object(os, "geteuid", return_value=1000):
+            code, report = bench.run_benchmark(
+                self.env,
+                timeout=5,
+                vocab_mode="starter",
+                launcher=self._launcher("malformed_status_and_tsvector"),
+            )
+        self.assertEqual(code, 1, report)
+        by_id = {r["id"]: r for r in report["results"]}
+        # {"status": "error", "results": []} must be backend_failure, NOT expected_abstention.
+        self.assertEqual(by_id["absent-term-nonexistent"]["classification"], "backend_failure")
+        # {"tsvector_available": False, "status": 123, "results": [42]} must be backend_failure,
+        # NOT unsupported_capability.
+        self.assertEqual(by_id["capability-fulltext-gi-hemorrhage"]["classification"], "backend_failure")
+        self.assertEqual(report["summary"]["backend_failures"], 2)
+        self.assertEqual(report["summary"]["unsupported_capabilities"], 0)
 
     def test_benchmark_distinguishes_retrieval_misses_from_backend_failures(self):
         with patch.object(os, "geteuid", return_value=1000):

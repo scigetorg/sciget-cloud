@@ -143,15 +143,36 @@ def _extract_id_list(
     return ids, None
 
 
+# Non-error status values returned by groundworkers/0.19.1 read tools.
+_VALID_NON_ERROR_STATUSES = frozenset({"ok", "no_match", "ambiguous", "partial"})
+
+
+def _check_status_field(tool: str, payload: Mapping[str, Any]) -> str | None:
+    """Validate optional 'status' field; reject non-strings and error/unknown statuses."""
+    if "status" not in payload:
+        return None
+    status = payload["status"]
+    if not isinstance(status, str):
+        return f"{tool} returned malformed 'status' (expected string)"
+    if status not in _VALID_NON_ERROR_STATUSES:
+        return f"{tool} returned non-ok status {status!r}"
+    return None
+
+
 def _validate_and_extract(
     tool: str, payload: Mapping[str, Any]
 ) -> tuple[list[int] | None, str | None]:
     """Validate groundworkers/0.19.1 tool payload schema and extract concept_ids.
 
     Returns ``(concept_ids, None)`` on a schema-valid payload, or
-    ``(None, reason)`` when the payload is malformed (classified as
-    ``backend_failure`` so broken responses can never pass as abstentions).
+    ``(None, reason)`` when the payload is malformed or reports an error status
+    (classified as ``backend_failure`` so broken responses can never pass as
+    abstentions or unsupported capabilities).
     """
+    status_err = _check_status_field(tool, payload)
+    if status_err is not None:
+        return None, status_err
+
     if tool == "concept_get":
         cid = payload.get("concept_id")
         cname = payload.get("concept_name")
@@ -176,6 +197,9 @@ def _validate_and_extract(
         for item in results:
             if not isinstance(item, Mapping):
                 return None, "concept_navigate_to_standard returned non-object item in 'results'"
+            item_status_err = _check_status_field(f"{tool}.results[]", item)
+            if item_status_err is not None:
+                return None, item_status_err
             standards = item.get("standard_concepts")
             if not isinstance(standards, list):
                 return (
@@ -224,11 +248,20 @@ def _validate_and_extract(
         "concept_search_fulltext",
         "concept_ground",
     }:
+        if tool == "concept_search_fulltext" and "tsvector_available" in payload:
+            if type(payload["tsvector_available"]) is not bool:
+                return None, "concept_search_fulltext returned non-boolean 'tsvector_available'"
         if "results" not in payload:
             return None, f"{tool} returned payload missing 'results' list"
-        if "status" in payload and not isinstance(payload["status"], str):
-            return None, f"{tool} returned malformed 'status'"
-        return _extract_id_list(payload["results"], field_name="results", tool=tool)
+        extracted, err = _extract_id_list(payload["results"], field_name="results", tool=tool)
+        if err is not None or extracted is None:
+            return None, err
+        if tool == "concept_search_fulltext" and payload.get("tsvector_available") is False and extracted:
+            return (
+                None,
+                "concept_search_fulltext returned non-empty results with tsvector_available=false",
+            )
+        return extracted, None
 
     # Generic fallback for custom gold-set tools: require an explicit list field.
     for key in ("results", "concepts", "items"):
@@ -340,31 +373,26 @@ def evaluate_query(
             "returned_count": 0,
         }
 
-    # Special capability check: concept_search_fulltext reports tsvector_available=false
-    # when the optional concept_name_tsvector sidecar column is not installed.
-    if tool == "concept_search_fulltext" and payload.get("tsvector_available") is False:
-        if "results" in payload and not isinstance(payload["results"], list):
-            return {
-                **base,
-                "classification": "backend_failure",
-                "reason": "concept_search_fulltext returned malformed 'results' (expected list)",
-                "latency_ms": elapsed_ms,
-                "returned_count": 0,
-            }
-        return {
-            **base,
-            "classification": "unsupported_capability",
-            "reason": "concept_search_fulltext reports tsvector_available=false",
-            "latency_ms": elapsed_ms,
-            "returned_count": 0,
-        }
-
+    # Validate all supplied payload fields BEFORE checking optional capability flags
+    # (such as tsvector_available=false) so malformed or error-status payloads always
+    # classify as backend_failure.
     returned_ids, schema_error = _validate_and_extract(tool, payload)
     if schema_error is not None or returned_ids is None:
         return {
             **base,
             "classification": "backend_failure",
             "reason": schema_error or f"{tool} returned malformed payload",
+            "latency_ms": elapsed_ms,
+            "returned_count": 0,
+        }
+
+    # Special capability check: concept_search_fulltext reports tsvector_available=false
+    # when the optional concept_name_tsvector sidecar column is not installed.
+    if tool == "concept_search_fulltext" and payload.get("tsvector_available") is False:
+        return {
+            **base,
+            "classification": "unsupported_capability",
+            "reason": "concept_search_fulltext reports tsvector_available=false",
             "latency_ms": elapsed_ms,
             "returned_count": 0,
         }
