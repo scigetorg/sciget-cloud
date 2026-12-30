@@ -6,6 +6,7 @@ Dockerfile
 charts/cryptbridge-csi/crds/cryptvolumes.yaml
 charts/cryptbridge-csi/templates/admission.yaml
 charts/cryptbridge-csi/templates/controller.yaml
+charts/cryptbridge-csi/templates/driver.yaml
 charts/cryptbridge-csi/templates/node.yaml
 charts/cryptbridge-csi/templates/rbac.yaml
 charts/cryptbridge-csi/values.yaml

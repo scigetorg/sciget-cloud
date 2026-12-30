@@ -164,14 +164,20 @@ outer PV says `Delete`, it stays `Released` and reports `VolumeFailedDelete`. An
 disposes of a volume with these steps, which the k3s proof runs as they stand here.
 **They destroy the data of the volume.**
 
+**From step 1 to the end, you need exclusive control** of the claim, the backing PVC, both
+PVs and the record: nobody else creates, deletes or replaces one of them. The commands
+check the UIDs again before each change, but a check and a deletion are two requests, and
+`kubectl delete` goes by name. Only the exclusive control makes this safe.
+
 Run all commands in one shell that you start with `sh -eu`. It ends when a check fails.
 Then stop, and find out why.
 
-1. Stop the workload. If ArgoCD manages the claim, remove it from Git, or ArgoCD creates
-   it again.
+1. Stop the workload, and everything that can create or delete the claim: remove it from
+   Git if ArgoCD manages it, stop a hub or operator that makes claims, and tell the other
+   administrators.
 
 2. Read the names, and check that they all mean the same volume and that it is detached.
-   This changes nothing.
+   This changes nothing. If the chart value `driverName` is not the default, use yours.
 
    ```bash
    namespace=<namespace of the driver>
@@ -179,9 +185,14 @@ Then stop, and find out why.
    claim=<name of the claim>
 
    claim_uid=$(kubectl -n "$claim_namespace" get pvc "$claim" -o jsonpath='{.metadata.uid}')
+   test -n "$claim_uid"
    outer=$(kubectl -n "$claim_namespace" get pvc "$claim" -o jsonpath='{.spec.volumeName}')
+   outer_uid=$(kubectl get pv "$outer" -o jsonpath='{.metadata.uid}')
+   test -n "$outer_uid"
    outer_claim=$(kubectl get pv "$outer" -o jsonpath='{.spec.claimRef.uid}')
    test "$outer_claim" = "$claim_uid"
+   outer_driver=$(kubectl get pv "$outer" -o jsonpath='{.spec.csi.driver}')
+   test "$outer_driver" = cryptbridge.csi.local
    id=$(kubectl get pv "$outer" -o jsonpath='{.spec.csi.volumeHandle}')
 
    record() { kubectl -n "$namespace" get cryptvolume "$id" -o jsonpath="$1"; }
@@ -191,7 +202,23 @@ Then stop, and find out why.
      attached=$(kubectl get volumeattachments -o jsonpath='{.items[*].spec.source.persistentVolumeName}')
      case " $attached " in *" $outer "*|*" $backing "*) echo "still attached"; exit 1;; esac
    }
+   # Stops if the object has another UID than before. A patch with $match fails if the
+   # object was replaced or changed after this check.
+   same() {
+     wanted=$1; shift
+     found=$(kubectl get "$@" -o jsonpath='{.metadata.uid} {.metadata.resourceVersion}')
+     test "${found% *}" = "$wanted"
+     match="\"uid\":\"$wanted\",\"resourceVersion\":\"${found#* }\""
+   }
+   backing_same() {
+     same "$record_uid" -n "$namespace" cryptvolume "$id"
+     same "$pvc_uid" -n "$namespace" pvc "$id"
+     same "$pv_uid" pv "$backing"
+   }
 
+   record_uid=$(record '{.metadata.uid}')
+   made_for=$(record '{.spec.name}')
+   test "$made_for" = "$outer"
    backing=$(record '{.status.pv}')
    recorded=$(record '{.status.pvcUID} {.status.pvUID} {.status.driver} {.status.handle}')
    pvc_uid=$(kubectl -n "$namespace" get pvc "$id" -o jsonpath='{.metadata.uid}')
@@ -200,21 +227,21 @@ Then stop, and find out why.
    pv_claim=$(kubectl get pv "$backing" -o jsonpath='{.spec.claimRef.uid}')
    driver=$(kubectl get pv "$backing" -o jsonpath='{.spec.csi.driver}')
    handle=$(kubectl get pv "$backing" -o jsonpath='{.spec.csi.volumeHandle}')
-   for value in "$outer" "$id" "$backing" "$pvc_uid" "$pv_uid" "$driver" "$handle"; do
+   for value in "$id" "$record_uid" "$backing" "$pvc_uid" "$pv_uid" "$driver" "$handle"; do
      test -n "$value"
    done
    test "$pvc_pv" = "$backing"
    test "$pv_claim" = "$pvc_uid"
    test "$recorded" = "$pvc_uid $pv_uid $driver $handle"
    detached
-   kubectl get pv "$outer" "$backing"
+   kubectl get pv "$backing"
    echo "volume at the provider: $handle"
    ```
 
-   - If the claim is gone, set `outer` to the outer PV by hand, and leave out all lines
-     with `$claim` or `$claim_uid`, also in step 4. If the outer PV is gone too, set
-     `outer=none` and `id` to the name of the `CryptVolume`, and leave out all commands
-     for the outer PV.
+   - If the claim is gone, set `outer` by hand to the outer PV, which must be `Released`.
+     Leave out all lines with `$claim` or `$claim_uid`, also in step 4.
+   - If the outer PV is gone too, set `outer=none` and `id` to the name of the
+     `CryptVolume`. Also leave out all lines with `$outer`, except in `detached`.
    - If `status.pv` is empty, these steps do not fit. The provider may or may not have a
      volume. Look at the backing claim, which has the name of the `CryptVolume`, at every
      PV whose `claimRef` names it, and at the inventory of the provider.
@@ -228,14 +255,27 @@ Then stop, and find out why.
 4. Delete the claim, both PVs and the volume at the provider.
 
    ```bash
-   kubectl patch pv "$outer" --type=merge -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
-   kubectl -n "$claim_namespace" delete pvc "$claim"
+   backing_same
    detached
+   same "$claim_uid" -n "$claim_namespace" pvc "$claim"
+   same "$outer_uid" pv "$outer"
+   kubectl patch pv "$outer" --type=merge -p "{\"metadata\":{$match},\"spec\":{\"persistentVolumeReclaimPolicy\":\"Retain\"}}"
+   same "$outer_uid" pv "$outer"
+   same "$claim_uid" -n "$claim_namespace" pvc "$claim"
+   kubectl -n "$claim_namespace" delete pvc "$claim"
+
+   backing_same
+   detached
+   same "$outer_uid" pv "$outer"
    kubectl delete pv "$outer"
 
-   kubectl patch pv "$backing" --type=merge -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}'
-   kubectl -n "$namespace" annotate --overwrite pvc "$id" \
-     cryptbridge.csi.local/allow-delete="$pvc_uid"
+   backing_same
+   kubectl patch pv "$backing" --type=merge \
+     -p "{\"metadata\":{$match},\"spec\":{\"persistentVolumeReclaimPolicy\":\"Delete\"}}"
+   same "$pvc_uid" -n "$namespace" pvc "$id"
+   kubectl -n "$namespace" patch pvc "$id" --type=merge \
+     -p "{\"metadata\":{$match,\"annotations\":{\"cryptbridge.csi.local/allow-delete\":\"$pvc_uid\"}}}"
+   backing_same
    kubectl -n "$namespace" delete pvc "$id"
    kubectl wait --for=delete "pv/$backing" --timeout=10m
    ```
@@ -246,8 +286,11 @@ Then stop, and find out why.
 6. Remove the record.
 
    ```bash
-   kubectl -n "$namespace" patch cryptvolume "$id" --type=merge -p '{"metadata":{"finalizers":null}}'
-   kubectl -n "$namespace" delete --ignore-not-found cryptvolume "$id"
+   detached
+   same "$record_uid" -n "$namespace" cryptvolume "$id"
+   kubectl -n "$namespace" delete --wait=false cryptvolume "$id"
+   same "$record_uid" -n "$namespace" cryptvolume "$id"
+   kubectl -n "$namespace" patch cryptvolume "$id" --type=merge -p "{\"metadata\":{$match,\"finalizers\":null}}"
    ```
 
 ## Which disk is opened
@@ -255,14 +298,16 @@ Then stop, and find out why.
 The controller records the CSI driver and the volume handle of the backing PV. Before each
 stage and each expansion on the node, the node plugin compares them with what the kernel
 says about the block device (`TestStageChecksIdentity`, `TestExpandChecksIdentity`).
-`TestBackingIdentity` covers the rules:
+`TestBackingIdentity` covers the rules. **For every backing driver in the chart value
+`unverifiedBackingDrivers`, also for the two named here, nothing is checked.** The list is
+empty by default.
 
 | Backing driver | What the block device must show |
 | --- | --- |
 | `cinder.csi.openstack.org`, SCSI disk | The whole volume ID in SCSI page 0x80 |
 | `cinder.csi.openstack.org`, virtio-blk disk | The first 20 characters of the volume ID as `serial`. No other disk of the node may have an ID that starts with them. |
 | `hostpath.csi.k8s.io` (k3s proof) | The full path of the file behind the loop device |
-| Any other | Refused, unless `unverifiedBackingDrivers` in the chart values names it. Then nothing is checked. |
+| Any other | Refused |
 
 The plugin keeps the device open from before the check until the call ends, and the host
 tools use the open device. In Linux 6.8, the number of a virtio-blk or SCSI disk is free
@@ -289,7 +334,7 @@ What this does not catch:
 | CRD rules | Nobody can change the recorded backing volume once it is set, or move `init`, `fsInit` or the attachment generation back. | Fields that are still empty can be set. | `verify_policies.py` |
 | Admission policies | A node needs a token that names the node to which the volume is assigned, and can change only `stage`, `path`, `init` and `fsInit`. Only the controller creates records, changes their `spec` and the other status fields, and ties a PVC to a record. | See below. | `verify_policies.py` |
 | Format gate | It formats only a disk that reads as zeros, whatever the record says. | It does not know whose empty disk it is. | `format_test.go` |
-| Identity check | It refuses a disk that is not the recorded one. | It believes the hypervisor and the record. | `identity_test.go` |
+| Identity check | It refuses a disk that is not the recorded one. | It believes the hypervisor and the record, and skips the drivers in `unverifiedBackingDrivers`. | `identity_test.go` |
 
 An administrator can change `stage`, `path`, `detaching` and `helperLost`, for the recovery
 steps below. To delete a backing PVC or a helper pod, everybody but the controller must first
@@ -342,16 +387,17 @@ and the volume does not attach any more, delete the workload pod.
 
 ### When the helper pod is lost
 
-In rounds that start every 5 seconds or later, the controller looks at one attached volume
-after the other. If the API server says that the recorded helper pod does not exist while
-`status.stage` is set, the controller sets `status.helperLost` and logs `helper pod is lost`
-(`TestControllerFindsLostHelper`). It also tries once to create the event `HelperPodLost`.
-Alert on the field or the log.
+The controller looks at the attached volumes on a 5-second ticker, and skips a volume that
+another call is working on. If the API server says that the recorded helper pod does not
+exist while `status.stage` is set, the controller logs `helper pod is lost`, tries to create
+the event `HelperPodLost`, and sets the mark `status.helperLost`
+(`TestControllerFindsLostHelper`). If the mark is not stored, a later round tries again
+(`TestLossIsMarkedLater`). The event is best effort. Alert on the mark or the log.
 
-From then on, the driver refuses to stage, publish or expand the volume
-(`TestMarkedVolumeStaysClosed`, `TestMarkedVolumeDoesNotGrow`). A pod that starts before that
-can still get it. The driver does not touch the open volume, so the pods keep writing for as
-long as the disk is there.
+Only the stored mark makes the driver refuse to stage, publish or expand the volume
+(`TestMarkedVolumeStaysClosed`, `TestMarkedVolumeDoesNotGrow`). Until then, a pod can still
+get it. The controller's response to a loss does not touch the open volume, so the pods keep
+writing for as long as the disk is there.
 
 1. Scale the workload down, and wait until `status.node` and `status.stage` are empty. If
    the unmount hangs because the disk is gone, restart the node. If the node comes back
@@ -367,24 +413,40 @@ long as the disk is there.
      --type=merge -p '{"status":{"helperLost":null}}'
    ```
 
-The controller does not mark a volume whose helper pod exists but does not run or was
-replaced, or a volume that was unstaged before the controller looked.
+There is no mark if the helper pod exists but does not run or was replaced, or if the volume
+is unstaged before the mark is stored.
 
 ### Release one volume after a restart of its node
 
 Other volumes of the node can be in use again, so this changes only one record. Run it with
-`sh -eu`. It stops if a pod uses the claim, or if the node still has the volume open.
+`sh -eu`. It stops if the claim, the PV and the record do not belong together, if a pod uses
+the claim, or if the node still has the volume open. Then find out why, and change nothing.
 
 ```bash
 namespace=<namespace of the driver>
 claim_namespace=<namespace of the claim>
 claim=<name of the claim>
 
+claim_uid=$(kubectl -n "$claim_namespace" get pvc "$claim" -o jsonpath='{.metadata.uid}')
+test -n "$claim_uid"
 outer=$(kubectl -n "$claim_namespace" get pvc "$claim" -o jsonpath='{.spec.volumeName}')
+outer_claim=$(kubectl get pv "$outer" -o jsonpath='{.spec.claimRef.uid}')
+test "$outer_claim" = "$claim_uid"
+outer_driver=$(kubectl get pv "$outer" -o jsonpath='{.spec.csi.driver}')
+test "$outer_driver" = cryptbridge.csi.local
 id=$(kubectl get pv "$outer" -o jsonpath='{.spec.csi.volumeHandle}')
-node=$(kubectl -n "$namespace" get cryptvolume "$id" -o jsonpath='{.status.node}')
-path=$(kubectl -n "$namespace" get cryptvolume "$id" -o jsonpath='{.status.path}')
-for value in "$id" "$node" "$path"; do test -n "$value"; done
+
+record() { kubectl -n "$namespace" get cryptvolume "$id" -o jsonpath="$1"; }
+# The version comes first, so that the patch fails if the record changes after this.
+version=$(record '{.metadata.resourceVersion}')
+test -n "$version"
+made_for=$(record '{.spec.name}')
+test "$made_for" = "$outer"
+node=$(record '{.status.node}')
+stage=$(record '{.status.stage}')
+path=$(record '{.status.path}')
+if test -z "$node" || test -z "$stage"; then echo "nothing to release"; exit 1; fi
+test -n "$path"
 
 claims=$(kubectl -n "$claim_namespace" get pods -o jsonpath='{.items[*].spec.volumes[*].persistentVolumeClaim.claimName}')
 case " $claims " in *" $claim "*) echo "a pod uses the claim"; exit 1;; esac
@@ -396,11 +458,13 @@ kubectl -n "$namespace" exec "$plugin" -c driver -- sh -ec '
   case "$maps $mounts" in *"$1"*|*"$2"*) echo "the volume is open"; exit 1;; esac
 ' sh "$id" "$path"
 
-kubectl -n "$namespace" patch cryptvolume "$id" --subresource=status \
-  --type=merge -p '{"status":{"stage":null,"path":null,"detaching":true}}'
+kubectl -n "$namespace" patch cryptvolume "$id" --subresource=status --type=merge \
+  -p "{\"metadata\":{\"resourceVersion\":\"$version\"},\"status\":{\"stage\":null,\"path\":null,\"detaching\":true}}"
 ```
 
-Then wait until `status.node` is empty.
+If the patch fails with `Conflict`, the record changed during the checks. Run all of it
+again. `nothing to release` means that the volume is unstaged already. At the end, wait until
+`status.node` is empty.
 
 ### Delete a helper pod by hand
 
@@ -424,7 +488,7 @@ These steps replace `src/docs/recovery.md`. They are tested only in parts
    writing, and a second node that writes to the same volume destroys it.
 2. Delete the workload pods of that node with `--force --grace-period=0`.
 3. Only while the node is fenced, do this for every `CryptVolume` whose `status.node` is that
-   node:
+   node and whose `status.stage` is set. The others detach without it.
 
    ```bash
    kubectl -n <namespace> patch cryptvolume <volume ID> --subresource=status \

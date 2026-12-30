@@ -164,15 +164,19 @@ def run(cluster):
     expect("nobody drops the status", put("controller", drop=True), "Status cannot be dropped")
 
     # The recovery steps of the README.
-    def patch(status):
-        return cluster.kubectl("patch", "cryptvolume", ID, "--subresource=status", "--type=merge", "-p", json.dumps({"status": status}))
+    def patch(status, **metadata):
+        return cluster.kubectl("patch", "cryptvolume", ID, "--subresource=status", "--type=merge",
+                               "-p", json.dumps({"metadata": metadata, "status": status}))
 
     expect("an administrator releases the volume of a dead node", patch({"stage": None, "path": None, "detaching": True}))
     expect("controller reports a lost helper pod", put("controller", {"helperLost": True, "detaching": None, "stage": "staged"}))
     expect("an administrator clears the report", patch({"helperLost": None}))
 
+    version = cluster.get("cryptvolume", ID)["metadata"]["resourceVersion"]
     expect("node-b clears its stage", put("node-b", {"stage": None, "path": None}))
     expect("controller detaches", put("controller", {"node": None}))
+    expect("a release that began before the detach is refused",
+           patch({"stage": None, "path": None, "detaching": True}, resourceVersion=version), "Conflict")
     expect("node-b may repeat its last write", put("node-b", {}))
     expect("node-b lost its access", put("node-b", {"stage": "staging"}), not_assigned)
     expect("controller cannot delete a record", cluster.kubectl("delete", "cryptvolume", ID, "--wait=false", user="controller"), "cannot delete resource")
@@ -200,6 +204,14 @@ def run(cluster):
     expect("nobody else deletes it in bulk", cluster.kubectl("delete", "--raw", f"/api/v1/namespaces/{NS}/persistentvolumeclaims"), keep)
     cluster.must("annotate", "pvc", ID, f"{GROUP}/allow-delete=yes")
     expect("a wrong confirmation does not count", cluster.kubectl("delete", "pvc", ID, "--wait=false"), keep)
+    cluster.must("create", "-f", "-", stdin={
+        "apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": "disk"},
+        "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"], "csi": {"driver": "base", "volumeHandle": "disk"}}})
+    for kind, name in (("pv", "disk"), ("pvc", ID), ("cryptvolume", ID)):
+        for field, refusal in (("uid", "uid"), ("resourceVersion", "Conflict")):
+            change = json.dumps({"metadata": {field: "1", "finalizers": None, "annotations": {"changed": "yes"}}})
+            expect(f"a patch with the {field} of another {kind} is refused",
+                   cluster.kubectl("patch", kind, name, "--type=merge", "-p", change), refusal)
     uid = cluster.get("pvc", ID)["metadata"]["uid"]
     cluster.must("annotate", "--overwrite", "pvc", ID, f"{GROUP}/allow-delete={uid}")
     expect("a confirmed deletion passes", cluster.kubectl("delete", "pvc", ID, "--wait=false"))

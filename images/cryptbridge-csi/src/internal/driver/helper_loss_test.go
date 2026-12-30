@@ -137,6 +137,36 @@ func (c conflictOnce) Update(
 	return c.ResourceInterface.Update(ctx, obj, opts, sub...)
 }
 
+// failOnce loses the first write.
+type failOnce struct {
+	dynamic.ResourceInterface
+	done *bool
+}
+
+func (f failOnce) Update(
+	ctx context.Context, obj *unstructured.Unstructured, opts metav1.UpdateOptions, sub ...string,
+) (*unstructured.Unstructured, error) {
+	if !*f.done {
+		*f.done = true
+		return nil, errors.New("timeout")
+	}
+	return f.ResourceInterface.Update(ctx, obj, opts, sub...)
+}
+
+func TestLossIsMarkedLater(t *testing.T) {
+	d, kube, vol := helperFixture(t)
+	removeHelper(t, kube, vol)
+	d.store.api = failOnce{d.store.api, new(bool)}
+	d.syncVolumes(context.Background())
+	if get(t, d, vol).Status.HelperLost {
+		t.Fatal("marked although the write failed")
+	}
+	d.syncVolumes(context.Background())
+	if !get(t, d, vol).Status.HelperLost {
+		t.Fatal("the next round did not mark the loss")
+	}
+}
+
 // The mark matters more than the event.
 func TestLossIsMarkedWithoutEvent(t *testing.T) {
 	d, kube, vol := helperFixture(t)

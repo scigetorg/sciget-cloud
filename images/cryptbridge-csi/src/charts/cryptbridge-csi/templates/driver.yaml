@@ -1,7 +1,8 @@
+# Modified by SciGet Contributors from upstream commit c0b3e12c: quoted values.
 apiVersion: storage.k8s.io/v1
 kind: CSIDriver
 metadata:
-  name: {{ .Values.driverName }}
+  name: {{ .Values.driverName | quote }}
 spec:
   attachRequired: true
   podInfoOnMount: false
@@ -12,15 +13,15 @@ spec:
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
-  name: {{ .Values.storageClass.name }}
+  name: {{ .Values.storageClass.name | quote }}
   {{- with .Values.storageClass.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
-provisioner: {{ .Values.driverName }}
+provisioner: {{ .Values.driverName | quote }}
 volumeBindingMode: Immediate
 allowVolumeExpansion: true
-reclaimPolicy: {{ .Values.storageClass.reclaimPolicy }}
+reclaimPolicy: {{ .Values.storageClass.reclaimPolicy | quote }}
 parameters:
   baseStorageClass: {{ required "storageClass.baseStorageClass is required" .Values.storageClass.baseStorageClass | quote }}
   csi.storage.k8s.io/fstype: {{ .Values.storageClass.fsType | quote }}

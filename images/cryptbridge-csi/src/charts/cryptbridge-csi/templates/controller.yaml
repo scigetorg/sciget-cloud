@@ -1,4 +1,5 @@
-# Modified by SciGet Contributors from upstream commit c0b3e12c: priority class.
+# Modified by SciGet Contributors from upstream commit c0b3e12c: priority class and
+# quoted values.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -27,24 +28,24 @@ spec:
         {{- toYaml .Values.tolerations | nindent 8 }}
       {{- if .Values.imagePullSecret }}
       imagePullSecrets:
-        - name: {{ .Values.imagePullSecret }}
+        - name: {{ .Values.imagePullSecret | quote }}
       {{- end }}
       containers:
         - name: driver
-          image: {{ include "cryptbridge.image" . }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: {{ include "cryptbridge.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy | quote }}
           args:
             - controller
-            - --driver={{ .Values.driverName }}
-            - --namespace={{ .Release.Namespace }}
-            - --image={{ include "cryptbridge.image" . }}
-            - --root={{ .Values.stateDir }}
-            - --kubelet={{ .Values.kubeletDir }}
-            - --helper-cpu={{ .Values.helper.cpu }}
+            - {{ printf "--driver=%v" .Values.driverName | quote }}
+            - {{ printf "--namespace=%v" .Release.Namespace | quote }}
+            - {{ printf "--image=%v" (include "cryptbridge.image" .) | quote }}
+            - {{ printf "--root=%v" .Values.stateDir | quote }}
+            - {{ printf "--kubelet=%v" .Values.kubeletDir | quote }}
+            - {{ printf "--helper-cpu=%v" .Values.helper.cpu | quote }}
             - {{ printf "--helper-tolerations=%s" (toJson .Values.tolerations) | quote }}
-            - --helper-memory={{ .Values.helper.memory }}
-            - --helper-priority-class={{ .Values.helper.priorityClassName }}
-            - --pull-secret={{ .Values.imagePullSecret }}
+            - {{ printf "--helper-memory=%v" .Values.helper.memory | quote }}
+            - {{ printf "--helper-priority-class=%v" .Values.helper.priorityClassName | quote }}
+            - {{ printf "--pull-secret=%v" .Values.imagePullSecret | quote }}
           resources:
             {{- toYaml .Values.controller.resources | nindent 12 }}
           securityContext:
@@ -61,22 +62,22 @@ spec:
             httpGet: {path: /healthz, port: 9808}
             periodSeconds: 5
         - name: provisioner
-          image: {{ .Values.sidecars.provisioner }}
+          image: {{ .Values.sidecars.provisioner | quote }}
           args: ["--csi-address=/csi/csi.sock", "--leader-election", "--timeout=120s", "--extra-create-metadata"]
           volumeMounts: [{name: socket, mountPath: /csi}]
           resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {memory: 256Mi}}
         - name: attacher
-          image: {{ .Values.sidecars.attacher }}
+          image: {{ .Values.sidecars.attacher | quote }}
           args: ["--csi-address=/csi/csi.sock", "--leader-election", "--timeout=120s"]
           volumeMounts: [{name: socket, mountPath: /csi}]
           resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {memory: 256Mi}}
         - name: resizer
-          image: {{ .Values.sidecars.resizer }}
+          image: {{ .Values.sidecars.resizer | quote }}
           args: ["--csi-address=/csi/csi.sock", "--leader-election", "--timeout=120s", "--handle-volume-inuse-error=false"]
           volumeMounts: [{name: socket, mountPath: /csi}]
           resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {memory: 256Mi}}
         - name: liveness
-          image: {{ .Values.sidecars.liveness }}
+          image: {{ .Values.sidecars.liveness | quote }}
           args: ["--csi-address=/csi/csi.sock", "--health-port=9808"]
           volumeMounts: [{name: socket, mountPath: /csi}]
           resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 64Mi}}
