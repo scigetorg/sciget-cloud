@@ -48,7 +48,7 @@ jobs:
           helm repo add --force-update smarter-device-manager https://smarter-project.github.io/smarter-device-manager
           helm repo add --force-update aws-mountpoint-s3-csi-driver https://awslabs.github.io/mountpoint-s3-csi-driver
           helm repo update
-          for chart in charts/argo charts/jupyter charts/monitoring charts/mounts charts/tre; do
+          for chart in charts/argo charts/jupyter charts/monitoring charts/mounts charts/tre charts/tre-storage; do
             attempt=1
             until helm dep build --skip-refresh "$chart"; do
               if [ "$attempt" -ge 4 ]; then
@@ -72,6 +72,7 @@ jobs:
             charts/omop/tests \
             charts/data2evidence/tests \
             charts/tre/tests \
+            charts/tre-storage/tests \
             images/cryptbridge-csi/test_verify_upstream.py \
             images/home-image-csi/test_driver.py \
             images/tre-desktop/test/test_seal.py \
@@ -121,13 +122,15 @@ jobs:
               -f "$ex/alerts.yaml" > /tmp/apps.yaml
           done
           ex=examples/omop-vre
-          echo "Rendering $ex with the TRE overlay"
-          helm template apps charts/apps -n argo \
-            -f "$ex/config.yaml" \
-            -f "$ex/org.yaml" \
-            -f "$ex/server.yaml" \
-            -f "$ex/alerts.yaml" \
-            -f "$ex/tre.yaml" > /tmp/apps.yaml
+          for overlays in "tre" "tre tre-storage"; do
+            echo "Rendering $ex with $overlays"
+            helm template apps charts/apps -n argo \
+              -f "$ex/config.yaml" \
+              -f "$ex/org.yaml" \
+              -f "$ex/server.yaml" \
+              -f "$ex/alerts.yaml" \
+              $(printf -- "-f $ex/%s.yaml " $overlays) > /tmp/apps.yaml
+          done
       - name: Check no secrets or private keys exist in platform repo
         env:
           FORBIDDEN_IDENTIFIER_REGEX: ${{ vars.FORBIDDEN_IDENTIFIER_REGEX }}

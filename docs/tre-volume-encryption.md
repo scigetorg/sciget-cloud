@@ -1,9 +1,22 @@
-# Proposal: TRE volume encryption in software
+# TRE volume encryption in software
 
-Status: revised proposal after security reviews of #89 and #105. Changes
-nothing under `charts/tre` except the standalone proof script
-`charts/tre/tests/verify_volume_encryption.py` (not wired into CI). The sealed
-contracts in `docs/tre-hub.md` and `docs/tre-airlock.md` stay unchanged.
+Status: agreed after security reviews of #89 and #105, with the
+[owner decisions](#owner-decisions) below. `charts/tre-storage` installs the driver.
+Its [runbook](#operator-runbook) is at the end. The sealed `charts/tre` and its
+contracts, `docs/tre-hub.md` and `docs/tre-airlock.md`, stay unchanged.
+
+## Owner decisions
+
+These override everything else on this page.
+
+1. **We build the driver in this repository.** See [Source and image](#source-and-image).
+2. **The cluster `play-australia` is the test cluster.** The whole qualification runs
+   there, destructive tests included. There is no second cluster. The consequence:
+   **destructive drills run beside the other workloads of that cluster.** So each drill
+   names [what it may touch](#what-a-drill-may-touch).
+3. **All seven TRE volumes may be destroyed** and made again on the encrypted class.
+   Nothing on them is kept, the audit log and the airlock's records included. So the
+   [preserving migration](#appendix-preserving-migration-not-used) is not used.
 
 ## Decision
 
@@ -29,8 +42,7 @@ as published, and its development image (`dev-774bd11@sha256:32cb0dbc...`, whose
 tag does not resolve in the published git history) must not run on the shared
 cluster.** Rather than writing a driver from scratch, use CryptBridge CSI as the
 base for an **owned, locally built, reviewed derivative with the patches listed
-below**, and qualify that build on a dedicated disposable Magnum/Cinder cluster
-before any shared-cluster or sensitive-data use.
+below**, and qualify that build on the test cluster before any sensitive-data use.
 
 Why patch CryptBridge instead of building greenfield:
 - It already implements the hardest parts cleanly under `Apache-2.0`: Kubernetes
@@ -87,7 +99,7 @@ GitHub and fails on a difference that `images/cryptbridge-csi/DEVIATIONS` does
 not list. `.github/workflows/cryptbridge-csi-image.yml` tests the source, builds
 the image, and on `main` publishes it with a signed provenance attestation.
 [The README beside the source](../images/cryptbridge-csi/README.md) has the
-commands. The image must not be deployed before it has passed the
+commands. The image must not hold sensitive data before it has passed the
 [required tests on Magnum and Cinder](#required-tests-on-magnum-and-cinder).
 
 ## What must change in the driver before use
@@ -304,69 +316,30 @@ Secret never revokes an active mount.
 
 ## Rollout plan: create anew on synthetic data
 
-The `dataClassification: synthetic-and-open-only` setting is only a stamp
-(`docs/tre-hub.md:361-362`, `charts/tre/templates/_guards.tpl:364-366, 399-402`)
-and **does not prove that every existing volume may be discarded**:
-- `tre-postgres-audit` holds researcher-typed SQL statements and values
-  (`docs/tre-hub.md:326-332`).
-- `claim-<user>` researcher workspaces persist after a user is removed from
-  `allowedUsers` until explicitly deleted (`docs/tre-hub.md:660-661`).
-- `airlock-postgres-data` and `airlock-backup` hold export records, audit
-  evidence, decisions, deliveries, and dumps that the airlock contract requires
-  keeping (`docs/tre-airlock.md:1933`: "Keeping records — nothing is deleted";
-  `docs/tre-airlock.md:2055-2071`: `Turn off` preserves both volumes with
-  `Prune=false,Delete=false` and drops only pending submissions).
+The setting `dataClassification: synthetic-and-open-only` is only a stamp and does not
+prove that a volume may be discarded. The owner has decided it for each one:
 
-Clean recreation is therefore the primary rollout plan **only after** the
-disposable Magnum/Cinder qualification succeeds (touching no existing `standard`
-disk) **and** the owner freezes writes, inventories all existing claims
-(including inactive workspaces and disabled airlock volumes), and records an
-**explicit per-volume discard decision for every claim**:
-
-| Claim | What may be in it | Contract retention note & required owner check |
+| Claim | What is lost with it | Decision |
 |---|---|---|
-| `tre-postgres-data` | Loaded CDM/vocabularies, WAL, shared catalogs | Confirm only replaceable synthetic/fixture data; OK to destroy or must preserve |
-| `tre-postgres-audit` | Full SQL logs with researcher-typed values (`docs/tre-hub.md:326-332`) | Audit trail; archive off-cluster or explicitly approve discard |
-| `tre-postgres-temp` | Ephemeral spill files and `pg_notify` queue | Recreated empty at Postgres start; confirm safe after shutdown |
-| `claim-<user>` (all active & inactive) | Researcher files and code (`docs/tre-hub.md:660-661`) | Persists after access removal; inventory every claim and confirm discard or export |
-| `hub-db-dir` | TRE JupyterHub SQLite accounts, sessions, tokens | Confirm state may be recreated from config |
-| `airlock-postgres-data` | Export records, evidence, decisions, deliveries (`docs/tre-airlock.md:1933, 2055-2071`) | Contract keeps records ("nothing is deleted"); explicitly approve discard or preserve |
-| `airlock-backup` | Hourly `pg_dump` archives of airlock records (`docs/tre-airlock.md:2055-2071`) | Contract keeps backups on `Turn off`; explicitly approve discard or preserve |
+| `tre-postgres-data` | Loaded CDM and vocabularies, WAL, shared catalogs | Destroy, load again |
+| `tre-postgres-audit` | SQL logs with values that researchers typed (`docs/tre-hub.md`, "Read the audit log") | Destroy |
+| `tre-postgres-temp` | Nothing. Postgres empties it at each start | Destroy |
+| `claim-<user>`, all of them | Files of each researcher, also of those who have no access any more | Destroy |
+| `hub-db-dir` | Accounts, sessions and tokens of the TRE hub. The hub makes them again | Destroy |
+| `airlock-postgres-data` | Export records, evidence, decisions, deliveries. The contract deletes none of them, so this is an exception by the owner | Destroy |
+| `airlock-backup` | Dumps of these records | Destroy |
 
-If there is any doubt about any volume, **block and use the preserving
-migration path below**. Deleting a PVC bound to an existing PV with
-`reclaimPolicy: Delete` triggers asynchronous backend reclamation — neither
-ArgoCD's `Prune=false,Delete=false` nor the new `tre-luks` class's `Retain`
-stops it once started, and because provider deletion can lag or fail, PVC
-disappearance does not by itself prove Cinder disposal. Set and verify `Retain`
-on every source PV before deleting any claim to keep or decide later, and
-obtain provider-side Cinder disposal confirmation separately for destroyed
-volumes.
+The decision covers the volumes that exist now. A volume with other data needs a new one.
 
-Steps once the disposable qualification passes and every discarded volume is
-approved:
+1. Deploy the driver on the test cluster and pass the
+   [qualification](#required-tests-on-magnum-and-cinder) with trial claims.
+2. Follow the [operator runbook](#operator-runbook), which makes all seven volumes again.
 
-1. Deploy the patched, locally built CryptBridge derivative on a **disposable**
-   cluster first and pass the qualification checklist below. Only after that,
-   deploy it to the target cluster in `cryptbridge-system` with keys in
-   `tre-storage-keys`, `Retain` at both outer and backing layers, and TRE-only
-   admission on `tre-luks`.
-2. Freeze writes, inventory all existing claims/PVs (recording original UIDs,
-   Cinder handles, and each PV's actual reclaim policy), and set `Retain` on
-   any source PV that must not be deleted immediately.
-3. Drain and turn off the airlock (`docs/tre-airlock.md:2033-2071`, noting
-   `Turn off` drops pending submissions), pause ArgoCD auto-sync on `tre` and
-   confirm sync is idle, stop all TRE workloads cleanly, verify unmount/detach,
-   and delete only the approved PVCs.
-4. Switch `tre.storageClassName: tre-luks`, re-enable sync, and bring up fresh
-   volumes following `docs/tre-hub.md` and `docs/tre-airlock.md` ("Turn on":
-   `drain: true`, seal data generation, complete a verified `airlock-backup`
-   Job, then `drain: false`).
+### Appendix: preserving migration (not used)
 
-### Appendix: preserving migration (unrehearsed)
-
-Only if existing volumes must be preserved instead of recreated (unrehearsed;
-must be rehearsed end-to-end on a disposable copy first):
+Not used, because all volumes [may be destroyed](#owner-decisions). It is here for a
+later case in which volumes must be kept. Nobody has rehearsed it, so rehearse it on a
+copy first:
 
 1. **Freeze and drain while both databases and the controller are up:** block
    new sessions, loads, and manual Jobs; set `airlock.drain: true`, sync `apps`
@@ -494,13 +467,31 @@ OpenStack Magnum** (6 worker nodes) with **OpenStack Cinder CSI**
   worker node replacements (replacing all named workers can strand a
   topology-restricted PV even inside the same zone).
 
-**Separate destructive drills from the shared cluster:** never run helper loss,
-forced node loss, fencing, `Delete` reclaim checks, or control-plane restarts on
-the shared cluster alongside existing volumes. Run all destructive drills on a
-**dedicated disposable Magnum cluster** with throwaway claims, separate
-credentials, and a rollback plan.
+### What a drill may touch
 
-Qualification checklist on the patched, attested build before sensitive data:
+The drills run [beside the cluster's other workloads](#owner-decisions). For every drill:
+
+- Use trial claims only. They have names that begin with `luks-trial-` and are in
+  `tre-data`, because the admission policy allows `tre-luks` only in the TRE namespaces.
+- Before the drill, write down the PVs, the `CryptVolume` and the Cinder volume IDs of
+  the trial claims, the node, and how to undo the drill. A command that names something
+  else is not part of the drill.
+- Never touch the class, the PVs or the Cinder volumes of another application, and never
+  detach or delete a Cinder volume by hand unless its ID is on that list.
+
+| Drill | May touch | Must not touch |
+|---|---|---|
+| Loss of a helper pod | The helper pod of a trial claim, and the pods that use the claim | The driver's other helper pods |
+| Restart of the driver | The node plugin on one node, or the controller | A node where a volume of the TRE is `staging` |
+| Drain, forced loss of a node, fencing | One worker, chosen before. Cordon it and move the other workloads away first. Check that it holds no pod with a local or single-attach volume of another application | The other workers, and the control plane |
+| Saturation of attachments | The same cordoned worker | A worker that still runs other pods with volumes. They could not attach theirs |
+| Disposal, reclaim policy | PVs of trial claims | PVs of all others |
+| Wrong key, damaged header, old or missing record, wrong device | A trial claim and a Cinder clone of its volume | The Secrets in `tre-storage-keys`. All volumes of a namespace share one |
+| Restart of the control plane | **The whole cluster.** Only in an announced maintenance window, agreed with the owner for that date | |
+
+### Qualification checklist
+
+On the patched, attested build, before sensitive data:
 
 1. **Node eligibility, capacity, and drains:** verify all 6 workers (`amd64`,
    `dm_crypt`, bidirectional mount propagation, Cinder block support). Budget
@@ -524,7 +515,7 @@ Qualification checklist on the patched, attested build before sensitive data:
    ext4 free space under concurrent writes, detached growth on remount,
    over-quota rejection, stale geometry, missing `nodeExpandSecretRef`, and
    interruption at each boundary.
-5. **Fault injection & isolation (disposable cluster for destructive items):**
+5. **Fault injection & isolation ([what a drill may touch](#what-a-drill-may-touch)):**
    disagreeing `blkid` probes (zero `mkfs` after init), stale helper/epoch,
    wrong device/UUID, stale (restored) and missing CR state, concurrent first
    use, failed writes, crash between durable transitions, helper loss, fenced
@@ -537,3 +528,241 @@ Qualification checklist on the patched, attested build before sensitive data:
    traffic, dedicated IdP, off-cluster backup copy and restore, written
    custodian acceptance), and `docs/tre-hub.md:458-468` (core/log controls),
    plus encryption of off-cluster backup copies.
+
+## Operator runbook
+
+`charts/tre-storage` installs the driver from `images/cryptbridge-csi/src` and adds what
+the TRE needs around it:
+
+| Object | Purpose |
+|---|---|
+| Namespace `cryptbridge-system` | The driver. Whoever may create a pod here controls all encrypted volumes |
+| Namespace `tre-storage-keys` | One Secret for each of `tre`, `tre-data` and `tre-airlock`. A quota admits no pod |
+| StorageClass `tre-luks` | The class for `tre.storageClassName`. Keeps the volume when its claim goes |
+| StorageClass `tre-luks-backing` | The Cinder disks below. Keeps them as well |
+| Admission policy `tre-storage-classes` | Lets only those three namespaces use `tre-luks`, and only the driver use `tre-luks-backing`. This also binds administrators |
+
+ArgoCD deletes no namespace, key, class or CRD of these, and does not prune this
+Application at all. To remove something that a new version no longer has, delete it by hand.
+
+The driver's logs do go to the shared log store. They have methods, result codes and the
+names of volumes and claims, and neither keys nor data. The names of workspace claims
+contain user names, as the log of the TRE hub does.
+
+### Enable the driver
+
+1. Generate three keys, each with `openssl rand -hex 32`, and **put a copy where the loss
+   of the cluster and of the fleet repository does not reach it**. Without its key a
+   volume cannot be read. Encrypt them with SOPS into `secrets/tre-storage.yaml` of the
+   cluster:
+
+   ```yaml
+   keys:
+     tre: <key 1>
+     tre-data: <key 2>
+     tre-airlock: <key 3>
+   ```
+
+2. Choose the limit of encrypted volumes for one node. This counts the attachments that
+   each node has now:
+
+   ```bash
+   kubectl get volumeattachment -o custom-columns=NODE:.spec.nodeName --no-headers | sort | uniq -c
+   ```
+
+   The limit is the number of volumes that the VM can attach, minus what other pods use
+   on the fullest node, minus some room. The TRE needs three on the node of its database,
+   and one for each of the hub, the airlock's database, its backup and each session.
+3. Add the block `treStorage` to `server.yaml`, as in `examples/omop-vre/tre-storage.yaml`.
+   Leave `tre.storageClassName` as it is.
+4. Sync `argo`, then `apps`, then `tre-storage`. `argo` lets the platform project deploy
+   into the two namespaces.
+
+A key cannot be changed: the Secrets are immutable, and a sync with another key fails. A
+volume opens only with the key it was made with. For a new key, dispose of all volumes of
+that namespace, delete its Secret by hand, and sync.
+
+### Verify the driver
+
+1. All pods run, and the quota is in force. The second command prints `0`:
+
+   ```bash
+   kubectl -n cryptbridge-system get pods -o wide
+   kubectl -n tre-storage-keys get quota no-pods -o jsonpath='{.status.hard.pods}{"\n"}'
+   ```
+
+2. The policy refuses claims in the wrong place. Nothing is created. The first two
+   commands must fail with a message of the policy `tre-storage-classes`, and the third
+   must succeed:
+
+   ```bash
+   try() { kubectl create --dry-run=server -f - <<EOF
+   {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": "luks-trial-0", "namespace": "$1"},
+    "spec": {"accessModes": ["ReadWriteOnce"], "storageClassName": "$2", "resources": {"requests": {"storage": "1Gi"}}}}
+   EOF
+   }
+   try default tre-luks
+   try tre-data tre-luks-backing
+   try tre-data tre-luks
+   ```
+
+3. Make a trial volume and a pod that uses it:
+
+   ```bash
+   kubectl create -f - <<'EOF'
+   apiVersion: v1
+   kind: PersistentVolumeClaim
+   metadata: { name: luks-trial-1, namespace: tre-data }
+   spec:
+     accessModes: [ReadWriteOnce]
+     storageClassName: tre-luks
+     resources: { requests: { storage: 1Gi } }
+   ---
+   apiVersion: v1
+   kind: Pod
+   metadata: { name: luks-trial-1, namespace: tre-data }
+   spec:
+     automountServiceAccountToken: false
+     securityContext: { runAsNonRoot: true, runAsUser: 999, fsGroup: 999, seccompProfile: { type: RuntimeDefault } }
+     containers:
+       - name: trial
+         image: postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
+         command: [sleep, "3600"]
+         securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+         volumeMounts: [{ name: data, mountPath: /data }]
+     volumes: [{ name: data, persistentVolumeClaim: { claimName: luks-trial-1 } }]
+   EOF
+   kubectl -n tre-data wait --for=condition=Ready --timeout=10m pod/luks-trial-1
+   ```
+
+4. Check that the disk is encrypted. This must print `LUKS2`, `aes-xts-plain64` and
+   `512 bits`:
+
+   ```bash
+   encrypted() { # <namespace> <claim>, while a pod uses the claim
+     pv=$(kubectl -n "$1" get pvc "$2" -o jsonpath='{.spec.volumeName}') &&
+     volume=$(kubectl get pv "$pv" -o jsonpath='{.spec.csi.volumeHandle}') &&
+     node=$(kubectl -n cryptbridge-system get cryptvolume "$volume" -o jsonpath='{.status.node}') &&
+     plugin=$(kubectl -n cryptbridge-system get pod -l app=cryptbridge-node --field-selector "spec.nodeName=$node" -o name) &&
+     kubectl -n cryptbridge-system exec "$plugin" -c driver -- cryptsetup status "$volume" | grep -E 'type|cipher|keysize'
+   }
+   encrypted tre-data luks-trial-1
+   ```
+
+5. Go through the [qualification checklist](#qualification-checklist). Then dispose of the
+   trial volumes as [the driver's README](../images/cryptbridge-csi/README.md) says.
+   Deleting the claim alone leaves the disk, because both classes keep it.
+
+### Make the seven volumes again
+
+**This destroys all data of the TRE.** Announce it. Research sessions end, and the TRE is
+away until the end. The file `old-volumes.tsv` contains user names, so keep it private.
+
+1. With the airlock on, do both steps of
+   [Turn off](tre-airlock.md#turn-off). Do not go on before the first one has printed
+   `DRAINED`, and before the pods of the airlock are gone after the second.
+2. Turn off the automatic sync of `tre`: set `appAutoSync.tre: false` and sync `apps`.
+   Otherwise ArgoCD starts again what you stop.
+3. Write down the old volumes, and check that every claim of the table above is there:
+
+   ```bash
+   kubectl get pv -o json | jq -r '.items[] | select(.spec.claimRef.namespace // "" | IN("tre", "tre-data", "tre-airlock"))
+     | select(.spec.storageClassName != "tre-luks")
+     | [.spec.claimRef.namespace + "/" + .spec.claimRef.name, .metadata.name, .spec.csi.volumeHandle] | @tsv' > old-volumes.tsv
+   cat old-volumes.tsv
+   ```
+
+4. Keep the old disks for now, so that nothing is lost before the new volumes work. Each
+   line of the output must say `Retain`:
+
+   ```bash
+   cut -f2 old-volumes.tsv | xargs -I{} kubectl patch pv {} -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+   cut -f2 old-volumes.tsv | xargs kubectl get pv -o custom-columns=PV:.metadata.name,POLICY:.spec.persistentVolumeReclaimPolicy
+   ```
+
+5. Stop the hub, the sessions and the TRE database. The contracts have this only for the
+   database, so stopping the hub is a step of this runbook:
+
+   ```bash
+   kubectl -n tre scale deployment/hub --replicas=0
+   kubectl -n tre wait --for=delete pod -l component=hub --timeout=5m
+   kubectl -n tre delete pod -l component=singleuser-server
+   kubectl -n tre-data scale statefulset/tre-postgres --replicas=0
+   kubectl -n tre-data wait --for=delete pod/tre-postgres-0 --timeout=10m
+   ```
+
+   Go on when no old volume is attached any more, which means that this prints nothing:
+
+   ```bash
+   kubectl get volumeattachment -o custom-columns=PV:.spec.source.persistentVolumeName --no-headers |
+     grep -Fx -f <(cut -f2 old-volumes.tsv)
+   ```
+
+6. Delete the claims:
+
+   ```bash
+   while IFS=$'\t' read -r claim _; do kubectl -n "${claim%%/*}" delete pvc "${claim#*/}"; done < old-volumes.tsv
+   ```
+
+7. Set `tre.storageClassName: tre-luks`, sync `apps`, then sync `tre`. This makes the
+   volumes of the hub and of the TRE database and starts both.
+
+   **The first mount of each volume takes long**, because the driver reads the whole empty
+   disk before it formats it: about 2 minutes for 20 GiB and 7 for 80 GiB at 200 MiB/s.
+   Meanwhile the pod shows `FailedMount` with `DeadlineExceeded`. Do not restart the node
+   plugin, and do not expand a volume before its first mount is done.
+8. Remove `appAutoSync.tre` and sync `apps`.
+9. Check the hub and the database as in steps 8 and 9 of
+   [Enable the hub](tre-hub.md#enable-the-hub). Load the data again as in
+   [Load data](tre-hub.md#load-data), unless the test fixture is enough.
+
+   The first session of each researcher waits for the first mount of the workspace. JupyterHub
+   gives up after 5 minutes. The driver goes on, so start the session again.
+10. With the airlock, do all steps of [Turn on](tre-airlock.md#turn-on): `enabled: true` and
+    `drain: true`, close the load, make a backup, and only then `drain: false`. Its two
+    volumes are made on the new class. The first backup also waits for the first mount.
+11. Run `encrypted` from above for each claim while a pod uses it. For
+    `airlock-backup` that is only during a backup. No claim of the TRE may have
+    another class:
+
+    ```bash
+    kubectl get pvc -A -o json | jq -r '.items[] | select(.metadata.namespace | IN("tre", "tre-data", "tre-airlock"))
+      | select(.spec.storageClassName != "tre-luks") | .metadata.namespace + "/" + .metadata.name'
+    ```
+
+### Dispose of the old volumes
+
+They still hold everything in plain text. Do this when the TRE works on the new volumes.
+**It cannot be undone.**
+
+1. Check that `openstack volume list` works for the project of the cluster. Then look for
+   snapshots and backups of the old volumes. They hold the same plain text, and Cinder does
+   not delete a volume that has snapshots. Delete those that this lists:
+
+   ```bash
+   cut -f3 old-volumes.tsv | while read -r volume; do
+     openstack volume snapshot list --volume "$volume"
+     openstack volume backup list --volume "$volume"
+   done
+   ```
+
+2. Let the Cinder driver delete the disks. Every PV must be `Released` before, not `Bound`:
+
+   ```bash
+   cut -f2 old-volumes.tsv | xargs kubectl get pv
+   cut -f2 old-volumes.tsv | xargs -I{} kubectl patch pv {} -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}'
+   ```
+
+3. **Ask Cinder, not Kubernetes.** A PV can be gone while the disk is not. Each line must
+   say that there is no such volume. One in `deleting` needs more time, and one in
+   `error_deleting` needs the provider:
+
+   ```bash
+   cut -f3 old-volumes.tsv | while read -r volume; do
+     echo "$volume: $(openstack volume show "$volume" -f value -c status 2>&1)"
+   done
+   ```
+
+4. This shows that Cinder has deleted the volumes, not that the media are overwritten. Ask the
+   provider how the backend clears deleted volumes, and keep the answer with the output of
+   step 3. Then delete `old-volumes.tsv`.
