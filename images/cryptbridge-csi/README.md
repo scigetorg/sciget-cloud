@@ -52,7 +52,8 @@ other files for the obvious ways to format, and does not find every one.
 volume has a new key then, so nothing older can be read through it. The driver never
 runs `mkfs` behind a LUKS header that already existed.
 
-So a format destroys nothing, because the disk holds nothing. The rule does not
+So a format destroys nothing, because the disk holds nothing. This assumes that the
+disk does not grow during the format, see "What the rule does not catch". The rule does not
 depend on the record: a restored control plane can bring back a record with empty
 fields for a disk with data. A flag or a generation number would live in the same
 control plane and could be restored with it. Checking only a part of the disk is not
@@ -97,10 +98,13 @@ Unlocking an existing volume never checks the strength.
   empty for this to end in a format.
 - Another writer on the backing volume during the check or the format. Patches 3 to 5
   are about who can reach it.
-- An expansion that begins after the last size check, while the format runs. The
-  controller does not wait for the node. The driver assumes that the capacity of the
-  backing volume is stable during the first format, so do not expand a volume before
-  its first mount is done. The format itself stays inside the size that was read.
+- An expansion that begins after the last size check. The driver compares the size
+  again right before `luksFormat` and `mkfs`, but the controller does not wait for the
+  node. `cryptsetup` can then erase signatures in the new blocks, which nobody read.
+  The rule therefore assumes that the capacity of the backing volume is stable during
+  the first format. Do not expand a volume before its first mount is done. If the
+  driver notices the change after `status.init` is `started`, the volume counts as
+  interrupted and must be discarded.
 - An older image of the same volume with a valid header and filesystem. The driver
   mounts it. LUKS2 does not detect a rollback.
 - A swapped volume that is really empty. The driver formats it. Patch 4 is about the

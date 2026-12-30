@@ -586,6 +586,48 @@ func TestResizeDuringFirstUseNeverFormats(t *testing.T) {
 	})
 }
 
+// afterUpdate runs a function after each stored update.
+type afterUpdate struct {
+	dynamic.ResourceInterface
+	run func()
+}
+
+func (a afterUpdate) Update(
+	ctx context.Context, obj *unstructured.Unstructured, opts metav1.UpdateOptions, sub ...string,
+) (*unstructured.Unstructured, error) {
+	obj, err := a.ResourceInterface.Update(ctx, obj, opts, sub...)
+	a.run()
+	return obj, err
+}
+
+// The backing volume changes its size after the driver read it to the end.
+// cryptsetup would erase signatures in the new blocks.
+func TestResizeBeforeFormatIsRefused(t *testing.T) {
+	const size = 4 * HeaderBytes
+	for name, to := range map[string]int64{"grows": size + HeaderBytes, "shrinks": size - 4096} {
+		t.Run(name+" before luksFormat", func(t *testing.T) {
+			k := newDisk(t)
+			k.store.api = afterUpdate{k.store.api, func() { k.resize(to) }}
+			if err := k.stage(); status.Code(err) != codes.Aborted {
+				t.Errorf("resize before luksFormat: %v", err)
+			}
+			k.mustNotFormat()
+		})
+		t.Run(name+" before mkfs", func(t *testing.T) {
+			k := newDisk(t)
+			first, err := k.init(testKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			k.resize(to)
+			err = k.stageFS(context.Background(), k.record(), k.request(), first, false)
+			if status.Code(err) != codes.Aborted || k.calls("mkfs") != 0 || len(k.fake.MountPoints) != 0 {
+				t.Fatalf("resize before mkfs: %v, %d mkfs", err, k.calls("mkfs"))
+			}
+		})
+	}
+}
+
 func TestReadOnlyNeverFormats(t *testing.T) {
 	for _, flag := range []string{"ro", "nodev,ro"} {
 		t.Run(flag, func(t *testing.T) {

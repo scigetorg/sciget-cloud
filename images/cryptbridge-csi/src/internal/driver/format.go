@@ -24,6 +24,7 @@ import (
 type firstUse struct {
 	vol    *Volume
 	device string
+	size   int64
 }
 
 // authorizeFormat is the only way to a format. It returns a permit only if
@@ -33,7 +34,7 @@ type firstUse struct {
 //   - neither the device nor its recorded size changed meanwhile, and
 //   - this call committed the record from "never initialized" to "started".
 //
-// luksFormat therefore destroys nothing. mkfs needs no evidence of its own: it only
+// luksFormat therefore destroys nothing while the size stays the same. mkfs needs no evidence of its own: it only
 // runs on the LUKS volume that this permit created, whose new key reads no old data.
 func (d *Driver) authorizeFormat(
 	ctx context.Context, vol *Volume, device, key string, readonly bool,
@@ -47,10 +48,11 @@ func (d *Driver) authorizeFormat(
 	if vol.Spec.Bytes != vol.Status.Bytes {
 		return nil, status.Error(codes.Unavailable, "backing expansion is pending; refusing to format")
 	}
-	if err := checkEmpty(vol, device); err != nil {
+	size, err := checkEmpty(vol, device)
+	if err != nil {
 		return nil, err
 	}
-	_, err := d.change(ctx, vol.Name, func(v *Volume) error {
+	_, err = d.change(ctx, vol.Name, func(v *Volume) error {
 		if v.Status.Init != "" || v.Status.FSInit != "" {
 			return status.Error(codes.Aborted, "initialization state changed")
 		}
@@ -72,10 +74,31 @@ func (d *Driver) authorizeFormat(
 	if err != nil {
 		return nil, err
 	}
-	return &firstUse{vol: vol, device: device}, nil
+	return &firstUse{vol: vol, device: device, size: size}, nil
+}
+
+// checkSize refuses if the device no longer ends where checkEmpty stopped reading.
+// It narrows the time in which an expansion goes unnoticed, but cannot close it.
+func (f *firstUse) checkSize() error {
+	file, err := os.Open(f.device)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	size, err := file.Seek(0, io.SeekEnd)
+	if err != nil {
+		return err
+	}
+	if size != f.size {
+		return status.Error(codes.Aborted, "backing device changed its size; refusing to format")
+	}
+	return nil
 }
 
 func (f *firstUse) luksFormat(ctx context.Context, key string) error {
+	if err := f.checkSize(); err != nil {
+		return err
+	}
 	_, err := run(ctx, key, "cryptsetup", "luksFormat", "--batch-mode", "--type=luks2",
 		"--cipher=aes-xts-plain64", "--key-size=512", "--offset=32768", "--sector-size=4096",
 		"--pbkdf=argon2id", "--pbkdf-memory=65536", "--pbkdf-parallel=1", "--iter-time=1000",
@@ -86,6 +109,9 @@ func (f *firstUse) luksFormat(ctx context.Context, key string) error {
 // mkfs has no force flag, so that it also refuses a device that is in use or
 // carries a signature.
 func (f *firstUse) mkfs(exec utilexec.Interface) error {
+	if err := f.checkSize(); err != nil {
+		return err
+	}
 	args := []string{mapper(f.vol.Name)}
 	if f.vol.Spec.FS == "ext4" {
 		args = []string{"-m0", mapper(f.vol.Name)}
@@ -110,42 +136,43 @@ func checkStrength(key string) error {
 	return nil
 }
 
-// checkEmpty reads the whole backing device. A sample is not enough: data can
-// follow any range that reads as zeros. The record is no evidence either, since a
-// restored control plane can hold an older one than the disk. Direct reads avoid
-// stale cached zeros, because dm-crypt writes past the page cache of the device.
-func checkEmpty(vol *Volume, device string) error {
+// checkEmpty reads the whole backing device and returns its size. A sample is not
+// enough: data can follow any range that reads as zeros. The record is no evidence
+// either, since a restored control plane can hold an older one than the disk. Direct
+// reads avoid stale cached zeros, because dm-crypt writes past the page cache of the
+// device.
+func checkEmpty(vol *Volume, device string) (int64, error) {
 	file, err := os.OpenFile(device, os.O_RDONLY|unix.O_DIRECT, 0)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer file.Close()
 	size, err := file.Seek(0, io.SeekEnd)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if vol.Status.Bytes <= 0 || size < vol.Status.Bytes+HeaderBytes {
-		return status.Error(codes.FailedPrecondition, "backing device is smaller than its record; refusing to format")
+		return 0, status.Error(codes.FailedPrecondition, "backing device is smaller than its record; refusing to format")
 	}
 	// Direct reads need an aligned buffer.
 	buf, err := unix.Mmap(-1, 0, 4<<20, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer unix.Munmap(buf)
 	slog.Info("reading the whole backing device before its first format", "volume", vol.Name, "bytes", size)
 	if err := readZeros(file, size, buf); err != nil {
-		return err
+		return 0, err
 	}
 	// An expansion can add blocks that were not read.
 	end, err := file.Seek(0, io.SeekEnd)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if end != size {
-		return status.Error(codes.Aborted, "backing device changed its size; refusing to format")
+		return 0, status.Error(codes.Aborted, "backing device changed its size; refusing to format")
 	}
-	return nil
+	return size, nil
 }
 
 // readZeros succeeds only if it read every one of the size bytes and all are zero.
