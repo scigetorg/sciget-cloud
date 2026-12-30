@@ -1084,29 +1084,37 @@ def _find_active_batch_executions(
     page_size: int = 100,
     max_pages: int = 50,
 ) -> dict[int, str]:
-    """Paginate /WebAPI/job/execution and inspect detail endpoints for active generateCohort jobs.
+    """Scan /WebAPI/job/execution using SQL OFFSET pagination and inspect active job details.
 
-    In WebAPI 3.0.2 (JdbcSearchableJobExecutionDao), the paginated list returns executions
-    with empty jobParameters. Every non-terminal execution must be fetched via
-    GET /WebAPI/job/execution/{executionId} to inspect its actual jobParameters
-    (cohort_definition_id, source_id). Fails closed on any endpoint/detail error.
+    In WebAPI 3.0.2 (JobService.java / JdbcSearchableJobExecutionDao.java):
+      - ``pageIndex`` is passed directly as a SQL ``OFFSET`` (NOT a page number), so
+        pagination must advance by ``len(rows)`` and stop when ``len(rows) == 0`` or
+        ``len(rows) < page_size`` (ignoring inconsistent ``last``/``totalPages``).
+      - The list response constructs executions with empty ``jobParameters``, so every
+        non-terminal execution must be fetched via ``GET /WebAPI/job/execution/{id}``.
+      - Fails closed if the list endpoint fails, detail fetch fails, or a non-terminal
+        execution returns an incomplete HTTP 200 payload (missing ``status`` or
+        ``jobParameters``).
     """
     active: dict[int, str] = {}
     seen_ids: set[int] = set()
+    offset = 0
 
-    for page_index in range(max_pages):
+    for _ in range(max_pages):
         status, page = client.list_job_executions(
-            job_name="generateCohort", page_index=page_index, page_size=page_size
+            job_name="generateCohort", page_index=offset, page_size=page_size
         )
         if status != 200:
             raise SeederError(
-                f"GET /WebAPI/job/execution?jobName=generateCohort&pageIndex={page_index} "
+                f"GET /WebAPI/job/execution?jobName=generateCohort&pageIndex={offset} "
                 f"returned HTTP {status}; cannot verify whether prior cohort generation "
                 f"batch jobs have terminated"
             )
         rows = [r for r in (page.get("content") or []) if isinstance(r, dict)]
+        if not rows:
+            break
         for row in rows:
-            list_status = str(row.get("status") or "").upper()
+            list_status = str(row.get("status") or "").strip().upper()
             if list_status in _BATCH_TERMINAL_STATES:
                 continue
             exec_id = row.get("executionId")
@@ -1124,31 +1132,39 @@ def _find_active_batch_executions(
                     f"GET /WebAPI/job/execution/{eid} returned HTTP {d_status}; cannot inspect "
                     f"jobParameters for active generateCohort execution"
                 )
-            detail_status = str(detail.get("status") or "").upper()
+            detail_status = str(detail.get("status") or "").strip().upper()
+            if not detail_status:
+                raise SeederError(
+                    f"GET /WebAPI/job/execution/{eid} returned HTTP 200 without a valid status; "
+                    f"refusing to treat incomplete execution detail as terminal"
+                )
             if detail_status in _BATCH_TERMINAL_STATES:
                 continue
+            inst = detail.get("jobInstance")
+            job_name = inst.get("name") if isinstance(inst, dict) else detail.get("jobName")
+            if job_name and str(job_name) != "generateCohort":
+                continue
+            params = detail.get("jobParameters")
+            if (
+                not isinstance(params, dict)
+                or not str(params.get("cohort_definition_id", "")).strip()
+                or not str(params.get("source_id", "")).strip()
+            ):
+                raise SeederError(
+                    f"GET /WebAPI/job/execution/{eid} returned HTTP 200 with missing/empty "
+                    f"jobParameters for non-terminal execution (status={detail_status}); "
+                    f"refusing to assume it is unrelated"
+                )
             if _execution_matches_cohort_source(detail, cohort_id, source_id):
                 active[eid] = detail_status
 
-        total_pages = page.get("totalPages")
-        is_last = page.get("last")
-        if is_last is True:
+        if len(rows) < page_size:
             break
-        if isinstance(total_pages, int) and page_index + 1 >= total_pages:
-            break
-        if is_last is False:
-            continue
-        effective_size = (
-            page["size"]
-            if isinstance(page.get("size"), int) and page["size"] > 0
-            else page_size
-        )
-        if not rows or len(rows) < effective_size:
-            break
+        offset += len(rows)
     else:
         raise SeederError(
-            f"Exceeded {max_pages} pages scanning /WebAPI/job/execution for active "
-            f"generateCohort jobs; refusing to trigger overlapping generation"
+            f"Exceeded {max_pages} pages (offset={offset}) scanning /WebAPI/job/execution for "
+            f"active generateCohort jobs; refusing to trigger overlapping generation"
         )
 
     return active
@@ -1171,7 +1187,7 @@ def _wait_for_cancel_terminal(
     isValid=false, failMessage='Invalidated by system') while the Spring Batch job
     execution can still be STOPPING. Polling /WebAPI/job/execution/{executionId}
     prevents triggering a replacement generation before the prior execution stops,
-    and fails closed if execution details cannot be fetched.
+    and fails closed if execution details cannot be fetched or are incomplete.
     """
     deadline = time.monotonic() + timeout_seconds
     last_status = "UNKNOWN"
@@ -1204,7 +1220,12 @@ def _wait_for_cancel_terminal(
                     f"for canceled generation of {cohort_name!r} to stop; refusing to treat "
                     f"missing execution details as terminal"
                 )
-            b_status = str(b_doc.get("status") or "").upper()
+            b_status = str(b_doc.get("status") or "").strip().upper()
+            if not b_status:
+                raise SeederError(
+                    f"GET /WebAPI/job/execution/{exec_id} returned HTTP 200 without a valid "
+                    f"status while waiting for canceled generation of {cohort_name!r} to stop"
+                )
             if b_status not in _BATCH_TERMINAL_STATES:
                 last_batch_status = b_status
                 batch_terminal = False
