@@ -20,6 +20,8 @@ def fill(values, text):
     """Put text into every string of the values."""
     if isinstance(values, dict):
         return {key: fill(value, text) for key, value in values.items()}
+    if isinstance(values, list):
+        return [fill(value, text) for value in values]
     return text if isinstance(values, str) else values
 
 
@@ -31,6 +33,18 @@ def replace(manifest, old, new):
     return manifest.replace(old, new) if isinstance(manifest, str) else manifest
 
 
+def decode(manifest):
+    """Decode the JSON in the tolerations argument, so that its strings are compared too."""
+    if isinstance(manifest, dict):
+        return {key: decode(value) for key, value in manifest.items()}
+    if isinstance(manifest, list):
+        return [decode(value) for value in manifest]
+    prefix = "--helper-tolerations="
+    if isinstance(manifest, str) and manifest.startswith(prefix):
+        return {prefix: json.loads(manifest.removeprefix(prefix))}
+    return manifest
+
+
 def render(text, digest):
     values = fill(yaml.safe_load((CHART / "values.yaml").read_text()), text)
     values["storageClass"]["enabled"] = True
@@ -38,16 +52,18 @@ def render(text, digest):
     if not digest:
         values["image"]["digest"] = ""
     res = subprocess.run(
-        ["helm", "template", "cryptbridge", str(CHART), "--namespace", "cryptbridge-system", "--values", "-"],
+        ["helm", "template", "cryptbridge", str(CHART), "--namespace", "cryptbridge-system",
+         "--kube-version", "1.37.4", "--values", "-"],
         input=json.dumps(values), check=True, capture_output=True, text=True,
     )
-    return list(yaml.safe_load_all(res.stdout))
+    return decode(list(yaml.safe_load_all(res.stdout)))
 
 
 class ChartTest(unittest.TestCase):
     def test_a_value_stays_one_string(self):
         for digest in (True, False):
             plain = render("PLAIN", digest)
+            self.assertIn("'--helper-tolerations=': [{'effect': 'PLAIN'", str(plain))
             for name, text in HOSTILE.items():
                 with self.subTest(name, digest=digest):
                     self.assertEqual(render(text, digest), replace(plain, "PLAIN", text))

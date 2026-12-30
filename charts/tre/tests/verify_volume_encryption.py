@@ -653,7 +653,7 @@ def run_proof(image: str) -> int:
                     time.sleep(12)  # Two rounds of the controller.
                     events = [e for e in get_json(container, "-n", DRIVER_NS, "events", "--field-selector", f"involvedObject.uid={record()['metadata']['uid']}")["items"] if e["reason"] == "HelperPodLost"]
                     require(len(events) == 1 and helper in events[0]["message"], f"expected one HelperPodLost event, got {len(events)}")
-                    require(helpers() == [], "a helper pod replaced the lost one")
+                    require(helpers() == [], "a helper pod replaced the one whose UID is recorded")
                     require(record()["status"].get("stage") == "staged" and mapping() == before_loss and write(), "the driver touched the open volume")
                     [release] = readme_commands("Release one volume after a restart of its node", namespace_of_the_driver=DRIVER_NS, namespace_of_the_claim=WORKLOAD_NS, name_of_the_claim=PVC_NAME)
                     no_pod_check = "\n".join(ln for ln in release.splitlines() if not ln.startswith(("claims=", 'case " $claims "')))
@@ -679,7 +679,7 @@ def run_proof(image: str) -> int:
                     print("ok   deleting the active helper pod was refused; after a confirmed deletion the record was marked with one event, no helper replaced it, the open volume kept its mapping and accepted a synced write, and new pods were refused until the mark was cleared; then the marker was read")
 
                     # What a restarted node leaves behind: a record of an open volume without a
-                    # helper pod. The mark keeps the controller from making another one.
+                    # helper pod. The recorded UID keeps the controller from making another one.
                     gone = "/var/lib/kubelet/tre-proof-gone"
                     left_behind = {"node": k8s_node, "stage": "staged", "path": gone, "helperUID": "gone", "helperLost": True}
                     detach_done = {"node": None, "stage": None, "path": None, "helperUID": None, "detaching": None, "helperLost": None}

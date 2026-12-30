@@ -421,6 +421,8 @@ is unstaged before the mark is stored.
 Other volumes of the node can be in use again, so this changes only one record. Run it with
 `sh -eu`. It stops if the claim, the PV and the record do not belong together, if a pod uses
 the claim, or if the node still has the volume open. Then find out why, and change nothing.
+If the chart value `driverName` is not the default, use yours in the comparison with
+`$outer_driver`.
 
 ```bash
 namespace=<namespace of the driver>
