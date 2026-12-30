@@ -335,24 +335,18 @@
 {{- fail (printf "resources.profiles.%s displayName %q collides with profile %q" $profileName $pDisplayName (get $seenProfileDisplays $pDisplayKey)) -}}
 {{- end -}}
 {{- $_ := set $seenProfileDisplays $pDisplayKey $profileName -}}
-{{- $pSlugStep1 := regexReplaceAll "[^a-z0-9_ -]+" $pDisplayKey "" -}}
-{{- $pNormSlug := regexReplaceAll "[-_ ]+" $pSlugStep1 "-" | trimAll "-" -}}
-{{- $pSepSlug := regexReplaceAll "[^a-z0-9]+" $pDisplayKey "-" | trimAll "-" -}}
-{{- if or (not $pNormSlug) (not $pSepSlug) -}}
+{{- $pSlugNum1 := regexReplaceAll "([0-9]),([0-9])" $pDisplayKey "${1}${2}" -}}
+{{- $pSlugNum2 := regexReplaceAll "([0-9]),([0-9])" $pSlugNum1 "${1}${2}" -}}
+{{- $pNormSlug := regexReplaceAll "[^a-z0-9]+" $pSlugNum2 "-" | trimAll "-" -}}
+{{- if not $pNormSlug -}}
 {{- fail (printf "resources.profiles.%s displayName %q must contain at least one ASCII letter or digit" $profileName $pDisplayName) -}}
 {{- end -}}
-{{- $pSlugCandidates := list $pNormSlug -}}
-{{- if ne $pSepSlug $pNormSlug -}}
-{{- $pSlugCandidates = append $pSlugCandidates $pSepSlug -}}
+{{- if hasKey $seenProfileSlugs $pNormSlug -}}
+{{- fail (printf "resources.profiles.%s normalized slug %q collides with profile %q" $profileName $pNormSlug (get $seenProfileSlugs $pNormSlug)) -}}
 {{- end -}}
-{{- range $candSlug := $pSlugCandidates -}}
-{{- if hasKey $seenProfileSlugs $candSlug -}}
-{{- fail (printf "resources.profiles.%s normalized slug %q collides with profile %q" $profileName $candSlug (get $seenProfileSlugs $candSlug)) -}}
-{{- end -}}
-{{- $_ := set $seenProfileSlugs $candSlug $profileName -}}
-{{- if and (hasKey $profileLowerKeys $candSlug) (ne (get $profileLowerKeys $candSlug) $profileName) -}}
-{{- fail (printf "resources.profiles.%s normalized slug %q collides with profile key %q" $profileName $candSlug (get $profileLowerKeys $candSlug)) -}}
-{{- end -}}
+{{- $_ := set $seenProfileSlugs $pNormSlug $profileName -}}
+{{- if and (hasKey $profileLowerKeys $pNormSlug) (ne (get $profileLowerKeys $pNormSlug) $profileName) -}}
+{{- fail (printf "resources.profiles.%s normalized slug %q collides with profile key %q" $profileName $pNormSlug (get $profileLowerKeys $pNormSlug)) -}}
 {{- end -}}
 {{- if hasKey $profile "allowedGroups" -}}
 {{- $rawGroups := get $profile "allowedGroups" -}}

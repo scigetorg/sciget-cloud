@@ -67,38 +67,36 @@ _MEMORY_FACTORS = {
 }
 
 
-def _slugify(text: str) -> str:
-    """Normalize *text* to an ASCII slug matching Django/KubeSpawner's two-step slugify.
+try:
+    from slugify import slugify as _python_slugify
+except ImportError:
+    _python_slugify = None
 
-    NFKD-decomposes to ASCII, strips non-word/non-hyphen/non-space punctuation
-    (so ``GPU 1,000`` and ``GPU 1000`` both collapse to ``gpu-1000``), and folds
-    runs of ``-``, ``_``, and whitespace to single hyphens.
+
+def _fallback_slugify(text: str) -> str:
+    """Exact python-slugify / KubeSpawner 7.1.0 ASCII slug fallback.
+
+    Matches ``slugify.slugify()`` on ASCII strings:
+    1. NFKD ASCII fold + lowercase
+    2. Remove commas only between digits (``NUMBERS_PATTERN``: ``(?<=\\d),(?=\\d)``)
+    3. Collapse remaining non-``[a-z0-9]`` runs (including apostrophes, dots,
+       underscores, spaces, and punctuation) to ``-`` and strip leading/trailing ``-``.
     """
     decomposed = (
         unicodedata.normalize("NFKD", str(text))
         .encode("ascii", "ignore")
         .decode("ascii")
+        .lower()
     )
-    stripped = re.sub(r"[^a-z0-9_\s-]+", "", decomposed.strip().lower())
-    return re.sub(r"[-_\s]+", "-", stripped).strip("-")
+    no_num_commas = re.sub(r"(?<=\d),(?=\d)", "", decomposed)
+    return re.sub(r"[^a-z0-9]+", "-", no_num_commas).strip("-")
 
 
-def _separator_slugify(text: str) -> str:
-    """Alternate separator-style ASCII slug (e.g. python-slugify on ``GPU.1`` -> ``gpu-1``)."""
-    decomposed = (
-        unicodedata.normalize("NFKD", str(text))
-        .encode("ascii", "ignore")
-        .decode("ascii")
-    )
-    return re.sub(r"[^a-z0-9]+", "-", decomposed.strip().lower()).strip("-")
-
-
-def _slug_variants(text: str) -> tuple[str, ...]:
-    primary = _slugify(text)
-    alt = _separator_slugify(text)
-    if alt and alt != primary:
-        return (primary, alt) if primary else (alt,)
-    return (primary,) if primary else ()
+def _slugify(text: str) -> str:
+    """Normalize *text* to an ASCII slug matching KubeSpawner 7.1.0 (python-slugify)."""
+    if callable(_python_slugify):
+        return _python_slugify(str(text))
+    return _fallback_slugify(text)
 
 
 def _is_gpu_key(key: str) -> bool:
@@ -298,17 +296,16 @@ def _validate_policy_uniqueness(policies: dict[str, dict]) -> None:
                     f"custom.profileAccess displayName {display!r} for {key!r} collides with {seen_displays[display_lower]!r}"
                 )
             seen_displays[display_lower] = key
-            variants = _slug_variants(display)
-            if not variants:
+            display_slug = _slugify(display)
+            if not display_slug:
                 raise ValueError(
                     f"custom.profileAccess displayName {display!r} for {key!r} produces an empty slug"
                 )
-            for display_slug in variants:
-                if display_slug in seen_display_slugs and seen_display_slugs[display_slug] != key:
-                    raise ValueError(
-                        f"custom.profileAccess displayName {display!r} slug {display_slug!r} for {key!r} collides with {seen_display_slugs[display_slug]!r}"
-                    )
-                seen_display_slugs[display_slug] = key
+            if display_slug in seen_display_slugs and seen_display_slugs[display_slug] != key:
+                raise ValueError(
+                    f"custom.profileAccess displayName {display!r} slug {display_slug!r} for {key!r} collides with {seen_display_slugs[display_slug]!r}"
+                )
+            seen_display_slugs[display_slug] = key
 
 
 def _validate_profile_uniqueness(profiles: list[dict], policies: dict[str, dict]) -> None:
@@ -335,17 +332,16 @@ def _validate_profile_uniqueness(profiles: list[dict], policies: dict[str, dict]
 
         effective_source = slug or display
         if effective_source:
-            variants = _slug_variants(effective_source)
-            if not variants:
+            effective_slug = _slugify(effective_source)
+            if not effective_slug:
                 raise ValueError(
                     f"Profile {label!r} produces an empty ASCII slug"
                 )
-            for effective_slug in variants:
-                if effective_slug in seen_slugs:
-                    raise ValueError(
-                        f"Profile {label!r} slug {effective_slug!r} collides with {seen_slugs[effective_slug]!r}"
-                    )
-                seen_slugs[effective_slug] = label
+            if effective_slug in seen_slugs:
+                raise ValueError(
+                    f"Profile {label!r} slug {effective_slug!r} collides with {seen_slugs[effective_slug]!r}"
+                )
+            seen_slugs[effective_slug] = label
 
 
 def _profile_identifiers(profile: dict, policies: dict[str, dict] | None = None) -> set[str]:
@@ -358,7 +354,8 @@ def _profile_identifiers(profile: dict, policies: dict[str, dict] | None = None)
     if isinstance(display, str) and display.strip():
         ids.add(display.strip())
         ids.add(display.strip().lower())
-        for slugified in _slug_variants(display):
+        slugified = _slugify(display)
+        if slugified:
             ids.add(slugified)
     if policies and isinstance(display, str) and display.strip():
         # Prefer exact display_name match first; only match by slugified key when policy has no displayName.

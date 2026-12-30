@@ -203,7 +203,7 @@ jupyterhub:
       workspaces: []
     # Kept in sync with sha256(files/profile_access.py)[:12] (verified by unit
     # tests) so edits to profile_access.py update the Hub Secret and roll the Hub.
-    profileAccessModuleSha256: "158188d6be69"
+    profileAccessModuleSha256: "c2c2ffa56d0c"
     profileAccess: {}
     # Kept in sync with sha256(files/dual_auth.py)[:12] (verified by unit
     # tests) so edits to dual_auth.py update the Hub Secret and roll the Hub.
