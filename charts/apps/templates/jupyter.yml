@@ -2,6 +2,9 @@
 {{- $res := default (dict) .resources -}}
 {{- $sec := default (dict) .security -}}
 - display_name: "{{ .displayName }}"
+  {{- with .slug }}
+  slug: {{ . | quote }}
+  {{- end }}
   description: "{{ .description }}"
   {{- with .images }}
   profile_options:
@@ -240,15 +243,53 @@
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- $profileAccess := dict -}}
+{{- range $profileName, $profile := $profiles -}}
+{{- if and (kindIs "map" $profile) (hasKey $profile "allowedGroups") (ne (get $profile "allowedGroups") nil) -}}
+{{- $rawGroups := get $profile "allowedGroups" -}}
+{{- if not (kindIs "slice" $rawGroups) -}}
+{{- fail (printf "resources.profiles.%s.allowedGroups must be a list of group names" $profileName) -}}
+{{- end -}}
+{{- $cleanGroups := list -}}
+{{- range $g := $rawGroups -}}
+{{- if or (not (kindIs "string" $g)) (empty (trim $g)) (regexMatch "\\s" (trim $g)) -}}
+{{- fail (printf "resources.profiles.%s.allowedGroups contains invalid group %v" $profileName $g) -}}
+{{- end -}}
+{{- $cleanGroups = append $cleanGroups (trim $g) -}}
+{{- end -}}
+{{- $pDisplayName := default (printf "%s Environment" (title $profileName)) (get $profile "displayName") -}}
+{{- if eq $profileName "small" -}}
+{{- $pDisplayName = default "Default Environment" (get $profile "displayName") -}}
+{{- end -}}
+{{- $_ := set $profileAccess $profileName (dict "displayName" $pDisplayName "allowedGroups" $cleanGroups) -}}
+{{- end -}}
+{{- end -}}
+{{- $defaultProfileName := "" -}}
+{{- range $candidate := list "small" "medium" "large" -}}
+{{- if and (not $defaultProfileName) (hasKey $profiles $candidate) (not (hasKey $profileAccess $candidate)) -}}
+{{- $defaultProfileName = $candidate -}}
+{{- end -}}
+{{- end -}}
+{{- if not $defaultProfileName -}}
+{{- range $candidate := keys $profiles | sortAlpha -}}
+{{- if and (not $defaultProfileName) (not (hasKey $profileAccess $candidate)) -}}
+{{- $defaultProfileName = $candidate -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if and (not $defaultProfileName) (gt (len $profiles) 0) -}}
 {{- if hasKey $profiles "small" -}}
-{{- $defaultResources = omit (index $profiles "small") "displayName" "description" "nodeSelector" "tolerations" "startTimeout" "httpTimeout" -}}
+{{- $defaultProfileName = "small" -}}
 {{- else if hasKey $profiles "medium" -}}
-{{- $defaultResources = omit (index $profiles "medium") "displayName" "description" "nodeSelector" "tolerations" "startTimeout" "httpTimeout" -}}
+{{- $defaultProfileName = "medium" -}}
 {{- else if hasKey $profiles "large" -}}
-{{- $defaultResources = omit (index $profiles "large") "displayName" "description" "nodeSelector" "tolerations" "startTimeout" "httpTimeout" -}}
-{{- else if gt (len $profiles) 0 -}}
-{{- $firstProfileName := first (keys $profiles | sortAlpha) -}}
-{{- $defaultResources = omit (index $profiles $firstProfileName) "displayName" "description" "nodeSelector" "tolerations" "startTimeout" "httpTimeout" -}}
+{{- $defaultProfileName = "large" -}}
+{{- else -}}
+{{- $defaultProfileName = first (keys $profiles | sortAlpha) -}}
+{{- end -}}
+{{- end -}}
+{{- if $defaultProfileName -}}
+{{- $defaultResources = omit (index $profiles $defaultProfileName) "displayName" "description" "nodeSelector" "tolerations" "startTimeout" "httpTimeout" "allowedGroups" -}}
 {{- end -}}
 {{- $cni := ((.network).cni) | default "standard" -}}
 {{- $jupyterCfg := default (dict) .jupyter -}}
@@ -719,6 +760,9 @@ values: |
       {{- if $sharedWorkspacesEnabled }}
       sharedWorkspaces: {{ toYaml $sharedWorkspaces | nindent 8 }}
       {{- end }}
+      {{- if gt (len $profileAccess) 0 }}
+      profileAccess: {{ toYaml $profileAccess | nindent 8 }}
+      {{- end }}
     ingress: { tls: [{ secretName: jupyter-tls, hosts: [{{ $globalDomain }}] }] }
     {{- with .userPlaceholder }}
     scheduling:
@@ -822,7 +866,7 @@ values: |
       {{- if eq $profileName "small" -}}
       {{- $displayName = "Default Environment" -}}
       {{- end }}
-{{ include "profileItem" (dict "displayName" $displayName "description" (include "profileDescription" (index $profiles $profileName) | trim) "resources" (index $profiles $profileName) "security" $root.security "images" $root.notebookImages) | nindent 6 }}
+{{ include "profileItem" (dict "slug" $profileName "displayName" $displayName "description" (include "profileDescription" (index $profiles $profileName) | trim) "resources" (index $profiles $profileName) "security" $root.security "images" $root.notebookImages) | nindent 6 }}
       {{- end }}
       {{- end }}
       {{- range $profileName := keys $profiles | sortAlpha }}
@@ -830,11 +874,11 @@ values: |
       {{- $profile := index $profiles $profileName }}
       {{- $displayName := default (printf "%s Environment" (title $profileName)) (get $profile "displayName") }}
       {{- $description := default (include "profileDescription" $profile | trim) (get $profile "description") }}
-{{ include "profileItem" (dict "displayName" $displayName "description" $description "resources" $profile "security" $root.security "images" $root.notebookImages) | nindent 6 }}
+{{ include "profileItem" (dict "slug" $profileName "displayName" $displayName "description" $description "resources" $profile "security" $root.security "images" $root.notebookImages) | nindent 6 }}
       {{- end }}
       {{- end }}
       {{- else }}
-{{ include "profileItem" (dict "displayName" "Default Environment" "description" "Standard environment with CPUs only." "security" $root.security "images" $root.notebookImages) | nindent 6 }}
+{{ include "profileItem" (dict "slug" "default" "displayName" "Default Environment" "description" "Standard environment with CPUs only." "security" $root.security "images" $root.notebookImages) | nindent 6 }}
       {{- end }}
     hub:
       {{- with $jupyterCfg.hubStorageClassName }}

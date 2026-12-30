@@ -201,6 +201,10 @@ jupyterhub:
     sharedWorkspaces:
       enabled: false
       workspaces: []
+    # Kept in sync with sha256(files/profile_access.py)[:12] (verified by unit
+    # tests) so edits to profile_access.py update the Hub Secret and roll the Hub.
+    profileAccessModuleSha256: "e96528abe577"
+    profileAccess: {}
     # Kept in sync with sha256(files/dual_auth.py)[:12] (verified by unit
     # tests) so edits to dual_auth.py update the Hub Secret and roll the Hub.
     dualAuthModuleSha256: "9259a4634fb0"
@@ -1277,6 +1281,15 @@ jupyterhub:
         from openmetadata_oauth import install as _install_openmetadata_oauth
 
         _install_openmetadata_oauth(c, get_config)
+      profile-access: |
+        import sys
+        from tornado.log import app_log as _pa_log
+
+        if "/opt/neurocloud" not in sys.path:
+            sys.path.insert(0, "/opt/neurocloud")
+        from profile_access import install as _install_profile_access
+
+        _install_profile_access(c, get_config, log=_pa_log)
       omop-oauth: |
         import sys
 

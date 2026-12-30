@@ -93,3 +93,64 @@ All notebook containers execute as UID `1000` / GID `100` (`runAsUser: 1000`,
    the PVC from an already-running notebook pod. Operators (or cohort
    reconciliation when `stopServersOnRevocation: true`) must stop the user's
    active server after revoking group membership.
+
+## 3. Group-Gated GPU & High-Memory Profiles
+
+Any profile under `resources.profiles.<name>` can specify an optional
+`allowedGroups` list of trusted JupyterHub groups:
+
+```yaml
+resources:
+  storage: 50Gi
+  profiles:
+    small:
+      limits:     { cpu: 4, memory: 8G, smarter-devices/fuse: 1, ephemeral-storage: 3Gi }
+      guarantees: { cpu: 2, memory: 8G, smarter-devices/fuse: 1 }
+    gpu:
+      displayName: "GPU Environment (L4)"
+      allowedGroups: [microscopy-gpu, cohort-micro-2026-students]
+      limits:     { cpu: 8, memory: 32G, "nvidia.com/gpu": 1, smarter-devices/fuse: 1, ephemeral-storage: 3Gi }
+      guarantees: { cpu: 4, memory: 16G, "nvidia.com/gpu": 1, smarter-devices/fuse: 1 }
+      nodeSelector: { accelerator: nvidia-l4 }
+```
+
+### Two-Layer Enforcement
+
+1. **Dynamic `profile_list` filtering:** `profile_access.py` wraps
+   `c.KubeSpawner.profile_list` (composing cleanly after `image_releases.py`)
+   so users only see profiles they are authorized to spawn. Profiles without
+   `allowedGroups` remain visible to all users.
+2. **Server-side pre-spawn & pod enforcement:** `profile_access.py` chains onto
+   `c.Spawner.pre_spawn_hook` (and `c.KubeSpawner.modify_pod_hook` as
+   defense-in-depth) to reject unauthorized profile selections or GPU resource
+   requests submitted via direct Hub API calls (`POST /hub/api/users/<user>/server`)
+   or resumed `user_options` after group removal. Group lookup failures fail
+   closed (`403`).
+3. **Backwards compatibility:** When no profile defines `allowedGroups`,
+   `profile_access.install()` is a no-op.
+
+### Multi-Tenant GPU Quota Architecture
+
+Per-profile `allowedGroups` controls **who** may spawn GPU or high-memory
+profiles, and `singleuser.extraResource` / profile limits cap each individual
+pod, but a single shared `jupyter` namespace cannot enforce hard **atomic
+per-group GPU quotas** inside Python spawn hooks (concurrent spawns can race
+between Hub checks and Kubernetes scheduling).
+
+For hard, atomic multi-tenant GPU quotas across faculties, labs, or courses:
+
+- **Namespace `ResourceQuota`:** Enforce hard GPU ceilings at the Kubernetes
+  API server admission layer with a `ResourceQuota` targeting
+  `requests.nvidia.com/gpu` / `limits.nvidia.com/gpu` per tenant namespace.
+  Kubernetes admission evaluates `ResourceQuota` atomically in etcd, preventing
+  TOCTOU races under concurrent spawns.
+- **Separate Faculty / Tenant Hubs:** Deploy dedicated JupyterHub instances in
+  separate namespaces (each with its own `ResourceQuota`, `LimitRange`, and
+  optional dedicated GPU `nodeSelector` / taints) when independent faculties or
+  funded labs require guaranteed or strictly capped GPU shares that cannot be
+  starved by another tenant.
+- **Shared Hub + `allowedGroups` + idle culling:** Use `allowedGroups` on a
+  shared Hub for authorization gating and coarse access control, paired with
+  `jupyterhub.cull` idle timeouts and node-pool autoscaling caps for overall
+  cluster GPU budget control.
+
