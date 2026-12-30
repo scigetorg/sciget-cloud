@@ -6,8 +6,9 @@ explains why, and lists the six patches it needs.
 
 **`charts/tre-storage` deploys the driver, and only by the digest pinned there.** Do not use
 it before it has passed [the trial](../../docs/tre-volume-encryption.md#trial-with-throwaway-claims),
-except for the trial itself. It has patches 1 to 5 and the driver part of 6, but nobody has
-tested it on Magnum and Cinder yet.
+except for the trial itself. It has patches 1 to 5 and the driver part of 6. It was tried once on
+Magnum and Cinder, see [the record](../../docs/tre-volume-encryption.md#record-of-the-first-run),
+which also lists the tests that are still open.
 
 | Path | Origin |
 | --- | --- |
