@@ -18,6 +18,7 @@ The app-of-apps chart in `charts/apps/templates/` defines nine ArgoCD Applicatio
 | `omop` | `omop.yml` | `omop.enabled: true` | Optional shared OMOP VRE services (CDM v5.5 PostgreSQL, ATLAS 3, WebAPI 3, Ares, JupyterHub OIDC/ForwardAuth broker) with `Prune=false` and SOPS/external-secret XOR support. See `docs/omop-vre.md`. |
 | `data2evidence` | `data2evidence.yml` | `data2evidence.enabled: true` | Experimental opt-in OHDSI Data2Evidence v0.19-beta deployment (Trex-native IdP, hard-blocked public ingress until acknowledged). See `docs/omop-vre.md`. |
 | `tre` | `tre.yml` | `tre.enabled: true` | Optional sealed trusted research environment JupyterHub in the namespaces `tre` and `tre-data`, and with `tre.airlock.enabled` also `tre-airlock` and `tre-run`, with `Prune=false` and SOPS/external-secret XOR support. Requires Cilium. See `docs/tre-hub.md`. |
+| `tre-storage` | `tre-storage.yml` | `treStorage.enabled: true` | Optional encrypted volumes for `tre`: the CryptBridge CSI driver in `cryptbridge-system`, its keys in `tre-storage-keys`, the StorageClass `tre-luks` and the policy that keeps it to the TRE. Always in the project `appProjects.platform`, and never pruned automatically. Needs the SOPS file `secrets/tre-storage.yaml`. See `docs/tre-volume-encryption.md`. |
 
 `tre.yml` writes the values of its chart as one line of JSON in `helm.values`. The
 other templates write YAML there. Do not use `helm.valuesObject` for `tre`: Argo CD
@@ -50,7 +51,7 @@ All Applications have the `resources-finalizer.argocd.argoproj.io` finalizer. De
 
 Default sync options:
 
-- `CreateNamespace=true`, except for `tre`, whose chart has its Namespaces
+- `CreateNamespace=true`, except for `tre` and `tre-storage`, whose charts have their Namespaces
 - `PruneLast=true`
 - `ApplyOutOfSyncOnly=true`
 - `ServerSideApply=true`

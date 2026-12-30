@@ -14,7 +14,7 @@ SOPS-encrypted secrets belong in a separate private fleet repository (e.g.,
   cluster IPs/hostnames** to this repository.
 - **Keep `apps` secret-free:** `charts/apps` must never read SOPS files or
   inline plaintext secrets into ArgoCD `Application` CRs. Secret-bearing child
-  charts (`jupyter`, `monitoring`, `argo`, `omop`, `data2evidence`, `tre`) consume
+  charts (`jupyter`, `monitoring`, `argo`, `omop`, `data2evidence`, `tre`, `tre-storage`) consume
   per-app encrypted files via `helm-secrets` wrapper mode (or pre-existing
   external Secrets) and must keep their `sops-guard.yml` templates.
 - **Keep stateful resources prune-protected:** Preserve
@@ -63,6 +63,7 @@ helm dep up charts/jupyter
 helm dep up charts/monitoring
 helm dep up charts/mounts
 helm dep up charts/tre
+helm dep up charts/tre-storage
 
 python3 -m unittest discover -s charts/jupyter/tests -p 'test_*.py'
 python3 -m unittest discover -s charts/mounts/tests -p 'test_*.py'
@@ -72,6 +73,7 @@ python3 -m unittest discover -s charts/openmetadata/tests -p 'test_*.py'
 python3 -m unittest discover -s charts/omop/tests -p 'test_*.py'
 python3 -m unittest discover -s charts/data2evidence/tests -p 'test_*.py'
 python3 -m unittest discover -s charts/tre/tests -p 'test_*.py'
+python3 -m unittest discover -s charts/tre-storage/tests -p 'test_*.py'
 python3 -m unittest discover -s images/home-image-csi -p 'test_*.py'
 python3 -m unittest discover -s images/cryptbridge-csi -p 'test_*.py'
 python3 images/cryptbridge-csi/verify_upstream.py  # needs network

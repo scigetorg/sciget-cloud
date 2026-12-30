@@ -1,0 +1,16 @@
+# Optional overlay: the driver for encrypted volumes of the TRE. Pass it after tre.yaml and
+# replace every placeholder value. The keys of the volumes are in
+# secrets/tre-storage.yaml of this cluster.
+#
+# This only installs the driver. The TRE keeps its volumes until `tre.storageClassName` is
+# tre-luks. That is a later step of its own, which destroys the old volumes. See the
+# procedure in docs/tre-volume-encryption.md.
+
+treStorage:
+  enabled: true
+  # The Cinder volume type and availability zone of the disks below the encryption.
+  volumeType: example-volume-type
+  availabilityZone: example-zone
+  # Each encrypted volume takes one disk of its node. Stay below the limit of the VM,
+  # minus what the fullest node has already.
+  maxVolumesPerNode: 8

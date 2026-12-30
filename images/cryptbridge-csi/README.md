@@ -4,8 +4,10 @@ Our own build of [CryptBridge CSI](https://github.com/cryptbridge-csi/cryptbridg
 the base for encrypting the TRE volumes. [The proposal](../../docs/tre-volume-encryption.md)
 explains why, and lists the six patches it needs.
 
-**Do not deploy this image yet.** It has patches 1 to 5 and the driver part of 6,
-but nobody has tested it on Magnum and Cinder. The proposal lists the required tests.
+**`charts/tre-storage` deploys the driver, and only by the digest pinned there.** Do not use
+it before it has passed [the trial](../../docs/tre-volume-encryption.md#trial-with-throwaway-claims),
+except for the trial itself. It has patches 1 to 5 and the driver part of 6, but nobody has
+tested it on Magnum and Cinder yet.
 
 | Path | Origin |
 | --- | --- |
@@ -543,6 +545,6 @@ gh attestation verify oci://ghcr.io/scigetorg/sciget-cloud/cryptbridge-csi@sha25
   --repo scigetorg/sciget-cloud
 ```
 
-Upstream's `src/.github/`, `src/Makefile` and `src/charts/` are kept for the
-comparison. Nothing here deploys them. The chart defaults to the upstream
-development image, which must not be used.
+Upstream's `src/.github/` and `src/Makefile` are kept for the comparison.
+`charts/tre-storage` deploys the chart in `src/charts/`, with the digest pinned there. On its
+own, that chart defaults to the upstream development image, which must not be used.

@@ -1,0 +1,19 @@
+{{- range $namespace := include "tre-storage.namespaces" . | fromJsonArray }}
+---
+# The key of every volume in the namespace {{ $namespace }}. A volume opens only with the
+# key it was made with, so Kubernetes refuses to change this one.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $namespace }}
+  namespace: {{ (index $.Values "cryptbridge-csi").storageClass.secretNamespace }}
+  labels:
+    {{- include "tre-storage.labels" $ | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    argocd.argoproj.io/sync-wave: "-2"
+type: Opaque
+immutable: true
+data:
+  passphrase: {{ get (default dict $.Values.keys) $namespace | toString | b64enc }}
+{{- end }}

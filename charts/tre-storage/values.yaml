@@ -1,0 +1,40 @@
+# Per cluster, all required. charts/apps sets them from `treStorage`.
+
+# Cinder volume type and availability zone of the disks below the encryption.
+volumeType: ""
+availabilityZone: ""
+
+# From the SOPS file secrets/tre-storage.yaml. One passphrase for each namespace of
+# charts/tre that has claims, as `openssl rand -hex 32` prints it.
+keys: {}
+#  tre: ...
+#  tre-data: ...
+#  tre-airlock: ...
+
+cryptbridge-csi:
+  image:
+    repository: ghcr.io/scigetorg/sciget-cloud/cryptbridge-csi
+    # Published by the workflow cryptbridge-csi-image on main, from commit
+    # 833df899b4c23cd357bb8b9c66f0eddf65802068. To check it: `gh attestation verify`, as in
+    # docs/tre-volume-encryption.md.
+    digest: sha256:5bf8fc98ec412a2db1c7b5bae0e9e48f2468cb061f584db1b62ed3e4c00201c2
+  node:
+    # Per cluster and required, so 0 does not render. The encrypted volumes that one
+    # node may hold. Each takes one Cinder attachment of the node. Count the
+    # attachments that the node's other pods use, and stay below the limit of the VM.
+    maxVolumes: 0
+  # The class for charts/tre. The driver's chart renders it, and templates/ reads the
+  # names from here. All of it is fixed, see "tre-storage.fixed" in _helpers.tpl.
+  storageClass:
+    enabled: true
+    name: tre-luks
+    baseStorageClass: tre-luks-backing
+    # external-provisioner replaces this by the namespace of the claim.
+    secretName: ${pvc.namespace}
+    secretNamespace: tre-storage-keys
+    fsType: ext4
+    reclaimPolicy: Retain
+    annotations:
+      argocd.argoproj.io/sync-options: Prune=false,Delete=false
+      # After the driver and its policies.
+      argocd.argoproj.io/sync-wave: "1"
