@@ -536,9 +536,12 @@ On the published, attested image, with claims `luks-trial-*` in `tre-data`:
 7. **Faults:** in every case the driver uses only the recorded disk, never formats an
    initialized one again, formats a new one at most once, and preserves the data.
    - It refuses [the unsafe states](../images/cryptbridge-csi/README.md#when-a-volume-is-formatted):
-     another disk or UUID, a disk with data whose record is empty, a volume without its
-     record, a damaged header, and a first format that was interrupted. The last one needs
-     [disposal](../images/cryptbridge-csi/README.md#if-a-volume-is-refused).
+     another disk or UUID, a volume without its record, a damaged header, a disk that is not
+     all zeros and has no recognizable LUKS signature while `status.init` and
+     `status.fsInit` of its record are empty, and a first format that was interrupted. The
+     last one needs [disposal](../images/cryptbridge-csi/README.md#if-a-volume-is-refused).
+   - An intact disk whose record has lost these two fields mounts with its data, and is not
+     formatted.
    - It may go on after a safe retry. When the driver is restarted while it still reads the
      empty disk, the read starts again and the volume mounts. Two pods on one node can share
      the first use of a volume.
