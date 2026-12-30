@@ -9,15 +9,11 @@ Every container image named in this script is pinned by immutable `@sha256:`
 digest (including k3s's `--pause-image` launch flag; k3s runs with unused
 add-ons disabled and images are not re-checked at runtime).
 
-Evaluates CryptBridge CSI (https://github.com/cryptbridge-csi/cryptbridge-csi)
-using the published image referenced by commit
-c0b3e12c2359f05d762b8b294258a3405a2f235e (`dev-774bd11@sha256:32cb0dbc...`;
-that tag does not resolve in the published git history, so any shared-cluster
-trial must use an attested build from reviewed source) with a minimal
-hand-written subset of its Helm chart (no resizer/liveness sidecars, selectors,
-tolerations, probes, limits, or CRD keep annotation; helper CPU 50m; Delete
-reclaim on this throwaway fixture), inside disposable k3s over loop-backed
-`hostpath.csi.k8s.io` block volumes.
+Evaluates our build of CryptBridge CSI (`images/cryptbridge-csi/src`), given as a
+local Docker image with `--image`, with the Helm chart of the same source tree,
+rendered by the local `helm`. The chart runs with its defaults, except for the
+image, helper CPU 50m, and a `tre-luks` class with Delete reclaim. The cluster is a
+disposable k3s over loop-backed `hostpath.csi.k8s.io` block volumes.
 
 OpenStack Cinder, OpenStack Magnum, multi-node failover/fencing, and volume
 expansion are NOT tested here.
@@ -37,11 +33,16 @@ Checks performed (real dm-crypt only; fails closed if dm_crypt is absent):
   6. Manual offline recovery of an intact copy with `losetup`, `cryptsetup
      open`, and `mount -o ro` after k3s removal reads the exact marker.
 
-With `--image <local image>` the proof runs a build of `images/cryptbridge-csi/src`
-from the local Docker instead of the published upstream image, and also checks:
-  7. With the header still damaged and `status.init`/`fsInit` cleared, as in a
-     restored older record, the volume is refused and its SHA-256 is unchanged.
-     The upstream image would run `luksFormat` here.
+  7. The API server refuses to clear `status.init`/`fsInit`. With those CRD rules
+     removed, as after a restored older control plane, a record without them and a
+     record of another disk are both refused, and the disk SHA-256 is unchanged.
+  8. Nobody but the controller deletes the active helper pod. After a confirmed
+     deletion, `status.stage` is `failed`, writes fail, and the next pod reads the
+     marker.
+  9. With Retain on the backing PV, deleting the claim deletes nothing of the backing
+     volume. The documented disposal and a backing PV with Delete remove everything.
+
+`images/cryptbridge-csi/verify_policies.py` checks the limits per account and node.
 
 Cleanup removes only containers created by this run (by returned container ID
 or verified per-run ownership label) and its temp directory. The manual
@@ -73,8 +74,8 @@ import yaml
 
 K3S_IMAGE = "rancher/k3s:v1.37.4-k3s1@sha256:df13d70f3ae9f8b4fc60516ef6c78d6f7da7367e41016611ed9a7f2e9b804f9a"
 PAUSE_IMAGE = "registry.k8s.io/pause:3.10@sha256:7c38f24774e3cbd906d2d33c38354ccf787635581c122965132c9bd309754d4a"
-CRYPTBRIDGE_COMMIT = "c0b3e12c2359f05d762b8b294258a3405a2f235e"
-CRYPTBRIDGE_IMAGE = "docker.io/webberhuang/cryptbridge-csi:dev-774bd11@sha256:32cb0dbc090cc34fdac4fa89de6a7e3ac54fa9e240ee35d039afbdaf04a38617"
+CRYPTBRIDGE_IMAGE = ""  # --image
+CHART = pathlib.Path(__file__).parents[3] / "images/cryptbridge-csi/src/charts/cryptbridge-csi"
 PROVISIONER_IMAGE = "registry.k8s.io/sig-storage/csi-provisioner:v6.3.0@sha256:a4b0b1a37605b7b04a293e136edf7006ec1786a8eb3f4e5a945f81d667dcc371"
 ATTACHER_IMAGE = "registry.k8s.io/sig-storage/csi-attacher:v4.12.0@sha256:b9dc9a714a484ccdeeb6f86d88d4db9b7a5ecfc5a55da6db3a60bb3fa33c278a"
 REGISTRAR_IMAGE = "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.17.0@sha256:f9de845b170155199f2a2a3f9531cf13d78e31235e9db6b6582a8b0db0a50dad"
@@ -98,12 +99,6 @@ MANIFESTS_YAML = string.Template("""\
 ---
 {apiVersion: v1, kind: ServiceAccount, metadata: {name: csi-hostpath, namespace: $BACKING_NS}}
 ---
-{apiVersion: v1, kind: ServiceAccount, metadata: {name: cryptbridge-controller, namespace: $DRIVER_NS}}
----
-{apiVersion: v1, kind: ServiceAccount, metadata: {name: cryptbridge-node, namespace: $DRIVER_NS}}
----
-{apiVersion: v1, kind: ServiceAccount, metadata: {name: cryptbridge-helper, namespace: $DRIVER_NS}, automountServiceAccountToken: false}
----
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata: {name: csi-hostpath-role}
@@ -118,81 +113,9 @@ rules:
 ---
 {apiVersion: rbac.authorization.k8s.io/v1, kind: ClusterRoleBinding, metadata: {name: csi-hostpath-binding}, roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: csi-hostpath-role}, subjects: [{kind: ServiceAccount, name: csi-hostpath, namespace: $BACKING_NS}]}
 ---
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata: {name: cryptbridge-controller}
-rules:
-  - {apiGroups: [""], resources: [persistentvolumes], verbs: [get, list, watch, create, update, patch, delete]}
-  - {apiGroups: [""], resources: [persistentvolumeclaims, persistentvolumeclaims/status], verbs: [get, list, watch, update, patch]}
-  - {apiGroups: [""], resources: [nodes], verbs: [get, list, watch]}
-  - {apiGroups: [""], resources: [events], verbs: [get, list, watch, create, update, patch]}
-  - {apiGroups: [storage.k8s.io], resources: [storageclasses, csidrivers, csinodes], verbs: [get, list, watch]}
-  - {apiGroups: [storage.k8s.io], resources: [volumeattachments, volumeattachments/status], verbs: [get, list, watch, update, patch]}
----
-{apiVersion: rbac.authorization.k8s.io/v1, kind: ClusterRoleBinding, metadata: {name: cryptbridge-controller}, roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cryptbridge-controller}, subjects: [{kind: ServiceAccount, name: cryptbridge-controller, namespace: $DRIVER_NS}]}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata: {name: cryptbridge-controller, namespace: $DRIVER_NS}
-rules:
-  - {apiGroups: [$CB_DRIVER], resources: [cryptvolumes], verbs: [get, list, watch, create, update, patch, delete]}
-  - {apiGroups: [""], resources: [persistentvolumeclaims, pods], verbs: [get, list, watch, create, update, patch, delete]}
-  - {apiGroups: [policy], resources: [poddisruptionbudgets], verbs: [get, list, watch, create, delete]}
-  - {apiGroups: [coordination.k8s.io], resources: [leases], verbs: [get, list, watch, create, update, patch, delete]}
----
-{apiVersion: rbac.authorization.k8s.io/v1, kind: RoleBinding, metadata: {name: cryptbridge-controller, namespace: $DRIVER_NS}, roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: cryptbridge-controller}, subjects: [{kind: ServiceAccount, name: cryptbridge-controller, namespace: $DRIVER_NS}]}
----
-{apiVersion: rbac.authorization.k8s.io/v1, kind: Role, metadata: {name: cryptbridge-node, namespace: $DRIVER_NS}, rules: [{apiGroups: [$CB_DRIVER], resources: [cryptvolumes], verbs: [get, update, patch]}, {apiGroups: [""], resources: [pods], verbs: [get]}]}
----
-{apiVersion: rbac.authorization.k8s.io/v1, kind: RoleBinding, metadata: {name: cryptbridge-node, namespace: $DRIVER_NS}, roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: cryptbridge-node}, subjects: [{kind: ServiceAccount, name: cryptbridge-node, namespace: $DRIVER_NS}]}
----
-apiVersion: apiextensions.k8s.io/v1
-kind: CustomResourceDefinition
-metadata: {name: cryptvolumes.$CB_DRIVER}
-spec:
-  group: $CB_DRIVER
-  scope: Namespaced
-  names: {plural: cryptvolumes, singular: cryptvolume, kind: CryptVolume, shortNames: [cv]}
-  versions:
-    - name: v1alpha1
-      served: true
-      storage: true
-      schema:
-        openAPIV3Schema:
-          type: object
-          required: [spec]
-          properties:
-            apiVersion: {type: string}
-            kind: {type: string}
-            metadata: {type: object}
-            spec:
-              type: object
-              required: [name, baseClass, mode, bytes, uuid]
-              properties: {name: {type: string, minLength: 1}, baseClass: {type: string, minLength: 1}, mode: {type: string, enum: [Block, Filesystem]}, fs: {type: string, enum: [ext4, xfs]}, bytes: {type: integer, format: int64, minimum: 4096}, uuid: {type: string, format: uuid}}
-            status:
-              type: object
-              properties: {pvcUID: {type: string}, pv: {type: string}, pvUID: {type: string}, bytes: {type: integer, format: int64}, node: {type: string}, epoch: {type: integer, format: int64}, helperUID: {type: string}, stage: {type: string, enum: [staging, staged]}, path: {type: string}, init: {type: string, enum: [started, ready]}, fsInit: {type: string, enum: [started, ready]}, deleting: {type: boolean}, detaching: {type: boolean}}
----
 {apiVersion: storage.k8s.io/v1, kind: CSIDriver, metadata: {name: $HP_DRIVER}, spec: {attachRequired: true, podInfoOnMount: false, volumeLifecycleModes: [Persistent]}}
 ---
-{apiVersion: storage.k8s.io/v1, kind: CSIDriver, metadata: {name: $CB_DRIVER}, spec: {attachRequired: true, podInfoOnMount: false, fsGroupPolicy: File, volumeLifecycleModes: [Persistent]}}
----
 {apiVersion: storage.k8s.io/v1, kind: StorageClass, metadata: {name: csi-hostpath-block}, provisioner: $HP_DRIVER, reclaimPolicy: Delete, volumeBindingMode: Immediate, allowVolumeExpansion: true}
----
-apiVersion: storage.k8s.io/v1
-kind: StorageClass
-metadata: {name: tre-luks}
-provisioner: $CB_DRIVER
-reclaimPolicy: Delete
-volumeBindingMode: Immediate
-allowVolumeExpansion: true
-parameters:
-  baseStorageClass: csi-hostpath-block
-  csi.storage.k8s.io/fstype: ext4
-  csi.storage.k8s.io/node-stage-secret-name: $SECRET_NAME
-  csi.storage.k8s.io/node-stage-secret-namespace: $KEY_NS
-  csi.storage.k8s.io/node-expand-secret-name: $SECRET_NAME
-  csi.storage.k8s.io/node-expand-secret-namespace: $KEY_NS
 ---
 apiVersion: apps/v1
 kind: DaemonSet
@@ -215,40 +138,26 @@ spec:
         - {name: provisioner, image: $PROVISIONER_IMAGE, imagePullPolicy: IfNotPresent, args: [--csi-address=/csi/csi.sock, --timeout=60s], volumeMounts: [{name: socket-dir, mountPath: /csi}]}
         - {name: attacher, image: $ATTACHER_IMAGE, imagePullPolicy: IfNotPresent, args: [--csi-address=/csi/csi.sock, --timeout=60s], volumeMounts: [{name: socket-dir, mountPath: /csi}]}
       volumes: [{name: socket-dir, hostPath: {path: /var/lib/kubelet/plugins/$HP_DRIVER, type: DirectoryOrCreate}}, {name: registration-dir, hostPath: {path: /var/lib/kubelet/plugins_registry, type: DirectoryOrCreate}}, {name: mountpoint-dir, hostPath: {path: /var/lib/kubelet/pods, type: DirectoryOrCreate}}, {name: plugins-dir, hostPath: {path: /var/lib/kubelet/plugins, type: DirectoryOrCreate}}, {name: csi-data-dir, hostPath: {path: /var/lib/csi-hostpath-data, type: DirectoryOrCreate}}, {name: dev-dir, hostPath: {path: /dev, type: Directory}}]
----
-apiVersion: apps/v1
-kind: Deployment
-metadata: {name: cryptbridge-controller, namespace: $DRIVER_NS}
-spec:
-  replicas: 1
-  strategy: {type: Recreate}
-  selector: {matchLabels: {app: cryptbridge-controller}}
-  template:
-    metadata: {labels: {app: cryptbridge-controller}}
-    spec:
-      serviceAccountName: cryptbridge-controller
-      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
-      containers:
-        - {name: driver, image: $CRYPTBRIDGE_IMAGE, imagePullPolicy: IfNotPresent, args: [controller, --driver=$CB_DRIVER, --namespace=$DRIVER_NS, --image=$CRYPTBRIDGE_IMAGE, --root=/var/lib/cryptbridge, --kubelet=/var/lib/kubelet, --helper-cpu=50m, --helper-memory=64Mi], securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}, volumeMounts: [{name: socket, mountPath: /csi}]}
-        - {name: provisioner, image: $PROVISIONER_IMAGE, imagePullPolicy: IfNotPresent, args: [--csi-address=/csi/csi.sock, --leader-election, --timeout=120s, --extra-create-metadata], volumeMounts: [{name: socket, mountPath: /csi}]}
-        - {name: attacher, image: $ATTACHER_IMAGE, imagePullPolicy: IfNotPresent, args: [--csi-address=/csi/csi.sock, --leader-election, --timeout=120s], volumeMounts: [{name: socket, mountPath: /csi}]}
-      volumes: [{name: socket, emptyDir: {}}]
----
-apiVersion: apps/v1
-kind: DaemonSet
-metadata: {name: cryptbridge-node, namespace: $DRIVER_NS}
-spec:
-  selector: {matchLabels: {app: cryptbridge-node}}
-  template:
-    metadata: {labels: {app: cryptbridge-node}}
-    spec:
-      serviceAccountName: cryptbridge-node
-      hostIPC: true
-      containers:
-        - {name: driver, image: $CRYPTBRIDGE_IMAGE, imagePullPolicy: IfNotPresent, args: [node, --driver=$CB_DRIVER, --namespace=$DRIVER_NS, --root=/var/lib/cryptbridge, --kubelet=/var/lib/kubelet], env: [{name: NODE_NAME, valueFrom: {fieldRef: {fieldPath: spec.nodeName}}}], securityContext: {privileged: true}, volumeMounts: [{name: socket, mountPath: /csi}, {name: kubelet, mountPath: /var/lib/kubelet, mountPropagation: Bidirectional}, {name: state, mountPath: /var/lib/cryptbridge, mountPropagation: Bidirectional}, {name: dev, mountPath: /dev}, {name: sys, mountPath: /sys, readOnly: true}, {name: udev, mountPath: /run/udev}]}
-        - {name: registrar, image: $REGISTRAR_IMAGE, imagePullPolicy: IfNotPresent, args: [--csi-address=/csi/csi.sock, --kubelet-registration-path=/var/lib/kubelet/plugins/$CB_DRIVER/csi.sock], volumeMounts: [{name: socket, mountPath: /csi}, {name: registration, mountPath: /registration}]}
-      volumes: [{name: socket, hostPath: {path: /var/lib/kubelet/plugins/$CB_DRIVER, type: DirectoryOrCreate}}, {name: registration, hostPath: {path: /var/lib/kubelet/plugins_registry, type: DirectoryOrCreate}}, {name: kubelet, hostPath: {path: /var/lib/kubelet, type: Directory}}, {name: state, hostPath: {path: /var/lib/cryptbridge, type: DirectoryOrCreate}}, {name: dev, hostPath: {path: /dev, type: Directory}}, {name: sys, hostPath: {path: /sys, type: Directory}}, {name: udev, hostPath: {path: /run/udev, type: DirectoryOrCreate}}]
 """)
+
+
+def render_chart(image: str) -> str:
+    repository, _, tag = image.rpartition(":")
+    require(bool(repository) and "/" not in tag, "--image must be <repository>:<tag>")
+    values = {
+        "image": {"repository": repository, "tag": tag, "digest": ""},
+        "helper": {"cpu": "50m"},
+        "storageClass": {
+            "enabled": True, "name": "tre-luks", "baseStorageClass": "csi-hostpath-block", "reclaimPolicy": "Delete",
+            "secretName": SECRET_NAME, "secretNamespace": KEY_NS,
+        },
+    }
+    res = subprocess.run(
+        ["helm", "template", "cryptbridge", str(CHART), "--namespace", DRIVER_NS, "--include-crds", "--values", "-"],
+        input=json.dumps(values), text=True, capture_output=True, timeout=60, check=False,
+    )
+    require(res.returncode == 0, f"helm template failed: {res.stderr[-600:]}")
+    return res.stdout
 
 
 def require(cond: bool, msg: str) -> None:
@@ -280,9 +189,31 @@ def wait_until(label: str, fn, timeout: int = 240, interval: float = 2.0):
     raise TimeoutError(f"timed out waiting for {label} (last={last})")
 
 
-def apply_yaml(container: str, docs, *, redact: bool = False) -> None:
+def apply_yaml(container: str, docs, *, namespace: str | None = None, redact: bool = False) -> None:
     text = docs if isinstance(docs, str) else yaml.safe_dump_all(docs)
-    k3s_exec(container, "kubectl", "apply", "-f", "-", stdin=text, redact=redact)
+    k3s_exec(container, "kubectl", *(["-n", namespace] if namespace else []), "apply", "-f", "-", stdin=text, redact=redact)
+
+
+def patch_record(container: str, cb_id: str, status: dict, check: bool = True):
+    return k3s_exec(
+        container, "kubectl", "-n", DRIVER_NS, "patch", "cryptvolume", cb_id, "--subresource=status",
+        "--type=merge", "-p", json.dumps({"status": status}), check=check,
+    )
+
+
+def dispose(container: str, cb_id: str, backing_pv: str) -> None:
+    """Dispose of a retained volume as images/cryptbridge-csi/README.md says."""
+    kubectl = ("kubectl", "-n", DRIVER_NS)
+    k3s_exec(container, *kubectl, "patch", "pv", backing_pv, "--type=merge", "-p", '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}')
+    confirm_and_delete(container, "pvc", cb_id)
+    k3s_exec(container, *kubectl, "patch", "cryptvolume", cb_id, "--type=merge", "-p", '{"metadata":{"finalizers":null}}')
+    k3s_exec(container, *kubectl, "delete", "cryptvolume", cb_id)
+
+
+def confirm_and_delete(container: str, kind: str, name: str) -> None:
+    uid = get_json(container, "-n", DRIVER_NS, kind, name)["metadata"]["uid"]
+    k3s_exec(container, "kubectl", "-n", DRIVER_NS, "annotate", kind, name, f"{CB_DRIVER}/allow-delete={uid}")
+    k3s_exec(container, "kubectl", "-n", DRIVER_NS, "delete", kind, name, "--wait=true", "--timeout=90s")
 
 
 def get_json(container: str, *args: str) -> dict:
@@ -466,9 +397,17 @@ def manual_cryptsetup_recovery(backing_file: pathlib.Path, passphrase: str, expe
     require(res.stdout.strip() == expected_marker, "manual cryptsetup recovery marker mismatch")
 
 
-def run_proof(local_image: str | None = None) -> int:
+def claim_doc(name: str) -> dict:
+    return {
+        "apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": name, "namespace": WORKLOAD_NS},
+        "spec": {"accessModes": ["ReadWriteOnce"], "storageClassName": "tre-luks", "resources": {"requests": {"storage": "64Mi"}}},
+    }
+
+
+def run_proof(image: str) -> int:
     global CRYPTBRIDGE_IMAGE
-    CRYPTBRIDGE_IMAGE = local_image or CRYPTBRIDGE_IMAGE
+    CRYPTBRIDGE_IMAGE = image
+    chart = render_chart(image)
     tmpdir = os.environ.get("TMPDIR")
     require(bool(tmpdir) and tmpdir != "/tmp", "TMPDIR must be set to a non-/tmp directory")
     require(pathlib.Path("/sys/module/dm_crypt").is_dir(), "/sys/module/dm_crypt not loaded; refusing plaintext fallback")
@@ -478,7 +417,7 @@ def run_proof(local_image: str | None = None) -> int:
     passphrase = base64.b64encode(secrets.token_bytes(32)).decode()
     wrong_passphrase = base64.b64encode(secrets.token_bytes(32)).decode()
     marker = f"TRE-CRYPTBRIDGE-PROOF-{secrets.token_hex(16)}"
-    print(f"info CryptBridge {f'local image={local_image}' if local_image else f'commit={CRYPTBRIDGE_COMMIT}'} (hostpath loop block; Cinder/Magnum/expansion NOT tested)")
+    print(f"info CryptBridge image={image}, chart={CHART.name} from the source tree (hostpath loop block; Cinder/Magnum/expansion NOT tested)")
     print(f"info passphrase: base64 random 32-byte key (len={len(passphrase)}); marker len={len(marker)}")
 
     base_loops, base_dms = host_device_inventory(run_id, "before")
@@ -486,7 +425,6 @@ def run_proof(local_image: str | None = None) -> int:
         BACKING_NS=BACKING_NS, HP_DRIVER=HP_DRIVER, HOSTPATH_IMAGE=HOSTPATH_IMAGE,
         REGISTRAR_IMAGE=REGISTRAR_IMAGE, PROVISIONER_IMAGE=PROVISIONER_IMAGE, ATTACHER_IMAGE=ATTACHER_IMAGE,
         DRIVER_NS=DRIVER_NS, KEY_NS=KEY_NS, WORKLOAD_NS=WORKLOAD_NS,
-        CB_DRIVER=CB_DRIVER, SECRET_NAME=SECRET_NAME, CRYPTBRIDGE_IMAGE=CRYPTBRIDGE_IMAGE,
     )
 
     with tempfile.TemporaryDirectory(prefix=f"tre-cb-proof-{run_id}-", dir=tmpdir) as tmp:
@@ -521,16 +459,16 @@ def run_proof(local_image: str | None = None) -> int:
                     k3s_api_ready = True
                     k3s_exec(container, "sh", "-ec", "mount --make-rshared /var/lib/kubelet 2>/dev/null || true")
                     wait_until("k3s Ready", lambda: any(c["type"] == "Ready" and c["status"] == "True" for n in get_json(container, "nodes").get("items", []) for c in n.get("status", {}).get("conditions", [])), timeout=120)
-                    if local_image:
-                        load_local_image(container, local_image)
+                    load_local_image(container, image)
                     apply_yaml(container, manifests)
+                    apply_yaml(container, chart, namespace=DRIVER_NS)
                     apply_yaml(container, [secret_doc(passphrase)], redact=True)
                     k3s_exec(container, "kubectl", "-n", BACKING_NS, "rollout", "status", "ds/csi-hostpathplugin", "--timeout=180s", timeout=190)
                     k3s_exec(container, "kubectl", "-n", DRIVER_NS, "rollout", "status", "deploy/cryptbridge-controller", "--timeout=180s", timeout=190)
                     k3s_exec(container, "kubectl", "-n", DRIVER_NS, "rollout", "status", "ds/cryptbridge-node", "--timeout=180s", timeout=190)
                     wait_until("CSI drivers registered", lambda: {d.get("name") for i in get_json(container, "csinodes").get("items", []) for d in i.get("spec", {}).get("drivers") or []} >= {HP_DRIVER, CB_DRIVER}, timeout=90)
 
-                    apply_yaml(container, [{"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": PVC_NAME, "namespace": WORKLOAD_NS}, "spec": {"accessModes": ["ReadWriteOnce"], "storageClassName": "tre-luks", "resources": {"requests": {"storage": "64Mi"}}}}])
+                    apply_yaml(container, [claim_doc(PVC_NAME)])
                     wait_until("PVC Bound", lambda: get_json(container, "-n", WORKLOAD_NS, "pvc", PVC_NAME).get("status", {}).get("phase") == "Bound", timeout=180)
                     outer_pv_name = get_json(container, "-n", WORKLOAD_NS, "pvc", PVC_NAME)["spec"]["volumeName"]
                     outer_pv = get_json(container, "pv", outer_pv_name)
@@ -624,6 +562,29 @@ def run_proof(local_image: str | None = None) -> int:
                     wait_detached(container, cb_id, outer_pv_name, backing_pv_name, node_pod)
                     print("ok   restored right passphrase mounted volume and read exact marker back")
 
+                    # 8. The helper pod is protected, and its loss stops all I/O.
+                    apply_yaml(container, [restricted_pod("helper-loss", "sleep 300")])
+                    wait_until("helper-loss Ready", lambda: any(c["type"] == "Ready" and c["status"] == "True" for c in get_json(container, "-n", WORKLOAD_NS, "pod", "helper-loss").get("status", {}).get("conditions", [])), timeout=180)
+                    helper = get_json(container, "-n", DRIVER_NS, "pods", "-l", f"{CB_DRIVER}/volume={cb_id}")["items"][0]["metadata"]["name"]
+                    refused = k3s_exec(container, "kubectl", "-n", DRIVER_NS, "delete", "pod", helper, "--wait=false", check=False)
+                    require(refused.returncode != 0 and "keeps an encrypted volume attached" in refused.stdout, f"helper deletion was not refused: {refused.stdout[-300:]}")
+
+                    def write() -> bool:
+                        return k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "exec", "helper-loss", "--", "dd", "if=/dev/zero", "of=/data/late", "bs=4k", "count=1", "conv=fsync", check=False).returncode == 0
+
+                    require(write(), "cannot write before the helper is lost")
+                    confirm_and_delete(container, "pod", helper)
+                    wait_until("status.stage=failed", lambda: get_json(container, "-n", DRIVER_NS, "cryptvolume", cb_id)["status"].get("stage") == "failed", timeout=60)
+                    require(not write(), "the volume still accepts writes after its helper is lost")
+                    k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", "helper-loss", "--wait=true", "--timeout=90s")
+                    wait_detached(container, cb_id, outer_pv_name, backing_pv_name, node_pod)
+                    apply_yaml(container, [restricted_pod("reader", "cat /data/marker.txt")])
+                    wait_until("reader after loss Succeeded", lambda: get_json(container, "-n", WORKLOAD_NS, "pod", "reader").get("status", {}).get("phase") == "Succeeded", timeout=180)
+                    require(k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "logs", "reader").stdout.strip() == marker, "marker mismatch after helper loss")
+                    k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", "reader", "--wait=true", "--timeout=90s")
+                    wait_detached(container, cb_id, outer_pv_name, backing_pv_name, node_pod)
+                    print("ok   deleting the active helper pod was refused; a confirmed deletion set status.stage=failed and made writes fail; the next pod read the exact marker")
+
                     # 5. Damaged LUKS2 header refused without reformatting (hashes before/after).
                     recovery_copy = work / "offline-recovery.img"
                     recovery_copy.write_bytes(backing_file.read_bytes())
@@ -642,31 +603,53 @@ def run_proof(local_image: str | None = None) -> int:
                     require(hashlib.sha256(damaged_after).hexdigest() == before_full and hashlib.sha256(damaged_after[LUKS_HEADER_BYTES:]).hexdigest() == before_payload, "damaged file or payload changed")
                     print("ok   damaged LUKS2 header refused without reformatting (Pod-UID FailedMount; sampled Pending; status.init=ready; full-file and payload [16MiB:] SHA-256 identical before/after)")
 
-                    # 7. The same disk with an older record that says it was never initialized.
-                    if local_image:
-                        k3s_exec(container, "kubectl", "-n", DRIVER_NS, "patch", "cryptvolume", cb_id, "--type=merge", "-p", '{"status":{"init":null,"fsInit":null}}')
-                        apply_yaml(container, [restricted_pod("restored-record", "cat /data/marker.txt")])
-                        restored_uid = get_json(container, "-n", WORKLOAD_NS, "pod", "restored-record")["metadata"]["uid"]
-                        wait_until("restored record refusal", lambda: find_pod_event(container, restored_uid, "FailedMount", "backing device is not empty") is not None, timeout=120)
-                        assert_pod_pending(get_json(container, "-n", WORKLOAD_NS, "pod", "restored-record"), "restored-record")
-                        restored_status = get_json(container, "-n", DRIVER_NS, "cryptvolume", cb_id)["status"]
-                        require(not restored_status.get("init") and not restored_status.get("fsInit"), "refusal changed status.init or status.fsInit")
-                        k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", "restored-record", "--force", "--grace-period=0")
+                    # 7. A restored control plane: other fields than the API server would accept.
+                    rollback = patch_record(container, cb_id, {"init": None, "fsInit": None}, check=False)
+                    require(rollback.returncode != 0 and "cannot go back" in rollback.stdout, f"the API server accepted a rollback of status.init: {rollback.stdout[-300:]}")
+                    rules = "/spec/versions/0/schema/openAPIV3Schema/properties/status/x-kubernetes-validations"
+                    k3s_exec(container, "kubectl", "patch", "crd", f"cryptvolumes.{CB_DRIVER}", "--type=json", "-p", json.dumps([{"op": "remove", "path": rules}]))
+                    for name, status, message in (
+                        ("other-disk", {"handle": "00000000-0000-0000-0000-000000000000"}, "not the recorded backing volume"),
+                        ("restored-record", {"handle": backing_handle, "init": None, "fsInit": None}, "backing device is not empty"),
+                    ):
+                        wait_until("CRD without rules", lambda: patch_record(container, cb_id, status, check=False).returncode == 0, timeout=30)
+                        apply_yaml(container, [restricted_pod(name, "cat /data/marker.txt")])
+                        uid = get_json(container, "-n", WORKLOAD_NS, "pod", name)["metadata"]["uid"]
+                        wait_until(f"{name} refusal", lambda: find_pod_event(container, uid, "FailedMount", message) is not None, timeout=120)
+                        assert_pod_pending(get_json(container, "-n", WORKLOAD_NS, "pod", name), name)
+                        k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", name, "--force", "--grace-period=0")
                         wait_detached(container, cb_id, outer_pv_name, backing_pv_name, node_pod)
-                        require(hashlib.sha256(backing_file.read_bytes()).hexdigest() == before_full, "disk changed under a restored record")
-                        print("ok   cleared status.init/fsInit over the damaged disk refused without formatting (Pod-UID FailedMount 'backing device is not empty'; sampled Pending; fields still empty; full-file SHA-256 identical)")
+                    after = get_json(container, "-n", DRIVER_NS, "cryptvolume", cb_id)["status"]
+                    require(not after.get("init") and not after.get("fsInit"), "refusal changed status.init or status.fsInit")
+                    require(hashlib.sha256(backing_file.read_bytes()).hexdigest() == before_full, "disk changed under a restored record")
+                    apply_yaml(container, chart, namespace=DRIVER_NS)
+                    print("ok   the API server refused a rollback of status.init; with its rules removed, a record of another disk ('not the recorded backing volume') and one without init/fsInit ('backing device is not empty') were refused (full-file SHA-256 identical)")
 
-                    # Delete fixture PVC so hostpathplugin detaches its loop inside k3s before container removal.
+                    # 9. A backing volume with Retain outlives its claim; one with Delete does not.
+                    k3s_exec(container, "kubectl", "patch", "pv", backing_pv_name, "--type=merge", "-p", '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}')
                     k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pvc", PVC_NAME, "--wait=true", "--timeout=90s")
-                    wait_until("backing PV deleted", lambda: resource_absent(container, "pv", backing_pv_name), timeout=120)
+                    wait_until("outer PV deleted", lambda: resource_absent(container, "pv", outer_pv_name), timeout=120)
+                    time.sleep(12)  # Two rounds of the controller's reconciliation.
+                    kept = get_json(container, "-n", DRIVER_NS, "pvc", cb_id)
+                    require(kept["status"]["phase"] == "Bound" and not kept["metadata"].get("deletionTimestamp"), "retained backing PVC is not Bound")
+                    require(get_json(container, "pv", backing_pv_name)["status"]["phase"] == "Bound", "retained backing PV is not Bound")
+                    require(not get_json(container, "-n", DRIVER_NS, "cryptvolume", cb_id)["spec"].get("deleting"), "retained record is marked for deletion")
+                    require(hashlib.sha256(backing_file.read_bytes()).hexdigest() == before_full, "retained disk changed")
+                    dispose(container, cb_id, backing_pv_name)
+                    wait_until("backing PV disposed", lambda: resource_absent(container, "pv", backing_pv_name), timeout=120)
                     wait_until("backing file absent (lstat)", lambda: path_absent(backing_file), timeout=30)
+                    apply_yaml(container, [claim_doc("tre-proof-delete")])
+                    wait_until("second PVC Bound", lambda: get_json(container, "-n", WORKLOAD_NS, "pvc", "tre-proof-delete").get("status", {}).get("phase") == "Bound", timeout=180)
+                    k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pvc", "tre-proof-delete", "--wait=true", "--timeout=90s")
+                    wait_until("volume with Delete gone", lambda: get_json(container, "pv")["items"] == [] and get_json(container, "-n", DRIVER_NS, "cryptvolumes,pvc")["items"] == [], timeout=120)
+                    print("ok   with Retain, deleting the claim kept backing PV, PVC, record and disk (SHA-256 identical) until the documented disposal; with Delete, the driver removed all of them")
                 except BaseException as err:
                     main_err = err
             finally:
                 if k3s_cid and k3s_api_ready:
                     for label, cmd in (
                         ("pod cleanup", ("kubectl", "-n", WORKLOAD_NS, "delete", "pods", "--all", "--wait=true", "--timeout=60s")),
-                        ("pvc cleanup", ("kubectl", "-n", WORKLOAD_NS, "delete", "pvc", PVC_NAME, "--ignore-not-found", "--wait=true", "--timeout=60s")),
+                        ("pvc cleanup", ("kubectl", "-n", WORKLOAD_NS, "delete", "pvc", "--all", "--wait=true", "--timeout=60s")),
                     ):
                         try:
                             k3s_exec(k3s_cid, *cmd, check=True)
@@ -674,6 +657,8 @@ def run_proof(local_image: str | None = None) -> int:
                             cleanup_errors.append(f"{label}: {err}")
                     if backing_pv_name:
                         try:
+                            if main_err is not None and not resource_absent(k3s_cid, "-n", DRIVER_NS, "pvc", cb_id):
+                                dispose(k3s_cid, cb_id, backing_pv_name)
                             wait_until("backing PV cleanup", lambda: resource_absent(k3s_cid, "pv", backing_pv_name), timeout=90)
                         except BaseException as err:
                             cleanup_errors.append(f"backing PV cleanup: {err}")
@@ -714,5 +699,5 @@ def run_proof(local_image: str | None = None) -> int:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Live proof of CryptBridge CSI encryption in disposable k3s.")
-    parser.add_argument("--image", help="local Docker image to test instead of the published upstream image")
+    parser.add_argument("--image", required=True, help="local Docker image built from images/cryptbridge-csi/src, as <repository>:<tag>")
     raise SystemExit(run_proof(parser.parse_args().image))

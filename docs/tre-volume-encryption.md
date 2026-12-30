@@ -79,15 +79,16 @@ audit logs, workspaces, hub SQLite, or airlock backups).
 ## Source and image
 
 The source is in this repository, in `images/cryptbridge-csi/src/`: the upstream
-tree at the audited commit with patches 1 and 2 and the driver part of patch 6
+tree at the audited commit with patches 1 to 5 and the driver part of patch 6
 below. For patch 2 the driver checks the disk instead of using a restore gate or
-an epoch; the README states the design and what it does not catch.
+an epoch. The README states the design of each patch and what it leaves open.
 `images/cryptbridge-csi/verify_upstream.py` compares it with that commit on
 GitHub and fails on a difference that `images/cryptbridge-csi/DEVIATIONS` does
 not list. `.github/workflows/cryptbridge-csi-image.yml` tests the source, builds
 the image, and on `main` publishes it with a signed provenance attestation.
 [The README beside the source](../images/cryptbridge-csi/README.md) has the
-commands. The image must not be deployed before all patches below are in.
+commands. The image must not be deployed before it has passed the
+[required tests on Magnum and Cinder](#required-tests-on-magnum-and-cinder).
 
 ## What must change in the driver before use
 
@@ -414,14 +415,11 @@ must be rehearsed end-to-end on a disposable copy first):
 
 `charts/tre/tests/verify_volume_encryption.py` runs a real `dm-crypt` / LUKS2
 proof inside a disposable single-container k3s cluster (`rancher/k3s:v1.37.4-k3s1`)
-in Docker layered over loop-backed `hostpath.csi.k8s.io` block volumes, using
-the published CryptBridge image referenced by commit
-`c0b3e12c2359f05d762b8b294258a3405a2f235e` (`dev-774bd11@sha256:32cb0dbc...`,
-tag absent from published git history) and a hand-written subset of its Helm
-chart (omitting controller/node selectors, tolerations, driver probes, resource
-limits, and the CRD `keep` annotation, setting helper CPU to `50m`, and using
-`Delete` reclaim on this throwaway fixture). It requires a privileged Docker
-container, loaded kernel `dm_crypt`, and a host where no other proof runs at
+in Docker layered over loop-backed `hostpath.csi.k8s.io` block volumes. It takes a
+local build of `images/cryptbridge-csi/src` with `--image` and installs the Helm
+chart of the same source tree with its defaults, except for the image, a helper
+CPU of `50m`, and a `tre-luks` class with `Delete` reclaim. It requires `helm`, a
+privileged Docker container, loaded kernel `dm_crypt`, and a host where no other proof runs at
 the same time; it has no plaintext fallback and is not wired into CI. Every
 image named in the script (including k3s's `--pause-image` flag) is pinned by
 `@sha256:` digest in source, with unused k3s add-ons disabled; images are not
@@ -457,9 +455,18 @@ does not execute a resize step).
   `Pending`, `status.init=ready`), and SHA-256 of both the full damaged file
   and its payload area (`[16 MiB:]`) was identical before and after (LUKS
   header check only; filesystem probe disagreement is covered by patch #1).
-- After deleting the throwaway PVC (observing backing PV absence and
+- Deleting the active helper pod as an administrator was refused. After a
+  confirmed deletion, `status.stage` became `failed`, writes in the running pod
+  failed, and the next pod read the exact marker.
+- The API server refused to clear `status.init`. With those CRD rules removed, a
+  record of another disk (`not the recorded backing volume`) and a record without
+  `init` and `fsInit` (`backing device is not empty`) were both refused, and the
+  disk was unchanged.
+- With `Retain` on the backing PV, deleting the claim kept the backing PV, PVC,
+  record and disk. The documented disposal removed them (backing PV absent,
   `FileNotFoundError` from `lstat` on the backing path under an accessible
-  directory) and removing the k3s container, manual offline recovery on an
+  directory). A second volume with `Delete` was removed by the driver.
+- After removing the k3s container, manual offline recovery on an
   intact copy with `losetup`, `cryptsetup open`, and `mount -o ro` (no
   Kubernetes, no CryptBridge) read the exact marker.
 - Teardown removes only containers created by the run (by container ID or
