@@ -34,7 +34,7 @@ mcp_transport = "stdio"
 MOCK_BENCH_SERVER = r"""
 import json, os, sys
 
-mode = sys.argv[1]  # starter | full | minimal_tools | miss | backend_fail | unsafe | fulltext_ok | malformed_neg | malformed_pos | malformed_status_and_tsvector | status_consistency_and_leak | nav_batch_nomatch | nav_batch_contradictory_partial
+mode = sys.argv[1]  # starter | full | minimal_tools | miss | backend_fail | unsafe | fulltext_ok | malformed_neg | malformed_pos | malformed_status_and_tsvector | status_consistency_and_leak | nav_batch_nomatch | nav_batch_contradictory_partial | nav_batch_mixed_ok | nav_batch_mixed_partial | nav_batch_missing_status
 assert not set(os.environ).intersection({"API_KEY", "OPENAI_API_KEY", "PGPASSWORD"})
 print("secret-stderr-marker-do-not-print", file=sys.stderr, flush=True)
 
@@ -278,6 +278,33 @@ for line in sys.stdin:
                     for cid in args.get("concept_ids", [])
                 ]
                 result = {"structuredContent": {"status": "partial", "results": out}}
+            elif mode in {"nav_batch_mixed_ok", "nav_batch_mixed_partial"}:
+                # Mixed ok + no_match items: upstream replies.py emits batch status "ok", never "partial".
+                cids = args.get("concept_ids", [])
+                out = [
+                    {
+                        "status": "ok",
+                        "source_concept_id": cids[0],
+                        "standard_concepts": MAPS_TO.get(cids[0], []),
+                    },
+                    {
+                        "status": "no_match",
+                        "source_concept_id": 999999999,
+                        "standard_concepts": [],
+                    },
+                ]
+                batch_st = "ok" if mode == "nav_batch_mixed_ok" else "partial"
+                result = {"structuredContent": {"status": batch_st, "results": out}}
+            elif mode == "nav_batch_missing_status":
+                out = [
+                    {
+                        "status": "ok",
+                        "source_concept_id": cid,
+                        "standard_concepts": MAPS_TO.get(cid, []),
+                    }
+                    for cid in args.get("concept_ids", [])
+                ]
+                result = {"structuredContent": {"results": out}}
             else:
                 out = [
                     {
@@ -606,6 +633,46 @@ class GroundworkersModeAndBenchmarkTests(unittest.TestCase):
         self.assertEqual(by_id_bad["map-icd10cm-k922-to-standard"]["classification"], "backend_failure")
         self.assertEqual(by_id_bad["map-ndc-celecoxib-to-standard"]["classification"], "backend_failure")
         self.assertEqual(report_bad["summary"]["backend_failures"], 2)
+
+        # (c) Mixed ok + no_match batch: status="ok" succeeds; status="partial" fails as backend_failure.
+        with patch.object(os, "geteuid", return_value=1000):
+            code_mok, report_mok = bench.run_benchmark(
+                self.env,
+                timeout=5,
+                vocab_mode="starter",
+                launcher=self._launcher("nav_batch_mixed_ok"),
+            )
+        self.assertEqual(code_mok, 0, report_mok)
+        by_id_mok = {r["id"]: r for r in report_mok["results"]}
+        self.assertEqual(by_id_mok["map-icd10cm-k922-to-standard"]["classification"], "passed_hit")
+        self.assertEqual(by_id_mok["map-ndc-celecoxib-to-standard"]["classification"], "passed_hit")
+
+        with patch.object(os, "geteuid", return_value=1000):
+            code_mpart, report_mpart = bench.run_benchmark(
+                self.env,
+                timeout=5,
+                vocab_mode="starter",
+                launcher=self._launcher("nav_batch_mixed_partial"),
+            )
+        self.assertEqual(code_mpart, 1, report_mpart)
+        by_id_mpart = {r["id"]: r for r in report_mpart["results"]}
+        self.assertEqual(by_id_mpart["map-icd10cm-k922-to-standard"]["classification"], "backend_failure")
+        self.assertEqual(by_id_mpart["map-ndc-celecoxib-to-standard"]["classification"], "backend_failure")
+        self.assertEqual(report_mpart["summary"]["backend_failures"], 2)
+
+        # (d) Missing required batch "status" -> backend_failure (exit 1).
+        with patch.object(os, "geteuid", return_value=1000):
+            code_miss_st, report_miss_st = bench.run_benchmark(
+                self.env,
+                timeout=5,
+                vocab_mode="starter",
+                launcher=self._launcher("nav_batch_missing_status"),
+            )
+        self.assertEqual(code_miss_st, 1, report_miss_st)
+        by_id_ms = {r["id"]: r for r in report_miss_st["results"]}
+        self.assertEqual(by_id_ms["map-icd10cm-k922-to-standard"]["classification"], "backend_failure")
+        self.assertEqual(by_id_ms["map-ndc-celecoxib-to-standard"]["classification"], "backend_failure")
+        self.assertEqual(report_miss_st["summary"]["backend_failures"], 2)
 
     def test_benchmark_distinguishes_retrieval_misses_from_backend_failures(self):
         with patch.object(os, "geteuid", return_value=1000):

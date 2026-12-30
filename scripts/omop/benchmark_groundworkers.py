@@ -153,7 +153,7 @@ _TOOL_ALLOWED_STATUSES: dict[str, frozenset[str]] = {
     "concept_search_fulltext": frozenset({"ok", "no_match"}),
     "concept_ground": frozenset({"ok", "no_match", "ambiguous"}),
     "concept_candidate_bundle": frozenset({"ok", "no_match"}),
-    "concept_navigate_to_standard": frozenset({"ok", "no_match", "partial"}),
+    "concept_navigate_to_standard": frozenset({"ok", "no_match"}),
 }
 _NAVIGATE_ITEM_ALLOWED_STATUSES = frozenset({"ok", "no_match"})
 _DEFAULT_ALLOWED_STATUSES = frozenset({"ok", "no_match"})
@@ -256,25 +256,14 @@ def _validate_and_extract(
                     None,
                     "concept_navigate_to_standard item reported ok with empty standard_concepts",
                 )
-        batch_status = payload.get("status")
-        if batch_status is not None:
-            if not item_statuses or item_statuses == {"no_match"}:
-                if batch_status != "no_match":
-                    return (
-                        None,
-                        "concept_navigate_to_standard batch status contradicts all-unmatched items.",
-                    )
-            elif item_statuses == {"ok"}:
-                if batch_status != "ok":
-                    return (
-                        None,
-                        "concept_navigate_to_standard batch status contradicts all-ok items.",
-                    )
-            elif batch_status not in {"ok", "partial"}:
-                return (
-                    None,
-                    "concept_navigate_to_standard batch status contradicts mixed item outcomes.",
-                )
+        if "status" not in payload:
+            return None, "concept_navigate_to_standard payload missing required 'status'."
+        expected_batch_status = "ok" if "ok" in item_statuses else "no_match"
+        if payload["status"] != expected_batch_status:
+            return (
+                None,
+                "concept_navigate_to_standard batch status contradicts item outcomes.",
+            )
         return ids, None
 
     if tool == "concept_candidate_bundle":
