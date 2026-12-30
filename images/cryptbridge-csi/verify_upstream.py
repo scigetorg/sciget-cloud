@@ -33,6 +33,8 @@ DEVIATIONS = HERE / "DEVIATIONS"
 # Path relative to the tree -> (git file mode, git blob ID).
 Tree = dict[str, tuple[str, str]]
 
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
 
 def git(repo: Path | str, *args: str, isolated: bool = False) -> str:
     """Run git in a directory. Isolated, it also ignores the caller's settings."""
@@ -46,20 +48,26 @@ def git(repo: Path | str, *args: str, isolated: bool = False) -> str:
 
 
 def git_tree(repo: Path | str, treeish: str) -> Tree:
-    """List every entry of a git tree. A submodule is an entry of mode 160000."""
+    """List every entry of a git tree but the directories that hold something.
+
+    A submodule is an entry of mode 160000. An empty directory, which only a
+    hand-made tree can hold, is one of mode 040000. No checkout has either on
+    disk, so neither can pass, declared or not.
+    """
     tree: Tree = {}
-    for entry in git(repo, "ls-tree", "-r", "-z", "--full-tree", treeish).split("\0")[:-1]:
+    for entry in git(repo, "ls-tree", "-r", "-t", "-z", "--full-tree", treeish).split("\0")[:-1]:
         meta, path = entry.split("\t", 1)
-        mode, _kind, blob = meta.split()
-        tree[path] = (mode, blob)
+        mode, kind, object_id = meta.split()
+        if kind != "tree" or object_id == EMPTY_TREE:
+            tree[path] = (mode, object_id)
     return tree
 
 
-def committed_tree(root: Path) -> Tree | None:
-    """The directory as committed at HEAD, or None if HEAD has no directory there."""
+def committed_tree(root: Path) -> tuple[str, Tree] | None:
+    """Tree ID and files at HEAD, or None if HEAD has no directory there."""
     entry = git(root.parent, "ls-tree", "-z", "HEAD", "--", root.name)
     mode, _kind, tree_id = entry.split("\t")[0].split() if entry else ("", "", "")
-    return git_tree(root.parent, tree_id) if mode == "040000" else None
+    return (tree_id, git_tree(root.parent, tree_id)) if mode == "040000" else None
 
 
 def local_tree(root: Path) -> Tree:
@@ -78,13 +86,13 @@ def local_tree(root: Path) -> Tree:
     return tree
 
 
-def upstream_tree(url: str, commit: str) -> Tree:
-    """Fetch one commit into a throwaway repository and list its files."""
+def upstream_tree(url: str, commit: str) -> tuple[str, Tree]:
+    """Tree ID and files of one commit, fetched into a throwaway repository."""
     with tempfile.TemporaryDirectory(prefix="cryptbridge-upstream.") as repo:
         git(repo, "init", "--quiet", "--bare", isolated=True)
         # The caller's git settings could redirect the URL.
         git(repo, "fetch", "--quiet", "--depth=1", url, commit, isolated=True)
-        return git_tree(repo, commit)
+        return git(repo, "rev-parse", f"{commit}^{{tree}}").strip(), git_tree(repo, commit)
 
 
 def read_deviations(text: str) -> set[str]:
@@ -127,19 +135,23 @@ def checkout_problems(committed: Tree, disk: Tree) -> list[str]:
 
 
 def main() -> int:
-    committed = committed_tree(SOURCE)
-    if committed is None:
+    source = committed_tree(SOURCE)
+    if source is None:
         print(f"not a directory in the commit: {SOURCE.name}")
         return 1
     if SOURCE.is_symlink() or not SOURCE.is_dir():
         print(f"not a directory on disk: {SOURCE.name}")
         return 1
+    committed_id, committed = source
     declared = read_deviations(DEVIATIONS.read_text())
-    upstream = upstream_tree(UPSTREAM_URL, UPSTREAM_COMMIT)
+    upstream_id, upstream = upstream_tree(UPSTREAM_URL, UPSTREAM_COMMIT)
     if not upstream:
         print("ERROR: the upstream commit lists no files", file=sys.stderr)
         return 1
     found = problems(upstream, committed, declared) + checkout_problems(committed, local_tree(SOURCE))
+    # The lists above explain a difference. The tree ID also covers what they miss.
+    if not declared and not found and committed_id != upstream_id:
+        found.append(f"tree ID differs: {committed_id}, upstream {upstream_id}")
     for line in found:
         print(line)
     if found:
