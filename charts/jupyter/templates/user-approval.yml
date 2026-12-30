@@ -20,6 +20,8 @@ data:
 {{ .Files.Get "files/openmetadata_oauth.py" | indent 4 }}
   omop_oauth.py: |
 {{ .Files.Get "files/omop_oauth.py" | indent 4 }}
+  teaching_cohorts.py: |
+{{ .Files.Get "files/teaching_cohorts.py" | indent 4 }}
   dual_auth.py: |
 {{ .Files.Get "files/dual_auth.py" | indent 4 }}
   branding.py: |

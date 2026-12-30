@@ -73,6 +73,12 @@ omopOAuth:
   roleName: user
   roleGroups: []
 
+teachingCohorts:
+  enabled: false
+  cohorts: []
+  reconcileIntervalSeconds: 300
+  stopServersOnRevocation: true
+
 omopCdmAccess:
   enabled: false
   namespace: omop
@@ -177,6 +183,14 @@ jupyterhub:
     # Kept in sync with sha256(files/omop_oauth.py)[:12] (verified by unit
     # tests) so edits to omop_oauth.py update the Hub Secret and roll the Hub.
     omopOAuthModuleSha256: "3ed5c25e9989"
+    # Kept in sync with sha256(files/teaching_cohorts.py)[:12] (verified by unit
+    # tests) so edits to teaching_cohorts.py update the Hub Secret and roll the Hub.
+    teachingCohortsModuleSha256: "71582ec25baf"
+    teachingCohorts:
+      enabled: false
+      cohorts: []
+      reconcileIntervalSeconds: 300
+      stopServersOnRevocation: true
     # Kept in sync with sha256(files/dual_auth.py)[:12] (verified by unit
     # tests) so edits to dual_auth.py update the Hub Secret and roll the Hub.
     dualAuthModuleSha256: "9259a4634fb0"
@@ -1262,6 +1276,14 @@ jupyterhub:
 
         _install_omop_oauth(c, get_config)
         _install_omop_oauth(c, get_config, "data2evidence")
+      teaching-cohorts: |
+        import sys
+
+        if "/opt/neurocloud" not in sys.path:
+            sys.path.insert(0, "/opt/neurocloud")
+        from teaching_cohorts import install as _install_teaching_cohorts
+
+        _install_teaching_cohorts(c, get_config)
       omop-mounts: |
         # Attach optional OMOP VRE read-only PVCs, scoped CDM PGPASSFILE + pod
         # labels, and Phase 1 download-UI ConfigMap by chaining onto
@@ -2163,7 +2185,7 @@ jupyterhub:
     config:
       # Preserve persistent homes when a Hub account is deleted.
       KubeSpawner: { delete_pvc: false }
-      JupyterHub: { authenticator_class: github }
+      JupyterHub: { authenticator_class: github, admin_access: false }
       # Fail closed by default; enable allow_all only via userApproval or explicit cluster override.
       Authenticator: { allow_all: false, allow_existing_users: true, auto_login: false }
     loadRoles:

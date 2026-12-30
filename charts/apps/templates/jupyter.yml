@@ -302,12 +302,55 @@
 {{- if and $egressLockdownEnabled $omopEnabled (not $offlineCatalogEnabled) (not $allowOnlineCatalog) -}}
 {{- fail "jupyter.egressLockdown.enabled=true with omop.enabled=true requires jupyter.offlineScigetCatalog.enabled=true (otherwise singleuser pods cannot reach the online sciget catalog; set jupyter.egressLockdown.allowOnlineCatalog=true only if an internal mirror serves it)" -}}
 {{- end -}}
+{{- if and (hasKey . "teachingCohorts") (hasKey $jupyterCfg "teachingCohorts") -}}
+{{- fail "Set teachingCohorts at top-level or under jupyter.teachingCohorts, not both" -}}
+{{- end -}}
+{{- $teachingCohorts := default (default (dict) (get $jupyterCfg "teachingCohorts")) .teachingCohorts -}}
+{{- if not (kindIs "map" $teachingCohorts) -}}
+{{- fail "teachingCohorts must be a mapping" -}}
+{{- end -}}
+{{- $teachingCohortsEnabled := false -}}
+{{- if hasKey $teachingCohorts "enabled" -}}
+{{- if not (kindIs "bool" $teachingCohorts.enabled) -}}
+{{- fail "teachingCohorts.enabled must be a boolean" -}}
+{{- end -}}
+{{- $teachingCohortsEnabled = $teachingCohorts.enabled -}}
+{{- end -}}
+{{- if $teachingCohortsEnabled -}}
+{{- $tcList := get $teachingCohorts "cohorts" | default list -}}
+{{- if not (kindIs "slice" $tcList) -}}
+{{- fail "teachingCohorts.cohorts must be a list" -}}
+{{- end -}}
+{{- $tcSeen := dict -}}
+{{- range $idx, $cohort := $tcList -}}
+{{- if not (kindIs "map" $cohort) -}}
+{{- fail (printf "teachingCohorts.cohorts[%d] must be a mapping" $idx) -}}
+{{- end -}}
+{{- $cname := toString (default "" (get $cohort "name")) -}}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9-]{0,47}$" $cname) -}}
+{{- fail (printf "teachingCohorts.cohorts[%d].name %q must be a lowercase slug (^[a-z0-9][a-z0-9-]{0,47}$)" $idx $cname) -}}
+{{- end -}}
+{{- if hasKey $tcSeen $cname -}}
+{{- fail (printf "duplicate teachingCohorts cohort name %q" $cname) -}}
+{{- end -}}
+{{- $_ := set $tcSeen $cname true -}}
+{{- if and (hasKey $cohort "allowAdminServers") (not (kindIs "bool" (get $cohort "allowAdminServers"))) -}}
+{{- fail (printf "teachingCohorts[%q].allowAdminServers must be a boolean" $cname) -}}
+{{- end -}}
+{{- $exp := trim (toString (default "" (get $cohort "expiresAt"))) -}}
+{{- if and $exp (not (regexMatch "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$" $exp)) -}}
+{{- fail (printf "teachingCohorts[%q].expiresAt %q must be an ISO-8601 UTC timestamp with timezone" $cname $exp) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 values: |
   domain: {{ $globalDomain }}
   email: {{ .email }}
   cni: {{ $cni | quote }}
   userApproval:
-{{ omit $approval "adminEmail" "smtpPassword" "tokenSecret" | toYaml | nindent 4 }}
+    {{- with (omit $approval "adminEmail" "smtpPassword" "tokenSecret") }}
+{{ . | toYaml | nindent 4 }}
+    {{- end }}
     adminEmail: {{ $approvalAdminEmail | quote }}
     smtpUsername: {{ .email | quote }}
   homeResize: {{ toYaml .homeResize | nindent 4 }}
@@ -444,10 +487,15 @@ values: |
   offlineScigetCatalog:
     {{- toYaml (pick $offlineCatalog "enabled" "existingClaim" "existingConfigMap" "mountPath" "onlyForImages" "catalogs") | nindent 4 }}
   {{- end }}
+  {{- if $teachingCohortsEnabled }}
+  teachingCohorts: {{ toYaml $teachingCohorts | nindent 4 }}
+  {{- end }}
   jupyterhub:
     custom:
       userApproval:
-{{ omit $approval "adminEmail" "smtpPassword" "tokenSecret" | toYaml | nindent 8 }}
+        {{- with (omit $approval "adminEmail" "smtpPassword" "tokenSecret") }}
+{{ . | toYaml | nindent 8 }}
+        {{- end }}
         adminEmail: {{ $approvalAdminEmail | quote }}
         smtpUsername: {{ .email | quote }}
         publicUrl: {{ printf "https://%s" $globalDomain | quote }}
@@ -604,6 +652,9 @@ values: |
       {{- end }}
       {{- with $jupyterCfg.branding }}
       branding: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $teachingCohortsEnabled }}
+      teachingCohorts: {{ toYaml $teachingCohorts | nindent 8 }}
       {{- end }}
     ingress: { tls: [{ secretName: jupyter-tls, hosts: [{{ $globalDomain }}] }] }
     {{- with .userPlaceholder }}
