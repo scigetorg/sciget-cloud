@@ -685,6 +685,50 @@ func TestConflictingModesNeverMount(t *testing.T) {
 	}
 }
 
+// Quotes can hide a comma from the mount tool, so the driver would see a mode that
+// the mount does not have. Only simple options are accepted.
+func TestUnusualMountOptionsAreRejected(t *testing.T) {
+	for _, flags := range [][]string{
+		{`comment="a,ro,rw,b"`}, {`comment="a,ro,b"`}, {`comment="a`, "ro"},
+		{`context="system_u:object_r:container_file_t:s0"`}, {"comment='a'"}, {`comment=a\,ro`},
+		{"nodev, ro"}, {" ro"}, {"ro\n"}, {"nodev\tro"}, {""}, {"nodev,"}, {",ro"}, {"nodev,,ro"},
+		{"comment="}, {"=a"}, {"a=b=c"}, {"r\u00f6"}, {"ro\x00"},
+	} {
+		t.Run(fmt.Sprintf("%q", flags), func(t *testing.T) {
+			k := newDisk(t, "crypto_LUKS", "ext4", "ext4")
+			k.set("ready", "ready")
+			before := k.record().Status
+			req := k.request(flags...)
+			req.Secrets = map[string]string{"passphrase": testKey}
+			for _, err := range []error{k.stage(flags...), k.Driver.stage(context.Background(), k.record(), req)} {
+				if status.Code(err) != codes.InvalidArgument {
+					t.Errorf("unusual option: %v", err)
+				}
+			}
+			if len(k.fake.MountPoints) != 0 || k.calls("blkid")+k.calls("fsck") != 0 || k.record().Status != before {
+				t.Errorf("touched the volume: %v", k.fake.MountPoints)
+			}
+		})
+	}
+	for _, flags := range [][]string{
+		nil, {"defaults"}, {"nodev"}, {"nosuid", "noexec"}, {"nodev,nosuid,noexec"}, {"noatime"}, {"discard"},
+		{"errors=remount-ro"}, {"data=ordered", "commit=30"}, {"rw", "rw"}, {"ro,ro"}, {"nodev,ro"},
+		{"x-example.org_a:b=1"},
+	} {
+		t.Run("accepts "+strings.Join(flags, " "), func(t *testing.T) {
+			k := newDisk(t, "crypto_LUKS", "ext4", "ext4")
+			k.set("ready", "ready")
+			if err := k.stage(flags...); err != nil {
+				t.Fatal(err)
+			}
+			if len(k.fake.MountPoints) != 1 || !strings.Contains(
+				strings.Join(k.fake.MountPoints[0].Opts, ","), strings.Join(append([]string{"noatime"}, flags...), ",")) {
+				t.Fatalf("mounts: %v", k.fake.MountPoints)
+			}
+		})
+	}
+}
+
 // The exit code of fsck is a bit mask.
 func TestOnlyCheckedFilesystemIsMounted(t *testing.T) {
 	cases := []struct {

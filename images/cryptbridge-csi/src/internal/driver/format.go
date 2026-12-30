@@ -34,8 +34,9 @@ type firstUse struct {
 //   - neither the device nor its recorded size changed meanwhile, and
 //   - this call committed the record from "never initialized" to "started".
 //
-// luksFormat therefore destroys nothing while the size stays the same. mkfs needs no evidence of its own: it only
-// runs on the LUKS volume that this permit created, whose new key reads no old data.
+// luksFormat therefore destroys nothing while the size stays the same. mkfs needs no
+// evidence of its own: it only runs on the LUKS volume that this permit created, whose
+// new key reads no old data.
 func (d *Driver) authorizeFormat(
 	ctx context.Context, vol *Volume, device, key string, readonly bool,
 ) (*firstUse, error) {

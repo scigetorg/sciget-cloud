@@ -63,8 +63,14 @@ If the filesystem exists, the driver only checks it with `fsck -a` and mounts it
 mounts a filesystem that is clean or repaired, and refuses it if errors are left or
 the check did not work. After the mount, it grows the filesystem if the volume has
 become larger. With the mount flag `ro` it mounts without the check, because the check
-writes. It rejects `ro` together with `rw`, and a value such as `ro=vfs`, before it
-touches the volume.
+writes.
+
+Mount options must be a plain name or `name=value`, made of letters, digits and
+`_ . : -`. The driver rejects all others before it touches the volume, because a quoted
+value can hide a comma, and the driver would then see another mode than the mount. So
+quoted values are not supported, for example the SELinux option `context="..."`. The
+nodes of SciGet Cloud do not use SELinux. The driver also rejects `ro` together with
+`rw`, and a value such as `ro=vfs`.
 
 32 characters hold 128 bits if they are random hex. The driver cannot measure
 randomness, so generate the key, for example with `openssl rand -base64 32`.

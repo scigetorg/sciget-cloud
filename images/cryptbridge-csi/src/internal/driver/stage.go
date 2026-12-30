@@ -1,6 +1,6 @@
 // Modified by SciGet Contributors from upstream commit c0b3e12c: only the call that
 // created the LUKS volume runs mkfs, an existing filesystem is only checked and
-// mounted, conflicting ro and rw mount flags are rejected, and staging outlives the
+// mounted, unusual or conflicting mount flags are rejected, and staging outlives the
 // kubelet's deadline, but none of its API requests lasts longer than 30 seconds.
 
 package driver
@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -133,13 +134,21 @@ func (d *Driver) change(ctx context.Context, id string, fn func(*Volume) error) 
 	return d.store.Change(ctx, id, fn)
 }
 
+// Without quotes, spaces and backslashes, the mount tool splits the options at the
+// same commas as readOnly.
+var mountOption = regexp.MustCompile(`^[A-Za-z0-9_.:-]+(=[A-Za-z0-9_.:-]+)?$`)
+
 // readOnly returns the one mode for the format, the check and the mount. One mount
-// flag can hold several options. It rejects "ro" together with "rw", where the last
-// one would win, and values such as "ro=vfs", which keep the filesystem writable.
+// flag can hold several options. It rejects every option that is not a plain name or
+// name=value, "ro" together with "rw", where the last one would win, and values such
+// as "ro=vfs", which keep the filesystem writable.
 func readOnly(req *csi.NodeStageVolumeRequest) (bool, error) {
 	var ro, rw bool
 	for _, flag := range req.VolumeCapability.GetMount().GetMountFlags() {
 		for _, option := range strings.Split(flag, ",") {
+			if !mountOption.MatchString(option) {
+				return false, status.Errorf(codes.InvalidArgument, "unsupported mount option %q", option)
+			}
 			ro = ro || option == "ro"
 			rw = rw || option == "rw"
 			if strings.HasPrefix(option, "ro=") || strings.HasPrefix(option, "rw=") {
