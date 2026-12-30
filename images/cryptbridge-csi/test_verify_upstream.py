@@ -14,12 +14,12 @@ sys.path.insert(0, str(Path(__file__).parent))
 import verify_upstream
 
 
-def git(repo, *args):
+def git(repo, *args, stdin=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     config = ("-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "core.autocrlf=false")
     return subprocess.run(
-        ["git", "-C", str(repo), *config, *args], env=env, check=True, capture_output=True, text=True
+        ["git", "-C", str(repo), *config, *args], env=env, check=True, capture_output=True, text=True, input=stdin
     ).stdout
 
 
@@ -113,6 +113,36 @@ class VerifyUpstreamTest(unittest.TestCase):
         self.deviations.write_text("module\n")
         git(self.repo, "commit", "--quiet", "-m", "declared", "images/driver/DEVIATIONS")
         self.assertEqual(self.verify(commit=False), (1, ["committed but not on disk: module"]))
+
+    def commit_source_entries(self, change):
+        """Commit src/ with its tree entries rewritten, as no checkout or index can."""
+        for path in ("images/driver/src", "images/driver", "images", ""):
+            entries = git(self.repo, "ls-tree", f"HEAD:{path}")
+            if path == "images/driver/src":
+                entries = change(entries)
+            else:
+                entries = entries.replace(old, new)
+            old = git(self.repo, "rev-parse", f"HEAD:{path}").strip()
+            new = git(self.repo, "mktree", stdin=entries).strip()
+        commit = git(self.repo, "commit-tree", "-p", "HEAD", "-m", "rewritten", new).strip()
+        git(self.repo, "reset", "--quiet", "--hard", commit)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_reports_an_empty_subtree_even_if_declared(self):
+        empty = git(self.repo, "mktree", stdin="").strip()
+        self.commit_source_entries(lambda entries: entries + f"040000 tree {empty}\tempty\n")
+        self.assertEqual(
+            self.verify(commit=False), (1, ["extra: empty", "committed but not on disk: empty"])
+        )
+
+        self.deviations.write_text("empty\n")
+        self.assertEqual(self.verify(commit=False), (1, ["committed but not on disk: empty"]))
+
+    def test_reports_a_tree_that_lists_the_same_files_under_another_id(self):
+        self.commit_source_entries(lambda entries: entries.replace("100644 blob", "100664 blob"))
+        code, lines = self.verify(commit=False)
+        self.assertEqual(code, 1, lines)
+        self.assertRegex("\n".join(lines), r"^tree ID differs: [0-9a-f]{40}, upstream [0-9a-f]{40}$")
 
     def test_reports_a_source_directory_that_is_a_symlink(self):
         self.ours.rename(self.package / "elsewhere")
