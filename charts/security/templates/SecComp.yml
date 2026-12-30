@@ -1,5 +1,5 @@
+{{- include "security.validateEnableComponent" . -}}
 {{- $ec := .Values.enableComponent | default dict -}}
-{{- if not (kindIs "map" $ec) }}{{- fail "enableComponent must be a mapping" }}{{- end -}}
 {{- if $ec.seccomp }}
 apiVersion: security-profiles-operator.x-k8s.io/v1
 kind: SeccompProfile

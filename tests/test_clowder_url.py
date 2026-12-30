@@ -48,6 +48,7 @@ class ClowderUrlInjectionTest(unittest.TestCase):
             "https://clowder.example.org/",
             "https://clowder.example.org/clowder",
             "https://clowder.example.org:8443/v2/portal/",
+            "https://clowder.example.org:65535/clowder",
         ]
         for url in valid_urls:
             with self.subTest(url=url):
@@ -56,13 +57,13 @@ class ClowderUrlInjectionTest(unittest.TestCase):
                 extra_env = vals["jupyterhub"]["singleuser"]["extraEnv"]
                 self.assertEqual(extra_env["SCIDESKTOP_CLOWDER_URL"], url)
 
-    def test_rejects_http_credentials_query_fragment_and_api_keys(self):
+    def test_rejects_http_credentials_query_fragment_ports_and_sanitizes_errors(self):
         bad_urls = [
             "http://clowder.example.org",
             "http://clowder.example.org/clowder",
-            "https://user:pass@clowder.example.org",
+            "https://user:s3cr3t-pass@clowder.example.org",
             "https://user@clowder.example.org/clowder",
-            "https://clowder.example.org/clowder?key=secret",
+            "https://clowder.example.org/clowder?key=secret-tok-999",
             "https://clowder.example.org?a=1",
             "https://clowder.example.org/clowder#frag",
             "https://clowder.example.org#top",
@@ -70,6 +71,8 @@ class ClowderUrlInjectionTest(unittest.TestCase):
             "https://-bad.example.org",
             "https://clowder.example.org/a/../b",
             "https://clowder.example.org:0/clowder",
+            "https://clowder.example.org:65536/clowder",
+            "https://clowder.example.org:99999/clowder",
             "ftp://clowder.example.org",
             "clowder.example.org",
         ]
@@ -78,8 +81,14 @@ class ClowderUrlInjectionTest(unittest.TestCase):
                 rc, _, stderr = _render_jupyter_values({"clowder": {"url": url}})
                 self.assertNotEqual(rc, 0, f"Expected rejection for {url!r}")
                 self.assertIn("clowder.url", stderr)
+                # Must never echo raw URL or embedded secrets/query strings into fail stderr
+                self.assertNotIn("s3cr3t-pass", stderr)
+                self.assertNotIn("secret-tok-999", stderr)
+                self.assertNotIn("clowder.example.org", stderr)
+                if url != "https://":
+                    self.assertNotIn(url, stderr)
 
-        # Reject global API key / credential fields
+        # Reject global API key / credential fields and unrecognized keys
         for forbidden_key in ("apiKey", "api_key", "key", "token", "secret", "password"):
             with self.subTest(forbidden_key=forbidden_key):
                 rc, _, stderr = _render_jupyter_values(
@@ -87,6 +96,12 @@ class ClowderUrlInjectionTest(unittest.TestCase):
                 )
                 self.assertNotEqual(rc, 0, f"Expected rejection for clowder.{forbidden_key}")
                 self.assertIn("forbidden", stderr)
+
+        rc_unk, _, stderr_unk = _render_jupyter_values(
+            {"clowder": {"url": "https://clowder.example.org", "unknownField": "x"}}
+        )
+        self.assertNotEqual(rc_unk, 0)
+        self.assertIn("unrecognized key", stderr_unk)
 
 
 if __name__ == "__main__":

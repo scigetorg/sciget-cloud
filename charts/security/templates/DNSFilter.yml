@@ -1,5 +1,5 @@
+{{- include "security.validateEnableComponent" . -}}
 {{- $ec := .Values.enableComponent | default dict -}}
-{{- if not (kindIs "map" $ec) }}{{- fail "enableComponent must be a mapping" }}{{- end -}}
 {{- if $ec.DNSFilter }}
 {{- $pattern := trim (toString (default "" .Values.dnsFilter)) -}}
 {{- if not $pattern }}{{- fail "dnsFilter must be non-empty when enableComponent.DNSFilter is true" }}{{- end }}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pathlib
 import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -13,7 +14,18 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 CHART = ROOT / "charts/security"
 
 
-def _render(*extra_args: str) -> tuple[int, str, str]:
+def _render(*extra_args: str, values: dict | None = None) -> tuple[int, str, str]:
+    if values is not None:
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml") as tf:
+            tf.write(yaml.safe_dump(values))
+            tf.flush()
+            proc = subprocess.run(
+                ["helm", "template", "security", str(CHART), "-f", tf.name, *extra_args],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return proc.returncode, proc.stdout, proc.stderr
     proc = subprocess.run(
         ["helm", "template", "security", str(CHART), *extra_args],
         capture_output=True,
@@ -62,6 +74,25 @@ class SecurityDefaultsAndGuardsTest(unittest.TestCase):
         rc, _, stderr = _render("--set", "enableComponent=not-a-map")
         self.assertNotEqual(rc, 0)
         self.assertIn("enableComponent must be a mapping", stderr)
+
+    def test_string_valued_booleans_fail_closed_across_all_components(self):
+        for flag in (
+            "appArmor",
+            "seccomp",
+            "DNSFilter",
+            "cudaUnixSockets",
+            "glycinSandbox",
+            "matlabUnixSockets",
+        ):
+            for bad_val in ("false", "true", 1, ["true"]):
+                with self.subTest(flag=flag, bad_val=bad_val):
+                    rc, _, stderr = _render(values={"enableComponent": {flag: bad_val}})
+                    self.assertNotEqual(rc, 0, f"Expected failure for enableComponent.{flag}={bad_val!r}")
+                    self.assertIn(f"enableComponent.{flag} must be a boolean", stderr)
+            # Helm coalesces null override keys by deleting them -> must stay disabled (0 resources)
+            rc_null, stdout_null, stderr_null = _render(values={"enableComponent": {flag: None}})
+            self.assertEqual(rc_null, 0, stderr_null)
+            self.assertEqual([d for d in yaml.safe_load_all(stdout_null) if d], [])
 
     def test_dns_filter_enabled_without_pattern_fails_closed(self):
         rc, _, stderr = _render("--set", "enableComponent.DNSFilter=true")

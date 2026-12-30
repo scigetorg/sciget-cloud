@@ -74,19 +74,38 @@ sources:
 {{- end -}}
 {{- $ingressEnabled := false -}}
 {{- if hasKey $argoCfg "ingressEnabled" -}}
+  {{- if not (kindIs "bool" $argoCfg.ingressEnabled) -}}
+    {{- fail (printf "argo.ingressEnabled must be a boolean (got %s)" (kindOf $argoCfg.ingressEnabled)) -}}
+  {{- end -}}
   {{- $ingressEnabled = $argoCfg.ingressEnabled -}}
 {{- end -}}
-{{- $globalDomain := ((.Values.global).domain) | default "" -}}
+{{- if and (hasKey $argoCfg "adminEnabled") (not (kindIs "bool" $argoCfg.adminEnabled)) -}}
+  {{- fail (printf "argo.adminEnabled must be a boolean (got %s)" (kindOf $argoCfg.adminEnabled)) -}}
+{{- end -}}
+{{- $useSecretsFile := false -}}
+{{- if hasKey $argoCfg "useSecretsFile" -}}
+  {{- if not (kindIs "bool" $argoCfg.useSecretsFile) -}}
+    {{- fail (printf "argo.useSecretsFile must be a boolean (got %s)" (kindOf $argoCfg.useSecretsFile)) -}}
+  {{- end -}}
+  {{- $useSecretsFile = $argoCfg.useSecretsFile -}}
+{{- end -}}
+{{- $globalDomain := trim (toString (((.Values.global).domain) | default "")) -}}
+{{- $argoDomain := trim (toString (default $globalDomain $argoCfg.domain)) -}}
+{{- if $ingressEnabled -}}
+  {{- if or (not $argoDomain) (not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$" $argoDomain)) -}}
+    {{- fail "argo.domain or global.domain must be a valid non-empty hostname when argo.ingressEnabled is true" -}}
+  {{- end -}}
+{{- end -}}
 {{- $ctx := dict
   "platform" $platform
   "configUrl" $configUrl
   "configRev" $configRev
   "clusterPath" $clusterPath
   "domain" $globalDomain
-  "argoDomain" (default $globalDomain $argoCfg.domain)
+  "argoDomain" $argoDomain
   "argoCfg" $argoCfg
   "sopsSecret" ($argoCfg.sopsSecret | default "")
   "ingressEnabled" $ingressEnabled
-  "useSecretsFile" (default false $argoCfg.useSecretsFile)
+  "useSecretsFile" $useSecretsFile
 -}}
 {{ dict "name" "argo" "namespace" "argo" "project" $project "pruneProtection" true "autoSync" $autoSync "extra" (include "argoExtra" $ctx) | include "app" }}

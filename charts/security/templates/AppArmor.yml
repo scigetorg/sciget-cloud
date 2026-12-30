@@ -1,5 +1,5 @@
+{{- include "security.validateEnableComponent" . -}}
 {{- $ec := .Values.enableComponent | default dict -}}
-{{- if not (kindIs "map" $ec) }}{{- fail "enableComponent must be a mapping" }}{{- end -}}
 {{- if $ec.appArmor }}
 # Stock-upstream security-profiles-operator profile (no neurodesk fork required).
 # Everything is expressed through SPO's structured `abstract` fields; the old

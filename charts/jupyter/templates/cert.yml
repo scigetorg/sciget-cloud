@@ -1,8 +1,15 @@
 {{- $jh := .Values.jupyterhub | default dict -}}
 {{- $ingress := $jh.ingress | default dict -}}
-{{- $ingressEnabled := default false (get $ingress "enabled") -}}
-{{- $tlsEntries := get $ingress "tls" -}}
-{{- if and $ingressEnabled $tlsEntries -}}
+{{- $ingressEnabled := false -}}
+{{- if hasKey $ingress "enabled" -}}
+  {{- if not (kindIs "bool" (get $ingress "enabled")) -}}
+    {{- fail (printf "jupyterhub.ingress.enabled must be a boolean (got %s)" (kindOf (get $ingress "enabled"))) -}}
+  {{- end -}}
+  {{- $ingressEnabled = get $ingress "enabled" -}}
+{{- end -}}
+{{- if and $ingressEnabled (hasKey $ingress "tls") -}}
+  {{- $tlsEntries := get $ingress "tls" -}}
+  {{- if ne $tlsEntries nil -}}
   {{- if not (kindIs "slice" $tlsEntries) -}}
     {{- fail "jupyterhub.ingress.tls must be a list" -}}
   {{- end -}}
@@ -11,27 +18,39 @@
     {{- if not (kindIs "map" $firstTls) -}}
       {{- fail "jupyterhub.ingress.tls[0] must be a mapping" -}}
     {{- end -}}
-    {{- $cert := trim (toString (default "" (get $firstTls "secretName"))) -}}
-    {{- if not $cert -}}
+    {{- $rawCert := get $firstTls "secretName" -}}
+    {{- if or (not (kindIs "string" $rawCert)) (empty (trim $rawCert)) -}}
       {{- fail "jupyterhub.ingress.tls[0].secretName must be non-empty when TLS is configured" -}}
     {{- end -}}
-    {{- $hosts := get $firstTls "hosts" -}}
-    {{- if and (hasKey $firstTls "hosts") (ne $hosts nil) (not (kindIs "slice" $hosts)) -}}
-      {{- fail "jupyterhub.ingress.tls[0].hosts must be a list" -}}
+    {{- $cert := trim $rawCert -}}
+    {{- $domain := "" -}}
+    {{- if and (hasKey .Values "domain") (ne .Values.domain nil) -}}
+      {{- if not (kindIs "string" .Values.domain) -}}
+        {{- fail "domain must be a string" -}}
+      {{- end -}}
+      {{- $domain = trim .Values.domain -}}
     {{- end -}}
     {{- $dnsNames := list -}}
-    {{- $domain := trim (toString (default "" .Values.domain)) -}}
-    {{- if $domain -}}
-      {{- $dnsNames = append $dnsNames $domain -}}
-    {{- else if and $hosts (kindIs "slice" $hosts) -}}
-      {{- range $h := $hosts -}}
-        {{- $hs := trim (toString $h) -}}
-        {{- if $hs -}}
-          {{- $dnsNames = append $dnsNames $hs -}}
-        {{- end -}}
+    {{- if hasKey $firstTls "hosts" -}}
+      {{- $hosts := get $firstTls "hosts" -}}
+      {{- if or (eq $hosts nil) (not (kindIs "slice" $hosts)) -}}
+        {{- fail "jupyterhub.ingress.tls[0].hosts must be a non-empty list of hostnames" -}}
       {{- end -}}
-    {{- end -}}
-    {{- if eq (len $dnsNames) 0 -}}
+      {{- if eq (len $hosts) 0 -}}
+        {{- fail "jupyterhub.ingress.tls[0].hosts must be non-empty when TLS is configured" -}}
+      {{- end -}}
+      {{- range $idx, $h := $hosts -}}
+        {{- if or (eq $h nil) (not (kindIs "string" $h)) (empty (trim $h)) -}}
+          {{- fail (printf "jupyterhub.ingress.tls[0].hosts[%d] must be a non-empty string" $idx) -}}
+        {{- end -}}
+        {{- $dnsNames = append $dnsNames (trim $h) -}}
+      {{- end -}}
+      {{- if and $domain (not (has $domain $dnsNames)) -}}
+        {{- fail "domain must match jupyterhub.ingress.tls[0].hosts when both are configured" -}}
+      {{- end -}}
+    {{- else if $domain -}}
+      {{- $dnsNames = append $dnsNames $domain -}}
+    {{- else -}}
       {{- fail "domain or jupyterhub.ingress.tls[0].hosts must be non-empty when TLS is configured" -}}
     {{- end -}}
     {{- $tls := .Values.jupyterTls | default dict -}}
@@ -56,5 +75,6 @@ spec:
   secretName: {{$cert}}
   issuerRef: { name: {{$issuer}}, kind: Issuer }
   dnsNames: {{ toJson $dnsNames }}
+  {{- end -}}
   {{- end -}}
 {{- end -}}

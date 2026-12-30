@@ -1,5 +1,5 @@
+{{- include "security.validateEnableComponent" . -}}
 {{- $ec := .Values.enableComponent | default dict -}}
-{{- if not (kindIs "map" $ec) }}{{- fail "enableComponent must be a mapping" }}{{- end -}}
 {{- if and $ec.appArmor $ec.cudaUnixSockets }}
 # Stock SPO cannot express socket-address rules. Ubuntu's base.d abstraction
 # supplies the scoped rule without changing the generated notebook profile.
