@@ -159,9 +159,8 @@ class ChartTest(unittest.TestCase):
         })
         driver = {kind: {wave(m) for m in self.all if m["kind"] == kind and m["metadata"]["name"] != "tre-storage-classes"}
                   for kind in ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding", "CustomResourceDefinition", "Deployment", "DaemonSet")}
-        # In one wave, Argo CD applies a CRD before the workloads and waits until it is established.
         self.assertEqual(driver, {"ValidatingAdmissionPolicy": {-1}, "ValidatingAdmissionPolicyBinding": {-1},
-                                  "CustomResourceDefinition": {0}, "Deployment": {0}, "DaemonSet": {0}})
+                                  "CustomResourceDefinition": {-2}, "Deployment": {0}, "DaemonSet": {0}})
 
     def test_the_driver_runs_our_image_by_digest(self):
         for kind, name in (("Deployment", "cryptbridge-controller"), ("DaemonSet", "cryptbridge-node")):
@@ -219,7 +218,7 @@ class ChartTest(unittest.TestCase):
                 self.assertIn(f"cryptbridge-csi.{part.split('/')[0]} must stay", result.stderr)
 
     def test_the_values_file_cannot_write_yaml(self):
-        """The driver's chart writes some texts without quotes, so a second line would be YAML of its own."""
+        """Whether or not the driver's chart quotes a text, a second line never gets that far."""
         container = "IfNotPresent\n        - name: extra\n          image: example.org/extra:v1"
         cases = {"image/pullPolicy": container, "helper/cpu": "100m\n            - --namespace=PLAINTEXT",
                  "controller/resources/limits": {"memory": "1Gi\rPLAINTEXT"}, "tolerations": [{"key": "a"}, {"key": "PLAINTEXT\u2028b"}],

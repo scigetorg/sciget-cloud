@@ -75,6 +75,7 @@ jobs:
             charts/data2evidence/tests \
             charts/tre/tests \
             charts/tre-storage/tests \
+            images/cryptbridge-csi/test_chart.py \
             images/cryptbridge-csi/test_verify_upstream.py \
             images/home-image-csi/test_driver.py \
             images/tre-desktop/test/test_seal.py \

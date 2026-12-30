@@ -30,7 +30,11 @@ func writeFiles(t *testing.T, dir string, files map[string]string) {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		write := func() error { return os.WriteFile(path, []byte(data), 0600) }
+		if filepath.Base(path) == "driver" {
+			write = func() error { return os.Symlink("../../bus/drivers/"+data, path) }
+		}
+		if err := write(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -44,6 +48,7 @@ func TestBackingIdentity(t *testing.T) {
 	}
 	const serial, vpd, loop = "dev/block/0:0/serial", "dev/block/0:0/device/vpd_pg80", "dev/block/0:0/loop/backing_file"
 	const vda, vdb = "block/vda/serial", "block/vdb/serial"
+	const sda, bus, virtio = "block/sda/device/vpd_pg80", "dev/block/0:0/device/driver", "virtio_blk"
 	cases := []struct {
 		name, driver, handle string
 		files                map[string]string
@@ -51,16 +56,29 @@ func TestBackingIdentity(t *testing.T) {
 		want                 string // Part of the refusal. Empty if accepted.
 	}{
 		{name: "virtio-blk", driver: cinder, handle: cinderA,
-			files: map[string]string{serial: cinderA[:20] + "\n", vda: cinderA[:20] + "\n", vdb: cinderB[:20] + "\n"}},
+			files: map[string]string{serial: cinderA[:20] + "\n", bus: virtio, vda: cinderA[:20] + "\n", vdb: cinderB[:20] + "\n"}},
 		{name: "virtio-scsi", driver: cinder, handle: cinderA, files: map[string]string{vpd: page(cinderA)}},
 		{name: "another volume", driver: cinder, handle: cinderA,
 			files: map[string]string{serial: cinderB[:20], vda: cinderB[:20]}, want: "not the recorded"},
 		{name: "another SCSI volume", driver: cinder, handle: cinderA,
 			files: map[string]string{vpd: page(cinderA2)}, want: "not the recorded"},
 		{name: "two disks with the same start", driver: cinder, handle: cinderA,
-			files: map[string]string{serial: cinderA[:20], vda: cinderA[:20], vdb: cinderA2[:20]}, want: "2 disks"},
+			files: map[string]string{serial: cinderA[:20], bus: virtio, vda: cinderA[:20], vdb: cinderA2[:20]}, want: "2 disks"},
+		{name: "same start on a SCSI disk", driver: cinder, handle: cinderA2,
+			files: map[string]string{serial: cinderA[:20], bus: virtio, vda: cinderA[:20], sda: page(cinderA2)}, want: "2 disks"},
+		{name: "other SCSI disk", driver: cinder, handle: cinderA,
+			files: map[string]string{serial: cinderA[:20], bus: virtio, vda: cinderA[:20], sda: page(cinderB)}},
+		{name: "disk with both numbers counts once", driver: cinder, handle: cinderA,
+			files: map[string]string{serial: cinderA[:20], bus: virtio, vda: cinderA[:20],
+				sda: page(cinderB), "block/sda/serial": cinderA[:20]}},
+		{name: "unreadable SCSI page of another disk", driver: cinder, handle: cinderA,
+			files: map[string]string{serial: cinderA[:20], bus: virtio, vda: cinderA[:20], sda: "\x00"}, want: "invalid SCSI"},
+		{name: "cut serial on another bus", driver: cinder, handle: cinderA,
+			files: map[string]string{serial: cinderA[:20], bus: "sd", vda: cinderA[:20]}, want: "not a virtio-blk disk"},
+		{name: "cut serial on an unknown bus", driver: cinder, handle: cinderA,
+			files: map[string]string{serial: cinderA[:20], vda: cinderA[:20]}, want: "not a virtio-blk disk"},
 		{name: "disk that no scan shows", driver: cinder, handle: cinderA,
-			files: map[string]string{serial: cinderA[:20], vdb: cinderB[:20]}, want: "0 disks"},
+			files: map[string]string{serial: cinderA[:20], bus: virtio, vdb: cinderB[:20]}, want: "0 disks"},
 		{name: "whole ID in serial", driver: cinder, handle: cinderA,
 			files: map[string]string{serial: cinderA, vda: cinderA}, want: "not the recorded"},
 		{name: "cut ID in the SCSI page", driver: cinder, handle: cinderA,
@@ -68,11 +86,9 @@ func TestBackingIdentity(t *testing.T) {
 		{name: "shorter prefix", driver: cinder, handle: cinderA,
 			files: map[string]string{serial: cinderA[:19], vda: cinderA[:19]}, want: "not the recorded"},
 		{name: "empty serial", driver: cinder, handle: cinderA,
-			files: map[string]string{serial: "\n", vda: "\n"}, want: "not the recorded"},
+			files: map[string]string{serial: "\n", vda: "\n"}, want: "does not report"},
 		{name: "damaged SCSI page", driver: cinder, handle: cinderA,
 			files: map[string]string{vpd: "\x00\x80\x00\x40" + cinderA}, want: "invalid SCSI"},
-		{name: "wrong serial, right page", driver: cinder, handle: cinderA,
-			files: map[string]string{serial: cinderB[:20], vda: cinderB[:20], vpd: page(cinderA)}, want: "not the recorded"},
 		{name: "right serial, wrong page", driver: cinder, handle: cinderA,
 			files: map[string]string{serial: cinderA[:20], vda: cinderA[:20], vpd: page(cinderB)}, want: "not the recorded"},
 		{name: "no serial", driver: cinder, handle: cinderA, want: "does not report"},
@@ -120,7 +136,9 @@ func attachedDisk(t *testing.T, serial string) *disk {
 	t.Helper()
 	k := newDisk(t)
 	k.cfg.Kubelet, k.sysfs = k.dir, t.TempDir()
-	writeFiles(t, k.sysfs, map[string]string{"dev/block/0:0/serial": serial, "block/vda/serial": serial})
+	writeFiles(t, k.sysfs, map[string]string{
+		"dev/block/0:0/serial": serial, "dev/block/0:0/device/driver": "virtio_blk", "block/vda/serial": serial,
+	})
 	k.tool("blockdev", `exec stat -L -c %s "$2"`)
 	vol, err := k.store.Change(context.Background(), k.vol.Name, func(v *Volume) error {
 		v.Status.Driver, v.Status.Handle, v.Status.Stage = cinder, cinderA, ""

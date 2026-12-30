@@ -35,5 +35,5 @@ cryptbridge-csi:
     reclaimPolicy: Retain
     annotations:
       argocd.argoproj.io/sync-options: Prune=false,Delete=false
-      # After the driver and its policies, which have no wave.
+      # After the driver and its policies.
       argocd.argoproj.io/sync-wave: "1"

@@ -28,8 +28,9 @@ otherwise move the keys into another namespace, or drop the protection of the cl
   | toJson -}}
 {{- end -}}
 
-{{/* The driver's chart writes some texts without quotes. A line break in one would add YAML
-of its own, such as another container. YAML also breaks lines at U+0085, U+2028 and U+2029. */}}
+{{/* A second layer. The driver's chart quotes its texts. If a new one is not quoted, a line
+break in it would add YAML of its own, such as another container. YAML also breaks lines at
+U+0085, U+2028 and U+2029. */}}
 {{- define "tre-storage.oneLine" -}}
 {{- $path := .path -}}
 {{- if kindIs "map" .value -}}

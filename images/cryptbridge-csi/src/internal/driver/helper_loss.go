@@ -29,10 +29,10 @@ func podGone(err error, name string) bool {
 	return details != nil && details.Kind == "pods" && details.Name == name
 }
 
-// missingHelper handles the failed lookup of a helper pod that existed before. An
-// attachment never gets a second one. If the node may still use the volume, it reports
-// the loss and marks the record, which refuses new stage and publish calls until an
-// operator clears the mark. It leaves the open volume alone.
+// missingHelper handles the failed lookup of a helper pod whose UID is in the record,
+// so it is not replaced. If the node may still use the volume, it reports the loss and
+// marks the record, which refuses new stage, publish and expand calls until an operator
+// clears the mark. It leaves the open volume alone.
 func (d *Driver) missingHelper(ctx context.Context, vol *Volume, cause error) error {
 	if !podGone(cause, helperName(vol)) {
 		return status.Error(codes.Unavailable, "cannot tell whether the helper pod still exists")

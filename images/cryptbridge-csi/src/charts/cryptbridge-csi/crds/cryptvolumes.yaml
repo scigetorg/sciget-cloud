@@ -8,6 +8,7 @@ metadata:
   annotations:
     helm.sh/resource-policy: keep
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    argocd.argoproj.io/sync-wave: "-2"
 spec:
   group: cryptbridge.csi.local
   scope: Namespaced

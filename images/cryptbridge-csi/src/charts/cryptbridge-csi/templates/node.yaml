@@ -1,5 +1,5 @@
-# Modified by SciGet Contributors from upstream commit c0b3e12c: priority class and more
-# settings.
+# Modified by SciGet Contributors from upstream commit c0b3e12c: priority class, more
+# settings and quoted values.
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -22,21 +22,21 @@ spec:
         {{- toYaml .Values.tolerations | nindent 8 }}
       {{- if .Values.imagePullSecret }}
       imagePullSecrets:
-        - name: {{ .Values.imagePullSecret }}
+        - name: {{ .Values.imagePullSecret | quote }}
       {{- end }}
       containers:
         - name: driver
-          image: {{ include "cryptbridge.image" . }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: {{ include "cryptbridge.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy | quote }}
           args:
             - node
-            - --driver={{ .Values.driverName }}
-            - --namespace={{ .Release.Namespace }}
-            - --root={{ .Values.stateDir }}
-            - --kubelet={{ .Values.kubeletDir }}
+            - {{ printf "--driver=%v" .Values.driverName | quote }}
+            - {{ printf "--namespace=%v" .Release.Namespace | quote }}
+            - {{ printf "--root=%v" .Values.stateDir | quote }}
+            - {{ printf "--kubelet=%v" .Values.kubeletDir | quote }}
             - --max-volumes={{ int64 .Values.node.maxVolumes }}
             {{- range .Values.unverifiedBackingDrivers }}
-            - --unverified-driver={{ . }}
+            - {{ printf "--unverified-driver=%v" . | quote }}
             {{- end }}
           env:
             - name: NODE_NAME
@@ -47,8 +47,8 @@ spec:
             {{- toYaml .Values.node.resources | nindent 12 }}
           volumeMounts:
             - {name: socket, mountPath: /csi}
-            - {name: kubelet, mountPath: {{ .Values.kubeletDir }}, mountPropagation: Bidirectional}
-            - {name: state, mountPath: {{ .Values.stateDir }}, mountPropagation: Bidirectional}
+            - {name: kubelet, mountPath: {{ .Values.kubeletDir | quote }}, mountPropagation: Bidirectional}
+            - {name: state, mountPath: {{ .Values.stateDir | quote }}, mountPropagation: Bidirectional}
             - {name: dev, mountPath: /dev}
             - {name: sys, mountPath: /sys, readOnly: true}
             - {name: udev, mountPath: /run/udev}
@@ -60,28 +60,28 @@ spec:
             httpGet: {path: /healthz, port: 9808}
             periodSeconds: 5
         - name: registrar
-          image: {{ .Values.sidecars.registrar }}
+          image: {{ .Values.sidecars.registrar | quote }}
           args:
             - --csi-address=/csi/csi.sock
-            - --kubelet-registration-path={{ .Values.kubeletDir }}/plugins/{{ .Values.driverName }}/csi.sock
+            - {{ printf "--kubelet-registration-path=%v/plugins/%v/csi.sock" .Values.kubeletDir .Values.driverName | quote }}
           volumeMounts:
             - {name: socket, mountPath: /csi}
             - {name: registration, mountPath: /registration}
           resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 64Mi}}
         - name: liveness
-          image: {{ .Values.sidecars.liveness }}
+          image: {{ .Values.sidecars.liveness | quote }}
           args: ["--csi-address=/csi/csi.sock", "--health-port=9808"]
           volumeMounts: [{name: socket, mountPath: /csi}]
           resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 64Mi}}
       volumes:
         - name: socket
-          hostPath: {path: {{ .Values.kubeletDir }}/plugins/{{ .Values.driverName }}, type: DirectoryOrCreate}
+          hostPath: {path: {{ printf "%v/plugins/%v" .Values.kubeletDir .Values.driverName | quote }}, type: DirectoryOrCreate}
         - name: registration
-          hostPath: {path: {{ .Values.kubeletDir }}/plugins_registry, type: DirectoryOrCreate}
+          hostPath: {path: {{ printf "%v/plugins_registry" .Values.kubeletDir | quote }}, type: DirectoryOrCreate}
         - name: kubelet
-          hostPath: {path: {{ .Values.kubeletDir }}, type: Directory}
+          hostPath: {path: {{ .Values.kubeletDir | quote }}, type: Directory}
         - name: state
-          hostPath: {path: {{ .Values.stateDir }}, type: DirectoryOrCreate}
+          hostPath: {path: {{ .Values.stateDir | quote }}, type: DirectoryOrCreate}
         - name: dev
           hostPath: {path: /dev, type: Directory}
         - name: sys

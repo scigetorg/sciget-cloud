@@ -1,6 +1,7 @@
 // Modified by SciGet Contributors from upstream commit c0b3e12c: stageFS takes a
 // permit and the mode. TestConcurrentFirstUse in format_test.go replaces the
-// "concurrent format" case, because the record now changes before luksFormat.
+// "concurrent format" case, because the record now changes before luksFormat. The
+// CRD has no status.deleting any more, so that case is gone.
 
 package driver
 
@@ -25,7 +26,6 @@ func TestStageOwnership(t *testing.T) {
 		{"other node", func(v *Volume) { v.Status.Node = "node-b" }, codes.Aborted},
 		{"new attachment", func(v *Volume) { v.Status.Epoch++ }, codes.Aborted},
 		{"detaching", func(v *Volume) { v.Status.Detaching = true }, codes.Aborted},
-		{"deleting", func(v *Volume) { v.Status.Deleting = true }, codes.Aborted},
 		{"other path", func(v *Volume) { v.Status.Path = "/other" }, codes.AlreadyExists},
 	}
 	for _, tc := range cases {

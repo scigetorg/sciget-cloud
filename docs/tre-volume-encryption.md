@@ -440,15 +440,24 @@ does not execute a resize step).
   confirmed deletion, the record had `status.helperLost` and one event, no helper
   replaced it, and the open volume kept its mapping and accepted a synced write. New
   pods were refused until the mark was cleared. Then a pod read the exact marker.
+- The README's release of one volume stopped while a pod used the claim, with only the
+  mapper open, with only the path mounted, and with `Conflict` after a detach during its
+  checks. It cleared a record that the script had written. No node was restarted.
+- Release and disposal stopped at a PV of another CSI driver, and at another PV, that
+  had the handle of the volume.
 - The API server refused to clear `status.init`. With those CRD rules removed, a
   record of another disk (`not the recorded backing volume`) and a record without
   `init` and `fsInit` (`backing device is not empty`) were both refused, and the
-  disk was unchanged.
+  disk was unchanged. The checks of the README's disposal stopped at the record of
+  another disk, and at a missing claim.
 - With `Delete` on the outer PV, deleting the claim deleted nothing: the outer PV
   stayed `Released` with `VolumeFailedDelete`, and backing PV, PVC, record and disk
-  were unchanged. The commands of the README's disposal then removed all of them
-  (`FileNotFoundError` from `lstat` on the backing path under an accessible
-  directory), and also those of a second volume whose claim still existed.
+  were unchanged. The README's disposal then ran in its order and in one shell. It
+  named the right disk, and removed all of them. The record was still there when the
+  backing file was gone (`FileNotFoundError` from `lstat` under an accessible
+  directory). A volume whose claim still existed, and one without claim and outer PV,
+  gave the same result. With another UID for one of the five objects, the disposal
+  stopped before it changed anything.
 - After removing the k3s container, manual offline recovery on an
   intact copy with `losetup`, `cryptsetup open`, and `mount -o ro` (no
   Kubernetes, no CryptBridge) read the exact marker.
@@ -545,8 +554,11 @@ On the published, attested image, with claims `luks-trial-*` in `tre-data`:
    - It may go on after a safe retry. When the driver is restarted while it still reads the
      empty disk, the read starts again and the volume mounts. Two pods on one node can share
      the first use of a volume.
-8. **Loss of a node:** fence it, and recover with the README's steps. A restart of the
-   control plane, in the agreed window, changes no volume.
+8. **Loss of a node:** fence it, and recover with [the README's
+   steps](../images/cryptbridge-csi/README.md#when-a-node-is-dead). They are only for a node
+   that stays off. If a node was restarted and `status.stage` of a volume stays set,
+   [release that one volume](../images/cryptbridge-csi/README.md#release-one-volume-after-a-restart-of-its-node).
+   A restart of the control plane, in the agreed window, changes no volume.
 9. **Access:** the refusals of step 6 of [Enable the driver](#enable-the-driver). No pod starts in `tre-storage-keys`.
 10. **Disposal:** deleting a claim deletes no disk, with `Retain` and with `Delete` on the
     outer PV. The README's steps then remove the disk at Cinder.
@@ -673,7 +685,8 @@ TRE hub does.
      the fleet repository.
 7. **Do the [trial](#trial-with-throwaway-claims).** Then dispose of each trial volume as in
    [the driver's README](../images/cryptbridge-csi/README.md#dispose-of-a-volume).
-   Deleting the claim alone leaves the disk, because both classes keep it. Afterwards
+   Nobody else may change the trial's objects meanwhile. Deleting the claim alone leaves the
+   disk, because both classes keep it. Afterwards
    `cryptbridge-system` has no `CryptVolume` and no claim.
 
 ### Make the volumes again
@@ -800,8 +813,10 @@ The keys are exactly these Secrets in `tre-storage-keys`, one for each namespace
 
 1. Freeze and stop the TRE as in steps 1 and 2 of [Make the volumes
    again](#make-the-volumes-again).
-2. Dispose of **all** encrypted volumes of that namespace as in the driver's README. Where it
-   says to remove the claim from Git, keeping the automatic sync of `tre` off and not syncing
+2. Dispose of **all** encrypted volumes of that namespace as in
+   [the driver's README](../images/cryptbridge-csi/README.md#dispose-of-a-volume). It needs
+   exclusive control of the claims, volumes and records from its first step to its last. Where
+   it says to remove the claim from Git, keeping the automatic sync of `tre` off and not syncing
    it stands in for that, because `charts/tre` has its claims as long as it is enabled. Verify:
    no claim of the namespace has the class `tre-luks`, and no PersistentVolume names the
    Secret in `nodeStageSecretRef` or `nodeExpandSecretRef`.
