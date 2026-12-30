@@ -1,0 +1,68 @@
+{
+  "slug": "cohort-first-aspirin-81mg-no-washout",
+  "name": "[Demo] First recorded aspirin 81 mg tablet (no washout)",
+  "description": "Synthetic GiBleed 5.5 teaching cohort: each person's earliest recorded exposure to Aspirin 81 MG Oral Tablet (concept 19059056, exact concept only, First=true) with no prior observation washout. Expected count on GiBleed 5.5: 1,927 people.",
+  "expected_person_count": 1927,
+  "expressionType": "SIMPLE_EXPRESSION",
+  "expression": {
+    "ConceptSets": [
+      {
+        "id": 0,
+        "name": "[Demo] Aspirin 81 mg Oral Tablet [19059056]",
+        "expression": {
+          "items": [
+            {
+              "concept": {
+                "CONCEPT_ID": 19059056,
+                "CONCEPT_NAME": "Aspirin 81 MG Oral Tablet",
+                "STANDARD_CONCEPT": "S",
+                "STANDARD_CONCEPT_CAPTION": "Standard",
+                "INVALID_REASON": "V",
+                "INVALID_REASON_CAPTION": "Valid",
+                "CONCEPT_CODE": "243670",
+                "DOMAIN_ID": "Drug",
+                "VOCABULARY_ID": "RxNorm",
+                "CONCEPT_CLASS_ID": "Clinical Drug"
+              },
+              "isExcluded": false,
+              "includeDescendants": false,
+              "includeMapped": false
+            }
+          ]
+        }
+      }
+    ],
+    "PrimaryCriteria": {
+      "CriteriaList": [
+        {
+          "DrugExposure": {
+            "CodesetId": 0,
+            "First": true,
+            "DrugTypeExclude": false
+          }
+        }
+      ],
+      "ObservationWindow": {
+        "PriorDays": 0,
+        "PostDays": 0
+      },
+      "PrimaryCriteriaLimit": {
+        "Type": "First"
+      }
+    },
+    "QualifiedLimit": {
+      "Type": "First"
+    },
+    "ExpressionLimit": {
+      "Type": "First"
+    },
+    "InclusionRules": [],
+    "CensoringCriteria": [],
+    "CollapseSettings": {
+      "CollapseType": "ERA",
+      "EraPad": 0
+    },
+    "CensorWindow": {},
+    "cdmVersionRange": ">=5.0.0"
+  }
+}

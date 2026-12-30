@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "dataset": "eunomia-gibleed-5.5",
+  "managed_prefix": "[Demo] ",
+  "description": "Synthetic GiBleed 5.5 teaching concept sets and executable cohorts for ATLAS 3. All concept sets set includeDescendants=false because 65,104 of 65,690 concept_ancestor rows in GiBleed reference concepts absent from its 445-concept vocabulary.",
+  "concept_sets": [
+    "conceptsets/aspirin-81mg.json",
+    "conceptsets/celecoxib.json",
+    "conceptsets/diclofenac.json",
+    "conceptsets/gi-hemorrhage.json"
+  ],
+  "cohorts": [
+    "cohorts/first-aspirin-81mg-no-washout.json",
+    "cohorts/first-aspirin-81mg-365d-prior.json",
+    "cohorts/first-celecoxib-365d-prior.json",
+    "cohorts/first-gi-hemorrhage.json"
+  ]
+}

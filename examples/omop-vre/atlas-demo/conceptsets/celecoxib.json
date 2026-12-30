@@ -1,0 +1,24 @@
+{
+  "slug": "cs-celecoxib",
+  "name": "[Demo] Celecoxib [1118084]",
+  "description": "Exact RxNorm Ingredient concept 1118084 (celecoxib) for synthetic GiBleed 5.5 exercises. Descendants disabled because GiBleed's 445-concept vocabulary omits most ancestor targets.",
+  "items": [
+    {
+      "concept": {
+        "CONCEPT_ID": 1118084,
+        "CONCEPT_NAME": "celecoxib",
+        "STANDARD_CONCEPT": "S",
+        "STANDARD_CONCEPT_CAPTION": "Standard",
+        "INVALID_REASON": "V",
+        "INVALID_REASON_CAPTION": "Valid",
+        "CONCEPT_CODE": "140587",
+        "DOMAIN_ID": "Drug",
+        "VOCABULARY_ID": "RxNorm",
+        "CONCEPT_CLASS_ID": "Ingredient"
+      },
+      "isExcluded": false,
+      "includeDescendants": false,
+      "includeMapped": false
+    }
+  ]
+}

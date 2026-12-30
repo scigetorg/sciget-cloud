@@ -1,0 +1,24 @@
+{
+  "slug": "cs-gi-hemorrhage",
+  "name": "[Demo] GI Hemorrhage [192671]",
+  "description": "Exact SNOMED Clinical Finding concept 192671 (Gastrointestinal hemorrhage) for synthetic GiBleed 5.5 exercises. Descendants disabled because GiBleed's 445-concept vocabulary omits most ancestor targets.",
+  "items": [
+    {
+      "concept": {
+        "CONCEPT_ID": 192671,
+        "CONCEPT_NAME": "Gastrointestinal hemorrhage",
+        "STANDARD_CONCEPT": "S",
+        "STANDARD_CONCEPT_CAPTION": "Standard",
+        "INVALID_REASON": "V",
+        "INVALID_REASON_CAPTION": "Valid",
+        "CONCEPT_CODE": "74474003",
+        "DOMAIN_ID": "Condition",
+        "VOCABULARY_ID": "SNOMED",
+        "CONCEPT_CLASS_ID": "Clinical Finding"
+      },
+      "isExcluded": false,
+      "includeDescendants": false,
+      "includeMapped": false
+    }
+  ]
+}
