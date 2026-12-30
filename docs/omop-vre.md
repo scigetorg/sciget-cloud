@@ -708,10 +708,21 @@ Two mutually exclusive in-cluster Shiny report viewer options are supported
   `omop.shiny.resultsJob.enabled: true` to provision a prune-protected
   `omop-shiny-results` PVC and run the in-cluster `omop-shiny-results-<rev>`
   Strategus job (`charts/omop/files/shiny_strategus.R`, connecting as
-  `omop_ares`), which atomically publishes a self-contained SQLite results
-  database and `OhdsiShinyAppBuilder` `app.R` (Cohorts, Cohort Diagnostics,
-  Characterization, Cohort Incidence, and CohortMethod Estimation) so the
-  live viewer stays strictly read-only with zero DB credentials and zero egress.
+  `omop_ares`), which atomically publishes a versioned, data-only SQLite results
+  database and `manifest.json` via `current.json` (zero executable code on the
+  PVC). The `omop-shiny-script` ConfigMap (`charts/omop/files/run_shiny.R`,
+  mounted read-only with a pod rollout checksum) validates `manifest.json` and
+  the SQLite database before launching `OhdsiShinyAppBuilder` across 6 tabs
+  (`About`, `DataSources`, `Cohorts`, `CohortDiagnostics`, `Characterization`
+  including Incidence, and `Estimation`) with sanitized Shiny errors, and by
+  default with zero DB credentials and zero egress (unless
+  `omop.shiny.connectResultsDb: true` is explicitly opted in). Execution of
+  custom operator-staged `app.R` files on an external PVC is disabled by
+  default; opt in explicitly with `omop.shiny.allowCustomApp: true` (mutually
+  exclusive with `omop.shiny.resultsJob.enabled: true`). Note that the packaged
+  `DataQualityDashboard` fallback viewer intentionally renders SQL/error fields
+  from `dq-result.json`, so curate DQD JSON before staging if those details
+  should not appear in browsers.
 
 The desktop launcher uses the configured URL (`SCIDESKTOP_SHINY_URL`). Both
 options share an origin with ATLAS, so never mount user-writable app code.

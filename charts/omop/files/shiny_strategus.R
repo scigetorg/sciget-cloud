@@ -4,10 +4,11 @@
 #
 # Authenticates to omop-cdm-postgres using the dedicated least-privilege
 # `omop_ares` reporting role (read-only on cdm/vocab, write on scratch) and
-# stages a self-contained SQLite results database + reviewed OhdsiShinyAppBuilder
-# app.R into a dot-directory on SHINY_RESULTS_DIR before atomically publishing
-# into place. The live omop-shiny Deployment mounts SHINY_RESULTS_DIR read-only
-# with zero database credentials and zero network egress.
+# stages a self-contained SQLite results database + manifest.json into a
+# dot-directory on SHINY_RESULTS_DIR before atomically publishing into place.
+# No executable R code is written to the PVC; the live omop-shiny Deployment
+# mounts SHINY_RESULTS_DIR read-only and serves the data from its immutable
+# ConfigMap script with zero database credentials and zero network egress.
 
 options(
   errorReportFileLocation = tempdir()
@@ -15,6 +16,9 @@ options(
 
 Sys.umask("0022")
 setwd(tempdir())
+
+script_dir <- Sys.getenv("OMOP_SHINY_SCRIPT_DIR", "/scripts")
+source(file.path(script_dir, "shiny_bundle_check.R"))
 
 suppressPackageStartupMessages({
   library(DatabaseConnector)
@@ -38,22 +42,20 @@ validate_pg_ident <- function(val, label) {
   }
 }
 
-html_escape <- function(val) {
-  val <- as.character(val)
-  val <- gsub("&", "&amp;", val, fixed = TRUE)
-  val <- gsub("<", "&lt;", val, fixed = TRUE)
-  val <- gsub(">", "&gt;", val, fixed = TRUE)
-  val <- gsub("\"", "&quot;", val, fixed = TRUE)
-  val <- gsub("'", "&#39;", val, fixed = TRUE)
-  val
+validate_source_name <- function(val) {
+  res <- validate_source_name_value(val)
+  if (!isTRUE(res$ok)) {
+    stop(paste0("CDM_SOURCE_NAME: ", res$reason), call. = FALSE)
+  }
+  res$value
 }
 
 validate_https_url <- function(val, label) {
-  if (!is.character(val) || length(val) != 1L || !nzchar(val) ||
-      grepl("[[:space:]\"'<>`\\\\[:cntrl:]]", val) ||
-      !grepl("^https://[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*(:[0-9]{1,5})?([/?#].*)?$", val)) {
-    stop(sprintf("Invalid https:// URL for %s", label), call. = FALSE)
+  res <- validate_https_url_value(val)
+  if (!isTRUE(res$ok)) {
+    stop(sprintf("Invalid https:// URL for %s: %s", label, res$reason), call. = FALSE)
   }
+  res$value
 }
 
 build_gibleed_strategus_spec <- function() {
@@ -232,88 +234,45 @@ build_gibleed_strategus_spec <- function() {
     addModuleSpecifications(cm_spec)
 }
 
-render_shiny_app_r <- function(source_name, small_cell, protocol_link) {
-  validate_https_url(protocol_link, "PROTOCOL_LINK")
-  # OhdsiShinyAppBuilder hardcodes dashboardHeader(titleWidth = 300); keep the
-  # header title short so it never clips with an ellipsis, and show the full
-  # HTML-escaped CDM source name inside studyDescription instead.
-  title_lit <- jsonlite::toJSON("OHDSI Strategus Results", auto_unbox = TRUE)
-  desc_lit <- jsonlite::toJSON(
-    sprintf(
-      paste(
-        "Read-only OhdsiShinyModules results viewer for %s.",
-        "Displays aggregate Strategus HADES study outputs (Celecoxib vs. Diclofenac",
-        "and Gastrointestinal Hemorrhage) across Cohorts, Cohort Diagnostics,",
-        "Characterization, Cohort Incidence, and Population-Level Estimation",
-        "with small-cell suppression (minCellCount = %d)."
-      ),
-      html_escape(source_name), small_cell
-    ),
-    auto_unbox = TRUE
-  )
-  protocol_link_lit <- jsonlite::toJSON(protocol_link, auto_unbox = TRUE)
-  paste(
-    "options(errorReportFileLocation = tempdir())",
-    "library(OhdsiShinyAppBuilder)",
-    "library(OhdsiShinyModules)",
-    "",
-    "results_dir <- Sys.getenv(\"SHINY_RESULTS_DIR\", \"/var/lib/shiny-results\")",
-    "src_sqlite <- file.path(results_dir, \"results.sqlite\")",
-    "if (!file.exists(src_sqlite)) {",
-    "  stop(sprintf(\"Missing staged Strategus results database at %s\", src_sqlite))",
-    "}",
-    "",
-    "# Copy the read-only SQLite bundle into container-local /tmp so pooled",
-    "# connections never contend with a read-only mount or future atomic swaps.",
-    "local_sqlite <- tempfile(pattern = \"strategus-results-\", fileext = \".sqlite\")",
-    "if (!file.copy(src_sqlite, local_sqlite, overwrite = TRUE)) {",
-    "  stop(\"Failed to stage local copy of Strategus results SQLite database\")",
-    "}",
-    "",
-    "connectionDetails <- DatabaseConnector::createConnectionDetails(",
-    "  dbms = \"sqlite\",",
-    "  server = local_sqlite",
-    ")",
-    "",
-    "config <- initializeModuleConfig() |>",
-    "  addModuleConfig(createDefaultAboutConfig()) |>",
-    "  addModuleConfig(createDefaultDatasourcesConfig()) |>",
-    "  addModuleConfig(createDefaultCohortGeneratorConfig()) |>",
-    "  addModuleConfig(createDefaultCohortDiagnosticsConfig()) |>",
-    "  addModuleConfig(createDefaultCharacterizationConfig()) |>",
-    "  addModuleConfig(createDefaultEstimationConfig())",
-    "",
-    "resultDatabaseSettings <- createDefaultResultDatabaseSettings(",
-    "  schema = \"main\",",
-    "  databaseTable = \"database_meta_data\"",
-    ")",
-    "",
-    "createShinyApp(",
-    "  config = config,",
-    "  connectionDetails = connectionDetails,",
-    "  resultDatabaseSettings = resultDatabaseSettings,",
-    sprintf("  title = %s,", title_lit),
-    sprintf("  studyDescription = %s,", desc_lit),
-    sprintf("  protocolLink = %s", protocol_link_lit),
-    ")",
-    sep = "\n"
-  )
-}
-
-list_scratch_tables <- function(cd, scratch_schema) {
+list_owned_scratch_tables <- function(cd, scratch_schema) {
+  validate_pg_ident(scratch_schema, "SCRATCH_SCHEMA")
   conn <- tryCatch(DatabaseConnector::connect(cd), error = function(e) NULL)
-  if (is.null(conn)) return(character(0))
+  if (is.null(conn)) return(NULL)
   on.exit(try(DatabaseConnector::disconnect(conn), silent = TRUE))
-  tryCatch(tolower(DatabaseConnector::getTableNames(conn, databaseSchema = scratch_schema)),
-           error = function(e) character(0))
+  tryCatch({
+    res <- DatabaseConnector::querySql(
+      conn,
+      sprintf(
+        "SELECT tablename FROM pg_tables WHERE schemaname = '%s' AND tableowner = current_user;",
+        scratch_schema
+      )
+    )
+    if (!nrow(res)) return(character(0))
+    tolower(as.character(res[[1]]))
+  }, error = function(e) {
+    warning(sprintf("Could not inventory owned tables in %s: %s", scratch_schema, conditionMessage(e)))
+    NULL
+  })
 }
 
-drop_scratch_tables <- function(cd, scratch_schema, table_names) {
+drop_owned_scratch_tables <- function(cd, scratch_schema, table_names) {
   if (!length(table_names)) return(invisible(NULL))
+  validate_pg_ident(scratch_schema, "SCRATCH_SCHEMA")
   conn <- tryCatch(DatabaseConnector::connect(cd), error = function(e) NULL)
   if (is.null(conn)) return(invisible(NULL))
   on.exit(try(DatabaseConnector::disconnect(conn), silent = TRUE))
-  for (tbl in unique(table_names)) {
+  owned <- tryCatch({
+    res <- DatabaseConnector::querySql(
+      conn,
+      sprintf(
+        "SELECT tablename FROM pg_tables WHERE schemaname = '%s' AND tableowner = current_user;",
+        scratch_schema
+      )
+    )
+    if (!nrow(res)) character(0) else tolower(as.character(res[[1]]))
+  }, error = function(e) character(0))
+  targets <- intersect(unique(tolower(table_names)), owned)
+  for (tbl in targets) {
     if (is.character(tbl) && nzchar(tbl) && grepl("^[a-z_][a-z0-9_]*$", tbl)) {
       try(
         DatabaseConnector::executeSql(
@@ -329,6 +288,95 @@ drop_scratch_tables <- function(cd, scratch_schema, table_names) {
   invisible(NULL)
 }
 
+# Session-scoped PostgreSQL advisory lock key serializing concurrent
+# omop-shiny-results Jobs so overlapping runs never drop each other's
+# Characterization scratch tables or race on PVC publication.
+STRATEGUS_ADVISORY_LOCK_KEY <- "8274619053184201"
+
+acquire_strategus_lock <- function(cd) {
+  conn <- DatabaseConnector::connect(cd)
+  acquired <- tryCatch({
+    res <- DatabaseConnector::querySql(
+      conn,
+      sprintf("SELECT pg_try_advisory_lock(%s) AS locked;", STRATEGUS_ADVISORY_LOCK_KEY)
+    )
+    isTRUE(as.logical(res[[1]][1]))
+  }, error = function(e) {
+    try(DatabaseConnector::disconnect(conn), silent = TRUE)
+    stop(sprintf("Failed to acquire Strategus advisory lock: %s", conditionMessage(e)), call. = FALSE)
+  })
+  if (!acquired) {
+    try(DatabaseConnector::disconnect(conn), silent = TRUE)
+    stop(
+      "Another omop-shiny-results Strategus run already holds the advisory lock; refusing to run concurrently",
+      call. = FALSE
+    )
+  }
+  conn
+}
+
+release_strategus_lock <- function(lock_conn) {
+  if (is.null(lock_conn)) return(invisible(NULL))
+  try(
+    DatabaseConnector::querySql(
+      lock_conn,
+      sprintf("SELECT pg_advisory_unlock(%s);", STRATEGUS_ADVISORY_LOCK_KEY)
+    ),
+    silent = TRUE
+  )
+  try(DatabaseConnector::disconnect(lock_conn), silent = TRUE)
+  invisible(NULL)
+}
+
+generate_run_cohort_table <- function() {
+  token <- substr(
+    digest::digest(paste(Sys.getpid(), format(Sys.time(), "%Y%m%d%H%M%OS6"), stats::runif(1)), algo = "sha256"),
+    1, 8
+  )
+  sprintf("strategus_shiny_%s", token)
+}
+
+publish_versioned_bundle <- function(staging_root, results_dir, release_id, keep_releases = 2L) {
+  releases_root <- file.path(results_dir, "releases")
+  dir.create(releases_root, recursive = TRUE, showWarnings = FALSE, mode = "0755")
+  Sys.chmod(releases_root, mode = "0755", use_umask = FALSE)
+
+  release_dir <- file.path(releases_root, release_id)
+  if (!Sys.chmod(staging_root, mode = "0755", use_umask = FALSE)) {
+    stop("Failed to set permissions on staged release directory", call. = FALSE)
+  }
+  if (!file.rename(staging_root, release_dir)) {
+    stop(sprintf("Failed to publish release directory %s", release_dir), call. = FALSE)
+  }
+
+  # Single atomic pointer swap so viewers never observe mixed generations.
+  tmp_pointer <- tempfile(pattern = ".current-", tmpdir = results_dir, fileext = ".json")
+  on.exit(unlink(tmp_pointer, force = TRUE), add = TRUE)
+  jsonlite::write_json(
+    list(release = release_id, published_at = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")),
+    tmp_pointer,
+    auto_unbox = TRUE,
+    pretty = TRUE
+  )
+  if (!Sys.chmod(tmp_pointer, mode = "0644", use_umask = FALSE)) {
+    stop("Failed to set permissions on staged current.json pointer", call. = FALSE)
+  }
+  pointer_path <- file.path(results_dir, "current.json")
+  if (!file.rename(tmp_pointer, pointer_path)) {
+    stop(sprintf("Failed to atomically switch %s", pointer_path), call. = FALSE)
+  }
+
+  # Prune only publisher-generated release directories after current.json switches,
+  # leaving any unrelated operator directories under releases/ untouched.
+  existing <- list.dirs(releases_root, full.names = FALSE, recursive = FALSE)
+  managed <- sort(existing[grepl(RELEASE_ID_PATTERN, existing)], decreasing = TRUE)
+  keep <- unique(c(release_id, head(managed, max(1L, as.integer(keep_releases)))))
+  for (old_rel in setdiff(managed, keep)) {
+    unlink(file.path(releases_root, old_rel), recursive = TRUE, force = TRUE)
+  }
+  invisible(release_dir)
+}
+
 main <- function() {
   pg_host        <- req_env("PGHOST", "omop-cdm-postgres")
   pg_port        <- as.integer(req_env("PGPORT", "5432"))
@@ -342,15 +390,13 @@ main <- function() {
   pg_user        <- req_env("PGUSER", "omop_ares")
   pg_pw          <- req_env("PGPASSWORD")
   results_dir    <- req_env("SHINY_RESULTS_DIR", "/var/lib/shiny-results")
-  source_name    <- req_env("CDM_SOURCE_NAME", "OMOP CDM v5.5 (Synthetic Training)")
+  source_name    <- validate_source_name(req_env("CDM_SOURCE_NAME", "OMOP CDM v5.5 (Synthetic Training)"))
   source_key     <- req_env("CDM_SOURCE_KEY", "OMOP_CDM_V55")
   study_preset   <- tolower(req_env("STUDY_PRESET", "gibleed-strategus"))
   small_cell     <- as.integer(req_env("SMALL_CELL_COUNT", "5"))
   num_threads    <- as.integer(req_env("NUM_THREADS", "1"))
-  protocol_link  <- req_env("PROTOCOL_LINK", "https://ohdsi.github.io/Strategus/")
+  protocol_link  <- validate_https_url(req_env("PROTOCOL_LINK", DEFAULT_PROTOCOL_LINK), "PROTOCOL_LINK")
   jdbc_dir       <- req_env("DATABASECONNECTOR_JAR_FOLDER", "/opt/ohdsi/jdbc_drivers")
-
-  validate_https_url(protocol_link, "PROTOCOL_LINK")
 
   if (!identical(study_preset, "gibleed-strategus")) {
     stop(sprintf("Unsupported STUDY_PRESET=%s (expected 'gibleed-strategus')", study_preset), call. = FALSE)
@@ -391,25 +437,33 @@ main <- function() {
     cat(sprintf("Verified %s.person (%d rows).\n", cdm_schema, person_cnt))
   }, finally = try(disconnect(conn), silent = TRUE))
 
+  lock_conn <- acquire_strategus_lock(cdm_cd)
+  on.exit(release_strategus_lock(lock_conn), add = TRUE)
+
   dir.create(results_dir, recursive = TRUE, showWarnings = FALSE, mode = "0755")
+  releases_root <- file.path(results_dir, "releases")
+  dir.create(releases_root, recursive = TRUE, showWarnings = FALSE, mode = "0755")
   # Sweep stale staging directories left by crashed prior runs (>6h old).
   now_epoch <- as.numeric(Sys.time())
-  for (stale in list.files(results_dir, pattern = "^\\.staging-", all.files = TRUE, full.names = TRUE)) {
-    mt <- file.info(stale)$mtime
-    if (!is.na(mt) && (now_epoch - as.numeric(mt)) > 21600) {
-      unlink(stale, recursive = TRUE, force = TRUE)
+  for (sweep_dir in c(results_dir, releases_root)) {
+    for (stale in list.files(sweep_dir, pattern = "^\\.staging-", all.files = TRUE, full.names = TRUE)) {
+      mt <- file.info(stale)$mtime
+      if (!is.na(mt) && (now_epoch - as.numeric(mt)) > 21600) {
+        unlink(stale, recursive = TRUE, force = TRUE)
+      }
     }
   }
 
-  staging_root <- tempfile(pattern = ".staging-", tmpdir = results_dir)
+  staging_root <- tempfile(pattern = ".staging-", tmpdir = releases_root)
   work_root <- tempfile(pattern = "strategus_work_", tmpdir = tempdir())
   dir.create(staging_root, recursive = TRUE, showWarnings = FALSE, mode = "0755")
   dir.create(work_root, recursive = TRUE, showWarnings = FALSE, mode = "0755")
 
+  run_cohort_table <- generate_run_cohort_table()
   cohort_table_names <- CohortGenerator::getCohortTableNames(
-    cohortTable = "strategus_shiny_cohorts"
+    cohortTable = run_cohort_table
   )
-  preexisting_scratch <- list_scratch_tables(cdm_cd, scratch_schema)
+  preexisting_scratch <- list_owned_scratch_tables(cdm_cd, scratch_schema)
 
   tryCatch({
     cat(sprintf("=== 2. Building Strategus analysis specification (preset=%s, minCellCount=%d) ===\n",
@@ -456,28 +510,11 @@ main <- function() {
       resultsConnectionDetails = res_cd
     )
 
-    cat("=== 5. Compacting and validating staged SQLite results ===\n")
-    required_tables <- c(
-      "database_meta_data",
-      "cg_cohort_count",
-      "cd_cohort",
-      "ci_incidence_summary",
-      "c_target_counts",
-      "cm_result"
-    )
-    table_counts <- list()
+    cat("=== 5. Compacting and validating staged SQLite results with viewer validator ===\n")
     rconn <- connect(res_cd)
     tryCatch({
       executeSql(rconn, "PRAGMA journal_mode=DELETE;", progressBar = FALSE, reportOverallTime = FALSE)
       executeSql(rconn, "VACUUM;", progressBar = FALSE, reportOverallTime = FALSE)
-      for (tbl in required_tables) {
-        cnt <- as.integer(querySql(rconn, sprintf("SELECT COUNT(*) AS n FROM %s;", tbl))[[1]][1])
-        table_counts[[tbl]] <- cnt
-        cat(sprintf("  %-24s %d rows\n", tbl, cnt))
-        if (is.na(cnt) || cnt < 1L) {
-          stop(sprintf("Required Strategus result table %s is empty; aborting before publish", tbl), call. = FALSE)
-        }
-      }
     }, finally = try(disconnect(rconn), silent = TRUE))
 
     # Remove any transient SQLite journal files if created.
@@ -485,10 +522,17 @@ main <- function() {
       unlink(paste0(staged_sqlite, suffix), force = TRUE)
     }
 
-    staged_app <- file.path(staging_root, "app.R")
-    writeLines(render_shiny_app_r(source_name, small_cell, protocol_link), staged_app)
+    db_check <- validate_strategus_sqlite(staged_sqlite)
+    if (!isTRUE(db_check$ok)) {
+      stop(sprintf("Staged results.sqlite failed viewer validation (%s); aborting before publish", db_check$reason), call. = FALSE)
+    }
+    table_counts <- db_check$table_counts
+    for (tbl in names(table_counts)) {
+      cat(sprintf("  %-28s %d rows\n", tbl, table_counts[[tbl]]))
+    }
 
     staged_manifest <- file.path(staging_root, "manifest.json")
+    sqlite_sha256 <- tolower(digest::digest(staged_sqlite, file = TRUE, algo = "sha256"))
     manifest <- list(
       study_preset = study_preset,
       source_name = source_name,
@@ -496,40 +540,52 @@ main <- function() {
       small_cell_count = small_cell,
       protocol_link = protocol_link,
       published_at = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"),
-      sqlite_bytes = file.size(staged_sqlite),
+      sqlite_bytes = as.numeric(file.size(staged_sqlite)),
+      sqlite_sha256 = sqlite_sha256,
       modules = c("About", "DataSources", "Cohorts", "CohortDiagnostics", "Characterization", "Estimation"),
       table_counts = table_counts
     )
     jsonlite::write_json(manifest, staged_manifest, auto_unbox = TRUE, pretty = TRUE)
 
-    for (f in c(staged_sqlite, staged_app, staged_manifest)) {
+    for (f in c(staged_sqlite, staged_manifest)) {
       if (!Sys.chmod(f, mode = "0644", use_umask = FALSE)) {
         stop(sprintf("Failed to set permissions on staged file %s", basename(f)), call. = FALSE)
       }
     }
 
-    cat("=== 6. Atomically publishing Strategus results bundle ===\n")
-    for (name in c("results.sqlite", "app.R", "manifest.json")) {
-      src_f <- file.path(staging_root, name)
-      dst_f <- file.path(results_dir, name)
-      if (!file.rename(src_f, dst_f)) {
-        stop(sprintf("Failed to publish %s into %s", name, results_dir), call. = FALSE)
+    cat("=== 6. Atomically publishing versioned Strategus data bundle (no executable code) ===\n")
+    release_id <- sprintf(
+      "%s-%s",
+      format(Sys.time(), "%Y%m%dT%H%M%SZ", tz = "UTC"),
+      substr(sqlite_sha256, 1, 8)
+    )
+    release_dir <- publish_versioned_bundle(staging_root, results_dir, release_id)
+    cat(sprintf("=== DONE! Published Strategus bundle %s (%d bytes SQLite, sha256=%s) to %s ===\n",
+                release_id, file.size(file.path(release_dir, "results.sqlite")), sqlite_sha256, release_dir))
+  }, finally = {
+    to_drop <- unlist(cohort_table_names)
+    if (!is.null(preexisting_scratch)) {
+      post_scratch <- list_owned_scratch_tables(cdm_cd, scratch_schema)
+      if (!is.null(post_scratch)) {
+        created <- setdiff(post_scratch, preexisting_scratch)
+        # Only drop newly created omop_ares-owned tables with known Characterization
+        # scratch prefixes so an overlapping Ares/Achilles job is never disturbed.
+        char_pattern <- "^(target_settings|case_settings|characterization_cohorts|target_attrition|case_attrition|target_count|case_count|outcome_era)_[0-9a-f_]+$"
+        to_drop <- union(to_drop, created[grepl(char_pattern, created)])
       }
     }
-    cat(sprintf("=== DONE! Published Strategus bundle (%d bytes SQLite) to %s ===\n",
-                file.size(file.path(results_dir, "results.sqlite")), results_dir))
-  }, finally = {
-    created_scratch <- setdiff(list_scratch_tables(cdm_cd, scratch_schema), preexisting_scratch)
-    drop_scratch_tables(cdm_cd, scratch_schema, union(unlist(cohort_table_names), created_scratch))
+    drop_owned_scratch_tables(cdm_cd, scratch_schema, to_drop)
     unlink(staging_root, recursive = TRUE, force = TRUE)
     unlink(work_root, recursive = TRUE, force = TRUE)
   })
 }
 
-tryCatch(
-  main(),
-  error = function(e) {
-    message(conditionMessage(e))
-    quit(save = "no", status = 1)
-  }
-)
+if (!tolower(trimws(Sys.getenv("OMOP_SHINY_LIBRARY_ONLY", "false"))) %in% c("1", "true", "yes")) {
+  tryCatch(
+    main(),
+    error = function(e) {
+      message(conditionMessage(e))
+      quit(save = "no", status = 1)
+    }
+  )
+}

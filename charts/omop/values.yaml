@@ -288,21 +288,28 @@ shiny:
   enabled: false
   # Defaults to images.ohdsihades (digest-pinned); override with another @sha256: image if needed.
   image: ""
-  # Optional ReadOnlyMany/RWO PVC holding approved aggregate results (app.R,
-  # Strategus SQLite/DuckDB results, or dq-result.json) mounted read-only at /var/lib/shiny-results.
+  # Optional ReadOnlyMany/RWO PVC holding approved aggregate results (Strategus
+  # results.sqlite + manifest.json, dq-result.json, or an explicitly opted-in
+  # operator-staged app.R) mounted read-only at /var/lib/shiny-results.
   # SECURITY: /shiny/ shares origin with ATLAS/WebAPI on `domain`, so this PVC MUST
   # be strictly operator-write-only (never writable by notebook users).
   # Set EITHER resultsPvcName (pre-existing PVC) OR persistence.enabled=true (chart-managed
   # prune-protected `omop-shiny-results` PVC), never both.
   resultsPvcName: ""
   resultsSubPath: ""
+  # Fail-closed default: do not execute custom app.R from the results PVC unless
+  # explicitly enabled (incompatible with resultsJob.enabled=true, which publishes
+  # data-only results.sqlite + manifest.json served by immutable ConfigMap code).
+  allowCustomApp: false
+  # Temporary storage cap for /tmp on omop-shiny (holds local copy of results.sqlite).
+  tmpSizeLimit: "1Gi"
   persistence:
     enabled: false
     size: 5Gi
   # Optional in-cluster Strategus + OhdsiShinyModules results builder Job
   # (operator-triggered; connects as dedicated `omop_ares` role and atomically
-  # publishes a self-contained SQLite results DB + OhdsiShinyAppBuilder app.R
-  # into the read-only Shiny results PVC).
+  # publishes a self-contained SQLite results DB + manifest.json into the
+  # read-only Shiny results PVC, with zero executable code on the PVC).
   resultsJob:
     enabled: false
     revision: "1"
@@ -314,6 +321,9 @@ shiny:
     # HTTPS URL for the OhdsiShinyAppBuilder "View Study Protocol" link (replaces
     # upstream's cleartext http://ohdsi.org default). Must use the https:// scheme.
     protocolLink: "https://ohdsi.github.io/Strategus/"
+    # Optional sizeLimit for /tmp emptyDir (e.g. "10Gi"). Left empty by default so
+    # upgrading chart versions never mutates an existing completed Job's pod template.
+    tmpSizeLimit: ""
     resources:
       requests:
         cpu: "1"

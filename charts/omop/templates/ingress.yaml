@@ -295,6 +295,9 @@ spec:
 
 {{- if $shinyPublic }}
 {{- $domain := required "omop.domain must be set" .Values.domain }}
+{{- if not (regexMatch "^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$" $domain) -}}
+{{- fail (printf "charts/omop: invalid omop.domain %q for Shiny CSP" $domain) -}}
+{{- end }}
 ---
 apiVersion: traefik.io/v1alpha1
 kind: Middleware
@@ -333,8 +336,10 @@ spec:
     customRequestHeaders:
       Cookie: ""
       Authorization: ""
+      X-Forwarded-User: ""
     customResponseHeaders:
-      Content-Security-Policy: "frame-ancestors 'self'"
+      Cache-Control: "private, no-store"
+      Content-Security-Policy: {{ printf "frame-ancestors 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; connect-src 'self' wss://%s" $domain | quote }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
