@@ -533,9 +533,15 @@ On the published, attested image, with claims `luks-trial-*` in `tre-data`:
    the backup, once with its own header and once with a damaged header and a header backup.
 6. **Expansion**, online and offline: Cinder extend, GiB rounding, rescan, mapper size, ext4
    space under concurrent writes, over quota, and an interruption at each step.
-7. **Faults:** wrong device or UUID, an old and a missing record, a damaged header,
-   concurrent first use, failed writes, and a crash of the driver between two steps. Each
-   is refused, and none formats an initialized disk.
+7. **Faults:** in every case the driver uses only the recorded disk, never formats an
+   initialized one again, formats a new one at most once, and preserves the data.
+   - It refuses [the unsafe states](../images/cryptbridge-csi/README.md#when-a-volume-is-formatted):
+     another disk or UUID, a disk with data whose record is empty, a volume without its
+     record, a damaged header, and a first format that was interrupted. The last one needs
+     [disposal](../images/cryptbridge-csi/README.md#if-a-volume-is-refused).
+   - It may go on after a safe retry. When the driver is restarted while it still reads the
+     empty disk, the read starts again and the volume mounts. Two pods on one node can share
+     the first use of a volume.
 8. **Loss of a node:** fence it, and recover with the README's steps. A restart of the
    control plane, in the agreed window, changes no volume.
 9. **Access:** the refusals of step 6 of [Enable the driver](#enable-the-driver). No pod starts in `tre-storage-keys`.
@@ -560,8 +566,9 @@ Before researchers return:
    [Enable the hub](tre-hub.md#enable-the-hub). It recovers after its pod was killed.
 3. **The hub and a session:** the live tests of [tre-hub.md](tre-hub.md#tests). A file in the
    workspace is there again in the next session.
-4. **The airlock:** a backup and a restore, and its
-   [live tests](tre-airlock.md#live-tests).
+4. **The airlock:** a new backup, and its [live tests](tre-airlock.md#live-tests). A restore,
+   the turn-off drill and tests 18 and 19 are done only on a disposable installation of their
+   own, as that page says.
 5. **Placement:** the node of the TRE database stays below `maxVolumesPerNode` with all
    sessions.
 
@@ -589,9 +596,8 @@ the TRE needs around it:
 | StorageClass `tre-luks-backing` | The Cinder disks below. Keeps them as well |
 | Admission policy `tre-storage-classes` | Lets only claims in those three namespaces use `tre-luks`, and only the driver use `tre-luks-backing` |
 
-The policy guards against users of a namespace and against mistakes. It does not bind
-those who can create PersistentVolumes or change policies. They are cluster
-administrators, and can read the keys anyway.
+The policy guards against users of a namespace and against mistakes. This procedure treats
+everybody who can write PersistentVolumes or change the policies as a trusted administrator.
 
 The automatic sync prunes nothing of this Application. A manual sync with `--prune` still
 deletes what has no protection of its own, such as the driver's workloads and RBAC, so do
@@ -599,15 +605,17 @@ not use it here. **Keep the Application as long as an encrypted volume exists.**
 removes the driver and its policies, and then nobody can mount or detach a volume. The
 namespaces, keys, classes, `tre-storage-classes` and the records stay.
 
-The driver's logs do go to the shared log store. They have methods, result codes and the
-names of volumes and claims, and neither keys nor data. The names of workspace claims
-contain user names, as the log of the TRE hub does.
+With `security.logging` on, the driver's logs go to the shared log store. They are meant to
+have methods, result codes and the names of volumes and claims, and neither keys nor data,
+which the trial checks. The names of workspace claims contain user names, as the log of the
+TRE hub does.
 
 ### Enable the driver
 
 1. **Check the image.**
    - Before: `platform.revision` of the cluster names a platform revision whose
-     `charts/tre-storage/values.yaml` has a digest. With the placeholder nothing renders.
+     `charts/tre-storage/values.yaml` has a digest. With the placeholder the chart does not
+     render, unless a values file sets another digest.
    - Verify: this succeeds for that digest.
 
      ```bash
@@ -622,6 +630,9 @@ contain user names, as the log of the TRE hub does.
    one outside the TRE can probably never finish its deletion. No class has one of these names, the CRD
    `cryptvolumes.cryptbridge.csi.local` does not exist, and `tre-storage-keys` does not
    exist or has no Secret, pod, Role and RoleBinding.
+
+   `cryptbridge-system` does not exist either. If it does, check that its workloads, and
+   everybody who may create pods or request tokens of service accounts there, are trusted.
 3. **Make the keys.** Generate three, each with `openssl rand -hex 32`, and **put a copy
    where the loss of the cluster and of the fleet repository does not reach it**. Without its
    key a volume cannot be read. Encrypt them with SOPS into `secrets/tre-storage.yaml` of
@@ -640,12 +651,16 @@ contain user names, as the log of the TRE hub does.
    CSINode, where the Cinder driver reports 256. The TRE needs three on the node of its
    database, and one for each of the hub, the airlock's database, its backup and each session.
 5. **Install.** Add the block `treStorage` to `server.yaml`, as in
-   `examples/omop-vre/tre-storage.yaml`, and leave `tre.storageClassName` as it is. Sync
-   `argo`, then `apps`, then `tre-storage`. `argo` lets the platform project deploy into the
-   two namespaces.
+   `examples/omop-vre/tre-storage.yaml`, and leave `tre.storageClassName` as it is.
+   - Before the sync of `apps`, after which `tre-storage` can sync by itself: the decrypted
+     `secrets/tre-storage.yaml` has nothing but the three keys under `keys`. In the
+     manifests rendered from it, the driver's image in the controller and in the node plugin
+     has the digest of step 1, and so has the controller's argument `--image`, which is the
+     image of the helper pods.
+   - Sync `argo`, then `apps`, then `tre-storage`. `argo` lets the platform project deploy
+     into the two namespaces.
 6. **Verify the installation.**
    - The controller and the node plugin on each worker are ready, and run the digest of step 1.
-     The controller's argument `--image`, which is the image of the helper pods, has it too.
    - The quota `no-pods` in `tre-storage-keys` has `status.hard.pods` 0.
    - Step 2 still finds no claim.
    - A server-side dry run of a claim for `tre-luks` in `default`, and of one for
@@ -714,8 +729,9 @@ the TRE's own volumes and nothing else.
      disk before it formats it: about 2 minutes for 20 GiB and 7 for 80 GiB at 200 MiB/s.
      Meanwhile the pod shows `FailedMount` with `DeadlineExceeded`. Do not restart the node
      plugin, and do not expand a volume before its first mount is done.
-   - Do steps 8 and 9 of [Enable the hub](tre-hub.md#enable-the-hub). Load the data again as
-     in [Load data](tre-hub.md#load-data), unless the test fixture is enough.
+   - Do step 8 of [Enable the hub](tre-hub.md#enable-the-hub). If the test fixture is off, load
+     the synthetic data as in [Load data](tre-hub.md#load-data). Only then do step 9, because
+     its check needs rows in `cdm.person`.
    - With the airlock, do all steps of [Turn on](tre-airlock.md#turn-on), with
      `drain: false` only after the new backup. Its reviewers must be testers too for now.
    - Start a session as a tester. JupyterHub gives up after 5 minutes, but the driver goes on
@@ -768,22 +784,31 @@ An encrypted volume is disposed of in another way, see
 ### Replace a key
 
 A key cannot be changed: the Secrets are immutable, and a sync with another key fails. A
-volume opens only with the key it was made with. So a new key needs new volumes. The keys are
-exactly these Secrets in `tre-storage-keys`, one for each namespace: `tre`, `tre-data` and
-`tre-airlock`.
+volume opens only with the key it was made with. So replacing a key means disposing of every
+volume of its namespace, and of what depends on them.
+
+**This page covers it only for a disposable TRE, whose whole state the owner has released
+for this replacement**, in the other namespaces too. The decision above covers only the
+original volumes. **In every other case stop, and write a procedure that preserves the data
+first.**
+
+The keys are exactly these Secrets in `tre-storage-keys`, one for each namespace: `tre`,
+`tre-data` and `tre-airlock`.
 
 1. Freeze and stop the TRE as in steps 1 and 2 of [Make the volumes
    again](#make-the-volumes-again).
-2. Dispose of **all** encrypted volumes of that namespace as in the driver's README. This
-   destroys their data. Verify: no claim of the namespace has the class `tre-luks`, and no
-   PersistentVolume names the Secret in `nodeStageSecretRef` or `nodeExpandSecretRef`.
+2. Dispose of **all** encrypted volumes of that namespace as in the driver's README. Where it
+   says to remove the claim from Git, keeping the automatic sync of `tre` off and not syncing
+   it stands in for that, because `charts/tre` has its claims as long as it is enabled. Verify:
+   no claim of the namespace has the class `tre-luks`, and no PersistentVolume names the
+   Secret in `nodeStageSecretRef` or `nodeExpandSecretRef`.
 3. Set `appAutoSync.tre-storage: false` and sync `apps`. Verify that the Application
    `tre-storage` has no automatic sync and that no sync is running. Otherwise ArgoCD could
    bring the old key back.
 4. Put the new key into the backup, and then into `secrets/tre-storage.yaml`. Verify that the
    revision that ArgoCD will sync has it.
 5. Delete this one Secret, after its name and UID have been checked. Sync `tre-storage`.
-   Verify that the key in the cluster equals the one in the backup.
-6. Set `appAutoSync.tre-storage` back. Go on with steps 5 to 8 of [Make the volumes
-   again](#make-the-volumes-again), the drained start of the airlock and its new backup
-   included.
+   Verify that the key in the cluster equals the one in the backup. Set
+   `appAutoSync.tre-storage` back.
+
+The TRE is then set up like a new one, with the steps of its contracts.

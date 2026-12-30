@@ -170,12 +170,15 @@ class ChartTest(unittest.TestCase):
             self.assertEqual(driver["image"], f"ghcr.io/scigetorg/sciget-cloud/cryptbridge-csi@{DIGEST}")
             for container in containers:
                 self.assertRegex(container["image"], r"@sha256:[a-f0-9]{64}$")
+            # The controller starts the helper pods with this image.
+            self.assertEqual([arg for arg in driver["args"] if arg.startswith("--image")],
+                             [f"--image={driver['image']}"] if kind == "Deployment" else [])
         self.assertIn("--max-volumes=8", driver["args"])
 
     def test_refusals(self):
         short, few, driver = "a1-b2-c3-d4-e5-f6-g7-h8-i9-j0-k", "abcdefg" * 6, "cryptbridge-csi"
         cases = {
-            "image must be pinned": [{f"{driver}/image": {}}, {f"{driver}/image/digest": ""}, {f"{driver}/image/digest": "sha256:abc"},
+            "image must be pinned": [{f"{driver}/image/digest": None}, {f"{driver}/image/digest": ""}, {f"{driver}/image/digest": "sha256:abc"},
                                      {f"{driver}/image/repository": "example.org/driver:tag #"}],
             "sidecars.registrar must be pinned": [{f"{driver}/sidecars/registrar": image} for image in (
                 "", None, "example.org/registrar:v1", f"example.org/registrar:v1 #@{DIGEST}")],
