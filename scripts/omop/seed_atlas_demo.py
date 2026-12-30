@@ -229,26 +229,33 @@ def format_managed_description(base_description: str, slug: str, sha256_short: s
 
 
 def parse_managed_marker(description: str | None) -> tuple[str, str] | None:
-    """Parse the managed marker ONLY when it is the sole, trailing footer of description."""
-    if not description:
+    """Parse the managed marker ONLY when it is the sole standalone trailing footer line.
+
+    Requires exact ``description == marker`` or ``description.endswith("\\n" + marker)``,
+    rejecting inline prose (e.g. ``note [sciget-atlas-demo:...]``), duplicate markers,
+    or trailing text after the marker.
+    """
+    if not isinstance(description, str) or not description:
         return None
-    trimmed = description.strip()
-    matches = list(MANAGED_MARKER_RE.finditer(trimmed))
+    matches = list(MANAGED_MARKER_RE.finditer(description))
     if len(matches) != 1:
         return None
     match = matches[0]
-    if match.end() != len(trimmed):
+    marker_text = match.group(0)
+    if description != marker_text and not description.endswith("\n" + marker_text):
         return None
     return match.group("slug"), match.group("sha256")
 
 
 def strip_managed_marker(description: str) -> str:
-    """Remove the verified trailing managed marker footer to recover the base description."""
-    trimmed = description.strip()
-    match = MANAGED_MARKER_RE.search(trimmed)
-    if match is None or match.end() != len(trimmed):
-        return trimmed
-    return trimmed[: match.start()].strip()
+    """Remove the verified standalone trailing managed marker footer to recover base description."""
+    match = MANAGED_MARKER_RE.search(description)
+    if match is None:
+        return description.strip()
+    marker_text = match.group(0)
+    if description != marker_text and not description.endswith("\n" + marker_text):
+        return description.strip()
+    return description[: match.start()].strip()
 
 
 def _extract_owner_login(row: dict[str, Any]) -> str:
@@ -699,21 +706,23 @@ class WebApiClient:
         return [row for row in data if isinstance(row, dict)]
 
     def list_job_executions(
-        self, *, job_name: str = "generateCohort", page_size: int = 100
-    ) -> tuple[int, list[dict[str, Any]]]:
-        qs = urlencode({"jobName": job_name, "pageSize": page_size})
+        self, *, job_name: str = "generateCohort", page_index: int = 0, page_size: int = 100
+    ) -> tuple[int, dict[str, Any]]:
+        qs = urlencode(
+            {"jobName": job_name, "pageIndex": page_index, "pageSize": page_size}
+        )
         status, data = self.request(
             "GET",
             f"/WebAPI/job/execution?{qs}",
             allow_statuses=(200, 403, 404),
         )
         if status != 200:
-            return status, []
+            return status, {"content": [], "last": True}
         if isinstance(data, dict) and isinstance(data.get("content"), list):
-            return 200, [r for r in data["content"] if isinstance(r, dict)]
+            return 200, data
         if isinstance(data, list):
-            return 200, [r for r in data if isinstance(r, dict)]
-        return 200, []
+            return 200, {"content": data, "last": True}
+        raise SeederError("GET /WebAPI/job/execution returned an unexpected JSON shape")
 
     def get_job_execution(self, execution_id: int) -> tuple[int, dict[str, Any] | None]:
         status, data = self.request(
@@ -891,8 +900,8 @@ def _is_owned_managed_entity(
     row_owner = _extract_owner_login(row)
     if not row_owner or row_owner != owner_login.strip().lower():
         return None
-    row_name = str(row.get("name") or "").strip()
-    if not row_name.startswith(prefix):
+    raw_name = row.get("name")
+    if not isinstance(raw_name, str) or not raw_name.startswith(prefix):
         return None
     marker = parse_managed_marker(row.get("description"))
     if marker is None:
@@ -901,8 +910,8 @@ def _is_owned_managed_entity(
     expected_name = expected_names_by_slug.get(slug)
     if expected_name is None:
         return None
-    # Exact case-sensitive name match required for managed identity.
-    if row_name != expected_name:
+    # Literal exact case-sensitive name match (no .strip(): trailing whitespace is rejected).
+    if raw_name != expected_name:
         return None
     if expected_fingerprints_by_slug is not None:
         expected_fp = expected_fingerprints_by_slug.get(slug)
@@ -1051,46 +1060,98 @@ def _is_valid_complete_generation(
     return True
 
 
-def _matching_generate_cohort_executions(
-    executions: list[dict[str, Any]], cohort_id: int, source_id: int
-) -> list[dict[str, Any]]:
-    matched: list[dict[str, Any]] = []
-    cid_str = str(cohort_id)
-    sid_str = str(source_id)
-    for row in executions:
-        inst = row.get("jobInstance")
-        job_name = inst.get("name") if isinstance(inst, dict) else row.get("jobName")
-        if job_name and str(job_name) != "generateCohort":
-            continue
-        params = row.get("jobParameters")
-        if not isinstance(params, dict):
-            continue
-        if (
-            str(params.get("cohort_definition_id", "")) == cid_str
-            and str(params.get("source_id", "")) == sid_str
-        ):
-            matched.append(row)
-    return matched
+def _execution_matches_cohort_source(
+    exec_doc: dict[str, Any], cohort_id: int, source_id: int
+) -> bool:
+    inst = exec_doc.get("jobInstance")
+    job_name = inst.get("name") if isinstance(inst, dict) else exec_doc.get("jobName")
+    if job_name and str(job_name) != "generateCohort":
+        return False
+    params = exec_doc.get("jobParameters")
+    if not isinstance(params, dict):
+        return False
+    return (
+        str(params.get("cohort_definition_id", "")) == str(cohort_id)
+        and str(params.get("source_id", "")) == str(source_id)
+    )
 
 
-def _find_active_batch_execution_ids(
-    client: WebApiClient, cohort_id: int, source_id: int
-) -> list[int]:
-    status, executions = client.list_job_executions(job_name="generateCohort")
-    if status == 403:
-        raise SeederError(
-            "GET /WebAPI/job/execution returned HTTP 403 while checking active cohort "
-            "generation batch jobs; cannot safely confirm cancellation"
+def _find_active_batch_executions(
+    client: WebApiClient,
+    cohort_id: int,
+    source_id: int,
+    *,
+    page_size: int = 100,
+    max_pages: int = 50,
+) -> dict[int, str]:
+    """Paginate /WebAPI/job/execution and inspect detail endpoints for active generateCohort jobs.
+
+    In WebAPI 3.0.2 (JdbcSearchableJobExecutionDao), the paginated list returns executions
+    with empty jobParameters. Every non-terminal execution must be fetched via
+    GET /WebAPI/job/execution/{executionId} to inspect its actual jobParameters
+    (cohort_definition_id, source_id). Fails closed on any endpoint/detail error.
+    """
+    active: dict[int, str] = {}
+    seen_ids: set[int] = set()
+
+    for page_index in range(max_pages):
+        status, page = client.list_job_executions(
+            job_name="generateCohort", page_index=page_index, page_size=page_size
         )
-    if status != 200:
-        return []
-    active_ids: list[int] = []
-    for row in _matching_generate_cohort_executions(executions, cohort_id, source_id):
-        bstatus = str(row.get("status") or "").upper()
-        exec_id = row.get("executionId")
-        if exec_id is not None and bstatus not in _BATCH_TERMINAL_STATES:
-            active_ids.append(int(exec_id))
-    return active_ids
+        if status != 200:
+            raise SeederError(
+                f"GET /WebAPI/job/execution?jobName=generateCohort&pageIndex={page_index} "
+                f"returned HTTP {status}; cannot verify whether prior cohort generation "
+                f"batch jobs have terminated"
+            )
+        rows = [r for r in (page.get("content") or []) if isinstance(r, dict)]
+        for row in rows:
+            list_status = str(row.get("status") or "").upper()
+            if list_status in _BATCH_TERMINAL_STATES:
+                continue
+            exec_id = row.get("executionId")
+            if exec_id is None:
+                raise SeederError(
+                    "GET /WebAPI/job/execution returned a non-terminal execution without executionId"
+                )
+            eid = int(exec_id)
+            if eid in seen_ids:
+                continue
+            seen_ids.add(eid)
+            d_status, detail = client.get_job_execution(eid)
+            if d_status != 200 or detail is None:
+                raise SeederError(
+                    f"GET /WebAPI/job/execution/{eid} returned HTTP {d_status}; cannot inspect "
+                    f"jobParameters for active generateCohort execution"
+                )
+            detail_status = str(detail.get("status") or "").upper()
+            if detail_status in _BATCH_TERMINAL_STATES:
+                continue
+            if _execution_matches_cohort_source(detail, cohort_id, source_id):
+                active[eid] = detail_status
+
+        total_pages = page.get("totalPages")
+        is_last = page.get("last")
+        if is_last is True:
+            break
+        if isinstance(total_pages, int) and page_index + 1 >= total_pages:
+            break
+        if is_last is False:
+            continue
+        effective_size = (
+            page["size"]
+            if isinstance(page.get("size"), int) and page["size"] > 0
+            else page_size
+        )
+        if not rows or len(rows) < effective_size:
+            break
+    else:
+        raise SeederError(
+            f"Exceeded {max_pages} pages scanning /WebAPI/job/execution for active "
+            f"generateCohort jobs; refusing to trigger overlapping generation"
+        )
+
+    return active
 
 
 def _wait_for_cancel_terminal(
@@ -1104,12 +1165,13 @@ def _wait_for_cancel_terminal(
     timeout_seconds: float,
     poll_interval: float,
 ) -> Any:
-    """Wait until both cohort generation info AND underlying Spring Batch execution terminate.
+    """Wait until both cohort generation info AND every matching Spring Batch execution terminate.
 
     WebAPI 3.0.2 invalidates cohort_generation_info immediately (status=COMPLETE,
     isValid=false, failMessage='Invalidated by system') while the Spring Batch job
     execution can still be STOPPING. Polling /WebAPI/job/execution/{executionId}
-    prevents triggering a replacement generation before the prior execution stops.
+    prevents triggering a replacement generation before the prior execution stops,
+    and fails closed if execution details cannot be fetched.
     """
     deadline = time.monotonic() + timeout_seconds
     last_status = "UNKNOWN"
@@ -1126,23 +1188,25 @@ def _wait_for_cancel_terminal(
             start_time = info.get("startTime")
             info_terminal = status in _TERMINAL_GEN_STATES or bool(info.get("isCanceled", False))
 
-        # Discover any active generateCohort batch jobs if we don't have one tracked yet.
-        if not exec_ids:
-            exec_ids.update(_find_active_batch_execution_ids(client, cohort_id, source_id))
+        # Re-scan active matching executions so newly-visible STOPPING jobs are never missed.
+        active_map = _find_active_batch_executions(client, cohort_id, source_id)
+        exec_ids.update(active_map.keys())
 
-        batch_terminal = True
+        batch_terminal = not active_map
+        if active_map:
+            last_batch_status = next(iter(active_map.values()))
+
         for exec_id in sorted(exec_ids):
             b_code, b_doc = client.get_job_execution(exec_id)
-            if b_code == 403:
+            if b_code != 200 or b_doc is None:
                 raise SeederError(
-                    f"GET /WebAPI/job/execution/{exec_id} returned HTTP 403 while waiting "
-                    f"for canceled generation of {cohort_name!r} to stop"
+                    f"GET /WebAPI/job/execution/{exec_id} returned HTTP {b_code} while waiting "
+                    f"for canceled generation of {cohort_name!r} to stop; refusing to treat "
+                    f"missing execution details as terminal"
                 )
-            if b_code == 404 or b_doc is None:
-                continue
             b_status = str(b_doc.get("status") or "").upper()
-            last_batch_status = b_status
             if b_status not in _BATCH_TERMINAL_STATES:
+                last_batch_status = b_status
                 batch_terminal = False
 
         if info_terminal and batch_terminal:
@@ -1579,25 +1643,30 @@ def run_seed(
                     str(current_gen.get("status") or "").upper() if current_gen else ""
                 )
                 prev_start = current_gen.get("startTime") if current_gen else None
-                # Wait for async cancel (both generation info AND Spring Batch execution)
-                # to reach terminal state before starting a fresh generation.
+                # Always check for active/STOPPING Spring Batch executions before triggering
+                # regeneration (even on a retry whose cohort_generation_info is already
+                # invalidated COMPLETE with failMessage='Invalidated by system').
                 must_trigger = cohort_changed or regenerate or current_status not in _RUNNING_GEN_STATES
-                if current_status in _RUNNING_GEN_STATES and must_trigger:
-                    active_exec_ids = _find_active_batch_execution_ids(
+                if must_trigger:
+                    active_execs = _find_active_batch_executions(
                         client, cohort_id, resolved_source_id
                     )
-                    client.cancel_cohort_generation(cohort_id, resolved_source_key)
-                    prev_start = _wait_for_cancel_terminal(
-                        client,
-                        cohort_id=cohort_id,
-                        cohort_name=spec.name,
-                        source_key=resolved_source_key,
-                        source_id=resolved_source_id,
-                        tracked_execution_ids=active_exec_ids,
-                        timeout_seconds=generate_timeout,
-                        poll_interval=poll_interval,
+                    needs_cancel = current_status in _RUNNING_GEN_STATES or any(
+                        st in ("STARTING", "STARTED") for st in active_execs.values()
                     )
-                if must_trigger:
+                    if needs_cancel:
+                        client.cancel_cohort_generation(cohort_id, resolved_source_key)
+                    if needs_cancel or active_execs:
+                        prev_start = _wait_for_cancel_terminal(
+                            client,
+                            cohort_id=cohort_id,
+                            cohort_name=spec.name,
+                            source_key=resolved_source_key,
+                            source_id=resolved_source_id,
+                            tracked_execution_ids=list(active_execs.keys()),
+                            timeout_seconds=generate_timeout,
+                            poll_interval=poll_interval,
+                        )
                     client.trigger_cohort_generation(cohort_id, resolved_source_key)
                 final_gen = _poll_generation(
                     client,

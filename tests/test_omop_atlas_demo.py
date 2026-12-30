@@ -113,6 +113,8 @@ class FakeWebApiState:
         self.echo_token_on_sources: bool = False
         self.echo_token_plain_text: bool = False
         self.cancel_delay_polls: int = 0
+        self.job_list_page_limit: int = 100
+        self.fail_job_detail_status: int | None = None
         self.canceled_cohorts: list[tuple[int, str]] = []
         self.role_query_params: list[dict[str, list[str]]] = []
         self.requests: list[tuple[str, str]] = []
@@ -215,17 +217,42 @@ def _start_fake_webapi(state: FakeWebApiState) -> tuple[ThreadingHTTPServer, str
                     return
             if path == "/WebAPI/job/execution":
                 job_name = (qs.get("jobName") or [""])[0]
-                rows = [
-                    row
+                page_index = int((qs.get("pageIndex") or ["0"])[0])
+                req_page_size = int((qs.get("pageSize") or ["20"])[0])
+                eff_page_size = min(req_page_size, state.job_list_page_limit)
+                # Real WebAPI 3.0.2 (JdbcSearchableJobExecutionDao) returns EMPTY jobParameters
+                # in the paginated list response; callers must fetch /job/execution/{id}.
+                matching = [
+                    {
+                        "executionId": row["executionId"],
+                        "status": row["status"],
+                        "jobInstance": copy.deepcopy(row.get("jobInstance", {})),
+                        "jobParameters": {},
+                    }
                     for row in state.batch_executions.values()
                     if not job_name or row.get("jobInstance", {}).get("name") == job_name
                 ]
-                self._send(200, {"content": rows})
+                start = page_index * eff_page_size
+                page_rows = matching[start : start + eff_page_size]
+                total_pages = max(1, (len(matching) + eff_page_size - 1) // eff_page_size)
+                self._send(
+                    200,
+                    {
+                        "content": page_rows,
+                        "number": page_index,
+                        "size": eff_page_size,
+                        "totalPages": total_pages,
+                        "last": (page_index + 1) >= total_pages,
+                    },
+                )
                 return
             if path.startswith("/WebAPI/job/execution/"):
                 parts = path.strip("/").split("/")
                 if len(parts) == 4:
                     eid = int(parts[3])
+                    if state.fail_job_detail_status is not None:
+                        self._send(state.fail_job_detail_status, {"message": "injected"})
+                        return
                     if eid not in state.batch_executions:
                         self._send(404, {"message": "not found"})
                         return
@@ -394,17 +421,42 @@ def _start_fake_webapi(state: FakeWebApiState) -> tuple[ThreadingHTTPServer, str
             body = self._read_json()
             if path == "/WebAPI/job/execution":
                 job_name = (qs.get("jobName") or [""])[0]
-                rows = [
-                    row
+                page_index = int((qs.get("pageIndex") or ["0"])[0])
+                req_page_size = int((qs.get("pageSize") or ["20"])[0])
+                eff_page_size = min(req_page_size, state.job_list_page_limit)
+                # Real WebAPI 3.0.2 (JdbcSearchableJobExecutionDao) returns EMPTY jobParameters
+                # in the paginated list response; callers must fetch /job/execution/{id}.
+                matching = [
+                    {
+                        "executionId": row["executionId"],
+                        "status": row["status"],
+                        "jobInstance": copy.deepcopy(row.get("jobInstance", {})),
+                        "jobParameters": {},
+                    }
                     for row in state.batch_executions.values()
                     if not job_name or row.get("jobInstance", {}).get("name") == job_name
                 ]
-                self._send(200, {"content": rows})
+                start = page_index * eff_page_size
+                page_rows = matching[start : start + eff_page_size]
+                total_pages = max(1, (len(matching) + eff_page_size - 1) // eff_page_size)
+                self._send(
+                    200,
+                    {
+                        "content": page_rows,
+                        "number": page_index,
+                        "size": eff_page_size,
+                        "totalPages": total_pages,
+                        "last": (page_index + 1) >= total_pages,
+                    },
+                )
                 return
             if path.startswith("/WebAPI/job/execution/"):
                 parts = path.strip("/").split("/")
                 if len(parts) == 4:
                     eid = int(parts[3])
+                    if state.fail_job_detail_status is not None:
+                        self._send(state.fail_job_detail_status, {"message": "injected"})
+                        return
                     if eid not in state.batch_executions:
                         self._send(404, {"message": "not found"})
                         return
@@ -871,19 +923,41 @@ class AtlasDemoSeederTests(unittest.TestCase):
             "expression": spec.expression,
             "createdBy": {"id": 1, "login": self.state.login},
         }
+        # 4. Same owner, trailing space in name -> NOT managed (literal exact name required).
+        self.state.cohorts[604] = {
+            "id": 604,
+            "name": spec.name + " ",
+            "description": spec.managed_description,
+            "expressionType": "SIMPLE_EXPRESSION",
+            "expression": spec.expression,
+            "createdBy": {"id": 1, "login": self.state.login},
+        }
+        # 5. Same owner, exact name, valid fingerprint, BUT inline prose before marker (no newline).
+        marker_line = f"[sciget-atlas-demo:id={spec.slug};sha256={spec.fingerprint}]"
+        self.state.cohorts[605] = {
+            "id": 605,
+            "name": spec.name,
+            "description": f"Inline note {marker_line}",
+            "expressionType": "SIMPLE_EXPRESSION",
+            "expression": spec.expression,
+            "createdBy": {"id": 1, "login": self.state.login},
+        }
         del_plan = seeder.run_delete(self._client(), self.manifest, execute=False, poll_interval=0.0)
         self.assertEqual(del_plan["entities"], [])
         del_exec = seeder.run_delete(self._client(), self.manifest, execute=True, poll_interval=0.0)
         self.assertEqual(del_exec["deleted_cohort_ids"], [])
-        self.assertEqual(sorted(self.state.cohorts.keys()), [601, 602, 603])
+        self.assertEqual(sorted(self.state.cohorts.keys()), [601, 602, 603, 604, 605])
 
-        # Case-renamed colliding entity must also refuse overwrite on --apply with 0 writes.
-        self.state.cohorts.pop(602)
-        self.state.cohorts.pop(603)
-        client = self._client()
-        with self.assertRaisesRegex(seeder.SeederError, "Refusing to overwrite non-managed"):
-            seeder.run_seed(client, self.manifest, share_roles=[], apply=True, poll_interval=0.0)
-        self.assertEqual(client.write_count, 0)
+        # Trailing-space name and inline-prose marker must also refuse overwrite on --apply.
+        for bad_id in (601, 604, 605):
+            saved = dict(self.state.cohorts)
+            self.state.cohorts = {bad_id: saved[bad_id]}
+            client = self._client()
+            with self.subTest(bad_id=bad_id):
+                with self.assertRaisesRegex(seeder.SeederError, "Refusing to overwrite non-managed"):
+                    seeder.run_seed(client, self.manifest, share_roles=[], apply=True, poll_interval=0.0)
+                self.assertEqual(client.write_count, 0)
+            self.state.cohorts = saved
 
     def test_mismatched_owner_login_fails_closed_before_creating_entities(self):
         client = self._client()
@@ -1018,11 +1092,18 @@ class AtlasDemoSeederTests(unittest.TestCase):
         self.assertEqual(gi_rep["generation_action"], "generated")
         self.assertTrue(any(f"/cohortdefinition/{gi_id}/generate/" in p for _, p in self.state.requests))
 
-        # 4. Async cancellation wait: reproduce WebAPI 3.0.2 setting generation info immediately
-        #    to COMPLETE (isValid=false, failMessage='Invalidated by system') while the underlying
-        #    Spring Batch execution stays STOPPING. Seeder MUST poll /WebAPI/job/execution/{id}
+        # 4. Async cancellation wait with realistic WebAPI 3.0.2 pagination & empty jobParameters
+        #    in /WebAPI/job/execution: put an unrelated job on page 0 and the active target job on
+        #    page 1 (page limit = 1) so seeder MUST paginate AND inspect /job/execution/{id}
         #    until STOPPED before calling /generate/.
         self.state.cancel_delay_polls = 2
+        self.state.job_list_page_limit = 1
+        self.state.batch_executions[700] = {
+            "executionId": 700,
+            "status": "STARTED",
+            "jobInstance": {"name": "generateCohort"},
+            "jobParameters": {"cohort_definition_id": "99999", "source_id": "1"},
+        }
         exec_id = 777
         self.state.batch_executions[exec_id] = {
             "executionId": exec_id,
@@ -1055,9 +1136,65 @@ class AtlasDemoSeederTests(unittest.TestCase):
         batch_polls_between = [
             p for _, p in self.state.requests[cancel_idx + 1 : gen_idx] if p == f"/WebAPI/job/execution/{exec_id}"
         ]
-        # Must have polled /WebAPI/job/execution/777 through 2 STOPPING + 1 STOPPED before /generate/.
+        # Must have polled /WebAPI/job/execution/777 through STOPPING -> STOPPED before /generate/.
         self.assertGreaterEqual(len(batch_polls_between), 3)
         self.assertEqual(self.state.batch_executions[exec_id]["status"], "STOPPED")
+
+        # 4b. Retry starting with already-invalidated COMPLETE ('Invalidated by system') while
+        #     the prior Spring Batch execution is STILL STOPPING must wait for STOPPED before /generate/.
+        exec_id_2 = 778
+        self.state.batch_executions[exec_id_2] = {
+            "executionId": exec_id_2,
+            "status": "STOPPING",
+            "jobInstance": {"name": "generateCohort"},
+            "jobParameters": {"cohort_definition_id": str(gi_id), "source_id": "1"},
+        }
+        self.state.batch_execution_queues[exec_id_2] = ["STOPPING", "STOPPED"]
+        self.state.generation_current[(gi_id, 1)] = {
+            "id": {"cohortDefinitionId": gi_id, "sourceId": 1},
+            "status": "COMPLETE",
+            "isValid": False,
+            "isCanceled": False,
+            "failMessage": "Invalidated by system",
+            "startTime": self.state.tick_ms(),
+        }
+        self.state.requests.clear()
+        seeder.run_seed(
+            self._client(),
+            self.manifest,
+            share_roles=[],
+            apply=True,
+            poll_interval=0.0,
+        )
+        gen_idx_2 = next(
+            i for i, (_, p) in enumerate(self.state.requests) if f"/cohortdefinition/{gi_id}/generate/" in p
+        )
+        detail_polls_before_gen = [
+            p for _, p in self.state.requests[:gen_idx_2] if p == f"/WebAPI/job/execution/{exec_id_2}"
+        ]
+        self.assertGreaterEqual(len(detail_polls_before_gen), 2)
+        self.assertEqual(self.state.batch_executions[exec_id_2]["status"], "STOPPED")
+
+        # 4c. Missing/404 job execution details MUST fail closed (never treated as terminal).
+        self.state.batch_executions[779] = {
+            "executionId": 779,
+            "status": "STOPPING",
+            "jobInstance": {"name": "generateCohort"},
+            "jobParameters": {"cohort_definition_id": str(gi_id), "source_id": "1"},
+        }
+        self.state.fail_job_detail_status = 404
+        with self.assertRaisesRegex(seeder.SeederError, "returned HTTP 404"):
+            seeder.run_seed(
+                self._client(),
+                self.manifest,
+                share_roles=[],
+                apply=True,
+                regenerate=True,
+                poll_interval=0.0,
+            )
+        self.state.fail_job_detail_status = None
+        self.state.batch_executions.clear()
+        self.state.job_list_page_limit = 100
 
         # 5. Stuck RUNNING job times out cleanly and requests cancellation.
         self.state.cancel_delay_polls = 0
