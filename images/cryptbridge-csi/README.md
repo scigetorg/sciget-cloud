@@ -47,13 +47,15 @@ other files for the obvious ways to format, and does not find every one.
    changed during the read. A larger device can show blocks that were not read.
    The device is still the recorded backing volume.
 6. This call changed the empty status fields to `started`, and the API server
-   confirmed it.
+   confirmed it by returning the changed record. A request that is interrupted
+   confirms nothing, even if the API server stored the change.
 
 `mkfs` runs only in a call whose own `luksFormat` just created the LUKS volume. The
 volume has a new key then, so nothing older can be read through it. The driver never
 runs `mkfs` behind a LUKS header that already existed.
 
-So a format destroys nothing, because the disk holds nothing. The rule does not
+So a format destroys nothing, because the disk holds nothing. This assumes that the
+disk does not grow during the format, see "What the rule does not catch". The rule does not
 depend on the record: a restored control plane can bring back a record with empty
 fields for a disk with data. A flag or a generation number would live in the same
 control plane and could be restored with it. Checking only a part of the disk is not
@@ -63,8 +65,14 @@ If the filesystem exists, the driver only checks it with `fsck -a` and mounts it
 mounts a filesystem that is clean or repaired, and refuses it if errors are left or
 the check did not work. After the mount, it grows the filesystem if the volume has
 become larger. With the mount flag `ro` it mounts without the check, because the check
-writes. It rejects `ro` together with `rw`, and a value such as `ro=vfs`, before it
-touches the volume.
+writes.
+
+Mount options must be a plain name or `name=value`, made of letters, digits and
+`_ . : -`. The driver rejects all others before it touches the volume, because a quoted
+value can hide a comma, and the driver would then see another mode than the mount. So
+quoted values are not supported, for example the SELinux option `context="..."`. The
+nodes of SciGet Cloud do not use SELinux. The driver also rejects `ro` together with
+`rw`, and a value such as `ro=vfs`.
 
 32 characters hold 128 bits if they are random hex. The driver cannot measure
 randomness, so generate the key, for example with `openssl rand -base64 32`.
@@ -98,10 +106,13 @@ Unlocking an existing volume never checks the strength.
   empty for this to end in a format.
 - Another writer on the backing volume during the check or the format. The sections
   below say who can reach it.
-- An expansion that begins after the last size check, while the format runs. The
-  controller does not wait for the node. The driver assumes that the capacity of the
-  backing volume is stable during the first format, so do not expand a volume before
-  its first mount is done. The format itself stays inside the size that was read.
+- An expansion that begins after the last size check. The driver compares the size
+  again right before `luksFormat` and `mkfs`, but the controller does not wait for the
+  node. `cryptsetup` can then erase signatures in the new blocks, which nobody read.
+  The rule therefore assumes that the capacity of the backing volume is stable during
+  the first format. Do not expand a volume before its first mount is done. If the
+  driver notices the change after `status.init` is `started`, the volume counts as
+  interrupted and must be discarded.
 - An older image of the same volume with a valid header and filesystem. The driver
   mounts it. LUKS2 does not detect a rollback.
 - A swapped volume that is really empty, if the swap also passes the check of its
@@ -142,10 +153,12 @@ when they are deleted. For Cinder on thick LVM that is `volume_clear = zero` wit
    use, stop here.
 5. Read `persistentVolumeReclaimPolicy` of both PVs. Only if both are `Delete`, the
    provider's volume goes away with the claim. For a volume that passed step 4, set
-   `Delete` on the **backing PV first**, then on the outer PV. In the other order, or
-   with only the outer PV on `Delete`, the outer PV goes away, and the `CryptVolume`,
-   the backing claim, the backing PV and the provider's volume stay behind. See
-   [Deletion](#deletion) for how to remove them then.
+   `Delete` on the backing PV and on the outer PV, and read both again before step 6.
+   If the outer PV is reclaimed while the backing PV still has `Retain`, only the outer
+   PV goes away. The `CryptVolume`, the backing claim, the backing PV and the provider's
+   volume stay behind. See [Deletion](#deletion) for how to remove them then.
+   Change the backing PV first as a precaution: an outer PV that is already released
+   is reclaimed as soon as its policy is `Delete`.
 6. Delete the claim. Wait until the outer PV, the `CryptVolume` and the backing PV are
    gone, and confirm with the provider that its volume is gone.
 7. Create the claim again and start the workload.

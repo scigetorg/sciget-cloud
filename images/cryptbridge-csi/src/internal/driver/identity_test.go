@@ -135,16 +135,24 @@ func TestCopiedClaimIsRefused(t *testing.T) {
 
 // Reading a new disk takes minutes. The device can change meanwhile.
 func TestDeviceIsVerifiedAgainBeforeFormat(t *testing.T) {
-	k := newDisk(t)
-	before := k.record().Status
-	k.verifyDevice = func(context.Context, *Volume) (string, error) {
-		return "", status.Error(codes.FailedPrecondition, "another disk")
-	}
-	if _, err := k.init(testKey); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("formatted a device that is another disk by now: %v", err)
-	}
-	k.mustNotFormat()
-	if k.record().Status != before {
-		t.Fatal("the refusal used up the first format")
+	for name, tc := range map[string]struct {
+		err  error
+		want codes.Code
+	}{
+		"another disk": {status.Error(codes.FailedPrecondition, "another disk"), codes.FailedPrecondition},
+		"deadline":     {context.DeadlineExceeded, codes.Unavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			k := newDisk(t)
+			before := k.record().Status
+			k.verifyDevice = func(context.Context, *Volume) (string, error) { return "", tc.err }
+			if first, err := k.init(testKey); first != nil || status.Code(err) != tc.want {
+				t.Fatalf("formatted a device that is not verified: %v", err)
+			}
+			k.mustNotFormat()
+			if k.record().Status != before {
+				t.Fatal("the refusal used up the first format")
+			}
+		})
 	}
 }

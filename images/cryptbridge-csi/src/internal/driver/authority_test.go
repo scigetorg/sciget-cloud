@@ -244,6 +244,18 @@ func TestOnlyDeletionAndSizeWriteTheSpec(t *testing.T) {
 	count("deletion", 1)
 }
 
+func TestInterruptedDeletionIntentIsAnError(t *testing.T) {
+	for _, tc := range stalls {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _, vol := newVolume(t)
+			d.store.api = stall(d.store.api, tc.op, 0, tc.stored)
+			if err := d.markDeleting(context.Background(), vol.Name); err == nil {
+				t.Fatal("an unconfirmed deletion intent counts as recorded")
+			}
+		})
+	}
+}
+
 // Without the PV or the class, nobody knows the reclaim policy.
 func TestUnknownPolicyIsNotDeleted(t *testing.T) {
 	ctx := context.Background()
