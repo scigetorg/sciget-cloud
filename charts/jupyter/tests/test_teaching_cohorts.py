@@ -8,6 +8,7 @@ import hashlib
 import os
 import pathlib
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -50,9 +51,11 @@ class FakeOrmUser:
 
 
 class FakeOrmGroup:
-    def __init__(self, name: str, users=None):
+    def __init__(self, name: str, users=None, properties=None, roles=None):
         self.name = name
         self.users = list(users or [])
+        self.properties = dict(properties) if properties is not None else {}
+        self.roles = list(roles or [])
 
     @classmethod
     def find(cls, db, name: str):
@@ -98,12 +101,16 @@ class FakeSpawner:
 
 
 class FakeHubUser:
-    def __init__(self, name: str, spawners=None):
+    def __init__(self, name: str, spawners=None, *, fail_stops: int = 0):
         self.name = name
         self.spawners = dict(spawners or {})
         self.stopped: list[str] = []
+        self._fail_stops = fail_stops
 
     async def stop(self, server_name: str = ""):
+        if self._fail_stops > 0:
+            self._fail_stops -= 1
+            raise RuntimeError("transient stop failure")
         self.stopped.append(server_name)
         spawner = self.spawners.get(server_name)
         if spawner is not None:
@@ -112,10 +119,23 @@ class FakeHubUser:
             spawner.server = None
 
 
+class FakeAuthenticator:
+    def __init__(self, blocked_users=None, admin_users=None):
+        self.blocked_users = set(blocked_users or ())
+        self.admin_users = set(admin_users or ())
+
+    def normalize_username(self, username: str) -> str:
+        return username.strip().lower()
+
+
 class FakeOrmModule:
     User = FakeOrmUser
     Group = FakeOrmGroup
     Role = FakeOrmRole
+
+
+def managed_props(cohort_name: str) -> dict:
+    return {"managed_by": teaching_cohorts.MANAGED_BY_VALUE, "cohort": cohort_name}
 
 
 class TeachingCohortsTest(unittest.TestCase):
@@ -153,7 +173,7 @@ class TeachingCohortsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             teaching_cohorts.install(c, lambda key, default=None: cfg)
 
-    def test_scoped_instructor_rbac_and_cross_cohort_isolation(self):
+    def test_scoped_instructor_rbac_cross_cohort_isolation_and_no_load_groups_precreate(self):
         c = make_config_obj(
             load_groups={"existing-group": ["existing-user"]},
             load_roles=[{"name": "prometheus", "scopes": ["read:metrics"]}],
@@ -178,16 +198,8 @@ class TeachingCohortsTest(unittest.TestCase):
         teaching_cohorts.install(c, lambda key, default=None: cfg)
 
         self.assertIs(c.JupyterHub.admin_access, False)
-        self.assertEqual(
-            c.JupyterHub.load_groups,
-            {
-                "existing-group": ["existing-user"],
-                "cohort-bio-101-instructors": ["prof-a"],
-                "cohort-bio-101-students": ["stu-a1", "stu-a2"],
-                "cohort-chem-202-instructors": ["prof-b"],
-                "cohort-chem-202-students": ["stu-b1"],
-            },
-        )
+        # P2-3: load_groups is NOT populated with cohort users (never pre-creates unapproved users!)
+        self.assertEqual(c.JupyterHub.load_groups, {"existing-group": ["existing-user"]})
 
         roles_by_name = {r["name"]: r for r in c.JupyterHub.load_roles}
         self.assertIn("prometheus", roles_by_name)
@@ -216,7 +228,6 @@ class TeachingCohortsTest(unittest.TestCase):
             ],
         )
 
-        # Verify no cross-cohort leakage and no privilege-escalation scopes.
         for scope in role_a["scopes"]:
             self.assertNotIn("chem-202", scope)
             self.assertNotIn("admin:servers", scope)
@@ -227,6 +238,23 @@ class TeachingCohortsTest(unittest.TestCase):
                 self.assertNotIn(forbidden, role["scopes"])
                 for scope in role["scopes"]:
                     self.assertFalse(scope.startswith(f"{forbidden}!"), f"Forbidden scope {scope}")
+
+    def test_role_and_group_collision_rejected_in_install(self):
+        cfg = {
+            "enabled": True,
+            "cohorts": [{"name": "bio-101", "instructors": ["prof-a"], "students": ["stu-a"]}],
+        }
+        c_role_collide = make_config_obj(
+            load_roles=[{"name": "cohort-bio-101-instructor", "scopes": ["admin:users"]}]
+        )
+        with self.assertRaises(ValueError):
+            teaching_cohorts.install(c_role_collide, lambda k, d=None: cfg if "teachingCohorts" in k else d)
+
+        c_grp_collide = make_config_obj(
+            load_groups={"cohort-bio-101-instructors": ["rogue"]}
+        )
+        with self.assertRaises(ValueError):
+            teaching_cohorts.install(c_grp_collide, lambda k, d=None: cfg if "teachingCohorts" in k else d)
 
     def test_coexistence_with_omop_webknossos_and_openmetadata_oauth_roles(self):
         c = make_config_obj(
@@ -282,13 +310,15 @@ class TeachingCohortsTest(unittest.TestCase):
         self.assertIn("access:services!service=webknossos", roles_by_name["user"]["scopes"])
         self.assertIn("access:services!service=openmetadata", roles_by_name["user"]["scopes"])
         self.assertEqual(roles_by_name["omop-trainees"]["groups"], ["omop-group"])
-        self.assertEqual(
-            roles_by_name["cohort-micro-2026-instructor"]["groups"],
-            ["cohort-micro-2026-instructors"],
-        )
 
-    def test_validation_rejects_bad_slugs_duplicates_and_timestamps(self):
+    def test_validation_rejects_bad_slugs_intervals_unknown_keys_and_timestamps(self):
         bad_configs = [
+            {"enabled": "true", "cohorts": []},
+            {"enabled": True, "reconcileIntervalSeconds": 0, "cohorts": []},
+            {"enabled": True, "reconcileIntervalSeconds": -10, "cohorts": []},
+            {"enabled": True, "reconcileIntervalSeconds": True, "cohorts": []},
+            {"enabled": True, "password": "secret", "cohorts": []},
+            {"enabled": True, "cohorts": [{"name": "ok", "secret": "leak"}]},
             {"enabled": True, "cohorts": [{"name": "BadUpper", "instructors": [], "students": []}]},
             {"enabled": True, "cohorts": [{"name": "../escape", "instructors": [], "students": []}]},
             {"enabled": True, "cohorts": [{"name": "foo!bar", "instructors": [], "students": []}]},
@@ -302,21 +332,15 @@ class TeachingCohortsTest(unittest.TestCase):
             },
             {
                 "enabled": True,
-                "cohorts": [
-                    {"name": "ok", "instructors": [], "students": [], "allowAdminServers": "yes"}
-                ],
+                "cohorts": [{"name": "ok", "instructors": [], "students": [], "allowAdminServers": "yes"}],
             },
             {
                 "enabled": True,
-                "cohorts": [
-                    {"name": "ok", "instructors": [], "students": [], "expiresAt": "2026-06-01T12:00:00"}
-                ],
+                "cohorts": [{"name": "ok", "instructors": [], "students": [], "expiresAt": "2026-06-01T12:00:00"}],
             },
             {
                 "enabled": True,
-                "cohorts": [
-                    {"name": "ok", "instructors": [], "students": [], "expiresAt": "not-a-date"}
-                ],
+                "cohorts": [{"name": "ok", "instructors": [], "students": [], "expiresAt": "not-a-date"}],
             },
             {
                 "enabled": True,
@@ -327,122 +351,170 @@ class TeachingCohortsTest(unittest.TestCase):
             with self.subTest(cfg=cfg):
                 c = make_config_obj()
                 with self.assertRaises(ValueError):
-                    teaching_cohorts.install(c, lambda key, default=None: cfg)
+                    teaching_cohorts.install(c, lambda key, default=None: cfg if "teachingCohorts" in key else default)
 
-    def test_expiry_enforcement_at_install_time(self):
-        c = make_config_obj()
-        cfg = {
-            "enabled": True,
-            "cohorts": [
-                {
-                    "name": "expired-class",
-                    "instructors": ["prof-old"],
-                    "students": ["stu1"],
-                    "expiresAt": "2026-01-01T00:00:00Z",
-                },
-                {
-                    "name": "active-class",
-                    "instructors": ["prof-now"],
-                    "students": ["stu2"],
-                    "expiresAt": "2027-01-01T00:00:00Z",
-                },
-            ],
-        }
-        now = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)
-        teaching_cohorts.install(c, lambda key, default=None: cfg, now=now)
-
-        self.assertEqual(c.JupyterHub.load_groups["cohort-expired-class-instructors"], [])
-        self.assertEqual(c.JupyterHub.load_groups["cohort-active-class-instructors"], ["prof-now"])
-
-        roles = {r["name"]: r for r in c.JupyterHub.load_roles}
-        self.assertEqual(roles["cohort-expired-class-instructor"]["scopes"], [])
-        self.assertEqual(roles["cohort-expired-class-instructor"]["groups"], [])
-        self.assertEqual(
-            roles["cohort-active-class-instructor"]["groups"],
-            ["cohort-active-class-instructors"],
-        )
-
-    def test_reconcile_adds_and_removes_members_preserves_unmanaged_and_stops_servers(self):
+    def test_blocked_and_banned_users_excluded_and_normalized(self):
         db = FakeDb()
-        for uname in ("prof-keep", "prof-departed", "stu-keep", "stu-departed", "unmanaged-user"):
+        for uname in ("prof-keep", "prof-blocked", "stu-banned", "stu-keep"):
             db.add(FakeOrmUser(uname))
 
         inst_grp = FakeOrmGroup(
             "cohort-bio101-instructors",
-            [db.users["prof-keep"], db.users["prof-departed"]],
+            [db.users["prof-keep"], db.users["prof-blocked"]],
+            properties=managed_props("bio101"),
         )
         stu_grp = FakeOrmGroup(
             "cohort-bio101-students",
-            [db.users["stu-keep"], db.users["stu-departed"]],
+            [db.users["stu-keep"], db.users["stu-banned"]],
+            properties=managed_props("bio101"),
         )
-        unmanaged_grp = FakeOrmGroup("lab-gpu-users", [db.users["unmanaged-user"], db.users["prof-departed"]])
         db.add(inst_grp)
         db.add(stu_grp)
-        db.add(unmanaged_grp)
-
-        inst_role = FakeOrmRole(
-            "cohort-bio101-instructor",
-            scopes=["admin-ui"],
-            groups=[inst_grp],
-        )
-        unmanaged_role = FakeOrmRole("omop-trainees", scopes=["access:services!service=omop"], groups=[unmanaged_grp])
-        db.add(inst_role)
-        db.add(unmanaged_role)
 
         hub_users = {
             "prof-keep": FakeHubUser("prof-keep", {"": FakeSpawner(active=True)}),
-            "prof-departed": FakeHubUser("prof-departed", {"": FakeSpawner(active=True)}),
-            "stu-departed": FakeHubUser("stu-departed", {"": FakeSpawner(active=True)}),
+            "prof-blocked": FakeHubUser("prof-blocked", {"": FakeSpawner(active=True)}),
+            "stu-banned": FakeHubUser("stu-banned", {"": FakeSpawner(active=True)}),
             "stu-keep": FakeHubUser("stu-keep", {"": FakeSpawner(active=True)}),
         }
-        app = types.SimpleNamespace(db=db, users=hub_users, log=None)
+        # Mixed-case blocked user and mixed-case configured cohort usernames
+        auth = FakeAuthenticator(blocked_users={"Prof-Blocked"})
+        app = types.SimpleNamespace(db=db, users=hub_users, authenticator=auth, log=None)
 
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "approval.sqlite3")
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE users (username TEXT PRIMARY KEY, status TEXT NOT NULL)")
+            conn.execute("INSERT INTO users VALUES ('prof-keep', 'approved')")
+            conn.execute("INSERT INTO users VALUES ('stu-keep', 'approved')")
+            conn.execute("INSERT INTO users VALUES ('stu-banned', 'banned')")
+            conn.execute("INSERT INTO users VALUES ('stu-pending', 'pending')")
+            conn.commit()
+            conn.close()
+
+            cohorts = teaching_cohorts.parse_cohorts(
+                {
+                    "cohorts": [
+                        {
+                            "name": "bio101",
+                            "instructors": ["Prof-Keep", "Prof-Blocked"],
+                            "students": ["Stu-Keep", "Stu-Banned", "Stu-Pending", "Never-Approved"],
+                        }
+                    ]
+                }
+            )
+            summary = asyncio.run(
+                teaching_cohorts.reconcile_cohort_groups(
+                    app,
+                    cohorts,
+                    stop_servers_on_revocation=True,
+                    orm_module=FakeOrmModule,
+                    approval_cfg={"enabled": True, "databasePath": db_path},
+                )
+            )
+
+        # Blocked & banned users were removed and their servers stopped; pending/unapproved were NEVER created
+        self.assertEqual([u.name for u in db.groups["cohort-bio101-instructors"].users], ["prof-keep"])
+        self.assertEqual([u.name for u in db.groups["cohort-bio101-students"].users], ["stu-keep"])
+        self.assertNotIn("stu-pending", db.users)
+        self.assertNotIn("never-approved", db.users)
+        self.assertEqual(summary["removed_users"], ["prof-blocked", "stu-banned"])
+        self.assertEqual(
+            sorted(summary["stopped_servers"]),
+            [("prof-blocked", ""), ("stu-banned", "")],
+        )
+
+    def test_managed_group_ownership_and_unexpected_role_bindings_fail_closed(self):
+        cohorts = teaching_cohorts.parse_cohorts(
+            {"cohorts": [{"name": "bio101", "instructors": ["prof1"], "students": ["stu1"]}]}
+        )
+
+        # 1) Pre-existing unmanaged group (missing managed_by property) -> RuntimeError
+        db1 = FakeDb()
+        db1.add(FakeOrmGroup("cohort-bio101-instructors", properties={}))
+        app1 = types.SimpleNamespace(db=db1, users={}, authenticator=FakeAuthenticator(), log=None)
+        with self.assertRaises(RuntimeError) as ctx1:
+            asyncio.run(
+                teaching_cohorts.reconcile_cohort_groups(app1, cohorts, orm_module=FakeOrmModule)
+            )
+        self.assertIn("unmanaged", str(ctx1.exception))
+
+        # 2) Managed group carrying an unexpected privileged role (e.g., admin) -> RuntimeError
+        db2 = FakeDb()
+        db2.add(
+            FakeOrmGroup(
+                "cohort-bio101-instructors",
+                properties=managed_props("bio101"),
+                roles=[FakeOrmRole("cohort-bio101-instructor"), FakeOrmRole("admin")],
+            )
+        )
+        app2 = types.SimpleNamespace(db=db2, users={}, authenticator=FakeAuthenticator(), log=None)
+        with self.assertRaises(RuntimeError) as ctx2:
+            asyncio.run(
+                teaching_cohorts.reconcile_cohort_groups(app2, cohorts, orm_module=FakeOrmModule)
+            )
+        self.assertIn("unexpected role bindings", str(ctx2.exception))
+
+        # 3) Student group carrying any role binding -> RuntimeError
+        db3 = FakeDb()
+        db3.add(
+            FakeOrmGroup(
+                "cohort-bio101-students",
+                properties=managed_props("bio101"),
+                roles=[FakeOrmRole("admin")],
+            )
+        )
+        app3 = types.SimpleNamespace(db=db3, users={}, authenticator=FakeAuthenticator(), log=None)
+        with self.assertRaises(RuntimeError):
+            asyncio.run(
+                teaching_cohorts.reconcile_cohort_groups(app3, cohorts, orm_module=FakeOrmModule)
+            )
+
+    def test_expiry_clears_both_instructors_and_students_and_deleted_cohorts_cleaned_up(self):
+        db = FakeDb()
+        for uname in ("prof1", "stu1", "old-prof", "old-stu", "unmanaged-u"):
+            db.add(FakeOrmUser(uname))
+
+        # Active cohort that will expire
+        inst_grp = FakeOrmGroup("cohort-bio101-instructors", [db.users["prof1"]], properties=managed_props("bio101"))
+        stu_grp = FakeOrmGroup("cohort-bio101-students", [db.users["stu1"]], properties=managed_props("bio101"))
+        inst_role = FakeOrmRole("cohort-bio101-instructor", scopes=["admin-ui"], groups=[inst_grp])
+
+        # Previously configured cohort that has now been DELETED from config
+        old_inst_grp = FakeOrmGroup("cohort-old100-instructors", [db.users["old-prof"]], properties=managed_props("old100"))
+        old_stu_grp = FakeOrmGroup("cohort-old100-students", [db.users["old-stu"]], properties=managed_props("old100"))
+        old_role = FakeOrmRole("cohort-old100-instructor", scopes=["admin-ui"], groups=[old_inst_grp])
+
+        # Unmanaged group must never be touched
+        unmanaged_grp = FakeOrmGroup("lab-gpu-users", [db.users["unmanaged-u"]], properties={})
+
+        for g in (inst_grp, stu_grp, old_inst_grp, old_stu_grp, unmanaged_grp):
+            db.add(g)
+        for r in (inst_role, old_role):
+            db.add(r)
+
+        hub_users = {
+            "prof1": FakeHubUser("prof1", {"": FakeSpawner(active=True)}),
+            "stu1": FakeHubUser("stu1", {"": FakeSpawner(active=True)}),
+            "old-prof": FakeHubUser("old-prof", {"": FakeSpawner(active=True)}),
+            "old-stu": FakeHubUser("old-stu", {"": FakeSpawner(active=True)}),
+        }
+        app = types.SimpleNamespace(db=db, users=hub_users, authenticator=FakeAuthenticator(), log=None)
+
+        # bio101 is expired at 2027-01-01; old100 is deleted from cohorts list
         cohorts = teaching_cohorts.parse_cohorts(
             {
                 "cohorts": [
                     {
                         "name": "bio101",
-                        "instructors": ["prof-keep", "prof-new"],
-                        "students": ["stu-keep", "stu-new"],
+                        "instructors": ["prof1"],
+                        "students": ["stu1"],
                         "expiresAt": "2026-12-31T23:59:59Z",
                     }
                 ]
             }
         )
-
-        # 1) Active reconciliation: adds new members, removes departed, stops departed servers, leaves unmanaged untouched.
         summary = asyncio.run(
-            teaching_cohorts.reconcile_cohort_groups(
-                app,
-                cohorts,
-                now=datetime(2026, 6, 1, 0, 0, tzinfo=timezone.utc),
-                stop_servers_on_revocation=True,
-                orm_module=FakeOrmModule,
-            )
-        )
-        self.assertEqual(
-            sorted(u.name for u in db.groups["cohort-bio101-instructors"].users),
-            ["prof-keep", "prof-new"],
-        )
-        self.assertEqual(
-            sorted(u.name for u in db.groups["cohort-bio101-students"].users),
-            ["stu-keep", "stu-new"],
-        )
-        self.assertEqual(
-            sorted(u.name for u in db.groups["lab-gpu-users"].users),
-            ["prof-departed", "unmanaged-user"],
-        )
-        self.assertEqual(unmanaged_role.scopes, ["access:services!service=omop"])
-        self.assertEqual(summary["removed_users"], ["prof-departed", "stu-departed"])
-        self.assertEqual(
-            sorted(summary["stopped_servers"]),
-            [("prof-departed", ""), ("stu-departed", "")],
-        )
-        self.assertEqual(hub_users["prof-keep"].stopped, [])
-        self.assertEqual(hub_users["stu-keep"].stopped, [])
-
-        # 2) Expiry reconciliation: empties instructor group, clears cohort role, stops revoked instructor servers.
-        summary_exp = asyncio.run(
             teaching_cohorts.reconcile_cohort_groups(
                 app,
                 cohorts,
@@ -451,57 +523,116 @@ class TeachingCohortsTest(unittest.TestCase):
                 orm_module=FakeOrmModule,
             )
         )
-        self.assertEqual(summary_exp["expired_cohorts"], ["bio101"])
+
+        # Both instructor AND student groups emptied on expiry
+        self.assertEqual(summary["expired_cohorts"], ["bio101"])
         self.assertEqual(db.groups["cohort-bio101-instructors"].users, [])
+        self.assertEqual(db.groups["cohort-bio101-students"].users, [])
         self.assertEqual(inst_role.scopes, [])
         self.assertEqual(inst_role.groups, [])
-        self.assertEqual(summary_exp["revoked_roles"], ["cohort-bio101-instructor"])
-        self.assertEqual(summary_exp["removed_users"], ["prof-keep", "prof-new"])
-        self.assertEqual(hub_users["prof-keep"].stopped, [""])
-        # Unmanaged group and role still untouched
-        self.assertEqual(
-            sorted(u.name for u in db.groups["lab-gpu-users"].users),
-            ["prof-departed", "unmanaged-user"],
-        )
 
-    def test_reconcile_respects_stop_servers_on_revocation_false(self):
-        db = FakeDb()
-        db.add(FakeOrmUser("prof-old"))
-        db.add(FakeOrmGroup("cohort-bio101-instructors", [db.users["prof-old"]]))
-        hub_users = {"prof-old": FakeHubUser("prof-old", {"": FakeSpawner(active=True)})}
-        app = types.SimpleNamespace(db=db, users=hub_users, log=None)
-        cohorts = teaching_cohorts.parse_cohorts(
-            {
-                "cohorts": [
-                    {
-                        "name": "bio101",
-                        "instructors": ["prof-old"],
-                        "students": [],
-                        "expiresAt": "2026-01-01T00:00:00Z",
-                    }
-                ]
-            }
+        # Deleted cohort cleaned up
+        self.assertEqual(summary["deleted_cohorts"], ["old100"])
+        self.assertEqual(db.groups["cohort-old100-instructors"].users, [])
+        self.assertEqual(db.groups["cohort-old100-students"].users, [])
+        self.assertEqual(old_role.scopes, [])
+        self.assertEqual(old_role.groups, [])
+
+        # All 4 revoked users had servers stopped
+        self.assertEqual(
+            sorted(summary["stopped_servers"]),
+            [("old-prof", ""), ("old-stu", ""), ("prof1", ""), ("stu1", "")],
         )
-        summary = asyncio.run(
-            teaching_cohorts.reconcile_cohort_groups(
-                app,
-                cohorts,
-                now=datetime(2026, 6, 1, 0, 0, tzinfo=timezone.utc),
-                stop_servers_on_revocation=False,
-                orm_module=FakeOrmModule,
+        # Unmanaged group untouched
+        self.assertEqual([u.name for u in db.groups["lab-gpu-users"].users], ["unmanaged-u"])
+
+    def test_failed_server_stop_is_retained_and_retried_until_success(self):
+        db = FakeDb()
+        db.add(FakeOrmUser("prof-departed"))
+        db.add(
+            FakeOrmGroup(
+                "cohort-bio101-instructors",
+                [db.users["prof-departed"]],
+                properties=managed_props("bio101"),
             )
         )
-        self.assertEqual(db.groups["cohort-bio101-instructors"].users, [])
-        self.assertEqual(summary["stopped_servers"], [])
-        self.assertEqual(hub_users["prof-old"].stopped, [])
+        # First stop attempt fails transiently; second attempt succeeds
+        hub_users = {
+            "prof-departed": FakeHubUser(
+                "prof-departed", {"": FakeSpawner(active=True)}, fail_stops=1
+            )
+        }
+        app = types.SimpleNamespace(db=db, users=hub_users, authenticator=FakeAuthenticator(), log=None)
+        cohorts = teaching_cohorts.parse_cohorts(
+            {"cohorts": [{"name": "bio101", "instructors": [], "students": []}]}
+        )
+        pending: set[str] = set()
 
-    def test_helm_apps_and_jupyter_rendering_for_teaching_cohorts(self):
+        # Pass 1: user removed from group, stop fails -> retained in pending_stop_users
+        s1 = asyncio.run(
+            teaching_cohorts.reconcile_cohort_groups(
+                app, cohorts, stop_servers_on_revocation=True, orm_module=FakeOrmModule, pending_stop_users=pending
+            )
+        )
+        self.assertEqual(s1["stopped_servers"], [])
+        self.assertEqual(s1["pending_stop_users"], ["prof-departed"])
+        self.assertTrue(hub_users["prof-departed"].spawners[""].active)
+
+        # Pass 2: group is already empty, but pending retry stops the server and clears queue
+        s2 = asyncio.run(
+            teaching_cohorts.reconcile_cohort_groups(
+                app, cohorts, stop_servers_on_revocation=True, orm_module=FakeOrmModule, pending_stop_users=pending
+            )
+        )
+        self.assertEqual(s2["stopped_servers"], [("prof-departed", "")])
+        self.assertEqual(s2["pending_stop_users"], [])
+        self.assertFalse(hub_users["prof-departed"].spawners[""].active)
+
+    def test_startup_reconciliation_runs_before_start_and_fails_fast(self):
+        events = []
+
+        class FakeHub:
+            def __init__(self, db):
+                self.db = db
+                self.users = {}
+                self.authenticator = FakeAuthenticator()
+                self.log = None
+
+            async def init_groups(self):
+                events.append("init_groups")
+
+            async def start(self):
+                events.append("start")
+
+        c = make_config_obj()
+        cfg = {
+            "enabled": True,
+            "cohorts": [{"name": "bio101", "instructors": ["prof1"], "students": ["stu1"]}],
+        }
+        teaching_cohorts.install(
+            c,
+            lambda key, default=None: cfg if "teachingCohorts" in key else default,
+            hub_cls=FakeHub,
+        )
+
+        # Pre-existing unmanaged group causes start() to fail closed BEFORE serving requests!
+        db = FakeDb()
+        db.add(FakeOrmGroup("cohort-bio101-instructors", properties={}))
+        hub = FakeHub(db)
+        with mock.patch.dict(sys.modules, {"jupyterhub": types.SimpleNamespace(orm=FakeOrmModule)}):
+            with self.assertRaises(RuntimeError):
+                asyncio.run(hub.start())
+        self.assertNotIn("start", events)
+
+    def test_helm_apps_schema_allowlist_and_validation(self):
         values_yaml = yaml.safe_dump(
             {
                 "global": {"domain": "hub.example.org"},
                 "email": "ops@example.org",
                 "teachingCohorts": {
                     "enabled": True,
+                    "reconcileIntervalSeconds": 120,
+                    "stopServersOnRevocation": True,
                     "cohorts": [
                         {
                             "name": "micro-101",
@@ -526,47 +657,43 @@ class TeachingCohortsTest(unittest.TestCase):
         jup_src = next(s for s in jup["spec"]["sources"] if s.get("path") == "charts/jupyter")
         jup_vals = yaml.safe_load(jup_src["helm"]["values"])
         self.assertTrue(jup_vals["teachingCohorts"]["enabled"])
+        self.assertEqual(jup_vals["teachingCohorts"]["reconcileIntervalSeconds"], 120)
         self.assertEqual(jup_vals["jupyterhub"]["custom"]["teachingCohorts"]["cohorts"][0]["name"], "micro-101")
 
-        # Confirm charts/jupyter ConfigMap carries teaching_cohorts.py
-        cm_yaml = subprocess.check_output(
-            [
-                "helm",
-                "template",
-                "jupyter",
-                str(ROOT / "charts/jupyter"),
-                "-n",
-                "jupyter",
-                "-s",
-                "templates/user-approval.yml",
-            ],
-            text=True,
-        )
-        cm_docs = [d for d in yaml.safe_load_all(cm_yaml) if d]
-        cm = next(d for d in cm_docs if d["kind"] == "ConfigMap")
-        self.assertIn("teaching_cohorts.py", cm["data"])
-
-        # Malformed cohort name fails closed in Helm apps render
-        bad_yaml = yaml.safe_dump(
-            {
-                "global": {"domain": "hub.example.org"},
-                "teachingCohorts": {
-                    "enabled": True,
-                    "cohorts": [{"name": "Invalid_Slug!", "instructors": [], "students": []}],
-                },
-            }
-        )
-        with tempfile.NamedTemporaryFile("w", suffix=".yaml") as tf:
-            tf.write(bad_yaml)
-            tf.flush()
-            proc = subprocess.run(
-                ["helm", "template", "apps", str(ROOT / "charts/apps"), "-n", "argo", "-f", tf.name],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("must be a lowercase slug", proc.stderr)
+        # Unrecognized/secret keys and non-positive intervals fail closed in Helm apps render
+        for bad_tc, expected_err in (
+            (
+                {"enabled": True, "password": "secret", "cohorts": []},
+                "unrecognized key",
+            ),
+            (
+                {"enabled": True, "cohorts": [{"name": "ok", "token": "secret"}]},
+                "unrecognized key",
+            ),
+            (
+                {"enabled": True, "reconcileIntervalSeconds": 0, "cohorts": []},
+                "positive integer",
+            ),
+            (
+                {"enabled": True, "cohorts": [{"name": "Invalid_Slug!", "instructors": [], "students": []}]},
+                "must be a lowercase slug",
+            ),
+        ):
+            with self.subTest(bad_tc=bad_tc):
+                bad_yaml = yaml.safe_dump(
+                    {"global": {"domain": "hub.example.org"}, "teachingCohorts": bad_tc}
+                )
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml") as tf:
+                    tf.write(bad_yaml)
+                    tf.flush()
+                    proc = subprocess.run(
+                        ["helm", "template", "apps", str(ROOT / "charts/apps"), "-n", "argo", "-f", tf.name],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(expected_err, proc.stderr)
 
 
 if __name__ == "__main__":

@@ -33,14 +33,23 @@ teachingCohorts:
   `admin:servers!group=cohort-<name>-students` only when
   `allowAdminServers: true`). Global admin, `admin:users`, `groups`, and
   `tokens` are never granted.
-- Because JupyterHub's `load_groups` is additive-only, `teaching_cohorts.py`
-  runs managed group reconciliation at Hub startup and periodically on
-  `reconcileIntervalSeconds`. Only `cohort-<name>-instructors` and
-  `cohort-<name>-students` groups for configured cohorts are reconciled;
-  unmanaged groups are never touched.
-- When `expiresAt` passes, the instructor group is emptied, the cohort role's
-  scopes and group assignments are cleared, and active servers of revoked users
-  are stopped when `stopServersOnRevocation: true`.
+- Because JupyterHub's `load_groups` is additive-only and pre-creates user
+  rows before `user_approval` grandfathering, `teaching_cohorts.py` does not
+  populate cohort usernames via `load_groups`. Instead, it tags managed groups
+  with `properties = {"managed_by": "sciget-teaching-cohorts", "cohort": <name>}`
+  and runs fail-closed reconciliation before `JupyterHub.start` serves requests
+  and periodically on `reconcileIntervalSeconds` (must be `> 0`). Existing
+  unmanaged groups or groups carrying unexpected role bindings fail closed.
+- Configured usernames are normalized via the Hub authenticator; blocked
+  (`authenticator.blocked_users`) and banned `user_approval` accounts are
+  excluded on every pass, and unapproved accounts are never pre-created when
+  `userApproval.enabled` is `true`.
+- When `expiresAt` passes, **both** the instructor and student groups are
+  emptied (preventing student GPU/workspace entitlements from outliving expiry)
+  and the cohort role is cleared. Removing a cohort from config similarly
+  empties its persisted managed groups and revokes its role. Active servers of
+  revoked users are stopped when `stopServersOnRevocation: true`, with failed
+  stops retained in a retry queue for subsequent reconciliation passes.
 
 ## 2. Group-Scoped Shared Project Workspaces
 
@@ -74,6 +83,10 @@ sharedWorkspaces:
   mount paths, and `subPath` are rejected.
 - **Non-empty `allowedGroups`:** Every workspace must specify at least one
   trusted JupyterHub group.
+- **Protected PVC blocklist:** System and user-home PVC claims (`hub-db-dir`,
+  `hub-db-backup`, `cvmfs`, `home-nfs`, and `claim-*`) are rejected.
+- **Exact image tag/digest matching:** `onlyForImages` matches exact tags and
+  digests when specified (`repo:v1` does not match `repo:v10`).
 
 ### Shared UID 1000 POSIX Boundary & Revocation
 
@@ -170,5 +183,3 @@ clowder:
   fragments (`#`), and path traversal (`..`) are rejected at render time.
 - Global API keys or tokens (`clowder.apiKey`, `clowder.token`, etc.) are
   explicitly rejected; users authenticate individually to Clowder.
-
-
