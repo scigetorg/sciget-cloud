@@ -1,0 +1,11 @@
+omop_etl_advanced:
+  target: local
+  outputs:
+    local:
+      type: duckdb
+      path: "{{ env_var('OMOP_TARGET_DUCKDB', 'workshop_etl_advanced.duckdb') }}"
+      threads: 1
+      attach:
+        - path: "{{ env_var('OMOP_VOCAB_DUCKDB') }}"
+          alias: vocab
+          read_only: true
