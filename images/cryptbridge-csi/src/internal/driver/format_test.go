@@ -521,26 +521,28 @@ func TestUnconfirmedTransitionNeverFormats(t *testing.T) {
 // The record changes while this call reads the disk.
 func TestConcurrentFirstUse(t *testing.T) {
 	for name, change := range map[string]func(*Volume){
-		"init":      func(v *Volume) { v.Status.Init = "started" },
-		"fsInit":    func(v *Volume) { v.Status.FSInit = "started" },
-		"record":    func(v *Volume) { v.UID = "other" },
-		"node":      func(v *Volume) { v.Status.Node = "node-b" },
-		"epoch":     func(v *Volume) { v.Status.Epoch++ },
-		"detaching": func(v *Volume) { v.Status.Detaching = true },
-		"deleting":  func(v *Volume) { v.Status.Deleting = true },
+		"init":        func(v *Volume) { v.Status.Init = "started" },
+		"fsInit":      func(v *Volume) { v.Status.FSInit = "started" },
+		"record":      func(v *Volume) { v.UID = "other" },
+		"node":        func(v *Volume) { v.Status.Node = "node-b" },
+		"epoch":       func(v *Volume) { v.Status.Epoch++ },
+		"detaching":   func(v *Volume) { v.Status.Detaching = true },
+		"helper lost": func(v *Volume) { v.Status.HelperLost = true },
 	} {
 		t.Run(name, func(t *testing.T) {
 			k := newDisk(t)
-			ctx, stale := context.Background(), k.record()
-			for _, write := range []func(context.Context, string, func(*Volume) error) (*Volume, error){
-				k.store.ChangeSpec, k.store.Change,
-			} {
-				if _, err := write(ctx, k.vol.Name, func(v *Volume) error { change(v); return nil }); err != nil {
-					t.Fatal(err)
+			duringRead(t, func() {
+				for _, write := range []func(context.Context, string, func(*Volume) error) (*Volume, error){
+					k.store.ChangeSpec, k.store.Change,
+				} {
+					_, err := write(context.Background(), k.vol.Name, func(v *Volume) error { change(v); return nil })
+					if err != nil {
+						t.Error(err)
+					}
 				}
-			}
-			if _, err := k.initCrypt(ctx, stale, k.path, testKey, false); status.Code(err) != codes.Aborted {
-				t.Fatalf("first use after a concurrent change: %v", err)
+			})
+			if first, err := k.init(testKey); first != nil || status.Code(err) != codes.Aborted {
+				t.Fatalf("first use during a concurrent change: %v", err)
 			}
 			k.mustNotFormat()
 		})

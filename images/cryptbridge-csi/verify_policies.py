@@ -124,7 +124,7 @@ def run(cluster):
     expect("node cannot assign a volume to itself", put("node-a", {"node": "node-a", "epoch": 1}), not_assigned)
     expect("controller assigns the volume to node-b", put("controller", {"node": "node-b", "epoch": 1}))
     expect("node-a cannot change a volume of node-b", put("node-a", {"stage": "staging"}), not_assigned)
-    expect("a token without a node is refused", put("node-unbound", {"stage": "staging"}), not_assigned)
+    expect("a token without a node cannot change a status", put("node-unbound", {"stage": "staging"}), not_assigned)
     expect("node-b stages its volume", put("node-b", {"stage": "staging", "path": "/p", "init": "started"}))
     expect("node-b finishes the initialization", put("node-b", {"stage": "staged", "init": "ready", "fsInit": "ready"}))
 
@@ -191,6 +191,10 @@ def run(cluster):
     expect("controller creates the backing PVC", cluster.kubectl("create", "-f", "-", user="controller", stdin=pvc(ID, **tied)))
     expect("controller cannot delete it", cluster.kubectl("delete", "pvc", ID, "--wait=false", user="controller"), "cannot delete resource")
     expect("controller cannot delete a PV", cluster.kubectl("delete", "pv", "any", user="controller"), "cannot delete resource")
+    for verb in ("get", "create", "update", "patch", "delete"):
+        for kind in ("pvc", "pv"):
+            can = cluster.kubectl("auth", "can-i", verb, kind, user="node-b")
+            expect(f"node-b may not {verb} a {kind}", same(can.returncode == 1 and "no" in can.stdout.splitlines()))
     expect("nobody else unties it", cluster.kubectl("annotate", "pvc", ID, f"{GROUP}/volume-uid-"), tie)
     expect("nobody else deletes it", cluster.kubectl("delete", "pvc", ID, "--wait=false"), keep)
     expect("nobody else deletes it in bulk", cluster.kubectl("delete", "--raw", f"/api/v1/namespaces/{NS}/persistentvolumeclaims"), keep)

@@ -1,5 +1,5 @@
 // Modified by SciGet Contributors from upstream commit c0b3e12c: a lost helper pod
-// is reported and never replaced, and a record of an older driver is refused.
+// is reported and not replaced, and a record of an older driver is refused.
 
 package driver
 

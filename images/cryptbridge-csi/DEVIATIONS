@@ -28,6 +28,7 @@ internal/driver/identity_test.go
 internal/driver/node.go
 internal/driver/pvc.go
 internal/driver/pvc_test.go
+internal/driver/serve_test.go
 internal/driver/stage.go
 internal/driver/stage_test.go
 internal/driver/store.go

@@ -73,61 +73,72 @@ func (d *Driver) checkHeld(vol *Volume, export *Export, file *os.File) error {
 }
 
 // checkCinder compares the Cinder volume ID, which Nova sets as the serial number of
-// the disk. We read sysfs and not /dev/disk/by-id, whose links udev may update late.
+// the disk. virtio-blk cuts it to 20 bytes, so no other disk of the node may start with
+// the same.
 func checkCinder(sysfs, dir, id string) error {
 	if !cinderID.MatchString(id) {
 		return status.Error(codes.FailedPrecondition, "the volume handle is not a Cinder volume ID")
 	}
-	found := false
-	// virtio-scsi reports the whole ID in the VPD page 0x80.
+	got, full, err := diskID(dir)
+	if err != nil {
+		return err
+	}
+	if got == "" {
+		return status.Error(codes.FailedPrecondition, "block device does not report which volume it is")
+	}
+	if full {
+		if got != id {
+			return otherVolume(got, id)
+		}
+		return nil
+	}
+	if got != id[:20] {
+		return otherVolume(got, id)
+	}
+	if driver, err := os.Readlink(filepath.Join(dir, "device/driver")); err != nil || filepath.Base(driver) != "virtio_blk" {
+		return status.Error(codes.FailedPrecondition, "block device has a cut serial number, but is not a virtio-blk disk")
+	}
+	return checkUnique(sysfs, got)
+}
+
+// diskID returns the SCSI serial number page of a disk, which holds the full ID, or else
+// its serial number. We read sysfs and not /dev/disk/by-id, whose links udev may update
+// late.
+func diskID(dir string) (id string, full bool, err error) {
 	page, err := os.ReadFile(filepath.Join(dir, "device/vpd_pg80"))
 	if err == nil {
 		if len(page) < 4 || page[1] != 0x80 || len(page) < 4+int(binary.BigEndian.Uint16(page[2:4])) {
-			return status.Error(codes.FailedPrecondition, "invalid SCSI serial number page")
+			return "", false, status.Error(codes.FailedPrecondition, "invalid SCSI serial number page")
 		}
-		if got := trimSerial(page[4 : 4+int(binary.BigEndian.Uint16(page[2:4]))]); got != id {
-			return otherVolume(got, id)
-		}
-		found = true
-	} else if !os.IsNotExist(err) {
-		return err
+		return trimSerial(page[4 : 4+int(binary.BigEndian.Uint16(page[2:4]))]), true, nil
 	}
-	// virtio-blk cuts it to 20 bytes, so no other disk of the node may show the same.
+	if !os.IsNotExist(err) {
+		return "", false, err
+	}
 	serial, err := os.ReadFile(filepath.Join(dir, "serial"))
-	if err == nil {
-		if got := trimSerial(serial); got != id[:20] {
-			return otherVolume(got, id)
-		}
-		if err := checkUnique(sysfs, id[:20]); err != nil {
-			return err
-		}
-		found = true
-	} else if !os.IsNotExist(err) {
-		return err
+	if err != nil && !os.IsNotExist(err) {
+		return "", false, err
 	}
-	if !found {
-		return status.Error(codes.FailedPrecondition, "block device does not report which volume it is")
-	}
-	return nil
+	return trimSerial(serial), false, nil
 }
 
-func checkUnique(sysfs, serial string) error {
-	files, err := filepath.Glob(filepath.Join(sysfs, "block/*/serial"))
+func checkUnique(sysfs, prefix string) error {
+	disks, err := filepath.Glob(filepath.Join(sysfs, "block/*"))
 	if err != nil {
 		return err
 	}
 	count := 0
-	for _, name := range files {
-		data, err := os.ReadFile(name)
-		if err != nil && !os.IsNotExist(err) {
+	for _, dir := range disks {
+		id, _, err := diskID(dir)
+		if err != nil {
 			return err
 		}
-		if trimSerial(data) == serial {
+		if strings.HasPrefix(id, prefix) {
 			count++
 		}
 	}
 	if count != 1 {
-		return status.Errorf(codes.FailedPrecondition, "%d disks of this node report the serial number %q", count, serial)
+		return status.Errorf(codes.FailedPrecondition, "%d disks of this node have a serial number that starts with %q", count, prefix)
 	}
 	return nil
 }

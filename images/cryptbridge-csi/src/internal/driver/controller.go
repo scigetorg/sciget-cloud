@@ -156,6 +156,9 @@ func (d *Driver) requestSize(ctx context.Context, req *csi.ControllerExpandVolum
 		return nil, err
 	}
 	return d.store.ChangeSpec(ctx, vol.Name, func(v *Volume) error {
+		if v.Status.HelperLost {
+			return errHelperLost
+		}
 		if size > v.Spec.Bytes {
 			v.Spec.Bytes = size
 		}

@@ -15,8 +15,10 @@ import (
 	core "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes/fake"
 	ktest "k8s.io/client-go/testing"
 )
@@ -72,6 +74,67 @@ func TestLostHelperIsReportedOnce(t *testing.T) {
 		e.Reason != "HelperPodLost" {
 		t.Fatalf("the event is not about the record: %+v", e)
 	}
+}
+
+func TestMarkedVolumeDoesNotGrow(t *testing.T) {
+	d, kube, vol := helperFixture(t)
+	resizePVs(kube)
+	ctx := context.Background()
+	expand := func() error {
+		_, err := d.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{
+			VolumeId: vol.Name, CapacityRange: &csi.CapacityRange{RequiredBytes: 2 * vol.Spec.Bytes},
+		})
+		return err
+	}
+	mark := func(lost bool) {
+		t.Helper()
+		_, err := d.store.Change(ctx, vol.Name, func(v *Volume) error { v.Status.HelperLost = lost; return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	refused := func(when string) {
+		t.Helper()
+		if err := expand(); !errors.Is(err, errHelperLost) {
+			t.Fatalf("%s: %v", when, err)
+		}
+		if after := get(t, d, vol); after.Spec != vol.Spec || after.Status.Bytes != vol.Status.Bytes {
+			t.Fatalf("%s: the record grew: %+v", when, after)
+		}
+		if count(kube, "update", "persistentvolumeclaims") != 0 {
+			t.Fatalf("%s: the backing PVC changed", when)
+		}
+	}
+	mark(true)
+	refused("marked before")
+
+	// The mark arrives between the first read of the record and the change.
+	mark(false)
+	api := d.store.api
+	d.store.api = conflictOnce{api, new(bool), func() { d.store.api = api; mark(true) }}
+	refused("marked meanwhile")
+	mark(false)
+	if err := expand(); err != nil || get(t, d, vol).Spec.Bytes != 2*vol.Spec.Bytes {
+		t.Fatalf("cannot grow without the mark: %v", err)
+	}
+}
+
+// conflictOnce lets another writer win before the first update.
+type conflictOnce struct {
+	dynamic.ResourceInterface
+	done *bool
+	run  func()
+}
+
+func (c conflictOnce) Update(
+	ctx context.Context, obj *unstructured.Unstructured, opts metav1.UpdateOptions, sub ...string,
+) (*unstructured.Unstructured, error) {
+	if !*c.done {
+		*c.done = true
+		c.run()
+		return nil, apierrors.NewConflict(volumeResource.GroupResource(), obj.GetName(), errors.New("changed"))
+	}
+	return c.ResourceInterface.Update(ctx, obj, opts, sub...)
 }
 
 // The mark matters more than the event.
