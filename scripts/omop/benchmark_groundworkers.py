@@ -153,7 +153,7 @@ _TOOL_ALLOWED_STATUSES: dict[str, frozenset[str]] = {
     "concept_search_fulltext": frozenset({"ok", "no_match"}),
     "concept_ground": frozenset({"ok", "no_match", "ambiguous"}),
     "concept_candidate_bundle": frozenset({"ok", "no_match"}),
-    "concept_navigate_to_standard": frozenset({"ok", "partial"}),
+    "concept_navigate_to_standard": frozenset({"ok", "no_match", "partial"}),
 }
 _NAVIGATE_ITEM_ALLOWED_STATUSES = frozenset({"ok", "no_match"})
 _DEFAULT_ALLOWED_STATUSES = frozenset({"ok", "no_match"})
@@ -211,14 +211,19 @@ def _validate_and_extract(
         if not isinstance(results, list):
             return None, "concept_navigate_to_standard returned payload missing 'results' list"
         ids: list[int] = []
+        item_statuses: set[str] = set()
         for item in results:
             if not isinstance(item, Mapping):
                 return None, "concept_navigate_to_standard returned non-object item in 'results'"
+            if "status" not in item:
+                return None, "concept_navigate_to_standard item missing 'status'"
             item_status_err = _check_status_field(
                 f"{tool}.results[]", item, _NAVIGATE_ITEM_ALLOWED_STATUSES
             )
             if item_status_err is not None:
                 return None, item_status_err
+            item_status = item["status"]
+            item_statuses.add(item_status)
             standards = item.get("standard_concepts")
             if not isinstance(standards, list):
                 return (
@@ -241,15 +246,34 @@ def _validate_and_extract(
                 item_ids.append(cid)
                 if cid not in ids:
                     ids.append(cid)
-            if item.get("status") == "no_match" and item_ids:
+            if item_status == "no_match" and item_ids:
                 return (
                     None,
                     "concept_navigate_to_standard item reported no_match with non-empty standard_concepts",
                 )
-            if item.get("status") == "ok" and not item_ids:
+            if item_status == "ok" and not item_ids:
                 return (
                     None,
                     "concept_navigate_to_standard item reported ok with empty standard_concepts",
+                )
+        batch_status = payload.get("status")
+        if batch_status is not None:
+            if not item_statuses or item_statuses == {"no_match"}:
+                if batch_status != "no_match":
+                    return (
+                        None,
+                        "concept_navigate_to_standard batch status contradicts all-unmatched items.",
+                    )
+            elif item_statuses == {"ok"}:
+                if batch_status != "ok":
+                    return (
+                        None,
+                        "concept_navigate_to_standard batch status contradicts all-ok items.",
+                    )
+            elif batch_status not in {"ok", "partial"}:
+                return (
+                    None,
+                    "concept_navigate_to_standard batch status contradicts mixed item outcomes.",
                 )
         return ids, None
 

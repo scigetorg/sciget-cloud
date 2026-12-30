@@ -34,7 +34,7 @@ mcp_transport = "stdio"
 MOCK_BENCH_SERVER = r"""
 import json, os, sys
 
-mode = sys.argv[1]  # starter | full | minimal_tools | miss | backend_fail | unsafe | fulltext_ok | malformed_neg | malformed_pos | malformed_status_and_tsvector | status_consistency_and_leak
+mode = sys.argv[1]  # starter | full | minimal_tools | miss | backend_fail | unsafe | fulltext_ok | malformed_neg | malformed_pos | malformed_status_and_tsvector | status_consistency_and_leak | nav_batch_nomatch | nav_batch_contradictory_partial
 assert not set(os.environ).intersection({"API_KEY", "OPENAI_API_KEY", "PGPASSWORD"})
 print("secret-stderr-marker-do-not-print", file=sys.stderr, flush=True)
 
@@ -257,6 +257,27 @@ for line in sys.stdin:
                     for cid in args.get("concept_ids", [])
                 ]
                 result = {"structuredContent": {"status": "ok", "results": out}}
+            elif mode == "nav_batch_nomatch":
+                out = [
+                    {
+                        "status": "no_match",
+                        "source_concept_id": cid,
+                        "standard_concepts": [],
+                    }
+                    for cid in args.get("concept_ids", [])
+                ]
+                result = {"structuredContent": {"status": "no_match", "results": out}}
+            elif mode == "nav_batch_contradictory_partial":
+                # All items succeeded ("ok") but top-level batch contradicts them with "partial".
+                out = [
+                    {
+                        "status": "ok",
+                        "source_concept_id": cid,
+                        "standard_concepts": MAPS_TO.get(cid, []),
+                    }
+                    for cid in args.get("concept_ids", [])
+                ]
+                result = {"structuredContent": {"status": "partial", "results": out}}
             else:
                 out = [
                     {
@@ -527,6 +548,64 @@ class GroundworkersModeAndBenchmarkTests(unittest.TestCase):
         rendered = bench.format_report(report)
         self.assertNotIn("SECRET_STATUS_MARKER_XYZ", rendered)
         self.assertNotIn("SECRET_STATUS_MARKER_XYZ", json.dumps(report))
+
+    def test_benchmark_navigation_batch_status_consistency(self):
+        # (a) Valid all-unmatched no_match batch classifies normally as retrieval_miss (not backend_failure)
+        # on hit queries, and expected_abstention on abstention queries.
+        with patch.object(os, "geteuid", return_value=1000):
+            code_nm, report_nm = bench.run_benchmark(
+                self.env,
+                timeout=5,
+                vocab_mode="starter",
+                launcher=self._launcher("nav_batch_nomatch"),
+            )
+        self.assertEqual(code_nm, 1, report_nm)
+        by_id_nm = {r["id"]: r for r in report_nm["results"]}
+        self.assertEqual(by_id_nm["map-icd10cm-k922-to-standard"]["classification"], "retrieval_miss")
+        self.assertEqual(by_id_nm["map-ndc-celecoxib-to-standard"]["classification"], "retrieval_miss")
+        self.assertEqual(report_nm["summary"]["backend_failures"], 0)
+        self.assertEqual(report_nm["summary"]["retrieval_misses"], 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            abstention_gold = Path(tmp, "nav_abstention.json")
+            abstention_gold.write_text(
+                json.dumps({
+                    "queries": [{
+                        "id": "nav-expected-nomatch",
+                        "category": "absent_concept",
+                        "vocab_modes": ["starter"],
+                        "tool": "concept_navigate_to_standard",
+                        "arguments": {"concept_ids": [35208414]},
+                        "expected_outcome": "abstention",
+                    }]
+                }),
+                encoding="utf-8",
+            )
+            with patch.object(os, "geteuid", return_value=1000):
+                code_abs, report_abs = bench.run_benchmark(
+                    self.env,
+                    timeout=5,
+                    vocab_mode="starter",
+                    gold_set_path=abstention_gold,
+                    launcher=self._launcher("nav_batch_nomatch"),
+                )
+        self.assertEqual(code_abs, 0, report_abs)
+        self.assertEqual(report_abs["results"][0]["classification"], "expected_abstention")
+        self.assertEqual(report_abs["summary"]["backend_failures"], 0)
+
+        # (b) Contradictory "partial" batch where all items succeeded -> backend_failure (exit 1).
+        with patch.object(os, "geteuid", return_value=1000):
+            code_bad, report_bad = bench.run_benchmark(
+                self.env,
+                timeout=5,
+                vocab_mode="starter",
+                launcher=self._launcher("nav_batch_contradictory_partial"),
+            )
+        self.assertEqual(code_bad, 1, report_bad)
+        by_id_bad = {r["id"]: r for r in report_bad["results"]}
+        self.assertEqual(by_id_bad["map-icd10cm-k922-to-standard"]["classification"], "backend_failure")
+        self.assertEqual(by_id_bad["map-ndc-celecoxib-to-standard"]["classification"], "backend_failure")
+        self.assertEqual(report_bad["summary"]["backend_failures"], 2)
 
     def test_benchmark_distinguishes_retrieval_misses_from_backend_failures(self):
         with patch.object(os, "geteuid", return_value=1000):
