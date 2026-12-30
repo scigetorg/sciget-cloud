@@ -140,11 +140,12 @@ from pathlib import Path
 
 Path("dbt-env.json").write_text(json.dumps(dict(os.environ)))
 source = os.environ.get("APPTAINERENV_SYNTHEA_CSV")
-vocab = os.environ.get("APPTAINERENV_OMOP_VOCAB_DUCKDB")
+vocab_pq = os.environ.get("APPTAINERENV_OMOP_VOCAB_PARQUET_DIR")
+vocab_db = os.environ.get("APPTAINERENV_OMOP_VOCAB_DUCKDB")
 if not source:
     sys.exit("SYNTHEA_CSV did not reach dbt")
-if not vocab:
-    sys.exit("OMOP_VOCAB_DUCKDB did not reach dbt")
+if bool(vocab_pq) == bool(vocab_db):
+    sys.exit("Exactly one of OMOP_VOCAB_PARQUET_DIR or OMOP_VOCAB_DUCKDB must reach dbt")
 source = os.environ.get("FAKE_WRONG_SOURCE", source)
 
 out = Path("target/compiled/omop_etl_advanced/models/staging")
@@ -159,6 +160,16 @@ if not os.environ.get("FAKE_NO_COMPILE"):
         (out / f"{{model}}.sql").write_text(
             f"select * from read_csv('{{source}}/{{name}}.csv', header = true, all_varchar = true)"
         )
+    for model, tbl in (
+        ("stg_vocab_concept", "concept"),
+        ("stg_vocab_concept_relationship", "concept_relationship"),
+    ):
+        if vocab_pq:
+            (out / f"{{model}}.sql").write_text(
+                f"select * from read_parquet('{{vocab_pq}}/{{tbl}}.parquet')"
+            )
+        else:
+            (out / f"{{model}}.sql").write_text(f"select * from vocab.main.{{tbl}}")
 
 bad_enc = any(r["STOP"] and r["STOP"] < r["START"] for r in csv.DictReader(open(source + "/encounters.csv")))
 bad_cond = any(r["STOP"] and r["STOP"] < r["START"] for r in csv.DictReader(open(source + "/conditions.csv")))
@@ -928,15 +939,27 @@ class AdvancedWorkshopTests(unittest.TestCase):
         self.assertFalse((ADV_WORKSHOP / "package-lock.yml").exists())
 
         prof = (ADV_WORKSHOP / "profiles.yml").read_text(encoding="utf-8")
+        self.assertIn("OMOP_VOCAB_PARQUET_DIR", prof)
         self.assertIn("OMOP_VOCAB_DUCKDB", prof)
         self.assertIn("read_only: true", prof)
         self.assertNotIn("/data/omop", prof)
+        import yaml
+        prof_doc = yaml.safe_load(prof)
+        self.assertNotIn("attach", prof_doc["omop_etl_advanced"]["outputs"]["parquet"])
+        self.assertIn("attach", prof_doc["omop_etl_advanced"]["outputs"]["local"])
 
         for name in ("stg_patients", "stg_encounters", "stg_conditions", "stg_medications"):
             sql = (ADV_WORKSHOP / f"models/staging/{name}.sql").read_text(encoding="utf-8")
             self.assertIn("synthea_csv(", sql)
             self.assertNotIn("/data/omop", sql)
+        for name in ("stg_vocab_concept", "stg_vocab_concept_relationship", "stg_vocab_vocabulary"):
+            sql = (ADV_WORKSHOP / f"models/staging/{name}.sql").read_text(encoding="utf-8")
+            self.assertIn("vocab_source(", sql)
+            self.assertNotIn("/data/omop", sql)
         self.assertIn("raise_compiler_error", (ADV_WORKSHOP / "macros/synthea_csv.sql").read_text(encoding="utf-8"))
+        vocab_macro = (ADV_WORKSHOP / "macros/vocab_source.sql").read_text(encoding="utf-8")
+        self.assertIn("read_parquet(", vocab_macro)
+        self.assertIn("raise_compiler_error", vocab_macro)
 
         for name in (
             "models/omop/person.sql",
@@ -968,6 +991,123 @@ class AdvancedWorkshopTests(unittest.TestCase):
             "DRUG_STRENGTH.csv",
         ):
             self.assertIn(csv_name, etl_tpl)
+
+    def _make_ro_parquet_dir(self, path: Path) -> Path:
+        path.mkdir(parents=True, exist_ok=True)
+        for fname in ("concept.parquet", "concept_relationship.parquet", "vocabulary.parquet"):
+            f = path / fname
+            f.write_bytes(b"PAR1fakePAR1")
+            f.chmod(0o444)
+        path.chmod(0o555)
+        self.addCleanup(lambda p=path: p.exists() and p.chmod(0o755))
+        return path
+
+    def test_vocab_auto_detection_precedence_and_ro_parquet_mode(self):
+        # 1. With no vocab-parquet present, default auto-detect falls back to vocab.duckdb.
+        res_fallback = self.run_workshop("dbt", "build")
+        self.assertEqual(res_fallback.returncode, 0, res_fallback.stderr)
+        env = self.dbt_env()
+        self.assertEqual(env["APPTAINERENV_OMOP_VOCAB_DUCKDB"], str(self.vocab_db))
+        self.assertNotIn("OMOP_VOCAB_PARQUET_DIR", env)
+        self.assertNotIn("APPTAINERENV_OMOP_VOCAB_PARQUET_DIR", env)
+
+        # 2. Once <OMOP_ETL_DATA_DIR>/vocab-parquet exists (0555 dir, 0444 files), default prefers Parquet
+        #    and strips OMOP_VOCAB_DUCKDB so profiles.yml never attaches vocab.duckdb.
+        default_pq = self._make_ro_parquet_dir(self.shared_etl / "vocab-parquet")
+        res_auto_pq = self.run_workshop(
+            "dbt", "build",
+            APPTAINERENV_OMOP_VOCAB_DUCKDB=str(self.vocab_db),
+            SINGULARITYENV_OMOP_VOCAB_DUCKDB=str(self.vocab_db),
+        )
+        self.assertEqual(res_auto_pq.returncode, 0, res_auto_pq.stderr)
+        self.assertIn("lock-free read-only vocabulary Parquet directory", res_auto_pq.stdout)
+        env = self.dbt_env()
+        self.assertEqual(env["APPTAINERENV_OMOP_VOCAB_PARQUET_DIR"], str(default_pq))
+        self.assertNotIn("OMOP_VOCAB_DUCKDB", env)
+        self.assertNotIn("APPTAINERENV_OMOP_VOCAB_DUCKDB", env)
+        self.assertNotIn("SINGULARITYENV_OMOP_VOCAB_DUCKDB", env)
+        self.assertIn(f"{default_pq}:{default_pq}:ro", env.get("APPTAINER_BINDPATH", ""))
+
+        # 3. Explicit OMOP_VOCAB_DUCKDB overrides default vocab-parquet!
+        res_explicit_db = self.run_workshop("dbt", "build", OMOP_VOCAB_DUCKDB=str(self.vocab_db))
+        self.assertEqual(res_explicit_db.returncode, 0, res_explicit_db.stderr)
+        env = self.dbt_env()
+        self.assertEqual(env["APPTAINERENV_OMOP_VOCAB_DUCKDB"], str(self.vocab_db))
+        self.assertNotIn("OMOP_VOCAB_PARQUET_DIR", env)
+        self.assertNotIn("APPTAINERENV_OMOP_VOCAB_PARQUET_DIR", env)
+
+        # 4. Explicit OMOP_VOCAB_PARQUET_DIR overrides explicit OMOP_VOCAB_DUCKDB!
+        custom_pq = self._make_ro_parquet_dir(self.root / "custom-vocab-parquet")
+        res_explicit_pq = self.run_workshop(
+            "dbt", "build",
+            OMOP_VOCAB_PARQUET_DIR=str(custom_pq),
+            OMOP_VOCAB_DUCKDB=str(self.vocab_db),
+        )
+        self.assertEqual(res_explicit_pq.returncode, 0, res_explicit_pq.stderr)
+        env = self.dbt_env()
+        self.assertEqual(env["APPTAINERENV_OMOP_VOCAB_PARQUET_DIR"], str(custom_pq))
+        self.assertNotIn("OMOP_VOCAB_DUCKDB", env)
+        self.assertNotIn("APPTAINERENV_OMOP_VOCAB_DUCKDB", env)
+
+        # 5. workshop.py check works cleanly in Parquet mode.
+        res_check = self.run_workshop("check", OMOP_VOCAB_PARQUET_DIR=str(custom_pq))
+        self.assertEqual(res_check.returncode, 0, res_check.stdout + res_check.stderr)
+        self.assertIn("read-only vocab-parquet", res_check.stdout)
+
+    def test_explicit_parquet_dir_fails_closed_on_invalid_symlink_traversal_and_unsafe_chars(self):
+        # 1. Missing explicit OMOP_VOCAB_PARQUET_DIR must NOT fall back to vocab.duckdb.
+        res_missing = self.run_workshop("dbt", "build", OMOP_VOCAB_PARQUET_DIR=str(self.root / "missing-pq"))
+        self.assertNotEqual(res_missing.returncode, 0)
+        self.assertIn("Cannot read", res_missing.stderr)
+
+        # 2. Incomplete Parquet dir (missing concept_relationship.parquet) must fail closed.
+        incomplete = self.root / "incomplete-pq"
+        incomplete.mkdir()
+        (incomplete / "concept.parquet").write_bytes(b"PAR1")
+        res_inc = self.run_workshop("dbt", "build", OMOP_VOCAB_PARQUET_DIR=str(incomplete))
+        self.assertNotEqual(res_inc.returncode, 0)
+        self.assertIn("concept_relationship.parquet", res_inc.stderr)
+
+        # 3. Symlink directory, symlink ancestor, and symlinked parquet file must fail closed.
+        real_pq = self._make_ro_parquet_dir(self.root / "real-pq")
+        sym_dir = self.root / "sym-pq"
+        sym_dir.symlink_to(real_pq)
+        res_sym_dir = self.run_workshop("dbt", "build", OMOP_VOCAB_PARQUET_DIR=str(sym_dir))
+        self.assertNotEqual(res_sym_dir.returncode, 0)
+        self.assertIn("symlink", res_sym_dir.stderr)
+
+        sym_parent = self.root / "sym-parent"
+        sym_parent.symlink_to(self.root)
+        res_sym_anc = self.run_workshop("dbt", "build", OMOP_VOCAB_PARQUET_DIR=str(sym_parent / "real-pq"))
+        self.assertNotEqual(res_sym_anc.returncode, 0)
+        self.assertIn("symlink", res_sym_anc.stderr)
+
+        sym_file_dir = self.root / "sym-file-pq"
+        sym_file_dir.mkdir()
+        (sym_file_dir / "concept.parquet").symlink_to(real_pq / "concept.parquet")
+        (sym_file_dir / "concept_relationship.parquet").write_bytes(b"PAR1")
+        res_sym_file = self.run_workshop("dbt", "build", OMOP_VOCAB_PARQUET_DIR=str(sym_file_dir))
+        self.assertNotEqual(res_sym_file.returncode, 0)
+        self.assertIn("symlink", res_sym_file.stderr)
+
+        # 4. Parent '..' traversal, quotes, semicolons, and control chars must fail closed.
+        res_dotdot = self.run_workshop("dbt", "build", OMOP_VOCAB_PARQUET_DIR=f"{real_pq}/../real-pq")
+        self.assertNotEqual(res_dotdot.returncode, 0)
+        self.assertIn("..", res_dotdot.stderr)
+
+        for bad_name in ("bad'pq", 'bad"pq', "bad;pq", "bad\npq"):
+            res_bad = self.run_workshop("dbt", "build", OMOP_VOCAB_PARQUET_DIR=f"{self.root}/{bad_name}")
+            self.assertNotEqual(res_bad.returncode, 0)
+            self.assertIn("must not contain", res_bad.stderr)
+
+        # 5. Refuses writing OMOP_TARGET_DUCKDB inside OMOP_VOCAB_PARQUET_DIR.
+        res_target = self.run_workshop(
+            "dbt", "build",
+            OMOP_VOCAB_PARQUET_DIR=str(real_pq),
+            OMOP_TARGET_DUCKDB=str(real_pq / "out.duckdb"),
+        )
+        self.assertNotEqual(res_target.returncode, 0)
+        self.assertIn("not inside OMOP_VOCAB_PARQUET_DIR", res_target.stderr)
 
 
 @unittest.skipUnless(_has_local_dbt_image(), f"Requires local {DBT_IMAGE} image (never pulled in tests)")
@@ -1044,28 +1184,69 @@ with tempfile.TemporaryDirectory() as td:
             (19019073, 19019073, 'Maps to', DATE '1970-01-01', DATE '2099-12-31', NULL);
         CHECKPOINT;
     ''')
+    # Export immutable ZSTD Parquet files alongside vocab.duckdb (matching etlAssetsJob).
+    vocab_pq_dir = root / "vocab-parquet"
+    vocab_pq_dir.mkdir()
+    for tbl in ("concept", "concept_relationship", "vocabulary"):
+        pq_file = vocab_pq_dir / f"{tbl}.parquet"
+        con.execute(f"COPY {tbl} TO '{pq_file}' (FORMAT PARQUET, COMPRESSION ZSTD);")
+        os.chmod(pq_file, 0o444)
     con.close()
     os.chmod(vocab_db, 0o444)
+    os.chmod(vocab_pq_dir, 0o555)
 
     proj = root / "workshop-etl-advanced"
     shutil.copytree("/repo/examples/omop-vre/workshop-etl-advanced", proj)
-    base_env = {**os.environ, "HOME": str(root), "OMOP_VOCAB_DUCKDB": str(vocab_db)}
+    base_env_duckdb = {**os.environ, "HOME": str(root), "OMOP_VOCAB_DUCKDB": str(vocab_db)}
+    base_env_parquet = {**os.environ, "HOME": str(root), "OMOP_VOCAB_PARQUET_DIR": str(vocab_pq_dir)}
+    base_env_parquet.pop("OMOP_VOCAB_DUCKDB", None)
 
-    def run_build(csv_path, db_name):
+    def run_build(csv_path, db_name, env_base=None):
         r = subprocess.run(
             [sys.executable, "workshop.py", "dbt", "build"],
             cwd=proj,
-            env={**base_env, "SYNTHEA_CSV": str(csv_path), "OMOP_TARGET_DUCKDB": db_name},
+            env={**(env_base or base_env_duckdb), "SYNTHEA_CSV": str(csv_path), "OMOP_TARGET_DUCKDB": db_name},
             capture_output=True, text=True,
         )
-        rr = json.loads((proj / "target/run_results.json").read_text())["results"]
+        rr_path = proj / "target/run_results.json"
+        assert rr_path.is_file(), f"dbt did not produce run_results.json (rc={r.returncode}):\n{r.stdout}\n{r.stderr}"
+        rr = json.loads(rr_path.read_text())["results"]
         failed = sorted(x["unique_id"].split(".")[2] for x in rr if x["status"] not in {"success", "pass", "warn"})
         return r.returncode, failed, r.stdout + r.stderr
 
-    # 1. Clean baseline build: verifies cdm_release_identifier, missing-STOP end_datetime >= start_datetime,
-    #    and NULL quantity/days_supply per OMOP CDM v5.5 conventions.
+    # 0. Lock-free Parquet mode on read-only 0555 dir + 0444 files (NO vocab.duckdb attached!):
+    #    Verify dbt build, compiled read_parquet SQL, CDM outputs, and workshop.py check.
+    rc_pq, failed_pq, out_pq = run_build(raw, "clean_parquet.duckdb", env_base=base_env_parquet)
+    assert rc_pq == 0 and failed_pq == [], f"Parquet build failed: {failed_pq}\n{out_pq}"
+    compiled_concept = (proj / "target/compiled/omop_etl_advanced/models/staging/stg_vocab_concept.sql").read_text()
+    assert f"read_parquet('{vocab_pq_dir / 'concept.parquet'}')" in compiled_concept, compiled_concept
+    db_pq = duckdb.connect(str(proj / "clean_parquet.duckdb"), read_only=True)
+    assert db_pq.sql("SELECT COUNT(*) FROM person").fetchall()[0][0] == 2
+    assert db_pq.sql("SELECT COUNT(*) FROM condition_occurrence WHERE condition_concept_id = 380731").fetchall()[0][0] == 1
+    assert db_pq.sql("SELECT COUNT(*) FROM drug_exposure WHERE drug_concept_id = 19019073").fetchall()[0][0] == 1
+    assert db_pq.sql("SELECT vocabulary_version FROM cdm_source").fetchall()[0][0] == "v5.0 2026-01-01"
+    db_pq.close()
+    chk_pq = subprocess.run(
+        [sys.executable, "workshop.py", "check"],
+        cwd=proj,
+        env={**base_env_parquet, "SYNTHEA_CSV": str(raw)},
+        capture_output=True, text=True,
+    )
+    assert chk_pq.returncode == 0, f"Parquet workshop.py check failed:\n{chk_pq.stdout}\n{chk_pq.stderr}"
+    assert "read-only vocab-parquet" in chk_pq.stdout
+
+    # 1. Clean baseline build in DuckDB attach mode: verifies cdm_release_identifier,
+    #    missing-STOP end_datetime >= start_datetime, and NULL quantity/days_supply.
     rc, failed, out = run_build(raw, "clean.duckdb")
     assert rc == 0 and failed == [], f"Clean build failed: {failed}\n{out}"
+    chk_db = subprocess.run(
+        [sys.executable, "workshop.py", "check"],
+        cwd=proj,
+        env={**base_env_duckdb, "SYNTHEA_CSV": str(raw)},
+        capture_output=True, text=True,
+    )
+    assert chk_db.returncode == 0, f"DuckDB workshop.py check failed:\n{chk_db.stdout}\n{chk_db.stderr}"
+    assert "read-only vocab.duckdb" in chk_db.stdout
     db = duckdb.connect(str(proj / "clean.duckdb"), read_only=True)
     cdm_cols = [r[0].lower() for r in db.sql("DESCRIBE cdm_source").fetchall()]
     assert "cdm_release_identifier" in cdm_cols, cdm_cols

@@ -5,4 +5,4 @@ select
     valid_start_date,
     valid_end_date,
     invalid_reason
-from vocab.main.concept_relationship
+from {{ vocab_source('concept_relationship') }}

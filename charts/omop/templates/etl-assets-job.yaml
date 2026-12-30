@@ -142,6 +142,12 @@ run_build <- function() {
     con <- DBI::dbConnect(drv)
     con_open <- TRUE
     loaded_optional <- character(0)
+    loaded_tables <- character(0)
+    staged_parquet_dir <- file.path(staging_dir, "vocab-parquet")
+    is_symlink <- function(p) {
+      rl <- Sys.readlink(p)
+      !is.na(rl) && nzchar(rl)
+    }
     tryCatch({
       load_tsv <- function(tbl, fpath) {
         esc_path <- gsub("'", "''", fpath, fixed = TRUE)
@@ -165,6 +171,7 @@ run_build <- function() {
           loaded_optional <- c(loaded_optional, tbl)
         }
       }
+      loaded_tables <- c(names(required_tables), loaded_optional)
 
       if (length(allow_vec) > 0L) {
         present_queries <- c(
@@ -189,6 +196,18 @@ run_build <- function() {
       DBI::dbExecute(con, "CREATE INDEX idx_concept_code ON concept (concept_code);")
       DBI::dbExecute(con, "CREATE INDEX idx_concept_vocab ON concept (vocabulary_id);")
       DBI::dbExecute(con, "CHECKPOINT;")
+
+      # Export every loaded vocabulary table to immutable ZSTD Parquet files for
+      # lock-free reads over read-only NFSv4.2 / S3 CSI mounts.
+      if (!dir.create(staged_parquet_dir, recursive = TRUE, showWarnings = FALSE)) {
+        stop(sprintf("Failed to create staged Parquet directory %s", staged_parquet_dir), call. = FALSE)
+      }
+      for (tbl in loaded_tables) {
+        pq_path <- file.path(staged_parquet_dir, paste0(tbl, ".parquet"))
+        esc_pq <- gsub("'", "''", pq_path, fixed = TRUE)
+        DBI::dbExecute(con, sprintf("COPY %s TO '%s' (FORMAT PARQUET, COMPRESSION ZSTD);", tbl, esc_pq))
+        cat(sprintf("[etl-assets] Exported %s -> %s\n", tbl, basename(pq_path)))
+      }
     }, finally = {
       if (con_open) {
         try(DBI::dbDisconnect(con, shutdown = TRUE), silent = TRUE)
@@ -196,7 +215,7 @@ run_build <- function() {
       }
     })
 
-    # Smoke-test opening the built artifact in strict read-only mode.
+    # Smoke-test opening the built DuckDB artifact in strict read-only mode.
     ro_drv <- duckdb::duckdb(dbdir = staged_db, read_only = TRUE)
     ro_con <- DBI::dbConnect(ro_drv)
     n_concepts <- tryCatch(
@@ -210,8 +229,50 @@ run_build <- function() {
       stop("Unexpected DuckDB WAL file left after CHECKPOINT", call. = FALSE)
     }
 
+    # Validate staged Parquet exports before publishing.
+    for (tbl in loaded_tables) {
+      pq_path <- file.path(staged_parquet_dir, paste0(tbl, ".parquet"))
+      if (is_symlink(pq_path) || !file.exists(pq_path) || dir.exists(pq_path)) {
+        stop(sprintf("Expected staged Parquet regular file missing: %s", pq_path), call. = FALSE)
+      }
+    }
+    val_drv <- duckdb::duckdb(dbdir = ":memory:")
+    val_con <- DBI::dbConnect(val_drv)
+    tryCatch({
+      esc_concept_pq <- gsub("'", "''", file.path(staged_parquet_dir, "concept.parquet"), fixed = TRUE)
+      pq_concepts <- as.numeric(DBI::dbGetQuery(
+        val_con,
+        sprintf("SELECT COUNT(*) AS n FROM read_parquet('%s')", esc_concept_pq)
+      )$n[1])
+      if (is.na(pq_concepts) || pq_concepts <= 0 || pq_concepts != n_concepts) {
+        stop(
+          sprintf("Parquet validation failed: concept.parquet rows (%s) != vocab.duckdb rows (%s)", pq_concepts, n_concepts),
+          call. = FALSE
+        )
+      }
+      esc_cr_pq <- gsub("'", "''", file.path(staged_parquet_dir, "concept_relationship.parquet"), fixed = TRUE)
+      pq_cr <- as.numeric(DBI::dbGetQuery(
+        val_con,
+        sprintf("SELECT COUNT(*) AS n FROM read_parquet('%s')", esc_cr_pq)
+      )$n[1])
+      if (is.na(pq_cr) || pq_cr < 0) {
+        stop("Parquet validation failed: concept_relationship.parquet is unreadable", call. = FALSE)
+      }
+      esc_vocab_pq <- gsub("'", "''", file.path(staged_parquet_dir, "vocabulary.parquet"), fixed = TRUE)
+      pq_vocab <- as.numeric(DBI::dbGetQuery(
+        val_con,
+        sprintf("SELECT COUNT(*) AS n FROM read_parquet('%s')", esc_vocab_pq)
+      )$n[1])
+      if (is.na(pq_vocab) || pq_vocab < 0) {
+        stop("Parquet validation failed: vocabulary.parquet is unreadable", call. = FALSE)
+      }
+    }, finally = {
+      try(DBI::dbDisconnect(val_con, shutdown = TRUE), silent = TRUE)
+    })
+
+    is_root <- identical(system2("id", args = "-u", stdout = TRUE), "0")
     dir.create(target_dir, recursive = TRUE, showWarnings = FALSE)
-    if (system2("id", args = "-u", stdout = TRUE) == "0") {
+    if (is_root) {
       status <- system2("chown", args = c("0:0", staged_db))
       if (status != 0L) stop("chown failed on staged DuckDB file", call. = FALSE)
       status <- system2("chown", args = c("0:0", target_dir))
@@ -225,6 +286,59 @@ run_build <- function() {
       stop(sprintf("Failed atomic rename %s -> %s", staged_db, final_path), call. = FALSE)
     }
     cat(sprintf("[etl-assets] Published read-only %s (%s concepts).\n", final_path, format(n_concepts, scientific = FALSE)))
+
+    # Publish immutable Parquet tables into <TARGET_ETL_DIR>/vocab-parquet without
+    # deleting/recreating the directory (preserves directory inode for live NFS readers).
+    final_parquet_dir <- file.path(target_dir, "vocab-parquet")
+    if (is_symlink(final_parquet_dir)) {
+      stop(sprintf("Refusing symlink at %s", final_parquet_dir), call. = FALSE)
+    }
+    if (!dir.exists(final_parquet_dir)) {
+      if (file.exists(final_parquet_dir)) {
+        stop(sprintf("Expected directory at %s, found non-directory", final_parquet_dir), call. = FALSE)
+      }
+      if (!dir.create(final_parquet_dir, recursive = FALSE, showWarnings = FALSE)) {
+        stop(sprintf("Failed to create %s", final_parquet_dir), call. = FALSE)
+      }
+    }
+    if (is_root) {
+      status <- system2("chown", args = c("0:0", final_parquet_dir))
+      if (status != 0L) stop("chown failed on target Parquet directory", call. = FALSE)
+    }
+    Sys.chmod(final_parquet_dir, mode = "0755", use_umask = FALSE)
+
+    for (tbl in loaded_tables) {
+      src_pq <- file.path(staged_parquet_dir, paste0(tbl, ".parquet"))
+      dst_pq <- file.path(final_parquet_dir, paste0(tbl, ".parquet"))
+      if (is_symlink(dst_pq)) {
+        stop(sprintf("Refusing symlink at %s", dst_pq), call. = FALSE)
+      }
+      if (is_root) {
+        status <- system2("chown", args = c("0:0", src_pq))
+        if (status != 0L) stop(sprintf("chown failed on staged Parquet file %s", src_pq), call. = FALSE)
+      }
+      Sys.chmod(src_pq, mode = "0444", use_umask = FALSE)
+      if (!file.rename(src_pq, dst_pq)) {
+        stop(sprintf("Failed atomic rename %s -> %s", src_pq, dst_pq), call. = FALSE)
+      }
+    }
+
+    expected_pq <- paste0(loaded_tables, ".parquet")
+    existing_entries <- list.files(final_parquet_dir, all.files = TRUE, no.. = TRUE)
+    for (entry in existing_entries) {
+      entry_path <- file.path(final_parquet_dir, entry)
+      if (is_symlink(entry_path)) {
+        unlink(entry_path, force = TRUE)
+      } else if (grepl("\\.parquet$", entry) && !(entry %in% expected_pq)) {
+        unlink(entry_path, force = TRUE)
+      } else if (grepl("\\.tmp$", entry)) {
+        unlink(entry_path, force = TRUE)
+      }
+    }
+    cat(sprintf(
+      "[etl-assets] Published read-only Parquet vocabulary dir %s (%d tables, %s concepts).\n",
+      final_parquet_dir, length(loaded_tables), format(n_concepts, scientific = FALSE)
+    ))
   }, finally = {
     unlink(staging_dir, recursive = TRUE, force = TRUE)
   })

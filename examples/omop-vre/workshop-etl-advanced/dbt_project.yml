@@ -15,8 +15,9 @@ clean-targets:
 vars:
   # Starter vocabularies (445 concepts / 3 Maps to rows) leave most Synthea
   # condition and drug codes unmapped (concept_id = 0). Keep completeness tests
-  # at warn severity until full Athena vocabularies are loaded into vocab.duckdb,
-  # then pass `--vars '{"strict_vocab_completeness": true}'` to enforce errors.
+  # at warn severity until full Athena vocabularies are loaded into vocab-parquet
+  # / vocab.duckdb, then pass `--vars '{"strict_vocab_completeness": true}'` to
+  # enforce errors.
   strict_vocab_completeness: false
   concept_completeness_threshold: 5
   person_completeness_threshold: 5

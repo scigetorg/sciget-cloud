@@ -114,18 +114,26 @@ against the 9 starter Athena CSVs staged on `/export/vocabularies`:
   `CONCEPT_SYNONYM.csv`, `CONCEPT_ANCESTOR.csv`, `DRUG_STRENGTH.csv` (plus 4
   optional CDM v5.5 / mapping TSVs: `SOURCE_TO_CONCEPT_MAP.csv`,
   `PACK_CONTENT.csv`, `CONCEPT_METADATA.csv`, `CONCEPT_RELATIONSHIP_METADATA.csv`).
-- **Type safety:** `build_vocab_duckdb.R` supplies explicit OMOP CDM v5.5
-  `types = {...}`, `delim = '\t'`, `quote = ''`, `nullstr = ''`, and
-  `dateformat = '%Y%m%d'`, so header-only optional/starter files and
-  leading-zero `concept_code` strings load cleanly without DuckDB auto-detect
-  drift. It runs `CHECKPOINT`, rejects leftover `.wal` files, smoke-tests
-  `read_only = TRUE`, enforces `0:0` / `0444`, and publishes atomically to
-  `/export/etl-source/vocab.duckdb`.
-- **DuckDB read-only attachment compatibility:** `etlAssetsJob` builds
-  `vocab.duckdb` using `images.ohdsihades` (R `duckdb` >= 1.0 storage format),
-  which `dbt/1.12.8` (`duckdb 2.0.1`) attaches safely with `read_only: true` in
-  `profiles.yml`. The `0444` file mode and `READ_ONLY` attach guarantee learner
-  sessions can never mutate or upgrade the shared `vocab.duckdb`.
+- **Type safety & dual-format publication:** `build_vocab_duckdb.R` supplies
+  explicit OMOP CDM v5.5 `types = {...}`, `delim = '\t'`, `quote = ''`,
+  `nullstr = ''`, and `dateformat = '%Y%m%d'`, so header-only optional/starter
+  files and leading-zero `concept_code` strings load cleanly without DuckDB
+  auto-detect drift. It runs `CHECKPOINT`, rejects leftover `.wal` files,
+  exports every loaded vocabulary table to ZSTD-compressed Parquet files
+  (`vocab-parquet/<table_name>.parquet`), validates both `vocab.duckdb`
+  (`read_only = TRUE`) and the staged Parquet files (`read_parquet(...)` row
+  count parity), enforces `0:0` / `0444`, and publishes atomically to
+  `/export/etl-source/vocab.duckdb` and `/export/etl-source/vocab-parquet/`
+  (preserving the `vocab-parquet` directory inode so concurrent NFS readers
+  never hit `ESTALE`).
+- **Lock-free Parquet reads over read-only NFSv4.2 / S3 CSI:** On read-only
+  NFSv4.2 exports (e.g. `nfs-ganesha` with `readOnly: true` `/export`,
+  `nfs-ganesha#1364`) or S3 CSI mounts, DuckDB `ATTACH ... (READ_ONLY)` still
+  requests a POSIX `fcntl` read lock on `.duckdb` files and fails with
+  `Conflicting lock is held in PID 0`. Reading immutable Parquet files via
+  `read_parquet(...)` requires no file locks at all, so `workshop.py`
+  auto-prefers `vocab-parquet/` (omitting `attach:` from `profiles.yml`) while
+  preserving `OMOP_VOCAB_DUCKDB` fallback for local filesystems.
 - **High unmapped concept rate caveat on starter vocabularies:** The starter
   GiBleed vocabulary staged on `/export/vocabularies` has only **445 concepts**
   and **3 `Maps to` rows** (missing most SNOMED CT and RxNorm clinical codes as
@@ -328,7 +336,9 @@ and only then remove the `.new.*` and `.backup.*` directories.
 1. Stage [`examples/omop-vre/workshop-etl-advanced`](../examples/omop-vre/workshop-etl-advanced)
    to `/export/etl-source/workshop-etl-advanced` (excluding `target/`, `logs/`,
    and `*.duckdb*`) with `0:0`, `a+rX,go-w`, LF line endings, and zero symlinks.
-2. Confirm `/export/etl-source/vocab.duckdb` exists (built by `etlAssetsJob`).
+2. Confirm `/export/etl-source/vocab-parquet/` (preferred, lock-free on
+   NFSv4.2) and `/export/etl-source/vocab.duckdb` exist (built by
+   `etlAssetsJob`).
 3. Sign in as an ordinary OMOP desktop trainee and verify in a terminal:
 
 ```sh
@@ -350,7 +360,9 @@ Expected verification outcomes:
   `observation_period`, `visit_occurrence`, `condition_occurrence`,
   `drug_exposure`, `cdm_source`) and both reporting tables
   (`etl_mapping_coverage`, `etl_unmapped_concepts`) offline into
-  `workshop_etl_advanced.duckdb` while attaching `vocab.duckdb` read-only.
+  `workshop_etl_advanced.duckdb` while reading immutable `vocab-parquet/*.parquet`
+  lock-free (or attaching `vocab.duckdb` read-only when Parquet is absent or
+  `OMOP_VOCAB_DUCKDB` is explicitly set).
 - `python3 workshop.py check` passes baseline, catches deliberate temporal
   defects (`visit_dates` and `condition_dates`), passes after restoring clean
   data, and leaves `workshop_etl_advanced.duckdb` and source CSVs untouched.
