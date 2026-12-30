@@ -115,6 +115,7 @@ class FakeWebApiState:
         self.cancel_delay_polls: int = 0
         self.fail_job_detail_status: int | None = None
         self.override_job_detail_body: dict | None = None
+        self.inject_malformed_job_list_row: bool = False
         self.canceled_cohorts: list[tuple[int, str]] = []
         self.role_query_params: list[dict[str, list[str]]] = []
         self.requests: list[tuple[str, str]] = []
@@ -233,6 +234,8 @@ def _start_fake_webapi(state: FakeWebApiState) -> tuple[ThreadingHTTPServer, str
                     if not job_name or row.get("jobInstance", {}).get("name") == job_name
                 ]
                 page_rows = matching[page_index : page_index + page_size]
+                if state.inject_malformed_job_list_row and page_index == 0:
+                    page_rows = [None, *page_rows]
                 # Mimic Spring PageImpl(content, PageRequest.of(pageIndex, pageSize), total)
                 # whose totalPages/last metadata is inconsistent when pageIndex is an OFFSET.
                 total = len(matching)
@@ -442,6 +445,8 @@ def _start_fake_webapi(state: FakeWebApiState) -> tuple[ThreadingHTTPServer, str
                     if not job_name or row.get("jobInstance", {}).get("name") == job_name
                 ]
                 page_rows = matching[page_index : page_index + page_size]
+                if state.inject_malformed_job_list_row and page_index == 0:
+                    page_rows = [None, *page_rows]
                 # Mimic Spring PageImpl(content, PageRequest.of(pageIndex, pageSize), total)
                 # whose totalPages/last metadata is inconsistent when pageIndex is an OFFSET.
                 total = len(matching)
@@ -1223,9 +1228,36 @@ class AtlasDemoSeederTests(unittest.TestCase):
                 poll_interval=0.0,
             )
 
-        # HTTP 200 with non-terminal status and empty jobParameters {} must fail closed.
-        self.state.override_job_detail_body = {"status": "STOPPING", "jobParameters": {}}
-        with self.assertRaisesRegex(seeder.SeederError, "missing/empty jobParameters"):
+        # HTTP 200 with non-terminal status and empty/null/invalid jobParameters must fail closed
+        # and NEVER call /generate/.
+        for bad_body in (
+            {"status": "STOPPING", "jobParameters": {}},
+            {"status": "STOPPING", "jobParameters": {"cohort_definition_id": None, "source_id": None}},
+            {"status": "STOPPING", "jobParameters": {"cohort_definition_id": "abc", "source_id": "1"}},
+        ):
+            self.state.requests.clear()
+            self.state.override_job_detail_body = bad_body
+            with self.subTest(bad_body=bad_body):
+                with self.assertRaisesRegex(seeder.SeederError, "missing, null, or invalid jobParameters"):
+                    seeder.run_seed(
+                        self._client(),
+                        self.manifest,
+                        share_roles=[],
+                        apply=True,
+                        regenerate=True,
+                        poll_interval=0.0,
+                    )
+                self.assertFalse(
+                    any("/generate/" in p for _, p in self.state.requests),
+                    f"Must not trigger /generate/ on bad jobParameters: {bad_body}",
+                )
+        self.state.override_job_detail_body = None
+
+        # Malformed non-object (null) row in /WebAPI/job/execution content must fail closed
+        # and NEVER call /generate/.
+        self.state.requests.clear()
+        self.state.inject_malformed_job_list_row = True
+        with self.assertRaisesRegex(seeder.SeederError, "malformed non-object row"):
             seeder.run_seed(
                 self._client(),
                 self.manifest,
@@ -1234,7 +1266,8 @@ class AtlasDemoSeederTests(unittest.TestCase):
                 regenerate=True,
                 poll_interval=0.0,
             )
-        self.state.override_job_detail_body = None
+        self.assertFalse(any("/generate/" in p for _, p in self.state.requests))
+        self.state.inject_malformed_job_list_row = False
         self.state.batch_executions.clear()
 
         # 5. Stuck RUNNING job times out cleanly and requests cancellation.

@@ -1060,6 +1060,19 @@ def _is_valid_complete_generation(
     return True
 
 
+def _parse_job_param_int(value: Any) -> int | None:
+    """Parse an integer job parameter strictly, rejecting None, booleans, and non-digits."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if cleaned and re.fullmatch(r"[0-9]+", cleaned):
+            return int(cleaned)
+    return None
+
+
 def _execution_matches_cohort_source(
     exec_doc: dict[str, Any], cohort_id: int, source_id: int
 ) -> bool:
@@ -1070,10 +1083,9 @@ def _execution_matches_cohort_source(
     params = exec_doc.get("jobParameters")
     if not isinstance(params, dict):
         return False
-    return (
-        str(params.get("cohort_definition_id", "")) == str(cohort_id)
-        and str(params.get("source_id", "")) == str(source_id)
-    )
+    cid = _parse_job_param_int(params.get("cohort_definition_id"))
+    sid = _parse_job_param_int(params.get("source_id"))
+    return cid == cohort_id and sid == source_id
 
 
 def _find_active_batch_executions(
@@ -1092,9 +1104,9 @@ def _find_active_batch_executions(
         ``len(rows) < page_size`` (ignoring inconsistent ``last``/``totalPages``).
       - The list response constructs executions with empty ``jobParameters``, so every
         non-terminal execution must be fetched via ``GET /WebAPI/job/execution/{id}``.
-      - Fails closed if the list endpoint fails, detail fetch fails, or a non-terminal
-        execution returns an incomplete HTTP 200 payload (missing ``status`` or
-        ``jobParameters``).
+      - Fails closed if the list endpoint fails, any row in ``content`` is malformed,
+        detail fetch fails, or a non-terminal execution returns an incomplete/invalid
+        HTTP 200 payload (missing ``status`` or null/non-integer ``jobParameters``).
     """
     active: dict[int, str] = {}
     seen_ids: set[int] = set()
@@ -1110,7 +1122,18 @@ def _find_active_batch_executions(
                 f"returned HTTP {status}; cannot verify whether prior cohort generation "
                 f"batch jobs have terminated"
             )
-        rows = [r for r in (page.get("content") or []) if isinstance(r, dict)]
+        raw_content = page.get("content")
+        if not isinstance(raw_content, list):
+            raise SeederError(
+                f"GET /WebAPI/job/execution?jobName=generateCohort&pageIndex={offset} "
+                f"returned non-list content; refusing to assume no active jobs"
+            )
+        if any(not isinstance(r, dict) for r in raw_content):
+            raise SeederError(
+                f"GET /WebAPI/job/execution?jobName=generateCohort&pageIndex={offset} "
+                f"returned a malformed non-object row in content; refusing to truncate scan"
+            )
+        rows: list[dict[str, Any]] = raw_content
         if not rows:
             break
         for row in rows:
@@ -1145,17 +1168,15 @@ def _find_active_batch_executions(
             if job_name and str(job_name) != "generateCohort":
                 continue
             params = detail.get("jobParameters")
-            if (
-                not isinstance(params, dict)
-                or not str(params.get("cohort_definition_id", "")).strip()
-                or not str(params.get("source_id", "")).strip()
-            ):
+            cid_param = _parse_job_param_int(params.get("cohort_definition_id")) if isinstance(params, dict) else None
+            sid_param = _parse_job_param_int(params.get("source_id")) if isinstance(params, dict) else None
+            if cid_param is None or sid_param is None:
                 raise SeederError(
-                    f"GET /WebAPI/job/execution/{eid} returned HTTP 200 with missing/empty "
-                    f"jobParameters for non-terminal execution (status={detail_status}); "
+                    f"GET /WebAPI/job/execution/{eid} returned HTTP 200 with missing, null, or "
+                    f"invalid jobParameters for non-terminal execution (status={detail_status}); "
                     f"refusing to assume it is unrelated"
                 )
-            if _execution_matches_cohort_source(detail, cohort_id, source_id):
+            if cid_param == cohort_id and sid_param == source_id:
                 active[eid] = detail_status
 
         if len(rows) < page_size:
