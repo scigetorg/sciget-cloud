@@ -333,8 +333,8 @@ class StageCsiroSyntheaTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "simulated disk full"):
                 self.mod.sample_csiro_dataset(src_v2, out, sample_size=2, tables=tables_v2, overwrite=True)
 
-        # Every pre-existing file must match v1 byte-for-byte, and newly added payer_transitions.csv
-        # must have been removed by rollback, with zero leftover backup/staging dirs.
+        # Every pre-existing file must match v1 byte-for-byte, newly added payer_transitions.csv
+        # must have been removed by rollback, staging dir cleaned up, and complete backup preserved.
         after = {
             str(p.relative_to(out)): p.read_bytes()
             for p in sorted(out.rglob("*"))
@@ -342,7 +342,15 @@ class StageCsiroSyntheaTests(unittest.TestCase):
         }
         self.assertEqual(after, before)
         self.assertFalse((out / "csv/payer_transitions.csv").exists())
-        self.assertEqual(list(self.root.glob(".out_rollback-*")), [])
+        self.assertEqual(list(self.root.glob(".out_rollback-staging-*")), [])
+        backups = list(self.root.glob(".out_rollback-backup-*"))
+        self.assertEqual(len(backups), 1)
+        backup_snapshot = {
+            str(p.relative_to(backups[0])): p.read_bytes()
+            for p in sorted(backups[0].rglob("*"))
+            if p.is_file()
+        }
+        self.assertEqual(backup_snapshot, before)
 
     def test_overwrite_preserves_backup_when_rollback_fails(self):
         src_v1 = self.root / "src_rb_v1"
@@ -405,6 +413,16 @@ class StageCsiroSyntheaTests(unittest.TestCase):
             if p.is_file()
         }
         self.assertEqual(after, before)
+        # Single post-mutation KeyboardInterrupt must BOTH restore all files AND preserve complete backup_dir.
+        case_a_backups = list(self.root.glob(".out_int-backup-*"))
+        self.assertEqual(len(case_a_backups), 1)
+        case_a_snapshot = {
+            str(p.relative_to(case_a_backups[0])): p.read_bytes()
+            for p in sorted(case_a_backups[0].rglob("*"))
+            if p.is_file()
+        }
+        self.assertEqual(case_a_snapshot, before)
+        shutil.rmtree(case_a_backups[0])
 
         # Case B: KeyboardInterrupt raised INSIDE rollback must preserve complete backup_dir.
         def interrupt_in_rollback(src, dst):

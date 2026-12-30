@@ -1025,7 +1025,6 @@ def _overwrite_directory_with_rollback(staging_dir: Path, output_dir: Path) -> N
 
     backup_dir = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}-backup-", dir=output_dir.parent))
     backup_csv = backup_dir / "csv"
-    backup_csv.mkdir(mode=0o700)
 
     replaced: list[tuple[Path, Path]] = []
     added: list[Path] = []
@@ -1035,6 +1034,7 @@ def _overwrite_directory_with_rollback(staging_dir: Path, output_dir: Path) -> N
 
     try:
         # Phase 1: Snapshot EVERY existing bundle file into backup_dir BEFORE any mutation.
+        backup_csv.mkdir(mode=0o700)
         if target_csv.exists():
             for existing in sorted(target_csv.iterdir()):
                 shutil.copy2(src=existing, dst=backup_csv / existing.name)
@@ -1043,7 +1043,6 @@ def _overwrite_directory_with_rollback(staging_dir: Path, output_dir: Path) -> N
             if meta_path.exists():
                 shutil.copy2(src=meta_path, dst=backup_dir / meta_name)
 
-        target_csv.mkdir(mode=0o755, exist_ok=True)
         new_csv_files = sorted(staged_csv.iterdir())
         new_csv_names = {p.name for p in new_csv_files}
         plan: list[tuple[Path, Path, Path]] = [
@@ -1054,6 +1053,8 @@ def _overwrite_directory_with_rollback(staging_dir: Path, output_dir: Path) -> N
 
         # Phase 2: Replace staged files in place (manifest.json last), recording before each write.
         mutated = True
+        if created_target_csv:
+            target_csv.mkdir(mode=0o755, exist_ok=True)
         for src, dst, bkp in plan:
             if bkp.exists():
                 replaced.append((dst, bkp))
@@ -1117,7 +1118,11 @@ def _overwrite_directory_with_rollback(staging_dir: Path, output_dir: Path) -> N
                 f"Overwrite of {output_dir} failed ({exc!r}) and rollback failed "
                 f"({'; '.join(rollback_errors)}); complete backup preserved at {backup_dir}"
             ) from exc
-        cleanup_backup = True
+        # Preserve complete backup_dir on any post-mutation failure or interrupt.
+        print(
+            f"Rollback of {output_dir} completed after {exc!r}; complete backup preserved at {backup_dir}",
+            file=sys.stderr,
+        )
         raise
     finally:
         if cleanup_backup:
