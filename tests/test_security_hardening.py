@@ -521,7 +521,7 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertNotIn("admin:users", scopes)
 
     def test_charts_pin_exact_dependency_versions_with_lockfiles_and_ci_dep_build(self):
-        for chart in ("charts/argo", "charts/jupyter", "charts/monitoring", "charts/mounts", "charts/tre"):
+        for chart in ("charts/argo", "charts/jupyter", "charts/monitoring", "charts/mounts", "charts/tre", "charts/tre-storage"):
             chart_yaml = yaml.safe_load((ROOT / chart / "Chart.yaml").read_text())
             for dep in chart_yaml.get("dependencies", []):
                 ver = str(dep["version"])

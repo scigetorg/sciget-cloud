@@ -1,0 +1,42 @@
+{{- $keys := (index .Values "cryptbridge-csi").storageClass.secretNamespace -}}
+# The driver mounts host directories and runs privileged. Whoever may create a pod
+# here controls every encrypted volume.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Release.Namespace }}
+  labels:
+    {{- include "tre-storage.labels" . | nindent 4 }}
+    pod-security.kubernetes.io/enforce: privileged
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    argocd.argoproj.io/sync-wave: "-3"
+---
+# Holds the keys and nothing else.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $keys }}
+  labels:
+    {{- include "tre-storage.labels" . | nindent 4 }}
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    argocd.argoproj.io/sync-wave: "-3"
+---
+# A pod in this namespace could mount every key, so none is admitted.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: no-pods
+  namespace: {{ $keys }}
+  labels:
+    {{- include "tre-storage.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    argocd.argoproj.io/sync-wave: "-3"
+spec:
+  hard:
+    pods: "0"

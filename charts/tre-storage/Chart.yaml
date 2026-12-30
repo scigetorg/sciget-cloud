@@ -1,0 +1,12 @@
+apiVersion: v2
+name: tre-storage
+description: Encrypted volumes for charts/tre, the CryptBridge CSI driver with its keys, classes and admission policy. See docs/tre-volume-encryption.md.
+type: application
+version: 0.1.0
+# The driver's own requirement. Helm checks only that of the parent chart.
+kubeVersion: ">=1.36.0-0"
+
+dependencies:
+- name: cryptbridge-csi
+  version: 0.1.3
+  repository: file://../../images/cryptbridge-csi/src/charts/cryptbridge-csi

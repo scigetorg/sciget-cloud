@@ -1,0 +1,33 @@
+{{- define "TreStorageExtra" }}
+sources:
+- repoURL: {{ .configUrl }}
+  targetRevision: {{ .configRev }}
+  ref: config
+- repoURL: {{ .platform.url }}
+  targetRevision: {{ .platform.branch }}
+  path: charts/tre-storage
+  helm:
+    valueFiles:
+    - $config/{{ .clusterPath }}/secrets/tre-storage.yaml
+    values: |
+      volumeType: {{ .cfg.volumeType | toJson }}
+      availabilityZone: {{ .cfg.availabilityZone | toJson }}
+      cryptbridge-csi:
+        node:
+          maxVolumes: {{ default 0 .cfg.maxVolumesPerNode | toJson }}
+{{- end }}
+{{- with .Values.treStorage }}
+{{- if .enabled }}
+{{- /* No message and no Application may have a key that is in the wrong file. */ -}}
+{{- if omit . "enabled" "volumeType" "availabilityZone" "maxVolumesPerNode" -}}
+{{- fail "treStorage: only enabled, volumeType, availabilityZone and maxVolumesPerNode belong here. The keys of the volumes belong in secrets/tre-storage.yaml" -}}
+{{- end -}}
+{{- $platform := dict "url" (include "platformRepo" $) "branch" (include "platformRev" $) -}}
+{{- $autoSync := eq (include "appAutoSync" (dict "root" $ "name" "tre-storage")) "true" -}}
+{{- /* Never the workloads project: the driver may write every PersistentVolume. */ -}}
+{{- $project := include "appProject" (dict "root" $ "name" "tre-storage" "defaultProject" (($.Values.appProjects).platform | default "default")) -}}
+{{- $ctx := dict "cfg" . "platform" $platform "configUrl" (include "configRepoUrl" $) "configRev" (include "configRepoRev" $) "clusterPath" (include "clusterPath" $) -}}
+{{- /* No pruning at all, because the CRD and the policies of the driver's chart cannot say it themselves. */ -}}
+{{- dict "name" "tre-storage" "namespace" "cryptbridge-system" "project" $project "chartOwnsNamespace" true "pruneProtection" true "prune" false "autoSync" $autoSync "extra" (include "TreStorageExtra" $ctx) | include "app" -}}
+{{- end }}
+{{- end }}

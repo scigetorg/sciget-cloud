@@ -1,0 +1,18 @@
+# The disks below the encryption. Only the driver may claim them, see admission.yaml.
+# It asks for block volumes, and needs Immediate binding and expansion.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ (index .Values "cryptbridge-csi").storageClass.baseStorageClass }}
+  labels:
+    {{- include "tre-storage.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    argocd.argoproj.io/sync-wave: "-1"
+provisioner: cinder.csi.openstack.org
+volumeBindingMode: Immediate
+allowVolumeExpansion: true
+reclaimPolicy: Retain
+parameters:
+  type: {{ .Values.volumeType | quote }}
+  availability: {{ .Values.availabilityZone | quote }}

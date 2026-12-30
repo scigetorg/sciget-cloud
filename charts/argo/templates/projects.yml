@@ -7,7 +7,7 @@ metadata:
   name: platform-admin
   namespace: argo
 spec:
-  description: Control-plane and node-level platform Applications (argo, apps, mounts, security, cryptnono)
+  description: Control-plane and node-level platform Applications (argo, apps, mounts, security, cryptnono, tre-storage)
   sourceRepos:
   - {{ $platformRepo | quote }}
   - {{ $configRepo | quote }}
@@ -27,6 +27,10 @@ spec:
   - namespace: security-profiles-operator
     name: in-cluster
   - namespace: cryptnono
+    name: in-cluster
+  - namespace: cryptbridge-system
+    name: in-cluster
+  - namespace: tre-storage-keys
     name: in-cluster
   - namespace: kube-system
     name: in-cluster

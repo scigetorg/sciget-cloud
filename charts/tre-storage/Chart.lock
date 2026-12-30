@@ -1,0 +1,6 @@
+dependencies:
+- name: cryptbridge-csi
+  repository: file://../../images/cryptbridge-csi/src/charts/cryptbridge-csi
+  version: 0.1.3
+digest: sha256:1ed411199167bcee4e566363db22e56e7d3bfd0247dddf6ae1d74bc7f8f10cc2
+generated: "2026-12-30T08:26:29.150695154Z"
