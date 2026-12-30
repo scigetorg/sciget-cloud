@@ -688,11 +688,12 @@ func TestConflictingModesNeverMount(t *testing.T) {
 // Quotes can hide a comma from the mount tool, so the driver would see a mode that
 // the mount does not have. Only simple options are accepted.
 func TestUnusualMountOptionsAreRejected(t *testing.T) {
+	var message string
 	for _, flags := range [][]string{
 		{`comment="a,ro,rw,b"`}, {`comment="a,ro,b"`}, {`comment="a`, "ro"},
 		{`context="system_u:object_r:container_file_t:s0"`}, {"comment='a'"}, {`comment=a\,ro`},
 		{"nodev, ro"}, {" ro"}, {"ro\n"}, {"nodev\tro"}, {""}, {"nodev,"}, {",ro"}, {"nodev,,ro"},
-		{"comment="}, {"=a"}, {"a=b=c"}, {"r\u00f6"}, {"ro\x00"},
+		{"comment="}, {"=a"}, {"a=b=c"}, {"r\u00f6"}, {"ro\x00"}, {"password=not/a/real/one"},
 	} {
 		t.Run(fmt.Sprintf("%q", flags), func(t *testing.T) {
 			k := newDisk(t, "crypto_LUKS", "ext4", "ext4")
@@ -703,6 +704,15 @@ func TestUnusualMountOptionsAreRejected(t *testing.T) {
 			for _, err := range []error{k.stage(flags...), k.Driver.stage(context.Background(), k.record(), req)} {
 				if status.Code(err) != codes.InvalidArgument {
 					t.Errorf("unusual option: %v", err)
+				}
+				// The error can end up in a Kubernetes event, so it must not contain the
+				// option, also not quoted. Then it is the same for every option.
+				if message == "" {
+					message = fmt.Sprint(err)
+				}
+				if text := strings.Join(flags, ","); fmt.Sprint(err) != message ||
+					text != "" && strings.Contains(message, text) {
+					t.Errorf("the error contains the option: %v", err)
 				}
 			}
 			if len(k.fake.MountPoints) != 0 || k.calls("blkid")+k.calls("fsck") != 0 || k.record().Status != before {

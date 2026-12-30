@@ -147,7 +147,8 @@ func readOnly(req *csi.NodeStageVolumeRequest) (bool, error) {
 	for _, flag := range req.VolumeCapability.GetMount().GetMountFlags() {
 		for _, option := range strings.Split(flag, ",") {
 			if !mountOption.MatchString(option) {
-				return false, status.Errorf(codes.InvalidArgument, "unsupported mount option %q", option)
+				// The option can be a secret, and the error can end up in an event.
+				return false, status.Error(codes.InvalidArgument, "a mount option is not a plain name or name=value")
 			}
 			ro = ro || option == "ro"
 			rw = rw || option == "rw"
