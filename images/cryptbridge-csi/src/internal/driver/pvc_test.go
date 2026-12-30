@@ -1,3 +1,6 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: the driver deletes
+// nothing, so the tests of its deletion are gone.
+
 package driver
 
 import (
@@ -8,7 +11,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	core "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -33,66 +35,6 @@ func resizePVs(kube *fake.Clientset) {
 			return err != nil, nil, err
 		},
 	)
-}
-
-func TestDeleteWaitsForPV(t *testing.T) {
-	d, kube := fixture(t)
-	ctx := context.Background()
-	resp, err := d.CreateVolume(ctx, createReq("pending-reclaim", ""))
-	if err != nil {
-		t.Fatal(err)
-	}
-	id := resp.Volume.VolumeId
-	vol, err := d.store.Get(ctx, id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := d.markDeleting(ctx, id); err != nil {
-		t.Fatal(err)
-	}
-	api := kube.CoreV1().PersistentVolumeClaims(d.cfg.Namespace)
-	if err := api.Delete(ctx, id, metav1.DeleteOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if done, err := d.deleteBacking(ctx, id); err != nil || done {
-		t.Fatalf("removed the record before PV reclamation: %t, %v", done, err)
-	}
-	err = kube.CoreV1().PersistentVolumes().Delete(ctx, vol.Status.PV, metav1.DeleteOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if done, err := d.deleteBacking(ctx, id); err != nil || !done {
-		t.Fatalf("did not finish after PV deletion: %t, %v", done, err)
-	}
-	if _, err := d.store.Get(ctx, id); !apierrors.IsNotFound(err) {
-		t.Fatalf("volume record remains: %v", err)
-	}
-}
-
-func TestDeleteReplacementPVC(t *testing.T) {
-	d, kube := fixture(t)
-	ctx := context.Background()
-	resp, err := d.CreateVolume(ctx, createReq("replaced-backing", ""))
-	if err != nil {
-		t.Fatal(err)
-	}
-	id := resp.Volume.VolumeId
-	api := kube.CoreV1().PersistentVolumeClaims(d.cfg.Namespace)
-	pvc, err := api.Get(ctx, id, metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pvc.UID = "replacement"
-	if _, err := api.Update(ctx, pvc, metav1.UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	_, err = d.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: id})
-	if status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("accepted replacement PVC deletion: %v", err)
-	}
-	if _, err := api.Get(ctx, id, metav1.GetOptions{}); err != nil {
-		t.Fatalf("replacement PVC disappeared: %v", err)
-	}
 }
 
 func TestExpandVolume(t *testing.T) {

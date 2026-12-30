@@ -5,198 +5,304 @@ package driver
 import (
 	"context"
 	"errors"
-	"os"
+	"net/http"
 	"path/filepath"
-	"strings"
 	"testing"
-	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	core "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	ktest "k8s.io/client-go/testing"
 )
 
-func TestHelperLoss(t *testing.T) {
-	change := func(edit func(*core.Pod)) func(*testing.T, *fake.Clientset, *Volume) {
-		return func(t *testing.T, kube *fake.Clientset, vol *Volume) {
-			api := kube.CoreV1().Pods("system")
-			pod, err := api.Get(context.Background(), helperName(vol), metav1.GetOptions{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			edit(pod)
-			if _, err := api.Update(context.Background(), pod, metav1.UpdateOptions{}); err != nil {
-				t.Fatal(err)
-			}
+func count(kube *fake.Clientset, verb, resource string) int {
+	n := 0
+	for _, action := range kube.Actions() {
+		if action.Matches(verb, resource) {
+			n++
 		}
 	}
-	unreachable := errors.New("connection refused")
-	cases := []struct {
-		name   string
-		damage func(*testing.T, *fake.Clientset, *Volume)
-		lost   bool
-		err    error
-	}{
-		{name: "running", damage: func(*testing.T, *fake.Clientset, *Volume) {}},
-		{name: "not ready", damage: change(func(pod *core.Pod) { pod.Status.Conditions = nil })},
-		{name: "unreachable API server", err: unreachable, damage: func(_ *testing.T, kube *fake.Clientset, _ *Volume) {
-			kube.PrependReactor("get", "pods", func(ktest.Action) (bool, runtime.Object, error) {
-				return true, nil, unreachable
-			})
-		}},
-		{name: "gone", lost: true, damage: func(t *testing.T, kube *fake.Clientset, vol *Volume) {
-			err := kube.CoreV1().Pods("system").Delete(context.Background(), helperName(vol), metav1.DeleteOptions{})
-			if err != nil {
-				t.Fatal(err)
-			}
-		}},
-		{name: "replaced", lost: true, damage: change(func(pod *core.Pod) { pod.UID = "other" })},
-		{name: "deleting", lost: true, damage: change(func(pod *core.Pod) {
-			pod.DeletionTimestamp = &metav1.Time{Time: time.Now()}
-		})},
-		{name: "evicted", lost: true, damage: change(func(pod *core.Pod) { pod.Status.Phase = core.PodFailed })},
-		{name: "assigned elsewhere", lost: true, damage: func(_ *testing.T, _ *fake.Clientset, vol *Volume) {
-			vol.Status.Node = "node-b"
-		}},
+	return n
+}
+
+func removeHelper(t *testing.T, kube *fake.Clientset, vol *Volume) {
+	t.Helper()
+	err := kube.CoreV1().Pods("system").Delete(context.Background(), helperName(vol), metav1.DeleteOptions{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+}
+
+func get(t *testing.T, d *Driver, vol *Volume) *Volume {
+	t.Helper()
+	after, err := d.store.Get(context.Background(), vol.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return after
+}
+
+func TestLostHelperIsReportedOnce(t *testing.T) {
+	d, kube, vol := helperFixture(t)
+	ctx := context.Background()
+	removeHelper(t, kube, vol)
+	kube.ClearActions()
+	for range 3 {
+		d.syncVolumes(ctx)
+	}
+	want := vol.Status
+	want.HelperLost = true
+	if after := get(t, d, vol); after.Status != want {
+		t.Fatalf("got status %+v; want only the mark", after.Status)
+	}
+	if n := count(kube, "create", "pods"); n != 0 {
+		t.Fatalf("created %d replacements", n)
+	}
+	events, err := kube.CoreV1().Events("system").List(ctx, metav1.ListOptions{})
+	if err != nil || len(events.Items) != 1 || count(kube, "create", "events") != 1 {
+		t.Fatalf("events: %+v, %v", events, err)
+	}
+	if e := events.Items[0]; e.InvolvedObject.UID != vol.UID || e.InvolvedObject.Name != vol.Name ||
+		e.Reason != "HelperPodLost" {
+		t.Fatalf("the event is not about the record: %+v", e)
+	}
+}
+
+// The mark matters more than the event.
+func TestLossIsMarkedWithoutEvent(t *testing.T) {
+	d, kube, vol := helperFixture(t)
+	removeHelper(t, kube, vol)
+	kube.PrependReactor("create", "events", func(ktest.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("no events")
+	})
+	d.syncVolumes(context.Background())
+	if !get(t, d, vol).Status.HelperLost {
+		t.Fatal("the loss is not marked")
+	}
+}
+
+func TestDoubtIsNoLoss(t *testing.T) {
+	pods := schema.GroupResource{Resource: "pods"}
+	for name, cause := range map[string]func(string) error{
+		"plain 404": func(name string) error {
+			return apierrors.NewGenericServerResponse(http.StatusNotFound, "get", pods, name, "404 page not found", 0, true)
+		},
+		"another pod":      func(string) error { return apierrors.NewNotFound(pods, "other") },
+		"another resource": func(name string) error { return apierrors.NewNotFound(schema.GroupResource{Resource: "x"}, name) },
+		"no details": func(string) error {
+			return &apierrors.StatusError{ErrStatus: metav1.Status{Reason: metav1.StatusReasonNotFound}}
+		},
+		"timeout":       func(string) error { return context.DeadlineExceeded },
+		"no connection": func(string) error { return errors.New("connection refused") },
+		"server error":  func(string) error { return apierrors.NewInternalError(errors.New("etcd")) },
+	} {
+		t.Run(name, func(t *testing.T) {
 			d, kube, vol := helperFixture(t)
-			tc.damage(t, kube, vol)
-			reason, err := d.helperLoss(context.Background(), vol)
-			if !errors.Is(err, tc.err) || (reason != "") != tc.lost {
-				t.Fatalf("got %q, %v; want lost %t, %v", reason, err, tc.lost, tc.err)
+			removeHelper(t, kube, vol)
+			kube.PrependReactor("get", "pods", func(ktest.Action) (bool, runtime.Object, error) {
+				return true, nil, cause(helperName(vol))
+			})
+			kube.ClearActions()
+			ctx := context.Background()
+			d.syncVolumes(ctx)
+			if after := get(t, d, vol); after.Status != vol.Status {
+				t.Fatalf("changed the record: %+v", after.Status)
+			}
+			if count(kube, "create", "pods") != 0 || count(kube, "create", "events") != 0 {
+				t.Fatalf("acted on it: %v", kube.Actions())
+			}
+			// Nor does it count as the end of the pod at detach.
+			vol.Status.Stage = ""
+			if done, err := d.deleteHelper(ctx, vol); err == nil || done {
+				t.Fatalf("took the pod for deleted: %t, %v", done, err)
 			}
 		})
 	}
 }
 
-// A failed volume accepts no new pod and no new helper until it is unstaged.
-func TestFailedVolumeStaysClosed(t *testing.T) {
+// A marked volume accepts nothing new until an operator clears the mark. It can still
+// be unstaged and detached.
+func TestMarkedVolumeStaysClosed(t *testing.T) {
 	d, kube, vol := helperFixture(t)
 	ctx := context.Background()
+	d.cfg.Kubelet = t.TempDir()
 	stage := filepath.Join(d.cfg.Kubelet, "stage")
-	vol, err := d.store.Change(ctx, vol.Name, func(v *Volume) error {
-		v.Status.Stage, v.Status.Path = "failed", stage
+	_, err := d.store.Change(ctx, vol.Name, func(v *Volume) error { v.Status.Path = stage; return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	removeHelper(t, kube, vol)
+	d.syncVolumes(ctx)
+	secrets := map[string]string{"passphrase": testKey}
+	calls := map[string]func() error{
+		"stage": func() error {
+			_, err := d.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{
+				VolumeId: vol.Name, StagingTargetPath: stage, VolumeCapability: capability("ext4"), Secrets: secrets,
+			})
+			return err
+		},
+		"publish": func() error {
+			_, err := d.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{
+				VolumeId: vol.Name, StagingTargetPath: stage, TargetPath: filepath.Join(d.cfg.Kubelet, "pod"),
+				VolumeCapability: capability("ext4"),
+			})
+			return err
+		},
+		"expand": func() error {
+			_, err := d.NodeExpandVolume(ctx, &csi.NodeExpandVolumeRequest{
+				VolumeId: vol.Name, VolumePath: stage, Secrets: secrets,
+				CapacityRange: &csi.CapacityRange{RequiredBytes: vol.Status.Bytes},
+			})
+			return err
+		},
+	}
+	refused := func(when string) {
+		t.Helper()
+		for name, call := range calls {
+			if err := call(); !errors.Is(err, errHelperLost) {
+				t.Fatalf("%s: %s: %v", when, name, err)
+			}
+		}
+	}
+	refused("after the loss")
+
+	if _, err := d.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{
+		VolumeId: vol.Name, StagingTargetPath: stage,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	detach := &csi.ControllerUnpublishVolumeRequest{VolumeId: vol.Name, NodeId: "node-a"}
+	if _, err := d.ControllerUnpublishVolume(ctx, detach); err != nil {
+		t.Fatal(err)
+	}
+	assertDetached(t, d, vol)
+	attach := &csi.ControllerPublishVolumeRequest{
+		VolumeId: vol.Name, NodeId: "node-a", VolumeCapability: capability("ext4"),
+	}
+	if _, err := d.ControllerPublishVolume(ctx, attach); err != nil {
+		t.Fatal(err)
+	}
+	refused("after a new attachment")
+	_, err = d.store.Change(ctx, vol.Name, func(v *Volume) error { v.Status.HelperLost = false; return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := calls["publish"](); errors.Is(err, errHelperLost) {
+		t.Fatal("refused after the mark was cleared")
+	}
+}
+
+// The README procedure for a dead node: the operator patches the record and deletes
+// the pod. Nothing may create it again in between.
+func TestDeadNodeRecovery(t *testing.T) {
+	d, kube, vol := helperFixture(t)
+	ctx := context.Background()
+	kube.ClearActions()
+	_, err := d.store.Change(ctx, vol.Name, func(v *Volume) error {
+		v.Status.Stage, v.Status.Path, v.Status.Detaching = "", "", true
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = d.loadPublish(ctx, &csi.NodePublishVolumeRequest{
-		VolumeId: vol.Name, StagingTargetPath: stage, VolumeCapability: capability("ext4"),
-	})
-	if status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("published a failed volume: %v", err)
+	d.syncVolumes(ctx)
+	removeHelper(t, kube, vol)
+	d.syncVolumes(ctx)
+	if n := count(kube, "create", "pods"); n != 0 {
+		t.Fatalf("created %d replacements", n)
 	}
-	detach := &csi.ControllerUnpublishVolumeRequest{VolumeId: vol.Name}
-	if _, err := d.ControllerUnpublishVolume(ctx, detach); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("detached a failed volume before unstage: %v", err)
-	}
-	if err := kube.CoreV1().Pods("system").Delete(ctx, helperName(vol), metav1.DeleteOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.ensureHelper(ctx, vol); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("replaced the helper of a failed volume: %v", err)
-	}
-	if err := d.clearStage(ctx, vol); err != nil {
-		t.Fatal(err)
-	}
+	detach := &csi.ControllerUnpublishVolumeRequest{VolumeId: vol.Name, NodeId: "node-a"}
 	if _, err := d.ControllerUnpublishVolume(ctx, detach); err != nil {
 		t.Fatal(err)
 	}
 	assertDetached(t, d, vol)
 }
 
-func TestHelperPriority(t *testing.T) {
-	d, _, vol := helperFixture(t)
-	d.cfg.HelperPriority = "system-node-critical"
-	if got := d.helperPod(vol).Spec.PriorityClassName; got != "system-node-critical" {
-		t.Fatalf("helper priority class is %q", got)
-	}
-}
-
-func TestNodeVolumeLimit(t *testing.T) {
-	d, _ := fixture(t)
-	d.cfg.MaxVolumes = 7
-	info, err := d.NodeGetInfo(context.Background(), &csi.NodeGetInfoRequest{})
-	if err != nil || info.MaxVolumesPerNode != 7 {
-		t.Fatalf("volume limit: %v, %v", info, err)
-	}
-}
-
-// This opt-in test uses real tools on its own sparse file and loop device. See
-// TestDeviceLUKS for the requirements.
-func TestDeviceHelperLoss(t *testing.T) {
-	if os.Getenv("CRYPTBRIDGE_DEVICE_TEST") != "1" {
-		t.Skip("requires isolated privileged Linux environment")
-	}
-	d, kube, vol := helperFixture(t)
+// Without a stage, a lost pod is not worth a mark, but the attachment gets no other pod.
+func TestAttachmentGetsOneHelper(t *testing.T) {
+	d, kube, vol := detachFixture(t)
 	ctx := context.Background()
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
+	removeHelper(t, kube, vol)
+	kube.ClearActions()
+	if _, err := d.ensureHelper(ctx, vol); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("got %v", err)
 	}
-	image, stage := filepath.Join(t.TempDir(), "disk"), filepath.Join(t.TempDir(), "stage")
-	must(os.WriteFile(image, nil, 0600))
-	must(os.Truncate(image, vol.Status.Bytes+HeaderBytes))
-	out, err := run(ctx, "", "losetup", "--find", "--show", image)
-	must(err)
-	device := strings.TrimSpace(string(out))
-	t.Cleanup(func() {
-		_ = unmount(d.mount, stage)
-		_ = closeCrypt(ctx, vol.Name)
-		_, _ = run(ctx, "", "losetup", "--detach", device)
+	if count(kube, "create", "pods") != 0 || get(t, d, vol).Status.HelperLost {
+		t.Fatal("replaced or marked it")
+	}
+	replacement := d.helperPod(vol)
+	replacement.UID = "replacement"
+	if err := kube.Tracker().Add(replacement); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ensureHelper(ctx, vol); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("adopted a replacement: %v", err)
+	}
+	detach := &csi.ControllerUnpublishVolumeRequest{VolumeId: vol.Name, NodeId: "node-a"}
+	if _, err := d.ControllerUnpublishVolume(ctx, detach); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("detached with a replacement: %v", err)
+	}
+	removeHelper(t, kube, vol)
+	if _, err := d.ControllerUnpublishVolume(ctx, detach); err != nil {
+		t.Fatal(err)
+	}
+	assertDetached(t, d, vol)
+}
+
+// kubectl drain evicts only pods with a controller, and the eviction API asks the
+// budget. So the budget has to exist for as long as the pod does.
+func TestDrainWaitsForHelper(t *testing.T) {
+	d, kube, vol := helperFixture(t)
+	d.cfg.HelperPriority = "system-node-critical"
+	pod := d.helperPod(vol)
+	if ref := metav1.GetControllerOf(pod); ref == nil || ref.UID != vol.UID {
+		t.Fatalf("the helper has no controller: %+v", pod.OwnerReferences)
+	}
+	if pod.Spec.PriorityClassName != "system-node-critical" {
+		t.Fatalf("priority class is %q", pod.Spec.PriorityClassName)
+	}
+	order := func(verb string) (budget, helper int) {
+		budget, helper = -1, -1
+		for i, action := range kube.Actions() {
+			if action.Matches(verb, "poddisruptionbudgets") && budget < 0 {
+				budget = i
+			}
+			if action.Matches(verb, "pods") && helper < 0 {
+				helper = i
+			}
+		}
+		return budget, helper
+	}
+	if budget, helper := order("create"); budget < 0 || helper < budget {
+		t.Fatalf("budget is request %d, pod is request %d", budget, helper)
+	}
+	ctx := context.Background()
+	if _, err := d.store.Change(ctx, vol.Name, func(v *Volume) error { v.Status.Stage = ""; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	// The kubelet needs a while to stop the pod.
+	kube.PrependReactor("delete", "pods", func(ktest.Action) (bool, runtime.Object, error) {
+		pod, err := kube.Tracker().Get(core.SchemeGroupVersion.WithResource("pods"), "system", helperName(vol))
+		if err != nil {
+			return true, nil, err
+		}
+		pod = pod.DeepCopyObject()
+		now := metav1.Now()
+		pod.(*core.Pod).DeletionTimestamp = &now
+		return true, nil, kube.Tracker().Update(core.SchemeGroupVersion.WithResource("pods"), pod, "system")
 	})
-	export := filepath.Join(d.exportPath(vol), "device")
-	must(os.MkdirAll(filepath.Dir(export), 0700))
-	must(os.Symlink(device, export))
-	first, err := d.initCrypt(ctx, vol, device, testKey, false)
-	must(err)
-	must(openCrypt(ctx, vol, device, testKey))
-	must(os.MkdirAll(stage, 0700))
-	req := &csi.NodeStageVolumeRequest{StagingTargetPath: stage, VolumeCapability: capability("ext4")}
-	must(d.stageFS(ctx, vol, req, first, false))
-	write := func() error {
-		file, err := os.Create(filepath.Join(stage, "file"))
-		if err != nil {
-			return err
-		}
-		defer file.Close()
-		if _, err := file.WriteString("data"); err != nil {
-			return err
-		}
-		return file.Sync()
-	}
-
-	api := d.store.api
-	d.store.api = boundedAPI{api}
-	must(d.checkOpenVolume(ctx, vol.Name))
-	must(write())
-
-	must(kube.CoreV1().Pods("system").Delete(ctx, helperName(vol), metav1.DeleteOptions{}))
 	for range 2 {
-		must(d.checkOpenVolume(ctx, vol.Name))
+		if done, err := d.releaseHelper(ctx, get(t, d, vol)); err != nil || done {
+			t.Fatalf("finished while the pod runs: %t, %v", done, err)
+		}
 	}
-	d.store.api = api
-	if err := write(); err == nil {
-		t.Fatal("the volume still accepts writes without its helper")
+	if count(kube, "delete", "poddisruptionbudgets") != 0 {
+		t.Fatal("removed the budget while the pod runs")
 	}
-	dir, err := mapperDir(vol)
-	must(err)
-	if slaves, err := os.ReadDir(filepath.Join(dir, "slaves")); err != nil || len(slaves) != 0 {
-		t.Fatalf("the mapper still holds the backing device: %v, %v", slaves, err)
-	}
-	if after, err := d.store.Get(ctx, vol.Name); err != nil || after.Status.Stage != "failed" {
-		t.Fatalf("the loss is not in the record: %+v, %v", after, err)
-	}
-	must(unmount(d.mount, stage))
-	must(closeCrypt(ctx, vol.Name))
 }

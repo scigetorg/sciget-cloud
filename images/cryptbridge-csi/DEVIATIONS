@@ -17,6 +17,7 @@ internal/driver/controller_test.go
 internal/driver/device.go
 internal/driver/device_test.go
 internal/driver/driver.go
+internal/driver/expand.go
 internal/driver/format.go
 internal/driver/format_test.go
 internal/driver/helper_loss.go
@@ -26,7 +27,7 @@ internal/driver/identity.go
 internal/driver/identity_test.go
 internal/driver/node.go
 internal/driver/pvc.go
+internal/driver/pvc_test.go
 internal/driver/stage.go
 internal/driver/stage_test.go
 internal/driver/store.go
-internal/driver/validate.go

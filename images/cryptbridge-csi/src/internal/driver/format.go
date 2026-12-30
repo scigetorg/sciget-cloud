@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"os"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
@@ -32,8 +31,7 @@ type firstUse struct {
 //   - the staging is read-write,
 //   - the passphrase has the minimum strength,
 //   - every byte of the backing device was read and is zero,
-//   - neither the device nor its recorded size changed meanwhile,
-//   - the device is still the recorded backing volume after that, and
+//   - neither the device nor its recorded size changed meanwhile, and
 //   - this call committed the record from "never initialized" to "started".
 //
 // luksFormat therefore destroys nothing while the size stays the same. mkfs needs no
@@ -55,24 +53,18 @@ func (d *Driver) authorizeFormat(
 	if err != nil {
 		return nil, err
 	}
-	// The kubelet's deadline does not apply here. Bound the request of verifyDevice too.
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
 	_, err = d.change(ctx, vol.Name, func(v *Volume) error {
 		if v.Status.Init != "" || v.Status.FSInit != "" {
 			return status.Error(codes.Aborted, "initialization state changed")
 		}
 		// Reading the device can take minutes.
 		if v.UID != vol.UID || v.Status.Node != vol.Status.Node || v.Status.Epoch != vol.Status.Epoch ||
-			v.Status.Detaching || v.Spec.Deleting {
+			v.Status.Detaching || v.Status.Deleting || v.Status.HelperLost {
 			return status.Error(codes.Aborted, "attachment changed")
 		}
 		// The sizes were equal before, so this also refuses an expansion that has begun.
 		if v.Spec.Bytes != vol.Spec.Bytes || v.Status.Bytes != vol.Status.Bytes {
 			return status.Error(codes.Aborted, "volume size changed")
-		}
-		if _, err := d.verifyDevice(ctx, v); err != nil {
-			return err
 		}
 		v.Status.Init = "started"
 		if v.Spec.Mode == "Filesystem" {

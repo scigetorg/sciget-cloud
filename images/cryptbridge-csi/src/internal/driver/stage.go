@@ -1,7 +1,8 @@
 // Modified by SciGet Contributors from upstream commit c0b3e12c: only the call that
 // created the LUKS volume runs mkfs, an existing filesystem is only checked and
 // mounted, unusual or conflicting mount flags are rejected, and staging outlives the
-// kubelet's deadline, but none of its API requests lasts longer than 30 seconds.
+// kubelet's deadline, but none of its API requests lasts longer than 30 seconds. The
+// backing device stays open meanwhile.
 
 package driver
 
@@ -47,32 +48,35 @@ func (d *Driver) stage(ctx context.Context, vol *Volume, req *csi.NodeStageVolum
 	if err != nil {
 		return err
 	}
-	device, err := d.stageDevice(ctx, vol)
+	held, err := d.stageDevice(ctx, vol)
 	if err != nil {
 		return err
 	}
+	defer held.Close()
 	vol, err = d.startStage(ctx, vol, req.StagingTargetPath)
 	if err != nil {
 		return err
 	}
-	if err := d.mountStage(ctx, vol, req, device, key, readonly); err != nil {
+	if err := d.mountStage(ctx, vol, req, heldPath(held), key, readonly); err != nil {
 		d.rollbackStage(ctx, vol)
 		return err
 	}
 	return nil
 }
 
-func (d *Driver) stageDevice(ctx context.Context, vol *Volume) (string, error) {
+func (d *Driver) stageDevice(ctx context.Context, vol *Volume) (*os.File, error) {
 	device, err := d.backingDevice(ctx, vol)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	size, err := deviceSize(ctx, device)
+	size, err := deviceSize(ctx, heldPath(device))
 	if err != nil {
-		return "", err
+		device.Close()
+		return nil, err
 	}
 	if size < vol.Status.Bytes+HeaderBytes || vol.Status.Bytes == 0 {
-		return "", status.Error(codes.Unavailable, "backing capacity is not ready")
+		device.Close()
+		return nil, status.Error(codes.Unavailable, "backing capacity is not ready")
 	}
 	return device, nil
 }
@@ -80,7 +84,7 @@ func (d *Driver) stageDevice(ctx context.Context, vol *Volume) (string, error) {
 func (d *Driver) startStage(ctx context.Context, vol *Volume, path string) (*Volume, error) {
 	return d.store.Change(ctx, vol.Name, func(v *Volume) error {
 		if v.Status.Node != d.cfg.Node || v.Status.Epoch != vol.Status.Epoch ||
-			v.Status.Detaching || v.Spec.Deleting {
+			v.Status.Detaching || v.Status.Deleting {
 			return status.Error(codes.Aborted, "attachment changed")
 		}
 		if v.Status.Path != "" && v.Status.Path != path {
@@ -147,7 +151,8 @@ func readOnly(req *csi.NodeStageVolumeRequest) (bool, error) {
 	for _, flag := range req.VolumeCapability.GetMount().GetMountFlags() {
 		for _, option := range strings.Split(flag, ",") {
 			if !mountOption.MatchString(option) {
-				return false, status.Errorf(codes.InvalidArgument, "unsupported mount option %q", option)
+				// The option can be a secret, and the error can end up in an event.
+				return false, status.Error(codes.InvalidArgument, "a mount option is not a plain name or name=value")
 			}
 			ro = ro || option == "ro"
 			rw = rw || option == "rw"

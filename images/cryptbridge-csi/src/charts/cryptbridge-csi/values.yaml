@@ -20,9 +20,11 @@ controller:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {memory: 512Mi}
 node:
-  # Volumes that the scheduler may place on one node. Each uses one attachment of the
-  # backing driver, so stay below the limit of that driver in the CSINode, minus the
-  # volumes that other pods on the node use directly. 0 reports no limit.
+  # Encrypted volumes that the scheduler may place on one node. SET THIS PER CLUSTER. The
+  # default fits no particular cloud. The bound is the number of disks that the hypervisor
+  # allows per instance, minus the disks that the busiest node already has. For
+  # virtio-blk on OpenStack that is about 25 in all. The CSINode does not show it: the
+  # Cinder driver reports 256 there. 0 reports no limit.
   maxVolumes: 16
   resources:
     requests: {cpu: 100m, memory: 128Mi}

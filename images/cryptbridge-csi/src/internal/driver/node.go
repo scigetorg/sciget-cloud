@@ -1,6 +1,6 @@
-// Modified by SciGet Contributors from upstream commit c0b3e12c: the deletion intent is in
-// the spec, and the backing device must be the recorded volume. The node reports a
-// volume limit.
+// Modified by SciGet Contributors from upstream commit c0b3e12c: the backing device must
+// be the recorded volume, a volume without its helper pod is refused, and the node
+// reports a volume limit.
 
 package driver
 
@@ -35,36 +35,34 @@ func (d *Driver) nodeVolume(ctx context.Context, id string) (*Volume, error) {
 	if err != nil {
 		return nil, err
 	}
-	if vol.Status.Node != d.cfg.Node || vol.Status.Detaching || vol.Spec.Deleting {
+	if vol.Status.Node != d.cfg.Node || vol.Status.Detaching || vol.Status.Deleting {
 		return nil, status.Error(codes.FailedPrecondition, "volume is not attached to this node")
+	}
+	if vol.Status.HelperLost {
+		return nil, errHelperLost
 	}
 	return vol, nil
 }
 
-func (d *Driver) backingDevice(ctx context.Context, vol *Volume) (string, error) {
+// backingDevice returns the open device of the recorded backing volume. See holdDevice.
+func (d *Driver) backingDevice(ctx context.Context, vol *Volume) (*os.File, error) {
 	pod, err := d.kube.CoreV1().Pods(d.cfg.Namespace).Get(ctx, helperName(vol), metav1.GetOptions{})
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if !podReady(pod) || string(pod.UID) != vol.Status.HelperUID || pod.Spec.NodeName != d.cfg.Node {
-		return "", status.Error(codes.Unavailable, "attachment helper is not ready on this node")
+		return nil, status.Error(codes.Unavailable, "attachment helper is not ready on this node")
 	}
-	root := d.exportPath(vol)
-	export, err := CheckExport(root)
+	export, err := d.checkExport(d.exportPath(vol))
 	if err != nil {
-		return "", status.Error(codes.Unavailable, "attachment export is not ready")
+		return nil, status.Error(codes.Unavailable, "attachment export is not ready")
 	}
 	if export.Volume != vol.Name || export.VolumeUID != string(vol.UID) || export.PVCUID != vol.Status.PVCUID ||
 		export.PodUID != string(pod.UID) || export.Node != d.cfg.Node ||
 		export.Epoch != vol.Status.Epoch {
-		return "", status.Error(codes.FailedPrecondition, "attachment export identity differs")
+		return nil, status.Error(codes.FailedPrecondition, "attachment export identity differs")
 	}
-	device := filepath.Join(root, "device")
-	dir, err := sysfsDir(device)
-	if err != nil {
-		return "", err
-	}
-	return device, checkIdentity(vol, dir, d.cfg.Unverified)
+	return d.holdDevice(vol, export)
 }
 
 func secret(secrets map[string]string) (string, error) {

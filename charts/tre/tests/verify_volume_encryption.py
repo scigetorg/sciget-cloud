@@ -12,7 +12,7 @@ add-ons disabled and images are not re-checked at runtime).
 Evaluates our build of CryptBridge CSI (`images/cryptbridge-csi/src`), given as a
 local Docker image with `--image`, with the Helm chart of the same source tree,
 rendered by the local `helm`. The chart runs with its defaults, except for the
-image, helper CPU 50m, and a `tre-luks` class with Delete reclaim. The cluster is a
+image, helper CPU 50m, and a `tre-luks` class. The cluster is a
 disposable k3s over loop-backed `hostpath.csi.k8s.io` block volumes.
 
 OpenStack Cinder, OpenStack Magnum, multi-node failover/fencing, and volume
@@ -36,11 +36,16 @@ Checks performed (real dm-crypt only; fails closed if dm_crypt is absent):
   7. The API server refuses to clear `status.init`/`fsInit`. With those CRD rules
      removed, as after a restored older control plane, a record without them and a
      record of another disk are both refused, and the disk SHA-256 is unchanged.
-  8. Nobody but the controller deletes the active helper pod. After a confirmed
-     deletion, `status.stage` is `failed`, writes fail, and the next pod reads the
-     marker.
-  9. With Retain on the backing PV, deleting the claim deletes nothing of the backing
-     volume. The documented disposal and a backing PV with Delete remove everything.
+  8. `kubectl drain` waits for the helper pod of a mounted volume and finishes after
+     the workload is gone. Nobody but the controller deletes the active helper pod.
+     After a confirmed deletion, the record is marked, an event names it, the open
+     volume keeps working with the same mapping, no helper replaces it, and new pods
+     are refused until the mark is cleared. Then the next pod reads the marker.
+  9. With Delete on the outer PV, deleting the claim deletes nothing of the backing
+     volume. The disposal removes everything, also for a volume whose claim exists.
+
+Steps 8 and 9 run the commands of `images/cryptbridge-csi/README.md` as they stand there.
+The steps for a dead node are not run, because this cluster has only one node.
 
 `images/cryptbridge-csi/verify_policies.py` checks the limits per account and node.
 
@@ -62,11 +67,13 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import secrets
 import shlex
 import string
 import subprocess
 import tempfile
+import textwrap
 import time
 import uuid
 
@@ -76,6 +83,7 @@ K3S_IMAGE = "rancher/k3s:v1.37.4-k3s1@sha256:df13d70f3ae9f8b4fc60516ef6c78d6f7da
 PAUSE_IMAGE = "registry.k8s.io/pause:3.10@sha256:7c38f24774e3cbd906d2d33c38354ccf787635581c122965132c9bd309754d4a"
 CRYPTBRIDGE_IMAGE = ""  # --image
 CHART = pathlib.Path(__file__).parents[3] / "images/cryptbridge-csi/src/charts/cryptbridge-csi"
+README = CHART.parents[2] / "README.md"
 PROVISIONER_IMAGE = "registry.k8s.io/sig-storage/csi-provisioner:v6.3.0@sha256:a4b0b1a37605b7b04a293e136edf7006ec1786a8eb3f4e5a945f81d667dcc371"
 ATTACHER_IMAGE = "registry.k8s.io/sig-storage/csi-attacher:v4.12.0@sha256:b9dc9a714a484ccdeeb6f86d88d4db9b7a5ecfc5a55da6db3a60bb3fa33c278a"
 REGISTRAR_IMAGE = "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.17.0@sha256:f9de845b170155199f2a2a3f9531cf13d78e31235e9db6b6582a8b0db0a50dad"
@@ -148,7 +156,7 @@ def render_chart(image: str) -> str:
         "image": {"repository": repository, "tag": tag, "digest": ""},
         "helper": {"cpu": "50m"},
         "storageClass": {
-            "enabled": True, "name": "tre-luks", "baseStorageClass": "csi-hostpath-block", "reclaimPolicy": "Delete",
+            "enabled": True, "name": "tre-luks", "baseStorageClass": "csi-hostpath-block",
             "secretName": SECRET_NAME, "secretNamespace": KEY_NS,
         },
     }
@@ -195,33 +203,29 @@ def apply_yaml(container: str, docs, *, namespace: str | None = None, redact: bo
 
 
 def patch_record(container: str, cb_id: str, status: dict, check: bool = True):
+    """Change the status as the controller, to which only the rules of the CRD apply."""
     return k3s_exec(
-        container, "kubectl", "-n", DRIVER_NS, "patch", "cryptvolume", cb_id, "--subresource=status",
+        container, "kubectl", f"--as=system:serviceaccount:{DRIVER_NS}:cryptbridge-controller", "-n", DRIVER_NS, "patch", "cryptvolume", cb_id, "--subresource=status",
         "--type=merge", "-p", json.dumps({"status": status}), check=check,
     )
 
 
-def dispose(container: str, cb_id: str, backing_pv: str) -> None:
-    """Dispose of a retained volume as images/cryptbridge-csi/README.md says."""
-    kubectl = ("kubectl", "-n", DRIVER_NS)
-    k3s_exec(container, *kubectl, "patch", "pv", backing_pv, "--type=merge", "-p", '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}')
-    confirm_and_delete(container, "pvc", cb_id)
-    k3s_exec(container, *kubectl, "patch", "cryptvolume", cb_id, "--type=merge", "-p", '{"metadata":{"finalizers":null}}')
-    k3s_exec(container, *kubectl, "delete", "cryptvolume", cb_id)
+def readme_commands(heading: str, **names: str) -> str:
+    """The commands of one README section, with its <placeholders> filled in."""
+    section = re.split(r"^#{2,3} ", README.read_text().split(f"# {heading}\n", 1)[1], maxsplit=1, flags=re.MULTILINE)[0]
+    text = "\n".join(textwrap.dedent(block) for block in re.findall(r"^ *```bash\n(.*?)^ *```", section, re.MULTILINE | re.DOTALL))
+    for placeholder, value in names.items():
+        text = text.replace(f"<{placeholder.replace('_', ' ')}>", shlex.quote(value))
+    require(bool(text) and not re.search(r"<[A-Za-z ]+>", text), f"README section {heading!r}: no commands, or an unknown placeholder")
+    return text
 
 
-def confirm_and_delete(container: str, kind: str, name: str) -> None:
-    uid = get_json(container, "-n", DRIVER_NS, kind, name)["metadata"]["uid"]
-    k3s_exec(container, "kubectl", "-n", DRIVER_NS, "annotate", kind, name, f"{CB_DRIVER}/allow-delete={uid}")
-    k3s_exec(container, "kubectl", "-n", DRIVER_NS, "delete", kind, name, "--wait=true", "--timeout=90s")
+def run_shell(container: str, script: str) -> str:
+    return k3s_exec(container, "sh", "-eu", stdin=script, timeout=300).stdout
 
 
 def get_json(container: str, *args: str) -> dict:
     return json.loads(k3s_exec(container, "kubectl", "get", *args, "-o", "json").stdout)
-
-
-def resource_absent(container: str, *args: str) -> bool:
-    return k3s_exec(container, "kubectl", "get", *args, "--ignore-not-found", "-o", "name", check=True).stdout.strip() == ""
 
 
 def path_absent(path: pathlib.Path) -> bool:
@@ -562,28 +566,71 @@ def run_proof(image: str) -> int:
                     wait_detached(container, cb_id, outer_pv_name, backing_pv_name, node_pod)
                     print("ok   restored right passphrase mounted volume and read exact marker back")
 
-                    # 8. The helper pod is protected, and its loss stops all I/O.
-                    apply_yaml(container, [restricted_pod("helper-loss", "sleep 300")])
-                    wait_until("helper-loss Ready", lambda: any(c["type"] == "Ready" and c["status"] == "True" for c in get_json(container, "-n", WORKLOAD_NS, "pod", "helper-loss").get("status", {}).get("conditions", [])), timeout=180)
-                    helper = get_json(container, "-n", DRIVER_NS, "pods", "-l", f"{CB_DRIVER}/volume={cb_id}")["items"][0]["metadata"]["name"]
+                    # 8. The helper pod is protected, and its loss is reported.
+                    def pod_ready(name: str) -> bool:
+                        return any(c["type"] == "Ready" and c["status"] == "True" for c in get_json(container, "-n", WORKLOAD_NS, "pod", name).get("status", {}).get("conditions", []))
+
+                    def helpers() -> list[str]:
+                        return [p["metadata"]["name"] for p in get_json(container, "-n", DRIVER_NS, "pods", "-l", f"{CB_DRIVER}/volume={cb_id}")["items"]]
+
+                    apply_yaml(container, [restricted_pod("drained", "sleep 600")])
+                    wait_until("drained Ready", lambda: pod_ready("drained"), timeout=180)
+                    k8s_node = get_json(container, "nodes")["items"][0]["metadata"]["name"]
+                    with subprocess.Popen(
+                        ["docker", "exec", container, "kubectl", "drain", k8s_node, "--ignore-daemonsets", "--delete-emptydir-data", f"--pod-selector={CB_DRIVER}/helper", "--timeout=170s"],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                    ) as drain:
+                        time.sleep(15)
+                        waiting = drain.poll() is None and len(helpers()) == 1
+                        k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", "drained", "--wait=true", "--timeout=90s")
+                        drain_out = drain.communicate(timeout=200)[0]
+                    k3s_exec(container, "kubectl", "uncordon", k8s_node)
+                    require(waiting and "disruption budget" in drain_out, f"drain did not wait for the helper pod: {drain_out[-400:]}")
+                    require(drain.returncode == 0, f"drain did not finish: {drain_out[-400:]}")
+                    wait_detached(container, cb_id, outer_pv_name, backing_pv_name, node_pod)
+                    print("ok   kubectl drain waited for the budget of the helper pod while the volume was mounted, and finished after the workload was gone")
+
+                    apply_yaml(container, [restricted_pod("helper-loss", "sleep 600")])
+                    wait_until("helper-loss Ready", lambda: pod_ready("helper-loss"), timeout=180)
+                    helper = helpers()[0]
                     refused = k3s_exec(container, "kubectl", "-n", DRIVER_NS, "delete", "pod", helper, "--wait=false", check=False)
                     require(refused.returncode != 0 and "keeps an encrypted volume attached" in refused.stdout, f"helper deletion was not refused: {refused.stdout[-300:]}")
 
                     def write() -> bool:
                         return k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "exec", "helper-loss", "--", "dd", "if=/dev/zero", "of=/data/late", "bs=4k", "count=1", "conv=fsync", check=False).returncode == 0
 
+                    def mapping() -> str:
+                        return k3s_exec(container, "kubectl", "-n", DRIVER_NS, "exec", node_pod, "-c", "driver", "--", "dmsetup", "table", cb_id, redact=True).stdout
+
+                    def record() -> dict:
+                        return get_json(container, "-n", DRIVER_NS, "cryptvolume", cb_id)
+
                     require(write(), "cannot write before the helper is lost")
-                    confirm_and_delete(container, "pod", helper)
-                    wait_until("status.stage=failed", lambda: get_json(container, "-n", DRIVER_NS, "cryptvolume", cb_id)["status"].get("stage") == "failed", timeout=60)
-                    require(not write(), "the volume still accepts writes after its helper is lost")
-                    k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", "helper-loss", "--wait=true", "--timeout=90s")
+                    before_loss = mapping()
+                    run_shell(container, readme_commands("Delete a helper pod by hand", namespace=DRIVER_NS, helper_pod=helper))
+                    wait_until("status.helperLost", lambda: record()["status"].get("helperLost") is True, timeout=60)
+                    time.sleep(12)  # Two rounds of the controller.
+                    events = [e for e in get_json(container, "-n", DRIVER_NS, "events", "--field-selector", f"involvedObject.uid={record()['metadata']['uid']}")["items"] if e["reason"] == "HelperPodLost"]
+                    require(len(events) == 1 and helper in events[0]["message"], f"expected one HelperPodLost event, got {len(events)}")
+                    require(helpers() == [], "a helper pod replaced the lost one")
+                    require(record()["status"].get("stage") == "staged" and mapping() == before_loss and write(), "the driver touched the open volume")
+                    lost = "helper pod of this volume was lost"
+                    apply_yaml(container, [restricted_pod("late", "cat /data/marker.txt")])
+                    late_uid = get_json(container, "-n", WORKLOAD_NS, "pod", "late")["metadata"]["uid"]
+                    wait_until("publish refusal", lambda: find_pod_event(container, late_uid, "FailedMount", lost) is not None, timeout=120)
+                    assert_pod_pending(get_json(container, "-n", WORKLOAD_NS, "pod", "late"), "late")
+                    k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", "late", "helper-loss", "--wait=true", "--timeout=90s")
                     wait_detached(container, cb_id, outer_pv_name, backing_pv_name, node_pod)
                     apply_yaml(container, [restricted_pod("reader", "cat /data/marker.txt")])
+                    reader_uid = get_json(container, "-n", WORKLOAD_NS, "pod", "reader")["metadata"]["uid"]
+                    wait_until("stage refusal", lambda: find_pod_event(container, reader_uid, "FailedMount", lost) is not None, timeout=120)
+                    assert_pod_pending(get_json(container, "-n", WORKLOAD_NS, "pod", "reader"), "reader")
+                    run_shell(container, readme_commands("When the helper pod is lost", namespace=DRIVER_NS, volume_ID=cb_id))
                     wait_until("reader after loss Succeeded", lambda: get_json(container, "-n", WORKLOAD_NS, "pod", "reader").get("status", {}).get("phase") == "Succeeded", timeout=180)
                     require(k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "logs", "reader").stdout.strip() == marker, "marker mismatch after helper loss")
                     k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", "reader", "--wait=true", "--timeout=90s")
                     wait_detached(container, cb_id, outer_pv_name, backing_pv_name, node_pod)
-                    print("ok   deleting the active helper pod was refused; a confirmed deletion set status.stage=failed and made writes fail; the next pod read the exact marker")
+                    print("ok   deleting the active helper pod was refused; after a confirmed deletion the record was marked with one event, no helper replaced it, the open volume kept its mapping and accepted a synced write, and new pods were refused until the mark was cleared; then the marker was read")
 
                     # 5. Damaged LUKS2 header refused without reformatting (hashes before/after).
                     recovery_copy = work / "offline-recovery.img"
@@ -625,24 +672,34 @@ def run_proof(image: str) -> int:
                     apply_yaml(container, chart, namespace=DRIVER_NS)
                     print("ok   the API server refused a rollback of status.init; with its rules removed, a record of another disk ('not the recorded backing volume') and one without init/fsInit ('backing device is not empty') were refused (full-file SHA-256 identical)")
 
-                    # 9. A backing volume with Retain outlives its claim; one with Delete does not.
-                    k3s_exec(container, "kubectl", "patch", "pv", backing_pv_name, "--type=merge", "-p", '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}')
+                    # 9. The driver deletes nothing. The README's disposal removes everything.
+                    k3s_exec(container, "kubectl", "patch", "pv", outer_pv_name, "--type=merge", "-p", '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}')
                     k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pvc", PVC_NAME, "--wait=true", "--timeout=90s")
-                    wait_until("outer PV deleted", lambda: resource_absent(container, "pv", outer_pv_name), timeout=120)
-                    time.sleep(12)  # Two rounds of the controller's reconciliation.
+                    outer_uid = get_json(container, "pv", outer_pv_name)["metadata"]["uid"]
+                    wait_until("refused DeleteVolume", lambda: any(e["reason"] == "VolumeFailedDelete" and "the driver deletes no volume" in e["message"] for e in get_json(container, "events", "-A", "--field-selector", f"involvedObject.uid={outer_uid}")["items"]), timeout=120)
+                    time.sleep(12)
+                    outer_phase = get_json(container, "pv", outer_pv_name)["status"]["phase"]
+                    require(outer_phase == "Released", f"outer PV is {outer_phase}, not Released as the README says")
                     kept = get_json(container, "-n", DRIVER_NS, "pvc", cb_id)
-                    require(kept["status"]["phase"] == "Bound" and not kept["metadata"].get("deletionTimestamp"), "retained backing PVC is not Bound")
-                    require(get_json(container, "pv", backing_pv_name)["status"]["phase"] == "Bound", "retained backing PV is not Bound")
-                    require(not get_json(container, "-n", DRIVER_NS, "cryptvolume", cb_id)["spec"].get("deleting"), "retained record is marked for deletion")
-                    require(hashlib.sha256(backing_file.read_bytes()).hexdigest() == before_full, "retained disk changed")
-                    dispose(container, cb_id, backing_pv_name)
-                    wait_until("backing PV disposed", lambda: resource_absent(container, "pv", backing_pv_name), timeout=120)
+                    require(kept["status"]["phase"] == "Bound" and not kept["metadata"].get("deletionTimestamp"), "backing PVC is not Bound")
+                    require(get_json(container, "pv", backing_pv_name)["status"]["phase"] == "Bound", "backing PV is not Bound")
+                    require(not record()["metadata"].get("deletionTimestamp"), "the record is being deleted")
+                    require(hashlib.sha256(backing_file.read_bytes()).hexdigest() == before_full, "disk changed after its claim was deleted")
+                    print(f"ok   with Delete on the outer PV, deleting the claim left the outer PV {outer_phase} with VolumeFailedDelete, and backing PV, PVC, record and disk as they were (SHA-256 identical)")
+
+                    def disposal(claim: str) -> str:
+                        return readme_commands("Dispose of a volume", namespace_of_the_driver=DRIVER_NS, namespace_of_the_claim=WORKLOAD_NS, name_of_the_claim=claim)
+
+                    # The claim is gone, so the README says to set the PV and to leave out its commands.
+                    lines = [ln for ln in disposal(PVC_NAME).splitlines() if '"$claim"' not in ln]
+                    run_shell(container, "\n".join([f"outer={shlex.quote(outer_pv_name)}", *lines]))
                     wait_until("backing file absent (lstat)", lambda: path_absent(backing_file), timeout=30)
-                    apply_yaml(container, [claim_doc("tre-proof-delete")])
-                    wait_until("second PVC Bound", lambda: get_json(container, "-n", WORKLOAD_NS, "pvc", "tre-proof-delete").get("status", {}).get("phase") == "Bound", timeout=180)
-                    k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pvc", "tre-proof-delete", "--wait=true", "--timeout=90s")
-                    wait_until("volume with Delete gone", lambda: get_json(container, "pv")["items"] == [] and get_json(container, "-n", DRIVER_NS, "cryptvolumes,pvc")["items"] == [], timeout=120)
-                    print("ok   with Retain, deleting the claim kept backing PV, PVC, record and disk (SHA-256 identical) until the documented disposal; with Delete, the driver removed all of them")
+                    apply_yaml(container, [claim_doc("tre-proof-dispose")])
+                    wait_until("second PVC Bound", lambda: get_json(container, "-n", WORKLOAD_NS, "pvc", "tre-proof-dispose").get("status", {}).get("phase") == "Bound", timeout=180)
+                    require(get_json(container, "pv", get_json(container, "-n", WORKLOAD_NS, "pvc", "tre-proof-dispose")["spec"]["volumeName"])["spec"]["persistentVolumeReclaimPolicy"] == "Retain", "the chart's default class does not retain")
+                    run_shell(container, disposal("tre-proof-dispose"))
+                    require(get_json(container, "pv")["items"] == [] and get_json(container, "-n", DRIVER_NS, "cryptvolumes,pvc")["items"] == [], "the disposal left something behind")
+                    print("ok   the disposal of the README removed outer PV, backing PVC, backing PV, backing file and record, with and without an existing claim")
                 except BaseException as err:
                     main_err = err
             finally:
@@ -655,13 +712,11 @@ def run_proof(image: str) -> int:
                             k3s_exec(k3s_cid, *cmd, check=True)
                         except BaseException as err:
                             cleanup_errors.append(f"{label}: {err}")
-                    if backing_pv_name:
-                        try:
-                            if main_err is not None and not resource_absent(k3s_cid, "-n", DRIVER_NS, "pvc", cb_id):
-                                dispose(k3s_cid, cb_id, backing_pv_name)
-                            wait_until("backing PV cleanup", lambda: resource_absent(k3s_cid, "pv", backing_pv_name), timeout=90)
-                        except BaseException as err:
-                            cleanup_errors.append(f"backing PV cleanup: {err}")
+                    try:
+                        # The loop devices of the host are free only after the detach.
+                        wait_until("volumes detached", lambda: get_json(k3s_cid, "volumeattachments")["items"] == [], timeout=90)
+                    except BaseException as err:
+                        cleanup_errors.append(f"detach: {err}")
                 if k3s_cid:
                     try:
                         remove_owned_container(k3s_cid)

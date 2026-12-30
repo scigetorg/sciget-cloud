@@ -1,4 +1,5 @@
-# Modified by SciGet Contributors from upstream commit c0b3e12c: more settings.
+# Modified by SciGet Contributors from upstream commit c0b3e12c: priority class and more
+# settings.
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -14,6 +15,7 @@ spec:
     spec:
       serviceAccountName: cryptbridge-node
       hostIPC: true
+      priorityClassName: system-node-critical
       nodeSelector:
         {{- toYaml .Values.nodeSelector | nindent 8 }}
       tolerations:

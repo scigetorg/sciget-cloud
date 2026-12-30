@@ -289,8 +289,10 @@ Secret access in that namespace.
   from SOPS via ArgoCD, **ArgoCD repo-server, Redis plaintext cache/API, and
   SOPS decryptors** are inside key custody; prefer an independently provisioned
   external Secret if ArgoCD must be excluded.
-- **Deletion authority:** `cryptbridge-controller` has cluster-wide
-  `persistentvolumes` delete/update (`templates/rbac.yaml:13-31`), and upstream
+- **Deletion authority:** our build deletes no PV, PVC or record, and its RBAC does
+  not allow it. An operator disposes of a volume by hand. Upstream's
+  `cryptbridge-controller` has cluster-wide
+  `persistentvolumes` delete/update (`templates/rbac.yaml:13-31`), and upstream's
   `cryptbridge-node` can trigger backing deletion on any `CryptVolume` (see
   patch 3 above). Enforce `Retain` at **both** outer and backing StorageClasses
   (upstream `values.yaml:37-45` defaults to `Delete`), protect namespaces, CRDs,
@@ -391,15 +393,13 @@ proof inside a disposable single-container k3s cluster (`rancher/k3s:v1.37.4-k3s
 in Docker layered over loop-backed `hostpath.csi.k8s.io` block volumes. It takes a
 local build of `images/cryptbridge-csi/src` with `--image` and installs the Helm
 chart of the same source tree with its defaults, except for the image, a helper
-CPU of `50m`, and a `tre-luks` class with `Delete` reclaim. It requires `helm`, a
-privileged Docker container, loaded kernel `dm_crypt`, and a host where no other proof runs at
-the same time; it has no plaintext fallback and is not wired into CI. Every
+CPU of `50m`, and a `tre-luks` class. It requires `helm`, a privileged Docker container, loaded kernel `dm_crypt`, and a host where no other proof runs at the same time; it has no plaintext fallback and is not wired into CI. Every
 image named in the script (including k3s's `--pause-image` flag) is pinned by
 `@sha256:` digest in source, with unused k3s add-ons disabled; images are not
 re-checked at runtime.
 
 **Not tested here:** OpenStack Cinder, OpenStack Magnum, multi-node
-failover/fencing, and volume expansion (`hostpathplugin` updates metadata and
+failover/fencing, the recovery steps for a dead node, and volume expansion (`hostpathplugin` updates metadata and
 persists `state.json` without growing the underlying block device; the script
 does not execute a resize step).
 
@@ -428,17 +428,21 @@ does not execute a resize step).
   `Pending`, `status.init=ready`), and SHA-256 of both the full damaged file
   and its payload area (`[16 MiB:]`) was identical before and after (LUKS
   header check only; filesystem probe disagreement is covered by patch #1).
+- `kubectl drain` waited for the helper pod of a mounted volume, and finished after
+  the workload pod was gone.
 - Deleting the active helper pod as an administrator was refused. After a
-  confirmed deletion, `status.stage` became `failed`, writes in the running pod
-  failed, and the next pod read the exact marker.
+  confirmed deletion, the record had `status.helperLost` and one event, no helper
+  replaced it, and the open volume kept its mapping and accepted a synced write. New
+  pods were refused until the mark was cleared. Then a pod read the exact marker.
 - The API server refused to clear `status.init`. With those CRD rules removed, a
   record of another disk (`not the recorded backing volume`) and a record without
   `init` and `fsInit` (`backing device is not empty`) were both refused, and the
   disk was unchanged.
-- With `Retain` on the backing PV, deleting the claim kept the backing PV, PVC,
-  record and disk. The documented disposal removed them (backing PV absent,
-  `FileNotFoundError` from `lstat` on the backing path under an accessible
-  directory). A second volume with `Delete` was removed by the driver.
+- With `Delete` on the outer PV, deleting the claim deleted nothing: the outer PV
+  stayed `Released` with `VolumeFailedDelete`, and backing PV, PVC, record and disk
+  were unchanged. The commands of the README's disposal then removed all of them
+  (`FileNotFoundError` from `lstat` on the backing path under an accessible
+  directory), and also those of a second volume whose claim still existed.
 - After removing the k3s container, manual offline recovery on an
   intact copy with `losetup`, `cryptsetup open`, and `mount -o ro` (no
   Kubernetes, no CryptBridge) read the exact marker.

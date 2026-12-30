@@ -68,11 +68,22 @@ esac`, vol.Spec.UUID, HeaderBytes))
 		t.Fatal(err)
 	}
 	k.resize(4 * HeaderBytes)
-	k.vol, _ = d.store.Change(context.Background(), vol.Name, func(v *Volume) error {
-		v.Spec.Bytes, v.Status.Bytes = 3*HeaderBytes, 3*HeaderBytes
-		return nil
-	})
+	k.vol = setBytes(t, d.store, vol.Name, 3*HeaderBytes, 3*HeaderBytes)
 	return k
+}
+
+// setBytes changes the size in the spec and in the status, which are separate requests.
+func setBytes(t *testing.T, store *Store, id string, spec, status int64) *Volume {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := store.ChangeSpec(ctx, id, func(v *Volume) error { v.Spec.Bytes = spec; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	vol, err := store.Change(ctx, id, func(v *Volume) error { v.Status.Bytes = status; return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return vol
 }
 
 // readHook runs a function when the driver starts to read the backing device, after
@@ -357,20 +368,12 @@ func TestStagingBoundsItsRequests(t *testing.T) {
 	k := newDisk(t)
 	vol, req, ctx := k.record(), k.request(), context.Background()
 	k.store.api = boundedAPI{k.store.api}
-	verified := false
-	k.verifyDevice = func(ctx context.Context, _ *Volume) (string, error) {
-		verified = true
-		return "", bounded(ctx)
-	}
 	first, err := k.initCrypt(ctx, vol, k.path, testKey, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := k.stageFS(ctx, vol, req, first, false); err != nil {
 		t.Fatal(err)
-	}
-	if !verified {
-		t.Fatal("did not verify the device before the format")
 	}
 }
 
@@ -524,13 +527,17 @@ func TestConcurrentFirstUse(t *testing.T) {
 		"node":      func(v *Volume) { v.Status.Node = "node-b" },
 		"epoch":     func(v *Volume) { v.Status.Epoch++ },
 		"detaching": func(v *Volume) { v.Status.Detaching = true },
-		"deleting":  func(v *Volume) { v.Spec.Deleting = true },
+		"deleting":  func(v *Volume) { v.Status.Deleting = true },
 	} {
 		t.Run(name, func(t *testing.T) {
 			k := newDisk(t)
 			ctx, stale := context.Background(), k.record()
-			if _, err := k.store.Change(ctx, k.vol.Name, func(v *Volume) error { change(v); return nil }); err != nil {
-				t.Fatal(err)
+			for _, write := range []func(context.Context, string, func(*Volume) error) (*Volume, error){
+				k.store.ChangeSpec, k.store.Change,
+			} {
+				if _, err := write(ctx, k.vol.Name, func(v *Volume) error { change(v); return nil }); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if _, err := k.initCrypt(ctx, stale, k.path, testKey, false); status.Code(err) != codes.Aborted {
 				t.Fatalf("first use after a concurrent change: %v", err)
@@ -543,15 +550,7 @@ func TestConcurrentFirstUse(t *testing.T) {
 // The backing volume or its recorded size changes while this call reads the disk.
 func TestResizeDuringFirstUseNeverFormats(t *testing.T) {
 	const size = 4 * HeaderBytes
-	record := func(k *disk, spec, status int64) {
-		_, err := k.store.Change(context.Background(), k.vol.Name, func(v *Volume) error {
-			v.Spec.Bytes, v.Status.Bytes = spec, status
-			return nil
-		})
-		if err != nil {
-			k.t.Error(err)
-		}
-	}
+	record := func(k *disk, spec, status int64) { setBytes(k.t, k.store, k.vol.Name, spec, status) }
 	grow := func(k *disk) {
 		k.resize(size + HeaderBytes)
 		k.write(size + HeaderBytes - 1)
@@ -696,11 +695,12 @@ func TestConflictingModesNeverMount(t *testing.T) {
 // Quotes can hide a comma from the mount tool, so the driver would see a mode that
 // the mount does not have. Only simple options are accepted.
 func TestUnusualMountOptionsAreRejected(t *testing.T) {
+	var message string
 	for _, flags := range [][]string{
 		{`comment="a,ro,rw,b"`}, {`comment="a,ro,b"`}, {`comment="a`, "ro"},
 		{`context="system_u:object_r:container_file_t:s0"`}, {"comment='a'"}, {`comment=a\,ro`},
 		{"nodev, ro"}, {" ro"}, {"ro\n"}, {"nodev\tro"}, {""}, {"nodev,"}, {",ro"}, {"nodev,,ro"},
-		{"comment="}, {"=a"}, {"a=b=c"}, {"r\u00f6"}, {"ro\x00"},
+		{"comment="}, {"=a"}, {"a=b=c"}, {"r\u00f6"}, {"ro\x00"}, {"password=not/a/real/one"},
 	} {
 		t.Run(fmt.Sprintf("%q", flags), func(t *testing.T) {
 			k := newDisk(t, "crypto_LUKS", "ext4", "ext4")
@@ -711,6 +711,15 @@ func TestUnusualMountOptionsAreRejected(t *testing.T) {
 			for _, err := range []error{k.stage(flags...), k.Driver.stage(context.Background(), k.record(), req)} {
 				if status.Code(err) != codes.InvalidArgument {
 					t.Errorf("unusual option: %v", err)
+				}
+				// The error can end up in a Kubernetes event, so it must not contain the
+				// option, also not quoted. Then it is the same for every option.
+				if message == "" {
+					message = fmt.Sprint(err)
+				}
+				if text := strings.Join(flags, ","); fmt.Sprint(err) != message ||
+					text != "" && strings.Contains(message, text) {
+					t.Errorf("the error contains the option: %v", err)
 				}
 			}
 			if len(k.fake.MountPoints) != 0 || k.calls("blkid")+k.calls("fsck") != 0 || k.record().Status != before {
@@ -922,12 +931,14 @@ func TestDeviceFormat(t *testing.T) {
 			record := func(init, fsInit string) {
 				t.Helper()
 				_, err := d.store.Change(ctx, vol.Name, func(v *Volume) error {
-					v.Spec.FS, v.Spec.Bytes, v.Status.Bytes = fs, size-HeaderBytes, size-HeaderBytes
 					v.Status.Init, v.Status.FSInit = init, fsInit
 					return nil
 				})
 				must(err)
 			}
+			_, err := d.store.ChangeSpec(ctx, vol.Name, func(v *Volume) error { v.Spec.FS = fs; return nil })
+			must(err)
+			setBytes(t, d.store, vol.Name, size-HeaderBytes, size-HeaderBytes)
 			record("", "")
 			image, stage := filepath.Join(t.TempDir(), "disk"), filepath.Join(t.TempDir(), "stage")
 			must(os.WriteFile(image, nil, 0600))
