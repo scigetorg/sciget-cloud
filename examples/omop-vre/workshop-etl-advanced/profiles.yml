@@ -1,6 +1,10 @@
 omop_etl_advanced:
-  target: local
+  target: "{{ 'parquet' if env_var('OMOP_VOCAB_PARQUET_DIR', '') else 'local' }}"
   outputs:
+    parquet:
+      type: duckdb
+      path: "{{ env_var('OMOP_TARGET_DUCKDB', 'workshop_etl_advanced.duckdb') }}"
+      threads: 1
     local:
       type: duckdb
       path: "{{ env_var('OMOP_TARGET_DUCKDB', 'workshop_etl_advanced.duckdb') }}"

@@ -4,4 +4,4 @@ select
     vocabulary_reference,
     vocabulary_version,
     vocabulary_concept_id
-from vocab.main.vocabulary
+from {{ vocab_source('vocabulary') }}

@@ -432,8 +432,9 @@ usagiIndexJob:
       memory: 3Gi
 
 # Repeatable air-gapped ETL teaching assets Job (zero ingress/egress).
-# Builds a read-only Athena vocabulary DuckDB file (`vocab.duckdb`) using the
-# pinned `images.ohdsihades` image and atomically publishes it into
+# Builds a read-only Athena vocabulary DuckDB file (`vocab.duckdb`) and
+# lock-free ZSTD Parquet tables (`vocab-parquet/*.parquet`) using the pinned
+# `images.ohdsihades` image and atomically publishes them into
 # `omop-shared-nfs-data:/export/etl-source/` (or an external writerPvc) so
 # offline per-learner dbt-synthea / ETL workshops have prebuilt vocabularies.
 etlAssetsJob:

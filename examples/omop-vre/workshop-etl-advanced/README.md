@@ -6,8 +6,10 @@ writable DuckDB file (`workshop_etl_advanced.duckdb`) using:
 - Synthetic Synthea CSVs (`patients.csv`, `encounters.csv`, `conditions.csv`,
   `medications.csv`) — works with both Synthea 4.0.0 (`synthea-100/csv`) and
   the CSIRO Queensland 1,000-patient Synthea CSV sample (`csiro-qld-1000/csv`).
-- The shared read-only Athena vocabulary DuckDB (`vocab.duckdb`, built by
-  `etlAssetsJob` and attached `READ_ONLY` as catalog `vocab`).
+- The shared read-only Athena vocabulary built by `etlAssetsJob`: prefers
+  lock-free Parquet tables (`vocab-parquet/*.parquet`, avoiding NFSv4.2 / S3
+  CSI `fcntl` read-lock errors) and falls back to read-only `vocab.duckdb` on
+  local filesystems.
 - Zero external dbt packages and zero internet access (`dbt deps` is not needed).
 
 ## Start in your home folder
@@ -27,14 +29,23 @@ python3 workshop.py dbt build
 ```
 
 Always run dbt through `workshop.py`. Desktop containers start with Apptainer
-`--cleanenv`, so exported variables (`SYNTHEA_CSV`, `OMOP_VOCAB_DUCKDB`,
-`OMOP_TARGET_DUCKDB`) do not reach `dbt` unless forwarded via `APPTAINERENV_*`.
+`--cleanenv`, so exported variables (`SYNTHEA_CSV`, `OMOP_VOCAB_PARQUET_DIR`,
+`OMOP_VOCAB_DUCKDB`, `OMOP_TARGET_DUCKDB`) do not reach `dbt` unless forwarded
+via `APPTAINERENV_*`.
+
+By default, `workshop.py` auto-detects `$OMOP_ETL_DATA_DIR/vocab-parquet`
+(lock-free Parquet mode, without attaching `vocab.duckdb`) and falls back to
+`$OMOP_ETL_DATA_DIR/vocab.duckdb` only when `$OMOP_ETL_DATA_DIR/vocab-parquet`
+does not exist. Set `OMOP_VOCAB_PARQUET_DIR` or `OMOP_VOCAB_DUCKDB` explicitly
+to override. Filesystem-level symlink validation is enforced by the
+`workshop.py` wrapper (direct `dbt` invocation enforces lexical path, glob, and
+parent-traversal checks only).
 
 ### What is built
 
 | Layer | Models | Purpose |
 | --- | --- | --- |
-| `staging/` | `stg_patients`, `stg_encounters`, `stg_conditions`, `stg_medications`, `stg_vocab_*` | Schema normalization across Synthea 3.x / 4.0 CSVs and read-only `vocab.duckdb` |
+| `staging/` | `stg_patients`, `stg_encounters`, `stg_conditions`, `stg_medications`, `stg_vocab_*` | Schema normalization across Synthea 3.x / 4.0 CSVs and read-only `vocab-parquet` / `vocab.duckdb` |
 | `intermediate/` | `int_person_map`, `int_visit_map`, `int_source_to_standard_vocab_map`, `int_source_to_source_vocab_map` | Deterministic integer IDs and OHDSI `Maps to` concept resolution |
 | `omop/` | `person`, `observation_period`, `visit_occurrence`, `condition_occurrence`, `drug_exposure`, `cdm_source` | OMOP CDM v5.5 target tables (unmapped clinical codes mapped to `0`, never silently dropped) |
 | `reporting/` | `etl_mapping_coverage`, `etl_unmapped_concepts` | Per-table mapped/unmapped rates and top unmapped source codes |

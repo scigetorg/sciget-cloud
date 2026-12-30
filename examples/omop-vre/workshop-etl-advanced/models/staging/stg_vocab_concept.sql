@@ -9,4 +9,4 @@ select
     valid_start_date,
     valid_end_date,
     invalid_reason
-from vocab.main.concept
+from {{ vocab_source('concept') }}
