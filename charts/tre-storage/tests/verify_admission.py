@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Send claims to the policy of charts/tre-storage on a real API server.
+"""Send claims to the policy of charts/tre-storage on a real API server, and the two
+commands of the runbook in docs/tre-volume-encryption.md that destroy something.
 
 Starts the cluster of images/cryptbridge-csi/verify_policies.py: k3s without a kubelet,
 in an unprivileged container. No pod runs and no disk exists. Needs docker, helm and
@@ -15,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "images/cryptbridge-csi"))
-from verify_policies import K3S_IMAGE, NS, Cluster, wait  # noqa: E402
+from verify_policies import K3S_IMAGE, NS, Cluster, same, wait  # noqa: E402
 
 OUTER, BACKING, KEYS = "tre-luks", "tre-luks-backing", "tre-storage-keys"
 TRE = ("tre", "tre-data", "tre-airlock")
@@ -119,6 +120,27 @@ def run(cluster):
     expect("no pod in the namespace of the keys", create(KEYS, pod, dry=False), "exceeded quota: no-pods")
     expect("nobody changes a key", cluster.kubectl(
         "-n", KEYS, "patch", "secret", "tre", "--type=merge", "-p", '{"data": {"passphrase": "b3RoZXI="}}'), "immutable")
+
+    # `reclaim` and `delete_uid` of the runbook.
+    def reclaim(uid):
+        change = {"metadata": {"uid": uid}, "spec": {"persistentVolumeReclaimPolicy": "Retain"}}
+        return cluster.kubectl("patch", "pv", "volume", "--type=merge", "-p", json.dumps(change))
+
+    def delete(uid):
+        options = {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": uid}}
+        return cluster.kubectl("delete", "--raw", "/api/v1/namespaces/tre/persistentvolumeclaims/late", "-f", "-", stdin=options)
+
+    cluster.must("create", "-f", "-", stdin={
+        "apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": "volume"}, "spec": {
+            "capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"], "storageClassName": "other",
+            "persistentVolumeReclaimPolicy": "Delete", "csi": {"driver": "example.org", "volumeHandle": "disk"}}})
+    other = str(uuid.uuid4())
+    expect("a volume with another UID stays as it is", same(
+        reclaim(other).returncode != 0 and cluster.get("pv", "volume")["spec"]["persistentVolumeReclaimPolicy"] == "Delete"))
+    expect("the volume with this UID changes", reclaim(cluster.get("pv", "volume")["metadata"]["uid"]))
+    expect("a claim with another UID stays", delete(other), "UID in the precondition")
+    expect("the claim with this UID goes", delete(json.loads(
+        cluster.must("-n", "tre", "get", "pvc", "late", "-o", "json"))["metadata"]["uid"]))
     return failed
 
 

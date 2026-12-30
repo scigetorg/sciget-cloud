@@ -61,6 +61,8 @@ jobs:
               attempt=$((attempt + 1))
             done
           done
+      - name: Verify the admission of claims for encrypted TRE volumes in k3s
+        run: python3 charts/tre-storage/tests/verify_admission.py
       - name: Run Python unit and hardening tests
         run: |
           python3 -m pytest \
@@ -86,8 +88,6 @@ jobs:
         run: python3 scripts/check_openmetadata_pairing.py
       - name: Verify the CryptBridge CSI source against its upstream commit
         run: python3 images/cryptbridge-csi/verify_upstream.py
-      - name: Verify the admission of claims for encrypted TRE volumes in k3s
-        run: python3 charts/tre-storage/tests/verify_admission.py
       - name: Verify Alloy log pipeline and secret redaction
         run: python3 tests/verify_alloy_pipeline.py
       - name: Verify OMOP Shiny viewer and Strategus R unit tests
