@@ -455,6 +455,7 @@ func TestWeakPassphraseNeverInitializes(t *testing.T) {
 		"short":        testKey[:31],
 		"padded":       testKey[:31] + "\n \n",
 		"one repeated": strings.Repeat("a", 64),
+		"multibyte":    "\U0001F600\U0001F601\U0001F602\U0001F603\U0001F604\U0001F605\U0001F606\U0001F607",
 	} {
 		t.Run(name, func(t *testing.T) {
 			k := newDisk(t)
@@ -486,10 +487,13 @@ func TestWeakPassphraseNeverInitializes(t *testing.T) {
 
 func TestFailedToolHidesPassphrase(t *testing.T) {
 	k := newDisk(t)
-	k.tool("cryptsetup", `cat; cat >&2; exit 1`)
+	k.tool("cryptsetup", `tee "$dir/stdin" /dev/stderr; exit 1`)
 	_, err := k.init(testKey)
 	if err == nil || strings.Contains(err.Error(), testKey) {
 		t.Fatal("no error, or the passphrase is in it")
+	}
+	if got, _ := os.ReadFile(filepath.Join(k.dir, "stdin")); string(got) != testKey {
+		t.Fatal("the tool did not get the passphrase, so this test shows nothing")
 	}
 	log, err := os.ReadFile(filepath.Join(k.dir, "log"))
 	if err != nil || bytes.Contains(log, []byte(testKey)) {

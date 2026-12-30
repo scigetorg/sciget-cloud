@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
@@ -96,7 +97,7 @@ func checkStrength(key string) error {
 	for _, char := range key {
 		distinct[char] = true
 	}
-	if len(key) < 32 || len(distinct) < 8 {
+	if utf8.RuneCountInString(key) < 32 || len(distinct) < 8 {
 		return status.Error(codes.InvalidArgument, "passphrase is too weak to initialize a volume")
 	}
 	return nil
