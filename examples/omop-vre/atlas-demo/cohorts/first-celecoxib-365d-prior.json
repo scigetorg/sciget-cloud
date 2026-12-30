@@ -1,0 +1,67 @@
+{
+  "slug": "cohort-first-celecoxib-365d-prior",
+  "name": "[Demo] First recorded celecoxib exposure (>= 365d prior obs)",
+  "description": "Synthetic GiBleed 5.5 teaching cohort: each person's earliest recorded exposure to celecoxib (concept 1118084, exact concept only, First=true) inside an observation period with >= 365 days prior observation. Expected count on GiBleed 5.5: 1,800 people (44 additional exposures fall outside observation periods).",
+  "expected_person_count": 1800,
+  "expressionType": "SIMPLE_EXPRESSION",
+  "expression": {
+    "ConceptSets": [
+      {
+        "id": 0,
+        "name": "[Demo] Celecoxib [1118084]",
+        "expression": {
+          "items": [
+            {
+              "concept": {
+                "CONCEPT_ID": 1118084,
+                "CONCEPT_NAME": "celecoxib",
+                "STANDARD_CONCEPT": "S",
+                "STANDARD_CONCEPT_CAPTION": "Standard",
+                "INVALID_REASON": "V",
+                "INVALID_REASON_CAPTION": "Valid",
+                "CONCEPT_CODE": "140587",
+                "DOMAIN_ID": "Drug",
+                "VOCABULARY_ID": "RxNorm",
+                "CONCEPT_CLASS_ID": "Ingredient"
+              },
+              "isExcluded": false,
+              "includeDescendants": false,
+              "includeMapped": false
+            }
+          ]
+        }
+      }
+    ],
+    "PrimaryCriteria": {
+      "CriteriaList": [
+        {
+          "DrugExposure": {
+            "CodesetId": 0,
+            "First": true
+          }
+        }
+      ],
+      "ObservationWindow": {
+        "PriorDays": 365,
+        "PostDays": 0
+      },
+      "PrimaryCriteriaLimit": {
+        "Type": "First"
+      }
+    },
+    "QualifiedLimit": {
+      "Type": "First"
+    },
+    "ExpressionLimit": {
+      "Type": "First"
+    },
+    "InclusionRules": [],
+    "CensoringCriteria": [],
+    "CollapseSettings": {
+      "CollapseType": "ERA",
+      "EraPad": 0
+    },
+    "CensorWindow": {},
+    "cdmVersionRange": ">=5.0.0"
+  }
+}

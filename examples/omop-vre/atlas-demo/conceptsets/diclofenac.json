@@ -1,0 +1,24 @@
+{
+  "slug": "cs-diclofenac",
+  "name": "[Demo] Diclofenac [1124300]",
+  "description": "Exact RxNorm Ingredient concept 1124300 (Diclofenac) for synthetic GiBleed 5.5 exercises. Descendants disabled because GiBleed's 445-concept vocabulary omits most ancestor targets.",
+  "items": [
+    {
+      "concept": {
+        "CONCEPT_ID": 1124300,
+        "CONCEPT_NAME": "Diclofenac",
+        "STANDARD_CONCEPT": "S",
+        "STANDARD_CONCEPT_CAPTION": "Standard",
+        "INVALID_REASON": "V",
+        "INVALID_REASON_CAPTION": "Valid",
+        "CONCEPT_CODE": "3355",
+        "DOMAIN_ID": "Drug",
+        "VOCABULARY_ID": "RxNorm",
+        "CONCEPT_CLASS_ID": "Ingredient"
+      },
+      "isExcluded": false,
+      "includeDescendants": false,
+      "includeMapped": false
+    }
+  ]
+}

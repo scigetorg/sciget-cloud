@@ -1,0 +1,24 @@
+{
+  "slug": "cs-aspirin-81mg",
+  "name": "[Demo] Aspirin 81 mg Oral Tablet [19059056]",
+  "description": "Exact RxNorm Clinical Drug concept 19059056 (Aspirin 81 MG Oral Tablet) for synthetic GiBleed 5.5 exercises. Descendants disabled because GiBleed's 445-concept vocabulary omits most ancestor targets.",
+  "items": [
+    {
+      "concept": {
+        "CONCEPT_ID": 19059056,
+        "CONCEPT_NAME": "Aspirin 81 MG Oral Tablet",
+        "STANDARD_CONCEPT": "S",
+        "STANDARD_CONCEPT_CAPTION": "Standard",
+        "INVALID_REASON": "V",
+        "INVALID_REASON_CAPTION": "Valid",
+        "CONCEPT_CODE": "243670",
+        "DOMAIN_ID": "Drug",
+        "VOCABULARY_ID": "RxNorm",
+        "CONCEPT_CLASS_ID": "Clinical Drug"
+      },
+      "isExcluded": false,
+      "includeDescendants": false,
+      "includeMapped": false
+    }
+  ]
+}
