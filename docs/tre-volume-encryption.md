@@ -461,15 +461,20 @@ does not execute a resize step).
   confirmed deletion, the record had `status.helperLost` and one event, no helper
   replaced it, and the open volume kept its mapping and accepted a synced write. New
   pods were refused until the mark was cleared. Then a pod read the exact marker.
+- The README's release of one volume stopped while a pod used the claim, and while
+  the mapper was open. It cleared a record that the script had written. No node was
+  restarted.
 - The API server refused to clear `status.init`. With those CRD rules removed, a
   record of another disk (`not the recorded backing volume`) and a record without
   `init` and `fsInit` (`backing device is not empty`) were both refused, and the
-  disk was unchanged.
+  disk was unchanged. The checks of the README's disposal stopped at the record of
+  another disk, and at a missing claim.
 - With `Delete` on the outer PV, deleting the claim deleted nothing: the outer PV
   stayed `Released` with `VolumeFailedDelete`, and backing PV, PVC, record and disk
-  were unchanged. The commands of the README's disposal then removed all of them
-  (`FileNotFoundError` from `lstat` on the backing path under an accessible
-  directory), and also those of a second volume whose claim still existed.
+  were unchanged. The README's disposal then ran in its order and in one shell. It
+  named the right disk, and removed all of them. The record was still there when the
+  backing file was gone (`FileNotFoundError` from `lstat` under an accessible
+  directory). A second volume, whose claim still existed, gave the same result.
 - After removing the k3s container, manual offline recovery on an
   intact copy with `losetup`, `cryptsetup open`, and `mount -o ro` (no
   Kubernetes, no CryptBridge) read the exact marker.

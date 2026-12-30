@@ -35,14 +35,18 @@ Checks performed (real dm-crypt only; fails closed if dm_crypt is absent):
 
   7. The API server refuses to clear `status.init`/`fsInit`. With those CRD rules
      removed, as after a restored older control plane, a record without them and a
-     record of another disk are both refused, and the disk SHA-256 is unchanged.
+     record of another disk are both refused, and the disk SHA-256 is unchanged. The
+     checks of the disposal stop at the record of another disk.
   8. `kubectl drain` waits for the helper pod of a mounted volume and finishes after
      the workload is gone. Nobody but the controller deletes the active helper pod.
      After a confirmed deletion, the record is marked, an event names it, the open
      volume keeps working with the same mapping, no helper replaces it, and new pods
      are refused until the mark is cleared. Then the next pod reads the marker.
+     The release of one volume refuses while a pod uses the claim, and while the mapper
+     is open. It clears a record that this script wrote; no node is restarted.
   9. With Delete on the outer PV, deleting the claim deletes nothing of the backing
-     volume. The disposal removes everything, also for a volume whose claim exists.
+     volume. The disposal removes everything, also for a volume whose claim exists. Its
+     steps run in order in one shell, with a look at the disk before each deletion.
 
 Steps 8 and 9 run the commands of `images/cryptbridge-csi/README.md` as they stand there.
 The steps for a dead node are not run, because this cluster has only one node.
@@ -210,18 +214,46 @@ def patch_record(container: str, cb_id: str, status: dict, check: bool = True):
     )
 
 
-def readme_commands(heading: str, **names: str) -> str:
-    """The commands of one README section, with its <placeholders> filled in."""
+def readme_commands(heading: str, **names: str) -> list[str]:
+    """The command blocks of one README section, with its <placeholders> filled in."""
     section = re.split(r"^#{2,3} ", README.read_text().split(f"# {heading}\n", 1)[1], maxsplit=1, flags=re.MULTILINE)[0]
-    text = "\n".join(textwrap.dedent(block) for block in re.findall(r"^ *```bash\n(.*?)^ *```", section, re.MULTILINE | re.DOTALL))
+    blocks = [textwrap.dedent(block) for block in re.findall(r"^ *```bash\n(.*?)^ *```", section, re.MULTILINE | re.DOTALL)]
     for placeholder, value in names.items():
-        text = text.replace(f"<{placeholder.replace('_', ' ')}>", shlex.quote(value))
-    require(bool(text) and not re.search(r"<[A-Za-z ]+>", text), f"README section {heading!r}: no commands, or an unknown placeholder")
-    return text
+        blocks = [block.replace(f"<{placeholder.replace('_', ' ')}>", shlex.quote(value)) for block in blocks]
+    require(bool(blocks) and not any(re.search(r"<[A-Za-z ]+>", block) for block in blocks), f"README section {heading!r}: no commands, or an unknown placeholder")
+    return blocks
 
 
-def run_shell(container: str, script: str) -> str:
-    return k3s_exec(container, "sh", "-eu", stdin=script, timeout=300).stdout
+def run_shell(container: str, script: str, check: bool = True):
+    return k3s_exec(container, "sh", "-eu", stdin=script, check=check, timeout=300)
+
+
+class OperatorShell:
+    """One `sh -eu`, as the README asks for. It ends at the first command that fails."""
+
+    def __init__(self, container: str):
+        self.process = subprocess.Popen(
+            ["docker", "exec", "-i", container, "timeout", "900", "sh", "-eu"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.process.stdin.close()
+        self.process.wait(timeout=60)
+        self.process.stdout.close()
+
+    def run(self, block: str) -> str:
+        self.process.stdin.write(f"{block}\necho BLOCK-DONE\n")
+        self.process.stdin.flush()
+        output = ""
+        for line in self.process.stdout:
+            if line == "BLOCK-DONE\n":
+                return output
+            output += line
+        raise RuntimeError(f"FAIL: the shell ended in a README block: {output[-600:]}")
 
 
 def get_json(container: str, *args: str) -> dict:
@@ -607,13 +639,19 @@ def run_proof(image: str) -> int:
 
                     require(write(), "cannot write before the helper is lost")
                     before_loss = mapping()
-                    run_shell(container, readme_commands("Delete a helper pod by hand", namespace=DRIVER_NS, helper_pod=helper))
+                    run_shell(container, "\n".join(readme_commands("Delete a helper pod by hand", namespace=DRIVER_NS, helper_pod=helper)))
                     wait_until("status.helperLost", lambda: record()["status"].get("helperLost") is True, timeout=60)
                     time.sleep(12)  # Two rounds of the controller.
                     events = [e for e in get_json(container, "-n", DRIVER_NS, "events", "--field-selector", f"involvedObject.uid={record()['metadata']['uid']}")["items"] if e["reason"] == "HelperPodLost"]
                     require(len(events) == 1 and helper in events[0]["message"], f"expected one HelperPodLost event, got {len(events)}")
                     require(helpers() == [], "a helper pod replaced the lost one")
                     require(record()["status"].get("stage") == "staged" and mapping() == before_loss and write(), "the driver touched the open volume")
+                    [release] = readme_commands("Release one volume after a restart of its node", namespace_of_the_driver=DRIVER_NS, namespace_of_the_claim=WORKLOAD_NS, name_of_the_claim=PVC_NAME)
+                    no_pod_check = "\n".join(ln for ln in release.splitlines() if not ln.startswith(("claims=", 'case " $claims "')))
+                    for script, reason in ((release, "a pod uses the claim"), (no_pod_check, "the volume is open")):
+                        refused = run_shell(container, script, check=False)
+                        require(refused.returncode != 0 and reason in refused.stdout, f"the release of a volume in use did not stop with {reason!r}: {refused.stdout[-300:]}")
+                    require(record()["status"].get("stage") == "staged" and not record()["status"].get("detaching"), "a refused release changed the record")
                     lost = "helper pod of this volume was lost"
                     apply_yaml(container, [restricted_pod("late", "cat /data/marker.txt")])
                     late_uid = get_json(container, "-n", WORKLOAD_NS, "pod", "late")["metadata"]["uid"]
@@ -625,12 +663,21 @@ def run_proof(image: str) -> int:
                     reader_uid = get_json(container, "-n", WORKLOAD_NS, "pod", "reader")["metadata"]["uid"]
                     wait_until("stage refusal", lambda: find_pod_event(container, reader_uid, "FailedMount", lost) is not None, timeout=120)
                     assert_pod_pending(get_json(container, "-n", WORKLOAD_NS, "pod", "reader"), "reader")
-                    run_shell(container, readme_commands("When the helper pod is lost", namespace=DRIVER_NS, volume_ID=cb_id))
+                    run_shell(container, "\n".join(readme_commands("When the helper pod is lost", namespace=DRIVER_NS, volume_ID=cb_id)))
                     wait_until("reader after loss Succeeded", lambda: get_json(container, "-n", WORKLOAD_NS, "pod", "reader").get("status", {}).get("phase") == "Succeeded", timeout=180)
                     require(k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "logs", "reader").stdout.strip() == marker, "marker mismatch after helper loss")
                     k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", "reader", "--wait=true", "--timeout=90s")
                     wait_detached(container, cb_id, outer_pv_name, backing_pv_name, node_pod)
                     print("ok   deleting the active helper pod was refused; after a confirmed deletion the record was marked with one event, no helper replaced it, the open volume kept its mapping and accepted a synced write, and new pods were refused until the mark was cleared; then the marker was read")
+
+                    # What a restarted node leaves behind: a record of an open volume, and no mapper.
+                    patch_record(container, cb_id, {"node": k8s_node, "stage": "staged", "path": "/var/lib/kubelet/gone", "detaching": True})
+                    run_shell(container, release)
+                    released = record()["status"]
+                    require(not released.get("stage") and not released.get("path") and released.get("detaching") is True, "the release did not clear the record")
+                    patch_record(container, cb_id, {"node": None, "detaching": None})
+                    wait_detached(container, cb_id, outer_pv_name, backing_pv_name, node_pod)
+                    print("ok   the README's release of one volume refused while a pod used the claim and while the mapper was open, and cleared the record of a volume that was not open")
 
                     # 5. Damaged LUKS2 header refused without reformatting (hashes before/after).
                     recovery_copy = work / "offline-recovery.img"
@@ -653,6 +700,15 @@ def run_proof(image: str) -> int:
                     # 7. A restored control plane: other fields than the API server would accept.
                     rollback = patch_record(container, cb_id, {"init": None, "fsInit": None}, check=False)
                     require(rollback.returncode != 0 and "cannot go back" in rollback.stdout, f"the API server accepted a rollback of status.init: {rollback.stdout[-300:]}")
+                    def disposal(claim: str) -> list[str]:
+                        blocks = readme_commands("Dispose of a volume", namespace_of_the_driver=DRIVER_NS, namespace_of_the_claim=WORKLOAD_NS, name_of_the_claim=claim)
+                        require(len(blocks) == 3, "the disposal does not have the three command blocks of steps 2, 4 and 6")
+                        return blocks
+
+                    def disposal_checks(claim: str) -> tuple[bool, str]:
+                        res = run_shell(container, disposal(claim)[0], check=False)
+                        return res.returncode == 0, res.stdout
+
                     rules = "/spec/versions/0/schema/openAPIV3Schema/properties/status/x-kubernetes-validations"
                     k3s_exec(container, "kubectl", "patch", "crd", f"cryptvolumes.{CB_DRIVER}", "--type=json", "-p", json.dumps([{"op": "remove", "path": rules}]))
                     for name, status, message in (
@@ -666,11 +722,16 @@ def run_proof(image: str) -> int:
                         assert_pod_pending(get_json(container, "-n", WORKLOAD_NS, "pod", name), name)
                         k3s_exec(container, "kubectl", "-n", WORKLOAD_NS, "delete", "pod", name, "--force", "--grace-period=0")
                         wait_detached(container, cb_id, outer_pv_name, backing_pv_name, node_pod)
+                        passed, output = disposal_checks(PVC_NAME)
+                        same_disk = status["handle"] == backing_handle
+                        require(passed == same_disk and (f"volume at the provider: {backing_handle}" in output) == same_disk, f"{name}: wrong result of the disposal checks: {output[-300:]}")
+                    passed, output = disposal_checks("no-such-claim")
+                    require(not passed and "volume at the provider" not in output, "the disposal checks passed without a claim")
                     after = get_json(container, "-n", DRIVER_NS, "cryptvolume", cb_id)["status"]
                     require(not after.get("init") and not after.get("fsInit"), "refusal changed status.init or status.fsInit")
                     require(hashlib.sha256(backing_file.read_bytes()).hexdigest() == before_full, "disk changed under a restored record")
                     apply_yaml(container, chart, namespace=DRIVER_NS)
-                    print("ok   the API server refused a rollback of status.init; with its rules removed, a record of another disk ('not the recorded backing volume') and one without init/fsInit ('backing device is not empty') were refused (full-file SHA-256 identical)")
+                    print("ok   the API server refused a rollback of status.init; with its rules removed, a record of another disk ('not the recorded backing volume') and one without init/fsInit ('backing device is not empty') were refused (full-file SHA-256 identical); the disposal checks stopped at the record of another disk and at a missing claim")
 
                     # 9. The driver deletes nothing. The README's disposal removes everything.
                     k3s_exec(container, "kubectl", "patch", "pv", outer_pv_name, "--type=merge", "-p", '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}')
@@ -687,19 +748,29 @@ def run_proof(image: str) -> int:
                     require(hashlib.sha256(backing_file.read_bytes()).hexdigest() == before_full, "disk changed after its claim was deleted")
                     print(f"ok   with Delete on the outer PV, deleting the claim left the outer PV {outer_phase} with VolumeFailedDelete, and backing PV, PVC, record and disk as they were (SHA-256 identical)")
 
-                    def disposal(claim: str) -> str:
-                        return readme_commands("Dispose of a volume", namespace_of_the_driver=DRIVER_NS, namespace_of_the_claim=WORKLOAD_NS, name_of_the_claim=claim)
+                    def dispose(blocks: list[str], volume: str, handle: str) -> None:
+                        """Steps 2 to 6 of the README, in its order and in one shell."""
+                        disk = backing_dir / handle
+                        with OperatorShell(container) as shell:
+                            output = shell.run(blocks[0])
+                            require(f"volume at the provider: {handle}\n" in output and not path_absent(disk), f"step 2 does not name the disk {handle}: {output[-300:]}")
+                            shell.run(blocks[1])
+                            wait_until("backing file absent (lstat)", lambda: path_absent(disk), timeout=30)
+                            require(get_json(container, "-n", DRIVER_NS, "cryptvolume", volume)["status"].get("handle") == handle, "the record was gone before step 6")
+                            shell.run(blocks[2])
 
                     # The claim is gone, so the README says to set the PV and to leave out its commands.
-                    lines = [ln for ln in disposal(PVC_NAME).splitlines() if '"$claim"' not in ln]
-                    run_shell(container, "\n".join([f"outer={shlex.quote(outer_pv_name)}", *lines]))
-                    wait_until("backing file absent (lstat)", lambda: path_absent(backing_file), timeout=30)
+                    blocks = ["\n".join(ln for ln in block.splitlines() if '"$claim"' not in ln and "$claim_uid" not in ln) for block in disposal(PVC_NAME)]
+                    dispose([f"outer={shlex.quote(outer_pv_name)}\n{blocks[0]}", *blocks[1:]], cb_id, backing_handle)
                     apply_yaml(container, [claim_doc("tre-proof-dispose")])
                     wait_until("second PVC Bound", lambda: get_json(container, "-n", WORKLOAD_NS, "pvc", "tre-proof-dispose").get("status", {}).get("phase") == "Bound", timeout=180)
-                    require(get_json(container, "pv", get_json(container, "-n", WORKLOAD_NS, "pvc", "tre-proof-dispose")["spec"]["volumeName"])["spec"]["persistentVolumeReclaimPolicy"] == "Retain", "the chart's default class does not retain")
-                    run_shell(container, disposal("tre-proof-dispose"))
+                    second_pv = get_json(container, "pv", get_json(container, "-n", WORKLOAD_NS, "pvc", "tre-proof-dispose")["spec"]["volumeName"])["spec"]
+                    require(second_pv["persistentVolumeReclaimPolicy"] == "Retain", "the chart's default class does not retain")
+                    second_id = second_pv["csi"]["volumeHandle"]
+                    second_backing = get_json(container, "pv", get_json(container, "-n", DRIVER_NS, "pvc", second_id)["spec"]["volumeName"])["spec"]
+                    dispose(disposal("tre-proof-dispose"), second_id, second_backing["csi"]["volumeHandle"])
                     require(get_json(container, "pv")["items"] == [] and get_json(container, "-n", DRIVER_NS, "cryptvolumes,pvc")["items"] == [], "the disposal left something behind")
-                    print("ok   the disposal of the README removed outer PV, backing PVC, backing PV, backing file and record, with and without an existing claim")
+                    print("ok   the disposal of the README removed outer PV, backing PVC, backing PV, backing file and, only after the file was gone, the record, with and without an existing claim")
                 except BaseException as err:
                     main_err = err
             finally:
