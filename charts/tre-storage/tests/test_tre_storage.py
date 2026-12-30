@@ -215,6 +215,24 @@ class ChartTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"cryptbridge-csi.{part.split('/')[0]} must stay", result.stderr)
 
+    def test_the_values_file_cannot_write_yaml(self):
+        """The driver's chart writes some texts without quotes, so a second line would be YAML of its own."""
+        container = "IfNotPresent\n        - name: extra\n          image: example.org/extra:v1"
+        cases = {"image/pullPolicy": container, "helper/cpu": "100m\n            - --namespace=PLAINTEXT",
+                 "controller/resources/limits": {"memory": "1Gi\rPLAINTEXT"}, "tolerations": [{"key": "a"}, {"key": "PLAINTEXT\u2028b"}],
+                 "nodeSelector": {"PLAINTEXT\nb": "c"}, "more": {"deep": [[{"er": "PLAINTEXT\x85"}]]}}
+        for path, value in cases.items():
+            with self.subTest(path):
+                result = storage(**{f"cryptbridge-csi/{path}": value})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"cryptbridge-csi.{path.split('/')[0]}", result.stderr)
+                self.assertIn("must have no line break or other control character", result.stderr)
+                self.assertNotIn("PLAINTEXT", result.stderr)
+        for policy in ("", None, "always", "Always # x", True):
+            with self.subTest(policy=policy):
+                self.assertIn("image.pullPolicy must be", storage(**{"cryptbridge-csi/image/pullPolicy": policy}).stderr)
+        manifests(storage(**{"cryptbridge-csi/image/pullPolicy": "Always"}))
+
     def test_the_defaults_do_not_render(self):
         self.assertIn("must be", helm("tre-storage", namespace=DRIVER_NS).stderr)
 
@@ -272,6 +290,14 @@ class PlatformTest(unittest.TestCase):
         # Without tre, whose template has the same check.
         for path in ("clusters/*", "clusters/?", "clusters/[a]", "clusters/{a,b}", "../other", "clusters/../other", "clusters/..", "$x", "a,b", "!a", "a\\b"):
             self.refused({"tre": {"enabled": False}, "configRepo": {"clusterPath": path}}, "clusterPath must name one directory")
+        for path in ("clusters/PLAINTEXT\n    - other", "clusters/<no value>PLAINTEXT", "clusters/PLAINTEXT\u2028"):
+            self.refused({"tre": {"enabled": False}, "configRepo": {"clusterPath": path}}, "configRepo.clusterPath has")
+
+    def test_the_path_of_the_key_file_arrives_as_it_is(self):
+        for path in ("clusters/a #foo", "clusters/a: b", "clusters/'a\""):
+            with self.subTest(path):
+                app = application(manifests(helm("apps", {"tre": {"enabled": False}, "configRepo": {"clusterPath": path}}, [*CLUSTER, *OVERLAYS])))
+                self.assertEqual(spec_source(app)["helm"]["valueFiles"], [f"$config/{path}/secrets/tre-storage.yaml"])
 
     def test_only_the_platform_project_may_deploy_it(self):
         projects = {m["metadata"]["name"]: m["spec"] for m in manifests(helm("argo", {"projects": {

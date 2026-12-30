@@ -4,7 +4,7 @@
 #
 # This only installs the driver. The TRE keeps its volumes until `tre.storageClassName` is
 # tre-luks. That is a later step of its own, which destroys the old volumes. See the
-# runbook in docs/tre-volume-encryption.md.
+# procedure in docs/tre-volume-encryption.md.
 
 treStorage:
   enabled: true

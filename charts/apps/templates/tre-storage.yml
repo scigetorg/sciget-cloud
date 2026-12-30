@@ -1,26 +1,18 @@
-{{- define "TreStorageExtra" }}
-sources:
-- repoURL: {{ .configUrl }}
-  targetRevision: {{ .configRev }}
-  ref: config
-- repoURL: {{ .platform.url }}
-  targetRevision: {{ .platform.branch }}
-  path: charts/tre-storage
-  helm:
-    valueFiles:
-    - $config/{{ .clusterPath }}/secrets/tre-storage.yaml
-    values: |
-      volumeType: {{ .cfg.volumeType | toJson }}
-      availabilityZone: {{ .cfg.availabilityZone | toJson }}
-      cryptbridge-csi:
-        node:
-          maxVolumes: {{ int .cfg.maxVolumesPerNode }}
-{{- end }}
+{{- /* All of it is JSON, as in tre.yml, so that no text can become YAML of its own. */ -}}
+{{- define "TreStorageExtra" -}}
+{{- $values := dict "volumeType" .cfg.volumeType "availabilityZone" .cfg.availabilityZone "cryptbridge-csi" (dict "node" (dict "maxVolumes" (int .cfg.maxVolumesPerNode))) -}}
+{{- $helm := dict "values" (include "TreJson" $values) "valueFiles" (list (printf "$config/%s/secrets/tre-storage.yaml" .clusterPath)) -}}
+{{- $config := dict "repoURL" .configUrl "targetRevision" .configRev "ref" "config" -}}
+{{- $chart := dict "repoURL" .platform.url "targetRevision" .platform.branch "path" "charts/tre-storage" "helm" $helm -}}
+sources: {{ include "TreJson" (list $config $chart) }}
+{{- end -}}
 {{- with .Values.treStorage }}
 {{- /* TreCheckTypes and TreCheckText are in tre.yml. No message has a value: it may be a key in the wrong file. */ -}}
 {{- include "TreCheckTypes" (dict "values" $.Values "types" (dict
   "treStorage" "map" "treStorage.enabled" "bool" "treStorage.volumeType" "string" "treStorage.availabilityZone" "string"
-  "configRepo" "map" "configRepo.clusterPath" "string" "appProjects" "map" "appProjects.platform" "string")) -}}
+  "repo" "map" "repo.url" "string" "repo.branch" "string" "platform" "map" "platform.repo" "string" "platform.revision" "string"
+  "configRepo" "map" "configRepo.url" "string" "configRepo.revision" "string" "configRepo.clusterPath" "string"
+  "appProjects" "map" "appProjects.platform" "string")) -}}
 {{- if .enabled }}
 {{- if omit . "enabled" "volumeType" "availabilityZone" "maxVolumesPerNode" -}}
 {{- fail "treStorage: only enabled, volumeType, availabilityZone and maxVolumesPerNode belong here. The keys of the volumes belong in secrets/tre-storage.yaml" -}}
@@ -35,10 +27,13 @@ sources:
 {{- if not (and (has (kindOf .maxVolumesPerNode) (list "float64" "int" "int64")) (regexMatch "^[1-9][0-9]{0,2}$" (toString .maxVolumesPerNode))) -}}
 {{- fail "treStorage.maxVolumesPerNode must be a whole number from 1 to 999, without quotes" -}}
 {{- end -}}
+{{- range $name := list "repo" "platform" "configRepo" "appProjects" -}}
+{{- include "TreCheckText" (dict "path" $name "value" (index $.Values $name)) -}}
+{{- end -}}
 {{- /* As in tre.yml. A glob could read the keys of another cluster. */ -}}
 {{- $clusterPath := include "clusterPath" $ -}}
 {{- if regexMatch `[*?\[\]{}$,!\\]|(^|/)[.][.](/|$)` $clusterPath -}}
-{{- fail (printf "treStorage: configRepo.clusterPath must name one directory, without any of * ? [ ] { } $ , ! \\ and without .. (got %q)" $clusterPath) -}}
+{{- fail "treStorage: configRepo.clusterPath must name one directory, without any of * ? [ ] { } $ , ! \\ and without .." -}}
 {{- end -}}
 {{- /* The driver may write every PersistentVolume, so it is never in the project of the workloads. */ -}}
 {{- $projects := default dict $.Values.appProjects -}}

@@ -28,12 +28,31 @@ otherwise move the keys into another namespace, or drop the protection of the cl
   | toJson -}}
 {{- end -}}
 
+{{/* The driver's chart writes some texts without quotes. A line break in one would add YAML
+of its own, such as another container. YAML also breaks lines at U+0085, U+2028 and U+2029. */}}
+{{- define "tre-storage.oneLine" -}}
+{{- $path := .path -}}
+{{- if kindIs "map" .value -}}
+{{- range $key, $item := .value -}}
+{{- include "tre-storage.oneLine" (dict "path" (printf "a key of %s" $path) "value" $key) -}}
+{{- include "tre-storage.oneLine" (dict "path" (printf "%s.%s" $path $key) "value" $item) -}}
+{{- end -}}
+{{- else if kindIs "slice" .value -}}
+{{- range $item := .value -}}
+{{- include "tre-storage.oneLine" (dict "path" $path "value" $item) -}}
+{{- end -}}
+{{- else if and (kindIs "string" .value) (regexMatch `[\x00-\x1f\x7f-\x9f\x{2028}\x{2029}]` .value) -}}
+{{- fail (printf "charts/tre-storage: %s must have no line break or other control character" $path) -}}
+{{- end -}}
+{{- end -}}
+
 {{/* No message has a key in it. */}}
 {{- define "tre-storage.guards" -}}
 {{- if .Values.sops -}}
 {{- fail "SOPS-encrypted values file was not decrypted by helm-secrets before rendering charts/tre-storage!" -}}
 {{- end -}}
 {{- $driver := index .Values "cryptbridge-csi" -}}
+{{- include "tre-storage.oneLine" (dict "path" "cryptbridge-csi" "value" $driver) -}}
 {{- range $name, $value := include "tre-storage.fixed" . | fromJson -}}
 {{- if ne (toJson $value) (toJson (index $driver $name)) -}}
 {{- fail (printf "charts/tre-storage: cryptbridge-csi.%s must stay as charts/tre-storage/values.yaml has it" $name) -}}
@@ -47,6 +66,9 @@ otherwise move the keys into another namespace, or drop the protection of the cl
 {{- if not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[a-f0-9]{64}$" $image) -}}
 {{- fail (printf "charts/tre-storage: cryptbridge-csi.%s must be pinned by its sha256:<64-hex> digest" $name) -}}
 {{- end -}}
+{{- end -}}
+{{- if not (has $driver.image.pullPolicy (list "Always" "IfNotPresent" "Never")) -}}
+{{- fail "charts/tre-storage: cryptbridge-csi.image.pullPolicy must be Always, IfNotPresent or Never" -}}
 {{- end -}}
 {{- if not (regexMatch "^[1-9][0-9]{0,2}$" (toString $driver.node.maxVolumes)) -}}
 {{- fail "charts/tre-storage: cryptbridge-csi.node.maxVolumes must be set to a whole number from 1 to 999" -}}
