@@ -37,7 +37,7 @@ jobs:
           restore-keys: |
             ci-deps-${{ runner.os }}-
       - name: Install Python test dependencies
-        run: python3 -m pip install pyyaml pytest pytest-asyncio kubernetes-asyncio aiohttp==3.14.5 tornado jinja2 jupyterhub==5.5.5
+        run: python3 -m pip install pyyaml pytest pytest-asyncio kubernetes-asyncio aiohttp==3.14.5 tornado jinja2 jupyterhub==5.5.5 oauthenticator==17.4.0
       - name: Build Helm chart dependencies from Chart.lock
         run: |
           helm repo add --force-update argo https://argoproj.github.io/argo-helm
@@ -67,6 +67,7 @@ jobs:
         run: |
           python3 -m pytest \
             charts/jupyter/tests \
+            charts/monitoring/tests \
             charts/mounts/tests \
             charts/security/tests \
             charts/webknossos/tests \

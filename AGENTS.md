@@ -66,6 +66,7 @@ helm dep up charts/tre
 helm dep up charts/tre-storage
 
 python3 -m unittest discover -s charts/jupyter/tests -p 'test_*.py'
+python3 -m unittest discover -s charts/monitoring/tests -p 'test_*.py'
 python3 -m unittest discover -s charts/mounts/tests -p 'test_*.py'
 python3 -m unittest discover -s charts/security/tests -p 'test_*.py'
 python3 -m unittest discover -s charts/webknossos/tests -p 'test_*.py'

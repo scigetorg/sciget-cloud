@@ -53,6 +53,10 @@ kube-prometheus-stack:
     ingress:
       enabled: true
       path: /grafana
+    # Helm replaces lists on override: downstream values overriding
+    # extraConfigmapMounts must retain this grafana-home-dashboard entry,
+    # otherwise default_home_dashboard_path points at a missing file and
+    # Grafana 12.4.3 returns HTTP 500 for /api/dashboards/home.
     extraConfigmapMounts:
       - name: grafana-home-dashboard
         mountPath: /etc/grafana/home
