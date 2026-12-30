@@ -336,12 +336,40 @@ func TestReadOnlyNeverFormats(t *testing.T) {
 	}
 }
 
-func TestDamagedFilesystemIsNotMounted(t *testing.T) {
-	k := newDisk(t, "crypto_LUKS", "ext4", "ext4")
-	k.set("ready", "ready")
-	k.tool("fsck", "exit 4")
-	if err := k.stage(); err == nil || len(k.fake.MountPoints) != 0 {
-		t.Fatalf("mounted a filesystem that fsck cannot repair: %v", err)
+// The exit code of fsck is a bit mask.
+func TestOnlyCheckedFilesystemIsMounted(t *testing.T) {
+	cases := []struct {
+		name, script string
+		want         codes.Code
+	}{
+		{"clean", "exit 0", codes.OK},
+		{"repaired", "exit 1", codes.OK},
+		{"repaired, reboot advised", "exit 3", codes.OK},
+		{"errors left", "exit 4", codes.FailedPrecondition},
+		{"some repaired, errors left", "exit 5", codes.FailedPrecondition},
+		{"errors left, check failed", "exit 12", codes.FailedPrecondition},
+		{"check failed", "exit 8", codes.Unknown},
+		{"usage", "exit 16", codes.Unknown},
+		{"killed", "kill -9 $$", codes.Unknown},
+		{"cannot start", "", codes.Unknown},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			k := newDisk(t, "crypto_LUKS", "ext4", "ext4")
+			k.set("ready", "ready")
+			k.tool("fsck", tc.script)
+			if tc.script == "" {
+				if err := os.WriteFile(filepath.Join(k.dir, "fsck"), []byte("#!/no/such/shell\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := k.stage(); status.Code(err) != tc.want {
+				t.Fatalf("fsck: %v; want %v", err, tc.want)
+			}
+			if mounted := len(k.fake.MountPoints) == 1; mounted != (tc.want == codes.OK) {
+				t.Fatalf("mounts: %v", k.fake.MountPoints)
+			}
+		})
 	}
 }
 

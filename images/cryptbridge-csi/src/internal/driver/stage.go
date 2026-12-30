@@ -7,6 +7,7 @@ package driver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -214,14 +215,26 @@ func (d *Driver) startFS(vol *Volume, first *firstUse, readonly bool) error {
 	return first.mkfs(d.mount.Exec)
 }
 
-// repairFS runs the check that FormatAndMount ran before it mounted a filesystem.
+// repairFS runs the check that FormatAndMount ran before it mounted a filesystem, but
+// accepts only a clean or repaired one. The exit code of fsck is a bit mask: 1 and 2
+// stand for repaired, 4 for errors left, higher bits for a check that did not work.
 func (d *Driver) repairFS(vol *Volume) error {
 	err := d.mount.Exec.Command("fsck", "-a", mapper(vol.Name)).Run()
+	if err == nil {
+		return nil
+	}
+	code := -1
 	var exit utilexec.ExitError
-	if errors.As(err, &exit) && exit.ExitStatus() == 4 {
+	if errors.As(err, &exit) {
+		code = exit.ExitStatus()
+	}
+	if code&^3 == 0 {
+		return nil
+	}
+	if code > 0 && code&4 != 0 {
 		return status.Error(codes.FailedPrecondition, "filesystem has errors that fsck cannot repair")
 	}
-	return nil
+	return fmt.Errorf("cannot check the filesystem: fsck failed: %w", err)
 }
 
 // unstage is called with the node's per-volume lock held.
