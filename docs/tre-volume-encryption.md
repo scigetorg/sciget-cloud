@@ -658,13 +658,13 @@ for each check what was shown and what was not.
 
 | Check of the trial | Shown | Not shown |
 |---|---|---|
-| 1, nodes and capacity | all 6 nodes are `amd64`. Volumes were mounted on each of the 3 workers, and formatted on 2 of them | `dm_crypt` and mount propagation on the 3 control-plane nodes, the budget of attachments and of the helpers' resources, and more volumes than the limit on one node |
+| 1, nodes and capacity | all 6 nodes are `amd64`. Volumes were mounted on each of the 3 workers, and formatted on 2 of them | `dm_crypt`, mount propagation and Cinder block support on the 3 control-plane nodes, the budget of attachments and of the helpers' resources, and more volumes than the limit on one node |
 | 2, drains | the eviction of a helper pod whose volume was in use was refused by its PodDisruptionBudget. After the workload was gone, the helper pod, the budget and both attachments were gone within 20 seconds | a cordon and a drain of a node, and what the autoscaler does |
 | 3, encryption | `LUKS2`, `aes-xts-plain64`, 512 bits. The `serial` of the disk was the first 20 characters of the Cinder ID in the record. A second pod mounted read-only, and `flock` held across the two pods | |
 | 4, raw media | a marker written 2001 times was 2001 times in the mapping and not once on the attached Cinder disk, read on the node | the same on a detached volume and on a snapshot |
 | 5, offline recovery | | all of it |
-| 6, expansion | online, from 2 to 4 GiB: after 20 seconds the record and the mapping had 4 GiB, the file system 3.9 GiB with its data, the backing claim 4112 MiB and the Cinder disk 5 GiB | offline, over quota, concurrent writes, an interruption |
-| 7, faults | a restart of the node plugin and of the controller under a mounted volume: the data stayed readable and writable. The volume then moved to another node in 18 seconds, with its data and without a new format. 3 GiB written, read again after a remount with the same checksum | every refusal of an unsafe state, and a restart during the read of the empty disk |
+| 6, expansion | online, from 2 to 4 GiB: after 20 seconds the record and the mapping had 4 GiB, the file system 3.9 GiB with its data, the backing claim 4112 MiB and the Cinder disk 5 GiB | offline, over quota, concurrent writes, an interruption. Nobody watched the rescan on the node by itself: the size of the mapping is the only sign of it |
+| 7, faults | a restart of the node plugin and of the controller under a mounted volume: the data stayed readable and writable. The volume then moved to another node in 18 seconds, with its data and without a new format. 3 GiB written, read again after a remount with the same checksum | all other cases of check 7: every refusal of an unsafe state, an intact disk whose record has lost its two fields, a restart during the read of the empty disk, and two pods that share the first use |
 | 8, loss of a node | | all of it |
 | 9, access | the three dry runs of step 6 of "Enable the driver" as written. A pod in `tre-storage-keys` was refused | |
 | 10, disposal | with `Retain` on the outer PV: deleting the claim left it `Released` and the Cinder disk `available`. The README's steps then removed both trial disks, once with the claim and once in the form for a claim that is gone. Cinder no longer listed them | `Delete` on the outer PV. Only the proof in k3s has it |
@@ -836,8 +836,9 @@ the TRE's own volumes and nothing else.
      testers, name by name, and check that the class is there. This sync opens the hub again.
    - Sync `tre`. It makes the volumes of the hub and of the TRE database, and starts both.
    - **The first mount of each volume takes long**, because the driver reads the whole empty
-     disk before it formats it. On the test cluster that took about 80 seconds for 20 GiB and
-     4.5 minutes for 80 GiB.
+     disk before it formats it. On the test cluster, a 20 GiB volume took about 80 seconds
+     from its attachment to a running pod, and the first backup Job, which mounts the
+     80 GiB volume for the first time, took 4.5 minutes in all.
      If that is longer than one attempt of the kubelet, the pod shows `FailedMount` with
      `DeadlineExceeded` meanwhile. Do not restart the node
      plugin, and do not expand a volume before its first mount is done.
