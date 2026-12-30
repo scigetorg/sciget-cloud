@@ -28,55 +28,114 @@ before you run it. CI runs it on every pull request.
 
 ## When a volume is formatted
 
-The driver runs `luksFormat` and `mkfs` once each, on the first use of a volume.
-Both need all of the following. Otherwise the volume stays unmounted and the pod
-reports `FailedMount`.
+The driver formats a volume once, in the stage call of its first use. All of it is
+in `src/internal/driver/format.go`. A unit test fails if another file formats.
 
-- `blkid` finds no signature.
-- The backing device reads as zeros. `luksFormat` needs the first 32 MiB: the
-  16 MiB LUKS area and the first 16 MiB of ciphertext. `mkfs` needs those 16 MiB
-  of ciphertext. A byte that is not zero, or that cannot be read, refuses.
-- This call itself changed `status.init` or `status.fsInit` of the `CryptVolume`
-  from empty to `started`, and the API server confirmed it.
-- For `mkfs`, the mount is not read-only.
+`luksFormat` runs only if all of these hold in the same call:
 
-An existing filesystem is only checked with `fsck -a` and mounted.
+1. `blkid` finds no signature on the backing device, and `status.init` and
+   `status.fsInit` of the `CryptVolume` are empty.
+2. The staging request is read-write.
+3. The passphrase has at least 32 characters, not counting whitespace around it,
+   and at least 8 different ones.
+4. **Every byte of the whole backing device was read and is zero**, and the device
+   is not smaller than its record says. A short read or a read error refuses.
+5. This call changed the empty status fields to `started`, and the API server
+   confirmed it.
 
-The check of the disk is there because the record can be wrong. A restored
-control plane can bring back a record with empty fields for a disk that holds
-data. We chose it over a quarantine flag or a cluster generation number, because
-those live in the same control plane and can be restored or forgotten with it.
+`mkfs` runs only in a call whose own `luksFormat` just created the LUKS volume. The
+volume has a new key then, so nothing older can be read through it. The driver never
+runs `mkfs` behind a LUKS header that already existed.
 
-`luksFormat` also refuses a weak `passphrase`: one with fewer than 32 characters
-without surrounding whitespace, or with fewer than 8 different characters. 32
-characters hold 128 bits if they are random hex. The driver cannot measure
+So a format destroys nothing, because the disk holds nothing. The rule does not
+depend on the record: a restored control plane can bring back a record with empty
+fields for a disk with data. A flag or a generation number would live in the same
+control plane and could be restored with it. Checking only a part of the disk is not
+enough, since data can follow any range that reads as zeros.
+
+If the filesystem exists, the driver only checks it with `fsck -a` and mounts it. It
+mounts a filesystem that is clean or repaired, and refuses it if errors are left or
+the check did not work.
+
+32 characters hold 128 bits if they are random hex. The driver cannot measure
 randomness, so generate the key, for example with `openssl rand -base64 32`.
 Unlocking an existing volume never checks the strength.
 
-### What the check does not catch
+### What this costs
 
-- Data on a disk whose first 32 MiB are all zeros, for example after somebody
-  wiped the start of the disk, or if the storage backend wrongly returns zeros.
-  The record must also be empty for this to end in a format.
-- A volume used as a raw block device, once it has its LUKS header. What a
-  pod does to such a volume is up to the pod.
-- An older image of the same volume with a valid header and filesystem. The
-  driver mounts it. LUKS2 does not detect a rollback.
-- A swapped volume that is really empty. The driver formats it. Patch 4 is about
-  the identity of the backing volume.
+- The first mount reads the whole volume. At 200 MiB/s, 20 GiB take about 2 minutes
+  and 80 GiB about 7. Later mounts do not read it.
+- Kubernetes waits about 2 minutes for one attempt. Until the driver is done, the pod
+  shows `FailedMount` with `DeadlineExceeded`. The driver continues, and the next
+  attempt finds the volume mounted. If the pod is deleted meanwhile, for example by
+  the start timeout of JupyterHub, the driver also continues, and the next pod mounts
+  the volume without the long read. A restart of the node plugin starts the read again.
+- An interrupted first format is not resumed. See below.
 
-### If a new volume is refused
+### Notes for operators
 
-The storage backend must hand out volumes that read as zeros. A backend that
-returns old blocks, such as thick LVM, makes every first use fail with `backing
-device is not empty`. An interrupted first format also stays refused, with
-`initialization is incomplete`.
+- A full `fsck` of a large ext4 volume can also take longer than one attempt. It
+  shows the same events and resolves in the same way. Do not restart the node plugin
+  meanwhile, because that stops the repair.
+- `fsck.xfs -a` does nothing. XFS replays its log at the mount, and `xfs_repair` is a
+  manual step.
+- Keep discards off for the mapping: no `--allow-discards`, also not as a persistent
+  flag. With discards, ciphertext can turn into zeros, and zeros are what the driver
+  takes as proof that a disk is empty.
 
-The driver has no override. First prove that the volume holds no data: compare
-its ID with the inventory and the backups, not with the `CryptVolume`. Then
-delete the claim and create a new one. If the backend never returns zeros,
-overwrite the first 32 MiB of the backing volume with zeros instead. **This
-destroys the LUKS header, and with it all data on the volume.**
+### What the rule does not catch
+
+- A storage backend that wrongly returns zeros for data. The record must also be
+  empty for this to end in a format.
+- Another writer on the backing volume during the check or the format. Patches 3 to 5
+  are about who can reach it.
+- An older image of the same volume with a valid header and filesystem. The driver
+  mounts it. LUKS2 does not detect a rollback.
+- A swapped volume that is really empty. The driver formats it. Patch 4 is about the
+  identity of the backing volume.
+- What a pod does to a volume that it uses as a raw block device.
+
+## If a volume is refused
+
+The driver has no override. **The same messages protect a volume with data after
+damage or a restore, so first find out which volume it is.** Compare the ID of the
+backing volume with the inventory and the backups, not with the `CryptVolume`. If it
+may hold data, change nothing and recover it from a copy. The rest of this section is
+only for a volume that is proven to hold nothing.
+
+| Message | Meaning for an empty volume | What to do |
+| --- | --- | --- |
+| `backing device is not empty` | The storage backend handed out old blocks. Every new volume will fail. | Set the backend to hand out zeros, then discard the volume. |
+| `LUKS initialization is incomplete` or `no filesystem found on an initialized volume` | The first format was interrupted. | Discard the volume. Overwriting it does not help, because the record stays. |
+
+A backend hands out zeros if it is thinly provisioned, or if it clears whole volumes
+when they are deleted. For Cinder on thick LVM that is `volume_clear = zero` with
+`volume_clear_size = 0`.
+
+### Discard a volume and start again
+
+1. Stop the workload, so that the kubelet stops trying to mount the volume.
+2. Wait until it is detached: `status.node` and `status.stage` of the `CryptVolume`
+   are empty, and no `VolumeAttachment` names the outer or the backing PV.
+3. Write down the names. `spec.csi.volumeHandle` of the outer PV is the name of the
+   `CryptVolume`, its `status.pv` is the backing PV, and `spec.csi.volumeHandle` of
+   that PV is the volume at the storage provider. Compare that ID with the inventory
+   again.
+4. Delete the claim. With the reclaim policy `Delete` this removes everything. With
+   `Retain`, the outer PV, the `CryptVolume`, the backing claim, the backing PV and
+   the provider's volume all stay. To remove them, set
+   `persistentVolumeReclaimPolicy: Delete` on the backing PV first and then on the
+   outer PV.
+5. Confirm with the provider that the volume is gone. Create the claim again and
+   start the workload.
+
+### Last resort: overwrite the volume
+
+Use this only for `backing device is not empty`, if the backend cannot be fixed and
+the volume is proven to hold nothing. Do steps 1 to 3 above. Then attach the backing
+volume to a host where nothing else uses it, overwrite **all** of it with zeros,
+detach it, and start the workload. **This destroys the LUKS header, and with it all
+data on the volume.**
 
 ## Change the source
 
