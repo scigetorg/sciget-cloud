@@ -1631,6 +1631,31 @@ class EtlAssetsPublisherExecutionTests(unittest.TestCase):
         self.assertEqual({p.name: p.read_bytes() for p in sorted(pq_dir.iterdir())}, pq_before)
         self.assertEqual(pq_dir.stat().st_ino, inode_before)
 
+    def test_inaccessible_target_dir_0600_fails_closed_without_mutating_prior_generation(self) -> None:
+        work = Path(tempfile.mkdtemp(dir=self.base))
+        vocab_dir = self._make_vocab_dir(work / "vocab")
+        target_dir = work / "etl-source"
+        pq_dir = target_dir / "vocab-parquet"
+
+        res1 = self._run_builder(vocab_dir, target_dir, work, gen="gen1")
+        self.assertEqual(res1.returncode, 0, res1.stdout + "\n" + res1.stderr)
+        db_before = (target_dir / "vocab.duckdb").read_bytes()
+        pq_before = {p.name: p.read_bytes() for p in sorted(pq_dir.iterdir())}
+        inode_before = pq_dir.stat().st_ino
+
+        # Remove search (+x) bit on target_dir (mode 0600) so child existence probes would return FALSE.
+        target_dir.chmod(0o600)
+        try:
+            res2 = self._run_builder(vocab_dir, target_dir, work, gen="gen2")
+        finally:
+            target_dir.chmod(0o755)
+
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn("not readable/writable/searchable", res2.stderr)
+        self.assertEqual((target_dir / "vocab.duckdb").read_bytes(), db_before)
+        self.assertEqual({p.name: p.read_bytes() for p in sorted(pq_dir.iterdir())}, pq_before)
+        self.assertEqual(pq_dir.stat().st_ino, inode_before)
+
     def test_chmod_failure_and_failed_new_dir_rollback_preserve_backup(self) -> None:
         # (a) Failed Sys.chmod() must raise an error.
         work_a = Path(tempfile.mkdtemp(dir=self.base))
