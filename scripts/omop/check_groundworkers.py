@@ -4,18 +4,23 @@
 Run it as the session user in an OMOP desktop terminal that opted in to the pilot:
 
     python3 -I scripts/omop/check_groundworkers.py
+    python3 -I scripts/omop/check_groundworkers.py --vocab-mode full --min-concepts 100000
 
 It starts /opt/omop-agents/bin/omop-groundworkers-mcp and makes these requests:
 
   1. initialize
   2. tools/list: concept_get must be offered, and every tool must be read-only
-  3. system_vocabulary_catalogue: must report the 445-concept starter vocabulary
-  4. concept_get(1112807): must return the starter set's Aspirin row
-  5. concept_get(32020): must return NOT_FOUND, because the starter set lacks it
+  3. system_vocabulary_catalogue:
+     - starter (default): must report the 445-concept starter vocabulary
+     - full: must report at least the operator-supplied --min-concepts (> 445)
+  4. concept_get(1112807): must return RxNorm Aspirin
+  5. absent concept lookup:
+     - starter (default): concept_get(32020) must return NOT_FOUND
+     - full: concept_get(999999999) must return NOT_FOUND
 
-The launcher, tools and arguments are constants. No option changes them. The
-server configuration must have the shape charts/omop agentAssetsJob publishes,
-so no model, provider or plugin can be configured.
+The launcher, tools and arguments are constants. No option changes the launcher
+or target database. The server configuration must have the shape charts/omop
+agentAssetsJob publishes, so no model, provider or plugin can be configured.
 
 Server text, stderr, configuration values and environment values are never
 printed. Failures use fixed messages. The check opens no network connection and
@@ -23,12 +28,13 @@ reads no credential itself. Groundworkers connects to the CDM database with the
 session's PGPASSFILE.
 
 Exit status: 0 passed, 1 check failed, 2 prerequisite missing (nothing checked).
-See docs/omop-groundworkers-pilot.md.
+See docs/omop-groundworkers-pilot.md and docs/omop-athena-upgrade.md.
 """
 
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import json
 import os
@@ -40,7 +46,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, BinaryIO, Mapping, Sequence
+from typing import Any, BinaryIO, Iterator, Mapping, Sequence
 
 LAUNCHER = "/opt/omop-agents/bin/omop-groundworkers-mcp"
 GROUNDWORKERS_VERSION = "0.19.1"
@@ -50,6 +56,8 @@ PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", PROTOCOL_VERSION, "20
 CATALOGUE_TOOL = "system_vocabulary_catalogue"
 LOOKUP_TOOL = "concept_get"
 STARTER_CONCEPTS = 445
+FULL_VOCAB_MIN_CONCEPTS = 10_000
+VOCAB_MODES = ("starter", "full")
 # Eunomia GiBleed 5.5 row, as concept_get serialises it.
 STARTER_CONCEPT = {
     "concept_id": 1112807,
@@ -62,6 +70,8 @@ STARTER_CONCEPT = {
 }
 # "EHR" condition type: used by the GiBleed events but absent from its vocabulary.
 ABSENT_CONCEPT_ID = 32020
+# Guaranteed absent OMOP concept_id across both starter and full Athena vocabularies.
+FULL_ABSENT_CONCEPT_ID = 999999999
 
 DEFAULT_TIMEOUT = 180
 MAX_TIMEOUT = 600
@@ -221,13 +231,15 @@ class Session:
 
     process: subprocess.Popen[bytes]
     deadline: float
-    _inbox: queue.Queue = field(default_factory=lambda: queue.Queue(maxsize=MAX_MESSAGES))
+    max_messages: int = MAX_MESSAGES
+    _inbox: queue.Queue = field(init=False)
     _stderr: bytearray = field(default_factory=bytearray)
     _threads: list[threading.Thread] = field(default_factory=list)
     _next_id: int = 0
     _messages: int = 0
 
     def __post_init__(self) -> None:
+        self._inbox = queue.Queue(maxsize=self.max_messages)
         for target, stream in (
             (self._read_stdout, self.process.stdout),
             (self._read_stderr, self.process.stderr),
@@ -307,7 +319,7 @@ class Session:
 
     def _receive(self, method: str) -> dict[str, Any]:
         self._messages += 1
-        if self._messages > MAX_MESSAGES:
+        if self._messages > self.max_messages:
             raise CheckFailed("The server sent more messages than this check allows.")
         try:
             item = self._inbox.get(timeout=max(0.0, self.deadline - time.monotonic()))
@@ -363,14 +375,46 @@ class Session:
                 stream.close()
 
 
-# --- Checks -----------------------------------------------------------------
+# --- Reusable MCP helpers & checks ------------------------------------------
 
 
-def _initialize(session: Session) -> str:
+@contextmanager
+def open_session(
+    env: Mapping[str, str],
+    timeout: float,
+    *,
+    launcher: Sequence[str] = (LAUNCHER,),
+    max_messages: int = MAX_MESSAGES,
+) -> Iterator[Session]:
+    """Validate prerequisites, start the bounded stdio MCP server, and always close it."""
+    check_prerequisites(env, launcher)
+    try:
+        process = subprocess.Popen(
+            list(launcher),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=server_env(env),
+            cwd="/",
+            start_new_session=True,
+        )
+    except OSError:
+        raise Prerequisite("The launcher could not be started.") from None
+
+    session = Session(process, time.monotonic() + timeout, max_messages=max_messages)
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+def initialize_session(
+    session: Session, *, client_name: str = "omop-groundworkers-check", client_version: str = "1"
+) -> str:
     result = session.request("initialize", {
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": {},
-        "clientInfo": {"name": "omop-groundworkers-check", "version": "1"},
+        "clientInfo": {"name": client_name, "version": client_version},
     })
     if result.get("protocolVersion") not in PROTOCOL_VERSIONS:
         raise CheckFailed("The server chose an unsupported MCP protocol version.")
@@ -383,7 +427,8 @@ def _initialize(session: Session) -> str:
     return f"groundworkers, MCP {result['protocolVersion']}"
 
 
-def _list_tools(session: Session) -> str:
+def list_tools(session: Session) -> dict[str, dict[str, Any]]:
+    """Return every advertised tool, rejecting any tool not marked read-only."""
     tools: dict[str, dict[str, Any]] = {}
     params: dict[str, Any] = {}
     for _ in range(MAX_TOOL_PAGES):
@@ -408,17 +453,11 @@ def _list_tools(session: Session) -> str:
         annotations = tool.get("annotations")
         if not isinstance(annotations, dict) or annotations.get("readOnlyHint") is not True:
             raise CheckFailed("The server offers a tool that is not marked read-only.")
-    if not {LOOKUP_TOOL, CATALOGUE_TOOL} <= set(tools):
-        # Groundworkers hides tools whose backend probe failed.
-        raise CheckFailed(f"{LOOKUP_TOOL} or {CATALOGUE_TOOL} is not offered. {BACKEND_HELP}")
-    schema = tools[LOOKUP_TOOL].get("inputSchema")
-    if not isinstance(schema, dict) or schema.get("required") != ["concept_id"]:
-        raise CheckFailed(f"{LOOKUP_TOOL} does not take exactly one required concept_id.")
-    return f"{len(tools)} tools, all marked read-only"
+    return tools
 
 
-def _call(session: Session, tool: str, arguments: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
-    """Return (is_error, payload) for one of the two constant tools."""
+def call_tool(session: Session, tool: str, arguments: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    """Return (is_error, payload) for an MCP tools/call invocation."""
     result = session.request("tools/call", {"name": tool, "arguments": arguments})
     payload = result.get("structuredContent")
     if not isinstance(payload, dict):
@@ -433,51 +472,107 @@ def _call(session: Session, tool: str, arguments: dict[str, Any]) -> tuple[bool,
     return result.get("isError") is True or payload.get("error") is True, payload
 
 
-def _tool_error(tool: str, payload: dict[str, Any]) -> CheckFailed:
+def safe_error_code(payload: Mapping[str, Any]) -> str:
+    """Return an allowlisted Groundworkers error code or 'unknown'."""
     code = payload.get("code")
-    code = code if isinstance(code, str) and code in _ERROR_CODES else "unknown"
+    return code if isinstance(code, str) and code in _ERROR_CODES else "unknown"
+
+
+def tool_error(tool: str, payload: Mapping[str, Any]) -> CheckFailed:
+    code = safe_error_code(payload)
     detail = f" {BACKEND_HELP}" if code == "BACKEND_UNAVAIL" else ""
     return CheckFailed(f"{tool} failed with code {code}.{detail}")
 
 
-def _starter_vocabulary(session: Session) -> str:
-    is_error, payload = _call(session, CATALOGUE_TOOL, {})
+def vocabulary_catalogue_counts(session: Session) -> tuple[int, int]:
+    """Return (total_concepts, vocabulary_count) from system_vocabulary_catalogue."""
+    is_error, payload = call_tool(session, CATALOGUE_TOOL, {})
     if is_error:
-        raise _tool_error(CATALOGUE_TOOL, payload)
+        raise tool_error(CATALOGUE_TOOL, payload)
     rows = payload.get("vocabularies")
     counts = [row.get("concept_count") if isinstance(row, dict) else None
               for row in rows] if isinstance(rows, list) else [None]
     if any(type(count) is not int or count < 0 for count in counts):
         raise CheckFailed(f"{CATALOGUE_TOOL} returned malformed counts.")
-    if sum(counts) != STARTER_CONCEPTS:
+    return sum(counts), len(counts)
+
+
+def _initialize(session: Session) -> str:
+    return initialize_session(session)
+
+
+def _list_tools(session: Session) -> str:
+    tools = list_tools(session)
+    if not {LOOKUP_TOOL, CATALOGUE_TOOL} <= set(tools):
+        # Groundworkers hides tools whose backend probe failed.
+        raise CheckFailed(f"{LOOKUP_TOOL} or {CATALOGUE_TOOL} is not offered. {BACKEND_HELP}")
+    schema = tools[LOOKUP_TOOL].get("inputSchema")
+    if not isinstance(schema, dict) or schema.get("required") != ["concept_id"]:
+        raise CheckFailed(f"{LOOKUP_TOOL} does not take exactly one required concept_id.")
+    return f"{len(tools)} tools, all marked read-only"
+
+
+def _call(session: Session, tool: str, arguments: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    return call_tool(session, tool, arguments)
+
+
+def _tool_error(tool: str, payload: dict[str, Any]) -> CheckFailed:
+    return tool_error(tool, payload)
+
+
+def _starter_vocabulary(session: Session) -> str:
+    total, _ = vocabulary_catalogue_counts(session)
+    if total != STARTER_CONCEPTS:
         raise CheckFailed(
-            f"The vocabulary has {sum(counts)} concepts, not the {STARTER_CONCEPTS} of the "
+            f"The vocabulary has {total} concepts, not the {STARTER_CONCEPTS} of the "
             "synthetic starter set. No concept was looked up."
         )
     return f"{STARTER_CONCEPTS} concepts"
 
 
-def _lookup(session: Session) -> str:
-    is_error, payload = _call(session, LOOKUP_TOOL, {"concept_id": STARTER_CONCEPT["concept_id"]})
+def _full_vocabulary(session: Session, min_concepts: int) -> str:
+    total, vocab_count = vocabulary_catalogue_counts(session)
+    if total < min_concepts:
+        raise CheckFailed(
+            f"The vocabulary has {total} concepts, below the --vocab-mode full threshold "
+            f"of {min_concepts}. Confirm full Athena vocabulary loading before retrying."
+        )
+    return f"{total} concepts across {vocab_count} vocabularies (>= {min_concepts})"
+
+
+def _lookup(session: Session, *, vocab_mode: str = "starter") -> str:
+    is_error, payload = call_tool(session, LOOKUP_TOOL, {"concept_id": STARTER_CONCEPT["concept_id"]})
     if is_error:
-        raise _tool_error(LOOKUP_TOOL, payload)
-    wrong = sorted(
-        key for key, value in STARTER_CONCEPT.items()
-        if type(payload.get(key)) is not type(value) or payload[key] != value
-    )
+        raise tool_error(LOOKUP_TOOL, payload)
+    if vocab_mode == "starter":
+        wrong = sorted(
+            key for key, value in STARTER_CONCEPT.items()
+            if type(payload.get(key)) is not type(value) or payload[key] != value
+        )
+    else:
+        wrong = []
+        for key, value in STARTER_CONCEPT.items():
+            actual = payload.get(key)
+            if key == "concept_name":
+                if not isinstance(actual, str) or actual.strip().lower() != value.lower():
+                    wrong.append(key)
+            elif type(actual) is not type(value) or actual != value:
+                wrong.append(key)
+        wrong.sort()
     if wrong:
         raise CheckFailed(f"{LOOKUP_TOOL} returned unexpected values for: {', '.join(wrong)}.")
     return "concept 1112807 is RxNorm Aspirin"
 
 
-def _absent_lookup(session: Session) -> str:
-    is_error, payload = _call(session, LOOKUP_TOOL, {"concept_id": ABSENT_CONCEPT_ID})
+def _absent_lookup(session: Session, concept_id: int = ABSENT_CONCEPT_ID) -> str:
+    is_error, payload = call_tool(session, LOOKUP_TOOL, {"concept_id": concept_id})
     if not is_error:
-        raise CheckFailed(f"{LOOKUP_TOOL} returned concept {ABSENT_CONCEPT_ID}, which the starter "
-                          "set does not contain.")
+        raise CheckFailed(
+            f"{LOOKUP_TOOL} returned concept {concept_id}, which is expected to be absent."
+        )
     if payload.get("code") != "NOT_FOUND":
-        raise _tool_error(LOOKUP_TOOL, payload)
-    return f"concept {ABSENT_CONCEPT_ID} is NOT_FOUND"
+        raise tool_error(LOOKUP_TOOL, payload)
+    return f"concept {concept_id} is NOT_FOUND"
 
 
 CHECKS = (
@@ -489,36 +584,59 @@ CHECKS = (
 )
 
 
+def _checks_for_mode(vocab_mode: str, min_concepts: int | None) -> tuple[tuple[str, Any], ...]:
+    if vocab_mode not in VOCAB_MODES:
+        raise ValueError(f"Unsupported vocab_mode: {vocab_mode}")
+    if vocab_mode == "starter":
+        if min_concepts is not None:
+            raise Prerequisite("--min-concepts is only valid with --vocab-mode full.")
+        return CHECKS
+    if min_concepts is None:
+        raise Prerequisite(
+            f"--min-concepts is required with --vocab-mode full (must be > {STARTER_CONCEPTS})."
+        )
+    if min_concepts <= STARTER_CONCEPTS:
+        raise Prerequisite(
+            f"--min-concepts in full mode must be greater than {STARTER_CONCEPTS}."
+        )
+    return (
+        ("initialize", _initialize),
+        ("tools/list", _list_tools),
+        ("full vocabulary", lambda session: _full_vocabulary(session, min_concepts)),
+        ("concept lookup", lambda session: _lookup(session, vocab_mode="full")),
+        ("absent concept", lambda session: _absent_lookup(session, FULL_ABSENT_CONCEPT_ID)),
+    )
+
+
 def run(
-    env: Mapping[str, str], timeout: float, *, launcher: Sequence[str] = (LAUNCHER,)
+    env: Mapping[str, str],
+    timeout: float,
+    *,
+    launcher: Sequence[str] = (LAUNCHER,),
+    vocab_mode: str = "starter",
+    min_concepts: int | None = None,
 ) -> int:
     """Run every check. ``launcher`` is replaced only by tests, never by an option."""
     try:
+        checks = _checks_for_mode(vocab_mode, min_concepts)
         check_prerequisites(env, launcher)
     except Prerequisite as exc:
         print(f"NOT RUN  {exc}")
         return 2
 
     try:
-        process = subprocess.Popen(
-            list(launcher), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=server_env(env), cwd="/", start_new_session=True,
-        )
-    except OSError:
-        print("NOT RUN  The launcher could not be started.")
+        with open_session(env, timeout, launcher=launcher) as session:
+            name = ""
+            try:
+                for name, check in checks:
+                    print(f"PASS  {name}: {check(session)}", flush=True)
+            except CheckFailed as exc:
+                print(f"FAIL  {name}: {exc}")
+                return 1
+    except Prerequisite as exc:
+        print(f"NOT RUN  {exc}")
         return 2
-
-    session = Session(process, time.monotonic() + timeout)
-    name = ""
-    try:
-        for name, check in CHECKS:
-            print(f"PASS  {name}: {check(session)}", flush=True)
-    except CheckFailed as exc:
-        print(f"FAIL  {name}: {exc}")
-        return 1
-    finally:
-        session.close()
-    print("Groundworkers smoke check passed.")
+    print(f"Groundworkers smoke check passed ({vocab_mode} vocabulary mode).")
     return 0
 
 
@@ -529,15 +647,36 @@ def _timeout(raw: str) -> int:
     return value
 
 
+def _positive_int(raw: str) -> int:
+    value = int(raw)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Smoke-check the local Groundworkers stdio pilot on the synthetic starter set."
+        description="Smoke-check the local Groundworkers stdio pilot (starter or full Athena vocabulary)."
     )
     parser.add_argument(
         "--timeout", type=_timeout, default=DEFAULT_TIMEOUT, metavar="SECONDS",
         help=f"limit for the whole conversation (default {DEFAULT_TIMEOUT}, max {MAX_TIMEOUT})",
     )
-    return run(os.environ, parser.parse_args(argv).timeout)
+    parser.add_argument(
+        "--vocab-mode", choices=VOCAB_MODES, default="starter",
+        help="vocabulary expectation: strict 445-concept 'starter' (default) or 'full' Athena load",
+    )
+    parser.add_argument(
+        "--min-concepts", type=_positive_int, default=None, metavar="N",
+        help=f"minimum concept count (required with --vocab-mode full, must be > {STARTER_CONCEPTS})",
+    )
+    args = parser.parse_args(argv)
+    return run(
+        os.environ,
+        args.timeout,
+        vocab_mode=args.vocab_mode,
+        min_concepts=args.min_concepts,
+    )
 
 
 if __name__ == "__main__":
