@@ -1,3 +1,6 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: format.go decides
+// about the first format and runs it.
+
 package driver
 
 import (
@@ -81,41 +84,34 @@ func deviceSize(ctx context.Context, path string) (int64, error) {
 
 func mapper(id string) string { return filepath.Join("/dev/mapper", id) }
 
-func (d *Driver) initCrypt(ctx context.Context, vol *Volume, device, key string) error {
+// initCrypt returns a permit only if this call created the LUKS volume.
+func (d *Driver) initCrypt(
+	ctx context.Context, vol *Volume, device, key string, readonly bool,
+) (*firstUse, error) {
 	format, err := d.mount.GetDiskFormat(device)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if format == "crypto_LUKS" {
-		return checkHeader(ctx, device, vol.Spec.UUID)
+		return nil, checkHeader(ctx, device, vol.Spec.UUID)
 	}
 	if format != "" {
-		return status.Error(codes.FailedPrecondition, "backing device contains an unexpected signature")
+		return nil, status.Error(codes.FailedPrecondition, "backing device contains an unexpected signature")
 	}
-	if vol.Status.Init != "" {
-		return status.Error(
+	if vol.Status.Init != "" || vol.Status.FSInit != "" {
+		return nil, status.Error(
 			codes.FailedPrecondition,
 			"LUKS initialization is incomplete; refusing to reformat",
 		)
 	}
-	_, err = d.store.Change(ctx, vol.Name, func(v *Volume) error {
-		if v.Status.Init != "" {
-			return status.Error(codes.Aborted, "initialization state changed")
-		}
-		v.Status.Init = "started"
-		return nil
-	})
+	first, err := d.authorizeFormat(ctx, vol, device, key, readonly)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	_, err = run(ctx, key, "cryptsetup", "luksFormat", "--batch-mode", "--type=luks2",
-		"--cipher=aes-xts-plain64", "--key-size=512", "--offset=32768", "--sector-size=4096",
-		"--pbkdf=argon2id", "--pbkdf-memory=65536", "--pbkdf-parallel=1", "--iter-time=1000",
-		"--uuid="+vol.Spec.UUID, "--key-file=-", device)
-	if err != nil {
-		return err
+	if err := first.luksFormat(ctx, key); err != nil {
+		return nil, err
 	}
-	return checkHeader(ctx, device, vol.Spec.UUID)
+	return first, checkHeader(ctx, device, vol.Spec.UUID)
 }
 
 func checkHeader(ctx context.Context, device, uuid string) error {

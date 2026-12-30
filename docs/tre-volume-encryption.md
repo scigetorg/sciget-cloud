@@ -79,13 +79,15 @@ audit logs, workspaces, hub SQLite, or airlock backups).
 ## Source and image
 
 The source is in this repository, in `images/cryptbridge-csi/src/`: the upstream
-tree at the audited commit, so far without a patch.
+tree at the audited commit with patches 1 and 2 and the driver part of patch 6
+below. For patch 2 the driver checks the disk instead of using a restore gate or
+an epoch; the README states the design and what it does not catch.
 `images/cryptbridge-csi/verify_upstream.py` compares it with that commit on
 GitHub and fails on a difference that `images/cryptbridge-csi/DEVIATIONS` does
 not list. `.github/workflows/cryptbridge-csi-image.yml` tests the source, builds
 the image, and on `main` publishes it with a signed provenance attestation.
 [The README beside the source](../images/cryptbridge-csi/README.md) has the
-commands. The image must not be deployed before the patches below.
+commands. The image must not be deployed before all patches below are in.
 
 ## What must change in the driver before use
 

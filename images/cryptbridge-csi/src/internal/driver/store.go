@@ -1,3 +1,6 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: Change returns an
+// error if an interrupted request leaves the update unconfirmed.
+
 package driver
 
 import (
@@ -5,6 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -128,6 +133,11 @@ func (s *Store) Change(ctx context.Context, id string, fn func(*Volume) error) (
 		result, err = decode(obj)
 		return err
 	})
+	// RetryOnConflict hides an expired deadline or a cancellation if no conflict came
+	// before it. The API server may or may not have stored the update.
+	if err == nil && result == nil {
+		err = status.Error(codes.Unavailable, "change of the volume record was interrupted and is not confirmed")
+	}
 	return result, err
 }
 

@@ -1,3 +1,6 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: initCrypt takes the
+// read-only mode and returns a permit, and the record states the size of the disk.
+
 package driver
 
 import (
@@ -76,9 +79,12 @@ func TestDeviceLUKS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	vol, _ := d.store.Get(ctx, resp.Volume.VolumeId)
+	vol, _ := d.store.Change(ctx, resp.Volume.VolumeId, func(v *Volume) error {
+		v.Spec.Bytes, v.Status.Bytes = 64*1024*1024, 64*1024*1024
+		return nil
+	})
 	key := "test-only-randomish-key-never-use-for-real-data"
-	if err := d.initCrypt(ctx, vol, device, key); err != nil {
+	if _, err := d.initCrypt(ctx, vol, device, key, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := openCrypt(ctx, vol, device, "wrong"); err == nil {
@@ -113,20 +119,20 @@ func TestDeviceLUKS(t *testing.T) {
 		t.Fatal(err)
 	}
 	vol, _ = d.store.Get(ctx, vol.Name)
-	if err := d.initCrypt(ctx, vol, device, key); err != nil {
+	if _, err := d.initCrypt(ctx, vol, device, key, false); err != nil {
 		t.Fatal("retry failed:", err)
 	}
 	// Only this test's disposable loop device is overwritten here.
 	if _, err := run(ctx, "", "mkfs.ext4", "-F", device); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.initCrypt(ctx, vol, device, key); err == nil {
+	if _, err := d.initCrypt(ctx, vol, device, key, false); err == nil {
 		t.Fatal("accepted a backing device with a filesystem")
 	}
 	if _, err := run(ctx, "", "wipefs", "--all", device); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.initCrypt(ctx, vol, device, key); err == nil {
+	if _, err := d.initCrypt(ctx, vol, device, key, false); err == nil {
 		t.Fatal("reformatted a volume with an incomplete initialization marker")
 	}
 }
