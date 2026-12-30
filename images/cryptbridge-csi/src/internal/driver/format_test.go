@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
@@ -66,10 +69,39 @@ esac`, vol.Spec.UUID, HeaderBytes))
 	}
 	k.resize(4 * HeaderBytes)
 	k.vol, _ = d.store.Change(context.Background(), vol.Name, func(v *Volume) error {
-		v.Status.Bytes = 3 * HeaderBytes
+		v.Spec.Bytes, v.Status.Bytes = 3*HeaderBytes, 3*HeaderBytes
 		return nil
 	})
 	return k
+}
+
+// readHook runs a function when the driver starts to read the backing device, after
+// it took the size.
+type readHook struct {
+	slog.Handler
+	run func()
+}
+
+func (h readHook) Handle(_ context.Context, r slog.Record) error {
+	if strings.HasPrefix(r.Message, "reading the whole backing device") {
+		h.run()
+	}
+	return nil
+}
+
+func duringRead(t *testing.T, run func()) {
+	t.Helper()
+	logger, out, flags := slog.Default(), log.Writer(), log.Flags()
+	ran := false
+	slog.SetDefault(slog.New(readHook{slog.NewTextHandler(io.Discard, nil), func() { ran = true; run() }}))
+	t.Cleanup(func() {
+		slog.SetDefault(logger)
+		log.SetOutput(out)
+		log.SetFlags(flags)
+		if !ran {
+			t.Error("the driver did not read the device, so this test shows nothing")
+		}
+	})
 }
 
 func (k *disk) tool(name, script string) {
@@ -146,13 +178,18 @@ func (k *disk) init(key string) (*firstUse, error) {
 
 // stage does what mountStage does from the current record, except for the mapper,
 // which only a real device has. TestDeviceFormat covers mountStage.
-func (k *disk) stage() error {
+func (k *disk) stage(flags ...string) error {
 	k.t.Helper()
-	first, err := k.init(testKey)
+	ctx, req := context.Background(), k.request(flags...)
+	readonly, err := readOnly(req)
 	if err != nil {
 		return err
 	}
-	return k.stageFS(context.Background(), k.record(), k.request(), first)
+	first, err := k.initCrypt(ctx, k.record(), k.path, testKey, readonly)
+	if err != nil {
+		return err
+	}
+	return k.stageFS(ctx, k.record(), req, first, readonly)
 }
 
 func (k *disk) record() *Volume {
@@ -189,9 +226,23 @@ func TestFirstUseFormatsOnce(t *testing.T) {
 	}
 }
 
-// Every formatting command has to be behind authorizeFormat.
+// This is a tripwire for the obvious regression, not a proof that every formatting
+// command is behind authorizeFormat. A review of the callers of format.go is the proof.
 func TestOnlyTheGateFormats(t *testing.T) {
-	format := regexp.MustCompile(`"luksFormat"|"mkfs|\.FormatAndMount\(|firstUse\{`)
+	format := regexp.MustCompile("[\"`](luksFormat|mkfs)|\\.FormatAndMount|firstUse\\{|new\\(firstUse\\)")
+	for _, code := range []string{
+		`run(ctx, key, "cryptsetup", "luksFormat", device)`,
+		"exec.Command(`mkfs.ext4`, device)",
+		`exec.Command("mkfs."+fs, device)`,
+		`d.mount.FormatAndMount(device, path, fs, nil)`,
+		`d.mount.FormatAndMountSensitive(device, path, fs, nil, nil)`,
+		`first := &firstUse{vol: vol}`,
+		`first := new(firstUse)`,
+	} {
+		if !format.MatchString(code) {
+			t.Errorf("does not notice %s", code)
+		}
+	}
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
@@ -269,6 +320,60 @@ func (l lostReply) Update(
 	return nil, errors.New("connection lost")
 }
 
+// boundedAPI rejects a request that could hang forever.
+type boundedAPI struct{ dynamic.ResourceInterface }
+
+func bounded(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if end, ok := ctx.Deadline(); !ok || time.Until(end) > time.Minute {
+		return errors.New("request without a deadline")
+	}
+	return nil
+}
+
+func (b boundedAPI) Get(
+	ctx context.Context, name string, opts metav1.GetOptions, sub ...string,
+) (*unstructured.Unstructured, error) {
+	if err := bounded(ctx); err != nil {
+		return nil, err
+	}
+	return b.ResourceInterface.Get(ctx, name, opts, sub...)
+}
+
+func (b boundedAPI) Update(
+	ctx context.Context, obj *unstructured.Unstructured, opts metav1.UpdateOptions, sub ...string,
+) (*unstructured.Unstructured, error) {
+	if err := bounded(ctx); err != nil {
+		return nil, err
+	}
+	return b.ResourceInterface.Update(ctx, obj, opts, sub...)
+}
+
+// mountStage ignores the kubelet's deadline, but a stalled API server must not hold
+// the volume lock. TestDeviceFormat covers the last change of mountStage.
+func TestStagingBoundsItsRequests(t *testing.T) {
+	k := newDisk(t)
+	vol, req, ctx := k.record(), k.request(), context.Background()
+	k.store.api = boundedAPI{k.store.api}
+	verified := false
+	k.verifyDevice = func(ctx context.Context, _ *Volume) (string, error) {
+		verified = true
+		return "", bounded(ctx)
+	}
+	first, err := k.initCrypt(ctx, vol, k.path, testKey, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := k.stageFS(ctx, vol, req, first, false); err != nil {
+		t.Fatal(err)
+	}
+	if !verified {
+		t.Fatal("did not verify the device before the format")
+	}
+}
+
 func (k *disk) mustNotFormat() {
 	k.t.Helper()
 	if luks, mkfs := k.calls("cryptsetup luksFormat"), k.calls("mkfs"); luks+mkfs != 0 {
@@ -315,12 +420,66 @@ func TestConcurrentFirstUse(t *testing.T) {
 	}
 }
 
+// The backing volume or its recorded size changes while this call reads the disk.
+func TestResizeDuringFirstUseNeverFormats(t *testing.T) {
+	const size = 4 * HeaderBytes
+	record := func(k *disk, spec, status int64) {
+		_, err := k.store.Change(context.Background(), k.vol.Name, func(v *Volume) error {
+			v.Spec.Bytes, v.Status.Bytes = spec, status
+			return nil
+		})
+		if err != nil {
+			k.t.Error(err)
+		}
+	}
+	grow := func(k *disk) {
+		k.resize(size + HeaderBytes)
+		k.write(size + HeaderBytes - 1)
+	}
+	for name, change := range map[string]func(*disk){
+		"device grows": grow,
+		"device and record grow": func(k *disk) {
+			grow(k)
+			record(k, size, size)
+		},
+		"device shrinks":    func(k *disk) { k.resize(size - 4096) },
+		"only record grows": func(k *disk) { record(k, size, size) },
+		"expansion starts":  func(k *disk) { record(k, size, size-HeaderBytes) },
+		"record shrinks":    func(k *disk) { record(k, size-HeaderBytes, size-2*HeaderBytes) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			k := newDisk(t)
+			duringRead(t, func() { change(k) })
+			err := k.stage()
+			if code := status.Code(err); code != codes.Aborted && code != codes.FailedPrecondition {
+				t.Fatalf("first use during a resize: %v", err)
+			}
+			k.mustNotFormat()
+			if k.record().Status.Init != "" {
+				t.Fatal("a resize used up the first format")
+			}
+		})
+	}
+	t.Run("expansion is pending", func(t *testing.T) {
+		k := newDisk(t)
+		record(k, size, size-HeaderBytes)
+		if err := k.stage(); status.Code(err) != codes.Unavailable {
+			t.Fatalf("first use with a pending expansion: %v", err)
+		}
+		k.mustNotFormat()
+		record(k, size-HeaderBytes, size-HeaderBytes)
+		if err := k.stage(); err != nil {
+			t.Fatalf("first use after the expansion: %v", err)
+		}
+	})
+}
+
 func TestReadOnlyNeverFormats(t *testing.T) {
-	for _, flag := range []string{"ro", "nodev,ro", "ro=recursive"} {
+	for _, flag := range []string{"ro", "nodev,ro"} {
 		t.Run(flag, func(t *testing.T) {
 			k := newDisk(t)
 			before := k.record().Status
-			err := k.mountStage(context.Background(), k.record(), k.request(flag), k.path, testKey)
+			err := k.mountStage(context.Background(), k.record(), k.request(flag), k.path, testKey, true)
 			if status.Code(err) != codes.FailedPrecondition {
 				t.Fatalf("read-only first use: %v", err)
 			}
@@ -331,6 +490,42 @@ func TestReadOnlyNeverFormats(t *testing.T) {
 			k.probes("crypto_LUKS")
 			if _, err := k.initCrypt(context.Background(), k.record(), k.path, testKey, true); err != nil {
 				t.Fatalf("read-only staging of an existing volume: %v", err)
+			}
+		})
+	}
+}
+
+// With "ro,rw" the mount is writable, so the check must not be skipped.
+func TestConflictingModesNeverMount(t *testing.T) {
+	for _, flags := range [][]string{{"ro,rw"}, {"rw,ro"}, {"ro", "noexec,rw"}, {"rw", "ro"}, {"ro=vfs"}, {"rw=fs", "ro"}} {
+		t.Run(strings.Join(flags, " "), func(t *testing.T) {
+			k := newDisk(t, "crypto_LUKS", "ext4", "ext4")
+			k.set("ready", "ready")
+			k.tool("fsck", "exit 5")
+			before := k.record().Status
+			req := k.request(flags...)
+			req.Secrets = map[string]string{"passphrase": testKey}
+			for _, err := range []error{k.stage(flags...), k.Driver.stage(context.Background(), k.record(), req)} {
+				if status.Code(err) != codes.InvalidArgument {
+					t.Fatalf("conflicting modes: %v", err)
+				}
+			}
+			if len(k.fake.MountPoints) != 0 || k.calls("resize2fs") != 0 || k.record().Status != before {
+				t.Fatalf("started to stage: %v", k.fake.MountPoints)
+			}
+		})
+	}
+	for flag, checks := range map[string]int{"ro": 0, "rw": 1, "ro,ro": 0, "errors=remount-ro": 1} {
+		t.Run(flag, func(t *testing.T) {
+			k := newDisk(t, "crypto_LUKS", "ext4", "ext4")
+			k.set("ready", "ready")
+			if err := k.stage(flag); err != nil {
+				t.Fatal(err)
+			}
+			mode := map[int]string{0: "ro", 1: "rw"}[checks]
+			if k.calls("fsck") != checks || len(k.fake.MountPoints) != 1 ||
+				!strings.HasSuffix(strings.Join(k.fake.MountPoints[0].Opts, ","), ","+mode) {
+				t.Fatalf("%d checks, mounts %v", k.calls("fsck"), k.fake.MountPoints)
 			}
 		})
 	}
@@ -521,7 +716,7 @@ func TestDeviceFormat(t *testing.T) {
 			record := func(init, fsInit string) {
 				t.Helper()
 				_, err := d.store.Change(ctx, vol.Name, func(v *Volume) error {
-					v.Spec.FS, v.Status.Bytes = fs, size-HeaderBytes
+					v.Spec.FS, v.Spec.Bytes, v.Status.Bytes = fs, size-HeaderBytes, size-HeaderBytes
 					v.Status.Init, v.Status.FSInit = init, fsInit
 					return nil
 				})
@@ -545,9 +740,10 @@ func TestDeviceFormat(t *testing.T) {
 				must(err)
 				cap := capability(fs)
 				cap.GetMount().MountFlags = flags
-				return d.mountStage(ctx, vol, &csi.NodeStageVolumeRequest{
-					StagingTargetPath: stage, VolumeCapability: cap,
-				}, device, testKey)
+				req := &csi.NodeStageVolumeRequest{StagingTargetPath: stage, VolumeCapability: cap}
+				readonly, err := readOnly(req)
+				must(err)
+				return d.mountStage(ctx, vol, req, device, testKey, readonly)
 			}
 			closeAll := func() {
 				t.Helper()
@@ -579,15 +775,34 @@ func TestDeviceFormat(t *testing.T) {
 
 			refused("read-only first use", "nodev,ro")
 
+			// The device grows while the driver reads it. After that, it stays larger
+			// than its record, like an allocation that the backend rounded up.
+			t.Run("grows", func(t *testing.T) {
+				duringRead(t, func() {
+					must(os.Truncate(image, size+HeaderBytes))
+					_, err := run(ctx, "", "losetup", "--set-capacity", device)
+					must(err)
+				})
+				if err := mount(ctx); status.Code(err) != codes.Aborted {
+					t.Fatalf("first use of a growing device: %v", err)
+				}
+				if out, err := run(ctx, "", "blkid", "-p", device); err == nil {
+					t.Fatalf("formatted a growing device: %s", out)
+				}
+			})
+
 			// The kubelet's deadline expires during the first use. The retry finds the
 			// volume staged.
 			expired, cancel := context.WithCancel(ctx)
 			cancel()
 			vol, err = d.store.Get(ctx, vol.Name)
 			must(err)
+			api := d.store.api
+			d.store.api = boundedAPI{api}
 			must(d.mountStage(expired, vol, &csi.NodeStageVolumeRequest{
 				StagingTargetPath: stage, VolumeCapability: capability(fs),
-			}, device, testKey))
+			}, device, testKey, false))
+			d.store.api = api
 			must(os.WriteFile(filepath.Join(stage, "marker"), []byte(fs), 0600))
 			must(mount(ctx))
 			closeAll()

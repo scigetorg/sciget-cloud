@@ -163,7 +163,7 @@ func TestDeviceHelperLoss(t *testing.T) {
 	must(openCrypt(ctx, vol, device, testKey))
 	must(os.MkdirAll(stage, 0700))
 	req := &csi.NodeStageVolumeRequest{StagingTargetPath: stage, VolumeCapability: capability("ext4")}
-	must(d.stageFS(ctx, vol, req, first))
+	must(d.stageFS(ctx, vol, req, first, false))
 	write := func() error {
 		file, err := os.Create(filepath.Join(stage, "file"))
 		if err != nil {
@@ -176,6 +176,8 @@ func TestDeviceHelperLoss(t *testing.T) {
 		return file.Sync()
 	}
 
+	api := d.store.api
+	d.store.api = boundedAPI{api}
 	must(d.checkOpenVolume(ctx, vol.Name))
 	must(write())
 
@@ -183,6 +185,7 @@ func TestDeviceHelperLoss(t *testing.T) {
 	for range 2 {
 		must(d.checkOpenVolume(ctx, vol.Name))
 	}
+	d.store.api = api
 	if err := write(); err == nil {
 		t.Fatal("the volume still accepts writes without its helper")
 	}

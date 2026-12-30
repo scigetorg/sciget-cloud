@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
@@ -19,9 +20,8 @@ import (
 )
 
 // firstUse permits the formats of one volume. Only authorizeFormat creates one,
-// luksFormat and mkfs are its methods, and no other file may format or create one
-// (TestOnlyTheGateFormats). It lives as long as the stage call that created it, so
-// a retry has none.
+// luksFormat and mkfs are its methods, and no other file may format or create one.
+// It lives as long as the stage call that created it, so a retry has none.
 type firstUse struct {
 	vol    *Volume
 	device string
@@ -31,6 +31,7 @@ type firstUse struct {
 //   - the staging is read-write,
 //   - the passphrase has the minimum strength,
 //   - every byte of the backing device was read and is zero,
+//   - neither the device nor its recorded size changed meanwhile,
 //   - the device is still the recorded backing volume after that, and
 //   - this call committed the record from "never initialized" to "started".
 //
@@ -45,10 +46,16 @@ func (d *Driver) authorizeFormat(
 	if err := checkStrength(key); err != nil {
 		return nil, err
 	}
+	if vol.Spec.Bytes != vol.Status.Bytes {
+		return nil, status.Error(codes.Unavailable, "backing expansion is pending; refusing to format")
+	}
 	if err := checkEmpty(vol, device); err != nil {
 		return nil, err
 	}
-	_, err := d.store.Change(ctx, vol.Name, func(v *Volume) error {
+	// The kubelet's deadline does not apply here. Bound the request of verifyDevice too.
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	_, err := d.change(ctx, vol.Name, func(v *Volume) error {
 		if v.Status.Init != "" || v.Status.FSInit != "" {
 			return status.Error(codes.Aborted, "initialization state changed")
 		}
@@ -56,6 +63,10 @@ func (d *Driver) authorizeFormat(
 		if v.UID != vol.UID || v.Status.Node != vol.Status.Node || v.Status.Epoch != vol.Status.Epoch ||
 			v.Status.Detaching || v.Spec.Deleting {
 			return status.Error(codes.Aborted, "attachment changed")
+		}
+		// The sizes were equal before, so this also refuses an expansion that has begun.
+		if v.Spec.Bytes != vol.Spec.Bytes || v.Status.Bytes != vol.Status.Bytes {
+			return status.Error(codes.Aborted, "volume size changed")
 		}
 		if _, err := d.verifyDevice(ctx, v); err != nil {
 			return err
@@ -131,7 +142,18 @@ func checkEmpty(vol *Volume, device string) error {
 	}
 	defer unix.Munmap(buf)
 	slog.Info("reading the whole backing device before its first format", "volume", vol.Name, "bytes", size)
-	return readZeros(file, size, buf)
+	if err := readZeros(file, size, buf); err != nil {
+		return err
+	}
+	// An expansion can add blocks that were not read.
+	end, err := file.Seek(0, io.SeekEnd)
+	if err != nil {
+		return err
+	}
+	if end != size {
+		return status.Error(codes.Aborted, "backing device changed its size; refusing to format")
+	}
+	return nil
 }
 
 // readZeros succeeds only if it read every one of the size bytes and all are zero.

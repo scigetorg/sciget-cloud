@@ -103,7 +103,7 @@ func (d *Driver) stopVolume(ctx context.Context, vol *Volume, reason string) err
 	if vol.Status.Node != d.cfg.Node || vol.Status.Stage == "failed" {
 		return nil
 	}
-	_, err := d.store.Change(ctx, vol.Name, func(v *Volume) error {
+	_, err := d.change(ctx, vol.Name, func(v *Volume) error {
 		if v.Status.Node == vol.Status.Node && v.Status.Epoch == vol.Status.Epoch {
 			v.Status.Stage = "failed"
 		}
