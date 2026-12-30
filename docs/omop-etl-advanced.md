@@ -214,13 +214,16 @@ the prior bundle automatically if any copy/move fails mid-swap:
 
 ```sh
 set -euo pipefail
+STAGE="$WORK_DIR/csiro-qld-1000"
 TARGET=/export/etl-source/csiro-qld-1000
 NEW=/export/etl-source/.csiro-qld-1000.new
 BACKUP=/export/etl-source/.csiro-qld-1000.backup
 
-test -z "$(find "$WORK_DIR/csiro-qld-1000" -type l)"
+test -z "$(find "$STAGE" -type l)"
+test -z "$(find "$TARGET" -type l 2>/dev/null || true)"
+test -z "$(find "$TARGET/csv" -mindepth 1 -type d 2>/dev/null || true)"
 rm -rf "$NEW" "$BACKUP"
-rsync -a --no-links "$WORK_DIR/csiro-qld-1000/" "$NEW/"
+rsync -a --no-links "$STAGE/" "$NEW/"
 chown -R 0:0 "$NEW"
 chmod -R a+rX,go-w "$NEW"
 mkdir -p "$TARGET/csv"
@@ -228,30 +231,61 @@ cp -a "$TARGET" "$BACKUP"
 
 rollback() {
   echo "Swap failed; restoring previous dataset from $BACKUP" >&2
-  for f in "$BACKUP"/csv/*.csv; do
-    [ -f "$f" ] && mv -f "$f" "$TARGET/csv/"
+  local failed=0
+  for f in "$TARGET"/csv/*.csv; do
+    [ -e "$f" ] || continue
+    base="$(basename "$f")"
+    if [ ! -e "$BACKUP/csv/$base" ]; then
+      rm -f "$f" || failed=1
+    fi
   done
-  [ -f "$BACKUP/ATTRIBUTION.md" ] && mv -f "$BACKUP/ATTRIBUTION.md" "$TARGET/ATTRIBUTION.md"
-  [ -f "$BACKUP/manifest.json" ] && mv -f "$BACKUP/manifest.json" "$TARGET/manifest.json"
-  rm -rf "$NEW" "$BACKUP"
+  for f in "$BACKUP"/csv/*.csv; do
+    [ -f "$f" ] || continue
+    mv -f "$f" "$TARGET/csv/" || failed=1
+  done
+  if [ -f "$BACKUP/ATTRIBUTION.md" ]; then
+    mv -f "$BACKUP/ATTRIBUTION.md" "$TARGET/ATTRIBUTION.md" || failed=1
+  else
+    rm -f "$TARGET/ATTRIBUTION.md" || failed=1
+  fi
+  if [ -f "$BACKUP/manifest.json" ]; then
+    mv -f "$BACKUP/manifest.json" "$TARGET/manifest.json" || failed=1
+  else
+    rm -f "$TARGET/manifest.json" || failed=1
+  fi
+  rm -rf "$NEW"
+  if [ "$failed" -eq 0 ]; then
+    rm -rf "$BACKUP"
+  else
+    echo "ERROR: Rollback incomplete; backup preserved at $BACKUP" >&2
+  fi
+  return 1
 }
-trap rollback ERR
 
 chown 0:0 "$TARGET" "$TARGET/csv"
 chmod 0755 "$TARGET" "$TARGET/csv"
 for f in "$NEW"/csv/*.csv; do
-  mv -f "$f" "$TARGET/csv/"
+  [ -f "$f" ] || continue
+  mv -f "$f" "$TARGET/csv/" || { rollback; exit 1; }
 done
-mv -f "$NEW/ATTRIBUTION.md" "$TARGET/ATTRIBUTION.md"
-mv -f "$NEW/manifest.json" "$TARGET/manifest.json"
-trap - ERR
+for f in "$TARGET"/csv/*.csv; do
+  [ -f "$f" ] || continue
+  base="$(basename "$f")"
+  if [ ! -f "$STAGE/csv/$base" ]; then
+    rm -f "$f" || { rollback; exit 1; }
+  fi
+done
+mv -f "$NEW/ATTRIBUTION.md" "$TARGET/ATTRIBUTION.md" || { rollback; exit 1; }
+mv -f "$NEW/manifest.json" "$TARGET/manifest.json" || { rollback; exit 1; }
 rm -rf "$NEW" "$BACKUP"
 ```
 
-If an operator session is killed mid-swap before the `ERR` trap runs, recover
-by moving all files from `/export/etl-source/.csiro-qld-1000.backup/` back into
-`/export/etl-source/csiro-qld-1000/` (replacing `manifest.json` last), removing
-`.csiro-qld-1000.new` and `.csiro-qld-1000.backup`, and verifying every SHA-256
+If an operator session is killed mid-swap or rollback reports an error,
+`/export/etl-source/.csiro-qld-1000.backup/` is preserved intact: remove any
+newly introduced CSV in `/export/etl-source/csiro-qld-1000/csv/` that is absent
+from `.csiro-qld-1000.backup/csv/`, move all backup files back into
+`/export/etl-source/csiro-qld-1000/` (replacing `manifest.json` last), remove
+`.csiro-qld-1000.new` and `.csiro-qld-1000.backup`, and verify every SHA-256
 entry in `manifest.json` against the files on disk.
 
 ---

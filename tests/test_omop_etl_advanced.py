@@ -344,6 +344,120 @@ class StageCsiroSyntheaTests(unittest.TestCase):
         self.assertFalse((out / "csv/payer_transitions.csv").exists())
         self.assertEqual(list(self.root.glob(".out_rollback-*")), [])
 
+    def test_overwrite_preserves_backup_when_rollback_fails(self):
+        src_v1 = self.root / "src_rb_v1"
+        _write_synthetic_csiro_source(src_v1)
+        out = self.root / "out_rb_fail"
+        self.mod.sample_csiro_dataset(src_v1, out, sample_size=1)
+
+        src_v2 = self.root / "src_rb_v2"
+        _write_synthetic_csiro_source(src_v2)
+        real_replace = os.replace
+
+        def fail_manifest_and_rollback(src, dst):
+            if Path(dst).name == "manifest.json":
+                raise OSError("simulated failure replacing manifest.json")
+            # Fail when rollback tries to restore conditions.csv from backup.
+            if "-backup-" in str(src) and Path(dst).name == "conditions.csv":
+                raise OSError("simulated failure restoring conditions.csv")
+            return real_replace(src, dst)
+
+        with mock.patch.object(os, "replace", side_effect=fail_manifest_and_rollback):
+            with self.assertRaisesRegex(RuntimeError, "backup preserved at"):
+                self.mod.sample_csiro_dataset(src_v2, out, sample_size=2, overwrite=True)
+
+        # Backup directory must be preserved intact with backed-up original files!
+        backups = list(self.root.glob(".out_rb_fail-backup-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertTrue((backups[0] / "csv/conditions.csv").is_file())
+
+    def test_overwrite_refuses_unexpected_subdirectory_and_preserves_it(self):
+        src_v1 = self.root / "src_unexp_v1"
+        _write_synthetic_csiro_source(src_v1)
+        out = self.root / "out_unexp"
+        self.mod.sample_csiro_dataset(src_v1, out, sample_size=1)
+
+        archive_dir = out / "csv/archive"
+        archive_dir.mkdir()
+        notes = archive_dir / "notes.txt"
+        notes.write_text("operator archive notes", encoding="utf-8")
+
+        before = {
+            str(p.relative_to(out)): p.read_bytes()
+            for p in sorted(out.rglob("*"))
+            if p.is_file()
+        }
+
+        with self.assertRaisesRegex(ValueError, "unexpected subdirectory"):
+            self.mod.sample_csiro_dataset(src_v1, out, sample_size=2, overwrite=True)
+
+        after = {
+            str(p.relative_to(out)): p.read_bytes()
+            for p in sorted(out.rglob("*"))
+            if p.is_file()
+        }
+        self.assertEqual(after, before)
+        self.assertEqual(notes.read_text(encoding="utf-8"), "operator archive notes")
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell publish script")
+    def test_generated_publish_shell_aborts_and_rolls_back_on_early_mv_failure(self):
+        src_v1 = self.root / "sh_v1"
+        _write_synthetic_csiro_source(src_v1)
+        target = self.root / "nfs/csiro-qld-1000"
+        self.mod.sample_csiro_dataset(src_v1, target, sample_size=1)
+        before = {
+            str(p.relative_to(target)): p.read_bytes()
+            for p in sorted(target.rglob("*"))
+            if p.is_file()
+        }
+
+        # Stage a v2 bundle that introduces a new CSV (payer_transitions.csv) and modifies existing ones.
+        src_v2 = self.root / "sh_v2"
+        _write_synthetic_csiro_source(src_v2, include_payer_transitions=True)
+        staged_v2 = self.root / "staged_v2"
+        tables_v2 = list(self.mod.CORE_TABLES) + ["payer_transitions.csv"]
+        self.mod.sample_csiro_dataset(src_v2, staged_v2, sample_size=2, tables=tables_v2)
+
+        # Create a fake mv wrapper that fails on payers.csv inside the loop — AFTER
+        # existing CSVs AND newly added payer_transitions.csv have already been moved in,
+        # and BEFORE providers.csv, ATTRIBUTION.md, and manifest.json.
+        shim_bin = self.root / "shim_bin"
+        shim_bin.mkdir()
+        real_mv = shutil.which("mv")
+        assert real_mv is not None
+        mv_shim = shim_bin / "mv"
+        mv_shim.write_text(
+            f"#!/usr/bin/env bash\n"
+            f'if [[ "$*" == *".new/csv/payers.csv"* ]]; then\n'
+            f'  echo "simulated early mv failure on payers.csv" >&2\n'
+            f"  exit 1\n"
+            f"fi\n"
+            f'exec "{real_mv}" "$@"\n',
+            encoding="utf-8",
+        )
+        mv_shim.chmod(0o755)
+
+        script = self.mod.render_publish_shell(staged_v2, str(target), chown_root=False)
+        res = subprocess.run(
+            ["bash", "-c", script],
+            env={**os.environ, "PATH": f"{shim_bin}:{os.environ.get('PATH', '')}"},
+            text=True,
+            capture_output=True,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Swap failed; restoring previous dataset", res.stderr)
+
+        # Target must be rolled back byte-for-byte to v1 (newly added payer_transitions.csv gone,
+        # earlier replaced conditions.csv/encounters.csv restored, old manifest.json intact).
+        after = {
+            str(p.relative_to(target)): p.read_bytes()
+            for p in sorted(target.rglob("*"))
+            if p.is_file()
+        }
+        self.assertEqual(after, before)
+        self.assertFalse((target / "csv/payer_transitions.csv").exists())
+        self.assertEqual(list(target.parent.glob(".csiro-qld-1000.*")), [])
+
     def test_remote_download_security_caps_and_mocked_http_errors(self):
         with self.assertRaisesRegex(ValueError, "non-HTTPS"):
             self.mod.validate_https_url("http://data.csiro.au/x")

@@ -968,8 +968,37 @@ def sample_csiro_dataset(
             shutil.rmtree(staging_dir, ignore_errors=True)
 
 
+def _validate_existing_bundle_before_overwrite(output_dir: Path) -> None:
+    """Fail closed if output_dir contains symlinks or unexpected directories/files."""
+    assert_no_symlinks(output_dir)
+    allowed_top = {"csv", "ATTRIBUTION.md", "manifest.json"}
+    for entry in sorted(output_dir.iterdir()):
+        if entry.is_symlink():
+            raise ValueError(f"Refusing to overwrite {output_dir}: symlink present at {entry}")
+        if entry.name not in allowed_top:
+            raise ValueError(f"Refusing to overwrite {output_dir}: unexpected entry {entry}")
+        if entry.name == "csv":
+            if not entry.is_dir():
+                raise ValueError(f"Refusing to overwrite {output_dir}: {entry} is not a directory")
+            for sub in sorted(entry.iterdir()):
+                if sub.is_symlink():
+                    raise ValueError(f"Refusing to overwrite {output_dir}: symlink present at {sub}")
+                if sub.is_dir():
+                    raise ValueError(
+                        f"Refusing to overwrite {output_dir}: unexpected subdirectory {sub}"
+                    )
+                if not sub.is_file() or sub.suffix.lower() != ".csv":
+                    raise ValueError(
+                        f"Refusing to overwrite {output_dir}: unexpected non-CSV file {sub}"
+                    )
+        elif not entry.is_file():
+            raise ValueError(f"Refusing to overwrite {output_dir}: {entry} is not a regular file")
+
+
 def _overwrite_directory_with_rollback(staging_dir: Path, output_dir: Path) -> None:
     """Replace staged bundle files inside output_dir with full rollback on error."""
+    _validate_existing_bundle_before_overwrite(output_dir)
+
     staged_csv = staging_dir / "csv"
     target_csv = output_dir / "csv"
     created_target_csv = not target_csv.exists()
@@ -982,6 +1011,7 @@ def _overwrite_directory_with_rollback(staging_dir: Path, output_dir: Path) -> N
     replaced: list[tuple[Path, Path]] = []
     added: list[Path] = []
     removed: list[tuple[Path, Path]] = []
+    cleanup_backup = False
 
     new_csv_files = sorted(staged_csv.iterdir())
     new_csv_names = {p.name for p in new_csv_files}
@@ -1003,65 +1033,141 @@ def _overwrite_directory_with_rollback(staging_dir: Path, output_dir: Path) -> N
                 added.append(dst)
 
         for existing in sorted(target_csv.iterdir()):
-            if existing.name not in new_csv_names and not existing.is_symlink():
+            if existing.name not in new_csv_names:
                 bkp_stale = backup_csv / f".stale-{existing.name}"
                 os.replace(existing, bkp_stale)
                 removed.append((existing, bkp_stale))
 
         os.chmod(target_csv, 0o755)
         os.chmod(output_dir, 0o755)
-    except Exception:
+        cleanup_backup = True
+    except BaseException as exc:
+        rollback_errors: list[str] = []
         for dst, bkp in reversed(replaced):
             try:
                 os.replace(bkp, dst)
-            except OSError:
-                pass
+            except OSError as rb_exc:
+                rollback_errors.append(f"restore {dst}: {rb_exc}")
         for dst in reversed(added):
             try:
                 dst.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as rb_exc:
+                rollback_errors.append(f"remove added {dst}: {rb_exc}")
         for orig, bkp_stale in reversed(removed):
             try:
                 os.replace(bkp_stale, orig)
-            except OSError:
-                pass
+            except OSError as rb_exc:
+                rollback_errors.append(f"restore stale {orig}: {rb_exc}")
         if created_target_csv:
             try:
                 target_csv.rmdir()
-            except OSError:
-                pass
+            except OSError as rb_exc:
+                rollback_errors.append(f"rmdir {target_csv}: {rb_exc}")
+
+        if rollback_errors:
+            raise RuntimeError(
+                f"Overwrite of {output_dir} failed ({exc!r}) and rollback failed "
+                f"({'; '.join(rollback_errors)}); backup preserved at {backup_dir}"
+            ) from exc
+        cleanup_backup = True
         raise
     finally:
-        for root_p, _, files in os.walk(backup_dir):
-            try:
-                os.chmod(root_p, 0o700)
-            except OSError:
-                pass
-            for fn in files:
+        if cleanup_backup:
+            for root_p, _, files in os.walk(backup_dir):
                 try:
-                    os.chmod(Path(root_p) / fn, stat.S_IWUSR | stat.S_IRUSR)
+                    os.chmod(root_p, 0o700)
                 except OSError:
                     pass
-        shutil.rmtree(backup_dir, ignore_errors=True)
+                for fn in files:
+                    try:
+                        os.chmod(Path(root_p) / fn, stat.S_IWUSR | stat.S_IRUSR)
+                    except OSError:
+                        pass
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+
+def render_publish_shell(
+    staged_dir: Path,
+    nfs_target: str = "/export/etl-source/csiro-qld-1000",
+    *,
+    chown_root: bool = True,
+) -> str:
+    """Return a fail-closed, per-file-checked shell publish script with complete rollback."""
+    parent = str(Path(nfs_target).parent)
+    name = Path(nfs_target).name
+    chown_new = 'chown -R 0:0 "$NEW"\n' if chown_root else ""
+    chown_tgt = 'chown 0:0 "$TARGET" "$TARGET/csv"\n' if chown_root else ""
+    return (
+        "set -euo pipefail\n"
+        f'STAGE="{staged_dir}"\n'
+        f'TARGET="{nfs_target}"\n'
+        f'NEW="{parent}/.{name}.new"\n'
+        f'BACKUP="{parent}/.{name}.backup"\n'
+        'test -z "$(find "$STAGE" -type l)"\n'
+        'test -z "$(find "$TARGET" -type l 2>/dev/null || true)"\n'
+        'test -z "$(find "$TARGET/csv" -mindepth 1 -type d 2>/dev/null || true)"\n'
+        'rm -rf "$NEW" "$BACKUP"\n'
+        'rsync -a --no-links "$STAGE/" "$NEW/"\n'
+        f"{chown_new}"
+        'chmod -R a+rX,go-w "$NEW"\n'
+        'mkdir -p "$TARGET/csv"\n'
+        'cp -a "$TARGET" "$BACKUP"\n'
+        "rollback() {\n"
+        '  echo "Swap failed; restoring previous dataset from $BACKUP" >&2\n'
+        "  local failed=0\n"
+        '  for f in "$TARGET"/csv/*.csv; do\n'
+        '    [ -e "$f" ] || continue\n'
+        '    base="$(basename "$f")"\n'
+        '    if [ ! -e "$BACKUP/csv/$base" ]; then\n'
+        '      rm -f "$f" || failed=1\n'
+        "    fi\n"
+        "  done\n"
+        '  for f in "$BACKUP"/csv/*.csv; do\n'
+        '    [ -f "$f" ] || continue\n'
+        '    mv -f "$f" "$TARGET/csv/" || failed=1\n'
+        "  done\n"
+        '  if [ -f "$BACKUP/ATTRIBUTION.md" ]; then\n'
+        '    mv -f "$BACKUP/ATTRIBUTION.md" "$TARGET/ATTRIBUTION.md" || failed=1\n'
+        "  else\n"
+        '    rm -f "$TARGET/ATTRIBUTION.md" || failed=1\n'
+        "  fi\n"
+        '  if [ -f "$BACKUP/manifest.json" ]; then\n'
+        '    mv -f "$BACKUP/manifest.json" "$TARGET/manifest.json" || failed=1\n'
+        "  else\n"
+        '    rm -f "$TARGET/manifest.json" || failed=1\n'
+        "  fi\n"
+        '  rm -rf "$NEW"\n'
+        '  if [ "$failed" -eq 0 ]; then\n'
+        '    rm -rf "$BACKUP"\n'
+        "  else\n"
+        '    echo "ERROR: Rollback incomplete; backup preserved at $BACKUP" >&2\n'
+        "  fi\n"
+        "  return 1\n"
+        "}\n"
+        f"{chown_tgt}"
+        'chmod 0755 "$TARGET" "$TARGET/csv"\n'
+        'for f in "$NEW"/csv/*.csv; do\n'
+        '  [ -f "$f" ] || continue\n'
+        '  mv -f "$f" "$TARGET/csv/" || { rollback; exit 1; }\n'
+        "done\n"
+        'for f in "$TARGET"/csv/*.csv; do\n'
+        '  [ -f "$f" ] || continue\n'
+        '  base="$(basename "$f")"\n'
+        '  if [ ! -f "$STAGE/csv/$base" ]; then\n'
+        '    rm -f "$f" || { rollback; exit 1; }\n'
+        "  fi\n"
+        "done\n"
+        'mv -f "$NEW/ATTRIBUTION.md" "$TARGET/ATTRIBUTION.md" || { rollback; exit 1; }\n'
+        'mv -f "$NEW/manifest.json" "$TARGET/manifest.json" || { rollback; exit 1; }\n'
+        'rm -rf "$NEW" "$BACKUP"\n'
+    )
 
 
 def atomic_staging_instructions(staged_dir: Path, nfs_target: str = "/export/etl-source/csiro-qld-1000") -> str:
-    parent = str(Path(nfs_target).parent)
-    name = Path(nfs_target).name
+    indented = "\n".join("  " + line for line in render_publish_shell(staged_dir, nfs_target).splitlines())
     return (
-        "\nGapless shared-NFS staging instructions (preserves directory inodes, 0:0, a+rX,go-w, no symlinks, with rollback backup):\n"
-        f"  1. Confirm zero symlinks:   test -z \"$(find {staged_dir} -type l)\"\n"
-        f"  2. Copy to sibling dir:     rm -rf {parent}/.{name}.new && rsync -a --no-links {staged_dir}/ {parent}/.{name}.new/\n"
-        f"  3. Fix ownership & perms:   chown -R 0:0 {parent}/.{name}.new && chmod -R a+rX,go-w {parent}/.{name}.new\n"
-        f"  4. Backup & swap in place:  mkdir -p {nfs_target}/csv && rm -rf {parent}/.{name}.backup && \\\n"
-        f"                              cp -a {nfs_target} {parent}/.{name}.backup && \\\n"
-        f"                              chown 0:0 {nfs_target} {nfs_target}/csv && chmod 0755 {nfs_target} {nfs_target}/csv && \\\n"
-        f"                              for f in {parent}/.{name}.new/csv/*.csv; do mv -f \"$f\" {nfs_target}/csv/; done && \\\n"
-        f"                              mv -f {parent}/.{name}.new/ATTRIBUTION.md {nfs_target}/ATTRIBUTION.md && \\\n"
-        f"                              mv -f {parent}/.{name}.new/manifest.json {nfs_target}/manifest.json && \\\n"
-        f"                              rm -rf {parent}/.{name}.new {parent}/.{name}.backup\n"
-        f"  (If step 4 is interrupted, restore {parent}/.{name}.backup files back into {nfs_target} and verify manifest.json SHA-256s.)\n"
+        "\nGapless shared-NFS staging instructions (preserves directory inodes, 0:0, a+rX,go-w, no symlinks, with per-file rollback):\n"
+        f"{indented}\n"
     )
 
 
