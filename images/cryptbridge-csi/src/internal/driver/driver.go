@@ -1,3 +1,5 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: more settings.
+
 package driver
 
 import (
@@ -35,6 +37,7 @@ type Config struct {
 	HelperMemory string
 	PullSecret   string
 	Tolerations  []core.Toleration
+	Unverified   []string
 }
 
 type Driver struct {

@@ -1,5 +1,6 @@
 // Modified by SciGet Contributors from upstream commit c0b3e12c: the deletion intent is in
-// the spec, and the status is written through its own subresource.
+// the spec, the status is written through its own subresource, and it holds the CSI
+// identity of the backing volume.
 
 package driver
 
@@ -46,6 +47,8 @@ type VolumeStatus struct {
 	PVCUID    string `json:"pvcUID,omitempty"`
 	PV        string `json:"pv,omitempty"`
 	PVUID     string `json:"pvUID,omitempty"`
+	Driver    string `json:"driver,omitempty"`
+	Handle    string `json:"handle,omitempty"`
 	Bytes     int64  `json:"bytes,omitempty"`
 	Node      string `json:"node,omitempty"`
 	Epoch     int64  `json:"epoch,omitempty"`

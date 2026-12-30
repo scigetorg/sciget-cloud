@@ -107,7 +107,7 @@ def run(cluster):
     record = {"apiVersion": f"{GROUP}/v1alpha1", "kind": "CryptVolume",
               "metadata": {"name": ID, "namespace": NS, "finalizers": [f"{GROUP}/storage"]},
               "spec": {"name": "pvc-1", "baseClass": "base", "mode": "Filesystem", "fs": "ext4", "bytes": 1 << 30, "uuid": str(uuid.uuid4())}}
-    provisioned = {"pvcUID": "claim", "pv": "pv", "pvUID": "volume", "bytes": 1 << 30}
+    provisioned = {"pvcUID": "claim", "pv": "pv", "pvUID": "volume", "driver": "base", "handle": "disk", "bytes": 1 << 30}
     expect("controller creates a record", cluster.kubectl("create", "-f", "-", user="controller", stdin=record))
 
     # A policy needs a moment to take effect. This write is harmless if it passes.

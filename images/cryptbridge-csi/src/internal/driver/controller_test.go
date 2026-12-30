@@ -1,3 +1,6 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: the backing PV looks
+// like one of external-provisioner.
+
 package driver
 
 import (
@@ -44,12 +47,13 @@ func fixture(t *testing.T) (*Driver, *fake.Clientset) {
 		func(action ktest.Action) (bool, runtime.Object, error) {
 			pvc := action.(ktest.CreateAction).GetObject().(*core.PersistentVolumeClaim)
 			pvc.UID = types.UID("claim-" + pvc.Name)
-			pvc.Spec.VolumeName = "pv-" + pvc.Name
+			pvc.Spec.VolumeName = "pvc-" + string(pvc.UID)
 			pvc.Status.Phase = core.ClaimBound
 			pv := &core.PersistentVolume{
 				ObjectMeta: metav1.ObjectMeta{
-					Name: pvc.Spec.VolumeName,
-					UID:  types.UID("pv-uid-" + pvc.Name),
+					Name:        pvc.Spec.VolumeName,
+					UID:         types.UID("pv-uid-" + pvc.Name),
+					Annotations: map[string]string{"pv.kubernetes.io/provisioned-by": "base.csi.test"},
 				},
 				Spec: core.PersistentVolumeSpec{
 					Capacity: pvc.Spec.Resources.Requests, VolumeMode: pvc.Spec.VolumeMode,

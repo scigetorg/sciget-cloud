@@ -4,7 +4,7 @@ Our own build of [CryptBridge CSI](https://github.com/cryptbridge-csi/cryptbridg
 the base for encrypting the TRE volumes. [The proposal](../../docs/tre-volume-encryption.md)
 explains why, and lists the six patches it needs.
 
-**Do not deploy this image yet.** It has patches 1 to 3 and the driver part of 6
+**Do not deploy this image yet.** It has patches 1 to 4 and the driver part of 6
 only, and is not fit for confidential data without the others.
 
 | Path | Origin |
@@ -63,8 +63,8 @@ Unlocking an existing volume never checks the strength.
   pod does to such a volume is up to the pod.
 - An older image of the same volume with a valid header and filesystem. The
   driver mounts it. LUKS2 does not detect a rollback.
-- A swapped volume that is really empty. The driver formats it. Patch 4 is about
-  the identity of the backing volume.
+- A swapped volume that is really empty, if the swap also passes the check of its
+  identity below.
 
 ### If a new volume is refused
 
@@ -78,6 +78,43 @@ its ID with the inventory and the backups, not with the `CryptVolume`. Then
 delete the claim and create a new one. If the backend never returns zeros,
 overwrite the first 32 MiB of the backing volume with zeros instead. **This
 destroys the LUKS header, and with it all data on the volume.**
+
+## Which disk is opened
+
+The controller records the CSI driver and the volume handle of the backing PV in
+`status.driver` and `status.handle`. Before the node opens or formats a block
+device, it asks the kernel which volume the device is and compares.
+
+| Backing driver | What must match the handle |
+| --- | --- |
+| `cinder.csi.openstack.org` | Serial number of the disk: `serial` for virtio-blk, SCSI page 0x80 for virtio-scsi |
+| `hostpath.csi.k8s.io` (k3s proof) | Name of the file behind the loop device |
+
+- Any other driver is refused. To use one anyway, add its CSI name to
+  `unverifiedBackingDrivers` in the chart values. This turns the check off for it.
+- The node reads the serial number from `/sys`. The links in `/dev/disk/by-id` hold
+  the same number, but udev may update them late.
+- A disk without a serial number is refused.
+
+The backing volume must also be new. The controller accepts a PV only if
+external-provisioner made it for the UID of this PVC, and a PVC only without a data
+source. An imported PV, a pre-bound PV and a clone stay unused, and the volume stays
+`Pending`. The driver does not delete them either.
+
+### What the check does not catch
+
+- **The number comes from the hypervisor.** It shows that OpenStack attached the
+  volume we asked for. It does not stop a hypervisor that lies.
+- virtio-blk shows only the first 20 characters of the volume ID. Two volumes with
+  the same 20 characters look the same. By chance this does not happen.
+- **It is a check at one moment.** The node compares the device number before each
+  stage and expansion. If the disk goes away right after and another disk gets the
+  same device number before `cryptsetup` opens it, the node opens the other disk.
+  The LUKS UUID, or the test for zeros on a first use, is then the only guard.
+- Somebody who can create PVs can name one after a new PVC and copy the
+  annotation. That takes cluster-wide rights on PVs.
+- We have not yet seen the serial number of a real Cinder volume on Magnum. If the
+  cloud does not set it, every volume is refused.
 
 ## Who may change what
 

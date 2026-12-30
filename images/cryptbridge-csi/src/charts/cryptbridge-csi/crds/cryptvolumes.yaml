@@ -63,6 +63,8 @@ spec:
                 pvcUID: {type: string, maxLength: 64}
                 pv: {type: string, maxLength: 253}
                 pvUID: {type: string, maxLength: 64}
+                driver: {type: string, maxLength: 63}
+                handle: {type: string, maxLength: 256}
                 bytes: {type: integer, format: int64}
                 node: {type: string}
                 epoch: {type: integer, format: int64}
@@ -77,6 +79,8 @@ spec:
                   message: Backing PVC identity is immutable
                 - rule: '(!has(oldSelf.pv) || has(self.pv) && self.pv == oldSelf.pv) && (!has(oldSelf.pvUID) || has(self.pvUID) && self.pvUID == oldSelf.pvUID)'
                   message: Backing PV identity is immutable
+                - rule: '(!has(oldSelf.driver) || has(self.driver) && self.driver == oldSelf.driver) && (!has(oldSelf.handle) || has(self.handle) && self.handle == oldSelf.handle)'
+                  message: Backing volume identity is immutable
                 - rule: self.?bytes.orValue(0) >= oldSelf.?bytes.orValue(0)
                   message: Confirmed capacity cannot shrink
                 - rule: self.?epoch.orValue(0) >= oldSelf.?epoch.orValue(0)

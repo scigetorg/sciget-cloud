@@ -1,10 +1,12 @@
 // Modified by SciGet Contributors from upstream commit c0b3e12c: a backing PVC is tied to
 // its record without an owner reference, and a retained volume is never deleted.
+// The backing volume must be new, and its CSI identity is recorded.
 
 package driver
 
 import (
 	"context"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -90,6 +92,7 @@ func checkPVC(vol *Volume, pvc *core.PersistentVolumeClaim) error {
 	if vol.UID == "" || pvc.Annotations[volumeUIDKey] != string(vol.UID) ||
 		pvc.Spec.StorageClassName == nil || *pvc.Spec.StorageClassName != vol.Spec.BaseClass ||
 		pvc.Spec.VolumeMode == nil || *pvc.Spec.VolumeMode != core.PersistentVolumeBlock ||
+		pvc.Spec.DataSource != nil || pvc.Spec.DataSourceRef != nil ||
 		vol.Status.PVCUID != "" && string(pvc.UID) != vol.Status.PVCUID {
 		return status.Error(codes.FailedPrecondition, "backing PVC identity or configuration differs")
 	}
@@ -148,6 +151,7 @@ func (d *Driver) recordPV(ctx context.Context, id string, pv *core.PersistentVol
 			return status.Error(codes.FailedPrecondition, "backing PV identity changed")
 		}
 		v.Status.PV, v.Status.PVUID = pv.Name, string(pv.UID)
+		v.Status.Driver, v.Status.Handle = pv.Spec.CSI.Driver, pv.Spec.CSI.VolumeHandle
 		// Capacity is confirmed by the base controller, not merely its PVC request.
 		if capacity.Value() >= v.Spec.Bytes+HeaderBytes {
 			v.Status.Bytes = v.Spec.Bytes
@@ -166,6 +170,12 @@ func checkPV(vol *Volume, pv *core.PersistentVolume, provisioner string) error {
 			codes.FailedPrecondition,
 			"base PV must be a CSI block volume bound to the backing PVC",
 		)
+	}
+	// An imported or reused PV can match the claim as well, and may hold data. Only
+	// external-provisioner names a PV after the UID of the claim it was created for.
+	if !strings.HasSuffix(pv.Name, "-"+vol.Status.PVCUID) ||
+		pv.Annotations["pv.kubernetes.io/provisioned-by"] != pv.Spec.CSI.Driver {
+		return status.Error(codes.FailedPrecondition, "base PV was not dynamically provisioned for this volume")
 	}
 	if vol.Status.PVUID != "" && (string(pv.UID) != vol.Status.PVUID || pv.Name != vol.Status.PV) {
 		return status.Error(codes.FailedPrecondition, "backing PV identity changed")

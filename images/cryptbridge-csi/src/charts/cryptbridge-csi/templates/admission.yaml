@@ -32,7 +32,7 @@ spec:
     # Everything but stage, path, init and fsInit belongs to the controller.
     - expression: >-
         !variables.byNode ||
-        {{- range $i, $field := list "pvcUID" "pv" "pvUID" "bytes" "node" "epoch" "helperUID" "detaching" }}
+        {{- range $i, $field := list "pvcUID" "pv" "pvUID" "driver" "handle" "bytes" "node" "epoch" "helperUID" "detaching" }}
         {{ if $i }}&& {{ end }}object.?status.?{{ $field }} == oldObject.?status.?{{ $field }}
         {{- end }}
       message: The node account may change only stage, path, init and fsInit

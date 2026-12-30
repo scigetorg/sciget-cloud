@@ -1,5 +1,5 @@
 // Modified by SciGet Contributors from upstream commit c0b3e12c: the deletion intent is in
-// the spec.
+// the spec, and the backing device must be the recorded volume.
 
 package driver
 
@@ -58,7 +58,12 @@ func (d *Driver) backingDevice(ctx context.Context, vol *Volume) (string, error)
 		export.Epoch != vol.Status.Epoch {
 		return "", status.Error(codes.FailedPrecondition, "attachment export identity differs")
 	}
-	return filepath.Join(root, "device"), nil
+	device := filepath.Join(root, "device")
+	dir, err := sysfsDir(device)
+	if err != nil {
+		return "", err
+	}
+	return device, checkIdentity(vol, dir, d.cfg.Unverified)
 }
 
 func secret(secrets map[string]string) (string, error) {

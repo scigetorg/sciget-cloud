@@ -1,5 +1,5 @@
 # Modified by SciGet Contributors from upstream commit c0b3e12c:
-# storageClass.reclaimPolicy is Retain.
+# storageClass.reclaimPolicy is Retain, and more settings.
 driverName: cryptbridge.csi.local
 image:
   repository: docker.io/webberhuang/cryptbridge-csi
@@ -36,6 +36,11 @@ tolerations:
 helper:
   cpu: 100m
   memory: 64Mi
+# The node opens or formats a backing device only if the kernel reports that it is the
+# recorded volume. It knows how for cinder.csi.openstack.org and hostpath.csi.k8s.io.
+# Any other backing driver is refused unless its CSI name is in this list, which
+# turns the check off for it.
+unverifiedBackingDrivers: []
 storageClass:
   enabled: false
   annotations: {}
