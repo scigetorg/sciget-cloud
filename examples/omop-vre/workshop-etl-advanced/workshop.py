@@ -47,11 +47,11 @@ INPUTS = {
 VOCAB_MODELS = {
     "stg_vocab_concept": "concept",
     "stg_vocab_concept_relationship": "concept_relationship",
+    "stg_vocab_vocabulary": "vocabulary",
 }
-REQUIRED_VOCAB_PARQUET = ("concept.parquet", "concept_relationship.parquet")
-OPTIONAL_CHECK_PARQUET = ("vocabulary.parquet",)
+REQUIRED_VOCAB_PARQUET = ("concept.parquet", "concept_relationship.parquet", "vocabulary.parquet")
 COMPILING = {"build", "run", "compile"}
-UNSAFE_PATH_RE = re.compile(r"[\x00-\x1f\x7f,:'\";]")
+UNSAFE_PATH_RE = re.compile(r"[\x00-\x1f\x7f,:'\";\\*?\[\]]")
 
 
 class VocabSource(NamedTuple):
@@ -62,7 +62,7 @@ class VocabSource(NamedTuple):
 def _validate_path(label: str, path: Path) -> Path:
     if UNSAFE_PATH_RE.search(str(path)):
         raise SystemExit(
-            f"{label} must not contain commas, colons, semicolons, quotes or control characters"
+            f"{label} must not contain glob metacharacters (*, ?, [, ]), backslashes, commas, colons, semicolons, quotes or control characters"
         )
     return path
 
@@ -70,7 +70,7 @@ def _validate_path(label: str, path: Path) -> Path:
 def _assert_no_symlink_ancestors(label: str, raw: str) -> Path:
     if UNSAFE_PATH_RE.search(raw):
         raise SystemExit(
-            f"{label} must not contain commas, colons, semicolons, quotes or control characters"
+            f"{label} must not contain glob metacharacters (*, ?, [, ]), backslashes, commas, colons, semicolons, quotes or control characters"
         )
     expanded = os.path.expanduser(raw)
     raw_parts = Path(expanded).parts
@@ -109,14 +109,6 @@ def _validate_parquet_dir(label: str, raw: str) -> Path:
             raise SystemExit(
                 f"Cannot read {fpath}. Check {label} (built by etlAssetsJob)."
             )
-    for fname in OPTIONAL_CHECK_PARQUET:
-        fpath = parquet_dir / fname
-        if fpath.is_symlink():
-            raise SystemExit(f"{label} must not contain symlink {fpath}")
-        if fpath.exists() and (not fpath.is_file() or not os.access(fpath, os.R_OK)):
-            raise SystemExit(
-                f"Cannot read {fpath}. Check {label} (built by etlAssetsJob)."
-            )
     return parquet_dir
 
 
@@ -147,24 +139,11 @@ def resolve_inputs(env: dict[str, str]) -> tuple[Path, VocabSource, str]:
         vocab = _validate_duckdb_file(raw_duckdb)
     else:
         default_parquet_raw = f"{shared}/vocab-parquet"
-        default_parquet = Path(default_parquet_raw).expanduser()
-        if default_parquet.is_symlink():
-            raise SystemExit(
-                f"OMOP_VOCAB_PARQUET_DIR must not traverse symlink {default_parquet}"
-            )
-        if default_parquet.is_dir() and all(
-            (default_parquet / name).exists() or (default_parquet / name).is_symlink()
-            for name in REQUIRED_VOCAB_PARQUET
-        ):
+        default_parquet_expanded = os.path.expanduser(default_parquet_raw)
+        if os.path.lexists(default_parquet_expanded):
             vocab = VocabSource(
                 "parquet",
                 _validate_parquet_dir("OMOP_VOCAB_PARQUET_DIR", default_parquet_raw),
-            )
-        elif default_parquet.is_dir() and any(
-            (default_parquet / name).is_symlink() for name in REQUIRED_VOCAB_PARQUET
-        ):
-            raise SystemExit(
-                f"OMOP_VOCAB_PARQUET_DIR must not contain symlinks under {default_parquet}"
             )
         else:
             vocab = _validate_duckdb_file(f"{shared}/vocab.duckdb")

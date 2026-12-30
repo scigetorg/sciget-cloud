@@ -124,8 +124,10 @@ against the 9 starter Athena CSVs staged on `/export/vocabularies`:
   (`read_only = TRUE`) and the staged Parquet files (`read_parquet(...)` row
   count parity), enforces `0:0` / `0444`, and publishes atomically to
   `/export/etl-source/vocab.duckdb` and `/export/etl-source/vocab-parquet/`
-  (preserving the `vocab-parquet` directory inode so concurrent NFS readers
-  never hit `ESTALE`).
+  with up-front preflight validation, same-filesystem backup, and transactional
+  rollback (preserving the `vocab-parquet` directory inode so live NFS readers
+  never hit `ESTALE`; concurrent readers spanning a live vocabulary upgrade
+  window should re-run once the job completes).
 - **Lock-free Parquet reads over read-only NFSv4.2 / S3 CSI:** On read-only
   NFSv4.2 exports (e.g. `nfs-ganesha` with `readOnly: true` `/export`,
   `nfs-ganesha#1364`) or S3 CSI mounts, DuckDB `ATTACH ... (READ_ONLY)` still
@@ -133,7 +135,10 @@ against the 9 starter Athena CSVs staged on `/export/vocabularies`:
   `Conflicting lock is held in PID 0`. Reading immutable Parquet files via
   `read_parquet(...)` requires no file locks at all, so `workshop.py`
   auto-prefers `vocab-parquet/` (omitting `attach:` from `profiles.yml`) while
-  preserving `OMOP_VOCAB_DUCKDB` fallback for local filesystems.
+  preserving `OMOP_VOCAB_DUCKDB` fallback when `vocab-parquet/` is absent.
+  Filesystem-level symlink validation is enforced by the `workshop.py` wrapper
+  (direct `dbt` invocation enforces lexical path, glob, and parent-traversal
+  checks only).
 - **High unmapped concept rate caveat on starter vocabularies:** The starter
   GiBleed vocabulary staged on `/export/vocabularies` has only **445 concepts**
   and **3 `Maps to` rows** (missing most SNOMED CT and RxNorm clinical codes as

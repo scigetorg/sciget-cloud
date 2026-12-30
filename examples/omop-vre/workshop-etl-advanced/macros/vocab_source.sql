@@ -8,9 +8,16 @@
   {%- endif -%}
   {%- set parquet_dir = env_var("OMOP_VOCAB_PARQUET_DIR", "") -%}
   {%- if parquet_dir -%}
-    {%- if "'" in parquet_dir or '"' in parquet_dir or ';' in parquet_dir or ',' in parquet_dir or ':' in parquet_dir or '\n' in parquet_dir or '\r' in parquet_dir or '\t' in parquet_dir or '..' in parquet_dir.split('/') -%}
+    {%- set forbidden = ["'", '"', ";", ",", ":", "\\", "*", "?", "[", "]", "\n", "\r", "\t"] -%}
+    {%- for ch in forbidden -%}
+      {%- if ch in parquet_dir -%}
+        {{ exceptions.raise_compiler_error(
+            "OMOP_VOCAB_PARQUET_DIR contains forbidden character or DuckDB glob metacharacter.") }}
+      {%- endif -%}
+    {%- endfor -%}
+    {%- if ".." in parquet_dir.split("/") -%}
       {{ exceptions.raise_compiler_error(
-          "OMOP_VOCAB_PARQUET_DIR contains forbidden characters or parent traversal.") }}
+          "OMOP_VOCAB_PARQUET_DIR must not contain parent '..' traversal.") }}
     {%- endif -%}
     read_parquet('{{ (parquet_dir ~ "/" ~ table_name ~ ".parquet") | replace("'", "''") }}')
   {%- else -%}

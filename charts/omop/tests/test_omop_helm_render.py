@@ -1586,10 +1586,11 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertIn("pq_concepts != n_concepts", script)
         self.assertIn('final_parquet_dir <- file.path(target_dir, "vocab-parquet")', script)
         self.assertIn("if (!dir.exists(final_parquet_dir))", script)
-        self.assertNotIn("unlink(final_parquet_dir", script)
         self.assertIn('Sys.chmod(src_pq, mode = "0444", use_umask = FALSE)', script)
         self.assertIn("file.rename(src_pq, dst_pq)", script)
-        self.assertIn('grepl("\\\\.parquet$", entry) && !(entry %in% expected_pq)', script)
+        self.assertIn('unlink(entry_path, force = TRUE, expand = FALSE)', script)
+        self.assertIn("rollback_publish <- function", script)
+        self.assertIn("Post-publish verification failed", script)
 
     def test_agent_assets_job_and_governed_llm_egress(self) -> None:
         # 1. Air-gapped agentAssetsJob renders oa-configurator StackConfig omop-config.toml + zero-egress NetworkPolicy.

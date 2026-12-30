@@ -163,10 +163,13 @@ if not os.environ.get("FAKE_NO_COMPILE"):
     for model, tbl in (
         ("stg_vocab_concept", "concept"),
         ("stg_vocab_concept_relationship", "concept_relationship"),
+        ("stg_vocab_vocabulary", "vocabulary"),
     ):
         if vocab_pq:
+            wrong_tbl = os.environ.get("FAKE_WRONG_VOCAB_TABLE")
+            actual_tbl = wrong_tbl if wrong_tbl and tbl == "vocabulary" else tbl
             (out / f"{{model}}.sql").write_text(
-                f"select * from read_parquet('{{vocab_pq}}/{{tbl}}.parquet')"
+                f"select * from read_parquet('{{vocab_pq}}/{{actual_tbl}}.parquet')"
             )
         else:
             (out / f"{{model}}.sql").write_text(f"select * from vocab.main.{{tbl}}")
@@ -1060,13 +1063,38 @@ class AdvancedWorkshopTests(unittest.TestCase):
         self.assertNotEqual(res_missing.returncode, 0)
         self.assertIn("Cannot read", res_missing.stderr)
 
-        # 2. Incomplete Parquet dir (missing concept_relationship.parquet) must fail closed.
+        # 2. Incomplete Parquet dir (missing concept_relationship.parquet or vocabulary.parquet) must fail closed.
         incomplete = self.root / "incomplete-pq"
         incomplete.mkdir()
         (incomplete / "concept.parquet").write_bytes(b"PAR1")
         res_inc = self.run_workshop("dbt", "build", OMOP_VOCAB_PARQUET_DIR=str(incomplete))
         self.assertNotEqual(res_inc.returncode, 0)
         self.assertIn("concept_relationship.parquet", res_inc.stderr)
+
+        missing_vocab = self.root / "missing-vocab-pq"
+        missing_vocab.mkdir()
+        (missing_vocab / "concept.parquet").write_bytes(b"PAR1")
+        (missing_vocab / "concept_relationship.parquet").write_bytes(b"PAR1")
+        res_mv = self.run_workshop("dbt", "build", OMOP_VOCAB_PARQUET_DIR=str(missing_vocab))
+        self.assertNotEqual(res_mv.returncode, 0)
+        self.assertIn("vocabulary.parquet", res_mv.stderr)
+
+        # 2b. Auto-detected default <OMOP_ETL_DATA_DIR>/vocab-parquet that exists but is incomplete
+        #     or a broken symlink must fail closed (NEVER silently fall back to vocab.duckdb!).
+        default_pq = self.shared_etl / "vocab-parquet"
+        default_pq.mkdir()
+        (default_pq / "concept.parquet").write_bytes(b"PAR1")
+        (default_pq / "concept_relationship.parquet").write_bytes(b"PAR1")
+        res_def_inc = self.run_workshop("dbt", "build")
+        self.assertNotEqual(res_def_inc.returncode, 0)
+        self.assertIn("vocabulary.parquet", res_def_inc.stderr)
+        shutil.rmtree(default_pq)
+
+        default_pq.symlink_to(self.root / "nonexistent-target")
+        res_def_broken_sym = self.run_workshop("dbt", "build")
+        self.assertNotEqual(res_def_broken_sym.returncode, 0)
+        self.assertIn("symlink", res_def_broken_sym.stderr)
+        default_pq.unlink()
 
         # 3. Symlink directory, symlink ancestor, and symlinked parquet file must fail closed.
         real_pq = self._make_ro_parquet_dir(self.root / "real-pq")
@@ -1086,19 +1114,29 @@ class AdvancedWorkshopTests(unittest.TestCase):
         sym_file_dir.mkdir()
         (sym_file_dir / "concept.parquet").symlink_to(real_pq / "concept.parquet")
         (sym_file_dir / "concept_relationship.parquet").write_bytes(b"PAR1")
+        (sym_file_dir / "vocabulary.parquet").write_bytes(b"PAR1")
         res_sym_file = self.run_workshop("dbt", "build", OMOP_VOCAB_PARQUET_DIR=str(sym_file_dir))
         self.assertNotEqual(res_sym_file.returncode, 0)
         self.assertIn("symlink", res_sym_file.stderr)
 
-        # 4. Parent '..' traversal, quotes, semicolons, and control chars must fail closed.
+        # 4. Parent '..' traversal, DuckDB globs (*, ?, [a-z]), backslashes, quotes, semicolons, and control chars must fail closed.
         res_dotdot = self.run_workshop("dbt", "build", OMOP_VOCAB_PARQUET_DIR=f"{real_pq}/../real-pq")
         self.assertNotEqual(res_dotdot.returncode, 0)
         self.assertIn("..", res_dotdot.stderr)
 
-        for bad_name in ("bad'pq", 'bad"pq', "bad;pq", "bad\npq"):
+        for bad_name in ("bad'pq", 'bad"pq', "bad;pq", "bad\npq", "bad*pq", "bad?pq", "bad[a-z]pq", r"bad\pq"):
             res_bad = self.run_workshop("dbt", "build", OMOP_VOCAB_PARQUET_DIR=f"{self.root}/{bad_name}")
             self.assertNotEqual(res_bad.returncode, 0)
             self.assertIn("must not contain", res_bad.stderr)
+
+        # 4b. Compiled SQL check must verify stg_vocab_vocabulary.
+        res_wrong_vocab = self.run_workshop(
+            "dbt", "build",
+            OMOP_VOCAB_PARQUET_DIR=str(real_pq),
+            FAKE_WRONG_VOCAB_TABLE="wrong_vocab",
+        )
+        self.assertEqual(res_wrong_vocab.returncode, 1)
+        self.assertIn("stg_vocab_vocabulary did not read", res_wrong_vocab.stderr)
 
         # 5. Refuses writing OMOP_TARGET_DUCKDB inside OMOP_VOCAB_PARQUET_DIR.
         res_target = self.run_workshop(
@@ -1235,6 +1273,18 @@ with tempfile.TemporaryDirectory() as td:
     assert chk_pq.returncode == 0, f"Parquet workshop.py check failed:\n{chk_pq.stdout}\n{chk_pq.stderr}"
     assert "read-only vocab-parquet" in chk_pq.stdout
 
+    # 0b. Direct dbt invocation with DuckDB glob metacharacters (*, ?, [a-z]) must fail closed
+    #     in macros/vocab_source.sql instead of silently matching multiple directories.
+    for glob_pattern in (f"{root}/vocab-*", f"{root}/vocab-parque?", f"{root}/vocab-[p]arquet"):
+        glob_res = subprocess.run(
+            ["dbt", "build", "--target", "parquet", "--profiles-dir", "."],
+            cwd=proj,
+            env={**os.environ, "HOME": str(root), "SYNTHEA_CSV": str(raw), "OMOP_VOCAB_PARQUET_DIR": glob_pattern},
+            capture_output=True, text=True,
+        )
+        assert glob_res.returncode != 0, f"Expected glob rejection for {glob_pattern}, got rc=0"
+        assert "glob metacharacter" in (glob_res.stdout + glob_res.stderr), glob_res.stdout + glob_res.stderr
+
     # 1. Clean baseline build in DuckDB attach mode: verifies cdm_release_identifier,
     #    missing-STOP end_datetime >= start_datetime, and NULL quantity/days_supply.
     rc, failed, out = run_build(raw, "clean.duckdb")
@@ -1309,6 +1359,246 @@ with tempfile.TemporaryDirectory() as td:
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
         self.assertIn("ALL REAL DUCKDB + DBT 1.12.8 REGRESSION CHECKS PASSED", proc.stdout)
+
+
+@unittest.skipUnless(
+    os.name != "nt" and shutil.which("helm") and shutil.which("Rscript"),
+    "Requires Linux/POSIX, helm, and Rscript",
+)
+class EtlAssetsPublisherExecutionTests(unittest.TestCase):
+    """Real Rscript execution tests of the rendered build_vocab_duckdb.R publisher."""
+
+    REQUIRED_TABLES = (
+        "concept",
+        "vocabulary",
+        "domain",
+        "concept_class",
+        "concept_relationship",
+        "relationship",
+        "concept_synonym",
+        "concept_ancestor",
+        "drug_strength",
+    )
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import yaml
+
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.base = Path(cls._tmp.name).resolve()
+        rendered = subprocess.check_output(
+            [
+                "helm", "template", "omop", "charts/omop", "-n", "omop",
+                "--set", "cni=cilium",
+                "--set", "sharedNfs.enabled=true",
+                "--set", "sharedNfs.clusterIP=172.24.20.50",
+                "--set", "existingSecret=omop-secrets",
+                "--set", "etlAssetsJob.enabled=true",
+                "--set", "etlAssetsJob.revision=1",
+            ],
+            cwd=ROOT,
+            text=True,
+        )
+        docs = [d for d in yaml.safe_load_all(rendered) if d]
+        cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "omop-etl-assets-script")
+        cls.script_path = cls.base / "build_vocab_duckdb.R"
+        cls.script_path.write_text(cm["data"]["build_vocab_duckdb.R"], encoding="utf-8")
+
+        # Install minimal pure-R stub DBI & duckdb packages into an isolated R_LIBS_USER so
+        # Rscript executes every line of build_vocab_duckdb.R's preflight, backup, rename,
+        # stale cleanup, rollback, and post-publish verification without requiring R duckdb.
+        cls.r_lib = cls.base / "r_lib"
+        cls.r_lib.mkdir()
+        pkg_src = cls.base / "pkg_src"
+        for pkg_name, ns_body, r_body in (
+            (
+                "DBI",
+                "export(dbConnect, dbExecute, dbGetQuery, dbDisconnect)\n",
+                """
+                dbConnect <- function(drv, ...) {
+                  if (!is.null(drv$dbdir) && drv$dbdir != ":memory:" && !isTRUE(drv$read_only)) {
+                    gen <- Sys.getenv("STUB_GEN", unset = "gen1")
+                    writeLines(paste0("DUCKDB-", gen), drv$dbdir)
+                  }
+                  drv
+                }
+                dbExecute <- function(con, statement, ...) {
+                  m <- regexec("^COPY ([A-Za-z0-9_]+) TO '([^']+)' \\\\(FORMAT PARQUET, COMPRESSION ZSTD\\\\);$", statement)
+                  parts <- regmatches(statement, m)[[1]]
+                  if (length(parts) == 3L) {
+                    gen <- Sys.getenv("STUB_GEN", unset = "gen1")
+                    writeLines(paste0("PARQUET-", parts[2], "-", gen), parts[3])
+                  }
+                  0L
+                }
+                dbGetQuery <- function(con, statement, ...) {
+                  if (grepl("SELECT COUNT\\\\(\\\\*\\\\)", statement)) {
+                    return(data.frame(n = 42))
+                  }
+                  data.frame(vocabulary_id = "SNOMED", stringsAsFactors = FALSE)
+                }
+                dbDisconnect <- function(con, ...) TRUE
+                """,
+            ),
+            (
+                "duckdb",
+                "export(duckdb)\n",
+                """
+                duckdb <- function(dbdir = ":memory:", read_only = FALSE, ...) {
+                  list(dbdir = dbdir, read_only = read_only)
+                }
+                """,
+            ),
+        ):
+            pdir = pkg_src / pkg_name
+            (pdir / "R").mkdir(parents=True)
+            (pdir / "DESCRIPTION").write_text(
+                f"Package: {pkg_name}\nVersion: 0.0.1\nTitle: Stub {pkg_name}\nDescription: Test stub.\n",
+                encoding="utf-8",
+            )
+            (pdir / "NAMESPACE").write_text(ns_body, encoding="utf-8")
+            (pdir / "R" / "stub.R").write_text(r_body, encoding="utf-8")
+            subprocess.run(
+                ["R", "CMD", "INSTALL", "--no-multiarch", "-l", str(cls.r_lib), str(pdir)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    def _make_vocab_dir(self, path: Path) -> Path:
+        path.mkdir(parents=True, exist_ok=True)
+        for tbl in self.REQUIRED_TABLES:
+            (path / f"{tbl.upper()}.csv").write_text("col\n1\n", encoding="utf-8")
+        return path
+
+    def _run_builder(
+        self,
+        vocab_dir: Path,
+        target_dir: Path,
+        staging_parent: Path,
+        *,
+        gen: str = "gen1",
+        r_profile: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = {
+            **os.environ,
+            "R_LIBS_USER": str(self.r_lib),
+            "VOCAB_DIR": str(vocab_dir),
+            "TARGET_ETL_DIR": str(target_dir),
+            "STAGING_PARENT": str(staging_parent),
+            "OUTPUT_FILENAME": "vocab.duckdb",
+            "JOB_REV": "1",
+            "STUB_GEN": gen,
+        }
+        if r_profile is not None:
+            env["R_PROFILE_USER"] = str(r_profile)
+        return subprocess.run(
+            ["Rscript", str(self.script_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_literal_wildcard_stale_file_does_not_delete_published_parquet_tables(self) -> None:
+        work = Path(tempfile.mkdtemp(dir=self.base))
+        vocab_dir = self._make_vocab_dir(work / "vocab")
+        target_dir = work / "etl-source"
+        pq_dir = target_dir / "vocab-parquet"
+        pq_dir.mkdir(parents=True)
+
+        # Pre-populate a stale file literally named "*.parquet" plus a stale optional table.
+        wildcard_file = pq_dir / "*.parquet"
+        wildcard_file.write_text("stale-wildcard", encoding="utf-8")
+        stale_opt = pq_dir / "legacy_optional.parquet"
+        stale_opt.write_text("stale-opt", encoding="utf-8")
+        inode_before = pq_dir.stat().st_ino
+
+        res = self._run_builder(vocab_dir, target_dir, work, gen="gen1")
+        self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
+        self.assertEqual(pq_dir.stat().st_ino, inode_before)
+        self.assertFalse(wildcard_file.exists())
+        self.assertFalse(stale_opt.exists())
+        self.assertTrue((target_dir / "vocab.duckdb").is_file())
+        for tbl in self.REQUIRED_TABLES:
+            p = pq_dir / f"{tbl}.parquet"
+            self.assertTrue(p.is_file() and not p.is_symlink(), f"Missing {p}")
+            self.assertEqual(p.stat().st_mode & 0o777, 0o444)
+            self.assertIn("gen1", p.read_text(encoding="utf-8"))
+
+    def test_preflight_symlink_refusal_leaves_prior_generation_untouched(self) -> None:
+        work = Path(tempfile.mkdtemp(dir=self.base))
+        vocab_dir = self._make_vocab_dir(work / "vocab")
+        target_dir = work / "etl-source"
+        pq_dir = target_dir / "vocab-parquet"
+
+        # Publish generation 1 cleanly.
+        res1 = self._run_builder(vocab_dir, target_dir, work, gen="gen1")
+        self.assertEqual(res1.returncode, 0, res1.stdout + "\n" + res1.stderr)
+
+        # Replace domain.parquet with a symlink and snapshot prior generation.
+        domain_pq = pq_dir / "domain.parquet"
+        domain_pq.unlink()
+        domain_pq.symlink_to(pq_dir / "concept.parquet")
+        db_before = (target_dir / "vocab.duckdb").read_bytes()
+        concept_before = (pq_dir / "concept.parquet").read_bytes()
+        inode_before = pq_dir.stat().st_ino
+
+        res2 = self._run_builder(vocab_dir, target_dir, work, gen="gen2")
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn("Refusing symlink", res2.stderr)
+        # ZERO mutation to vocab.duckdb or vocab-parquet!
+        self.assertEqual((target_dir / "vocab.duckdb").read_bytes(), db_before)
+        self.assertEqual((pq_dir / "concept.parquet").read_bytes(), concept_before)
+        self.assertEqual(pq_dir.stat().st_ino, inode_before)
+
+    def test_mid_publish_failure_rolls_back_both_duckdb_and_parquet_preserving_inode(self) -> None:
+        work = Path(tempfile.mkdtemp(dir=self.base))
+        vocab_dir = self._make_vocab_dir(work / "vocab")
+        target_dir = work / "etl-source"
+        pq_dir = target_dir / "vocab-parquet"
+
+        # Publish generation 1 cleanly.
+        res1 = self._run_builder(vocab_dir, target_dir, work, gen="gen1")
+        self.assertEqual(res1.returncode, 0, res1.stdout + "\n" + res1.stderr)
+
+        db_before = (target_dir / "vocab.duckdb").read_bytes()
+        pq_before = {
+            p.name: p.read_bytes()
+            for p in sorted(pq_dir.iterdir())
+        }
+        inode_before = pq_dir.stat().st_ino
+
+        # Inject a failure when renaming staged domain.parquet (AFTER vocab.duckdb, concept.parquet,
+        # and vocabulary.parquet have already been renamed into place!).
+        profile = work / "fail_mid_publish.R"
+        profile.write_text(
+            'suppressMessages(trace(base::file.rename, tracer = quote({\n'
+            '  if (grepl("vocab-parquet/domain\\\\.parquet$", to) && !grepl("\\\\.rb-pq-", from)) {\n'
+            '    stop("simulated mid-publish rename failure on domain.parquet", call. = FALSE)\n'
+            '  }\n'
+            '}), print = FALSE))\n',
+            encoding="utf-8",
+        )
+
+        res2 = self._run_builder(vocab_dir, target_dir, work, gen="gen2", r_profile=profile)
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn("rolled back cleanly", res2.stderr)
+
+        # BOTH vocab.duckdb AND every file in vocab-parquet must match generation 1 byte-for-byte,
+        # the vocab-parquet directory inode must be preserved, and backup dir must be cleaned up.
+        self.assertEqual((target_dir / "vocab.duckdb").read_bytes(), db_before)
+        pq_after = {
+            p.name: p.read_bytes()
+            for p in sorted(pq_dir.iterdir())
+        }
+        self.assertEqual(pq_after, pq_before)
+        self.assertEqual(pq_dir.stat().st_ino, inode_before)
+        self.assertEqual(list(work.glob(".etl-assets-backup-*")), [])
 
 
 if __name__ == "__main__":

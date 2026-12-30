@@ -83,7 +83,7 @@ run_build <- function() {
   for (sd in stale_dirs) {
     fi <- file.info(sd)
     if (isTRUE(fi$isdir) && !is.na(fi$mtime) && as.numeric(difftime(now_ts, fi$mtime, units = "hours")) >= 6) {
-      unlink(sd, recursive = TRUE, force = TRUE)
+      unlink(sd, recursive = TRUE, force = TRUE, expand = FALSE)
     }
   }
 
@@ -271,32 +271,106 @@ run_build <- function() {
     })
 
     is_root <- identical(system2("id", args = "-u", stdout = TRUE), "0")
-    dir.create(target_dir, recursive = TRUE, showWarnings = FALSE)
-    if (is_root) {
-      status <- system2("chown", args = c("0:0", staged_db))
-      if (status != 0L) stop("chown failed on staged DuckDB file", call. = FALSE)
-      status <- system2("chown", args = c("0:0", target_dir))
-      if (status != 0L) stop("chown failed on target ETL directory", call. = FALSE)
-    }
-    Sys.chmod(staged_db, mode = "0444", use_umask = FALSE)
-    Sys.chmod(target_dir, mode = "0755", use_umask = FALSE)
-
     final_path <- file.path(target_dir, out_name)
-    if (!file.rename(staged_db, final_path)) {
-      stop(sprintf("Failed atomic rename %s -> %s", staged_db, final_path), call. = FALSE)
-    }
-    cat(sprintf("[etl-assets] Published read-only %s (%s concepts).\n", final_path, format(n_concepts, scientific = FALSE)))
-
-    # Publish immutable Parquet tables into <TARGET_ETL_DIR>/vocab-parquet without
-    # deleting/recreating the directory (preserves directory inode for live NFS readers).
+    final_wal <- paste0(final_path, ".wal")
     final_parquet_dir <- file.path(target_dir, "vocab-parquet")
+    expected_pq <- paste0(loaded_tables, ".parquet")
+
+    # Preflight ALL target destinations before any mutation or rename.
+    if (is_symlink(target_dir)) {
+      stop(sprintf("Refusing symlink at %s", target_dir), call. = FALSE)
+    }
+    if (file.exists(target_dir) && !dir.exists(target_dir)) {
+      stop(sprintf("Expected directory at %s, found non-directory", target_dir), call. = FALSE)
+    }
+    if (is_symlink(final_path)) {
+      stop(sprintf("Refusing symlink at %s", final_path), call. = FALSE)
+    }
+    if (dir.exists(final_path)) {
+      stop(sprintf("Expected regular file at %s, found directory", final_path), call. = FALSE)
+    }
+    if (is_symlink(final_wal)) {
+      stop(sprintf("Refusing symlink at %s", final_wal), call. = FALSE)
+    }
     if (is_symlink(final_parquet_dir)) {
       stop(sprintf("Refusing symlink at %s", final_parquet_dir), call. = FALSE)
     }
-    if (!dir.exists(final_parquet_dir)) {
-      if (file.exists(final_parquet_dir)) {
-        stop(sprintf("Expected directory at %s, found non-directory", final_parquet_dir), call. = FALSE)
+    if (file.exists(final_parquet_dir) && !dir.exists(final_parquet_dir)) {
+      stop(sprintf("Expected directory at %s, found non-directory", final_parquet_dir), call. = FALSE)
+    }
+    had_prev_db <- file.exists(final_path)
+    had_prev_pq_dir <- dir.exists(final_parquet_dir)
+    prev_pq_entries <- if (had_prev_pq_dir) list.files(final_parquet_dir, all.files = TRUE, no.. = TRUE) else character(0)
+    for (entry in prev_pq_entries) {
+      entry_path <- file.path(final_parquet_dir, entry)
+      if (is_symlink(entry_path)) {
+        stop(sprintf("Refusing symlink in %s: %s", final_parquet_dir, entry_path), call. = FALSE)
       }
+      if (dir.exists(entry_path)) {
+        stop(sprintf("Refusing unexpected subdirectory in %s: %s", final_parquet_dir, entry_path), call. = FALSE)
+      }
+    }
+
+    # Prepare ownership and 0444 permissions on ALL staged artifacts before the first rename.
+    if (is_root) {
+      status <- system2("chown", args = c("0:0", staged_db))
+      if (status != 0L) stop("chown failed on staged DuckDB file", call. = FALSE)
+    }
+    Sys.chmod(staged_db, mode = "0444", use_umask = FALSE)
+    for (tbl in loaded_tables) {
+      src_pq <- file.path(staged_parquet_dir, paste0(tbl, ".parquet"))
+      if (is_root) {
+        status <- system2("chown", args = c("0:0", src_pq))
+        if (status != 0L) stop(sprintf("chown failed on staged Parquet file %s", src_pq), call. = FALSE)
+      }
+      Sys.chmod(src_pq, mode = "0444", use_umask = FALSE)
+    }
+
+    # Snapshot complete prior generation on the same filesystem before mutating targets
+    # so any mid-publish failure rolls back BOTH vocab.duckdb and vocab-parquet together.
+    backup_dir <- ""
+    if (had_prev_db || length(prev_pq_entries) > 0L) {
+      backup_dir <- tempfile(pattern = paste0(".etl-assets-backup-", job_rev, "-"), tmpdir = staging_parent)
+      if (!dir.create(backup_dir, recursive = TRUE, showWarnings = FALSE)) {
+        stop(sprintf("Failed to create backup directory under %s", staging_parent), call. = FALSE)
+      }
+      if (had_prev_db) {
+        if (!isTRUE(file.copy(final_path, file.path(backup_dir, out_name), overwrite = TRUE, copy.mode = TRUE, copy.date = TRUE))) {
+          stop(sprintf("Failed to back up %s into %s", final_path, backup_dir), call. = FALSE)
+        }
+      }
+      if (length(prev_pq_entries) > 0L) {
+        backup_pq_dir <- file.path(backup_dir, "vocab-parquet")
+        if (!dir.create(backup_pq_dir, recursive = TRUE, showWarnings = FALSE)) {
+          stop(sprintf("Failed to create Parquet backup directory %s", backup_pq_dir), call. = FALSE)
+        }
+        for (entry in prev_pq_entries) {
+          if (!isTRUE(file.copy(
+            file.path(final_parquet_dir, entry),
+            file.path(backup_pq_dir, entry),
+            overwrite = TRUE, copy.mode = TRUE, copy.date = TRUE
+          ))) {
+            stop(sprintf("Failed to back up %s into %s", file.path(final_parquet_dir, entry), backup_pq_dir), call. = FALSE)
+          }
+        }
+      }
+    }
+
+    if (!dir.exists(target_dir)) {
+      if (!dir.create(target_dir, recursive = TRUE, showWarnings = FALSE)) {
+        stop(sprintf("Failed to create %s", target_dir), call. = FALSE)
+      }
+    }
+    if (is_root) {
+      status <- system2("chown", args = c("0:0", target_dir))
+      if (status != 0L) stop("chown failed on target ETL directory", call. = FALSE)
+    }
+    Sys.chmod(target_dir, mode = "0755", use_umask = FALSE)
+
+    # Ensure <TARGET_ETL_DIR>/vocab-parquet exists without deleting/recreating it
+    # (preserves directory inode so live NFS readers never hit ESTALE; concurrent
+    # readers spanning a live upgrade window should re-run once the job finishes).
+    if (!dir.exists(final_parquet_dir)) {
       if (!dir.create(final_parquet_dir, recursive = FALSE, showWarnings = FALSE)) {
         stop(sprintf("Failed to create %s", final_parquet_dir), call. = FALSE)
       }
@@ -307,40 +381,141 @@ run_build <- function() {
     }
     Sys.chmod(final_parquet_dir, mode = "0755", use_umask = FALSE)
 
-    for (tbl in loaded_tables) {
-      src_pq <- file.path(staged_parquet_dir, paste0(tbl, ".parquet"))
-      dst_pq <- file.path(final_parquet_dir, paste0(tbl, ".parquet"))
-      if (is_symlink(dst_pq)) {
-        stop(sprintf("Refusing symlink at %s", dst_pq), call. = FALSE)
+    rollback_publish <- function(orig_msg) {
+      rb_ok <- TRUE
+      rb_err_msg <- ""
+      tryCatch({
+        if (had_prev_db) {
+          rb_db_tmp <- tempfile(pattern = ".rb-db-", tmpdir = target_dir)
+          if (!isTRUE(file.copy(file.path(backup_dir, out_name), rb_db_tmp, overwrite = TRUE, copy.mode = TRUE, copy.date = TRUE))) {
+            stop(sprintf("Failed copying backup %s for rollback", out_name), call. = FALSE)
+          }
+          if (is_root) {
+            status <- system2("chown", args = c("0:0", rb_db_tmp))
+            if (status != 0L) stop("chown failed during vocab.duckdb rollback", call. = FALSE)
+          }
+          Sys.chmod(rb_db_tmp, mode = "0444", use_umask = FALSE)
+          if (!file.rename(rb_db_tmp, final_path)) {
+            unlink(rb_db_tmp, force = TRUE, expand = FALSE)
+            stop(sprintf("Failed atomic rename during rollback -> %s", final_path), call. = FALSE)
+          }
+        } else if (file.exists(final_path)) {
+          rc <- unlink(final_path, force = TRUE, expand = FALSE)
+          if (rc != 0L || file.exists(final_path)) {
+            stop(sprintf("Failed removing newly published %s during rollback", final_path), call. = FALSE)
+          }
+        }
+
+        if (dir.exists(final_parquet_dir)) {
+          cur_entries <- list.files(final_parquet_dir, all.files = TRUE, no.. = TRUE)
+          for (entry in cur_entries) {
+            if (!(entry %in% prev_pq_entries)) {
+              ep <- file.path(final_parquet_dir, entry)
+              rc <- unlink(ep, force = TRUE, expand = FALSE)
+              if (rc != 0L || file.exists(ep) || is_symlink(ep)) {
+                stop(sprintf("Failed removing newly published %s during rollback", ep), call. = FALSE)
+              }
+            }
+          }
+          for (entry in prev_pq_entries) {
+            rb_pq_tmp <- tempfile(pattern = ".rb-pq-", tmpdir = final_parquet_dir)
+            if (!isTRUE(file.copy(
+              file.path(backup_dir, "vocab-parquet", entry),
+              rb_pq_tmp,
+              overwrite = TRUE, copy.mode = TRUE, copy.date = TRUE
+            ))) {
+              stop(sprintf("Failed copying backup %s for rollback", entry), call. = FALSE)
+            }
+            if (is_root) {
+              status <- system2("chown", args = c("0:0", rb_pq_tmp))
+              if (status != 0L) stop(sprintf("chown failed during rollback of %s", entry), call. = FALSE)
+            }
+            Sys.chmod(rb_pq_tmp, mode = "0444", use_umask = FALSE)
+            dst_ep <- file.path(final_parquet_dir, entry)
+            if (!file.rename(rb_pq_tmp, dst_ep)) {
+              unlink(rb_pq_tmp, force = TRUE, expand = FALSE)
+              stop(sprintf("Failed atomic rename during rollback -> %s", dst_ep), call. = FALSE)
+            }
+          }
+          if (!had_prev_pq_dir && length(prev_pq_entries) == 0L) {
+            unlink(final_parquet_dir, recursive = TRUE, force = TRUE, expand = FALSE)
+          }
+        }
+      }, error = function(e) {
+        rb_ok <<- FALSE
+        rb_err_msg <<- conditionMessage(e)
+      }, interrupt = function(e) {
+        rb_ok <<- FALSE
+        rb_err_msg <<- "interrupted during rollback"
+      })
+      if (rb_ok) {
+        if (nzchar(backup_dir)) {
+          unlink(backup_dir, recursive = TRUE, force = TRUE, expand = FALSE)
+        }
+        stop(sprintf("Publish failed (rolled back cleanly): %s", orig_msg), call. = FALSE)
       }
-      if (is_root) {
-        status <- system2("chown", args = c("0:0", src_pq))
-        if (status != 0L) stop(sprintf("chown failed on staged Parquet file %s", src_pq), call. = FALSE)
-      }
-      Sys.chmod(src_pq, mode = "0444", use_umask = FALSE)
-      if (!file.rename(src_pq, dst_pq)) {
-        stop(sprintf("Failed atomic rename %s -> %s", src_pq, dst_pq), call. = FALSE)
-      }
+      stop(
+        sprintf(
+          "Publish failed (%s) and rollback failed (%s); complete backup preserved at %s",
+          orig_msg, rb_err_msg, backup_dir
+        ),
+        call. = FALSE
+      )
     }
 
-    expected_pq <- paste0(loaded_tables, ".parquet")
-    existing_entries <- list.files(final_parquet_dir, all.files = TRUE, no.. = TRUE)
-    for (entry in existing_entries) {
-      entry_path <- file.path(final_parquet_dir, entry)
-      if (is_symlink(entry_path)) {
-        unlink(entry_path, force = TRUE)
-      } else if (grepl("\\.parquet$", entry) && !(entry %in% expected_pq)) {
-        unlink(entry_path, force = TRUE)
-      } else if (grepl("\\.tmp$", entry)) {
-        unlink(entry_path, force = TRUE)
+    mutated <- FALSE
+    tryCatch({
+      mutated <- TRUE
+      if (!file.rename(staged_db, final_path)) {
+        stop(sprintf("Failed atomic rename %s -> %s", staged_db, final_path), call. = FALSE)
       }
+      for (tbl in loaded_tables) {
+        src_pq <- file.path(staged_parquet_dir, paste0(tbl, ".parquet"))
+        dst_pq <- file.path(final_parquet_dir, paste0(tbl, ".parquet"))
+        if (!file.rename(src_pq, dst_pq)) {
+          stop(sprintf("Failed atomic rename %s -> %s", src_pq, dst_pq), call. = FALSE)
+        }
+      }
+
+      existing_entries <- list.files(final_parquet_dir, all.files = TRUE, no.. = TRUE)
+      for (entry in existing_entries) {
+        entry_path <- file.path(final_parquet_dir, entry)
+        if ((grepl("\\.parquet$", entry) && !(entry %in% expected_pq)) || grepl("\\.tmp$", entry)) {
+          rc <- unlink(entry_path, force = TRUE, expand = FALSE)
+          if (rc != 0L || file.exists(entry_path) || is_symlink(entry_path)) {
+            stop(sprintf("Failed to remove stale file %s", entry_path), call. = FALSE)
+          }
+        }
+      }
+
+      # Post-cleanup verification: confirm every expected artifact still exists as a regular file.
+      if (is_symlink(final_path) || !file.exists(final_path) || dir.exists(final_path)) {
+        stop(sprintf("Post-publish verification failed: %s missing or not a regular file", final_path), call. = FALSE)
+      }
+      for (tbl in loaded_tables) {
+        dst_pq <- file.path(final_parquet_dir, paste0(tbl, ".parquet"))
+        if (is_symlink(dst_pq) || !file.exists(dst_pq) || dir.exists(dst_pq)) {
+          stop(sprintf("Post-publish verification failed: %s missing or not a regular file", dst_pq), call. = FALSE)
+        }
+      }
+    }, error = function(e) {
+      if (mutated) rollback_publish(conditionMessage(e))
+      stop(e)
+    }, interrupt = function(e) {
+      if (mutated) rollback_publish("interrupted during publish")
+      stop("Interrupted during publish", call. = FALSE)
+    })
+
+    if (nzchar(backup_dir)) {
+      unlink(backup_dir, recursive = TRUE, force = TRUE, expand = FALSE)
     }
+    cat(sprintf("[etl-assets] Published read-only %s (%s concepts).\n", final_path, format(n_concepts, scientific = FALSE)))
     cat(sprintf(
       "[etl-assets] Published read-only Parquet vocabulary dir %s (%d tables, %s concepts).\n",
       final_parquet_dir, length(loaded_tables), format(n_concepts, scientific = FALSE)
     ))
   }, finally = {
-    unlink(staging_dir, recursive = TRUE, force = TRUE)
+    unlink(staging_dir, recursive = TRUE, force = TRUE, expand = FALSE)
   })
 }
 

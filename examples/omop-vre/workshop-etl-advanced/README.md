@@ -35,8 +35,11 @@ via `APPTAINERENV_*`.
 
 By default, `workshop.py` auto-detects `$OMOP_ETL_DATA_DIR/vocab-parquet`
 (lock-free Parquet mode, without attaching `vocab.duckdb`) and falls back to
-`$OMOP_ETL_DATA_DIR/vocab.duckdb` when Parquet files are absent. Set
-`OMOP_VOCAB_PARQUET_DIR` or `OMOP_VOCAB_DUCKDB` explicitly to override.
+`$OMOP_ETL_DATA_DIR/vocab.duckdb` only when `$OMOP_ETL_DATA_DIR/vocab-parquet`
+does not exist. Set `OMOP_VOCAB_PARQUET_DIR` or `OMOP_VOCAB_DUCKDB` explicitly
+to override. Filesystem-level symlink validation is enforced by the
+`workshop.py` wrapper (direct `dbt` invocation enforces lexical path, glob, and
+parent-traversal checks only).
 
 ### What is built
 
