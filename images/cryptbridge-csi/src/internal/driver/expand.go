@@ -1,3 +1,6 @@
+// Modified by SciGet Contributors from upstream commit c0b3e12c: the backing device
+// stays open while it is in use.
+
 package driver
 
 import (
@@ -32,10 +35,12 @@ func (d *Driver) loadExpand(ctx context.Context, req *csi.NodeExpandVolumeReques
 }
 
 func (d *Driver) expand(ctx context.Context, vol *Volume, key string) error {
-	device, err := d.backingDevice(ctx, vol)
+	held, err := d.backingDevice(ctx, vol)
 	if err != nil {
 		return err
 	}
+	defer held.Close()
+	device := heldPath(held)
 	size, err := deviceSize(ctx, device)
 	if err != nil {
 		return err

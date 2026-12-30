@@ -1,7 +1,7 @@
-// Modified by SciGet Contributors from upstream commit c0b3e12c: the deletion intent is in
-// the spec, the status is written through its own subresource, and it holds the CSI
-// identity of the backing volume. A change returns an error if an interrupted request
-// leaves the update unconfirmed.
+// Modified by SciGet Contributors from upstream commit c0b3e12c: the status is written
+// through its own subresource and holds the CSI identity of the backing volume. A change
+// returns an error if an interrupted request leaves it unconfirmed. Nothing here deletes
+// a record.
 
 package driver
 
@@ -43,7 +43,6 @@ type VolumeSpec struct {
 	FS        string `json:"fs,omitempty"`
 	Bytes     int64  `json:"bytes"`
 	UUID      string `json:"uuid"`
-	Deleting  bool   `json:"deleting,omitempty"`
 }
 
 type VolumeStatus struct {
@@ -60,7 +59,10 @@ type VolumeStatus struct {
 	Path      string `json:"path,omitempty"`
 	Init      string `json:"init,omitempty"`
 	FSInit    string `json:"fsInit,omitempty"`
+	Deleting  bool   `json:"deleting,omitempty"`
 	Detaching bool   `json:"detaching,omitempty"`
+	// HelperLost stays until an operator clears it.
+	HelperLost bool `json:"helperLost,omitempty"`
 }
 
 type Store struct{ api dynamic.ResourceInterface }
@@ -171,14 +173,4 @@ func (s *Store) List(ctx context.Context) ([]*Volume, error) {
 		vols = append(vols, vol)
 	}
 	return vols, nil
-}
-
-func (s *Store) Delete(ctx context.Context, id string) error {
-	vol, err := s.ChangeSpec(ctx, id, func(v *Volume) error { v.Finalizers = nil; return nil })
-	if err != nil {
-		return err
-	}
-	return s.api.Delete(ctx, id, metav1.DeleteOptions{
-		Preconditions: &metav1.Preconditions{UID: &vol.UID},
-	})
 }

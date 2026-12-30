@@ -6,108 +6,68 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"os"
-	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	core "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// watchHelpers checks the helper pod of every volume that is open on this node. The
-// helper keeps the backing volume attached. Without it, the volume can disappear or
-// move to another node while the mapper still accepts writes.
-func (d *Driver) watchHelpers(ctx context.Context) {
-	tick := time.NewTicker(10 * time.Second)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-		}
-		entries, err := os.ReadDir(mapper(""))
-		if err != nil {
-			slog.Warn("cannot list open volumes")
-			continue
-		}
-		for _, entry := range entries {
-			if !idPattern.MatchString(entry.Name()) {
-				continue
-			}
-			if err := d.checkOpenVolume(ctx, entry.Name()); err != nil {
-				slog.Warn("cannot check an open volume", "volume", entry.Name(), "error", err)
-			}
-		}
+// errHelperLost names a section of images/cryptbridge-csi/README.md.
+var errHelperLost = status.Error(codes.FailedPrecondition,
+	`the helper pod of this volume was lost; follow "When the helper pod is lost" in the README`)
+
+// podGone reports whether the API server itself says that this pod does not exist. A
+// proxy or a server that is starting can answer any request with a plain 404.
+func podGone(err error, name string) bool {
+	var api apierrors.APIStatus
+	if !apierrors.IsNotFound(err) || apierrors.IsUnexpectedServerError(err) || !errors.As(err, &api) {
+		return false
 	}
+	details := api.Status().Details
+	return details != nil && details.Kind == "pods" && details.Name == name
 }
 
-func (d *Driver) checkOpenVolume(ctx context.Context, id string) error {
-	job, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	unlock, err := d.nodeLock(job, id)
-	if errors.Is(err, context.DeadlineExceeded) {
-		return nil // The volume is being staged or unstaged. Look again later.
+// missingHelper handles the failed lookup of a helper pod that existed before. An
+// attachment never gets a second one. If the node may still use the volume, it reports
+// the loss and marks the record, which refuses new stage and publish calls until an
+// operator clears the mark. It leaves the open volume alone.
+func (d *Driver) missingHelper(ctx context.Context, vol *Volume, cause error) error {
+	if !podGone(cause, helperName(vol)) {
+		return status.Error(codes.Unavailable, "cannot tell whether the helper pod still exists")
 	}
-	if err != nil {
-		return err
+	if vol.Status.Stage == "" {
+		return status.Error(codes.FailedPrecondition, "the helper pod is gone; the volume must be detached first")
 	}
-	defer unlock()
-	if _, err := os.Stat(mapper(id)); errors.Is(err, os.ErrNotExist) {
-		return nil
+	if vol.Status.HelperLost {
+		return errHelperLost
 	}
-	vol, err := d.store.Get(job, id)
-	if err != nil {
-		return err
+	slog.Error("helper pod is lost", "volume", vol.Name, "node", vol.Status.Node, "pod", helperName(vol))
+	now := metav1.Now()
+	_, err := d.kube.CoreV1().Events(d.cfg.Namespace).Create(ctx, &core.Event{
+		ObjectMeta: metav1.ObjectMeta{Name: helperName(vol) + "-lost", Namespace: d.cfg.Namespace},
+		InvolvedObject: core.ObjectReference{
+			APIVersion: Group + "/v1alpha1", Kind: "CryptVolume",
+			Namespace: d.cfg.Namespace, Name: vol.Name, UID: vol.UID,
+		},
+		Type: core.EventTypeWarning, Reason: "HelperPodLost",
+		Message: "The helper pod " + helperName(vol) + " on node " + vol.Status.Node +
+			" is gone, but the volume may still be in use there",
+		Source: core.EventSource{Component: d.cfg.Name}, FirstTimestamp: now, LastTimestamp: now, Count: 1,
+	}, metav1.CreateOptions{})
+	if err != nil && !apierrors.IsAlreadyExists(err) {
+		slog.Warn("cannot report the lost helper pod as an event", "volume", vol.Name)
 	}
-	reason, err := d.helperLoss(job, vol)
-	if err != nil || reason == "" {
-		return err
-	}
-	return d.stopVolume(ctx, vol, reason)
-}
-
-// helperLoss says why the backing volume is no longer safely attached to this node,
-// or nothing if it is. An unreachable API server is an error and not a loss.
-func (d *Driver) helperLoss(ctx context.Context, vol *Volume) (string, error) {
-	if vol.Status.Node != d.cfg.Node {
-		return "the volume is not assigned to this node", nil
-	}
-	pod, err := d.kube.CoreV1().Pods(d.cfg.Namespace).Get(ctx, helperName(vol), metav1.GetOptions{})
-	switch {
-	case apierrors.IsNotFound(err):
-		return "the helper pod is gone", nil
-	case err != nil:
-		return "", err
-	case string(pod.UID) != vol.Status.HelperUID:
-		return "the helper pod was replaced", nil
-	case !pod.DeletionTimestamp.IsZero():
-		return "the helper pod is being deleted", nil
-	case pod.Status.Phase == core.PodFailed || pod.Status.Phase == core.PodSucceeded:
-		return "the helper pod has ended", nil
-	}
-	return "", nil
-}
-
-// stopVolume makes all further I/O fail and lets go of the backing device. It does not
-// flush first, because the disk may already belong to another node. The volume stays
-// failed until its pods are gone and the node has unstaged it.
-func (d *Driver) stopVolume(ctx context.Context, vol *Volume, reason string) error {
-	if _, err := mapperDir(vol); err != nil {
-		return err
-	}
-	if _, err := run(ctx, "", "dmsetup", "wipe_table", "--noflush", "--nolockfs", vol.Name); err != nil {
-		return err
-	}
-	slog.Error("stopped all I/O of a volume", "volume", vol.Name, "node", d.cfg.Node, "reason", reason)
-	if vol.Status.Node != d.cfg.Node || vol.Status.Stage == "failed" {
-		return nil
-	}
-	_, err := d.change(ctx, vol.Name, func(v *Volume) error {
-		if v.Status.Node == vol.Status.Node && v.Status.Epoch == vol.Status.Epoch {
-			v.Status.Stage = "failed"
+	_, err = d.store.Change(ctx, vol.Name, func(v *Volume) error {
+		if v.Status.Epoch != vol.Status.Epoch || v.Status.HelperUID != vol.Status.HelperUID || v.Status.Stage == "" {
+			return status.Error(codes.Aborted, "attachment changed")
 		}
+		v.Status.HelperLost = true
 		return nil
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	return errHelperLost
 }

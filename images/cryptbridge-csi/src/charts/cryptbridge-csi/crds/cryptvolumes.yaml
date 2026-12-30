@@ -1,11 +1,13 @@
 # Modified by SciGet Contributors from upstream commit c0b3e12c: status
-# subresource, deletion intent in the spec, and transition rules.
+# subresource, transition rules, and more fields. status.deleting is gone, because the
+# driver deletes nothing. The API server drops the field if somebody sends it.
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: cryptvolumes.cryptbridge.csi.local
   annotations:
     helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
 spec:
   group: cryptbridge.csi.local
   scope: Namespaced
@@ -47,7 +49,6 @@ spec:
                 fs: {type: string, enum: [ext4, xfs]}
                 bytes: {type: integer, format: int64, minimum: 4096}
                 uuid: {type: string, format: uuid}
-                deleting: {type: boolean}
               x-kubernetes-validations:
                 - rule: self.name == oldSelf.name && self.baseClass == oldSelf.baseClass && self.mode == oldSelf.mode && self.uuid == oldSelf.uuid
                   message: Volume identity is immutable
@@ -55,8 +56,6 @@ spec:
                   message: Volume capacity cannot shrink
                 - rule: has(self.fs) == has(oldSelf.fs) && (!has(self.fs) || self.fs == oldSelf.fs)
                   message: Filesystem is immutable
-                - rule: '!oldSelf.?deleting.orValue(false) || self.?deleting.orValue(false)'
-                  message: Deletion cannot be taken back
             status:
               type: object
               properties:
@@ -69,11 +68,12 @@ spec:
                 node: {type: string}
                 epoch: {type: integer, format: int64}
                 helperUID: {type: string}
-                stage: {type: string, enum: [staging, staged, failed]}
+                stage: {type: string, enum: [staging, staged]}
                 path: {type: string}
                 init: {type: string, maxLength: 7, enum: [started, ready]}
                 fsInit: {type: string, maxLength: 7, enum: [started, ready]}
                 detaching: {type: boolean}
+                helperLost: {type: boolean}
               x-kubernetes-validations:
                 - rule: '!has(oldSelf.pvcUID) || has(self.pvcUID) && self.pvcUID == oldSelf.pvcUID'
                   message: Backing PVC identity is immutable

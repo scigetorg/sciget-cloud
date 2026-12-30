@@ -1,5 +1,5 @@
-// Modified by SciGet Contributors from upstream commit c0b3e12c: more settings,
-// and the node watches the helper pods.
+// Modified by SciGet Contributors from upstream commit c0b3e12c: more settings, and
+// a shutdown finishes the calls that are running.
 
 package driver
 
@@ -55,15 +55,15 @@ type Driver struct {
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
 
-	// verifyDevice is backingDevice. Tests without a block device replace it.
-	verifyDevice func(context.Context, *Volume) (string, error)
+	// Tests without a block device replace these.
+	checkExport func(string) (*Export, error)
+	sysfs       string
 }
 
 func New(cfg Config, kube kubernetes.Interface, store *Store) *Driver {
-	d := &Driver{cfg: cfg, kube: kube, store: store,
-		mount: newMounter(), locks: map[string]*sync.Mutex{}}
-	d.verifyDevice = d.backingDevice
-	return d
+	return &Driver{cfg: cfg, kube: kube, store: store,
+		mount: newMounter(), locks: map[string]*sync.Mutex{},
+		checkExport: CheckExport, sysfs: "/sys"}
 }
 
 func (d *Driver) getLock(id string) *sync.Mutex {
@@ -126,9 +126,8 @@ func (d *Driver) Serve(ctx context.Context, mode string) error {
 	}
 	if mode == "node" {
 		csi.RegisterNodeServer(server, d)
-		go d.watchHelpers(ctx)
 	}
-	go func() { <-ctx.Done(); server.Stop() }()
+	go func() { <-ctx.Done(); server.GracefulStop() }()
 	slog.Info("CSI server listening", "mode", mode, "endpoint", path, "version", Version)
 	return server.Serve(listener)
 }

@@ -45,7 +45,6 @@ other files for the obvious ways to format, and does not find every one.
    is not smaller than its record says. A short read or a read error refuses.
 5. No expansion is pending, and neither the device nor the sizes in the record
    changed during the read. A larger device can show blocks that were not read.
-   The device is still the recorded backing volume.
 6. This call changed the empty status fields to `started`, and the API server
    confirmed it by returning the changed record. A request that is interrupted
    confirms nothing, even if the API server stored the change.
@@ -100,6 +99,9 @@ Unlocking an existing volume never checks the strength.
   flag. With discards, ciphertext can turn into zeros, and zeros are what the driver
   takes as proof that a disk is empty.
 
+The driver compares the disk with the record before all of this, and keeps it open
+until the call ends. See [Which disk is opened](#which-disk-is-opened).
+
 ### What the rule does not catch
 
 - A storage backend that wrongly returns zeros for data. The record must also be
@@ -129,151 +131,194 @@ only for a volume that is proven to hold nothing.
 
 | Message | Meaning for an empty volume | What to do |
 | --- | --- | --- |
-| `backing device is not empty` | The storage backend handed out old blocks. Every new volume will fail. | Set the backend to hand out zeros, then discard the volume. |
-| `LUKS initialization is incomplete` or `no filesystem found on an initialized volume` | The first format was interrupted. | Discard the volume. Overwriting it does not help, because the record stays. |
+| `backing device is not empty` | The storage backend handed out old blocks. Every new volume will fail. | Set the backend to hand out zeros, then [dispose of the volume](#dispose-of-a-volume). |
+| `LUKS initialization is incomplete` or `no filesystem found on an initialized volume` | The first format was interrupted. | [Dispose of the volume](#dispose-of-a-volume). Overwriting it does not help, because the record stays. |
 
 A backend hands out zeros if it is thinly provisioned, or if it clears whole volumes
 when they are deleted. For Cinder on thick LVM that is `volume_clear = zero` with
 `volume_clear_size = 0`.
 
-### Discard a volume and start again
+Afterwards, create the claim again and start the workload.
 
-1. Stop the workload, so that the kubelet stops trying to mount the volume.
-2. Wait until it is detached: `status.node` and `status.stage` of the `CryptVolume`
-   are empty, and no `VolumeAttachment` names the outer or the backing PV. If the
-   driver still reads the device, this can take as long as the rest of that read. See
-   below for how to stop it.
-3. Write down the names. `spec.csi.volumeHandle` of the outer PV is the name of the
-   `CryptVolume`, its `status.pv` is the backing PV, and `spec.csi.volumeHandle` of
-   that PV is the volume at the storage provider.
-4. Make sure again that it holds nothing. Compare the ID at the provider with the
-   inventory and the backups. The inventory can be older than the volume, so also
-   compare the creation times of both PVs and of the provider's volume with the time
-   of the first, failed mount. If the volume existed before that and may have been in
-   use, stop here.
-5. Read `persistentVolumeReclaimPolicy` of both PVs. Only if both are `Delete`, the
-   provider's volume goes away with the claim. For a volume that passed step 4, set
-   `Delete` on the backing PV and on the outer PV, and read both again before step 6.
-   If the outer PV is reclaimed while the backing PV still has `Retain`, only the outer
-   PV goes away. The `CryptVolume`, the backing claim, the backing PV and the provider's
-   volume stay behind. See [Deletion](#deletion) for how to remove them then.
-   Change the backing PV first as a precaution: an outer PV that is already released
-   is reclaimed as soon as its policy is `Delete`.
-6. Delete the claim. Wait until the outer PV, the `CryptVolume` and the backing PV are
-   gone, and confirm with the provider that its volume is gone.
-7. Create the claim again and start the workload.
+### Stop a long read
 
-To stop a long read, restart the node plugin on that node. This is safe for the volume
-that you discard if its `status.init` is empty, because the driver has written nothing
-yet. The restart also stops the work on every other volume of that node. So first make
-sure that no other `CryptVolume` with this `status.node` has `status.stage: staging`:
-an interrupted first format means that this volume must be discarded too, and an
-interrupted `fsck` stops a repair. Volumes that are already mounted stay mounted.
+If the driver still reads the device, the volume is detached only after the rest of
+that read. To stop it, restart the node plugin on that node. This is safe for the
+volume that you discard if its `status.init` is empty, because the driver has written
+nothing yet. The restart also stops the work on every other volume of that node. So
+first make sure that no other `CryptVolume` with this `status.node` has
+`status.stage: staging`: an interrupted first format means that this volume must be
+discarded too, and an interrupted `fsck` stops a repair. Volumes that are already
+mounted stay mounted.
 
 ### Last resort: overwrite the volume
 
 Use this only for `backing device is not empty`, if the backend cannot be fixed and
-the volume is proven to hold nothing. Do steps 1 to 4 above. Then attach the backing
-volume to a host where nothing else uses it, overwrite **all** of it with zeros,
-detach it, and start the workload. **This destroys the LUKS header, and with it all
-data on the volume.**
+the volume is proven to hold nothing. Do steps 1 to 3 of
+[Dispose of a volume](#dispose-of-a-volume). Then attach the backing volume to a host
+where nothing else uses it, overwrite **all** of it with zeros, detach it, and start the
+workload. **This destroys the LUKS header, and with it all data on the volume.**
+
+## Dispose of a volume
+
+The driver never deletes a backing claim, a backing volume or a record. Its account
+has no right to do so. An operator does it with the steps below. **This destroys the
+data of the volume.**
+
+If the outer class or the outer PV says `Delete`, deleting the claim still deletes
+nothing. The outer PV then stays `Released`, and the provisioner tries again and again and
+reports `VolumeFailedDelete`.
+
+Run the commands in one shell that you start with `sh -eu`, so that it ends when a
+check fails. If it ends, find out why before you continue.
+
+1. Stop the workload, and remove its claim from Git if ArgoCD manages it. Otherwise
+   ArgoCD creates the claim again.
+
+2. Find the names, and check that they belong together and that the volume is
+   detached. Detaching can take several minutes.
+
+   ```bash
+   namespace=<namespace of the driver>
+   claim_namespace=<namespace of the claim>
+   claim=<name of the claim>
+
+   outer=$(kubectl -n "$claim_namespace" get pvc "$claim" -o jsonpath='{.spec.volumeName}')
+   id=$(kubectl get pv "$outer" -o jsonpath='{.spec.csi.volumeHandle}')
+   record() { kubectl -n "$namespace" get cryptvolume "$id" -o jsonpath="$1"; }
+   detached() {
+     state=$(record '{.status.node}{.status.stage}')
+     test -z "$state"
+     attached=$(kubectl get volumeattachments -o jsonpath='{range .items[*]}{.spec.source.persistentVolumeName}{"\n"}{end}')
+     ! echo "$attached" | grep -Fx -e "$outer" -e "$backing" || exit 1
+   }
+   backing=$(record '{.status.pv}')
+   pv_uid=$(kubectl get pv "$backing" -o jsonpath='{.metadata.uid}')
+   pvc_uid=$(kubectl -n "$namespace" get pvc "$id" -o jsonpath='{.metadata.uid}')
+   test "$pv_uid" = "$(record '{.status.pvUID}')"
+   test "$pvc_uid" = "$(record '{.status.pvcUID}')"
+   detached
+   kubectl get pv "$outer" "$backing"
+   echo "volume at the provider: $(record '{.status.handle}')"
+   ```
+
+   If the claim is already gone, set `outer` to the name of the outer PV, and leave out
+   the commands that use `$claim` here and in step 4. If the outer PV is gone too, set
+   `outer` to `none` and `id` to the name of the `CryptVolume`, and also leave out the
+   commands that use the outer PV. If `status.pv` is empty, the volume was never
+   provisioned and these steps do not fit.
+
+3. Make sure that nobody needs the data. Compare the ID at the provider with the
+   inventory and the backups. The inventory can be older than the volume, so also
+   compare the creation times of both PVs and of the provider's volume with the first
+   use of the volume. If you discard a volume because its first mount failed, it must
+   not be older than that mount. If in doubt, stop here. Until now nothing has changed.
+
+4. Delete the claim and both PVs. The first command keeps the outer PV from waiting for
+   a driver that deletes nothing. The backing PV gets `Delete`, so that its own driver
+   deletes the volume at the provider.
+
+   ```bash
+   kubectl patch pv "$outer" --type=merge -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+   kubectl -n "$claim_namespace" delete pvc "$claim"
+   detached
+   kubectl delete pv "$outer"
+
+   kubectl patch pv "$backing" --type=merge -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}'
+   kubectl -n "$namespace" annotate --overwrite pvc "$id" \
+     cryptbridge.csi.local/allow-delete="$pvc_uid"
+   kubectl -n "$namespace" delete pvc "$id"
+   kubectl wait --for=delete "pv/$backing" --timeout=10m
+   ```
+
+5. Confirm with the provider that its volume is gone, for example with
+   `openstack volume show <ID>`. The PV can disappear before that. As long as the
+   volume exists, keep the record, because it holds the ID and the LUKS UUID.
+
+6. Remove the record.
+
+   ```bash
+   kubectl -n "$namespace" patch cryptvolume "$id" --type=merge -p '{"metadata":{"finalizers":null}}'
+   kubectl -n "$namespace" delete --ignore-not-found cryptvolume "$id"
+   ```
 
 ## Which disk is opened
 
 The controller records the CSI driver and the volume handle of the backing PV in
-`status.driver` and `status.handle`. Before the node opens or formats a block
-device, it asks the kernel which volume the device is and compares.
+`status.driver` and `status.handle`. Before each stage and each expansion, the node
+asks the kernel which volume the block device is, and compares.
 
 | Backing driver | What must match the handle |
 | --- | --- |
-| `cinder.csi.openstack.org` | Serial number of the disk: `serial` for virtio-blk, SCSI page 0x80 for virtio-scsi |
-| `hostpath.csi.k8s.io` (k3s proof) | Name of the file behind the loop device |
+| `cinder.csi.openstack.org` on virtio-blk | `serial` is the first 20 characters of the volume ID, and exactly one disk of the node reports it |
+| `cinder.csi.openstack.org` on virtio-scsi | SCSI page 0x80 is the whole volume ID |
+| `hostpath.csi.k8s.io` (k3s proof) | Full path of the file behind the loop device |
 
+- For Cinder, the handle must be a UUID in its usual form.
 - Any other driver is refused. To use one anyway, add its CSI name to
   `unverifiedBackingDrivers` in the chart values. This turns the check off for it.
 - The node reads the serial number from `/sys`. The links in `/dev/disk/by-id` hold
   the same number, but udev may update them late.
 - A disk without a serial number is refused.
 
+**The disk stays open** from before the check until the call ends, and the host tools
+get a path to that open descriptor. The number of a virtio-blk or SCSI disk is free for
+another disk only after the last descriptor is closed, and a removed disk cannot be
+opened again. So the check, the read of the disk and `luksFormat` use the same disk. We
+read this in the source of Linux 6.8 (`virtblk_free_disk`, `scsi_disk_free_disk` and
+`del_gendisk`). `TestDevicePin` shows it on a loop device. We have not tried it on a
+virtio-blk disk that is detached at that moment.
+
 The backing volume must also be new. The controller accepts a PV only if
 external-provisioner made it for the UID of this PVC, and a PVC only without a data
 source. An imported PV, a pre-bound PV and a clone stay unused, and the volume stays
-`Pending`. The driver does not delete them either.
+`Pending`.
 
 ### What the check does not catch
 
 - **The number comes from the hypervisor.** It shows that OpenStack attached the
   volume we asked for. It does not stop a hypervisor that lies.
-- virtio-blk shows only the first 20 characters of the volume ID. Two volumes with
-  the same 20 characters look the same. By chance this does not happen.
-- **It is a check at one moment.** The node checks before each stage and expansion,
-  and again after it has read a new disk and before it formats. If the disk goes away
-  right after a check and another disk gets the same device number, the node uses the
-  other disk. When it opens a disk, the LUKS UUID still guards against that. When it
-  formats, nothing does.
+- Two volumes with the same first 20 characters are refused only if both are attached
+  to the node. If only the wrong one is, it looks right. By chance this does not happen.
+- After the call, the encrypted mapping holds the disk. If the disk is detached under
+  it, I/O fails, but does not go to another disk.
+- With `unverifiedBackingDrivers`, nothing in this section is checked, and the kernel
+  driver may reuse a number that is still open.
 - Somebody who can create PVs can name one after a new PVC and copy the
   annotation. That takes cluster-wide rights on PVs.
-- We have not yet seen the serial number of a real Cinder volume on Magnum. If the
-  cloud does not set it, every volume is refused.
 
 ## Who may change what
 
-The chart installs CRD rules, RBAC and two `ValidatingAdmissionPolicy` objects.
-`verify_policies.py` sends real requests against them. It needs Docker and Helm,
-but no privileges.
+| Layer | What it guarantees on its own | What it does not |
+| --- | --- | --- |
+| RBAC | The controller cannot delete a PVC, a PV or a record. The node account cannot change the `spec` or the metadata of a record, a PVC or a PV. | All nodes share one account, so any node may write the status of any record. |
+| Status subresource | A write to the status changes neither `spec` nor finalizers. | It does not ask who writes. |
+| CRD rules | The recorded backing volume never changes. `init`, `fsInit` and the attachment generation never go back. This binds everybody. | A node can move `init` forward. A record that is deleted and created again starts empty. |
+| Admission policies | A node changes only `stage`, `path`, `init` and `fsInit`, and only of a volume that is assigned to it. Only the controller creates records, assigns volumes and ties a PVC to a record. Backing PVCs and helper pods are not deleted by accident. | They do nothing while a policy or its binding is absent, and nothing against a cluster administrator. |
+| Format gate | Only a disk that reads as zeros is formatted, whatever the record says. | It does not know whose empty disk it is. |
+| Identity check | Only the recorded disk is opened or formatted. | It believes the hypervisor and the record. |
 
-| Account | What it may write |
-| --- | --- |
-| `cryptbridge-controller` | Everything in a `CryptVolume`, and the backing PVCs |
-| `cryptbridge-node` | `stage`, `path`, `init` and `fsInit` in the status of a volume that is assigned to the node of the calling pod |
-| Anybody else | What their RBAC allows, except the `spec` of a `CryptVolume` and the tie between a backing PVC and its record |
+`verify_policies.py` tests the first four rows with real requests. It needs Docker
+and Helm, but no privileges.
 
-- **Which node calls.** All node pods share one service account. Kubernetes puts
-  the node of the pod into the token, and the API server passes it on as
-  `authentication.kubernetes.io/node-name`. A token without it is refused.
-- **Who assigns a volume.** Only the controller writes `status.node`, when the
-  attacher asks for it. A node cannot claim a volume, and it loses its access when
-  the controller detaches the volume.
-- **What nobody can do.** The API server refuses to change the recorded identity
-  of the backing volume, to move `init` or `fsInit` back, to lower the attachment
-  generation, to drop the status, or to take a deletion back. This also binds
-  administrators, so a volume with a wrong record needs a new record.
-- **Backing PVC.** It carries the UID of its record in the annotation
-  `cryptbridge.csi.local/volume-uid` instead of an owner reference. Once the record
-  holds the UID of the PVC, that UID decides.
-
-### Deletion
-
-`spec.deleting` holds the deletion intent. The controller reads the reclaim policy
-of the backing PV before it records the intent, and again before it deletes.
-
-- With `Delete`, it deletes the backing PVC, waits until the PV is gone, and then
-  removes the record.
-- With any other policy, it deletes nothing: PV, PVC and record all stay, and the
-  outer PV goes away. The record keeps the LUKS UUID and the backing volume.
-- If it cannot tell, for example because the PV is missing or is not the recorded
-  one, it reports an error and deletes nothing.
-
-Set `Retain` on the backing class as well as on the outer one. The chart's default
-for the outer class is `Retain`.
-
-As long as the outer PV exists, dispose of a volume as in
-[Discard a volume and start again](#discard-a-volume-and-start-again). If the outer PV
-is already gone, first make sure that the volume is not attached and that nobody needs
-its data. This deletes the record and lets the backing driver act on
-the reclaim policy that you set:
-
-```bash
-kubectl patch pv <backing PV> --type=merge -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}'
-uid=$(kubectl -n <namespace> get pvc <volume ID> -o jsonpath='{.metadata.uid}')
-kubectl -n <namespace> annotate pvc <volume ID> cryptbridge.csi.local/allow-delete="$uid"
-kubectl -n <namespace> delete pvc <volume ID>
-kubectl -n <namespace> patch cryptvolume <volume ID> --type=merge -p '{"metadata":{"finalizers":null}}'
-kubectl -n <namespace> delete cryptvolume <volume ID>
-```
+The admission policies apply to the namespace of the driver. They take the node from
+the token of the calling pod (`authentication.kubernetes.io/node-name`), and refuse a
+token without it. An administrator can still change `stage`, `path`, `detaching` and
+`helperLost`, which the recovery steps below need.
 
 ### What stays open
 
+- **While a policy or its binding is absent, one node can disturb the volumes of
+  another.** Root on any node can then mark a volume as unstaged while it is in use, so
+  that it gets detached, or mark it as initialized before its first use, so that it is
+  never formatted. It can also assign a detached volume to itself. The controller then
+  attaches the encrypted disk to that node. Even then, a node cannot change a `spec`, a
+  finalizer, a PVC or a PV, move `init` back, get a disk with data formatted, or read
+  data without the passphrase.
+- **On a first install, Helm creates the policies last.** No volume exists yet. An
+  upgrade leaves them in place. If you uninstall and install again, detach all volumes
+  before. In ArgoCD, sync waves put the policies first. A new policy needs some seconds
+  until it works, and nothing waits for that.
 - **Who can create pods in the driver namespace is the controller.** Such a pod can
   use the controller's service account. The same holds for anybody who can request
   its tokens. Give nobody else rights in this namespace.
@@ -284,72 +329,135 @@ kubectl -n <namespace> delete cryptvolume <volume ID>
 - **Root on a node can do anything to the volumes assigned to it**: read them, write
   them, and mark them as unstaged while they are still open. The controller then
   detaches them, and another node can attach them.
-- **A cluster administrator can remove the policies and the CRD rules**, or change
-  the reclaim policy of a PV. The confirmation annotation stops accidents and
-  controllers, not somebody who wants to delete the PVC.
-- **A policy is checked when a request arrives.** Without the policies, for example
-  between their removal and the next sync, the annotation can be forged by anybody
-  who can create a PVC in the driver namespace. This matters only until the record
-  holds the UID of the PVC.
-- `helm upgrade` does not update CRDs. Apply `crds/` yourself when it changes.
+- **A cluster administrator can go around all of it**, for example by acting as the
+  controller with `kubectl --as`. The confirmation annotation stops accidents, not
+  somebody who wants to delete the PVC.
 
 The documents in `src/docs/` describe upstream. Where they differ, this file is
 right. For example, `kubectl edit cryptvolume` needs `--subresource=status` to
 change the status.
 
-## When the helper pod is lost
+## Helper pods
 
 One helper pod per attached volume keeps the backing disk on the node. If it goes
 away while the volume is open, the disk can be detached under the running pods.
 
-To make a loss less likely:
+- It has the priority class `system-node-critical`. The kubelet evicts it last when the
+  node runs out of memory or disk, and pods of lower priority cannot displace it.
+- The admission policy refuses that anybody but the controller deletes it.
+- Its PodDisruptionBudget exists before the pod and until the pod is gone.
+- An attachment gets one helper pod. The controller never replaces it.
 
-- The helper has the priority class `system-node-critical`. The kubelet does not
-  evict it when the node runs out of memory or disk, and no other pod preempts it.
-- Only the controller deletes a helper pod. The admission policy refuses everybody
-  else, including an administrator. Its PodDisruptionBudget blocks evictions, so
-  `kubectl drain` waits until the volume is detached.
-- A node reports `node.maxVolumes` (16) to the scheduler. This limit does not know
-  about volumes that pods use directly from the backing driver. Leave room for them.
+### Drain a node
 
-If it is lost anyway, the node plugin notices within about 10 seconds and replaces the
-encrypted device by one that fails every read and write. The same happens if the record
-assigns the volume to another node. Writes that were not yet synced are lost. The
-plugin sets `status.stage` to `failed` and logs `stopped all I/O of a volume`. Alert on
-both. An unreachable API server is not a loss, because then the node cannot know.
+`kubectl drain` evicts the helper pods too, but their budget makes it wait. It
+continues when the workload pods are gone and the volumes are detached. Do not use
+`--disable-eviction`: it deletes pods, and the policy refuses that for helper pods. The
+cluster autoscaler does not remove a node while a helper pod is on it.
 
-**To recover**, delete all pods that use the volume. The node then closes it, the
-controller detaches it, and the next pod gets a new helper. Data that was synced
-before the loss is still there.
+- A helper pod that is still `Pending` can be evicted despite the budget. No volume is
+  open on top of it then. Delete the workload pod, so that the volume is detached and
+  attached again.
+- The controller restores a deleted budget within seconds. Before that, anybody who
+  may evict pods in this namespace can evict the helper.
 
-**To delete a helper pod by hand**, first stop the pods that use the volume, or fence
-the node if it is unreachable. Then confirm with the UID of the pod:
+### When the helper pod is lost
+
+If the API server says that the helper pod of a staged volume does not exist, the
+controller sets `status.helperLost`, creates the event `HelperPodLost` on the
+`CryptVolume`, and logs `helper pod is lost`. Alert on one of them. The controller looks
+every 5 seconds. From then on the driver refuses to stage, publish or expand this
+volume. **It does not touch the volume that is open.** The pods keep writing for as long
+as the disk is there.
+
+1. Stop the workload: scale it down, so that no new pod starts. The node then unmounts
+   the volume, and the controller detaches it.
+2. Wait until `status.node` and `status.stage` are empty. If the unmount hangs because
+   the disk is already gone, restart the node. After a restart nothing is mapped any
+   more, so if `status.stage` stays set then, do steps 3 and 5 of
+   [When a node is dead](#when-a-node-is-dead). If the node does not come back, do all
+   of them.
+3. Find out who deleted the pod. If the log of the node shows I/O errors for the
+   volume, check the filesystem on a copy first. Writes that were not synced can be lost.
+4. Clear the mark, and start the workload.
+
+   ```bash
+   kubectl -n <namespace> patch cryptvolume <volume ID> --subresource=status \
+     --type=merge -p '{"status":{"helperLost":null}}'
+   ```
+
+Not reported: a pod that still exists but does not run, for example because the kubelet
+evicted it, a pod that somebody replaced, and any loss while the controller is down.
+For the first two, `kubectl get pods` shows a helper that is not `Ready` or too young.
+Recover in the same way. If the volume does not detach, delete the pod as below.
+
+### Delete a helper pod by hand
+
+Only do this if no pod uses the volume, or if the node is fenced. The policy asks for
+the UID of the pod as a confirmation.
 
 ```bash
 uid=$(kubectl -n <namespace> get pod <helper pod> -o jsonpath='{.metadata.uid}')
-kubectl -n <namespace> annotate pod <helper pod> cryptbridge.csi.local/allow-delete="$uid"
+kubectl -n <namespace> annotate --overwrite pod <helper pod> cryptbridge.csi.local/allow-delete="$uid"
 kubectl -n <namespace> delete pod <helper pod>
 ```
 
-After a node loss, follow `src/docs/recovery.md`. Its step 4 needs this command:
+You need it if a pod with the name of the helper has another UID than
+`status.helperUID`. The driver refuses to use it, and refuses to detach the volume.
+Stop the workload, wait until `status.stage` is empty, and delete that pod. The detach
+then finishes.
 
-```bash
-kubectl -n <namespace> patch cryptvolume <volume ID> --subresource=status \
-  --type=merge -p '{"status":{"stage":null,"path":null}}'
-```
+### When a node is dead
 
-### What stays open
+These steps replace `src/docs/recovery.md`.
 
-- **Up to about 10 seconds of writes** can go to a disk that is on its way out. It is
-  longer if the helper is lost while the node still stages the volume, for example
-  during a long `fsck`.
-- **A node without the API server keeps writing.** If you detach its volumes by force,
-  fence it first. Kubernetes cannot do this for you.
-- The confirmation stops accidents. Somebody who may change pods in the driver
-  namespace can set it, or can break a helper pod in another way.
-- The kubelet can still lose the helper in a crash, and root on the node can kill it.
-- Deleting the driver namespace gets stuck while helper pods or backing PVCs exist.
-  Kubernetes needs the same confirmation for them.
+1. **Fence the node.** Shut its instance down at the provider, and check there that it
+   is off. A node that only lost its network keeps writing, and Kubernetes cannot stop
+   it. Two nodes that write to one volume destroy it.
+2. Delete the workload pods of that node with `--force --grace-period=0`. Its kubelet
+   cannot confirm a normal deletion.
+3. Do this for every `CryptVolume` whose `status.node` is that node. It releases the
+   volume and keeps the driver from using it until it is detached.
+
+   ```bash
+   kubectl -n <namespace> patch cryptvolume <volume ID> --subresource=status \
+     --type=merge -p '{"status":{"stage":null,"path":null,"detaching":true}}'
+   ```
+
+4. Delete the helper pod as above, but with `--force --grace-period=0` in the last
+   command.
+5. Wait until `status.node` is empty. Kubernetes waits about 6 minutes before it
+   detaches a volume from a dead node, and the attacher can wait up to 5 minutes between
+   two attempts. Do not delete a `VolumeAttachment` by hand.
+6. Start the workload.
+
+If you use the taint `node.kubernetes.io/out-of-service` instead of deleting pods, still
+do steps 1, 3 and 4. The policy also refuses Kubernetes to delete a helper pod without
+the confirmation.
+
+## Install and remove
+
+- **Fresh installs only.** There is no upgrade from the unpatched upstream driver. Its
+  records do not name the backing volume, and this driver refuses to attach them.
+- **Set `node.maxVolumes` per cluster.** The default of 16 fits no particular cloud. The
+  bound is the number of disks that the hypervisor allows per instance, minus the disks
+  that the busiest node already has. For virtio-blk that is about 25 in all.
+- **Set `Retain` on the backing class.** The driver does not delete a backing PVC, but
+  somebody else can.
+- `helm upgrade` does not update CRDs. Apply `crds/` yourself when it changes.
+- **Deleting the ArgoCD Application or the Helm release** removes the driver and the
+  policies. The CRD, the records, the backing volumes and the helper pods stay. Open
+  volumes keep working, but nobody can unmount or detach them until the driver is back.
+- **Deleting the namespace of the driver** hangs while a record, a helper pod or a
+  backing PVC exists. The records keep their finalizer, and the policy refuses Kubernetes
+  to delete the pods and PVCs. If the policies are gone, the PVCs are deleted, and with
+  `Delete` on the backing PVs the data too. A deletion of a namespace cannot be taken
+  back, so protect it in ArgoCD with `Prune=false,Delete=false`.
+- **Deleting a record or the CRD** cannot be taken back either. The finalizer keeps the
+  record, but the volume can no longer be attached. We have not tested how to restore a
+  record. Recover the data offline as in the proposal.
+- When the node plugin is stopped, it finishes running calls for up to 30 seconds.
+  Then Kubernetes kills it. A first format that needs longer is interrupted.
 
 ## Change the source
 

@@ -114,6 +114,11 @@ def run(cluster):
     not_assigned = "not assigned to the node"
     wait("policies active", lambda: not_assigned in put("node-a", {"stage": "staging"}).stdout)
     put("controller", {"stage": None})
+    other = {**record, "metadata": {**record["metadata"], "name": "cb-" + "1" * 32}}
+    by_controller = "Only the controller may create a record or change its spec"
+    expect("an administrator cannot create a record", cluster.kubectl("create", "-f", "-", stdin=other), by_controller)
+    elsewhere = {**other, "metadata": {"name": other["metadata"]["name"], "namespace": "default"}}
+    expect("another namespace is not affected", cluster.kubectl("create", "-n", "default", "-f", "-", stdin=elsewhere))
 
     expect("node cannot touch an unassigned volume", put("node-a", {"stage": "staging"}), not_assigned)
     expect("node cannot assign a volume to itself", put("node-a", {"node": "node-a", "epoch": 1}), not_assigned)
@@ -123,37 +128,54 @@ def run(cluster):
     expect("node-b stages its volume", put("node-b", {"stage": "staging", "path": "/p", "init": "started"}))
     expect("node-b finishes the initialization", put("node-b", {"stage": "staged", "init": "ready", "fsInit": "ready"}))
 
-    only = "may change only stage, path, init and fsInit"
     # The volume is not provisioned yet, so that the policy answers and not the CRD.
-    for field, value in {**{k: "other" for k in protected_fields()}, "bytes": 2 << 30, "epoch": 2, "detaching": True}.items():
-        expect(f"node-b cannot change status.{field}", put("node-b", {field: value}), only)
+    for field in controller_fields():
+        value = {"bytes": 2 << 30, "epoch": 2}.get(field, "other")
+        for user in ("node-b", "admin"):
+            expect(f"{user} cannot change status.{field}", put(user, {field: value}), "Only the controller may change this")
+    for field in ("detaching", "helperLost"):
+        expect(f"node-b cannot change status.{field}", put("node-b", {field: True}), "may change only stage, path, init and fsInit")
     expect("controller records the backing volume", put("controller", provisioned))
-    expect("node-b has no RBAC for the spec", put("node-b", spec={"deleting": True}), "cannot update resource")
+    expect("node-b has no RBAC for the spec", put("node-b", spec={"bytes": 2 << 30}), "cannot update resource")
+    before = cluster.get("cryptvolume", ID)
+    expect("a status write with another spec and no finalizer passes",
+           put("node-b", {"path": "/q"}, spec={"bytes": 2 << 30}, meta={"finalizers": []}))
+    after = cluster.get("cryptvolume", ID)
+    expect("but it changes only the status", same(after["status"].get("path") == "/q" and after["spec"] == before["spec"]
+           and after["metadata"]["finalizers"] == before["metadata"]["finalizers"]))
     cluster.must("apply", "-f", "-", stdin={"apiVersion": "v1", "kind": "List", "items": WIDE_RBAC})
     # Policy, not RBAC: "may change only the status".
     only_status = "may change only the status"
-    wait("RBAC active", lambda: only_status in put("node-b", spec={"deleting": True}).stdout)
-    expect("node-b cannot request deletion", put("node-b", spec={"deleting": True}), only_status)
+    wait("RBAC active", lambda: only_status in put("node-b", spec={"bytes": 2 << 30}).stdout)
+    expect("node-b cannot change the spec", put("node-b", spec={"bytes": 2 << 30}), only_status)
+    expect("node-b cannot create a record", cluster.kubectl("create", "-f", "-", user="node-b", stdin=other), only_status)
     expect("node-b cannot drop the finalizer", put("node-b", meta={"finalizers": []}), only_status)
     expect("node-b cannot delete a record", cluster.kubectl("delete", "cryptvolume", ID, "--wait=false", user="node-b"), only_status)
-    expect("an administrator cannot request deletion", put("admin", spec={"deleting": True}), "Only the controller")
+    expect("an administrator cannot change the spec", put("admin", spec={"bytes": 2 << 30}), by_controller)
 
-    # The rules of the CRD bind everybody.
+    # The rules of the CRD bind everybody. No policy applies to the controller.
     for field in ("init", "fsInit"):
         for value in ("started", None):
-            expect(f"nobody rolls status.{field} back to {value}", put("admin", {field: value}), "cannot go back")
-    expect("nobody lowers the epoch", put("admin", {"epoch": 0}), "cannot go back")
+            expect(f"nobody rolls status.{field} back to {value}", put("controller", {field: value}), "cannot go back")
+    expect("nobody lowers the epoch", put("controller", {"epoch": 0}), "cannot go back")
     for field in identity_fields():
         for value in ("other", None):
-            expect(f"nobody changes status.{field} to {value}", put("admin", {field: value}), "immutable")
-    expect("nobody drops the status", put("admin", drop=True), "Status cannot be dropped")
+            expect(f"nobody changes status.{field} to {value}", put("controller", {field: value}), "immutable")
+    expect("nobody drops the status", put("controller", drop=True), "Status cannot be dropped")
+
+    # The recovery steps of the README.
+    def patch(status):
+        return cluster.kubectl("patch", "cryptvolume", ID, "--subresource=status", "--type=merge", "-p", json.dumps({"status": status}))
+
+    expect("an administrator releases the volume of a dead node", patch({"stage": None, "path": None, "detaching": True}))
+    expect("controller reports a lost helper pod", put("controller", {"helperLost": True, "detaching": None, "stage": "staged"}))
+    expect("an administrator clears the report", patch({"helperLost": None}))
 
     expect("node-b clears its stage", put("node-b", {"stage": None, "path": None}))
     expect("controller detaches", put("controller", {"node": None}))
     expect("node-b may repeat its last write", put("node-b", {}))
     expect("node-b lost its access", put("node-b", {"stage": "staging"}), not_assigned)
-    expect("controller requests deletion", put("controller", spec={"deleting": True}))
-    expect("nobody takes the deletion back", put("controller", spec={"deleting": None}), "cannot be taken back")
+    expect("controller cannot delete a record", cluster.kubectl("delete", "cryptvolume", ID, "--wait=false", user="controller"), "cannot delete resource")
 
     tie, keep = "Only the controller may create a backing PVC", "holds an encrypted volume"
     volume_uid = cluster.get("cryptvolume", ID)["metadata"]["uid"]
@@ -162,8 +184,13 @@ def run(cluster):
     expect("nobody else takes the name of a backing PVC", cluster.kubectl("create", "-f", "-", stdin=pvc(ID)), tie)
     expect("an unrelated PVC is allowed", cluster.kubectl("create", "-f", "-", stdin=pvc("unrelated")))
     expect("nobody else ties an existing PVC", cluster.kubectl("annotate", "pvc", "unrelated", f"{GROUP}/volume-uid={volume_uid}"), tie)
+    claim = cluster.get("pvc", "unrelated")
+    claim["metadata"].setdefault("annotations", {})[f"{GROUP}/volume-uid"] = volume_uid
+    expect("nor through its status", cluster.kubectl("replace", "--subresource=status", "-f", "-", stdin=claim), tie)
     expect("an unrelated PVC can go", cluster.kubectl("delete", "pvc", "unrelated", "--wait=false"))
     expect("controller creates the backing PVC", cluster.kubectl("create", "-f", "-", user="controller", stdin=pvc(ID, **tied)))
+    expect("controller cannot delete it", cluster.kubectl("delete", "pvc", ID, "--wait=false", user="controller"), "cannot delete resource")
+    expect("controller cannot delete a PV", cluster.kubectl("delete", "pv", "any", user="controller"), "cannot delete resource")
     expect("nobody else unties it", cluster.kubectl("annotate", "pvc", ID, f"{GROUP}/volume-uid-"), tie)
     expect("nobody else deletes it", cluster.kubectl("delete", "pvc", ID, "--wait=false"), keep)
     expect("nobody else deletes it in bulk", cluster.kubectl("delete", "--raw", f"/api/v1/namespaces/{NS}/persistentvolumeclaims"), keep)
@@ -184,7 +211,9 @@ def run(cluster):
     cluster.must("create", "-f", "-", user="controller", stdin=helper)
     uid = cluster.get("pod", "helper")["metadata"]["uid"]
     cluster.must("annotate", "pod", "helper", f"{GROUP}/allow-delete={uid}")
-    expect("a confirmed deletion of a helper passes", cluster.kubectl(*delete))
+    expect("a confirmed deletion of a helper passes", cluster.kubectl(*delete, "--force", "--grace-period=0"))
+    expect("an administrator removes the finalizer of a record", put("admin", meta={"finalizers": []}))
+    expect("an administrator deletes a record", cluster.kubectl("delete", "cryptvolume", ID))
     return failed
 
 
@@ -195,12 +224,16 @@ def status_fields():
     return [line.split(":")[0].strip() for line in status.splitlines() if line.startswith(" " * 16) and ":" in line]
 
 
-def protected_fields():
-    return [f for f in status_fields() if f not in ("stage", "path", "init", "fsInit")]
+def controller_fields():
+    return [f for f in status_fields() if f not in ("stage", "path", "init", "fsInit", "detaching", "helperLost")]
 
 
 def identity_fields():
-    return [f for f in protected_fields() if f not in ("bytes", "node", "epoch", "helperUID", "detaching")]
+    return [f for f in controller_fields() if f not in ("bytes", "node", "epoch", "helperUID")]
+
+
+def same(ok):
+    return subprocess.CompletedProcess([], 0 if ok else 1, stdout="differs")
 
 
 def main():

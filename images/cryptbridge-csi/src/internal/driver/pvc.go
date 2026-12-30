@@ -1,6 +1,6 @@
 // Modified by SciGet Contributors from upstream commit c0b3e12c: a backing PVC is tied to
-// its record without an owner reference, and a retained volume is never deleted.
-// The backing volume must be new, and its CSI identity is recorded.
+// its record without an owner reference and is never deleted. The backing volume must be
+// new, and its CSI identity is recorded.
 
 package driver
 
@@ -216,109 +216,4 @@ func (d *Driver) growPVC(ctx context.Context, vol *Volume) error {
 	pvc.Spec.Resources.Requests[core.ResourceStorage] = *resource.NewQuantity(want, resource.BinarySI)
 	_, err = api.Update(ctx, pvc, metav1.UpdateOptions{})
 	return err
-}
-
-func (d *Driver) deleteBacking(ctx context.Context, id string) (bool, error) {
-	vol, err := d.store.Get(ctx, id)
-	if apierrors.IsNotFound(err) {
-		return true, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if vol.Status.Node != "" {
-		return false, nil
-	}
-	keep, err := d.retained(ctx, vol)
-	if err != nil || keep {
-		return keep, err
-	}
-	if !vol.Spec.Deleting {
-		return false, nil
-	}
-	done, err := d.deletePVC(ctx, vol)
-	if err != nil || !done {
-		return false, err
-	}
-	done, err = d.checkReclaim(ctx, vol)
-	if err != nil || !done {
-		return false, err
-	}
-	err = d.store.Delete(ctx, id)
-	return err == nil || apierrors.IsNotFound(err), err
-}
-
-func (d *Driver) deletePVC(ctx context.Context, vol *Volume) (bool, error) {
-	api := d.kube.CoreV1().PersistentVolumeClaims(d.cfg.Namespace)
-	pvc, err := api.Get(ctx, vol.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return true, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if vol.Status.PVCUID != "" && string(pvc.UID) != vol.Status.PVCUID {
-		return false, status.Error(codes.FailedPrecondition, "refusing to delete a replacement PVC")
-	}
-	if vol.Status.PVCUID == "" {
-		if err := checkPVC(vol, pvc); err != nil {
-			return false, err
-		}
-	}
-	if !pvc.DeletionTimestamp.IsZero() {
-		return false, nil
-	}
-	err = api.Delete(ctx, vol.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pvc.UID}})
-	return false, err
-}
-
-func (d *Driver) checkReclaim(ctx context.Context, vol *Volume) (bool, error) {
-	if vol.Status.PV == "" {
-		return true, nil
-	}
-	_, err := d.kube.CoreV1().PersistentVolumes().Get(ctx, vol.Status.PV, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return true, nil
-	}
-	return false, err
-}
-
-// retained reports whether the backing volume must be kept. Deleting its PVC would
-// already hand the volume to the backing driver, so this comes before any deletion.
-// A backing volume that is not provably this record's own is an error.
-func (d *Driver) retained(ctx context.Context, vol *Volume) (bool, error) {
-	name := vol.Status.PV
-	if name == "" {
-		api := d.kube.CoreV1().PersistentVolumeClaims(d.cfg.Namespace)
-		pvc, err := api.Get(ctx, vol.Name, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		name = pvc.Spec.VolumeName
-	}
-	// Not found must not look like a missing record, which is a finished deletion.
-	unknown := func(err error) error {
-		return status.Errorf(codes.FailedPrecondition, "cannot read the reclaim policy: %v", err)
-	}
-	if name == "" {
-		sc, err := d.kube.StorageV1().StorageClasses().Get(ctx, vol.Spec.BaseClass, metav1.GetOptions{})
-		if err != nil {
-			return false, unknown(err)
-		}
-		return sc.ReclaimPolicy != nil && *sc.ReclaimPolicy != core.PersistentVolumeReclaimDelete, nil
-	}
-	pv, err := d.kube.CoreV1().PersistentVolumes().Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) && vol.Spec.Deleting {
-		return false, nil // Our own deletion has removed it.
-	}
-	if err != nil {
-		return false, unknown(err)
-	}
-	if pv.Spec.PersistentVolumeReclaimPolicy != core.PersistentVolumeReclaimDelete {
-		return true, nil
-	}
-	return false, checkPV(vol, pv, "")
 }

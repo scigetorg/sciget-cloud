@@ -4,17 +4,19 @@ package driver
 
 import (
 	"context"
+	"maps"
+	"slices"
+	"strings"
 	"testing"
-	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/client-go/dynamic"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktest "k8s.io/client-go/testing"
 )
 
 func newVolume(t *testing.T) (*Driver, *fake.Clientset, *Volume) {
@@ -31,128 +33,22 @@ func newVolume(t *testing.T) (*Driver, *fake.Clientset, *Volume) {
 	return d, kube, vol
 }
 
-func setPolicy(t *testing.T, kube *fake.Clientset, name string, policy core.PersistentVolumeReclaimPolicy) {
-	t.Helper()
-	api := kube.CoreV1().PersistentVolumes()
-	pv, err := api.Get(context.Background(), name, metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pv.Spec.PersistentVolumeReclaimPolicy = policy
-	if _, err := api.Update(context.Background(), pv, metav1.UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func deletions(kube *fake.Clientset) int {
-	count := 0
-	for _, action := range kube.Actions() {
-		if action.GetVerb() == "delete" || action.GetVerb() == "delete-collection" {
-			count++
+func TestDeleteVolumeDeletesNothing(t *testing.T) {
+	d, kube, vol := newVolume(t)
+	ctx := context.Background()
+	kube.ClearActions()
+	for _, id := range []string{vol.Name, volumeID("unknown")} {
+		_, err := d.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: id})
+		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "Dispose of a volume") {
+			t.Fatalf("got %v; want a refusal that names the procedure", err)
 		}
 	}
-	return count
-}
-
-func TestRetainDeletesNothing(t *testing.T) {
-	cases := map[string]func(*testing.T, *Driver, *fake.Clientset, *Volume){
-		"backing PV": func(t *testing.T, _ *Driver, kube *fake.Clientset, vol *Volume) {
-			setPolicy(t, kube, vol.Status.PV, core.PersistentVolumeReclaimRetain)
-		},
-		"backing PV that is not recorded": func(t *testing.T, d *Driver, kube *fake.Clientset, vol *Volume) {
-			setPolicy(t, kube, vol.Status.PV, core.PersistentVolumeReclaimRetain)
-			_, err := d.store.Change(context.Background(), vol.Name, func(v *Volume) error {
-				v.Status.PV, v.Status.PVUID = "", ""
-				return nil
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-		},
-		"deletion requested before": func(t *testing.T, d *Driver, kube *fake.Clientset, vol *Volume) {
-			if err := d.markDeleting(context.Background(), vol.Name); err != nil {
-				t.Fatal(err)
-			}
-			setPolicy(t, kube, vol.Status.PV, core.PersistentVolumeReclaimRetain)
-		},
+	d.syncVolumes(ctx)
+	if len(kube.Actions()) != 0 {
+		t.Fatalf("the refusal came with requests: %v", kube.Actions())
 	}
-	for name, prepare := range cases {
-		t.Run(name, func(t *testing.T) {
-			d, kube, vol := newVolume(t)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			prepare(t, d, kube, vol)
-			for range 2 {
-				if _, err := d.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: vol.Name}); err != nil {
-					t.Fatal(err)
-				}
-				d.syncVolumes(ctx)
-			}
-			if deletions(kube) != 0 {
-				t.Fatal("deleted something of a retained volume")
-			}
-			if _, err := d.store.Get(ctx, vol.Name); err != nil {
-				t.Fatalf("the record of a retained volume is gone: %v", err)
-			}
-		})
-	}
-}
-
-func TestRetainOfUnboundClass(t *testing.T) {
-	d, kube, vol := newVolume(t)
-	ctx := context.Background()
-	class, err := kube.StorageV1().StorageClasses().Get(ctx, "base", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	retain := core.PersistentVolumeReclaimRetain
-	class.ReclaimPolicy = &retain
-	if _, err := kube.StorageV1().StorageClasses().Update(ctx, class, metav1.UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	claims := kube.CoreV1().PersistentVolumeClaims(d.cfg.Namespace)
-	pvc, err := claims.Get(ctx, vol.Name, metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pvc.Spec.VolumeName, vol.Status.PV = "", ""
-	if _, err := claims.Update(ctx, pvc, metav1.UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if keep, err := d.retained(ctx, vol); err != nil || !keep {
-		t.Fatalf("a class with Retain does not keep an unbound claim: %t, %v", keep, err)
-	}
-	if err := kube.StorageV1().StorageClasses().Delete(ctx, "base", metav1.DeleteOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.retained(ctx, vol); err == nil {
-		t.Fatal("an unknown reclaim policy allows the deletion")
-	}
-}
-
-func TestForeignPVIsNotDeleted(t *testing.T) {
-	d, kube, vol := newVolume(t)
-	ctx := context.Background()
-	pv, err := kube.CoreV1().PersistentVolumes().Get(ctx, vol.Status.PV, metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pv.UID = "replacement"
-	if _, err := kube.CoreV1().PersistentVolumes().Update(ctx, pv, metav1.UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	_, err = d.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: vol.Name})
-	if status.Code(err) != codes.FailedPrecondition || deletions(kube) != 0 {
-		t.Fatalf("deletion with a replaced backing PV: %v", err)
-	}
-}
-
-func TestAttachedVolumeIsNotDeleted(t *testing.T) {
-	d, kube, vol := helperFixture(t)
-	setPolicy(t, kube, vol.Status.PV, core.PersistentVolumeReclaimRetain)
-	_, err := d.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: vol.Name})
-	if status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("released an attached volume: %v", err)
+	if after, err := d.store.Get(ctx, vol.Name); err != nil || after.Status != vol.Status {
+		t.Fatalf("the refusal changed the record: %+v, %v", after, err)
 	}
 }
 
@@ -168,132 +64,112 @@ func TestBackingPVCAssociation(t *testing.T) {
 	if err := checkPVC(vol, own); err != nil {
 		t.Fatal(err)
 	}
-	forged := own.DeepCopy()
-	forged.Annotations, forged.OwnerReferences = nil, owner(vol)
-	if err := checkPVC(vol, forged); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("adopted a PVC by its owner reference: %v", err)
+	for name, forge := range map[string]func(*core.PersistentVolumeClaim){
+		"owner reference only": func(pvc *core.PersistentVolumeClaim) {
+			pvc.Annotations, pvc.OwnerReferences = nil, owner(vol)
+		},
+		"tied to another record": func(pvc *core.PersistentVolumeClaim) {
+			pvc.Annotations[volumeUIDKey] = "another record"
+		},
+		"copy of another volume": func(pvc *core.PersistentVolumeClaim) {
+			pvc.Spec.DataSource = &core.TypedLocalObjectReference{Kind: "PersistentVolumeClaim", Name: "old"}
+		},
+	} {
+		pvc := own.DeepCopy()
+		forge(pvc)
+		if err := checkPVC(vol, pvc); status.Code(err) != codes.FailedPrecondition {
+			t.Errorf("%s: adopted the PVC: %v", name, err)
+		}
 	}
-	forged = own.DeepCopy()
-	forged.Annotations[volumeUIDKey] = "another record"
-	if err := checkPVC(vol, forged); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("adopted the PVC of another record: %v", err)
+}
+
+// The PV controller prefers an available PV of the class over a new one.
+func TestImportedPVIsRefused(t *testing.T) {
+	cases := map[string]func(*core.PersistentVolume){
+		"made by hand":           func(pv *core.PersistentVolume) { pv.Annotations = nil },
+		"made for another claim": func(pv *core.PersistentVolume) { pv.Name = "pvc-another-claim" },
+	}
+	for _, name := range slices.Sorted(maps.Keys(cases)) {
+		t.Run(name, func(t *testing.T) {
+			d, kube := fixture(t)
+			ctx := context.Background()
+			kube.PrependReactor("get", "persistentvolumes", func(ktest.Action) (bool, runtime.Object, error) {
+				list, err := kube.Tracker().List(core.SchemeGroupVersion.WithResource("persistentvolumes"),
+					core.SchemeGroupVersion.WithKind("PersistentVolume"), "")
+				if err != nil {
+					return true, nil, err
+				}
+				pv := list.(*core.PersistentVolumeList).Items[0].DeepCopy()
+				cases[name](pv)
+				return true, pv, nil
+			})
+			req := createReq("imported", "")
+			if _, err := d.CreateVolume(ctx, req); status.Code(err) != codes.FailedPrecondition ||
+				!strings.Contains(err.Error(), "not dynamically provisioned") {
+				t.Fatalf("accepted the PV: %v", err)
+			}
+			vol, err := d.store.Get(ctx, volumeID(req.Name))
+			if err != nil || vol.Status.PV != "" || vol.Status.Handle != "" {
+				t.Fatalf("recorded the PV: %+v, %v", vol, err)
+			}
+		})
 	}
 }
 
-// writes records which part of the volume record each update is for.
-type writes struct {
-	dynamic.ResourceInterface
-	subs *[]string
-}
-
-func (w writes) Update(
-	ctx context.Context, obj *unstructured.Unstructured, opts metav1.UpdateOptions, sub ...string,
-) (*unstructured.Unstructured, error) {
-	*w.subs = append(*w.subs, append(sub, "")[0])
-	return w.ResourceInterface.Update(ctx, obj, opts, sub...)
-}
-
-func TestOnlyDeletionAndSizeWriteTheSpec(t *testing.T) {
+// The unpatched driver did not record the identity of the backing volume.
+func TestRecordOfOlderDriverIsRefused(t *testing.T) {
 	d, kube, vol := newVolume(t)
-	resizePVs(kube)
 	readyHelpers(kube)
 	ctx := context.Background()
-	var subs []string
-	d.store.api = writes{d.store.api, &subs}
-	count := func(step string, want int) {
-		t.Helper()
-		got := 0
-		for _, sub := range subs {
-			if sub != "status" {
-				got++
-			}
+	if vol.Status.Driver != "base.csi.test" || vol.Status.Handle != "base-"+vol.Name {
+		t.Fatalf("recorded %q, %q", vol.Status.Driver, vol.Status.Handle)
+	}
+	for name, change := range map[string]func(*Volume){
+		"no driver": func(v *Volume) { v.Status.Driver, v.Status.Handle = "", "handle" },
+		"no handle": func(v *Volume) { v.Status.Driver, v.Status.Handle = "base.csi.test", "" },
+	} {
+		_, err := d.store.Change(ctx, vol.Name, func(v *Volume) error { change(v); return nil })
+		if err != nil {
+			t.Fatal(err)
 		}
-		if len(subs) == 0 || got != want {
-			t.Fatalf("%s: %d of %d updates write the spec; want %d", step, got, len(subs), want)
-		}
-		subs = nil
-	}
-	attach := &csi.ControllerPublishVolumeRequest{VolumeId: vol.Name, NodeId: "node-a", VolumeCapability: capability("")}
-	if _, err := d.ControllerPublishVolume(ctx, attach); err != nil {
-		t.Fatal(err)
-	}
-	vol, err := d.store.Get(ctx, vol.Name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.startStage(ctx, vol, "/stage"); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.clearStage(ctx, vol); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.ControllerUnpublishVolume(ctx, &csi.ControllerUnpublishVolumeRequest{VolumeId: vol.Name}); err != nil {
-		t.Fatal(err)
-	}
-	count("attach, stage, unstage and detach", 0)
-	_, err = d.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{
-		VolumeId: vol.Name, CapacityRange: &csi.CapacityRange{RequiredBytes: 2 * vol.Spec.Bytes},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	count("expansion", 1)
-	if err := d.markDeleting(ctx, vol.Name); err != nil {
-		t.Fatal(err)
-	}
-	count("deletion", 1)
-}
-
-func TestInterruptedDeletionIntentIsAnError(t *testing.T) {
-	for _, tc := range stalls {
-		t.Run(tc.name, func(t *testing.T) {
-			d, _, vol := newVolume(t)
-			d.store.api = stall(d.store.api, tc.op, 0, tc.stored)
-			if err := d.markDeleting(context.Background(), vol.Name); err == nil {
-				t.Fatal("an unconfirmed deletion intent counts as recorded")
-			}
+		_, err = d.ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{
+			VolumeId: vol.Name, NodeId: "node-a", VolumeCapability: capability(""),
 		})
+		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "older driver") {
+			t.Errorf("%s: attached: %v", name, err)
+		}
+		pods, err := kube.CoreV1().Pods(d.cfg.Namespace).List(ctx, metav1.ListOptions{})
+		if err != nil || len(pods.Items) != 0 {
+			t.Errorf("%s: created a helper pod: %v", name, err)
+		}
 	}
 }
 
-// Without the PV or the class, nobody knows the reclaim policy.
-func TestUnknownPolicyIsNotDeleted(t *testing.T) {
+func TestSpecAndStatusAreSeparateWrites(t *testing.T) {
+	d, _, vol := newVolume(t)
 	ctx := context.Background()
-	cases := map[string]func(*Driver, *fake.Clientset, *Volume) error{
-		"missing PV": func(_ *Driver, kube *fake.Clientset, vol *Volume) error {
-			return kube.CoreV1().PersistentVolumes().Delete(ctx, vol.Status.PV, metav1.DeleteOptions{})
-		},
-		"missing class of an unbound claim": func(d *Driver, kube *fake.Clientset, vol *Volume) error {
-			claims := kube.CoreV1().PersistentVolumeClaims(d.cfg.Namespace)
-			pvc, err := claims.Get(ctx, vol.Name, metav1.GetOptions{})
-			if err != nil {
-				return err
-			}
-			pvc.Spec.VolumeName = ""
-			if _, err := claims.Update(ctx, pvc, metav1.UpdateOptions{}); err != nil {
-				return err
-			}
-			_, err = d.store.Change(ctx, vol.Name, func(v *Volume) error {
-				v.Status.PV, v.Status.PVUID = "", ""
-				return nil
-			})
-			if err != nil {
-				return err
-			}
-			return kube.StorageV1().StorageClasses().Delete(ctx, "base", metav1.DeleteOptions{})
-		},
+	both := func(v *Volume) error { v.Spec.Bytes++; v.Status.Epoch++; return nil }
+	if _, err := d.store.Change(ctx, vol.Name, both); err != nil {
+		t.Fatal(err)
 	}
-	for name, damage := range cases {
-		t.Run(name, func(t *testing.T) {
-			d, kube, vol := newVolume(t)
-			if err := damage(d, kube, vol); err != nil {
-				t.Fatal(err)
-			}
-			kube.ClearActions()
-			_, err := d.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: vol.Name})
-			if status.Code(err) != codes.FailedPrecondition || deletions(kube) != 0 {
-				t.Fatalf("got %v and %d deletions; want a refusal", err, deletions(kube))
-			}
-		})
+	after, err := d.store.Get(ctx, vol.Name)
+	if err != nil || after.Spec != vol.Spec || after.Status.Epoch != vol.Status.Epoch+1 {
+		t.Fatalf("Change must write the status only: %+v, %v", after, err)
+	}
+	if _, err := d.store.ChangeSpec(ctx, vol.Name, both); err != nil {
+		t.Fatal(err)
+	}
+	after, err = d.store.Get(ctx, vol.Name)
+	if err != nil || after.Spec.Bytes != vol.Spec.Bytes+1 || after.Status.Epoch != vol.Status.Epoch+1 {
+		t.Fatalf("ChangeSpec must write the spec only: %+v, %v", after, err)
+	}
+}
+
+func TestNodeVolumeLimit(t *testing.T) {
+	d, _ := fixture(t)
+	d.cfg.MaxVolumes = 7
+	info, err := d.NodeGetInfo(context.Background(), &csi.NodeGetInfoRequest{})
+	if err != nil || info.MaxVolumesPerNode != 7 {
+		t.Fatalf("volume limit: %v, %v", info, err)
 	}
 }
