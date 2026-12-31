@@ -126,6 +126,7 @@ class SecurityDefaultsAndGuardsTest(unittest.TestCase):
             kinds_names,
             {
                 ("AppArmorProfile", "notebook"),
+                ("SeccompProfile", "notebook"),
                 ("SeccompProfile", "log"),
                 ("ConfigMap", "coredns-custom"),
                 ("ConfigMap", "glycin-sandbox"),

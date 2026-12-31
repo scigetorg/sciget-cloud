@@ -3,6 +3,8 @@
 enableComponent:
   appArmor: false
   seccomp: false
+  seccompLogOnly: false
+  seccompLegacyLog: true
   DNSFilter: false
   cudaUnixSockets: false
   glycinSandbox: false

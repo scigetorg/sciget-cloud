@@ -1,6 +1,40 @@
 {{- $platform := dict "url" (include "platformRepo" .) "branch" (include "platformRev" .) -}}
 {{- $autoSync := eq (include "appAutoSync" (dict "root" . "name" "security")) "true" -}}
 {{- $project := include "appProject" (dict "root" . "name" "security" "defaultProject" ((.Values.appProjects).platform | default "default")) -}}
+{{- if and (not (kindIs "invalid" .Values.security)) (not (kindIs "map" .Values.security)) -}}
+{{- fail "security must be a YAML mapping" -}}
+{{- end -}}
+{{- $sec := default (dict) .Values.security -}}
+{{- $seccomp := false -}}
+{{- if hasKey $sec "seccomp" -}}
+{{- if not (kindIs "bool" $sec.seccomp) -}}
+{{- fail "security.seccomp must be a boolean" -}}
+{{- end -}}
+{{- $seccomp = $sec.seccomp -}}
+{{- end -}}
+{{- if and (hasKey $sec "seccompLogOnly") (not (kindIs "bool" $sec.seccompLogOnly)) -}}
+{{- fail "security.seccompLogOnly must be a boolean" -}}
+{{- end -}}
+{{- $seccompProfile := "log" -}}
+{{- if hasKey $sec "seccompProfile" -}}
+{{- if not (kindIs "string" $sec.seccompProfile) -}}
+{{- fail "security.seccompProfile must be a string (\"log\" or \"notebook\")" -}}
+{{- end -}}
+{{- if not (has $sec.seccompProfile (list "log" "notebook")) -}}
+{{- fail (printf "security.seccompProfile must be \"log\" or \"notebook\" (got %q)" $sec.seccompProfile) -}}
+{{- end -}}
+{{- $seccompProfile = $sec.seccompProfile -}}
+{{- end -}}
+{{- $seccompLegacyLog := true -}}
+{{- if hasKey $sec "seccompLegacyLog" -}}
+{{- if not (kindIs "bool" $sec.seccompLegacyLog) -}}
+{{- fail "security.seccompLegacyLog must be a boolean" -}}
+{{- end -}}
+{{- $seccompLegacyLog = $sec.seccompLegacyLog -}}
+{{- end -}}
+{{- if and $seccomp (eq $seccompProfile "log") (not $seccompLegacyLog) -}}
+{{- fail "security.seccompProfile=\"log\" requires security.seccompLegacyLog=true (set security.seccompProfile=\"notebook\" before retiring the legacy log profile)" -}}
+{{- end -}}
 {{- define "secFlags" }}
 sources:
 - repoURL: {{ .repo.url }}
@@ -9,7 +43,7 @@ sources:
 - helm:
     valueFiles: [ $cryptonetpol/charts/security/assets/cryptonetpol/DNS.yml ]
     values: |
-      enableComponent: {{ toYaml .flags | nindent 8 }}
+      enableComponent: {{ toYaml (omit .flags "seccompProfile") | nindent 8 }}
   path: charts/security
   repoURL: {{ .repo.url }}
   targetRevision: {{ .repo.branch }}
@@ -29,13 +63,13 @@ sources:
         repository: security-profiles-operator/security-profiles-operator
         tag: v1.1.2
         digest: sha256:f6ee4402e841e7d5a37d4888b612cf333528820d3a2b1e08101557123d7c5e87
-      enableAppArmor: {{ .flags.appArmor }}
+      enableAppArmor: {{ default false .flags.appArmor }}
       {{- if .flags.logging }}
       enableLogEnricher: true
       enableJsonEnricher: true
       {{- end }}
 {{- end }}
 {{- end }}
-{{- if .Values.security | default dict | values | has true }}
-{{ dict "repo" $platform "name" "security" "namespace" "security-profiles-operator" "project" $project "autoSync" $autoSync "extra" (include "secFlags" (dict "flags" .Values.security "repo" $platform)) | include "app" }}
+{{- if omit $sec "seccompLogOnly" "seccompLegacyLog" "seccompProfile" | values | has true }}
+{{ dict "repo" $platform "name" "security" "namespace" "security-profiles-operator" "project" $project "autoSync" $autoSync "extra" (include "secFlags" (dict "flags" $sec "repo" $platform)) | include "app" }}
 {{- end }}

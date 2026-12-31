@@ -1,9 +1,9 @@
 {{- define "profileItem" -}}
 {{- $res := default (dict) .resources -}}
-{{- $sec := default (dict) .security -}}
-{{- if not (kindIs "map" $sec) -}}
-{{- fail "security must be a mapping" -}}
+{{- if and (not (kindIs "invalid" .security)) (not (kindIs "map" .security)) -}}
+{{- fail "security must be a YAML mapping" -}}
 {{- end -}}
+{{- $sec := default (dict) .security -}}
 {{- $dropCaps := false -}}
 {{- if hasKey $sec "dropCapabilities" -}}
 {{- if not (kindIs "bool" (get $sec "dropCapabilities")) -}}
@@ -17,6 +17,29 @@
 {{- fail (printf "security.seccomp must be a boolean (got %s)" (kindOf (get $sec "seccomp"))) -}}
 {{- end -}}
 {{- $useSeccomp = get $sec "seccomp" -}}
+{{- end -}}
+{{- if and (hasKey $sec "seccompLogOnly") (not (kindIs "bool" (get $sec "seccompLogOnly"))) -}}
+{{- fail (printf "security.seccompLogOnly must be a boolean (got %s)" (kindOf (get $sec "seccompLogOnly"))) -}}
+{{- end -}}
+{{- $seccompProfile := "log" -}}
+{{- if hasKey $sec "seccompProfile" -}}
+{{- if not (kindIs "string" (get $sec "seccompProfile")) -}}
+{{- fail "security.seccompProfile must be a string (\"log\" or \"notebook\")" -}}
+{{- end -}}
+{{- if not (has (get $sec "seccompProfile") (list "log" "notebook")) -}}
+{{- fail (printf "security.seccompProfile must be \"log\" or \"notebook\" (got %q)" (get $sec "seccompProfile")) -}}
+{{- end -}}
+{{- $seccompProfile = get $sec "seccompProfile" -}}
+{{- end -}}
+{{- $seccompLegacyLog := true -}}
+{{- if hasKey $sec "seccompLegacyLog" -}}
+{{- if not (kindIs "bool" (get $sec "seccompLegacyLog")) -}}
+{{- fail (printf "security.seccompLegacyLog must be a boolean (got %s)" (kindOf (get $sec "seccompLegacyLog"))) -}}
+{{- end -}}
+{{- $seccompLegacyLog = get $sec "seccompLegacyLog" -}}
+{{- end -}}
+{{- if and $useSeccomp (eq $seccompProfile "log") (not $seccompLegacyLog) -}}
+{{- fail "security.seccompProfile=\"log\" requires security.seccompLegacyLog=true (set security.seccompProfile=\"notebook\" before retiring the legacy log profile)" -}}
 {{- end -}}
 {{- $useAppArmor := false -}}
 {{- if hasKey $sec "appArmor" -}}
@@ -65,7 +88,7 @@
           drop: [ ALL ]
         {{- end }}
         {{- if $useSeccomp }}
-        seccompProfile: { type: Localhost, localhostProfile: operator/log.json }
+        seccompProfile: { type: Localhost, localhostProfile: operator/{{ $seccompProfile }}.json }
         {{- end }}
         {{- if $useAppArmor }}
         appArmorProfile: { type: Localhost, localhostProfile: notebook }
@@ -1265,10 +1288,10 @@ sources:
   targetRevision: {{ .platform.branch }}
   ref: platform
 - helm:
-    {{- $rootSec := default (dict) .root.security }}
-    {{- if not (kindIs "map" $rootSec) }}
-      {{- fail "security must be a mapping" }}
+    {{- if and (not (kindIs "invalid" .root.security)) (not (kindIs "map" .root.security)) }}
+      {{- fail "security must be a YAML mapping" }}
     {{- end }}
+    {{- $rootSec := default (dict) .root.security }}
     {{- $rootNetpol := false }}
     {{- if hasKey $rootSec "netpol" }}
       {{- if not (kindIs "bool" (get $rootSec "netpol")) }}
