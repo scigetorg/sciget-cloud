@@ -1,4 +1,29 @@
 {{- $approval := default (dict) .Values.userApproval -}}
+{{- if hasKey $approval "enabled" -}}
+{{- if not (kindIs "bool" (get $approval "enabled")) -}}
+{{- fail "userApproval.enabled must be a boolean" -}}
+{{- end -}}
+{{- end -}}
+{{- $custom := default (dict) ((.Values.jupyterhub).custom) -}}
+{{- $customApproval := default (dict) (get $custom "userApproval") -}}
+{{- $customApprovalEnabled := false -}}
+{{- if hasKey $customApproval "enabled" -}}
+{{- if not (kindIs "bool" (get $customApproval "enabled")) -}}
+{{- fail "jupyterhub.custom.userApproval.enabled must be a boolean" -}}
+{{- end -}}
+{{- $customApprovalEnabled = get $customApproval "enabled" -}}
+{{- end -}}
+{{- $orcidOAuth := default (dict) (get $custom "orcidOAuth") -}}
+{{- $orcidEnabled := false -}}
+{{- if hasKey $orcidOAuth "enabled" -}}
+{{- if not (kindIs "bool" (get $orcidOAuth "enabled")) -}}
+{{- fail "jupyterhub.custom.orcidOAuth.enabled must be a boolean" -}}
+{{- end -}}
+{{- $orcidEnabled = get $orcidOAuth "enabled" -}}
+{{- end -}}
+{{- if and $orcidEnabled (not $customApprovalEnabled) -}}
+{{- fail "jupyterhub.custom.orcidOAuth.enabled=true requires jupyterhub.custom.userApproval.enabled=true (ORCID accounts require mandatory administrator approval)" -}}
+{{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:

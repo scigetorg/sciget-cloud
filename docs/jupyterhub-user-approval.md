@@ -161,6 +161,17 @@ Use `scripts/edit_secret.sh` to add `GitHubOAuth.client_secret`; the public
 are configured separately with `githubAdmins` in `config/org.yaml`.
 
 A GitHub identity has its own Hub account and home. GitHub cannot claim an AAF
-username (containing `@` or starting with `aaf_`), and AAF identities must
-return an email address. Never attach an AAF home to a GitHub identity without
-verifying both identities with the owner.
+username (containing `@` or starting with `aaf_`) or an ORCID username
+(starting with `orcid_`), and AAF identities must return an email address. Never
+attach an AAF home to a GitHub or ORCID identity without verifying both
+identities with the owner.
+
+## Opt-in ORCID login
+
+Clusters can also enable **ORCID** alongside AAF and GitHub via `ORCIDOAuth`
+(disabled by default). ORCID accounts authenticate under the reserved
+`orcid_<0000-0000-0000-000x>` namespace, are tracked in the approval database by
+`(provider, provider_user_id)` alongside existing `github_id` rows (migrated
+automatically and idempotently on startup), and require explicit administrator
+approval before spawning servers or authorizing downstream OAuth2 services. See
+[docs/orcid-auth.md](orcid-auth.md) for setup details.

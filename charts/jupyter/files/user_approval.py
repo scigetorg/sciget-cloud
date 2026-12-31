@@ -1,7 +1,8 @@
 """Manual access approval for SciGet / JupyterHub.
 
-GitHub remains the authentication provider. This module adds a separate,
-durable authorization decision before a non-admin user can start a server.
+External identity providers (GitHub and opt-in ORCID) handle authentication.
+This module adds a separate, durable authorization decision before a non-admin
+user can start a server or authorize external Hub OAuth2 services.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import html
 import ipaddress
 import json
 import os
+import re
 import secrets
 import smtplib
 import sqlite3
@@ -28,6 +30,117 @@ from urllib.parse import quote, urlencode
 
 VALID_STATUSES = {"unapproved", "pending", "approved", "rejected", "banned"}
 VALID_ACTIONS = {"approve", "reject", "ban", "unban"}
+VALID_PROVIDERS = {"github", "orcid", "oauth"}
+LEGACY_CLAIMABLE_PROVIDERS = {"github", "oauth"}
+LEGACY_PROVIDER = "legacy"
+ORCID_ID_RE = re.compile(r"^[0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9X]$", re.ASCII)
+
+
+def _normalize_optional_text(value):
+    """Strip Unicode whitespace and collapse empty/blank strings to None."""
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    return cleaned or None
+
+
+def _strict_bool(mapping, key, default=False, *, label=None):
+    """Read a boolean config flag without truthy string coercion."""
+    if key not in mapping or mapping[key] is None:
+        return default
+    value = mapping[key]
+    if not isinstance(value, bool):
+        name = label or key
+        raise RuntimeError(
+            f"{name} must be a boolean (got {type(value).__name__}: {value!r})"
+        )
+    return value
+
+
+def resolve_legacy_provider(
+    configured_authenticator,
+    explicit_legacy=None,
+    *,
+    github_cls=None,
+    generic_cls=None,
+):
+    """Authoritatively resolve the single legacy provider for migrating legacy rows.
+
+    Returns 'github' or 'oauth' only when explicitly configured or unambiguously
+    identified from the Hub's configured authenticator; returns None (fail closed)
+    when unset, empty, or unrecognized.
+    """
+    if explicit_legacy is not None and str(explicit_legacy).strip():
+        normalized = str(explicit_legacy).strip().lower()
+        if normalized not in LEGACY_CLAIMABLE_PROVIDERS:
+            raise RuntimeError(
+                f"custom.userApproval.legacyProvider must be 'github' or 'oauth' (got {explicit_legacy!r})"
+            )
+        return normalized
+
+    if isinstance(configured_authenticator, type):
+        distinct_classes = (
+            github_cls is not None
+            and generic_cls is not None
+            and github_cls is not generic_cls
+        )
+        if distinct_classes:
+            if issubclass(configured_authenticator, github_cls):
+                return "github"
+            if issubclass(configured_authenticator, generic_cls):
+                return "oauth"
+        elif github_cls is not None and generic_cls is None:
+            if issubclass(configured_authenticator, github_cls):
+                return "github"
+        elif generic_cls is not None and github_cls is None:
+            if issubclass(configured_authenticator, generic_cls):
+                return "oauth"
+        mro_names = {cls.__name__ for cls in configured_authenticator.__mro__}
+        if "GitHubOAuthenticator" in mro_names:
+            return "github"
+        if "GenericOAuthenticator" in mro_names:
+            return "oauth"
+        return None
+
+    if isinstance(configured_authenticator, str):
+        raw = configured_authenticator.strip()
+        if not raw:
+            return None
+        lower = raw.lower()
+        if (
+            lower == "github"
+            or raw == "GitHubOAuthenticator"
+            or raw.endswith(".GitHubOAuthenticator")
+        ):
+            return "github"
+        if (
+            lower in {"generic", "generic-oauth", "oauth"}
+            or raw == "GenericOAuthenticator"
+            or raw.endswith(".GenericOAuthenticator")
+        ):
+            return "oauth"
+        return None
+
+    return None
+
+
+def _orcid_check_digit(digits_15):
+    total = 0
+    for ch in digits_15:
+        total = (total + int(ch)) * 2
+    remainder = total % 11
+    result = (12 - remainder) % 11
+    return "X" if result == 10 else str(result)
+
+
+def is_valid_orcid_id(value):
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if not ORCID_ID_RE.fullmatch(cleaned):
+        return False
+    digits = cleaned.replace("-", "")
+    return digits[15] == _orcid_check_digit(digits[:15])
 
 
 def utcnow():
@@ -36,6 +149,32 @@ def utcnow():
 
 def normalize_username(username):
     return (username or "").strip().lower()
+
+
+def is_orcid_username(username):
+    return normalize_username(username).startswith("orcid_")
+
+
+def provider_label(record):
+    provider = (
+        (record.get("provider") if record else None)
+        or ("github" if record and record.get("github_id") else "")
+    ).strip().lower()
+    if provider == "orcid":
+        return "ORCID"
+    if provider == "github":
+        return "GitHub"
+    if provider == "oauth":
+        return "OAuth"
+    if provider == LEGACY_PROVIDER:
+        return "Legacy"
+    return provider.upper() if provider else "External"
+
+
+def provider_account_id(record):
+    if not record:
+        return ""
+    return str(record.get("provider_user_id") or record.get("github_id") or "")
 
 
 def approval_page_title(config):
@@ -62,9 +201,18 @@ class DecisionAlreadyApplied(ApprovalError):
 class ApprovalStore:
     """Small SQLite store with transactional decisions and audit history."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, legacy_provider=None):
         self.path = str(path)
         self._lock = threading.RLock()
+        if legacy_provider is None or str(legacy_provider).strip() == "":
+            self.legacy_provider = None
+        else:
+            normalized_legacy = str(legacy_provider).strip().lower()
+            if normalized_legacy not in LEGACY_CLAIMABLE_PROVIDERS:
+                raise ValueError(
+                    f"legacy_provider must be one of {sorted(LEGACY_CLAIMABLE_PROVIDERS)} or None"
+                )
+            self.legacy_provider = normalized_legacy
 
     def _connect(self):
         conn = sqlite3.connect(self.path, timeout=10)
@@ -82,6 +230,8 @@ class ApprovalStore:
                 PRAGMA journal_mode = WAL;
                 CREATE TABLE IF NOT EXISTS approval_users (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider TEXT,
+                    provider_user_id TEXT,
                     github_id TEXT UNIQUE,
                     username TEXT NOT NULL UNIQUE COLLATE NOCASE,
                     status TEXT NOT NULL DEFAULT 'unapproved'
@@ -127,7 +277,104 @@ class ApprovalStore:
                     ON approval_users(status);
                 """
             )
+            self._migrate_provider_identity_schema(conn)
         os.chmod(path, 0o600)
+
+    @staticmethod
+    def _migrate_provider_identity_schema(conn):
+        """Idempotently migrate legacy github_id-only databases to provider-aware keys.
+
+        1. Normalizes Unicode whitespace (including tabs, newlines, NBSP) to NULL
+           in Python before creating the partial unique index so partially
+           migrated databases cannot fail with sqlite3.IntegrityError.
+        2. Marks unattributed legacy github_id rows with provider='legacy' so
+           only the explicitly configured authoritative legacy_provider can claim
+           them on next login (ORCID can never claim a legacy row).
+        3. Demotes any previously grandfathered or non-ORCID-approved reserved
+           orcid_* row from status='approved' to status='pending' with an audit
+           record so explicit administrator review is required before ORCID sign-in.
+        """
+
+        columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(approval_users)").fetchall()
+        }
+        if "provider" not in columns:
+            conn.execute("ALTER TABLE approval_users ADD COLUMN provider TEXT")
+        if "provider_user_id" not in columns:
+            conn.execute("ALTER TABLE approval_users ADD COLUMN provider_user_id TEXT")
+
+        rows = conn.execute(
+            "SELECT id, provider, provider_user_id, github_id FROM approval_users"
+        ).fetchall()
+        for row in rows:
+            prov = _normalize_optional_text(row["provider"])
+            if prov is not None:
+                prov = prov.lower()
+            pid = _normalize_optional_text(row["provider_user_id"])
+            gid = _normalize_optional_text(row["github_id"])
+            if pid is None and gid is None:
+                prov = None
+            elif gid is not None and (prov is None or pid is None):
+                prov = prov or LEGACY_PROVIDER
+                pid = gid
+            if (
+                prov != row["provider"]
+                or pid != row["provider_user_id"]
+                or gid != row["github_id"]
+            ):
+                conn.execute(
+                    "UPDATE approval_users SET provider = ?, provider_user_id = ?, github_id = ? WHERE id = ?",
+                    (prov, pid, gid, row["id"]),
+                )
+
+        # Demote any previously grandfathered / unverified reserved orcid_* rows
+        # so they cannot bypass explicit admin review once ORCID login is enabled.
+        orcid_rows = conn.execute(
+            "SELECT id, username, provider, provider_user_id, github_id, status, decided_by, revision "
+            "FROM approval_users "
+            "WHERE LOWER(username) LIKE 'orcid\\_%' ESCAPE '\\' AND status = 'approved'"
+        ).fetchall()
+        for row in orcid_rows:
+            prov = (_normalize_optional_text(row["provider"]) or "").lower()
+            pid = _normalize_optional_text(row["provider_user_id"]) or ""
+            norm_user = normalize_username(row["username"])
+            decided_by = (_normalize_optional_text(row["decided_by"]) or "").lower()
+            genuinely_approved_orcid = (
+                prov == "orcid"
+                and is_valid_orcid_id(pid)
+                and norm_user == f"orcid_{pid.lower()}"
+                and decided_by != "rollout-migration"
+            )
+            if not genuinely_approved_orcid:
+                new_revision = int(row["revision"] or 0) + 1
+                conn.execute(
+                    "UPDATE approval_users SET status = 'pending', decided_at = NULL, "
+                    "decided_by = NULL, revision = ? WHERE id = ?",
+                    (new_revision, row["id"]),
+                )
+                ApprovalStore._audit(
+                    conn,
+                    row["id"],
+                    norm_user,
+                    "orcid-grandfather-demoted",
+                    "schema-migration",
+                    {
+                        "from": "approved",
+                        "to": "pending",
+                        "previous_decided_by": row["decided_by"],
+                        "reason": "Legacy grandfathered orcid_* accounts require explicit administrator review before ORCID sign-in.",
+                    },
+                )
+
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS approval_users_provider_identity_idx
+                ON approval_users(provider, provider_user_id)
+                WHERE provider IS NOT NULL AND provider != ''
+                  AND provider_user_id IS NOT NULL AND provider_user_id != ''
+            """
+        )
 
     @staticmethod
     def _row(row):
@@ -158,7 +405,11 @@ class ApprovalStore:
 
         blocked = {normalize_username(name) for name in blocked_users}
         names = sorted(
-            {normalize_username(name) for name in usernames if normalize_username(name)}
+            {
+                normalize_username(name)
+                for name in usernames
+                if normalize_username(name) and not is_orcid_username(name)
+            }
             - blocked
         )
         with self._lock, self._connect() as conn:
@@ -191,24 +442,97 @@ class ApprovalStore:
             )
             return inserted
 
-    def record_identity(self, github_id, username):
-        """Attach the stable GitHub id and track a renamed GitHub login."""
+    def record_identity(self, provider_user_id, username, provider="github"):
+        """Attach the stable provider account id and track renamed logins."""
 
-        github_id = str(github_id or "").strip()
+        normalized_provider = (_normalize_optional_text(provider) or "github").lower()
+        if normalized_provider not in VALID_PROVIDERS:
+            raise ApprovalError("Unsupported identity provider.")
+        provider = normalized_provider
+        provider_user_id = _normalize_optional_text(provider_user_id)
         username = normalize_username(username)
-        if not github_id or not username:
+        if not provider_user_id or not username:
             raise ApprovalError("The identity provider did not return a stable account identifier.")
+        effective_legacy = self.legacy_provider
+
+        if provider == "orcid":
+            if not is_valid_orcid_id(provider_user_id):
+                raise ApprovalError("ORCID identity returned an invalid ORCID iD.")
+            expected_username = f"orcid_{provider_user_id.lower()}"
+            if username != expected_username:
+                raise ApprovalError("ORCID identity must use the reserved orcid_ namespace.")
+        else:
+            if is_orcid_username(username):
+                raise ApprovalError("This username uses the reserved ORCID namespace.")
+            if provider == "github" and ("@" in username or username.startswith("aaf_")):
+                raise ApprovalError("GitHub identity cannot use the reserved AAF namespace.")
+
+        github_id = provider_user_id if provider == "github" else None
         with self._lock, self._connect() as conn:
             by_id = conn.execute(
-                "SELECT * FROM approval_users WHERE github_id = ?", (github_id,)
+                "SELECT * FROM approval_users WHERE provider = ? AND provider_user_id = ?",
+                (provider, provider_user_id),
             ).fetchone()
             by_name = conn.execute(
                 "SELECT * FROM approval_users WHERE username = ? COLLATE NOCASE",
                 (username,),
             ).fetchone()
+
+            # Legacy github_id-only rows (provider='legacy') may ONLY be claimed
+            # by the single authoritative legacy_provider configured for the Hub
+            # ('github' or 'oauth'). When legacy_provider is unset/ambiguous or
+            # does not match, fail closed. ORCID can NEVER claim a legacy row.
+            if by_id is None:
+                legacy_by_id = conn.execute(
+                    "SELECT * FROM approval_users WHERE provider = ? AND provider_user_id = ?",
+                    (LEGACY_PROVIDER, provider_user_id),
+                ).fetchone()
+                if legacy_by_id is not None:
+                    if (
+                        provider == "orcid"
+                        or effective_legacy is None
+                        or provider != effective_legacy
+                    ):
+                        raise ApprovalError(
+                            "This legacy account cannot be claimed by this identity provider."
+                        )
+                    legacy_name = normalize_username(legacy_by_id["username"])
+                    if is_orcid_username(legacy_name):
+                        raise ApprovalError("This legacy account uses the reserved ORCID namespace.")
+                    if provider == "oauth" and legacy_name != username:
+                        raise ApprovalError("This legacy OAuth account belongs to a different username.")
+                    if provider == "github" and ("@" in legacy_name or legacy_name.startswith("aaf_")):
+                        raise ApprovalError("GitHub identity cannot claim an AAF legacy account.")
+                    if by_name and by_name["id"] != legacy_by_id["id"]:
+                        raise ApprovalError(
+                            f"This {provider_label({'provider': provider})} login conflicts with an existing approval record."
+                        )
+                    conn.execute(
+                        "UPDATE approval_users SET provider = ?, github_id = ?, username = ? WHERE id = ?",
+                        (provider, github_id, username, legacy_by_id["id"]),
+                    )
+                    details = {
+                        "from_provider": LEGACY_PROVIDER,
+                        "provider": provider,
+                        "provider_user_id": provider_user_id,
+                    }
+                    if legacy_name != username:
+                        details["previous"] = legacy_by_id["username"]
+                    self._audit(
+                        conn,
+                        legacy_by_id["id"],
+                        username,
+                        f"{provider}-identity-migrated",
+                        provider,
+                        details,
+                    )
+                    return self.get_by_id(legacy_by_id["id"], conn=conn)
+
             if by_id:
                 if by_name and by_name["id"] != by_id["id"]:
-                    raise ApprovalError("This GitHub login conflicts with an existing approval record.")
+                    raise ApprovalError(
+                        f"This {provider_label({'provider': provider})} login conflicts with an existing approval record."
+                    )
                 if by_id["username"] != username:
                     conn.execute(
                         "UPDATE approval_users SET username = ? WHERE id = ?",
@@ -218,34 +542,54 @@ class ApprovalStore:
                         conn,
                         by_id["id"],
                         username,
-                        "github-username-updated",
-                        "github",
+                        f"{provider}-username-updated",
+                        provider,
                         {"previous": by_id["username"]},
                     )
                 user_id = by_id["id"]
             elif by_name:
-                if by_name["github_id"] and by_name["github_id"] != github_id:
-                    raise ApprovalError("This username belongs to a different GitHub account.")
-                conn.execute(
-                    "UPDATE approval_users SET github_id = ? WHERE id = ?",
-                    (github_id, by_name["id"]),
+                existing_provider = (
+                    _normalize_optional_text(by_name["provider"])
+                    or (LEGACY_PROVIDER if _normalize_optional_text(by_name["github_id"]) else "")
+                ).lower()
+                existing_provider_id = (
+                    _normalize_optional_text(by_name["provider_user_id"])
+                    or _normalize_optional_text(by_name["github_id"])
                 )
+                if existing_provider_id and (
+                    existing_provider != provider or existing_provider_id != provider_user_id
+                ):
+                    raise ApprovalError("This username belongs to a different external account.")
+                conn.execute(
+                    "UPDATE approval_users SET provider = ?, provider_user_id = ?, github_id = ? WHERE id = ?",
+                    (provider, provider_user_id, github_id, by_name["id"]),
+                )
+                details = {"provider": provider, "provider_user_id": provider_user_id}
+                if github_id is not None:
+                    details["github_id"] = github_id
                 self._audit(
                     conn,
                     by_name["id"],
                     username,
-                    "github-identity-attached",
-                    "github",
-                    {"github_id": github_id},
+                    f"{provider}-identity-attached",
+                    provider,
+                    details,
                 )
                 user_id = by_name["id"]
             else:
                 cursor = conn.execute(
-                    "INSERT INTO approval_users (github_id, username) VALUES (?, ?)",
-                    (github_id, username),
+                    "INSERT INTO approval_users (provider, provider_user_id, github_id, username) VALUES (?, ?, ?, ?)",
+                    (provider, provider_user_id, github_id, username),
                 )
                 user_id = cursor.lastrowid
-                self._audit(conn, user_id, username, "identity-created", "github")
+                self._audit(
+                    conn,
+                    user_id,
+                    username,
+                    "identity-created",
+                    provider,
+                    {"provider": provider, "provider_user_id": provider_user_id},
+                )
             return self.get_by_id(user_id, conn=conn)
 
     def get_by_id(self, user_id, conn=None):
@@ -338,8 +682,15 @@ class ApprovalStore:
                 "SELECT * FROM approval_users WHERE username = ? COLLATE NOCASE",
                 (username,),
             ).fetchone()
-            if row is None or not row["github_id"]:
-                raise ApprovalError("Please sign in with GitHub before requesting access.")
+            has_identity = bool(
+                row is not None
+                and (
+                    (row["provider"] and row["provider_user_id"])
+                    or row["github_id"]
+                )
+            )
+            if not has_identity:
+                raise ApprovalError("Please sign in before requesting access.")
             if row["status"] == "approved":
                 raise ApprovalError("This account is already approved.")
             if row["status"] == "banned":
@@ -766,10 +1117,13 @@ class ApprovalRuntime:
         for action in ("approve", "reject", "ban"):
             token = self.tokens.issue(record, action)
             links[action] = f"{self.hub_url}/approval/review?{urlencode({'token': token})}"
+        provider_name = provider_label(record)
+        account_id = provider_account_id(record)
         body = f"""A {self.site_name} access request is awaiting review.
 
-GitHub username: {record['username']}
-GitHub account id: {record['github_id']}
+Provider: {provider_name}
+Username: {record['username']}
+{provider_name} account id: {account_id}
 Contact email: {record['email']}
 University/organisation: {record['university']}
 Reason:
@@ -829,29 +1183,62 @@ def install(c, get_config):
     """Install the feature from a Zero-to-JupyterHub extraConfig snippet."""
 
     config = dict(get_config("custom.userApproval", {}) or {})
-    if not config.get("enabled", False):
+    if not _strict_bool(config, "enabled", False, label="custom.userApproval.enabled"):
         return None
+    aaf_login_enabled = _strict_bool(
+        config, "aafLoginEnabled", False, label="custom.userApproval.aafLoginEnabled"
+    )
+    orcid_cfg = dict(get_config("custom.orcidOAuth", {}) or {})
+    orcid_login_enabled = _strict_bool(
+        orcid_cfg, "enabled", False, label="custom.orcidOAuth.enabled"
+    )
 
     from oauthenticator.github import GitHubOAuthenticator
     from oauthenticator.generic import GenericOAuthenticator
 
     # Subclass whichever authenticator the chart configured so this module works
     # under GitHub and under OIDC providers such as AAF. GitHub stays the
-    # default because most environments still authenticate that way.
+    # default base class when unspecified, but legacy_provider attribution is
+    # resolved strictly from the explicitly configured authenticator (never
+    # defaulting unset/unrecognized authenticators to 'github').
     _AUTHENTICATOR_BASES = {
         "github": GitHubOAuthenticator,
         "generic": GenericOAuthenticator,
         "generic-oauth": GenericOAuthenticator,
+        "oauth": GenericOAuthenticator,
     }
-    _configured_authenticator = c.JupyterHub.authenticator_class
+    _jh_cfg = c.JupyterHub
+    if isinstance(_jh_cfg, dict):
+        _configured_authenticator = _jh_cfg.get("authenticator_class", None)
+    else:
+        _configured_authenticator = getattr(_jh_cfg, "authenticator_class", None)
     if isinstance(_configured_authenticator, type):
         _base_authenticator = _configured_authenticator
     elif isinstance(_configured_authenticator, str):
-        _base_authenticator = _AUTHENTICATOR_BASES.get(
-            _configured_authenticator, GitHubOAuthenticator
-        )
+        _auth_str = _configured_authenticator.strip()
+        if _auth_str.endswith(".GitHubOAuthenticator") or _auth_str == "GitHubOAuthenticator":
+            _base_authenticator = GitHubOAuthenticator
+        elif _auth_str.endswith(".GenericOAuthenticator") or _auth_str == "GenericOAuthenticator":
+            _base_authenticator = GenericOAuthenticator
+        else:
+            _base_authenticator = _AUTHENTICATOR_BASES.get(
+                _auth_str.lower(), GitHubOAuthenticator
+            )
     else:
         _base_authenticator = GitHubOAuthenticator
+
+    # Resolve the single authoritative legacy provider for migrating pre-provider
+    # github_id-only rows (fail closed as None when unset or unrecognized).
+    configured_legacy = config.get("legacyProvider")
+    if configured_legacy is None:
+        configured_legacy = config.get("legacy_provider")
+    legacy_provider = resolve_legacy_provider(
+        _configured_authenticator,
+        explicit_legacy=configured_legacy,
+        github_cls=GitHubOAuthenticator,
+        generic_cls=GenericOAuthenticator,
+    )
+
     from tornado import web
     from tornado.log import app_log
     from jupyterhub.handlers.base import BaseHandler
@@ -867,7 +1254,7 @@ def install(c, get_config):
             + ", ".join(missing + (["smtpPassword"] if not config["smtpPassword"] else []) + (["tokenSecret"] if not token_secret else []))
         )
 
-    store = ApprovalStore(config["databasePath"])
+    store = ApprovalStore(config["databasePath"], legacy_provider=legacy_provider)
     store.initialize()
     tokens = DecisionTokens(token_secret, store, config.get("tokenTtlSeconds", 604800))
     runtime = ApprovalRuntime(config, store, tokens, app_log)
@@ -893,7 +1280,9 @@ def install(c, get_config):
 
     def uses_aaf(username):
         normalized = normalize_username(username)
-        return config.get("aafLoginEnabled", False) and (
+        if is_orcid_username(normalized):
+            return False
+        return aaf_login_enabled and (
             normalized.startswith("aaf_") or "@" in normalized
         )
 
@@ -999,7 +1388,9 @@ def install(c, get_config):
                     )
                     details = f"{_field(record['university'])}<br>{_field(record['email'])}<br><span class=\"muted\">{_field(record['reason'])}</span>"
                     origin = f"{_field(record['request_ip'])}<br>{_field(rough_location(record))}<br><span class=\"muted\">{_field(record['location_source'])}</span>"
-                    rows.append(f"<tr><td>@{_field(record['username'])}<br><span class=\"muted\">GitHub {_field(record['github_id'])}</span></td><td>{_field(admin_status(record))}</td><td>{details}</td><td>{origin}</td><td>{buttons}</td></tr>")
+                    provider_name = provider_label(record)
+                    account_id = provider_account_id(record)
+                    rows.append(f"<tr><td>@{_field(record['username'])}<br><span class=\"muted\">{_field(provider_name)} {_field(account_id)}</span></td><td>{_field(admin_status(record))}</td><td>{details}</td><td>{origin}</td><td>{buttons}</td></tr>")
                 return '<table><thead><tr><th>User</th><th>Status</th><th>Request</th><th>IP / rough location</th><th>Decision</th></tr></thead><tbody>' + "".join(rows) + "</tbody></table>"
 
             applications, login_only = partition_admin_records(records)
@@ -1016,7 +1407,7 @@ def install(c, get_config):
             if login_only:
                 body += (
                     "<h2>Signed in without submitting an application</h2>"
-                    '<p class="muted">These GitHub identities have authenticated, but no request form was submitted and no administrator email was sent.</p>'
+                    '<p class="muted">These external identities have authenticated, but no request form was submitted and no administrator email was sent.</p>'
                     + table(login_only)
                 )
             page_links = []
@@ -1064,7 +1455,7 @@ def install(c, get_config):
                 return
             payload, _, record = review
             action = payload["a"]
-            body = f"""<p>Confirm <strong>{_field(action)}</strong> for <strong>@{_field(record['username'])}</strong>.</p>
+            body = f"""<p>Confirm <strong>{_field(action)}</strong> for <strong>@{_field(record['username'])}</strong> ({_field(provider_label(record))} {_field(provider_account_id(record))}).</p>
 <dl><dt>University/organisation</dt><dd>{_field(record['university'])}</dd><dt>Email</dt><dd>{_field(record['email'])}</dd><dt>Reason</dt><dd>{_field(record['reason'])}</dd><dt>IP and rough location</dt><dd>{_field(record['request_ip'])} — {_field(rough_location(record))}</dd></dl>
 <form method="post" action="{url_path_join(self.hub.base_url, 'approval/decide')}"><input type="hidden" name="_xsrf" value="{_field(self.xsrf())}"><input type="hidden" name="token" value="{_field(token)}"><button class="{'danger' if action == 'ban' else ''}" type="submit">Confirm {_field(action)}</button></form>"""
             self.finish(_page("Confirm access decision", body))
@@ -1102,13 +1493,28 @@ def install(c, get_config):
         async def update_auth_model(self, auth_model):
             auth_model = await super().update_auth_model(auth_model)
             auth_state = auth_model.get("auth_state") or {}
-            # GitHub exposes a numeric account id; OIDC providers such as AAF
-            # expose the stable subject claim. Either is a durable account key.
+            # Identify the upstream provider and its immutable account key.
             github_user = auth_state.get("github_user") or {}
             oauth_user = auth_state.get("oauth_user") or {}
-            provider_id = github_user.get("id") or oauth_user.get("sub")
+            explicit_provider = (auth_state.get("provider") or "").strip().lower()
+            if explicit_provider == "orcid" or auth_state.get("orcid_id"):
+                provider = "orcid"
+                provider_id = (
+                    auth_state.get("orcid_id")
+                    or oauth_user.get("orcid")
+                    or oauth_user.get("sub")
+                )
+            elif github_user.get("id"):
+                provider = "github"
+                provider_id = github_user.get("id")
+            elif oauth_user.get("sub"):
+                provider = explicit_provider or "oauth"
+                provider_id = oauth_user.get("sub")
+            else:
+                provider = explicit_provider or "github"
+                provider_id = None
             self.approval_runtime.store.record_identity(
-                provider_id, auth_model.get("name")
+                provider_id, auth_model.get("name"), provider=provider
             )
             return auth_model
 
@@ -1145,7 +1551,7 @@ def install(c, get_config):
     c.JupyterHub.authenticator_class = ApprovalOAuthenticator
     c.Authenticator.allow_all = True
     c.Authenticator.allow_existing_users = False
-    c.Authenticator.auto_login = not config.get("aafLoginEnabled", False)
+    c.Authenticator.auto_login = not (aaf_login_enabled or orcid_login_enabled)
 
     def approval_default_url(handler):
         user = handler.current_user
@@ -1221,7 +1627,11 @@ def install(c, get_config):
             from jupyterhub import orm
 
             count = runtime.store.grandfather(
-                (user.name for user in self.db.query(orm.User).all() if not uses_aaf(user.name)),
+                (
+                    user.name
+                    for user in self.db.query(orm.User).all()
+                    if not uses_aaf(user.name) and not is_orcid_username(user.name)
+                ),
                 getattr(self.authenticator, "blocked_users", set()),
             )
             if count:

@@ -105,9 +105,10 @@ jupyterhubAuth:
   internalOidcEndpoints: true
   exposeOidcDiscovery: false
   allowProvisionDomains: ""
-  # Optional synthetic email domain for non-email JupyterHub usernames (such as
-  # GitHub logins, mapped to <username>@<usernameEmailDomain>). Leave empty to
-  # accept only email-formatted JupyterHub usernames.
+  # Optional synthetic email domain for non-email JupyterHub usernames (GitHub
+  # logins mapped to <username>@<usernameEmailDomain>, and ORCID logins mapped
+  # to orcid_<id>@<usernameEmailDomain>). Leave empty to accept only
+  # email-formatted JupyterHub usernames.
   usernameEmailDomain: ""
   # Short-lived ID token (seconds; must exceed OpenMetadata's 60s renewal margin).
   idTokenTtlSeconds: 900

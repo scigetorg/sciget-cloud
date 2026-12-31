@@ -1044,6 +1044,235 @@ class SecurityHardeningTests(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0, f"Expected failure for {bad_args}")
 
+    def test_orcid_oauth_apps_template_strict_allowlist_no_secret_leak_and_checksum(self):
+        ex = ROOT / "examples/k3s-generic"
+        base_args = [
+            "-n", "argo",
+            "-f", str(ex / "config.yaml"),
+            "-f", str(ex / "org.yaml"),
+            "-f", str(ex / "server.yaml"),
+            "-f", str(ex / "alerts.yaml"),
+        ]
+
+        def render_jupyter_app(*extra_args):
+            rendered = helm_template("apps", "charts/apps", *base_args, *extra_args)
+            docs = [d for d in yaml.safe_load_all(rendered) if d]
+            jup = next(d for d in docs if d["metadata"]["name"] == "jupyter")
+            raw_vals = next(
+                s["helm"]["values"]
+                for s in jup["spec"]["sources"]
+                if s.get("path") == "charts/jupyter"
+            )
+            return jup, raw_vals, yaml.safe_load(raw_vals)
+
+        # Disabled by default (fail-closed).
+        _, _, default_vals = render_jupyter_app()
+        self.assertNotIn("ORCIDOAuthenticator", default_vals["jupyterhub"]["hub"]["config"])
+        self.assertNotIn("orcidOAuth", default_vals["jupyterhub"]["custom"])
+        default_checksum = default_vals["jupyterhub"]["hub"]["annotations"][
+            "neurocloud.neurodesk.org/oauth-config-checksum"
+        ]
+
+        # Even if client_id is set without enabled=true, stays disabled (fail-closed).
+        _, _, disabled_vals = render_jupyter_app(
+            "--set", "ORCIDOAuth.client_id=APP-DISABLED",
+            "--set", "ORCIDOAuth.client_secret=MUST-NEVER-APPEAR",
+        )
+        self.assertNotIn("ORCIDOAuthenticator", disabled_vals["jupyterhub"]["hub"]["config"])
+        self.assertNotIn("MUST-NEVER-APPEAR", yaml.safe_dump(disabled_vals))
+
+        # Enabled (requires userApproval.enabled=true): emits validated scalar keys only,
+        # never client_secret or arbitrary keys, includes orcidOAuth in oauth-config-checksum,
+        # and normalizes/checksum-validates orcidAdmins.
+        jup_app, raw_vals, enabled_vals = render_jupyter_app(
+            "--set", "userApproval.enabled=true",
+            "--set", "ORCIDOAuth.enabled=true",
+            "--set", "ORCIDOAuth.client_id=APP-ORCID-PUBLIC",
+            "--set", "ORCIDOAuth.client_secret=SUPER-SECRET-ORCID-VALUE",
+            "--set", "ORCIDOAuth.unexpected_secret=SHOULD-BE-STRIPPED",
+            "--set", "ORCIDOAuth.extra.nested_secret=SHOULD-ALSO-BE-STRIPPED",
+            "--set", "ORCIDOAuth.scope[0]=openid",
+            "--set", "orcidAdmins[0]=orcid_0000-0002-1694-233X",
+            "--set", "orcidAdmins[1]=orcid_0000-0002-1825-0097",
+        )
+        app_blob = yaml.safe_dump(jup_app)
+        self.assertNotIn("SUPER-SECRET-ORCID-VALUE", app_blob)
+        self.assertNotIn("client_secret", raw_vals)
+        self.assertNotIn("SHOULD-BE-STRIPPED", app_blob)
+        self.assertNotIn("SHOULD-ALSO-BE-STRIPPED", app_blob)
+        self.assertNotIn("unexpected_secret", app_blob)
+
+        self.assertTrue(enabled_vals["jupyterhub"]["custom"]["orcidOAuth"]["enabled"])
+        orcid_cfg = enabled_vals["jupyterhub"]["hub"]["config"]["ORCIDOAuthenticator"]
+        self.assertEqual(orcid_cfg["client_id"], "APP-ORCID-PUBLIC")
+        self.assertEqual(orcid_cfg["scope"], ["openid"])
+        self.assertTrue(orcid_cfg["oauth_callback_url"].endswith("/hub/orcid/oauth_callback"))
+        self.assertNotIn("enabled", orcid_cfg)
+        self.assertNotIn("client_secret", orcid_cfg)
+
+        admin_users = enabled_vals["jupyterhub"]["hub"]["config"]["Authenticator"]["admin_users"]
+        self.assertIn("orcid_0000-0002-1694-233x", admin_users)
+        self.assertIn("orcid_0000-0002-1825-0097", admin_users)
+
+        enabled_checksum = enabled_vals["jupyterhub"]["hub"]["annotations"][
+            "neurocloud.neurodesk.org/oauth-config-checksum"
+        ]
+        self.assertNotEqual(enabled_checksum, default_checksum)
+
+        # Changing client_secret or unknown keys must NOT change oauth-config-checksum;
+        # changing validated client_id MUST.
+        _, _, same_public_vals = render_jupyter_app(
+            "--set", "userApproval.enabled=true",
+            "--set", "ORCIDOAuth.enabled=true",
+            "--set", "ORCIDOAuth.client_id=APP-ORCID-PUBLIC",
+            "--set", "ORCIDOAuth.client_secret=DIFFERENT-SECRET",
+            "--set", "ORCIDOAuth.extra.nested_secret=DIFFERENT-NESTED",
+            "--set", "ORCIDOAuth.scope[0]=openid",
+            "--set", "orcidAdmins[0]=orcid_0000-0002-1694-233X",
+        )
+        self.assertEqual(
+            same_public_vals["jupyterhub"]["hub"]["annotations"][
+                "neurocloud.neurodesk.org/oauth-config-checksum"
+            ],
+            enabled_checksum,
+        )
+        _, _, changed_id_vals = render_jupyter_app(
+            "--set", "userApproval.enabled=true",
+            "--set", "ORCIDOAuth.enabled=true",
+            "--set", "ORCIDOAuth.client_id=APP-ORCID-PUBLIC-V2",
+            "--set", "ORCIDOAuth.scope[0]=openid",
+        )
+        self.assertNotEqual(
+            changed_id_vals["jupyterhub"]["hub"]["annotations"][
+                "neurocloud.neurodesk.org/oauth-config-checksum"
+            ],
+            enabled_checksum,
+        )
+
+        # P1-1: charts/jupyter itself fails closed unless the Hub's EFFECTIVE
+        # jupyterhub.custom.userApproval.enabled is strict boolean true.
+        for bad_jup_args, expected_msg in (
+            (["--set", "jupyterhub.custom.orcidOAuth.enabled=true"], "userApproval.enabled=true"),
+            (
+                # Top-level userApproval.enabled=true alone does NOT enable Hub approval.
+                [
+                    "--set", "userApproval.enabled=true",
+                    "--set", "jupyterhub.custom.orcidOAuth.enabled=true",
+                ],
+                "jupyterhub.custom.userApproval.enabled=true",
+            ),
+            (
+                [
+                    "--set", "userApproval.enabled=true",
+                    "--set", "jupyterhub.custom.userApproval.enabled=false",
+                    "--set", "jupyterhub.custom.orcidOAuth.enabled=true",
+                ],
+                "jupyterhub.custom.userApproval.enabled=true",
+            ),
+            (
+                ["--set-string", "userApproval.enabled=false"],
+                "userApproval.enabled must be a boolean",
+            ),
+            (
+                ["--set-string", "jupyterhub.custom.userApproval.enabled=false"],
+                "jupyterhub.custom.userApproval.enabled must be a boolean",
+            ),
+            (
+                ["--set-string", "jupyterhub.custom.orcidOAuth.enabled=false"],
+                "jupyterhub.custom.orcidOAuth.enabled must be a boolean",
+            ),
+        ):
+            jup_res = subprocess.run(
+                ["helm", "template", "jupyter", str(ROOT / "charts/jupyter"), *bad_jup_args],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(jup_res.returncode, 0, f"Expected failure for charts/jupyter {bad_jup_args}")
+            self.assertIn(expected_msg, jup_res.stderr)
+
+        # charts/jupyter succeeds when BOTH effective Hub flags are strict boolean true.
+        jup_ok = subprocess.run(
+            [
+                "helm", "template", "jupyter", str(ROOT / "charts/jupyter"),
+                "--set", "jupyterhub.custom.userApproval.enabled=true",
+                "--set", "jupyterhub.custom.orcidOAuth.enabled=true",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(jup_ok.returncode, 0, jup_ok.stderr)
+
+        # Fail-closed validation guards in charts/apps:
+        # - P1-1: ORCID enabled without strict-boolean userApproval.enabled=true
+        # - P1-3: Nested secret maps in scalar fields (enabled or disabled)
+        # - P3-9: Invalid ISO 7064 MOD 11-2 checksums and Unicode digits in orcidAdmins
+        for bad_args in (
+            [  # P1-1: missing userApproval.enabled=true
+                "--set", "ORCIDOAuth.enabled=true",
+                "--set", "ORCIDOAuth.client_id=APP-1",
+            ],
+            [  # P1-1: string "false" must be rejected, never treated as truthy
+                "--set-string", "userApproval.enabled=false",
+                "--set", "ORCIDOAuth.enabled=true",
+                "--set", "ORCIDOAuth.client_id=APP-1",
+            ],
+            [  # P1-1: string "false" for ORCIDOAuth.enabled rejected
+                "--set-string", "ORCIDOAuth.enabled=false",
+            ],
+            [  # missing client_id
+                "--set", "userApproval.enabled=true",
+                "--set", "ORCIDOAuth.enabled=true",
+            ],
+            ["--set", "ORCIDOAuth.enabled=yes"],  # non-bool enabled
+            [  # P1-3: nested secret map inside client_id (enabled)
+                "--set", "userApproval.enabled=true",
+                "--set", "ORCIDOAuth.enabled=true",
+                "--set", "ORCIDOAuth.client_id.client_secret=LEAKED-NESTED",
+            ],
+            [  # P1-3: nested secret map inside client_id (even when disabled)
+                "--set", "ORCIDOAuth.client_id.client_secret=LEAKED-NESTED",
+            ],
+            [  # P1-3: nested map inside token_url
+                "--set", "userApproval.enabled=true",
+                "--set", "ORCIDOAuth.enabled=true",
+                "--set", "ORCIDOAuth.client_id=APP-1",
+                "--set", "ORCIDOAuth.token_url.secret=LEAKED",
+            ],
+            [  # P1-3: nested map inside scope list
+                "--set", "userApproval.enabled=true",
+                "--set", "ORCIDOAuth.enabled=true",
+                "--set", "ORCIDOAuth.client_id=APP-1",
+                "--set", "ORCIDOAuth.scope[0].secret=LEAKED",
+            ],
+            [
+                "--set", "userApproval.enabled=true",
+                "--set", "ORCIDOAuth.enabled=true",
+                "--set", "ORCIDOAuth.client_id=APP-1",
+                "--set", "ORCIDOAuth.token_url=http://orcid.org/oauth/token",
+            ],
+            [
+                "--set", "userApproval.enabled=true",
+                "--set", "ORCIDOAuth.enabled=true",
+                "--set", "ORCIDOAuth.client_id=APP-1",
+                "--set", "ORCIDOAuth.scope[0]=/read-limited",
+            ],
+            ["--set", "orcidAdmins[0]=not-an-orcid"],
+            ["--set", "orcidAdmins[0]=alice@example.edu"],
+            ["--set", "orcidAdmins[0]=orcid_0000-0002-1825-009X"],  # invalid checksum (expected 7)
+            ["--set", "orcidAdmins[0]=orcid_0000-0002-1825-0098"],  # invalid checksum (expected 7)
+            ["--set", "orcidAdmins[0]=orcid_００００-０００２-１８２５-００９７"],  # Unicode digits
+        ):
+            res = subprocess.run(
+                ["helm", "template", "apps", str(ROOT / "charts/apps"), *base_args, *bad_args],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0, f"Expected failure for {bad_args}")
+            self.assertNotIn("LEAKED-NESTED", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

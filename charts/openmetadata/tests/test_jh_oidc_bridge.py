@@ -79,6 +79,63 @@ class IdentityResolutionTest(unittest.TestCase):
         self.assertEqual(gh.email, "admin@github.example.org")
         self.assertEqual(gh.sub, "github:admin")
         self.assertEqual(gh.preferred_username, "admin@github.example.org")
+        self.assertIs(gh.email_verified, False)
+
+    def test_orcid_maps_to_distinct_sub_synthetic_email_and_unverified_flag(self):
+        orcid = bridge.resolve_user_identity(
+            "orcid_0000-0002-1694-233X", username_email_domain="github.example.org"
+        )
+        self.assertEqual(orcid.sub, "orcid:0000-0002-1694-233X")
+        self.assertEqual(orcid.email, "orcid_0000-0002-1694-233x@github.example.org")
+        self.assertEqual(orcid.preferred_username, "orcid_0000-0002-1694-233x@github.example.org")
+        self.assertIs(orcid.email_verified, False)
+
+        orcid_digit = bridge.resolve_user_identity(
+            "orcid_0000-0002-1825-0097", username_email_domain="github.example.org"
+        )
+        self.assertEqual(orcid_digit.sub, "orcid:0000-0002-1825-0097")
+        self.assertEqual(orcid_digit.email, "orcid_0000-0002-1825-0097@github.example.org")
+
+        # Cannot collide with a hyphenated GitHub username or AAF email.
+        gh_lookalike = bridge.resolve_user_identity(
+            "orcid-0000-0002-1694-233x", username_email_domain="github.example.org"
+        )
+        self.assertEqual(gh_lookalike.sub, "github:orcid-0000-0002-1694-233x")
+        self.assertNotEqual(gh_lookalike.email, orcid.email)
+        self.assertNotEqual(gh_lookalike.sub, orcid.sub)
+
+        # Reserved orcid_ prefix MUST be rejected BEFORE AAF email classification
+        # even when containing '@' and whether or not username_email_domain is set.
+        for domain in ("", "github.example.org"):
+            for spoof_email in (
+                "orcid_invalid@example.org",
+                "ORCID_invalid@example.org",
+                "orcid_0000-0002-1825-0097@example.org",
+                "orcid_0000-0002-1694-233x@github.example.org",
+            ):
+                with self.assertRaises(
+                    bridge.BridgeError, msg=f"domain={domain!r} spoof={spoof_email!r}"
+                ) as ctx:
+                    bridge.resolve_user_identity(spoof_email, username_email_domain=domain)
+                self.assertEqual(ctx.exception.status, 403)
+
+        # Reject malformed, bad-checksum, and Unicode-digit orcid_* usernames.
+        for bad in (
+            "orcid_",
+            "orcid_bad",
+            "orcid_0000-0002-1825-009X",  # invalid ISO 7064 MOD 11-2 checksum
+            "orcid_0000-0002-1825-0098",  # invalid ISO 7064 MOD 11-2 checksum
+            "orcid_００００-０００２-１８２５-００９７",  # Unicode digits rejected
+            "orcid_0000-0002-1825-00999",
+            "orcid_0000-0002-1825-009y",
+        ):
+            with self.assertRaises(bridge.BridgeError, msg=f"bad={bad!r}") as ctx:
+                bridge.resolve_user_identity(bad, username_email_domain="github.example.org")
+            self.assertEqual(ctx.exception.status, 403)
+
+        with self.assertRaises(bridge.BridgeError) as unset_ctx:
+            bridge.resolve_user_identity("orcid_0000-0002-1694-233x", username_email_domain="")
+        self.assertEqual(unset_ctx.exception.status, 403)
 
     def test_rejects_direct_email_spoofing_synthetic_domain(self):
         with self.assertRaises(bridge.BridgeError) as ctx:
@@ -335,6 +392,7 @@ class OidcBrokerFlowTest(unittest.TestCase):
         _, payload, _ = _decode_jwt(tok["id_token"])
         self.assertEqual(payload["email"], "admin@github.example.org")
         self.assertEqual(payload["sub"], "github:admin")
+        self.assertIs(payload["email_verified"], False)
 
         hub.revoked_tokens.add("hub-tok-gh")
         with self.assertRaises(bridge.TokenError) as ctx:
@@ -348,6 +406,63 @@ class OidcBrokerFlowTest(unittest.TestCase):
                 authorization_header=None,
             )
         self.assertEqual(ctx.exception.error, "invalid_grant")
+
+    def test_orcid_oidc_code_token_and_refresh_flow(self):
+        cfg, _, broker = self._make_broker(
+            users_by_code={
+                "hub-code-orcid": ("hub-tok-orcid", {"name": "orcid_0000-0002-1694-233x"}),
+            }
+        )
+        verifier, challenge = _pkce_pair()
+        hub_redirect, cookie = broker.start_authorize(
+            {
+                "client_id": [cfg.oidc_client_id],
+                "redirect_uri": [cfg.oidc_redirect_uri],
+                "response_type": ["code"],
+                "scope": ["openid email profile"],
+                "state": ["st-orcid"],
+                "nonce": ["nn-orcid"],
+                "code_challenge": [challenge],
+                "code_challenge_method": ["S256"],
+            }
+        )
+        hub_state = parse_qs(urlsplit(hub_redirect).query)["state"][0]
+        om_redirect = broker.handle_hub_callback(
+            {"code": ["hub-code-orcid"], "state": [hub_state]}, cookie
+        )
+        oidc_code = parse_qs(urlsplit(om_redirect).query)["code"][0]
+        tok = broker.handle_token(
+            {
+                "grant_type": ["authorization_code"],
+                "code": [oidc_code],
+                "redirect_uri": [cfg.oidc_redirect_uri],
+                "code_verifier": [verifier],
+                "client_id": [cfg.oidc_client_id],
+                "client_secret": [cfg.oidc_client_secret],
+            },
+            authorization_header=None,
+        )
+        self._verify_rs256(tok["id_token"])
+        _, payload, _ = _decode_jwt(tok["id_token"])
+        self.assertEqual(payload["sub"], "orcid:0000-0002-1694-233X")
+        self.assertEqual(payload["email"], "orcid_0000-0002-1694-233x@github.example.org")
+        self.assertIs(payload["email_verified"], False)
+
+        # Refresh preserves exact orcid:<id> sub and email_verified=False.
+        self.now += 600
+        tok2 = broker.handle_token(
+            {
+                "grant_type": ["refresh_token"],
+                "refresh_token": [tok["refresh_token"]],
+                "client_id": [cfg.oidc_client_id],
+                "client_secret": [cfg.oidc_client_secret],
+            },
+            authorization_header=None,
+        )
+        self._verify_rs256(tok2["id_token"])
+        _, payload2, _ = _decode_jwt(tok2["id_token"])
+        self.assertEqual(payload2["sub"], "orcid:0000-0002-1694-233X")
+        self.assertIs(payload2["email_verified"], False)
 
     def test_transient_hub_outage_does_not_revoke_refresh_session(self):
         cfg, hub, broker = self._make_broker()
