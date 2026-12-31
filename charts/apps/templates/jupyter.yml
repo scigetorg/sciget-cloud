@@ -127,6 +127,49 @@
 {{- $ga4MeasurementId := "" -}}
 {{- $approval := default (dict) .userApproval -}}
 {{- $approvalAdminEmail := default .email (get $approval "adminEmail") -}}
+{{- $orcidOAuthRaw := default (dict) .ORCIDOAuth -}}
+{{- $orcidEnabled := false -}}
+{{- if hasKey $orcidOAuthRaw "enabled" -}}
+{{- if not (kindIs "bool" $orcidOAuthRaw.enabled) -}}
+{{- fail "ORCIDOAuth.enabled must be a boolean" -}}
+{{- end -}}
+{{- $orcidEnabled = $orcidOAuthRaw.enabled -}}
+{{- end -}}
+{{- $orcidPublicCfg := pick $orcidOAuthRaw "client_id" "authorize_url" "token_url" "userdata_url" "expected_issuer" "scope" -}}
+{{- $orcidChecksumCfg := pick $orcidOAuthRaw "enabled" "client_id" "authorize_url" "token_url" "userdata_url" "expected_issuer" "scope" -}}
+{{- if $orcidEnabled -}}
+{{- $orcidClientId := trim (toString (default "" (get $orcidPublicCfg "client_id"))) -}}
+{{- if not $orcidClientId -}}
+{{- fail "ORCIDOAuth.client_id must be a non-empty string when ORCIDOAuth.enabled is true" -}}
+{{- end -}}
+{{- range $urlKey := list "authorize_url" "token_url" "userdata_url" "expected_issuer" -}}
+{{- if hasKey $orcidPublicCfg $urlKey -}}
+{{- $urlVal := trim (toString (get $orcidPublicCfg $urlKey)) -}}
+{{- if and $urlVal (not (regexMatch "^https://[^\\s/@]+(:[0-9]+)?(/.*)?$" $urlVal)) -}}
+{{- fail (printf "ORCIDOAuth.%s must be an https:// URL without embedded credentials (got %q)" $urlKey $urlVal) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if hasKey $orcidPublicCfg "scope" -}}
+{{- $orcidScope := get $orcidPublicCfg "scope" -}}
+{{- if or (not (kindIs "slice" $orcidScope)) (eq (len $orcidScope) 0) -}}
+{{- fail "ORCIDOAuth.scope must be a non-empty list of minimal scopes ('openid' and/or '/authenticate')" -}}
+{{- end -}}
+{{- range $s := $orcidScope -}}
+{{- if or (not (kindIs "string" $s)) (not (has (trim $s) (list "openid" "/authenticate"))) -}}
+{{- fail (printf "ORCIDOAuth.scope entry %q is not allowed (use 'openid' and/or '/authenticate')" $s) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $normalizedOrcidAdmins := list -}}
+{{- range $admin := (default (list) .orcidAdmins) -}}
+{{- $norm := lower (trim (toString $admin)) -}}
+{{- if not (regexMatch "^orcid_[0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9x]$" $norm) -}}
+{{- fail (printf "orcidAdmins entry %q must match 'orcid_XXXX-XXXX-XXXX-XXXX' (trailing digit or 'x')" $admin) -}}
+{{- end -}}
+{{- $normalizedOrcidAdmins = append $normalizedOrcidAdmins $norm -}}
+{{- end -}}
 {{- $imageReleases := dict -}}
 {{- range $name, $image := (default (dict) .notebookImages) -}}
 {{- with $image.githubReleases -}}
@@ -835,6 +878,10 @@ values: |
         adminEmail: {{ $approvalAdminEmail | quote }}
         smtpUsername: {{ .email | quote }}
         publicUrl: {{ printf "https://%s" $globalDomain | quote }}
+      {{- if $orcidEnabled }}
+      orcidOAuth:
+        enabled: true
+      {{- end }}
       {{- with .homeResize }}
       homeResize: {{ toYaml . | nindent 8 }}
       {{- end }}
@@ -1130,7 +1177,7 @@ values: |
       db: { pvc: { storageClassName: {{ . | quote }} } }
       {{- end }}
       annotations:
-        neurocloud.neurodesk.org/oauth-config-checksum: {{ toJson (dict "oauth" (omit (default (dict) .OAuth) "client_secret") "githubOAuth" (omit (default (dict) .GitHubOAuth) "client_secret")) | sha256sum | quote }}
+        neurocloud.neurodesk.org/oauth-config-checksum: {{ toJson (dict "oauth" (omit (default (dict) .OAuth) "client_secret") "githubOAuth" (omit (default (dict) .GitHubOAuth) "client_secret") "orcidOAuth" $orcidChecksumCfg) | sha256sum | quote }}
         neurocloud.neurodesk.org/user-approval-checksum: {{ toJson (omit $approval "smtpPassword" "tokenSecret") | sha256sum | quote }}
         {{- with $approval.secretRevision }}
         neurocloud.neurodesk.org/user-approval-secrets-revision: {{ . | quote }}
@@ -1264,7 +1311,7 @@ values: |
         KubeSpawner:
 {{ toYaml $kubeSpawnerConfig | nindent 10 }}
         {{- $authCfg := deepCopy (default (dict) (get $hubConfig "Authenticator")) }}
-        {{- $_ := set $authCfg "admin_users" (concat (default (list) .admins) (default (list) .githubAdmins) | uniq) }}
+        {{- $_ := set $authCfg "admin_users" (concat (default (list) .admins) (default (list) .githubAdmins) $normalizedOrcidAdmins | uniq) }}
         {{- $_ := set $authCfg "blocked_users" (default (list) .jupyterBlockedUsers) }}
         Authenticator:
 {{ toYaml $authCfg | nindent 10 }}
@@ -1277,6 +1324,11 @@ values: |
         GitHubOAuthenticator:
 {{ toYaml (omit .GitHubOAuth "client_secret") | nindent 10 }}
           oauth_callback_url: https://{{ $globalDomain }}/hub/github/oauth_callback
+        {{- end }}
+        {{- if $orcidEnabled }}
+        ORCIDOAuthenticator:
+{{ toYaml $orcidPublicCfg | nindent 10 }}
+          oauth_callback_url: https://{{ $globalDomain }}/hub/orcid/oauth_callback
         {{- end }}
 {{- end -}}
 {{- define "JHExtra" }}

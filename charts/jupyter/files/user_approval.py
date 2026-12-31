@@ -1,7 +1,8 @@
 """Manual access approval for SciGet / JupyterHub.
 
-GitHub remains the authentication provider. This module adds a separate,
-durable authorization decision before a non-admin user can start a server.
+External identity providers (GitHub and opt-in ORCID) handle authentication.
+This module adds a separate, durable authorization decision before a non-admin
+user can start a server or authorize external Hub OAuth2 services.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import html
 import ipaddress
 import json
 import os
+import re
 import secrets
 import smtplib
 import sqlite3
@@ -28,6 +30,8 @@ from urllib.parse import quote, urlencode
 
 VALID_STATUSES = {"unapproved", "pending", "approved", "rejected", "banned"}
 VALID_ACTIONS = {"approve", "reject", "ban", "unban"}
+VALID_PROVIDERS = {"github", "orcid", "oauth"}
+ORCID_ID_RE = re.compile(r"^\d{4}-\d{4}-\d{4}-\d{3}[\dX]$")
 
 
 def utcnow():
@@ -36,6 +40,30 @@ def utcnow():
 
 def normalize_username(username):
     return (username or "").strip().lower()
+
+
+def is_orcid_username(username):
+    return normalize_username(username).startswith("orcid_")
+
+
+def provider_label(record):
+    provider = (
+        (record.get("provider") if record else None)
+        or ("github" if record and record.get("github_id") else "")
+    ).strip().lower()
+    if provider == "orcid":
+        return "ORCID"
+    if provider == "github":
+        return "GitHub"
+    if provider == "oauth":
+        return "OAuth"
+    return provider.upper() if provider else "External"
+
+
+def provider_account_id(record):
+    if not record:
+        return ""
+    return str(record.get("provider_user_id") or record.get("github_id") or "")
 
 
 def approval_page_title(config):
@@ -82,6 +110,8 @@ class ApprovalStore:
                 PRAGMA journal_mode = WAL;
                 CREATE TABLE IF NOT EXISTS approval_users (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider TEXT,
+                    provider_user_id TEXT,
                     github_id TEXT UNIQUE,
                     username TEXT NOT NULL UNIQUE COLLATE NOCASE,
                     status TEXT NOT NULL DEFAULT 'unapproved'
@@ -127,7 +157,37 @@ class ApprovalStore:
                     ON approval_users(status);
                 """
             )
+            self._migrate_provider_identity_schema(conn)
         os.chmod(path, 0o600)
+
+    @staticmethod
+    def _migrate_provider_identity_schema(conn):
+        """Idempotently migrate legacy github_id-only databases to provider-aware keys."""
+
+        columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(approval_users)").fetchall()
+        }
+        if "provider" not in columns:
+            conn.execute("ALTER TABLE approval_users ADD COLUMN provider TEXT")
+        if "provider_user_id" not in columns:
+            conn.execute("ALTER TABLE approval_users ADD COLUMN provider_user_id TEXT")
+        conn.execute(
+            """
+            UPDATE approval_users
+            SET provider = 'github', provider_user_id = github_id
+            WHERE github_id IS NOT NULL
+              AND TRIM(github_id) != ''
+              AND (provider IS NULL OR provider_user_id IS NULL)
+            """
+        )
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS approval_users_provider_identity_idx
+                ON approval_users(provider, provider_user_id)
+                WHERE provider IS NOT NULL AND provider_user_id IS NOT NULL
+            """
+        )
 
     @staticmethod
     def _row(row):
@@ -191,16 +251,33 @@ class ApprovalStore:
             )
             return inserted
 
-    def record_identity(self, github_id, username):
-        """Attach the stable GitHub id and track a renamed GitHub login."""
+    def record_identity(self, provider_user_id, username, provider="github"):
+        """Attach the stable provider account id and track renamed logins."""
 
-        github_id = str(github_id or "").strip()
+        provider = (provider or "github").strip().lower()
+        if provider not in VALID_PROVIDERS:
+            raise ApprovalError("Unsupported identity provider.")
+        provider_user_id = str(provider_user_id or "").strip()
         username = normalize_username(username)
-        if not github_id or not username:
+        if not provider_user_id or not username:
             raise ApprovalError("The identity provider did not return a stable account identifier.")
+        if provider == "orcid":
+            if not ORCID_ID_RE.fullmatch(provider_user_id):
+                raise ApprovalError("ORCID identity returned an invalid ORCID iD.")
+            expected_username = f"orcid_{provider_user_id.lower()}"
+            if username != expected_username:
+                raise ApprovalError("ORCID identity must use the reserved orcid_ namespace.")
+        else:
+            if is_orcid_username(username):
+                raise ApprovalError("This username uses the reserved ORCID namespace.")
+            if provider == "github" and ("@" in username or username.startswith("aaf_")):
+                raise ApprovalError("GitHub identity cannot use the reserved AAF namespace.")
+
+        github_id = provider_user_id if provider == "github" else None
         with self._lock, self._connect() as conn:
             by_id = conn.execute(
-                "SELECT * FROM approval_users WHERE github_id = ?", (github_id,)
+                "SELECT * FROM approval_users WHERE provider = ? AND provider_user_id = ?",
+                (provider, provider_user_id),
             ).fetchone()
             by_name = conn.execute(
                 "SELECT * FROM approval_users WHERE username = ? COLLATE NOCASE",
@@ -208,7 +285,9 @@ class ApprovalStore:
             ).fetchone()
             if by_id:
                 if by_name and by_name["id"] != by_id["id"]:
-                    raise ApprovalError("This GitHub login conflicts with an existing approval record.")
+                    raise ApprovalError(
+                        f"This {provider_label({'provider': provider})} login conflicts with an existing approval record."
+                    )
                 if by_id["username"] != username:
                     conn.execute(
                         "UPDATE approval_users SET username = ? WHERE id = ?",
@@ -218,34 +297,48 @@ class ApprovalStore:
                         conn,
                         by_id["id"],
                         username,
-                        "github-username-updated",
-                        "github",
+                        f"{provider}-username-updated",
+                        provider,
                         {"previous": by_id["username"]},
                     )
                 user_id = by_id["id"]
             elif by_name:
-                if by_name["github_id"] and by_name["github_id"] != github_id:
-                    raise ApprovalError("This username belongs to a different GitHub account.")
+                existing_provider = (by_name["provider"] or ("github" if by_name["github_id"] else "")).strip().lower()
+                existing_provider_id = by_name["provider_user_id"] or by_name["github_id"]
+                if existing_provider_id and (
+                    existing_provider != provider or existing_provider_id != provider_user_id
+                ):
+                    raise ApprovalError("This username belongs to a different external account.")
                 conn.execute(
-                    "UPDATE approval_users SET github_id = ? WHERE id = ?",
-                    (github_id, by_name["id"]),
+                    "UPDATE approval_users SET provider = ?, provider_user_id = ?, github_id = ? WHERE id = ?",
+                    (provider, provider_user_id, github_id, by_name["id"]),
                 )
+                details = {"provider": provider, "provider_user_id": provider_user_id}
+                if github_id is not None:
+                    details["github_id"] = github_id
                 self._audit(
                     conn,
                     by_name["id"],
                     username,
-                    "github-identity-attached",
-                    "github",
-                    {"github_id": github_id},
+                    f"{provider}-identity-attached",
+                    provider,
+                    details,
                 )
                 user_id = by_name["id"]
             else:
                 cursor = conn.execute(
-                    "INSERT INTO approval_users (github_id, username) VALUES (?, ?)",
-                    (github_id, username),
+                    "INSERT INTO approval_users (provider, provider_user_id, github_id, username) VALUES (?, ?, ?, ?)",
+                    (provider, provider_user_id, github_id, username),
                 )
                 user_id = cursor.lastrowid
-                self._audit(conn, user_id, username, "identity-created", "github")
+                self._audit(
+                    conn,
+                    user_id,
+                    username,
+                    "identity-created",
+                    provider,
+                    {"provider": provider, "provider_user_id": provider_user_id},
+                )
             return self.get_by_id(user_id, conn=conn)
 
     def get_by_id(self, user_id, conn=None):
@@ -338,8 +431,15 @@ class ApprovalStore:
                 "SELECT * FROM approval_users WHERE username = ? COLLATE NOCASE",
                 (username,),
             ).fetchone()
-            if row is None or not row["github_id"]:
-                raise ApprovalError("Please sign in with GitHub before requesting access.")
+            has_identity = bool(
+                row is not None
+                and (
+                    (row["provider"] and row["provider_user_id"])
+                    or row["github_id"]
+                )
+            )
+            if not has_identity:
+                raise ApprovalError("Please sign in before requesting access.")
             if row["status"] == "approved":
                 raise ApprovalError("This account is already approved.")
             if row["status"] == "banned":
@@ -766,10 +866,13 @@ class ApprovalRuntime:
         for action in ("approve", "reject", "ban"):
             token = self.tokens.issue(record, action)
             links[action] = f"{self.hub_url}/approval/review?{urlencode({'token': token})}"
+        provider_name = provider_label(record)
+        account_id = provider_account_id(record)
         body = f"""A {self.site_name} access request is awaiting review.
 
-GitHub username: {record['username']}
-GitHub account id: {record['github_id']}
+Provider: {provider_name}
+Username: {record['username']}
+{provider_name} account id: {account_id}
 Contact email: {record['email']}
 University/organisation: {record['university']}
 Reason:
@@ -893,6 +996,8 @@ def install(c, get_config):
 
     def uses_aaf(username):
         normalized = normalize_username(username)
+        if is_orcid_username(normalized):
+            return False
         return config.get("aafLoginEnabled", False) and (
             normalized.startswith("aaf_") or "@" in normalized
         )
@@ -999,7 +1104,9 @@ def install(c, get_config):
                     )
                     details = f"{_field(record['university'])}<br>{_field(record['email'])}<br><span class=\"muted\">{_field(record['reason'])}</span>"
                     origin = f"{_field(record['request_ip'])}<br>{_field(rough_location(record))}<br><span class=\"muted\">{_field(record['location_source'])}</span>"
-                    rows.append(f"<tr><td>@{_field(record['username'])}<br><span class=\"muted\">GitHub {_field(record['github_id'])}</span></td><td>{_field(admin_status(record))}</td><td>{details}</td><td>{origin}</td><td>{buttons}</td></tr>")
+                    provider_name = provider_label(record)
+                    account_id = provider_account_id(record)
+                    rows.append(f"<tr><td>@{_field(record['username'])}<br><span class=\"muted\">{_field(provider_name)} {_field(account_id)}</span></td><td>{_field(admin_status(record))}</td><td>{details}</td><td>{origin}</td><td>{buttons}</td></tr>")
                 return '<table><thead><tr><th>User</th><th>Status</th><th>Request</th><th>IP / rough location</th><th>Decision</th></tr></thead><tbody>' + "".join(rows) + "</tbody></table>"
 
             applications, login_only = partition_admin_records(records)
@@ -1016,7 +1123,7 @@ def install(c, get_config):
             if login_only:
                 body += (
                     "<h2>Signed in without submitting an application</h2>"
-                    '<p class="muted">These GitHub identities have authenticated, but no request form was submitted and no administrator email was sent.</p>'
+                    '<p class="muted">These external identities have authenticated, but no request form was submitted and no administrator email was sent.</p>'
                     + table(login_only)
                 )
             page_links = []
@@ -1064,7 +1171,7 @@ def install(c, get_config):
                 return
             payload, _, record = review
             action = payload["a"]
-            body = f"""<p>Confirm <strong>{_field(action)}</strong> for <strong>@{_field(record['username'])}</strong>.</p>
+            body = f"""<p>Confirm <strong>{_field(action)}</strong> for <strong>@{_field(record['username'])}</strong> ({_field(provider_label(record))} {_field(provider_account_id(record))}).</p>
 <dl><dt>University/organisation</dt><dd>{_field(record['university'])}</dd><dt>Email</dt><dd>{_field(record['email'])}</dd><dt>Reason</dt><dd>{_field(record['reason'])}</dd><dt>IP and rough location</dt><dd>{_field(record['request_ip'])} — {_field(rough_location(record))}</dd></dl>
 <form method="post" action="{url_path_join(self.hub.base_url, 'approval/decide')}"><input type="hidden" name="_xsrf" value="{_field(self.xsrf())}"><input type="hidden" name="token" value="{_field(token)}"><button class="{'danger' if action == 'ban' else ''}" type="submit">Confirm {_field(action)}</button></form>"""
             self.finish(_page("Confirm access decision", body))
@@ -1102,13 +1209,28 @@ def install(c, get_config):
         async def update_auth_model(self, auth_model):
             auth_model = await super().update_auth_model(auth_model)
             auth_state = auth_model.get("auth_state") or {}
-            # GitHub exposes a numeric account id; OIDC providers such as AAF
-            # expose the stable subject claim. Either is a durable account key.
+            # Identify the upstream provider and its immutable account key.
             github_user = auth_state.get("github_user") or {}
             oauth_user = auth_state.get("oauth_user") or {}
-            provider_id = github_user.get("id") or oauth_user.get("sub")
+            explicit_provider = (auth_state.get("provider") or "").strip().lower()
+            if explicit_provider == "orcid" or auth_state.get("orcid_id"):
+                provider = "orcid"
+                provider_id = (
+                    auth_state.get("orcid_id")
+                    or oauth_user.get("orcid")
+                    or oauth_user.get("sub")
+                )
+            elif github_user.get("id"):
+                provider = "github"
+                provider_id = github_user.get("id")
+            elif oauth_user.get("sub"):
+                provider = explicit_provider or "oauth"
+                provider_id = oauth_user.get("sub")
+            else:
+                provider = explicit_provider or "github"
+                provider_id = None
             self.approval_runtime.store.record_identity(
-                provider_id, auth_model.get("name")
+                provider_id, auth_model.get("name"), provider=provider
             )
             return auth_model
 
@@ -1145,7 +1267,10 @@ def install(c, get_config):
     c.JupyterHub.authenticator_class = ApprovalOAuthenticator
     c.Authenticator.allow_all = True
     c.Authenticator.allow_existing_users = False
-    c.Authenticator.auto_login = not config.get("aafLoginEnabled", False)
+    orcid_cfg = dict(get_config("custom.orcidOAuth", {}) or {})
+    c.Authenticator.auto_login = not (
+        config.get("aafLoginEnabled", False) or bool(orcid_cfg.get("enabled", False))
+    )
 
     def approval_default_url(handler):
         user = handler.current_user

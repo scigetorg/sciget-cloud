@@ -504,7 +504,24 @@ class BrandingTemplatesTest(unittest.TestCase):
         )
         self.assertNotIn("Institutional sign-in (AAF)", other_only)
         self.assertNotIn("GitHub sign-in", other_only)
+        self.assertNotIn("ORCID sign-in", other_only)
         self.assertNotIn('<div class="scigethub-login-guidance', other_only)
+
+        all_three = self._render_template(
+            "login.html",
+            custom_html=(
+                '<div class="service-login">'
+                '<a class="btn btn-jupyter btn-lg" href="oauth_login">Sign in with AAF</a> '
+                '<a class="btn btn-jupyter btn-lg" href="github/oauth_login">Sign in with GitHub</a> '
+                '<a class="btn btn-jupyter btn-lg" href="orcid/oauth_login">Sign in with ORCID</a>'
+                '</div>'
+            ),
+            **tvars,
+        )
+        self.assertIn("Institutional sign-in (AAF)", all_three)
+        self.assertIn("GitHub sign-in", all_three)
+        self.assertIn("ORCID sign-in", all_three)
+        self.assertNotIn('class="scigethub-login-guidance scigethub-login-guidance-single"', all_three)
 
     def test_login_template_optional_support_link_validation(self):
         tvars = self._default_branding_vars()

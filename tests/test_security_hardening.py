@@ -1044,6 +1044,126 @@ class SecurityHardeningTests(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0, f"Expected failure for {bad_args}")
 
+    def test_orcid_oauth_apps_template_strict_allowlist_no_secret_leak_and_checksum(self):
+        ex = ROOT / "examples/k3s-generic"
+        base_args = [
+            "-n", "argo",
+            "-f", str(ex / "config.yaml"),
+            "-f", str(ex / "org.yaml"),
+            "-f", str(ex / "server.yaml"),
+            "-f", str(ex / "alerts.yaml"),
+        ]
+
+        def render_jupyter_app(*extra_args):
+            rendered = helm_template("apps", "charts/apps", *base_args, *extra_args)
+            docs = [d for d in yaml.safe_load_all(rendered) if d]
+            jup = next(d for d in docs if d["metadata"]["name"] == "jupyter")
+            raw_vals = next(
+                s["helm"]["values"]
+                for s in jup["spec"]["sources"]
+                if s.get("path") == "charts/jupyter"
+            )
+            return jup, raw_vals, yaml.safe_load(raw_vals)
+
+        # Disabled by default (fail-closed).
+        _, _, default_vals = render_jupyter_app()
+        self.assertNotIn("ORCIDOAuthenticator", default_vals["jupyterhub"]["hub"]["config"])
+        self.assertNotIn("orcidOAuth", default_vals["jupyterhub"]["custom"])
+        default_checksum = default_vals["jupyterhub"]["hub"]["annotations"][
+            "neurocloud.neurodesk.org/oauth-config-checksum"
+        ]
+
+        # Even if client_id is set without enabled=true, stays disabled (fail-closed).
+        _, _, disabled_vals = render_jupyter_app(
+            "--set", "ORCIDOAuth.client_id=APP-DISABLED",
+            "--set", "ORCIDOAuth.client_secret=MUST-NEVER-APPEAR",
+        )
+        self.assertNotIn("ORCIDOAuthenticator", disabled_vals["jupyterhub"]["hub"]["config"])
+        self.assertNotIn("MUST-NEVER-APPEAR", yaml.safe_dump(disabled_vals))
+
+        # Enabled: emits allowlisted non-secret keys only, never client_secret or arbitrary keys,
+        # includes orcidOAuth in oauth-config-checksum, and normalizes orcidAdmins.
+        jup_app, raw_vals, enabled_vals = render_jupyter_app(
+            "--set", "ORCIDOAuth.enabled=true",
+            "--set", "ORCIDOAuth.client_id=APP-ORCID-PUBLIC",
+            "--set", "ORCIDOAuth.client_secret=SUPER-SECRET-ORCID-VALUE",
+            "--set", "ORCIDOAuth.unexpected_secret=SHOULD-BE-STRIPPED",
+            "--set", "ORCIDOAuth.scope[0]=openid",
+            "--set", "orcidAdmins[0]=orcid_0000-0002-1825-009X",
+        )
+        app_blob = yaml.safe_dump(jup_app)
+        self.assertNotIn("SUPER-SECRET-ORCID-VALUE", app_blob)
+        self.assertNotIn("client_secret", raw_vals)
+        self.assertNotIn("SHOULD-BE-STRIPPED", app_blob)
+        self.assertNotIn("unexpected_secret", app_blob)
+
+        self.assertTrue(enabled_vals["jupyterhub"]["custom"]["orcidOAuth"]["enabled"])
+        orcid_cfg = enabled_vals["jupyterhub"]["hub"]["config"]["ORCIDOAuthenticator"]
+        self.assertEqual(orcid_cfg["client_id"], "APP-ORCID-PUBLIC")
+        self.assertEqual(orcid_cfg["scope"], ["openid"])
+        self.assertTrue(orcid_cfg["oauth_callback_url"].endswith("/hub/orcid/oauth_callback"))
+        self.assertNotIn("enabled", orcid_cfg)
+        self.assertNotIn("client_secret", orcid_cfg)
+
+        admin_users = enabled_vals["jupyterhub"]["hub"]["config"]["Authenticator"]["admin_users"]
+        self.assertIn("orcid_0000-0002-1825-009x", admin_users)
+
+        enabled_checksum = enabled_vals["jupyterhub"]["hub"]["annotations"][
+            "neurocloud.neurodesk.org/oauth-config-checksum"
+        ]
+        self.assertNotEqual(enabled_checksum, default_checksum)
+
+        # Changing client_secret must NOT change oauth-config-checksum; changing client_id MUST.
+        _, _, same_public_vals = render_jupyter_app(
+            "--set", "ORCIDOAuth.enabled=true",
+            "--set", "ORCIDOAuth.client_id=APP-ORCID-PUBLIC",
+            "--set", "ORCIDOAuth.client_secret=DIFFERENT-SECRET",
+            "--set", "ORCIDOAuth.scope[0]=openid",
+            "--set", "orcidAdmins[0]=orcid_0000-0002-1825-009X",
+        )
+        self.assertEqual(
+            same_public_vals["jupyterhub"]["hub"]["annotations"][
+                "neurocloud.neurodesk.org/oauth-config-checksum"
+            ],
+            enabled_checksum,
+        )
+        _, _, changed_id_vals = render_jupyter_app(
+            "--set", "ORCIDOAuth.enabled=true",
+            "--set", "ORCIDOAuth.client_id=APP-ORCID-PUBLIC-V2",
+            "--set", "ORCIDOAuth.scope[0]=openid",
+        )
+        self.assertNotEqual(
+            changed_id_vals["jupyterhub"]["hub"]["annotations"][
+                "neurocloud.neurodesk.org/oauth-config-checksum"
+            ],
+            enabled_checksum,
+        )
+
+        # Fail-closed validation guards.
+        for bad_args in (
+            ["--set", "ORCIDOAuth.enabled=true"],  # missing client_id
+            ["--set", "ORCIDOAuth.enabled=yes"],  # non-bool enabled
+            [
+                "--set", "ORCIDOAuth.enabled=true",
+                "--set", "ORCIDOAuth.client_id=APP-1",
+                "--set", "ORCIDOAuth.token_url=http://orcid.org/oauth/token",
+            ],
+            [
+                "--set", "ORCIDOAuth.enabled=true",
+                "--set", "ORCIDOAuth.client_id=APP-1",
+                "--set", "ORCIDOAuth.scope[0]=/read-limited",
+            ],
+            ["--set", "orcidAdmins[0]=not-an-orcid"],
+            ["--set", "orcidAdmins[0]=alice@example.edu"],
+        ):
+            res = subprocess.run(
+                ["helm", "template", "apps", str(ROOT / "charts/apps"), *base_args, *bad_args],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0, f"Expected failure for {bad_args}")
+
 
 if __name__ == "__main__":
     unittest.main()

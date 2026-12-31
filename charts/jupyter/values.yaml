@@ -207,10 +207,12 @@ jupyterhub:
     profileAccess: {}
     # Kept in sync with sha256(files/dual_auth.py)[:12] (verified by unit
     # tests) so edits to dual_auth.py update the Hub Secret and roll the Hub.
-    dualAuthModuleSha256: "9259a4634fb0"
+    dualAuthModuleSha256: "8c1ece5bbab8"
     # Kept in sync with sha256 of files/branding.py + files/branding/* (verified
     # by unit tests) so branding edits update the Hub Secret and roll the Hub.
-    brandingAssetsSha256: "a2b6ba082127"
+    brandingAssetsSha256: "8368d76776aa"
+    orcidOAuth:
+      enabled: false
     branding:
       enabled: true
       title: SciGetHub
@@ -1261,10 +1263,17 @@ jupyterhub:
 
         _install_user_approval(c, get_config)
         _approval_cfg = get_config("custom.userApproval", {}) or {}
-        if bool(_approval_cfg.get("aafLoginEnabled", False)):
+        _orcid_cfg = get_config("custom.orcidOAuth", {}) or {}
+        _aaf_enabled = bool(_approval_cfg.get("aafLoginEnabled", False))
+        _orcid_enabled = bool(_orcid_cfg.get("enabled", False))
+        if _aaf_enabled or _orcid_enabled:
             from dual_auth import install as _install_dual_auth
 
-            _install_dual_auth(c)
+            _install_dual_auth(
+                c,
+                aaf_enabled=_aaf_enabled,
+                orcid_enabled=_orcid_enabled,
+            )
       webknossos-oauth: |
         import sys
 

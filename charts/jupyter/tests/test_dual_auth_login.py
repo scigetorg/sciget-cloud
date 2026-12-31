@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import hashlib
 from html.parser import HTMLParser
 import importlib.util
+import json
 import pathlib
 import re
 import sys
+import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -72,34 +77,71 @@ class _AnchorParser(HTMLParser):
             self._text_parts = []
 
 
-def _load_dual_auth_custom_html() -> str:
-    """Instantiate dual_auth's authenticator and return its custom_html."""
+def _load_dual_auth_module_and_auth(*, aaf_enabled=True, orcid_enabled=False, extra_config=None):
+    """Instantiate dual_auth's authenticator and return (module, auth_instance)."""
     if HAS_HUB_DEPS:
         spec = importlib.util.spec_from_file_location("dual_auth_real_test", DUAL_AUTH_PATH)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         c = _TraitletsConfig()
         c.JupyterHub.authenticator_class = "github"
-        mod.install(c)
+        for section, values in (extra_config or {}).items():
+            for key, val in values.items():
+                setattr(getattr(c, section), key, val)
+        mod.install(c, aaf_enabled=aaf_enabled, orcid_enabled=orcid_enabled)
         auth = c.JupyterHub.authenticator_class(config=c)
-        return auth.custom_html
+        return mod, auth
 
     class _StubOAuthenticator:
-        login_handler = object
-        callback_handler = object
+        login_handler = type("_StubLoginHandler", (), {})
+        callback_handler = type("_StubCallbackHandler", (), {})
 
         def __init__(self, **kwargs):
-            self.config = kwargs.get("config")
+            self.config = kwargs.get("config") or {}
             self.admin_users = kwargs.get("admin_users", set())
             self.blocked_users = kwargs.get("blocked_users", set())
             self.enable_auth_state = kwargs.get("enable_auth_state", False)
-            self.check_blocked_users = False
+            self.allow_all = kwargs.get("allow_all", False)
+            self.allow_existing_users = kwargs.get("allow_existing_users", True)
+            self.check_blocked_users = lambda username, authentication=None: True
+            # Apply matching config section attributes (simulating traitlets).
+            if isinstance(self.config, dict):
+                for cls in reversed(type(self).__mro__):
+                    sec = self.config.get(cls.__name__)
+                    if isinstance(sec, dict):
+                        for k, v in sec.items():
+                            setattr(self, k, v)
+
+        def normalize_username(self, username):
+            return (username or "").strip().lower()
+
+        def get_handlers(self, app):
+            return [(r"/oauth_login", self.login_handler), (r"/oauth_callback", self.callback_handler)]
+
+        async def token_to_user(self, token_info):
+            return getattr(self, "_stub_userinfo", {})
+
+        async def authenticate(self, handler, data=None, **kwargs):
+            if hasattr(self, "_stub_auth_result"):
+                return dict(self._stub_auth_result)
+            token_info = getattr(self, "_stub_token_info", {})
+            user_info = await self.token_to_user(token_info)
+            username = self.normalize_username(self.user_info_to_username(user_info))
+            return {"name": username, "auth_state": {"oauth_user": user_info}}
+
+        async def update_auth_model(self, auth_model):
+            return auth_model
+
+        async def refresh_user(self, user, handler=None, **kwargs):
+            return True
 
     fake_oauthenticator = types.ModuleType("oauthenticator")
     fake_generic = types.ModuleType("oauthenticator.generic")
     fake_generic.GenericOAuthenticator = _StubOAuthenticator
     fake_github = types.ModuleType("oauthenticator.github")
     fake_github.GitHubOAuthenticator = _StubOAuthenticator
+    fake_oauth2 = types.ModuleType("oauthenticator.oauth2")
+    fake_oauth2.OAuthenticator = _StubOAuthenticator
     fake_jupyterhub = types.ModuleType("jupyterhub")
     fake_utils = types.ModuleType("jupyterhub.utils")
     fake_utils.url_path_join = lambda *parts: "/".join(p.strip("/") for p in parts)
@@ -108,6 +150,7 @@ def _load_dual_auth_custom_html() -> str:
         "oauthenticator": fake_oauthenticator,
         "oauthenticator.generic": fake_generic,
         "oauthenticator.github": fake_github,
+        "oauthenticator.oauth2": fake_oauth2,
         "jupyterhub": fake_jupyterhub,
         "jupyterhub.utils": fake_utils,
     }
@@ -119,9 +162,15 @@ def _load_dual_auth_custom_html() -> str:
             JupyterHub=types.SimpleNamespace(authenticator_class="github"),
             Authenticator=types.SimpleNamespace(auto_login=True),
         )
-        mod.install(c)
-        auth = c.JupyterHub.authenticator_class()
-        return auth.custom_html
+        mod.install(c, aaf_enabled=aaf_enabled, orcid_enabled=orcid_enabled)
+        auth = c.JupyterHub.authenticator_class(config=extra_config or {})
+        return mod, auth
+
+
+def _load_dual_auth_custom_html() -> str:
+    """Instantiate dual_auth's authenticator and return its custom_html."""
+    _, auth = _load_dual_auth_module_and_auth()
+    return auth.custom_html
 
 
 def _url_escape(value: str) -> str:
@@ -301,6 +350,363 @@ class DualAuthLoginNextTest(unittest.TestCase):
 
         parsed = yaml.safe_load(values_text)
         self.assertEqual(parsed["jupyterhub"]["custom"]["dualAuthModuleSha256"], expected)
+
+
+def _make_fake_jwt(header: dict, claims: dict) -> str:
+    def enc(obj: dict) -> str:
+        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    return f"{enc(header)}.{enc(claims)}.c2lnbmF0dXJl"
+
+
+class OrcidDualAuthTest(unittest.TestCase):
+    def test_orcid_button_and_routes_omitted_by_default_fail_closed(self):
+        _, auth = _load_dual_auth_module_and_auth(aaf_enabled=True, orcid_enabled=False)
+        self.assertIsNone(auth.orcid)
+        self.assertNotIn("Sign in with ORCID", auth.custom_html)
+        self.assertNotIn("orcid/oauth_login", auth.custom_html)
+        handlers = dict(auth.get_handlers(types.SimpleNamespace()))
+        self.assertNotIn("/orcid/oauth_login", handlers)
+        self.assertNotIn("/orcid/oauth_callback", handlers)
+
+    def test_orcid_button_routes_cookie_and_next_preservation_when_enabled(self):
+        _, auth = _load_dual_auth_module_and_auth(
+            aaf_enabled=True,
+            orcid_enabled=True,
+            extra_config={
+                "GenericOAuthenticator": {
+                    "client_id": "aaf-client",
+                    "client_secret": "aaf-secret",
+                    "authorize_url": "https://aaf.example.org/authorize",
+                },
+                "ORCIDOAuthenticator": {
+                    "client_id": "APP-ORCID-TEST",
+                    "client_secret": "orcid-secret",
+                },
+            },
+        )
+        self.assertIsNotNone(auth.orcid)
+        # Config isolation: AAF GenericOAuthenticator settings must never leak to ORCID.
+        self.assertEqual(auth.orcid.client_id, "APP-ORCID-TEST")
+        self.assertEqual(auth.orcid.client_secret, "orcid-secret")
+        self.assertEqual(auth.orcid.authorize_url, "https://orcid.org/oauth/authorize")
+
+        # Separate routes and dedicated httponly state cookie.
+        handlers = dict(auth.get_handlers(types.SimpleNamespace()))
+        self.assertIn("/oauth_login", handlers)
+        self.assertIn("/github/oauth_login", handlers)
+        self.assertIn("/orcid/oauth_login", handlers)
+        self.assertIn("/orcid/oauth_callback", handlers)
+
+        recorded_cookies = []
+        login_inst = types.SimpleNamespace(
+            _set_cookie=lambda name, val, **kw: recorded_cookies.append((name, val, kw))
+        )
+        handlers["/orcid/oauth_login"].set_state_cookie(login_inst, "state-123")
+        self.assertEqual(
+            recorded_cookies,
+            [("orcid-oauth-state", "state-123", {"expires_days": 1, "httponly": True})],
+        )
+
+        cleared = []
+        cb_inst = types.SimpleNamespace(
+            _state_cookie=None,
+            get_secure_cookie=lambda name: b"state-123" if name == "orcid-oauth-state" else None,
+            clear_cookie=lambda name: cleared.append(name),
+        )
+        self.assertEqual(handlers["/orcid/oauth_callback"].get_state_cookie(cb_inst), "state-123")
+        self.assertEqual(cleared, ["orcid-oauth-state"])
+
+        # Login button preserves ?next= and escapes hostile values.
+        rendered = _render_like_login_handler(auth.custom_html, "/hub/api/oauth2/authorize?state=ok")
+        parser = _AnchorParser()
+        parser.feed(rendered)
+        parser.close()
+        by_text = {a["text"]: a["href"] for a in parser.anchors}
+        self.assertIn("Sign in with AAF", by_text)
+        self.assertIn("Sign in with GitHub", by_text)
+        self.assertIn("Sign in with ORCID", by_text)
+        self.assertTrue(by_text["Sign in with ORCID"].startswith("orcid/oauth_login?next="))
+
+        # GitHub + ORCID without AAF omits AAF routes and button.
+        _, gh_orcid_auth = _load_dual_auth_module_and_auth(aaf_enabled=False, orcid_enabled=True)
+        self.assertIsNone(gh_orcid_auth.aaf)
+        self.assertNotIn("Sign in with AAF", gh_orcid_auth.custom_html)
+        self.assertIn("Sign in with GitHub", gh_orcid_auth.custom_html)
+        self.assertIn("Sign in with ORCID", gh_orcid_auth.custom_html)
+        gh_orcid_handlers = dict(gh_orcid_auth.get_handlers(types.SimpleNamespace()))
+        self.assertNotIn("/oauth_login", gh_orcid_handlers)
+        self.assertIn("/orcid/oauth_login", gh_orcid_handlers)
+
+    def test_orcid_config_isolation_does_not_inherit_aaf_secret(self):
+        _, auth = _load_dual_auth_module_and_auth(
+            aaf_enabled=True,
+            orcid_enabled=True,
+            extra_config={
+                "GenericOAuthenticator": {
+                    "client_id": "aaf-client",
+                    "client_secret": "aaf-secret",
+                },
+                "ORCIDOAuthenticator": {
+                    "client_id": "APP-ORCID-ONLY",
+                },
+            },
+        )
+        self.assertEqual(getattr(auth.orcid, "client_secret", ""), "")
+        with self.assertRaisesRegex(ValueError, "client_id and client_secret"):
+            auth.orcid._validate_runtime_config()
+
+    def test_orcid_id_and_token_response_validation(self):
+        mod, auth = _load_dual_auth_module_and_auth(
+            aaf_enabled=True,
+            orcid_enabled=True,
+            extra_config={
+                "ORCIDOAuthenticator": {
+                    "client_id": "APP-ORCID-123",
+                    "client_secret": "orcid-secret",
+                }
+            },
+        )
+        self.assertEqual(
+            mod.format_orcid_username("0000-0002-1825-009X"),
+            "orcid_0000-0002-1825-009x",
+        )
+        for bad_id in (
+            None,
+            "",
+            "0000-0002-1825-009x",  # lowercase x rejected upstream
+            "0000-0002-1825-00999",
+            "0000-0002-1825-009Y",
+            "https://orcid.org/0000-0002-1825-009X",
+            "alice@example.edu",
+        ):
+            with self.assertRaises(ValueError, msg=f"bad_id={bad_id!r}"):
+                mod.validate_orcid_id(bad_id)
+
+        now = time.time()
+        valid_jwt = _make_fake_jwt(
+            {"alg": "RS256", "typ": "JWT"},
+            {
+                "iss": "https://orcid.org",
+                "sub": "0000-0002-1825-009X",
+                "aud": "APP-ORCID-123",
+                "exp": int(now) + 600,
+            },
+        )
+        orcid_id, _ = mod.validate_orcid_token_response(
+            {
+                "access_token": "tok-1",
+                "token_type": "bearer",
+                "orcid": "0000-0002-1825-009X",
+                "id_token": valid_jwt,
+            },
+            expected_issuer="https://orcid.org",
+            expected_client_id="APP-ORCID-123",
+            scopes=["openid"],
+            now=now,
+        )
+        self.assertEqual(orcid_id, "0000-0002-1825-009X")
+
+        # Reject issuer mismatch, audience mismatch, expired token, alg=none, sub/orcid mismatch.
+        bad_jwts = [
+            _make_fake_jwt(
+                {"alg": "RS256"},
+                {"iss": "https://evil.example", "sub": "0000-0002-1825-009X", "aud": "APP-ORCID-123", "exp": int(now) + 600},
+            ),
+            _make_fake_jwt(
+                {"alg": "RS256"},
+                {"iss": "https://orcid.org", "sub": "0000-0002-1825-009X", "aud": "OTHER-CLIENT", "exp": int(now) + 600},
+            ),
+            _make_fake_jwt(
+                {"alg": "RS256"},
+                {"iss": "https://orcid.org", "sub": "0000-0002-1825-009X", "aud": "APP-ORCID-123", "exp": int(now) - 600},
+            ),
+            _make_fake_jwt(
+                {"alg": "none"},
+                {"iss": "https://orcid.org", "sub": "0000-0002-1825-009X", "aud": "APP-ORCID-123", "exp": int(now) + 600},
+            ),
+            _make_fake_jwt(
+                {"alg": "RS256"},
+                {"iss": "https://orcid.org", "sub": "0000-0001-1111-1111", "aud": "APP-ORCID-123", "exp": int(now) + 600},
+            ),
+        ]
+        for bad_jwt in bad_jwts:
+            with self.assertRaises(ValueError):
+                mod.validate_orcid_token_response(
+                    {
+                        "access_token": "tok-1",
+                        "token_type": "bearer",
+                        "orcid": "0000-0002-1825-009X",
+                        "id_token": bad_jwt,
+                    },
+                    expected_issuer="https://orcid.org",
+                    expected_client_id="APP-ORCID-123",
+                    scopes=["openid"],
+                    now=now,
+                )
+
+        # Missing id_token fails under openid scope, succeeds under /authenticate with valid orcid.
+        with self.assertRaises(ValueError):
+            mod.validate_orcid_token_response(
+                {"access_token": "tok-1", "token_type": "bearer", "orcid": "0000-0002-1825-009X"},
+                expected_issuer="https://orcid.org",
+                expected_client_id="APP-ORCID-123",
+                scopes=["openid"],
+                now=now,
+            )
+        auth_only_id, _ = mod.validate_orcid_token_response(
+            {"access_token": "tok-1", "token_type": "bearer", "orcid": "0000-0002-1825-009X"},
+            expected_issuer="https://orcid.org",
+            expected_client_id="APP-ORCID-123",
+            scopes=["/authenticate"],
+            now=now,
+        )
+        self.assertEqual(auth_only_id, "0000-0002-1825-009X")
+
+        # Overbroad scopes and non-HTTPS endpoints are rejected.
+        auth.orcid.scope = ["/read-limited"]
+        with self.assertRaisesRegex(ValueError, "not allowed"):
+            auth.orcid._validate_runtime_config()
+        auth.orcid.scope = ["openid"]
+        auth.orcid.token_url = "http://orcid.org/oauth/token"
+        with self.assertRaisesRegex(ValueError, "https://"):
+            auth.orcid._validate_runtime_config()
+
+    def test_namespace_collision_rejection_and_orcid_approval_recording(self):
+        _, auth = _load_dual_auth_module_and_auth(
+            aaf_enabled=True,
+            orcid_enabled=True,
+            extra_config={
+                "ORCIDOAuthenticator": {
+                    "client_id": "APP-ORCID-123",
+                    "client_secret": "orcid-secret",
+                    "oauth_callback_url": "https://example.test/hub/orcid/oauth_callback",
+                }
+            },
+        )
+        approval_spec = importlib.util.spec_from_file_location(
+            "user_approval_for_dual_test", FILES_DIR / "user_approval.py"
+        )
+        approval_mod = importlib.util.module_from_spec(approval_spec)
+        approval_spec.loader.exec_module(approval_mod)
+
+        now = int(time.time())
+        orcid_token = {
+            "access_token": "tok-1",
+            "token_type": "bearer",
+            "orcid": "0000-0002-1825-009X",
+            "id_token": _make_fake_jwt(
+                {"alg": "RS256"},
+                {
+                    "iss": "https://orcid.org",
+                    "sub": "0000-0002-1825-009X",
+                    "aud": "APP-ORCID-123",
+                    "exp": now + 600,
+                },
+            ),
+        }
+        orcid_userinfo = {
+            "sub": "0000-0002-1825-009X",
+            "id": "https://orcid.org/0000-0002-1825-009X",
+            "email": "spoofed@example.edu",
+        }
+
+        if HAS_HUB_DEPS:
+            from oauthenticator.generic import GenericOAuthenticator as _RealGeneric
+            from oauthenticator.github import GitHubOAuthenticator as _RealGitHub
+            from oauthenticator.oauth2 import OAuthenticator as _RealOAuth
+
+            # GitHub claiming orcid_* or AAF email must fail.
+            with mock.patch.object(
+                _RealGitHub,
+                "authenticate",
+                new=mock.AsyncMock(return_value={"name": "orcid_0000-0001-2345-6789"}),
+            ):
+                with self.assertRaisesRegex(ValueError, "ORCID namespace"):
+                    asyncio.run(auth.authenticate(None))
+            with mock.patch.object(
+                _RealGitHub,
+                "authenticate",
+                new=mock.AsyncMock(return_value={"name": "alice@example.edu"}),
+            ):
+                with self.assertRaisesRegex(ValueError, "AAF namespace"):
+                    asyncio.run(auth.authenticate(None))
+
+            # AAF claiming orcid_* must fail.
+            with mock.patch.object(
+                _RealGeneric,
+                "authenticate",
+                new=mock.AsyncMock(return_value={"name": "orcid_0000-0001-2345-6789"}),
+            ):
+                with self.assertRaisesRegex(ValueError, "ORCID namespace"):
+                    asyncio.run(auth.aaf.authenticate(None))
+
+            # Full real OAuthenticator.authenticate -> token_to_user -> user_info_to_username
+            # -> build_auth_state_dict -> update_auth_model flow (recording into approval store).
+            from oauthenticator.oauth2 import _serialize_state
+
+            serialized_state = _serialize_state({"state_id": "s1", "code_verifier": "v" * 48})
+            fake_handler = types.SimpleNamespace(
+                get_argument=lambda key, default="": "auth-code" if key == "code" else default,
+                get_state_cookie=lambda: serialized_state,
+            )
+            with tempfile.TemporaryDirectory() as tmpdir:
+                store = approval_mod.ApprovalStore(pathlib.Path(tmpdir) / "approval.sqlite3")
+                store.initialize()
+                auth.orcid.approval_runtime = types.SimpleNamespace(store=store)
+                with (
+                    mock.patch.object(
+                        auth.orcid, "get_token_info", new=mock.AsyncMock(return_value=orcid_token)
+                    ),
+                    mock.patch.object(
+                        _RealOAuth, "token_to_user", new=mock.AsyncMock(return_value=orcid_userinfo)
+                    ),
+                ):
+                    result = asyncio.run(auth.orcid.authenticate(fake_handler))
+                self.assertEqual(result["name"], "orcid_0000-0002-1825-009x")
+                self.assertEqual(result["auth_state"]["provider"], "orcid")
+                self.assertEqual(result["auth_state"]["orcid_id"], "0000-0002-1825-009X")
+                rec = store.get_by_username("orcid_0000-0002-1825-009x")
+                self.assertIsNotNone(rec)
+                self.assertEqual(rec["provider"], "orcid")
+                self.assertEqual(rec["provider_user_id"], "0000-0002-1825-009X")
+                self.assertEqual(rec["status"], "unapproved")
+            return
+        else:
+            # GitHub claiming orcid_* or AAF email must fail.
+            auth._stub_auth_result = {"name": "orcid_0000-0001-2345-6789"}
+            with self.assertRaisesRegex(ValueError, "ORCID namespace"):
+                asyncio.run(auth.authenticate(None))
+            auth._stub_auth_result = {"name": "alice@example.edu"}
+            with self.assertRaisesRegex(ValueError, "AAF namespace"):
+                asyncio.run(auth.authenticate(None))
+
+            # AAF claiming orcid_* must fail.
+            auth.aaf._stub_auth_result = {"name": "orcid_0000-0001-2345-6789"}
+            with self.assertRaisesRegex(ValueError, "ORCID namespace"):
+                asyncio.run(auth.aaf.authenticate(None))
+
+            # ORCID ignores any email in userinfo and normalizes strictly to orcid_<id>.
+            auth.orcid._stub_token_info = orcid_token
+            auth.orcid._stub_userinfo = orcid_userinfo
+            result = asyncio.run(auth.orcid.authenticate(None))
+
+        self.assertEqual(result["name"], "orcid_0000-0002-1825-009x")
+        self.assertEqual(result["auth_state"]["provider"], "orcid")
+        self.assertEqual(result["auth_state"]["orcid_id"], "0000-0002-1825-009X")
+
+        # update_auth_model records ("orcid", orcid_id) into approval store.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = approval_mod.ApprovalStore(pathlib.Path(tmpdir) / "approval.sqlite3")
+            store.initialize()
+            auth.orcid.approval_runtime = types.SimpleNamespace(store=store)
+            asyncio.run(auth.orcid.update_auth_model(result))
+            rec = store.get_by_username("orcid_0000-0002-1825-009x")
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec["provider"], "orcid")
+            self.assertEqual(rec["provider_user_id"], "0000-0002-1825-009X")
+            self.assertEqual(rec["status"], "unapproved")
 
 
 @unittest.skipUnless(HAS_HUB_DEPS, "requires jupyterhub/oauthenticator Hub image dependencies")

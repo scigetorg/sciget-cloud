@@ -17,7 +17,7 @@ Security properties:
     OpenMetadata's OIDC state.
   - Short-lived RS256 ID tokens (default 900s, always >60s renewal margin) with
     RFC 7638 `kid` header, exact `iss`/`aud`/`azp`, and stable namespaced `sub`
-    (`aaf:<email>` vs `github:<username>`).
+    (`aaf:<email>`, `github:<username>`, `orcid:<orcid-id>`).
   - Rotating opaque refresh tokens with family replay revocation, idle &
     absolute TTL caps, and live `/hub/api/user` re-verification on every refresh
     so revoked/unapproved Hub accounts fail renewal with `invalid_grant`.
@@ -58,6 +58,7 @@ EMAIL_RE = re.compile(
 )
 DOMAIN_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+$")
 GITHUB_USERNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$")
+ORCID_USERNAME_RE = re.compile(r"^orcid_(\d{4}-\d{4}-\d{4}-\d{3}[\dx])$")
 PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43,128}$")
 PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
 PLAIN_STATE_COOKIE_NAME = "om_jh_oauth_state"
@@ -312,6 +313,7 @@ class ResolvedIdentity:
     email: str
     preferred_username: str
     name: str
+    email_verified: bool = True
 
 
 def normalize_email(raw_email: str | None) -> str:
@@ -340,10 +342,17 @@ def resolve_user_identity(
     """Map a JupyterHub username to a stable, domain-disjoint OIDC identity.
 
     - Email-based usernames (AAF accounts) keep their verified email address
-      and receive `sub = "aaf:<email>"`, while rejecting direct emails claiming
-      the reserved synthetic GitHub domain.
+      and receive `sub = "aaf:<email>"` with `email_verified = True`, while
+      rejecting direct emails claiming the reserved synthetic domain.
+    - ORCID usernames (`orcid_<0000-0000-0000-000x>`, when
+      `username_email_domain` is configured) map to
+      `orcid_<0000-0000-0000-000x>@<username_email_domain>` with
+      `sub = "orcid:<0000-0000-0000-000X>"` and `email_verified = False`.
+      Because GitHub usernames cannot contain underscores, ORCID synthetic
+      addresses cannot collide with GitHub accounts or AAF emails.
     - Non-email GitHub usernames (when `username_email_domain` is configured)
-      map to `<username>@<username_email_domain>` with `sub = "github:<username>"`.
+      map to `<username>@<username_email_domain>` with `sub = "github:<username>"`
+      and `email_verified = False`.
     - Legacy `aaf_` non-email usernames and unrecognized formats are rejected.
     """
     if not isinstance(raw_username, str):
@@ -377,6 +386,7 @@ def resolve_user_identity(
             email=email,
             preferred_username=email,
             name=display,
+            email_verified=True,
         )
 
     if not synthetic_domain:
@@ -386,6 +396,32 @@ def resolve_user_identity(
             email=email,
             preferred_username=email,
             name=_display_name_from_local(email.split("@", 1)[0]),
+            email_verified=True,
+        )
+
+    if username.startswith("orcid_"):
+        match = ORCID_USERNAME_RE.match(username)
+        if not match:
+            raise BridgeError(
+                HTTPStatus.FORBIDDEN,
+                "Your JupyterHub ORCID username cannot be mapped to an OpenMetadata account.",
+                "JupyterHub orcid_ username failed format validation",
+            )
+        if allow_provision_domains and synthetic_domain not in allow_provision_domains:
+            raise BridgeError(
+                HTTPStatus.FORBIDDEN,
+                "Your account domain is not permitted to access OpenMetadata.",
+                f"Rejected synthetic domain outside allowlist: {synthetic_domain}",
+            )
+        orcid_id_lower = match.group(1)
+        orcid_id_canonical = orcid_id_lower.upper()
+        email = normalize_email(f"orcid_{orcid_id_lower}@{synthetic_domain}")
+        return ResolvedIdentity(
+            sub=f"orcid:{orcid_id_canonical}",
+            email=email,
+            preferred_username=email,
+            name=f"orcid_{orcid_id_lower}",
+            email_verified=False,
         )
 
     if (
@@ -410,6 +446,7 @@ def resolve_user_identity(
         email=email,
         preferred_username=email,
         name=username,
+        email_verified=False,
     )
 
 
@@ -1200,7 +1237,7 @@ class OidcBroker:
             "iat": iat,
             "exp": exp,
             "email": identity.email,
-            "email_verified": True,
+            "email_verified": identity.email_verified,
             "preferred_username": identity.preferred_username,
             "name": identity.name,
         }

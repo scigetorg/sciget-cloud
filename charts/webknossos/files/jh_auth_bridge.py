@@ -43,6 +43,8 @@ EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Z
 DOMAIN_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+$")
 # GitHub usernames: 1-39 chars of ASCII alphanumerics or single interior hyphens.
 GITHUB_USERNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$")
+# ORCID usernames: reserved orcid_<0000-0000-0000-000x> namespace (underscore keeps it disjoint from GitHub).
+ORCID_USERNAME_RE = re.compile(r"^orcid_(\d{4}-\d{4}-\d{4}-\d{3}[\dx])$")
 SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9\- ]+")
 PLAIN_STATE_COOKIE_NAME = "wk_jh_oauth_state"
 HOST_STATE_COOKIE_NAME = "__Host-wk_jh_oauth_state"
@@ -481,15 +483,29 @@ def normalize_email(raw_email: str | None) -> str:
     return email
 
 
-def resolve_user_email(
-    raw_username: str | None, *, username_email_domain: str = ""
-) -> str:
-    """Map a JupyterHub username to a WEBKNOSSOS email address.
+@dataclass(frozen=True)
+class ResolvedIdentity:
+    sub: str
+    email: str
+    provider: str
+    email_verified: bool
 
-    Email-based usernames (such as AAF accounts) are validated directly. When
-    username_email_domain is configured, non-email GitHub usernames are mapped
-    deterministically to <username>@<username_email_domain>, while direct email
-    usernames in that synthetic domain are rejected to keep namespaces disjoint.
+
+def resolve_user_identity(
+    raw_username: str | None, *, username_email_domain: str = ""
+) -> ResolvedIdentity:
+    """Map a JupyterHub username to a provider-disjoint WEBKNOSSOS identity.
+
+    - Email-based usernames (AAF accounts) keep their verified email address
+      with ``sub = "aaf:<email>"`` and ``email_verified = True``, while
+      rejecting direct emails claiming the reserved synthetic domain.
+    - ORCID usernames (``orcid_<0000-0000-0000-000x>``) map to
+      ``orcid_<0000-0000-0000-000x>@<username_email_domain>`` with
+      ``sub = "orcid:<0000-0000-0000-000X>"`` and ``email_verified = False``.
+      Because GitHub usernames cannot contain underscores, ORCID synthetic
+      addresses cannot collide with GitHub accounts or AAF emails.
+    - Non-email GitHub usernames map to ``<username>@<username_email_domain>``
+      with ``sub = "github:<username>"`` and ``email_verified = False``.
     """
     if not isinstance(raw_username, str):
         raise BridgeError(
@@ -507,10 +523,39 @@ def resolve_user_email(
                 "Your JupyterHub account email domain is reserved for non-email accounts.",
                 f"Rejected direct email username in reserved synthetic domain: {synthetic_domain}",
             )
-        return email
+        return ResolvedIdentity(
+            sub=f"aaf:{email}",
+            email=email,
+            provider="aaf",
+            email_verified=True,
+        )
 
     if not synthetic_domain:
-        return normalize_email(username)
+        email = normalize_email(username)
+        return ResolvedIdentity(
+            sub=f"aaf:{email}",
+            email=email,
+            provider="aaf",
+            email_verified=True,
+        )
+
+    if username.startswith("orcid_"):
+        match = ORCID_USERNAME_RE.match(username)
+        if not match:
+            raise BridgeError(
+                HTTPStatus.FORBIDDEN,
+                "Your JupyterHub ORCID username cannot be mapped to a WEBKNOSSOS account.",
+                "JupyterHub orcid_ username failed format validation",
+            )
+        orcid_id_lower = match.group(1)
+        orcid_id_canonical = orcid_id_lower.upper()
+        email = normalize_email(f"orcid_{orcid_id_lower}@{synthetic_domain}")
+        return ResolvedIdentity(
+            sub=f"orcid:{orcid_id_canonical}",
+            email=email,
+            provider="orcid",
+            email_verified=False,
+        )
 
     if (
         not username
@@ -522,7 +567,22 @@ def resolve_user_email(
             "Your JupyterHub account username cannot be mapped to a WEBKNOSSOS account.",
             "JupyterHub non-email username failed validation",
         )
-    return normalize_email(f"{username}@{synthetic_domain}")
+    email = normalize_email(f"{username}@{synthetic_domain}")
+    return ResolvedIdentity(
+        sub=f"github:{username}",
+        email=email,
+        provider="github",
+        email_verified=False,
+    )
+
+
+def resolve_user_email(
+    raw_username: str | None, *, username_email_domain: str = ""
+) -> str:
+    """Map a JupyterHub username to a WEBKNOSSOS email address."""
+    return resolve_user_identity(
+        raw_username, username_email_domain=username_email_domain
+    ).email
 
 
 def derive_names_from_email(email: str) -> tuple[str, str]:

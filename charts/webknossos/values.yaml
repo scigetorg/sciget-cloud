@@ -97,9 +97,10 @@ jupyterhubAuth:
   # Comma-separated emails of existing privileged accounts (isAdmin /
   # isOrganizationOwner / isSuperUser) explicitly permitted to link via SSO.
   allowPrivilegedEmails: ""
-  # Optional synthetic email domain for non-email JupyterHub usernames (such as
-  # GitHub logins, mapped to <username>@<usernameEmailDomain>). Leave empty to
-  # accept only email-formatted JupyterHub usernames.
+  # Optional synthetic email domain for non-email JupyterHub usernames (GitHub
+  # logins mapped to <username>@<usernameEmailDomain>, and ORCID logins mapped
+  # to orcid_<id>@<usernameEmailDomain>). Leave empty to accept only
+  # email-formatted JupyterHub usernames.
   usernameEmailDomain: ""
   defaultNext: /dashboard
   # Optional SciGet-branded SSO landing page at exact `/` so researchers see

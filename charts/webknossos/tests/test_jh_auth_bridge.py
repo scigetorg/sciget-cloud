@@ -986,6 +986,122 @@ class UsernameEmailResolutionTest(unittest.TestCase):
             "a@github.sciget.org",
         )
 
+    def test_resolve_user_identity_handles_orcid_disjoint_from_github_and_aaf(self):
+        orcid = bridge_mod.resolve_user_identity(
+            "orcid_0000-0002-1825-009X", username_email_domain="github.sciget.org"
+        )
+        self.assertEqual(orcid.sub, "orcid:0000-0002-1825-009X")
+        self.assertEqual(orcid.email, "orcid_0000-0002-1825-009x@github.sciget.org")
+        self.assertEqual(orcid.provider, "orcid")
+        self.assertFalse(orcid.email_verified)
+
+        # Disjoint from a GitHub username using a hyphen instead of underscore.
+        gh_lookalike = bridge_mod.resolve_user_identity(
+            "orcid-0000-0002-1825-009x", username_email_domain="github.sciget.org"
+        )
+        self.assertEqual(gh_lookalike.sub, "github:orcid-0000-0002-1825-009x")
+        self.assertNotEqual(gh_lookalike.email, orcid.email)
+        self.assertFalse(gh_lookalike.email_verified)
+
+        aaf = bridge_mod.resolve_user_identity(
+            "alice@uni.example.org", username_email_domain="github.sciget.org"
+        )
+        self.assertEqual(aaf.sub, "aaf:alice@uni.example.org")
+        self.assertTrue(aaf.email_verified)
+
+        # Direct email spoofing synthetic ORCID address is rejected.
+        with self.assertRaises(bridge_mod.BridgeError) as spoof:
+            bridge_mod.resolve_user_identity(
+                "orcid_0000-0002-1825-009x@github.sciget.org",
+                username_email_domain="github.sciget.org",
+            )
+        self.assertEqual(spoof.exception.status, 403)
+
+        # Fail closed when username_email_domain is not configured.
+        with self.assertRaises(bridge_mod.BridgeError) as unset:
+            bridge_mod.resolve_user_identity(
+                "orcid_0000-0002-1825-009x", username_email_domain=""
+            )
+        self.assertEqual(unset.exception.status, 403)
+
+        # Malformed orcid_* usernames are rejected (never fall through to GitHub).
+        for bad_orcid in (
+            "orcid_",
+            "orcid_invalid",
+            "orcid_0000-0002-1825-00999",
+            "orcid_0000-0002-1825-009y",
+            "orcid_0000-0002-1825-009",
+        ):
+            with self.assertRaises(bridge_mod.BridgeError, msg=f"bad_orcid={bad_orcid!r}") as err:
+                bridge_mod.resolve_user_identity(
+                    bad_orcid, username_email_domain="github.sciget.org"
+                )
+            self.assertEqual(err.exception.status, 403)
+
+    def test_orcid_callback_provisions_distinct_non_privileged_account(self):
+        fake_http = FakeHttpClient(
+            [
+                bridge_mod.HttpResponse(
+                    200, make_headers(), json.dumps({"access_token": "jh-tok"}).encode()
+                ),
+                bridge_mod.HttpResponse(
+                    200,
+                    make_headers(),
+                    json.dumps({"name": "orcid_0000-0002-1825-009x"}).encode(),
+                ),
+                bridge_mod.HttpResponse(
+                    200,
+                    make_headers([("Set-Cookie", "id=bridge-sess; Path=/; Secure; HttpOnly")]),
+                    b"",
+                ),
+                bridge_mod.HttpResponse(200, make_headers(), json.dumps([]).encode()),
+                bridge_mod.HttpResponse(200, make_headers(), b'"wk-orcid-u1"'),
+                bridge_mod.HttpResponse(
+                    303,
+                    make_headers([("Set-Cookie", "id=orcid-user-sess; Path=/; Secure; HttpOnly")]),
+                    b"",
+                ),
+                bridge_mod.HttpResponse(200, make_headers(), b""),
+                bridge_mod.HttpResponse(
+                    200,
+                    make_headers(),
+                    json.dumps(
+                        {
+                            "id": "wk-orcid-u1",
+                            "email": "orcid_0000-0002-1825-009x@github.sciget.org",
+                            "organization": "Scigetorg",
+                            "isActive": True,
+                            "isAdmin": False,
+                        }
+                    ).encode(),
+                ),
+                bridge_mod.HttpResponse(
+                    200,
+                    make_headers(),
+                    json.dumps([{"id": "Scigetorg", "name": "Sciget.org"}]).encode(),
+                ),
+            ]
+        )
+        bridge = bridge_mod.AuthBridge(
+            make_config(username_email_domain="github.sciget.org"),
+            fake_http,
+            sleep_fn=lambda _: None,
+        )
+        url, set_cookie = bridge.build_login_redirect("/dashboard")
+        state = parse_qs(urlsplit(url).query)["state"][0]
+        cookie_pair = set_cookie.split(";", 1)[0]
+        next_path, cookies = bridge.handle_callback(
+            query_params={"code": ["orcid-code"], "state": [state]},
+            cookie_header=cookie_pair,
+            fingerprint=BROWSER_FP,
+        )
+        self.assertEqual(next_path, "/dashboard")
+        self.assertIn("id=orcid-user-sess", cookies[0])
+        create_payload = json.loads(fake_http.calls[4][3].decode("utf-8"))
+        self.assertEqual(create_payload["email"], "orcid_0000-0002-1825-009x@github.sciget.org")
+        self.assertEqual(create_payload["firstName"], "Orcid")
+        self.assertEqual(create_payload["lastName"], "0000 0002 1825 009x")
+
     def test_resolve_user_email_rejects_invalid_and_colliding_usernames(self):
         for bad in (
             None,

@@ -19,8 +19,10 @@
       </div>
       {% set _has_aaf = custom_html and ('AAF' in custom_html) %}
       {% set _has_github = custom_html and ('GitHub' in custom_html) %}
-      {% if _has_aaf or _has_github %}
-        <div class="scigethub-login-guidance{% if not (_has_aaf and _has_github) %} scigethub-login-guidance-single{% endif %}" aria-label="Sign-in options">
+      {% set _has_orcid = custom_html and ('ORCID' in custom_html) %}
+      {% set _provider_count = (1 if _has_aaf else 0) + (1 if _has_github else 0) + (1 if _has_orcid else 0) %}
+      {% if _provider_count > 0 %}
+        <div class="scigethub-login-guidance{% if _provider_count == 1 %} scigethub-login-guidance-single{% endif %}" aria-label="Sign-in options">
           {% if _has_aaf %}
             <div class="scigethub-guidance-item">
               <h2>Institutional sign-in (AAF)</h2>
@@ -31,6 +33,12 @@
             <div class="scigethub-guidance-item">
               <h2>GitHub sign-in</h2>
               <p>Use a GitHub account if you are an external collaborator or do not have institutional federation access (account approval may be required).</p>
+            </div>
+          {% endif %}
+          {% if _has_orcid %}
+            <div class="scigethub-guidance-item">
+              <h2>ORCID sign-in</h2>
+              <p>Sign in with your ORCID iD as a separate researcher identity (administrator approval is required).</p>
             </div>
           {% endif %}
         </div>
