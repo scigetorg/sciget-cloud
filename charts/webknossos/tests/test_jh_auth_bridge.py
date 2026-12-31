@@ -988,18 +988,24 @@ class UsernameEmailResolutionTest(unittest.TestCase):
 
     def test_resolve_user_identity_handles_orcid_disjoint_from_github_and_aaf(self):
         orcid = bridge_mod.resolve_user_identity(
-            "orcid_0000-0002-1825-009X", username_email_domain="github.sciget.org"
+            "orcid_0000-0002-1694-233X", username_email_domain="github.sciget.org"
         )
-        self.assertEqual(orcid.sub, "orcid:0000-0002-1825-009X")
-        self.assertEqual(orcid.email, "orcid_0000-0002-1825-009x@github.sciget.org")
+        self.assertEqual(orcid.sub, "orcid:0000-0002-1694-233X")
+        self.assertEqual(orcid.email, "orcid_0000-0002-1694-233x@github.sciget.org")
         self.assertEqual(orcid.provider, "orcid")
         self.assertFalse(orcid.email_verified)
 
+        orcid_digit = bridge_mod.resolve_user_identity(
+            "orcid_0000-0002-1825-0097", username_email_domain="github.sciget.org"
+        )
+        self.assertEqual(orcid_digit.sub, "orcid:0000-0002-1825-0097")
+        self.assertEqual(orcid_digit.email, "orcid_0000-0002-1825-0097@github.sciget.org")
+
         # Disjoint from a GitHub username using a hyphen instead of underscore.
         gh_lookalike = bridge_mod.resolve_user_identity(
-            "orcid-0000-0002-1825-009x", username_email_domain="github.sciget.org"
+            "orcid-0000-0002-1694-233x", username_email_domain="github.sciget.org"
         )
-        self.assertEqual(gh_lookalike.sub, "github:orcid-0000-0002-1825-009x")
+        self.assertEqual(gh_lookalike.sub, "github:orcid-0000-0002-1694-233x")
         self.assertNotEqual(gh_lookalike.email, orcid.email)
         self.assertFalse(gh_lookalike.email_verified)
 
@@ -1009,25 +1015,35 @@ class UsernameEmailResolutionTest(unittest.TestCase):
         self.assertEqual(aaf.sub, "aaf:alice@uni.example.org")
         self.assertTrue(aaf.email_verified)
 
-        # Direct email spoofing synthetic ORCID address is rejected.
-        with self.assertRaises(bridge_mod.BridgeError) as spoof:
-            bridge_mod.resolve_user_identity(
-                "orcid_0000-0002-1825-009x@github.sciget.org",
-                username_email_domain="github.sciget.org",
-            )
-        self.assertEqual(spoof.exception.status, 403)
+        # Reserved orcid_ prefix MUST be rejected BEFORE AAF email classification
+        # even when containing '@' and whether or not username_email_domain is set.
+        for domain in ("", "github.sciget.org"):
+            for spoof_email in (
+                "orcid_invalid@example.org",
+                "ORCID_invalid@example.org",
+                "orcid_0000-0002-1825-0097@example.org",
+                "orcid_0000-0002-1694-233x@github.sciget.org",
+            ):
+                with self.assertRaises(
+                    bridge_mod.BridgeError, msg=f"domain={domain!r} spoof={spoof_email!r}"
+                ) as spoof:
+                    bridge_mod.resolve_user_identity(spoof_email, username_email_domain=domain)
+                self.assertEqual(spoof.exception.status, 403)
 
         # Fail closed when username_email_domain is not configured.
         with self.assertRaises(bridge_mod.BridgeError) as unset:
             bridge_mod.resolve_user_identity(
-                "orcid_0000-0002-1825-009x", username_email_domain=""
+                "orcid_0000-0002-1694-233x", username_email_domain=""
             )
         self.assertEqual(unset.exception.status, 403)
 
-        # Malformed orcid_* usernames are rejected (never fall through to GitHub).
+        # Malformed, bad-checksum, and Unicode-digit orcid_* usernames are rejected.
         for bad_orcid in (
             "orcid_",
             "orcid_invalid",
+            "orcid_0000-0002-1825-009X",  # invalid ISO 7064 MOD 11-2 checksum
+            "orcid_0000-0002-1825-0098",  # invalid ISO 7064 MOD 11-2 checksum
+            "orcid_００００-０００２-１８２５-００９７",  # Unicode digits rejected
             "orcid_0000-0002-1825-00999",
             "orcid_0000-0002-1825-009y",
             "orcid_0000-0002-1825-009",
@@ -1047,7 +1063,7 @@ class UsernameEmailResolutionTest(unittest.TestCase):
                 bridge_mod.HttpResponse(
                     200,
                     make_headers(),
-                    json.dumps({"name": "orcid_0000-0002-1825-009x"}).encode(),
+                    json.dumps({"name": "orcid_0000-0002-1694-233x"}).encode(),
                 ),
                 bridge_mod.HttpResponse(
                     200,
@@ -1068,7 +1084,7 @@ class UsernameEmailResolutionTest(unittest.TestCase):
                     json.dumps(
                         {
                             "id": "wk-orcid-u1",
-                            "email": "orcid_0000-0002-1825-009x@github.sciget.org",
+                            "email": "orcid_0000-0002-1694-233x@github.sciget.org",
                             "organization": "Scigetorg",
                             "isActive": True,
                             "isAdmin": False,
@@ -1098,9 +1114,9 @@ class UsernameEmailResolutionTest(unittest.TestCase):
         self.assertEqual(next_path, "/dashboard")
         self.assertIn("id=orcid-user-sess", cookies[0])
         create_payload = json.loads(fake_http.calls[4][3].decode("utf-8"))
-        self.assertEqual(create_payload["email"], "orcid_0000-0002-1825-009x@github.sciget.org")
+        self.assertEqual(create_payload["email"], "orcid_0000-0002-1694-233x@github.sciget.org")
         self.assertEqual(create_payload["firstName"], "Orcid")
-        self.assertEqual(create_payload["lastName"], "0000 0002 1825 009x")
+        self.assertEqual(create_payload["lastName"], "0000 0002 1694 233x")
 
     def test_resolve_user_email_rejects_invalid_and_colliding_usernames(self):
         for bad in (

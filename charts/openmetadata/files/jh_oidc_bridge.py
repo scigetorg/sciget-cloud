@@ -57,8 +57,24 @@ EMAIL_RE = re.compile(
     r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"
 )
 DOMAIN_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+$")
-GITHUB_USERNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$")
-ORCID_USERNAME_RE = re.compile(r"^orcid_(\d{4}-\d{4}-\d{4}-\d{3}[\dx])$")
+GITHUB_USERNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$", re.ASCII)
+ORCID_USERNAME_RE = re.compile(
+    r"^orcid_([0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9x])$", re.ASCII
+)
+
+
+def _orcid_check_digit(digits_15: str) -> str:
+    total = 0
+    for ch in digits_15:
+        total = (total + int(ch)) * 2
+    remainder = total % 11
+    result = (12 - remainder) % 11
+    return "X" if result == 10 else str(result)
+
+
+def _has_valid_orcid_checksum(orcid_id_upper: str) -> bool:
+    digits = orcid_id_upper.replace("-", "")
+    return len(digits) == 16 and digits[15] == _orcid_check_digit(digits[:15])
 PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43,128}$")
 PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
 PLAIN_STATE_COOKIE_NAME = "om_jh_oauth_state"
@@ -364,6 +380,45 @@ def resolve_user_identity(
     username = raw_username.strip().lower()
     synthetic_domain = username_email_domain.strip().lower().lstrip("@")
 
+    # Check the reserved orcid_ namespace BEFORE AAF email classification so
+    # malformed values such as `orcid_invalid@example.org` are always rejected.
+    if username.startswith("orcid_"):
+        match = ORCID_USERNAME_RE.match(username)
+        if not match:
+            raise BridgeError(
+                HTTPStatus.FORBIDDEN,
+                "Your JupyterHub ORCID username cannot be mapped to an OpenMetadata account.",
+                "JupyterHub orcid_ username failed format validation",
+            )
+        orcid_id_lower = match.group(1)
+        orcid_id_canonical = orcid_id_lower.upper()
+        if not _has_valid_orcid_checksum(orcid_id_canonical):
+            raise BridgeError(
+                HTTPStatus.FORBIDDEN,
+                "Your JupyterHub ORCID username has an invalid ORCID checksum.",
+                "JupyterHub orcid_ username failed ISO 7064 MOD 11-2 checksum",
+            )
+        if not synthetic_domain:
+            raise BridgeError(
+                HTTPStatus.FORBIDDEN,
+                "Non-email ORCID accounts are not enabled for OpenMetadata.",
+                "Rejected orcid_ username because USERNAME_EMAIL_DOMAIN is unset",
+            )
+        if allow_provision_domains and synthetic_domain not in allow_provision_domains:
+            raise BridgeError(
+                HTTPStatus.FORBIDDEN,
+                "Your account domain is not permitted to access OpenMetadata.",
+                f"Rejected synthetic domain outside allowlist: {synthetic_domain}",
+            )
+        email = normalize_email(f"orcid_{orcid_id_lower}@{synthetic_domain}")
+        return ResolvedIdentity(
+            sub=f"orcid:{orcid_id_canonical}",
+            email=email,
+            preferred_username=email,
+            name=f"orcid_{orcid_id_lower}",
+            email_verified=False,
+        )
+
     if "@" in username:
         email = normalize_email(username)
         domain = email.rsplit("@", 1)[1]
@@ -397,31 +452,6 @@ def resolve_user_identity(
             preferred_username=email,
             name=_display_name_from_local(email.split("@", 1)[0]),
             email_verified=True,
-        )
-
-    if username.startswith("orcid_"):
-        match = ORCID_USERNAME_RE.match(username)
-        if not match:
-            raise BridgeError(
-                HTTPStatus.FORBIDDEN,
-                "Your JupyterHub ORCID username cannot be mapped to an OpenMetadata account.",
-                "JupyterHub orcid_ username failed format validation",
-            )
-        if allow_provision_domains and synthetic_domain not in allow_provision_domains:
-            raise BridgeError(
-                HTTPStatus.FORBIDDEN,
-                "Your account domain is not permitted to access OpenMetadata.",
-                f"Rejected synthetic domain outside allowlist: {synthetic_domain}",
-            )
-        orcid_id_lower = match.group(1)
-        orcid_id_canonical = orcid_id_lower.upper()
-        email = normalize_email(f"orcid_{orcid_id_lower}@{synthetic_domain}")
-        return ResolvedIdentity(
-            sub=f"orcid:{orcid_id_canonical}",
-            email=email,
-            preferred_username=email,
-            name=f"orcid_{orcid_id_lower}",
-            email_verified=False,
         )
 
     if (

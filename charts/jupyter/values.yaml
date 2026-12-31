@@ -207,7 +207,10 @@ jupyterhub:
     profileAccess: {}
     # Kept in sync with sha256(files/dual_auth.py)[:12] (verified by unit
     # tests) so edits to dual_auth.py update the Hub Secret and roll the Hub.
-    dualAuthModuleSha256: "8c1ece5bbab8"
+    dualAuthModuleSha256: "6b5859295a9f"
+    # Kept in sync with sha256(files/user_approval.py)[:12] (verified by unit
+    # tests) so edits to user_approval.py update the Hub Secret and roll the Hub.
+    userApprovalModuleSha256: "5b7ab7ab900b"
     # Kept in sync with sha256 of files/branding.py + files/branding/* (verified
     # by unit tests) so branding edits update the Hub Secret and roll the Hub.
     brandingAssetsSha256: "8368d76776aa"
@@ -1261,11 +1264,15 @@ jupyterhub:
             sys.path.insert(0, "/opt/neurocloud")
         from user_approval import install as _install_user_approval
 
-        _install_user_approval(c, get_config)
+        _approval_runtime = _install_user_approval(c, get_config)
         _approval_cfg = get_config("custom.userApproval", {}) or {}
         _orcid_cfg = get_config("custom.orcidOAuth", {}) or {}
         _aaf_enabled = bool(_approval_cfg.get("aafLoginEnabled", False))
         _orcid_enabled = bool(_orcid_cfg.get("enabled", False))
+        if _orcid_enabled and _approval_runtime is None:
+            raise RuntimeError(
+                "custom.orcidOAuth.enabled=true requires custom.userApproval.enabled=true"
+            )
         if _aaf_enabled or _orcid_enabled:
             from dual_auth import install as _install_dual_auth
 

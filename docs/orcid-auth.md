@@ -15,17 +15,25 @@ explicit administrator approval model as GitHub.
   usernames, and ORCID never accepts email-based usernames or infers
   institutional affiliation. ORCID accounts are never auto-merged with AAF or
   GitHub accounts by email.
-- **Mandatory administrator approval:** When `userApproval.enabled: true`,
-  ORCID accounts are gated identically to GitHub accounts on both server spawn
-  (`/hub/spawn`) and external OAuth2 authorization (`/hub/api/oauth2/authorize`).
-  Approvals, rejections, bans, unbans, and Hub user deletions are tracked in
-  SQLite by `(provider, provider_user_id)`.
+- **Mandatory administrator approval:** ORCID **requires**
+  `userApproval.enabled: true` (enforced fail-closed in both Helm templates and
+  JupyterHub startup). ORCID accounts are never grandfathered and are gated
+  identically to GitHub accounts on both server spawn (`/hub/spawn`) and
+  external OAuth2 authorization (`/hub/api/oauth2/authorize`). Approvals,
+  rejections, bans, unbans, and Hub user deletions are tracked in SQLite by
+  `(provider, provider_user_id)`.
+- **Strict identifier & token validation:** ORCID iDs are validated as ASCII
+  digits with the official ISO 7064 MOD 11-2 check digit, TLS certificate
+  verification is unconditionally enforced (`validate_server_cert=True`),
+  credentials are strictly isolated from shared `OAUTH_*` environment defaults,
+  and OIDC `id_token` `iss`, single-client `aud`, `azp`, and `exp` claims are
+  verified.
 - **Minimal OAuth2/OIDC scopes:** Only `openid` (default) and/or
   `/authenticate` are permitted. Overbroad ORCID scopes such as `/read-limited`
   are rejected at both Helm template time and Hub runtime.
 - **Dedicated routes & state cookie:** ORCID uses `/hub/orcid/oauth_login`,
-  `/hub/orcid/oauth_callback`, and an isolated `HttpOnly` cookie
-  (`orcid-oauth-state`).
+  `/hub/orcid/oauth_callback`, and an isolated `Secure; HttpOnly; SameSite=Lax`
+  cookie (`orcid-oauth-state`).
 
 ## Configuration
 
@@ -42,10 +50,14 @@ https://<your-hub-domain>/hub/orcid/oauth_callback
 
 ### 2. Enable Public Non-Secret Settings in Fleet Config
 
-In your private fleet repository's `config/server.yaml` (never commit
+Ensure `userApproval.enabled: true` is configured, then add `ORCIDOAuth` in
+your private fleet repository's `config/server.yaml` (never commit
 `client_secret` here):
 
 ```yaml
+userApproval:
+  enabled: true
+
 ORCIDOAuth:
   enabled: true
   client_id: "APP-XXXXXXXXXXXXXXXX"
@@ -59,10 +71,10 @@ ORCIDOAuth:
   # userdata_url: "https://sandbox.orcid.org/oauth/userinfo"
 ```
 
-`charts/apps/templates/jupyter.yml` applies a strict allowlist of non-secret
-keys (`client_id`, `authorize_url`, `token_url`, `userdata_url`,
-`expected_issuer`, `scope`) and never renders `client_secret` into the ArgoCD
-`Application` CR.
+`charts/apps/templates/jupyter.yml` validates scalar types for the allowlisted
+non-secret keys (`client_id`, `authorize_url`, `token_url`, `userdata_url`,
+`expected_issuer`, `scope`) and never renders `client_secret` or nested objects
+into the ArgoCD `Application` CR.
 
 ### 3. Add the Encrypted `client_secret` via SOPS
 
@@ -80,11 +92,11 @@ jupyterhub:
 ### 4. Optional ORCID Administrators
 
 Add ORCID Hub administrators in `config/org.yaml` using the normalized
-`orcid_<id>` format:
+`orcid_<id>` format (ASCII digits with a valid ISO 7064 MOD 11-2 check digit):
 
 ```yaml
 orcidAdmins:
-  - orcid_0000-0002-1825-009x
+  - orcid_0000-0002-1825-0097
 ```
 
 ## Downstream SSO Bridges (WEBKNOSSOS & OpenMetadata)

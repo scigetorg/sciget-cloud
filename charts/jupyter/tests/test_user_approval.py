@@ -1,5 +1,7 @@
 import asyncio
+import hashlib
 import importlib.util
+import re
 import sqlite3
 import sys
 import types
@@ -7,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+import yaml
 
 
 MODULE_PATH = Path(__file__).parents[1] / "files" / "user_approval.py"
@@ -289,7 +292,42 @@ def test_form_validation_rejects_missing_or_unsafe_requests(email, university, r
         approval.validate_form(email, university, reason)
 
 
-def test_legacy_github_only_sqlite_schema_migrates_idempotently(tmp_path):
+def test_values_user_approval_module_sha256_matches_file():
+    expected = hashlib.sha256(MODULE_PATH.read_bytes()).hexdigest()[:12]
+    values_path = Path(__file__).parents[1] / "values.yaml"
+    values_text = values_path.read_text(encoding="utf-8")
+    match = re.search(r'userApprovalModuleSha256:\s*"([0-9a-f]{12})"', values_text)
+    assert match is not None, "userApprovalModuleSha256 missing from charts/jupyter/values.yaml"
+    assert match.group(1) == expected
+    parsed = yaml.safe_load(values_text)
+    assert parsed["jupyterhub"]["custom"]["userApprovalModuleSha256"] == expected
+
+
+def test_grandfather_excludes_reserved_orcid_usernames_case_insensitively(store):
+    inserted = store.grandfather(
+        [
+            "Alice",
+            "orcid_0000-0002-1825-0097",
+            "ORCID_0000-0002-1694-233x",
+            "orcid_legacy_placeholder",
+        ]
+    )
+    assert inserted == 1
+    assert store.status("alice") == "approved"
+    assert store.get_by_username("orcid_0000-0002-1825-0097") is None
+    assert store.status("orcid_0000-0002-1825-0097") == "unapproved"
+    assert store.get_by_username("orcid_0000-0002-1694-233x") is None
+
+    # Subsequent ORCID login creates an unapproved record (never inheriting approval).
+    rec = store.record_identity(
+        "0000-0002-1825-0097", "orcid_0000-0002-1825-0097", provider="orcid"
+    )
+    assert rec["status"] == "unapproved"
+    assert rec["provider"] == "orcid"
+
+
+def test_legacy_origin_main_sqlite_migration_preserves_github_and_generic_oauth(tmp_path):
+    """Exact origin/main schema with GitHub + generic OAuth + grandfathered rows."""
     db_path = tmp_path / "legacy-approval.sqlite3"
     conn = sqlite3.connect(db_path)
     conn.executescript(
@@ -341,7 +379,9 @@ def test_legacy_github_only_sqlite_schema_migrates_idempotently(tmp_path):
         VALUES
             (1, '1001', 'legacy-approved', 'approved', 'admin', 2),
             (2, '1002', 'legacy-banned', 'banned', 'admin', 3),
-            (3, NULL, 'legacy-grandfathered', 'approved', 'rollout-migration', 0);
+            (3, NULL, 'legacy-grandfathered', 'approved', 'rollout-migration', 0),
+            (4, 'oidc-sub-42', 'oauth.researcher@uni.example.org', 'approved', 'admin', 1),
+            (5, '5555', 'oauth-numeric-sub', 'approved', 'admin', 1);
         INSERT INTO approval_meta (key, value)
         VALUES ('existing-users-grandfathered', '2026-01-01T00:00:00+00:00');
         INSERT INTO approval_audit (user_id, username, action, actor, created_at, details_json)
@@ -358,7 +398,7 @@ def test_legacy_github_only_sqlite_schema_migrates_idempotently(tmp_path):
 
     approved = migrated.get_by_username("legacy-approved")
     assert approved["id"] == 1
-    assert approved["provider"] == "github"
+    assert approved["provider"] == "legacy"
     assert approved["provider_user_id"] == "1001"
     assert approved["github_id"] == "1001"
     assert approved["status"] == "approved"
@@ -366,7 +406,7 @@ def test_legacy_github_only_sqlite_schema_migrates_idempotently(tmp_path):
 
     banned = migrated.get_by_username("legacy-banned")
     assert banned["id"] == 2
-    assert banned["provider"] == "github"
+    assert banned["provider"] == "legacy"
     assert banned["provider_user_id"] == "1002"
     assert banned["status"] == "banned"
 
@@ -375,6 +415,35 @@ def test_legacy_github_only_sqlite_schema_migrates_idempotently(tmp_path):
     assert grandfathered["provider"] is None
     assert grandfathered["provider_user_id"] is None
     assert grandfathered["status"] == "approved"
+
+    # Legacy generic OAuth user cleanly upgrades to provider='oauth' on next login.
+    oauth_upgraded = migrated.record_identity(
+        "oidc-sub-42", "oauth.researcher@uni.example.org", provider="oauth"
+    )
+    assert oauth_upgraded["id"] == 4
+    assert oauth_upgraded["provider"] == "oauth"
+    assert oauth_upgraded["provider_user_id"] == "oidc-sub-42"
+    assert oauth_upgraded["github_id"] is None
+    assert oauth_upgraded["status"] == "approved"
+
+    # A different username cannot claim another user's legacy generic OAuth row.
+    with pytest.raises(approval.ApprovalError, match="different external account"):
+        migrated.record_identity("wrong-sub", "oauth-numeric-sub", provider="oauth")
+
+    # Matching legacy generic OAuth user with numeric sub upgrades cleanly too.
+    oauth_num = migrated.record_identity("5555", "oauth-numeric-sub", provider="oauth")
+    assert oauth_num["id"] == 5
+    assert oauth_num["provider"] == "oauth"
+    assert oauth_num["status"] == "approved"
+
+    # Legacy GitHub user cleanly upgrades to provider='github' (including after handle rename).
+    gh_upgraded = migrated.record_identity("1001", "legacy-renamed", provider="github")
+    assert gh_upgraded["id"] == 1
+    assert gh_upgraded["provider"] == "github"
+    assert gh_upgraded["provider_user_id"] == "1001"
+    assert gh_upgraded["github_id"] == "1001"
+    assert gh_upgraded["username"] == "legacy-renamed"
+    assert gh_upgraded["status"] == "approved"
 
     # Grandfathering marker preserved so rollout migration does not re-run.
     assert migrated.grandfather(["brand-new-user"]) == 0
@@ -394,19 +463,88 @@ def test_legacy_github_only_sqlite_schema_migrates_idempotently(tmp_path):
     assert attached["provider_user_id"] == "1003"
     assert attached["status"] == "approved"
 
-    # Migrated DB accepts ORCID identities alongside legacy GitHub rows.
+    # Migrated DB accepts valid checksummed ORCID identities alongside legacy rows.
     orcid_rec = migrated.record_identity(
-        "0000-0001-2345-678X", "orcid_0000-0001-2345-678x", provider="orcid"
+        "0000-0002-1694-233X", "orcid_0000-0002-1694-233x", provider="orcid"
     )
     assert orcid_rec["provider"] == "orcid"
-    assert orcid_rec["provider_user_id"] == "0000-0001-2345-678X"
+    assert orcid_rec["provider_user_id"] == "0000-0002-1694-233X"
     assert orcid_rec["github_id"] is None
     assert orcid_rec["status"] == "unapproved"
 
 
+def test_migration_normalizes_duplicate_empty_provider_user_ids_before_indexing(tmp_path):
+    db_path = tmp_path / "partial-migration.sqlite3"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE approval_users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider TEXT,
+            provider_user_id TEXT,
+            github_id TEXT UNIQUE,
+            username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            status TEXT NOT NULL DEFAULT 'unapproved'
+                CHECK(status IN ('unapproved','pending','approved','rejected','banned')),
+            email TEXT,
+            university TEXT,
+            reason TEXT,
+            request_ip TEXT,
+            request_ip_source TEXT,
+            location_city TEXT,
+            location_region TEXT,
+            location_country TEXT,
+            location_country_code TEXT,
+            location_source TEXT,
+            requested_at TEXT,
+            decided_at TEXT,
+            decided_by TEXT,
+            revision INTEGER NOT NULL DEFAULT 0,
+            last_notified_at INTEGER
+        );
+        CREATE TABLE approval_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE decision_tokens (
+            nonce_hash TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES approval_users(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL,
+            action TEXT NOT NULL,
+            expires_at INTEGER NOT NULL,
+            used_at INTEGER
+        );
+        CREATE TABLE approval_audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            username TEXT NOT NULL,
+            action TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            details_json TEXT
+        );
+        INSERT INTO approval_users (provider, provider_user_id, github_id, username, status)
+        VALUES
+            ('github', '', NULL, 'empty-user-1', 'approved'),
+            ('github', '   ', NULL, 'empty-user-2', 'approved'),
+            ('', '', '7777', 'legacy-with-empty-cols', 'approved');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = approval.ApprovalStore(db_path)
+    store.initialize()
+    store.initialize()
+
+    u1 = store.get_by_username("empty-user-1")
+    u2 = store.get_by_username("empty-user-2")
+    u3 = store.get_by_username("legacy-with-empty-cols")
+    assert u1["provider"] is None and u1["provider_user_id"] is None
+    assert u2["provider"] is None and u2["provider_user_id"] is None
+    assert u3["provider"] == "legacy" and u3["provider_user_id"] == "7777"
+
+
 def test_orcid_identity_approval_lifecycle_and_namespace_enforcement(store):
-    orcid_id = "0000-0002-1825-009X"
-    username = "orcid_0000-0002-1825-009x"
+    orcid_id = "0000-0002-1694-233X"
+    username = "orcid_0000-0002-1694-233x"
 
     created = store.record_identity(orcid_id, username, provider="orcid")
     assert created["provider"] == "orcid"
@@ -446,17 +584,23 @@ def test_orcid_identity_approval_lifecycle_and_namespace_enforcement(store):
     assert revoked["provider_user_id"] == orcid_id
     assert revoked["email"] is None
 
-    # Namespace collision rejections.
+    # Namespace collision, checksum, and Unicode digit rejections.
     with pytest.raises(approval.ApprovalError, match="ORCID"):
-        store.record_identity("9999", "orcid_0000-0001-2345-6789", provider="github")
+        store.record_identity("9999", "orcid_0000-0002-1825-0097", provider="github")
     with pytest.raises(approval.ApprovalError, match="AAF"):
         store.record_identity("9999", "user@example.edu", provider="github")
     with pytest.raises(approval.ApprovalError, match="orcid_"):
-        store.record_identity("0000-0001-2345-6789", "user@example.edu", provider="orcid")
+        store.record_identity("0000-0002-1825-0097", "user@example.edu", provider="orcid")
     with pytest.raises(approval.ApprovalError, match="orcid_"):
-        store.record_identity("0000-0001-2345-6789", "orcid_0000-0001-2345-6780", provider="orcid")
-    with pytest.raises(approval.ApprovalError, match="invalid ORCID iD"):
-        store.record_identity("not-an-orcid", "orcid_not-an-orcid", provider="orcid")
+        store.record_identity("0000-0002-1825-0097", "orcid_0000-0001-2345-6789", provider="orcid")
+    for bad_orcid in (
+        "not-an-orcid",
+        "0000-0002-1825-009X",  # invalid checksum (expected 7)
+        "0000-0002-1825-0098",  # invalid checksum (expected 7)
+        "００００-０００２-１８２５-００９７",  # Unicode fullwidth digits
+    ):
+        with pytest.raises(approval.ApprovalError, match="invalid ORCID iD"):
+            store.record_identity(bad_orcid, f"orcid_{bad_orcid.lower()}", provider="orcid")
 
 
 def test_orcid_spawn_and_oauth_gates_enforce_mandatory_approval(tmp_path, monkeypatch):
@@ -568,7 +712,7 @@ def test_orcid_spawn_and_oauth_gates_enforce_mandatory_approval(tmp_path, monkey
         runtime = approval.install(c, lambda key, default=None: cfg.get(key, default))
         assert c.Authenticator.auto_login is False
 
-        orcid_user = types.SimpleNamespace(name="orcid_0000-0001-2345-678x", admin=False)
+        orcid_user = types.SimpleNamespace(name="orcid_0000-0002-1694-233x", admin=False)
         aaf_user = types.SimpleNamespace(name="researcher@example.edu", admin=False)
 
         # Unapproved ORCID user is blocked on spawn AND OAuth authorize (GET and POST).
@@ -597,7 +741,7 @@ def test_orcid_spawn_and_oauth_gates_enforce_mandatory_approval(tmp_path, monkey
 
         # Approving the ORCID user unlocks spawn and OAuth authorize.
         rec = runtime.store.record_identity(
-            "0000-0001-2345-678X", orcid_user.name, provider="orcid"
+            "0000-0002-1694-233X", orcid_user.name, provider="orcid"
         )
         approved = runtime.store.decide(rec["id"], rec["revision"], "approve", "admin")
         asyncio.run(c.Spawner.pre_spawn_hook(types.SimpleNamespace(user=orcid_user)))

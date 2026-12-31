@@ -14,22 +14,40 @@ except ImportError:  # pragma: no cover - lightweight unit test stubs
     _BaseOAuthenticator = GenericOAuthenticator
 
 try:
+    from traitlets import Bool as _Bool
     from traitlets import Unicode as _Unicode
     from traitlets import default as _default
+    from traitlets import validate as _validate
     from traitlets.config import Config as _TraitletsConfig
 except ImportError:  # pragma: no cover - lightweight unit test stubs
+    _Bool = None
     _Unicode = None
     _default = None
+    _validate = None
     _TraitletsConfig = None
 
 
-ORCID_ID_RE = re.compile(r"^\d{4}-\d{4}-\d{4}-\d{3}[\dX]$")
-ORCID_USERNAME_RE = re.compile(r"^orcid_(\d{4}-\d{4}-\d{4}-\d{3}[\dx])$")
+ORCID_ID_RE = re.compile(r"^[0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9X]$", re.ASCII)
+ORCID_USERNAME_RE = re.compile(r"^orcid_([0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9x])$", re.ASCII)
 ALLOWED_ORCID_SCOPES = frozenset({"openid", "/authenticate"})
 DEFAULT_ORCID_ISSUER = "https://orcid.org"
 DEFAULT_ORCID_AUTHORIZE_URL = f"{DEFAULT_ORCID_ISSUER}/oauth/authorize"
 DEFAULT_ORCID_TOKEN_URL = f"{DEFAULT_ORCID_ISSUER}/oauth/token"
 DEFAULT_ORCID_USERDATA_URL = f"{DEFAULT_ORCID_ISSUER}/oauth/userinfo"
+
+
+class ORCIDIdTokenExpiredError(ValueError):
+    """Raised when an ORCID OpenID Connect id_token has passed its exp claim."""
+
+
+def _orcid_check_digit(digits_15):
+    """Compute the ISO 7064 MOD 11-2 check digit for the first 15 ORCID digits."""
+    total = 0
+    for ch in digits_15:
+        total = (total + int(ch)) * 2
+    remainder = total % 11
+    result = (12 - remainder) % 11
+    return "X" if result == 10 else str(result)
 
 
 def is_orcid_username(username):
@@ -47,12 +65,15 @@ def is_aaf_username(username):
 
 
 def validate_orcid_id(value):
-    """Strictly validate an ORCID iD (0000-0000-0000-000X) and return it."""
+    """Strictly validate an ASCII ORCID iD and its ISO 7064 MOD 11-2 checksum."""
     if not isinstance(value, str):
         raise ValueError("ORCID identity did not return a valid ORCID iD")
     cleaned = value.strip()
     if not ORCID_ID_RE.fullmatch(cleaned):
         raise ValueError("ORCID identity returned an invalid ORCID iD format")
+    digits = cleaned.replace("-", "")
+    if digits[15] != _orcid_check_digit(digits[:15]):
+        raise ValueError("ORCID identity failed ISO 7064 MOD 11-2 checksum validation")
     return cleaned
 
 
@@ -128,20 +149,28 @@ def _parse_and_validate_orcid_id_token(
             f"ORCID id_token issuer mismatch: expected {expected_issuer!r}, got {iss!r}"
         )
 
+    # OIDC Core 3.1.3.7: reject untrusted additional audiences and verify azp if present.
     aud = claims.get("aud")
     if isinstance(aud, str):
         aud_ok = aud == expected_client_id
     elif isinstance(aud, list):
-        aud_ok = expected_client_id in aud
+        aud_ok = len(aud) == 1 and aud[0] == expected_client_id
     else:
         aud_ok = False
     if not aud_ok:
-        raise ValueError("ORCID id_token audience does not match configured client_id")
+        raise ValueError("ORCID id_token audience must contain only the configured client_id")
+
+    if "azp" in claims and claims["azp"] is not None:
+        azp = claims["azp"]
+        if not isinstance(azp, str) or azp != expected_client_id:
+            raise ValueError("ORCID id_token azp does not match configured client_id")
 
     current_time = time.time() if now is None else float(now)
     exp = claims.get("exp")
-    if isinstance(exp, bool) or not isinstance(exp, (int, float)) or float(exp) < current_time - 60:
-        raise ValueError("ORCID id_token is expired or missing exp claim")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        raise ValueError("ORCID id_token is missing numeric exp claim")
+    if float(exp) < current_time - 60:
+        raise ORCIDIdTokenExpiredError("ORCID id_token is expired")
 
     nbf = claims.get("nbf")
     if nbf is not None:
@@ -201,23 +230,24 @@ def validate_orcid_token_response(
 
 
 def _isolated_provider_config(config, section_name):
-    """Return a config containing only shared base sections and section_name.
+    """Return a config containing only Authenticator and the target section.
 
-    Prevents AAF (GenericOAuthenticator) or GitHub (GitHubOAuthenticator)
-    credentials and URLs from leaking into ORCIDOAuthenticator.
+    Prevents shared OAuthenticator, AAF (GenericOAuthenticator), or GitHub
+    (GitHubOAuthenticator) credentials, TLS flags, and URLs from leaking into
+    ORCIDOAuthenticator.
     """
     if not config:
         return config
     if _TraitletsConfig is not None and isinstance(config, _TraitletsConfig):
         isolated = _TraitletsConfig()
-        for key in ("Authenticator", "OAuthenticator", section_name):
+        for key in ("Authenticator", section_name):
             if key in config:
                 isolated[key] = config[key]
         return isolated
     if isinstance(config, dict):
         return {
             key: config[key]
-            for key in ("Authenticator", "OAuthenticator", section_name)
+            for key in ("Authenticator", section_name)
             if key in config
         }
     return config
@@ -240,11 +270,43 @@ class ORCIDOAuthenticator(_BaseOAuthenticator):
 
     login_service = "ORCID"
     user_auth_state_key = "oauth_user"
+    # Never inherit generic OAUTH_* environment variables from another provider.
+    client_id_env = ""
+    client_secret_env = ""
+    validate_server_cert_env = ""
 
     if _Unicode is not None:
         expected_issuer = _Unicode("", config=True)
+        oauth_callback_url = _Unicode("", config=True)
+        userdata_token_method = _Unicode("header", config=True)
+    if _Bool is not None:
+        basic_auth = _Bool(False, config=True)
+        validate_server_cert = _Bool(True, config=True)
+
+    # Override old-style OAuthenticator default hooks so OAUTH_CLIENT_ID,
+    # OAUTH_CLIENT_SECRET, and OAUTH_TLS_VERIFY env vars are never read.
+    def _client_id_default(self):
+        return ""
+
+    def _client_secret_default(self):
+        return ""
+
+    def _validate_server_cert_default(self):
+        return True
 
     if _default is not None:
+        @_default("client_id")
+        def _default_client_id(self):
+            return ""
+
+        @_default("client_secret")
+        def _default_client_secret(self):
+            return ""
+
+        @_default("validate_server_cert")
+        def _default_validate_server_cert(self):
+            return True
+
         @_default("authorize_url")
         def _default_authorize_url(self):
             return DEFAULT_ORCID_AUTHORIZE_URL
@@ -265,10 +327,44 @@ class ORCIDOAuthenticator(_BaseOAuthenticator):
         def _default_scope(self):
             return ["openid"]
 
+        @_default("logout_redirect_url")
+        def _default_logout_redirect_url(self):
+            return ""
+
+        @_default("oauth_callback_url")
+        def _default_oauth_callback_url(self):
+            return ""
+
+        @_default("basic_auth")
+        def _default_basic_auth(self):
+            return False
+
+        @_default("userdata_token_method")
+        def _default_userdata_token_method(self):
+            return "header"
+
+    if _validate is not None:
+        @_validate("validate_server_cert")
+        def _validate_server_cert_must_be_true(self, proposal):
+            if proposal.value is not True:
+                raise ValueError(
+                    "ORCID OAuth requires TLS certificate verification (validate_server_cert=True)"
+                )
+            return True
+
     def __init__(self, **kwargs):
+        if kwargs.get("validate_server_cert") is False:
+            raise ValueError(
+                "ORCID OAuth requires TLS certificate verification (validate_server_cert=True)"
+            )
         super().__init__(**kwargs)
         # ORCID /oauth/token expects client_id/client_secret in POST form body.
         self.basic_auth = False
+        if not getattr(self, "validate_server_cert", True):
+            raise ValueError(
+                "ORCID OAuth requires TLS certificate verification (validate_server_cert=True)"
+            )
+        self.validate_server_cert = True
         if not getattr(self, "authorize_url", ""):
             self.authorize_url = DEFAULT_ORCID_AUTHORIZE_URL
         if not getattr(self, "token_url", ""):
@@ -282,11 +378,33 @@ class ORCIDOAuthenticator(_BaseOAuthenticator):
         if not hasattr(self, "approval_runtime"):
             self.approval_runtime = None
 
+    async def httpfetch(self, *args, **kwargs):
+        if kwargs.get("validate_cert") is False:
+            raise ValueError("ORCID OAuth refuses HTTP requests with validate_cert=False")
+        kwargs["validate_cert"] = True
+        return await super().httpfetch(*args, **kwargs)
+
     def _validate_runtime_config(self):
+        if getattr(self, "approval_runtime", None) is None:
+            raise RuntimeError(
+                "ORCID OAuth requires userApproval to be enabled and installed"
+            )
+        if getattr(self, "validate_server_cert", True) is not True:
+            raise ValueError(
+                "ORCID OAuth requires TLS certificate verification (validate_server_cert=True)"
+            )
+        http_kwargs = getattr(self, "http_request_kwargs", None) or {}
+        if isinstance(http_kwargs, dict) and http_kwargs.get("validate_cert") is False:
+            raise ValueError(
+                "ORCID OAuth refuses http_request_kwargs.validate_cert=False"
+            )
+
         client_id = str(getattr(self, "client_id", "") or "").strip()
         client_secret = str(getattr(self, "client_secret", "") or "").strip()
         if not client_id or not client_secret:
-            raise ValueError("ORCID OAuth client_id and client_secret must be configured")
+            raise ValueError(
+                "Dedicated ORCID OAuth client_id and client_secret must be configured"
+            )
 
         scopes = _validate_orcid_scopes(getattr(self, "scope", None))
         token_origin = _normalize_https_origin(self.token_url, "token_url")
@@ -375,6 +493,11 @@ class ORCIDOAuthenticator(_BaseOAuthenticator):
 
     async def update_auth_model(self, auth_model):
         auth_model = await super().update_auth_model(auth_model)
+        runtime = getattr(self, "approval_runtime", None)
+        if runtime is None:
+            raise RuntimeError(
+                "ORCID OAuth requires userApproval to be enabled and installed"
+            )
         auth_state = dict(auth_model.get("auth_state") or {})
         oauth_user = auth_state.get(self.user_auth_state_key) or auth_state.get("oauth_user") or {}
         orcid_id = validate_orcid_id(
@@ -383,12 +506,80 @@ class ORCIDOAuthenticator(_BaseOAuthenticator):
         auth_state["provider"] = "orcid"
         auth_state["orcid_id"] = orcid_id
         auth_model["auth_state"] = auth_state
-        runtime = getattr(self, "approval_runtime", None)
-        if runtime is not None:
-            runtime.store.record_identity(
-                orcid_id, auth_model.get("name"), provider="orcid"
-            )
+        runtime.store.record_identity(
+            orcid_id, auth_model.get("name"), provider="orcid"
+        )
         return auth_model
+
+    async def refresh_user(self, user, handler=None, **kwargs):
+        """Refresh an ORCID session cleanly even when the stored id_token expired."""
+        if not self.enable_auth_state:
+            return True
+        self._validate_runtime_config()
+        auth_state = await user.get_auth_state()
+        refresh_hook = getattr(self, "refresh_user_hook", None)
+        if refresh_hook is not None:
+            refreshed = await self._call_refresh_user_hook(user, auth_state)
+            if refreshed is not None:
+                return refreshed
+        if not auth_state:
+            return False
+
+        token_info = auth_state.get("token_response")
+        if not isinstance(token_info, dict):
+            return False
+
+        auth_model = None
+        try:
+            auth_model = await self._token_to_auth_model(token_info)
+        except ORCIDIdTokenExpiredError:
+            self.log.info(
+                "Stored ORCID id_token expired for %s; attempting refresh_token or fresh login",
+                user.name,
+            )
+        except Exception as exc:
+            status_code = getattr(exc, "code", None)
+            if isinstance(status_code, int) and 400 <= status_code < 500:
+                self.log.info(
+                    "Stored ORCID access_token rejected (%s) for %s; attempting refresh_token",
+                    status_code,
+                    user.name,
+                )
+            else:
+                raise
+
+        refresh_token = auth_state.get("refresh_token")
+        if refresh_token and not auth_model:
+            refresh_token_params = self.build_refresh_token_request_params(refresh_token)
+            try:
+                refreshed_token_info = await self.get_token_info(handler, refresh_token_params)
+            except Exception as exc:
+                self.log.info(
+                    "Error using ORCID refresh_token for %s: %s; requiring fresh login",
+                    user.name,
+                    exc,
+                )
+                return False
+            if not refreshed_token_info.get("refresh_token"):
+                refreshed_token_info["refresh_token"] = refresh_token
+            try:
+                auth_model = await self._token_to_auth_model(refreshed_token_info)
+            except Exception as exc:
+                self.log.warning(
+                    "Refreshed ORCID token failed validation for %s: %s; requiring fresh login",
+                    user.name,
+                    exc,
+                )
+                return False
+
+        if auth_model and self.normalize_username(auth_model.get("name")) != self.normalize_username(user.name):
+            self.log.warning(
+                "ORCID refresh identity mismatch for %s; requiring fresh login",
+                user.name,
+            )
+            return False
+
+        return auth_model or False
 
 
 def install(c, *, aaf_enabled=True, orcid_enabled=False):
@@ -399,6 +590,11 @@ def install(c, *, aaf_enabled=True, orcid_enabled=False):
     if isinstance(github_class, str):
         from oauthenticator.github import GitHubOAuthenticator
         github_class = GitHubOAuthenticator
+
+    if orcid_enabled and getattr(github_class, "approval_runtime", None) is None:
+        raise RuntimeError(
+            "ORCID OAuth requires userApproval to be enabled and installed before dual_auth"
+        )
 
     class AAFAndGitHubAuthenticator(github_class):
         def __init__(self, **kwargs):
@@ -417,6 +613,11 @@ def install(c, *, aaf_enabled=True, orcid_enabled=False):
 
             self.orcid = None
             if orcid_enabled:
+                approval_runtime = getattr(self, "approval_runtime", None)
+                if approval_runtime is None:
+                    raise RuntimeError(
+                        "ORCID OAuth requires userApproval to be enabled and installed"
+                    )
                 orcid_kwargs = {
                     "parent": self,
                     "config": _isolated_provider_config(self.config, "ORCIDOAuthenticator"),
@@ -430,7 +631,7 @@ def install(c, *, aaf_enabled=True, orcid_enabled=False):
                     orcid_kwargs["allow_existing_users"] = self.allow_existing_users
                 self.orcid = ORCIDOAuthenticator(**orcid_kwargs)
                 self.orcid.check_blocked_users = self.check_blocked_users
-                self.orcid.approval_runtime = getattr(self, "approval_runtime", None)
+                self.orcid.approval_runtime = approval_runtime
 
             next_query = "{% if next %}?next={{ next | e }}{% endif %}"
             buttons = []
@@ -516,7 +717,14 @@ def install(c, *, aaf_enabled=True, orcid_enabled=False):
 
                 class ORCIDLoginHandler(ORCIDHandlerMixin, orcid.login_handler):
                     def set_state_cookie(self, state):
-                        self._set_cookie("orcid-oauth-state", state, expires_days=1, httponly=True)
+                        self._set_cookie(
+                            "orcid-oauth-state",
+                            state,
+                            expires_days=1,
+                            httponly=True,
+                            secure=True,
+                            samesite="Lax",
+                        )
 
                 class ORCIDCallbackHandler(ORCIDHandlerMixin, orcid.callback_handler):
                     def get_state_cookie(self):

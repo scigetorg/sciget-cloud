@@ -42,9 +42,25 @@ LOG = logging.getLogger("webknossos_jh_auth")
 EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
 DOMAIN_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+$")
 # GitHub usernames: 1-39 chars of ASCII alphanumerics or single interior hyphens.
-GITHUB_USERNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$")
+GITHUB_USERNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$", re.ASCII)
 # ORCID usernames: reserved orcid_<0000-0000-0000-000x> namespace (underscore keeps it disjoint from GitHub).
-ORCID_USERNAME_RE = re.compile(r"^orcid_(\d{4}-\d{4}-\d{4}-\d{3}[\dx])$")
+ORCID_USERNAME_RE = re.compile(
+    r"^orcid_([0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9x])$", re.ASCII
+)
+
+
+def _orcid_check_digit(digits_15: str) -> str:
+    total = 0
+    for ch in digits_15:
+        total = (total + int(ch)) * 2
+    remainder = total % 11
+    result = (12 - remainder) % 11
+    return "X" if result == 10 else str(result)
+
+
+def _has_valid_orcid_checksum(orcid_id_upper: str) -> bool:
+    digits = orcid_id_upper.replace("-", "")
+    return len(digits) == 16 and digits[15] == _orcid_check_digit(digits[:15])
 SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9\- ]+")
 PLAIN_STATE_COOKIE_NAME = "wk_jh_oauth_state"
 HOST_STATE_COOKIE_NAME = "__Host-wk_jh_oauth_state"
@@ -515,6 +531,39 @@ def resolve_user_identity(
         )
     username = raw_username.strip().lower()
     synthetic_domain = username_email_domain.strip().lower().lstrip("@")
+
+    # Check the reserved orcid_ namespace BEFORE AAF email classification so
+    # malformed values such as `orcid_invalid@example.org` are always rejected.
+    if username.startswith("orcid_"):
+        match = ORCID_USERNAME_RE.match(username)
+        if not match:
+            raise BridgeError(
+                HTTPStatus.FORBIDDEN,
+                "Your JupyterHub ORCID username cannot be mapped to a WEBKNOSSOS account.",
+                "JupyterHub orcid_ username failed format validation",
+            )
+        orcid_id_lower = match.group(1)
+        orcid_id_canonical = orcid_id_lower.upper()
+        if not _has_valid_orcid_checksum(orcid_id_canonical):
+            raise BridgeError(
+                HTTPStatus.FORBIDDEN,
+                "Your JupyterHub ORCID username has an invalid ORCID checksum.",
+                "JupyterHub orcid_ username failed ISO 7064 MOD 11-2 checksum",
+            )
+        if not synthetic_domain:
+            raise BridgeError(
+                HTTPStatus.FORBIDDEN,
+                "Non-email ORCID accounts are not enabled for WEBKNOSSOS.",
+                "Rejected orcid_ username because WK_USERNAME_EMAIL_DOMAIN is unset",
+            )
+        email = normalize_email(f"orcid_{orcid_id_lower}@{synthetic_domain}")
+        return ResolvedIdentity(
+            sub=f"orcid:{orcid_id_canonical}",
+            email=email,
+            provider="orcid",
+            email_verified=False,
+        )
+
     if "@" in username:
         email = normalize_email(username)
         if synthetic_domain and email.rsplit("@", 1)[1] == synthetic_domain:
@@ -537,24 +586,6 @@ def resolve_user_identity(
             email=email,
             provider="aaf",
             email_verified=True,
-        )
-
-    if username.startswith("orcid_"):
-        match = ORCID_USERNAME_RE.match(username)
-        if not match:
-            raise BridgeError(
-                HTTPStatus.FORBIDDEN,
-                "Your JupyterHub ORCID username cannot be mapped to a WEBKNOSSOS account.",
-                "JupyterHub orcid_ username failed format validation",
-            )
-        orcid_id_lower = match.group(1)
-        orcid_id_canonical = orcid_id_lower.upper()
-        email = normalize_email(f"orcid_{orcid_id_lower}@{synthetic_domain}")
-        return ResolvedIdentity(
-            sub=f"orcid:{orcid_id_canonical}",
-            email=email,
-            provider="orcid",
-            email_verified=False,
         )
 
     if (

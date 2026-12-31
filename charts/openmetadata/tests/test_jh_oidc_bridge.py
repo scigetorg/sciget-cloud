@@ -83,35 +83,58 @@ class IdentityResolutionTest(unittest.TestCase):
 
     def test_orcid_maps_to_distinct_sub_synthetic_email_and_unverified_flag(self):
         orcid = bridge.resolve_user_identity(
-            "orcid_0000-0002-1825-009X", username_email_domain="github.example.org"
+            "orcid_0000-0002-1694-233X", username_email_domain="github.example.org"
         )
-        self.assertEqual(orcid.sub, "orcid:0000-0002-1825-009X")
-        self.assertEqual(orcid.email, "orcid_0000-0002-1825-009x@github.example.org")
-        self.assertEqual(orcid.preferred_username, "orcid_0000-0002-1825-009x@github.example.org")
+        self.assertEqual(orcid.sub, "orcid:0000-0002-1694-233X")
+        self.assertEqual(orcid.email, "orcid_0000-0002-1694-233x@github.example.org")
+        self.assertEqual(orcid.preferred_username, "orcid_0000-0002-1694-233x@github.example.org")
         self.assertIs(orcid.email_verified, False)
+
+        orcid_digit = bridge.resolve_user_identity(
+            "orcid_0000-0002-1825-0097", username_email_domain="github.example.org"
+        )
+        self.assertEqual(orcid_digit.sub, "orcid:0000-0002-1825-0097")
+        self.assertEqual(orcid_digit.email, "orcid_0000-0002-1825-0097@github.example.org")
 
         # Cannot collide with a hyphenated GitHub username or AAF email.
         gh_lookalike = bridge.resolve_user_identity(
-            "orcid-0000-0002-1825-009x", username_email_domain="github.example.org"
+            "orcid-0000-0002-1694-233x", username_email_domain="github.example.org"
         )
-        self.assertEqual(gh_lookalike.sub, "github:orcid-0000-0002-1825-009x")
+        self.assertEqual(gh_lookalike.sub, "github:orcid-0000-0002-1694-233x")
         self.assertNotEqual(gh_lookalike.email, orcid.email)
         self.assertNotEqual(gh_lookalike.sub, orcid.sub)
 
-        # Reject malformed orcid_* usernames and fail closed without username_email_domain.
+        # Reserved orcid_ prefix MUST be rejected BEFORE AAF email classification
+        # even when containing '@' and whether or not username_email_domain is set.
+        for domain in ("", "github.example.org"):
+            for spoof_email in (
+                "orcid_invalid@example.org",
+                "ORCID_invalid@example.org",
+                "orcid_0000-0002-1825-0097@example.org",
+                "orcid_0000-0002-1694-233x@github.example.org",
+            ):
+                with self.assertRaises(
+                    bridge.BridgeError, msg=f"domain={domain!r} spoof={spoof_email!r}"
+                ) as ctx:
+                    bridge.resolve_user_identity(spoof_email, username_email_domain=domain)
+                self.assertEqual(ctx.exception.status, 403)
+
+        # Reject malformed, bad-checksum, and Unicode-digit orcid_* usernames.
         for bad in (
             "orcid_",
             "orcid_bad",
+            "orcid_0000-0002-1825-009X",  # invalid ISO 7064 MOD 11-2 checksum
+            "orcid_0000-0002-1825-0098",  # invalid ISO 7064 MOD 11-2 checksum
+            "orcid_００００-０００２-１８２５-００９７",  # Unicode digits rejected
             "orcid_0000-0002-1825-00999",
             "orcid_0000-0002-1825-009y",
-            "orcid_0000-0002-1825-009x@github.example.org",
         ):
             with self.assertRaises(bridge.BridgeError, msg=f"bad={bad!r}") as ctx:
                 bridge.resolve_user_identity(bad, username_email_domain="github.example.org")
             self.assertEqual(ctx.exception.status, 403)
 
         with self.assertRaises(bridge.BridgeError) as unset_ctx:
-            bridge.resolve_user_identity("orcid_0000-0002-1825-009x", username_email_domain="")
+            bridge.resolve_user_identity("orcid_0000-0002-1694-233x", username_email_domain="")
         self.assertEqual(unset_ctx.exception.status, 403)
 
     def test_rejects_direct_email_spoofing_synthetic_domain(self):
@@ -387,7 +410,7 @@ class OidcBrokerFlowTest(unittest.TestCase):
     def test_orcid_oidc_code_token_and_refresh_flow(self):
         cfg, _, broker = self._make_broker(
             users_by_code={
-                "hub-code-orcid": ("hub-tok-orcid", {"name": "orcid_0000-0002-1825-009x"}),
+                "hub-code-orcid": ("hub-tok-orcid", {"name": "orcid_0000-0002-1694-233x"}),
             }
         )
         verifier, challenge = _pkce_pair()
@@ -421,8 +444,8 @@ class OidcBrokerFlowTest(unittest.TestCase):
         )
         self._verify_rs256(tok["id_token"])
         _, payload, _ = _decode_jwt(tok["id_token"])
-        self.assertEqual(payload["sub"], "orcid:0000-0002-1825-009X")
-        self.assertEqual(payload["email"], "orcid_0000-0002-1825-009x@github.example.org")
+        self.assertEqual(payload["sub"], "orcid:0000-0002-1694-233X")
+        self.assertEqual(payload["email"], "orcid_0000-0002-1694-233x@github.example.org")
         self.assertIs(payload["email_verified"], False)
 
         # Refresh preserves exact orcid:<id> sub and email_verified=False.
@@ -438,7 +461,7 @@ class OidcBrokerFlowTest(unittest.TestCase):
         )
         self._verify_rs256(tok2["id_token"])
         _, payload2, _ = _decode_jwt(tok2["id_token"])
-        self.assertEqual(payload2["sub"], "orcid:0000-0002-1825-009X")
+        self.assertEqual(payload2["sub"], "orcid:0000-0002-1694-233X")
         self.assertIs(payload2["email_verified"], False)
 
     def test_transient_hub_outage_does_not_revoke_refresh_session(self):

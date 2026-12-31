@@ -128,6 +128,9 @@
 {{- $approval := default (dict) .userApproval -}}
 {{- $approvalAdminEmail := default .email (get $approval "adminEmail") -}}
 {{- $orcidOAuthRaw := default (dict) .ORCIDOAuth -}}
+{{- if not (kindIs "map" $orcidOAuthRaw) -}}
+{{- fail "ORCIDOAuth must be a map" -}}
+{{- end -}}
 {{- $orcidEnabled := false -}}
 {{- if hasKey $orcidOAuthRaw "enabled" -}}
 {{- if not (kindIs "bool" $orcidOAuthRaw.enabled) -}}
@@ -135,38 +138,71 @@
 {{- end -}}
 {{- $orcidEnabled = $orcidOAuthRaw.enabled -}}
 {{- end -}}
-{{- $orcidPublicCfg := pick $orcidOAuthRaw "client_id" "authorize_url" "token_url" "userdata_url" "expected_issuer" "scope" -}}
-{{- $orcidChecksumCfg := pick $orcidOAuthRaw "enabled" "client_id" "authorize_url" "token_url" "userdata_url" "expected_issuer" "scope" -}}
-{{- if $orcidEnabled -}}
-{{- $orcidClientId := trim (toString (default "" (get $orcidPublicCfg "client_id"))) -}}
-{{- if not $orcidClientId -}}
-{{- fail "ORCIDOAuth.client_id must be a non-empty string when ORCIDOAuth.enabled is true" -}}
+{{- $orcidPublicCfg := dict -}}
+{{- range $strKey := list "client_id" "authorize_url" "token_url" "userdata_url" "expected_issuer" -}}
+{{- if hasKey $orcidOAuthRaw $strKey -}}
+{{- $rawVal := get $orcidOAuthRaw $strKey -}}
+{{- if not (kindIs "string" $rawVal) -}}
+{{- fail (printf "ORCIDOAuth.%s must be a string" $strKey) -}}
 {{- end -}}
-{{- range $urlKey := list "authorize_url" "token_url" "userdata_url" "expected_issuer" -}}
-{{- if hasKey $orcidPublicCfg $urlKey -}}
-{{- $urlVal := trim (toString (get $orcidPublicCfg $urlKey)) -}}
-{{- if and $urlVal (not (regexMatch "^https://[^\\s/@]+(:[0-9]+)?(/.*)?$" $urlVal)) -}}
-{{- fail (printf "ORCIDOAuth.%s must be an https:// URL without embedded credentials (got %q)" $urlKey $urlVal) -}}
+{{- $trimmed := trim $rawVal -}}
+{{- if $trimmed -}}
+{{- if ne $strKey "client_id" -}}
+{{- if not (regexMatch "^https://[^\\s/@]+(:[0-9]+)?(/.*)?$" $trimmed) -}}
+{{- fail (printf "ORCIDOAuth.%s must be an https:// URL without embedded credentials (got %q)" $strKey $trimmed) -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $orcidPublicCfg $strKey $trimmed -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
-{{- if hasKey $orcidPublicCfg "scope" -}}
-{{- $orcidScope := get $orcidPublicCfg "scope" -}}
-{{- if or (not (kindIs "slice" $orcidScope)) (eq (len $orcidScope) 0) -}}
+{{- if hasKey $orcidOAuthRaw "scope" -}}
+{{- $rawScope := get $orcidOAuthRaw "scope" -}}
+{{- if or (not (kindIs "slice" $rawScope)) (eq (len $rawScope) 0) -}}
 {{- fail "ORCIDOAuth.scope must be a non-empty list of minimal scopes ('openid' and/or '/authenticate')" -}}
 {{- end -}}
-{{- range $s := $orcidScope -}}
+{{- $validatedScope := list -}}
+{{- range $s := $rawScope -}}
 {{- if or (not (kindIs "string" $s)) (not (has (trim $s) (list "openid" "/authenticate"))) -}}
 {{- fail (printf "ORCIDOAuth.scope entry %q is not allowed (use 'openid' and/or '/authenticate')" $s) -}}
 {{- end -}}
+{{- $validatedScope = append $validatedScope (trim $s) -}}
 {{- end -}}
+{{- $_ := set $orcidPublicCfg "scope" $validatedScope -}}
+{{- end -}}
+{{- $orcidChecksumCfg := deepCopy $orcidPublicCfg -}}
+{{- if hasKey $orcidOAuthRaw "enabled" -}}
+{{- $_ := set $orcidChecksumCfg "enabled" $orcidEnabled -}}
+{{- end -}}
+{{- if $orcidEnabled -}}
+{{- if not (default false (get $approval "enabled")) -}}
+{{- fail "ORCIDOAuth.enabled=true requires userApproval.enabled=true (ORCID accounts require mandatory administrator approval)" -}}
+{{- end -}}
+{{- if not (get $orcidPublicCfg "client_id") -}}
+{{- fail "ORCIDOAuth.client_id must be a non-empty string when ORCIDOAuth.enabled is true" -}}
 {{- end -}}
 {{- end -}}
 {{- $normalizedOrcidAdmins := list -}}
 {{- range $admin := (default (list) .orcidAdmins) -}}
-{{- $norm := lower (trim (toString $admin)) -}}
+{{- if not (kindIs "string" $admin) -}}
+{{- fail "orcidAdmins entries must be strings" -}}
+{{- end -}}
+{{- $norm := lower (trim $admin) -}}
 {{- if not (regexMatch "^orcid_[0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9x]$" $norm) -}}
-{{- fail (printf "orcidAdmins entry %q must match 'orcid_XXXX-XXXX-XXXX-XXXX' (trailing digit or 'x')" $admin) -}}
+{{- fail (printf "orcidAdmins entry %q must match 'orcid_XXXX-XXXX-XXXX-XXXX' (ASCII digits with trailing digit or 'x')" $admin) -}}
+{{- end -}}
+{{- $digits := replace "-" "" (trimPrefix "orcid_" $norm) -}}
+{{- $total := 0 -}}
+{{- range $i := until 15 -}}
+{{- $d := atoi (substr (int $i) (int (add $i 1)) $digits) -}}
+{{- $total = mul (add $total $d) 2 -}}
+{{- end -}}
+{{- $rem := mod $total 11 -}}
+{{- $res := mod (sub 12 $rem) 11 -}}
+{{- $expectedCheck := ternary "x" (toString $res) (eq $res 10) -}}
+{{- $actualCheck := substr 15 16 $digits -}}
+{{- if ne $actualCheck $expectedCheck -}}
+{{- fail (printf "orcidAdmins entry %q failed ORCID ISO 7064 MOD 11-2 checksum validation (expected check digit %q)" $admin $expectedCheck) -}}
 {{- end -}}
 {{- $normalizedOrcidAdmins = append $normalizedOrcidAdmins $norm -}}
 {{- end -}}

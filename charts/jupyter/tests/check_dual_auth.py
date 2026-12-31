@@ -75,7 +75,7 @@ async def check():
             await c.Spawner.pre_spawn_hook(SimpleNamespace(user=SimpleNamespace(name=name, admin=False)))
         assert maintenance_calls == ["bob@example.org", "new.user@example.org", "aaf_legacy"]
 
-        for unapproved_name in ("github-user", "orcid_0000-0001-2345-678x"):
+        for unapproved_name in ("github-user", "orcid_0000-0002-1694-233x"):
             try:
                 await c.Spawner.pre_spawn_hook(SimpleNamespace(user=SimpleNamespace(name=unapproved_name, admin=False)))
             except HTTPError as exc:
@@ -83,20 +83,21 @@ async def check():
             else:
                 raise AssertionError(f"Unapproved user {unapproved_name} could spawn")
 
-        runtime.store.grandfather(["github-user"])
+        runtime.store.grandfather(["github-user", "orcid_0000-0002-1694-233x"])
         await c.Spawner.pre_spawn_hook(SimpleNamespace(user=SimpleNamespace(name="github-user", admin=False)))
         assert maintenance_calls[-1] == "github-user"
+        assert runtime.store.status("orcid_0000-0002-1694-233x") == "unapproved"
 
-        orcid_rec = runtime.store.record_identity("0000-0001-2345-678X", "orcid_0000-0001-2345-678x", provider="orcid")
+        orcid_rec = runtime.store.record_identity("0000-0002-1694-233X", "orcid_0000-0002-1694-233x", provider="orcid")
         runtime.store.decide(orcid_rec["id"], orcid_rec["revision"], "approve", "example-admin")
-        await c.Spawner.pre_spawn_hook(SimpleNamespace(user=SimpleNamespace(name="orcid_0000-0001-2345-678x", admin=False)))
-        assert maintenance_calls[-1] == "orcid_0000-0001-2345-678x"
+        await c.Spawner.pre_spawn_hook(SimpleNamespace(user=SimpleNamespace(name="orcid_0000-0002-1694-233x", admin=False)))
+        assert maintenance_calls[-1] == "orcid_0000-0002-1694-233x"
 
         auth.aaf.refresh_user = AsyncMock(return_value=True)
         assert await auth.refresh_user(SimpleNamespace(name="bob@example.org")) is True
         auth.aaf.refresh_user.assert_awaited_once()
         auth.orcid.refresh_user = AsyncMock(return_value=True)
-        assert await auth.refresh_user(SimpleNamespace(name="orcid_0000-0001-2345-678x")) is True
+        assert await auth.refresh_user(SimpleNamespace(name="orcid_0000-0002-1694-233x")) is True
         auth.orcid.refresh_user.assert_awaited_once()
         print("All OAuth routes and credentials are separate; AAF access and refresh preserved; GitHub and ORCID approval enforced")
 

@@ -31,7 +31,27 @@ from urllib.parse import quote, urlencode
 VALID_STATUSES = {"unapproved", "pending", "approved", "rejected", "banned"}
 VALID_ACTIONS = {"approve", "reject", "ban", "unban"}
 VALID_PROVIDERS = {"github", "orcid", "oauth"}
-ORCID_ID_RE = re.compile(r"^\d{4}-\d{4}-\d{4}-\d{3}[\dX]$")
+LEGACY_PROVIDER = "legacy"
+ORCID_ID_RE = re.compile(r"^[0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9X]$", re.ASCII)
+
+
+def _orcid_check_digit(digits_15):
+    total = 0
+    for ch in digits_15:
+        total = (total + int(ch)) * 2
+    remainder = total % 11
+    result = (12 - remainder) % 11
+    return "X" if result == 10 else str(result)
+
+
+def is_valid_orcid_id(value):
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if not ORCID_ID_RE.fullmatch(cleaned):
+        return False
+    digits = cleaned.replace("-", "")
+    return digits[15] == _orcid_check_digit(digits[:15])
 
 
 def utcnow():
@@ -57,6 +77,8 @@ def provider_label(record):
         return "GitHub"
     if provider == "oauth":
         return "OAuth"
+    if provider == LEGACY_PROVIDER:
+        return "Legacy"
     return provider.upper() if provider else "External"
 
 
@@ -162,7 +184,15 @@ class ApprovalStore:
 
     @staticmethod
     def _migrate_provider_identity_schema(conn):
-        """Idempotently migrate legacy github_id-only databases to provider-aware keys."""
+        """Idempotently migrate legacy github_id-only databases to provider-aware keys.
+
+        Legacy rows with a populated github_id may belong to either GitHub or a
+        generic OAuth provider (pre-provider-column schema stored both in
+        github_id). They are migrated with provider='legacy' so neither GitHub
+        nor generic OAuth users are falsely pinned to the wrong provider, and
+        automatically upgrade to 'github' or 'oauth' on their next matching
+        login (ORCID can never claim a legacy row).
+        """
 
         columns = {
             row["name"]
@@ -172,20 +202,54 @@ class ApprovalStore:
             conn.execute("ALTER TABLE approval_users ADD COLUMN provider TEXT")
         if "provider_user_id" not in columns:
             conn.execute("ALTER TABLE approval_users ADD COLUMN provider_user_id TEXT")
+
+        # Normalize empty/whitespace identity fields to NULL before indexing so
+        # partially migrated databases cannot fail on duplicate empty strings.
         conn.execute(
             """
             UPDATE approval_users
-            SET provider = 'github', provider_user_id = github_id
+            SET provider = NULL
+            WHERE provider IS NOT NULL AND TRIM(provider) = ''
+            """
+        )
+        conn.execute(
+            """
+            UPDATE approval_users
+            SET provider_user_id = NULL
+            WHERE provider_user_id IS NOT NULL AND TRIM(provider_user_id) = ''
+            """
+        )
+        conn.execute(
+            """
+            UPDATE approval_users
+            SET github_id = NULL
+            WHERE github_id IS NOT NULL AND TRIM(github_id) = ''
+            """
+        )
+        conn.execute(
+            """
+            UPDATE approval_users
+            SET provider = NULL
+            WHERE provider_user_id IS NULL AND github_id IS NULL
+            """
+        )
+        conn.execute(
+            """
+            UPDATE approval_users
+            SET provider = COALESCE(provider, ?),
+                provider_user_id = TRIM(github_id)
             WHERE github_id IS NOT NULL
               AND TRIM(github_id) != ''
               AND (provider IS NULL OR provider_user_id IS NULL)
-            """
+            """,
+            (LEGACY_PROVIDER,),
         )
         conn.execute(
             """
             CREATE UNIQUE INDEX IF NOT EXISTS approval_users_provider_identity_idx
                 ON approval_users(provider, provider_user_id)
-                WHERE provider IS NOT NULL AND provider_user_id IS NOT NULL
+                WHERE provider IS NOT NULL AND provider != ''
+                  AND provider_user_id IS NOT NULL AND provider_user_id != ''
             """
         )
 
@@ -218,7 +282,11 @@ class ApprovalStore:
 
         blocked = {normalize_username(name) for name in blocked_users}
         names = sorted(
-            {normalize_username(name) for name in usernames if normalize_username(name)}
+            {
+                normalize_username(name)
+                for name in usernames
+                if normalize_username(name) and not is_orcid_username(name)
+            }
             - blocked
         )
         with self._lock, self._connect() as conn:
@@ -262,7 +330,7 @@ class ApprovalStore:
         if not provider_user_id or not username:
             raise ApprovalError("The identity provider did not return a stable account identifier.")
         if provider == "orcid":
-            if not ORCID_ID_RE.fullmatch(provider_user_id):
+            if not is_valid_orcid_id(provider_user_id):
                 raise ApprovalError("ORCID identity returned an invalid ORCID iD.")
             expected_username = f"orcid_{provider_user_id.lower()}"
             if username != expected_username:
@@ -283,6 +351,58 @@ class ApprovalStore:
                 "SELECT * FROM approval_users WHERE username = ? COLLATE NOCASE",
                 (username,),
             ).fetchone()
+
+            # Allow a migrated legacy row (github_id-only schema from before
+            # provider tracking) to atomically upgrade to 'github' or 'oauth'
+            # on its next matching login. ORCID can never claim a legacy row.
+            if by_id is None and provider in {"github", "oauth"}:
+                legacy_by_id = conn.execute(
+                    "SELECT * FROM approval_users WHERE provider = ? AND provider_user_id = ?",
+                    (LEGACY_PROVIDER, provider_user_id),
+                ).fetchone()
+                if legacy_by_id is not None:
+                    legacy_name = normalize_username(legacy_by_id["username"])
+                    can_claim_legacy = False
+                    if provider == "oauth":
+                        # Require exact username + subject match so a generic OAuth
+                        # subject can never claim a different user's legacy row.
+                        can_claim_legacy = (
+                            legacy_name == username and not is_orcid_username(legacy_name)
+                        )
+                    elif provider == "github":
+                        # GitHub handles may rename, but can never claim an AAF/email
+                        # or reserved orcid_ legacy row.
+                        can_claim_legacy = (
+                            not is_orcid_username(legacy_name)
+                            and "@" not in legacy_name
+                            and not legacy_name.startswith("aaf_")
+                        )
+                    if can_claim_legacy:
+                        if by_name and by_name["id"] != legacy_by_id["id"]:
+                            raise ApprovalError(
+                                f"This {provider_label({'provider': provider})} login conflicts with an existing approval record."
+                            )
+                        conn.execute(
+                            "UPDATE approval_users SET provider = ?, github_id = ?, username = ? WHERE id = ?",
+                            (provider, github_id, username, legacy_by_id["id"]),
+                        )
+                        details = {
+                            "from_provider": LEGACY_PROVIDER,
+                            "provider": provider,
+                            "provider_user_id": provider_user_id,
+                        }
+                        if legacy_name != username:
+                            details["previous"] = legacy_by_id["username"]
+                        self._audit(
+                            conn,
+                            legacy_by_id["id"],
+                            username,
+                            f"{provider}-identity-migrated",
+                            provider,
+                            details,
+                        )
+                        return self.get_by_id(legacy_by_id["id"], conn=conn)
+
             if by_id:
                 if by_name and by_name["id"] != by_id["id"]:
                     raise ApprovalError(
@@ -303,8 +423,14 @@ class ApprovalStore:
                     )
                 user_id = by_id["id"]
             elif by_name:
-                existing_provider = (by_name["provider"] or ("github" if by_name["github_id"] else "")).strip().lower()
-                existing_provider_id = by_name["provider_user_id"] or by_name["github_id"]
+                existing_provider = (
+                    by_name["provider"]
+                    or (LEGACY_PROVIDER if by_name["github_id"] else "")
+                ).strip().lower()
+                existing_provider_id = (
+                    (by_name["provider_user_id"] or "").strip()
+                    or (by_name["github_id"] or "").strip()
+                )
                 if existing_provider_id and (
                     existing_provider != provider or existing_provider_id != provider_user_id
                 ):
@@ -1346,7 +1472,11 @@ def install(c, get_config):
             from jupyterhub import orm
 
             count = runtime.store.grandfather(
-                (user.name for user in self.db.query(orm.User).all() if not uses_aaf(user.name)),
+                (
+                    user.name
+                    for user in self.db.query(orm.User).all()
+                    if not uses_aaf(user.name) and not is_orcid_username(user.name)
+                ),
                 getattr(self.authenticator, "blocked_users", set()),
             )
             if count:
