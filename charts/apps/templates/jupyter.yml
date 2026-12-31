@@ -18,6 +18,9 @@
 {{- end -}}
 {{- $useSeccomp = get $sec "seccomp" -}}
 {{- end -}}
+{{- if and (hasKey $sec "seccompLogOnly") (not (kindIs "bool" (get $sec "seccompLogOnly"))) -}}
+{{- fail (printf "security.seccompLogOnly must be a boolean (got %s)" (kindOf (get $sec "seccompLogOnly"))) -}}
+{{- end -}}
 {{- $useAppArmor := false -}}
 {{- if hasKey $sec "appArmor" -}}
 {{- if not (kindIs "bool" (get $sec "appArmor")) -}}
@@ -65,7 +68,7 @@
           drop: [ ALL ]
         {{- end }}
         {{- if $useSeccomp }}
-        seccompProfile: { type: Localhost, localhostProfile: operator/log.json }
+        seccompProfile: { type: Localhost, localhostProfile: operator/notebook.json }
         {{- end }}
         {{- if $useAppArmor }}
         appArmorProfile: { type: Localhost, localhostProfile: notebook }
