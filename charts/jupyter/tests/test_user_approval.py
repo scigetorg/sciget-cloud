@@ -830,3 +830,269 @@ def test_install_rejects_non_boolean_enabled_flags():
     ):
         with pytest.raises(RuntimeError, match="must be a boolean"):
             approval.install(c, lambda k, d=None, m=bad_cfg: m.get(k, d))
+
+
+def test_legacy_provider_resolution_never_defaults_unset_or_unknown_to_github(tmp_path, monkeypatch):
+    # Direct helper checks across unset, empty, unrecognized, dotted, short, and wrapped classes.
+    class _FakeGitHub:
+        pass
+
+    class _FakeGeneric:
+        pass
+
+    class _WrappedGitHub(_FakeGitHub):
+        pass
+
+    class _WrappedGeneric(_FakeGeneric):
+        pass
+
+    class _UnknownAuth:
+        pass
+
+    assert approval.resolve_legacy_provider(None, github_cls=_FakeGitHub, generic_cls=_FakeGeneric) is None
+    assert approval.resolve_legacy_provider("", github_cls=_FakeGitHub, generic_cls=_FakeGeneric) is None
+    assert approval.resolve_legacy_provider("   ", github_cls=_FakeGitHub, generic_cls=_FakeGeneric) is None
+    assert approval.resolve_legacy_provider("cilogon", github_cls=_FakeGitHub, generic_cls=_FakeGeneric) is None
+    assert approval.resolve_legacy_provider(
+        "oauthenticator.cilogon.CILogonOAuthenticator",
+        github_cls=_FakeGitHub,
+        generic_cls=_FakeGeneric,
+    ) is None
+    assert approval.resolve_legacy_provider(
+        _UnknownAuth, github_cls=_FakeGitHub, generic_cls=_FakeGeneric
+    ) is None
+    assert approval.resolve_legacy_provider(
+        "github", github_cls=_FakeGitHub, generic_cls=_FakeGeneric
+    ) == "github"
+    assert approval.resolve_legacy_provider(
+        "oauthenticator.github.GitHubOAuthenticator",
+        github_cls=_FakeGitHub,
+        generic_cls=_FakeGeneric,
+    ) == "github"
+    assert approval.resolve_legacy_provider(
+        _WrappedGitHub, github_cls=_FakeGitHub, generic_cls=_FakeGeneric
+    ) == "github"
+    assert approval.resolve_legacy_provider(
+        "generic", github_cls=_FakeGitHub, generic_cls=_FakeGeneric
+    ) == "oauth"
+    assert approval.resolve_legacy_provider(
+        "oauth", github_cls=_FakeGitHub, generic_cls=_FakeGeneric
+    ) == "oauth"
+    assert approval.resolve_legacy_provider(
+        "oauthenticator.generic.GenericOAuthenticator",
+        github_cls=_FakeGitHub,
+        generic_cls=_FakeGeneric,
+    ) == "oauth"
+    assert approval.resolve_legacy_provider(
+        _WrappedGeneric, github_cls=_FakeGitHub, generic_cls=_FakeGeneric
+    ) == "oauth"
+
+    # End-to-end install() tests with real/stubbed Hub config verifying:
+    # (a) unset authenticator -> legacy_provider is None (rejects legacy claims)
+    # (b) unrecognized authenticator -> legacy_provider is None (rejects legacy claims)
+    # (c) "oauthenticator.generic.GenericOAuthenticator" -> "oauth" (rejects GitHub claims)
+    # (d) ApprovalStore(legacy_provider="oauth") rejects per-call override & GitHub claims.
+    class _StubAuthBase:
+        def __init__(self, **kwargs):
+            pass
+
+        async def update_auth_model(self, auth_model):
+            return auth_model
+
+        def check_blocked_users(self, username, authentication=None):
+            return True
+
+        def delete_user(self, user):
+            return None
+
+        def get_handlers(self, app):
+            return []
+
+    class _StubGitHub(_StubAuthBase):
+        pass
+
+    class _StubGeneric(_StubAuthBase):
+        pass
+
+    class _StubOAuthAuthorizeHandler:
+        async def get(self, *args, **kwargs):
+            return "ok"
+
+        def post(self, *args, **kwargs):
+            return "ok"
+
+    class _StubJupyterHubApp:
+        async def init_spawners(self, *args, **kwargs):
+            return None
+
+    fake_oauthenticator = types.ModuleType("oauthenticator")
+    fake_github = types.ModuleType("oauthenticator.github")
+    fake_github.GitHubOAuthenticator = _StubGitHub
+    fake_generic = types.ModuleType("oauthenticator.generic")
+    fake_generic.GenericOAuthenticator = _StubGeneric
+    fake_tornado = types.ModuleType("tornado")
+    fake_web = types.ModuleType("tornado.web")
+    fake_web.HTTPError = RuntimeError
+    fake_web.authenticated = lambda fn: fn
+    fake_log = types.ModuleType("tornado.log")
+    fake_log.app_log = types.SimpleNamespace(
+        info=lambda *a, **k: None,
+        warning=lambda *a, **k: None,
+        exception=lambda *a, **k: None,
+    )
+    fake_tornado.web = fake_web
+    fake_jh = types.ModuleType("jupyterhub")
+    fake_jh_handlers = types.ModuleType("jupyterhub.handlers")
+    fake_jh_base = types.ModuleType("jupyterhub.handlers.base")
+    fake_jh_base.BaseHandler = object
+    fake_jh_utils = types.ModuleType("jupyterhub.utils")
+    fake_jh_utils.url_path_join = lambda *parts: "/".join(p.strip("/") for p in parts)
+    fake_jh_utils.maybe_future = lambda v: v
+    fake_jh_api = types.ModuleType("jupyterhub.apihandlers")
+    fake_jh_auth = types.ModuleType("jupyterhub.apihandlers.auth")
+    fake_jh_auth.OAuthAuthorizeHandler = _StubOAuthAuthorizeHandler
+    fake_jh_app = types.ModuleType("jupyterhub.app")
+    fake_jh_app.JupyterHub = _StubJupyterHubApp
+
+    stubs = {
+        "oauthenticator": fake_oauthenticator,
+        "oauthenticator.github": fake_github,
+        "oauthenticator.generic": fake_generic,
+        "tornado": fake_tornado,
+        "tornado.web": fake_web,
+        "tornado.log": fake_log,
+        "jupyterhub": fake_jh,
+        "jupyterhub.handlers": fake_jh_handlers,
+        "jupyterhub.handlers.base": fake_jh_base,
+        "jupyterhub.utils": fake_jh_utils,
+        "jupyterhub.apihandlers": fake_jh_api,
+        "jupyterhub.apihandlers.auth": fake_jh_auth,
+        "jupyterhub.app": fake_jh_app,
+    }
+    monkeypatch.setenv("USER_APPROVAL_SMTP_PASSWORD", "smtp-pass")
+    monkeypatch.setenv("USER_APPROVAL_TOKEN_SECRET", "s" * 40)
+
+    def _seed_legacy_db(path):
+        conn = sqlite3.connect(path)
+        conn.executescript(
+            """
+            CREATE TABLE approval_users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                github_id TEXT UNIQUE,
+                username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                status TEXT NOT NULL DEFAULT 'unapproved'
+                    CHECK(status IN ('unapproved','pending','approved','rejected','banned')),
+                email TEXT, university TEXT, reason TEXT,
+                request_ip TEXT, request_ip_source TEXT,
+                location_city TEXT, location_region TEXT,
+                location_country TEXT, location_country_code TEXT,
+                location_source TEXT, requested_at TEXT,
+                decided_at TEXT, decided_by TEXT,
+                revision INTEGER NOT NULL DEFAULT 0,
+                last_notified_at INTEGER
+            );
+            CREATE TABLE approval_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE decision_tokens (
+                nonce_hash TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES approval_users(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL, action TEXT NOT NULL,
+                expires_at INTEGER NOT NULL, used_at INTEGER
+            );
+            CREATE TABLE approval_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER, username TEXT NOT NULL,
+                action TEXT NOT NULL, actor TEXT NOT NULL,
+                created_at TEXT NOT NULL, details_json TEXT
+            );
+            INSERT INTO approval_users (id, github_id, username, status, decided_by, revision)
+            VALUES (1, 'sub-999', 'legacy-user', 'approved', 'admin', 1);
+            """
+        )
+        conn.commit()
+        conn.close()
+
+    class _AttrDict(dict):
+        def __getattr__(self, key):
+            return self[key]
+
+        def __setattr__(self, key, val):
+            self[key] = val
+
+    with mock.patch.dict(sys.modules, stubs):
+        # (a) Unset authenticator -> legacy_provider is None -> rejects legacy claims.
+        db_unset = tmp_path / "unset.sqlite3"
+        _seed_legacy_db(db_unset)
+        c_unset = _AttrDict(JupyterHub=_AttrDict(), Authenticator=_AttrDict(), Spawner=_AttrDict())
+        rt_unset = approval.install(
+            c_unset,
+            lambda k, d=None: {
+                "custom.userApproval": {
+                    "enabled": True,
+                    "databasePath": str(db_unset),
+                    "adminEmail": "admin@example.test",
+                    "smtpUsername": "mail@example.test",
+                    "publicUrl": "https://example.test",
+                }
+            }.get(k, d),
+        )
+        assert rt_unset.store.legacy_provider is None
+        with pytest.raises(approval.ApprovalError, match="cannot be claimed"):
+            rt_unset.store.record_identity("sub-999", "legacy-user", provider="github")
+
+        # (b) Unrecognized authenticator -> legacy_provider is None -> rejects legacy claims.
+        db_unknown = tmp_path / "unknown.sqlite3"
+        _seed_legacy_db(db_unknown)
+        c_unknown = _AttrDict(
+            JupyterHub=_AttrDict(authenticator_class="oauthenticator.cilogon.CILogonOAuthenticator"),
+            Authenticator=_AttrDict(),
+            Spawner=_AttrDict(),
+        )
+        rt_unknown = approval.install(
+            c_unknown,
+            lambda k, d=None: {
+                "custom.userApproval": {
+                    "enabled": True,
+                    "databasePath": str(db_unknown),
+                    "adminEmail": "admin@example.test",
+                    "smtpUsername": "mail@example.test",
+                    "publicUrl": "https://example.test",
+                }
+            }.get(k, d),
+        )
+        assert rt_unknown.store.legacy_provider is None
+        with pytest.raises(approval.ApprovalError, match="cannot be claimed"):
+            rt_unknown.store.record_identity("sub-999", "legacy-user", provider="github")
+
+        # (c) Fully qualified "oauthenticator.generic.GenericOAuthenticator" -> "oauth"
+        #     (rejects GitHub claims; upgrades matching OAuth claim).
+        db_generic = tmp_path / "generic.sqlite3"
+        _seed_legacy_db(db_generic)
+        c_generic = _AttrDict(
+            JupyterHub=_AttrDict(authenticator_class="oauthenticator.generic.GenericOAuthenticator"),
+            Authenticator=_AttrDict(),
+            Spawner=_AttrDict(),
+        )
+        rt_generic = approval.install(
+            c_generic,
+            lambda k, d=None: {
+                "custom.userApproval": {
+                    "enabled": True,
+                    "databasePath": str(db_generic),
+                    "adminEmail": "admin@example.test",
+                    "smtpUsername": "mail@example.test",
+                    "publicUrl": "https://example.test",
+                }
+            }.get(k, d),
+        )
+        assert rt_generic.store.legacy_provider == "oauth"
+        assert issubclass(c_generic.JupyterHub.authenticator_class, _StubGeneric)
+        with pytest.raises(approval.ApprovalError, match="cannot be claimed"):
+            rt_generic.store.record_identity("sub-999", "legacy-user", provider="github")
+        # (d) record_identity() has no per-call legacy_provider override to bypass store config.
+        with pytest.raises(TypeError):
+            rt_generic.store.record_identity(
+                "sub-999", "legacy-user", provider="github", legacy_provider="github"
+            )
+        upgraded = rt_generic.store.record_identity("sub-999", "legacy-user", provider="oauth")
+        assert upgraded["provider"] == "oauth"
+        assert upgraded["status"] == "approved"

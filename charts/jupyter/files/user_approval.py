@@ -57,6 +57,73 @@ def _strict_bool(mapping, key, default=False, *, label=None):
     return value
 
 
+def resolve_legacy_provider(
+    configured_authenticator,
+    explicit_legacy=None,
+    *,
+    github_cls=None,
+    generic_cls=None,
+):
+    """Authoritatively resolve the single legacy provider for migrating legacy rows.
+
+    Returns 'github' or 'oauth' only when explicitly configured or unambiguously
+    identified from the Hub's configured authenticator; returns None (fail closed)
+    when unset, empty, or unrecognized.
+    """
+    if explicit_legacy is not None and str(explicit_legacy).strip():
+        normalized = str(explicit_legacy).strip().lower()
+        if normalized not in LEGACY_CLAIMABLE_PROVIDERS:
+            raise RuntimeError(
+                f"custom.userApproval.legacyProvider must be 'github' or 'oauth' (got {explicit_legacy!r})"
+            )
+        return normalized
+
+    if isinstance(configured_authenticator, type):
+        distinct_classes = (
+            github_cls is not None
+            and generic_cls is not None
+            and github_cls is not generic_cls
+        )
+        if distinct_classes:
+            if issubclass(configured_authenticator, github_cls):
+                return "github"
+            if issubclass(configured_authenticator, generic_cls):
+                return "oauth"
+        elif github_cls is not None and generic_cls is None:
+            if issubclass(configured_authenticator, github_cls):
+                return "github"
+        elif generic_cls is not None and github_cls is None:
+            if issubclass(configured_authenticator, generic_cls):
+                return "oauth"
+        mro_names = {cls.__name__ for cls in configured_authenticator.__mro__}
+        if "GitHubOAuthenticator" in mro_names:
+            return "github"
+        if "GenericOAuthenticator" in mro_names:
+            return "oauth"
+        return None
+
+    if isinstance(configured_authenticator, str):
+        raw = configured_authenticator.strip()
+        if not raw:
+            return None
+        lower = raw.lower()
+        if (
+            lower == "github"
+            or raw == "GitHubOAuthenticator"
+            or raw.endswith(".GitHubOAuthenticator")
+        ):
+            return "github"
+        if (
+            lower in {"generic", "generic-oauth", "oauth"}
+            or raw == "GenericOAuthenticator"
+            or raw.endswith(".GenericOAuthenticator")
+        ):
+            return "oauth"
+        return None
+
+    return None
+
+
 def _orcid_check_digit(digits_15):
     total = 0
     for ch in digits_15:
@@ -375,9 +442,7 @@ class ApprovalStore:
             )
             return inserted
 
-    def record_identity(
-        self, provider_user_id, username, provider="github", *, legacy_provider=None
-    ):
+    def record_identity(self, provider_user_id, username, provider="github"):
         """Attach the stable provider account id and track renamed logins."""
 
         normalized_provider = (_normalize_optional_text(provider) or "github").lower()
@@ -388,14 +453,7 @@ class ApprovalStore:
         username = normalize_username(username)
         if not provider_user_id or not username:
             raise ApprovalError("The identity provider did not return a stable account identifier.")
-        if legacy_provider is not None:
-            effective_legacy = _normalize_optional_text(legacy_provider)
-            if effective_legacy is not None:
-                effective_legacy = effective_legacy.lower()
-                if effective_legacy not in LEGACY_CLAIMABLE_PROVIDERS:
-                    raise ApprovalError("Unsupported legacy identity provider.")
-        else:
-            effective_legacy = self.legacy_provider
+        effective_legacy = self.legacy_provider
 
         if provider == "orcid":
             if not is_valid_orcid_id(provider_user_id):
@@ -1140,39 +1198,46 @@ def install(c, get_config):
 
     # Subclass whichever authenticator the chart configured so this module works
     # under GitHub and under OIDC providers such as AAF. GitHub stays the
-    # default because most environments still authenticate that way.
+    # default base class when unspecified, but legacy_provider attribution is
+    # resolved strictly from the explicitly configured authenticator (never
+    # defaulting unset/unrecognized authenticators to 'github').
     _AUTHENTICATOR_BASES = {
         "github": GitHubOAuthenticator,
         "generic": GenericOAuthenticator,
         "generic-oauth": GenericOAuthenticator,
+        "oauth": GenericOAuthenticator,
     }
-    _configured_authenticator = c.JupyterHub.authenticator_class
+    _jh_cfg = c.JupyterHub
+    if isinstance(_jh_cfg, dict):
+        _configured_authenticator = _jh_cfg.get("authenticator_class", None)
+    else:
+        _configured_authenticator = getattr(_jh_cfg, "authenticator_class", None)
     if isinstance(_configured_authenticator, type):
         _base_authenticator = _configured_authenticator
     elif isinstance(_configured_authenticator, str):
-        _base_authenticator = _AUTHENTICATOR_BASES.get(
-            _configured_authenticator, GitHubOAuthenticator
-        )
+        _auth_str = _configured_authenticator.strip()
+        if _auth_str.endswith(".GitHubOAuthenticator") or _auth_str == "GitHubOAuthenticator":
+            _base_authenticator = GitHubOAuthenticator
+        elif _auth_str.endswith(".GenericOAuthenticator") or _auth_str == "GenericOAuthenticator":
+            _base_authenticator = GenericOAuthenticator
+        else:
+            _base_authenticator = _AUTHENTICATOR_BASES.get(
+                _auth_str.lower(), GitHubOAuthenticator
+            )
     else:
         _base_authenticator = GitHubOAuthenticator
 
     # Resolve the single authoritative legacy provider for migrating pre-provider
-    # github_id-only rows (never heuristic across multiple providers).
+    # github_id-only rows (fail closed as None when unset or unrecognized).
     configured_legacy = config.get("legacyProvider")
     if configured_legacy is None:
         configured_legacy = config.get("legacy_provider")
-    if configured_legacy is not None and str(configured_legacy).strip():
-        legacy_provider = str(configured_legacy).strip().lower()
-        if legacy_provider not in LEGACY_CLAIMABLE_PROVIDERS:
-            raise RuntimeError(
-                f"custom.userApproval.legacyProvider must be 'github' or 'oauth' (got {configured_legacy!r})"
-            )
-    elif issubclass(_base_authenticator, GitHubOAuthenticator):
-        legacy_provider = "github"
-    elif issubclass(_base_authenticator, GenericOAuthenticator):
-        legacy_provider = "oauth"
-    else:
-        legacy_provider = None
+    legacy_provider = resolve_legacy_provider(
+        _configured_authenticator,
+        explicit_legacy=configured_legacy,
+        github_cls=GitHubOAuthenticator,
+        generic_cls=GenericOAuthenticator,
+    )
 
     from tornado import web
     from tornado.log import app_log

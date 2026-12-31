@@ -210,7 +210,7 @@ jupyterhub:
     dualAuthModuleSha256: "7520e56bfac1"
     # Kept in sync with sha256(files/user_approval.py)[:12] (verified by unit
     # tests) so edits to user_approval.py update the Hub Secret and roll the Hub.
-    userApprovalModuleSha256: "18f264fcf2dc"
+    userApprovalModuleSha256: "5cefbd38c595"
     # Kept in sync with sha256 of files/branding.py + files/branding/* (verified
     # by unit tests) so branding edits update the Hub Secret and roll the Hub.
     brandingAssetsSha256: "8368d76776aa"
