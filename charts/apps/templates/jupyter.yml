@@ -1,6 +1,32 @@
 {{- define "profileItem" -}}
-- display_name: "{{ .displayName }}"
-  description: "{{ .description }}"
+{{- $res := default (dict) .resources -}}
+{{- $sec := default (dict) .security -}}
+{{- if not (kindIs "map" $sec) -}}
+{{- fail "security must be a mapping" -}}
+{{- end -}}
+{{- $dropCaps := false -}}
+{{- if hasKey $sec "dropCapabilities" -}}
+{{- if not (kindIs "bool" (get $sec "dropCapabilities")) -}}
+{{- fail (printf "security.dropCapabilities must be a boolean (got %s)" (kindOf (get $sec "dropCapabilities"))) -}}
+{{- end -}}
+{{- $dropCaps = get $sec "dropCapabilities" -}}
+{{- end -}}
+{{- $useSeccomp := false -}}
+{{- if hasKey $sec "seccomp" -}}
+{{- if not (kindIs "bool" (get $sec "seccomp")) -}}
+{{- fail (printf "security.seccomp must be a boolean (got %s)" (kindOf (get $sec "seccomp"))) -}}
+{{- end -}}
+{{- $useSeccomp = get $sec "seccomp" -}}
+{{- end -}}
+{{- $useAppArmor := false -}}
+{{- if hasKey $sec "appArmor" -}}
+{{- if not (kindIs "bool" (get $sec "appArmor")) -}}
+{{- fail (printf "security.appArmor must be a boolean (got %s)" (kindOf (get $sec "appArmor"))) -}}
+{{- end -}}
+{{- $useAppArmor = get $sec "appArmor" -}}
+{{- end -}}
+- display_name: {{ .displayName | quote }}
+  description: {{ .description | quote }}
   {{- with .images }}
   profile_options:
     image:
@@ -14,18 +40,18 @@
         {{- end }}
   {{- end }}
   kubespawner_override:
-    start_timeout: {{ default 600 .resources.startTimeout }}
-    http_timeout: {{ default 120 .resources.httpTimeout }}
-    {{- if .resources.limits }}
-    extra_resource_limits: {{ toYaml .resources.limits | nindent 6 }}
+    start_timeout: {{ default 600 $res.startTimeout }}
+    http_timeout: {{ default 120 $res.httpTimeout }}
+    {{- if $res.limits }}
+    extra_resource_limits: {{ toYaml $res.limits | nindent 6 }}
     {{- end }}
-    {{- if .resources.guarantees }}
-    extra_resource_guarantees: {{ toYaml .resources.guarantees | nindent 6 }}
+    {{- if $res.guarantees }}
+    extra_resource_guarantees: {{ toYaml $res.guarantees | nindent 6 }}
     {{- end }}
-    {{- with .resources.nodeSelector }}
+    {{- with $res.nodeSelector }}
     node_selector: {{ toYaml . | nindent 6 }}
     {{- end }}
-    {{- with .resources.tolerations }}
+    {{- with $res.tolerations }}
     tolerations: {{ toYaml . | nindent 6 }}
     {{- end }}
     extra_container_config:
@@ -34,14 +60,14 @@
         privileged: false
         runAsUser: 1000
         runAsGroup: 100
-        {{- if ((.security).dropCapabilities) }}
+        {{- if $dropCaps }}
         capabilities:
           drop: [ ALL ]
         {{- end }}
-        {{- if .security.seccomp }}
+        {{- if $useSeccomp }}
         seccompProfile: { type: Localhost, localhostProfile: operator/log.json }
         {{- end }}
-        {{- if .security.appArmor }}
+        {{- if $useAppArmor }}
         appArmorProfile: { type: Localhost, localhostProfile: notebook }
         {{- end }}
 {{- end }}
@@ -65,12 +91,15 @@
 {{- end }}
 {{- define "JHVals" }}
 {{- $root := . -}}
-{{- $profiles := default (dict) .resources.profiles -}}
+{{- $global := default (dict) .global -}}
+{{- $globalDomain := default "" (get $global "domain") -}}
+{{- $resources := default (dict) .resources -}}
+{{- $profiles := default (dict) (get $resources "profiles") -}}
 {{- $startTimeout := 600 -}}
 {{- range $profile := $profiles -}}
 {{- $startTimeout = max $startTimeout (default 600 $profile.startTimeout) -}}
 {{- end -}}
-{{- $defaultResources := omit .resources "storage" "profiles" -}}
+{{- $defaultResources := pick $resources "limits" "guarantees" -}}
 {{- $hubConfig := dict -}}
 {{- $ga4MeasurementId := "" -}}
 {{- $approval := default (dict) .userApproval -}}
@@ -88,7 +117,7 @@
 {{- $wkIngress := default (dict) (get $wk "ingress") -}}
 {{- $wkAuth := default (dict) (get $wk "jupyterhubAuth") -}}
 {{- $wkAuthEnabled := and (default false (get $wk "enabled")) (default false (get $wkIngress "enabled")) (default false (get $wkAuth "enabled")) -}}
-{{- $wkDomain := default (printf "webknossos.%s" .global.domain) (get $wk "domain") -}}
+{{- $wkDomain := default (printf "webknossos.%s" $globalDomain) (get $wk "domain") -}}
 {{- $wkPathPrefix := default "/jh-auth" (get $wkAuth "pathPrefix") -}}
 {{- $wkClientId := default "service-webknossos" (get $wkAuth "clientId") -}}
 {{- $wkHubSecretName := default "webknossos-oauth-secret" (get $wkAuth "hubSecretName") -}}
@@ -99,7 +128,7 @@
 {{- $omAuth := default (dict) (get $om "jupyterhubAuth") -}}
 {{- $omIngressEnabled := and (default false (get $om "enabled")) (default false (get $omIngress "enabled")) -}}
 {{- $omAuthEnabled := and $omIngressEnabled (default false (get $omAuth "enabled")) -}}
-{{- $omDomain := default (printf "openmetadata.%s" .global.domain) (get $om "domain") -}}
+{{- $omDomain := default (printf "openmetadata.%s" $globalDomain) (get $om "domain") -}}
 {{- $omPathPrefix := trimSuffix "/" (default "/jh-auth" (get $omAuth "pathPrefix")) -}}
 {{- $omClientId := default "service-openmetadata" (get $omAuth "clientId") -}}
 {{- $omHubSecretName := default "openmetadata-oauth-secret" (get $omAuth "hubSecretName") -}}
@@ -107,7 +136,7 @@
 {{- $omPublicUrl := ternary (printf "https://%s" $omDomain) "" $omIngressEnabled -}}
 {{- $omop := default (dict) .omop -}}
 {{- $omopEnabled := default false (get $omop "enabled") -}}
-{{- $omopDomain := default (printf "omop.%s" .global.domain) (get $omop "domain") -}}
+{{- $omopDomain := default (printf "omop.%s" $globalDomain) (get $omop "domain") -}}
 {{- $omopAtlas := default (dict) (get $omop "atlas") -}}
 {{- $omopAtlasEnabled := true -}}
 {{- if hasKey $omopAtlas "enabled" }}{{- $omopAtlasEnabled = $omopAtlas.enabled }}{{- end -}}
@@ -170,15 +199,45 @@
 {{- $d2e := default (dict) .data2evidence -}}
 {{- $d2eAuthEnabled := and $d2e.enabled ($d2e.jupyterhubAuth).enabled -}}
 {{- $d2eIngress := default (dict) (get $d2e "ingress") -}}
-{{- $d2eDomain := default (printf "d2e.%s" .global.domain) (get $d2e "domain") -}}
+{{- $d2eDomain := default (printf "d2e.%s" $globalDomain) (get $d2e "domain") -}}
 {{- $d2ePublicUrl := trim (default "" (get $d2e "externalUrl")) -}}
 {{- if and (not $d2ePublicUrl) (default false (get $d2e "enabled")) (default false (get $d2eIngress "enabled")) -}}
 {{- $d2ePublicUrl = printf "https://%s/" $d2eDomain -}}
 {{- end -}}
+{{- $clowder := default (dict) .clowder -}}
+{{- if not (kindIs "map" $clowder) -}}
+{{- fail "clowder must be a mapping" -}}
+{{- end -}}
+{{- range $ck, $_ := $clowder -}}
+{{- if has $ck (list "apiKey" "api_key" "key" "token" "secret" "password") -}}
+{{- fail (printf "clowder.%s is forbidden: do not inject global Clowder credentials into notebook pods" $ck) -}}
+{{- end -}}
+{{- if ne $ck "url" -}}
+{{- fail (printf "clowder contains unrecognized key %q (only 'url' is allowed)" $ck) -}}
+{{- end -}}
+{{- end -}}
+{{- $clowderRawUrl := get $clowder "url" -}}
+{{- if and (hasKey $clowder "url") (ne $clowderRawUrl nil) (not (kindIs "string" $clowderRawUrl)) -}}
+{{- fail "clowder.url must be a string" -}}
+{{- end -}}
+{{- $clowderUrl := trim (default "" $clowderRawUrl) -}}
+{{- if $clowderUrl -}}
+{{- if or (contains "@" $clowderUrl) (contains "?" $clowderUrl) (contains "#" $clowderUrl) (contains ".." $clowderUrl) (not (regexMatch "^https://([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)(:[1-9][0-9]{0,4})?(/[A-Za-z0-9._~/-]*)?$" $clowderUrl)) -}}
+{{- fail "clowder.url must be a valid https:// URL with host and optional path prefix only (no credentials, query, or fragment)" -}}
+{{- end -}}
+{{- $clowderHostPort := regexReplaceAll "^https://([^/]+).*$" $clowderUrl "${1}" -}}
+{{- if contains ":" $clowderHostPort -}}
+{{- $clowderPortStr := regexReplaceAll "^[^:]+:([0-9]+)$" $clowderHostPort "${1}" -}}
+{{- $clowderPort := atoi $clowderPortStr -}}
+{{- if or (lt $clowderPort 1) (gt $clowderPort 65535) -}}
+{{- fail "clowder.url port must be between 1 and 65535" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- $tre := default (dict) .tre -}}
 {{- $treAuth := default (dict) (get $tre "jupyterhubAuth") -}}
 {{- $treAuthEnabled := and (default false (get $tre "enabled")) (default false (get $treAuth "enabled")) -}}
-{{- $treDomain := default (printf "tre.%s" .global.domain) (get $tre "domain") -}}
+{{- $treDomain := default (printf "tre.%s" $globalDomain) (get $tre "domain") -}}
 {{- $omopStorage := default (dict) .omopStorage -}}
 {{- $vocabCfg := default (dict) (get $omopStorage "vocabularies") -}}
 {{- $usagiCfg := default (dict) (get $omopStorage "usagiIndex") -}}
@@ -235,15 +294,93 @@
 {{- end -}}
 {{- end -}}
 {{- end -}}
-{{- if hasKey $profiles "small" -}}
-{{- $defaultResources = omit (index $profiles "small") "displayName" "description" "nodeSelector" "tolerations" "startTimeout" "httpTimeout" -}}
-{{- else if hasKey $profiles "medium" -}}
-{{- $defaultResources = omit (index $profiles "medium") "displayName" "description" "nodeSelector" "tolerations" "startTimeout" "httpTimeout" -}}
-{{- else if hasKey $profiles "large" -}}
-{{- $defaultResources = omit (index $profiles "large") "displayName" "description" "nodeSelector" "tolerations" "startTimeout" "httpTimeout" -}}
+{{- $profileAllowedKeys := list "displayName" "description" "limits" "guarantees" "nodeSelector" "tolerations" "startTimeout" "httpTimeout" "allowedGroups" -}}
+{{- $profileAccess := dict -}}
+{{- $seenProfileDisplays := dict -}}
+{{- $seenProfileSlugs := dict -}}
+{{- $profileLowerKeys := dict -}}
+{{- range $pn, $_ := $profiles -}}
+{{- $_ := set $profileLowerKeys (lower $pn) $pn -}}
+{{- end -}}
+{{- range $profileName := keys $profiles | sortAlpha -}}
+{{- $profile := index $profiles $profileName -}}
+{{- if not (kindIs "map" $profile) -}}
+{{- fail (printf "resources.profiles.%s must be a mapping" $profileName) -}}
+{{- end -}}
+{{- range $pk, $_ := $profile -}}
+{{- if not (has $pk $profileAllowedKeys) -}}
+{{- fail (printf "resources.profiles.%s contains unrecognized key %q" $profileName $pk) -}}
+{{- end -}}
+{{- end -}}
+{{- $pDefaultDisplay := printf "%s Environment" (title $profileName) -}}
+{{- if eq $profileName "small" -}}
+{{- $pDefaultDisplay = "Default Environment" -}}
+{{- end -}}
+{{- $pDisplayName := $pDefaultDisplay -}}
+{{- if hasKey $profile "displayName" -}}
+{{- $pDisplayName = get $profile "displayName" -}}
+{{- end -}}
+{{- if not (kindIs "string" $pDisplayName) -}}
+{{- fail (printf "resources.profiles.%s.displayName must be a string" $profileName) -}}
+{{- end -}}
+{{- $pDisplayTrim := trim $pDisplayName -}}
+{{- if not $pDisplayTrim -}}
+{{- fail (printf "resources.profiles.%s.displayName must not be empty" $profileName) -}}
+{{- end -}}
+{{- if or (ne $pDisplayName $pDisplayTrim) (not (regexMatch "^[ -~]+$" $pDisplayName)) -}}
+{{- fail (printf "resources.profiles.%s.displayName must be single-line printable ASCII without leading or trailing whitespace" $profileName) -}}
+{{- end -}}
+{{- $pDisplayKey := lower $pDisplayName -}}
+{{- if hasKey $seenProfileDisplays $pDisplayKey -}}
+{{- fail (printf "resources.profiles.%s displayName %q collides with profile %q" $profileName $pDisplayName (get $seenProfileDisplays $pDisplayKey)) -}}
+{{- end -}}
+{{- $_ := set $seenProfileDisplays $pDisplayKey $profileName -}}
+{{- $pSlugNum1 := regexReplaceAll "([0-9]),([0-9])" $pDisplayKey "${1}${2}" -}}
+{{- $pSlugNum2 := regexReplaceAll "([0-9]),([0-9])" $pSlugNum1 "${1}${2}" -}}
+{{- $pNormSlug := regexReplaceAll "[^a-z0-9]+" $pSlugNum2 "-" | trimAll "-" -}}
+{{- if not $pNormSlug -}}
+{{- fail (printf "resources.profiles.%s displayName %q must contain at least one ASCII letter or digit" $profileName $pDisplayName) -}}
+{{- end -}}
+{{- if hasKey $seenProfileSlugs $pNormSlug -}}
+{{- fail (printf "resources.profiles.%s normalized slug %q collides with profile %q" $profileName $pNormSlug (get $seenProfileSlugs $pNormSlug)) -}}
+{{- end -}}
+{{- $_ := set $seenProfileSlugs $pNormSlug $profileName -}}
+{{- if and (hasKey $profileLowerKeys $pNormSlug) (ne (get $profileLowerKeys $pNormSlug) $profileName) -}}
+{{- fail (printf "resources.profiles.%s normalized slug %q collides with profile key %q" $profileName $pNormSlug (get $profileLowerKeys $pNormSlug)) -}}
+{{- end -}}
+{{- if hasKey $profile "allowedGroups" -}}
+{{- $rawGroups := get $profile "allowedGroups" -}}
+{{- if or (eq $rawGroups nil) (not (kindIs "slice" $rawGroups)) -}}
+{{- fail (printf "resources.profiles.%s.allowedGroups must be a list of group names (omit the key for an unrestricted profile)" $profileName) -}}
+{{- end -}}
+{{- $cleanGroups := list -}}
+{{- range $g := $rawGroups -}}
+{{- if or (not (kindIs "string" $g)) (empty (trim $g)) (regexMatch "\\s" (trim $g)) -}}
+{{- fail (printf "resources.profiles.%s.allowedGroups contains invalid group %v" $profileName $g) -}}
+{{- end -}}
+{{- $cleanGroups = append $cleanGroups (trim $g) -}}
+{{- end -}}
+{{- $_ := set $profileAccess $profileName (dict "displayName" $pDisplayTrim "allowedGroups" $cleanGroups) -}}
+{{- end -}}
+{{- end -}}
+{{- $defaultProfileName := "" -}}
+{{- range $candidate := list "small" "medium" "large" -}}
+{{- if and (not $defaultProfileName) (hasKey $profiles $candidate) (not (hasKey $profileAccess $candidate)) -}}
+{{- $defaultProfileName = $candidate -}}
+{{- end -}}
+{{- end -}}
+{{- if not $defaultProfileName -}}
+{{- range $candidate := keys $profiles | sortAlpha -}}
+{{- if and (not $defaultProfileName) (not (hasKey $profileAccess $candidate)) -}}
+{{- $defaultProfileName = $candidate -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $defaultProfileName -}}
+{{- $defaultResources = pick (index $profiles $defaultProfileName) "limits" "guarantees" -}}
 {{- else if gt (len $profiles) 0 -}}
-{{- $firstProfileName := first (keys $profiles | sortAlpha) -}}
-{{- $defaultResources = omit (index $profiles $firstProfileName) "displayName" "description" "nodeSelector" "tolerations" "startTimeout" "httpTimeout" -}}
+{{- /* All profiles are group-restricted: keep singleuser.extraResource empty so restricted limits never leak via KubeSpawner dict merge. */ -}}
+{{- $defaultResources = dict -}}
 {{- end -}}
 {{- $cni := ((.network).cni) | default "standard" -}}
 {{- $jupyterCfg := default (dict) .jupyter -}}
@@ -297,15 +434,236 @@
 {{- if and $egressLockdownEnabled $omopEnabled (not $offlineCatalogEnabled) (not $allowOnlineCatalog) -}}
 {{- fail "jupyter.egressLockdown.enabled=true with omop.enabled=true requires jupyter.offlineScigetCatalog.enabled=true (otherwise singleuser pods cannot reach the online sciget catalog; set jupyter.egressLockdown.allowOnlineCatalog=true only if an internal mirror serves it)" -}}
 {{- end -}}
+{{- if and (hasKey . "teachingCohorts") (hasKey $jupyterCfg "teachingCohorts") -}}
+{{- fail "Set teachingCohorts at top-level or under jupyter.teachingCohorts, not both" -}}
+{{- end -}}
+{{- $teachingCohorts := default (default (dict) (get $jupyterCfg "teachingCohorts")) .teachingCohorts -}}
+{{- if not (kindIs "map" $teachingCohorts) -}}
+{{- fail "teachingCohorts must be a mapping" -}}
+{{- end -}}
+{{- $tcAllowedTop := list "enabled" "cohorts" "reconcileIntervalSeconds" "stopServersOnRevocation" -}}
+{{- range $k, $_ := $teachingCohorts -}}
+{{- if not (has $k $tcAllowedTop) -}}
+{{- fail (printf "teachingCohorts contains unrecognized key %q" $k) -}}
+{{- end -}}
+{{- end -}}
+{{- $teachingCohortsEnabled := false -}}
+{{- if hasKey $teachingCohorts "enabled" -}}
+{{- if not (kindIs "bool" $teachingCohorts.enabled) -}}
+{{- fail "teachingCohorts.enabled must be a boolean" -}}
+{{- end -}}
+{{- $teachingCohortsEnabled = $teachingCohorts.enabled -}}
+{{- end -}}
+{{- $teachingCohortsOut := dict -}}
+{{- if $teachingCohortsEnabled -}}
+{{- $tcReconcile := 300 -}}
+{{- if hasKey $teachingCohorts "reconcileIntervalSeconds" -}}
+{{- $rawInt := get $teachingCohorts "reconcileIntervalSeconds" -}}
+{{- if or (not (has (kindOf $rawInt) (list "int" "int64" "float64"))) (le (float64 $rawInt) 0.0) (ne (float64 (int $rawInt)) (float64 $rawInt)) -}}
+{{- fail "teachingCohorts.reconcileIntervalSeconds must be a positive integer" -}}
+{{- end -}}
+{{- $tcReconcile = int $rawInt -}}
+{{- end -}}
+{{- $tcStop := true -}}
+{{- if hasKey $teachingCohorts "stopServersOnRevocation" -}}
+{{- if not (kindIs "bool" (get $teachingCohorts "stopServersOnRevocation")) -}}
+{{- fail "teachingCohorts.stopServersOnRevocation must be a boolean" -}}
+{{- end -}}
+{{- $tcStop = get $teachingCohorts "stopServersOnRevocation" -}}
+{{- end -}}
+{{- $tcList := get $teachingCohorts "cohorts" | default list -}}
+{{- if not (kindIs "slice" $tcList) -}}
+{{- fail "teachingCohorts.cohorts must be a list" -}}
+{{- end -}}
+{{- $tcAllowedEntry := list "name" "instructors" "students" "expiresAt" "allowAdminServers" -}}
+{{- $tcSeen := dict -}}
+{{- $tcCleanCohorts := list -}}
+{{- range $idx, $cohort := $tcList -}}
+{{- if not (kindIs "map" $cohort) -}}
+{{- fail (printf "teachingCohorts.cohorts[%d] must be a mapping" $idx) -}}
+{{- end -}}
+{{- range $ck, $_ := $cohort -}}
+{{- if not (has $ck $tcAllowedEntry) -}}
+{{- fail (printf "teachingCohorts.cohorts[%d] contains unrecognized key %q" $idx $ck) -}}
+{{- end -}}
+{{- end -}}
+{{- $cname := toString (default "" (get $cohort "name")) -}}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9-]{0,47}$" $cname) -}}
+{{- fail (printf "teachingCohorts.cohorts[%d].name %q must be a lowercase slug (^[a-z0-9][a-z0-9-]{0,47}$)" $idx $cname) -}}
+{{- end -}}
+{{- if hasKey $tcSeen $cname -}}
+{{- fail (printf "duplicate teachingCohorts cohort name %q" $cname) -}}
+{{- end -}}
+{{- $_ := set $tcSeen $cname true -}}
+{{- $allowAdmin := false -}}
+{{- if hasKey $cohort "allowAdminServers" -}}
+{{- if not (kindIs "bool" (get $cohort "allowAdminServers")) -}}
+{{- fail (printf "teachingCohorts[%q].allowAdminServers must be a boolean" $cname) -}}
+{{- end -}}
+{{- $allowAdmin = get $cohort "allowAdminServers" -}}
+{{- end -}}
+{{- $cleanInst := list -}}
+{{- if and (hasKey $cohort "instructors") (ne (get $cohort "instructors") nil) -}}
+{{- $rawInst := get $cohort "instructors" -}}
+{{- if not (kindIs "slice" $rawInst) -}}
+{{- fail (printf "teachingCohorts[%q].instructors must be a list" $cname) -}}
+{{- end -}}
+{{- range $u := $rawInst -}}
+{{- if or (not (kindIs "string" $u)) (empty (trim $u)) (regexMatch "\\s" (trim $u)) -}}
+{{- fail (printf "teachingCohorts[%q].instructors contains invalid username" $cname) -}}
+{{- end -}}
+{{- $cleanInst = append $cleanInst (trim $u) -}}
+{{- end -}}
+{{- end -}}
+{{- $cleanStu := list -}}
+{{- if and (hasKey $cohort "students") (ne (get $cohort "students") nil) -}}
+{{- $rawStu := get $cohort "students" -}}
+{{- if not (kindIs "slice" $rawStu) -}}
+{{- fail (printf "teachingCohorts[%q].students must be a list" $cname) -}}
+{{- end -}}
+{{- range $u := $rawStu -}}
+{{- if or (not (kindIs "string" $u)) (empty (trim $u)) (regexMatch "\\s" (trim $u)) -}}
+{{- fail (printf "teachingCohorts[%q].students contains invalid username" $cname) -}}
+{{- end -}}
+{{- $cleanStu = append $cleanStu (trim $u) -}}
+{{- end -}}
+{{- end -}}
+{{- $exp := "" -}}
+{{- if and (hasKey $cohort "expiresAt") (ne (get $cohort "expiresAt") nil) -}}
+{{- if not (kindIs "string" (get $cohort "expiresAt")) -}}
+{{- fail (printf "teachingCohorts[%q].expiresAt must be a string" $cname) -}}
+{{- end -}}
+{{- $exp = trim (get $cohort "expiresAt") -}}
+{{- end -}}
+{{- if and $exp (not (regexMatch "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$" $exp)) -}}
+{{- fail (printf "teachingCohorts[%q].expiresAt %q must be an ISO-8601 UTC timestamp with timezone" $cname $exp) -}}
+{{- end -}}
+{{- $cleanEntry := dict "name" $cname "instructors" $cleanInst "students" $cleanStu "allowAdminServers" $allowAdmin -}}
+{{- if $exp -}}
+{{- $_ := set $cleanEntry "expiresAt" $exp -}}
+{{- end -}}
+{{- $tcCleanCohorts = append $tcCleanCohorts $cleanEntry -}}
+{{- end -}}
+{{- $teachingCohortsOut = dict "enabled" true "reconcileIntervalSeconds" $tcReconcile "stopServersOnRevocation" $tcStop "cohorts" $tcCleanCohorts -}}
+{{- end -}}
+{{- if and (hasKey . "sharedWorkspaces") (hasKey $jupyterCfg "sharedWorkspaces") -}}
+{{- fail "Set sharedWorkspaces at top-level or under jupyter.sharedWorkspaces, not both" -}}
+{{- end -}}
+{{- $sharedWorkspaces := default (default (dict) (get $jupyterCfg "sharedWorkspaces")) .sharedWorkspaces -}}
+{{- if not (kindIs "map" $sharedWorkspaces) -}}
+{{- fail "sharedWorkspaces must be a mapping" -}}
+{{- end -}}
+{{- $swAllowedTop := list "enabled" "workspaces" -}}
+{{- range $k, $_ := $sharedWorkspaces -}}
+{{- if not (has $k $swAllowedTop) -}}
+{{- fail (printf "sharedWorkspaces contains unrecognized key %q" $k) -}}
+{{- end -}}
+{{- end -}}
+{{- $sharedWorkspacesEnabled := false -}}
+{{- if hasKey $sharedWorkspaces "enabled" -}}
+{{- if not (kindIs "bool" $sharedWorkspaces.enabled) -}}
+{{- fail "sharedWorkspaces.enabled must be a boolean" -}}
+{{- end -}}
+{{- $sharedWorkspacesEnabled = $sharedWorkspaces.enabled -}}
+{{- end -}}
+{{- $sharedWorkspacesOut := dict -}}
+{{- if $sharedWorkspacesEnabled -}}
+{{- $swList := get $sharedWorkspaces "workspaces" | default list -}}
+{{- if not (kindIs "slice" $swList) -}}
+{{- fail "sharedWorkspaces.workspaces must be a list" -}}
+{{- end -}}
+{{- $swAllowedEntry := list "name" "claimName" "mountPath" "allowedGroups" "readOnly" "onlyForImages" -}}
+{{- $swProtectedClaims := list "hub-db-dir" "hub-db-backup" "cvmfs" "home-nfs" -}}
+{{- $swSeenNames := dict -}}
+{{- $swSeenPaths := dict -}}
+{{- $swCleanList := list -}}
+{{- range $idx, $ws := $swList -}}
+{{- if not (kindIs "map" $ws) -}}
+{{- fail (printf "sharedWorkspaces.workspaces[%d] must be a mapping" $idx) -}}
+{{- end -}}
+{{- if or (hasKey $ws "subPath") (hasKey $ws "sub_path") -}}
+{{- fail (printf "sharedWorkspaces.workspaces[%d] must not specify subPath" $idx) -}}
+{{- end -}}
+{{- range $wk, $_ := $ws -}}
+{{- if not (has $wk $swAllowedEntry) -}}
+{{- fail (printf "sharedWorkspaces.workspaces[%d] contains unrecognized key %q" $idx $wk) -}}
+{{- end -}}
+{{- end -}}
+{{- $wname := toString (default "" (get $ws "name")) -}}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9-]{0,47}$" $wname) -}}
+{{- fail (printf "sharedWorkspaces.workspaces[%d].name %q must be a lowercase slug" $idx $wname) -}}
+{{- end -}}
+{{- if hasKey $swSeenNames $wname -}}
+{{- fail (printf "duplicate sharedWorkspaces name %q" $wname) -}}
+{{- end -}}
+{{- $_ := set $swSeenNames $wname true -}}
+{{- $claim := toString (default "" (get $ws "claimName")) -}}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$" $claim) -}}
+{{- fail (printf "sharedWorkspaces[%q].claimName %q must be a valid PVC name" $wname $claim) -}}
+{{- end -}}
+{{- if or (has $claim $swProtectedClaims) (hasPrefix "claim-" $claim) -}}
+{{- fail (printf "sharedWorkspaces[%q].claimName %q is a protected system or user-home PVC" $wname $claim) -}}
+{{- end -}}
+{{- $mpath := toString (default "" (get $ws "mountPath")) -}}
+{{- if or (contains ".." $mpath) (contains "//" $mpath) (not (regexMatch "^/shared/[a-z0-9][a-z0-9-]*(/[a-z0-9][a-z0-9._-]*)*$" $mpath)) -}}
+{{- fail (printf "sharedWorkspaces[%q].mountPath %q must be strictly under /shared/<slug> without traversal" $wname $mpath) -}}
+{{- end -}}
+{{- if hasKey $swSeenPaths $mpath -}}
+{{- fail (printf "duplicate sharedWorkspaces mountPath %q" $mpath) -}}
+{{- end -}}
+{{- $_ := set $swSeenPaths $mpath true -}}
+{{- $groups := get $ws "allowedGroups" -}}
+{{- if or (not (kindIs "slice" $groups)) (eq (len $groups) 0) -}}
+{{- fail (printf "sharedWorkspaces[%q].allowedGroups must be a non-empty list" $wname) -}}
+{{- end -}}
+{{- $cleanGroups := list -}}
+{{- range $g := $groups -}}
+{{- if or (not (kindIs "string" $g)) (empty (trim $g)) (regexMatch "\\s" (trim $g)) -}}
+{{- fail (printf "sharedWorkspaces[%q].allowedGroups contains invalid group" $wname) -}}
+{{- end -}}
+{{- $cleanGroups = append $cleanGroups (trim $g) -}}
+{{- end -}}
+{{- $ro := true -}}
+{{- if hasKey $ws "readOnly" -}}
+{{- if not (kindIs "bool" (get $ws "readOnly")) -}}
+{{- fail (printf "sharedWorkspaces[%q].readOnly must be a boolean" $wname) -}}
+{{- end -}}
+{{- $ro = get $ws "readOnly" -}}
+{{- end -}}
+{{- $cleanImages := list -}}
+{{- if and (hasKey $ws "onlyForImages") (ne (get $ws "onlyForImages") nil) -}}
+{{- $rawImgs := get $ws "onlyForImages" -}}
+{{- if not (kindIs "slice" $rawImgs) -}}
+{{- fail (printf "sharedWorkspaces[%q].onlyForImages must be a list" $wname) -}}
+{{- end -}}
+{{- range $img := $rawImgs -}}
+{{- if or (not (kindIs "string" $img)) (empty (trim $img)) -}}
+{{- fail (printf "sharedWorkspaces[%q].onlyForImages must contain non-empty strings" $wname) -}}
+{{- end -}}
+{{- $cleanImages = append $cleanImages (trim $img) -}}
+{{- end -}}
+{{- end -}}
+{{- $cleanWs := dict "name" $wname "claimName" $claim "mountPath" $mpath "allowedGroups" $cleanGroups "readOnly" $ro -}}
+{{- if gt (len $cleanImages) 0 -}}
+{{- $_ := set $cleanWs "onlyForImages" $cleanImages -}}
+{{- end -}}
+{{- $swCleanList = append $swCleanList $cleanWs -}}
+{{- end -}}
+{{- $sharedWorkspacesOut = dict "enabled" true "workspaces" $swCleanList -}}
+{{- end -}}
 values: |
-  domain: {{ .global.domain }}
+  domain: {{ $globalDomain }}
   email: {{ .email }}
   cni: {{ $cni | quote }}
   userApproval:
-{{ omit $approval "adminEmail" "smtpPassword" "tokenSecret" | toYaml | nindent 4 }}
+    {{- with (omit $approval "adminEmail" "smtpPassword" "tokenSecret") }}
+{{ . | toYaml | nindent 4 }}
+    {{- end }}
     adminEmail: {{ $approvalAdminEmail | quote }}
     smtpUsername: {{ .email | quote }}
-  homeResize: {{ toYaml .homeResize | nindent 4 }}
+  {{- with .homeResize }}
+  homeResize: {{ toYaml . | nindent 4 }}
+  {{- end }}
   {{- with .openneuro }}
   openneuro: {{ toYaml . | nindent 4 }}
   {{- end }}
@@ -439,14 +797,24 @@ values: |
   offlineScigetCatalog:
     {{- toYaml (pick $offlineCatalog "enabled" "existingClaim" "existingConfigMap" "mountPath" "onlyForImages" "catalogs") | nindent 4 }}
   {{- end }}
+  {{- if $teachingCohortsEnabled }}
+  teachingCohorts: {{ toYaml $teachingCohortsOut | nindent 4 }}
+  {{- end }}
+  {{- if $sharedWorkspacesEnabled }}
+  sharedWorkspaces: {{ toYaml $sharedWorkspacesOut | nindent 4 }}
+  {{- end }}
   jupyterhub:
     custom:
       userApproval:
-{{ omit $approval "adminEmail" "smtpPassword" "tokenSecret" | toYaml | nindent 8 }}
+        {{- with (omit $approval "adminEmail" "smtpPassword" "tokenSecret") }}
+{{ . | toYaml | nindent 8 }}
+        {{- end }}
         adminEmail: {{ $approvalAdminEmail | quote }}
         smtpUsername: {{ .email | quote }}
-        publicUrl: {{ printf "https://%s" .global.domain | quote }}
-      homeResize: {{ toYaml .homeResize | nindent 8 }}
+        publicUrl: {{ printf "https://%s" $globalDomain | quote }}
+      {{- with .homeResize }}
+      homeResize: {{ toYaml . | nindent 8 }}
+      {{- end }}
       imageReleases: {{ toJson $imageReleases }}
       {{- with .openneuro }}
       openneuro: {{ toYaml . | nindent 8 }}
@@ -600,7 +968,16 @@ values: |
       {{- with $jupyterCfg.branding }}
       branding: {{ toYaml . | nindent 8 }}
       {{- end }}
-    ingress: { tls: [{ secretName: jupyter-tls, hosts: [{{ .global.domain }}] }] }
+      {{- if $teachingCohortsEnabled }}
+      teachingCohorts: {{ toYaml $teachingCohortsOut | nindent 8 }}
+      {{- end }}
+      {{- if $sharedWorkspacesEnabled }}
+      sharedWorkspaces: {{ toYaml $sharedWorkspacesOut | nindent 8 }}
+      {{- end }}
+      {{- if gt (len $profileAccess) 0 }}
+      profileAccess: {{ toYaml $profileAccess | nindent 8 }}
+      {{- end }}
+    ingress: { tls: [{ secretName: jupyter-tls, hosts: [{{ $globalDomain }}] }] }
     {{- with .userPlaceholder }}
     scheduling:
       podPriority:
@@ -642,12 +1019,14 @@ values: |
       {{- end }}
     {{- end }}
     singleuser:
-      image: {{ toJson .image }}
+      {{- with .image }}
+      image: {{ toJson . }}
+      {{- end }}
       {{- with $jupyterCfg.singleuserNodeSelector }}
       nodeSelector: {{ toYaml . | nindent 8 }}
       {{- end }}
       storage:
-        capacity: {{ .resources.storage }}
+        capacity: {{ get $resources "storage" }}
         {{- with $jupyterCfg.storageClassName }}
         dynamic: { storageClass: {{ . | quote }} }
         {{- end }}
@@ -663,7 +1042,7 @@ values: |
           privateIPs: false
         egress: []
       {{- end }}
-      {{- $hasSingleuserEnv := or $wkAuthEnabled $omPublicUrl $omopAtlasUrl $omopAresUrl $omopWebapiUrl $omopCdmVersion $omopHecateUrl $omopShinyUrl $d2ePublicUrl }}
+      {{- $hasSingleuserEnv := or $wkAuthEnabled $omPublicUrl $omopAtlasUrl $omopAresUrl $omopWebapiUrl $omopCdmVersion $omopHecateUrl $omopShinyUrl $d2ePublicUrl $clowderUrl }}
       {{- if $hasSingleuserEnv }}
       extraEnv:
         {{- if $wkAuthEnabled }}
@@ -693,17 +1072,23 @@ values: |
         {{- if $d2ePublicUrl }}
         SCIDESKTOP_DATA2EVIDENCE_URL: {{ $d2ePublicUrl | quote }}
         {{- end }}
+        {{- if $clowderUrl }}
+        SCIDESKTOP_CLOWDER_URL: {{ $clowderUrl | quote }}
+        {{- end }}
       {{- end }}
       profileList:
       {{- if gt (len $profiles) 0 }}
       {{- $knownProfiles := list "small" "medium" "large" -}}
 {{- range $profileName := $knownProfiles }}
       {{- if hasKey $profiles $profileName }}
-      {{- $displayName := printf "%s Environment" (title $profileName) -}}
+      {{- $profile := index $profiles $profileName }}
+      {{- $defaultDisplayName := printf "%s Environment" (title $profileName) -}}
       {{- if eq $profileName "small" -}}
-      {{- $displayName = "Default Environment" -}}
+      {{- $defaultDisplayName = "Default Environment" -}}
       {{- end }}
-{{ include "profileItem" (dict "displayName" $displayName "description" (include "profileDescription" (index $profiles $profileName) | trim) "resources" (index $profiles $profileName) "security" $root.security "images" $root.notebookImages) | nindent 6 }}
+      {{- $displayName := default $defaultDisplayName (get $profile "displayName") -}}
+      {{- $description := default (include "profileDescription" $profile | trim) (get $profile "description") -}}
+{{ include "profileItem" (dict "displayName" $displayName "description" $description "resources" $profile "security" $root.security "images" $root.notebookImages) | nindent 6 }}
       {{- end }}
       {{- end }}
       {{- range $profileName := keys $profiles | sortAlpha }}
@@ -856,19 +1241,19 @@ values: |
         KubeSpawner:
 {{ toYaml $kubeSpawnerConfig | nindent 10 }}
         {{- $authCfg := deepCopy (default (dict) (get $hubConfig "Authenticator")) }}
-        {{- $_ := set $authCfg "admin_users" (concat .admins (default (list) .githubAdmins) | uniq) }}
+        {{- $_ := set $authCfg "admin_users" (concat (default (list) .admins) (default (list) .githubAdmins) | uniq) }}
         {{- $_ := set $authCfg "blocked_users" (default (list) .jupyterBlockedUsers) }}
         Authenticator:
 {{ toYaml $authCfg | nindent 10 }}
         {{- if .OAuth }}
         GenericOAuthenticator:
 {{ toYaml (omit .OAuth "client_secret") | nindent 10 }}
-          oauth_callback_url: https://{{ .global.domain }}/hub/oauth_callback
+          oauth_callback_url: https://{{ $globalDomain }}/hub/oauth_callback
         {{- end }}
         {{- if .GitHubOAuth }}
         GitHubOAuthenticator:
 {{ toYaml (omit .GitHubOAuth "client_secret") | nindent 10 }}
-          oauth_callback_url: https://{{ .global.domain }}/hub/github/oauth_callback
+          oauth_callback_url: https://{{ $globalDomain }}/hub/github/oauth_callback
         {{- end }}
 {{- end -}}
 {{- define "JHExtra" }}
@@ -880,7 +1265,18 @@ sources:
   targetRevision: {{ .platform.branch }}
   ref: platform
 - helm:
-    {{- $includeNetpolFile := and .root.security.netpol (not .egressLockdownEnabled) }}
+    {{- $rootSec := default (dict) .root.security }}
+    {{- if not (kindIs "map" $rootSec) }}
+      {{- fail "security must be a mapping" }}
+    {{- end }}
+    {{- $rootNetpol := false }}
+    {{- if hasKey $rootSec "netpol" }}
+      {{- if not (kindIs "bool" (get $rootSec "netpol")) }}
+        {{- fail (printf "security.netpol must be a boolean (got %s)" (kindOf (get $rootSec "netpol"))) }}
+      {{- end }}
+      {{- $rootNetpol = get $rootSec "netpol" }}
+    {{- end }}
+    {{- $includeNetpolFile := and $rootNetpol (not .egressLockdownEnabled) }}
     {{- if or $includeNetpolFile .useSecretsFile }}
     valueFiles:
     {{- if $includeNetpolFile }}

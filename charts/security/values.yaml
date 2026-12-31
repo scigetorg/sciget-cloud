@@ -1,0 +1,11 @@
+# Fail-closed defaults: all optional security components are disabled unless
+# explicitly enabled by cluster configuration.
+enableComponent:
+  appArmor: false
+  seccomp: false
+  DNSFilter: false
+  cudaUnixSockets: false
+  glycinSandbox: false
+  matlabUnixSockets: false
+
+dnsFilter: ""

@@ -1,6 +1,77 @@
-{{- $tls := .Values.jupyterTls | default dict -}}
-{{- $issuer := default "letsencrypt" (get $tls "issuerName") -}}
-{{- $acmeServer := default "https://acme-v02.api.letsencrypt.org/directory" (get $tls "acmeServer") -}}
+{{- $jh := .Values.jupyterhub | default dict -}}
+{{- $ingress := $jh.ingress | default dict -}}
+{{- $ingressEnabled := false -}}
+{{- if hasKey $ingress "enabled" -}}
+  {{- if not (kindIs "bool" (get $ingress "enabled")) -}}
+    {{- fail (printf "jupyterhub.ingress.enabled must be a boolean (got %s)" (kindOf (get $ingress "enabled"))) -}}
+  {{- end -}}
+  {{- $ingressEnabled = get $ingress "enabled" -}}
+{{- end -}}
+{{- $dnsRegex := "^(\\*\\.)?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$" -}}
+{{- if and $ingressEnabled (hasKey $ingress "tls") -}}
+  {{- $tlsEntries := get $ingress "tls" -}}
+  {{- if ne $tlsEntries nil -}}
+  {{- if not (kindIs "slice" $tlsEntries) -}}
+    {{- fail "jupyterhub.ingress.tls must be a list" -}}
+  {{- end -}}
+  {{- if gt (len $tlsEntries) 0 -}}
+    {{- $domain := "" -}}
+    {{- if and (hasKey .Values "domain") (ne .Values.domain nil) -}}
+      {{- if not (kindIs "string" .Values.domain) -}}
+        {{- fail "domain must be a string" -}}
+      {{- end -}}
+      {{- if ne .Values.domain (trim .Values.domain) -}}
+        {{- fail (printf "invalid TLS DNS hostname %q: must not have leading or trailing whitespace" .Values.domain) -}}
+      {{- end -}}
+      {{- $domain = .Values.domain -}}
+      {{- if and $domain (or (gt (len $domain) 253) (not (regexMatch $dnsRegex $domain))) -}}
+        {{- fail (printf "invalid TLS DNS hostname %q: must be an RFC 1123 lowercase DNS hostname (optional *. wildcard)" $domain) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $cert := "" -}}
+    {{- $dnsNames := list -}}
+    {{- range $tlsIdx, $tlsEntry := $tlsEntries -}}
+      {{- if not (kindIs "map" $tlsEntry) -}}
+        {{- fail (printf "jupyterhub.ingress.tls[%d] must be a mapping" $tlsIdx) -}}
+      {{- end -}}
+      {{- $rawCert := get $tlsEntry "secretName" -}}
+      {{- if or (not (kindIs "string" $rawCert)) (empty $rawCert) (ne $rawCert (trim $rawCert)) -}}
+        {{- fail (printf "jupyterhub.ingress.tls[%d].secretName must be non-empty when TLS is configured" $tlsIdx) -}}
+      {{- end -}}
+      {{- $entryHosts := list -}}
+      {{- if hasKey $tlsEntry "hosts" -}}
+        {{- $hosts := get $tlsEntry "hosts" -}}
+        {{- if or (eq $hosts nil) (not (kindIs "slice" $hosts)) -}}
+          {{- fail (printf "jupyterhub.ingress.tls[%d].hosts must be a non-empty list of hostnames" $tlsIdx) -}}
+        {{- end -}}
+        {{- if eq (len $hosts) 0 -}}
+          {{- fail (printf "jupyterhub.ingress.tls[%d].hosts must be non-empty when TLS is configured" $tlsIdx) -}}
+        {{- end -}}
+        {{- range $hIdx, $h := $hosts -}}
+          {{- if or (eq $h nil) (not (kindIs "string" $h)) (empty $h) -}}
+            {{- fail (printf "jupyterhub.ingress.tls[%d].hosts[%d] must be a non-empty string" $tlsIdx $hIdx) -}}
+          {{- end -}}
+          {{- if or (ne $h (trim $h)) (gt (len $h) 253) (not (regexMatch $dnsRegex $h)) -}}
+            {{- fail (printf "invalid TLS DNS hostname %q in jupyterhub.ingress.tls[%d].hosts[%d]: must be an RFC 1123 lowercase DNS hostname without whitespace" $h $tlsIdx $hIdx) -}}
+          {{- end -}}
+          {{- $entryHosts = append $entryHosts $h -}}
+        {{- end -}}
+        {{- if and (eq $tlsIdx 0) $domain (not (has $domain $entryHosts)) -}}
+          {{- fail "domain must match jupyterhub.ingress.tls[0].hosts when both are configured" -}}
+        {{- end -}}
+      {{- else if $domain -}}
+        {{- $entryHosts = append $entryHosts $domain -}}
+      {{- else -}}
+        {{- fail (printf "domain or jupyterhub.ingress.tls[%d].hosts must be non-empty when TLS is configured" $tlsIdx) -}}
+      {{- end -}}
+      {{- if eq $tlsIdx 0 -}}
+        {{- $cert = $rawCert -}}
+        {{- $dnsNames = $entryHosts -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $tls := .Values.jupyterTls | default dict -}}
+    {{- $issuer := default "letsencrypt" (get $tls "issuerName") -}}
+    {{- $acmeServer := default "https://acme-v02.api.letsencrypt.org/directory" (get $tls "acmeServer") -}}
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata: { name: {{$issuer}} }
@@ -11,7 +82,6 @@ spec:
     privateKeySecretRef: { name: {{$issuer}} }
     solvers: [{ http01: { ingress: { class: traefik } } }]
 ---
-{{- $cert := get (.Values.jupyterhub.ingress.tls | first) "secretName" }}
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
@@ -20,4 +90,7 @@ metadata:
 spec:
   secretName: {{$cert}}
   issuerRef: { name: {{$issuer}}, kind: Issuer }
-  dnsNames: [{{.Values.domain}}]
+  dnsNames: {{ toJson $dnsNames }}
+  {{- end -}}
+  {{- end -}}
+{{- end -}}

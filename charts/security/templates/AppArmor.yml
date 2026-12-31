@@ -1,4 +1,6 @@
-{{ if .Values.enableComponent.appArmor }}
+{{- include "security.validateEnableComponent" . -}}
+{{- $ec := .Values.enableComponent | default dict -}}
+{{- if $ec.appArmor }}
 # Stock-upstream security-profiles-operator profile (no neurodesk fork required).
 # Everything is expressed through SPO's structured `abstract` fields; the old
 # `spec.abstract.extra` raw-rule injection (a fork-only field) is gone.

@@ -1,4 +1,6 @@
-{{- if and .Values.enableComponent.appArmor .Values.enableComponent.glycinSandbox }}
+{{- include "security.validateEnableComponent" . -}}
+{{- $ec := .Values.enableComponent | default dict -}}
+{{- if and $ec.appArmor $ec.glycinSandbox }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
