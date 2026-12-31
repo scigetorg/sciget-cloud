@@ -229,26 +229,37 @@ def validate_orcid_token_response(
     return orcid_id, id_token_claims
 
 
+_BLOCKED_ORCID_CONFIG_SECTIONS = frozenset(
+    {
+        "OAuthenticator",
+        "GenericOAuthenticator",
+        "GitHubOAuthenticator",
+        "CILogonOAuthenticator",
+    }
+)
+
+
 def _isolated_provider_config(config, section_name):
     """Return a config containing only Authenticator and the target section.
 
-    Prevents shared OAuthenticator, AAF (GenericOAuthenticator), or GitHub
-    (GitHubOAuthenticator) credentials, TLS flags, and URLs from leaking into
-    ORCIDOAuthenticator.
+    Strips shared OAuthenticator and sibling provider sections (Generic, GitHub,
+    CILogon) so credentials, TLS flags, and URLs can never leak into
+    ORCIDOAuthenticator — whether installed via dual_auth.install() or
+    instantiated directly.
     """
     if not config:
         return config
     if _TraitletsConfig is not None and isinstance(config, _TraitletsConfig):
         isolated = _TraitletsConfig()
         for key in ("Authenticator", section_name):
-            if key in config:
+            if key in config and key not in _BLOCKED_ORCID_CONFIG_SECTIONS:
                 isolated[key] = config[key]
         return isolated
     if isinstance(config, dict):
         return {
             key: config[key]
             for key in ("Authenticator", section_name)
-            if key in config
+            if key in config and key not in _BLOCKED_ORCID_CONFIG_SECTIONS
         }
     return config
 
@@ -357,6 +368,17 @@ class ORCIDOAuthenticator(_BaseOAuthenticator):
             raise ValueError(
                 "ORCID OAuth requires TLS certificate verification (validate_server_cert=True)"
             )
+        if "config" in kwargs and kwargs["config"] is not None:
+            kwargs["config"] = _isolated_provider_config(
+                kwargs["config"], "ORCIDOAuthenticator"
+            )
+        elif (
+            kwargs.get("parent") is not None
+            and getattr(kwargs["parent"], "config", None) is not None
+        ):
+            kwargs["config"] = _isolated_provider_config(
+                kwargs["parent"].config, "ORCIDOAuthenticator"
+            )
         super().__init__(**kwargs)
         # ORCID /oauth/token expects client_id/client_secret in POST form body.
         self.basic_auth = False
@@ -377,6 +399,11 @@ class ORCIDOAuthenticator(_BaseOAuthenticator):
             self.expected_issuer = ""
         if not hasattr(self, "approval_runtime"):
             self.approval_runtime = None
+
+    def update_config(self, config):
+        return super().update_config(
+            _isolated_provider_config(config, "ORCIDOAuthenticator")
+        )
 
     async def httpfetch(self, *args, **kwargs):
         if kwargs.get("validate_cert") is False:
@@ -583,6 +610,14 @@ class ORCIDOAuthenticator(_BaseOAuthenticator):
 
 
 def install(c, *, aaf_enabled=True, orcid_enabled=False):
+    if not isinstance(aaf_enabled, bool):
+        raise RuntimeError(
+            f"aaf_enabled must be a boolean (got {type(aaf_enabled).__name__})"
+        )
+    if not isinstance(orcid_enabled, bool):
+        raise RuntimeError(
+            f"orcid_enabled must be a boolean (got {type(orcid_enabled).__name__})"
+        )
     if not aaf_enabled and not orcid_enabled:
         return
 

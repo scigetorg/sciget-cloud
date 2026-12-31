@@ -398,22 +398,54 @@ class OrcidDualAuthTest(unittest.TestCase):
                 with_approval=False,
             )
 
-        # Also verify the values.yaml extraConfig.user-approval snippet fails closed.
+        # Also verify the values.yaml extraConfig.user-approval snippet fails closed
+        # both when userApproval is disabled AND when string booleans like "false" are passed.
         values = yaml.safe_load((CHART_DIR / "values.yaml").read_text(encoding="utf-8"))
         snippet = values["jupyterhub"]["hub"]["extraConfig"]["user-approval"]
-        fake_c = types.SimpleNamespace(
-            JupyterHub=types.SimpleNamespace(authenticator_class="github"),
-            Authenticator=types.SimpleNamespace(allow_all=True),
-        )
-        cfg_map = {
-            "custom.userApproval": {"enabled": False},
-            "custom.orcidOAuth": {"enabled": True},
-        }
-        with mock.patch.object(sys, "path", [str(FILES_DIR)] + list(sys.path)):
-            with self.assertRaisesRegex(RuntimeError, "custom.userApproval.enabled=true"):
-                exec(
-                    compile(snippet, "extraConfig.user-approval", "exec"),
-                    {"c": fake_c, "get_config": lambda k, d=None: cfg_map.get(k, d)},
+        for bad_cfg, expected_err in (
+            (
+                {
+                    "custom.userApproval": {"enabled": False},
+                    "custom.orcidOAuth": {"enabled": True},
+                },
+                "custom.userApproval.enabled=true",
+            ),
+            (
+                {
+                    "custom.userApproval": {"enabled": "false"},
+                    "custom.orcidOAuth": {"enabled": False},
+                },
+                "must be a boolean",
+            ),
+            (
+                {
+                    "custom.userApproval": {"enabled": True},
+                    "custom.orcidOAuth": {"enabled": "false"},
+                },
+                "must be a boolean",
+            ),
+        ):
+            fake_c = types.SimpleNamespace(
+                JupyterHub=types.SimpleNamespace(authenticator_class="github"),
+                Authenticator=types.SimpleNamespace(allow_all=True),
+            )
+            with mock.patch.object(sys, "path", [str(FILES_DIR)] + list(sys.path)):
+                with self.assertRaisesRegex(RuntimeError, expected_err):
+                    exec(
+                        compile(snippet, "extraConfig.user-approval", "exec"),
+                        {"c": fake_c, "get_config": lambda k, d=None, m=bad_cfg: m.get(k, d)},
+                    )
+
+        # dual_auth.install itself also rejects string booleans.
+        mod, _ = _load_dual_auth_module_and_auth(aaf_enabled=True, orcid_enabled=False)
+        for bad_kw in ({"orcid_enabled": "false"}, {"aaf_enabled": "false"}):
+            with self.assertRaisesRegex(RuntimeError, "must be a boolean"):
+                mod.install(
+                    types.SimpleNamespace(
+                        JupyterHub=types.SimpleNamespace(authenticator_class="github"),
+                        Authenticator=types.SimpleNamespace(),
+                    ),
+                    **bad_kw,
                 )
 
     def test_orcid_button_and_routes_omitted_by_default_fail_closed(self):
@@ -570,6 +602,49 @@ class OrcidDualAuthTest(unittest.TestCase):
         tls_auth.orcid.http_request_kwargs = {}
         with self.assertRaisesRegex(ValueError, "validate_cert=False"):
             asyncio.run(tls_auth.orcid.httpfetch("https://orcid.org/oauth/token", validate_cert=False))
+
+    def test_direct_orcid_authenticator_instantiation_isolates_shared_oauth_config(self):
+        # P2: Constructing ORCIDOAuthenticator(config=c) directly outside install()
+        # must strip OAuthenticator and sibling provider sections so shared secrets
+        # and validate_server_cert=False never leak.
+        mod, _ = _load_dual_auth_module_and_auth(aaf_enabled=True, orcid_enabled=False)
+        if HAS_HUB_DEPS:
+            c = _TraitletsConfig()
+            c.OAuthenticator.client_id = "shared-oauth-id"
+            c.OAuthenticator.client_secret = "shared-secret"
+            c.OAuthenticator.validate_server_cert = False
+            c.GenericOAuthenticator.client_secret = "aaf-secret"
+            c.GitHubOAuthenticator.client_secret = "gh-secret"
+            c.CILogonOAuthenticator.client_secret = "ci-secret"
+            c.ORCIDOAuthenticator.client_id = "APP-ORCID-DIRECT"
+            direct = mod.ORCIDOAuthenticator(config=c)
+            self.assertEqual(direct.client_id, "APP-ORCID-DIRECT")
+            self.assertEqual(direct.client_secret, "")
+            self.assertIs(direct.validate_server_cert, True)
+
+            # update_config() must also strip OAuthenticator/sibling sections.
+            c2 = _TraitletsConfig()
+            c2.OAuthenticator.client_secret = "late-shared-secret"
+            c2.OAuthenticator.validate_server_cert = False
+            direct.update_config(c2)
+            self.assertEqual(direct.client_secret, "")
+            self.assertIs(direct.validate_server_cert, True)
+        else:
+            raw_cfg = {
+                "OAuthenticator": {
+                    "client_id": "shared-oauth-id",
+                    "client_secret": "shared-secret",
+                    "validate_server_cert": False,
+                },
+                "GenericOAuthenticator": {"client_secret": "aaf-secret"},
+                "GitHubOAuthenticator": {"client_secret": "gh-secret"},
+                "CILogonOAuthenticator": {"client_secret": "ci-secret"},
+                "ORCIDOAuthenticator": {"client_id": "APP-ORCID-DIRECT"},
+            }
+            direct = mod.ORCIDOAuthenticator(config=raw_cfg)
+            self.assertEqual(direct.client_id, "APP-ORCID-DIRECT")
+            self.assertEqual(getattr(direct, "client_secret", ""), "")
+            self.assertIs(direct.validate_server_cert, True)
 
     def test_orcid_id_checksum_ascii_and_token_response_validation(self):
         mod, auth = _load_dual_auth_module_and_auth(

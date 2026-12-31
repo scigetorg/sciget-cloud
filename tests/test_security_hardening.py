@@ -1149,27 +1149,77 @@ class SecurityHardeningTests(unittest.TestCase):
             enabled_checksum,
         )
 
-        # P1-1: charts/jupyter itself also fails closed when orcidOAuth.enabled=true without userApproval.enabled=true.
-        jup_no_approval = subprocess.run(
+        # P1-1: charts/jupyter itself fails closed unless the Hub's EFFECTIVE
+        # jupyterhub.custom.userApproval.enabled is strict boolean true.
+        for bad_jup_args, expected_msg in (
+            (["--set", "jupyterhub.custom.orcidOAuth.enabled=true"], "userApproval.enabled=true"),
+            (
+                # Top-level userApproval.enabled=true alone does NOT enable Hub approval.
+                [
+                    "--set", "userApproval.enabled=true",
+                    "--set", "jupyterhub.custom.orcidOAuth.enabled=true",
+                ],
+                "jupyterhub.custom.userApproval.enabled=true",
+            ),
+            (
+                [
+                    "--set", "userApproval.enabled=true",
+                    "--set", "jupyterhub.custom.userApproval.enabled=false",
+                    "--set", "jupyterhub.custom.orcidOAuth.enabled=true",
+                ],
+                "jupyterhub.custom.userApproval.enabled=true",
+            ),
+            (
+                ["--set-string", "userApproval.enabled=false"],
+                "userApproval.enabled must be a boolean",
+            ),
+            (
+                ["--set-string", "jupyterhub.custom.userApproval.enabled=false"],
+                "jupyterhub.custom.userApproval.enabled must be a boolean",
+            ),
+            (
+                ["--set-string", "jupyterhub.custom.orcidOAuth.enabled=false"],
+                "jupyterhub.custom.orcidOAuth.enabled must be a boolean",
+            ),
+        ):
+            jup_res = subprocess.run(
+                ["helm", "template", "jupyter", str(ROOT / "charts/jupyter"), *bad_jup_args],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(jup_res.returncode, 0, f"Expected failure for charts/jupyter {bad_jup_args}")
+            self.assertIn(expected_msg, jup_res.stderr)
+
+        # charts/jupyter succeeds when BOTH effective Hub flags are strict boolean true.
+        jup_ok = subprocess.run(
             [
                 "helm", "template", "jupyter", str(ROOT / "charts/jupyter"),
+                "--set", "jupyterhub.custom.userApproval.enabled=true",
                 "--set", "jupyterhub.custom.orcidOAuth.enabled=true",
             ],
             capture_output=True,
             text=True,
             check=False,
         )
-        self.assertNotEqual(jup_no_approval.returncode, 0)
-        self.assertIn("userApproval.enabled=true", jup_no_approval.stderr)
+        self.assertEqual(jup_ok.returncode, 0, jup_ok.stderr)
 
         # Fail-closed validation guards in charts/apps:
-        # - P1-1: ORCID enabled without userApproval.enabled=true
+        # - P1-1: ORCID enabled without strict-boolean userApproval.enabled=true
         # - P1-3: Nested secret maps in scalar fields (enabled or disabled)
         # - P3-9: Invalid ISO 7064 MOD 11-2 checksums and Unicode digits in orcidAdmins
         for bad_args in (
             [  # P1-1: missing userApproval.enabled=true
                 "--set", "ORCIDOAuth.enabled=true",
                 "--set", "ORCIDOAuth.client_id=APP-1",
+            ],
+            [  # P1-1: string "false" must be rejected, never treated as truthy
+                "--set-string", "userApproval.enabled=false",
+                "--set", "ORCIDOAuth.enabled=true",
+                "--set", "ORCIDOAuth.client_id=APP-1",
+            ],
+            [  # P1-1: string "false" for ORCIDOAuth.enabled rejected
+                "--set-string", "ORCIDOAuth.enabled=false",
             ],
             [  # missing client_id
                 "--set", "userApproval.enabled=true",

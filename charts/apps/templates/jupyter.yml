@@ -126,6 +126,16 @@
 {{- $hubConfig := dict -}}
 {{- $ga4MeasurementId := "" -}}
 {{- $approval := default (dict) .userApproval -}}
+{{- if not (kindIs "map" $approval) -}}
+{{- fail "userApproval must be a map" -}}
+{{- end -}}
+{{- $approvalEnabled := false -}}
+{{- if hasKey $approval "enabled" -}}
+{{- if not (kindIs "bool" (get $approval "enabled")) -}}
+{{- fail "userApproval.enabled must be a boolean" -}}
+{{- end -}}
+{{- $approvalEnabled = get $approval "enabled" -}}
+{{- end -}}
 {{- $approvalAdminEmail := default .email (get $approval "adminEmail") -}}
 {{- $orcidOAuthRaw := default (dict) .ORCIDOAuth -}}
 {{- if not (kindIs "map" $orcidOAuthRaw) -}}
@@ -175,7 +185,7 @@
 {{- $_ := set $orcidChecksumCfg "enabled" $orcidEnabled -}}
 {{- end -}}
 {{- if $orcidEnabled -}}
-{{- if not (default false (get $approval "enabled")) -}}
+{{- if not $approvalEnabled -}}
 {{- fail "ORCIDOAuth.enabled=true requires userApproval.enabled=true (ORCID accounts require mandatory administrator approval)" -}}
 {{- end -}}
 {{- if not (get $orcidPublicCfg "client_id") -}}

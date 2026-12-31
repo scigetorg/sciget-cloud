@@ -207,10 +207,10 @@ jupyterhub:
     profileAccess: {}
     # Kept in sync with sha256(files/dual_auth.py)[:12] (verified by unit
     # tests) so edits to dual_auth.py update the Hub Secret and roll the Hub.
-    dualAuthModuleSha256: "6b5859295a9f"
+    dualAuthModuleSha256: "7520e56bfac1"
     # Kept in sync with sha256(files/user_approval.py)[:12] (verified by unit
     # tests) so edits to user_approval.py update the Hub Secret and roll the Hub.
-    userApprovalModuleSha256: "5b7ab7ab900b"
+    userApprovalModuleSha256: "18f264fcf2dc"
     # Kept in sync with sha256 of files/branding.py + files/branding/* (verified
     # by unit tests) so branding edits update the Hub Secret and roll the Hub.
     brandingAssetsSha256: "8368d76776aa"
@@ -1264,11 +1264,26 @@ jupyterhub:
             sys.path.insert(0, "/opt/neurocloud")
         from user_approval import install as _install_user_approval
 
-        _approval_runtime = _install_user_approval(c, get_config)
+        def _strict_bool_flag(cfg, key, label):
+            if key not in cfg or cfg[key] is None:
+                return False
+            val = cfg[key]
+            if not isinstance(val, bool):
+                raise RuntimeError(
+                    f"{label} must be a boolean (got {type(val).__name__}: {val!r})"
+                )
+            return val
+
         _approval_cfg = get_config("custom.userApproval", {}) or {}
         _orcid_cfg = get_config("custom.orcidOAuth", {}) or {}
-        _aaf_enabled = bool(_approval_cfg.get("aafLoginEnabled", False))
-        _orcid_enabled = bool(_orcid_cfg.get("enabled", False))
+        _strict_bool_flag(_approval_cfg, "enabled", "custom.userApproval.enabled")
+        _aaf_enabled = _strict_bool_flag(
+            _approval_cfg, "aafLoginEnabled", "custom.userApproval.aafLoginEnabled"
+        )
+        _orcid_enabled = _strict_bool_flag(
+            _orcid_cfg, "enabled", "custom.orcidOAuth.enabled"
+        )
+        _approval_runtime = _install_user_approval(c, get_config)
         if _orcid_enabled and _approval_runtime is None:
             raise RuntimeError(
                 "custom.orcidOAuth.enabled=true requires custom.userApproval.enabled=true"

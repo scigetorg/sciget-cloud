@@ -326,8 +326,8 @@ def test_grandfather_excludes_reserved_orcid_usernames_case_insensitively(store)
     assert rec["provider"] == "orcid"
 
 
-def test_legacy_origin_main_sqlite_migration_preserves_github_and_generic_oauth(tmp_path):
-    """Exact origin/main schema with GitHub + generic OAuth + grandfathered rows."""
+def test_legacy_origin_main_sqlite_migration_authoritative_provider_and_orcid_demotion(tmp_path):
+    """Exact origin/main schema testing authoritative legacy attribution & orcid_* demotion."""
     db_path = tmp_path / "legacy-approval.sqlite3"
     conn = sqlite3.connect(db_path)
     conn.executescript(
@@ -381,7 +381,9 @@ def test_legacy_origin_main_sqlite_migration_preserves_github_and_generic_oauth(
             (2, '1002', 'legacy-banned', 'banned', 'admin', 3),
             (3, NULL, 'legacy-grandfathered', 'approved', 'rollout-migration', 0),
             (4, 'oidc-sub-42', 'oauth.researcher@uni.example.org', 'approved', 'admin', 1),
-            (5, '5555', 'oauth-numeric-sub', 'approved', 'admin', 1);
+            (5, '5555', 'oauth-numeric-sub', 'approved', 'admin', 1),
+            (6, NULL, 'orcid_0000-0002-1825-0097', 'approved', 'rollout-migration', 0),
+            (7, '7777', 'orcid-hyphen-github', 'approved', 'admin', 1);
         INSERT INTO approval_meta (key, value)
         VALUES ('existing-users-grandfathered', '2026-01-01T00:00:00+00:00');
         INSERT INTO approval_audit (user_id, username, action, actor, created_at, details_json)
@@ -391,33 +393,66 @@ def test_legacy_origin_main_sqlite_migration_preserves_github_and_generic_oauth(
     conn.commit()
     conn.close()
 
-    migrated = approval.ApprovalStore(db_path)
-    migrated.initialize()
-    # Second initialize() must be completely idempotent.
-    migrated.initialize()
+    # Default store with no authoritative legacy_provider fails closed on ambiguous legacy claims.
+    ambiguous_store = approval.ApprovalStore(db_path)
+    ambiguous_store.initialize()
+    ambiguous_store.initialize()  # Idempotent.
 
-    approved = migrated.get_by_username("legacy-approved")
-    assert approved["id"] == 1
-    assert approved["provider"] == "legacy"
-    assert approved["provider_user_id"] == "1001"
-    assert approved["github_id"] == "1001"
-    assert approved["status"] == "approved"
-    assert approved["revision"] == 2
+    # P1: Pre-existing grandfathered orcid_* row is demoted to 'pending' with audit record,
+    # while non-orcid hyphenated GitHub row 'orcid-hyphen-github' stays 'approved'.
+    demoted_orcid = ambiguous_store.get_by_username("orcid_0000-0002-1825-0097")
+    assert demoted_orcid["id"] == 6
+    assert demoted_orcid["status"] == "pending"
+    assert demoted_orcid["decided_by"] is None
+    assert demoted_orcid["revision"] == 1
+    assert ambiguous_store.get_by_username("orcid-hyphen-github")["status"] == "approved"
 
-    banned = migrated.get_by_username("legacy-banned")
-    assert banned["id"] == 2
-    assert banned["provider"] == "legacy"
-    assert banned["provider_user_id"] == "1002"
-    assert banned["status"] == "banned"
+    with sqlite3.connect(db_path) as check_conn:
+        audit_rows = check_conn.execute(
+            "SELECT user_id, username, action FROM approval_audit"
+        ).fetchall()
+    assert (2, "legacy-banned", "ban") in audit_rows
+    assert audit_rows.count((6, "orcid_0000-0002-1825-0097", "orcid-grandfather-demoted")) == 1
 
-    grandfathered = migrated.get_by_username("legacy-grandfathered")
-    assert grandfathered["id"] == 3
-    assert grandfathered["provider"] is None
-    assert grandfathered["provider_user_id"] is None
-    assert grandfathered["status"] == "approved"
+    # When that ORCID user logs in, identity attaches while status stays 'pending' (NOT approved).
+    attached_orcid = ambiguous_store.record_identity(
+        "0000-0002-1825-0097", "orcid_0000-0002-1825-0097", provider="orcid"
+    )
+    assert attached_orcid["id"] == 6
+    assert attached_orcid["provider"] == "orcid"
+    assert attached_orcid["provider_user_id"] == "0000-0002-1825-0097"
+    assert attached_orcid["status"] == "pending"
 
-    # Legacy generic OAuth user cleanly upgrades to provider='oauth' on next login.
-    oauth_upgraded = migrated.record_identity(
+    # Once genuinely admin-approved as provider='orcid', re-running migration preserves 'approved'.
+    ambiguous_store.decide(attached_orcid["id"], attached_orcid["revision"], "approve", "admin")
+    ambiguous_store.initialize()
+    assert ambiguous_store.status("orcid_0000-0002-1825-0097") == "approved"
+
+    # P1: With no authoritative legacy_provider, BOTH github and oauth fail closed on legacy rows.
+    with pytest.raises(approval.ApprovalError, match="cannot be claimed"):
+        ambiguous_store.record_identity("1001", "legacy-approved", provider="github")
+    with pytest.raises(approval.ApprovalError, match="cannot be claimed"):
+        ambiguous_store.record_identity(
+            "oidc-sub-42", "oauth.researcher@uni.example.org", provider="oauth"
+        )
+
+    # P1 (a): With legacy_provider="github", GitHub upgrades cleanly while oauth is rejected.
+    gh_store = approval.ApprovalStore(db_path, legacy_provider="github")
+    with pytest.raises(approval.ApprovalError, match="cannot be claimed"):
+        gh_store.record_identity("1001", "legacy-approved", provider="oauth")
+    gh_upgraded = gh_store.record_identity("1001", "legacy-renamed", provider="github")
+    assert gh_upgraded["id"] == 1
+    assert gh_upgraded["provider"] == "github"
+    assert gh_upgraded["provider_user_id"] == "1001"
+    assert gh_upgraded["github_id"] == "1001"
+    assert gh_upgraded["username"] == "legacy-renamed"
+    assert gh_upgraded["status"] == "approved"
+
+    # P1 (b): With legacy_provider="oauth", generic oauth upgrades cleanly while github is rejected.
+    oauth_store = approval.ApprovalStore(db_path, legacy_provider="oauth")
+    with pytest.raises(approval.ApprovalError, match="cannot be claimed"):
+        oauth_store.record_identity("5555", "oauth-numeric-sub", provider="github")
+    oauth_upgraded = oauth_store.record_identity(
         "oidc-sub-42", "oauth.researcher@uni.example.org", provider="oauth"
     )
     assert oauth_upgraded["id"] == 4
@@ -426,55 +461,39 @@ def test_legacy_origin_main_sqlite_migration_preserves_github_and_generic_oauth(
     assert oauth_upgraded["github_id"] is None
     assert oauth_upgraded["status"] == "approved"
 
-    # A different username cannot claim another user's legacy generic OAuth row.
-    with pytest.raises(approval.ApprovalError, match="different external account"):
-        migrated.record_identity("wrong-sub", "oauth-numeric-sub", provider="oauth")
-
-    # Matching legacy generic OAuth user with numeric sub upgrades cleanly too.
-    oauth_num = migrated.record_identity("5555", "oauth-numeric-sub", provider="oauth")
+    oauth_num = oauth_store.record_identity("5555", "oauth-numeric-sub", provider="oauth")
     assert oauth_num["id"] == 5
     assert oauth_num["provider"] == "oauth"
     assert oauth_num["status"] == "approved"
 
-    # Legacy GitHub user cleanly upgrades to provider='github' (including after handle rename).
-    gh_upgraded = migrated.record_identity("1001", "legacy-renamed", provider="github")
-    assert gh_upgraded["id"] == 1
-    assert gh_upgraded["provider"] == "github"
-    assert gh_upgraded["provider_user_id"] == "1001"
-    assert gh_upgraded["github_id"] == "1001"
-    assert gh_upgraded["username"] == "legacy-renamed"
-    assert gh_upgraded["status"] == "approved"
+    # P1 (d): ORCID can NEVER be set as legacy_provider and can NEVER claim a legacy row.
+    with pytest.raises(ValueError, match="legacy_provider"):
+        approval.ApprovalStore(db_path, legacy_provider="orcid")
+    with sqlite3.connect(db_path) as raw_conn:
+        raw_conn.execute(
+            "INSERT INTO approval_users (provider, provider_user_id, github_id, username, status) "
+            "VALUES ('legacy', '0000-0002-1694-233X', '0000-0002-1694-233X', 'legacy-orcid-id-collision', 'approved')"
+        )
+        raw_conn.commit()
+    with pytest.raises(approval.ApprovalError, match="cannot be claimed"):
+        gh_store.record_identity(
+            "0000-0002-1694-233X", "orcid_0000-0002-1694-233x", provider="orcid"
+        )
 
     # Grandfathering marker preserved so rollout migration does not re-run.
-    assert migrated.grandfather(["brand-new-user"]) == 0
-    assert migrated.status("brand-new-user") == "unapproved"
+    assert gh_store.grandfather(["brand-new-user"]) == 0
+    assert gh_store.status("brand-new-user") == "unapproved"
 
-    # Legacy audit logs preserved.
-    with sqlite3.connect(db_path) as check_conn:
-        audit_rows = check_conn.execute(
-            "SELECT user_id, username, action FROM approval_audit"
-        ).fetchall()
-    assert (2, "legacy-banned", "ban") in audit_rows
-
-    # Grandfathered user can later attach GitHub identity without losing approval.
-    attached = migrated.record_identity("1003", "legacy-grandfathered", provider="github")
+    # Grandfathered non-orcid user can later attach GitHub identity without losing approval.
+    attached = gh_store.record_identity("1003", "legacy-grandfathered", provider="github")
     assert attached["id"] == 3
     assert attached["provider"] == "github"
     assert attached["provider_user_id"] == "1003"
     assert attached["status"] == "approved"
 
-    # Migrated DB accepts valid checksummed ORCID identities alongside legacy rows.
-    orcid_rec = migrated.record_identity(
-        "0000-0002-1694-233X", "orcid_0000-0002-1694-233x", provider="orcid"
-    )
-    assert orcid_rec["provider"] == "orcid"
-    assert orcid_rec["provider_user_id"] == "0000-0002-1694-233X"
-    assert orcid_rec["github_id"] is None
-    assert orcid_rec["status"] == "unapproved"
 
-
-def test_migration_normalizes_duplicate_empty_provider_user_ids_before_indexing(tmp_path):
-    db_path = tmp_path / "partial-migration.sqlite3"
+def test_migration_normalizes_duplicate_unicode_whitespace_provider_user_ids(tmp_path):
+    db_path = tmp_path / "partial-migration-unicode.sqlite3"
     conn = sqlite3.connect(db_path)
     conn.executescript(
         """
@@ -520,12 +539,21 @@ def test_migration_normalizes_duplicate_empty_provider_user_ids_before_indexing(
             created_at TEXT NOT NULL,
             details_json TEXT
         );
-        INSERT INTO approval_users (provider, provider_user_id, github_id, username, status)
-        VALUES
-            ('github', '', NULL, 'empty-user-1', 'approved'),
-            ('github', '   ', NULL, 'empty-user-2', 'approved'),
-            ('', '', '7777', 'legacy-with-empty-cols', 'approved');
         """
+    )
+    # Insert duplicate ASCII and Unicode whitespace values (\t, \n, \u00a0) that SQLite TRIM() ignores.
+    conn.executemany(
+        "INSERT INTO approval_users (provider, provider_user_id, github_id, username, status) VALUES (?, ?, ?, ?, ?)",
+        [
+            ("github", "", None, "empty-user-1", "approved"),
+            ("github", "\t", None, "tab-user-1", "approved"),
+            ("github", "\t", None, "tab-user-2", "approved"),
+            ("github", "\n", None, "nl-user-1", "approved"),
+            ("github", "\n", None, "nl-user-2", "approved"),
+            ("github", "\u00a0", None, "nbsp-user-1", "approved"),
+            ("github", "\u00a0", None, "nbsp-user-2", "approved"),
+            ("\u00a0\t", "\n\u00a0", "7777", "legacy-with-unicode-ws", "approved"),
+        ],
     )
     conn.commit()
     conn.close()
@@ -534,12 +562,26 @@ def test_migration_normalizes_duplicate_empty_provider_user_ids_before_indexing(
     store.initialize()
     store.initialize()
 
-    u1 = store.get_by_username("empty-user-1")
-    u2 = store.get_by_username("empty-user-2")
-    u3 = store.get_by_username("legacy-with-empty-cols")
-    assert u1["provider"] is None and u1["provider_user_id"] is None
-    assert u2["provider"] is None and u2["provider_user_id"] is None
-    assert u3["provider"] == "legacy" and u3["provider_user_id"] == "7777"
+    for uname in (
+        "empty-user-1",
+        "tab-user-1",
+        "tab-user-2",
+        "nl-user-1",
+        "nl-user-2",
+        "nbsp-user-1",
+        "nbsp-user-2",
+    ):
+        rec = store.get_by_username(uname)
+        assert rec["provider"] is None
+        assert rec["provider_user_id"] is None
+
+    legacy_rec = store.get_by_username("legacy-with-unicode-ws")
+    assert legacy_rec["provider"] == "legacy"
+    assert legacy_rec["provider_user_id"] == "7777"
+
+    # Writes also reject Unicode whitespace-only provider_user_id values.
+    with pytest.raises(approval.ApprovalError, match="stable account identifier"):
+        store.record_identity("\u00a0\t\n", "ws-writer", provider="github")
 
 
 def test_orcid_identity_approval_lifecycle_and_namespace_enforcement(store):
@@ -766,3 +808,25 @@ def test_orcid_spawn_and_oauth_gates_enforce_mandatory_approval(tmp_path, monkey
         with pytest.raises(_StubHTTPError) as banned_oauth:
             _StubOAuthAuthorizeHandler.post(types.SimpleNamespace(current_user=orcid_user))
         assert banned_oauth.value.status_code == 403
+
+
+def test_install_rejects_non_boolean_enabled_flags():
+    c = types.SimpleNamespace(
+        JupyterHub=types.SimpleNamespace(authenticator_class="github"),
+        Authenticator=types.SimpleNamespace(),
+        Spawner=types.SimpleNamespace(),
+    )
+    for bad_cfg in (
+        {"custom.userApproval": {"enabled": "false"}},
+        {"custom.userApproval": {"enabled": "true"}},
+        {"custom.userApproval": {"enabled": 1}},
+        {
+            "custom.userApproval": {"enabled": True},
+            "custom.orcidOAuth": {"enabled": "false"},
+        },
+        {
+            "custom.userApproval": {"enabled": True, "aafLoginEnabled": "false"},
+        },
+    ):
+        with pytest.raises(RuntimeError, match="must be a boolean"):
+            approval.install(c, lambda k, d=None, m=bad_cfg: m.get(k, d))

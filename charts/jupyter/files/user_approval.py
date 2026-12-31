@@ -31,8 +31,30 @@ from urllib.parse import quote, urlencode
 VALID_STATUSES = {"unapproved", "pending", "approved", "rejected", "banned"}
 VALID_ACTIONS = {"approve", "reject", "ban", "unban"}
 VALID_PROVIDERS = {"github", "orcid", "oauth"}
+LEGACY_CLAIMABLE_PROVIDERS = {"github", "oauth"}
 LEGACY_PROVIDER = "legacy"
 ORCID_ID_RE = re.compile(r"^[0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9X]$", re.ASCII)
+
+
+def _normalize_optional_text(value):
+    """Strip Unicode whitespace and collapse empty/blank strings to None."""
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    return cleaned or None
+
+
+def _strict_bool(mapping, key, default=False, *, label=None):
+    """Read a boolean config flag without truthy string coercion."""
+    if key not in mapping or mapping[key] is None:
+        return default
+    value = mapping[key]
+    if not isinstance(value, bool):
+        name = label or key
+        raise RuntimeError(
+            f"{name} must be a boolean (got {type(value).__name__}: {value!r})"
+        )
+    return value
 
 
 def _orcid_check_digit(digits_15):
@@ -112,9 +134,18 @@ class DecisionAlreadyApplied(ApprovalError):
 class ApprovalStore:
     """Small SQLite store with transactional decisions and audit history."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, legacy_provider=None):
         self.path = str(path)
         self._lock = threading.RLock()
+        if legacy_provider is None or str(legacy_provider).strip() == "":
+            self.legacy_provider = None
+        else:
+            normalized_legacy = str(legacy_provider).strip().lower()
+            if normalized_legacy not in LEGACY_CLAIMABLE_PROVIDERS:
+                raise ValueError(
+                    f"legacy_provider must be one of {sorted(LEGACY_CLAIMABLE_PROVIDERS)} or None"
+                )
+            self.legacy_provider = normalized_legacy
 
     def _connect(self):
         conn = sqlite3.connect(self.path, timeout=10)
@@ -186,12 +217,15 @@ class ApprovalStore:
     def _migrate_provider_identity_schema(conn):
         """Idempotently migrate legacy github_id-only databases to provider-aware keys.
 
-        Legacy rows with a populated github_id may belong to either GitHub or a
-        generic OAuth provider (pre-provider-column schema stored both in
-        github_id). They are migrated with provider='legacy' so neither GitHub
-        nor generic OAuth users are falsely pinned to the wrong provider, and
-        automatically upgrade to 'github' or 'oauth' on their next matching
-        login (ORCID can never claim a legacy row).
+        1. Normalizes Unicode whitespace (including tabs, newlines, NBSP) to NULL
+           in Python before creating the partial unique index so partially
+           migrated databases cannot fail with sqlite3.IntegrityError.
+        2. Marks unattributed legacy github_id rows with provider='legacy' so
+           only the explicitly configured authoritative legacy_provider can claim
+           them on next login (ORCID can never claim a legacy row).
+        3. Demotes any previously grandfathered or non-ORCID-approved reserved
+           orcid_* row from status='approved' to status='pending' with an audit
+           record so explicit administrator review is required before ORCID sign-in.
         """
 
         columns = {
@@ -203,47 +237,69 @@ class ApprovalStore:
         if "provider_user_id" not in columns:
             conn.execute("ALTER TABLE approval_users ADD COLUMN provider_user_id TEXT")
 
-        # Normalize empty/whitespace identity fields to NULL before indexing so
-        # partially migrated databases cannot fail on duplicate empty strings.
-        conn.execute(
-            """
-            UPDATE approval_users
-            SET provider = NULL
-            WHERE provider IS NOT NULL AND TRIM(provider) = ''
-            """
-        )
-        conn.execute(
-            """
-            UPDATE approval_users
-            SET provider_user_id = NULL
-            WHERE provider_user_id IS NOT NULL AND TRIM(provider_user_id) = ''
-            """
-        )
-        conn.execute(
-            """
-            UPDATE approval_users
-            SET github_id = NULL
-            WHERE github_id IS NOT NULL AND TRIM(github_id) = ''
-            """
-        )
-        conn.execute(
-            """
-            UPDATE approval_users
-            SET provider = NULL
-            WHERE provider_user_id IS NULL AND github_id IS NULL
-            """
-        )
-        conn.execute(
-            """
-            UPDATE approval_users
-            SET provider = COALESCE(provider, ?),
-                provider_user_id = TRIM(github_id)
-            WHERE github_id IS NOT NULL
-              AND TRIM(github_id) != ''
-              AND (provider IS NULL OR provider_user_id IS NULL)
-            """,
-            (LEGACY_PROVIDER,),
-        )
+        rows = conn.execute(
+            "SELECT id, provider, provider_user_id, github_id FROM approval_users"
+        ).fetchall()
+        for row in rows:
+            prov = _normalize_optional_text(row["provider"])
+            if prov is not None:
+                prov = prov.lower()
+            pid = _normalize_optional_text(row["provider_user_id"])
+            gid = _normalize_optional_text(row["github_id"])
+            if pid is None and gid is None:
+                prov = None
+            elif gid is not None and (prov is None or pid is None):
+                prov = prov or LEGACY_PROVIDER
+                pid = gid
+            if (
+                prov != row["provider"]
+                or pid != row["provider_user_id"]
+                or gid != row["github_id"]
+            ):
+                conn.execute(
+                    "UPDATE approval_users SET provider = ?, provider_user_id = ?, github_id = ? WHERE id = ?",
+                    (prov, pid, gid, row["id"]),
+                )
+
+        # Demote any previously grandfathered / unverified reserved orcid_* rows
+        # so they cannot bypass explicit admin review once ORCID login is enabled.
+        orcid_rows = conn.execute(
+            "SELECT id, username, provider, provider_user_id, github_id, status, decided_by, revision "
+            "FROM approval_users "
+            "WHERE LOWER(username) LIKE 'orcid\\_%' ESCAPE '\\' AND status = 'approved'"
+        ).fetchall()
+        for row in orcid_rows:
+            prov = (_normalize_optional_text(row["provider"]) or "").lower()
+            pid = _normalize_optional_text(row["provider_user_id"]) or ""
+            norm_user = normalize_username(row["username"])
+            decided_by = (_normalize_optional_text(row["decided_by"]) or "").lower()
+            genuinely_approved_orcid = (
+                prov == "orcid"
+                and is_valid_orcid_id(pid)
+                and norm_user == f"orcid_{pid.lower()}"
+                and decided_by != "rollout-migration"
+            )
+            if not genuinely_approved_orcid:
+                new_revision = int(row["revision"] or 0) + 1
+                conn.execute(
+                    "UPDATE approval_users SET status = 'pending', decided_at = NULL, "
+                    "decided_by = NULL, revision = ? WHERE id = ?",
+                    (new_revision, row["id"]),
+                )
+                ApprovalStore._audit(
+                    conn,
+                    row["id"],
+                    norm_user,
+                    "orcid-grandfather-demoted",
+                    "schema-migration",
+                    {
+                        "from": "approved",
+                        "to": "pending",
+                        "previous_decided_by": row["decided_by"],
+                        "reason": "Legacy grandfathered orcid_* accounts require explicit administrator review before ORCID sign-in.",
+                    },
+                )
+
         conn.execute(
             """
             CREATE UNIQUE INDEX IF NOT EXISTS approval_users_provider_identity_idx
@@ -319,16 +375,28 @@ class ApprovalStore:
             )
             return inserted
 
-    def record_identity(self, provider_user_id, username, provider="github"):
+    def record_identity(
+        self, provider_user_id, username, provider="github", *, legacy_provider=None
+    ):
         """Attach the stable provider account id and track renamed logins."""
 
-        provider = (provider or "github").strip().lower()
-        if provider not in VALID_PROVIDERS:
+        normalized_provider = (_normalize_optional_text(provider) or "github").lower()
+        if normalized_provider not in VALID_PROVIDERS:
             raise ApprovalError("Unsupported identity provider.")
-        provider_user_id = str(provider_user_id or "").strip()
+        provider = normalized_provider
+        provider_user_id = _normalize_optional_text(provider_user_id)
         username = normalize_username(username)
         if not provider_user_id or not username:
             raise ApprovalError("The identity provider did not return a stable account identifier.")
+        if legacy_provider is not None:
+            effective_legacy = _normalize_optional_text(legacy_provider)
+            if effective_legacy is not None:
+                effective_legacy = effective_legacy.lower()
+                if effective_legacy not in LEGACY_CLAIMABLE_PROVIDERS:
+                    raise ApprovalError("Unsupported legacy identity provider.")
+        else:
+            effective_legacy = self.legacy_provider
+
         if provider == "orcid":
             if not is_valid_orcid_id(provider_user_id):
                 raise ApprovalError("ORCID identity returned an invalid ORCID iD.")
@@ -352,56 +420,55 @@ class ApprovalStore:
                 (username,),
             ).fetchone()
 
-            # Allow a migrated legacy row (github_id-only schema from before
-            # provider tracking) to atomically upgrade to 'github' or 'oauth'
-            # on its next matching login. ORCID can never claim a legacy row.
-            if by_id is None and provider in {"github", "oauth"}:
+            # Legacy github_id-only rows (provider='legacy') may ONLY be claimed
+            # by the single authoritative legacy_provider configured for the Hub
+            # ('github' or 'oauth'). When legacy_provider is unset/ambiguous or
+            # does not match, fail closed. ORCID can NEVER claim a legacy row.
+            if by_id is None:
                 legacy_by_id = conn.execute(
                     "SELECT * FROM approval_users WHERE provider = ? AND provider_user_id = ?",
                     (LEGACY_PROVIDER, provider_user_id),
                 ).fetchone()
                 if legacy_by_id is not None:
+                    if (
+                        provider == "orcid"
+                        or effective_legacy is None
+                        or provider != effective_legacy
+                    ):
+                        raise ApprovalError(
+                            "This legacy account cannot be claimed by this identity provider."
+                        )
                     legacy_name = normalize_username(legacy_by_id["username"])
-                    can_claim_legacy = False
-                    if provider == "oauth":
-                        # Require exact username + subject match so a generic OAuth
-                        # subject can never claim a different user's legacy row.
-                        can_claim_legacy = (
-                            legacy_name == username and not is_orcid_username(legacy_name)
+                    if is_orcid_username(legacy_name):
+                        raise ApprovalError("This legacy account uses the reserved ORCID namespace.")
+                    if provider == "oauth" and legacy_name != username:
+                        raise ApprovalError("This legacy OAuth account belongs to a different username.")
+                    if provider == "github" and ("@" in legacy_name or legacy_name.startswith("aaf_")):
+                        raise ApprovalError("GitHub identity cannot claim an AAF legacy account.")
+                    if by_name and by_name["id"] != legacy_by_id["id"]:
+                        raise ApprovalError(
+                            f"This {provider_label({'provider': provider})} login conflicts with an existing approval record."
                         )
-                    elif provider == "github":
-                        # GitHub handles may rename, but can never claim an AAF/email
-                        # or reserved orcid_ legacy row.
-                        can_claim_legacy = (
-                            not is_orcid_username(legacy_name)
-                            and "@" not in legacy_name
-                            and not legacy_name.startswith("aaf_")
-                        )
-                    if can_claim_legacy:
-                        if by_name and by_name["id"] != legacy_by_id["id"]:
-                            raise ApprovalError(
-                                f"This {provider_label({'provider': provider})} login conflicts with an existing approval record."
-                            )
-                        conn.execute(
-                            "UPDATE approval_users SET provider = ?, github_id = ?, username = ? WHERE id = ?",
-                            (provider, github_id, username, legacy_by_id["id"]),
-                        )
-                        details = {
-                            "from_provider": LEGACY_PROVIDER,
-                            "provider": provider,
-                            "provider_user_id": provider_user_id,
-                        }
-                        if legacy_name != username:
-                            details["previous"] = legacy_by_id["username"]
-                        self._audit(
-                            conn,
-                            legacy_by_id["id"],
-                            username,
-                            f"{provider}-identity-migrated",
-                            provider,
-                            details,
-                        )
-                        return self.get_by_id(legacy_by_id["id"], conn=conn)
+                    conn.execute(
+                        "UPDATE approval_users SET provider = ?, github_id = ?, username = ? WHERE id = ?",
+                        (provider, github_id, username, legacy_by_id["id"]),
+                    )
+                    details = {
+                        "from_provider": LEGACY_PROVIDER,
+                        "provider": provider,
+                        "provider_user_id": provider_user_id,
+                    }
+                    if legacy_name != username:
+                        details["previous"] = legacy_by_id["username"]
+                    self._audit(
+                        conn,
+                        legacy_by_id["id"],
+                        username,
+                        f"{provider}-identity-migrated",
+                        provider,
+                        details,
+                    )
+                    return self.get_by_id(legacy_by_id["id"], conn=conn)
 
             if by_id:
                 if by_name and by_name["id"] != by_id["id"]:
@@ -424,12 +491,12 @@ class ApprovalStore:
                 user_id = by_id["id"]
             elif by_name:
                 existing_provider = (
-                    by_name["provider"]
-                    or (LEGACY_PROVIDER if by_name["github_id"] else "")
-                ).strip().lower()
+                    _normalize_optional_text(by_name["provider"])
+                    or (LEGACY_PROVIDER if _normalize_optional_text(by_name["github_id"]) else "")
+                ).lower()
                 existing_provider_id = (
-                    (by_name["provider_user_id"] or "").strip()
-                    or (by_name["github_id"] or "").strip()
+                    _normalize_optional_text(by_name["provider_user_id"])
+                    or _normalize_optional_text(by_name["github_id"])
                 )
                 if existing_provider_id and (
                     existing_provider != provider or existing_provider_id != provider_user_id
@@ -1058,8 +1125,15 @@ def install(c, get_config):
     """Install the feature from a Zero-to-JupyterHub extraConfig snippet."""
 
     config = dict(get_config("custom.userApproval", {}) or {})
-    if not config.get("enabled", False):
+    if not _strict_bool(config, "enabled", False, label="custom.userApproval.enabled"):
         return None
+    aaf_login_enabled = _strict_bool(
+        config, "aafLoginEnabled", False, label="custom.userApproval.aafLoginEnabled"
+    )
+    orcid_cfg = dict(get_config("custom.orcidOAuth", {}) or {})
+    orcid_login_enabled = _strict_bool(
+        orcid_cfg, "enabled", False, label="custom.orcidOAuth.enabled"
+    )
 
     from oauthenticator.github import GitHubOAuthenticator
     from oauthenticator.generic import GenericOAuthenticator
@@ -1081,6 +1155,25 @@ def install(c, get_config):
         )
     else:
         _base_authenticator = GitHubOAuthenticator
+
+    # Resolve the single authoritative legacy provider for migrating pre-provider
+    # github_id-only rows (never heuristic across multiple providers).
+    configured_legacy = config.get("legacyProvider")
+    if configured_legacy is None:
+        configured_legacy = config.get("legacy_provider")
+    if configured_legacy is not None and str(configured_legacy).strip():
+        legacy_provider = str(configured_legacy).strip().lower()
+        if legacy_provider not in LEGACY_CLAIMABLE_PROVIDERS:
+            raise RuntimeError(
+                f"custom.userApproval.legacyProvider must be 'github' or 'oauth' (got {configured_legacy!r})"
+            )
+    elif issubclass(_base_authenticator, GitHubOAuthenticator):
+        legacy_provider = "github"
+    elif issubclass(_base_authenticator, GenericOAuthenticator):
+        legacy_provider = "oauth"
+    else:
+        legacy_provider = None
+
     from tornado import web
     from tornado.log import app_log
     from jupyterhub.handlers.base import BaseHandler
@@ -1096,7 +1189,7 @@ def install(c, get_config):
             + ", ".join(missing + (["smtpPassword"] if not config["smtpPassword"] else []) + (["tokenSecret"] if not token_secret else []))
         )
 
-    store = ApprovalStore(config["databasePath"])
+    store = ApprovalStore(config["databasePath"], legacy_provider=legacy_provider)
     store.initialize()
     tokens = DecisionTokens(token_secret, store, config.get("tokenTtlSeconds", 604800))
     runtime = ApprovalRuntime(config, store, tokens, app_log)
@@ -1124,7 +1217,7 @@ def install(c, get_config):
         normalized = normalize_username(username)
         if is_orcid_username(normalized):
             return False
-        return config.get("aafLoginEnabled", False) and (
+        return aaf_login_enabled and (
             normalized.startswith("aaf_") or "@" in normalized
         )
 
@@ -1393,10 +1486,7 @@ def install(c, get_config):
     c.JupyterHub.authenticator_class = ApprovalOAuthenticator
     c.Authenticator.allow_all = True
     c.Authenticator.allow_existing_users = False
-    orcid_cfg = dict(get_config("custom.orcidOAuth", {}) or {})
-    c.Authenticator.auto_login = not (
-        config.get("aafLoginEnabled", False) or bool(orcid_cfg.get("enabled", False))
-    )
+    c.Authenticator.auto_login = not (aaf_login_enabled or orcid_login_enabled)
 
     def approval_default_url(handler):
         user = handler.current_user
