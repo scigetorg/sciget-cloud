@@ -6,6 +6,7 @@ Requires Helm and PyYAML.
 
 import ctypes
 import ctypes.util
+import errno
 import hashlib
 import json
 import os
@@ -32,9 +33,10 @@ CANONICAL_SYSCALLS_SHA256 = (
     "606e1d2eda626f52b4c6c8c3c5fb9f42b6b02e04419e3b5c4901f85753875ad3"
 )
 
-# Exact OpenAPIv3 schema for SeccompProfile extracted from pinned upstream
+# Focused OpenAPIv3 schema subset derived from pinned upstream
 # kubernetes-sigs/security-profiles-operator@62d0e5b818e461e1c9772f4938501699be5d3cb6
-# (v1.1.2), deploy/helm/crds/crds.yaml (seccompprofiles.security-profiles-operator.x-k8s.io).
+# (v1.1.2), deploy/helm/crds/crds.yaml (seccompprofiles.security-profiles-operator.x-k8s.io),
+# covering the rendered SeccompProfile fields, enums, list-type constraints, and CEL rules.
 SPO_V1_1_2_SECCOMP_OPENAPI_SCHEMA = {
     "type": "object",
     "required": ["spec"],
@@ -302,9 +304,9 @@ AUDIT_ARCH_AARCH64 = 0xC00000B7
 
 SECCOMP_RET_KILL_THREAD = 0x00000000
 SECCOMP_RET_ERRNO = 0x00050000
+SECCOMP_RET_ERRNO_EPERM = SECCOMP_RET_ERRNO | errno.EPERM
 SECCOMP_RET_LOG = 0x7FFC0000
 SECCOMP_RET_ALLOW = 0x7FFF0000
-SECCOMP_RET_ACTION_FULL = 0xFFFF0000
 
 
 def validate_openapi(value, schema, path="$"):
@@ -668,8 +670,11 @@ class SeccompProfileTests(unittest.TestCase):
 
         notebook = profiles[EXPECTED_PROFILE_NAME]
         spec = notebook["spec"]
-        # Enforcing by default (never SCMP_ACT_LOG by default).
+        # Enforcing by default (never SCMP_ACT_LOG by default), enabled, and standalone.
         self.assertEqual(spec["defaultAction"], "SCMP_ACT_ERRNO")
+        self.assertIn(spec.get("disabled"), (None, False))
+        self.assertNotEqual(spec.get("state"), "Disabled")
+        self.assertFalse(spec.get("baseProfileName"))
         # Intentionally 64-bit-only (exact equality).
         self.assertEqual(spec["architectures"], ["SCMP_ARCH_X86_64", "SCMP_ARCH_AARCH64"])
 
@@ -1035,6 +1040,35 @@ class SeccompProfileTests(unittest.TestCase):
                 self.assertIn("jupyter", names)
                 self.assertNotIn("security", names)
 
+    def test_apps_rejects_falsy_non_mapping_security_values(self):
+        ex = ROOT / "examples/openstack-magnum"
+        for bad_val in ([], False, 0, ""):
+            cfg = yaml.safe_load((ex / "config.yaml").read_text())
+            cfg["security"] = bad_val
+            with tempfile.NamedTemporaryFile("w", suffix=".yaml") as tf:
+                yaml.safe_dump(cfg, tf)
+                tf.flush()
+                for extra in (
+                    (),
+                    ("--show-only", "templates/security.yml"),
+                    ("--show-only", "templates/jupyter.yml"),
+                ):
+                    res = run_helm_template(
+                        "charts/apps",
+                        "-n", "argo",
+                        "-f", tf.name,
+                        "-f", str(ex / "org.yaml"),
+                        "-f", str(ex / "server.yaml"),
+                        "-f", str(ex / "alerts.yaml"),
+                        *extra,
+                    )
+                    self.assertNotEqual(
+                        res.returncode,
+                        0,
+                        f"charts/apps {extra} must reject non-mapping security={bad_val!r}",
+                    )
+                    self.assertIn("security must be a YAML mapping", res.stderr)
+
     def test_libseccomp_bpf_enforces_and_audits_across_x86_64_aarch64_and_i386(self):
         enforcing_profile = seccomp_profiles_by_name(
             render_security("--set", "enableComponent.seccomp=true")
@@ -1071,7 +1105,7 @@ class SeccompProfileTests(unittest.TestCase):
                     f"arch={hex(arch)} allowed syscall {allowed} not allowed in audit BPF",
                 )
 
-            # 2. Native dangerous syscalls return SECCOMP_RET_ERRNO (enforcing) / SECCOMP_RET_LOG (audit).
+            # 2. Native dangerous syscalls return exact SECCOMP_RET_ERRNO|EPERM (enforcing) / SECCOMP_RET_LOG (audit).
             for blocked in (
                 "io_uring_setup",
                 "bpf",
@@ -1086,8 +1120,8 @@ class SeccompProfileTests(unittest.TestCase):
                 nr = nr_for(arch, blocked)
                 enf_ret = eval_cbpf(enforcing_bpf, arch, nr)
                 self.assertEqual(
-                    enf_ret & SECCOMP_RET_ACTION_FULL,
-                    SECCOMP_RET_ERRNO,
+                    enf_ret,
+                    SECCOMP_RET_ERRNO_EPERM,
                     f"arch={hex(arch)} blocked syscall {blocked} returned {hex(enf_ret)} in enforcing BPF",
                 )
                 aud_ret = eval_cbpf(audit_bpf, arch, nr)
@@ -1102,9 +1136,9 @@ class SeccompProfileTests(unittest.TestCase):
             for tiocsti_req in (0x5412, 0x100005412, 0xFFFFFFFF00005412):
                 enf_ret = eval_cbpf(enforcing_bpf, arch, ioctl_nr, (0, tiocsti_req))
                 self.assertEqual(
-                    enf_ret & SECCOMP_RET_ACTION_FULL,
-                    SECCOMP_RET_ERRNO,
-                    f"arch={hex(arch)} TIOCSTI {hex(tiocsti_req)} not denied: {hex(enf_ret)}",
+                    enf_ret,
+                    SECCOMP_RET_ERRNO_EPERM,
+                    f"arch={hex(arch)} TIOCSTI {hex(tiocsti_req)} not denied with EPERM: {hex(enf_ret)}",
                 )
                 aud_ret = eval_cbpf(audit_bpf, arch, ioctl_nr, (0, tiocsti_req))
                 self.assertEqual(aud_ret, SECCOMP_RET_LOG)
@@ -1142,15 +1176,15 @@ class SeccompProfileTests(unittest.TestCase):
             ):
                 enf_ret = eval_cbpf(enforcing_bpf, arch, socket_nr, args)
                 self.assertEqual(
-                    enf_ret & SECCOMP_RET_ACTION_FULL,
-                    SECCOMP_RET_ERRNO,
+                    enf_ret,
+                    SECCOMP_RET_ERRNO_EPERM,
                     f"arch={hex(arch)} denied socket{args} returned {hex(enf_ret)}",
                 )
 
             socketpair_nr = nr_for(arch, "socketpair")
             self.assertEqual(eval_cbpf(enforcing_bpf, arch, socketpair_nr, (1, 1, 0)), SECCOMP_RET_ALLOW)
             sp_ret = eval_cbpf(enforcing_bpf, arch, socketpair_nr, (2, 1, 0))
-            self.assertEqual(sp_ret & SECCOMP_RET_ACTION_FULL, SECCOMP_RET_ERRNO)
+            self.assertEqual(sp_ret, SECCOMP_RET_ERRNO_EPERM)
 
         # 5. 32-bit AUDIT_ARCH_I386 fails closed via SECCOMP_RET_KILL_THREAD (even for read or socketcall).
         for i386_nr in (3, 102):  # i386 read=3, socketcall=102

@@ -163,6 +163,9 @@ sources:
   targetRevision: {{ .platform.branch }}
   path: charts/monitoring/dashboards
 {{- end }}
+{{- if and (not (kindIs "invalid" .Values.security)) (not (kindIs "map" .Values.security)) -}}
+{{- fail "security must be a YAML mapping" -}}
+{{- end -}}
 {{- if (.Values.security).logging }}
 {{- $platform := dict "url" (include "platformRepo" .) "branch" (include "platformRev" .) -}}
 {{- $configUrl := include "configRepoUrl" . -}}

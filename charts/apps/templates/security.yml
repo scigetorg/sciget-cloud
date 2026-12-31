@@ -1,10 +1,10 @@
 {{- $platform := dict "url" (include "platformRepo" .) "branch" (include "platformRev" .) -}}
 {{- $autoSync := eq (include "appAutoSync" (dict "root" . "name" "security")) "true" -}}
 {{- $project := include "appProject" (dict "root" . "name" "security" "defaultProject" ((.Values.appProjects).platform | default "default")) -}}
-{{- $sec := default (dict) .Values.security -}}
-{{- if not (kindIs "map" $sec) -}}
-{{- fail "security must be a map" -}}
+{{- if and (not (kindIs "invalid" .Values.security)) (not (kindIs "map" .Values.security)) -}}
+{{- fail "security must be a YAML mapping" -}}
 {{- end -}}
+{{- $sec := default (dict) .Values.security -}}
 {{- $seccomp := false -}}
 {{- if hasKey $sec "seccomp" -}}
 {{- if not (kindIs "bool" $sec.seccomp) -}}

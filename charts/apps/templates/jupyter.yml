@@ -1,9 +1,9 @@
 {{- define "profileItem" -}}
 {{- $res := default (dict) .resources -}}
-{{- $sec := default (dict) .security -}}
-{{- if not (kindIs "map" $sec) -}}
-{{- fail "security must be a mapping" -}}
+{{- if and (not (kindIs "invalid" .security)) (not (kindIs "map" .security)) -}}
+{{- fail "security must be a YAML mapping" -}}
 {{- end -}}
+{{- $sec := default (dict) .security -}}
 {{- $dropCaps := false -}}
 {{- if hasKey $sec "dropCapabilities" -}}
 {{- if not (kindIs "bool" (get $sec "dropCapabilities")) -}}
@@ -1288,10 +1288,10 @@ sources:
   targetRevision: {{ .platform.branch }}
   ref: platform
 - helm:
-    {{- $rootSec := default (dict) .root.security }}
-    {{- if not (kindIs "map" $rootSec) }}
-      {{- fail "security must be a mapping" }}
+    {{- if and (not (kindIs "invalid" .root.security)) (not (kindIs "map" .root.security)) }}
+      {{- fail "security must be a YAML mapping" }}
     {{- end }}
+    {{- $rootSec := default (dict) .root.security }}
     {{- $rootNetpol := false }}
     {{- if hasKey $rootSec "netpol" }}
       {{- if not (kindIs "bool" (get $rootSec "netpol")) }}

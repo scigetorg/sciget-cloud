@@ -14,6 +14,9 @@ spec:
       valueFiles:
       - $cryptonetpol/charts/security/assets/cryptonetpol/cryptnono.yml
 {{- end }}
+{{- if and (not (kindIs "invalid" .Values.security)) (not (kindIs "map" .Values.security)) -}}
+{{- fail "security must be a YAML mapping" -}}
+{{- end -}}
 {{- if (.Values.security).cryptnono }}
 {{ dict "name" "cryptnono" "repo" $platform "project" $project "autoSync" $autoSync | include "app" | fromYaml | merge (fromYaml (include "cryptnono" $platform)) | toYaml }}
 {{- end }}
