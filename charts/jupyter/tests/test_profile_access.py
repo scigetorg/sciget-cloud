@@ -306,7 +306,6 @@ class ProfileAccessTest(unittest.TestCase):
             "nvidia.com/gpu.shared",
             "gpu.intel.com/xe",
             "habana.ai/gaudi",
-            "example.com/vgpu",
         ):
             with self.subTest(bad_gpu_key=bad_gpu_key):
                 bad_gpu_pod = make_pod(containers=[{"name": "notebook", "limits": {bad_gpu_key: "1"}}])
@@ -822,6 +821,35 @@ class ProfileAccessTest(unittest.TestCase):
                     )
                     self.assertNotEqual(proc.returncode, 0)
                     self.assertIn("collides", proc.stderr)
+
+    def test_is_gpu_key_exact_domain_prefix_matching(self):
+        for valid_key in (
+            "nvidia.com/gpu",
+            "nvidia.com/mig-1g.5gb",
+            "nvidia.com/gpu.shared",
+            "amd.com/gpu",
+            "gpu.intel.com/i915",
+            "gpu.intel.com/xe",
+            "habana.ai/gaudi",
+            "NVIDIA.COM/GPU",
+        ):
+            with self.subTest(valid_key=valid_key):
+                self.assertTrue(profile_access._is_gpu_key(valid_key))
+
+        for non_gpu_or_spoofed in (
+            "evil-nvidia.com/gpu",
+            "evil-amd.com/gpu",
+            "evil-gpu.intel.com/i915",
+            "example.com/nvidia.com/gpu",
+            "nvidia.com/",
+            "nvidia.com/nested/gpu",
+            "cpu",
+            "memory",
+            "ephemeral-storage",
+            "example.com/custom-resource",
+        ):
+            with self.subTest(non_gpu_or_spoofed=non_gpu_or_spoofed):
+                self.assertFalse(profile_access._is_gpu_key(non_gpu_or_spoofed))
 
 
 if __name__ == "__main__":

@@ -47,6 +47,15 @@ GPU_RESOURCE_KEYS = frozenset(
     }
 )
 
+GPU_VENDOR_DOMAINS = frozenset(
+    {
+        "nvidia.com",
+        "amd.com",
+        "gpu.intel.com",
+        "habana.ai",
+    }
+)
+
 _QUANTITY_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)([A-Za-z]+)?$")
 _CPU_FACTORS = {"": 1.0, "m": 1e-3, "k": 1e3}
 _MEMORY_FACTORS = {
@@ -102,13 +111,14 @@ def _slugify(text: str) -> str:
 def _is_gpu_key(key: str) -> bool:
     """Match standard, MIG, shared/fractional, and vendor accelerator resource keys."""
     lower = str(key).strip().lower()
+    if lower in GPU_RESOURCE_KEYS:
+        return True
+    prefix, sep, suffix = lower.partition("/")
     return (
-        lower in GPU_RESOURCE_KEYS
-        or "gpu" in lower
-        or lower.startswith("nvidia.com/")
-        or lower.startswith("amd.com/")
-        or lower.startswith("gpu.intel.com/")
-        or lower.startswith("habana.ai/")
+        sep == "/"
+        and bool(suffix)
+        and "/" not in suffix
+        and prefix in GPU_VENDOR_DOMAINS
     )
 
 
