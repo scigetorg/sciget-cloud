@@ -68,10 +68,17 @@ jupyter:
   `cpu.max` and `memory.max` on new reads.
 - **Already-running processes & `/dev/shm`:** Long-lived processes (active
   kernels, Dask pools, JVMs) retain their startup thread/heap sizing until that
-  kernel or application restarts inside the pod. On Kubernetes 1.37,
-  memory-backed `emptyDir` (`/dev/shm`) keeps its spawn-time tmpfs size because
-  automatic tmpfs resizing is alpha/off; restart the server if workloads such as
-  PyTorch DataLoaders need a larger `/dev/shm`.
+  kernel or application restarts inside the pod. For memory-backed `emptyDir`
+  (`/dev/shm`) on Kubernetes 1.37:
+  - When every container and init container in the pod sets a memory limit,
+    kubelet sizes `/dev/shm` to the pod's startup memory limit and does not
+    automatically remount it on resize (automatic tmpfs resizing is alpha/off);
+    restart the server if workloads such as PyTorch DataLoaders need more
+    `/dev/shm`.
+  - When an init container (such as Z2JH's `block-cloud-metadata`) omits a
+    memory limit, `/dev/shm` mounts at host size while remaining constrained by
+    the container's cgroup `memory.max`, so usable shared memory scales
+    automatically with the resized memory limit.
 - **Pre-existing pods:** Pods spawned before `podResize` state capture (or
   scheduled by the legacy `user-scheduler`) show resize as unavailable until
   their next normal server start.
@@ -127,5 +134,12 @@ or:
 
 - Prometheus counter:
   `neurocloud_jupyterhub_pod_resize_requests_total{namespace,result}`
-- Structured Hub audit log lines recording `actor`, `owner`, `server`,
-  `pod_uid`, `from_profile`, `to_profile`, `prev`, `target`, and `result`.
+- Structured Hub audit log lines (`pod_resize_audit`) recording `action`,
+  `result`, `actor`, `owner`, `server`, `pod_uid`, `from`, `to`, `prev`, and
+  `target` for both accepted and rejected `POST` requests (with security and
+  entitlement denials such as `unauthorized`, `not_approved`,
+  `envelope_denied`, `pod_replaced`, and `cluster_denied` logged at `WARNING`,
+  and untrusted request tokens sanitized against log injection).
+- Startup visibility: `pod_resize enabled` and incompatible profile-pair
+  diagnostics are logged during `JupyterHub.init_spawners` once Hub logging is
+  initialized to `INFO`.
