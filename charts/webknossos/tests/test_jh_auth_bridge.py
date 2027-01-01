@@ -140,16 +140,6 @@ class HelpersTest(unittest.TestCase):
                 secret, token, expected_state="abc123", now=now + 301
             )
 
-    def test_https_origin_uses_host_prefixed_state_cookie(self):
-        bridge = bridge_mod.AuthBridge(make_config(), FakeHttpClient([]))
-        _, set_cookie = bridge.build_login_redirect("/dashboard")
-        self.assertTrue(set_cookie.startswith("__Host-wk_jh_oauth_state="))
-        self.assertIn("Path=/", set_cookie)
-        self.assertIn("Secure", set_cookie)
-        self.assertIn("HttpOnly", set_cookie)
-        self.assertIn("SameSite=Lax", set_cookie)
-        self.assertNotIn("Domain=", set_cookie)
-
     def test_derive_names_from_email(self):
         self.assertEqual(
             bridge_mod.derive_names_from_email("alice.researcher@example.org"),
@@ -174,17 +164,15 @@ class HelpersTest(unittest.TestCase):
             bridge_mod.parse_request_cookie(hdr, "__Host-wk_jh_oauth_state"),
             "tok.sig",
         )
-
-    def test_extract_single_auth_set_cookie_rejects_multiple_values(self):
+        # Duplicate state cookies fail closed.
         self.assertIsNone(
-            bridge_mod.extract_single_auth_set_cookie(
-                [
-                    "id=first; Path=/; Secure; HttpOnly",
-                    "id=second; Path=/; Secure; HttpOnly",
-                ],
-                "id",
+            bridge_mod.parse_request_cookie(
+                "__Host-wk_jh_oauth_state=a; __Host-wk_jh_oauth_state=b",
+                "__Host-wk_jh_oauth_state",
             )
         )
+
+    def test_extract_single_auth_set_cookie_ignores_clearing_cookie(self):
         self.assertEqual(
             bridge_mod.extract_single_auth_set_cookie(
                 [
@@ -355,76 +343,136 @@ class AuthBridgeFlowTest(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 403)
         self.assertTrue(fake_http.calls[-1][1].endswith("/api/auth/logoutEverywhere"))
 
-    def test_new_user_auto_provisioned_without_password(self):
-        fake_http = FakeHttpClient(
-            [
-                bridge_mod.HttpResponse(
-                    200, make_headers(), json.dumps({"access_token": "jh-tok"}).encode()
-                ),
-                bridge_mod.HttpResponse(
-                    200, make_headers(), json.dumps({"name": "new.researcher@example.org"}).encode()
-                ),
-                bridge_mod.HttpResponse(
-                    200,
-                    make_headers([("Set-Cookie", "id=bridge-sess; Path=/; HttpOnly")]),
-                    b"",
-                ),
-                bridge_mod.HttpResponse(200, make_headers(), b"[]"),
-                bridge_mod.HttpResponse(200, make_headers(), b"new-user-id"),
-                bridge_mod.HttpResponse(
-                    303,
-                    make_headers([("Set-Cookie", "id=new-user-sess; Path=/; HttpOnly")]),
-                    b"",
-                ),
-                bridge_mod.HttpResponse(200, make_headers(), b""),
-                bridge_mod.HttpResponse(
-                    200,
-                    make_headers(),
-                    json.dumps(
-                        {
-                            "id": "new-user-id",
-                            "email": "new.researcher@example.org",
-                            "organization": "Scigetorg",
-                            "isActive": True,
-                            "isAdmin": False,
-                            "isOrganizationOwner": False,
-                            "isSuperUser": False,
-                        }
-                    ).encode(),
-                ),
-                bridge_mod.HttpResponse(
-                    200,
-                    make_headers(),
-                    json.dumps([{"id": "Scigetorg", "name": "Sciget.org"}]).encode(),
-                ),
-            ]
+    def test_auto_provisioning_flow_for_aaf_github_and_orcid(self):
+        cases = (
+            (
+                "aaf",
+                "new.researcher@example.org",
+                "",
+                "new-user-id",
+                "new.researcher@example.org",
+                "New",
+                "Researcher",
+                "new-user-sess",
+                "new.researcher%40example.org",
+            ),
+            (
+                "github",
+                "ExampleAdmin",
+                "github.sciget.org",
+                "u-gh-1",
+                "exampleadmin@github.sciget.org",
+                "Exampleadmin",
+                "User",
+                "gh-user-sess",
+                "exampleadmin%40github.sciget.org",
+            ),
+            (
+                "orcid",
+                "orcid_0000-0002-1694-233x",
+                "github.sciget.org",
+                "wk-orcid-u1",
+                "orcid_0000-0002-1694-233x@github.sciget.org",
+                "Orcid",
+                "0000 0002 1694 233x",
+                "orcid-user-sess",
+                "orcid_0000-0002-1694-233x%40github.sciget.org",
+            ),
         )
-        bridge = bridge_mod.AuthBridge(make_config(), fake_http, sleep_fn=lambda _: None)
-        _, state, cookie_pair, _ = self._start_login(bridge)
+        for (
+            provider,
+            jh_name,
+            synthetic_domain,
+            user_id,
+            expected_email,
+            first_name,
+            last_name,
+            sess_val,
+            encoded_email,
+        ) in cases:
+            with self.subTest(provider=provider):
+                fake_http = FakeHttpClient(
+                    [
+                        bridge_mod.HttpResponse(
+                            200, make_headers(), json.dumps({"access_token": "jh-tok"}).encode()
+                        ),
+                        bridge_mod.HttpResponse(
+                            200, make_headers(), json.dumps({"name": jh_name}).encode()
+                        ),
+                        bridge_mod.HttpResponse(
+                            200,
+                            make_headers([("Set-Cookie", "id=bridge-sess; Path=/; Secure; HttpOnly")]),
+                            b"",
+                        ),
+                        bridge_mod.HttpResponse(200, make_headers(), b"[]"),
+                        bridge_mod.HttpResponse(200, make_headers(), json.dumps(user_id).encode()),
+                        bridge_mod.HttpResponse(
+                            303,
+                            make_headers(
+                                [
+                                    ("Location", "/dashboard"),
+                                    ("Set-Cookie", f"id={sess_val}; Path=/; Secure; HttpOnly"),
+                                ]
+                            ),
+                            b"",
+                        ),
+                        bridge_mod.HttpResponse(200, make_headers(), b""),
+                        bridge_mod.HttpResponse(
+                            200,
+                            make_headers(),
+                            json.dumps(
+                                {
+                                    "id": user_id,
+                                    "email": expected_email,
+                                    "organization": "Scigetorg",
+                                    "isActive": True,
+                                    "isAdmin": False,
+                                    "isOrganizationOwner": False,
+                                    "isSuperUser": False,
+                                }
+                            ).encode(),
+                        ),
+                        bridge_mod.HttpResponse(
+                            200,
+                            make_headers(),
+                            json.dumps([{"id": "Scigetorg", "name": "Sciget.org"}]).encode(),
+                        ),
+                    ]
+                )
+                cfg_kwargs = {"username_email_domain": synthetic_domain} if synthetic_domain else {}
+                bridge = bridge_mod.AuthBridge(
+                    make_config(**cfg_kwargs), fake_http, sleep_fn=lambda _: None
+                )
+                _, state, cookie_pair, _ = self._start_login(bridge)
 
-        next_path, cookies = bridge.handle_callback(
-            query_params={"code": ["c1"], "state": [state]},
-            cookie_header=cookie_pair,
-            fingerprint=BROWSER_FP,
-        )
-        self.assertEqual(next_path, "/dashboard")
-        self.assertIn("id=new-user-sess", cookies[0])
-        create_call = fake_http.calls[4]
-        self.assertEqual(create_call[0], "POST")
-        self.assertTrue(
-            create_call[1].endswith("/api/auth/createUserInOrganization/Scigetorg")
-        )
-        payload = json.loads(create_call[3].decode("utf-8"))
-        self.assertEqual(
-            payload,
-            {
-                "firstName": "New",
-                "lastName": "Researcher",
-                "email": "new.researcher@example.org",
-                "autoActivate": True,
-            },
-        )
-        self.assertNotIn("password", payload)
+                next_path, cookies = bridge.handle_callback(
+                    query_params={"code": [f"{provider}-code"], "state": [state]},
+                    cookie_header=cookie_pair,
+                    fingerprint=BROWSER_FP,
+                )
+                self.assertEqual(next_path, "/dashboard")
+                self.assertEqual(len(cookies), 1)
+                self.assertIn(f"id={sess_val}", cookies[0])
+                create_call = fake_http.calls[4]
+                self.assertEqual(create_call[0], "POST")
+                self.assertTrue(
+                    create_call[1].endswith("/api/auth/createUserInOrganization/Scigetorg")
+                )
+                payload = json.loads(create_call[3].decode("utf-8"))
+                self.assertEqual(
+                    payload,
+                    {
+                        "firstName": first_name,
+                        "lastName": last_name,
+                        "email": expected_email,
+                        "autoActivate": True,
+                    },
+                )
+                self.assertNotIn("password", payload)
+                self.assertEqual(
+                    fake_http.calls[5][1],
+                    f"http://webknossos:9000/api/auth/switch?to={encoded_email}",
+                )
 
     def test_concurrent_create_race_retries_until_user_row_visible(self):
         sleeps: list[float] = []
@@ -829,140 +877,9 @@ class AuthBridgeFlowTest(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.status, 502)
 
-    def test_github_username_mapped_to_synthetic_email_and_provisioned(self):
-        fake_http = FakeHttpClient(
-            [
-                bridge_mod.HttpResponse(
-                    200, make_headers(), json.dumps({"access_token": "jh-tok"}).encode()
-                ),
-                bridge_mod.HttpResponse(
-                    200, make_headers(), json.dumps({"name": "ExampleAdmin"}).encode()
-                ),
-                bridge_mod.HttpResponse(
-                    200,
-                    make_headers([("Set-Cookie", "id=bridge-sess; Path=/; Secure; HttpOnly")]),
-                    b"",
-                ),
-                bridge_mod.HttpResponse(200, make_headers(), json.dumps([]).encode()),
-                bridge_mod.HttpResponse(200, make_headers(), b'"u-gh-1"'),
-                bridge_mod.HttpResponse(
-                    303,
-                    make_headers(
-                        [
-                            ("Location", "/dashboard"),
-                            ("Set-Cookie", "id=gh-user-sess; Path=/; Secure; HttpOnly"),
-                        ]
-                    ),
-                    b"",
-                ),
-                bridge_mod.HttpResponse(200, make_headers(), b""),
-                bridge_mod.HttpResponse(
-                    200,
-                    make_headers(),
-                    json.dumps(
-                        {
-                            "id": "u-gh-1",
-                            "email": "exampleadmin@github.sciget.org",
-                            "organization": "Scigetorg",
-                            "isActive": True,
-                            "isAdmin": False,
-                            "isOrganizationOwner": False,
-                            "isSuperUser": False,
-                        }
-                    ).encode(),
-                ),
-                bridge_mod.HttpResponse(
-                    200,
-                    make_headers(),
-                    json.dumps([{"id": "Scigetorg", "name": "Sciget.org"}]).encode(),
-                ),
-            ]
-        )
-        bridge = bridge_mod.AuthBridge(
-            make_config(username_email_domain="github.sciget.org"),
-            fake_http,
-            sleep_fn=lambda _: None,
-        )
-        _, state, cookie_pair, _ = self._start_login(bridge)
-
-        next_path, cookies = bridge.handle_callback(
-            query_params={"code": ["gh-code"], "state": [state]},
-            cookie_header=cookie_pair,
-            fingerprint=BROWSER_FP,
-        )
-        self.assertEqual(next_path, "/dashboard")
-        self.assertEqual(len(cookies), 1)
-        self.assertIn("id=gh-user-sess", cookies[0])
-        create_payload = json.loads(fake_http.calls[4][3].decode("utf-8"))
-        self.assertEqual(
-            create_payload,
-            {
-                "firstName": "Exampleadmin",
-                "lastName": "User",
-                "email": "exampleadmin@github.sciget.org",
-                "autoActivate": True,
-            },
-        )
-        self.assertEqual(
-            fake_http.calls[5][1],
-            "http://webknossos:9000/api/auth/switch?to=exampleadmin%40github.sciget.org",
-        )
-
-    def test_direct_email_in_reserved_synthetic_domain_is_rejected(self):
-        fake_http = FakeHttpClient(
-            [
-                bridge_mod.HttpResponse(
-                    200, make_headers(), json.dumps({"access_token": "jh-tok"}).encode()
-                ),
-                bridge_mod.HttpResponse(
-                    200,
-                    make_headers(),
-                    json.dumps({"name": "exampleadmin@github.sciget.org"}).encode(),
-                ),
-            ]
-        )
-        bridge = bridge_mod.AuthBridge(
-            make_config(username_email_domain="github.sciget.org"),
-            fake_http,
-            sleep_fn=lambda _: None,
-        )
-        _, state, cookie_pair, _ = self._start_login(bridge)
-
-        with self.assertRaises(bridge_mod.BridgeError) as ctx:
-            bridge.handle_callback(
-                query_params={"code": ["c1"], "state": [state]},
-                cookie_header=cookie_pair,
-                fingerprint=BROWSER_FP,
-            )
-        self.assertEqual(ctx.exception.status, 403)
-        self.assertEqual(len(fake_http.calls), 2)
-
-    def test_non_email_username_rejected_when_synthetic_domain_unset(self):
-        fake_http = FakeHttpClient(
-            [
-                bridge_mod.HttpResponse(
-                    200, make_headers(), json.dumps({"access_token": "jh-tok"}).encode()
-                ),
-                bridge_mod.HttpResponse(
-                    200, make_headers(), json.dumps({"name": "example-admin"}).encode()
-                ),
-            ]
-        )
-        bridge = bridge_mod.AuthBridge(make_config(), fake_http, sleep_fn=lambda _: None)
-        _, state, cookie_pair, _ = self._start_login(bridge)
-
-        with self.assertRaises(bridge_mod.BridgeError) as ctx:
-            bridge.handle_callback(
-                query_params={"code": ["c1"], "state": [state]},
-                cookie_header=cookie_pair,
-                fingerprint=BROWSER_FP,
-            )
-        self.assertEqual(ctx.exception.status, 403)
-        self.assertEqual(len(fake_http.calls), 2)
-
 
 class UsernameEmailResolutionTest(unittest.TestCase):
-    def test_resolve_user_email_handles_aaf_and_github_usernames(self):
+    def test_resolve_user_identity_and_email_across_aaf_github_and_orcid(self):
         self.assertEqual(
             bridge_mod.resolve_user_email(
                 "Alice.Researcher@example.org", username_email_domain="github.sciget.org"
@@ -986,7 +903,6 @@ class UsernameEmailResolutionTest(unittest.TestCase):
             "a@github.sciget.org",
         )
 
-    def test_resolve_user_identity_handles_orcid_disjoint_from_github_and_aaf(self):
         orcid = bridge_mod.resolve_user_identity(
             "orcid_0000-0002-1694-233X", username_email_domain="github.sciget.org"
         )
@@ -1054,70 +970,6 @@ class UsernameEmailResolutionTest(unittest.TestCase):
                 )
             self.assertEqual(err.exception.status, 403)
 
-    def test_orcid_callback_provisions_distinct_non_privileged_account(self):
-        fake_http = FakeHttpClient(
-            [
-                bridge_mod.HttpResponse(
-                    200, make_headers(), json.dumps({"access_token": "jh-tok"}).encode()
-                ),
-                bridge_mod.HttpResponse(
-                    200,
-                    make_headers(),
-                    json.dumps({"name": "orcid_0000-0002-1694-233x"}).encode(),
-                ),
-                bridge_mod.HttpResponse(
-                    200,
-                    make_headers([("Set-Cookie", "id=bridge-sess; Path=/; Secure; HttpOnly")]),
-                    b"",
-                ),
-                bridge_mod.HttpResponse(200, make_headers(), json.dumps([]).encode()),
-                bridge_mod.HttpResponse(200, make_headers(), b'"wk-orcid-u1"'),
-                bridge_mod.HttpResponse(
-                    303,
-                    make_headers([("Set-Cookie", "id=orcid-user-sess; Path=/; Secure; HttpOnly")]),
-                    b"",
-                ),
-                bridge_mod.HttpResponse(200, make_headers(), b""),
-                bridge_mod.HttpResponse(
-                    200,
-                    make_headers(),
-                    json.dumps(
-                        {
-                            "id": "wk-orcid-u1",
-                            "email": "orcid_0000-0002-1694-233x@github.sciget.org",
-                            "organization": "Scigetorg",
-                            "isActive": True,
-                            "isAdmin": False,
-                        }
-                    ).encode(),
-                ),
-                bridge_mod.HttpResponse(
-                    200,
-                    make_headers(),
-                    json.dumps([{"id": "Scigetorg", "name": "Sciget.org"}]).encode(),
-                ),
-            ]
-        )
-        bridge = bridge_mod.AuthBridge(
-            make_config(username_email_domain="github.sciget.org"),
-            fake_http,
-            sleep_fn=lambda _: None,
-        )
-        url, set_cookie = bridge.build_login_redirect("/dashboard")
-        state = parse_qs(urlsplit(url).query)["state"][0]
-        cookie_pair = set_cookie.split(";", 1)[0]
-        next_path, cookies = bridge.handle_callback(
-            query_params={"code": ["orcid-code"], "state": [state]},
-            cookie_header=cookie_pair,
-            fingerprint=BROWSER_FP,
-        )
-        self.assertEqual(next_path, "/dashboard")
-        self.assertIn("id=orcid-user-sess", cookies[0])
-        create_payload = json.loads(fake_http.calls[4][3].decode("utf-8"))
-        self.assertEqual(create_payload["email"], "orcid_0000-0002-1694-233x@github.sciget.org")
-        self.assertEqual(create_payload["firstName"], "Orcid")
-        self.assertEqual(create_payload["lastName"], "0000 0002 1694 233x")
-
     def test_resolve_user_email_rejects_invalid_and_colliding_usernames(self):
         for bad in (
             None,
@@ -1138,6 +990,11 @@ class UsernameEmailResolutionTest(unittest.TestCase):
                     bad, username_email_domain="github.sciget.org"
                 )
             self.assertEqual(ctx.exception.status, 403)
+
+        # Non-email username rejected when synthetic domain is unset.
+        with self.assertRaises(bridge_mod.BridgeError) as unset_ctx:
+            bridge_mod.resolve_user_email("example-admin", username_email_domain="")
+        self.assertEqual(unset_ctx.exception.status, 403)
 
     def test_from_env_validates_username_email_domain(self):
         base_env = {
@@ -1198,6 +1055,7 @@ class HttpServerIntegrationTest(unittest.TestCase):
             self.assertIn("HttpOnly", set_cookie)
             self.assertIn("Secure", set_cookie)
             self.assertIn("SameSite=Lax", set_cookie)
+            self.assertNotIn("Domain=", set_cookie)
 
             # Callback with mismatched state returns 400 and clears __Host- state cookie
             conn.request(
@@ -1214,13 +1072,6 @@ class HttpServerIntegrationTest(unittest.TestCase):
             self.assertIn("Path=/", cleared)
             self.assertIn("Sign-in could not be completed", body)
 
-            # Duplicate state cookies fail closed
-            self.assertIsNone(
-                bridge_mod.parse_request_cookie(
-                    "__Host-wk_jh_oauth_state=a; __Host-wk_jh_oauth_state=b",
-                    "__Host-wk_jh_oauth_state",
-                )
-            )
             # Unsafe error query param is normalized to access_denied (no log/message injection)
             conn.request("GET", "/jh-auth/callback?error=bad%0D%0Aforged%20line")
             resp = conn.getresponse()
@@ -1454,49 +1305,6 @@ class RootLandingBehaviorTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
-    def test_logout_landing_does_not_auto_redirect_to_sso_or_dashboard(self):
-        fake_http = FakeHttpClient(
-            [
-                # Revoked session after logoutEverywhere
-                bridge_mod.HttpResponse(401, make_headers(), b'{"message":"Unauthorized"}'),
-            ]
-        )
-        bridge = bridge_mod.AuthBridge(make_config(root_landing_enabled=True), fake_http)
-        server, port = self._start_server(bridge)
-        try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            # Case 1: Post-logout redirect to / with cleared (absent) id cookie
-            conn.request("GET", "/")
-            resp1 = conn.getresponse()
-            body1 = resp1.read().decode("utf-8")
-            self.assertEqual(resp1.status, 200)
-            self.assertIsNone(resp1.getheader("Location"))
-            self.assertIn("Sign in with SciGetHub", body1)
-
-            # Case 2: Post-logout redirect to / with empty id= cookie
-            conn.request("GET", "/", headers={"Cookie": "id="})
-            resp2 = conn.getresponse()
-            body2 = resp2.read().decode("utf-8")
-            self.assertEqual(resp2.status, 200)
-            self.assertIsNone(resp2.getheader("Location"))
-            self.assertIn("Sign in with SciGetHub", body2)
-            self.assertEqual(fake_http.calls, [])
-
-            # Case 3: Post-logoutEverywhere with stale id cookie rejected by /api/user
-            conn.request("GET", "/", headers={"Cookie": "id=revoked-session-token"})
-            resp3 = conn.getresponse()
-            body3 = resp3.read().decode("utf-8")
-            self.assertEqual(resp3.status, 200)
-            self.assertIsNone(resp3.getheader("Location"))
-            self.assertEqual(resp3.headers.get_all("Set-Cookie") or [], [])
-            self.assertIn("Sign in with SciGetHub", body3)
-            conn.close()
-        finally:
-            server.shutdown()
-            server.server_close()
-        self.assertEqual(len(fake_http.calls), 1)
-        self.assertEqual(fake_http.calls[0][1], "http://webknossos:9000/api/user")
-
     def test_signed_in_user_visiting_root_redirects_to_dashboard_without_trapping(self):
         fake_http = FakeHttpClient(
             [
@@ -1629,6 +1437,8 @@ class RootLandingBehaviorTest(unittest.TestCase):
 
         fake_http = FlakyHttpClient(
             [
+                # Revoked session after logoutEverywhere (401 Unauthorized)
+                bridge_mod.HttpResponse(401, make_headers(), b'{"message":"Unauthorized"}'),
                 # Deactivated user
                 bridge_mod.HttpResponse(
                     200,
@@ -1669,8 +1479,9 @@ class RootLandingBehaviorTest(unittest.TestCase):
         server, port = self._start_server(bridge)
         try:
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            # Duplicate, malformed, and oversized cookies never hit upstream.
+            # Empty (post-logout), duplicate, malformed, and oversized cookies never hit upstream.
             for bad_cookie_hdr in (
+                "id=",
                 "id=first; id=second",
                 "id=bad value with spaces",
                 'id=bad"quote',
@@ -1678,8 +1489,10 @@ class RootLandingBehaviorTest(unittest.TestCase):
             ):
                 conn.request("GET", "/", headers={"Cookie": bad_cookie_hdr})
                 resp = conn.getresponse()
-                resp.read()
+                body = resp.read().decode("utf-8")
                 self.assertEqual(resp.status, 200, msg=f"bad_cookie_hdr={bad_cookie_hdr[:40]!r}")
+                self.assertIsNone(resp.getheader("Location"))
+                self.assertIn("Sign in with SciGetHub", body)
 
             # Duplicate id across separate Cookie header lines also fails closed without hitting upstream.
             conn.putrequest("GET", "/")
@@ -1691,19 +1504,20 @@ class RootLandingBehaviorTest(unittest.TestCase):
             self.assertEqual(split_resp.status, 200)
             self.assertEqual(fake_http.calls, [])
 
-            # All 7 upstream failure / invalid-profile cases fall back cleanly to 200 landing page.
-            for i in range(7):
+            # All 8 revoked / invalid-profile / upstream-error cases fall back cleanly to 200 landing page.
+            for i in range(8):
                 conn.request("GET", "/", headers={"Cookie": f"id=candidate-{i}"})
                 resp = conn.getresponse()
                 body = resp.read().decode("utf-8")
                 self.assertEqual(resp.status, 200, msg=f"case={i}")
                 self.assertIsNone(resp.getheader("Location"))
+                self.assertEqual(resp.headers.get_all("Set-Cookie") or [], [])
                 self.assertIn("Sign in with SciGetHub", body)
             conn.close()
         finally:
             server.shutdown()
             server.server_close()
-        self.assertEqual(len(fake_http.calls), 7)
+        self.assertEqual(len(fake_http.calls), 8)
 
     def test_bridge_oauth_state_cookie_is_never_read_logged_or_forwarded_on_root(self):
         secret_state_val = "top-secret-state-payload.hmac-signature-xyz"

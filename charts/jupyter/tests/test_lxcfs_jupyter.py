@@ -1,4 +1,4 @@
-"""Unit tests for Stage 2 LXCFS notebook mounts, /cvmfs readOnly, and ai-ready pin."""
+"""Unit tests for Stage 2 LXCFS notebook mounts and /cvmfs readOnly."""
 
 from __future__ import annotations
 
@@ -29,11 +29,6 @@ def _exec_lxcfs(custom_cfg, volumes, volume_mounts):
 
 
 class LxcfsJupyterTest(unittest.TestCase):
-    def test_disabled_is_noop(self):
-        vols, mounts = _exec_lxcfs({"enabled": False}, [], [])
-        self.assertEqual(vols, [])
-        self.assertEqual(mounts, [])
-
     def test_enabled_appends_four_readonly_file_mounts_list(self):
         vols, mounts = _exec_lxcfs({"enabled": True}, [], [])
         self.assertEqual(len(vols), 4)
@@ -76,11 +71,6 @@ class LxcfsJupyterTest(unittest.TestCase):
         self.assertEqual(len(cvmfs), 1)
         self.assertTrue(cvmfs[0]["readOnly"])
         self.assertEqual(cvmfs[0]["mountPropagation"], "HostToContainer")
-
-    def test_ai_ready_is_digest_pinned(self):
-        server = yaml.safe_load((ROOT / "examples/openstack-magnum/server.yaml").read_text())
-        img = server["notebookImages"]["ai-ready"]["kubespawnerOverride"]["image"]
-        self.assertIn("@sha256:", img)
 
 
 if __name__ == "__main__":

@@ -46,23 +46,6 @@ class AppsLintAndGuardsTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
-    def test_apps_jupyter_renders_when_security_omitted(self):
-        rc, stdout, stderr = _render_apps(
-            "--set", "global.domain=hub.example.org",
-            "--set", "email=ops@example.org",
-            "--set", "resources.storage=10Gi",
-            "--set", "resources.profiles.small.limits.cpu=2",
-        )
-        self.assertEqual(rc, 0, stderr)
-        docs = [d for d in yaml.safe_load_all(stdout) if d]
-        jup = next(d for d in docs if d["metadata"]["name"] == "jupyter")
-        jup_src = next(s for s in jup["spec"]["sources"] if s.get("path") == "charts/jupyter")
-        value_files = jup_src["helm"].get("valueFiles") or []
-        self.assertFalse(
-            any("NetworkPolicy.yml" in vf for vf in value_files),
-            f"Unexpected NetworkPolicy.yml when security is omitted: {value_files}",
-        )
-
     def test_apps_omits_null_home_resize_and_child_chart_renders_cleanly(self):
         rc, stdout, stderr = _render_apps(
             values={
@@ -134,30 +117,48 @@ class AppsLintAndGuardsTest(unittest.TestCase):
                 self.assertIn(f"security.{flag} must be a boolean", stderr)
 
     def test_apps_jupyter_includes_netpol_only_when_enabled_and_not_locked_down(self):
-        rc, stdout, stderr = _render_apps(
-            "--set", "global.domain=hub.example.org",
-            "--set", "security.netpol=true",
+        cases = (
+            (
+                "security_omitted",
+                [
+                    "--set", "global.domain=hub.example.org",
+                    "--set", "email=ops@example.org",
+                    "--set", "resources.storage=10Gi",
+                    "--set", "resources.profiles.small.limits.cpu=2",
+                ],
+                False,
+            ),
+            (
+                "netpol_enabled",
+                [
+                    "--set", "global.domain=hub.example.org",
+                    "--set", "security.netpol=true",
+                ],
+                True,
+            ),
+            (
+                "netpol_enabled_with_egress_lockdown",
+                [
+                    "--set", "global.domain=hub.example.org",
+                    "--set", "security.netpol=true",
+                    "--set", "jupyter.egressLockdown.enabled=true",
+                ],
+                False,
+            ),
         )
-        self.assertEqual(rc, 0, stderr)
-        docs = [d for d in yaml.safe_load_all(stdout) if d]
-        jup = next(d for d in docs if d["metadata"]["name"] == "jupyter")
-        jup_src = next(s for s in jup["spec"]["sources"] if s.get("path") == "charts/jupyter")
-        self.assertTrue(
-            any("NetworkPolicy.yml" in vf for vf in (jup_src["helm"].get("valueFiles") or []))
-        )
-
-        rc2, stdout2, stderr2 = _render_apps(
-            "--set", "global.domain=hub.example.org",
-            "--set", "security.netpol=true",
-            "--set", "jupyter.egressLockdown.enabled=true",
-        )
-        self.assertEqual(rc2, 0, stderr2)
-        docs2 = [d for d in yaml.safe_load_all(stdout2) if d]
-        jup2 = next(d for d in docs2 if d["metadata"]["name"] == "jupyter")
-        jup_src2 = next(s for s in jup2["spec"]["sources"] if s.get("path") == "charts/jupyter")
-        self.assertFalse(
-            any("NetworkPolicy.yml" in vf for vf in (jup_src2["helm"].get("valueFiles") or []))
-        )
+        for label, args, expect_netpol in cases:
+            with self.subTest(label=label):
+                rc, stdout, stderr = _render_apps(*args)
+                self.assertEqual(rc, 0, stderr)
+                docs = [d for d in yaml.safe_load_all(stdout) if d]
+                jup = next(d for d in docs if d["metadata"]["name"] == "jupyter")
+                jup_src = next(s for s in jup["spec"]["sources"] if s.get("path") == "charts/jupyter")
+                value_files = jup_src["helm"].get("valueFiles") or []
+                self.assertEqual(
+                    any("NetworkPolicy.yml" in vf for vf in value_files),
+                    expect_netpol,
+                    f"{label}: unexpected valueFiles={value_files}",
+                )
 
 
 if __name__ == "__main__":

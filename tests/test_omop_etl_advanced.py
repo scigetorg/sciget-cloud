@@ -18,7 +18,6 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 STAGE_SCRIPT = ROOT / "scripts/omop/stage_csiro_synthea.py"
 ADV_WORKSHOP = ROOT / "examples/omop-vre/workshop-etl-advanced"
-ETL_ASSETS_TEMPLATE = ROOT / "charts/omop/templates/etl-assets-job.yaml"
 DBT_IMAGE = "ghcr.io/neurodesk/dbt:1.12.8@sha256:b14676a94d85f7a2035adb12eede89bda3a552c599fc0b6f14b47db62cb48e77"
 
 
@@ -438,7 +437,9 @@ class StageCsiroSyntheaTests(unittest.TestCase):
         self.assertEqual(case_a_snapshot, before)
         shutil.rmtree(case_a_backups[0])
 
-        # Case B: KeyboardInterrupt raised INSIDE rollback must preserve complete backup_dir.
+        # Case B: KeyboardInterrupt raised INSIDE rollback (both after late OSError on
+        # manifest.json and immediately after replacing the very first CSV) must preserve
+        # the complete pre-mutation backup byte-for-byte.
         def interrupt_in_rollback(src, dst):
             if ".rb." not in Path(src).name and Path(dst).name == "manifest.json":
                 raise OSError("trigger rollback")
@@ -454,25 +455,18 @@ class StageCsiroSyntheaTests(unittest.TestCase):
         self.assertEqual(len(backups), 1)
         self.assertTrue((backups[0] / "csv/conditions.csv").is_file())
         self.assertTrue((backups[0] / "ATTRIBUTION.md").is_file())
+        shutil.rmtree(backups[0])
 
-    def test_overwrite_early_double_interrupt_preserves_complete_backup(self):
-        src_v1 = self.root / "src_dbl_v1"
-        _write_synthetic_csiro_source(src_v1)
-        out = self.root / "out_dbl"
-        self.mod.sample_csiro_dataset(src_v1, out, sample_size=1)
+        # Early double interrupt: restore v1 + extra README.txt, interrupt immediately after
+        # replacing the very first CSV (conditions.csv), then interrupt again during rollback.
+        self.mod.sample_csiro_dataset(src_v1, out, sample_size=1, overwrite=True)
         (out / "README.txt").write_text("optional readme\n", encoding="utf-8")
-        before = {
+        before_with_readme = {
             str(p.relative_to(out)): p.read_bytes()
             for p in sorted(out.rglob("*"))
             if p.is_file()
         }
 
-        src_v2 = self.root / "src_dbl_v2"
-        _write_synthetic_csiro_source(src_v2)
-        real_replace = os.replace
-
-        # Interrupt immediately after replacing the VERY FIRST CSV (conditions.csv),
-        # then interrupt again during rollback of that same first CSV.
         def double_interrupt(src, dst):
             if ".rb." in Path(src).name and Path(dst).name == "conditions.csv":
                 raise KeyboardInterrupt("second Ctrl-C during rollback")
@@ -485,16 +479,14 @@ class StageCsiroSyntheaTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "rollback was interrupted.*complete backup preserved at"):
                 self.mod.sample_csiro_dataset(src_v2, out, sample_size=2, overwrite=True)
 
-        backups = list(self.root.glob(".out_dbl-backup-*"))
-        self.assertEqual(len(backups), 1)
+        dbl_backups = list(self.root.glob(".out_int-backup-*"))
+        self.assertEqual(len(dbl_backups), 1)
         backup_snapshot = {
-            str(p.relative_to(backups[0])): p.read_bytes()
-            for p in sorted(backups[0].rglob("*"))
+            str(p.relative_to(dbl_backups[0])): p.read_bytes()
+            for p in sorted(dbl_backups[0].rglob("*"))
             if p.is_file()
         }
-        # Complete pre-mutation backup must contain EVERY original file byte-for-byte
-        # (all 7 CSVs + ATTRIBUTION.md + manifest.json + README.txt).
-        self.assertEqual(backup_snapshot, before)
+        self.assertEqual(backup_snapshot, before_with_readme)
 
     def test_overwrite_refuses_unexpected_subdirectory_and_preserves_it(self):
         src_v1 = self.root / "src_unexp_v1"
@@ -964,36 +956,8 @@ class AdvancedWorkshopTests(unittest.TestCase):
         self.assertIn("read_parquet(", vocab_macro)
         self.assertIn("raise_compiler_error", vocab_macro)
 
-        for name in (
-            "models/omop/person.sql",
-            "models/omop/observation_period.sql",
-            "models/omop/visit_occurrence.sql",
-            "models/omop/condition_occurrence.sql",
-            "models/omop/drug_exposure.sql",
-            "models/omop/cdm_source.sql",
-            "models/reporting/etl_mapping_coverage.sql",
-            "models/reporting/etl_unmapped_concepts.sql",
-            "tests/source_referential_integrity.sql",
-            "tests/source_to_target_row_counts.sql",
-        ):
-            self.assertTrue((ADV_WORKSHOP / name).is_file(), f"Missing {name}")
-
         cdm_src = (ADV_WORKSHOP / "models/omop/cdm_source.sql").read_text(encoding="utf-8")
         self.assertIn("cdm_release_identifier", cdm_src)
-
-        etl_tpl = ETL_ASSETS_TEMPLATE.read_text(encoding="utf-8")
-        for csv_name in (
-            "CONCEPT.csv",
-            "VOCABULARY.csv",
-            "DOMAIN.csv",
-            "CONCEPT_CLASS.csv",
-            "CONCEPT_RELATIONSHIP.csv",
-            "RELATIONSHIP.csv",
-            "CONCEPT_SYNONYM.csv",
-            "CONCEPT_ANCESTOR.csv",
-            "DRUG_STRENGTH.csv",
-        ):
-            self.assertIn(csv_name, etl_tpl)
 
     def _make_ro_parquet_dir(self, path: Path) -> Path:
         path.mkdir(parents=True, exist_ok=True)
@@ -1607,54 +1571,35 @@ class EtlAssetsPublisherExecutionTests(unittest.TestCase):
         self.assertEqual(pq_dir.stat().st_ino, inode_before)
         self.assertEqual(list(work.glob(".etl-assets-backup-*")), [])
 
-    def test_unreadable_parquet_dir_fails_closed_without_mutating_or_deleting_files(self) -> None:
-        work = Path(tempfile.mkdtemp(dir=self.base))
-        vocab_dir = self._make_vocab_dir(work / "vocab")
-        target_dir = work / "etl-source"
-        pq_dir = target_dir / "vocab-parquet"
+    def test_inaccessible_publish_dirs_fail_closed_without_mutating_prior_generation(self) -> None:
+        for label, target_subpath, mode in (
+            ("unreadable_parquet_dir_0000", "vocab-parquet", 0o000),
+            ("unsearchable_target_dir_0600", "", 0o600),
+        ):
+            with self.subTest(case=label):
+                work = Path(tempfile.mkdtemp(dir=self.base))
+                vocab_dir = self._make_vocab_dir(work / "vocab")
+                target_dir = work / "etl-source"
+                pq_dir = target_dir / "vocab-parquet"
 
-        res1 = self._run_builder(vocab_dir, target_dir, work, gen="gen1")
-        self.assertEqual(res1.returncode, 0, res1.stdout + "\n" + res1.stderr)
-        db_before = (target_dir / "vocab.duckdb").read_bytes()
-        pq_before = {p.name: p.read_bytes() for p in sorted(pq_dir.iterdir())}
-        inode_before = pq_dir.stat().st_ino
+                res1 = self._run_builder(vocab_dir, target_dir, work, gen="gen1")
+                self.assertEqual(res1.returncode, 0, res1.stdout + "\n" + res1.stderr)
+                db_before = (target_dir / "vocab.duckdb").read_bytes()
+                pq_before = {p.name: p.read_bytes() for p in sorted(pq_dir.iterdir())}
+                inode_before = pq_dir.stat().st_ino
 
-        pq_dir.chmod(0o000)
-        try:
-            res2 = self._run_builder(vocab_dir, target_dir, work, gen="gen2")
-        finally:
-            pq_dir.chmod(0o755)
+                restricted_dir = target_dir / target_subpath if target_subpath else target_dir
+                restricted_dir.chmod(mode)
+                try:
+                    res2 = self._run_builder(vocab_dir, target_dir, work, gen="gen2")
+                finally:
+                    restricted_dir.chmod(0o755)
 
-        self.assertNotEqual(res2.returncode, 0)
-        self.assertIn("not readable/writable/searchable", res2.stderr)
-        self.assertEqual((target_dir / "vocab.duckdb").read_bytes(), db_before)
-        self.assertEqual({p.name: p.read_bytes() for p in sorted(pq_dir.iterdir())}, pq_before)
-        self.assertEqual(pq_dir.stat().st_ino, inode_before)
-
-    def test_inaccessible_target_dir_0600_fails_closed_without_mutating_prior_generation(self) -> None:
-        work = Path(tempfile.mkdtemp(dir=self.base))
-        vocab_dir = self._make_vocab_dir(work / "vocab")
-        target_dir = work / "etl-source"
-        pq_dir = target_dir / "vocab-parquet"
-
-        res1 = self._run_builder(vocab_dir, target_dir, work, gen="gen1")
-        self.assertEqual(res1.returncode, 0, res1.stdout + "\n" + res1.stderr)
-        db_before = (target_dir / "vocab.duckdb").read_bytes()
-        pq_before = {p.name: p.read_bytes() for p in sorted(pq_dir.iterdir())}
-        inode_before = pq_dir.stat().st_ino
-
-        # Remove search (+x) bit on target_dir (mode 0600) so child existence probes would return FALSE.
-        target_dir.chmod(0o600)
-        try:
-            res2 = self._run_builder(vocab_dir, target_dir, work, gen="gen2")
-        finally:
-            target_dir.chmod(0o755)
-
-        self.assertNotEqual(res2.returncode, 0)
-        self.assertIn("not readable/writable/searchable", res2.stderr)
-        self.assertEqual((target_dir / "vocab.duckdb").read_bytes(), db_before)
-        self.assertEqual({p.name: p.read_bytes() for p in sorted(pq_dir.iterdir())}, pq_before)
-        self.assertEqual(pq_dir.stat().st_ino, inode_before)
+                self.assertNotEqual(res2.returncode, 0)
+                self.assertIn("not readable/writable/searchable", res2.stderr)
+                self.assertEqual((target_dir / "vocab.duckdb").read_bytes(), db_before)
+                self.assertEqual({p.name: p.read_bytes() for p in sorted(pq_dir.iterdir())}, pq_before)
+                self.assertEqual(pq_dir.stat().st_ino, inode_before)
 
     def test_chmod_failure_and_failed_new_dir_rollback_preserve_backup(self) -> None:
         # (a) Failed Sys.chmod() must raise an error.

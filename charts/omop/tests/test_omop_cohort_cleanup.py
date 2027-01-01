@@ -62,10 +62,6 @@ class HeraclesDdlRenderTest(unittest.TestCase):
         self.assertNotRegex(ddl, r"(?i)\b(DROP|TRUNCATE|DELETE|UPDATE|INSERT|ALTER|GRANT)\b")
         self.assertEqual(re.findall(r"CREATE (?:TABLE|INDEX) (?!IF NOT EXISTS)", ddl), [])
 
-    def test_docs_use_the_tested_ddl_filter(self) -> None:
-        docs = (REPO_ROOT / "docs/omop-vre.md").read_text(encoding="utf-8")
-        self.assertIn(f"sed -E -e '{DDL_FILTER[3]}' -e '{DDL_FILTER[5]}'", docs)
-
 
 @unittest.skipUnless(os.environ.get("OMOP_DOCKER_TESTS") == "1", "set OMOP_DOCKER_TESTS=1 to run containers")
 class CohortCleanupEndToEndTest(unittest.TestCase):

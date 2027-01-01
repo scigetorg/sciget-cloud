@@ -137,19 +137,39 @@ class IdentityResolutionTest(unittest.TestCase):
             bridge.resolve_user_identity("orcid_0000-0002-1694-233x", username_email_domain="")
         self.assertEqual(unset_ctx.exception.status, 403)
 
-    def test_rejects_direct_email_spoofing_synthetic_domain(self):
-        with self.assertRaises(bridge.BridgeError) as ctx:
-            bridge.resolve_user_identity(
-                "alice@github.example.org", username_email_domain="github.example.org"
-            )
-        self.assertEqual(ctx.exception.status, 403)
+    def test_rejects_spoofed_and_legacy_usernames(self):
+        for bad in ("alice@github.example.org", "aaf_12345"):
+            with self.subTest(username=bad):
+                with self.assertRaises(bridge.BridgeError) as ctx:
+                    bridge.resolve_user_identity(
+                        bad, username_email_domain="github.example.org"
+                    )
+                self.assertEqual(ctx.exception.status, 403)
 
-    def test_rejects_legacy_aaf_non_email_identifier(self):
-        with self.assertRaises(bridge.BridgeError) as ctx:
-            bridge.resolve_user_identity(
-                "aaf_12345", username_email_domain="github.example.org"
-            )
-        self.assertEqual(ctx.exception.status, 403)
+    def test_allow_provision_domains_rejects_disallowed_aaf_github_and_orcid(self):
+        allowed = ("uni-a.example.org",)
+        # Allowed AAF domain succeeds.
+        ok = bridge.resolve_user_identity(
+            "alex@uni-a.example.org",
+            username_email_domain="github.example.org",
+            allow_provision_domains=allowed,
+        )
+        self.assertEqual(ok.sub, "aaf:alex@uni-a.example.org")
+
+        # Disallowed AAF email, GitHub username, and ORCID username all fail closed.
+        for label, username in (
+            ("aaf", "alex@uni-b.example.org"),
+            ("github", "admin"),
+            ("orcid", "orcid_0000-0002-1694-233X"),
+        ):
+            with self.subTest(provider=label, username=username):
+                with self.assertRaises(bridge.BridgeError) as ctx:
+                    bridge.resolve_user_identity(
+                        username,
+                        username_email_domain="github.example.org",
+                        allow_provision_domains=allowed,
+                    )
+                self.assertEqual(ctx.exception.status, 403)
 
 
 class OidcBrokerFlowTest(unittest.TestCase):
@@ -633,6 +653,188 @@ class OidcBrokerFlowTest(unittest.TestCase):
                 {"code": ["hub-code-1"], "state": [hub_state]}, "tampered.cookie"
             )
         self.assertEqual(bad_cookie.exception.status, 400)
+
+    def _issue_oidc_code(
+        self,
+        cfg: bridge.BridgeConfig,
+        broker: bridge.OidcBroker,
+        *,
+        hub_code: str = "hub-code-1",
+        verifier: str = "a" * 48,
+    ) -> tuple[str, str]:
+        verifier, challenge = _pkce_pair(verifier)
+        hub_redirect, cookie = broker.start_authorize(
+            {
+                "client_id": [cfg.oidc_client_id],
+                "redirect_uri": [cfg.oidc_redirect_uri],
+                "response_type": ["code"],
+                "scope": ["openid email profile"],
+                "state": ["st-fc"],
+                "nonce": ["nn-fc"],
+                "code_challenge": [challenge],
+                "code_challenge_method": ["S256"],
+            }
+        )
+        hub_state = parse_qs(urlsplit(hub_redirect).query)["state"][0]
+        om_redirect = broker.handle_hub_callback(
+            {"code": [hub_code], "state": [hub_state]}, cookie
+        )
+        oidc_code = parse_qs(urlsplit(om_redirect).query)["code"][0]
+        return oidc_code, verifier
+
+    def test_token_endpoint_rejects_wrong_pkce_verifier(self):
+        cfg, _, broker = self._make_broker()
+        oidc_code, _ = self._issue_oidc_code(cfg, broker, verifier="a" * 48)
+        with self.assertRaises(bridge.TokenError) as ctx:
+            broker.handle_token(
+                {
+                    "grant_type": ["authorization_code"],
+                    "code": [oidc_code],
+                    "redirect_uri": [cfg.oidc_redirect_uri],
+                    "code_verifier": ["b" * 48],
+                    "client_id": [cfg.oidc_client_id],
+                    "client_secret": [cfg.oidc_client_secret],
+                },
+                authorization_header=None,
+            )
+        self.assertEqual(ctx.exception.error, "invalid_grant")
+        self.assertEqual(ctx.exception.status, 400)
+
+    def test_token_endpoint_rejects_wrong_or_missing_client_secret(self):
+        cfg, _, broker = self._make_broker()
+        oidc_code, verifier = self._issue_oidc_code(cfg, broker)
+        wrong_basic = "Basic " + base64.b64encode(
+            f"{cfg.oidc_client_id}:wrong-secret".encode("utf-8")
+        ).decode("ascii")
+        cases = (
+            (
+                "wrong_form_secret",
+                {
+                    "grant_type": ["authorization_code"],
+                    "code": [oidc_code],
+                    "redirect_uri": [cfg.oidc_redirect_uri],
+                    "code_verifier": [verifier],
+                    "client_id": [cfg.oidc_client_id],
+                    "client_secret": ["wrong-secret"],
+                },
+                None,
+            ),
+            (
+                "missing_secret",
+                {
+                    "grant_type": ["authorization_code"],
+                    "code": [oidc_code],
+                    "redirect_uri": [cfg.oidc_redirect_uri],
+                    "code_verifier": [verifier],
+                    "client_id": [cfg.oidc_client_id],
+                },
+                None,
+            ),
+            (
+                "wrong_basic_secret",
+                {
+                    "grant_type": ["authorization_code"],
+                    "code": [oidc_code],
+                    "redirect_uri": [cfg.oidc_redirect_uri],
+                    "code_verifier": [verifier],
+                },
+                wrong_basic,
+            ),
+        )
+        for label, params, auth_hdr in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(bridge.TokenError) as ctx:
+                    broker.handle_token(params, authorization_header=auth_hdr)
+                self.assertEqual(ctx.exception.error, "invalid_client")
+                self.assertEqual(ctx.exception.status, 401)
+
+    def test_token_endpoint_rejects_expired_auth_code(self):
+        cfg, _, broker = self._make_broker()
+        oidc_code, verifier = self._issue_oidc_code(cfg, broker)
+        self.now += bridge.AUTH_CODE_TTL_SECONDS + 1
+        with self.assertRaises(bridge.TokenError) as ctx:
+            broker.handle_token(
+                {
+                    "grant_type": ["authorization_code"],
+                    "code": [oidc_code],
+                    "redirect_uri": [cfg.oidc_redirect_uri],
+                    "code_verifier": [verifier],
+                    "client_id": [cfg.oidc_client_id],
+                    "client_secret": [cfg.oidc_client_secret],
+                },
+                authorization_header=None,
+            )
+        self.assertEqual(ctx.exception.error, "invalid_grant")
+
+    def test_token_endpoint_rejects_expired_refresh_tokens_idle_and_absolute(self):
+        # Idle TTL expiry (configured to 3600s in _make_broker).
+        cfg, _, broker = self._make_broker()
+        oidc_code, verifier = self._issue_oidc_code(cfg, broker)
+        tok = broker.handle_token(
+            {
+                "grant_type": ["authorization_code"],
+                "code": [oidc_code],
+                "redirect_uri": [cfg.oidc_redirect_uri],
+                "code_verifier": [verifier],
+                "client_id": [cfg.oidc_client_id],
+                "client_secret": [cfg.oidc_client_secret],
+            },
+            authorization_header=None,
+        )
+        self.now += cfg.refresh_idle_ttl_seconds + 1
+        with self.assertRaises(bridge.TokenError) as idle_ctx:
+            broker.handle_token(
+                {
+                    "grant_type": ["refresh_token"],
+                    "refresh_token": [tok["refresh_token"]],
+                    "client_id": [cfg.oidc_client_id],
+                    "client_secret": [cfg.oidc_client_secret],
+                },
+                authorization_header=None,
+            )
+        self.assertEqual(idle_ctx.exception.error, "invalid_grant")
+
+        # Absolute TTL expiry (configured to 7200s): keep refreshing within idle TTL
+        # until absolute TTL is exceeded.
+        cfg2, _, broker2 = self._make_broker()
+        oidc_code2, verifier2 = self._issue_oidc_code(cfg2, broker2)
+        tok2 = broker2.handle_token(
+            {
+                "grant_type": ["authorization_code"],
+                "code": [oidc_code2],
+                "redirect_uri": [cfg2.oidc_redirect_uri],
+                "code_verifier": [verifier2],
+                "client_id": [cfg2.oidc_client_id],
+                "client_secret": [cfg2.oidc_client_secret],
+            },
+            authorization_header=None,
+        )
+        rt = tok2["refresh_token"]
+        for _ in range(2):
+            self.now += 3000  # < 3600s idle TTL; total elapsed reaches 6000s (< 7200s absolute)
+            refreshed = broker2.handle_token(
+                {
+                    "grant_type": ["refresh_token"],
+                    "refresh_token": [rt],
+                    "client_id": [cfg2.oidc_client_id],
+                    "client_secret": [cfg2.oidc_client_secret],
+                },
+                authorization_header=None,
+            )
+            rt = refreshed["refresh_token"]
+        # Advance 1201s (well under 3600s idle TTL, but total 7201s > 7200s absolute TTL).
+        self.now += 1201
+        with self.assertRaises(bridge.TokenError) as abs_ctx:
+            broker2.handle_token(
+                {
+                    "grant_type": ["refresh_token"],
+                    "refresh_token": [rt],
+                    "client_id": [cfg2.oidc_client_id],
+                    "client_secret": [cfg2.oidc_client_secret],
+                },
+                authorization_header=None,
+            )
+        self.assertEqual(abs_ctx.exception.error, "invalid_grant")
 
     def test_from_env_rejects_reused_secrets(self):
         env = {

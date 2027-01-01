@@ -80,8 +80,30 @@ class SyncScigetCatalogMirrorTests(unittest.TestCase):
     def test_rejects_non_https_upstream_and_oversized_configmap(self) -> None:
         with self.assertRaises(ValueError):
             mirror._read_https_json("http://apps-catalog.example.org/domains.json", timeout=1.0)
+        with self.assertRaisesRegex(ValueError, "embedded credentials"):
+            mirror._read_https_json("https://u:p@apps-catalog.example.org/domains.json", timeout=1.0)
         with self.assertRaises(ValueError):
             mirror.render_configmap_yaml({"big.json": "x" * (mirror.MAX_CONFIGMAP_BYTES + 1)}, "cm", "jupyter")
+
+    def test_build_offline_bundle_rejects_invalid_or_missing_domains_and_credentialed_url(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src"
+            src.mkdir()
+            self._make_source_tree(src)
+
+            for bad_domain in ("../evil", "omop/nested", "UPPER", ".hidden"):
+                with self.subTest(domain=bad_domain):
+                    with self.assertRaisesRegex(ValueError, "Invalid domain name"):
+                        mirror.build_offline_bundle([bad_domain], source_dir=str(src))
+
+            with self.assertRaisesRegex(ValueError, "not found in domains.json"):
+                mirror.build_offline_bundle(["nonexistent"], source_dir=str(src))
+
+            with self.assertRaisesRegex(ValueError, "embedded credentials"):
+                mirror.build_offline_bundle(
+                    ["omop"],
+                    source_url="https://u:p@apps-catalog.example.org/domains.json",
+                )
 
 
 if __name__ == "__main__":

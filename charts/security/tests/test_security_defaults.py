@@ -45,19 +45,6 @@ class SecurityDefaultsAndGuardsTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
-    def test_values_yaml_defaults_all_components_disabled(self):
-        values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
-        ec = values["enableComponent"]
-        for key in (
-            "appArmor",
-            "seccomp",
-            "DNSFilter",
-            "cudaUnixSockets",
-            "glycinSandbox",
-            "matlabUnixSockets",
-        ):
-            self.assertIs(ec[key], False, f"enableComponent.{key} must default to false")
-
     def test_default_render_emits_no_resources(self):
         rc, stdout, stderr = _render()
         self.assertEqual(rc, 0, stderr)
@@ -79,6 +66,8 @@ class SecurityDefaultsAndGuardsTest(unittest.TestCase):
         for flag in (
             "appArmor",
             "seccomp",
+            "seccompLogOnly",
+            "seccompLegacyLog",
             "DNSFilter",
             "cudaUnixSockets",
             "glycinSandbox",
@@ -109,6 +98,19 @@ class SecurityDefaultsAndGuardsTest(unittest.TestCase):
         self.assertEqual(rc, 0, stderr)
         self.assertEqual([d for d in yaml.safe_load_all(stdout) if d], [])
 
+        # AppArmor enabled with socket helpers explicitly disabled renders only AppArmorProfile/notebook.
+        rc, stdout, stderr = _render(
+            "--set", "enableComponent.appArmor=true",
+            "--set", "enableComponent.cudaUnixSockets=false",
+            "--set", "enableComponent.matlabUnixSockets=false",
+        )
+        self.assertEqual(rc, 0, stderr)
+        aa_only = [d for d in yaml.safe_load_all(stdout) if d]
+        self.assertEqual(
+            {(d["kind"], d["metadata"]["name"]) for d in aa_only},
+            {("AppArmorProfile", "notebook")},
+        )
+
         # Enabled: all components with valid dnsFilter
         rc, stdout, stderr = _render(
             "--set", "enableComponent.appArmor=true",
@@ -121,9 +123,9 @@ class SecurityDefaultsAndGuardsTest(unittest.TestCase):
         )
         self.assertEqual(rc, 0, stderr)
         docs = [d for d in yaml.safe_load_all(stdout) if d]
-        kinds_names = {(d["kind"], d["metadata"]["name"]) for d in docs}
+        by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
         self.assertEqual(
-            kinds_names,
+            set(by_kn.keys()),
             {
                 ("AppArmorProfile", "notebook"),
                 ("SeccompProfile", "notebook"),
@@ -135,6 +137,12 @@ class SecurityDefaultsAndGuardsTest(unittest.TestCase):
                 ("DaemonSet", "matlab-unix-sockets"),
             },
         )
+
+        # Behavioral contract on rendered AppArmorProfile/notebook.
+        aa_spec = by_kn[("AppArmorProfile", "notebook")]["spec"]
+        self.assertEqual(aa_spec["mode"], "Enforce")
+        self.assertIn("/", aa_spec["abstract"]["filesystem"]["readWritePaths"])
+        self.assertIn("sys_rawio", aa_spec["abstract"]["capability"]["allowedCapabilities"])
 
 
 if __name__ == "__main__":

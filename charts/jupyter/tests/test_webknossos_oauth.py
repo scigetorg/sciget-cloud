@@ -29,61 +29,81 @@ def make_config_obj(services=None, load_roles=None):
 
 
 class WebknossosOAuthInstallTest(unittest.TestCase):
-    def test_noop_when_disabled(self):
-        c = make_config_obj()
-        webknossos_oauth.install(c, lambda key, default=None: {"enabled": False})
-        self.assertEqual(c.JupyterHub.services, [])
-        self.assertEqual(c.JupyterHub.load_roles, [])
-
     def test_registers_service_and_user_role_scope(self):
-        c = make_config_obj(
-            services=[{"name": "prometheus", "api_token": "tok"}],
-            load_roles=[{"name": "prometheus", "scopes": ["read:metrics"]}],
-        )
-        cfg = {
-            "enabled": True,
-            "serviceName": "webknossos",
-            "clientId": "service-webknossos",
-            "redirectUri": "https://webknossos.example.org/jh-auth/callback",
-        }
+        with self.subTest("creates user role alongside existing services and roles"):
+            c = make_config_obj(
+                services=[{"name": "prometheus", "api_token": "tok"}],
+                load_roles=[{"name": "prometheus", "scopes": ["read:metrics"]}],
+            )
+            cfg = {
+                "enabled": True,
+                "serviceName": "webknossos",
+                "clientId": "service-webknossos",
+                "redirectUri": "https://webknossos.example.org/jh-auth/callback",
+            }
+            with mock.patch.dict(os.environ, {"WEBKNOSSOS_OAUTH_CLIENT_SECRET": "sec-123"}, clear=False):
+                webknossos_oauth.install(c, lambda key, default=None: cfg)
+
+            self.assertEqual(len(c.JupyterHub.services), 2)
+            wk_svc = [s for s in c.JupyterHub.services if s["name"] == "webknossos"][0]
+            self.assertEqual(wk_svc["oauth_client_id"], "service-webknossos")
+            self.assertEqual(
+                wk_svc["oauth_redirect_uri"],
+                "https://webknossos.example.org/jh-auth/callback",
+            )
+            self.assertEqual(wk_svc["api_token"], "sec-123")
+            self.assertTrue(wk_svc["oauth_no_confirm"])
+            self.assertEqual(wk_svc["oauth_client_allowed_scopes"], [])
+
+            user_role = [r for r in c.JupyterHub.load_roles if r["name"] == "user"][0]
+            self.assertEqual(
+                user_role["scopes"],
+                ["self", "access:services!service=webknossos"],
+            )
+
+        with self.subTest("extends existing user role idempotently without duplication"):
+            c = make_config_obj(
+                load_roles=[{"name": "user", "scopes": ["self", "read:users:shares"]}]
+            )
+            cfg = {
+                "enabled": True,
+                "redirectUri": "https://webknossos.example.org/jh-auth/callback",
+            }
+            with mock.patch.dict(os.environ, {"WEBKNOSSOS_OAUTH_CLIENT_SECRET": "sec-123"}, clear=False):
+                webknossos_oauth.install(c, lambda key, default=None: cfg)
+                webknossos_oauth.install(c, lambda key, default=None: cfg)
+
+            user_roles = [r for r in c.JupyterHub.load_roles if r["name"] == "user"]
+            self.assertEqual(len(user_roles), 1)
+            self.assertEqual(
+                user_roles[0]["scopes"],
+                ["self", "read:users:shares", "access:services!service=webknossos"],
+            )
+
+    def test_rejects_non_https_redirect_uri_and_invalid_client_id_prefix(self):
         with mock.patch.dict(os.environ, {"WEBKNOSSOS_OAUTH_CLIENT_SECRET": "sec-123"}, clear=False):
-            webknossos_oauth.install(c, lambda key, default=None: cfg)
-
-        self.assertEqual(len(c.JupyterHub.services), 2)
-        wk_svc = [s for s in c.JupyterHub.services if s["name"] == "webknossos"][0]
-        self.assertEqual(wk_svc["oauth_client_id"], "service-webknossos")
-        self.assertEqual(
-            wk_svc["oauth_redirect_uri"],
-            "https://webknossos.example.org/jh-auth/callback",
-        )
-        self.assertEqual(wk_svc["api_token"], "sec-123")
-        self.assertTrue(wk_svc["oauth_no_confirm"])
-        self.assertEqual(wk_svc["oauth_client_allowed_scopes"], [])
-
-        user_role = [r for r in c.JupyterHub.load_roles if r["name"] == "user"][0]
-        self.assertEqual(
-            user_role["scopes"],
-            ["self", "access:services!service=webknossos"],
-        )
-
-    def test_extends_existing_user_role_without_duplication(self):
-        c = make_config_obj(
-            load_roles=[{"name": "user", "scopes": ["self", "read:users:shares"]}]
-        )
-        cfg = {
-            "enabled": True,
-            "redirectUri": "https://webknossos.example.org/jh-auth/callback",
-        }
-        with mock.patch.dict(os.environ, {"WEBKNOSSOS_OAUTH_CLIENT_SECRET": "sec-123"}, clear=False):
-            webknossos_oauth.install(c, lambda key, default=None: cfg)
-            webknossos_oauth.install(c, lambda key, default=None: cfg)
-
-        user_roles = [r for r in c.JupyterHub.load_roles if r["name"] == "user"]
-        self.assertEqual(len(user_roles), 1)
-        self.assertEqual(
-            user_roles[0]["scopes"],
-            ["self", "read:users:shares", "access:services!service=webknossos"],
-        )
+            for bad_cfg, expected_msg in (
+                (
+                    {"enabled": True, "redirectUri": "http://webknossos.example.org/jh-auth/callback"},
+                    "https://",
+                ),
+                (
+                    {"enabled": True, "redirectUri": ""},
+                    "https://",
+                ),
+                (
+                    {
+                        "enabled": True,
+                        "clientId": "webknossos-no-prefix",
+                        "redirectUri": "https://webknossos.example.org/jh-auth/callback",
+                    },
+                    "service-",
+                ),
+            ):
+                with self.subTest(bad_cfg=bad_cfg):
+                    c = make_config_obj()
+                    with self.assertRaisesRegex(ValueError, expected_msg):
+                        webknossos_oauth.install(c, lambda key, default=None, cfg=bad_cfg: cfg)
 
     def test_fails_fast_when_secret_missing(self):
         c = make_config_obj()

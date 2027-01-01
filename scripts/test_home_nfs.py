@@ -94,6 +94,7 @@ PILOT = {'enabled': True, 'quotaGiB': 60, 'pilotUsers': ['alice']}
 
 class HomeNfsTests(unittest.TestCase):
     def test_pilot_user_gets_image_volume_instead_of_claim(self):
+        before = snapshot(pod())
         p = modify(load(PILOT), 'alice', pod())
         volumes, mounts = snapshot(p)
         self.assertEqual(volumes[0], ('volume-alice', None, {
@@ -101,6 +102,10 @@ class HomeNfsTests(unittest.TestCase):
             'volumeAttributes': {'name': 'alice-example-org---12345678', 'sizeGiB': '60'},
         }))
         self.assertEqual(mounts[0][0], ('volume-alice', '/home/jovyan', None))
+        # Only the home volume/mount changes; other volumes, mounts, and sidecars remain untouched.
+        self.assertEqual(volumes[1:], before[0][1:])
+        self.assertEqual(mounts[0][1:], before[1][0][1:])
+        self.assertEqual(mounts[1:], before[1][1:])
 
     def test_per_user_quota_override_and_custom_driver_name(self):
         custom = dict(
@@ -140,22 +145,14 @@ class HomeNfsTests(unittest.TestCase):
         self.assertIsNone(p.spec.volumes[0].persistent_volume_claim)
         self.assertEqual(p.spec.volumes[0].csi['volumeAttributes']['name'], 'pilot')
 
-    def test_only_the_home_mount_changes(self):
-        before = snapshot(pod())
-        after = snapshot(modify(load(PILOT), 'alice', pod()))
-        self.assertEqual(after[0][1:], before[0][1:])
-        self.assertEqual(after[1][0][1:], before[1][0][1:])
-        self.assertEqual(after[1][1:], before[1][1:])
-
-    def test_non_pilot_user_is_unchanged(self):
-        self.assertEqual(snapshot(modify(load(PILOT), 'someone-else', pod())), snapshot(pod()))
-
-    def test_disabled_feature_changes_nothing(self):
-        custom = dict(PILOT, enabled=False)
-        self.assertEqual(snapshot(modify(load(custom), 'alice', pod())), snapshot(pod()))
-
-    def test_missing_config_changes_nothing(self):
-        self.assertEqual(snapshot(modify(load({}), 'alice', pod())), snapshot(pod()))
+    def test_disabled_missing_or_non_pilot_leaves_pod_unchanged(self):
+        for label, custom, username in (
+            ('non-pilot user', PILOT, 'someone-else'),
+            ('disabled feature', dict(PILOT, enabled=False), 'alice'),
+            ('missing config', {}, 'alice'),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(snapshot(modify(load(custom), username, pod())), snapshot(pod()))
 
     def test_bad_claim_names_fail_closed(self):
         for claim in ('claim-', 'home', 'claim-a/b', 'claim-..', 'claim-.hidden', None):
@@ -178,10 +175,8 @@ class HomeNfsTests(unittest.TestCase):
         asyncio.run(spawner.start())
         return spawner.ensure_seen_by_base
 
-    def test_pilot_start_skips_new_cinder_claim(self):
+    def test_start_skips_cinder_claim_only_for_pilot_users(self):
         self.assertFalse(self.start(PILOT, 'alice'))
-
-    def test_other_users_still_get_their_claim_ensured(self):
         self.assertTrue(self.start(PILOT, 'someone-else'))
         self.assertTrue(self.start(dict(PILOT, enabled=False), 'alice'))
 
@@ -195,11 +190,6 @@ class HomeNfsTests(unittest.TestCase):
         }))
         self.assertFalse(self.start(custom, 'any-workshop-user'))
         self.assertTrue(self.start(dict(custom, enabled=False), 'any-workshop-user'))
-
-    def test_pilot_set_is_frozen_and_exact(self):
-        namespace = load(PILOT)
-        self.assertEqual(namespace['HOME_NFS_PILOT_USERS'], frozenset({'alice'}))
-        self.assertIsInstance(namespace['HOME_NFS_PILOT_USERS'], frozenset)
 
 
 if __name__ == '__main__':

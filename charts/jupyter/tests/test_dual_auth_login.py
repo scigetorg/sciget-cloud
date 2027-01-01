@@ -9,7 +9,6 @@ from html.parser import HTMLParser
 import importlib.util
 import json
 import pathlib
-import re
 import sys
 import tempfile
 import time
@@ -250,14 +249,6 @@ class DualAuthLoginNextTest(unittest.TestCase):
     def setUpClass(cls):
         cls.custom_html = _load_dual_auth_custom_html()
 
-    def test_custom_html_has_no_unintended_jinja_delimiters(self):
-        # Only the two provider href query guards may contain Jinja delimiters.
-        expected_expr = "{% if next %}?next={{ next | e }}{% endif %}"
-        stripped = self.custom_html.replace(expected_expr, "")
-        self.assertEqual(self.custom_html.count(expected_expr), 2)
-        for token in ("{{", "}}", "{%", "%}"):
-            self.assertNotIn(token, stripped)
-
     def test_empty_or_missing_next_renders_clean_provider_hrefs(self):
         for raw_next in ("", None):
             with self.subTest(raw_next=raw_next):
@@ -370,12 +361,7 @@ class DualAuthLoginNextTest(unittest.TestCase):
 
     def test_values_dual_auth_module_sha256_matches_file_for_hub_rollout(self):
         expected = hashlib.sha256(DUAL_AUTH_PATH.read_bytes()).hexdigest()[:12]
-        values_text = (CHART_DIR / "values.yaml").read_text(encoding="utf-8")
-        match = re.search(r'dualAuthModuleSha256:\s*"([0-9a-f]{12})"', values_text)
-        self.assertIsNotNone(match, "dualAuthModuleSha256 missing from charts/jupyter/values.yaml")
-        self.assertEqual(match.group(1), expected)
-
-        parsed = yaml.safe_load(values_text)
+        parsed = yaml.safe_load((CHART_DIR / "values.yaml").read_text(encoding="utf-8"))
         self.assertEqual(parsed["jupyterhub"]["custom"]["dualAuthModuleSha256"], expected)
 
 

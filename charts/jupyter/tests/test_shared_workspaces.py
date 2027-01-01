@@ -226,57 +226,42 @@ class SharedWorkspacesTest(unittest.TestCase):
             )
 
     def test_exact_image_tag_and_digest_matching(self):
-        # P2-1: repo:v1 MUST NOT match repo:v10 or repo:v1-beta
-        self.assertTrue(shared_workspaces._image_matches("ghcr.io/scigetorg/micro:v1", "ghcr.io/scigetorg/micro:v1"))
-        self.assertTrue(
-            shared_workspaces._image_matches("ghcr.io/scigetorg/micro:v1@sha256:abc", "ghcr.io/scigetorg/micro:v1")
-        )
-        self.assertFalse(shared_workspaces._image_matches("ghcr.io/scigetorg/micro:v10", "ghcr.io/scigetorg/micro:v1"))
-        self.assertFalse(shared_workspaces._image_matches("ghcr.io/scigetorg/micro:v1-dev", "ghcr.io/scigetorg/micro:v1"))
-
-        # Digest-pinned matching
-        self.assertTrue(
-            shared_workspaces._image_matches(
-                "ghcr.io/scigetorg/micro:v1@sha256:aaa", "ghcr.io/scigetorg/micro:v1@sha256:aaa"
-            )
-        )
-        self.assertFalse(
-            shared_workspaces._image_matches(
-                "ghcr.io/scigetorg/micro:v1@sha256:bbb", "ghcr.io/scigetorg/micro:v1@sha256:aaa"
-            )
-        )
-
-        # Untagged repo matching respects repo boundary
-        self.assertTrue(shared_workspaces._image_matches("ghcr.io/scigetorg/micro:2026-01", "ghcr.io/scigetorg/micro"))
-        self.assertFalse(
-            shared_workspaces._image_matches("ghcr.io/scigetorg/micro-extra:2026-01", "ghcr.io/scigetorg/micro")
-        )
-
-        # End-to-end pod hook test
-        c = types.SimpleNamespace(KubeSpawner=types.SimpleNamespace(modify_pod_hook=None))
-        cfg = {
-            "enabled": True,
-            "workspaces": [
-                {
-                    "name": "micro-v1",
-                    "claimName": "pvc-micro",
-                    "mountPath": "/shared/micro-v1",
-                    "allowedGroups": ["bio"],
-                    "onlyForImages": ["ghcr.io/scigetorg/micro:v1"],
-                }
-            ],
-        }
-        shared_workspaces.install(c, lambda k, d=None: cfg if "sharedWorkspaces" in k else d, k8s_client=FakeK8sClient)
-        hook = c.KubeSpawner.modify_pod_hook
+        cases = [
+            # P2-1: repo:v1 MUST NOT match repo:v10 or repo:v1-dev
+            ("ghcr.io/scigetorg/micro:v1", "ghcr.io/scigetorg/micro:v1", True),
+            ("ghcr.io/scigetorg/micro:v1", "ghcr.io/scigetorg/micro:v1@sha256:abc", True),
+            ("ghcr.io/scigetorg/micro:v1", "ghcr.io/scigetorg/micro:v10", False),
+            ("ghcr.io/scigetorg/micro:v1", "ghcr.io/scigetorg/micro:v1-dev", False),
+            # Digest-pinned matching
+            ("ghcr.io/scigetorg/micro:v1@sha256:aaa", "ghcr.io/scigetorg/micro:v1@sha256:aaa", True),
+            ("ghcr.io/scigetorg/micro:v1@sha256:aaa", "ghcr.io/scigetorg/micro:v1@sha256:bbb", False),
+            # Untagged repo matching respects repo boundary
+            ("ghcr.io/scigetorg/micro", "ghcr.io/scigetorg/micro:2026-01", True),
+            ("ghcr.io/scigetorg/micro", "ghcr.io/scigetorg/micro-extra:2026-01", False),
+        ]
         spawner = make_spawner("alice", groups=["bio"])
-
-        pod_v1 = make_pod(image="ghcr.io/scigetorg/micro:v1")
-        asyncio.run(hook(spawner, pod_v1))
-        self.assertEqual([v.name for v in pod_v1.spec.volumes], ["shared-ws-micro-v1"])
-
-        pod_v10 = make_pod(image="ghcr.io/scigetorg/micro:v10")
-        asyncio.run(hook(spawner, pod_v10))
-        self.assertEqual(pod_v10.spec.volumes, [])
+        for pattern, pod_image, should_mount in cases:
+            with self.subTest(pattern=pattern, pod_image=pod_image):
+                c = types.SimpleNamespace(KubeSpawner=types.SimpleNamespace(modify_pod_hook=None))
+                cfg = {
+                    "enabled": True,
+                    "workspaces": [
+                        {
+                            "name": "micro-ws",
+                            "claimName": "pvc-micro",
+                            "mountPath": "/shared/micro-ws",
+                            "allowedGroups": ["bio"],
+                            "onlyForImages": [pattern],
+                        }
+                    ],
+                }
+                shared_workspaces.install(
+                    c, lambda k, d=None, cfg=cfg: cfg if "sharedWorkspaces" in k else d, k8s_client=FakeK8sClient
+                )
+                pod = make_pod(image=pod_image)
+                asyncio.run(c.KubeSpawner.modify_pod_hook(spawner, pod))
+                expected = ["shared-ws-micro-ws"] if should_mount else []
+                self.assertEqual([v.name for v in pod.spec.volumes], expected)
 
     def test_coexistence_with_home_nfs_and_omop_storage_hook_chaining(self):
         called = []

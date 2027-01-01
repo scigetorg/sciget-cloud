@@ -92,10 +92,18 @@ class Host:
         return 0, ''
 
 
-def mounter(host):
-    return ImageMounter(host, node='node-a', server='10.43.0.49', pool_dir=POOL,
-                        pool_options='nfsvers=4.2,hard,noatime', namespace='jupyter',
-                        kubelet_dir='/var/lib/kubelet', owner='1000:100')
+def mounter(host, **overrides):
+    kwargs = dict(
+        node='node-a',
+        server='10.43.0.49',
+        pool_dir=POOL,
+        pool_options='nfsvers=4.2,hard,noatime',
+        namespace='jupyter',
+        kubelet_dir='/var/lib/kubelet',
+        owner='1000:100',
+    )
+    kwargs.update(overrides)
+    return ImageMounter(host, **kwargs)
 
 
 class ImageMounterTests(unittest.TestCase):
@@ -117,11 +125,12 @@ class ImageMounterTests(unittest.TestCase):
         self.assertEqual(len(self.host.formatted), 1)
         self.assertEqual(len(self.host.loops), 1)
 
-    def test_existing_image_is_never_reformatted(self):
+    def test_remount_preserves_image_and_retries_resize(self):
         self.mounter.publish(TARGET, CONTEXT)
         self.mounter.unpublish(TARGET)
         self.mounter.publish(TARGET, CONTEXT)
         self.assertEqual(len(self.host.formatted), 1)
+        self.assertEqual(self.host.resized, ['/dev/loop0', '/dev/loop0'])
 
     def test_image_created_by_another_node_wins(self):
         original_execute = self.host.execute
@@ -141,12 +150,6 @@ class ImageMounterTests(unittest.TestCase):
         self.mounter.unpublish(TARGET)
         self.mounter.publish(TARGET, dict(CONTEXT, sizeGiB='80'))
         self.assertEqual(self.host.files[self.image], 80 * GIB)
-
-    def test_every_mount_resizes_so_a_failed_grow_is_retried(self):
-        self.mounter.publish(TARGET, CONTEXT)
-        self.mounter.unpublish(TARGET)
-        self.mounter.publish(TARGET, CONTEXT)
-        self.assertEqual(self.host.resized, ['/dev/loop0', '/dev/loop0'])
 
     def test_device_that_changed_hands_is_never_handed_to_the_pod(self):
         self.host.steal_device = True
@@ -251,12 +254,52 @@ class ImageMounterTests(unittest.TestCase):
         self.assertEqual(self.host.files, {})
         self.assertNotIn(TARGET, self.host.mounts)
 
-    def test_locks_are_cleaned_up_after_publish_and_unpublish(self):
-        for i in range(10):
-            target = f'/var/lib/kubelet/pods/p{i}/volumes/kubernetes.io~csi/home/mount'
-            self.mounter.publish(target, dict(CONTEXT, name=f'user-{i}'))
-            self.mounter.unpublish(target)
+    def test_quota_and_pool_source_bounds(self):
+        bounded = mounter(self.host, max_quota_gib=100)
+        with self.assertRaises(PublishError) as ctx:
+            bounded.publish(TARGET, dict(CONTEXT, sizeGiB='101'))
+        self.assertEqual(ctx.exception.code, 'INVALID_ARGUMENT')
+        self.assertEqual((self.host.mounts, self.host.files, self.host.loops), ({}, {}, {}))
+
+        self.host.mounts[POOL] = ('nfs4', '192.0.2.99:/')
+        with self.assertRaises(PublishError) as pool_ctx:
+            bounded.ensure_pool()
+        self.assertEqual(pool_ctx.exception.code, 'INTERNAL')
+
+    def test_lock_is_cleaned_up_when_publish_fails(self):
+        self.host.fail_mount = True
+        with self.assertRaises(PublishError) as ctx:
+            self.mounter.publish(TARGET, CONTEXT)
+        self.assertEqual(ctx.exception.code, 'FAILED_PRECONDITION')
         self.assertEqual(self.mounter._locks, {})
+
+    def test_publish_rejects_target_mounted_from_different_image_or_fstype(self):
+        cases = (
+            ('other_image', ('ext4', '/dev/loop9'), {'/dev/loop9': f'{POOL}/bob/home.img'}),
+            ('wrong_fstype', ('tmpfs', 'tmpfs'), {}),
+        )
+        for label, mount_entry, loops in cases:
+            with self.subTest(case=label):
+                self.host.mounts[TARGET] = mount_entry
+                self.host.loops = dict(loops)
+                with self.assertRaises(PublishError) as ctx:
+                    self.mounter.publish(TARGET, CONTEXT)
+                self.assertEqual(ctx.exception.code, 'FAILED_PRECONDITION')
+
+    def test_symlinked_user_directory_is_refused(self):
+        self.host.symlinks.add(f'{POOL}/alice')
+        with self.assertRaises(PublishError) as ctx:
+            self.mounter.publish(TARGET, CONTEXT)
+        self.assertEqual(ctx.exception.code, 'FAILED_PRECONDITION')
+        self.assertEqual(self.host.files, {})
+        self.assertEqual(self.host.loops, {})
+
+    def test_publish_reuses_existing_loop_device_without_allocating_duplicate(self):
+        self.host.files[self.image] = 50 * GIB
+        self.host.loops['/dev/loop7'] = self.image
+        self.mounter.publish(TARGET, CONTEXT)
+        self.assertEqual(self.host.loops, {'/dev/loop7': self.image})
+        self.assertEqual(self.host.mounts[TARGET], ('ext4', '/dev/loop7'))
 
     def test_volume_stats_reports_bytes_and_inodes(self):
         self.mounter.publish(TARGET, CONTEXT)

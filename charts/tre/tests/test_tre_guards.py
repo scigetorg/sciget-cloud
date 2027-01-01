@@ -139,9 +139,7 @@ REFUSED = [
     *((f"airlock.{name}", value, name) for name in ("enabled", "drain") for value in ("false", "true", 1)),
     *((f"airlock.{name}", value, name) for name in ("dataSize", "backupSize") for value in ("", "500Mi", "20G", "20", 20, "20Gi\n")),
     *(("airlock.run.maxSeconds", value, "maxSeconds") for value in (59, 14401, 0, -3600, 3600.5, "3600", "", 2**63, True)),
-    *((f"airlock.run.resources.limits.{name}", DELETE, f"missing property '{name}'") for name in ("cpu", "memory", "ephemeral-storage")),
     ("airlock.run.resources.limits", DELETE, "missing property 'limits'"),
-    *((f"airlock.run.resources.{part}.{name}", value, name) for part in ("requests", "limits") for name, values in NO_QUANTITY_OF_A_RUN.items() for value in values),
     # More than the guard can multiply and Kubernetes can hold.
     *((f"airlock.{name}", value, name) for name in ("dataSize", "backupSize") for value in ("1000000000Gi", "1000000Ti", "8796093022208Ti")),
     # The hub calculates with these.
@@ -154,7 +152,8 @@ REFUSED = [
     ("identityProvider.tokenUrl", "https://idp.example.org:0/token", "must be a complete URL"),
     ("session.database.tempFileLimit", "1GB", "more than half of postgres.tempSize"),
     # More than the server's 32-bit count of kB, which would fail every session start.
-    *(("session.database.tempFileLimit", value, "tempFileLimit") for value in ("2097152MB", "2048GB", "99999999MB", "9" * 30 + "GB")),
+    *(("session.database.tempFileLimit", value, "more than PostgreSQL takes") for value in ("2097152MB", "2048GB")),
+    *(("session.database.tempFileLimit", value, "tempFileLimit") for value in ("99999999MB", "9" * 30 + "GB")),
     ("postgres.tempSize", "6Gi", "more than half of postgres.tempSize"),
     ("postgres.tempSize", "500Mi", "tempSize"),
     ("postgres.dataSize", "500Mi", "dataSize"),
@@ -309,9 +308,6 @@ class GuardTest(unittest.TestCase):
                     # Helm gives a wrong path for a bad key.
                     last = re.sub(r"\[]|{}", "", place).split(".")[-1]
                     self.assertIn("does not match pattern" if place.endswith("{key}") else last, result.stderr)
-            for (place, _), check in zip(cases, [pool.submit(self.refused_without_the_schema, v) for _, v in cases]):
-                with self.subTest(line_break_without_the_schema_in=place):
-                    check.result()
 
     def test_every_map_says_what_it_takes(self):
         """Or a guard refuses every key that the schema does not name. Upstream's schema is not ours to rely on."""
@@ -447,15 +443,23 @@ class GuardTest(unittest.TestCase):
         settings = dict(re.findall(r"(?m)^(\w+) = (\d+)$", (CHART / "files/postgres/postgresql.conf").read_text()))
         ordinary = (int(settings["max_connections"]) - int(settings["superuser_reserved_connections"])
                     - int(settings["reserved_connections"]))  # fmt: skip
-        guard = (CHART / "templates/_guards.tpl").read_text()
-        self.assertIn(f"$processes := add (min {ordinary} (int64 $database.connectionLimit)) {settings['max_worker_processes']} -", guard)
-        # Processes, tempFileLimit, and the smallest volume: 2 x processes x limit.
-        for connections, limit, smallest in ((5, "256MB", 7), (5, "1GB", 26), (24, "256MB", 16), (92, "256MB", 50), (1000, "256MB", 50)):
+        workers = int(settings["max_worker_processes"])
+        # Processes, tempFileLimit, and the smallest volume: ceil(2 x processes x limit / 1024 MiB).
+        for connections, limit in ((5, "256MB"), (5, "1GB"), (24, "256MB"), (ordinary, "256MB"), (ordinary + 1, "256MB"), (1000, "256MB")):
+            limit_mib = int(limit[:-2]) * (1024 if limit.endswith("GB") else 1)
+            smallest = (2 * (min(ordinary, connections) + workers) * limit_mib + 1023) // 1024
             values = changed("session.database.connectionLimit", connections, changed("session.database.tempFileLimit", limit))
             for size, accepted in ((smallest, True), (smallest - 1, False)):
                 with self.subTest(connections=connections, limit=limit, size=size):
                     result = helm_template(changed("postgres.tempSize", f"{size}Gi", values))
                     self.assertEqual(result.returncode == 0, accepted, result.stderr)
+        # Values that the chart before this volume took can need more than the default size.
+        values = changed("session.database.connectionLimit", 43, changed("postgres.dataSize", "50Gi"))
+        refused = helm_template(values)
+        self.assertNotEqual(refused.returncode, 0, "the chart rendered")
+        self.assertIn("more than half of postgres.tempSize", refused.stderr)
+        accepted = helm_template(changed("postgres.tempSize", "26Gi", values))
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
 
     def test_the_largest_temporary_file_limit_of_the_server_renders(self):
         """The bound is the server's own: one more is refused in the table above."""
@@ -464,22 +468,6 @@ class GuardTest(unittest.TestCase):
                 values = changed("postgres.tempSize", "60Ti", changed("session.database.tempFileLimit", limit))
                 result = helm_template(values)
                 self.assertEqual(result.returncode, 0, result.stderr)
-        for limit in ("2097152MB", "2048GB"):
-            for schema in ((), (NO_SCHEMA,)):
-                with self.subTest(limit=limit, schema=schema):
-                    values = changed("postgres.tempSize", "60Ti", changed("session.database.tempFileLimit", limit))
-                    result = helm_template(values, *schema)
-                    self.assertNotEqual(result.returncode, 0, "the chart rendered")
-                    self.assertIn("more than PostgreSQL takes", result.stderr)
-
-    def test_a_tre_from_before_the_temporary_volume_must_set_its_size(self):
-        """Values that the chart before this volume took can need more than the default size."""
-        values = changed("session.database.connectionLimit", 43, changed("postgres.dataSize", "50Gi"))
-        refused = helm_template(values)
-        self.assertNotEqual(refused.returncode, 0, "the chart rendered")
-        self.assertIn("more than half of postgres.tempSize", refused.stderr)
-        accepted = helm_template(changed("postgres.tempSize", "26Gi", values))
-        self.assertEqual(accepted.returncode, 0, accepted.stderr)
 
     def test_only_upstreams_own_null_defaults_do_not_count(self):
         """A null that is missing from the file locks operators out; one too many hides a change."""
@@ -534,21 +522,30 @@ class GuardTest(unittest.TestCase):
         for name in ("cpu", "memory", "ephemeral-storage"):
             for enabled in (True, False):
                 values = changed(f"airlock.run.resources.limits.{name}", DELETE, changed("airlock.enabled", enabled, WITH_AIRLOCK))
-                result = helm_template(values, NO_SCHEMA)
-                self.assertNotEqual(result.returncode, 0, "the chart rendered")
-                self.assertIn(f"airlock.run.resources.limits.{name} must be set, so that one session or run cannot take a node", result.stderr)
+                for schema, message in (
+                    ((), f"missing property '{name}'"),
+                    ((NO_SCHEMA,), f"airlock.run.resources.limits.{name} must be set, so that one session or run cannot take a node"),
+                ):
+                    with self.subTest(name=name, enabled=enabled, schema=not schema):
+                        result = helm_template(values, *schema)
+                        self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                        self.assertIn(message, result.stderr)
 
     def test_a_run_takes_whole_numbers_of_four_units(self):
-        """Without the schema too, and with a message that says which."""
-        cases = [(f"{part}.{name}", value, enabled) for part in ("requests", "limits") for name, values in NO_QUANTITY_OF_A_RUN.items()
-                 for value in values for enabled in (True, False)]  # fmt: skip
+        """With the schema and without it, and with a message that says which."""
+        items = [(f"{part}.{name}", name, value) for part in ("requests", "limits")
+                 for name, values in NO_QUANTITY_OF_A_RUN.items() for value in values]  # fmt: skip
+        cases = [(path, name, value, bool(i % 2), schema) for i, (path, name, value) in enumerate(items) for schema in ((), (NO_SCHEMA,))]
         with ThreadPoolExecutor(6) as pool:
-            for (path, value, _), result in zip(cases, pool.map(lambda case: helm_template(
-                    changed(f"airlock.run.resources.{case[0]}", case[1], changed("airlock.enabled", case[2], WITH_AIRLOCK)), NO_SCHEMA), cases)):  # fmt: skip
-                with self.subTest(path=path, value=value):
-                    forms = "whole cores or millicores, such as 2 or 500m" if path.endswith("cpu") else "a whole number of Mi or Gi, such as 512Mi or 4Gi"
+            for (path, name, value, enabled, schema), result in zip(cases, pool.map(lambda case: helm_template(
+                    changed(f"airlock.run.resources.{case[0]}", case[2], changed("airlock.enabled", case[3], WITH_AIRLOCK)), *case[4]), cases)):  # fmt: skip
+                with self.subTest(path=path, value=value, enabled=enabled, schema=not schema):
                     self.assertNotEqual(result.returncode, 0, "the chart rendered")
-                    self.assertIn(f"airlock.run.resources.{path} must be {forms}, with at most 6 digits", result.stderr)
+                    if schema:
+                        forms = "whole cores or millicores, such as 2 or 500m" if path.endswith("cpu") else "a whole number of Mi or Gi, such as 512Mi or 4Gi"
+                        self.assertIn(f"airlock.run.resources.{path} must be {forms}, with at most 6 digits", result.stderr)
+                    else:
+                        self.assertIn(name, result.stderr)
 
     def test_a_run_asks_for_no_more_than_its_limits(self):
         """Else no pod of a run could be created. The defaults ask for 1 CPU and 4Gi, and have limits of 4, 16Gi and 10Gi."""
@@ -602,13 +599,12 @@ class GuardTest(unittest.TestCase):
                         self.assertEqual(result.returncode == 0, message is None or not enabled, result.stderr)
                         if result.returncode:
                             self.assertIn(message, result.stderr)
-
-    def test_the_sizes_of_the_airlock_cannot_overflow(self):
-        """The data is 2^62 MiB, and four times that is 0 in 64 bits."""
+        # The data is 2^62 MiB, and four times that is 0 in 64 bits.
         for schema, message in (((), "values don't meet the specifications of the schema"), ((NO_SCHEMA,), "airlock.dataSize must be set, as a text that matches")):
-            result = helm_template(VALID_VALUES | {"airlock": AIRLOCK | {"dataSize": "4503599627370496Gi", "backupSize": "1Gi"}}, *schema)
-            self.assertNotEqual(result.returncode, 0, "the chart rendered")
-            self.assertIn(message, result.stderr)
+            with self.subTest(data="4503599627370496Gi", backup="1Gi", schema=schema):
+                result = helm_template(VALID_VALUES | {"airlock": AIRLOCK | {"dataSize": "4503599627370496Gi", "backupSize": "1Gi"}}, *schema)
+                self.assertNotEqual(result.returncode, 0, "the chart rendered")
+                self.assertIn(message, result.stderr)
 
     def test_the_secrets_of_the_airlock(self):
         on = SOPS_VALUES | {"airlock": AIRLOCK, "secrets": SECRETS | AIRLOCK_SECRETS}

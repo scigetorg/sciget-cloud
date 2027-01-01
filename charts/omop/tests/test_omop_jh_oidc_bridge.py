@@ -4,14 +4,46 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import importlib.util
 import json
 import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from urllib.parse import parse_qs, urlsplit
+
+
+def _der_len(length: int) -> bytes:
+    if length < 0x80:
+        return bytes([length])
+    raw = length.to_bytes((length.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(raw)]) + raw
+
+
+def _der_tlv(tag: int, body: bytes) -> bytes:
+    return bytes([tag]) + _der_len(len(body)) + body
+
+
+def _der_int(val_bytes: bytes) -> bytes:
+    stripped = val_bytes.lstrip(b"\x00") or b"\x00"
+    if stripped[0] & 0x80:
+        stripped = b"\x00" + stripped
+    return _der_tlv(0x02, stripped)
+
+
+def _jwk_to_spki_pem(jwk: dict) -> bytes:
+    n = bridge.b64url_decode(jwk["n"])
+    e = bridge.b64url_decode(jwk["e"])
+    rsa_pub = _der_tlv(0x30, _der_int(n) + _der_int(e))
+    # rsaEncryption OID (1.2.840.113549.1.1.1) + NULL
+    alg_id = _der_tlv(0x30, bytes.fromhex("06092a864886f70d0101010500"))
+    bit_string = _der_tlv(0x03, b"\x00" + rsa_pub)
+    spki = _der_tlv(0x30, alg_id + bit_string)
+    b64 = base64.encodebytes(spki).decode("ascii")
+    return f"-----BEGIN PUBLIC KEY-----\n{b64}-----END PUBLIC KEY-----\n".encode("ascii")
 
 
 BRIDGE_PATH = pathlib.Path(__file__).resolve().parents[1] / "files" / "jh_oidc_bridge.py"
@@ -81,6 +113,37 @@ class OmopOidcBridgeTest(unittest.TestCase):
     def _decode_jwt_payload(self, token: str) -> dict:
         _, payload_b64, _ = token.split(".")
         return json.loads(bridge.b64url_decode(payload_b64).decode("utf-8"))
+
+    def _verify_rs256_against_jwk(self, token: str, jwk: dict, *, expect_valid: bool = True) -> None:
+        header_b64, payload_b64, sig_b64 = token.split(".")
+        header = json.loads(bridge.b64url_decode(header_b64).decode("utf-8"))
+        self.assertEqual(header["alg"], "RS256")
+        self.assertEqual(header["kid"], jwk["kid"])
+        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+        sig = bridge.b64url_decode(sig_b64)
+        with tempfile.TemporaryDirectory() as tmp:
+            pub_file = pathlib.Path(tmp) / "jwk.pub.pem"
+            sig_file = pathlib.Path(tmp) / "jwt.sig"
+            pub_file.write_bytes(_jwk_to_spki_pem(jwk))
+            sig_file.write_bytes(sig)
+            proc = subprocess.run(
+                [
+                    "openssl",
+                    "dgst",
+                    "-sha256",
+                    "-verify",
+                    str(pub_file),
+                    "-signature",
+                    str(sig_file),
+                ],
+                input=signing_input,
+                capture_output=True,
+                check=False,
+            )
+        if expect_valid:
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        else:
+            self.assertNotEqual(proc.returncode, 0)
 
     def test_pkce_required_by_default_and_relaxed_only_when_opted_in(self):
         now = [1000.0]
@@ -216,15 +279,35 @@ class OmopOidcBridgeTest(unittest.TestCase):
         with self.assertRaises(bridge.BridgeError):
             bridge.resolve_user_identity("admin@github.example.org", username_email_domain="github.example.org")
 
-    def test_ares_forwardauth_session_lifecycle_and_next_sanitization(self):
+    def test_sanitize_ares_next_path(self) -> None:
+        # Default /ares allowlist: valid relative paths pass, external/traversal/unallowlisted/CRLF fall back.
         self.assertEqual(bridge.sanitize_ares_next_path("/ares/network"), "/ares/network")
-        self.assertEqual(bridge.sanitize_ares_next_path("https://evil.example/ares/"), "/ares/")
-        self.assertEqual(bridge.sanitize_ares_next_path("//evil.example/ares/"), "/ares/")
-        self.assertEqual(bridge.sanitize_ares_next_path("/atlas/"), "/ares/")
-        self.assertEqual(bridge.sanitize_ares_next_path("/ares/../hub/login"), "/ares/")
-        self.assertEqual(bridge.sanitize_ares_next_path("/ares/%2e%2e/hub/login"), "/ares/")
-        self.assertEqual(bridge.sanitize_ares_next_path("/ares/\r\nSet-Cookie: x=1"), "/ares/")
+        for bad in (
+            "https://evil.example/ares/",
+            "//evil.example/ares/",
+            "/atlas/",
+            "/ares/../hub/login",
+            "/ares/%2e%2e/hub/login",
+            "/ares/\r\nSet-Cookie: x=1",
+        ):
+            with self.subTest(prefix="default", bad=bad):
+                self.assertEqual(bridge.sanitize_ares_next_path(bad), "/ares/")
 
+        # Multi-prefix allowlist (/ares, /shiny): both prefixes work; traversal & external URLs fall back to first prefix.
+        allowed = ("/ares", "/shiny")
+        self.assertEqual(bridge.sanitize_ares_next_path("/shiny/", allowed), "/shiny/")
+        self.assertEqual(bridge.sanitize_ares_next_path("/shiny/app?tab=dqd", allowed), "/shiny/app?tab=dqd")
+        self.assertEqual(bridge.sanitize_ares_next_path("/ares/data", allowed), "/ares/data")
+        for bad in (
+            "/shiny/../atlas/",
+            "/shiny/%2e%2e/atlas/",
+            "/atlas/",
+            "https://evil.example/shiny/",
+        ):
+            with self.subTest(prefix="multi", bad=bad):
+                self.assertEqual(bridge.sanitize_ares_next_path(bad, allowed), "/ares/")
+
+    def test_ares_forwardauth_session_lifecycle(self):
         now = [2000.0]
         hub = FakeHubClient("bob@uni.example.org")
         broker = bridge.OidcBroker(self._make_config(), self.signer, hub, clock=lambda: now[0])
@@ -498,9 +581,131 @@ class OmopOidcBridgeTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_discovery_split_horizon_and_jwks_rs256_verification(self) -> None:
+        # 1. Split-horizon discovery over HTTP for internal_oidc_endpoints=True vs False.
+        for internal in (True, False):
+            with self.subTest(internal_oidc_endpoints=internal):
+                cfg = self._make_config(listen_port=0, internal_oidc_endpoints=internal)
+                broker = bridge.OidcBroker(cfg, self.signer, FakeHubClient())
+                server = bridge.BoundedThreadingHTTPServer(("127.0.0.1", 0), bridge.make_handler(broker))
+                port = server.server_address[1]
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", "/jh-auth/.well-known/openid-configuration")
+                    resp = conn.getresponse()
+                    doc = json.loads(resp.read().decode("utf-8"))
+                    conn.close()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(doc["issuer"], "https://omop.example.org/jh-auth")
+                    self.assertEqual(
+                        doc["authorization_endpoint"],
+                        "https://omop.example.org/jh-auth/authorize",
+                    )
+                    expected_backend = (
+                        "http://omop-jh-auth:8080/jh-auth"
+                        if internal
+                        else "https://omop.example.org/jh-auth"
+                    )
+                    self.assertEqual(doc["token_endpoint"], f"{expected_backend}/token")
+                    self.assertEqual(doc["jwks_uri"], f"{expected_backend}/.well-known/jwks.json")
+
+                    # Fetch JWKS over HTTP and cryptographically verify a minted RS256 id_token.
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", "/jh-auth/.well-known/jwks.json")
+                    jwks_resp = conn.getresponse()
+                    jwks = json.loads(jwks_resp.read().decode("utf-8"))
+                    conn.close()
+                    self.assertEqual(jwks_resp.status, 200)
+                    self.assertEqual(len(jwks["keys"]), 1)
+                    jwk = jwks["keys"][0]
+                    self.assertEqual(jwk["kty"], "RSA")
+                    self.assertEqual(jwk["alg"], "RS256")
+
+                    if internal:
+                        verifier = "v" * 48
+                        challenge = bridge.b64url_encode(hashlib.sha256(verifier.encode("ascii")).digest())
+                        hub_redir, cookie = broker.start_authorize(
+                            {
+                                "client_id": ["omop-webapi"],
+                                "redirect_uri": ["https://omop.example.org/WebAPI/user/oauth/callback/openid"],
+                                "response_type": ["code"],
+                                "scope": ["openid email"],
+                                "state": ["st-sig"],
+                                "nonce": ["n-sig"],
+                                "code_challenge": [challenge],
+                                "code_challenge_method": ["S256"],
+                            }
+                        )
+                        hub_state = parse_qs(urlsplit(hub_redir).query)["state"][0]
+                        cb_redir, _ = broker.handle_hub_callback(
+                            {"state": [hub_state], "code": ["hc-sig"]}, cookie
+                        )
+                        oidc_code = parse_qs(urlsplit(cb_redir).query)["code"][0]
+                        basic = base64.b64encode(b"omop-webapi:oidc-secret-1").decode("ascii")
+                        tok = broker.handle_token(
+                            {
+                                "grant_type": ["authorization_code"],
+                                "code": [oidc_code],
+                                "redirect_uri": ["https://omop.example.org/WebAPI/user/oauth/callback/openid"],
+                                "code_verifier": [verifier],
+                            },
+                            f"Basic {basic}",
+                        )
+                        self._verify_rs256_against_jwk(tok["id_token"], jwk, expect_valid=True)
+                        # Tampering with payload claims must invalidate the RS256 signature.
+                        hdr, pay, sig = tok["id_token"].split(".")
+                        tampered_claims = json.loads(bridge.b64url_decode(pay).decode("utf-8"))
+                        tampered_claims["sub"] = "aaf:admin@uni.example.org"
+                        tampered_pay = bridge.b64url_encode(
+                            json.dumps(tampered_claims, separators=(",", ":"), sort_keys=True).encode("utf-8")
+                        )
+                        self._verify_rs256_against_jwk(
+                            f"{hdr}.{tampered_pay}.{sig}", jwk, expect_valid=False
+                        )
+                finally:
+                    server.shutdown()
+                    server.server_close()
+
+    def test_verify_returns_401_for_non_browser_api_requests(self) -> None:
+        cfg = self._make_config(listen_port=0)
+        broker = bridge.OidcBroker(cfg, self.signer, FakeHubClient())
+        server = bridge.BoundedThreadingHTTPServer(("127.0.0.1", 0), bridge.make_handler(broker))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            cases = [
+                (
+                    "json_accept",
+                    {"Accept": "application/json", "X-Forwarded-Method": "GET", "X-Forwarded-Uri": "/ares/data/index.json"},
+                ),
+                (
+                    "post_method",
+                    {"Accept": "text/html", "X-Forwarded-Method": "POST", "X-Forwarded-Uri": "/ares/"},
+                ),
+                (
+                    "cors_fetch_mode",
+                    {"Accept": "text/html", "Sec-Fetch-Mode": "cors", "X-Forwarded-Method": "GET", "X-Forwarded-Uri": "/ares/"},
+                ),
+            ]
+            for name, hdrs in cases:
+                with self.subTest(case=name):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", "/jh-auth/verify", headers=hdrs)
+                    resp = conn.getresponse()
+                    body = json.loads(resp.read().decode("utf-8"))
+                    conn.close()
+                    self.assertEqual(resp.status, 401)
+                    self.assertIsNone(resp.getheader("Location"))
+                    self.assertEqual(body, {"error": "unauthorized"})
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_no_redirect_handler_rejects_3xx(self) -> None:
         from http.server import BaseHTTPRequestHandler, HTTPServer
-        import threading
 
         class RedirectServer(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
@@ -528,17 +733,6 @@ class OmopOidcBridgeTest(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
-
-    def test_forwardauth_allowed_prefixes_supports_shiny_and_rejects_traversal(self) -> None:
-        allowed = ("/ares", "/shiny")
-        self.assertEqual(bridge.sanitize_ares_next_path("/shiny/", allowed), "/shiny/")
-        self.assertEqual(bridge.sanitize_ares_next_path("/shiny/app?tab=dqd", allowed), "/shiny/app?tab=dqd")
-        self.assertEqual(bridge.sanitize_ares_next_path("/ares/data", allowed), "/ares/data")
-        # Traversal, external URLs, and unallowlisted prefixes must fall back to the first prefix.
-        self.assertEqual(bridge.sanitize_ares_next_path("/shiny/../atlas/", allowed), "/ares/")
-        self.assertEqual(bridge.sanitize_ares_next_path("/shiny/%2e%2e/atlas/", allowed), "/ares/")
-        self.assertEqual(bridge.sanitize_ares_next_path("/atlas/", allowed), "/ares/")
-        self.assertEqual(bridge.sanitize_ares_next_path("https://evil.example/shiny/", allowed), "/ares/")
 
 
 if __name__ == "__main__":

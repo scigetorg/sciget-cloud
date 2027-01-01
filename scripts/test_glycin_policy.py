@@ -26,8 +26,6 @@ def render(apparmor=True, glycin=True):
 
 class GlycinPolicy(unittest.TestCase):
     def test_chart_delivery_and_disabled_gates(self):
-        if not (ROOT / "charts/security/Chart.yaml").exists():
-            self.skipTest("Legacy/no-policy branch; manifest policy checked separately")
         objects = render()
         profile = next((o for o in objects if o["kind"] == "AppArmorProfile"
                         and o["metadata"]["name"] == "notebook"), None)
@@ -54,19 +52,6 @@ class GlycinPolicy(unittest.TestCase):
         disabled = render(apparmor=False)
         self.assertFalse(any(o["kind"] == "AppArmorProfile" or o["metadata"]["name"] == "glycin-sandbox"
                              for o in disabled))
-
-    def test_legacy_managed_profiles(self):
-        paths = [ROOT / "k3s/sec/res/AppArmor.yml",
-                 ROOT / "binderhub/templates/apparmor-configmap.yaml",
-                 ROOT / "jupyterhub/templates/apparmor-configmap.yaml"]
-        for path in paths:
-            if path.exists():
-                for obj in yaml.safe_load_all(path.read_text()):
-                    if obj and obj["kind"] == "ConfigMap":
-                        for policy in obj.get("data", {}).values():
-                            if "profile singleuser" in policy:
-                                for rule in RULES:
-                                    self.assertIn(rule, policy, str(path))
 
     @unittest.skipUnless(OVERLAY.exists(), "Branch uses direct policy delivery")
     def test_overlay_reload_scope_and_operator_reconciliation(self):

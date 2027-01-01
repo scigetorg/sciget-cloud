@@ -301,13 +301,15 @@ class VerifyVreE2ETests(unittest.TestCase):
         self.assertEqual(rc, 0, buf.getvalue())
         report = json.loads(buf.getvalue())
         self.assertTrue(report["passed"])
-        names = {c["name"] for c in report["checks"]}
-        self.assertIn("webapi_unauth_fail_closed", names)
-        self.assertIn("shiny_unauth_browser_redirect", names)
-        self.assertIn("shiny_auth_html", names)
-        self.assertIn("webapi_auth_vocab_search", names)
-        self.assertIn("ares_auth_dqd_result", names)
-        self.assertIn("ares_auth_cohort_reports", names)
+        by_name = {c["name"]: c for c in report["checks"]}
+        self.assertIn("webapi_unauth_fail_closed", by_name)
+        self.assertIn("shiny_unauth_browser_redirect", by_name)
+        self.assertIn("shiny_auth_html", by_name)
+        self.assertIn("webapi_auth_vocab_search", by_name)
+        self.assertIn("ares_auth_dqd_result", by_name)
+        cohort = by_name["ares_auth_cohort_reports"]
+        self.assertFalse(cohort["skipped"])
+        self.assertIn("cohort_index=2", cohort["detail"])
         self.assertNotIn("jwt-ok", buf.getvalue())
         self.assertNotIn("sess-ok", buf.getvalue())
 
@@ -364,7 +366,8 @@ class VerifyVreE2ETests(unittest.TestCase):
         self.assertFalse(by_name["shiny_auth_html"]["passed"])
         self.assertIn("shiny_assets=False", by_name["shiny_auth_html"]["detail"])
 
-    def test_dqd_fails_when_source_key_missing_and_supports_override_and_truncation(self) -> None:
+    def test_ares_source_selection_exact_truncated_override_and_missing(self) -> None:
+        # Missing source fails and lists available sources.
         _MockOmopVreHandler.ares_index_payload = {
             "sources": [{"cdm_source_key": "OTHER_SOURCE", "releases": [{"release_id": "20250101"}]}]
         }
@@ -381,8 +384,7 @@ class VerifyVreE2ETests(unittest.TestCase):
                 "--json",
             ])
         self.assertEqual(rc, 1)
-        report = json.loads(buf.getvalue())
-        by_name = {c["name"]: c for c in report["checks"]}
+        by_name = {c["name"]: c for c in json.loads(buf.getvalue())["checks"]}
         self.assertFalse(by_name["ares_auth_dqd_result"]["passed"])
         self.assertIn("OTHER_SOURCE", by_name["ares_auth_dqd_result"]["detail"])
 
@@ -409,7 +411,7 @@ class VerifyVreE2ETests(unittest.TestCase):
         by_name_exact = {c["name"]: c for c in json.loads(buf_exact.getvalue())["checks"]}
         self.assertIn("LONG_SOURCE_KEY_WITH_OVER_25_CHARS/20261223", by_name_exact["ares_auth_dqd_result"]["detail"])
 
-        # Explicit --ares-source-key override and 25-char truncation match both work.
+        # 25-char truncated match works when exact key is absent.
         _MockOmopVreHandler.ares_index_payload = {
             "sources": [{"cdm_source_key": "LONG_SOURCE_KEY_WITH_OVER", "releases": [{"release_id": "20261223"}]}]
         }
@@ -427,6 +429,7 @@ class VerifyVreE2ETests(unittest.TestCase):
             ])
         self.assertEqual(rc2, 0, buf2.getvalue())
 
+        # Explicit --ares-source-key override succeeds when present and fails when missing.
         _MockOmopVreHandler.ares_index_payload = {
             "sources": [{"cdm_source_key": "SCIGET_SYNTHETIC_CDM", "releases": [{"release_id": "20260825"}]}]
         }
@@ -444,6 +447,22 @@ class VerifyVreE2ETests(unittest.TestCase):
                 "--json",
             ])
         self.assertEqual(rc3, 0, buf3.getvalue())
+
+        # Multiple sources require an exact match; explicit --ares-source-key must exist.
+        _MockOmopVreHandler.ares_index_payload = None
+        self.assertFalse(self.dqd_check(ares_source_key="MISSING").passed)
+        other = copy.deepcopy(self.index["sources"][0])
+        other["cdm_source_key"] = "OTHER"
+        self.index["sources"].insert(0, other)
+        self.serve("/ares/data/index.json", self.index)
+        missing_multi = self.dqd_check(source_key="MISSING")
+        self.assertFalse(missing_multi.passed)
+        self.assertIn("--ares-source-key", missing_multi.detail)
+        self.assertTrue(self.dqd_check(ares_source_key="DEMO_CDM").passed)
+        other["cdm_source_key"] = "OMOP_CDM_V55"
+        self.serve("/ares/data/index.json", self.index)
+        self.serve("/ares/data/OMOP_CDM_V55/20260825/dq-result.json", self.dqd)
+        self.assertIn("OMOP_CDM_V55/", self.dqd_check(source_key="OMOP_CDM_V55").detail)
 
     def test_legacy_camel_case_ares_index_remains_supported(self) -> None:
         _MockOmopVreHandler.ares_index_payload = {
@@ -463,20 +482,26 @@ class VerifyVreE2ETests(unittest.TestCase):
             ])
         self.assertEqual(rc, 0, buf.getvalue())
 
-    def test_dqd_is_error_variants_and_unsafe_release_id_fail_closed(self) -> None:
-        # Clean values: False, 0, 0.0, "0", "false".
-        self.assertEqual(
-            verifier._count_dqd_errors([
-                {"isError": False},
-                {"isError": 0},
-                {"isError": 0.0},
-                {"isError": "0"},
-                {"isError": "false"},
-            ]),
-            0,
+    def test_dqd_is_error_variants_fail_closed(self) -> None:
+        # Clean legacy values (False, 0, 0.0, "0", "false") pass via public dqd_check.
+        self.serve(
+            LATEST + "dq-result.json",
+            {
+                "CheckResults": [
+                    {"isError": False},
+                    {"isError": 0},
+                    {"isError": 0.0},
+                    {"isError": "0"},
+                    {"isError": "false"},
+                ]
+            },
         )
-        # Error / unknown / missing / non-dict values all count as errors.
-        bad_rows: list[object] = [
+        clean_res = self.dqd_check()
+        self.assertTrue(clean_res.passed, clean_res.detail)
+        self.assertIn("is_errors=0", clean_res.detail)
+
+        # Error / unknown / missing / non-dict values all fail closed via public dqd_check.
+        bad_dict_rows: list[dict[str, object]] = [
             {"isError": True},
             {"isError": 1},
             {"isError": -1},
@@ -490,79 +515,35 @@ class VerifyVreE2ETests(unittest.TestCase):
             {"isError": None},
             {"isError": []},
             {"checkName": "missingIsError"},
-            None,
-            "not-a-dict",
         ]
-        self.assertEqual(verifier._count_dqd_errors(bad_rows), len(bad_rows))
+        self.serve(LATEST + "dq-result.json", {"CheckResults": bad_dict_rows})
+        bad_res = self.dqd_check()
+        self.assertFalse(bad_res.passed)
+        self.assertIn(f"is_errors={len(bad_dict_rows)}", bad_res.detail)
 
-        _MockOmopVreHandler.dq_checks_payload = [
-            {"checkName": "cdmTable", "isError": 0},
-            {"checkName": "brokenSql", "isError": None},
-        ]
-        buf = io.StringIO()
-        with (
-            patch.dict("os.environ", {"WEBAPI_BEARER_TOKEN": "", "ARES_SESSION_COOKIE": "sess-ok"}),
-            patch("sys.stdout", buf),
-        ):
-            rc = verifier.main([
-                "--base-url", f"http://127.0.0.1:{self.port}",
-                "--source-key", "OMOP_CDM_V55",
-                "--require-dqd",
-                "--allow-insecure-http-auth",
-                "--json",
-            ])
-        self.assertEqual(rc, 1)
-        report = json.loads(buf.getvalue())
-        by_name = {c["name"]: c for c in report["checks"]}
-        self.assertFalse(by_name["ares_auth_dqd_result"]["passed"])
-        self.assertIn("is_errors=1", by_name["ares_auth_dqd_result"]["detail"])
+        for non_dict_row in (None, "not-a-dict"):
+            with self.subTest(non_dict_row=non_dict_row):
+                self.serve(
+                    LATEST + "dq-result.json",
+                    {"CheckResults": [{"isError": 0}, non_dict_row]},
+                )
+                self.assertFalse(self.dqd_check().passed)
 
-        # Unsafe release_id on a matching source must fail closed without making a traversal request.
-        _MockOmopVreHandler.dq_checks_payload = None
-        _MockOmopVreHandler.ares_index_payload = {
-            "sources": [{"cdm_source_key": "OMOP_CDM_V55", "releases": [{"release_id": "../../secret"}]}]
-        }
-        buf2 = io.StringIO()
-        with (
-            patch.dict("os.environ", {"WEBAPI_BEARER_TOKEN": "", "ARES_SESSION_COOKIE": "sess-ok"}),
-            patch("sys.stdout", buf2),
-        ):
-            rc2 = verifier.main([
-                "--base-url", f"http://127.0.0.1:{self.port}",
-                "--source-key", "OMOP_CDM_V55",
-                "--require-dqd",
-                "--allow-insecure-http-auth",
-                "--json",
-            ])
-        self.assertEqual(rc2, 1)
-        report2 = json.loads(buf2.getvalue())
-        by_name2 = {c["name"]: c for c in report2["checks"]}
-        self.assertFalse(by_name2["ares_auth_dqd_result"]["passed"])
-        self.assertIn("unsafe", by_name2["ares_auth_dqd_result"]["detail"])
+        # Mixed valid + null isError fails closed with is_errors=1.
+        self.serve(
+            LATEST + "dq-result.json",
+            {
+                "CheckResults": [
+                    {"checkName": "cdmTable", "isError": 0},
+                    {"checkName": "brokenSql", "isError": None},
+                ]
+            },
+        )
+        mixed_res = self.dqd_check()
+        self.assertFalse(mixed_res.passed)
+        self.assertIn("is_errors=1", mixed_res.detail)
 
-    def test_malformed_index_and_bad_login_redirects_fail_without_crashing(self) -> None:
-        # Malformed top-level JSON list in index.json must fail cleanly with JSON report intact.
-        _MockOmopVreHandler.ares_index_payload = ["not", "an", "object"]
-        buf = io.StringIO()
-        with (
-            patch.dict("os.environ", {"WEBAPI_BEARER_TOKEN": "", "ARES_SESSION_COOKIE": "sess-ok"}),
-            patch("sys.stdout", buf),
-        ):
-            rc = verifier.main([
-                "--base-url", f"http://127.0.0.1:{self.port}",
-                "--source-key", "OMOP_CDM_V55",
-                "--require-dqd",
-                "--allow-insecure-http-auth",
-                "--json",
-            ])
-        self.assertEqual(rc, 1)
-        report = json.loads(buf.getvalue())
-        by_name = {c["name"]: c for c in report["checks"]}
-        self.assertFalse(by_name["ares_auth_index_json"]["passed"])
-        self.assertFalse(by_name["ares_auth_dqd_result"]["passed"])
-
-        # Bad redirect host, path, or traversal in next= must fail closed.
-        _MockOmopVreHandler.ares_index_payload = None
+    def test_bad_login_redirects_and_https_downgrade_fail_closed(self) -> None:
         for bad_loc in (
             "https://evil.example/jh-auth/ares-login?next=%2Fshiny%2F",
             f"http://127.0.0.1:{self.port}/x/jh-auth/ares-login-evil?next=%2Fshiny%2F",
@@ -570,25 +551,20 @@ class VerifyVreE2ETests(unittest.TestCase):
             f"http://127.0.0.1:{self.port}/jh-auth/ares-login?next=%2Fother%2F",
         ):
             _MockOmopVreHandler.redirect_location_override = bad_loc
-            buf2 = io.StringIO()
+            buf = io.StringIO()
             with (
                 patch.dict("os.environ", {"WEBAPI_BEARER_TOKEN": "", "ARES_SESSION_COOKIE": ""}),
-                patch("sys.stdout", buf2),
+                patch("sys.stdout", buf),
             ):
-                rc2 = verifier.main([
+                rc = verifier.main([
                     "--base-url", f"http://127.0.0.1:{self.port}",
                     "--check-shiny",
                     "--json",
                 ])
-            self.assertEqual(rc2, 1, bad_loc)
-            by_name2 = {c["name"]: c for c in json.loads(buf2.getvalue())["checks"]}
-            self.assertFalse(by_name2["shiny_unauth_browser_redirect"]["passed"], bad_loc)
+            self.assertEqual(rc, 1, bad_loc)
+            by_name = {c["name"]: c for c in json.loads(buf.getvalue())["checks"]}
+            self.assertFalse(by_name["shiny_unauth_browser_redirect"]["passed"], bad_loc)
 
-    def test_webapi_user_me_supports_both_nested_v3_and_top_level_login(self) -> None:
-        self.assertEqual(verifier._extract_webapi_login({"user": {"id": 1, "login": "alice"}}), "alice")
-        self.assertEqual(verifier._extract_webapi_login({"login": "legacy-user"}), "legacy-user")
-        self.assertEqual(verifier._extract_webapi_login({"user": {"login": "   "}}), "")
-        self.assertEqual(verifier._extract_webapi_login(["not-a-dict"]), "")
         # HTTPS redirect downgrade to HTTP must be rejected.
         self.assertFalse(
             verifier._is_valid_login_redirect(
@@ -608,6 +584,26 @@ class VerifyVreE2ETests(unittest.TestCase):
                 expected_next_path="/ares/",
             )
         )
+
+    def test_webapi_user_me_supports_both_nested_v3_and_top_level_login(self) -> None:
+        cases = (
+            ("nested_v3", {"user": {"id": 1, "login": "alice"}}, True),
+            ("top_level_legacy", {"login": "legacy-user"}, True),
+            ("blank_login", {"user": {"login": "   "}}, False),
+            ("non_dict_payload", ["not-a-dict"], False),
+        )
+        for label, payload, expected in cases:
+            with self.subTest(label=label):
+                _MockOmopVreHandler.user_me_payload = payload  # type: ignore[assignment]
+                results = verifier.run_checks(
+                    f"http://127.0.0.1:{self.port}",
+                    source_key="OMOP_CDM_V55",
+                    webapi_token="jwt-ok",
+                    allow_insecure_http_auth=True,
+                    ssl_context=TLS,
+                )
+                user_me = next(r for r in results if r.name == "webapi_auth_user_me")
+                self.assertEqual(user_me.passed, expected, user_me.detail)
 
     def test_validate_shiny_path_rejects_traversal_and_malformed_paths(self) -> None:
         self.assertEqual(verifier.validate_shiny_path("/ares/shiny"), "/ares/shiny/")
@@ -672,18 +668,25 @@ class VerifyVreE2ETests(unittest.TestCase):
         failed2 = {c["name"] for c in report2["checks"] if not c["passed"]}
         self.assertEqual(failed2, {"webapi_auth_credentials", "ares_auth_credentials"})
 
+        results3 = verifier.run_checks(f"http://127.0.0.1:{self.port}", source_key="X", check_ares_cohorts=True)
+        failed3 = [r for r in results3 if not r.passed]
+        self.assertEqual([r.name for r in failed3], ["ares_auth_credentials"])
+        self.assertIn("--check-ares-cohorts", failed3[0].detail)
+
     def test_refuses_sending_credentials_over_plaintext_http_by_default(self) -> None:
         with patch.dict("os.environ", {"WEBAPI_BEARER_TOKEN": "jwt-ok", "ARES_SESSION_COOKIE": ""}):
             with self.assertRaises(ValueError):
                 verifier.main(["--base-url", f"http://127.0.0.1:{self.port}"])
 
     def test_validate_origin_rejects_credentials_and_paths(self) -> None:
-        with self.assertRaises(ValueError):
-            verifier.validate_origin("https://u:p@omop.example.org")
-        with self.assertRaises(ValueError):
-            verifier.validate_origin("https://omop.example.org/WebAPI")
-        for url in ("ftp://user:hunter2@omop.example.org", "https://user:hunter2@omop.example.org/x",
-                    "https://omop.example.org?token=hunter2", "https://omop.example.org#hunter2"):
+        for url in (
+            "https://u:p@omop.example.org",
+            "https://omop.example.org/WebAPI",
+            "ftp://user:hunter2@omop.example.org",
+            "https://user:hunter2@omop.example.org/x",
+            "https://omop.example.org?token=hunter2",
+            "https://omop.example.org#hunter2",
+        ):
             with self.subTest(url=url), self.assertRaises(ValueError) as ctx:
                 verifier.validate_origin(url)
             self.assertNotIn("hunter2", str(ctx.exception))
@@ -703,23 +706,6 @@ class VerifyVreE2ETests(unittest.TestCase):
         self.assertFalse(result.passed)
         self.assertIn("20260825/dq-result.json -> HTTP 404", result.detail)
 
-    def test_several_sources_need_an_exact_match(self) -> None:
-        other = copy.deepcopy(self.index["sources"][0])
-        other["cdm_source_key"] = "OTHER"
-        self.index["sources"].insert(0, other)
-        self.serve("/ares/data/index.json", self.index)
-        self.assertIn("--ares-source-key", self.dqd_check(source_key="MISSING").detail)
-        self.assertFalse(self.dqd_check(source_key="MISSING").passed)
-        self.assertTrue(self.dqd_check(ares_source_key="DEMO_CDM").passed)
-        # --source-key is used when it names one of them.
-        other["cdm_source_key"] = "OMOP_CDM_V55"
-        self.serve("/ares/data/index.json", self.index)
-        self.serve("/ares/data/OMOP_CDM_V55/20260825/dq-result.json", self.dqd)
-        self.assertIn("OMOP_CDM_V55/", self.dqd_check(source_key="OMOP_CDM_V55").detail)
-
-    def test_explicit_ares_source_must_exist(self) -> None:
-        self.assertFalse(self.dqd_check(ares_source_key="MISSING").passed)
-
     def test_source_key_is_quoted_as_one_path_segment(self) -> None:
         self.index["sources"][0]["cdm_source_key"] = "DEMO_(v5.5)?x#y"
         self.serve("/ares/data/index.json", self.index)
@@ -732,19 +718,25 @@ class VerifyVreE2ETests(unittest.TestCase):
         cases = {
             "no releases": {"sources": [{**source, "releases": []}]},
             "invalid newest": {"sources": [{**source, "releases": [*source["releases"], {"release_id": "20261332"}]}]},
+            "unsafe release_id": {"sources": [{**source, "releases": [{"release_id": "../../secret"}]}]},
             "null release": {"sources": [{**source, "releases": [None]}]},
             "traversal": {"sources": [{**source, "cdm_source_key": "../../WebAPI"}]},
             "dot segment": {"sources": [{**source, "cdm_source_key": ".."}]},
             "null source": {"sources": [None]},
             "no sources": {"sources": []},
-            "list document": [],
+            "list document": ["not", "an", "object"],
             "invalid JSON": "<html>",
             "invalid UTF-8": b"\xff\xfe",
         }
         for label, content in cases.items():
             with self.subTest(label):
                 self.serve("/ares/data/index.json", content)
-                self.assertFalse(self.dqd_check().passed)
+                dqd_res = self.dqd_check()
+                self.assertFalse(dqd_res.passed)
+                if label == "unsafe release_id":
+                    self.assertIn("unsafe", dqd_res.detail)
+                if label == "list document":
+                    self.assertFalse(self.ares_check("ares_auth_index_json").passed)
                 self.assertFalse(self.cohort_check().passed)
 
     # --- DQD --------------------------------------------------------------
@@ -784,12 +776,6 @@ class VerifyVreE2ETests(unittest.TestCase):
                 self.assertFalse(self.dqd_check().passed)
 
     # --- Cohort reports ---------------------------------------------------
-
-    def test_populated_cohort_reports_pass(self) -> None:
-        result = self.cohort_check()
-        self.assertTrue(result.passed, result.detail)
-        self.assertFalse(result.skipped)
-        self.assertIn("cohort_index=2", result.detail)
 
     def test_missing_cohort_index_is_detected_only_when_asked(self) -> None:
         for name in COHORT_CSVS:
@@ -844,12 +830,6 @@ class VerifyVreE2ETests(unittest.TestCase):
                 self.assertFalse(result.passed)
                 self.assertIn(f"{name}.csv", result.detail)
                 self.serve(f"{LATEST}{name}.csv", COHORT_CSVS[name])
-
-    def test_cohort_check_requires_a_cookie(self) -> None:
-        results = verifier.run_checks(f"http://127.0.0.1:{self.port}", source_key="X", check_ares_cohorts=True)
-        failed = [r for r in results if not r.passed]
-        self.assertEqual([r.name for r in failed], ["ares_auth_credentials"])
-        self.assertIn("--check-ares-cohorts", failed[0].detail)
 
     # --- Credentials ------------------------------------------------------
 

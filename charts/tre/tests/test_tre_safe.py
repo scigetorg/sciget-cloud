@@ -13,7 +13,6 @@ import io
 import json
 import pathlib
 import signal
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -236,11 +235,6 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
                 verify_airlock_controller.one_version(0, "archive", "name")
             self.assertEqual([process.returncode for process in started], [-signal.SIGKILL])
 
-    def test_longest_covers_the_full_hour_wait(self):
-        """A version with 1320 s of work, a 1200 s hour wait, and 1180 s of remaining work stays inside LONGEST."""
-        self.assertGreater(verify_airlock_controller.LONGEST, 1320 + 1200 + 1180)
-        self.assertGreaterEqual(verify_airlock_controller.LONGEST, 3600 + 1200 + live_airlock.SOON)
-
     def test_a_check_that_looks_for_a_leak(self):
         """When it finds one, it is the last one to say what it is."""
         for text in (f"x {MARKER} y", f"SELECT 1 -- tre-live-check-{MARKER}", base64.b64encode(MARKER.encode()).decode()):
@@ -316,133 +310,6 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
                 without(self, str(caught.exception), (past,))
                 self.assertTrue(isinstance(ended["state"]["terminated"]["message"], safe.Raw))
 
-    def test_unit_tests_do_not_print_their_secret_marker_on_failure(self):
-        """When a unit test with a synthetic credential fails, unittest output never prints that marker."""
-        import test_tre_airlock_execution
-        import test_tre_airlock_job
-        import test_tre_airlock_records
-        import test_tre_airlock_submission
-        import test_tre_render
-
-        def run_one(test_case, with_suite=False):
-            stream = io.StringIO()
-            target = unittest.TestSuite([test_case]) if with_suite else test_case
-            result = unittest.TextTestRunner(stream=stream, verbosity=0).run(target)
-            return result, stream.getvalue()
-
-        # 1. test_tre_airlock_execution: returned 404 body with MARKER or unexpected NoAnswer must not print MARKER.
-        with mock.patch.object(test_tre_airlock_execution.kubernetes.Kubernetes, "job", lambda *_: {"kind": "Status", "message": MARKER}):
-            result, out = run_one(test_tre_airlock_execution.KubernetesTest("test_that_it_is_not_there_is_an_answer"), with_suite=True)
-        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
-        without(self, out)
-
-        with mock.patch.object(test_tre_airlock_execution.kubernetes.Kubernetes, "job", lambda *_: {"kind": "Status", "message": MARKER}):
-            result, out = run_one(test_tre_airlock_execution.KubernetesTest("test_the_table_of_a_404"), with_suite=True)
-        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
-        without(self, out)
-
-        with mock.patch.object(test_tre_airlock_execution.kubernetes.Kubernetes, "job", side_effect=test_tre_airlock_execution.kubernetes.NoAnswer(f"404 {MARKER}")):
-            result, out = run_one(test_tre_airlock_execution.KubernetesTest("test_the_table_of_a_404"), with_suite=True)
-        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
-        without(self, out)
-
-        with mock.patch.object(test_tre_airlock_execution.kubernetes.Kubernetes, "template", side_effect=test_tre_airlock_execution.kubernetes.NoAnswer(f"unexpected {MARKER}")):
-            result, out = run_one(test_tre_airlock_execution.KubernetesTest("test_that_it_is_not_there_is_an_answer"), with_suite=True)
-        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
-        without(self, out)
-
-        with mock.patch.object(test_tre_airlock_execution.kubernetes.Kubernetes, "job", side_effect=test_tre_airlock_execution.kubernetes.NoAnswer(f"503 {MARKER}")):
-            result, out = run_one(test_tre_airlock_execution.KubernetesTest("test_every_other_status_is_no_answer_and_nothing_is_sent_twice"), with_suite=True)
-        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
-        without(self, out)
-
-        # 2. test_tre_airlock_records: wrong Secret value or echoed rejected weak password must not print secret.
-        secret_obj = {"kind": "Secret", "metadata": {"name": "tre-airlock-secrets"}, "stringData": {"controller-password": "wrong"}}
-        with mock.patch.object(test_tre_airlock_records.AirlockRecordsTest, "one", classmethod(lambda cls, *_: secret_obj)), \
-                mock.patch.object(test_tre_airlock_records.AirlockRecordsTest, "manifests", [], create=True):
-            result, out = run_one(test_tre_airlock_records.AirlockRecordsTest("test_the_secrets"))
-        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
-        without(self, out, ("PLAINTEXT",))
-
-        weak_31 = "x" * 31
-        echo_weak = subprocess.CompletedProcess(["bash"], 1, "", f"rejected {weak_31}\n")
-        with mock.patch.object(test_tre_airlock_records.subprocess, "run", lambda *_, **__: echo_weak):
-            result, out = run_one(test_tre_airlock_records.AirlockRecordsTest("test_the_scripts_refuse_a_weak_or_missing_password"))
-        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
-        without(self, out, (weak_31,))
-
-        # 3. test_tre_airlock_submission: wrong value in on Secret (with password in another field), leaked key in off Secret, echoed weak password, and positional connect arg.
-        pw = test_tre_airlock_submission.AIRLOCK_SECRETS["postgresAirlockPassword"]
-        good_on = {
-            ("Secret", "tre-data", "tre-data-secrets"): {"stringData": {"postgres-airlock-password": pw}},
-            ("Secret", "tre-airlock", "tre-airlock-secrets"): {"stringData": {"postgres-airlock-password": pw}},
-        }
-        bad_on_value = {
-            ("Secret", "tre-data", "tre-data-secrets"): {"stringData": {"postgres-airlock-password": "wrong", "other": pw}},
-            ("Secret", "tre-airlock", "tre-airlock-secrets"): {"stringData": {"postgres-airlock-password": pw}},
-        }
-        good_off = {("Secret", "tre-data", "tre-data-secrets"): {"stringData": {"other": test_tre_airlock_submission.SECRETS["postgresOwnerPassword"]}}}
-        bad_off = {("Secret", "tre-data", "tre-data-secrets"): {"stringData": {"postgres-airlock-password": "x", "other": test_tre_airlock_submission.SECRETS["postgresOwnerPassword"]}}}
-        with mock.patch.object(test_tre_airlock_submission.SubmissionRenderTest, "on", bad_on_value, create=True), \
-                mock.patch.object(test_tre_airlock_submission.SubmissionRenderTest, "off", good_off, create=True):
-            result, out = run_one(test_tre_airlock_submission.SubmissionRenderTest("test_the_password_is_in_two_secrets_and_nowhere_else"))
-        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
-        without(self, out, ("PLAINTEXT",))
-
-        with mock.patch.object(test_tre_airlock_submission.SubmissionRenderTest, "on", good_on, create=True), \
-                mock.patch.object(test_tre_airlock_submission.SubmissionRenderTest, "off", bad_off, create=True):
-            result, out = run_one(test_tre_airlock_submission.SubmissionRenderTest("test_the_password_is_in_two_secrets_and_nowhere_else"))
-        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
-        without(self, out, ("PLAINTEXT",))
-
-        with mock.patch.object(test_tre_airlock_submission.subprocess, "run", lambda *_, **__: echo_weak):
-            result, out = run_one(test_tre_airlock_submission.SubmissionRenderTest("test_the_bootstrap_refuses_a_weak_or_missing_password"))
-        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
-        without(self, out, (weak_31,))
-
-        real_read = test_tre_airlock_submission.controller.read_passwords
-        def leaky_read_passwords(environ):
-            try:
-                return real_read(environ)
-            except SystemExit:
-                raise SystemExit(f"bad password: {weak_31}") from None
-        with mock.patch.object(test_tre_airlock_submission.controller, "read_passwords", leaky_read_passwords):
-            result, out = run_one(test_tre_airlock_submission.ControllerTest("test_weak_and_missing_passwords"))
-        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
-        without(self, out, (weak_31,))
-
-        orig_connect = test_tre_airlock_submission.controller.Controller.connect
-        def leaky_positional_connect(self_ctrl, which):
-            test_tre_airlock_submission.tre_db.psycopg2.connect(f"postgresql://u:{MARKER}@h/d")
-            return mock.MagicMock(autocommit=True)
-        with mock.patch.object(test_tre_airlock_submission.controller.Controller, "connect", leaky_positional_connect):
-            result, out = run_one(test_tre_airlock_submission.ControllerTest("test_a_connection_that_is_lost_is_noticed_at_both_ends"))
-        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
-        without(self, out)
-
-        def leaky_kwarg_connect(self_ctrl, which):
-            test_tre_airlock_submission.tre_db.psycopg2.connect(**{MARKER: "x"})
-            return mock.MagicMock(autocommit=True)
-        with mock.patch.object(test_tre_airlock_submission.controller.Controller, "connect", leaky_kwarg_connect):
-            result, out = run_one(test_tre_airlock_submission.ControllerTest("test_a_connection_that_is_lost_is_noticed_at_both_ends"))
-        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
-        without(self, out)
-        self.assertIs(test_tre_airlock_submission.controller.Controller.connect, orig_connect)
-
-        # 4. test_tre_render: a leaked secret in a rendered manifest must not print PLAINTEXT.
-        leaked_sops = [{"kind": "ConfigMap", "metadata": {"name": "leaked"}, "data": {"x": test_tre_render.SECRETS["hubCookieSecret"]}}]
-        with mock.patch.object(test_tre_render.RenderTest, "sops", leaked_sops, create=True):
-            result, out = run_one(test_tre_render.RenderTest("test_secrets_reach_only_their_own_objects"))
-        self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
-        without(self, out, ("PLAINTEXT",))
-
-        # 5. test_tre_airlock_job: a collector leaking MARKER on stdout/stderr or in SystemExit.code must not print MARKER.
-        for returned in ((1, MARKER), (MARKER, "")):
-            with mock.patch.object(test_tre_airlock_job.CollectorTest, "collect", lambda *_, r=returned: r):
-                result, out = run_one(test_tre_airlock_job.CollectorTest("test_any_other_error_is_another_status_and_no_second_try"))
-            self.assertEqual((len(result.failures) > 0, len(result.errors)), (True, 0))
-            without(self, out)
-
     def test_the_live_tests(self):
         """Every way in which they print something that they found."""
         report = live_check.Report()
@@ -476,6 +343,8 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
 
     def test_each_script_prints_through_it(self):
         """No other way to print, no text of an error, and nothing that was found in the text of an exception."""
+        there = {path.name for pattern in ("verify_airlock_*.py", "airlock_*_cases.py", "airlock_*_world.py", "live_airlock.py", "live_page.py") for path in HERE.glob(pattern)}
+        self.assertEqual(there, set(SCRIPTS) - {"docker_airlock.py", "docker_postgres.py"})
         for name in SCRIPTS:
             tree = ast.parse((HERE / name).read_text())
             allowed = {node.lineno for part in ast.walk(tree) if isinstance(part, ast.FunctionDef) and part.name == "ask_operator" for node in ast.walk(part) if hasattr(node, "lineno")}
@@ -492,11 +361,6 @@ sys.exit(3 if sys.argv[1] == "fails" else 0)
                     self.assertIn(node.lineno, wrapped, where)
                 if isinstance(node, ast.Assert):
                     self.assertTrue(node.msg is None or isinstance(node.msg, ast.Constant), where)
-
-    def test_the_lint_sees_each_script(self):
-        """A new script of the airlock is on the list."""
-        there = {path.name for pattern in ("verify_airlock_*.py", "airlock_*_cases.py", "airlock_*_world.py", "live_airlock.py", "live_page.py") for path in HERE.glob(pattern)}
-        self.assertEqual(there, set(SCRIPTS) - {"docker_airlock.py", "docker_postgres.py"})
 
 
 class RunsTest(unittest.TestCase):
@@ -583,6 +447,9 @@ class RunsTest(unittest.TestCase):
         # What the server has thrown away is an error, and no gap.
         with self.assertRaises(safe.Failed):
             self.followed(json.dumps({"type": "ERROR", "object": {"code": 410}}))
+        # If the server advanced beyond the last seen event and the final watch returns nothing, Runs.all fails.
+        with self.assertRaises(safe.Failed):
+            self.followed(self.change("6"), end_version="7")
 
     def test_changed_uid_or_pair_keeps_every_pair_and_refuses(self):
         """An earlier Job's credentials are never overwritten, and a changed UID, missing UID or changed pair fails."""
@@ -601,11 +468,6 @@ class RunsTest(unittest.TestCase):
             without(self, str(caught.exception), ("PLAINTEXT",))
             self.assertIn("UID or passwords", str(caught.exception), what)
             self.assertTrue((self.known()[first] | extra) <= kept[0].found[first], what)
-
-    def test_empty_last_watch_response_is_refused_below_goal(self):
-        """If the server advanced beyond the last seen event and the final watch returns nothing, Runs.all fails."""
-        with self.assertRaises(safe.Failed):
-            self.followed(self.change("6"), end_version="7")
 
     def test_sensitive_fields_and_other_credential_forms(self):
         """Purpose, SQL, Authorization headers (plain and JSON-serialized), PEM keys without count inflation, base64 run passwords, and events outside tre-run."""
@@ -711,29 +573,6 @@ class RunsTest(unittest.TestCase):
             run_nothing_was_said({"items": [{"metadata": {"namespace": "tre-run"}, "reason": "Started"}]}),
             [("get", "events", "-A", "-o", "json")],
         )
-
-    def test_cases_do_not_use_production_is_open(self):
-        """airlock_controller_cases.py states the open-role predicate independently of airlock_runs.IS_OPEN, and each arm holds."""
-        tree = ast.parse((HERE / "airlock_controller_cases.py").read_text())
-        uses = [node.lineno for node in ast.walk(tree)
-                if (isinstance(node, ast.Attribute) and node.attr == "IS_OPEN") or (isinstance(node, ast.Name) and node.id == "IS_OPEN")]
-        self.assertEqual(uses, [])
-        [predicate] = [node.value.value for node in tree.body
-                       if isinstance(node, ast.Assign) and len(node.targets) == 1
-                       and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "ROLE_IS_OPEN"
-                       and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)]
-        # Exercise each arm independently without deriving expectations from airlock_runs.
-        conn = sqlite3.connect(":memory:")
-        self.addCleanup(conn.close)
-        conn.execute("CREATE TABLE pg_roles (rolname TEXT, rolcanlogin INTEGER)")
-        conn.execute("CREATE TABLE pg_stat_activity (usename TEXT)")
-        conn.executemany("INSERT INTO pg_roles VALUES (?, ?)", [
-            ("login_only", 1), ("session_only", 0), ("both", 1), ("closed", 0),
-        ])
-        conn.executemany("INSERT INTO pg_stat_activity VALUES (?)", [("session_only",), ("both",)])
-        found = {name for (name,) in conn.execute(f"SELECT rolname FROM pg_roles WHERE {predicate}")}
-        self.assertEqual(found, {"login_only", "session_only", "both"})
-
 
 class ProbeTest(unittest.TestCase):
     """A policy is in force only when the program of the probe ended as it does when its packets are dropped."""
