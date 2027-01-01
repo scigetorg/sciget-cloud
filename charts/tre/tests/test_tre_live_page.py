@@ -181,7 +181,7 @@ def once(change, more=lambda airlock: None):
     """`change` gets the first answer for an export of this hour, and `more` changes the records at that moment. The next look finds nothing wrong."""
     def apply(airlock):
         def answers(answer, name, method, path):
-            if answer.status == 404 and method == "GET" and re.fullmatch(f"/exports/{ID}", path) and not airlock.told:
+            if answer.status == 404 and method == "GET" and re.fullmatch(f"/exports/{ID}", path) and path.rpartition("/")[2] in airlock.page.runs() and not airlock.told:
                 airlock.told = True
                 more(airlock)
                 return change(answer)
@@ -1362,13 +1362,44 @@ class LivePageTest(whole.Base):
             self.assertEqual(people.has_too_much("requester", live_page.Answer(404, None, plain)), [])
         # Harmless generic error text (matching control on 404, or generic 403 like "Invalid form token") must NOT trigger STOPPED or fail.
         generic_404 = fake_page.html.page("404 Not Found", None, "<p>Page not found.</p>")
-        people.not_found["requester"] = generic_404
-        self.assertEqual(people.compare("requester", [hidden], [hidden], {"/exports": live_page.Answer(200, None, empty_list), f"/exports/{export_id}": live_page.Answer(404, None, generic_404)}), [])
-        self.assertEqual(people.has_too_much("requester", live_page.Answer(404, None, generic_404)), [])
+        expired_404 = fake_page.html.page("404 Not Found", None, "<p>This resource was not found or has expired.</p>")
+        for control_body in (generic_404, expired_404):
+            people.not_found["requester"] = control_body
+            self.assertEqual(people.compare("requester", [hidden], [hidden], {"/exports": live_page.Answer(200, None, empty_list), f"/exports/{export_id}": live_page.Answer(404, None, control_body)}), [])
+            self.assertEqual(people.has_too_much("requester", live_page.Answer(404, None, control_body)), [])
+        # Even when control 404 has "expired", any deviation on a hidden export or sensitive header word must still fail.
+        people.not_found["requester"] = expired_404
+        self.assertTrue(people.compare("requester", [hidden], [hidden], {"/exports": live_page.Answer(200, None, empty_list), f"/exports/{export_id}": live_page.Answer(404, None, expired_404 + "<!--rejected-->")}))
+        self.assertIn("the state of an export in a refusal", people.has_too_much("requester", live_page.Answer(404, None, expired_404 + "<!--rejected-->")))
+        self.assertTrue(people.compare("requester", [hidden], [hidden], {"/exports": live_page.Answer(200, None, empty_list), f"/exports/{export_id}": live_page.Answer(404, None, expired_404, "X-Export-Reason: expired")}))
+        self.assertIn("the state of an export in a refusal", people.has_too_much("requester", live_page.Answer(404, None, expired_404, "X-Export-Reason: expired")))
         for generic_403 in ("Invalid form token", "<p>Invalid form token</p>", "Authentication failed"):
             with self.subTest("generic_403", body=generic_403):
                 self.assertEqual(people.has_too_much("requester", live_page.Answer(403, None, generic_403)), [])
         people.not_found.clear()
+
+        # Per-request middleware header (e.g. X-Request-Id) observed across two control 404s is tolerated,
+        # while extra/missing/changed-constant headers and sensitive words or export IDs in headers are still rejected.
+        csp_header = "Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+        c1 = live_page.Answer(404, None, expired_404, f"{csp_header}\nCache-Control: no-store\nX-Request-Id: req-1")
+        c2 = live_page.Answer(404, None, expired_404, f"{csp_header}\nCache-Control: no-store\nX-Request-Id: req-2")
+        control = live_page.control_refusal_of(c1, c2)
+        self.assertIsNotNone(control)
+        self.assertEqual(control[2], frozenset({"x-request-id"}))
+        self.assertTrue(live_page.is_plain_refusal(live_page.Answer(404, None, expired_404, f"{csp_header}\nCache-Control: no-store\nX-Request-Id: req-3"), export_id, control))
+        for bad_hdrs in (
+            f"{csp_header}\nCache-Control: no-store\nX-Request-Id: req-3\nX-Hidden-Export: yes",
+            f"{csp_header}\nCache-Control: no-store",
+            f"{csp_header}\nCache-Control: private\nX-Request-Id: req-3",
+            f"{csp_header}\nCache-Control: no-store\nX-Request-Id: rejected",
+            f"{csp_header}\nCache-Control: no-store\nX-Request-Id: {export_id}",
+        ):
+            with self.subTest("middleware_bad_hdrs", bad_hdrs=bad_hdrs):
+                self.assertFalse(live_page.is_plain_refusal(live_page.Answer(404, None, expired_404, bad_hdrs), export_id, control))
+        # Security-sensitive headers like Cache-Control or Set-Cookie are never exempted as varying.
+        s1 = live_page.Answer(404, None, expired_404, f"{csp_header}\nCache-Control: no-store")
+        s2 = live_page.Answer(404, None, expired_404, f"{csp_header}\nCache-Control: private")
+        self.assertIsNone(live_page.control_refusal_of(s1, s2))
         # Compact HTML comments, bare text, attributes, and wording differences must be refused on 404.
         plain_404 = fake_page.html.page("404 Not Found", None, "")
         for bad_body in (
@@ -1418,9 +1449,9 @@ class LivePageTest(whole.Base):
         other_id_html = fake_page.html.own_export(SimpleNamespace(id="22222222-2222-3333-4444-555555555555", received=day, state="approved", word=None, window_until=None, files=()), "tok")
         self.assertTrue(check_detail(approved, other_id_html))
 
-        # End-to-end: harmless generic 404 (matching nonexistent control, with standard CSP + varying IMF Date) and generic 403 ("Invalid form token") pass;
+        # End-to-end: harmless generic 404 (matching nonexistent well-formed UUID control, including general "expired" wording
+        # and per-request middleware header, plus varying IMF Date) and generic 403 ("Invalid form token") pass;
         # header-only disclosures (e.g. X-Export-Reason: evidence or extra export-specific header) and body disclosures stop.
-        csp_header = "Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
         for word in ("evidence", "columns", "values", "form", "code", "files", "system", "dates", "identifiers", "approved", "failed"):
             with self.subTest("header_reason_word", word=word):
                 self.assertIn("the state of an export in a refusal", people.has_too_much("requester", live_page.answer_of(404, [("X-Export-Reason", word)], b"")))
@@ -1429,16 +1460,21 @@ class LivePageTest(whole.Base):
         self.assertEqual(people.has_too_much("requester", live_page.Answer(404, None, generic_404, f"{csp_header}\nDate: Mon, 28 Dec 2026 21:38:50 GMT")), [])
 
         ticks = [0]
+        control_paths = []
 
         def generic_errors(airlock):
             real = airlock.page.change
 
             def change(answer, who, method, path):
                 answer = real(answer, who, method, path)
-                ticks[0] = (ticks[0] + 1) % 60
-                hdrs = f"{csp_header}\nDate: Mon, 28 Dec 2026 21:38:{ticks[0]:02d} GMT\nCache-Control: no-store"
+                ticks[0] += 1
+                hdrs = f"{csp_header}\nDate: Mon, 28 Dec 2026 21:38:{ticks[0] % 60:02d} GMT\nCache-Control: no-store\nX-Request-Id: req-{ticks[0]}"
                 if answer.status == 404:
-                    return answer._replace(text=generic_404, headers=hdrs)
+                    if who is not None and method == "GET" and path.startswith("/exports/") and path.count("/") == 2 and path.rpartition("/")[2] not in airlock.page.runs():
+                        control_paths.append(path)
+                    # Distinct 404 body on well-formed /exports/<uuid> vs non-export paths, with general "expired" prose.
+                    body = expired_404 if re.fullmatch(r"/exports/[0-9a-f-]{36}", path) else generic_404
+                    return answer._replace(text=body, headers=hdrs)
                 if answer.status == 403:
                     return answer._replace(text="Invalid form token", headers=hdrs)
                 return answer
@@ -1448,6 +1484,7 @@ class LivePageTest(whole.Base):
         with self.subTest("e2e_generic_errors_pass"):
             status, lines, _ = self.check(generic_errors)
             self.assertEqual(but_for_the_options(status, lines), 0, lines)
+            self.assertTrue(control_paths and all(re.fullmatch(r"/exports/[0-9a-f-]{36}", p) for p in control_paths), control_paths)
 
         for what, update, stop in (
             ("state word in 404", {"text": "rejected"}, TOLD),
