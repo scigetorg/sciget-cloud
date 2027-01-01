@@ -44,7 +44,7 @@ jobs:
           changed="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
           tre="false"
           omop="false"
-          if printf '%s\n' "$changed" | grep -qE '^(charts/tre/|charts/tre-storage/|charts/apps/|images/tre-|images/cryptbridge-csi/|examples/omop-vre/tre|\.github/workflows/ci\.yml$)'; then
+          if printf '%s\n' "$changed" | grep -qE '^(charts/tre/|charts/tre-storage/|charts/apps/|charts/argo/|charts/monitoring/|images/tre-|images/cryptbridge-csi/|examples/omop-vre/tre|\.github/workflows/ci\.yml$)'; then
             tre="true"
           fi
           if printf '%s\n' "$changed" | grep -qE '^(charts/omop/|charts/apps/|examples/omop-vre/|\.github/workflows/ci\.yml$)'; then
@@ -219,11 +219,17 @@ jobs:
             ci-deps-${{ runner.os }}-
       - name: Install Python test dependencies
         run: python3 -m pip install pyyaml pytest pytest-asyncio kubernetes-asyncio aiohttp==3.14.5 tornado jinja2 jupyterhub==5.5.5 oauthenticator==17.4.0
-      - name: Build TRE Helm chart dependencies from Chart.lock
+      - name: Build Helm chart dependencies from Chart.lock
         run: |
+          helm repo add --force-update argo https://argoproj.github.io/argo-helm
+          helm repo add --force-update jetstack https://charts.jetstack.io
           helm repo add --force-update jupyterhub https://jupyterhub.github.io/helm-chart
+          helm repo add --force-update prometheus-community https://prometheus-community.github.io/helm-charts
+          helm repo add --force-update grafana https://grafana.github.io/helm-charts
+          helm repo add --force-update smarter-device-manager https://smarter-project.github.io/smarter-device-manager
+          helm repo add --force-update aws-mountpoint-s3-csi-driver https://awslabs.github.io/mountpoint-s3-csi-driver
           helm repo update
-          for chart in charts/tre charts/tre-storage; do
+          for chart in charts/argo charts/jupyter charts/monitoring charts/mounts charts/tre charts/tre-storage; do
             attempt=1
             until helm dep build --skip-refresh "$chart"; do
               if [ "$attempt" -ge 4 ]; then
@@ -272,11 +278,17 @@ jobs:
             ci-deps-${{ runner.os }}-
       - name: Install Python test dependencies
         run: python3 -m pip install pyyaml pytest pytest-asyncio kubernetes-asyncio aiohttp==3.14.5 tornado jinja2 jupyterhub==5.5.5 oauthenticator==17.4.0
-      - name: Build TRE Helm chart dependencies from Chart.lock
+      - name: Build Helm chart dependencies from Chart.lock
         run: |
+          helm repo add --force-update argo https://argoproj.github.io/argo-helm
+          helm repo add --force-update jetstack https://charts.jetstack.io
           helm repo add --force-update jupyterhub https://jupyterhub.github.io/helm-chart
+          helm repo add --force-update prometheus-community https://prometheus-community.github.io/helm-charts
+          helm repo add --force-update grafana https://grafana.github.io/helm-charts
+          helm repo add --force-update smarter-device-manager https://smarter-project.github.io/smarter-device-manager
+          helm repo add --force-update aws-mountpoint-s3-csi-driver https://awslabs.github.io/mountpoint-s3-csi-driver
           helm repo update
-          for chart in charts/tre charts/tre-storage; do
+          for chart in charts/argo charts/jupyter charts/monitoring charts/mounts charts/tre charts/tre-storage; do
             attempt=1
             until helm dep build --skip-refresh "$chart"; do
               if [ "$attempt" -ge 4 ]; then
@@ -335,11 +347,17 @@ jobs:
             ci-deps-${{ runner.os }}-
       - name: Install Python test dependencies
         run: python3 -m pip install pyyaml pytest pytest-asyncio kubernetes-asyncio aiohttp==3.14.5 tornado jinja2 jupyterhub==5.5.5 oauthenticator==17.4.0
-      - name: Build TRE Helm chart dependencies from Chart.lock
+      - name: Build Helm chart dependencies from Chart.lock
         run: |
+          helm repo add --force-update argo https://argoproj.github.io/argo-helm
+          helm repo add --force-update jetstack https://charts.jetstack.io
           helm repo add --force-update jupyterhub https://jupyterhub.github.io/helm-chart
+          helm repo add --force-update prometheus-community https://prometheus-community.github.io/helm-charts
+          helm repo add --force-update grafana https://grafana.github.io/helm-charts
+          helm repo add --force-update smarter-device-manager https://smarter-project.github.io/smarter-device-manager
+          helm repo add --force-update aws-mountpoint-s3-csi-driver https://awslabs.github.io/mountpoint-s3-csi-driver
           helm repo update
-          for chart in charts/tre charts/tre-storage; do
+          for chart in charts/argo charts/jupyter charts/monitoring charts/mounts charts/tre charts/tre-storage; do
             attempt=1
             until helm dep build --skip-refresh "$chart"; do
               if [ "$attempt" -ge 4 ]; then
