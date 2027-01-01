@@ -2326,8 +2326,12 @@ jupyterhub:
 
         c.KubeSpawner.modify_pod_hook = _nr_modify_pod_hook
     config:
-      # Preserve persistent homes when a Hub account is deleted.
-      KubeSpawner: { delete_pvc: false }
+      KubeSpawner:
+        # Preserve persistent homes when a Hub account is deleted.
+        delete_pvc: false
+        # Seconds a stopped session has to close its databases, queue and
+        # agents before it is killed. KubeSpawner's own default is 1.
+        delete_grace_period: 30
       JupyterHub: { authenticator_class: github, admin_access: false }
       # Fail closed by default; enable allow_all only via userApproval or explicit cluster override.
       Authenticator: { allow_all: false, allow_existing_users: true, auto_login: false }
