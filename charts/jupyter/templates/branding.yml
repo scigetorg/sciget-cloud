@@ -50,3 +50,5 @@ data:
 {{ .Files.Get "files/branding/404.html" | indent 4 }}
   home.html: |
 {{ .Files.Get "files/branding/home.html" | indent 4 }}
+  pod_resize.html: |
+{{ .Files.Get "files/branding/pod_resize.html" | indent 4 }}

@@ -203,17 +203,22 @@ jupyterhub:
       workspaces: []
     # Kept in sync with sha256(files/profile_access.py)[:12] (verified by unit
     # tests) so edits to profile_access.py update the Hub Secret and roll the Hub.
-    profileAccessModuleSha256: "5dbb7dc29bb9"
+    profileAccessModuleSha256: "b4e37507e06c"
     profileAccess: {}
     # Kept in sync with sha256(files/dual_auth.py)[:12] (verified by unit
     # tests) so edits to dual_auth.py update the Hub Secret and roll the Hub.
     dualAuthModuleSha256: "7520e56bfac1"
     # Kept in sync with sha256(files/user_approval.py)[:12] (verified by unit
     # tests) so edits to user_approval.py update the Hub Secret and roll the Hub.
-    userApprovalModuleSha256: "5cefbd38c595"
+    userApprovalModuleSha256: "d0327c2a5a7b"
     # Kept in sync with sha256 of files/branding.py + files/branding/* (verified
     # by unit tests) so branding edits update the Hub Secret and roll the Hub.
-    brandingAssetsSha256: "8368d76776aa"
+    brandingAssetsSha256: "9d0c09ef38b6"
+    # Kept in sync with sha256(files/pod_resize.py)[:12] (verified by unit
+    # tests) so edits to pod_resize.py update the Hub Secret and roll the Hub.
+    podResizeModuleSha256: "08e77d48a578"
+    podResize:
+      enabled: false
     orcidOAuth:
       enabled: false
     branding:
@@ -323,10 +328,12 @@ jupyterhub:
     extraConfig:
       friendly-errors: |
         import asyncio
+        import copy
         import inspect
         import json
         import math
         import re
+        import sys
         import time
         import uuid
         from datetime import datetime, timezone
@@ -763,27 +770,66 @@ jupyterhub:
                 HOME_RESIZE_CHECK_INTERVAL,
             )
 
+        _POD_RESIZE_ENABLED = bool(
+            (get_config("custom.podResize", {}) or {}).get("enabled", False)
+        )
+
         class FriendlyKubeSpawner(KubeSpawner):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
                 self._last_session_oom = False
                 self._last_seen_oom_key = None
+                self._pod_resize_state = None
+                self._pending_pod_resize_profile = None
                 # Ensure the home-resize background task is scheduled on the
                 # running asyncio loop; no-op after first successful start.
                 _home_resize_start_task()
 
             def get_state(self):
-                """Save OOM state to JupyterHub database"""
+                """Save OOM and pod-resize state to JupyterHub database"""
                 state = super().get_state()
                 state['last_session_oom'] = getattr(self, '_last_session_oom', False)
                 state['last_seen_oom_key'] = getattr(self, '_last_seen_oom_key', None)
+                pr_state = getattr(self, '_pod_resize_state', None)
+                if isinstance(pr_state, dict):
+                    state['pod_resize'] = copy.deepcopy(pr_state)
                 return state
 
             def load_state(self, state):
-                """Restore OOM state from JupyterHub database"""
+                """Restore OOM and pod-resize state from JupyterHub database"""
                 super().load_state(state)
                 self._last_session_oom = state.get('last_session_oom', False)
                 self._last_seen_oom_key = state.get('last_seen_oom_key')
+                raw_pr = state.get('pod_resize')
+                self._pod_resize_state = copy.deepcopy(raw_pr) if isinstance(raw_pr, dict) else None
+
+            def clear_state(self):
+                """Clear transient pod-resize state on server stop"""
+                super().clear_state()
+                self._pod_resize_state = None
+                self._pending_pod_resize_profile = None
+
+            def _load_profile(self, slug, profile_list):
+                """Capture applied profile and static fingerprint for live pod resize"""
+                result = super()._load_profile(slug, profile_list)
+                if not _POD_RESIZE_ENABLED:
+                    return result
+                try:
+                    if "/opt/neurocloud" not in sys.path:
+                        sys.path.insert(0, "/opt/neurocloud")
+                    from pod_resize import capture_spawn_profile_state, extract_spawn_defaults
+
+                    profile = self._get_profile(slug, profile_list)
+                    defaults = extract_spawn_defaults(get_config)
+                    self._pending_pod_resize_profile = capture_spawn_profile_state(
+                        self,
+                        profile,
+                        **defaults,
+                    )
+                except Exception as e:
+                    self.log.warning(f"Could not capture pod resize profile state: {e}")
+                    self._pending_pod_resize_profile = None
+                return result
 
             def _emit_oom_metric(self, container, reason, exit_code):
                 """Expose JupyterHub-observed OOM kills for Prometheus alerting"""
@@ -1009,7 +1055,20 @@ jupyterhub:
                     self.storage_pvc_ensure = False
                 # Clear the OOM flag so it only shows once
                 self._last_session_oom = False
+                self._pod_resize_state = None
                 result = await super().start(*args, **kwargs)
+                pending_pr = getattr(self, '_pending_pod_resize_profile', None)
+                pod_uid = getattr(self, 'pod_id', None)
+                if isinstance(pending_pr, dict) and isinstance(pod_uid, str) and pod_uid:
+                    self._pod_resize_state = {
+                        "v": 1,
+                        "pod_uid": pod_uid,
+                        "profile": pending_pr["profile"],
+                        "display_name": pending_pr.get("display_name") or pending_pr["profile"],
+                        "static_fp": pending_pr["static_fp"],
+                        "option_override_fps": copy.deepcopy(pending_pr.get("option_override_fps") or {}),
+                        "op": None,
+                    }
                 try:
                     await self._ack_home_resize_notice()
                 except Exception as e:
@@ -1744,6 +1803,15 @@ jupyterhub:
         from branding import install as _install_branding
 
         _install_branding(c, get_config)
+      z-pod-resize: |
+        import sys
+        from tornado.log import app_log as _pr_log
+
+        if "/opt/neurocloud" not in sys.path:
+            sys.path.insert(0, "/opt/neurocloud")
+        from pod_resize import install as _install_pod_resize
+
+        _install_pod_resize(c, get_config, log=_pr_log)
       zz-node-readiness.py: |
         import asyncio
         import inspect

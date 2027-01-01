@@ -496,6 +496,56 @@
 {{- end -}}
 {{- $cni := ((.network).cni) | default "standard" -}}
 {{- $jupyterCfg := default (dict) .jupyter -}}
+{{- if hasKey $jupyterCfg "userScheduler" -}}
+{{- $rawUS := get $jupyterCfg "userScheduler" -}}
+{{- if and (not (kindIs "invalid" $rawUS)) (not (kindIs "map" $rawUS)) -}}
+{{- fail "jupyter.userScheduler must be a mapping" -}}
+{{- end -}}
+{{- end -}}
+{{- $userScheduler := default (dict) (get $jupyterCfg "userScheduler") -}}
+{{- range $usk, $_ := $userScheduler -}}
+{{- if ne $usk "enabled" -}}
+{{- fail (printf "jupyter.userScheduler contains unrecognized key %q" $usk) -}}
+{{- end -}}
+{{- end -}}
+{{- $userSchedulerConfigured := hasKey $userScheduler "enabled" -}}
+{{- $userSchedulerEnabled := true -}}
+{{- if $userSchedulerConfigured -}}
+{{- if not (kindIs "bool" (get $userScheduler "enabled")) -}}
+{{- fail "jupyter.userScheduler.enabled must be a boolean" -}}
+{{- end -}}
+{{- $userSchedulerEnabled = get $userScheduler "enabled" -}}
+{{- end -}}
+{{- $hasTopPodResize := and (hasKey . "podResize") (not (kindIs "invalid" .podResize)) -}}
+{{- $hasJupPodResize := and (hasKey $jupyterCfg "podResize") (not (kindIs "invalid" (get $jupyterCfg "podResize"))) -}}
+{{- if and $hasTopPodResize $hasJupPodResize -}}
+{{- fail "Set podResize at top-level or under jupyter.podResize, not both" -}}
+{{- end -}}
+{{- if $hasTopPodResize -}}
+{{- if not (kindIs "map" .podResize) -}}
+{{- fail "podResize must be a mapping" -}}
+{{- end -}}
+{{- else if $hasJupPodResize -}}
+{{- if not (kindIs "map" (get $jupyterCfg "podResize")) -}}
+{{- fail "podResize must be a mapping" -}}
+{{- end -}}
+{{- end -}}
+{{- $podResize := default (default (dict) (get $jupyterCfg "podResize")) .podResize -}}
+{{- range $prk, $_ := $podResize -}}
+{{- if ne $prk "enabled" -}}
+{{- fail (printf "podResize contains unrecognized key %q" $prk) -}}
+{{- end -}}
+{{- end -}}
+{{- $podResizeEnabled := false -}}
+{{- if hasKey $podResize "enabled" -}}
+{{- if not (kindIs "bool" (get $podResize "enabled")) -}}
+{{- fail "podResize.enabled must be a boolean" -}}
+{{- end -}}
+{{- $podResizeEnabled = get $podResize "enabled" -}}
+{{- end -}}
+{{- if and $podResizeEnabled $userSchedulerEnabled -}}
+{{- fail "podResize.enabled=true requires jupyter.userScheduler.enabled=false (the bundled Z2JH 4.4.5 user-scheduler v1.30.14 predates resize-aware scheduling and falls outside Kubernetes version-skew support on v1.35+ clusters)" -}}
+{{- end -}}
 {{- $egressLockdown := default (dict) (get $jupyterCfg "egressLockdown") -}}
 {{- $egressLockdownEnabled := default false (get $egressLockdown "enabled") -}}
 {{- $disableDownloadUI := default (dict) (get $jupyterCfg "disableDownloadUI") -}}
@@ -1093,9 +1143,18 @@ values: |
       {{- if gt (len $profileAccess) 0 }}
       profileAccess: {{ toYaml $profileAccess | nindent 8 }}
       {{- end }}
+      {{- if $podResizeEnabled }}
+      podResize:
+        enabled: true
+      {{- end }}
     ingress: { tls: [{ secretName: jupyter-tls, hosts: [{{ $globalDomain }}] }] }
-    {{- with .userPlaceholder }}
+    {{- if or .userPlaceholder (not $userSchedulerEnabled) $userSchedulerConfigured }}
     scheduling:
+      {{- if or (not $userSchedulerEnabled) $userSchedulerConfigured }}
+      userScheduler:
+        enabled: {{ $userSchedulerEnabled }}
+      {{- end }}
+      {{- with .userPlaceholder }}
       podPriority:
         enabled: true
       userPlaceholder:
@@ -1106,6 +1165,7 @@ values: |
             cpu: {{ default 2 (get (default (dict) (get $defaultResources "guarantees")) "cpu") }}
             memory: {{ default "8G" (get (default (dict) (get $defaultResources "guarantees")) "memory") }}
             ephemeral-storage: {{ default "3Gi" (get (default (dict) (get $defaultResources "limits")) "ephemeral-storage") }}
+      {{- end }}
     {{- end }}
     {{- if hasKey . "prePullNotebookImages" }}
     prePuller:

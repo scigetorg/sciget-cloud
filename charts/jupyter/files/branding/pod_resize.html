@@ -1,0 +1,449 @@
+{% if pod_resize_enabled | default(false) %}
+<style>
+  .scigethub-resize-panel {
+    margin-top: 1.5rem;
+    padding-top: 1.25rem;
+    border-top: 1px solid var(--bs-border-color, #dee2e6);
+    text-align: left;
+  }
+  .scigethub-resize-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-bottom: 0.5rem;
+  }
+  .scigethub-resize-title {
+    font-size: 1rem;
+    font-weight: 600;
+    margin: 0;
+  }
+  .scigethub-resize-current {
+    font-size: 0.9rem;
+    color: var(--bs-secondary-color, #5c6670);
+  }
+  .scigethub-resize-note {
+    font-size: 0.85rem;
+    color: var(--bs-secondary-color, #5c6670);
+    margin: 0 0 0.75rem 0;
+  }
+  .scigethub-resize-list {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+  .scigethub-resize-item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.65rem 0.85rem;
+    border: 1px solid var(--bs-border-color, #dee2e6);
+    border-radius: 0.5rem;
+  }
+  .scigethub-resize-item-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+  }
+  .scigethub-resize-item-name {
+    font-weight: 600;
+    font-size: 0.95rem;
+  }
+  .scigethub-resize-item-specs {
+    font-size: 0.85rem;
+    color: var(--bs-secondary-color, #5c6670);
+  }
+  .scigethub-resize-status {
+    margin-top: 0.75rem;
+    padding: 0.75rem 0.9rem;
+    border-radius: 0.5rem;
+    border: 1px solid var(--bs-border-color, #dee2e6);
+    font-size: 0.9rem;
+  }
+  .scigethub-resize-status-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-top: 0.6rem;
+  }
+  .scigethub-resize-inline-warn {
+    margin-top: 0.5rem;
+    font-size: 0.82rem;
+    color: var(--bs-warning-text-emphasis, #664d03);
+  }
+</style>
+
+<div id="scigethub-pod-resize-root"
+     class="scigethub-resize-panel"
+     data-base-url="{{ base_url }}"
+     data-user-name="{{ user.name }}"
+     data-default-active="{{ 'true' if default_server.active else 'false' }}"
+     hidden>
+  <div class="scigethub-resize-header">
+    <h2 id="scigethub-resize-heading" class="scigethub-resize-title">Resources</h2>
+    <span id="scigethub-resize-current" class="scigethub-resize-current"></span>
+  </div>
+  <p id="scigethub-resize-caveat" class="scigethub-resize-note" hidden>
+    Your kernels keep running. Changes last until the server stops, and returning to less memory requires a restart. Existing worker pools and <code>/dev/shm</code> keep their startup size until the kernel or server restarts.
+  </p>
+  <div id="scigethub-resize-status" class="scigethub-resize-status" role="status" aria-live="polite" hidden></div>
+  <ul id="scigethub-resize-options" class="scigethub-resize-list"></ul>
+</div>
+
+<script>
+(function () {
+  var root = document.getElementById("scigethub-pod-resize-root");
+  if (!root) return;
+
+  var rawBaseUrl =
+    (window.jhdata && typeof window.jhdata.base_url === "string" && window.jhdata.base_url) ||
+    root.getAttribute("data-base-url") ||
+    "/hub/";
+  var baseUrl = /^\/(?!\/)[A-Za-z0-9._~/-]*$/.test(rawBaseUrl)
+    ? rawBaseUrl.replace(/\/?$/, "/")
+    : "/hub/";
+  var userName =
+    (window.jhdata && typeof window.jhdata.user === "string" && window.jhdata.user) ||
+    root.getAttribute("data-user-name") ||
+    "";
+  var defaultActive = root.getAttribute("data-default-active") === "true";
+
+  var headingEl = document.getElementById("scigethub-resize-heading");
+  var currentEl = document.getElementById("scigethub-resize-current");
+  var caveatEl = document.getElementById("scigethub-resize-caveat");
+  var statusEl = document.getElementById("scigethub-resize-status");
+  var optionsEl = document.getElementById("scigethub-resize-options");
+
+  var activeServerName = "";
+  var currentPodUid = null;
+  var pollTimer = null;
+
+  function getCookie(name) {
+    var parts = (document.cookie || "").split(";");
+    for (var i = 0; i < parts.length; i++) {
+      var item = parts[i].trim();
+      if (item.indexOf(name + "=") === 0) {
+        return decodeURIComponent(item.slice(name.length + 1));
+      }
+    }
+    return "";
+  }
+
+  function getXsrfToken() {
+    if (window.jhdata && typeof window.jhdata.xsrf_token === "string" && window.jhdata.xsrf_token) {
+      return window.jhdata.xsrf_token;
+    }
+    return getCookie("_xsrf");
+  }
+
+  function apiPath(serverName) {
+    var u = encodeURIComponent(userName);
+    if (serverName) {
+      return baseUrl + "api/users/" + u + "/servers/" + encodeURIComponent(serverName) + "/resources";
+    }
+    return baseUrl + "api/users/" + u + "/server/resources";
+  }
+
+  function stopServerApiPath(serverName) {
+    var u = encodeURIComponent(userName);
+    if (serverName) {
+      return baseUrl + "api/users/" + u + "/servers/" + encodeURIComponent(serverName);
+    }
+    return baseUrl + "api/users/" + u + "/server";
+  }
+
+  function spawnPagePath(serverName) {
+    var u = encodeURIComponent(userName);
+    if (serverName) {
+      return baseUrl + "spawn/" + u + "/" + encodeURIComponent(serverName);
+    }
+    return baseUrl + "spawn/" + u;
+  }
+
+  function formatSpecs(res) {
+    if (!res || !res.cpu || !res.memory) return "";
+    var cpuLim = res.cpu.limit || "";
+    var memLim = res.memory.limit_human || res.memory.limit || "";
+    return cpuLim + " CPU · " + memLim + " RAM";
+  }
+
+  function clearPoll() {
+    if (pollTimer !== null) {
+      window.clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function schedulePoll(ms) {
+    clearPoll();
+    pollTimer = window.setTimeout(function () {
+      fetchState(activeServerName);
+    }, ms);
+  }
+
+  function makeButton(label, className, onClick) {
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = className;
+    btn.textContent = label;
+    btn.addEventListener("click", onClick);
+    return btn;
+  }
+
+  function stopAndRestart(serverName) {
+    var ok = window.confirm(
+      "Stop this server and open the profile chooser? Running kernels, terminals, and unsaved in-memory work will be lost."
+    );
+    if (!ok) return;
+    clearPoll();
+    showStatus("Stopping server…", false, false, false);
+    var xsrf = getXsrfToken();
+    var headers = {};
+    if (xsrf) headers["X-XSRFToken"] = xsrf;
+    window.fetch(stopServerApiPath(serverName), {
+      method: "DELETE",
+      credentials: "same-origin",
+      headers: headers
+    }).then(function (resp) {
+      if (resp.ok || resp.status === 204 || resp.status === 202 || resp.status === 404) {
+        var nextUrl = new URL(spawnPagePath(serverName), window.location.origin);
+        if (nextUrl.origin === window.location.origin && nextUrl.pathname.charAt(0) === "/") {
+          window.location.assign(nextUrl.pathname);
+        }
+        return;
+      }
+      return resp.text().then(function () {
+        showStatus("Could not stop the server automatically. Use Stop My Server above and start again.", false, false, false);
+      });
+    }).catch(function () {
+      showStatus("Network error while stopping the server. Try Stop My Server above.", false, false, false);
+    });
+  }
+
+  function submitAction(payload) {
+    clearPoll();
+    var xsrf = getXsrfToken();
+    var headers = { "Content-Type": "application/json" };
+    if (xsrf) headers["X-XSRFToken"] = xsrf;
+    window.fetch(apiPath(activeServerName), {
+      method: "POST",
+      credentials: "same-origin",
+      headers: headers,
+      body: JSON.stringify(payload)
+    }).then(function (resp) {
+      return resp.json().catch(function () { return {}; }).then(function (data) {
+        if (resp.ok) {
+          renderModel(data);
+        } else {
+          var msg = data.message || "Could not update resources.";
+          var showRestart = data.reason === "node_too_small" || data.reason === "incompatible_profile";
+          showStatus(msg, false, false, showRestart);
+          if (
+            data.reason === "pod_replaced" ||
+            data.reason === "conflict" ||
+            data.reason === "resize_pending" ||
+            resp.status === 503
+          ) {
+            schedulePoll(3000);
+          }
+        }
+      });
+    }).catch(function () {
+      showStatus("Network error contacting JupyterHub. Checking current status…", false, false, false);
+      schedulePoll(3000);
+    });
+  }
+
+  function showStatus(message, canCancel, memoryCancelWarning, showRestart) {
+    statusEl.textContent = "";
+    if (!message && !canCancel && !showRestart) {
+      statusEl.hidden = true;
+      return;
+    }
+    statusEl.hidden = false;
+    var p = document.createElement("div");
+    p.textContent = message;
+    statusEl.appendChild(p);
+
+    if (memoryCancelWarning) {
+      var warn = document.createElement("div");
+      warn.className = "scigethub-resize-inline-warn";
+      warn.textContent = "Note: if the node just began applying the memory increase, cancellation relies on best-effort memory checks and may stall or trigger an out-of-memory kill.";
+      statusEl.appendChild(warn);
+    }
+
+    if (canCancel || showRestart) {
+      var actions = document.createElement("div");
+      actions.className = "scigethub-resize-status-actions";
+      if (canCancel && currentPodUid) {
+        actions.appendChild(
+          makeButton("Cancel resize", "btn btn-sm btn-outline-secondary", function () {
+            submitAction({ action: "cancel", pod_uid: currentPodUid });
+          })
+        );
+      }
+      if (showRestart) {
+        actions.appendChild(
+          makeButton("Stop and restart", "btn btn-sm btn-outline-danger", function () {
+            stopAndRestart(activeServerName);
+          })
+        );
+      }
+      statusEl.appendChild(actions);
+    }
+  }
+
+  function renderModel(data) {
+    clearPoll();
+    if (!data || !data.resize) {
+      root.hidden = true;
+      return;
+    }
+    root.hidden = false;
+    currentPodUid = (data.server && data.server.pod_uid) || null;
+
+    headingEl.textContent = activeServerName
+      ? "Resources (" + activeServerName + ")"
+      : "Resources";
+
+    var profName = (data.profile && data.profile.display_name) || "";
+    var specs = formatSpecs(data.resources && data.resources.actual);
+    currentEl.textContent = profName && specs
+      ? profName + " · " + specs
+      : (profName || specs || "");
+
+    var st = data.resize.state;
+    optionsEl.textContent = "";
+
+    var options = Array.isArray(data.options) ? data.options : [];
+    var hasLiveOption = options.some(function (opt) { return opt.mode === "live"; });
+    caveatEl.hidden = !(st === "idle" && hasLiveOption);
+
+    if (st === "idle") {
+      if (options.length <= 1) {
+        root.hidden = true;
+        return;
+      }
+      showStatus("", false, false, false);
+      options.forEach(function (opt) {
+        if (opt.mode === "current") return;
+        var li = document.createElement("li");
+        li.className = "scigethub-resize-item";
+
+        var meta = document.createElement("div");
+        meta.className = "scigethub-resize-item-meta";
+        var nameSpan = document.createElement("span");
+        nameSpan.className = "scigethub-resize-item-name";
+        nameSpan.textContent = opt.display_name || opt.slug;
+        meta.appendChild(nameSpan);
+
+        var specSpan = document.createElement("span");
+        specSpan.className = "scigethub-resize-item-specs";
+        specSpan.textContent = formatSpecs(opt.resources);
+        meta.appendChild(specSpan);
+        li.appendChild(meta);
+
+        if (opt.mode === "live" && currentPodUid) {
+          li.appendChild(
+            makeButton("Apply now", "btn btn-sm btn-primary", function () {
+              submitAction({
+                action: "resize",
+                profile: opt.slug,
+                pod_uid: currentPodUid
+              });
+            })
+          );
+        } else {
+          var reasonText = Array.isArray(opt.reasons) && opt.reasons.length
+            ? "Restart needed: " + opt.reasons.join(", ")
+            : "Restart needed";
+          var note = document.createElement("span");
+          note.className = "scigethub-resize-item-specs";
+          note.textContent = reasonText;
+          li.appendChild(note);
+        }
+        optionsEl.appendChild(li);
+      });
+    } else if (st === "unavailable") {
+      showStatus(data.resize.message || "Live resizing will be available after your next server restart.", false, false, false);
+    } else if (st === "requested" || st === "in_progress") {
+      showStatus(data.resize.message || "Applying resource change…", false, false, false);
+      schedulePoll(3000);
+    } else if (st === "deferred") {
+      showStatus(
+        data.resize.message || "This machine is full right now.",
+        Boolean(data.resize.can_cancel),
+        Boolean(data.resize.memory_cancel_warning),
+        true
+      );
+      schedulePoll(15000);
+    } else if (st === "infeasible") {
+      showStatus(
+        data.resize.message || "This machine cannot provide that size.",
+        Boolean(data.resize.can_cancel),
+        false,
+        true
+      );
+    } else if (st === "error") {
+      showStatus(data.resize.message || "The node reported an error applying the resize.", false, false, true);
+      schedulePoll(15000);
+    }
+  }
+
+  function fetchState(serverName) {
+    activeServerName = serverName || "";
+    var xsrf = getXsrfToken();
+    var headers = { Accept: "application/json" };
+    if (xsrf) headers["X-XSRFToken"] = xsrf;
+    window.fetch(apiPath(activeServerName), {
+      method: "GET",
+      credentials: "same-origin",
+      headers: headers
+    }).then(function (resp) {
+      return resp.json().catch(function () { return {}; }).then(function (data) {
+        if (!resp.ok) {
+          root.hidden = false;
+          headingEl.textContent = activeServerName
+            ? "Resources (" + activeServerName + ")"
+            : "Resources";
+          showStatus(
+            (data && data.message) || "Unable to load live resource status (HTTP " + resp.status + ").",
+            false,
+            false,
+            false
+          );
+          if (resp.status >= 500) {
+            schedulePoll(15000);
+          }
+          return;
+        }
+        renderModel(data);
+      });
+    }).catch(function () {
+      root.hidden = false;
+      showStatus("Network error loading live resource status. Retrying…", false, false, false);
+      schedulePoll(15000);
+    });
+  }
+
+  var namedButtons = document.querySelectorAll(".scigethub-named-resize-btn");
+  for (var i = 0; i < namedButtons.length; i++) {
+    namedButtons[i].addEventListener("click", function (ev) {
+      var targetName = ev.currentTarget.getAttribute("data-server-name") || "";
+      fetchState(targetName);
+      root.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+  }
+
+  if (defaultActive) {
+    fetchState("");
+  }
+})();
+</script>
+{% endif %}

@@ -542,6 +542,90 @@ def is_user_authorized_for_groups(user_groups: frozenset[str] | None, allowed_gr
     return bool(user_groups & allowed_groups)
 
 
+def profile_slug(profile: dict) -> str:
+    """Return the canonical slug for *profile* (explicit slug or slugified display_name)."""
+    slug = profile.get("slug")
+    if isinstance(slug, str) and slug.strip():
+        return slug.strip()
+    display = profile.get("display_name")
+    if isinstance(display, str) and display.strip():
+        return _slugify(display.strip())
+    return ""
+
+
+def is_profile_authorized(
+    profile: dict,
+    user_groups: frozenset[str] | None,
+    policies: dict[str, dict],
+) -> bool:
+    """Return True if *user_groups* is authorized to use *profile*."""
+    allowed = _policy_for_profile(profile, policies)
+    return is_user_authorized_for_groups(user_groups, allowed)
+
+
+def resolve_profile_strict(
+    requested_profile: str,
+    profiles: list[dict],
+    policies: dict[str, dict] | None = None,
+) -> dict:
+    """Pure strict lookup of *requested_profile* with no default fallback or state mutation.
+
+    Raises ``ValueError`` for invalid identifiers and ``KeyError`` if no profile matches.
+    """
+    if not isinstance(requested_profile, str) or not requested_profile.strip():
+        raise ValueError("Profile identifier must be a non-empty string.")
+    req = requested_profile.strip()
+    effective_policies = policies or {}
+    _validate_profile_uniqueness(profiles, effective_policies)
+    matched = _match_profile(req, profiles, effective_policies)
+    if matched is None:
+        raise KeyError(f"Unknown profile: {req!r}")
+    return matched
+
+
+def resolve_authorized_profile_strict(
+    requested_profile: str,
+    all_profiles: list[dict],
+    user_groups: frozenset[str] | None,
+    policies: dict[str, dict],
+) -> dict:
+    """Strictly resolve *requested_profile* and verify *user_groups* entitlement.
+
+    Raises ``ValueError`` for invalid identifiers, ``ProfileAccessDenied`` when
+    the matched profile (or a restricted policy ID) is unauthorized, and
+    ``KeyError`` if unknown. Never mutates spawner state or falls back to default.
+    """
+    if not isinstance(requested_profile, str) or not requested_profile.strip():
+        raise ValueError("Profile identifier must be a non-empty string.")
+    req = requested_profile.strip()
+    req_lower = req.lower()
+    _validate_profile_uniqueness(all_profiles, policies)
+    matched = _match_profile(req, all_profiles, policies)
+    if matched is not None:
+        if not is_profile_authorized(matched, user_groups, policies):
+            raise ProfileAccessDenied(
+                f"You are not authorized to use profile {req!r}."
+            )
+        return _strip_access_keys(matched)
+    for slug, policy in policies.items():
+        policy_ids = {slug, slug.lower()}
+        if policy["display_name"]:
+            policy_ids.add(policy["display_name"])
+            policy_ids.add(policy["display_name"].lower())
+            policy_ids.add(_slugify(policy["display_name"]))
+        if req in policy_ids or req_lower in policy_ids:
+            if not is_user_authorized_for_groups(user_groups, policy["allowed_groups"]):
+                raise ProfileAccessDenied(
+                    f"You are not authorized to use profile {req!r}."
+                )
+    raise KeyError(f"Unknown profile: {req!r}")
+
+
+def profile_resource_envelope(profile: dict) -> dict:
+    """Return the exact numeric CPU, memory, and GPU envelope for *profile*."""
+    return _profile_resource_envelope(profile)
+
+
 def filter_profiles(profiles: list[dict], user_groups: frozenset[str] | None, policies: dict[str, dict]) -> list[dict]:
     """Return only profiles authorized for *user_groups*, stripping policy metadata."""
     _validate_profile_uniqueness(profiles, policies)
@@ -681,33 +765,9 @@ def _pod_containers(pod, attr_snake: str, attr_camel: str) -> list:
     return list(val or [])
 
 
-async def validate_pod_resources(spawner, pod, raw_profiles, policies: dict[str, dict], *, log=None):
-    """Defense-in-depth check validating ALL containers & init_containers against
-    the selected authorized profile's exact GPU, CPU, and memory envelope."""
-    all_profiles = await _resolve_profiles(raw_profiles, spawner)
-    user_groups = resolve_user_groups(spawner, log=log)
-    authorized_profiles = filter_profiles(all_profiles, user_groups, policies)
-
-    if all_profiles and not authorized_profiles:
-        raise ProfileAccessDenied("You are not authorized for any available compute profile.")
-
-    selected = getattr(spawner, "_profile_access_selected", None)
-    if selected is not None:
-        # Re-verify that the previously selected profile is still authorized.
-        selected_ids = _profile_identifiers(selected, policies)
-        still_authorized = any(
-            bool(_profile_identifiers(p, policies) & selected_ids) for p in authorized_profiles
-        )
-        if not still_authorized:
-            raise ProfileAccessDenied("Selected compute profile is no longer authorized.")
-    else:
-        user_options = getattr(spawner, "user_options", None) or {}
-        req = user_options.get("profile") if isinstance(user_options, dict) else None
-        req_str = req.strip() if isinstance(req, str) and req.strip() else None
-        selected = _select_authorized_profile(req_str, authorized_profiles, policies)
-
-    envelope = _profile_resource_envelope(selected) if selected is not None else {"gpus": {}, "cpu": None, "memory": None}
-
+def check_pod_envelope(pod, envelope: dict) -> None:
+    """Validate ALL containers & initContainers (including KEP-753 native sidecars)
+    in *pod* against *envelope* (GPU, CPU, and memory limits/requests)."""
     regular_containers = _pod_containers(pod, "containers", "containers")
     init_containers = _pod_containers(pod, "init_containers", "initContainers")
 
@@ -800,6 +860,34 @@ async def validate_pod_resources(spawner, pod, raw_profiles, policies: dict[str,
             f"Aggregate pod container + sidecar {field}",
         )
 
+
+async def validate_pod_resources(spawner, pod, raw_profiles, policies: dict[str, dict], *, log=None):
+    """Defense-in-depth check validating ALL containers & init_containers against
+    the selected authorized profile's exact GPU, CPU, and memory envelope."""
+    all_profiles = await _resolve_profiles(raw_profiles, spawner)
+    user_groups = resolve_user_groups(spawner, log=log)
+    authorized_profiles = filter_profiles(all_profiles, user_groups, policies)
+
+    if all_profiles and not authorized_profiles:
+        raise ProfileAccessDenied("You are not authorized for any available compute profile.")
+
+    selected = getattr(spawner, "_profile_access_selected", None)
+    if selected is not None:
+        # Re-verify that the previously selected profile is still authorized.
+        selected_ids = _profile_identifiers(selected, policies)
+        still_authorized = any(
+            bool(_profile_identifiers(p, policies) & selected_ids) for p in authorized_profiles
+        )
+        if not still_authorized:
+            raise ProfileAccessDenied("Selected compute profile is no longer authorized.")
+    else:
+        user_options = getattr(spawner, "user_options", None) or {}
+        req = user_options.get("profile") if isinstance(user_options, dict) else None
+        req_str = req.strip() if isinstance(req, str) and req.strip() else None
+        selected = _select_authorized_profile(req_str, authorized_profiles, policies)
+
+    envelope = _profile_resource_envelope(selected) if selected is not None else {"gpus": {}, "cpu": None, "memory": None}
+    check_pod_envelope(pod, envelope)
     return pod
 
 

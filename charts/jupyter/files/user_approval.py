@@ -1583,6 +1583,8 @@ def install(c, get_config):
                 f"Your {runtime.site_name} account is not approved. Visit /hub/signup to request access.",
             )
 
+    runtime.require_approved_user = _require_approved_user
+
     previous_pre_spawn_hook = c.Spawner.get("pre_spawn_hook", None)
 
     async def approval_pre_spawn_hook(spawner):

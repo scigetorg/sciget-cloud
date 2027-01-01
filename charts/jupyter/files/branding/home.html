@@ -24,6 +24,7 @@
             {% if not default_server.active %}Start {% endif %}My Server
           </a>
         </div>
+        {% include "pod_resize.html" %}
         {{ _scigethub_macros.render_support_note(_raw_support_url, _raw_support_label, "Need help with your workspace?") }}
       </section>
       {% if allow_named_servers %}
@@ -76,6 +77,11 @@
                       <a role="button"
                          class="stop-server btn btn-xs btn-danger{% if not spawner.active %} hidden{% endif %}"
                          id="stop-{{ spawner.name }}">stop</a>
+                      {% if pod_resize_enabled | default(false) %}
+                        <button type="button"
+                                class="scigethub-named-resize-btn btn btn-xs btn-outline-secondary{% if not spawner.active %} hidden{% endif %}"
+                                data-server-name="{{ spawner.name }}">resources</button>
+                      {% endif %}
                       <a role="button"
                          class="start-server btn btn-xs btn-primary {% if spawner.active %}hidden{% endif %}"
                          id="start-{{ spawner.name }}"
@@ -94,5 +100,8 @@
     </div>
   {% else %}
     {{ super() }}
+    <div class="container">
+      {% include "pod_resize.html" %}
+    </div>
   {% endif %}
 {% endblock main %}
