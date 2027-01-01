@@ -206,16 +206,16 @@ class RunAllTests(unittest.TestCase):
         self.assertNotIn("secret", output)
         self.assertEqual([], calls)
 
-    def test_dbt_failure_stops(self):
-        self.assert_stops_at("build", "dbt broke", FAKE_DBT_FAILS="1")
-
-    def test_undetected_bad_date_stops(self):
-        self.assert_stops_at("bad-date", "FAILED: bad date", FAKE_BLIND="1")
-
-    def test_r_failure_stops(self):
-        for cell, script in (("cdm", "private_cdm.R"), ("study", "study/run_study.R")):
-            with self.subTest(script):
-                self.assert_stops_at(cell, "R broke", FAKE_R_FAILS=script)
+    def test_tool_failures_stop_at_their_cell(self):
+        cases = (
+            ("dbt", "build", "dbt broke", {"FAKE_DBT_FAILS": "1"}),
+            ("bad-date", "bad-date", "FAILED: bad date", {"FAKE_BLIND": "1"}),
+            ("private_cdm.R", "cdm", "R broke", {"FAKE_R_FAILS": "private_cdm.R"}),
+            ("study/run_study.R", "study", "R broke", {"FAKE_R_FAILS": "study/run_study.R"}),
+        )
+        for label, cell, message, env in cases:
+            with self.subTest(label):
+                self.assert_stops_at(cell, message, **env)
         self.assertFalse((self.project / "study-output").exists())
 
     def test_changed_results_stop_and_are_kept(self):

@@ -4,6 +4,7 @@ import dataclasses
 import itertools
 import random
 import re
+import time
 import unittest
 from unittest import mock
 
@@ -55,11 +56,6 @@ class TextTest(unittest.TestCase):
                 self.assertEqual(line, f"a\u27e6{sign} U+{number:04X}\u27e7b\u27e6end\u27e7")
             else:
                 self.assertEqual(line, f"a\u27e6U+{number:04X}\u27e7b\u27e6end\u27e7")
-
-    def test_the_examples_of_the_contract(self):
-        self.assertIn("`\u27e6U+0009\u27e7` for a tab, `\u27e6U+000D\u27e7` for a carriage return", CONTRACT)
-        self.assertEqual(self.assert_comes_back("\t\rü"), ["\u27e6U+0009\u27e7\u27e6U+000D\u27e7\u27e6ü U+00FC\u27e7\u27e6end\u27e7"])
-        self.assertIn("`\u27e6ü U+00FC\u27e7`", CONTRACT)
 
     def test_each_line_is_an_item_whose_markup_keeps_its_spaces(self):
         text = "\n".join(["x" * 5000, "", "   ", *("y " * 3 for _ in range(500))])
@@ -291,16 +287,21 @@ class FlagsTest(unittest.TestCase):
 
     def test_the_words_are_those_of_the_contract(self):
         table = section("### Flags", "**What no check can do**")
-        for name, pattern in (("other source", flags.OTHER_SOURCE), ("packed rows", flags.PACKED)):
+        for name in ("other source", "packed rows"):
             [line] = [line for line in table.splitlines() if f"| {name} |" in line]
             words = [word for word in re.findall("`([^`]+)`", line) if word not in ("cdm", "vocab", "FROM")]
-            self.assertEqual(sorted(words), sorted(pattern.pattern.split("|")), name)
+            self.assertTrue(words, name)
+            for word in words:
+                for variant in (word, word.upper()):
+                    self.one(name, True, statements=[Statement(f"SELECT {variant}(x)", rows=1, tables=("cdm.person",))])
 
     def test_the_largest_code_takes_no_time(self):
         """Signs of which each begins something without an end."""
         for sign in ("'", '"', "$a$", "/*", "(", "$a", "\\", "f'{", "''' "):
             for entrypoint in ("psql", "python3"):
+                began = time.monotonic()
                 self.raised(entrypoint=entrypoint, code=(sign * 32768)[:32768])
+                self.assertLess(time.monotonic() - began, 10, (entrypoint, sign))
 
 
 BUNDLE = pages.Bundle(

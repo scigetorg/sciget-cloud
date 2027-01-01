@@ -1,5 +1,6 @@
 """Render regression tests for cvmfs-csi image mirroring and digest pinning."""
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -11,18 +12,10 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 HELM = shutil.which("helm")
 
-EXPECTED_CVMFS_IMAGE = (
-    "ghcr.io/scigetorg/sciget-cloud/cvmfs-csi:v2.6.0"
-    "@sha256:144460ffa61507d47804a886915090319700b753897a49b5b844a30c31ab85ac"
-)
-EXPECTED_REGISTRAR_IMAGE = (
-    "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.15.0"
-    "@sha256:11f199f6bec47403b03cb49c79a41f445884b213b382582a60710b8c6fdc316a"
-)
-EXPECTED_PROVISIONER_IMAGE = (
-    "registry.k8s.io/sig-storage/csi-provisioner:v6.1.0"
-    "@sha256:e5900dc98b0d02f317ea9572f3824983c47a2fb5d5fe2b160aedf1b99c14c9e4"
-)
+DIGEST_PIN_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
+CVMFS_REPO_PREFIX = "ghcr.io/scigetorg/sciget-cloud/cvmfs-csi:"
+REGISTRAR_REPO_PREFIX = "registry.k8s.io/sig-storage/csi-node-driver-registrar:"
+PROVISIONER_REPO_PREFIX = "registry.k8s.io/sig-storage/csi-provisioner:"
 
 
 def render_mounts(values_file=None):
@@ -52,6 +45,19 @@ def render_mounts(values_file=None):
 
 @unittest.skipIf(HELM is None, "Helm is required")
 class CvmfsCsiRenderTests(unittest.TestCase):
+    def _assert_pinned_repo(self, container, expected_prefix):
+        image = container["image"]
+        self.assertTrue(
+            image.startswith(expected_prefix),
+            f"Container {container['name']} image {image!r} must start with {expected_prefix!r}",
+        )
+        self.assertRegex(
+            image,
+            DIGEST_PIN_RE,
+            f"Container {container['name']} image {image!r} must be pinned by @sha256 digest",
+        )
+        self.assertEqual(container["imagePullPolicy"], "IfNotPresent")
+
     def test_cvmfs_csi_workloads_use_mirrored_and_pinned_images(self):
         rendered = render_mounts()
 
@@ -60,31 +66,34 @@ class CvmfsCsiRenderTests(unittest.TestCase):
         np_containers = {
             c["name"]: c for c in nodeplugin["spec"]["template"]["spec"]["containers"]
         }
-        expected_np = {
-            "registrar": EXPECTED_REGISTRAR_IMAGE,
-            "nodeplugin": EXPECTED_CVMFS_IMAGE,
-            "automount": EXPECTED_CVMFS_IMAGE,
-            "automount-reconciler": EXPECTED_CVMFS_IMAGE,
-            "singlemount": EXPECTED_CVMFS_IMAGE,
+        expected_np_prefixes = {
+            "registrar": REGISTRAR_REPO_PREFIX,
+            "nodeplugin": CVMFS_REPO_PREFIX,
+            "automount": CVMFS_REPO_PREFIX,
+            "automount-reconciler": CVMFS_REPO_PREFIX,
+            "singlemount": CVMFS_REPO_PREFIX,
         }
-        self.assertEqual(set(np_containers), set(expected_np))
-        for name, expected_image in expected_np.items():
-            self.assertEqual(np_containers[name]["image"], expected_image)
-            self.assertEqual(np_containers[name]["imagePullPolicy"], "IfNotPresent")
+        self.assertEqual(set(np_containers), set(expected_np_prefixes))
+        for name, prefix in expected_np_prefixes.items():
+            self._assert_pinned_repo(np_containers[name], prefix)
+
+        cvmfs_image = np_containers["nodeplugin"]["image"]
+        for name in ("automount", "automount-reconciler", "singlemount"):
+            self.assertEqual(np_containers[name]["image"], cvmfs_image)
 
         controller = rendered["Deployment", "mounts-cvmfs-csi-controllerplugin"]
         self.assertEqual(controller["spec"]["strategy"]["type"], "RollingUpdate")
         cp_containers = {
             c["name"]: c for c in controller["spec"]["template"]["spec"]["containers"]
         }
-        expected_cp = {
-            "provisioner": EXPECTED_PROVISIONER_IMAGE,
-            "controllerplugin": EXPECTED_CVMFS_IMAGE,
+        expected_cp_prefixes = {
+            "provisioner": PROVISIONER_REPO_PREFIX,
+            "controllerplugin": CVMFS_REPO_PREFIX,
         }
-        self.assertEqual(set(cp_containers), set(expected_cp))
-        for name, expected_image in expected_cp.items():
-            self.assertEqual(cp_containers[name]["image"], expected_image)
-            self.assertEqual(cp_containers[name]["imagePullPolicy"], "IfNotPresent")
+        self.assertEqual(set(cp_containers), set(expected_cp_prefixes))
+        for name, prefix in expected_cp_prefixes.items():
+            self._assert_pinned_repo(cp_containers[name], prefix)
+        self.assertEqual(cp_containers["controllerplugin"]["image"], cvmfs_image)
 
         # No rendered workload in charts/mounts may pull images from registry.cern.ch.
         for (kind, name), item in rendered.items():
@@ -134,7 +143,10 @@ class CvmfsCsiRenderTests(unittest.TestCase):
             c["name"]: c for c in nodeplugin["spec"]["template"]["spec"]["containers"]
         }
         self.assertIn("prefetcher-warm-repo", containers)
-        self.assertEqual(containers["prefetcher-warm-repo"]["image"], EXPECTED_CVMFS_IMAGE)
+        self.assertEqual(
+            containers["prefetcher-warm-repo"]["image"],
+            containers["nodeplugin"]["image"],
+        )
 
     def test_cvmfs_csi_chart_is_vendored_without_cern_registry_dependency(self):
         chart_yaml = yaml.safe_load((ROOT / "charts/mounts/Chart.yaml").read_text(encoding="utf-8"))

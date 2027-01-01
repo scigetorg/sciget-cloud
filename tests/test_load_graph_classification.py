@@ -49,11 +49,9 @@ class AlignNamesTests(unittest.TestCase):
     def test_older_vocabulary_suffix_is_accepted_and_reported(self):
         self.assertEqual(self.align("Has method (SNOMED)", "Has method"), ("Has method", ["r"]))
 
-    def test_identical_name_is_not_reported(self):
-        self.assertEqual(self.align("Causes (SNOMED)", "Causes (SNOMED)"), ("Causes (SNOMED)", []))
-
     def test_real_differences_reach_the_library_check(self):
         for cdm, stock in (
+            ("Causes (SNOMED)", "Causes (SNOMED)"),
             ("Causes nothing", "Causes"),
             ("Has dose (SNOMED)", "Has method"),
             ("Has method (LOINC)", "Has method (SNOMED)"),
@@ -61,8 +59,6 @@ class AlignNamesTests(unittest.TestCase):
         ):
             with self.subTest(cdm=cdm, stock=stock):
                 self.assertEqual(self.align(cdm, stock), (cdm, []))
-
-    def test_relationship_missing_from_the_stock_files_is_kept(self):
         self.assertEqual(align_names({"new": ("New (X)", "old")}, {}), ({"new": ("New (X)", "old")}, []))
 
 

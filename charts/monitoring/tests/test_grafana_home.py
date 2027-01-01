@@ -57,8 +57,6 @@ class GrafanaHomeCleanupTest(unittest.TestCase):
         home_json = json.loads(home_cm["data"]["home.json"])
         panel_types = {p["type"] for p in home_json["panels"]}
         self.assertEqual(panel_types, {"dashlist"})
-        for forbidden in ("welcome", "gettingstarted", "news"):
-            self.assertNotIn(forbidden, panel_types)
         for panel in home_json["panels"]:
             self.assertNotIn("folderId", panel.get("options", {}))
             self.assertNotIn("folderUID", panel.get("options", {}))

@@ -157,7 +157,10 @@ class OpenMetadataHelmRenderTest(unittest.TestCase):
 
     def test_explicit_false_booleans_and_public_basic_auth_guard(self):
         # Public ingress without SSO must fail render by default.
-        with self.assertRaises(AssertionError):
+        with self.assertRaisesRegex(
+            AssertionError,
+            r"openmetadata\.ingress\.enabled=true requires jupyterhubAuth\.enabled=true",
+        ):
             _helm_template(
                 [
                     "openmetadata",
@@ -178,7 +181,10 @@ class OpenMetadataHelmRenderTest(unittest.TestCase):
             )
 
         # internalOidcEndpoints=false without exposeOidcDiscovery=true must fail render.
-        with self.assertRaises(AssertionError):
+        with self.assertRaisesRegex(
+            AssertionError,
+            r"openmetadata\.jupyterhubAuth\.internalOidcEndpoints=false requires exposeOidcDiscovery=true",
+        ):
             _helm_template(
                 [
                     "openmetadata",

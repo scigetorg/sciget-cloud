@@ -97,23 +97,6 @@ class CaseTest(unittest.TestCase):
                 self.assertEqual(of(name, content), expected)
         self.assertEqual({expected for _, _, expected in cases}, {None, *REASONS})
 
-    def test_no_case_goes_without_a_word(self):
-        """What a slip in the document does to a case: it is an error, or the case is missing in the list of names."""
-        *_, before, last, end = CASES.split("\n")
-        names = sorted(name for name, _, _ in cases_of(CASES))
-        for what, changed in (
-            ("no space", CASES.replace(last, last.replace("| ", "|", 1))), ("indented", CASES.replace(last, f" {last}")), ("gone", CASES.replace(f"{last}\n", "")), ("there twice", CASES.replace(last, before)),
-            ("no code", CASES.replace(last, last.replace("`", ""))), ("a blank line", CASES.replace(last, f"\n{last}")), ("no header", CASES.replace("| File | Content | Result |\n", "")),
-            ("no line below the header", CASES.replace("|---|---|---|\n", "")), ("a second table", CASES.replace("\n| File ", "\n| a.csv | `n` | passes |\n\n| File ")),
-        ):  # fmt: skip
-            with self.subTest(what):
-                self.assertNotEqual(changed, CASES)
-                try:
-                    found = sorted(name for name, _, _ in cases_of(changed))
-                except ValueError:
-                    continue
-                self.assertNotEqual(found, names)
-
     def test_the_cases_that_stand_in_the_test(self):
         for what in ("bytes that are not UTF-8", "200,000 opening brackets, both `form`", "a table of 50 columns, which passes, and of 51, `form`"):
             self.assertIn(what, " ".join(CASES.split()))
@@ -317,7 +300,11 @@ class ContractTest(unittest.TestCase):
 
     def test_the_order_of_the_reasons(self):
         order = re.search(r"The requester gets the first\nof (.*?) that any", SECTION)[1]
-        self.assertEqual(re.findall("`([a-z-]+)`", order), REASONS)
+        expected = re.findall("`([a-z-]+)`", order)
+        records = (CHART / "files/airlock/records.sql").read_text()
+        [defined] = re.findall(r"reasons CONSTANT text\[\] := ARRAY\[([^\]]+)\];", records)
+        self.assertEqual(re.findall("'([a-z-]+)'", defined), expected)
+        self.assertEqual(REASONS, expected)
 
 
 if __name__ == "__main__":

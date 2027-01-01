@@ -49,25 +49,19 @@ class JupyterCertTemplateTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertNotIn("WARNING", proc.stdout)
 
-    def test_default_empty_tls_renders_no_cert_objects(self):
-        rc, stdout, stderr = _render_cert()
-        if rc == 0:
-            docs = [d for d in yaml.safe_load_all(stdout) if d]
-            self.assertEqual(docs, [])
-        else:
-            self.assertIn("could not find template", stderr.lower())
-
-    def test_null_tls_and_disabled_ingress_do_not_panic(self):
+    def test_empty_null_or_disabled_tls_renders_no_cert_objects(self):
         for args in (
+            (),
             ("--set", "jupyterhub.ingress.tls=null"),
             ("--set", "jupyterhub.ingress.enabled=false", "--set", "jupyterhub.ingress.tls[0].secretName=jupyter-tls"),
         ):
-            rc, stdout, stderr = _render_cert(*args)
-            if rc == 0:
-                docs = [d for d in yaml.safe_load_all(stdout) if d]
-                self.assertEqual(docs, [], f"Expected empty render for {args}")
-            else:
-                self.assertIn("could not find template", stderr.lower(), stderr)
+            with self.subTest(args=args):
+                rc, stdout, stderr = _render_cert(*args)
+                if rc == 0:
+                    docs = [d for d in yaml.safe_load_all(stdout) if d]
+                    self.assertEqual(docs, [], f"Expected empty render for {args}")
+                else:
+                    self.assertIn("could not find template", stderr.lower(), stderr)
 
         # Removing jupyterhub.ingress entirely is rejected by upstream z2jh schema (no nil-pointer panic)
         rc, stdout, stderr = _render_cert("--set", "jupyterhub.ingress=null")

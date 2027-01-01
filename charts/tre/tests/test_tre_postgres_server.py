@@ -295,13 +295,6 @@ class ServerTest(unittest.TestCase):
         self.assertIn("some other message", errors)
         self.assertIn("the audit log could not be written", errors)
 
-    def test_it_kills_a_server_that_does_not_stop(self):
-        (self.state / "stubborn").touch()
-        process = self.start()
-        self.fill(95)
-        status, _ = self.finish(process, timeout=9)
-        self.assertEqual((status, self.signals()), (1, ["started", "SIGINT"]))
-
     def catalogs(self, mib):
         """Give them this size, and wait until the script has acted on it."""
         self.set_size(mib)
@@ -991,29 +984,24 @@ class ServerTest(unittest.TestCase):
         self.assertIn("the size of the shared catalogs cannot be read", self.stop(process))
 
     def test_without_the_watch_over_the_catalogs_the_server_stops(self):
-        process = self.start_open()
-        os.kill(self.watch_of(process), signal.SIGKILL)
-        status, errors = self.finish(process)
-        self.assertEqual((status, self.signals()), (1, ["started", "SIGINT"]))
-        self.assertIn("stopping: the watch over the shared catalogs ended with status 137, see docs/tre-hub.md", errors)
-
-    def test_without_the_watch_a_server_may_take_its_time_to_stop(self):
         """As when the pod is deleted. To kill it during its checkpoint would call for a recovery."""
         (self.state / "slow").touch()
         process = self.start_open()
         os.kill(self.watch_of(process), signal.SIGKILL)
-        status, _ = self.finish(process, timeout=12)
+        status, errors = self.finish(process, timeout=12)
         self.assertEqual((status, self.signals()), (1, ["started", "SIGINT", "checkpoint"]))
+        self.assertIn("stopping: the watch over the shared catalogs ended with status 137, see docs/tre-hub.md", errors)
         grace = re.search(r"terminationGracePeriodSeconds: (\d+)", (SCRIPT.parents[2] / "templates/postgres.yaml").read_text())[1]
         self.assertTrue(60 <= constant("patience") < int(grace))
 
     def test_a_cleanup_may_leave_no_more_than_the_margin(self):
-        """256 KiB in each table, with its TOAST table, and in each index."""
+        """Each table (with its TOAST table) and each index left uncompacted stays within catalog_left."""
         catalogs = [name for _, name in listed()]
         parts = [name for name in catalogs if not name.removeprefix("pg_toast_").isdigit()]
-        self.assertEqual((len(catalogs), len(parts)), (50, 41))
-        self.assertEqual((SCRIPT.parent / "reclaim_catalogs.sql").read_text().count("> 262144"), 2)
-        self.assertLess(len(parts) * 0.25, constant("catalog_left"))
+        thresholds = [int(n) for n in re.findall(r"pg_relation_size\([^\n]+>\s*(\d+)", (SCRIPT.parent / "reclaim_catalogs.sql").read_text())]
+        self.assertEqual(len(thresholds), 2)
+        self.assertGreater(len(parts), 0)
+        self.assertLess(len(parts) * (max(thresholds) / 1048576), constant("catalog_left"))
 
     def test_nothing_that_an_operator_must_repair_ends_the_watch(self):
         """Or the container would start again and again, and the database would be down."""

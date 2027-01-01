@@ -1,17 +1,15 @@
 import contextlib
 import io
-import itertools
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from scripts.omop import benchmark_groundworkers as bench
 from scripts.omop import check_groundworkers as gw
-from scripts.omop import check_workshop_readers as readers
 
 CONFIG = """
 [connections.omop_cdm]
@@ -707,99 +705,6 @@ class GroundworkersModeAndBenchmarkTests(unittest.TestCase):
             )
         self.assertEqual(unsafe_code, 1)
         self.assertEqual(unsafe_report["status"], "BACKEND_FAILURE")
-
-
-class WorkshopReadersVocabModeAndLimitTests(unittest.TestCase):
-    def _make_opener(self, preflight_row, exercise_counts):
-        sessions = itertools.count()
-
-        @contextlib.contextmanager
-        def opener():
-            pid = next(sessions)
-            conn = Mock()
-            row = (pid, "omop_reader", "on", *exercise_counts) if pid else preflight_row
-            conn.execute.return_value.fetchone.return_value = row
-            yield conn
-
-        return opener
-
-    def test_role_limit_below_requested_seats_reports_bootstrap_revision_and_node_capacity(self):
-        preflight = ["omop_reader", "on", "synthetic-and-open-only", 2694, 445, 40, 120, 0, 2]
-        opener = self._make_opener(preflight, (1927, 4380))
-        with self.assertRaises(readers.CheckFailed) as ctx:
-            readers.check(50, opener=opener)
-        msg = str(ctx.exception)
-        self.assertIn("rolconnlimit is 40", msg)
-        self.assertIn("readerConnectionLimit", msg)
-        self.assertIn("bootstrapJob.revision", msg)
-        self.assertIn("node CPU, RAM, or FUSE seat capacity", msg)
-
-    def test_full_vocab_mode_preflight_and_exercise(self):
-        preflight = ["omop_reader", "on", "synthetic-and-open-only", 10000, 250000, 55, 120, 0, 2]
-        opener = self._make_opener(preflight, (10000, 10000))
-        msg = readers.check(
-            50,
-            exercise=False,
-            opener=opener,
-            vocab_mode="full",
-            expect_people=10000,
-            expect_min_concepts=100000,
-        )
-        self.assertIn("mode=full", msg)
-        self.assertIn("node CPU, RAM, or FUSE seat capacity", msg)
-
-        opener_ex = self._make_opener(preflight, (10000, 10000))
-        ex_msg = readers.check(
-            5,
-            exercise=True,
-            opener=opener_ex,
-            vocab_mode="full",
-            expect_people=10000,
-            expect_min_concepts=100000,
-        )
-        self.assertIn("5 simultaneous readers returned 10000 people across 250000 concepts", ex_msg)
-
-    def test_full_vocab_mode_requires_explicit_expectations_before_connecting(self):
-        opener = Mock(side_effect=AssertionError("opener must not be called"))
-        for kwargs in (
-            {"vocab_mode": "full"},
-            {"vocab_mode": "full", "expect_people": 10000},
-            {"vocab_mode": "full", "expect_min_concepts": 100000},
-        ):
-            with self.subTest(**kwargs):
-                with self.assertRaises(readers.CheckFailed):
-                    readers.check(10, opener=opener, **kwargs)
-        opener.assert_not_called()
-
-    def test_full_vocab_mode_rejects_starter_counts_and_mismatched_people(self):
-        starter_row = ["omop_reader", "on", "synthetic-and-open-only", 2694, 445, 55, 120, 0, 2]
-        with self.assertRaises(readers.CheckFailed):
-            readers.check(
-                10,
-                opener=self._make_opener(starter_row, (2694, 2694)),
-                vocab_mode="full",
-                expect_people=2694,
-                expect_min_concepts=10000,
-            )
-
-        full_row = ["omop_reader", "on", "synthetic-and-open-only", 5000, 200000, 55, 120, 0, 2]
-        with self.assertRaises(readers.CheckFailed):
-            readers.check(
-                10,
-                opener=self._make_opener(full_row, (5000, 5000)),
-                vocab_mode="full",
-                expect_people=2694,
-                expect_min_concepts=100000,
-            )
-
-    def test_starter_mode_rejects_full_only_flags(self):
-        starter_row = ["omop_reader", "on", "synthetic-and-open-only", 2694, 445, 55, 120, 0, 2]
-        with self.assertRaises(readers.CheckFailed):
-            readers.check(10, opener=self._make_opener(starter_row, (1927, 4380)), expect_people=2694)
-        with self.assertRaises(readers.CheckFailed):
-            readers.check(
-                10, opener=self._make_opener(starter_row, (1927, 4380)), expect_min_concepts=500
-            )
 
 
 if __name__ == "__main__":

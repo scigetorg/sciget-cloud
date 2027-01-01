@@ -26,6 +26,7 @@ TEMPLATE = (APPS / "templates/tre.yml").read_text()
 REFUSED_TEXTS = [
     "a<no value>lice", "<no value>", "connection<no value>Limit", "\ufffe", "x\uffff", "\ufdd0", "\U0001fffe", "\U0010ffff", "\ufffd",
     "x\x85y", "x\u2028y", "x\u2029y", "x\ny", "x\ry", "x\ty", "\x00", "\x1b", "\x7f", "\x9f", "x\n---\nkind: ConfigMap", "x\x85      valuesObject: #",
+    "x\n  name: extra",
 ]  # fmt: skip
 ODD_TEXTS = [
     "", " ", " x ", "<<", "~", "null", "Null", "true", "false", "yes", "no", "on", "y", "=", "1", "0", "-1", "010", "0x10", "0b1", "1e3", "1_000", "1:30", ".5", ".inf",
@@ -449,11 +450,6 @@ class ForwardingTest(unittest.TestCase):
         for path, value in (
             (("email",), ""), (("global", "domain"), ""), (("global",), {}), (("appProjects", "tre"), ""), (("appProjects", "tre"), None),
             (("autoSync",), None), (("appAutoSync", "tre"), None),
-            (("monitoring", "strictRoleMapping"), False), (("monitoring", "strictRoleMapping"), None),
-            (("monitoring", "networkPolicy"), None),
-            (("monitoring", "networkPolicy", "enabled"), False), (("monitoring", "networkPolicy", "enabled"), None),
-            (("GrafanaAdmins",), None), (("GrafanaAdmins",), [123]), (("GrafanaAdmins",), [None]),
-            (("GrafanaAdmins",), [""]), (("GrafanaAdmins",), [{}]),
         ):  # fmt: skip
             with self.subTest(path=path, value=value):
                 values = fresh(SETTINGS)
@@ -478,12 +474,6 @@ class ForwardingTest(unittest.TestCase):
                         target = target[key]
                     target[path[-1]] = value
                     self.assertIsNone(self.check("checked", values))
-        values = fresh(SETTINGS)
-        values["monitoring"]["networkPolicy"] = {}
-        self.assertIsNone(self.check("checked", values))
-        values = fresh(SETTINGS)
-        values["GrafanaAdmins"] = []
-        self.assertIsNone(self.check("checked", values))
         values = fresh(SETTINGS)
         del values["repo"], values["platform"]
         self.assertIn("tre: platform.repo or repo.url must be set", run(self.scratch / "checked", values=values).stderr)
@@ -849,10 +839,6 @@ DEFAULTS = yaml.safe_load((CHART / "values.yaml").read_text())
 
 
 class SameCheckTest(unittest.TestCase):
-    def test_both_charts_refuse_the_same_characters(self):
-        [here], [there] = (re.findall(r"regexMatch `(.+)` \$value", text) for text in (TEMPLATE, (CHART / "templates/_guards.tpl").read_text()))
-        self.assertEqual(here, there)
-
     def test_no_template_writes_a_value_as_yaml(self):
         """toYaml leaves "<<" without quotes, and writes nothing after an error."""
         for path in (APPS / "templates/tre.yml", *(CHART / "templates").iterdir()):

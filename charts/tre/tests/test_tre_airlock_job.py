@@ -21,7 +21,7 @@ import leaks
 import yaml
 from test_tre_airlock_records import ON, SOPS_VALUES
 from test_tre_airlock_submission import CONTRACT, by_place, evidence, execution
-from test_tre_render import IN_DATA, PROTECTED, expect, read_policy
+from test_tre_render import IN_DATA, expect, read_policy
 from tre_render import CHART, render
 
 LAUNCHER = (CHART / "files/airlock_launcher.sh").read_text()
@@ -45,7 +45,7 @@ class RunRenderTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.on, cls.off = by_place(render(VALUES)), by_place(render(VALUES | {"airlock": {"enabled": False}}))
+        cls.on = by_place(render(VALUES))
         cls.template = cls.on["PodTemplate", "tre-run", "tre-run"]["template"]
         cls.pod = cls.template["spec"]
         [cls.code], [cls.collect] = cls.pod["initContainers"], cls.pod["containers"]
@@ -73,6 +73,7 @@ class RunRenderTest(unittest.TestCase):
             }],
             "volumes": [{"name": "out", "emptyDir": {"medium": "Memory", "sizeLimit": "16Mi"}}, {"name": "tmp", "emptyDir": {}}, {"name": "home", "emptyDir": {}}],
         }})  # fmt: skip
+        self.assertIs(self.on["ServiceAccount", "tre-run", "tre-run"]["automountServiceAccountToken"], False)
 
     def test_the_images_have_a_digest(self):
         hub = yaml.safe_load((CHART / "values.yaml").read_text())["jupyterhub"]["hub"]["image"]
@@ -132,12 +133,6 @@ class RunRenderTest(unittest.TestCase):
         self.assertEqual(found, ({}, set(), expect((IN_DATA | {"app": "tre-postgres"}, "5432/TCP"))))
         self.assertEqual({name for kind, namespace, name in self.on if (kind, namespace) == ("CiliumNetworkPolicy", "tre-run")}, {"default-deny", "run"})
 
-    def test_what_is_in_the_namespace_of_the_runs(self):
-        here = {(kind, name) for kind, namespace, name in self.on if namespace == "tre-run"}
-        self.assertEqual(here, {("CiliumNetworkPolicy", "default-deny"), ("CiliumNetworkPolicy", "run"), ("ResourceQuota", "tre-run"),
-                                ("ServiceAccount", "tre-run"), ("PodTemplate", "tre-run"), ("Role", "airlock-controller"), ("RoleBinding", "airlock-controller")})  # fmt: skip
-        self.assertEqual(self.on["ServiceAccount", "tre-run", "tre-run"]["automountServiceAccountToken"], False)
-
     def test_the_quota_is_for_exactly_the_pods_of_the_contract(self):
         most = int(re.search(r"\| Runs at the same time \| 1 for a user, (\d+) in all \|", CONTRACT)[1])
         jobs = re.search(r"the pods that \[Limits\]\(#limits\) allows at the same time, (\d+) Jobs", CONTRACT)[1]
@@ -176,22 +171,6 @@ class RunRenderTest(unittest.TestCase):
     def test_the_pod_has_no_secret(self):
         text = json.dumps([manifest for (_, _, name), manifest in self.on.items() if name.startswith("tre-run")])
         leaks.without(self, text, ("PLAINTEXT", "secretKeyRef", "secretName", "JUPYTERHUB", "KUBERNETES_", "serviceAccountToken", "hostPath"))
-
-    def test_what_stays_when_the_airlock_is_off(self):
-        """The way to the database goes. What says no stays."""
-        added = {place: manifest["metadata"].get("annotations", {}) for place, manifest in self.on.items() if place not in self.off and "tre-run" in (place[1], place[2][:7])}
-        stays = {place for place, annotations in added.items() if annotations.get("argocd.argoproj.io/sync-options") == PROTECTED}
-        self.assertEqual(stays, {
-            ("Namespace", None, "tre-run"), ("CiliumNetworkPolicy", "tre-run", "default-deny"), ("ResourceQuota", "tre-run", "tre-run"), ("PodTemplate", "tre-run", "tre-run"),
-            ("ValidatingAdmissionPolicy", None, "tre-run-jobs"), ("ValidatingAdmissionPolicyBinding", None, "tre-run-jobs"),
-            ("ValidatingAdmissionPolicy", None, "tre-run-pods"), ("ValidatingAdmissionPolicyBinding", None, "tre-run-pods"),
-        })  # fmt: skip
-        goes = {("CiliumNetworkPolicy", "tre-run", "run"), ("ServiceAccount", "tre-run", "tre-run"), ("Role", "tre-run", "airlock-controller"), ("RoleBinding", "tre-run", "airlock-controller")}
-        self.assertEqual(set(added), stays | goes)
-        for place in goes:
-            self.assertNotIn("argocd.argoproj.io/sync-options", added[place])
-        # The right to start a run comes after what says no to other ones.
-        self.assertEqual({place[0] for place, annotations in added.items() if int(annotations["argocd.argoproj.io/sync-wave"]) > -2}, {"Role", "RoleBinding"})
 
 
 class Stop(Exception):

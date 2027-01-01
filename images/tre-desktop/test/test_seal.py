@@ -1,6 +1,7 @@
 """The seal on its own, with a server that says and hears everything."""
 import asyncio
 import contextlib
+import errno
 import inspect
 import json
 import logging
@@ -79,7 +80,8 @@ class SealTest(unittest.IsolatedAsyncioTestCase):
         return self.heard[:-1], [m for m in got if m != "VIDEO_STOPPED"]
 
     async def test_listed_messages_reach_the_browser(self):
-        good = ["MODE websockets", "PIPELINE_RESETTING primary", "VIDEO_STARTED", "DISPLAY_OWNER primary"]
+        good = ["MODE websockets", "PIPELINE_RESETTING primary", "VIDEO_STARTED", "DISPLAY_OWNER primary",
+                "KILL a new primary client connected connection killed"]
         _, got = await self.exchange(say=[("send_str", m) for m in good])
         self.assertEqual(got, good)
 
@@ -245,6 +247,8 @@ class SealTest(unittest.IsolatedAsyncioTestCase):
                                  "api/webrtc/signaling": 404, "%61pi/recording": 404}.items():
                 self.assertEqual((await self.client.get("/user/alice/" + path)).status, status, path)
             self.assertEqual((await self.client.get("/user/bob/")).status, 404)
+            self.assertEqual((await self.client.head("/user/alice/")).status, 200)
+            self.assertEqual((await self.client.head("/user/alice/api/recording")).status, 404)
             self.assertEqual((await self.client.post("/user/alice/")).status, 404)
             self.assertEqual((await self.client.get("/user/alice/", data=b"x")).status, 404)
 
@@ -275,6 +279,12 @@ class PeerTest(unittest.TestCase):
             self.assertTrue(seal.in_this_pod(address), address)
         for address in ("192.0.2.1", "::ffff:192.0.2.1", "2001:db8::1"):
             self.assertFalse(seal.in_this_pod(address), address)
+        for effect, expected in ((None, True), (OSError(errno.EADDRINUSE, "in use"), True),
+                                 (OSError(errno.EADDRNOTAVAIL, "not local"), False)):
+            with self.subTest(effect=effect), mock.patch.object(seal.socket, "socket") as make_socket:
+                make_socket.return_value.__enter__.return_value.bind.side_effect = effect
+                self.assertIs(seal.in_this_pod("192.0.2.1"), expected)
+                make_socket.return_value.__enter__.return_value.bind.assert_called_once_with(("192.0.2.1", 0))
 
 
 if __name__ == "__main__":
