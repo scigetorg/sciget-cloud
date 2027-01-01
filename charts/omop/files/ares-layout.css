@@ -43,6 +43,28 @@
     text-align: center;
   }
 
+  /* Let the Person report's summary and its population badges wrap. */
+  #app .flex.gap-36 {
+    flex-wrap: wrap;
+    gap: 1rem 2rem;
+  }
+
+  #app .gap-36 .gap-2 { flex-wrap: wrap; }
+  #app .gap-36 .p-badge { height: auto; }
+
+  /* Source Overview places a 50rem release table inside a flex item. Let the
+     panel shrink so the table wrapper handles horizontal scrolling. */
+  #network-data-quality-overview .p-panel.basis-full { min-width: 0; }
+
+  #network-data-quality-overview .p-panel-header {
+    flex-wrap: wrap;
+    row-gap: .5rem;
+  }
+
+  #network-data-quality-overview > .grid-cols-2 {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
+  }
+
   /* Keep the table semantics and confine wide columns to the table itself. */
   #app .p-datatable-wrapper { overflow-x: auto; }
   #app .p-datatable-header input { max-width: 100%; }

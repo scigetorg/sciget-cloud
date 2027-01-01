@@ -45,11 +45,22 @@ PY
 
 mkdir -p "${tmp}/empty-data" "${tmp}/fixture-data/CDM1/20260101"
 cat > "${tmp}/fixture-data/index.json" <<'JSON'
-{"sources":[{"cdm_source_key":"CDM1","cdm_source_name":"Test CDM","cdm_source_abbreviation":"CDM1","releases":[{"release_id":"20260101","release_name":"2026-01-01","count_person":100,"count_data_quality_issues":0}]}]}
+{"sources":[{"cdm_source_key":"CDM1","cdm_source_name":"Test CDM","cdm_source_abbreviation":"CDM1","releases":[{"release_id":"20260101","release_name":"2026-01-01","dqd_execution_date":"2026-01-01","count_person":100,"count_data_quality_issues":0}]}]}
 JSON
 printf 'a,b\n1,2\n' > "${tmp}/fixture-data/network-performance.csv"
 printf '{"chart":[]}\n' > "${tmp}/fixture-data/CDM1/notes.json"
 printf 'x,y\n3,4\n' > "${tmp}/fixture-data/CDM1/20260101/cdmsource.csv"
+printf 'domain,count_records\nMeasurement,120\nObservation,35\n' > "${tmp}/fixture-data/CDM1/20260101/records-by-domain.csv"
+cat > "${tmp}/fixture-data/CDM1/20260101/person.json" <<'JSON'
+{
+  "SUMMARY": [{"ATTRIBUTE_VALUE":"Test CDM"},{"ATTRIBUTE_VALUE":"100"}],
+  "GENDER_DATA": [{"CONCEPT_NAME":"MALE","COUNT_VALUE":48},{"CONCEPT_NAME":"FEMALE","COUNT_VALUE":52}],
+  "AGE_GENDER_DATA": [{"AGE":35,"CONCEPT_NAME":"MALE","COUNT_VALUE":48},{"AGE":35,"CONCEPT_NAME":"FEMALE","COUNT_VALUE":52}],
+  "BIRTH_YEAR_DATA": [{"YEAR":"1991","COUNT_PERSON":100}],
+  "RACE_DATA": [{"CONCEPT_NAME":"Unknown","COUNT_VALUE":100}],
+  "ETHNICITY_DATA": [{"CONCEPT_NAME":"Unknown","COUNT_VALUE":100}]
+}
+JSON
 printf 'secret\n' > "${tmp}/fixture-data/secret.txt"
 ln -s /etc/passwd "${tmp}/fixture-data/escape.json"
 chmod -R a+rX "${tmp}"
@@ -145,7 +156,7 @@ if [ -n "${chrome}" ] && command -v node >/dev/null 2>&1; then
   echo "Running headless Chromium crash check against empty Ares PVC..."
   node - "${base}/ares/" "${chrome}" "${tmp}/chrome-profile" "${tmp}" <<'NODE'
 const { spawn } = require("child_process");
-const { copyFileSync } = require("fs");
+const { copyFileSync, cpSync } = require("fs");
 
 const url = process.argv[2];
 const chromeBin = process.argv[3];
@@ -245,6 +256,7 @@ async function run() {
   // network overview. Check control bounds as well as the document width.
   const fixtures = process.argv[5];
   copyFileSync(fixtures + "/fixture-data/index.json", fixtures + "/empty-data/index.json");
+  cpSync(fixtures + "/fixture-data/CDM1", fixtures + "/empty-data/CDM1", { recursive: true });
   const mobile = { width: 390, height: 844, mobile: true, deviceScaleFactor: 1 };
   await send("Emulation.setDeviceMetricsOverride", mobile, sessionId);
   await send("Page.navigate", { url: url + "?populated" }, sessionId);
@@ -266,10 +278,11 @@ async function run() {
   async function checkLayout(selector) {
     const fits = await evaluate(`(() => {
       const nodes = [...document.querySelectorAll(${JSON.stringify(selector)})];
-      return nodes.length > 0 && document.documentElement.scrollWidth === innerWidth &&
+      const viewport = document.documentElement.clientWidth;
+      return nodes.length > 0 && document.documentElement.scrollWidth === viewport &&
         scrollX === 0 && nodes.every(node => {
           const box = node.getBoundingClientRect();
-          return box.width > 0 && box.left >= 0 && box.right <= innerWidth;
+          return box.width > 0 && box.left >= 0 && box.right <= viewport;
         });
     })()`);
     if (!fits) throw new Error("Off-screen ARES controls: " + selector);
@@ -289,13 +302,57 @@ async function run() {
     await send("Emulation.setDeviceMetricsOverride", { ...mobile, width }, sessionId);
     await checkLayout("#explorer .p-inputwrapper, #network-data-quality-overview .p-panel-title");
   }
+
+  // The source link opens a release table with a 50rem minimum width and
+  // three charts. Keep the table scrollable without widening the page.
+  const overview = "#network-data-quality-overview";
+  await evaluate(`document.querySelector("${overview} table a").focus()`);
+  await press("Enter", 13, "\r");
+  await waitFor(`document.querySelector("${overview} .basis-full tbody")?.innerText.includes("2026-01-01")`);
+  for (const width of [320, 390, 768, 1280]) {
+    await send("Emulation.setDeviceMetricsOverride", { ...mobile, width }, sessionId);
+    // ECharts resizes asynchronously after the viewport changes.
+    await waitFor(`(() => {
+      const charts = [...document.querySelectorAll("${overview} canvas")];
+      return charts.length >= 3 && charts.every(chart => {
+        const box = chart.getBoundingClientRect();
+        const panel = chart.closest(".p-panel").getBoundingClientRect();
+        return box.width > 200 && box.left >= panel.left && box.right <= panel.right;
+      });
+    })()`);
+    await checkLayout(`${overview} .p-panel, ${overview} .p-panel-title, ${overview} .p-panel-icons > .flex`);
+    if (width <= 390) {
+      const reachable = await evaluate(`(() => {
+        const table = document.querySelector("${overview} .basis-full .p-datatable-wrapper");
+        table.scrollLeft = table.scrollWidth;
+        const last = table.querySelector("tbody td:last-child a").getBoundingClientRect();
+        const bounds = table.getBoundingClientRect();
+        return table.scrollLeft > 0 && last.left >= bounds.left && last.right <= bounds.right && scrollX === 0;
+      })()`);
+      if (!reachable) throw new Error("Release table's last column is unreachable at " + width);
+    }
+  }
+
+  // The population link should open a populated report with readable totals.
+  await evaluate(`document.querySelector("${overview} .basis-full tbody a").focus()`);
+  await press("Enter", 13, "\r");
+  const badges = "#app .gap-36 .p-badge";
+  await waitFor(`document.querySelectorAll("${badges}").length === 3 && document.querySelectorAll("#app canvas").length >= 4`);
+  for (const width of [320, 390, 768, 1280]) {
+    await send("Emulation.setDeviceMetricsOverride", { ...mobile, width }, sessionId);
+    await checkLayout(badges);
+    const clipped = await evaluate(`[...document.querySelectorAll("${badges}")].some(badge =>
+      badge.scrollHeight > badge.clientHeight || badge.scrollWidth > badge.clientWidth)`);
+    if (clipped) throw new Error("Clipped population summary at " + width);
+  }
+
   const wasmReqs = requests.filter((u) => u.includes(".wasm"));
   if (wasmReqs.length) throw new Error("Unexpected DuckDB WASM download: " + wasmReqs.join(", "));
   const localhostReqs = requests.filter((u) => u.includes("localhost:3000"));
   if (localhostReqs.length) throw new Error("Unexpected localhost:3000 request: " + localhostReqs.join(", "));
   if (exceptions.length) throw new Error("Uncaught page exceptions: " + exceptions.join("; "));
   ws.close();
-  console.log("Headless Chromium checks passed for the empty PVC and responsive network overview.");
+  console.log("Headless Chromium checks passed for the empty PVC and responsive network, source and population reports.");
 }
 
 run().catch((err) => {
