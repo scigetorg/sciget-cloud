@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions: {}
 
@@ -12,9 +13,51 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  validate:
+  changes:
+    name: Detect changed areas
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tre: ${{ steps.detect.outputs.tre }}
+      omop: ${{ steps.detect.outputs.omop }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Classify changed paths
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "tre=true" >> "$GITHUB_OUTPUT"
+            echo "omop=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Use full git diff instead of GitHub's paths filter (300-file cap).
+          changed="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
+          tre="false"
+          omop="false"
+          if printf '%s\n' "$changed" | grep -qE '^(charts/tre/|charts/tre-storage/|charts/apps/|images/tre-|images/cryptbridge-csi/|examples/omop-vre/tre|\.github/workflows/ci\.yml$)'; then
+            tre="true"
+          fi
+          if printf '%s\n' "$changed" | grep -qE '^(charts/omop/|charts/apps/|examples/omop-vre/|\.github/workflows/ci\.yml$)'; then
+            omop="true"
+          fi
+          echo "tre=$tre" >> "$GITHUB_OUTPUT"
+          echo "omop=$omop" >> "$GITHUB_OUTPUT"
+          echo "Detected areas: tre=$tre omop=$omop"
+
+  core-validation:
+    name: Core unit tests & Helm renders
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -61,9 +104,7 @@ jobs:
               attempt=$((attempt + 1))
             done
           done
-      - name: Verify the admission of claims for encrypted TRE volumes in k3s
-        run: python3 charts/tre-storage/tests/verify_admission.py
-      - name: Run Python unit and hardening tests
+      - name: Run core Python unit and hardening tests
         run: |
           python3 -m pytest \
             charts/jupyter/tests \
@@ -74,12 +115,9 @@ jobs:
             charts/openmetadata/tests \
             charts/omop/tests \
             charts/data2evidence/tests \
-            charts/tre/tests \
-            charts/tre-storage/tests \
             images/cryptbridge-csi/test_chart.py \
             images/cryptbridge-csi/test_verify_upstream.py \
             images/home-image-csi/test_driver.py \
-            images/tre-desktop/test/test_seal.py \
             scripts/test_glycin_policy.py \
             scripts/test_home_nfs.py \
             scripts/test_home_nfs_backup.py \
@@ -92,29 +130,6 @@ jobs:
         run: python3 images/cryptbridge-csi/verify_upstream.py
       - name: Verify Alloy log pipeline and secret redaction
         run: python3 tests/verify_alloy_pipeline.py
-      - name: Verify OMOP Shiny viewer and Strategus R unit tests
-        run: |
-          OHDSIHADES_IMG=$(python3 -c 'import yaml; print(yaml.safe_load(open("charts/omop/values.yaml"))["images"]["ohdsihades"])')
-          docker run --rm --network=none --user 1000:1000 --read-only --tmpfs /tmp:exec,size=512m \
-            -e HOME=/tmp -e TMPDIR=/tmp \
-            -v "$PWD":/repo:ro -w /repo \
-            "$OHDSIHADES_IMG" Rscript charts/omop/tests/test_run_shiny.R
-      - name: Verify the TRE database roles and audit log
-        run: python3 charts/tre/tests/verify_postgres.py
-      - name: Verify the TRE hub, proxy and login
-        run: python3 charts/tre/tests/verify_hub.py
-      - name: Verify the frame of the TRE airlock in k3s
-        run: python3 charts/tre/tests/verify_airlock_frame.py
-      - name: Verify the records of the TRE airlock, their backup and a restore
-        run: python3 charts/tre/tests/verify_airlock_records.py
-      - name: Verify the TRE airlock in the database, submissions, loads and runs, and its controller
-        run: python3 charts/tre/tests/verify_airlock_tre_db.py
-      - name: Verify the page of the TRE airlock, its login and its records in two browsers
-        run: python3 charts/tre/tests/verify_airlock_page.py
-      - name: Verify a run of the TRE airlock in k3s, its admission and its two programs
-        run: python3 charts/tre/tests/verify_airlock_job.py
-      - name: Verify the controller of the TRE airlock at work, its crashes and the live tests in k3s
-        run: python3 charts/tre/tests/verify_airlock_controller.py
       - name: Verify Helm renders for all example clusters
         run: |
           for ex in examples/openstack-magnum examples/k3s-generic examples/omop-vre; do
@@ -149,3 +164,232 @@ jobs:
               exit 1
             fi
           fi
+
+  omop-shiny:
+    name: OMOP Shiny & Strategus R tests
+    needs: changes
+    if: needs.changes.outputs.omop == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML
+        run: python3 -m pip install pyyaml
+      - name: Verify OMOP Shiny viewer and Strategus R unit tests
+        run: |
+          OHDSIHADES_IMG=$(python3 -c 'import yaml; print(yaml.safe_load(open("charts/omop/values.yaml"))["images"]["ohdsihades"])')
+          docker run --rm --network=none --user 1000:1000 --read-only --tmpfs /tmp:exec,size=512m \
+            -e HOME=/tmp -e TMPDIR=/tmp \
+            -v "$PWD":/repo:ro -w /repo \
+            "$OHDSIHADES_IMG" Rscript charts/omop/tests/test_run_shiny.R
+
+  tre-unit-tests:
+    name: TRE unit & contract tests
+    needs: changes
+    if: needs.changes.outputs.tre == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: v3.19.4
+      - name: Cache pip and Helm repositories
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/helm
+          key: ci-deps-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml', 'charts/*/Chart.lock') }}
+          restore-keys: |
+            ci-deps-${{ runner.os }}-
+      - name: Install Python test dependencies
+        run: python3 -m pip install pyyaml pytest pytest-asyncio kubernetes-asyncio aiohttp==3.14.5 tornado jinja2 jupyterhub==5.5.5 oauthenticator==17.4.0
+      - name: Build TRE Helm chart dependencies from Chart.lock
+        run: |
+          helm repo add --force-update jupyterhub https://jupyterhub.github.io/helm-chart
+          helm repo update
+          for chart in charts/tre charts/tre-storage; do
+            attempt=1
+            until helm dep build --skip-refresh "$chart"; do
+              if [ "$attempt" -ge 4 ]; then
+                echo "ERROR: helm dep build $chart failed after $attempt attempts" >&2
+                exit 1
+              fi
+              delay=$((attempt * 5))
+              echo "WARN: helm dep build $chart failed (attempt $attempt); retrying in ${delay}s..." >&2
+              sleep "$delay"
+              attempt=$((attempt + 1))
+            done
+          done
+      - name: Run TRE unit and seal tests
+        run: |
+          python3 -m pytest \
+            charts/tre/tests \
+            charts/tre-storage/tests \
+            images/tre-desktop/test/test_seal.py
+
+  tre-live-core:
+    name: TRE live DB, hub & airlock checks
+    needs: changes
+    if: needs.changes.outputs.tre == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: v3.19.4
+      - name: Cache pip and Helm repositories
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/helm
+          key: ci-deps-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml', 'charts/*/Chart.lock') }}
+          restore-keys: |
+            ci-deps-${{ runner.os }}-
+      - name: Install Python test dependencies
+        run: python3 -m pip install pyyaml pytest pytest-asyncio kubernetes-asyncio aiohttp==3.14.5 tornado jinja2 jupyterhub==5.5.5 oauthenticator==17.4.0
+      - name: Build TRE Helm chart dependencies from Chart.lock
+        run: |
+          helm repo add --force-update jupyterhub https://jupyterhub.github.io/helm-chart
+          helm repo update
+          for chart in charts/tre charts/tre-storage; do
+            attempt=1
+            until helm dep build --skip-refresh "$chart"; do
+              if [ "$attempt" -ge 4 ]; then
+                echo "ERROR: helm dep build $chart failed after $attempt attempts" >&2
+                exit 1
+              fi
+              delay=$((attempt * 5))
+              echo "WARN: helm dep build $chart failed (attempt $attempt); retrying in ${delay}s..." >&2
+              sleep "$delay"
+              attempt=$((attempt + 1))
+            done
+          done
+      - name: Verify the admission of claims for encrypted TRE volumes in k3s
+        run: python3 charts/tre-storage/tests/verify_admission.py
+      - name: Verify the TRE database roles and audit log
+        run: python3 charts/tre/tests/verify_postgres.py
+      - name: Verify the TRE hub, proxy and login
+        run: python3 charts/tre/tests/verify_hub.py
+      - name: Verify the frame of the TRE airlock in k3s
+        run: python3 charts/tre/tests/verify_airlock_frame.py
+      - name: Verify the records of the TRE airlock, their backup and a restore
+        run: python3 charts/tre/tests/verify_airlock_records.py
+      - name: Verify the TRE airlock in the database, submissions, loads and runs, and its controller
+        run: python3 charts/tre/tests/verify_airlock_tre_db.py
+      - name: Verify the page of the TRE airlock, its login and its records in two browsers
+        run: python3 charts/tre/tests/verify_airlock_page.py
+      - name: Verify a run of the TRE airlock in k3s, its admission and its two programs
+        run: python3 charts/tre/tests/verify_airlock_job.py
+
+  tre-live-controller:
+    name: TRE airlock controller live tests
+    needs: changes
+    if: needs.changes.outputs.tre == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: v3.19.4
+      - name: Cache pip and Helm repositories
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/helm
+          key: ci-deps-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml', 'charts/*/Chart.lock') }}
+          restore-keys: |
+            ci-deps-${{ runner.os }}-
+      - name: Install Python test dependencies
+        run: python3 -m pip install pyyaml pytest pytest-asyncio kubernetes-asyncio aiohttp==3.14.5 tornado jinja2 jupyterhub==5.5.5 oauthenticator==17.4.0
+      - name: Build TRE Helm chart dependencies from Chart.lock
+        run: |
+          helm repo add --force-update jupyterhub https://jupyterhub.github.io/helm-chart
+          helm repo update
+          for chart in charts/tre charts/tre-storage; do
+            attempt=1
+            until helm dep build --skip-refresh "$chart"; do
+              if [ "$attempt" -ge 4 ]; then
+                echo "ERROR: helm dep build $chart failed after $attempt attempts" >&2
+                exit 1
+              fi
+              delay=$((attempt * 5))
+              echo "WARN: helm dep build $chart failed (attempt $attempt); retrying in ${delay}s..." >&2
+              sleep "$delay"
+              attempt=$((attempt + 1))
+            done
+          done
+      - name: Verify the controller of the TRE airlock at work, its crashes and the live tests in k3s
+        run: python3 charts/tre/tests/verify_airlock_controller.py
+
+  validate:
+    name: validate
+    needs: [changes, core-validation, omop-shiny, tre-unit-tests, tre-live-core, tre-live-controller]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify all required and selected jobs succeeded
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CORE_RESULT: ${{ needs.core-validation.result }}
+          OMOP_RESULT: ${{ needs.omop-shiny.result }}
+          TRE_UNIT_RESULT: ${{ needs.tre-unit-tests.result }}
+          TRE_CORE_RESULT: ${{ needs.tre-live-core.result }}
+          TRE_CTRL_RESULT: ${{ needs.tre-live-controller.result }}
+        run: |
+          set -euo pipefail
+          check_required() {
+            local name="$1" res="$2"
+            if [ "$res" != "success" ]; then
+              echo "ERROR: required job '$name' finished with '$res'" >&2
+              return 1
+            fi
+          }
+          check_conditional() {
+            local name="$1" res="$2"
+            if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
+              echo "ERROR: job '$name' finished with '$res'" >&2
+              return 1
+            fi
+          }
+          check_required changes "$CHANGES_RESULT"
+          check_required core-validation "$CORE_RESULT"
+          check_conditional omop-shiny "$OMOP_RESULT"
+          check_conditional tre-unit-tests "$TRE_UNIT_RESULT"
+          check_conditional tre-live-core "$TRE_CORE_RESULT"
+          check_conditional tre-live-controller "$TRE_CTRL_RESULT"
