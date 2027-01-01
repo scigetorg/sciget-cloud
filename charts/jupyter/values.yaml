@@ -1059,7 +1059,7 @@ jupyterhub:
                 result = await super().start(*args, **kwargs)
                 pending_pr = getattr(self, '_pending_pod_resize_profile', None)
                 pod_uid = getattr(self, 'pod_id', None)
-                if _POD_RESIZE_ENABLED and isinstance(pending_pr, dict) and isinstance(pod_uid, str) and pod_uid:
+                if isinstance(pending_pr, dict) and isinstance(pod_uid, str) and pod_uid:
                     self._pod_resize_state = {
                         "v": 1,
                         "pod_uid": pod_uid,
