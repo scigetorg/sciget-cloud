@@ -1429,6 +1429,25 @@ sys.exit(status)
             self.assertEqual(status, 1)
             self.assertTrue(any(line.startswith("FAIL the password is in no log of") and "tre/proxy-1/chp before its restart" in line for line in lines), lines)
 
+        # 4. Failed kubectl logs stderr is measured (safe.measured), never printed verbatim even for unknown secrets.
+        unknown_secret = "unknown-stderr-secret-value-987654321"
+
+        def log_error_with_unknown_secret(cluster):
+            real = cluster.run
+
+            def run(cmd, **kwargs):
+                if cmd[:2] == ["kubectl", "logs"] and "proxy-1" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, "", f"Error from server (Forbidden): {unknown_secret}")
+                return real(cmd, **kwargs)
+
+            cluster.run = run
+
+        with self.subTest("failed_stderr_is_measured"):
+            status, lines = self.check(log_error_with_unknown_secret)
+            self.assertEqual(status, 1)
+            self.assertFalse(any(unknown_secret in line for line in lines), lines)
+            self.assertTrue(any(line.startswith("FAIL every container log that the kubelet has could be read:") and "exit status 1, <str of " in line and "Forbidden" in line for line in lines), lines)
+
     def test_what_can_be_skipped_in_a_run_that_ends_with_0(self):
         """docs/tre-hub.md has a list of it. {a word of its item: (how, options, {the reasons that the script prints})}"""
         def nothing(cluster):
