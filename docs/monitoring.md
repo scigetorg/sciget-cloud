@@ -3,27 +3,28 @@
 NeuroCloud uses the `charts/monitoring` chart for Prometheus, Alertmanager,
 Grafana, Loki, and Alloy.
 
-## Public Page-View Analytics
+## Optional Hub home page analytics
 
-JupyterHub page-view tracking is opt-in per environment with
-`jupyterhubGoogleAnalytics.measurementId` in `config/server.yaml`. When set, the
-app-of-apps Jupyter template adds a small static page, `/hub/static/ga4.html`,
-that loads the GA4/gtag snippet. It also mounts a `page.html` override that embeds
-the static page in Hub pages as a hidden frame. The snippet honors browser Do Not
-Track before loading gtag.
+Leave `jupyterhubGoogleAnalytics.measurementId` empty or omit it in the private
+fleet's `config/server.yaml` to disable analytics. A GA4 measurement ID such as
+`G-EXAMPLE123` enables a hidden frame only on the authenticated Hub home page.
+Sign-in, OAuth consent, approval, spawn, token, administration and error pages do
+not load the tag. Users who go directly to their workspace may never be counted.
 
-Do not load gtag in a Hub page. gtag reports the address, address changes, and
-referrer of the page it runs in, and Hub addresses contain usernames and OAuth
-codes. The static page has a neutral address, and it loads gtag only inside the
-frame. This separation relies on how gtag behaves today: the browser does not stop
-a script in a same-origin frame from reading the Hub page around it.
+The frame loads `/hub/static/ga4.html` with `sandbox="allow-scripts"` and an
+origin-only referrer. Keep the frame isolated from the Hub DOM and storage.
+The loader requires an opaque origin, honors Do Not Track and Global Privacy
+Control, and sets analytics and advertising storage to denied before loading
+gtag. It supplies the site origin as the page location and clears the reported
+referrer. Enabling the feature still sends requests to Google. Review the site's
+privacy and consent requirements before enabling it.
 
-The snippet reports the page address as `/`, so GA4 counts visits per host, not per
-Hub page. The Hub admin page is not counted.
-
-Keep this separate from the Prometheus-based JupyterHub user-count analytics
-below: GA4 measures browser page views by host, while `jupyter-analytics`
-measures actual Hub user/server gauges from `/hub/metrics`.
+After an upgrade, old parent-domain analytics cookies may remain until expiry
+or browser cleanup. Check in a fresh browser profile that login makes no Google
+requests, and that visiting home creates no analytics cookies. Blocking the tag
+must leave sign-in, consent and launch working. Compare these counts separately
+from historical site-wide analytics. Use the Prometheus `jupyter-analytics`
+user and server gauges from `/hub/metrics` for operational reporting.
 
 ## Prometheus Retention Split
 

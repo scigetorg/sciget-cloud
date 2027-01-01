@@ -1,0 +1,50 @@
+/* ATLAS 3 uses a fixed 60px header even when the actions need another row. */
+#app .nav-bar {
+  height: auto;
+  min-height: 60px;
+}
+
+#app .nav-bar__container {
+  min-height: 59px;
+  flex-wrap: wrap;
+}
+
+#app .nav-bar__right {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+/* The account menu shows the full display name inside a single-line button. */
+#app .nav-bar__user {
+  min-width: 0;
+  max-width: 100%;
+}
+
+#app .nav-bar__user .v-btn {
+  max-width: 100%;
+  min-height: 36px;
+  height: auto;
+}
+
+#app .nav-bar__user .v-btn__content {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 767px) {
+  /* Leave room for page content at high zoom and in landscape orientation. */
+  #app .nav-bar { position: static; }
+  #app .nav-bar__container { padding-block: .25rem; }
+  #app .nav-bar__right {
+    flex-basis: 100%;
+    justify-content: space-evenly;
+    padding-inline: .25rem;
+  }
+
+  #app .nav-bar__nav-wrapper { margin-inline: 0; }
+  #app .nav-bar__ohdsi-logo { margin-left: .5rem; }
+  #app .nav-bar__right > .mr-4 { margin-right: 0 !important; }
+  #app .nav-bar__auth { min-width: 0; }
+  #app .v-navigation-drawer { max-width: 100vw; }
+}

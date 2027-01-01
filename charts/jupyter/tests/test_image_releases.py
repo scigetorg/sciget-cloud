@@ -1,6 +1,6 @@
 import asyncio
+import copy
 import importlib.util
-import re
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,11 +11,13 @@ SPEC = importlib.util.spec_from_file_location("image_releases", MODULE_PATH)
 releases = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(releases)
 
+PINNED = "sha256:" + "a" * 64
+APPROVED = "sha256:" + "b" * 64
 NEURODESKTOP = {
     "display_name": "Neurodesktop",
     "default": True,
     "kubespawner_override": {
-        "image": "ghcr.io/neurodesk/neurodesktop:2026-11-17",
+        "image": f"ghcr.io/neurodesk/neurodesktop:2026-11-17@{PINNED}",
         "cmd": ["jupyterhub-singleuser"],
         "working_dir": "/home/jovyan",
     },
@@ -23,7 +25,7 @@ NEURODESKTOP = {
 AI_READY = {
     "display_name": "AI Ready",
     "default": False,
-    "kubespawner_override": {"image": "ghcr.io/neurodesk/ai-ready:abc", "cmd": ["start-ai-ready"]},
+    "kubespawner_override": {"image": f"ghcr.io/neurodesk/ai-ready:abc@{PINNED}", "cmd": ["start-ai-ready"]},
 }
 PROFILES = [
     {
@@ -37,7 +39,7 @@ PROFILES = [
         "kubespawner_override": {"start_timeout": 600},
     }
 ]
-CONFIG = {"neurodesktop": {"repo": "neurodesk/neurodesktop", "manualTag": "admins"}}
+CONFIG = {"neurodesktop": {"repo": "neurodesk/neurodesktop", "digests": {"2026-09-23": APPROVED}}}
 API = [
     {"tag_name": "2026-11-17", "draft": False, "prerelease": False},
     {"tag_name": "2026-09-23", "draft": False, "prerelease": False},
@@ -75,7 +77,7 @@ class ImageReleasesTest(unittest.TestCase):
 
     def test_expand_adds_releases_after_pinned_choice_without_mutating_input(self):
         tags = {"neurodesktop": ["2026-11-17", "2026-09-23", "2026-07-11"]}
-        result = releases.expand_profile_list(PROFILES, CONFIG, tags, is_admin=False)
+        result = releases.expand_profile_list(PROFILES, CONFIG, tags)
         option = result[0]["profile_options"]["image"]
         self.assertEqual(
             list(option["choices"]),
@@ -83,18 +85,18 @@ class ImageReleasesTest(unittest.TestCase):
                 "ai-ready",
                 "neurodesktop",
                 "neurodesktop-2026-09-23",
-                "neurodesktop-2026-07-11",
             ],
         )
         pinned = option["choices"]["neurodesktop"]
         self.assertIs(pinned["default"], True)
+        self.assertEqual(pinned["kubespawner_override"], NEURODESKTOP["kubespawner_override"])
         self.assertEqual(pinned["display_name"], "Neurodesktop 2026-11-17 (recommended)")
         release = option["choices"]["neurodesktop-2026-09-23"]
         self.assertIs(release["default"], False)
         self.assertEqual(
             release["kubespawner_override"],
             {
-                "image": "ghcr.io/neurodesk/neurodesktop:2026-09-23",
+                "image": f"ghcr.io/neurodesk/neurodesktop:2026-09-23@{APPROVED}",
                 "cmd": ["jupyterhub-singleuser"],
                 "working_dir": "/home/jovyan",
             },
@@ -106,25 +108,44 @@ class ImageReleasesTest(unittest.TestCase):
             "Neurodesktop",
         )
 
-    def test_manual_tag_for_admins_only(self):
-        admin = releases.expand_profile_list(PROFILES, CONFIG, {}, is_admin=True)
-        unlisted = admin[0]["profile_options"]["image"]["unlisted_choice"]
-        self.assertIs(unlisted["enabled"], True)
-        self.assertEqual(unlisted["kubespawner_override"]["image"], "ghcr.io/neurodesk/neurodesktop:{value}")
-        self.assertEqual(unlisted["kubespawner_override"]["cmd"], ["jupyterhub-singleuser"])
-        self.assertIsNotNone(re.match(unlisted["validation_regex"], "2026-11-17"))
-        self.assertIsNone(re.match(unlisted["validation_regex"], "x:y"))
-        self.assertIsNone(re.match(unlisted["validation_regex"], "../evil"))
+    def test_legacy_manual_tags_never_open_an_unlisted_choice(self):
+        for mode in ("admins", "all", "disabled", "invalid", "", "admin", True, None):
+            with self.subTest(manualTag=mode):
+                config = {"neurodesktop": dict(CONFIG["neurodesktop"], manualTag=mode)}
+                expanded = releases.expand_profile_list(PROFILES, config, {"neurodesktop": ["2026-09-23"]})
+                self.assertNotIn("unlisted_choice", expanded[0]["profile_options"]["image"])
 
-        everyone = releases.expand_profile_list(
-            PROFILES, {"neurodesktop": dict(CONFIG["neurodesktop"], manualTag="all")}, {}, is_admin=False
-        )
-        self.assertIs(everyone[0]["profile_options"]["image"]["unlisted_choice"]["enabled"], True)
+    def test_no_digest_map_keeps_static_choices_and_skips_github(self):
+        config = {"neurodesktop": {"repo": "neurodesk/neurodesktop", "manualTag": "admins"}}
+        c = SimpleNamespace(KubeSpawner=SimpleNamespace(profile_list=PROFILES))
+        log = mock.Mock()
+        self.assertFalse(releases.install(c, lambda key, default: config, log=log))
+        self.assertIs(c.KubeSpawner.profile_list, PROFILES)
+        log.warning.assert_called()
+        fetch = mock.Mock()
+        picker = releases.make_profile_list(PROFILES, config, releases.ReleaseCache(fetch=fetch))
+        self.assertEqual(asyncio.run(picker(None)), PROFILES)
+        fetch.assert_not_called()
 
-        disabled = releases.expand_profile_list(
-            PROFILES, {"neurodesktop": dict(CONFIG["neurodesktop"], manualTag="disabled")}, {}, is_admin=True
-        )
-        self.assertNotIn("unlisted_choice", disabled[0]["profile_options"]["image"])
+    def test_local_release_map_filters_malformed_digests_and_untrusted_release_metadata(self):
+        config = {"neurodesktop": {"repo": "org/desk", "digests": {
+            "v1": "sha256:invalid", "v2": None, "v3": "sha256:" + "A" * 64, "v4": APPROVED,
+        }}}
+        tags = {"neurodesktop": ["v1", "v2", "v3", "v4"]}
+        result = releases.expand_profile_list(PROFILES, config, tags)
+        choices = result[0]["profile_options"]["image"]["choices"]
+        self.assertEqual(list(choices), ["ai-ready", "neurodesktop", "neurodesktop-v4"])
+        entries = [None, {"tag_name": [1]}, {"tag_name": "v4\n"}, {"tag_name": "v4"}]
+        self.assertEqual(releases.release_tags(entries), ["v4"])
+
+    def test_unpinned_picker_image_is_rejected_before_install(self):
+        profiles = copy.deepcopy(PROFILES)
+        choices = profiles[0]["profile_options"]["image"]["choices"]
+        choices["neurodesktop"]["kubespawner_override"]["image"] = "repo:v1"
+        c = SimpleNamespace(KubeSpawner=SimpleNamespace(profile_list=profiles))
+        with self.assertRaisesRegex(ValueError, "digest-pinned base image"):
+            releases.install(c, lambda key, default: CONFIG)
+        self.assertIs(c.KubeSpawner.profile_list, profiles)
 
     def test_cache_reuses_results_and_serves_stale_on_failure(self):
         calls = []
@@ -154,7 +175,7 @@ class ImageReleasesTest(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_install_wraps_profile_list_and_uses_spawner_admin_flag(self):
+    def test_install_wraps_profile_list_without_unlisted_admin_override(self):
         c = SimpleNamespace(KubeSpawner=SimpleNamespace(profile_list=PROFILES))
         values = {"custom.imageReleases": CONFIG}
         fetched = []
@@ -171,31 +192,21 @@ class ImageReleasesTest(unittest.TestCase):
 
         self.assertTrue(callable(c.KubeSpawner.profile_list))
 
-        # Call the installed closure directly for both admin and non-admin spawners.
-        admin_result = asyncio.run(c.KubeSpawner.profile_list(SimpleNamespace(user=SimpleNamespace(admin=True))))
-        admin_option = admin_result[0]["profile_options"]["image"]
+        for admin in (True, False):
+            with self.subTest(admin=admin):
+                spawner = SimpleNamespace(user=SimpleNamespace(admin=admin))
+                result = asyncio.run(c.KubeSpawner.profile_list(spawner))
+                option = result[0]["profile_options"]["image"]
+                self.assertNotIn("unlisted_choice", option)
+                release = option["choices"]["neurodesktop-2026-09-23"]
+                self.assertEqual(release["kubespawner_override"]["image"],
+                                 f"ghcr.io/neurodesk/neurodesktop:2026-09-23@{APPROVED}")
         self.assertEqual(fetched, ["neurodesk/neurodesktop"])
-        self.assertIn("neurodesktop-2026-09-23", admin_option["choices"])
-        self.assertIs(admin_option["unlisted_choice"]["enabled"], True)
 
-        non_admin_result = asyncio.run(c.KubeSpawner.profile_list(SimpleNamespace(user=SimpleNamespace(admin=False))))
-        non_admin_option = non_admin_result[0]["profile_options"]["image"]
-        self.assertIn("neurodesktop-2026-09-23", non_admin_option["choices"])
-        self.assertNotIn("unlisted_choice", non_admin_option)
-
-        # Also verify make_profile_list omits unlisted_choice for non-admin when manualTag="admins".
-        cache = releases.ReleaseCache(fetch=lambda repo: API)
-        profile_list = releases.make_profile_list(PROFILES, CONFIG, cache)
-        direct_non_admin = asyncio.run(profile_list(SimpleNamespace(user=SimpleNamespace(admin=False))))
-        self.assertNotIn("unlisted_choice", direct_non_admin[0]["profile_options"]["image"])
-
-    def test_install_rejects_invalid_manual_tag_mode(self):
-        for bad_mode in ("invalid", "", "admin", True, None):
-            with self.subTest(manualTag=bad_mode):
-                c = SimpleNamespace(KubeSpawner=SimpleNamespace(profile_list=PROFILES))
-                bad_cfg = {"custom.imageReleases": {"neurodesktop": {"repo": "neurodesk/neurodesktop", "manualTag": bad_mode}}}
-                with self.assertRaisesRegex(ValueError, "manualTag"):
-                    releases.install(c, lambda key, default=None, m=bad_cfg: m.get(key, default))
+    def test_install_is_noop_without_config(self):
+        c = SimpleNamespace(KubeSpawner=SimpleNamespace(profile_list=PROFILES))
+        self.assertFalse(releases.install(c, lambda key, default=None: default))
+        self.assertIs(c.KubeSpawner.profile_list, PROFILES)
 
 
 if __name__ == "__main__":

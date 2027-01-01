@@ -27,7 +27,7 @@
     {%- endif -%}
   {%- endif -%}
 {%- endmacro -%}
-{%- macro render_support_note(raw_url, raw_label, prompt_text="Need help?") -%}
+{%- macro render_support_note(raw_url, raw_label, prompt_text="Need help?", fallback="Ask your workspace administrator or the person who invited you for help.") -%}
   {%- set validated_url = safe_support_url(raw_url) | trim -%}
   {%- set label = (raw_label | default('', true) | string | trim) -%}
   {%- if validated_url -%}
@@ -35,5 +35,10 @@
       {{ prompt_text }}
       <a href="{{ validated_url }}"{% if validated_url.startswith('https://') %} rel="noopener noreferrer"{% endif %}>{{ label or "Contact support" }}</a>
     </p>
+  {%- else -%}
+    <details class="scigethub-support-note">
+      <summary>{{ prompt_text }}</summary>
+      <p class="mt-2 mb-0">{{ fallback }}</p>
+    </details>
   {%- endif -%}
 {%- endmacro -%}

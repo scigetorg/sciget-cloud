@@ -725,7 +725,14 @@ def install(c, *, aaf_enabled=True, orcid_enabled=False):
 
                 class AAFLoginHandler(AAFHandlerMixin, aaf.login_handler):
                     def set_state_cookie(self, state):
-                        self._set_cookie("aaf-oauth-state", state, expires_days=1, httponly=True)
+                        self._set_cookie(
+                            "aaf-oauth-state",
+                            state,
+                            expires_days=1,
+                            httponly=True,
+                            secure=True,
+                            samesite="Lax",
+                        )
 
                 class AAFCallbackHandler(AAFHandlerMixin, aaf.callback_handler):
                     def get_state_cookie(self):

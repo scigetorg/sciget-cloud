@@ -203,7 +203,12 @@ class Browser(requests.Session):
         url = url.replace(ORIGIN, "")
         kwargs["allow_redirects"] = False
         headers = {"X-XSRFToken": next((c.value for c in self.cookies if c.name == "_xsrf"), "")}
-        return super().request(method, self.base + url, headers=headers | kwargs.pop("headers", {}), **kwargs)
+        reply = super().request(method, self.base + url, headers=headers | kwargs.pop("headers", {}), **kwargs)
+        # Only the test driver's hop behind TLS termination uses plain HTTP.
+        # Keep the actual response headers available for wire-level assertions.
+        for cookie in self.cookies:
+            cookie.secure = False
+        return reply
 
     def log_in(self, name):
         start = self.get("/hub/oauth_login")
@@ -289,10 +294,7 @@ def through_the_gate():
     class Outside(Browser):
         def request(self, method, url, **kwargs):
             headers = {"Host": "tre.example.org", "X-Forwarded-Proto": "https"} | kwargs.pop("headers", {})
-            reply = super().request(method, url.replace(ORIGIN, ""), headers=headers, **kwargs)
-            for cookie in self.cookies:
-                cookie.secure = False  # The jar would hold them back on this side of the TLS.
-            return reply
+            return super().request(method, url.replace(ORIGIN, ""), headers=headers, **kwargs)
 
     def open_session(browser, name):
         reply = browser.get(f"/user/{name}/x")
@@ -301,6 +303,16 @@ def through_the_gate():
         return reply
 
     alice, mallory = Outside("http://gate:8080"), Outside("http://gate:8080")
+    login = alice.get("/hub/login")
+    check("the gate serves the TRE login stylesheet", "#login-main .btn-jupyter" in login.text)
+    check("the login page keeps its frame policy and does not leak or cache URLs",
+          login.status_code == 200 and login.headers.get("Cache-Control") == "no-store"
+          and login.headers.get("Referrer-Policy") == "same-origin"
+          and login.headers.get("X-Content-Type-Options") == "nosniff"
+          and "frame-ancestors 'none'" in login.headers.get("Content-Security-Policy", ""))
+    xsrf = next((c for c in login.cookies if c.name == "_xsrf"), None)
+    check("the Hub issues a Secure, Lax XSRF cookie through the gate",
+          xsrf is not None and xsrf.secure and xsrf.get_nonstandard_attr("SameSite") == "Lax")
     alice.log_in("alice")
     reply = open_session(alice, "alice")
     check("the gate opens a user's own session", reply.status_code == 200, reply.status_code)

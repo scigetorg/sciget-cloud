@@ -1,0 +1,16 @@
+{# Each view selects its stock template and title. Keep the upstream forms,
+   scripts and footer in their original blocks, including when branding is off. #}
+{% extends scigethub_upstream %}
+{% block title -%}
+  {% if branding_enabled %}{{ scigethub_view_title }} — {{ branding_title | default("SciGetHub") }}{% else %}{{ super() }}{% endif %}
+{%- endblock title %}
+{% block main %}
+  {% if branding_enabled %}
+    <main>
+      {% if scigethub_add_heading | default(false) %}<h1 class="visually-hidden">{{ scigethub_view_title }}</h1>{% endif %}
+      {{ super() }}
+    </main>
+  {% else %}
+    {{ super() }}
+  {% endif %}
+{% endblock main %}

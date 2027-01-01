@@ -152,4 +152,6 @@ tls:
 ingress:
   enabled: false
   className: traefik
+  # Only opt out when a separate edge enforces anti-framing and MIME protection.
+  externalBrowserSecurity: false
   annotations: {}

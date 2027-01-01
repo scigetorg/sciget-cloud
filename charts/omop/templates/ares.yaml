@@ -4,6 +4,7 @@
 {{- end -}}
 {{- if (.Values.ares).enabled }}
 {{- $ares := .Values.ares -}}
+{{- $layout := required "Missing ARES layout" (.Files.Get "files/ares-layout.css") -}}
 {{- $secHeaders := `add_header X-Content-Type-Options "nosniff" always;
       add_header Referrer-Policy "strict-origin-when-cross-origin" always;
       add_header X-Frame-Options "SAMEORIGIN" always;
@@ -136,6 +137,7 @@ http {
       alias /usr/share/nginx/html/ares/;
       autoindex off;
       try_files $uri $uri/ /ares/index.html =404;
+      sub_filter '</head>' '<link rel="stylesheet" href="/ares/sciget-layout.css"></head>';
       __SEC_HEADERS__
       add_header Cache-Control "no-cache" always;
     }
@@ -157,6 +159,8 @@ metadata:
 data:
   nginx.conf: |
 {{ $nginxConf | indent 4 }}
+  sciget-layout.css: |
+{{ $layout | indent 4 }}
   {{- if $shiny.enabled }}
   app.R: |
 {{ $shinyApp | indent 4 }}
@@ -185,7 +189,7 @@ spec:
         app: omop-ares
         {{- include "omop.labels" . | nindent 8 }}
       annotations:
-        checksum/config: {{ printf "%s%s%s" $nginxConf $shinyApp $shinyConf | sha256sum | quote }}
+        checksum/config: {{ printf "%s%s%s%s" $nginxConf $layout $shinyApp $shinyConf | sha256sum | quote }}
     spec:
       automountServiceAccountToken: false
       {{- with .Values.nodeSelector }}
@@ -230,6 +234,10 @@ spec:
             - name: nginx-config
               mountPath: /etc/nginx/nginx.conf
               subPath: nginx.conf
+              readOnly: true
+            - name: nginx-config
+              mountPath: /usr/share/nginx/html/ares/sciget-layout.css
+              subPath: sciget-layout.css
               readOnly: true
             - name: ares-data
               mountPath: /var/lib/ares-data

@@ -1510,6 +1510,7 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
     class OidcRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = "omop-jh-auth"
+        sign_in_application = "OMOP VRE"
         sys_version = ""
         timeout = 5
 
@@ -1576,10 +1577,23 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
 
         def _send_error_html(self, status: int, message: str) -> None:
             safe = html.escape(message, quote=True)
+            application = html.escape(self.sign_in_application)
+            advice = (
+                f"Ask your project administrator to check your access to {application}."
+                if status == HTTPStatus.FORBIDDEN
+                else f"Return to {application} to start a new sign-in."
+            )
+            hub = broker.config.hub_public_url
+            home = (
+                f'<p><a href="{html.escape(hub, quote=True)}/hub/home">Return to the Hub</a></p>'
+                if hub.startswith("https://") else ""
+            )
             body = (
-                "<!doctype html><html><head><meta charset='utf-8'>"
-                "<title>OMOP VRE Sign-In Error</title></head>"
-                f"<body><h1>Sign-in error</h1><p>{safe}</p></body></html>"
+                "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+                "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+                f"<title>{application} Sign-In Error</title></head>"
+                f"<body><main><h1>Sign-in error</h1><p>{safe}</p>"
+                f"<p>{advice}</p>{home}</main></body></html>"
             ).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")

@@ -1,5 +1,6 @@
 """Security and open-source hardening regression tests for SciGet Cloud."""
 import ipaddress
+import json
 import pathlib
 import re
 import subprocess
@@ -911,6 +912,131 @@ class SecurityHardeningTests(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(res.returncode, 0, f"Expected failure for {bad_args}")
+
+    def test_notebook_releases_require_digest_pins_and_public_fields(self):
+        ex = ROOT / "examples/openstack-magnum"
+        args = [arg for name in ("config", "org", "server", "alerts") for arg in ("-f", str(ex / f"{name}.yaml"))]
+        path = "notebookImages.scidesktop.githubReleases"
+        releases = {"repo": "example/desk", "digests": {"v2.1": "sha256:" + "d" * 64}}
+        for config in (releases, {"repo": "example/desk", "manualTag": "admins"}):
+            rendered = helm_template("apps", "charts/apps", *args, "--set-json", path + "=" + json.dumps(config))
+            app = next(d for d in yaml.safe_load_all(rendered) if d and d["metadata"]["name"] == "jupyter")
+            source = next(s for s in app["spec"]["sources"] if s.get("path") == "charts/jupyter")
+            custom = yaml.safe_load(source["helm"]["values"])["jupyterhub"]["custom"]
+            self.assertEqual(custom["imageReleases"]["scidesktop"], config)
+        for invalid, extra in (
+            ({"digests": {"v2": "sha256:unreviewed"}}, []),
+            ({"digests": {"v2": {"key": "SYNTHETIC-PRIVATE-VALUE"}}}, []),
+            ({"digests": {"invalid tag": "sha256:" + "a" * 64}}, []),
+            ({"token": "SYNTHETIC-PRIVATE-VALUE"}, []),
+            ({"includePrereleases": "false"}, []),
+            ({"limit": 101}, []),
+            ({"repo": "invalid"}, []),
+            ({}, ["--set-string", "notebookImages.scidesktop.kubespawnerOverride.image=example/desk:v1"]),
+        ):
+            with self.subTest(fields=list(invalid), extra=extra):
+                proc = subprocess.run(
+                    ["helm", "template", "apps", str(ROOT / "charts/apps"), *args,
+                     "--set-json", path + "=" + json.dumps({**releases, **invalid}), *extra],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(path, proc.stderr)
+                self.assertNotIn("SYNTHETIC-PRIVATE-VALUE", proc.stdout + proc.stderr)
+
+    def test_oauth_public_fields_preserve_admission_rules_and_rollout_checksum(self):
+        ex = ROOT / "examples/k3s-generic"
+        args = [arg for name in ("config", "org", "server", "alerts") for arg in ("-f", str(ex / f"{name}.yaml"))]
+        oauth = {
+            "client_id": "example-client",
+            "authorize_url": "https://login.example.org/authorize",
+            "token_url": "https://login.example.org:8443/token",
+            "userdata_url": "https://login.example.org/userinfo",
+            "username_claim": "email",
+            "login_service": "Example SSO",
+            "scope": ["openid", "email", "profile"],
+            "allow_all": False,
+            "allow_existing_users": True,
+            "manage_groups": True,
+            "auth_state_groups_key": "oauth_user.groups",
+            "allowed_groups": ["scientists", "students"],
+            "validate_server_cert": True,
+            "auth_refresh_age": 300,
+        }
+        github = {
+            "client_id": "example-github",
+            "allowed_users": ["example-user"],
+            "allowed_organizations": ["example-org:team", "another-org"],
+            "scope": ["read:org"],
+            "populate_teams_in_auth_state": True,
+        }
+
+        def render_checksum(generic, gh, *overrides):
+            rendered = helm_template(
+                "apps", "charts/apps", *args,
+                "--set-json", "OAuth=" + json.dumps(generic),
+                "--set-json", "GitHubOAuth=" + json.dumps(gh),
+                *overrides,
+            )
+            self.assertNotIn("SYNTHETIC-PRIVATE-VALUE", rendered)
+            app = next(d for d in yaml.safe_load_all(rendered) if d and d["metadata"]["name"] == "jupyter")
+            source = next(s for s in app["spec"]["sources"] if s.get("path") == "charts/jupyter")
+            self.assertNotIn("client_secret", source["helm"]["values"])
+            hub = yaml.safe_load(source["helm"]["values"])["jupyterhub"]["hub"]
+            for section, fields, callback in (
+                ("GenericOAuthenticator", generic, "/hub/oauth_callback"),
+                ("GitHubOAuthenticator", gh, "/hub/github/oauth_callback"),
+            ):
+                config = hub["config"][section].copy()
+                self.assertTrue(config.pop("oauth_callback_url").endswith(callback))
+                self.assertEqual(config, fields)
+            checksum = hub["annotations"]["neurocloud.neurodesk.org/oauth-config-checksum"]
+            self.assertRegex(checksum, r"^[0-9a-f]{64}$")
+            return checksum
+
+        # Check the rollout behavior of each provider independently.
+        baseline = render_checksum(oauth, github)
+        for provider in ("OAuth", "GitHubOAuth"):
+            with self.subTest(provider=provider):
+                override = f"{provider}.client_secret=SYNTHETIC-PRIVATE-VALUE"
+                self.assertEqual(render_checksum(oauth, github, "--set-string", override), baseline)
+        self.assertNotEqual(render_checksum({**oauth, "allowed_groups": ["students"]}, github), baseline)
+        self.assertNotEqual(render_checksum(oauth, {**github, "allowed_organizations": ["another-org"]}), baseline)
+
+    def test_oauth_public_fields_reject_ambiguous_or_private_config_without_echo(self):
+        ex = ROOT / "examples/k3s-generic"
+        args = [arg for name in ("config", "org", "server", "alerts") for arg in ("-f", str(ex / f"{name}.yaml"))]
+        marker = "SYNTHETIC-PRIVATE-VALUE"
+        for provider, value, field in (
+            ("OAuth", False, "OAuth must be a map"),
+            ("OAuth", {"unknown_key": marker}, "OAuth.unknown_key"),
+            ("GitHubOAuth", {"token_params": {"token": marker}}, "GitHubOAuth.token_params"),
+            ("OAuth", {"http_request_kwargs": {"headers": {"Authorization": marker}}}, "OAuth.http_request_kwargs"),
+            ("GitHubOAuth", {"client_id": {"nested": marker}}, "GitHubOAuth.client_id"),
+            ("OAuth", {"scope": [{"nested": marker}]}, "OAuth.scope"),
+            ("OAuth", {"allow_all": "false"}, "OAuth.allow_all"),
+            ("GitHubOAuth", {"allowed_organizations": marker}, "GitHubOAuth.allowed_organizations"),
+            ("OAuth", {"allowed_organizations": [marker]}, "OAuth.allowed_organizations"),
+            ("OAuth", {"token_url": f"https://name:{marker}@example.org/"}, "OAuth.token_url"),
+            ("GitHubOAuth", {"github_api": f"https://api.example.org/?key={marker}"}, "GitHubOAuth.github_api"),
+            ("OAuth", {"authorize_url": "http://login.example.org/"}, "OAuth.authorize_url"),
+            ("OAuth", {"validate_server_cert": False}, "OAuth.validate_server_cert"),
+            ("OAuth", {"tls_verify": False}, "OAuth.tls_verify"),
+            ("GitHubOAuth", {"validate_server_cert": False}, "GitHubOAuth.validate_server_cert"),
+            ("OAuth", {"userdata_token_method": "url"}, "OAuth.userdata_token_method"),
+            ("OAuth", {"auth_refresh_age": 1.5}, "OAuth.auth_refresh_age"),
+            ("ORCIDOAuth", {"authorize_url": f"https://name:{marker}@example.org/"}, "ORCIDOAuth.authorize_url"),
+            ("ORCIDOAuth", {"token_url": f"https://example.org/token?key={marker}"}, "ORCIDOAuth.token_url"),
+        ):
+            with self.subTest(field=field):
+                proc = subprocess.run(
+                    ["helm", "template", "apps", str(ROOT / "charts/apps"), *args,
+                     "--set-json", provider + "=" + json.dumps(value)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(field, proc.stderr)
+                self.assertNotIn(marker, proc.stdout + proc.stderr)
 
     def test_orcid_oauth_apps_template_strict_allowlist_no_secret_leak_and_checksum(self):
         ex = ROOT / "examples/k3s-generic"

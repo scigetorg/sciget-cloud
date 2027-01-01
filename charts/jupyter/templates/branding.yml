@@ -50,5 +50,9 @@ data:
 {{ .Files.Get "files/branding/404.html" | indent 4 }}
   home.html: |
 {{ .Files.Get "files/branding/home.html" | indent 4 }}
+  {{- range $view := list "scigethub_view" "admin" "token" "spawn" "spawn_pending" "stop_pending" "not_running" "oauth" "accept-share" "logout" }}
+  {{ $view }}.html: |
+{{ $.Files.Get (printf "files/branding/%s.html" $view) | indent 4 }}
+  {{- end }}
   pod_resize.html: |
 {{ .Files.Get "files/branding/pod_resize.html" | indent 4 }}
