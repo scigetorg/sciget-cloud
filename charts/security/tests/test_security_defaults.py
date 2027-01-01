@@ -98,12 +98,8 @@ class SecurityDefaultsAndGuardsTest(unittest.TestCase):
         self.assertEqual(rc, 0, stderr)
         self.assertEqual([d for d in yaml.safe_load_all(stdout) if d], [])
 
-        # AppArmor enabled with socket helpers explicitly disabled renders only AppArmorProfile/notebook.
-        rc, stdout, stderr = _render(
-            "--set", "enableComponent.appArmor=true",
-            "--set", "enableComponent.cudaUnixSockets=false",
-            "--set", "enableComponent.matlabUnixSockets=false",
-        )
+        # AppArmor enabled alone renders only AppArmorProfile/notebook (socket/sandbox helpers default to false).
+        rc, stdout, stderr = _render("--set", "enableComponent.appArmor=true")
         self.assertEqual(rc, 0, stderr)
         aa_only = [d for d in yaml.safe_load_all(stdout) if d]
         self.assertEqual(

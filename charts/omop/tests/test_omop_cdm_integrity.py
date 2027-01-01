@@ -103,6 +103,7 @@ class IntegrityRenderTest(unittest.TestCase):
         function = docs["ConfigMap", "omop-cdm-seed-scripts"]["data"]["vocab_fingerprint.sh"].strip()
         script = ct["command"][4]
         self.assertIn(function, script)
+        self.assertLess(script.index("Keeping the current index"), script.index("mktemp -d"))
         for text in (script, docs["ConfigMap", "omop-cdm-seed-scripts"]["data"]["load-vocab-and-index.sh"]):
             subprocess.run(["bash", "-n"], input=text, text=True, check=True)
 

@@ -152,7 +152,9 @@ successful MATLAB startup remains the end-to-end check.
 ## Chart validation
 
 Run `helm dependency update charts/security` and
-`python3 charts/security/tests/test_socket_policies.py` with Helm and PyYAML
+`python3 -m unittest discover -s charts/security/tests -p 'test_*.py'` (or
+`charts/security/tests/test_socket_policies.py` and
+`charts/security/tests/test_security_defaults.py`) with Helm and PyYAML
 installed. These checks cover enabled and disabled delivery, the per-feature
 loader toggle, shell syntax, and resource requests/limits for both MATLAB and
 CUDA socket policies.
