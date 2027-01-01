@@ -55,6 +55,8 @@ data:
 {{ .Files.Get "files/dual_auth.py" | indent 4 }}
   branding.py: |
 {{ .Files.Get "files/branding.py" | indent 4 }}
+  pod_resize.py: |
+{{ .Files.Get "files/pod_resize.py" | indent 4 }}
 ---
 apiVersion: v1
 kind: Secret

@@ -1,0 +1,61 @@
+{{- $custom := default (dict) ((.Values.jupyterhub).custom) -}}
+{{- $podResize := default (dict) (get $custom "podResize") -}}
+{{- if not (kindIs "map" $podResize) -}}
+{{- fail "jupyterhub.custom.podResize must be a mapping" -}}
+{{- end -}}
+{{- range $k, $_ := $podResize -}}
+{{- if ne $k "enabled" -}}
+{{- fail (printf "jupyterhub.custom.podResize contains unrecognized key %q" $k) -}}
+{{- end -}}
+{{- end -}}
+{{- $podResizeEnabled := false -}}
+{{- if hasKey $podResize "enabled" -}}
+{{- if not (kindIs "bool" (get $podResize "enabled")) -}}
+{{- fail "jupyterhub.custom.podResize.enabled must be a boolean" -}}
+{{- end -}}
+{{- $podResizeEnabled = get $podResize "enabled" -}}
+{{- end -}}
+{{- if $podResizeEnabled -}}
+{{- if not (semverCompare ">=1.35.0-0" .Capabilities.KubeVersion.Version) -}}
+{{- fail (printf "charts/jupyter: jupyterhub.custom.podResize.enabled requires Kubernetes 1.35 or later (got %s)" .Capabilities.KubeVersion.Version) -}}
+{{- end -}}
+{{- $hub := .Subcharts.jupyterhub -}}
+{{- $sched := default (dict) (($hub.Values).scheduling) -}}
+{{- $userSched := default (dict) (get $sched "userScheduler") -}}
+{{- $userSchedEnabled := true -}}
+{{- if hasKey $userSched "enabled" -}}
+{{- $userSchedEnabled = get $userSched "enabled" -}}
+{{- end -}}
+{{- if $userSchedEnabled -}}
+{{- fail "charts/jupyter: jupyterhub.custom.podResize.enabled=true requires jupyterhub.scheduling.userScheduler.enabled=false (the bundled Z2JH 4.4.5 user-scheduler v1.30.14 predates resize-aware scheduling and falls outside Kubernetes version-skew support)" -}}
+{{- end -}}
+{{- if $hub.Values.rbac.create }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "jupyterhub.hub.fullname" $hub }}-pod-resize
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "jupyterhub.labels" (merge (dict "componentLabel" "pod-resize") $hub) | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods/resize"]
+    verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "jupyterhub.hub.fullname" $hub }}-pod-resize
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "jupyterhub.labels" (merge (dict "componentLabel" "pod-resize") $hub) | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "jupyterhub.hub.fullname" $hub }}-pod-resize
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "jupyterhub.hub-serviceaccount.fullname" $hub }}
+    namespace: {{ .Release.Namespace | quote }}
+{{- end -}}
+{{- end }}
