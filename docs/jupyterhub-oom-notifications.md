@@ -16,7 +16,7 @@ This means notebook container OOM kills stop the server instead of silently rest
 
 `poll()` and `stop()` check the KubeSpawner pod reflector before parent polling/delete logic can remove stopped pods.
 
-OOM state is recorded when the notebook container terminates with exit code `137` or an OOM-related reason.
+OOM state is recorded when Kubernetes gives an OOM-related reason (`OOMKilled`) for the notebook container's termination. Exit code `137` alone is not enough: a stop that outlasts the pod's grace period ends with it too.
 
 Detection checks both:
 
