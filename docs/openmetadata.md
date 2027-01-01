@@ -15,16 +15,16 @@ ephemeral notebook sessions.
 - **JupyterHub SSO via OIDC broker (`openmetadata-jh-auth`):** OpenMetadata's
   `custom-oidc` confidential client authenticates against a minimal in-cluster
   OIDC broker (`charts/openmetadata/files/jh_oidc_bridge.py`) backed by
-  JupyterHub's OAuth2 provider (`service-openmetadata`). Both AAF and approved
-  GitHub users inherit JupyterHub's approval gate, with zero extra AAF/GitHub
-  OAuth applications and zero OpenMetadata admin credentials stored in the
-  broker.
+  JupyterHub's OAuth2 provider (`service-openmetadata`). Users need Hub
+  approval and an eligible verified email identity. The broker stores no
+  OpenMetadata admin credentials.
 - **Identity & privilege isolation:** `AUTHORIZER_ADMIN_PRINCIPALS` is forced
   to `[]` and `AUTHENTICATION_EMAIL_CLAIM=email` enables email-first resolution.
   Admin privileges are granted exclusively via full email addresses in
-  `auth.adminEmails`. Non-email GitHub usernames map to
-  `<username>@<usernameEmailDomain>` with `sub = "github:<username>"`, while AAF
-  emails keep `sub = "aaf:<email>"` and cannot spoof the synthetic domain.
+  `auth.adminEmails`. Institutional accounts keep `sub = "aaf:<email>"` and
+  cannot claim the reserved synthetic domain. GitHub and ORCID usernames
+  produce synthetic, unverified addresses. The broker explains the restriction
+  before issuing an authorization code.
 - **Token lifecycle:** The broker issues short-lived RS256 ID tokens (default
   15 min) paired with rotating opaque refresh tokens that re-verify
   `/hub/api/user` on every renewal and revoke the entire token family on replay.
@@ -123,9 +123,28 @@ ephemeral notebook sessions.
    `jupyter/openmetadata-oauth-secret` exists.
 2. Set `ingress.enabled: true`, `jupyterhubAuth.enabled: true`, and
    `auth.adminEmails` to your operator email(s).
-3. Verify login via AAF, approved GitHub, denial of unapproved GitHub accounts,
-   ID-token refresh across `idTokenTtlSeconds`, and that only `auth.adminEmails`
-   receive admin privileges.
+3. With an approved institutional account, follow the callback through token
+   exchange, the session check and authenticated API requests. Open an existing
+   catalog entry, verify ID-token refresh across `idTokenTtlSeconds` and
+   check that only `auth.adminEmails` receive admin privileges.
+4. Verify anonymous protected API requests return 401. Test an excluded
+   domain and a username-only login. Expect a 403 page linking back to the
+   Hub without an authorization code. Unapproved users must remain blocked.
+
+### Diagnose a denied sign-in
+
+Hub approval alone does not grant catalog access. The pinned
+[OpenMetadata 2.1.1 identity check](https://github.com/open-metadata/OpenMetadata/blob/69b4f4211cb35ae92d48a50c3f1d3da073520db7/openmetadata-service/src/main/java/org/openmetadata/service/security/SecurityUtil.java#L300-L319)
+rejects an unverified address. An address generated from a GitHub or ORCID
+username and an address typed into a Hub access request do not establish
+ownership. Use an already approved institutional sign-in if available.
+Never mark a generated address verified or merge accounts based on email alone.
+
+For a denied institutional user, check the approved Hub identity, the
+configured `allowProvisionDomains`, self-registration policy and the existing
+catalog account's subject binding. A different sign-in method can identify
+a different person. Confirm ownership with the account administrator before
+any account repair. Keep codes, tokens and user details out of support logs.
 
 ## Backups and recovery
 

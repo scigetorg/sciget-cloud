@@ -38,6 +38,7 @@ for doc in yaml.safe_load_all(proc.stdout):
     if doc and doc.get("kind") == "ConfigMap" and doc["metadata"]["name"] == "omop-ares-config":
         out_path.write_text(doc["data"]["nginx.conf"], encoding="utf-8")
         out_path.with_name("sciget-layout.css").write_text(doc["data"]["sciget-layout.css"], encoding="utf-8")
+        out_path.with_name("reports.html").write_text(doc["data"]["reports.html"], encoding="utf-8")
         break
 else:
     raise SystemExit("omop-ares-config not found in rendered chart")
@@ -83,6 +84,7 @@ start_container() {
     --tmpfs /var/cache/nginx:rw,nosuid,nodev \
     -v "${tmp}/nginx.conf:/etc/nginx/nginx.conf:ro" \
     -v "${tmp}/sciget-layout.css:/usr/share/nginx/html/ares/sciget-layout.css:ro" \
+    -v "${tmp}/reports.html:/usr/share/nginx/html/ares/reports.html:ro" \
     -v "${data_dir}:/var/lib/ares-data:ro" \
     "${IMAGE}")"
   # Keep cid in the parent shell so the exit trap removes the container.
@@ -113,6 +115,7 @@ base="http://127.0.0.1:${port}"
 assert_status "${base}/ares/" 200
 curl -fsS "${base}/ares/" | grep -Fq 'href="/ares/sciget-layout.css"'
 curl -fsS "${base}/ares/sciget-layout.css" | cmp - "${tmp}/sciget-layout.css"
+curl -fsS "${base}/ares/reports.html?view=quality" | grep -Fq '<h1>Published reports</h1>'
 assert_status "${base}/ares/data/index.json" 404
 for notes in notes.json CDM1/notes.json; do
   test "$(curl -fsS "${base}/ares/data/${notes}")" = '{}'
@@ -346,6 +349,12 @@ async function run() {
     if (clipped) throw new Error("Clipped population summary at " + width);
   }
 
+  // Enter through both Data2Evidence links, including the rendered landing page.
+  for (const [view, report] of [["quality", "data_quality?tab=overview"], ["characterization", "person"]]) {
+    await send("Page.navigate", { url: url + "reports.html?view=" + view }, sessionId);
+    const route = "#/cdm/CDM1/20260101/" + report;
+    await waitFor("location.hash === " + JSON.stringify(route) + " && document.querySelector('#app')?.children.length > 0");
+  }
   const wasmReqs = requests.filter((u) => u.includes(".wasm"));
   if (wasmReqs.length) throw new Error("Unexpected DuckDB WASM download: " + wasmReqs.join(", "));
   const localhostReqs = requests.filter((u) => u.includes("localhost:3000"));

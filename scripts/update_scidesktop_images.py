@@ -14,6 +14,7 @@ import base64
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -271,6 +272,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Dry-run: do not modify config/server.yaml",
     )
     parser.add_argument(
+        "--verify-kernels",
+        action="store_true",
+        help="Check every changed desktop with the chart policies before writing any image pins",
+    )
+    parser.add_argument(
         "--github-output",
         type=Path,
         default=None,
@@ -322,6 +328,15 @@ def main(argv: list[str] | None = None) -> int:
     target_tag, digests = resolved
     updated_text, changes = rewrite_server_yaml(server_text, target_tag, digests)
     previous_tags = sorted({img.tag for img in pinned})
+
+    if args.verify_kernels and changes:
+        check = Path(__file__).with_name("check_desktop_kernels.py")
+        for image in dict.fromkeys(change["new"] for change in changes):
+            print(f"Checking kernels in {image}", file=sys.stderr)
+            result = subprocess.run([sys.executable, str(check), "--image", image], stdout=sys.stderr)
+            if result.returncode:
+                print(f"Kernel check failed for {image}. No pins written.", file=sys.stderr)
+                return 1
 
     if changes and not args.check:
         args.server_yaml.write_text(updated_text, encoding="utf-8")

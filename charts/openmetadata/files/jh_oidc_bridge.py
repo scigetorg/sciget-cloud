@@ -16,8 +16,9 @@ Security properties:
   - Separates browser-bound Hub OAuth state (signed __Host- cookie) from
     OpenMetadata's OIDC state.
   - Short-lived RS256 ID tokens (default 900s, always >60s renewal margin) with
-    RFC 7638 `kid` header, exact `iss`/`aud`/`azp`, and stable namespaced `sub`
-    (`aaf:<email>`, `github:<username>`, `orcid:<orcid-id>`).
+    RFC 7638 `kid` header, exact `iss`/`aud`/`azp`, and stable namespaced `sub`.
+  - OpenMetadata requires a verified email. Reject synthetic addresses before
+    issuing a code, with recovery guidance for the signed-in user.
   - Rotating opaque refresh tokens with family replay revocation, idle &
     absolute TTL caps, and live `/hub/api/user` re-verification on every refresh
     so revoked/unapproved Hub accounts fail renewal with `invalid_grant`.
@@ -949,6 +950,24 @@ class OidcBroker:
         cookie_val = sign_pending_txn_cookie(txn, self.config.state_cookie_secret)
         return hub_redirect, cookie_val
 
+    def _catalog_identity(self, hub_user: dict[str, Any]) -> ResolvedIdentity:
+        identity = resolve_user_identity(
+            hub_user.get("name"),
+            username_email_domain=self.config.username_email_domain,
+            allow_provision_domains=self.config.allow_provision_domains,
+        )
+        # OpenMetadata 2.1.1 checks email_verified on both the callback and
+        # API requests. A generated address is never evidence of ownership.
+        if not identity.email_verified:
+            raise BridgeError(
+                HTTPStatus.FORBIDDEN,
+                "OpenMetadata requires a verified email address. This Hub sign-in provides only "
+                "a username. If you already have an approved institutional sign-in, return to "
+                "the Hub and use that account for OpenMetadata.",
+                "OpenMetadata requires a verified address, but the Hub identity uses a synthetic address",
+            )
+        return identity
+
     def handle_hub_callback(
         self, params: dict[str, list[str]], state_cookie_value: str | None
     ) -> str:
@@ -1000,11 +1019,7 @@ class OidcBroker:
 
         hub_access_token = self.hub_client.exchange_code(hub_code)
         hub_user = self.hub_client.fetch_user(hub_access_token)
-        identity = resolve_user_identity(
-            hub_user.get("name"),
-            username_email_domain=self.config.username_email_domain,
-            allow_provision_domains=self.config.allow_provision_domains,
-        )
+        identity = self._catalog_identity(hub_user)
 
         oidc_code = secrets.token_urlsafe(32)
         record = AuthCodeRecord(
@@ -1159,11 +1174,7 @@ class OidcBroker:
             # - Transient Hub 5xx/network outage returns retryable 503 without revoking.
             try:
                 hub_user = self.hub_client.fetch_user(hub_token)
-                refreshed_identity = resolve_user_identity(
-                    hub_user.get("name"),
-                    username_email_domain=self.config.username_email_domain,
-                    allow_provision_domains=self.config.allow_provision_domains,
-                )
+                refreshed_identity = self._catalog_identity(hub_user)
             except BridgeError as exc:
                 if exc.status >= 500:
                     raise TokenError(

@@ -19,6 +19,11 @@ values: |
   {{- if and $omop.enabled $atlasEnabled ($omop.ingress).enabled ($omop.jupyterhubAuth).enabled }}
   atlasLoginUrl: {{ printf "https://%s/WebAPI/user/login/openid" (default (printf "omop.%s" $.Values.global.domain) $omop.domain) | quote }}
   {{- end }}
+  {{- $ares := $omop.ares | default dict }}
+  {{- $aresEnabled := or (not (hasKey $ares "enabled")) $ares.enabled }}
+  {{- if and $omop.enabled $aresEnabled ($ares.ingress).enabled ($omop.jupyterhubAuth).enabled }}
+  aresUrl: {{ printf "https://%s/ares/" (default (printf "omop.%s" $.Values.global.domain) $omop.domain) | quote }}
+  {{- end }}
   {{- end }}
   {{- with .nodeSelector }}
   nodeSelector:

@@ -1540,6 +1540,13 @@ class WorkshopBootstrapTests(unittest.TestCase):
 
 
 class LongitudinalNotebookTests(unittest.TestCase):
+    def test_notebook_selects_the_omop_kernel(self):
+        nb = json.loads(LONGITUDINAL_NB.read_text(encoding="utf-8"))
+        kernel = nb["metadata"]["kernelspec"]
+        self.assertEqual(kernel["name"], "omop")
+        intro = "".join(next(c["source"] for c in nb["cells"] if c["id"] == "intro"))
+        self.assertIn(f"`{kernel['display_name']}`", intro)
+
     def _exec_notebook(self, fake_psycopg_module, cwd: Path):
         nb = json.loads(LONGITUDINAL_NB.read_text(encoding="utf-8"))
         scope: dict = {"__name__": "__main__"}

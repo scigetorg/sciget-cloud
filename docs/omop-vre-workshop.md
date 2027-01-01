@@ -9,13 +9,60 @@ faults have to be fixed outside this repository.
 
 Copy the whole `examples/omop-vre/workshop` directory to the shared ETL source
 volume as `workshop-cdm55`, including `macros/`, `workshop.py`, `run_sql.py`,
-`private_cdm.R`, `study/`, `Start here.ipynb` and `guide.py`. Leave out
+`private_cdm.R`, `study/`, `Start here.ipynb`, `Longitudinal exercises.ipynb` and `guide.py`. Leave out
 any `study-output/` folder or `*.duckdb` file. Copy from a checkout with LF line
 endings. Existing trainee copies are not updated, so ask trainees to make a new copy.
+
+## Check a desktop image
+
+Before promoting a SciDesktop release, use a Linux Docker host with cgroup v2,
+four CPUs, at least 8 GB available to Docker, enough disk for the image,
+Helm 3 and Python with PyYAML. Set `DESKTOP_IMAGE` to the full published
+`ghcr.io/scigetorg/…desktop` reference including its `@sha256:` digest.
+
+```sh
+helm repo add jupyterhub https://jupyterhub.github.io/helm-chart
+helm dep build charts/jupyter
+python3 scripts/check_desktop_kernels.py --image "$DESKTOP_IMAGE"
+```
+
+The [desktop kernels workflow](../.github/workflows/desktop-kernels.yml) runs
+the same check on demand. A release workflow can call it once per image
+with `image` and the matching SciGet Cloud `platform_commit`. For fleet
+updates, pass `--verify-kernels` to `scripts/update_scidesktop_images.py` to
+check every changed desktop before writing any pins. Allow space in Docker's
+image cache for all changed flavours. Use the single-image command above to
+recheck unchanged pins. Add `--check` to the updater for a dry run. Keep private
+fleet files and settings out of this repository.
+
+The check mounts the rendered download and keepalive policies in a disposable
+container without network access. A loopback Hub supplies the test identity.
+It opens a notebook and a console for each kernel, reconnects ten times per
+session, interrupts and restarts the kernel, executes a calculation, waits for
+idle and checks that both download routes return 403. OMOP also imports
+`psycopg` using the kernel selected by the longitudinal notebook.
+
+The container has an 8 GB limit and no swap. The startup test fails on a
+memory kill, a peak above 2 GB or more than 128 MiB of additional anonymous
+server memory after ten connections. These thresholds apply to the small
+test calculation. Use `--memory-gb 16` only to compare limits with CPU held
+constant. A pass at 16 GB does not replace the 8 GB check.
 
 ## Check it before a class
 
 Sign in as an ordinary trainee, using the resource profile the class will use:
+
+- With the new chart and image in staging, launch a fresh workspace. Run
+  `6 * 7` in a base Python console, reload JupyterLab and confirm it still
+  returns 42. Check the same flow with the desktop and editor open.
+- Open a fresh copy of `Longitudinal exercises.ipynb` with the **OMOP**
+  kernel and run its read-only connection check against the training database.
+  The introductory notebook keeps its base Python kernel. A missing
+  `psycopg` import in an old copy calls for switching kernels.
+- Save a test file in the persistent home folder. Stop only the test server,
+  start it again and verify the file and the restored session. Check for new
+  memory kills and complete the following rehearsal. Stop the test server
+  when finished.
 
 1. Make a fresh copy in the home folder with the commands in the workshop README.
    Open `Start here.ipynb` in that copy and choose **Run → Run All Cells**. Every

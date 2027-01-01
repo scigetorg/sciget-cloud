@@ -9,6 +9,10 @@
       "type": "string",
       "pattern": "^(https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?/WebAPI/user/login/openid)?$"
     },
+    "aresUrl": {
+      "type": "string",
+      "pattern": "^(https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?/ares/)?$"
+    },
     "jupyterhubAuth": {
       "type": "object",
       "properties": {

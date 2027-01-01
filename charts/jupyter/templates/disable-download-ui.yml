@@ -26,7 +26,9 @@ data:
     import sys
     from pathlib import Path
     sys.path.insert(0, str(Path(__file__).parent))
-    c.ServerApp.extra_services.insert(0, "sciget_download_policy")
+    # Use a concrete list. Traitlets can merge a lazy insert with itself
+    # repeatedly when extensions add traits to ServerApp at runtime.
+    c.ServerApp.extra_services = ["sciget_download_policy"]
   sciget_download_policy.py: |
     # Jupyter Server registers extra services before raw file and nbconvert handlers.
     from tornado.web import ErrorHandler

@@ -1,0 +1,50 @@
+name: Check desktop kernels
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Published ghcr.io/scigetorg desktop reference with an immutable SHA-256 digest
+        type: string
+        required: true
+  workflow_call:
+    inputs:
+      platform_commit:
+        description: SciGet Cloud commit containing the chart and check to exercise
+        type: string
+        required: true
+      image:
+        description: Published SciDesktop reference including its digest
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  kernels:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    steps:
+      # A reusable workflow otherwise checks out the caller's repository.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: scigetorg/sciget-cloud
+          ref: ${{ inputs.platform_commit || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: v3.19.4
+      - name: Prepare the chart and its locked dependency
+        run: |
+          python3 -m pip install pyyaml
+          helm repo add jupyterhub https://jupyterhub.github.io/helm-chart
+          helm dep build --skip-refresh charts/jupyter
+      - name: Exercise notebook and console sessions with both mounted policies
+        env:
+          DESKTOP_IMAGE: ${{ inputs.image }}
+        run: python3 scripts/check_desktop_kernels.py --image "$DESKTOP_IMAGE"

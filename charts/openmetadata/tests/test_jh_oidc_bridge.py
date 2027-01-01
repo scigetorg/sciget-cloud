@@ -206,7 +206,6 @@ class OidcBrokerFlowTest(unittest.TestCase):
             users_by_code
             or {
                 "hub-code-1": ("hub-tok-1", {"name": "researcher@uni.example.org"}),
-                "hub-code-gh": ("hub-tok-gh", {"name": "admin"}),
             }
         )
         broker = bridge.OidcBroker(cfg, self.signer, hub, clock=lambda: self.now)
@@ -375,7 +374,7 @@ class OidcBrokerFlowTest(unittest.TestCase):
         )
         hub_state = parse_qs(urlsplit(hub_redirect).query)["state"][0]
         om_redirect = broker.handle_hub_callback(
-            {"code": ["hub-code-gh"], "state": [hub_state]}, cookie
+            {"code": ["hub-code-1"], "state": [hub_state]}, cookie
         )
         oidc_code = parse_qs(urlsplit(om_redirect).query)["code"][0]
         tok = broker.handle_token(
@@ -390,11 +389,11 @@ class OidcBrokerFlowTest(unittest.TestCase):
             authorization_header=None,
         )
         _, payload, _ = _decode_jwt(tok["id_token"])
-        self.assertEqual(payload["email"], "admin@github.example.org")
-        self.assertEqual(payload["sub"], "github:admin")
-        self.assertIs(payload["email_verified"], False)
+        self.assertEqual(payload["email"], "researcher@uni.example.org")
+        self.assertEqual(payload["sub"], "aaf:researcher@uni.example.org")
+        self.assertIs(payload["email_verified"], True)
 
-        hub.revoked_tokens.add("hub-tok-gh")
+        hub.revoked_tokens.add("hub-tok-1")
         with self.assertRaises(bridge.TokenError) as ctx:
             broker.handle_token(
                 {
@@ -407,62 +406,47 @@ class OidcBrokerFlowTest(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.error, "invalid_grant")
 
-    def test_orcid_oidc_code_token_and_refresh_flow(self):
-        cfg, _, broker = self._make_broker(
-            users_by_code={
-                "hub-code-orcid": ("hub-tok-orcid", {"name": "orcid_0000-0002-1694-233x"}),
-            }
-        )
-        verifier, challenge = _pkce_pair()
-        hub_redirect, cookie = broker.start_authorize(
-            {
-                "client_id": [cfg.oidc_client_id],
-                "redirect_uri": [cfg.oidc_redirect_uri],
-                "response_type": ["code"],
-                "scope": ["openid email profile"],
-                "state": ["st-orcid"],
-                "nonce": ["nn-orcid"],
-                "code_challenge": [challenge],
-                "code_challenge_method": ["S256"],
-            }
-        )
-        hub_state = parse_qs(urlsplit(hub_redirect).query)["state"][0]
-        om_redirect = broker.handle_hub_callback(
-            {"code": ["hub-code-orcid"], "state": [hub_state]}, cookie
-        )
-        oidc_code = parse_qs(urlsplit(om_redirect).query)["code"][0]
-        tok = broker.handle_token(
-            {
-                "grant_type": ["authorization_code"],
-                "code": [oidc_code],
-                "redirect_uri": [cfg.oidc_redirect_uri],
-                "code_verifier": [verifier],
-                "client_id": [cfg.oidc_client_id],
-                "client_secret": [cfg.oidc_client_secret],
-            },
-            authorization_header=None,
-        )
-        self._verify_rs256(tok["id_token"])
-        _, payload, _ = _decode_jwt(tok["id_token"])
-        self.assertEqual(payload["sub"], "orcid:0000-0002-1694-233X")
-        self.assertEqual(payload["email"], "orcid_0000-0002-1694-233x@github.example.org")
-        self.assertIs(payload["email_verified"], False)
-
-        # Refresh preserves exact orcid:<id> sub and email_verified=False.
-        self.now += 600
-        tok2 = broker.handle_token(
-            {
-                "grant_type": ["refresh_token"],
-                "refresh_token": [tok["refresh_token"]],
-                "client_id": [cfg.oidc_client_id],
-                "client_secret": [cfg.oidc_client_secret],
-            },
-            authorization_header=None,
-        )
-        self._verify_rs256(tok2["id_token"])
-        _, payload2, _ = _decode_jwt(tok2["id_token"])
-        self.assertEqual(payload2["sub"], "orcid:0000-0002-1694-233X")
-        self.assertIs(payload2["email_verified"], False)
+    def test_http_access_denied_preserves_identity_checks_and_offers_a_way_back(self):
+        cases = {
+            "hub-gh": ("provider-token-gh", {"name": "researcher-alias"}, "verified email"),
+            "hub-orcid": ("provider-token-orcid", {"name": "orcid_0000-0002-1694-233x"}, "verified email"),
+            "hub-reserved": ("provider-token-reserved", {"name": "reserved@github.example.org"}, "reserved"),
+            "hub-legacy": ("provider-token-legacy", {"name": "aaf_legacy"}, "cannot be mapped"),
+        }
+        cfg, _, broker = self._make_broker({k: (token, who) for k, (token, who, _) in cases.items()})
+        server = ThreadingHTTPServer(("127.0.0.1", 0), bridge.make_handler(broker))
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        opener = build_opener(_NoRedirect)
+        _, challenge = _pkce_pair()
+        for code, (token, who, message) in cases.items():
+            with self.subTest(case=code):
+                hub_redirect, cookie = broker.start_authorize({
+                    "client_id": [cfg.oidc_client_id], "redirect_uri": [cfg.oidc_redirect_uri],
+                    "response_type": ["code"], "scope": ["openid email"], "state": ["private-state"],
+                    "nonce": ["test-nonce"], "code_challenge": [challenge],
+                    "code_challenge_method": ["S256"],
+                })
+                state = parse_qs(urlsplit(hub_redirect).query)["state"][0]
+                url = f"http://127.0.0.1:{server.server_port}/jh-auth/callback?"
+                request = Request(url + urlencode({"state": state, "code": code}),
+                                  headers={"Cookie": f"{cfg.state_cookie_name}={cookie}"})
+                with self.assertRaises(HTTPError) as denied:
+                    opener.open(request, timeout=5)
+                with denied.exception as response:
+                    self.assertEqual(response.status, 403)
+                    self.assertIsNone(response.headers.get("Location"))
+                    self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+                    self.assertEqual(response.headers.get("Referrer-Policy"), "no-referrer")
+                    html = response.read().decode()
+                self.assertIn(message, html)
+                self.assertIn("project administrator", html)
+                self.assertIn(f'href="{cfg.hub_public_url}/hub/home"', html)
+                for private in (state, code, who["name"], token, cookie, "private-state"):
+                    self.assertNotIn(private, html)
+                self.assertEqual(broker._codes, {})
+                self.assertEqual(broker._refresh_families, {})
 
     def test_transient_hub_outage_does_not_revoke_refresh_session(self):
         cfg, hub, broker = self._make_broker()

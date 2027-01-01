@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Published reports · ARES</title>
+  <style>
+    body { margin: 0; background: #f3f6fa; color: #152e43; font: 1rem/1.55 system-ui, sans-serif; }
+    main { max-width: 40rem; margin: 8vh auto; padding: 2rem; background: white; overflow-wrap: anywhere; }
+    h1 { font-size: 1.55rem; line-height: 1.2; }
+    a { color: #0b527e; text-underline-offset: .18em; }
+    a:focus-visible { outline: 3px solid #0b527e; outline-offset: .2rem; }
+    li { margin-bottom: .9rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <a href="/ares/">ARES home</a>
+    <h1>Published reports</h1>
+    <p id="status" role="status">Loading published releases…</p>
+    <ul id="reports"></ul>
+    <noscript>Open ARES home and select a source and release.</noscript>
+  </main>
+  <script>
+    // Resolve the release after ARES sign-in. No portal session or dataset
+    // identifier crosses origins, and a stale date is never baked into links.
+    (async () => {
+      const view = new URLSearchParams(location.search).get("view");
+      const status = document.getElementById("status");
+      if (view !== "quality" && view !== "characterization") {
+        status.textContent = "Select a report from ARES home.";
+        return;
+      }
+      const quality = view === "quality";
+      document.querySelector("h1").textContent = quality ? "Data quality" : "Person characteristics";
+      const report = quality ? "data_quality?tab=overview" : "person";
+      const links = document.getElementById("reports");
+      const valid = value => (typeof value === "string" || Number.isSafeInteger(value)) &&
+        /^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(value);
+      try {
+        const response = await fetch("/ares/data/index.json", { cache: "no-store", redirect: "error" });
+        if (!response.ok) throw new Error();
+        const { sources } = await response.json();
+        if (!Array.isArray(sources)) throw new Error();
+        for (const source of sources) {
+          if (!valid(source.cdm_source_key) || !Array.isArray(source.releases)) continue;
+          for (const release of source.releases) {
+            if (!valid(release.release_id)) continue;
+            const link = document.createElement("a");
+            link.href = "/ares/#/cdm/" + source.cdm_source_key + "/" + release.release_id + "/" + report;
+            link.textContent = (source.cdm_source_name || source.cdm_source_key) + " · " +
+              (release.release_name || release.release_id);
+            const item = document.createElement("li");
+            item.append(link);
+            links.append(item);
+          }
+        }
+        if (links.children.length === 1 && sources.length === 1 && sources[0].releases.length === 1) {
+          location.replace(links.querySelector("a").href);
+          return;
+        }
+        status.textContent = links.children.length
+          ? "Choose the data source and release that match your exercise."
+          : "No reports have been published yet. Ask the workshop organiser when they will be available.";
+      } catch {
+        status.textContent = "Could not load published releases. Open ARES home to check your access and try again.";
+      }
+    })();
+  </script>
+</body>
+</html>

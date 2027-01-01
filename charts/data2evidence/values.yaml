@@ -131,6 +131,10 @@ ingress:
 # charts/apps sets it. Empty keeps /atlas/ blocked.
 atlasLoginUrl: ""
 
+# Optional Hub-protected ARES viewer served by the OMOP chart. The portal
+# never forwards its dataset ID, session or other request fields to ARES.
+aresUrl: ""
+
 # Requires d2e-hub-auth and the matching JupyterHub service registration.
 jupyterhubAuth:
   enabled: false

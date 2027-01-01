@@ -66,7 +66,15 @@ spec:
               const shell = fs.readFileSync({{ $portalShell | quote }}, 'utf8');
               const layout = {{ required "Missing D2E portal layout" (.Files.Get "files/portal-layout.css") | mustToJson }};
               if (!shell.includes('</head>')) throw new Error('Unexpected D2E portal shell');
-              fs.writeFileSync('/work/index.html', shell.replace('</head>', () => '<style>' + layout + '</style></head>'));
+              const navigation = {{ required "Missing portal navigation" (.Files.Get "files/portal-navigation.js") | mustToJson }};
+              let head = '<style>' + layout + '</style>';
+              {{- if .Values.aresUrl }}
+              const ares = {{ .Values.aresUrl | mustToJson }};
+              head += '<script data-ares="' + ares + '">' + navigation + '</script>';
+              {{- else }}
+              head += '<script>' + navigation + '</script>';
+              {{- end }}
+              fs.writeFileSync('/work/index.html', shell.replace('</head>', () => head + '</head>'));
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

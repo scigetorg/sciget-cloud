@@ -40,6 +40,9 @@ What `bootstrap.py` does:
   shared `training_longitudinal` schema (`event_timeline`, `visit_linked_event`,
   `source_reconciliation`, and `integrity_audit`). If your cluster has not installed
   `training_longitudinal`, the notebook detects that cleanly and explains why.
+  The notebook selects **OMOP (Python 3.13)** for its PostgreSQL driver.
+  If you have an older copy, use the separate folder option in step 1 to open
+  the updated notebook and keep your previous work.
 - **`README.md`** — Full terminal walkthrough for dbt, HADES R scripts, and study
   bundle verification.
 

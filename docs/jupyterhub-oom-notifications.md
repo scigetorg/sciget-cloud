@@ -51,3 +51,5 @@ The alert also keeps these fallbacks:
 - kube-state-metrics `kube_pod_container_status_last_terminated_reason{reason="OOMKilled"}`
 
 Only a confirmed memory kill increments the Hub counter. If a blank console or an untouched notebook fails, check server memory during kernel connections before advising users to request a larger profile.
+
+The download policy must assign a concrete `ServerApp.extra_services` list. With a lazy list insertion, a Jupyter extension adding traits at runtime can cause Traitlets to merge the list with itself on each connection. A larger allocation only delays that failure. Use the [desktop release check](omop-vre-workshop.md#check-a-desktop-image) with the chart policies enabled. Running servers load the new configuration on their next launch. Give users a chance to save work first.

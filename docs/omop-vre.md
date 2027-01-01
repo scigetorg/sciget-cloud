@@ -573,7 +573,14 @@ omop:
 
 The Lab policy disables file downloads and notebook exports. The optional
 server policy rejects raw `/files/` and `/nbconvert/` requests, including inline
-files linked through those routes. The ATLAS policy hides the chart and CSV
+files linked through those routes. Both Jupyter server policies rely on normal
+config discovery. Images that start Jupyter Server with an explicit
+`--config` file, such as the separate AI Ready image, skip the mounted server
+config. Do not assume these routes are blocked there. The download policy
+sets the complete `ServerApp.extra_services` list. Check for image-specific
+services before adding an image to the policy and run the
+[desktop release check](omop-vre-workshop.md#check-a-desktop-image).
+The ATLAS policy hides the chart and CSV
 controls and uses the browser sandbox to block downloads from the page.
 Check the browser after sign-in and verify a second desktop profile remains
 unaffected. Contents API access, kernels, text clipboard and screenshots can

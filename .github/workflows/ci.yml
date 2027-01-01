@@ -44,6 +44,8 @@ jobs:
           python3 -m pip install playwright==1.66.1 jupyterhub-kubespawner==7.1.0
           python3 -m playwright install --only-shell chromium
           python3 charts/jupyter/tests/verify_interface.py
+      - name: Check Data2Evidence links to published ARES reports
+        run: python3 charts/data2evidence/tests/verify_reports.py
       - name: Build Helm chart dependencies from Chart.lock
         run: |
           helm repo add --force-update argo https://argoproj.github.io/argo-helm

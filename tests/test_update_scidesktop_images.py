@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = ROOT / "scripts" / "update_scidesktop_images.py"
@@ -54,6 +57,36 @@ otherSection:
 
 
 class UpdateSciDesktopImagesTests(unittest.TestCase):
+    def test_unchanged_pins_do_not_start_containers(self):
+        digests = {"scidesktop": "sha256:" + "1" * 64, "genomicsdesktop": "sha256:" + "2" * 64}
+        with tempfile.TemporaryDirectory() as tmp:
+            server = Path(tmp) / "server.yaml"
+            server.write_text(SAMPLE_SERVER_YAML)
+            with patch.object(mod, "resolve_shared_release", return_value=("6752607", digests)), \
+                    patch.object(mod.subprocess, "run") as run:
+                self.assertEqual(mod.main(["--server-yaml", str(server), "--tag", "6752607",
+                                           "--verify-kernels"]), 0)
+            run.assert_not_called()
+            self.assertEqual(server.read_text(), SAMPLE_SERVER_YAML)
+
+    def test_kernel_check_failure_keeps_every_pin_and_output_unchanged(self):
+        digests = {"scidesktop": "sha256:" + "a" * 64, "genomicsdesktop": "sha256:" + "b" * 64}
+        with tempfile.TemporaryDirectory() as tmp:
+            server = Path(tmp) / "server.yaml"
+            output = Path(tmp) / "output"
+            server.write_text(SAMPLE_SERVER_YAML)
+            args = ["--server-yaml", str(server), "--github-output", str(output),
+                    "--tag", "abcdef1", "--verify-kernels"]
+            with patch.object(mod, "resolve_shared_release", return_value=("abcdef1", digests)), \
+                    patch.object(mod.subprocess, "run", side_effect=[
+                        subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 1)
+                    ]) as run:
+                self.assertEqual(mod.main(args), 1)
+            self.assertEqual([call.args[0][-1] for call in run.call_args_list],
+                             [f"ghcr.io/scigetorg/{name}:abcdef1@{digest}" for name, digest in digests.items()])
+            self.assertEqual(server.read_text(), SAMPLE_SERVER_YAML)
+            self.assertFalse(output.exists())
+
     def test_parse_only_sciget_images_inside_notebook_images(self):
         pinned = mod.parse_sciget_images(SAMPLE_SERVER_YAML)
         self.assertEqual([p.name for p in pinned], ["scidesktop", "genomicsdesktop"])

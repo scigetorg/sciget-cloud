@@ -2,6 +2,27 @@
    alone leaves its off-screen copy in the keyboard focus order. */
 .overview .home-header:not(.home-header--scrolled) { visibility: hidden; }
 
+.dataset-card .dataset-card__title[role="link"]:focus-visible {
+  outline: 3px solid #0d507b;
+  outline-offset: 3px;
+  text-decoration: underline;
+}
+
+.information__container .sciget-reports {
+  margin-block: .75rem;
+  padding: 1rem;
+  color: #163953;
+  background: #eef6fc;
+  border-inline-start: .25rem solid #22638c;
+  overflow-wrap: anywhere;
+}
+.information__container .sciget-reports a {
+  display: block;
+  margin-top: .5rem;
+  color: #0d507b;
+  text-decoration: underline;
+}
+
 @media (max-width: 1023px) {
   .overview .home-header {
     gap: .75rem;

@@ -85,8 +85,8 @@ auth:
 existingSecret: ""
 
 # Optional JupyterHub OAuth2 -> OIDC confidential broker. Authenticates users
-# against JupyterHub's OAuth2 provider (covering both AAF and approved GitHub
-# accounts), issues short-lived RS256 ID tokens + rotating refresh tokens that
+# against JupyterHub's OAuth2 provider. For verified email identities the
+# broker issues short-lived RS256 ID tokens and rotating refresh tokens that
 # re-check /hub/api/user on renewal, and keeps OpenMetadata unmodified.
 jupyterhubAuth:
   enabled: false
@@ -107,8 +107,9 @@ jupyterhubAuth:
   allowProvisionDomains: ""
   # Optional synthetic email domain for non-email JupyterHub usernames (GitHub
   # logins mapped to <username>@<usernameEmailDomain>, and ORCID logins mapped
-  # to orcid_<id>@<usernameEmailDomain>). Leave empty to accept only
-  # email-formatted JupyterHub usernames.
+  # to orcid_<id>@<usernameEmailDomain>). It reserves this namespace against
+  # collisions. Generated addresses do not satisfy OpenMetadata 2.1.1's
+  # verified-email requirement. Leave empty for email-only Hub usernames.
   usernameEmailDomain: ""
   # Short-lived ID token (seconds; must exceed OpenMetadata's 60s renewal margin).
   idTokenTtlSeconds: 900

@@ -231,6 +231,20 @@ Upstream reads both tabs from Prefect run history, which this chart does not
 deploy. The gateway confirms the session with Trex and answers that no run
 exists, so both tabs report "No job found". Use Ares for the DQD report and
 Achilles charts. The gateway does not present Ares results as portal jobs.
+When both applications use Hub sign-in and ARES ingress is enabled, the
+apps chart sets `aresUrl` and the portal links each empty tab to the
+corresponding published report. Quality opens the data quality overview.
+Characterization opens the person report. ARES reads its release index after
+sign-in and offers a choice when more than one release is available. These
+reports cover the full CDM, so a restricted training view may have different
+counts. No dataset identifier or portal token is sent in the link.
+
+For a standalone installation set `aresUrl` to the HTTPS root ending in
+`/ares/` only after deploying the matching OMOP chart. Leave it empty
+when published reports are unavailable. Check the portal links with
+`python3 charts/data2evidence/tests/verify_reports.py` using Playwright
+and Chromium.
+
 The verifier marks empty run histories as skipped. For a deployment that
 provides those jobs, add `--require-runs` and supply a researcher token. Both
 latest runs must have completed for every dataset the researcher can see.

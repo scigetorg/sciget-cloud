@@ -80,6 +80,26 @@ class Data2EvidenceHelmRenderTest(unittest.TestCase):
         self.assertEqual(json.loads(layout),
                          (REPO_ROOT / "charts/data2evidence/files/portal-layout.css").read_text())
         self.assertIn("fs.writeFileSync('/work/index.html'", script)
+        self.assertIn("dataset-card__title", script)
+        self.assertNotIn("data-ares=", script)
+
+    def test_report_links_render_only_for_a_configured_https_viewer(self):
+        base = ("existingSecret=runtime,domain=d2e.example.org,jupyterhubAuth.enabled=true,"
+                "jupyterhubAuth.hubPublicUrl=https://hub.example.org,aresUrl=")
+        url = "https://omop.example.org/ares/"
+        rendered = _helm_template(["d2e", "charts/data2evidence", "--set", base + url])
+        resources = {d["metadata"]["name"]: d for d in rendered if d["kind"] == "Deployment"}
+        pod = resources["d2e-trex"]["spec"]["template"]["spec"]
+        script = pod["initContainers"][0]["args"][0]
+        self.assertIn(f"const ares = {json.dumps(url)};", script)
+        self.assertIn("data-ares=", script)
+        navigation = json.loads(re.search(r"const navigation = (.*);", script).group(1))
+        self.assertEqual(navigation, (REPO_ROOT / "charts/data2evidence/files/portal-navigation.js").read_text())
+        self.assertNotIn("</script", navigation.lower())
+        for bad in ("http://omop.example.org/ares/", "https://someone@omop.example.org/ares/",
+                    url + "?data=private", url + "other", url + "#test", "javascript:example"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, "aresUrl"):
+                _helm_template(["d2e", "charts/data2evidence", "--set-string", "aresUrl=" + bad])
 
     def test_private_render_enforces_hardening_and_zero_egress(self):
         docs = _helm_template(
@@ -453,6 +473,18 @@ class Data2EvidenceAppsWiringTest(unittest.TestCase):
                     "data2evidence.experimental.allowPublicNativeAuth=true"):
             with self.subTest(off):
                 self.assertNotIn("atlasLoginUrl", self.render(base + off)["data2evidence"])
+
+    def test_ares_links_match_the_authenticated_desktop_viewer(self):
+        base = self.PUBLIC + "omop.cdmPostgres.allowTrainingPortal=true,omop.ares.ingress.enabled=true,"
+        for domain in ("omop.domain=reports.example.org", "omop.domain=null"):
+            values = self.render(base + domain)
+            env = values["jupyter"]["jupyterhub"]["singleuser"]["extraEnv"]
+            self.assertEqual(values["data2evidence"]["aresUrl"], env["SCIDESKTOP_ARES_URL"])
+        for off in ("omop.ares.ingress.enabled=false", "omop.ares.enabled=false",
+                    "omop.enabled=false", "omop.jupyterhubAuth.enabled=false",
+                    "data2evidence.jupyterhubAuth.enabled=false,data2evidence.experimental.allowPublicNativeAuth=true"):
+            with self.subTest(off):
+                self.assertNotIn("aresUrl", self.render(base + off)["data2evidence"])
 
     def test_public_launcher_requires_acknowledgement_and_hub_sign_in(self):
         base = self.PUBLIC + "omop.cdmPostgres.allowTrainingPortal=true,"

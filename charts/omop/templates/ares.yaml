@@ -5,6 +5,7 @@
 {{- if (.Values.ares).enabled }}
 {{- $ares := .Values.ares -}}
 {{- $layout := required "Missing ARES layout" (.Files.Get "files/ares-layout.css") -}}
+{{- $reports := required "Missing ARES report chooser" (.Files.Get "files/ares-reports.html") -}}
 {{- $secHeaders := `add_header X-Content-Type-Options "nosniff" always;
       add_header Referrer-Policy "strict-origin-when-cross-origin" always;
       add_header X-Frame-Options "SAMEORIGIN" always;
@@ -161,6 +162,8 @@ data:
 {{ $nginxConf | indent 4 }}
   sciget-layout.css: |
 {{ $layout | indent 4 }}
+  reports.html: |
+{{ $reports | indent 4 }}
   {{- if $shiny.enabled }}
   app.R: |
 {{ $shinyApp | indent 4 }}
@@ -189,7 +192,7 @@ spec:
         app: omop-ares
         {{- include "omop.labels" . | nindent 8 }}
       annotations:
-        checksum/config: {{ printf "%s%s%s%s" $nginxConf $layout $shinyApp $shinyConf | sha256sum | quote }}
+        checksum/config: {{ printf "%s%s%s%s%s" $nginxConf $layout $reports $shinyApp $shinyConf | sha256sum | quote }}
     spec:
       automountServiceAccountToken: false
       {{- with .Values.nodeSelector }}
@@ -238,6 +241,10 @@ spec:
             - name: nginx-config
               mountPath: /usr/share/nginx/html/ares/sciget-layout.css
               subPath: sciget-layout.css
+              readOnly: true
+            - name: nginx-config
+              mountPath: /usr/share/nginx/html/ares/reports.html
+              subPath: reports.html
               readOnly: true
             - name: ares-data
               mountPath: /var/lib/ares-data
