@@ -101,8 +101,17 @@
   var root = document.getElementById("scigethub-pod-resize-root");
   if (!root) return;
 
-  var baseUrl = (root.getAttribute("data-base-url") || "/hub/").replace(/\/?$/, "/");
-  var userName = root.getAttribute("data-user-name") || "";
+  var rawBaseUrl =
+    (window.jhdata && typeof window.jhdata.base_url === "string" && window.jhdata.base_url) ||
+    root.getAttribute("data-base-url") ||
+    "/hub/";
+  var baseUrl = /^\/(?!\/)[A-Za-z0-9._~/-]*$/.test(rawBaseUrl)
+    ? rawBaseUrl.replace(/\/?$/, "/")
+    : "/hub/";
+  var userName =
+    (window.jhdata && typeof window.jhdata.user === "string" && window.jhdata.user) ||
+    root.getAttribute("data-user-name") ||
+    "";
   var defaultActive = root.getAttribute("data-default-active") === "true";
 
   var headingEl = document.getElementById("scigethub-resize-heading");
@@ -203,7 +212,10 @@
       headers: headers
     }).then(function (resp) {
       if (resp.ok || resp.status === 204 || resp.status === 202 || resp.status === 404) {
-        window.location.assign(spawnPagePath(serverName));
+        var nextUrl = new URL(spawnPagePath(serverName), window.location.origin);
+        if (nextUrl.origin === window.location.origin && nextUrl.pathname.charAt(0) === "/") {
+          window.location.assign(nextUrl.pathname);
+        }
         return;
       }
       return resp.text().then(function () {
