@@ -884,9 +884,9 @@ jupyterhub:
                     exit_code = terminated.get("exitCode")
                     reason = terminated.get("reason") or ''
 
-                    # OOM detection: exit code 137 (128 + SIGKILL 9)
-                    # or reason contains 'OOMKilled'.
-                    is_oom = exit_code == 137 or 'oom' in reason.lower()
+                    # Exit code 137 alone is any SIGKILL, which includes a
+                    # stop that outlasts the pod's grace period.
+                    is_oom = 'oom' in reason.lower()
 
                     if is_oom:
                         oom_key = (
