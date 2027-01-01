@@ -60,6 +60,19 @@ volumes live in `tre-data`, out of reach of the hub's spawner service account.
 
 ## Request path
 
+The hub inherits JupyterHub's sign-in form. A fixed stylesheet in the mounted
+`login.html` template fits the form to narrow screens, increases sign-in
+contrast and makes keyboard focus visible. It adds no scripts, external
+resources or configuration options.
+
+The Hub issues its anti-forgery cookie with `Secure` and `SameSite=Lax` on
+`/hub/`. The login response sets `Cache-Control: no-store`,
+`Referrer-Policy: same-origin` and `X-Content-Type-Options: nosniff`, retaining
+JupyterHub's frame policy. TLS terminates at the ingress. The gate forwards
+these Hub responses unchanged. Updating the mounted Hub code restarts the Hub.
+Verify the login cookie flags and headers, then complete consent and open a
+session through the gate after a rollout.
+
 ```text
 browser -> Traefik -> gate -> hub proxy -> hub            (/hub/...)
                                         -> session pod:80 (/user/<name>/...)

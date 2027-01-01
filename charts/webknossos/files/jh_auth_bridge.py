@@ -1416,6 +1416,8 @@ _LANDING_CSS = (
     ".btn-primary:hover{background:#1f2b4f;}"
     ".btn-primary:focus-visible{outline:3px solid #6779af;outline-offset:2px;}"
     ".divider{margin:1.5rem 0 1rem;border:0;border-top:1px solid #e5e7eb;}"
+    "details{margin-top:1rem;color:#374151;font-size:0.95rem;line-height:1.5;}"
+    "summary{cursor:pointer;text-decoration:underline;}"
     ".secondary-link{display:inline-block;font-size:0.84rem;color:#6b7280;"
     "text-decoration:none;padding:0.25rem 0.4rem;border-radius:4px;}"
     ".secondary-link:hover{color:#2b3a67;text-decoration:underline;}"
@@ -1462,6 +1464,9 @@ def _render_landing_page(login_path: str, local_login_path: str = LOCAL_LOGIN_PA
         "    <h1>WEBKNOSSOS</h1>\n"
         '    <p class="subtitle">Sign in with your SciGetHub account to view and annotate 3D microscopy datasets.</p>\n'
         f'    <a class="btn-primary" href="{escaped_login}">Sign in with SciGetHub</a>\n'
+        "    <details><summary>Can’t see your datasets?</summary>\n"
+        "      <p>If your folder is empty, ask your project administrator to check "
+        "your team membership and access to the dataset.</p></details>\n"
         '    <hr class="divider">\n'
         f'    <a class="secondary-link" href="{escaped_local}">Local admin sign-in</a>\n'
         "  </main>\n"
@@ -1474,6 +1479,11 @@ def _render_landing_page(login_path: str, local_login_path: str = LOCAL_LOGIN_PA
 def _render_error_page(status: int, message: str, login_path: str) -> bytes:
     escaped_msg = html.escape(message)
     escaped_login = html.escape(login_path, quote=True)
+    advice = (
+        "Ask your project administrator to check your access to WEBKNOSSOS."
+        if status == HTTPStatus.FORBIDDEN
+        else "Start a new sign-in. If the problem continues, contact your project administrator."
+    )
     body = (
         "<!doctype html>\n"
         '<html lang="en">\n'
@@ -1484,11 +1494,12 @@ def _render_error_page(status: int, message: str, login_path: str) -> bytes:
         f"  <style>{_ERROR_CSS}</style>\n"
         "</head>\n"
         "<body>\n"
-        '  <div class="card">\n'
+        '  <main class="card">\n'
         f"    <h1>Sign-in could not be completed ({status})</h1>\n"
         f"    <p>{escaped_msg}</p>\n"
-        f'    <a class="btn" href="{escaped_login}">Try signing in with JupyterHub again</a>\n'
-        "  </div>\n"
+        f"    <p>{advice}</p>\n"
+        f'    <a class="btn" href="{escaped_login}">Try signing in with SciGetHub again</a>\n'
+        "  </main>\n"
         "</body>\n"
         "</html>\n"
     )

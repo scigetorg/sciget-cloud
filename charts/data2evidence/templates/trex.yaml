@@ -1,4 +1,5 @@
 {{- $auth := .Values.jupyterhubAuth -}}
+{{- $portalShell := "/usr/src/bundled-plugins/d2e-ui/resources/portal/index.html" -}}
 {{- $secretName := include "d2e.secretName" . -}}
 {{- $secretChecksum := include "d2e.secretChecksum" . -}}
 apiVersion: apps/v1
@@ -54,10 +55,18 @@ spec:
           command: ["node", "-e"]
           args:
             - |
+              const fs = require('fs');
               // 0.19 hardcodes a lookup against Logto even with the Trex IdP.
               const manifest = require('/usr/src/bundled-plugins/d2e-functions/package.json');
               manifest.trex.functions.env['alp-usermgmt'].IDP__FETCH_USER_INFO_TYPE = 'trex';
-              require('fs').writeFileSync('/work/package.json', JSON.stringify(manifest));
+              fs.writeFileSync('/work/package.json', JSON.stringify(manifest));
+
+              // Patch only the pinned image's static shell. Keep the gateway
+              // independent of user content and upstream response bodies.
+              const shell = fs.readFileSync({{ $portalShell | quote }}, 'utf8');
+              const layout = {{ required "Missing D2E portal layout" (.Files.Get "files/portal-layout.css") | mustToJson }};
+              if (!shell.includes('</head>')) throw new Error('Unexpected D2E portal shell');
+              fs.writeFileSync('/work/index.html', shell.replace('</head>', () => '<style>' + layout + '</style></head>'));
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -241,6 +250,10 @@ spec:
             - name: plugin-config
               mountPath: /usr/src/bundled-plugins/d2e-functions/package.json
               subPath: package.json
+              readOnly: true
+            - name: plugin-config
+              mountPath: {{ $portalShell }}
+              subPath: index.html
               readOnly: true
             {{- end }}
             - name: portal-defaults

@@ -3,18 +3,19 @@
 {{- $auth := .Values.auth | default dict -}}
 {{- $oidcEnabled := and .Values.ingress.enabled $jh.enabled -}}
 {{- $dbAuthEnabled := and (not $oidcEnabled) (or (not .Values.ingress.enabled) (default false $auth.allowPublicDbAuth)) -}}
-{{- $head := "" -}}
+{{- $layout := required "Missing ATLAS layout" (.Files.Get "files/atlas-layout.css") -}}
+{{- $head := "<link rel='stylesheet' href='/atlas/sciget-layout.css'>" -}}
 {{- $blockDownloads := .Values.atlas.blockDownloads -}}
 {{- $ssoScript := "" -}}
 {{- $sourceLoader := "" -}}
 {{- if $oidcEnabled -}}
-{{- $head = "<script src='/atlas/atlas-sso.js'></script>" -}}
+{{- $head = printf "%s<script src='/atlas/atlas-sso.js'></script>" $head -}}
 {{- $ssoScript = required "missing ATLAS SSO script" (.Files.Get "files/atlas-sso.js") -}}
 {{- end -}}
 {{- if $blockDownloads -}}
 {{- $head = printf "%s<style>.chart-export-controls,button:has(.mdi-download),a[download]{display:none!important}</style>" $head -}}
 {{- end -}}
-{{- if $head -}}
+{{- if or $oidcEnabled $blockDownloads -}}
 {{- $sourceLoader = required "missing ATLAS source loader" (.Files.Get "files/atlas-source-loader.js") -}}
 {{- end -}}
 {{- $caddyfile := `
@@ -64,9 +65,6 @@
 		handle {
 			header Cache-Control "no-cache"
 			try_files {path} /index.html
-` -}}
-{{- if $head -}}
-{{- $caddyfile = printf "%s%s" $caddyfile `
 			# Keep the image's hashed asset references intact.
 			@shell path / /index.html
 			handle @shell {
@@ -76,6 +74,9 @@
 				{{ readFile "/index.html" | replace "</head>" "__HEAD__</head>" }}
 				HTML
 			}
+` -}}
+{{- if $sourceLoader -}}
+{{- $caddyfile = printf "%s%s" $caddyfile `
 
 			# ATLAS 3.0.2 advertises demo scripts it does not ship. Preserve the
 			# manifest settings and leave images with installed plugins untouched.
@@ -143,6 +144,8 @@ data:
 {{ $caddyfile | indent 4 }}
   config-local.json: |
 {{ $atlasConfigJson | indent 4 }}
+  sciget-layout.css: |
+{{ $layout | indent 4 }}
   {{- if $oidcEnabled }}
   atlas-sso.js: |
 {{ $ssoScript | indent 4 }}
@@ -170,7 +173,7 @@ spec:
         app: omop-atlas3
         {{- include "omop.labels" . | nindent 8 }}
       annotations:
-        checksum/config: {{ printf "%s\n%s\n%s\n%s" $caddyfile $atlasConfigJson $ssoScript $sourceLoader | sha256sum | quote }}
+        checksum/config: {{ printf "%s\n%s\n%s\n%s\n%s" $caddyfile $atlasConfigJson $ssoScript $sourceLoader $layout | sha256sum | quote }}
     spec:
       automountServiceAccountToken: false
       {{- with .Values.nodeSelector }}
@@ -220,6 +223,10 @@ spec:
             - name: config
               mountPath: /etc/caddy/Caddyfile
               subPath: Caddyfile
+              readOnly: true
+            - name: config
+              mountPath: /srv/atlas/sciget-layout.css
+              subPath: sciget-layout.css
               readOnly: true
             - name: config
               mountPath: /srv/atlas/config-local.json

@@ -54,11 +54,32 @@ class Data2EvidenceHelmRenderTest(unittest.TestCase):
         hub_cm = by_name["ConfigMap", "d2e-hub-auth"]["data"]
         self.assertIn('f"Researcher {local[:8]}"', hub_cm["hub_login.py"])
         self.assertIn('@hub.invalid', hub_cm["hub_login.py"])
+        self.assertIn('sign_in_application = "Data2Evidence"', hub_cm["hub_login.py"])
         self.assertNotIn("claimMap", hub_cm["register.cjs"])
         self.assertNotIn("claim_map", hub_cm["register.cjs"])
         # Default deny and authenticated route guards stay intact.
         self.assertIn("respond 403", gateway)
         self.assertIn("respond @anonymous 401", gateway)
+
+    def test_hub_portal_uses_the_bundled_shell_and_chart_styles_only(self):
+        docs = _helm_template(["d2e", "charts/data2evidence", "--set",
+            "existingSecret=runtime,domain=d2e.example.org,jupyterhubAuth.enabled=true,"
+            "jupyterhubAuth.hubPublicUrl=https://hub.example.org"])
+        pod = next(d["spec"]["template"]["spec"] for d in docs
+                   if d["kind"] == "Deployment" and d["metadata"]["name"] == "d2e-trex")
+        trex = next(c for c in pod["containers"] if c["name"] == "trex")
+        init = next(c for c in pod["initContainers"] if c["name"] == "configure-usermgmt")
+        self.assertEqual(init["image"], trex["image"])
+        shell = "/usr/src/bundled-plugins/d2e-ui/resources/portal/index.html"
+        mount = next(m for m in trex["volumeMounts"] if m["mountPath"] == shell)
+        self.assertEqual(mount, {"name": "plugin-config", "mountPath": shell,
+                                 "subPath": "index.html", "readOnly": True})
+        script, = init["args"]
+        self.assertIn(json.dumps(shell), script)
+        layout = re.search(r"const layout = (.*);", script).group(1)
+        self.assertEqual(json.loads(layout),
+                         (REPO_ROOT / "charts/data2evidence/files/portal-layout.css").read_text())
+        self.assertIn("fs.writeFileSync('/work/index.html'", script)
 
     def test_private_render_enforces_hardening_and_zero_egress(self):
         docs = _helm_template(
@@ -79,6 +100,7 @@ class Data2EvidenceHelmRenderTest(unittest.TestCase):
         )
         by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
         self.assertNotIn(("Ingress", "data2evidence"), by_kn)
+        self.assertNotIn("initContainers", by_kn["Deployment", "d2e-trex"]["spec"]["template"]["spec"])
 
         for dep_name in ("d2e-trex", "d2e-postgres"):
             dep = by_kn[("Deployment", dep_name)]

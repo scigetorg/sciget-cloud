@@ -405,6 +405,9 @@ ui_html <- as.character(htmltools::renderTags(app_obj$httpHandler(list(
 ))$content)$html)
 assert_true(grepl("OHDSI Strategus Results", ui_html, fixed = TRUE),
             "rendered Shiny UI must contain short OHDSI Strategus Results title")
+assert_true(grepl("body:not(.sidebar-open) .main-sidebar", ui_html, fixed = TRUE) &&
+              grepl("sidebar.inert = !open", ui_html, fixed = TRUE),
+            "the Strategus viewer must keep closed sidebar links out of the Tab order")
 assert_true(!grepl("OHDSI Strategus Results —", ui_html, fixed = TRUE),
             "rendered Shiny UI must not append long source_name to dashboardHeader title")
 assert_true(grepl("https://study.example.org/protocol?v=1#methods", ui_html, fixed = TRUE),

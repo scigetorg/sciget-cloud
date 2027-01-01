@@ -483,7 +483,7 @@ class QuantityAndCompatibilityTest(unittest.TestCase):
             "Default Environment",
             limits={"cpu": 4, "memory": "8G", "smarter-devices/fuse": 1, "ephemeral-storage": "3Gi"},
             guarantees={"cpu": 2, "memory": "8G", "smarter-devices/fuse": 1},
-            image_choices={"desk": {"default": True, "kubespawner_override": {"image": "ghcr.io/scigetorg/scidesktop:v1", "cmd": ["start.sh"]}}},
+            image_choices={"desk": {"default": True, "kubespawner_override": {"image": "ghcr.io/scigetorg/scidesktop:v1@sha256:" + "a" * 64, "cmd": ["start.sh"]}}},
         )
         medium = _make_profile(
             "Medium Environment",
@@ -524,7 +524,8 @@ class QuantityAndCompatibilityTest(unittest.TestCase):
 
         # Simulate spawning with an image_releases dynamic release choice (desk-2026.12).
         expanded = image_releases.expand_profile_list(
-            [small], {"desk": {"repo": "org/desk"}}, {"desk": ["2026.12"]}, is_admin=True
+            [small], {"desk": {"repo": "org/desk", "digests": {"2026.12": "sha256:" + "b" * 64}}},
+            {"desk": ["2026.12"]},
         )[0]
         spawner_rel = types.SimpleNamespace(user_options={"image": "desk-2026.12"})
         captured = pod_resize.capture_spawn_profile_state(spawner_rel, expanded)

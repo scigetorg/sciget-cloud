@@ -177,7 +177,7 @@ jupyterhub:
       enabled: true
     # Bump when editing files/image_releases.py. The module is mounted from a
     # ConfigMap, so only a hub config change restarts the hub to load it.
-    imageReleasesModuleRevision: "1"
+    imageReleasesModuleRevision: "2"
     # Kept in sync with sha256(files/webknossos_oauth.py)[:12] (verified by unit
     # tests) so edits to webknossos_oauth.py update the Hub Secret and roll the Hub.
     webknossosOAuthModuleSha256: "e38bed1fe7f5"
@@ -207,13 +207,13 @@ jupyterhub:
     profileAccess: {}
     # Kept in sync with sha256(files/dual_auth.py)[:12] (verified by unit
     # tests) so edits to dual_auth.py update the Hub Secret and roll the Hub.
-    dualAuthModuleSha256: "7520e56bfac1"
+    dualAuthModuleSha256: "dd251c05f2f0"
     # Kept in sync with sha256(files/user_approval.py)[:12] (verified by unit
     # tests) so edits to user_approval.py update the Hub Secret and roll the Hub.
     userApprovalModuleSha256: "d0327c2a5a7b"
     # Kept in sync with sha256 of files/branding.py + files/branding/* (verified
     # by unit tests) so branding edits update the Hub Secret and roll the Hub.
-    brandingAssetsSha256: "9d0c09ef38b6"
+    brandingAssetsSha256: "4fd1ff0e97ed"
     # Kept in sync with sha256(files/pod_resize.py)[:12] (verified by unit
     # tests) so edits to pod_resize.py update the Hub Secret and roll the Hub.
     podResizeModuleSha256: "08e77d48a578"
@@ -326,6 +326,19 @@ jupyterhub:
             name: user-approval-secrets
             key: token-secret
     extraConfig:
+      browser-security: |
+        # Keep upstream settings and JupyterHub's per-handler CSP. Retain
+        # same-origin referrers for forms without sending Hub URLs off site.
+        settings = c.JupyterHub.setdefault("tornado_settings", {})
+        xsrf = settings.setdefault("xsrf_cookie_kwargs", {})
+        if not xsrf:
+            xsrf.update(settings.get("cookie_options", {}))
+        xsrf.update(secure=True, samesite="Lax")
+        settings.setdefault("headers", {}).update({
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "same-origin",
+            "X-Content-Type-Options": "nosniff",
+        })
       friendly-errors: |
         import asyncio
         import copy
@@ -1232,8 +1245,7 @@ jupyterhub:
             return result
         _JH.init_spawners = _init_spawners_with_home_resize
       image-releases: |
-        # Adds GitHub release versions (and an optional manual tag field) to
-        # the image choices configured in notebookImages[*].githubReleases.
+        # Only offer GitHub releases pinned in notebookImages[*].githubReleases.digests.
         import sys
 
         from tornado.log import app_log

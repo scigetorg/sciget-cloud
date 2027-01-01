@@ -723,6 +723,14 @@ class OidcBrokerFlowTest(unittest.TestCase):
             with self.assertRaises(HTTPError) as replay_resp:
                 opener.open(cb_req)
             self.assertEqual(replay_resp.exception.code, 400)
+            self.assertEqual(replay_resp.exception.headers.get("Cache-Control"), "no-store")
+            self.assertEqual(replay_resp.exception.headers.get("Referrer-Policy"), "no-referrer")
+            error = replay_resp.exception.read().decode("utf-8")
+            self.assertIn("<main>", error)
+            self.assertIn("start a new sign-in", error)
+            self.assertIn(f'href="{cfg.hub_public_url}/hub/home"', error)
+            self.assertNotIn(hub_state, error)
+            self.assertNotIn("hub-code-1", error)
 
             tok_req = Request(
                 f"http://127.0.0.1:{port}/jh-auth/token",

@@ -406,8 +406,15 @@ class OmopOidcBridgeTest(unittest.TestCase):
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             conn.request("GET", "/jh-auth/callback?state=a&state=b&code=x")
             resp = conn.getresponse()
-            resp.read()
+            error = resp.read().decode("utf-8")
             self.assertEqual(resp.status, 400)
+            self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+            self.assertEqual(resp.getheader("Referrer-Policy"), "no-referrer")
+            self.assertIn("<main>", error)
+            self.assertIn("OMOP VRE Sign-In Error", error)
+            self.assertIn("start a new sign-in", error)
+            self.assertIn(f'href="{cfg.hub_public_url}/hub/home"', error)
+            self.assertNotIn("code=x", error)
             conn.close()
 
             # Duplicate Content-Length header on /token must be rejected.

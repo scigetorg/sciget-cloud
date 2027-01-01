@@ -311,19 +311,14 @@ class OpenMetadataHelmRenderTest(unittest.TestCase):
             self.assertEqual("OPENMETADATA_OAUTH_CLIENT_SECRET" in hub_env, om_on)
 
             extra_files = jh["hub"].get("extraFiles") or {}
+            self.assertNotIn("templatePaths", jh["hub"])
+            self.assertNotIn("custom-page.html", extra_files)
+            template_vars = jh["hub"]["config"].get("JupyterHub", {}).get("template_vars", {})
+            self.assertIs(template_vars.get("home_analytics", False), ga4_on)
             if ga4_on:
-                self.assertEqual(
-                    jh["hub"].get("templatePaths"),
-                    ["/usr/local/etc/jupyterhub/templates"],
-                )
-                page = extra_files["custom-page.html"]["stringData"]
-                self.assertNotIn("nav_bar_left_items", page)
-                self.assertNotIn("WEBKNOSSOS", page)
-                self.assertNotIn("OpenMetadata", page)
                 self.assertIn("G-TEST1234", extra_files["ga4.html"]["stringData"])
             else:
                 self.assertEqual(extra_files, {})
-                self.assertNotIn("templatePaths", jh["hub"])
 
             om_apps = [
                 d

@@ -1356,10 +1356,22 @@ def make_handler(broker: OidcBroker) -> type[BaseHTTPRequestHandler]:
 
         def _send_error_html(self, status: int, message: str) -> None:
             safe = html.escape(message, quote=True)
+            advice = (
+                "Ask your project administrator to check your access to OpenMetadata."
+                if status == HTTPStatus.FORBIDDEN
+                else "Return to OpenMetadata to start a new sign-in."
+            )
+            hub = broker.config.hub_public_url
+            home = (
+                f'<p><a href="{html.escape(hub, quote=True)}/hub/home">Return to the Hub</a></p>'
+                if hub.startswith("https://") else ""
+            )
             body = (
-                "<!doctype html><html><head><meta charset='utf-8'>"
+                "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+                "<meta name='viewport' content='width=device-width, initial-scale=1'>"
                 "<title>OpenMetadata Sign-In Error</title></head>"
-                f"<body><h1>Sign-in error</h1><p>{safe}</p></body></html>"
+                f"<body><main><h1>Sign-in error</h1><p>{safe}</p>"
+                f"<p>{advice}</p>{home}</main></body></html>"
             ).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")

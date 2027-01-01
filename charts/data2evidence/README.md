@@ -89,7 +89,16 @@ python3 scripts/omop/verify_d2e.py --base-url https://d2e.example.org
 It stops if the certificate is not trusted, then checks the portal, OIDC issuer,
 anonymous access, blocked routes and the JupyterHub handoff. Supply a researcher
 token in D2E_BEARER_TOKEN with --require-auth to check dataset access as well.
-Finish with a signed-in browser session.
+Finish with a signed-in browser session. Open a populated dataset on desktop
+and at a phone width. Check the search field, filters, account menu and
+dataset cards before and after scrolling. Tab should reach only the visible
+copy of the header controls.
+
+With Hub sign-in, the Trex init container adds [the portal layout](files/portal-layout.css)
+to a copy of the pinned image's static portal page. It mounts the copy
+read-only. Before changing the image, check the page path and closing
+`</head>` tag in the new bundle, then repeat the checks above. The native
+account setup uses the original page.
 
 This chart can support cohort building and analysis against the prepared
 dataset. It does not deploy the Prefect server and worker that upstream uses for

@@ -89,6 +89,35 @@
         background-color: var(--bs-secondary-bg, rgba(128, 128, 128, 0.12));
         border-color: var(--bs-secondary-color, #6c757d);
       }
+      .scigethub-theme-toggle:focus-visible,
+      .scigethub-support-note summary:focus-visible,
+      .btn-jupyter:focus-visible {
+        outline: 3px solid var(--bs-emphasis-color);
+        outline-offset: 3px;
+      }
+      /* Keep the orange wordmark, but give white action text AA contrast. */
+      .btn-jupyter {
+        --bs-btn-color: #fff;
+        --bs-btn-bg: #b54708;
+        --bs-btn-border-color: var(--bs-btn-bg);
+        --bs-btn-hover-color: #fff;
+        --bs-btn-hover-bg: #933a06;
+        --bs-btn-hover-border-color: var(--bs-btn-hover-bg);
+        --bs-btn-active-color: #fff;
+        --bs-btn-active-bg: var(--bs-btn-hover-bg);
+        --bs-btn-active-border-color: var(--bs-btn-hover-bg);
+        --bs-btn-disabled-color: #fff;
+        --bs-btn-disabled-bg: var(--bs-btn-bg);
+        --bs-btn-disabled-border-color: var(--bs-btn-bg);
+      }
+      #login-main .auth-form-header {
+        background-color: #b54708;
+      }
+      #login_widget,
+      #token-result,
+      .scigethub-card {
+        overflow-wrap: anywhere;
+      }
       @media (max-width: 575.98px) {
         .scigethub-navbar .navbar-collapse {
           padding-top: 0.5rem;
@@ -163,6 +192,51 @@
       }
       .scigethub-support-note a {
         font-weight: 600;
+      }
+      .scigethub-support-note summary {
+        color: var(--bs-link-color);
+        cursor: pointer;
+      }
+      /* Keep the stock table semantics and React event handlers. Only the
+         table's section scrolls, with the action column always in view. */
+      #api-tokens-section > .col,
+      #oauth-clients-section,
+      #react-admin-hook .server-dashboard-container {
+        min-width: 0;
+        overflow-x: auto;
+      }
+      .token-scope {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .token-row .note-col,
+      #react-admin-hook .user-row > td:first-child {
+        overflow-wrap: anywhere;
+      }
+      #api-tokens-table .token-row > td:last-child,
+      #oauth-tokens-table .token-row > td:last-child,
+      #react-admin-hook #actions-header,
+      #react-admin-hook .user-row > .actions {
+        position: sticky;
+        right: 0;
+        background-color: var(--bs-body-bg);
+      }
+      @media (max-width: 767.98px) {
+        #react-admin-hook .server-dashboard-container > .row {
+          margin-inline: 0;
+        }
+        #react-admin-hook .user-row > .actions {
+          white-space: normal;
+          width: 7rem;
+        }
+        #react-admin-hook .user-row > .actions .btn {
+          white-space: normal;
+          max-width: 6.5rem;
+        }
+        #request-token-form .btn {
+          white-space: normal;
+          max-width: 100%;
+        }
       }
 
       /* Login page layout & responsive provider button spacing */
@@ -411,10 +485,21 @@
               <button class="btn btn-sm scigethub-theme-toggle"
                       id="dark-theme-toggle"
                       type="button"
-                      aria-label="Toggle dark mode"
+                      aria-label="Dark mode"
+                      aria-pressed="false"
                       title="Toggle dark mode">
                 <i aria-hidden="true" class="fa fa-circle-half-stroke"></i>
               </button>
+              <script>
+                (function () {
+                  // JupyterHub owns the preference, including OS theme changes.
+                  const toggle = document.getElementById("dark-theme-toggle");
+                  const root = document.documentElement;
+                  const sync = () => toggle.setAttribute("aria-pressed", root.dataset.bsTheme === "dark");
+                  sync();
+                  new MutationObserver(sync).observe(root, {attributeFilter: ["data-bs-theme"]});
+                })();
+              </script>
             {% else %}
               {{ super() }}
             {% endif %}

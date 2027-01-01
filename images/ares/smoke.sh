@@ -37,6 +37,7 @@ proc = subprocess.run(
 for doc in yaml.safe_load_all(proc.stdout):
     if doc and doc.get("kind") == "ConfigMap" and doc["metadata"]["name"] == "omop-ares-config":
         out_path.write_text(doc["data"]["nginx.conf"], encoding="utf-8")
+        out_path.with_name("sciget-layout.css").write_text(doc["data"]["sciget-layout.css"], encoding="utf-8")
         break
 else:
     raise SystemExit("omop-ares-config not found in rendered chart")
@@ -44,7 +45,7 @@ PY
 
 mkdir -p "${tmp}/empty-data" "${tmp}/fixture-data/CDM1/20260101"
 cat > "${tmp}/fixture-data/index.json" <<'JSON'
-{"sources":[{"cdm_source_key":"CDM1","cdm_source_name":"Test CDM","cdm_source_abbreviation":"CDM1","releases":[{"release_id":"20260101","release_name":"2026-01-01","count_person":100}]}]}
+{"sources":[{"cdm_source_key":"CDM1","cdm_source_name":"Test CDM","cdm_source_abbreviation":"CDM1","releases":[{"release_id":"20260101","release_name":"2026-01-01","count_person":100,"count_data_quality_issues":0}]}]}
 JSON
 printf 'a,b\n1,2\n' > "${tmp}/fixture-data/network-performance.csv"
 printf '{"chart":[]}\n' > "${tmp}/fixture-data/CDM1/notes.json"
@@ -70,6 +71,7 @@ start_container() {
     --tmpfs /tmp:rw,nosuid,nodev \
     --tmpfs /var/cache/nginx:rw,nosuid,nodev \
     -v "${tmp}/nginx.conf:/etc/nginx/nginx.conf:ro" \
+    -v "${tmp}/sciget-layout.css:/usr/share/nginx/html/ares/sciget-layout.css:ro" \
     -v "${data_dir}:/var/lib/ares-data:ro" \
     "${IMAGE}")"
   # Keep cid in the parent shell so the exit trap removes the container.
@@ -98,6 +100,8 @@ assert_status() {
 start_container "${tmp}/empty-data"
 base="http://127.0.0.1:${port}"
 assert_status "${base}/ares/" 200
+curl -fsS "${base}/ares/" | grep -Fq 'href="/ares/sciget-layout.css"'
+curl -fsS "${base}/ares/sciget-layout.css" | cmp - "${tmp}/sciget-layout.css"
 assert_status "${base}/ares/data/index.json" 404
 for notes in notes.json CDM1/notes.json; do
   test "$(curl -fsS "${base}/ares/data/${notes}")" = '{}'
@@ -139,8 +143,9 @@ if [ "${ARES_BROWSER_CHECK:-0}" = "1" ]; then
 fi
 if [ -n "${chrome}" ] && command -v node >/dev/null 2>&1; then
   echo "Running headless Chromium crash check against empty Ares PVC..."
-  node - "${base}/ares/" "${chrome}" "${tmp}/chrome-profile" <<'NODE'
+  node - "${base}/ares/" "${chrome}" "${tmp}/chrome-profile" "${tmp}" <<'NODE'
 const { spawn } = require("child_process");
+const { copyFileSync } = require("fs");
 
 const url = process.argv[2];
 const chromeBin = process.argv[3];
@@ -235,13 +240,62 @@ async function run() {
   if (!text.includes("Index file is missing")) {
     throw new Error("Expected 'Index file is missing' UI message within 20s, got: " + JSON.stringify(text));
   }
+
+  // Populate only the temporary fixture, then navigate from Home to a real
+  // network overview. Check control bounds as well as the document width.
+  const fixtures = process.argv[5];
+  copyFileSync(fixtures + "/fixture-data/index.json", fixtures + "/empty-data/index.json");
+  const mobile = { width: 390, height: 844, mobile: true, deviceScaleFactor: 1 };
+  await send("Emulation.setDeviceMetricsOverride", mobile, sessionId);
+  await send("Page.navigate", { url: url + "?populated" }, sessionId);
+  async function evaluate(expression) {
+    const { result, exceptionDetails } = await send("Runtime.evaluate", {
+      expression, returnByValue: true,
+    }, sessionId);
+    if (exceptionDetails) throw new Error(exceptionDetails.text);
+    return result.value;
+  }
+  async function waitFor(expression) {
+    const deadline = Date.now() + 20000;
+    do {
+      if (await evaluate(expression)) return;
+      await sleep(150);
+    } while (Date.now() < deadline);
+    throw new Error("Timed out waiting for " + expression);
+  }
+  async function checkLayout(selector) {
+    const fits = await evaluate(`(() => {
+      const nodes = [...document.querySelectorAll(${JSON.stringify(selector)})];
+      return nodes.length > 0 && document.documentElement.scrollWidth === innerWidth &&
+        scrollX === 0 && nodes.every(node => {
+          const box = node.getBoundingClientRect();
+          return box.width > 0 && box.left >= 0 && box.right <= innerWidth;
+        });
+    })()`);
+    if (!fits) throw new Error("Off-screen ARES controls: " + selector);
+  }
+  await waitFor("location.search === '?populated' && /explore data sources/i.test(document.body?.innerText)");
+  await checkLayout("#app button");
+  async function press(key, windowsVirtualKeyCode, text = "") {
+    const event = { key, code: key, windowsVirtualKeyCode };
+    await send("Input.dispatchKeyEvent", { ...event, type: text ? "keyDown" : "rawKeyDown", text }, sessionId);
+    await send("Input.dispatchKeyEvent", { ...event, type: "keyUp" }, sessionId);
+  }
+  await press("Tab", 9);
+  await waitFor("document.activeElement.matches('button') && /explore data sources/i.test(document.activeElement.innerText) && scrollX === 0");
+  await press("Enter", 13, "\r");
+  await waitFor("document.querySelector('#network-data-quality-overview table')?.innerText.includes('Test CDM')");
+  for (const width of [320, 390, 768, 1280]) {
+    await send("Emulation.setDeviceMetricsOverride", { ...mobile, width }, sessionId);
+    await checkLayout("#explorer .p-inputwrapper, #network-data-quality-overview .p-panel-title");
+  }
   const wasmReqs = requests.filter((u) => u.includes(".wasm"));
   if (wasmReqs.length) throw new Error("Unexpected DuckDB WASM download: " + wasmReqs.join(", "));
   const localhostReqs = requests.filter((u) => u.includes("localhost:3000"));
   if (localhostReqs.length) throw new Error("Unexpected localhost:3000 request: " + localhostReqs.join(", "));
   if (exceptions.length) throw new Error("Uncaught page exceptions: " + exceptions.join("; "));
   ws.close();
-  console.log("Headless Chromium empty-PVC check passed (no crash, no wasm, clean error UI).");
+  console.log("Headless Chromium checks passed for the empty PVC and responsive network overview.");
 }
 
 run().catch((err) => {

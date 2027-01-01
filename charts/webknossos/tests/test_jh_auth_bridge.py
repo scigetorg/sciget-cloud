@@ -1213,6 +1213,11 @@ class HttpServerIntegrationTest(unittest.TestCase):
             self.assertIn("Max-Age=0", cleared)
             self.assertIn("Path=/", cleared)
             self.assertIn("Sign-in could not be completed", body)
+            self.assertIn('<main class="card">', body)
+            self.assertIn("Start a new sign-in", body)
+            self.assertIn('href="/jh-auth/login"', body)
+            self.assertNotIn("code=abc", body)
+            self.assertEqual(resp.getheader("Content-Security-Policy"), bridge_mod._ERROR_CSP)
 
             # Duplicate state cookies fail closed
             self.assertIsNone(
@@ -1226,6 +1231,7 @@ class HttpServerIntegrationTest(unittest.TestCase):
             resp = conn.getresponse()
             err_body = resp.read().decode("utf-8")
             self.assertEqual(resp.status, 403)
+            self.assertIn("check your access to WEBKNOSSOS", err_body)
             self.assertIn("(access_denied)", err_body)
             self.assertNotIn("forged", err_body)
             conn.close()
@@ -1381,6 +1387,7 @@ class RootLandingBehaviorTest(unittest.TestCase):
             # Primary SSO CTA + secondary local admin link, no auto-redirect, no inline scripts/styles, no cluster hosts.
             self.assertIn('href="/jh-auth/login"', body)
             self.assertIn("Sign in with SciGetHub", body)
+            self.assertIn("team membership and access to the dataset", body)
             self.assertIn('href="/auth/login"', body)
             self.assertIn("Local admin sign-in", body)
             self.assertNotIn("<script", body.lower())

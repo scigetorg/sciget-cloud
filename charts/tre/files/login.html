@@ -1,0 +1,33 @@
+{% extends "templates/login.html" %}
+{% block stylesheet %}
+  {{ super() }}
+  <style>
+    #login-main form { max-width: 100%; }
+    #login-main .auth-form-header { background-color: #b54708; }
+    @media (max-width: 575px) {
+      #login-main {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+      }
+    }
+    #login-main .btn-jupyter {
+      --bs-btn-color: #fff;
+      --bs-btn-bg: #b54708;
+      --bs-btn-border-color: var(--bs-btn-bg);
+      --bs-btn-hover-color: #fff;
+      --bs-btn-hover-bg: #933a06;
+      --bs-btn-hover-border-color: var(--bs-btn-hover-bg);
+      --bs-btn-active-color: #fff;
+      --bs-btn-active-bg: var(--bs-btn-hover-bg);
+      --bs-btn-active-border-color: var(--bs-btn-hover-bg);
+      max-width: 100%;
+      white-space: normal;
+    }
+    #login-main .btn-jupyter:focus-visible {
+      outline: 3px solid var(--bs-emphasis-color);
+      outline-offset: 3px;
+    }
+  </style>
+{% endblock stylesheet %}

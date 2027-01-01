@@ -163,6 +163,22 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertNotIn("atlas-sso.js", atlas_cm)
         self.assertNotIn("atlas-sso.js", atlas_cm["Caddyfile"])
 
+        # Both shells load the chart stylesheet alongside the pinned image's assets.
+        for app, chart, directory in (
+            ("atlas", "omop-atlas3", "/srv/atlas"),
+            ("ares", "omop-ares", "/usr/share/nginx/html/ares"),
+        ):
+            data = by_kn[("ConfigMap", chart + "-config")]["data"]
+            self.assertEqual(data["sciget-layout.css"],
+                             (REPO_ROOT / f"charts/omop/files/{app}-layout.css").read_text())
+            container = by_kn[("Deployment", chart)]["spec"]["template"]["spec"]["containers"][0]
+            mount = next(m for m in container["volumeMounts"]
+                         if m["mountPath"] == directory + "/sciget-layout.css")
+            self.assertTrue(mount["readOnly"])
+            self.assertEqual(mount["subPath"], "sciget-layout.css")
+            config = data["Caddyfile" if app == "atlas" else "nginx.conf"]
+            self.assertEqual(config.count(f"/{app}/sciget-layout.css"), 1)
+
         # All PVCs are prune/delete protected.
         for pvc_name in (
             "omop-cdm-postgres-data",
@@ -583,6 +599,7 @@ class OmopHelmRenderTest(unittest.TestCase):
                 self.assertEqual('"entryPoint" "/atlas/atlas-source-loader.js"' in data["Caddyfile"], overridden)
                 self.assertEqual("atlas-source-loader.js" in data, overridden)
                 self.assertEqual("/srv/atlas/atlas-source-loader.js" in mounts, overridden)
+                self.assertIn("/atlas/sciget-layout.css", data["Caddyfile"])
                 if overridden:
                     self.assertTrue(mounts["/srv/atlas/atlas-source-loader.js"]["readOnly"])
                     self.assertEqual(mounts["/srv/atlas/atlas-source-loader.js"]["subPath"], "atlas-source-loader.js")
@@ -1862,6 +1879,8 @@ class OmopHelmRenderTest(unittest.TestCase):
         run_shiny = shiny_cm["run_shiny.R"]
         self.assertEqual(run_shiny, (REPO_ROOT / "charts/omop/files/run_shiny.R").read_text())
         self.assertEqual(shiny_cm["shiny_bundle_check.R"], bundle_check_src)
+        self.assertEqual(shiny_cm["shiny-navigation.html"],
+                         (REPO_ROOT / "charts/omop/files/shiny-navigation.html").read_text())
         self.assertIn('app_title <- "OHDSI Strategus Results"', run_shiny)
         self.assertNotIn("OHDSI Strategus Results — %s", run_shiny)
         self.assertIn("protocolLink = link_check$value", run_shiny)

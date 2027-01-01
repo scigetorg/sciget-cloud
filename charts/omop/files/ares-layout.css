@@ -1,0 +1,49 @@
+/* ARES gives both the explorer and the page a 1250px minimum width. */
+@media (max-width: 1249px) {
+  #app > .px-3,
+  #app > #explorer {
+    min-width: 0;
+    width: 100%;
+  }
+
+  #app > .px-3 > .px-14 {
+    padding-inline: 0;
+  }
+
+  #app .my-6.p-20 {
+    padding: clamp(1rem, 5vw, 5rem);
+  }
+
+  /* A wrapped, fixed-height toolbar would cover the start of the report. */
+  #app > #explorer {
+    position: relative;
+    align-items: flex-start;
+    gap: 1rem;
+    padding-inline: 1rem;
+  }
+
+  #app > .px-3.pt-20 { padding-top: 0; }
+
+  #explorer > .flex {
+    flex-wrap: wrap;
+    min-width: 0;
+    row-gap: 2rem;
+  }
+
+  #explorer .p-float-label,
+  #explorer .p-inputwrapper {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  #network-data-quality-overview .p-panel-content > .justify-evenly {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+    gap: 1.25rem;
+    text-align: center;
+  }
+
+  /* Keep the table semantics and confine wide columns to the table itself. */
+  #app .p-datatable-wrapper { overflow-x: auto; }
+  #app .p-datatable-header input { max-width: 100%; }
+}

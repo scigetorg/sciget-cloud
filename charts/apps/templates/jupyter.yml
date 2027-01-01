@@ -137,6 +137,8 @@
 {{- $approvalEnabled = get $approval "enabled" -}}
 {{- end -}}
 {{- $approvalAdminEmail := default .email (get $approval "adminEmail") -}}
+{{- $oauth := include "apps.publicOAuth" (dict "name" "OAuth" "config" .OAuth) | mustFromJson -}}
+{{- $githubOAuth := include "apps.publicOAuth" (dict "name" "GitHubOAuth" "config" .GitHubOAuth) | mustFromJson -}}
 {{- $orcidOAuthRaw := default (dict) .ORCIDOAuth -}}
 {{- if not (kindIs "map" $orcidOAuthRaw) -}}
 {{- fail "ORCIDOAuth must be a map" -}}
@@ -158,9 +160,7 @@
 {{- $trimmed := trim $rawVal -}}
 {{- if $trimmed -}}
 {{- if ne $strKey "client_id" -}}
-{{- if not (regexMatch "^https://[^\\s/@]+(:[0-9]+)?(/.*)?$" $trimmed) -}}
-{{- fail (printf "ORCIDOAuth.%s must be an https:// URL without embedded credentials (got %q)" $strKey $trimmed) -}}
-{{- end -}}
+{{- include "apps.validateOAuthEndpoint" (dict "field" (printf "ORCIDOAuth.%s" $strKey) "value" $trimmed) -}}
 {{- end -}}
 {{- $_ := set $orcidPublicCfg $strKey $trimmed -}}
 {{- end -}}
@@ -174,7 +174,7 @@
 {{- $validatedScope := list -}}
 {{- range $s := $rawScope -}}
 {{- if or (not (kindIs "string" $s)) (not (has (trim $s) (list "openid" "/authenticate"))) -}}
-{{- fail (printf "ORCIDOAuth.scope entry %q is not allowed (use 'openid' and/or '/authenticate')" $s) -}}
+{{- fail "ORCIDOAuth.scope entry is not allowed (use 'openid' and/or '/authenticate')" -}}
 {{- end -}}
 {{- $validatedScope = append $validatedScope (trim $s) -}}
 {{- end -}}
@@ -219,11 +219,48 @@
 {{- $imageReleases := dict -}}
 {{- range $name, $image := (default (dict) .notebookImages) -}}
 {{- with $image.githubReleases -}}
+{{- $field := printf "notebookImages.%s.githubReleases" $name -}}
+{{- if not (kindIs "map" .) -}}
+{{- fail (printf "%s must be a map" $field) -}}
+{{- end -}}
+{{- if omit . "repo" "limit" "includePrereleases" "digests" "manualTag" -}}
+{{- fail (printf "%s contains an unsupported field" $field) -}}
+{{- end -}}
+{{- if or (not (kindIs "string" .repo)) (not (regexMatch "^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$" .repo)) -}}
+{{- fail (printf "%s.repo must be a GitHub owner/repository" $field) -}}
+{{- end -}}
+{{- $baseImage := dig "kubespawnerOverride" "image" "" $image -}}
+{{- if or (not (kindIs "string" $baseImage)) (not (regexMatch "^[^@[:space:]]+@sha256:[0-9a-f]{64}$" $baseImage)) -}}
+{{- fail (printf "%s requires a digest-pinned kubespawnerOverride.image" $field) -}}
+{{- end -}}
+{{- if and (hasKey . "includePrereleases") (not (kindIs "bool" .includePrereleases)) -}}
+{{- fail (printf "%s.includePrereleases must be a boolean" $field) -}}
+{{- end -}}
+{{- if and (hasKey . "limit") (not (regexMatch "^([1-9][0-9]?|100)$" (toString .limit))) -}}
+{{- fail (printf "%s.limit must be an integer from 1 to 100" $field) -}}
+{{- end -}}
+{{- if and (hasKey . "manualTag") (not (has .manualTag (list "admins" "all" "disabled"))) -}}
+{{- fail (printf "%s.manualTag is retired, remove this setting" $field) -}}
+{{- end -}}
+{{- if and (hasKey . "digests") (not (kindIs "map" .digests)) -}}
+{{- fail (printf "%s.digests must map release tags to SHA-256 digests" $field) -}}
+{{- end -}}
+{{- range $tag, $digest := .digests -}}
+{{- if or (not (regexMatch "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$" $tag)) (not (kindIs "string" $digest)) (not (regexMatch "^sha256:[0-9a-f]{64}$" $digest)) -}}
+{{- fail (printf "%s.digests requires valid image tags and sha256: followed by 64 lowercase hexadecimal digits" $field) -}}
+{{- end -}}
+{{- end -}}
 {{- $_ := set $imageReleases $name . -}}
 {{- end -}}
 {{- end -}}
 {{- with .jupyterhubGoogleAnalytics -}}
-{{- $ga4MeasurementId = default "" .measurementId -}}
+{{- if not (kindIs "map" .) -}}
+{{- fail "jupyterhubGoogleAnalytics must be a mapping" -}}
+{{- end -}}
+{{- $ga4MeasurementId = get . "measurementId" -}}
+{{- if or (not (kindIs "string" $ga4MeasurementId)) (and $ga4MeasurementId (not (regexMatch "^G-[A-Z0-9]{1,32}$" $ga4MeasurementId))) -}}
+{{- fail "jupyterhubGoogleAnalytics.measurementId must be empty or a GA4 measurement ID (G-...)" -}}
+{{- end -}}
 {{- end -}}
 {{- $wk := default (dict) .webknossos -}}
 {{- $wkIngress := default (dict) (get $wk "ingress") -}}
@@ -1283,7 +1320,7 @@ values: |
       db: { pvc: { storageClassName: {{ . | quote }} } }
       {{- end }}
       annotations:
-        neurocloud.neurodesk.org/oauth-config-checksum: {{ toJson (dict "oauth" (omit (default (dict) .OAuth) "client_secret") "githubOAuth" (omit (default (dict) .GitHubOAuth) "client_secret") "orcidOAuth" $orcidChecksumCfg) | sha256sum | quote }}
+        neurocloud.neurodesk.org/oauth-config-checksum: {{ toJson (dict "oauth" $oauth "githubOAuth" $githubOAuth "orcidOAuth" $orcidChecksumCfg) | sha256sum | quote }}
         neurocloud.neurodesk.org/user-approval-checksum: {{ toJson (omit $approval "smtpPassword" "tokenSecret") | sha256sum | quote }}
         {{- with $approval.secretRevision }}
         neurocloud.neurodesk.org/user-approval-secrets-revision: {{ . | quote }}
@@ -1351,58 +1388,48 @@ values: |
 {{- end }}
 {{- end }}
 {{- if $ga4MeasurementId }}
-      templatePaths:
-      - /usr/local/etc/jupyterhub/templates
       extraFiles:
-        custom-page.html:
-          mountPath: /usr/local/etc/jupyterhub/templates/page.html
-          stringData: |
-            {% extends "scigethub_page.html" %}
-            {# gtag.js reports the address of the page that loads it, and Hub addresses
-               contain usernames and OAuth codes. Load it only in the page below. #}
-            {% block footer %}
-              {{ "{{ super() }}" }}
-              <iframe src="{{ "{{ static_url('ga4.html') }}" }}" referrerpolicy="origin" hidden></iframe>
-            {% endblock footer %}
         ga4.html:
           mountPath: /usr/local/share/jupyterhub/static/ga4.html
           stringData: |
             <!DOCTYPE html>
             <html lang="en">
               <head>
+                <meta name="referrer" content="no-referrer">
                 <title>JupyterHub</title>
                 <script>
                   (function () {
-                    // Google also gets the referrer. Run only in the frame above, which
-                    // sends the origin alone, and not when a link opens this page.
-                    if (window === window.top ||
+                    // Only the sandboxed home frame has an opaque origin.
+                    // Never load third-party code with the Hub's origin.
+                    if (window === window.top || window.origin !== "null" ||
                         (document.referrer && document.referrer !== window.location.origin + "/")) {
                       return;
                     }
                     var dnt = navigator.doNotTrack || window.doNotTrack || navigator.msDoNotTrack;
-                    if (dnt === "1" || dnt === "yes") {
+                    if (dnt === "1" || dnt === "yes" || navigator.globalPrivacyControl === true) {
                       return;
                     }
                     window.dataLayer = window.dataLayer || [];
                     window.gtag = function () {
                       window.dataLayer.push(arguments);
                     };
-                    var script = document.createElement("script");
-                    script.async = true;
-                    script.src = "https://www.googletagmanager.com/gtag/js?id={{ $ga4MeasurementId }}";
-                    document.head.appendChild(script);
                     window.gtag("consent", "default", {
+                      analytics_storage: "denied",
                       ad_storage: "denied",
                       ad_user_data: "denied",
                       ad_personalization: "denied"
                     });
                     window.gtag("js", new Date());
                     window.gtag("config", "{{ $ga4MeasurementId }}", {
-                      cookie_domain: "auto",
                       allow_google_signals: false,
                       allow_ad_personalization_signals: false,
-                      page_location: window.location.origin + "/"
+                      page_location: window.location.origin + "/",
+                      page_referrer: ""
                     });
+                    var script = document.createElement("script");
+                    script.async = true;
+                    script.src = "https://www.googletagmanager.com/gtag/js?id={{ $ga4MeasurementId }}";
+                    document.head.appendChild(script);
                   })();
                 </script>
               </head>
@@ -1410,6 +1437,11 @@ values: |
             </html>
 {{- end }}
       config:
+        {{- if $ga4MeasurementId }}
+        JupyterHub:
+          template_vars:
+            home_analytics: true
+        {{- end }}
         # JupyterHub captures this deadline before KubeSpawner loads the
         # selected profile. Cover every profile's startup window here.
         {{- $kubeSpawnerConfig := deepCopy (default (dict) (get $hubConfig "KubeSpawner")) }}
@@ -1421,14 +1453,14 @@ values: |
         {{- $_ := set $authCfg "blocked_users" (default (list) .jupyterBlockedUsers) }}
         Authenticator:
 {{ toYaml $authCfg | nindent 10 }}
-        {{- if .OAuth }}
+        {{- if $oauth }}
         GenericOAuthenticator:
-{{ toYaml (omit .OAuth "client_secret") | nindent 10 }}
+{{ toYaml $oauth | nindent 10 }}
           oauth_callback_url: https://{{ $globalDomain }}/hub/oauth_callback
         {{- end }}
-        {{- if .GitHubOAuth }}
+        {{- if $githubOAuth }}
         GitHubOAuthenticator:
-{{ toYaml (omit .GitHubOAuth "client_secret") | nindent 10 }}
+{{ toYaml $githubOAuth | nindent 10 }}
           oauth_callback_url: https://{{ $globalDomain }}/hub/github/oauth_callback
         {{- end }}
         {{- if $orcidEnabled }}

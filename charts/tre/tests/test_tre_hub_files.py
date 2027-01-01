@@ -1041,6 +1041,9 @@ class ConfigureTest(unittest.TestCase):
             for name, value in (secrets or self.SECRETS).items():
                 (root / "secrets" / name).write_text(value)
             asyncio.run(run(root))
+            self.assertEqual(c.JupyterHub.template_paths, [str(root / "hub")])
+            # Compare settings across runs independently of the temporary directory.
+            c.JupyterHub.template_paths = ["hub"]
         return c
 
     def test_access(self):
@@ -1053,6 +1056,18 @@ class ConfigureTest(unittest.TestCase):
         self.assertIs(c.Authenticator.enable_auth_state, False)
         self.assertIs(c.JupyterHub.authenticator_class, tre_hub.TREAuthenticator)
         self.assertEqual(c.GenericOAuthenticator.oauth_callback_url, "https://tre.example.org/hub/oauth_callback")
+
+    def test_browser_settings_preserve_upstream_defaults(self):
+        for configure in (self.configure, self.with_the_airlock):
+            with self.subTest(configure=configure.__name__):
+                settings = configure().JupyterHub.tornado_settings
+                self.assertEqual(settings["slow_spawn_timeout"], 0)
+                self.assertEqual(settings["xsrf_cookie_kwargs"], {"secure": True, "samesite": "Lax"})
+                self.assertEqual(settings["headers"], {
+                    "Cache-Control": "no-store",
+                    "Referrer-Policy": "same-origin",
+                    "X-Content-Type-Options": "nosniff",
+                })
 
     def test_researchers_hold_four_kinds_of_scope(self):
         c = self.configure()

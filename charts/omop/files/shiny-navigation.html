@@ -1,0 +1,46 @@
+<style>
+  /* AdminLTE moves the closed menu off screen but leaves its links tabbable. */
+  @media (max-width: 767px) {
+    body:not(.sidebar-open) .main-sidebar { visibility: hidden; }
+  }
+  @media (min-width: 768px) {
+    body.sidebar-collapse:not(.sidebar-mini) .main-sidebar { visibility: hidden; }
+  }
+  .main-header .sidebar-toggle:focus-visible,
+  .main-sidebar a:focus-visible { outline: 3px solid currentColor; outline-offset: -3px; }
+</style>
+<script>
+  document.addEventListener("DOMContentLoaded", () => {
+    const toggle = document.querySelector(".main-header .sidebar-toggle");
+    const sidebar = document.querySelector(".main-sidebar");
+    if (!toggle || !sidebar) return;
+    if (sidebar.id) toggle.setAttribute("aria-controls", sidebar.id);
+
+    // Let AdminLTE own the menu state, including its desktop mini sidebar.
+    const mobile = window.matchMedia("(max-width: 767px)");
+    function syncMenu() {
+      const open = getComputedStyle(sidebar).visibility !== "hidden";
+      if (!open && sidebar.contains(document.activeElement)) toggle.focus();
+      sidebar.inert = !open;
+      toggle.setAttribute("aria-expanded", String(open));
+    }
+    new MutationObserver(syncMenu).observe(document.body, { attributeFilter: ["class"] });
+    mobile.addEventListener("change", syncMenu);
+    syncMenu();
+
+    toggle.addEventListener("keydown", event => {
+      if (toggle.tagName === "A" && event.key === " ") {
+        event.preventDefault();
+        if (!event.repeat) toggle.click();
+      }
+    });
+    document.addEventListener("keydown", event => {
+      if (event.key === "Escape" && !event.defaultPrevented && mobile.matches &&
+          document.body.classList.contains("sidebar-open") &&
+          (event.target === toggle || sidebar.contains(event.target))) {
+        toggle.click();
+        toggle.focus();
+      }
+    });
+  });
+</script>

@@ -103,6 +103,31 @@ the cert-manager Let's Encrypt `Issuer`/`Certificate`, publishes the Traefik `In
 `https://webknossos.example.org`, and sets
 `silhouette.cookieAuthenticator.secureCookie=true`.
 
+### Framing and emergency sign-in
+
+The default Traefik ingress requires the `traefik.io/v1alpha1` Middleware CRD.
+It appends a middleware that sets `X-Frame-Options: DENY` and
+`X-Content-Type-Options: nosniff` across the single-page application. This
+preserves the native Content Security Policy and the bridge's response headers.
+The separate exact-root SSO landing page already denies framing.
+
+Check for existing dataset embeds before upgrading. For a different ingress
+controller or an approved embedding policy, first enforce equivalent protection
+at the edge. Restrict CSP `frame-ancestors` to reviewed origins where embedding
+is necessary, retain the application's other directives and prevent framing of
+sign-in. Then set `webknossos.ingress.externalBrowserSecurity: true` in the
+private fleet. Verify the effective headers on `/`, `/dashboard`, `/auth/login`
+and the SSO bridge, and complete a normal SSO login in staging.
+
+Frame denial leaves the local password form reachable. Treat emergency sign-in
+as a separate access decision. Assign named custodians, keep a unique password
+in the approved vault, and restrict the form and its credential submission
+endpoint together through an administrator gateway with MFA where practical.
+Apply throttling and alerting at a trusted edge. Test recovery with SSO
+unavailable before enforcing restrictions. Rotate the password and revoke
+local sessions after emergency use. When removing a Hub user's access, also
+review any active WEBKNOSSOS sessions.
+
 ## Linking JupyterHub accounts (OAuth2 login bridge)
 
 Play Australia JupyterHub authenticates users via AAF Central (`username_claim: email`)
