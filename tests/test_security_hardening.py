@@ -1,5 +1,4 @@
 """Security and open-source hardening regression tests for SciGet Cloud."""
-import hashlib
 import ipaddress
 import json
 import pathlib
@@ -1103,27 +1102,38 @@ class SecurityHardeningTests(unittest.TestCase):
             "scope": ["read:org"],
             "populate_teams_in_auth_state": True,
         }
-        expected = json.dumps({"githubOAuth": github, "oauth": oauth, "orcidOAuth": {}},
-                              sort_keys=True, separators=(",", ":"))
-        for placeholder in ("SYNTHETIC-ONE", "SYNTHETIC-TWO"):
+
+        def render_checksum(generic, gh, *overrides):
             rendered = helm_template(
                 "apps", "charts/apps", *args,
-                "--set-json", "OAuth=" + json.dumps({**oauth, "client_secret": placeholder}),
-                "--set-json", "GitHubOAuth=" + json.dumps({**github, "client_secret": placeholder}),
+                "--set-json", "OAuth=" + json.dumps(generic),
+                "--set-json", "GitHubOAuth=" + json.dumps(gh),
+                *overrides,
             )
-            self.assertNotIn(placeholder, rendered)
+            self.assertNotIn("SYNTHETIC-PRIVATE-VALUE", rendered)
             app = next(d for d in yaml.safe_load_all(rendered) if d and d["metadata"]["name"] == "jupyter")
             source = next(s for s in app["spec"]["sources"] if s.get("path") == "charts/jupyter")
+            self.assertNotIn("client_secret", source["helm"]["values"])
             hub = yaml.safe_load(source["helm"]["values"])["jupyterhub"]["hub"]
-            self.assertEqual(hub["annotations"]["neurocloud.neurodesk.org/oauth-config-checksum"],
-                             hashlib.sha256(expected.encode()).hexdigest())
             for section, fields, callback in (
-                ("GenericOAuthenticator", oauth, "/hub/oauth_callback"),
-                ("GitHubOAuthenticator", github, "/hub/github/oauth_callback"),
+                ("GenericOAuthenticator", generic, "/hub/oauth_callback"),
+                ("GitHubOAuthenticator", gh, "/hub/github/oauth_callback"),
             ):
                 config = hub["config"][section].copy()
                 self.assertTrue(config.pop("oauth_callback_url").endswith(callback))
                 self.assertEqual(config, fields)
+            checksum = hub["annotations"]["neurocloud.neurodesk.org/oauth-config-checksum"]
+            self.assertRegex(checksum, r"^[0-9a-f]{64}$")
+            return checksum
+
+        # Check the rollout behavior of each provider independently.
+        baseline = render_checksum(oauth, github)
+        for provider in ("OAuth", "GitHubOAuth"):
+            with self.subTest(provider=provider):
+                override = f"{provider}.client_secret=SYNTHETIC-PRIVATE-VALUE"
+                self.assertEqual(render_checksum(oauth, github, "--set-string", override), baseline)
+        self.assertNotEqual(render_checksum({**oauth, "allowed_groups": ["students"]}, github), baseline)
+        self.assertNotEqual(render_checksum(oauth, {**github, "allowed_organizations": ["another-org"]}), baseline)
 
     def test_oauth_public_fields_reject_ambiguous_or_private_config_without_echo(self):
         ex = ROOT / "examples/k3s-generic"
